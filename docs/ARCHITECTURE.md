@@ -33631,7 +33631,7 @@ green (4698 passed, 136 skipped, 3 xfailed, 21m20s). No repository secret
 exists or is wanted for this step (#175). Only PR runs cancel a superseded
 run: a push to `main` gets a concurrency group of its own and is never
 cancelled or replaced by the next merge, so every merged tree gets a complete
-hosted run (#962; `tests/test_ci_concurrency.py`). The test job is still not a
+hosted run (#962; `tests/test_ci_tessera_install.py`). The test job is still not a
 required check on `main`, which is branch protection rather than the workflow.
 §12 D11.
 
