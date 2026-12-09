@@ -26663,6 +26663,9 @@ layer charges 20.4 GB above the host floor, and with the 68.7 GB cotangent plane
 that need.) The guard admits the head and two layers, never the whole body, so the teacher does not
 have to fit in memory. The source is read twice, once per sweep; the last forward layer prefetches itself again for the
 reverse sweep. Capture-routes and capture-hessians keep the resident teacher.
+`native_teacher` also gives each Qwen4 QSA indexer its key selection without the per-query loop of the image's
+transformers build (`model_profiles.qwen4_exp.select_visible_keys`) when no query sees more keys than the token budget:
+the loop then keeps every visible key, so the selection is the visible mask, bit for bit. A longer key axis runs the loop.
 The campaign plan's `experts` field (`{implementation, sequence_batch}`, read by
 `pact_campaign_io.campaign_experts`) names the expert backend and the sequences per forward. Both are campaign
 properties: the grouped and eager expert forwards round differently, and a router GEMM over B sequences may round
