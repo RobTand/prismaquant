@@ -667,6 +667,71 @@ def test_batched_sweep_matches_one_sequence_per_call(family):
         assert b2 == pytest.approx(one_b2, rel=1e-4, abs=1e-12)
 
 
+def test_the_head_runs_one_sequence_per_call_at_every_batch():
+    """On the same boundary plane the head pass is the same at each batch, bit for bit; a decoder layer keeps its batch."""
+    from contextlib import nullcontext
+
+    model, fit = grouped("qwen4_exp", 4)
+    count = len(model.model.layers)
+    head = {n: m for n, m in priced(model, fit, experts=False)[0].items() if layer_of(n, count) == count}
+    logit_rows = []
+    model.lm_head.register_forward_hook(lambda _module, _args, out: logit_rows.append(out.numel() // out.shape[-1]))
+    sweeps = {batch: LayerMajor(model, fit, 0, PROBES, SEED, lambda *_: {}, batch=batch) for batch in (4, 1)}
+    sweeps[4].forward()
+    sweeps[1].hidden = sweeps[4].hidden  # one boundary plane: a batched forward may round differently
+
+    def run(sweep, layer, dense):
+        calls = []
+
+        def taps(sequences, observe):
+            calls.append(len(sequences))
+            return projection_taps(dense, [], observe) if dense else nullcontext()
+        windows = list(sweep.windows(layer, taps, expected=dense.keys(), propagate=True))
+        sweep.io.drain()
+        b2 = measure_b2(fit, dense, {(n, FP8): m.weight * 0.875 for n, m in dense.items()}, dict.fromkeys(dense, (FP8,)),
+                        {}, PROBES, frozenset(), windows=windows) if dense else None
+        return calls, windows, dict(sweep.grads), b2
+
+    (calls, windows, grads, b2), (one_calls, one_windows, one_grads, one_b2) = (
+        run(sweeps[batch], sweeps[batch].count, head) for batch in (4, 1))
+    assert "lm_head" in head and calls == one_calls == [1] * len(fit)
+    assert logit_rows == [fit.shape[1]] * 2 * len(fit), "each head forward holds the logits of one sequence"
+    assert b2 == one_b2 and grads.keys() == one_grads.keys() and all(torch.equal(grads[k], one_grads[k]) for k in grads)
+    for window, one_window in zip(windows, one_windows, strict=True):
+        assert [names for names, *_ in window] == [names for names, *_ in one_window]
+        assert all(torch.equal(x, y) and torch.equal(g, h) for (_, x, _, g), (_, y, _, h) in zip(window, one_window))
+    assert run(sweeps[4], sweeps[4].count - 1, {})[0] == [len(fit)], "a decoder layer call takes the whole batch"
+
+
+def test_the_guard_charges_the_head_for_one_sequence_and_a_decoder_layer_for_its_batch():
+    from types import SimpleNamespace
+    from prismaquant.pact_campaign_probe import _stage1_layer_bytes
+
+    config = SimpleNamespace(num_hidden_layers=2, hidden_size=16, vocab_size=64, num_attention_heads=2, head_dim=8,
+                             layer_types=())
+    taps = {2: {"lm_head": SimpleNamespace(out_features=64)}, 1: {"layers.1.proj": SimpleNamespace(out_features=16)}}
+
+    def charge(layer, batch):
+        return _stage1_layer_bytes(config, layer, 9, 16, taps[layer], [], {}, PROBES, 9 * 16 * 2, batch)
+    assert charge(2, 8) == charge(2, 1) > 0 and charge(1, 8) == 8 * charge(1, 1) > 0
+
+
+def test_a_head_only_job_charges_the_forward_sweep_at_its_batch():
+    """The head runs one sequence per call, but the forward sweep below it runs every decoder layer at the batch."""
+    from types import SimpleNamespace
+    from prismaquant.pact_campaign_probe import _stage1_layer_bytes, _stage1_sweep_bytes
+
+    config = SimpleNamespace(num_hidden_layers=2, hidden_size=16, vocab_size=64, num_attention_heads=2, head_dim=8,
+                             layer_types=())
+    tokens, boundary = 2048, 2048 * 16 * 2
+    head = _stage1_layer_bytes(config, 2, tokens, 16, {"lm_head": SimpleNamespace(out_features=64)}, [], {}, PROBES, boundary, 8)
+    forward = _stage1_sweep_bytes(config, tokens, boundary, 1, {2: 0})
+    # 2 heads * 2048 * 2048 scores at 8 bytes in a full-attention layer: more than the head's 64-wide rows.
+    assert forward > 2 * tokens * tokens * 8 and 8 * forward > head
+    assert _stage1_sweep_bytes(config, tokens, boundary, 8, {2: head}) == 8 * forward
+    assert _stage1_sweep_bytes(config, 9, 9 * 16 * 2, 1, {2: head}) == head, "a larger recompute keeps its charge"
+
+
 def test_grouped_expert_taps_split_rows_per_sequence():
     model, fit = grouped("qwen4_exp", 3)
     taps, _ = sweep(model, fit, 3)
