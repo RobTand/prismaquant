@@ -1,10 +1,10 @@
 """Measure full-vocabulary teacher KL and admit only reconciled vLLM rank censuses."""
-from collections import defaultdict
 from math import exp, isclose, isfinite, sqrt
 from pathlib import Path
 from statistics import mean, stdev
 
-from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
+from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
+from .pact_checkpoint_files import audit_wires, require_sidecar_frames
 from .pact_campaign_io import (
     cell_attests_launch, campaign_json, campaign_label, pin, pinned_snapshot, read_pin, require, require_campaign_runtime,
     require_plan_serving_image, verify_served_native_extensions, write,
@@ -109,36 +109,6 @@ def score_window(probe, tokens, destination, teacher):
     head = logits[0].float().log_softmax(-1)
     return dict(**evidence, nll=mean(losses), kl=max(0.,mean(divergence)) if teacher else None,
                 token=int(head.argmax()), logp=float(head.max()), vocab_size=mapped.shape[1])
-
-
-def audit_wires(checkpoint, modules, *, complete=True):
-    """Return the digest of each exported frame. An incomplete audit reads only the frames of the given modules."""
-    from safetensors import safe_open
-    from tessera.fused_frame import parse_fused
-    from .pact_checkpoint_files import role_blob_evidence, role_wire
-
-    expected, readers = defaultdict(list), {}
-    for info in modules.values():
-        field, read = role_blob_evidence(info)
-        for role in info["roles"]:
-            key = role_wire(info, role)
-            expected[key].append((role["role"],role["rows"],role[field]))
-            readers[key] = read
-    digests, size = {}, 0
-    for shard in sorted(checkpoint.glob("*.safetensors")):
-        with safe_open(shard, framework="pt",device="cpu") as f:
-            for key in f.keys():
-                if key not in expected:
-                    require(not complete or not key.endswith((".wire",".wire_bytes")), f"undeclared exported wire {key}")
-                    continue
-                data = f.get_tensor(key).numpy().tobytes()
-                require(key not in digests and [(v.name,v.rows,readers[key](v.blob)) for v in parse_fused(data)] == expected[key],
-                        f"invalid exported frame {key}")
-                digests[key] = bytes_sha256hex(data)
-                size += len(data)
-    require(digests.keys() == expected.keys() and size == sum(v["container_bytes"] for v in modules.values()),
-            "exported wire or container roster differs")
-    return digests
 
 
 def payload_accounting(plan, priced, containers):
@@ -350,7 +320,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
                 "teacher differs from Stage 2 source")
     else:
         from .pact_campaign_plan import dispatched_modules, sidecar_formats
-        from .pact_campaign_prices import frame_identity, priced_frame_identities, require_sidecar_frames
+        from .pact_campaign_prices import frame_identity, priced_frame_identities
 
         files = read_pin(base, spec["source_files"])
         require((next(iter(files.values())) if len(files)==1 else codec.sha256(files)) == scope.checkpoint_sha256,

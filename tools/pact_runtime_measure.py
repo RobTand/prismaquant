@@ -539,7 +539,7 @@ def _measure_arm(stage, spec, base, output):
         wire = {m:info["container_bytes"] for m,info in modules.items()}
         sidecars = {m: info for m, info in modules.items() if m not in dispatched}
         if sidecars:
-            from prismaquant.pact_campaign_gold import audit_wires
+            from prismaquant.pact_checkpoint_files import audit_wires
             # No operator measures a sidecar. Stage 4 and the selection compare its served bytes with these digests.
             sidecars = dict(wire_digests=audit_wires(checkpoint, sidecars, complete=False))
         rank_files = []

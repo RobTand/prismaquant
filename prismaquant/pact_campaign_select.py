@@ -190,7 +190,8 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
         if not historical:
             from .pact_campaign_gold import dispatch_labels, kl_head_module, workload_evidence, priced_workload, workload_phases
             from .pact_campaign_plan import deployed, dispatched_modules, sidecar_formats
-            from .pact_campaign_prices import priced_frame_identities, require_sidecar_frames
+            from .pact_campaign_prices import priced_frame_identities
+            from .pact_checkpoint_files import require_sidecar_frames
             require(served.get("workload_dispatch_sha256"), f"{name}: missing served workload coverage")
             require(evidence["protocol"]["sha256"] == scope.protocol_sha256
                     and evidence["gate_ids"]["sha256"] == gate, f"{name}: workload inputs differ from scope")

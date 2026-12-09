@@ -1980,7 +1980,7 @@ def test_heldout_window_reads_full_teacher_vocabulary(tmp_path):
 def test_gold_audits_an_exported_embedding_frame_by_its_recorded_size(tmp_path):
     from tessera.fused_frame import pack_fused
     from prismaquant.digests import bytes_sha256hex
-    from prismaquant.pact_campaign_gold import audit_wires
+    from prismaquant.pact_checkpoint_files import audit_wires
 
     blobs = {"emb": ("embed_tokens", 512, bytes(range(16))), "q": ("o_proj", 256, b"\x02\x02\x02")}
     frames = {name: pack_fused([row]) for name, row in blobs.items()}
