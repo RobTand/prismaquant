@@ -355,6 +355,7 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
     head_config = (dict(num_nextn_predict_layers=1, tie_word_embeddings=False) if text_mtp else {}) if pure_text else dict(
         vision_config=dict(model_type="clip_vision_model"),
         text_config=dict(tie_word_embeddings=tied, mtp_num_hidden_layers=1,
+                         mtp_use_dedicated_embeddings=not (passthrough or tied or mtp_residency),
                          mtp=dict(num_hidden_layers=1, layer_types=["full_attention"])))
     source_config = dict(model_type="qwen3" if pure_text else "llava", architectures=[architecture],
                          language_model_only=False, **head_config)
@@ -1858,7 +1859,7 @@ def test_mixed_catalog_shares_frames_and_refuses_repinned_bytes(tmp_path, monkey
     ("hopper", BF, (1088, 1088, 1024), FORMATS[0], "excludes fixed format"),
     ("ampere", BF, (1088, 1088, 1024), FORMATS[1], "excludes fixed format"),
     ("blackwell", BF, (1088, 1088, 1024), "INT8", "excludes fixed format"),
-    ("blackwell", FP4, (768, 768, 896, 896, 896, 768), None, "experts disagree"),
+    ("blackwell", FP4, (768, 768, 896, 896, 896, 768), None, None),
     ("hopper", FP8, (768, 1024, 1024), None, "gate and up"),
     ("hopper", FP8, (768, 768, 1024, 1024, 1024, 768), None, None),
     ("ampere", BF, (1088, 1088, 1024, 1024, 1024, 1088), "PASSTHROUGH", None),
@@ -2283,8 +2284,9 @@ def test_qwen4_mtp_shared_vocab_and_ast_probes(tmp_path, monkeypatch):
     from prismaquant.pact_campaign_roles import (
         _parse_embedding_cached_export_source, _parse_mtp_export_architectures_source,
         _parse_qwen4_mtp_vocab_source, _parse_qwen4_mtp_wires_source, _parse_selective_embedding_owners_source,
-        censused_embedding_owner, qwen4_mtp_shares_vocab, tessera_supports_embedding_cached_export,
-        tessera_supports_mtp_export, tessera_supports_qwen4_mtp_shared_vocab, tessera_supports_qwen4_mtp_wires,
+        _selective_embedding_owners, censused_embedding_owner, qwen4_mtp_shares_vocab,
+        tessera_supports_embedding_cached_export, tessera_supports_mtp_export,
+        tessera_supports_qwen4_mtp_shared_vocab, tessera_supports_qwen4_mtp_wires,
     )
     from prismaquant.pact_checkpoint_catalog import mtp_head_error
 
@@ -2310,9 +2312,12 @@ def test_qwen4_mtp_shared_vocab_and_ast_probes(tmp_path, monkeypatch):
     assert not _parse_embedding_cached_export_source(old_exp, new_parts)
     assert not _parse_embedding_cached_export_source(new_exp, "def merge_serving_parts(): return None\n")
     assert _parse_embedding_cached_export_source(new_exp, new_parts)
-    # Current pin 4313b26 has none of these capabilities yet; unselected construction verdict fails closed.
-    assert not tessera_supports_embedding_cached_export()
-    assert not tessera_supports_mtp_export(("Qwen4MoeForConditionalGeneration",))
+    # Contract v86 pin d4cc54645 ships all #6015 capabilities live (T#2753, T#2755, T#2765, T#2770).
+    assert tessera_supports_qwen4_mtp_shared_vocab()
+    assert tessera_supports_qwen4_mtp_wires()
+    assert tessera_supports_embedding_cached_export()
+    assert tessera_supports_mtp_export(("Qwen4MoeForConditionalGeneration",))
+    assert _selective_embedding_owners() == {"Qwen4MoeForConditionalGeneration": "language_model.model.embed_tokens"}
     unselected_contract = {"construction": {"architectures": [{"architecture": "Qwen3ForCausalLM", "offered": [], "never_offered": [],
         "disagreements": [], "selected_targets": ["lm_head"],
         "offered_non_linear": [{"class": "VocabParallelEmbedding", "prefix_pattern": "model.embed_tokens"}]}]}}
@@ -2361,8 +2366,8 @@ def test_qwen4_plan_and_export_nested_embedding_and_mtp_layers(tmp_path, monkeyp
     from prismaquant.pact_campaign_plan import _embedding_resident_bytes, build_campaign_plan, export_plan
     from prismaquant.pact_campaign_roles import tessera_supports_mtp_export
 
-    # Closed-form _embedding_resident_bytes matches post-T#2755 EmbeddingLayout.resident_bytes() (+ 8 * groups on E2M1x2).
-    has_group_offsets = "8 * groups" in inspect.getsource(EmbeddingLayout.resident_bytes)
+    # Closed-form _embedding_resident_bytes matches T#2755 EmbeddingLayout.resident_bytes() (+ 8 * groups on E2M1x2).
+    assert "8 * groups" in inspect.getsource(EmbeddingLayout.resident_bytes)
     for gname, q in (("E2M1x2", 896), ("E4M3", 1024), ("BF16", 1024)):
         grid = grid_for_name(gname)
         rec = served_recipe(grid, q)
@@ -2370,8 +2375,7 @@ def test_qwen4_plan_and_export_nested_embedding_and_mtp_layers(tmp_path, monkeyp
         meta = SimpleNamespace(rows=512, columns=256, grid=grid, body=BodyKind.WINDOW, rates=rates,
                                manifest=SimpleNamespace(window_bits=rec.window_bits, geometry=SimpleNamespace(half_weights=16),
                                                         scale_plane=SimpleNamespace(kind=rec.scale_plane, table=range(16) if rec.scale_plane == ScalePlaneKind.LUT else ())))
-        expected = EmbeddingLayout(meta, 0, 512).resident_bytes() + (8 * (256 // 16) if gname == "E2M1x2" and not has_group_offsets else 0)
-        assert _embedding_resident_bytes(gname, q, 512, 256, 1) == [expected]
+        assert _embedding_resident_bytes(gname, q, 512, 256, 1) == [EmbeddingLayout(meta, 0, 512).resident_bytes()]
 
     model = tmp_path / "qwen4"
     model.mkdir()
