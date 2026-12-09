@@ -1756,13 +1756,7 @@ def _build_streaming_context(model_path: str, *,
             model_path, source_authentication)
     if source_authentication is not None:
         source_authentication.require_unchanged()
-    scope = None
-    if source_scope is not None:
-        from .model_profiles import detect_profile
-        scope = detect_profile(model_path).source_scope(source_scope, model_path)
-
-    from .sensitivity_probe import stage_multimodal, stage_text_only
-
+    authenticated_config = None
     if not original_material:
         # A family with no <Arch>ForCausalLM auto-route (e.g. glm5_next on
         # transformers 5.16) cannot build a text-only skeleton at all; the
@@ -1771,7 +1765,22 @@ def _build_streaming_context(model_path: str, *,
         from .model_profiles import detect_profile
 
         with observe_source_read():
-            _profile = detect_profile(model_path)
+            if source_authentication is not None:
+                from .checkpoint_read_scope import require_single_checkpoint_config
+
+                authenticated_config = _source_json(
+                    os.path.join(model_path, "config.json"), source_authentication)
+                require_single_checkpoint_config(authenticated_config)
+                _profile = _source_profile(model_path, source_authentication, config=authenticated_config)
+            else:
+                _profile = detect_profile(model_path)
+    scope = None
+    if source_scope is not None:
+        scope = _profile.source_scope(source_scope, model_path)
+
+    from .sensitivity_probe import stage_multimodal, stage_text_only
+
+    if not original_material:
         if construction_multimodal(_profile, False):
             print(f"{log_prefix} profile {_profile.name} has no text-only "
                   "skeleton route; using the multimodal construction "
@@ -1787,15 +1796,31 @@ def _build_streaming_context(model_path: str, *,
         with observe_source_read():
             if original_material:
                 pass  # Configuration and profile were read through the owned bootstrap above.
-            elif multimodal:
-                staged = stage_multimodal(model_path)
-            else:
-                staged = stage_text_only(model_path)
-                if _bypass_hf_fp8_module_rewrite(model_path, **authenticated):
+            elif source_authentication is not None:
+                from .checkpoint_read_scope import require_single_checkpoint_config
+                from .digests import indent2_json_file_bytes
+                from .sensitivity_probe import text_only_stage_config
+
+                if not multimodal and _bypass_hf_fp8_module_rewrite(model_path, **authenticated):
                     print(f"{log_prefix} manual meta streaming load avoids HF fp8 "
                           "module rewrite; PrismaQuant will apply weight_scale_inv "
                           "during layer loads", flush=True)
-            if not original_material:
+                derived = (authenticated_config if multimodal
+                           else text_only_stage_config(authenticated_config, profile=_profile))
+                derived = authenticated_config if derived is None else derived
+                require_single_checkpoint_config(derived)
+                config = streaming_skeleton.load_streaming_config_from_bytes(
+                    model_path, indent2_json_file_bytes(derived),
+                    trust_remote_code=_profile.trust_remote_code)
+            else:
+                if multimodal:
+                    staged = stage_multimodal(model_path)
+                else:
+                    staged = stage_text_only(model_path)
+                    if _bypass_hf_fp8_module_rewrite(model_path):
+                        print(f"{log_prefix} manual meta streaming load avoids HF fp8 "
+                              "module rewrite; PrismaQuant will apply weight_scale_inv "
+                              "during layer loads", flush=True)
                 config = load_streaming_auto_config(model_path, staged, trust_remote_code=_profile.trust_remote_code)
         skeleton = build_streaming_skeleton(config, multimodal=multimodal,
             log_prefix=log_prefix, attn_implementation=attn_implementation)
@@ -1828,10 +1853,12 @@ def _build_streaming_context(model_path: str, *,
         layers = [layers[str(index)] if index in source_layers else None
                   for index in range(num_layers)]
 
+    profile = original_profile if original_material else _profile
+    active_config = original_config if original_material else authenticated_config
     with observe_source_read():
         weight_shard, weight_ckpt = _build_weight_map(
             model_path, multimodal=multimodal, **authenticated,
-            **({'profile': original_profile} if original_material else {}),
+            **({'profile': profile} if (original_material or source_authentication is not None) else {}),
             **({'live_name': scope.live_name} if scope is not None else {}))
         # Native-FP8 source dequant map. Populated only for checkpoints that
         # ship `.weight_scale_inv` siblings (MiniMax-M2/M2.7, DeepSeek-V3).
@@ -1843,9 +1870,11 @@ def _build_streaming_context(model_path: str, *,
         # instead of true weights (range ±0.2).
         fp8_scale_inv_map = _build_fp8_scale_inv_map(
             model_path, multimodal=multimodal, **authenticated,
-            **({'profile': original_profile, 'config': original_config} if original_material else {}))
-        fp4_source = declared_fp4_expert_dtype(model_path, **({'config': original_config} if original_material else {}))
-    profile = original_profile if original_material else _profile
+            **({'profile': profile, 'config': active_config}
+               if (original_material or source_authentication is not None) else {}))
+        fp4_source = declared_fp4_expert_dtype(
+            model_path, **({'config': active_config}
+                           if (original_material or source_authentication is not None) else {}))
     row_files = frozenset()
     if profile.file_backed_embedding and not source_snapshot_only:
         from .row_embedding import bind_row_embeddings
@@ -2041,6 +2070,11 @@ def _build_streaming_context(model_path: str, *,
         prefetch_pool = ThreadPoolExecutor(
             max_workers=worker_count, thread_name_prefix="prefetch")
 
+        if row_files:
+            from .row_embedding import RowEmbedding
+            for module in model.modules():
+                if isinstance(module, RowEmbedding):
+                    module.require_unchanged()
         if source_authentication is not None:
             source_authentication.require_unchanged()
 
@@ -2077,6 +2111,11 @@ def _build_streaming_context(model_path: str, *,
             _unload(model, [""])
         except BaseException as cleanup_error:
             error.add_note(f"streaming factory release failed: {cleanup_error!r}")
+        if row_files:
+            from .row_embedding import RowEmbedding
+            for module in model.modules():
+                if isinstance(module, RowEmbedding):
+                    module.close()
         raise
 
 
@@ -2128,6 +2167,11 @@ def _source_context(model_path, *, device, dtype, offload_folder, resource_check
                     try:
                         context.layer_cache.clear()
                         _unload(context.model, [*heads, context.layers_prefix])
+                        if context.row_files:
+                            from .row_embedding import RowEmbedding
+                            for module in context.model.modules():
+                                if isinstance(module, RowEmbedding):
+                                    module.close()
                     except Exception as error:
                         failure.add_note(f"resident source release failed: {error!r}")
 
@@ -2227,6 +2271,10 @@ def streamed_source_model(model_path: str, *, device: torch.device, dtype: torch
                 admit(ahead, label)
                 context.schedule_prefetch(ahead)
 
+        row_tables = []
+        if context.row_files:
+            from .row_embedding import RowEmbedding
+            row_tables = [module for module in context.model.modules() if isinstance(module, RowEmbedding)]
         files = sorted({*context.weight_shard.values(), *context.row_files})
         signatures = {path: file_stat_signature(os.stat(path)) for path in files}
 
@@ -2234,10 +2282,22 @@ def streamed_source_model(model_path: str, *, device: torch.device, dtype: torch
             changed = [path for path, signature in signatures.items() if file_stat_signature(os.stat(path)) != signature]
             if changed:
                 raise RuntimeError(f"teacher source files changed between sweeps: {changed[:3]}")
+            for table in row_tables:
+                table.require_unchanged()
+            if source_authentication is not None:
+                with context._inflight_lock:
+                    pending = list(context._inflight.values())
+                for future in pending:
+                    future.result()
+                source_authentication.require_unchanged()
             return context.source_initialization_contract()
 
         layers = tuple(map(str, context.source_layers))
         cpu, device_bytes = demand._window_transients(layers)
         window = sum(sorted((demand.final_bytes[layer] for layer in layers), reverse=True)[:2]) + device_bytes, cpu
         context.model.requires_grad_(False)
-        yield context.model, install, context.unload, attest, window, inflight
+        try:
+            yield context.model, install, context.unload, attest, window, inflight
+        finally:
+            for table in row_tables:
+                table.close()
