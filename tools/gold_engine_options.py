@@ -35,8 +35,10 @@ __all__ = [
     "add_gold_engine_arguments",
     "gold_engine_kwargs",
     "gold_fabric_request",
+    "gold_llm_kwargs",
     "gold_provenance",
     "headless_peer_argv",
+    "load_gold_llm",
     "resolve_serve_image",
     "validate_gold_engine_arguments",
 ]
@@ -393,3 +395,50 @@ def gold_provenance(tool: str, args: argparse.Namespace, *, engine_kwargs,
         "serve_manifest": manifest,
         "spec_decode_detected": spec_decode_detected,
     }
+
+
+def gold_llm_kwargs(args: argparse.Namespace, *, max_model_len: int, **extra) -> dict:
+    """The kwargs a gold tool builds its in-process `LLM` with (#3061).
+
+    `extra` carries a tool's own engine arguments (full KL's `max_logprobs`);
+    a tool that passes none states none. The staged checkpoint view replaces
+    the model path, so rank 0 and every headless peer load the same bytes.
+    """
+    staged = getattr(args, "_staged_model_path", None)
+    kwargs = {
+        "model": args.model if staged is None else staged,
+        "trust_remote_code": True,
+        "dtype": args.dtype,
+        **gold_engine_kwargs(args),
+        "gpu_memory_utilization": args.gpu_memory_utilization,
+        "max_model_len": max_model_len,
+        "max_num_seqs": 1,
+        **extra,
+        "enforce_eager": args.enforce_eager,
+        "disable_log_stats": True,
+    }
+    if args.quantization:
+        kwargs["quantization"] = args.quantization
+    if args.max_num_batched_tokens is not None:
+        # Mamba/DeltaNet hybrids (e.g. Qwen3.6-35B-A3B) need
+        # max_num_batched_tokens >= their chunk-alignment floor (~2096);
+        # a seqlen-sized max_model_len alone can undershoot it.
+        kwargs["max_num_batched_tokens"] = args.max_num_batched_tokens
+    return kwargs
+
+
+def load_gold_llm(args: argparse.Namespace, kwargs: Mapping[str, Any], *,
+                  context: str, refuse_spec_decode) -> tuple[Any, bool | None]:
+    """Build the gold `LLM` and refuse a speculative engine: `(llm, detected)`.
+
+    Spec-decode routes prompt logprobs through the DRAFT model, so an
+    unrefused number would be the MTP head's. `refuse_spec_decode` is the
+    caller's own guard, so a test that replaces it on the tool still reaches
+    this body. The caller's environment bootstrap must precede this first
+    vLLM import.
+    """
+    from vllm import LLM
+
+    llm = LLM(**kwargs)
+    return llm, refuse_spec_decode(
+        llm=llm, allow=getattr(args, "allow_spec_decode", False), context=context)

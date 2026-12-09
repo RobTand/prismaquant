@@ -21,8 +21,9 @@ from prismaquant import digests
 
 from tools.gold_engine_options import (
     add_gold_engine_arguments,
-    gold_engine_kwargs,
+    gold_llm_kwargs,
     gold_provenance,
+    load_gold_llm,
     resolve_serve_image as _resolve_serve_image,
     validate_gold_engine_arguments,
 )
@@ -172,43 +173,13 @@ def _load_wikitext_calibration(
 
 
 def _load_llm(args, *, max_model_len: int) -> "LLM":
-    kwargs = {
-        "model": args.model,
-        "trust_remote_code": True,
-        "dtype": args.dtype,
-        **gold_engine_kwargs(args),
-        "gpu_memory_utilization": args.gpu_memory_utilization,
-        "max_model_len": max_model_len,
-        "max_num_seqs": 1,
-        "max_logprobs": args.max_logprobs,
-        "enforce_eager": args.enforce_eager,
-        "disable_log_stats": True,
-    }
-    if args.quantization:
-        kwargs["quantization"] = args.quantization
-    if args.max_num_batched_tokens is not None:
-        # Mamba/DeltaNet hybrids (e.g. Qwen3.6-35B-A3B) require
-        # max_num_batched_tokens >= their chunk-alignment floor (~2096);
-        # the seqlen+16 max_model_len alone can drive it below that.
-        kwargs["max_num_batched_tokens"] = args.max_num_batched_tokens
-    staged_model = getattr(args, "_staged_model_path", None)
-    if staged_model is not None:
-        kwargs["model"] = staged_model
     # Captured before the engine exists, so a multi-node receipt states the
-    # peer argv these very kwargs imply (the same staged checkpoint view rank 0
-    # loads) rather than one retyped elsewhere.
-    global _ENGINE_KWARGS
-    _ENGINE_KWARGS = dict(kwargs)
-    # Environment/bootstrap above must precede the first vLLM import.
-    from vllm import LLM
-
-    llm = LLM(**kwargs)
-    global _SPEC_DECODE_DETECTED
-    _SPEC_DECODE_DETECTED = refuse_if_spec_decode(
-        llm=llm,
-        allow=getattr(args, "allow_spec_decode", False),
-        context="kl",
-    )
+    # peer argv these very kwargs imply rather than one retyped elsewhere.
+    global _ENGINE_KWARGS, _SPEC_DECODE_DETECTED
+    _ENGINE_KWARGS = gold_llm_kwargs(
+        args, max_model_len=max_model_len, max_logprobs=args.max_logprobs)
+    llm, _SPEC_DECODE_DETECTED = load_gold_llm(
+        args, _ENGINE_KWARGS, context="kl", refuse_spec_decode=refuse_if_spec_decode)
     return llm
 
 

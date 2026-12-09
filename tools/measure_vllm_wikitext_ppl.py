@@ -20,8 +20,9 @@ from prismaquant import digests
 
 from tools.gold_engine_options import (
     add_gold_engine_arguments,
-    gold_engine_kwargs,
+    gold_llm_kwargs,
     gold_provenance,
+    load_gold_llm,
     resolve_serve_image as _resolve_serve_image,
     validate_gold_engine_arguments,
 )
@@ -345,45 +346,12 @@ def _ppl_calibration_contract(
 
 
 def _load_llm(args) -> "LLM":
-    kwargs = {
-        "model": args.model,
-        "trust_remote_code": True,
-        "dtype": args.dtype,
-        **gold_engine_kwargs(args),
-        "gpu_memory_utilization": args.gpu_memory_utilization,
-        "max_model_len": int(args.seqlen) + 1,
-        "max_num_seqs": 1,
-        "enforce_eager": args.enforce_eager,
-        "disable_log_stats": True,
-    }
-    if args.quantization:
-        kwargs["quantization"] = args.quantization
-    if args.max_num_batched_tokens is not None:
-        # Mamba/DeltaNet hybrids need max_num_batched_tokens >= their
-        # chunk-alignment floor (~2096); seqlen+1 alone can undershoot it.
-        kwargs["max_num_batched_tokens"] = args.max_num_batched_tokens
-    staged_model = getattr(args, "_staged_model_path", None)
-    if staged_model is not None:
-        kwargs["model"] = staged_model
     # Captured before the engine exists, so a multi-node receipt states the
-    # peer argv these very kwargs imply (the same staged checkpoint view rank 0
-    # loads) rather than one retyped elsewhere.
-    global _ENGINE_KWARGS
-    _ENGINE_KWARGS = dict(kwargs)
-    # Environment/bootstrap above must precede the first vLLM import.
-    from vllm import LLM
-
-    llm = LLM(**kwargs)
-    # Spec-decode routes /v1/completions echo+logprobs (and prompt_logprobs)
-    # through the DRAFT model: the NLL below would be the 1-layer MTP head's.
-    # `validate_quantized_model` has refused this since the draft-logprobs
-    # postmortem; the gold lane had no such guard until R13.
-    global _SPEC_DECODE_DETECTED
-    _SPEC_DECODE_DETECTED = refuse_if_spec_decode(
-        llm=llm,
-        allow=getattr(args, "allow_spec_decode", False),
-        context="ppl",
-    )
+    # peer argv these very kwargs imply rather than one retyped elsewhere.
+    global _ENGINE_KWARGS, _SPEC_DECODE_DETECTED
+    _ENGINE_KWARGS = gold_llm_kwargs(args, max_model_len=int(args.seqlen) + 1)
+    llm, _SPEC_DECODE_DETECTED = load_gold_llm(
+        args, _ENGINE_KWARGS, context="ppl", refuse_spec_decode=refuse_if_spec_decode)
     return llm
 
 
