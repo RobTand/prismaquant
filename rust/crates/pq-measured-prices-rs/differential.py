@@ -15,7 +15,7 @@ import argparse
 import json
 import os
 import random
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 from prismaquant import measured_prices_rs as bridge
 from prismaquant.measured_runtime_prices import bootstrap_sum
@@ -25,11 +25,11 @@ counts = {}
 
 @contextmanager
 def python_only():
-    saved = {name: os.environ.pop(name) for name in (bridge.BINARY_ENV, bridge.PIN_ENV) if name in os.environ}
+    kernel, bridge.kernel = bridge.kernel, nullcontext
     try:
         yield
     finally:
-        os.environ.update(saved)
+        bridge.kernel = kernel
 
 
 def outcome(rows, kwargs):

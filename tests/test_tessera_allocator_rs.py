@@ -4,6 +4,7 @@ With the engine unset or an explicit domain refusal, the Python reference runs. 
 fault, and any answer Python cannot prove, raises: a configured engine never silently degrades.
 """
 import dataclasses
+import hashlib
 import json
 import os
 import shutil
@@ -16,12 +17,17 @@ import pytest
 from prismaquant import tessera_allocator as ta
 
 FAMILY = "TESSERA_E4M3_K1"
+_ENGINE = ta._engine
 REFUSAL = json.dumps({"schema": "prismaquant.tessera_allocator_rs.error.v1", "kind": "domain", "error": "x"})
 
 
 @pytest.fixture(autouse=True)
 def engine_off(monkeypatch):
+    """The Python reference, unless a test names an engine in PQ_TESSERA_ALLOCATOR_RS."""
     monkeypatch.delenv(ta.TESSERA_ALLOCATOR_RS_ENV, raising=False)
+    monkeypatch.delenv("PQ_TESSERA_ALLOCATOR_RS_SHA256", raising=False)
+    named = ta._engine
+    monkeypatch.setattr(ta, "_engine", lambda: named() if ta.TESSERA_ALLOCATOR_RS_ENV in os.environ else None)
 
 
 @pytest.fixture(scope="module")
@@ -63,6 +69,22 @@ def test_an_explicit_domain_refusal_runs_the_reference(tmp_path, monkeypatch, me
     expected = outcomes(menu)
     engine(monkeypatch, script(tmp_path, f"sys.stderr.write({REFUSAL!r}); sys.exit(2)"))
     assert outcomes(menu) == expected
+
+
+def test_a_pinned_engine_runs_a_sealed_copy_of_its_verified_bytes(tmp_path, monkeypatch, menu):
+    expected = outcomes(menu)
+    path = script(tmp_path, f"sys.stderr.write({REFUSAL!r}); sys.exit(2)")
+    pin = hashlib.sha256(open(path, "rb").read()).hexdigest()
+    monkeypatch.setattr(ta, "_engine", _ENGINE)
+    monkeypatch.setattr(ta, "locate_engine", lambda crate: (path, pin))
+    ran = []
+    real = ta.subprocess.run
+    monkeypatch.setattr(ta.subprocess, "run", lambda argv, **kw: ran.append(argv) or real(argv, **kw))
+    assert outcomes(menu) == expected
+    assert ran and all(argv[0].startswith("/proc/self/fd/") for argv in ran)
+    monkeypatch.setattr(ta, "locate_engine", lambda crate: (path, "0" * 64))
+    with pytest.raises(ta.TesseraEngineError, match="does not hash to its pin"):
+        ta.tessera_pareto_frontier(menu)
 
 
 @pytest.mark.parametrize("points", [10**30, 10**4300], ids=["beyond-u64", "beyond-decimal-limit"])

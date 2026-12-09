@@ -541,6 +541,81 @@ TESSERA_STOCK_OVERRIDE_LIBRARIES = (
 )
 
 
+_NATIVE_LIBRARY_NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]*")
+
+
+def _load_tessera_native_libraries_from_pin(
+    path: str | os.PathLike,
+) -> tuple[dict[str, Any], ...]:
+    """The pin's ``serving_native_libraries`` rows (contract v84), or a refusal."""
+    where = str(path)
+    payload = _read_tessera_serving_pin_payload(path)
+    rows = payload.get("serving_native_libraries")
+    if not isinstance(rows, list) or not rows:
+        raise ValueError(
+            f"Tessera serving pin {where} publishes no non-empty "
+            "'serving_native_libraries' table: omitting published native "
+            "libraries would fingerprint a Rust-backed serve identically to fallback"
+        )
+    native_rows = _load_tessera_native_extensions_from_pin(path)
+    override_rows = _load_tessera_override_libraries_from_pin(path)
+    taken = {row["module_name_prefix"] for row in (*native_rows, *override_rows)}
+    parsed: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for index, row in enumerate(rows):
+        at = f"{where}.serving_native_libraries[{index}]"
+        if not isinstance(row, dict) or set(row) != {"name", "filename_glob", "match", "when_unavailable"}:
+            observed = sorted(row) if isinstance(row, dict) else []
+            raise ValueError(
+                f"{at}: expected exactly ['filename_glob', 'match', 'name', 'when_unavailable'], got {observed}"
+            )
+        name, glob, rule = row["name"], row["filename_glob"], row["match"]
+        if not isinstance(name, str) or _NATIVE_LIBRARY_NAME_RE.fullmatch(name) is None:
+            raise ValueError(f"{at}.name must be a lowercase library basename, got {name!r}")
+        if name in seen or name in taken:
+            raise ValueError(f"{at}.name {name!r} is declared twice")
+        seen.add(name)
+        if not isinstance(glob, str) or not glob:
+            raise ValueError(f"{at}.filename_glob must be a non-empty string")
+        if not (fnmatch.fnmatch(name, glob) or fnmatch.fnmatch(f"memfd:{name}", glob)):
+            raise ValueError(f"{at}.filename_glob {glob!r} must match {name!r} or 'memfd:{name}'")
+        if rule != MATCH_BASENAME_FNMATCH:
+            raise ValueError(f"{at}.match is {rule!r}; expected {MATCH_BASENAME_FNMATCH!r}")
+        when = row["when_unavailable"]
+        if not isinstance(when, dict) or set(when) != {"status", "decoder"}:
+            raise ValueError(f"{at}.when_unavailable must have exact keys ['decoder', 'status']")
+        status, decoder = when["status"], when["decoder"]
+        if not isinstance(status, str) or not status:
+            raise ValueError(f"{at}.when_unavailable.status must be a non-empty string")
+        if decoder is not None and (not isinstance(decoder, str) or not decoder):
+            raise ValueError(f"{at}.when_unavailable.decoder must be a non-empty string or null")
+        parsed.append({
+            "name": name,
+            "filename_glob": glob,
+            "match": rule,
+            "when_unavailable": {"status": status, "decoder": decoder},
+        })
+    combined = [*native_rows, *override_rows, *parsed]
+    for i, row_a in enumerate(combined):
+        for row_b in combined[i + 1:]:
+            if _library_matchers_overlap(row_a, row_b):
+                id_a = row_a.get("module_name_prefix", row_a.get("name"))
+                id_b = row_b.get("module_name_prefix", row_b.get("name"))
+                raise ValueError(
+                    f"{where}: library matchers {id_a!r} ({row_a['filename_glob']!r}) "
+                    f"and {id_b!r} ({row_b['filename_glob']!r}) overlap on loadable basenames"
+                )
+    return tuple(parsed)
+
+
+TESSERA_NATIVE_LIBRARIES = (
+    _load_tessera_native_libraries_from_pin(
+        Path(__file__).resolve().parents[1]
+        / TESSERA_SERVING_RUNTIME_PIN_RELATIVE
+    )
+)
+
+
 def _load_tessera_residency_env_from_pin(
     path: str | os.PathLike,
 ) -> str:
@@ -657,7 +732,7 @@ if not TESSERA_NATIVE_EXTENSIONS:
     raise ValueError(
         "TESSERA_NATIVE_EXTENSIONS is empty: a serve that maps the pinned "
         "runtime's decoder would fingerprint identically to a stock serve")
-for _entry in (*TESSERA_NATIVE_EXTENSIONS, *TESSERA_STOCK_OVERRIDE_LIBRARIES):
+for _entry in (*TESSERA_NATIVE_EXTENSIONS, *TESSERA_STOCK_OVERRIDE_LIBRARIES, *TESSERA_NATIVE_LIBRARIES):
     extension_predicate(_entry)
 del _entry
 
@@ -674,7 +749,8 @@ def matches_tracked_extension(path: str) -> bool:
         return True
     return any(extension_predicate(entry)(path, entry)
                for entry in (*TESSERA_NATIVE_EXTENSIONS,
-                             *TESSERA_STOCK_OVERRIDE_LIBRARIES))
+                             *TESSERA_STOCK_OVERRIDE_LIBRARIES,
+                             *TESSERA_NATIVE_LIBRARIES))
 
 
 def native_extension_status(
@@ -732,6 +808,8 @@ _FINGERPRINT_EXCLUDED = frozenset({
     # Live PIDs define a session, not a numeric serving stack. Their stable
     # identities remain represented by ``processes``/``serve_session_id``.
     "measurement_parent_pid", "engine_descendant_pids",
+    # Where ``checkpoint_identity`` came from (#5826); the identity itself is fingerprinted.
+    "checkpoint_identity_source",
     # Expected-vs-found per pinned native-extension row (PrismaQuant #142).
     # Excluded deliberately: it is a deterministic projection of
     # ``resident_extensions`` -- which IS fingerprinted -- through the
@@ -1423,7 +1501,7 @@ def residency_scan(
             path = parts[5].strip()
             if path.endswith(" (deleted)"):
                 path = path[:-len(" (deleted)")]
-            if not path.startswith("/"):
+            if not (path.startswith("/") or path.startswith("memfd:")):
                 continue
             if ".so" not in path:
                 continue
@@ -3135,11 +3213,14 @@ def collect_manifest(
     if source_checkpoint is not None:
         from prismaquant.shipcard import open_checkpoint_snapshot
 
+        from prismaquant.checkpoint_identity import ENGINE_LOAD_BINDING
+
         with open_checkpoint_snapshot(source_checkpoint, verify_weight_content=True) as snapshot:
             manifest["checkpoint_identity"] = verify_live_checkpoint_load(
                 manifest, base_url=base_url, model_name=expected_served,
                 model_dir=source_checkpoint, checkpoint_snapshot=snapshot,
             )
+        manifest["checkpoint_identity_source"] = ENGINE_LOAD_BINDING
     elif artifact_dir is not None:
         if source == "server" and base_url is not None:
             require_process_filesystem_view(pids)

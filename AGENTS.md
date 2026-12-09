@@ -70,7 +70,7 @@ Do not create a bookkeeping issue just to deliver a slice.
    `.in_proj_qkv.`, `.in_proj_z.`, `.in_proj_b.`, and `.in_proj_a.`.
    Each Qwen4 cell must declare `runtime.exact_image_only: true` with
    `must_understand: ["exact_image_only"]` and name the reviewed image.
-   Contract v83 names the manifest digest
+   Contract v86 names the manifest digest
    `sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799`.
    The cell requires the full image reference even when a second image
    reports the same kernel build. This exception covers that patch on that image.

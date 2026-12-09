@@ -54,31 +54,18 @@ def _wire(problem, goal, limits, baseline):
     return request, position
 
 
-def has_verified_binary() -> bool:
-    """Return True when pact-solve-rs is configured via env or published manifest."""
-    from .io_buffers import rust_manifest_crate_pin
-
-    if os.environ.get("PACT_SOLVE_RS") and is_sha256hex(os.environ.get("PACT_SOLVE_RS_SHA256", "")):
-        return True
-    if os.environ.get("PACT_SOLVE_RS") or os.environ.get("PACT_SOLVE_RS_SHA256"):
-        return False
-    return rust_manifest_crate_pin("pact-solve-rs") is not None
-
-
 def _pact_solve_exchange(request):
-    from .io_buffers import rust_manifest_crate_pin
+    from .rust_engines import locate_engine
 
-    executable = os.environ.get("PACT_SOLVE_RS")
-    pin = os.environ.get("PACT_SOLVE_RS_SHA256", "")
-    if not executable and not pin:
-        manifest_pin = rust_manifest_crate_pin("pact-solve-rs")
-        if manifest_pin is not None:
-            executable, pin = manifest_pin
-    if not is_sha256hex(pin):
+    # A pin with no path keeps its old meaning: the pact-solve-rs on PATH.
+    if "PACT_SOLVE_RS" not in os.environ and "PACT_SOLVE_RS_SHA256" in os.environ:
+        executable, pin = shutil.which("pact-solve-rs"), os.environ["PACT_SOLVE_RS_SHA256"]
+        if not executable:
+            raise ValueError("cannot find pact-solve-rs on PATH or in PACT_SOLVE_RS")
+    else:
+        executable, pin = locate_engine("pact-solve-rs")
+    if not is_sha256hex(pin or ""):
         raise ValueError("Rust PACT requires a trusted binary SHA-256 in PACT_SOLVE_RS_SHA256")
-    executable = executable or shutil.which("pact-solve-rs")
-    if not executable:
-        raise ValueError("cannot find pact-solve-rs on PATH or in PACT_SOLVE_RS")
     from .io_buffers import sealed_executable
     with Path(executable).open("rb") as source, sealed_executable("pact-solve-rs", source) as program:
         fd = program.fileno()
