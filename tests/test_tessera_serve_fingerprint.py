@@ -841,3 +841,23 @@ def test_stock_override_libraries_are_transcribed_and_fingerprinted(tmp_path, mo
     ):
         with pytest.raises(TesseraServingRuntimePinError):
             trc.require_pin_native_extensions_match_contract(bad_contract, pin=pin)
+
+
+def test_manifest_records_each_pinned_native_library_with_its_unavailable_meaning():
+    """#6050: the manifest says, per pinned library, whether it was found and what its absence means."""
+    module = _serve_fingerprint()
+    pinned = load_tessera_serving_runtime_pin().native_library_rows()
+    assert [row["name"] for row in pinned] == ["tessera-wire-rs.so"]
+
+    def rows(resident):
+        return [{**row, "resident": resident} for row in pinned]
+
+    manifest = module.self_manifest()
+    assert manifest["native_library_status"] == module.native_library_status(manifest["resident_extensions"])
+    assert module.native_library_status(["memfd:tessera-wire-rs.so"]) == rows(True)
+    assert module.native_library_status(["tessera_multi_term_nvfp4.so"]) == rows(False)
+    assert module.native_library_status(None) == rows(False)
+    assert pinned[0]["when_unavailable"] == {"status": "substituted", "decoder": "python_reference"}
+    # A projection of resident_extensions: it never moves the stack fingerprint.
+    flipped = {**manifest, "native_library_status": rows(True)}
+    assert module.fingerprint(flipped) == module.fingerprint(manifest)

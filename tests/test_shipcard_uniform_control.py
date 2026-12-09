@@ -1785,3 +1785,46 @@ def test_round7_a_file_that_changes_between_scope_reads_refuses(tmp_path, monkey
     with pytest.raises(ValueError, match="tokenizer.json changed between identity scope reads"):
         with open_checkpoint_snapshot(tmp_path, compute_legacy_scopes=True):
             pass
+
+
+def test_arm_manifest_native_library_status_is_replayed_when_carried():
+    """#6050: a carried native_library_status must be the pinned library rows projected through
+    resident_extensions; a manifest written before the block carries none and still validates."""
+    from prismaquant.shipcard_slots import _validate_arm_serve_manifest
+
+    def problems(manifest):
+        return [p for p in _validate_arm_serve_manifest(
+            "candidate", {"serve_fingerprint": manifest["serve_fingerprint"], "serve_manifest": manifest})[2]
+            if "native_library_status" in p]
+
+    row = {"name": "tessera-wire-rs.so", "filename_glob": "memfd:tessera-wire-rs.so*",
+           "match": "basename_fnmatch",
+           "when_unavailable": {"status": "substituted", "decoder": "python_reference"}}
+    assert problems(_CAND_SM) == []
+    absent = [{**row, "resident": False}]
+    assert problems(_signed_serve_manifest("lib-absent", native_library_status=absent)) == []
+    found = ["tessera.so", "memfd:tessera-wire-rs.so"]
+    assert problems(_signed_serve_manifest(
+        "lib-found", resident_extensions=found, native_library_status=[{**row, "resident": True}])) == []
+    for bad in ([{**row, "resident": True}],
+                [{**row, "resident": False, "when_unavailable": {"status": "substituted", "decoder": None}}],
+                [], absent * 2, {"tessera-wire-rs.so": absent[0]}):
+        assert problems(_signed_serve_manifest("lib-bad", native_library_status=bad)), bad
+    # Neon R1 (#6059): an explicit null is not a legacy manifest, and 0/1 are not false/true.
+    signed_absent = _signed_serve_manifest("lib-absent", native_library_status=absent)
+    signed_found = _signed_serve_manifest(
+        "lib-found", resident_extensions=found, native_library_status=[{**row, "resident": True}])
+    for manifest, resident in ((signed_absent, 0), (signed_absent, 0.0), (signed_found, 1), (signed_found, 1.0)):
+        assert problems({**manifest, "native_library_status": [{**row, "resident": resident}]}), resident
+    assert problems({**signed_absent, "native_library_status": None})
+
+
+def test_arm_manifest_native_extension_status_refuses_integer_residency():
+    """Neon R1 (#6059): ``resident: 0``/``1`` must not replay as ``false``/``true``."""
+    from prismaquant.shipcard_slots import _replay_native_extension_status
+
+    rows = _CAND_SM["native_extension_status"]
+    for coerce in (int, float):
+        tampered = [{**r, "resident": coerce(r["resident"])} for r in rows]
+        assert "disagrees with resident_extensions" in _replay_native_extension_status(
+            {**_CAND_SM, "native_extension_status": tampered}), coerce
