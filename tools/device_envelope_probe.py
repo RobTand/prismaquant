@@ -19,7 +19,6 @@ Exit status is the verdict; the JSON record on stdout is the receipt.
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 
@@ -36,6 +35,7 @@ def main(argv=None) -> int:
     import torch
 
     from prismaquant import memory_management as mm
+    from prismaquant.digests import DIRECT_ASCII_INDENT1_LAX
 
     envelope_bytes = args.envelope_gib * GiB
     index = torch.cuda.current_device()
@@ -56,7 +56,7 @@ def main(argv=None) -> int:
     except Exception as error:                      # noqa: BLE001 - the verdict
         record["enforced"] = False
         record["error"] = f"{type(error).__name__}: {error}"
-        print(json.dumps(record, indent=1, sort_keys=True), flush=True)
+        print(DIRECT_ASCII_INDENT1_LAX.text(record), flush=True)
         return 1
     record["envelope_record"] = envelope
     assert envelope["enforced"] is True, envelope
@@ -90,7 +90,7 @@ def main(argv=None) -> int:
     record["resident_after_bytes"] = int(torch.cuda.memory_reserved(index))
     record["peak_allocated_bytes"] = int(torch.cuda.max_memory_allocated(index))
     record["passed"] = bool(record["overshoot_refused"])
-    print(json.dumps(record, indent=1, sort_keys=True), flush=True)
+    print(DIRECT_ASCII_INDENT1_LAX.text(record), flush=True)
     return 0 if record["passed"] else 1
 
 

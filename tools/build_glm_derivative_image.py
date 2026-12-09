@@ -24,7 +24,7 @@ _contract_path = Path(__file__).resolve().parents[1] / "prismaquant/glm_source_d
 sys.path.insert(0, str(_contract_path.parent))
 try:
     _contract = runpy.run_path(str(_contract_path))
-    from digests import DIRECT_ASCII_SPACED_LAX, bytes_sha256hex
+    from digests import DIRECT_ASCII_LAX, DIRECT_ASCII_SPACED_LAX, bytes_sha256hex
 finally:
     sys.path.pop(0)
 ORIGINAL_IMAGE_CONTENT_SHA256 = _contract['ORIGINAL_IMAGE_CONTENT_SHA256']
@@ -95,7 +95,7 @@ print(json.dumps(dict(path=str(p),source=base64.b64encode(p.read_bytes()).decode
         assert config['architecture'] == before['Architecture'] and config['os'] == before['Os']
         config['rootfs']['diff_ids'].append('sha256:' + layer_sha256)
         config.setdefault('history', []).append(dict(created_by='prismaquant reviewed GLM causal exponent v1'))
-        encoded = json.dumps(config, sort_keys=True, separators=(',', ':')).encode()
+        encoded = DIRECT_ASCII_LAX.text(config).encode()
         config_digest = bytes_sha256hex(encoded)
         config_name = config_digest + '.json'
         updated = DIRECT_ASCII_SPACED_LAX.encoded([dict(Config=config_name, RepoTags=[image],

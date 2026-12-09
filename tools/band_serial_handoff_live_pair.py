@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 for _entry in (ROOT, ROOT / "tools", ROOT / "tests"):
     if str(_entry) not in sys.path:
         sys.path.insert(0, str(_entry))
+from prismaquant.digests import DIRECT_ASCII_INDENT1_LAX, DIRECT_ASCII_SPACED_LAX_DEFAULT_STR  # noqa: E402
 
 PAIR = "pair.json"
 PRODUCER_PHASE = "checkpoint-load"
@@ -145,7 +146,7 @@ def prepare(root: Path, tier: str) -> dict:
 
     paths = {}
     for name, record in (("producer", producer), ("consumer", consumer)):
-        raw = (json.dumps(record, sort_keys=True, indent=1) + "\n").encode()
+        raw = (DIRECT_ASCII_INDENT1_LAX.text(record) + "\n").encode()
         paths[name] = root / f"{name}.record.json"
         _write_new(paths[name], raw)
     pair = {"schema": "prismaquant.band_serial_handoff_live_pair.v1",
@@ -159,7 +160,7 @@ def prepare(root: Path, tier: str) -> dict:
             "head": {"path": str(head), "sha256": _sha(head_raw)},
             "n_probes": len({_probe_batch(e)[0] for e in plane}),
             "n_batches": len({_probe_batch(e)[1] for e in plane})}
-    _write_new(root / PAIR, (json.dumps(pair, sort_keys=True, indent=1) + "\n").encode())
+    _write_new(root / PAIR, (DIRECT_ASCII_INDENT1_LAX.text(pair) + "\n").encode())
     return pair
 
 
@@ -319,7 +320,7 @@ def producer_role(root: Path, data_manifest_sha256: str) -> int:
     out["checks"] = checks
     ok = all(checks.values())
     out["ok"] = ok
-    print(json.dumps(out, sort_keys=True, default=str))
+    print(DIRECT_ASCII_SPACED_LAX_DEFAULT_STR.text(out))
     return 0 if ok else 1
 
 
@@ -411,7 +412,7 @@ def consumer_role(root: Path, data_manifest_sha256: str, handoff: str,
     out["checks"] = checks
     ok = all(checks.values())
     out["ok"] = ok
-    print(json.dumps(out, sort_keys=True, default=str))
+    print(DIRECT_ASCII_SPACED_LAX_DEFAULT_STR.text(out))
     return 0 if ok else 1
 
 
