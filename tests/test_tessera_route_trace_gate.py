@@ -277,13 +277,12 @@ def _serve_manifest(model_dir, paths, *, serve_pids=None, identity=None, **chang
     """
     if serve_pids is None:
         serve_pids = [json.loads(pathlib.Path(p).read_text())["pid"] for p in paths if pathlib.Path(p).exists()]
-    from prismaquant.checkpoint_identity import ENGINE_LOAD_BINDING
-
     manifest = {
         "schema": shipcard.SERVE_MANIFEST_SCHEMA, "source": "server",
         "processes": [{"pid": pid} for pid in serve_pids],
         "checkpoint_identity": _artifact_identity(model_dir) if identity is None else identity,
-        "checkpoint_identity_source": ENGINE_LOAD_BINDING, "serve_session_id": "a" * 64,
+        # The wire value serve_fingerprint write --source-checkpoint stamps (#5826).
+        "checkpoint_identity_source": "engine_load_binding", "serve_session_id": "a" * 64,
         "listener_binding": {"base_url": "http://127.0.0.1:8000"}, "models_endpoint_binding": {"models": ["kl-target"]},
     }
     manifest.update(changes)
