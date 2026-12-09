@@ -1066,12 +1066,9 @@ def test_fit_routed_class_models_and_join_stage2(tmp_path, monkeypatch):
             "held_out": [{"stratum": "corner", "q": [768, 768, 1024, 768, 1024, 768, 1024, 768], "measurement": ab(107.7, 0.2)}],
         }],
     }
-    models, ev_docs = fit_routed_class_models(fit_doc, tmp_path, scope=receipt.scope, ticks_per_ms=1000)
-    assert len(models) == 1 and models[0]["routing_histogram"] == [1, 2, 3, 4]
-    assert models[0]["reference_ticks"] == 100_000 and models[0]["class_count_bounds"] == [1, 2]
-    assert {r["rung"]: r["delta_ticks"] for r in models[0]["w13_deltas"]} == {768: 0, 1024: 3000}
-    assert {r["rung"]: r["delta_ticks"] for r in models[0]["class_overhead_ticks"]} == {1: 0, 2: 5000}
-    assert "routed_fit" in ev_docs and len(ev_docs["routed_fit"]["routed_controls"]) == 1
+    # Raw samples name no expert tuple, so a multi-class control keeps its projection delta: refused (#6014).
+    with pytest.raises(ValueError, match="has no expert tuple q"):
+        fit_routed_class_models(fit_doc, tmp_path, scope=receipt.scope, ticks_per_ms=1000)
 
     # Fail-closed standalone checks: held-out residual, conflicting ref, non-contiguous classes, reserved evidence key.
     for bad, msg in (
@@ -1116,7 +1113,8 @@ def test_fit_routed_class_models_and_join_stage2(tmp_path, monkeypatch):
     rt = dict(**QWEN4_CODE, packages={"tessera": "0.1.0"}, tp=1, flags={"engine_options": '{"dtype":"bfloat16"}'},
               execution_mode="eager", decode_once="0", built_extensions_sha256="d" * 64,
               contract_sha256=snap.sha256, image_digest=QWEN4_IMAGE.split("@")[1])
-    def make_arm(tag, profiles, ms, jitter=0.0, *, override_rt=None, override_ext=None, prime=2000):
+    def make_arm(tag, profiles, ms, jitter=0.0, *, override_rt=None, override_ext=None, prime=2000,
+                 placement=dict(layout="uniform"), arm_name=None):
         rungs = [d if p == "down_proj" else g for g, d in profiles for p in projs]
         op_id = f"{fmt(profiles[0][0])}/{moe}" if len(set(rungs)) == 1 else f"{tag}/{moe}"
         roles = [dict(expert=e, group="w2" if p == "down_proj" else "w13", role=p, tensor=f"{moe}.{e}.{p}.weight",
@@ -1131,9 +1129,9 @@ def test_fit_routed_class_models_and_join_stage2(tmp_path, monkeypatch):
                 dict(rank=0, backing="stack", byte_count=stack_bytes, owners=[dict(operator=op_id, module=moe, tensor="stack")])]
         lrec = dict(state="served", reason=None, symbol=lane[0], decoder=lane[1], contract=NVFP4_T2,
                     policy=f"{FP4}:resident", platform="sm_121", shape="M1:N256:K256")
-        cen = put(f"rf_cen_{tag}", dict(arm=tag, rank=0, operators={op_id: op_d}, measurement=protocol, fixed_modules=["norm"],
+        cen = put(f"rf_cen_{tag}", dict(arm=arm_name or tag, rank=0, operators={op_id: op_d}, measurement=protocol, fixed_modules=["norm"],
                   native_extensions=override_ext or {"fixture.so": "b" * 64}, checkpoint_manifest_sha256=man["sha256"],
-                  placement=dict(layout="uniform"), isolated_stream_prime_cycles=prime, backings=back,
+                  placement=placement, isolated_stream_prime_cycles=prime, backings=back,
                   resident_cuda_bytes=sum(b["byte_count"] for b in back), launch_records={D: {moe: lrec}},
                   wire_container_bytes={moe: 96}, runtime=override_rt or rt))
         rows = [dict(phase=D, rep=i, order=[moe],
@@ -1148,7 +1146,7 @@ def test_fit_routed_class_models_and_join_stage2(tmp_path, monkeypatch):
     w2_arm = make_arm("w2", [(768, 1024), (768, 1024)], 98.0)
     k2_arm = make_arm("k2", [(768, 768), (1024, 768)], 107.25)
     held_arm = make_arm("held", [(1024, 768), (768, 1024)], 104.25, 0.2)
-    src = lambda arm: {"trials": arm["trials"], "census": arm["census"], "module": moe}
+    src = lambda arm: {"trials": arm["trials"], "census": arm["census"], "module": moe, "manifest": arm["manifest"]}
     base_entry = {
         "operator": f"{fmt(768)}/{moe}", "phase": D, "lane": lane, "reference": src(lo_arm),
         "w13_controls": {"1024": src(w13_arm)}, "w2_controls": {"1024": src(w2_arm)},
@@ -1174,12 +1172,22 @@ def test_fit_routed_class_models_and_join_stage2(tmp_path, monkeypatch):
     k2_obs["projection_delta_ticks"] = 0
     with pytest.raises(ValueError, match="projection delta differs"):
         parsed_s2.fused_models[0].verify_controls(fit_ev, parsed_s2.scope)
+    # A k > 1 row without q would charge its projection delta to the class overhead (#6014).
+    del k2_obs["q"], k2_obs["projection_delta_ticks"]
+    k2_obs["ticks"] = 105_000_000
+    with pytest.raises(ValueError, match="has no expert tuple q"):
+        parsed_s2.fused_models[0].verify_controls(fit_ev, parsed_s2.scope)
 
     # Fail-closed Stage 2 checks: runtime/bank drift, binary drift, prime drift, rungs, raw floats, held-out duplicating control.
     bad_rt_arm = make_arm("badrt", [(1024, 768), (1024, 768)], 103.0, override_rt=rt | {"built_extensions_sha256": "e" * 64})
     bad_ext_arm = make_arm("badext", [(1024, 768), (1024, 768)], 103.0, override_ext={"fixture.so": "e" * 64})
     bad_prime_arm = make_arm("badpr", [(1024, 768), (1024, 768)], 103.0, prime=4000)
-    for tag, patch, msg in (
+    order_arm = make_arm("order", [(1024, 768), (1024, 768)], 103.0,
+                         placement=dict(layout="bootstrap", execution_order={"sha256": "f" * 64}))
+    other_hi_arm = make_arm("otherhi", [(1024, 768), (1024, 768)], 103.0, arm_name="hi")
+    unpinned = {k: v for k, v in src(w13_arm).items() if k != "manifest"}
+    held = base_entry["held_out"][0]
+    for tag, patch, msg, *spec_patch in (
         ("rt", {"w13_controls": {"1024": src(bad_rt_arm)}}, "census runtime differs from Stage 2 scope"),
         ("ext", {"w13_controls": {"1024": src(bad_ext_arm)}}, "native_extensions at rank 0 differ"),
         ("prime", {"w13_controls": {"1024": src(bad_prime_arm)}}, "does not match its rank census"),
@@ -1187,10 +1195,15 @@ def test_fit_routed_class_models_and_join_stage2(tmp_path, monkeypatch):
         ("raw", {"w13_controls": {"1024": ab(103.0)}}, "requires pinned"),
         ("dup_q", {"held_out": [{"stratum": "corner", "q": [768, 768, 1024, 768], "measurement": src(k2_arm)}]}, "duplicates a control arm"),
         ("dup_pin", {"held_out": [{"stratum": "corner", "q": [1024, 768, 768, 1024], "measurement": src(k2_arm)}]}, "reuses a control arm"),
+        ("order", {"w13_controls": {"1024": src(order_arm)}}, "execution order or Stage 2 arm manifest differs"),
+        ("arm_manifest", {"w13_controls": {"1024": src(other_hi_arm)}}, "execution order or Stage 2 arm manifest differs"),
+        ("no_manifest", {"w13_controls": {"1024": unpinned}}, "requires its manifest pin"),
+        ("held_pins", {"held_out": [held, held | {"stratum": "tail"}]}, "reuses another held-out trial",
+         {"required_fused_strata": ["corner", "tail"]}),
     ):
         bad_pin = put(f"rf_bad_{tag}", {"schema": "prismaquant.routed_class_fit.v1", "models": [base_entry | patch]})
         with pytest.raises(ValueError, match=msg):
-            assemble_stage2(stage2_spec | {"routed_class_fit": bad_pin}, tmp_path, tmp_path / f"rf_bad_{tag}_out")
+            assemble_stage2(stage2_spec | {"routed_class_fit": bad_pin} | dict(*spec_patch), tmp_path, tmp_path / f"rf_bad_{tag}_out")
 
 
 @pytest.mark.parametrize("order", [("routed_moe", "dense"), ("dense", "routed_moe")])

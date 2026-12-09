@@ -119,8 +119,12 @@ def routed_case(root, family, experts, multiclass, *, lfm=False):
         w2_deltas=controls(lane,[(768,0),(1024,-2)]), class_overhead_ticks=controls(lane, [(bounds[0], 5 if multiclass else 0)]),
         held_out=[trial(lane,[q for pair in pairs for q in pair],100+delta+(5 if multiclass else 0))], evidence="trials")]
     from tests.pact_timing_fixtures import held_out_capture, pin_timing_capture, routed_control_capture
+    # A multi-class control names its expert tuple: its ticks include that tuple's projection delta.
+    control = [(768,768)] + [(768,1024)]*(experts-1)
+    projection = round(Fraction(-2*sum(hist[1:]),sum(hist)))
+    k = ("class_count",2,100+projection+5,dict(q=[q for pair in control for q in pair])) if multiclass else ("class_count",1,100)
     capture = routed_control_capture(uses[0].operator,D,lane,768,100, [
-        ("w13",768,100),("w13",1024,103),("w2",768,100),("w2",1024,98),("class_count",bounds[0],105 if multiclass else 100)])
+        ("w13",768,100),("w13",1024,103),("w2",768,100),("w2",1024,98),k])
     model = raw["fused_models"][0]
     label = "routed-"+str(bounds[0])
     model["evidence"] = model["held_out"][0]["aa_evidence"] = label
