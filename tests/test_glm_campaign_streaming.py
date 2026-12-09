@@ -263,6 +263,8 @@ def test_streamed_campaign_publishes_original_layout_census_and_capture(
     from prismaquant import tessera_campaign as campaign
     from prismaquant import tessera_calibration_cache as capture
     from test_glm5_next_streamed_forward_parity import _tiny_config, _build_model
+    from projection_producer_fixture import require_projection_producer
+    require_projection_producer(monkeypatch)
     config = _tiny_config()
     config.text_config.hidden_size = 256
     config.text_config.intermediate_size = 512
@@ -271,8 +273,6 @@ def test_streamed_campaign_publishes_original_layout_census_and_capture(
     config = type(config).from_dict(config.to_dict())
     source = tmp_path/"campaign-source"
     write_original_layout_checkpoint(_build_model(config).to(torch.bfloat16), source)
-    from projection_producer_fixture import require_projection_producer
-    require_projection_producer(monkeypatch)
     tokens = [torch.arange(257).remainder(126).add(2).reshape(1, -1)]
     monkeypatch.setattr(campaign, '_calibration_tokens', lambda *_: (tokens, 'tiny GLM frozen draw'))
     census = tmp_path/'census.json'
