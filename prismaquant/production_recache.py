@@ -269,6 +269,7 @@ def apply_activation_max_abs_to_cache(
     activation_max_abs: Mapping[str, float],
     *,
     metadata: Mapping[str, object] | None = None,
+    profile=None,
 ) -> None:
     """Update a ProductionWeightCache with re-fitted activation ranges.
 
@@ -294,10 +295,13 @@ def apply_activation_max_abs_to_cache(
     export derives ``input_global_scale`` from each kept value. The replay
     runs the base causal-LM ``forward()``, which never executes the MTP head,
     so every ``mtp.*`` Linear is unobserved; deleting its scale makes export
-    ship ``UNCALIBRATED_INPUT_GLOBAL_SCALE`` (#6079).
+    ship ``UNCALIBRATED_INPUT_GLOBAL_SCALE`` (#6079). Preservation compares
+    recipe owners under ``profile``, so a previous alias of a measured owner
+    is dropped (#6117).
     """
     from prismaquant.production_weight_cache import (
         is_packed_expert_param_qname,
+        recipe_owner_name,
     )
 
     previous = dict(getattr(production_weight_cache, "activation_max_abs", {}) or {})
@@ -306,6 +310,7 @@ def apply_activation_max_abs_to_cache(
         for k, v in activation_max_abs.items()
         if _is_positive_finite(v) and not is_packed_expert_param_qname(str(k))
     }
+    measured_owners = {recipe_owner_name(k, profile) for k in measured}
     values = dict(measured)
     preserved_expert_scales = preserved_unobserved_scales = 0
     for key, prev in previous.items():
@@ -315,7 +320,7 @@ def apply_activation_max_abs_to_cache(
         if is_packed_expert_param_qname(key):
             values[key] = float(prev)
             preserved_expert_scales += 1
-        elif key not in measured:
+        elif recipe_owner_name(key, profile) not in measured_owners:
             values[key] = float(prev)
             preserved_unobserved_scales += 1
     production_weight_cache.activation_max_abs = values or None
@@ -431,6 +436,7 @@ def recache_production_weight_cache(
     apply_activation_max_abs_to_cache(
         production_weight_cache,
         max_abs,
+        profile=profile,
         metadata={
             "include_activation_quant": bool(include_activation_quant),
             "microbatch_size": int(microbatch_size),
