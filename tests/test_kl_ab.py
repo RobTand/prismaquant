@@ -405,15 +405,20 @@ def test_unobserved_residency_on_both_arms_is_refused(tmp_path, capsys, entrypoi
     assert "(matched, validated)" not in text and "delta (" not in text, text
 
 
+@pytest.mark.parametrize("cross", [False, True], ids=["strict", "cross"])
+@pytest.mark.parametrize("arms", ["one", "both"])
 @pytest.mark.parametrize("value", [_UNOBSERVED, None, False, 1, "true"],
                          ids=["missing", "none", "false", "int", "string"])
-def test_non_true_residency_on_one_arm_is_refused(value):
-    code, lines = compare(_result(0.0200, manifest=_readability(True)),
+def test_non_true_residency_is_refused(value, arms, cross):
+    first = _readability(value if arms == "both" else True)
+    code, lines = compare(_result(0.0200, manifest=first),
                           _result(0.0100, manifest=_readability(value)),
-                          metric="kl_confident_mean")
+                          metric="kl_confident_mean", allow_cross_fingerprint=cross)
     text = "\n".join(lines)
     assert code == 3, text
     assert "INVALID ATTESTATION" in text and "residency_readable" in text, text
+    for success in ("(matched, validated)", "delta (", "CROSS-STACK RANGE"):
+        assert success not in text, text
 
 
 # ---------------------------------------------------------------------------
