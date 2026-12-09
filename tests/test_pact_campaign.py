@@ -6881,3 +6881,19 @@ def test_compiled_full_replay_live_probe_and_stage2_trials(tmp_path, monkeypatch
         with pytest.raises(ValueError, match="must not carry eager boundary rows"):
             bind_commingling_plan(mk_rec(("prefill", stray)), sched_obj, wl)
 
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_solve_case_replays_only_a_document_without_the_python_proof(tmp_path, monkeypatch, verified):
+    from prismaquant import pact_campaign
+
+    doc = dict(complete=True, status="complete", independent_python_verified=verified,
+               points=[dict(point_id="p1", assignment={"q": BF})])
+    replays = []
+    monkeypatch.setattr(pact_campaign, "solve_and_publish_v2", lambda **_: doc, raising=False)
+    monkeypatch.setattr(pact_campaign, "replay_pareto_v2", lambda *a, **_: replays.append(a[2]), raising=False)
+    monkeypatch.setattr(pact_campaign, "replay_proposal_bytes", lambda _, point, digest: digest.encode(), raising=False)
+    name, result = pact_campaign.solve_case("case", root=tmp_path, inputs={})
+    digest = file_sha256hex(tmp_path / "case" / "frontier.json")
+    assert (name, result["frontier"]["sha256"]) == ("case", digest) and replays == ([] if verified else [digest])
+    assert (tmp_path / "case" / "p1" / "replay_proposal.json").read_bytes() == digest.encode()
+    assert campaign_json((tmp_path / "case" / "p1" / "assignment.json").read_bytes()) == {"q": BF}
