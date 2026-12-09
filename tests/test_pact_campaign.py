@@ -6,6 +6,7 @@ from collections import Counter
 from contextlib import ExitStack, nullcontext
 from copy import deepcopy
 from dataclasses import replace
+from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -48,26 +49,68 @@ REFUSED_DENSE_FP8 = ("tessera::fused_window_dense", "native_fused_window_dense_e
 REFUSED_ROUTED_FP8 = ("tessera.routed_fused.FusedRoutedWindowMoE.__call__", "native_routed_window_classes_e4m3mma")
 EMB, EMB_RT, MTP = "model.language_model.embed_tokens", "language_model.model.embed_tokens", "mtp.layers.0.self_attn.o_proj"
 SIDECAR_FORMATS = {EMB: STATIC_NVFP4, MTP: FP8 + "_R1024"}
-# The exporter encodes the embedding frame, so its role records a size and no cached digest.
-SIDECAR_MODULES = {
-    EMB: dict(structure="embedding_gather", family="TESSERA_NVFP4", container_bytes=5, resident_bytes_by_rank=[7],
-              resident_bytes_resident_mode=7,
-              roles=[dict(tensor=EMB + ".weight", role="embed_tokens", q256=896, rows=512, cols=256, blob_bytes=3)]),
-    MTP: dict(family="TESSERA_FP8", container_bytes=6, roles=[
-        dict(tensor=MTP + ".weight", role="o_proj", q256=1024, rows=256, cols=256, cached_blob_sha256="a"*64)])}
-SIDECAR_BYTES = {name: info["container_bytes"] for name, info in SIDECAR_MODULES.items()}
-SIDECAR_IDENTITIES = {name: dict(roles_sha256=codec.sha256(info["roles"]), operative_scales=None)
-                      for name, info in SIDECAR_MODULES.items()}
-SIDECAR_FRAMES = {f"{SIDECAR_FORMATS[name]}/{name}": identity | {"container_bytes": SIDECAR_BYTES[name]}
-                  for name, identity in SIDECAR_IDENTITIES.items()}
+EMB_SHAPE, EMB_ENTRY = (96, 64), {"grid": "E2M1x2", "q256": 896}
 
 
-def sidecar_plan(monkeypatch):
+@cache
+def sidecar_wires(degree=1):
+    """Encode an NVFP4 input embedding with the Tessera exporter, and one FP8 MTP module (#6077).
+
+    The result has the frames, the manifest modules of an export fitted at this TP degree, and the evidence
+    that Stage 2, the prices and a served arm record for those frames.
+    """
+    from tessera.alphabet import grid_for_name
+    from tessera.embedding_export import EmbeddingPlan, encode_embedding
+    from tessera.export import encode_linear_planes
+    from tessera.fused_frame import pack_fused
+    from tessera.wire_recipes import served_recipe
+    from prismaquant.digests import bytes_sha256hex
+    from prismaquant.tessera_formats import get_tessera_family
+
+    def draw(*shape):
+        return torch.randn(*shape, generator=torch.Generator().manual_seed(6077))
+    grid = grid_for_name(EMB_ENTRY["grid"])
+    export = EmbeddingPlan(grid, EMB_ENTRY["q256"], served_recipe(grid, EMB_ENTRY["q256"]), "embedding_gather", None, "cuda",
+                           weight_name=EMB + ".weight", owner=EMB)
+    wire, _, record, _ = encode_embedding(draw(*EMB_SHAPE).bfloat16(), export, verify=False, fit_tp=degree, stock_twin=False)
+    blob = encode_linear_planes(draw(32, 256), grid=get_tessera_family(FP8).payload_grid(), q256=1024, name="o_proj",
+                                scale_refit=1)[0].blob
+    frames = {EMB: wire.numpy().tobytes(), MTP: pack_fused([("o_proj", 32, blob)])}
+    # The exporter encodes the embedding frame, so its role records a size and no cached digest.
+    modules = campaign_json(codec.encoded({EMB: record, MTP: dict(family="TESSERA_FP8", container_bytes=len(frames[MTP]), roles=[
+        dict(tensor=MTP + ".weight", role="o_proj", q256=1024, rows=32, cols=256, cached_blob_sha256=bytes_sha256hex(blob))])}))
+    assert "cached_blob_sha256" not in modules[EMB]["roles"][0] and modules[EMB]["container_bytes"] == len(frames[EMB])
+    sizes = {name: len(frame) for name, frame in frames.items()}
+    digests = {name + ".wire_bytes": bytes_sha256hex(frame) for name, frame in frames.items()}
+    identities = {name: dict(roles_sha256=codec.sha256(info["roles"]), operative_scales=None) for name, info in modules.items()}
+    prices = {f"{SIDECAR_FORMATS[name]}/{name}": identity | dict(
+        container_bytes=sizes[name], wire_digests={name + ".wire_bytes": digests[name + ".wire_bytes"]})
+        for name, identity in identities.items()}
+    return SimpleNamespace(frames=frames, modules=modules, bytes=sizes, digests=digests, identities=identities, prices=prices,
+                           resident=modules[EMB]["resident_bytes_by_rank"])
+
+
+NO_SIDECARS = SimpleNamespace(frames={}, modules={}, bytes={}, digests={}, identities={}, prices={})
+
+
+def sidecar_tensors(frames):
+    return {name + ".wire_bytes": torch.frombuffer(bytearray(frame), dtype=torch.uint8) for name, frame in frames.items()}
+
+
+def flipped(frame):
+    """Change one payload byte of a one-role frame. The size of the blob and of the frame stays the same."""
+    from tessera.fused_frame import pack_fused, parse_fused
+
+    member, = parse_fused(frame)
+    return pack_fused([(member.name, member.rows, member.blob[:-1] + bytes([member.blob[-1] ^ 1]))])
+
+
+def sidecar_plan(monkeypatch, degree=1):
     """Return the plan rows of an NVFP4 input embedding and one FP8 MTP module on Qwen4 (#6077)."""
     monkeypatch.setattr("prismaquant.pact_campaign_roles._selective_embedding_owners", lambda: {QWEN4_ARCH: EMB_RT})
     runtime = profile_from_config(dict(architectures=[QWEN4_ARCH])).to_vllm_internal_name(MTP)
     return dict(embedding=dict(tensor=EMB + ".weight", owner=EMB, runtime_module=EMB_RT, format=SIDECAR_FORMATS[EMB],
-                               resident_bytes_by_rank=[7]),
+                               entry=EMB_ENTRY, shape=list(EMB_SHAPE), resident_bytes_by_rank=sidecar_wires(degree).resident),
                 mtp_plan=dict(formats={MTP: SIDECAR_FORMATS[MTP]}, members={MTP: [MTP]}, source_keys={MTP: MTP + ".weight"},
                               expert_units={}, runtime_modules={MTP: runtime}))
 
@@ -867,7 +910,8 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
     source_config = dict(architectures=architectures)
     original_model = tmp_path / "source-model" if stage == "stage2" else checkpoint
     config = write(original_model, "config.json", codec.encoded(source_config))
-    shard = write(checkpoint, "model.safetensors", save({"embed": torch.zeros(1)}))
+    side = sidecar_wires() if change == "sidecars" else NO_SIDECARS
+    shard = write(checkpoint, "model.safetensors", save({"embed": torch.zeros(1)} | sidecar_tensors(side.frames)))
     fmt = BF + "_R1024"
     assignment = {"q": fmt} if stage == "stage2" else {}
     blocks = [dict(module="q", members=["q"], candidate_formats=[[fmt, fmt]])] if assignment else []
@@ -941,7 +985,7 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
     else:
         monkeypatch.setattr("prismaquant.pact_campaign_offload.bind_export", lambda *a, **kw: [])
         modules = {"q": dict(family="TESSERA_BF16", container_bytes=8, roles=[
-            dict(tensor="q.weight", q256=1024, rows=1, cols=1)])} | (SIDECAR_MODULES if change == "sidecars" else {})
+            dict(tensor="q.weight", q256=1024, rows=1, cols=1)])} | side.modules
         config = write(checkpoint, "config.json", codec.encoded(source_config | {
             "quantization_config": {"config_groups": {name: {"targets": [name]} for name in modules}},
         }))
@@ -964,7 +1008,10 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
     assert opened["embedding"] == (EMB_RT if change == "sidecars" else None)
     if change == "sidecars":
         assert census["operators"].keys() == {fmt + "/q"}
-        assert census["wire_container_bytes"] == {"q": 8} | SIDECAR_BYTES
+        assert census["wire_container_bytes"] == {"q": 8} | side.bytes
+    # The Stage 2 census binds the content of each sidecar frame. A plan without sidecars has no such row.
+    if stage == "stage2":
+        assert census.get("wire_digests") == (side.digests or None)
 
 
 def test_vllm_apply_model_serialization_restores_previous_env_on_error(monkeypatch):
@@ -1065,6 +1112,8 @@ def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
 @pytest.mark.parametrize("change", ["none", "rank", "arm", "overlap", "coordinates", "crossed", "wire",
                                     "span_overlap", "span_touch", "span_missing", "valid_capture", "foreign_capture",
                                     "singleton", "singleton_omitted", "singleton_wrong", "pricing", "stamped",
+                                    "singleton_sidecars", "singleton_sidecars_producer", "singleton_sidecars_fit1",
+                                    "singleton_sidecars_unfitted",
                                     "stamped_missing", "stamped_source", "stamped_commit", "stamped_contract",
                                     "foreign_plan_image", "explicit_plan_image", "matching_plan_image", "foreign_architecture",
                                     "absent_architecture", "mixed_architecture", "rank_valid-1", "rank_rows-1",
@@ -1085,7 +1134,9 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
     order = [left, right]
     unplanned_fault = case in ("later_bad", "wrong_shape", "streamed", "wrong_contract")
     launch_test = bool(batch)
-    stamped = change.startswith("stamped") or case == "unplanned" or sliced or static
+    # #6077: an input embedding and one MTP module at TP2, beside a pinned frame that has fixed_wire > 0.
+    sidecars = change.startswith("singleton_sidecars")
+    stamped = change.startswith("stamped") or case == "unplanned" or sliced or static or sidecars
     batch, width = (int(batch), 16) if launch_test else (1, 1)
     family, route, activation, launch = (
         (FP8, "TESSERA_FP8", "fp8_per_token_dynamic", ["tessera::window_gemm_dense", "native_window_gemm"])
@@ -1113,7 +1164,7 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
         return name if case == "sampled" or unplanned_fault or rank_geometry or sliced or static else "input"
     topo = put("topology.json", dict(blocks=[dict(layer_index=0, input_alias=alias(n), module=n, members=members[n],
         operator_suffix=n, group_name=n, candidate_formats=[[fmt, fmt]]) for n in variable], edges=[],
-        fixed_wire_manifest=fixed, fixed_wire={"singleton": 81, "singleton_omitted": None}.get(change, 0)))
+        fixed_wire_manifest=fixed, fixed_wire={"singleton": 81, "singleton_omitted": None}.get(change, 81 if sidecars else 0)))
     routed = change.endswith("_capture")
     stacks = {"experts": {"layer": 0, "experts": 2}} if routed else {}
     plan_image = {"foreign_plan_image": QWEN4_IMAGE, "explicit_plan_image": QWEN4_IMAGE,
@@ -1132,6 +1183,18 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
                     runtime_modules={name: name for name in order}, rank_shapes=rank_shapes)
     if plan_image:
         plan_doc["environment"] = {"serving": {"image": plan_image}}
+    wires, emb_resident = NO_SIDECARS, [0, 0]
+    if sidecars:
+        from prismaquant.pact_campaign_plan import _embedding_resident_bytes
+
+        # An export with an output head fits the manifest at the TP degree. An export without one fits it at TP1.
+        fitted = 1 if change.endswith("_fit1") else 2
+        wires, emb_resident = sidecar_wires(fitted), sidecar_wires(2).resident
+        # The encoder is deterministic: the two exports have the same frames. The plan and Tessera price each rank the same.
+        assert wires.frames == sidecar_wires(2).frames and wires.digests == sidecar_wires(2).digests
+        assert emb_resident == _embedding_resident_bytes(*EMB_ENTRY.values(), *EMB_SHAPE, 2) and len(set(emb_resident)) == 2
+        plan_doc.update(sidecar_plan(monkeypatch, 2))
+        rank_shapes[MTP] = [16, 256]
     if change != "absent_architecture":
         plan_doc["architectures"] = [{QWEN3_IMAGE: "Qwen3ForCausalLM",
             GLM_IMAGE: "Glm5NextForConditionalGeneration", QWEN4_IMAGE: QWEN4_ARCH}[
@@ -1166,11 +1229,39 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
         for info in modules.values():
             info["input_global_scale"] = 2.
     exported = producers | ({right: "language_model.lm_head"} if sampled_head else {})
-    manifest = put("manifest", dict(modules={exported[n]: v for n, v in modules.items()}, totals={"on_disk_bytes":164}))
+    totals = {"per_rank": {"tp_size": 1 if change.endswith("_unfitted") else fitted}} if sidecars else {}
+    manifest_doc = dict(modules={exported[n]: v for n, v in modules.items()} | wires.modules,
+                        totals=totals | {"on_disk_bytes": 164 + sum(wires.bytes.values())})
+    manifest = put("manifest", manifest_doc)
     contract = write(tmp_path, "contract", contract_path().read_bytes())
     legacy_commit = installed_runtime_snapshot().require_exact_pin().commit
     refs = dict(manifest=manifest, census=[], trials=[])
     frames = [{n:{exported[n]+".wire_bytes":dict(bytes=40+r+i)} for i,n in enumerate(order)} for r in range(2)]
+    if sidecars:
+        from tessera.fused_frame import parse_fused
+        from tessera.vocab_geometry import embedding_partition
+        from prismaquant.digests import bytes_sha256hex
+        from prismaquant.pact_campaign_plan import deployed
+        from tools.pact_runtime_rank_frames import producer_rank_frames
+
+        served = tmp_path / "served"
+        write(served, "config.json", b"{}")
+        save_file(sidecar_tensors(wires.frames), served / "model.safetensors")
+        infos, _ = deployed(plan_doc, read_pin(tmp_path, topo), manifest_doc)
+        # Each rank reads the whole embedding frame and gathers its vocabulary partition: 64 and 32 of the 96 rows.
+        key, (member,) = EMB + ".wire_bytes", parse_fused(wires.frames[EMB])
+        sidecar_frames = producer_rank_frames(plan_doc, {MTP: infos[MTP]}, served)
+        for rank, rows in enumerate(sidecar_frames):
+            _, start, stop = embedding_partition(EMB_SHAPE[0], 2, rank)
+            rows[EMB] = {key: dict(bytes=wires.bytes[EMB], sha256=wires.digests[key], parent_sha256=wires.digests[key],
+                                   roles=[[member.name, stop - start, bytes_sha256hex(member.blob)]])}
+            frames[rank].update(rows)
+        assert [rows[EMB][key]["roles"][0][1] for rows in sidecar_frames] == [64, 32]
+        mtp_frames = [rows[MTP][MTP + ".wire_bytes"] for rows in sidecar_frames]
+        assert mtp_frames[0]["sha256"] != mtp_frames[1]["sha256"] and mtp_frames[0]["parent_sha256"] == wires.digests[MTP + ".wire_bytes"]
+        if change.endswith("_producer"):
+            # The rank-frame tool cuts the two sidecars of the mounted checkpoint with the rules of the serving loader.
+            assert producer_rank_frames(plan_doc, {name: infos[name] for name in wires.modules}, served) == sidecar_frames
     refs["export_binding"] = put("export", dict(manifest_sha256=manifest["sha256"],
         source_files_sha256=source_files["sha256"], plan_inputs_sha256=plan["sha256"], rank_frames=frames))
     inputs = dict(source_files_sha256=source_files["sha256"], split="fit", ids_sha256=fit["sha256"],routing_sha256=None,
@@ -1207,6 +1298,9 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
                                   contract=activation, policy=route+":resident", shape=f"M{m}:N{sum(rows)}:K{cols}",
                                   state="served", reason=None)
             backings.append(dict(rank=rank,backing=n,byte_count=size,owners=[dict(operator=key,module=n,tensor="weight")]))
+        gather = [EMB_RT + ".gather"] if sidecars else []
+        backings.extend(dict(rank=rank, backing="emb", byte_count=emb_resident[rank],
+                             owners=[dict(operator=prefix + "stock", module=m, tensor="weight")]) for m in gather)
         if case == "wrong_shape":
             records["qkv"]["shape"] = "M256:N4096:K4096"
         if case == "streamed":
@@ -1216,11 +1310,14 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
         census = dict(arm="uniform",rank=rank,native_extensions={"fixture.so":"6"*64},runtime=dict(packages={"vllm":"fixture"},image_digest=image.split("@")[1],tp=2,flags={},
             tessera_commit=legacy_commit,contract_sha256=contract["sha256"],decode_once="0",execution_mode="eager"),
             placement=dict(layout="uniform"),isolated_stream_prime_cycles=2000,measurement=inputs,
-            checkpoint_manifest_sha256=manifest["sha256"],resident_cuda_bytes=229+2*rank,
-            backings=backings,operators=ops,fixed_modules=["norm"], rank_frames_sha256=codec.sha256(frames[rank]), export_binding_sha256=refs["export_binding"]["sha256"],
-            rank_wire_bytes={n:40+i+(1-rank if change=="wire" else rank) for i,n in enumerate(order)},
+            checkpoint_manifest_sha256=manifest["sha256"],resident_cuda_bytes=229+2*rank+emb_resident[rank],
+            backings=backings,operators=ops,fixed_modules=["norm", *gather], rank_frames_sha256=codec.sha256(frames[rank]), export_binding_sha256=refs["export_binding"]["sha256"],
+            rank_wire_bytes={n:40+i+(1-rank if change=="wire" else rank) for i,n in enumerate(order)}
+                            | {n: sum(row["bytes"] for row in frames[rank][n].values()) for n in wires.modules},
             launch_records={"decode":records},
-            wire_container_bytes={n:m["container_bytes"] for n,m in modules.items()})
+            wire_container_bytes={n:m["container_bytes"] for n,m in modules.items()} | wires.bytes)
+        if sidecars:
+            census["wire_digests"] = wires.digests
         if static:
             census["operative_scales"] = {n: {"dense": 8. if case == "static_census" and n == left else 2.}
                                           for n in order}
@@ -1297,8 +1394,8 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
     assert [row["price"]["admitted_ticks"] for row in receipt["boundary_rows"]] == ([] if fixed else [750_000])
     if not fixed:
         assert [row["price"]["admitted_ticks"] for row in receipt["checkpoint_rows"]] == [250_000]
-    assert sorted((b["rank"],b["byte_count"]) for b in receipt["resident_inventory"]) == [
-        (0,8),(0,100),(0,121),(1,8),(1,101),(1,122)]
+    assert sorted((b["rank"],b["byte_count"]) for b in receipt["resident_inventory"]) == sorted([
+        (0,8),(0,100),(0,121),(1,8),(1,101),(1,122), *(enumerate(emb_resident) if sidecars else ())])
     if launch_test or fixed or change in ("pricing", "stamped"):
         catalog_units = {n:dict(blob_sha256="a"*64, source_wire_sha256="b"*64) for n in order}
         b2_units = {n:{fmt:dict(b2=i, shape=[1024,1024], wire_sha256="b"*64)} for i,n in enumerate(variable)}
@@ -1336,6 +1433,8 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
         if rank_geometry and case != "rank_valid":
             refusal = "missing rank shape for qkv" if case == "rank_missing" else "rank geometry differs"
         refusal = {"static_b2": "B2 activation scale differs", "static_census": "physical activation scales differ"}.get(case, refusal)
+        if change.endswith("_unfitted"):
+            refusal = "embedding resident bytes differ from plan"
         if rank_geometry or sliced or static or case == "sampled":
             unplanned = {k:v for k,v in price_spec.items() if k != "topology"} | {"candidate_formats": {"dense": [fmt]}}
             with pytest.raises(ValueError, match=refusal) if refusal else nullcontext():
@@ -1366,7 +1465,30 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
             for key in (f"{fmt}/lm_head", f"rank1/{fmt}/lm_head"):
                 assert checks[key]["decode"]["agreement"]["phases"]["decode"]["regime"] == "decode"
         assert priced["uniform_endpoints"]["uniform"] == dict(
-            wire_bytes=164, resident_by_rank=[229, 231], format_by_block=dict.fromkeys(variable, fmt))
+            wire_bytes=164, resident_by_rank=[229 + emb_resident[0], 231 + emb_resident[1]],
+            format_by_block=dict.fromkeys(variable, fmt))
+        if sidecars:
+            from prismaquant.pact_campaign_gold import payload_accounting
+            from prismaquant.pact_v2_binder import PinnedFile, WorkloadCaps, decode_workload, solve_and_publish_v2
+
+            def file_pinned(path):
+                return PinnedFile(path, file_sha256hex(path))
+            assert {label: priced["frames"][label] for label in wires.prices} == wires.prices
+            assert {label: priced["rank_wire_bytes"][label] for label in wires.prices} == {
+                f"{SIDECAR_FORMATS[n]}/{n}": {str(r): sum(row["bytes"] for row in frames[r][n].values()) for r in range(2)}
+                for n in wires.modules}
+            schedule = campaign_json((tmp_path/"prices/schedule.json").read_bytes())
+            solved = solve_and_publish_v2(
+                receipt=file_pinned(out/"commingling_penalties.json"), expected_scope=receipt["scope"],
+                schedule=file_pinned(tmp_path/"prices/schedule.json"), workload=decode_workload(batch * width),
+                caps=WorkloadCaps(None, None, None, None), objective="decode_ms", goal="frontier")
+            point, = solved["points"]
+            wire, bpp = payload_accounting(plan_doc, priced, {n: m["container_bytes"] for n, m in modules.items()} | wires.bytes)
+            # 0 B: the pinned frame and the block frame are the wire basis of each count. No count has the sidecar bytes.
+            assert (wire == schedule["fixed_wire"] + modules[right]["container_bytes"] == point["wire_bytes"]
+                    == priced["uniform_endpoints"]["uniform"]["wire_bytes"] == manifest_doc["totals"]["on_disk_bytes"] - sum(wires.bytes.values()))
+            assert schedule["fixed_wire"] == sum(priced["fixed_frames"].values()) == 81
+            assert bpp == 8 * (wire - 81) / priced["quantizable_params"]
         if fixed:
             assert read_pin(out, receipt["evidence"]["trace"]) == {"edges": [], "order": ["out"]}
             assert priced["fixed_frames"] == {"qkv": 81}
@@ -3260,10 +3382,10 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
         plan_doc["architectures"].insert(0, "Qwen3_5ForConditionalGeneration")
     if scenario == "pinned_plan":
         plan_doc["environment"] = {"serving": {"image": QWEN4_IMAGE}}
-    side_modules, side_ids, side_frames, side_bytes = {}, {}, {}, {}
+    side = NO_SIDECARS
     if scenario == "sidecars":
         plan_doc.update(sidecar_plan(monkeypatch))
-        side_modules, side_ids, side_frames, side_bytes = SIDECAR_MODULES, SIDECAR_IDENTITIES, SIDECAR_FRAMES, SIDECAR_BYTES
+        side = sidecar_wires()
     plan = put("plan", plan_doc)
     protocol = put("protocol", {"gate_phases": coordinates})
     gate = write(tmp_path, "gate", save({"input_ids": torch.tensor([[1]*18, [2]*18])}))
@@ -3291,7 +3413,7 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
         roles=[dict(q256=rung, rows=rows, cols=cols, tensor=tensor)])
     if routed != wrong_structure:
         info["source_layout"] = "expert_fixture"
-    manifest_doc = physical if static else {"modules": {plan_doc["runtime_modules"]["q"]: info} | side_modules}
+    manifest_doc = physical if static else {"modules": {plan_doc["runtime_modules"]["q"]: info} | side.modules}
     hessian = {"supplied": False} if scenario == "hessian" else None
     if hessian:
         manifest_doc["tessera_hessian"] = hessian
@@ -3303,7 +3425,7 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
               for p, coords in coordinates.items()}
     dispatch = dict(gate_ids_sha256=gate["sha256"], manifest_sha256=manifest["sha256"], phases=phases)
     if not historical:
-        dispatch["frames_sha256"] = codec.sha256({"q": frame} | side_ids)
+        dispatch["frames_sha256"] = codec.sha256({"q": frame} | side.identities)
     if head:
         chunks = [dict(fallback_dispatches=0, records={"q": dict(kind="dense", symbol=pair[0], decoder=pair[1],
                    contract=activation, platform="sm_121", policy=route + ":resident", state="served", reason=None,
@@ -3314,9 +3436,10 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
         v80.write_bytes(codec.encoded(campaign_json(snapshot.raw) | {"contract_version": 80}))
         monkeypatch.setattr("prismaquant.tessera_runtime_contract.contract_path", lambda: v80)
         assert installed_runtime_snapshot().sha256 != snapshot.sha256
-    artifact = dict(manifest=manifest, container_bytes={"q":wire_bytes} | side_bytes, wire_bytes=wire_bytes, quantizable_params=params,
-                    payload_bpp=bpp, assignment_sha256=codec.sha256(assignment), wire_digests={"q":"c"*64},
-                    exported_wire_sha256=codec.sha256({"q":"c"*64}), workload_dispatch=dispatch)
+    wire_digests = {"q":"c"*64} | side.digests
+    artifact = dict(manifest=manifest, container_bytes={"q":wire_bytes} | side.bytes, wire_bytes=wire_bytes, quantizable_params=params,
+                    payload_bpp=bpp, assignment_sha256=codec.sha256(assignment), wire_digests=wire_digests,
+                    exported_wire_sha256=codec.sha256(wire_digests), workload_dispatch=dispatch)
     resident = put("resident", dict(resident_bytes=8, resident_delta_bytes=0,
                                     backings=[dict(rank=0, backing="q", byte_count=8)]))
     control = common | dict(kind="uniform", arm_name="control", artifact=artifact,
@@ -3330,7 +3453,7 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
                  inputs={"receipt": receipt_ref, "plan_inputs": plan, "topology": topology,
                          "image": image, "runtime_contract": contract},
                  members={"q":["q"]}, fixed_frames={}, quantizable_params=params,
-                 frames={} if historical else {operator: frame} | side_frames,
+                 frames={} if historical else {operator: frame} | side.prices,
                  uniform_endpoints={"uniform": {"format_by_block": assignment, "wire_bytes": wire_bytes, "resident_by_rank": [8]}},
                  cell_launch_agreement={key: {p: {"agreement": {"agrees": True}, "problems": [], "platform": "sm_121"}
                                               for p in phases} for key in scope["operators"]})
@@ -3427,30 +3550,75 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
             with pytest.raises(ValueError, match="served roles or activation scales differ"):
                 selection.select(spec | {"prices": wrong_prices, "arms": [arm]}, tmp_path, output)
             assert not output.exists()
-    if side_modules:
+    if side.modules:
+        from prismaquant.digests import bytes_sha256hex
         from prismaquant.pact_campaign_gold import payload_accounting
         from prismaquant.pact_campaign_plan import deployed
 
         # The sidecar frames are in neither wire_bytes nor quantizable_params. An arm on another basis is refused.
         assert payload_accounting(plan_doc, priced, artifact["container_bytes"]) == (wire_bytes, bpp)
-        heavy = control | {"artifact": artifact | {"wire_bytes": wire_bytes + sum(side_bytes.values())},
+        heavy = control | {"artifact": artifact | {"wire_bytes": wire_bytes + sum(side.bytes.values())},
                            "workload_dispatch_sha256": dispatch_sha}
         with pytest.raises(ValueError, match="resident or wire evidence differs"):
             selection.select(spec | {"arms": [put("heavy-control", heavy)]}, tmp_path, output)
-        # A sidecar frame that differs from its priced identity is refused in the served arm and at selection.
-        label = f"{SIDECAR_FORMATS[EMB]}/{EMB}"
-        wrong_prices = put("wrong-sidecar-prices", priced | {
-            "frames": priced["frames"] | {label: side_frames[label] | {"roles_sha256": "0"*64}}})
+        label, key = f"{SIDECAR_FORMATS[EMB]}/{EMB}", EMB + ".wire_bytes"
         modules, _ = deployed(plan_doc, read_pin(tmp_path, topology), manifest_doc)
-        gold = dict(kind="uniform", image=image, prices=wrong_prices, gate_ids=gate, receipt=receipt_ref,
+
+        class Workload(Exception):
+            """The served arm started its workload: each frame comparison that precedes the workload passed."""
+
+        def workload(*args, **kwargs):
+            raise Workload
+
+        def checkpoint(name, frames):
+            (tmp_path / name).mkdir()
+            save_file(sidecar_tensors(frames), tmp_path / name / "model.safetensors")
+            return str(tmp_path / name)
+
+        gold = dict(kind="uniform", image=image, prices=prices, gate_ids=gate, receipt=receipt_ref,
+                    checkpoint=checkpoint("served-sidecars", side.frames),
                     source_files=put("source_files", {"model.safetensors": scope["checkpoint_sha256"]}),
                     teacher_logits=put("teacher_logits", dict(scope_digest=digest, gate_ids_sha256=gate["sha256"],
                         model_sha256=scope["checkpoint_sha256"], windows=[{}, {}])))
-        with pytest.raises(ValueError, match="differ from priced wires at " + EMB):
-            served_arm(gold, tmp_path, output, plan_doc, modules, assignment, runtime, None, None, [{"q": operator}],
-                       manifest, ComminglingScope.parse(scope), {}, contract_raw=snapshot.raw)
-        with pytest.raises(ValueError, match="served roles or activation scales differ"):
-            selection.select(spec | {"prices": wrong_prices}, tmp_path, output)
+
+        def serve(**changed):
+            served_arm(gold | changed, tmp_path, output, plan_doc, modules, assignment, runtime, None, workload,
+                       [{"q": operator}], manifest, ComminglingScope.parse(scope), {}, contract_raw=snapshot.raw)
+
+        def reprice(name, **changed):
+            return put(name, priced | {"frames": priced["frames"] | {label: side.prices[label] | changed}})
+
+        # The served sidecar frames agree with their Stage 2 prices, so the arm gets to its workload.
+        with pytest.raises(Workload):
+            serve()
+        # P1-1: the embedding payload changes. Each blob size, the frame size and the role metadata stay the same.
+        other = flipped(side.frames[EMB])
+        assert len(other) == side.bytes[EMB] and other != side.frames[EMB]
+        changed_digests = wire_digests | {key: bytes_sha256hex(other)}
+        changed_arm = put("changed-sidecar-control", control | {"workload_dispatch_sha256": dispatch_sha, "artifact": artifact | dict(
+            wire_digests=changed_digests, exported_wire_sha256=codec.sha256(changed_digests))})
+        # A price that has a different container size or different roles for the sidecar frame is refused too.
+        wrong_bytes = reprice("wrong-sidecar-bytes", container_bytes=side.bytes[EMB] + 1)
+        wrong_roles = reprice("wrong-sidecar-roles", roles_sha256="0"*64)
+        def outcome(call, **change):
+            try:
+                call(**change)
+            except Workload:
+                return "accepted"
+            except Exception as refusal:
+                return str(refusal)
+            return "accepted"
+
+        changed = checkpoint("changed-sidecars", side.frames | {EMB: other})
+        outcomes = {
+            "served arm, content": outcome(serve, checkpoint=changed),
+            "served arm, container bytes": outcome(serve, prices=wrong_bytes),
+            "served arm, roles": outcome(serve, prices=wrong_roles),
+            "selection, content": outcome(lambda **c: selection.select(spec | c, tmp_path, output), arms=[changed_arm]),
+            "selection, container bytes": outcome(lambda **c: selection.select(spec | c, tmp_path, output), prices=wrong_bytes),
+            "selection, roles": outcome(lambda **c: selection.select(spec | c, tmp_path, output), prices=wrong_roles)}
+        # Each case must be refused at the frame comparison. An accepted case, or another refusal, is a defect.
+        assert {case: result for case, result in outcomes.items() if "from priced wires" not in result} == {}
         assert not output.exists()
     replay = {"scope": spec["scope"], "select": {k: spec[k] for k in ("arms", "teacher", "mode")},
               "price": {"image": image, "runtime_contract": contract}}
@@ -5978,7 +6146,7 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
         decode_once="0", contract_sha256=snapshot.sha256, image_digest=QWEN4_IMAGE.split("@")[1],
     )
 
-    def build_inputs(tag, *, bad_group=None, hetero_rows=False, sidecars=False):
+    def build_inputs(tag, *, bad_group=None, hetero_rows=False, sidecars=False, digests=True):
         blocks = [
             dict(layer_index=layer, input_alias=f"in{mi}", module=mod, members=[mod],
                  operator_suffix=mod, group_name=(bad_group if bad_group is not None and mod == order[0] else grp),
@@ -6001,7 +6169,10 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
         plan_doc["runtime_modules"] = {m: profile.to_vllm_internal_name(m) for m in order}
         if sidecars:
             plan_doc.update(sidecar_plan(monkeypatch))
-        extra, gather = (SIDECAR_BYTES, [EMB_RT + ".gather"]) if sidecars else ({}, [])
+        side, gather = (sidecar_wires(), [EMB_RT + ".gather"]) if sidecars else (NO_SIDECARS, [])
+        extra, emb_resident = side.bytes, sum(side.resident) if sidecars else 0
+        totals = {"per_rank": {"tp_size": 1}} if sidecars else {}
+        content = {"wire_digests": side.digests} if sidecars and digests else {}
         plan = put(f"plan-{tag}.json", plan_doc)
         protocol_meta = dict(
             source_files_sha256=source_files["sha256"], split="fit", ids_sha256=fit["sha256"],
@@ -6013,9 +6184,9 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
             mods_manifest, ops, backings, wire_bytes, launches = {}, {}, [], {}, {}
             backings.append(dict(rank=0, backing="s0", byte_count=64,
                                  owners=[dict(operator="stock", module="norm", tensor="weight")]))
-            backings.extend(dict(rank=0, backing="emb", byte_count=7,
+            backings.extend(dict(rank=0, backing="emb", byte_count=emb_resident,
                                  owners=[dict(operator="stock", module=m, tensor="weight")]) for m in gather)
-            mods_manifest.update(SIDECAR_MODULES if sidecars else {})
+            mods_manifest.update(side.modules)
             total_wire = 0
             for mi, m in enumerate(order):
                 rows = 2048 if hetero_rows and m == order[2] else 1024
@@ -6040,13 +6211,13 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
                     state="served", reason=None,
                 )
             manifest = put(f"manifest-{tag}-{arm}", dict(modules=mods_manifest,
-                                                         totals=dict(on_disk_bytes=total_wire + sum(extra.values()))))
+                                                         totals=dict(totals, on_disk_bytes=total_wire + sum(extra.values()))))
             census = put(f"census-{tag}-{arm}", dict(
                 arm=arm, rank=0, operators=ops, measurement=protocol_meta, fixed_modules=["norm", *gather],
                 native_extensions=ext, checkpoint_manifest_sha256=manifest["sha256"],
                 placement=dict(layout="uniform"), isolated_stream_prime_cycles=2000,
-                backings=backings, resident_cuda_bytes=64 + total_wire + 7 * len(gather),
-                launch_records={"prefill": launches}, wire_container_bytes=wire_bytes | extra, runtime=rt,
+                backings=backings, resident_cuda_bytes=64 + total_wire + emb_resident,
+                launch_records={"prefill": launches}, wire_container_bytes=wire_bytes | extra, runtime=rt, **content,
             ))
             # L0 qkv->out = 0.40ms, L1 qkv->out = 0.80ms => pooled qkv->out = 0.60ms (x2 = 1.20ms).
             # L0.out->L1.qkv = 0.30ms (x1). Whole residual above sum(iso)+1.50ms = 0.25ms.
@@ -6144,7 +6315,10 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
                                       scope=file_pin(s_out / "scope.json")), tmp_path, s_prices,
                     lambda *a, **k: {"agreement": {"agrees": True}, "problems": []}, lambda _info: None)
     plain, priced = (campaign_json((d / "prices.json").read_bytes()) for d in (prices_dir, s_prices))
-    assert {k: v for k, v in priced["frames"].items() if k not in plain["frames"]} == SIDECAR_FRAMES
+    # Each sidecar price row binds the roles, the container bytes and the content digest of its frame.
+    side = sidecar_wires()
+    assert {k: v for k, v in priced["frames"].items() if k not in plain["frames"]} == side.prices
+    assert {k: v for k, v in priced["frames"].items() if k in plain["frames"]} == plain["frames"]
     assert priced["quantizable_params"] == plain["quantizable_params"] == 4 * 1024 * 1024
     plan_doc = read_pin(tmp_path, s_plan)
     served, _ = deployed(plan_doc, read_pin(tmp_path, s_topo), read_pin(tmp_path, lo["manifest"]))
@@ -6153,9 +6327,19 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
     containers = read_pin(tmp_path, lo["census"][0])["wire_container_bytes"]
     wire, bpp = payload_accounting(plan_doc, priced, containers)
     # The uniform endpoint, the solver point and the served arm agree to 0 B. No count has the sidecar bytes.
-    assert (wire == sum(containers.values()) - sum(SIDECAR_BYTES.values()) == priced["uniform_endpoints"]["lo"]["wire_bytes"]
+    assert (wire == sum(containers.values()) - sum(side.bytes.values()) == priced["uniform_endpoints"]["lo"]["wire_bytes"]
             == plain["uniform_endpoints"]["lo"]["wire_bytes"] == lo_uniform(s_out, s_prices)["wire_bytes"])
     assert bpp == 8 * wire / priced["quantizable_params"]
+    # A Stage 2 census that has no content digest of the sidecar frames cannot price them.
+    n_topo, n_plan, n_spec = build_inputs("no-digests", sidecars=True, digests=False)
+    assemble_stage2(n_spec, tmp_path, tmp_path / "stage2-no-digests")
+    n_b2 = put("b2-no-digests.json", read_pin(tmp_path, b2) | {"plan_inputs_sha256": n_plan["sha256"]})
+    with pytest.raises(ValueError, match="sidecar frame differs for"):
+        assemble_prices(price_spec | dict(plan_inputs=n_plan, topology=n_topo, sensitivity=[n_b2],
+                                          receipt=file_pin(tmp_path / "stage2-no-digests/commingling_penalties.json"),
+                                          scope=file_pin(tmp_path / "stage2-no-digests/scope.json")),
+                        tmp_path, tmp_path / "prices-no-digests",
+                        lambda *a, **k: {"agreement": {"agrees": True}, "problems": []}, lambda _info: None)
 
     # 2. Fail-closed refusals: missing or delimiter-bearing group_name, heterogeneous geometry,
     #    stale layer-unique trace edge IDs, and same-group swapped physical module order.
@@ -6583,6 +6767,37 @@ def test_compiled_full_replay_live_probe_and_stage2_trials(tmp_path, monkeypatch
                               (torch.nn.Identity(), gather)):
             probe.record_dispatch(layer, record)
         assert probe.unmatched == 3 and not probe.counts
+        # A measured forward gathers its input embedding one time: no record and two records are refused (#6077).
+        tick = iter(map(float, range(100)))
+        block = dict(kind="dense", state="served", reason=None)
+        def measured(probe, *gathers):
+            probe.begin("whole", [[1]], {})
+            for record in gathers:
+                probe.record_dispatch(model.emb, record)
+            probe.record_dispatch(model.q, block)
+            model(torch.tensor([1]), torch.tensor([0]))
+            return probe.finish()
+        exact = measured(probe, gather)
+        assert exact == dict(rank=0, whole=1.0, order=["q"], elapsed={}, joined={}, records={"q": block})
+        assert probe.unmatched == 0 and probe.counts == {"q": 1} and probe.handles == {"q": None}
+        def refused(call, *args):
+            try:
+                call(*args)
+            except ValueError as refusal:
+                return "native dispatch census differs" in str(refusal)
+            return False
+        # The head projection gathers nothing.
+        model.compute_logits = lambda hidden: probe.record_dispatch(model.emb, gather) or hidden
+        assert dict(missing=refused(measured, probe), duplicate=refused(measured, probe, gather, gather),
+                    head=refused(probe.score_logits, torch.zeros(1))) == dict(missing=True, duplicate=True, head=True)
+    finally:
+        probe.stack.close()
+    # A probe without an embedding owner has the same block census and time, and it has no owner for a gather record.
+    probe = LiveProbe(model, {"q": "q"}, {"q": {"fixed": False}}, 1, str(tmp_path), 1)
+    try:
+        assert measured(probe) == exact
+        with pytest.raises(ValueError, match="native dispatch census differs"):
+            measured(probe, gather)
     finally:
         probe.stack.close()
 
