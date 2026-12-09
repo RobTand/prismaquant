@@ -1,6 +1,6 @@
 {
   "schema": "prismaquant.gate_durations.v2",
-  "source": "Bazel amd64 post-merge record invocations 2cf52843-de52-490b-9e17-529fba2c21f4, 30f18765-05ce-4ca4-92e1-93b429d391af, 90ed84fb-4c06-436d-9f50-b7483e6d34f8, df3cabbf-f790-44f3-b7e8-fe069e8b9790. Sum executor seconds across test shards. Keep the largest total for each file. Use BuildBuddy amd64 invocation 85546924-9e01-4058-8b4f-9682a6c40045 for the unsharded quality prefill dry run. Use BuildBuddy amd64 invocation 887d0a2d-57bf-46df-9531-00229ce4b4a7 for tests/test_pact_campaign.py. Use BuildBuddy amd64 invocation 9841068d-7a54-415d-9a8b-739bfd0ab319 for tests/test_pact_checkpoint_catalog.py. Use BuildBuddy amd64 invocation 24b91cda-0ee9-4902-ba5a-d7c72cea249a for tests/test_full_engine_resource_report_rs.py.",
+  "source": "Bazel amd64 post-merge record invocations 2cf52843-de52-490b-9e17-529fba2c21f4, 30f18765-05ce-4ca4-92e1-93b429d391af, 90ed84fb-4c06-436d-9f50-b7483e6d34f8, df3cabbf-f790-44f3-b7e8-fe069e8b9790. Sum executor seconds across test shards. Keep the largest total for each file. Use BuildBuddy amd64 invocation 85546924-9e01-4058-8b4f-9682a6c40045 for the unsharded quality prefill dry run. Use BuildBuddy amd64 invocation 887d0a2d-57bf-46df-9531-00229ce4b4a7 for tests/test_pact_campaign.py. Use BuildBuddy amd64 invocation 9841068d-7a54-415d-9a8b-739bfd0ab319 for tests/test_pact_checkpoint_catalog.py. Use BuildBuddy amd64 invocation 24b91cda-0ee9-4902-ba5a-d7c72cea249a for tests/test_full_engine_resource_report_rs.py. Use BuildBuddy selfhosted-amd64 invocation a50cc164-080d-44d4-b043-61a3e7545ddb for tests/test_glm_campaign_streaming.py.",
   "hosted_runs": [
     41285636094,
     41290209398
@@ -348,7 +348,7 @@
     "tests/test_glm_attention_census.py": 23.9,
     "tests/test_glm_attention_measurement.py": 22.6,
     "tests/test_glm_attention_unit_menus.py": 20.2,
-    "tests/test_glm_campaign_streaming.py": 32.2,
+    "tests/test_glm_campaign_streaming.py": 238.2,
     "tests/test_glm_capture_compatibility_cli.py": 33.4,
     "tests/test_glm_capture_routing_1747.py": 2.8,
     "tests/test_glm_dense_quantizer_table_intake_audit.py": 20.6,

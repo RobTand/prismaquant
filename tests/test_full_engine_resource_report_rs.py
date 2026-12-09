@@ -176,11 +176,12 @@ def test_every_fixture_reads_and_consumes_identically(parity, name):
 
 
 @needs_engine
-def test_single_leaf_mutations_agree_with_the_oracle(parity):
-    rng = random.Random(5648)
-    for name, doc in fixtures().items():
-        for number, edited in enumerate(mutations(doc, rng, 40 if name.startswith("rank") else 150)):
-            parity(name, edited, "consume" if number % 3 else "read")
+@pytest.mark.parametrize("name", sorted(fixtures()))
+def test_single_leaf_mutations_agree_with_the_oracle(parity, name):
+    # One node for each fixture, so the Bazel shards divide the work.
+    rng = random.Random(f"5648:{name}")
+    for number, edited in enumerate(mutations(fixtures()[name], rng, 40 if name.startswith("rank") else 150)):
+        parity(name, edited, "consume" if number % 3 else "read")
     parity.settle()
 
 
