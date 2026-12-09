@@ -143,7 +143,7 @@ keys other than the op's own, invalid UTF-8, or an assignment over the requested
 subclass, stacks that disagree on projections, currency or target rungs, list-backed surface anchors (a schedule callback
 may edit them while rungs are priced) and, for the production gate, reference values that are not plain `int`/`float`
 (it multiplies them without `float()`) stay in Python.
-`PQ_RATE_SURFACE_RS` names the binary. Unset, nothing changes, including the order in which the reference raises. When
+`PQ_RATE_SURFACE_RS` names the binary. Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build or the published fleet build, and a missing engine refuses. When
 the variable is present at all, every public entry validates it first, before it judges its input: a normalized
 absolute path (empty, relative or `..` values fail) walked one directory descriptor at a time with `O_NOFOLLOW`, so no
 component may be a link, ending in a regular file that this process may execute by its own uid, gids and mode bits
@@ -585,13 +585,11 @@ read the published file. Actual native consumers still authenticate that file
 against the argv digest. No new executor, publication schema or runtime
 qualification follows from a hypothetical row.
 
-As of: 2026-12-07, opt-in Rust byte movement (`pq-io-rs`).
+As of: 2026-12-08, mandatory Rust byte movement (`pq-io-rs`, #5975).
 Source: `rust/crates/pq-io-rs`, `prismaquant/io_rs.py`, `io_buffers.SealedBuffer.fill`,
-`io_buffers.copy_extent` and `pact_campaign_package._stable_shard`. The library loads by default:
-`io_rs.PINS` names the published build and its SHA-256 per machine architecture, and
-`PQ_IO_RS` (a normalized absolute path) with its `PQ_IO_RS_SHA256` names another. Python runs
-only where the pinned file does not exist (the cloud CI gate, until a Bazel Rust build provides
-the library). With the library loaded, a sealed-buffer fill
+`io_buffers.copy_extent` and `pact_campaign_package._stable_shard`. `PQ_IO_RS` (a normalized
+absolute path) with its `PQ_IO_RS_SHA256` names the library; unset, `rust_engines.locate_engine`
+finds this checkout's build or the published fleet build, and a missing library refuses. With the library loaded, a sealed-buffer fill
 hashes on the pass that reads it and `seal` reuses that digest, `copy_extent` (and so
 `publish_copy`, `freeze_file` and the staged materializer) copies and hashes in Rust, and
 `_stable_shard` writes its header and tensor spans and hashes them in Rust. `_stable_shard`
@@ -6410,7 +6408,7 @@ lane or ship gate changes. Gate: `tests/test_pact_frontier_intervals.py`.
 Opt-in Rust engine for the route-trace analysis (2026-12-03, #5662). The standalone crate
 `rust/crates/pq-frontier-trace-rs` has its own empty `[workspace]` table, no dependencies and a committed `Cargo.lock`.
 It replaces one pure-CPU computation: the parse, identity grade, served histogram and exact served modules of one rank's route trace
-(`tessera_route_trace_gate._compare_route_traces`). The Python code stays the default and the differential oracle.
+(`tessera_route_trace_gate._compare_route_traces`). The Python code answers the traces the engine declines and is the differential oracle. Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build or the published fleet build, and a missing engine refuses.
 No pipeline default, stage, format, lane or ship gate changes.
 
 Two candidates stay in Python on purpose. `nondominated_flags`, `linear_grid` and the other frontier sweep helpers take 0.05 to 28 ms
@@ -6449,10 +6447,8 @@ on any engine answer that differs from Python and on any in-domain case the engi
 
 Re-stamped 2026-12-03 (PQ #5646): the `bootstrap_sum` draw loop can run in the
 standalone crate `rust/crates/pq-measured-prices-rs` through
-`prismaquant/measured_prices_rs.py`. It is opt-in: with
-`PRISMAQUANT_MEASURED_PRICES_RS` (binary) and `PRISMAQUANT_MEASURED_PRICES_RS_SHA256`
-(pin of its bytes) unset, the Python loop runs alone, and a set but broken binary
-raises. The kernel reproduces CPython 3.12's `random.Random(int)` stream, median and
+`prismaquant/measured_prices_rs.py`. `PRISMAQUANT_MEASURED_PRICES_RS` (binary) and `PRISMAQUANT_MEASURED_PRICES_RS_SHA256`
+(pin of its bytes) name it, and a set but broken binary raises. Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build or the published fleet build, and a missing engine refuses. The kernel reproduces CPython 3.12's `random.Random(int)` stream, median and
 compensated `sum()` bit for bit, and declines what it cannot (int or empty rows,
 non-finite values, offsets or multiplicities above 2^53, older Python), which Python
 then answers. The pin binds the executed bytes (the binary is hashed from one descriptor
@@ -16327,9 +16323,8 @@ pipeline default or shipping gate.
 Opt-in Rust engine for the research allocator (2026-12-02, #5642). The standalone crate
 `rust/crates/pq-tessera-allocator-rs` has its own empty `[workspace]` table and committed `Cargo.lock`.
 It replaces three computations of `tessera_allocator.py`: the exact-byte Pareto frontier, the lower convex hull,
-and the heap and bisection ordering of `adaptive_trellis_rate_surface`. The Python code stays as the default and as
-the differential oracle. Set `PQ_TESSERA_ALLOCATOR_RS` to the release binary to use the engine.
-The engine is off when the variable is unset. No pipeline default, ship gate or serving lane changes.
+and the heap and bisection ordering of `adaptive_trellis_rate_surface`. The Python code answers what the engine
+declines and is the differential oracle. `PQ_TESSERA_ALLOCATOR_RS` names the release binary. Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build or the published fleet build, and a missing engine refuses. No pipeline default, ship gate or serving lane changes.
 
 The engine reads one JSON request on stdin and writes one JSON reply on stdout. The `op` field is `frontier`, `hull` or `refine`.
 Binary64 values cross the boundary as bit patterns, so no decimal text rounds them. Every integer is range checked.
@@ -17429,8 +17424,7 @@ parse error, duplicate keys, nonfinite numbers, integers outside `i64`, non-ASCI
 text it would have to `repr`, floats it would have to `repr`, BOM or UTF-16 input,
 lone surrogates, deep nesting, arithmetic overflow, a Python `TypeError` path).
 `prismaquant/resource_report_rs.py` is the only bridge: it runs the binary named
-by `PQ_RESOURCE_REPORT_RS` and pinned by `PQ_RESOURCE_REPORT_RS_SHA256` (both unset:
-Python decides everything, the shipped default; the pin alone raises). A set path is checked first and
+by `PQ_RESOURCE_REPORT_RS` and pinned by `PQ_RESOURCE_REPORT_RS_SHA256` (Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build or the published fleet build, and a missing engine refuses. The pin alone raises). A set path is checked first and
 fails closed: a blank or relative path, a symlink, a non-regular file, a missing or
 malformed pin, or bytes that do not hash to the pin raise before the input is
 considered, and the verified bytes run from a sealed memfd. The bridge falls back to
@@ -24763,15 +24757,14 @@ ordinary single-basis families can declare one trivial class, while a future pla
 declare a different partition without changing the mechanism. This turns the learned/lattice
 seam defect from a campaign convention into a checked plugin contract.
 
-As of: 2026-12-02, opt-in Rust engine, PQ #5647.
+As of: 2026-12-08, mandatory Rust engine, PQ #5647 and #5975.
 Source: `rust/crates/pq-anchored-cost-rs`, `prismaquant/anchored_cost_rs.py` and
 `prismaquant/anchored_cost.py` (`_fit_shape`, `_dex_differences`). The crate holds the
 centered log-shape fit (with `rank_and_solve`) and the weight-MSE residual diagnostic. It ports
 `math.fsum` and calls the C library's `log10`, so every result matches the Python reference bit for bit.
 Receipts, hashing, plugin calls, validation and pricing stay in Python. Set `PQ_ANCHORED_COST_RS_LIB` (an explicit
 path to a regular file, never a link) and its `PQ_ANCHORED_COST_RS_SHA256` to select Rust
-(`PQ_ANCHORED_COST_ENGINE` is `auto`, `python` or `rust`; `rust` refuses when the library is missing). The default is
-Python. The loader hashes the bytes it read and `dlopen`s a private `0o700` copy of exactly those bytes under `TMPDIR`.
+(`PQ_ANCHORED_COST_ENGINE` is `rust` by default, `auto` is its old spelling, and `python` selects the reference). Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build or the published fleet build, and a missing engine refuses. The loader hashes the bytes it read and `dlopen`s a private `0o700` copy of exactly those bytes under `TMPDIR`.
 The kernel reads raw buffers, so only exact built-in inputs reach it: `CandidateSpec` itself (not a subclass), `str`
 labels that are not blank, and plain `float` values. A validated spec already holds `float` features (an `int` is
 normalized to `float` first), and observation values go through `float()` before the check, so plain `int` inputs
@@ -25416,14 +25409,14 @@ candidate, bins = `(target − min_bits)/bit_precision + 2`, and backtrack mirro
 charge exactly. `_charged_bins` (`:409-424`) charges any strictly positive Δbits at least one
 bin, so sub-half-bin upgrades are never free.
 
-As of: 2026-12-03, opt-in Rust engine, PQ #5660.
+As of: 2026-12-08, mandatory Rust engine, PQ #5660 and #5975.
 Source: `rust/crates/pq-allocator-core-rs`, `prismaquant/allocator_core_rs.py` and
 `allocator_solver.solve_allocation` (`_dp_options`, `_solve_dp_rs`). The crate holds only the DP
 sweep, argmax and backtrack, with the `-1e30` sentinel arithmetic of the numpy reference. Python
 keeps `round`, `sum`, the int division, `_charged_bins` and the dict order, and hands the kernel
 integers and doubles. Set `PQ_ALLOCATOR_CORE_RS_LIB` (an absolute path to a regular file) and its
 `PQ_ALLOCATOR_CORE_RS_SHA256` to select Rust (`PQ_ALLOCATOR_CORE_ENGINE` is `auto`, `python` or
-`rust`). The default is Python. The configuration is checked on every call, in every mode, before
+`rust`; `rust` is the default and `auto` its old spelling). Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build or the published fleet build, and a missing engine refuses. The configuration is checked on every call, in every mode, before
 any input is read; the path must be normalized and absolute. The bridge opens the file one path
 component at a time with `O_NOFOLLOW` (`O_NONBLOCK` on the file), hashes the bytes once, and loads
 them from a sealed memfd under a lock. The bridge declines a gain whose type is not exactly `float`.
@@ -25874,7 +25867,9 @@ Lower-dimensional sweeps retain the zero comparison count of the original three-
 
 The default solver is Python. Select `--pact-backend rust` or pass `backend="rust"` to use
 `rust/crates/pact-solve-rs` (#5609). Set `PACT_SOLVE_RS_SHA256` to the trusted SHA-256 of the release binary.
-Set `PACT_SOLVE_RS` to its path, or install `pact-solve-rs` on `PATH`.
+Set `PACT_SOLVE_RS` to its path, or install `pact-solve-rs` on `PATH`. With neither variable set,
+`rust_engines.locate_engine` finds this checkout's build or the published fleet build (#5975), and the solver
+backend defaults to `rust`; replay still re-solves in Python as the independent proof.
 On Linux, the adapter copies the executable into a memfd and seals it against writes and size changes.
 It hashes the sealed bytes and executes that descriptor only when the digest matches.
 
@@ -28136,7 +28131,7 @@ and the 0.003% residual is the outer DP's charged-bin quantisation.
 that is the arm those ratios are measured against, and it stamps `__ablation__`
 into the group report so a run cannot be mistaken for a default one.
 
-As of: 2026-12-02, opt-in Rust fold, PQ #5644.
+As of: 2026-12-08, mandatory Rust fold, PQ #5644 and #5975. Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build or the published fleet build, and a missing engine refuses.
 Source: `rust/crates/pq-alloc-candidates-rs`, `prismaquant/alloc_candidates_rs.py` and
 `allocator_candidates._legacy_fused_frontier`. Set `PQ_ALLOC_CANDIDATES_RS` to
 the absolute path of a built binary of the crate, and
@@ -32731,7 +32726,7 @@ verifies at `fe89b79a…` with its card in place. Tests:
 `test_documenting_an_artifact_does_not_invalidate_its_own_card`,
 `test_a_card_stamped_while_the_readme_was_hashed_still_verifies`.
 
-**Optional native hashing engine (#5649).** `rust/crates/pq-shipcard-rs` is a
+**Native hashing engine (#5649; mandatory since #5975).** `rust/crates/pq-shipcard-rs` is a
 standalone Cargo crate (its own `[workspace]` and `Cargo.lock`) that computes
 three shipcard results: every requested `compute_model_sha` scope in one walk,
 so `accepted_model_shas()` reads each file once instead of three times (the

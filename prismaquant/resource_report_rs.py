@@ -30,6 +30,7 @@ import threading
 from typing import Any, Mapping
 
 from .digests import bytes_sha256hex
+from .rust_engines import locate_engine
 
 ENV = "PQ_RESOURCE_REPORT_RS"
 PIN_ENV = "PQ_RESOURCE_REPORT_RS_SHA256"
@@ -85,12 +86,9 @@ def _rr_verified_copy(fd: int, path: str, pin: str) -> int:
 
 
 def _rr_engine() -> int | None:
-    """The sealed memfd that holds the verified engine, ``None`` when no engine is configured."""
-    if ENV not in os.environ:
-        if PIN_ENV in os.environ:
-            raise _unusable(f"{PIN_ENV} is set but {ENV} names no binary")
-        return None
-    path, pin = os.environ[ENV], os.environ.get(PIN_ENV, "")
+    """The sealed memfd that holds the verified engine."""
+    path, pin = locate_engine("pq-resource-report-rs")
+    pin = pin or ""
     if not path.strip() or path != path.strip() or not os.path.isabs(path):
         raise _unusable(f"expected an absolute path, got {path!r}")
     if not re.fullmatch(r"[0-9a-f]{64}", pin):
