@@ -26977,7 +26977,10 @@ there is no intrinsic knee and ship bpp should come from a byte budget or measur
 → `validate_assignments_kl` per point (the consumed-position skip below provides the held-out
 bound; `--kl-scope full_sequence` since M26) → `select_validated_frontier` → optional
 `MSE_PROMOTION` rewrite → `production_recache` re-fits activation scales for the selected
-assignment.
+assignment. It keeps the calibrated scale of each packed expert and of each key the replay
+does not measure, such as every `mtp.*` Linear (`production_recache.py`
+`apply_activation_max_abs_to_cache`, #6079). It keeps no value that is not finite and
+positive, from the replay or from the cache.
 
 A rate-axis pick requires a byte-matched uniform arm before publication (#117).
 `select_validated_frontier` ranks measured allocator rows and admitted PACT v2 rows.
