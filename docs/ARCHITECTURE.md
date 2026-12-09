@@ -26145,8 +26145,9 @@ control arms and from each other held-out trial, and recording unmodified `ticks
 `class_count` row with k > 1 and no `q` (so a `samples_ab_ms` fit cannot price k > 1).
 Each Stage 2 fit arm must pin its `manifest` (copied under `routed_fit/manifest/`),
 whose digest equals the census `checkpoint_manifest_sha256` and, for a census naming
-a Stage 2 arm, that arm's manifest; its placement is not `alternating` and its
-`execution_order` digest equals the measurement's `execution_order_sha256` (#6014).
+a Stage 2 arm, that arm's manifest; its placement layout is `uniform` or `blocked`, a
+named `execution_order` digest is a SHA-256 (required when `blocked`), and it equals the
+measurement's `execution_order_sha256` (#6014).
 
 **PACT checkpoint catalog (#5869).** Run
 `python -m prismaquant.pact_campaign package SPEC OUT` after the Stage 3 reports.

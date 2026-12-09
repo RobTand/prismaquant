@@ -176,11 +176,19 @@ def _read_paired_ab_ms(source, base, *, phase, lane, op, scope, require_pinned_a
                 and meas.get("plan_inputs_sha256") == scope.profile_sha256
                 and meas.get("routing_sha256") == scope.routing_trace_sha256,
                 "routed fit trial does not match its rank census or Stage 2 plan")
+        # A fit arm is a uniform or blocked placement; its order digest, when named, is a real SHA-256.
         placement = census_doc.get("placement")
-        order = placement.get("execution_order", {}).get("sha256") if isinstance(placement, dict) else None
-        require(isinstance(placement, dict) and placement.get("layout") != "alternating"
-                and (placement.get("layout") == "uniform" or order) and meas.get("execution_order_sha256") == order
-                and (expected_manifests or {}).get(census_doc.get("arm"), manifest_sha) == manifest_sha,
+        layout = placement.get("layout") if isinstance(placement, dict) else None
+        order_doc = placement.get("execution_order") if layout else None
+        order = order_doc.get("sha256") if isinstance(order_doc, dict) else None
+        arm_name = census_doc.get("arm")
+        require(layout in ("uniform", "blocked")
+                and ("execution_order" not in placement or is_sha256hex(order))
+                and (layout == "uniform" or order is not None)
+                and ("execution_order_sha256" not in meas or order is not None)
+                and meas.get("execution_order_sha256") == order
+                and isinstance(arm_name, str) and arm_name
+                and (expected_manifests or {}).get(arm_name, manifest_sha) == manifest_sha,
                 "routed fit census execution order or Stage 2 arm manifest differs")
         ph = meas.get("phases", {}).get(phase)
         require(isinstance(ph, dict) and isinstance(ph.get("windows"), list) and ph["windows"]
@@ -354,7 +362,7 @@ def fit_routed_class_models(fit_spec, base, *, scope: ComminglingScope, ticks_pe
                 for t_pin, c_pin in refs:
                     audit_pins.append((fit_base, "trials", t_pin))
                     audit_pins.append((fit_base, "census", c_pin))
-                if "manifest" in source:
+                if source.get("manifest") is not None:
                     audit_pins.append((fit_base, "manifest", source["manifest"]))
 
         ref_pairs, ref_profiles, ref_refs = _read_paired_ab_ms(entry["reference"], fit_base, **read_kw)
