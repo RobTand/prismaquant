@@ -41,9 +41,11 @@ tables -- and never by vendoring a copy.
 """
 from __future__ import annotations
 
+import base64
 import copy
 import dataclasses
 import fnmatch
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -68,6 +70,73 @@ def _serve_fingerprint():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def test_five_fingerprint_sites_use_the_public_digest_owner(tmp_path, monkeypatch):
+    tool = _serve_fingerprint()
+    owner_loader = getattr(tool, "_digest_owner", None)
+    assert callable(owner_loader)
+    owner = owner_loader()
+    real = owner["bytes_sha256hex"]
+    seen = []
+
+    def record(raw):
+        seen.append(raw)
+        return real(raw)
+
+    monkeypatch.setitem(owner, "bytes_sha256hex", record)
+
+    def original(value, **options):
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), **options).encode("utf-8")
+
+    payload = {"z": "café\0雪", "a": 3}
+    canonical = original(payload, allow_nan=False)
+    assert tool._canonical_sha256(payload) == hashlib.sha256(canonical).hexdigest()
+    with pytest.raises(ValueError, match="Out of range float values"):
+        tool._canonical_sha256({"bad": float("nan")})
+    assert tool.fingerprint(payload) == hashlib.sha256(original(payload)).hexdigest()
+
+    with monkeypatch.context() as host:
+        host.setattr(Path, "read_text", lambda *_: " AABB\n")
+        host.setattr(tool, "_readlink", lambda _: "pid:[42]")
+        assert tool.host_identity()["machine_id_sha256"] == hashlib.sha256(b"aabb").hexdigest()
+
+    inventory = {
+        "schema": "prismaquant.cb_export_artifact_inventory.v1",
+        "scope": "all_regular_files_recursive",
+        "file_bytes": {"quant_config.json": 512},
+        "export_directory_bytes": 512,
+    }
+    quant = json.dumps({"provenance": {"artifact_inventory": inventory}}).encode()
+    path = tmp_path / "quant_config.json"
+    path.write_bytes(quant.ljust(512))
+    binding = tool.artifact_binding(tmp_path)
+    inventory_raw = original(inventory, allow_nan=False)
+    assert binding["artifact_inventory_sha256"] == hashlib.sha256(inventory_raw).hexdigest()
+
+    raw = json.dumps({"object": "list", "data": [
+        {"object": "model", "id": "test", "created": 1, "root": "/r", "owned_by": "café\0"}
+    ]}).encode("utf-8")
+    response = tool.models_endpoint_binding_from_bytes(
+        raw, request_url="http://x/v1", expected_served_model="test")
+    assert response["response_sha256"] == hashlib.sha256(raw).hexdigest()
+    identity = {key: response[key] for key in ("response_object", "model_count", "model")}
+    assert seen == [canonical, original(payload), b"aabb", inventory_raw, raw,
+                    original(identity, allow_nan=False)]
+
+    file_digest = hashlib.sha256(path.read_bytes())
+    assert tool._file_identity(path) == {"bytes": 512, "sha256": file_digest.hexdigest()}
+    with pytest.raises(FileNotFoundError):
+        tool._file_identity(tmp_path / "missing")
+    encoded = base64.urlsafe_b64encode(file_digest.digest()).rstrip(b"=").decode("ascii")
+    assert tool._decode_record_sha256("sha256=" + encoded, path="entry",
+                                      distribution_name="vllm") == file_digest.hexdigest()
+    with pytest.raises(ValueError, match="invalid sha256 for entry"):
+        tool._decode_record_sha256("sha256=YQ", path="entry", distribution_name="vllm")
+    assert len(seen) == 6
+    manifest = {"schema": "m", "n": 1.5, "t": "café\0", "serve_fingerprint": "x"}
+    assert tool.fingerprint(manifest) == hashlib.sha256(
+        original(tool.fingerprint_payload(manifest), default=str)).hexdigest()
 
 
 def _packaged_contract() -> dict:
@@ -601,11 +670,20 @@ def test_stock_override_libraries_are_transcribed_and_fingerprinted(tmp_path, mo
     maps.parent.mkdir()
     maps.write_text(
         "7f00-7f01 r-xp 00000000 00:00 1 /tmp/my cache/tessera_multi_term_nvfp4.so (deleted)\n"
-        "7f02-7f03 r-xp 00000000 00:00 2 /tmp/tessera_mla_prefill_0123.so (deleted)\n",
+        "7f02-7f03 r-xp 00000000 00:00 2 /tmp/tessera_mla_prefill_0123.so (deleted)\n"
+        "7f04-7f05 r-xp 00000000 00:01 3 /memfd:tessera-wire-rs.so (deleted)\n",
         encoding="utf-8")
     monkeypatch.setattr(module, "Path", lambda p: Path(str(p).replace("/proc", str(tmp_path))))
     found, _, _ = module.residency_scan(["999"])
-    assert found == ["tessera_mla_prefill_0123.so", "tessera_multi_term_nvfp4.so"]
+    assert found == ["memfd:tessera-wire-rs.so", "tessera_mla_prefill_0123.so", "tessera_multi_term_nvfp4.so"]
+    # Contract v84 native_libraries (tessera-wire-rs.so) transcribed into pin and fingerprint.
+    pub_libs = [
+        {k: lib[k] for k in ("name", "filename_glob", "match", "when_unavailable")}
+        for lib in raw_contract.get("native_libraries", ())
+    ]
+    assert pin.native_library_rows() == pub_libs and list(module.TESSERA_NATIVE_LIBRARIES) == pub_libs
+    assert [lib["name"] for lib in pub_libs] == ["tessera-wire-rs.so"]
+    assert module.matches_tracked_extension("/memfd:tessera-wire-rs.so") is True
     # Standalone loader refuses absent, empty, duplicate, or overlapping override tables.
     base = json.loads(tessera_serving_runtime_pin_path().read_text(encoding="utf-8"))
     overlap_row = {
@@ -715,6 +793,19 @@ def test_stock_override_libraries_are_transcribed_and_fingerprinted(tmp_path, mo
         mutator(bad_raw)
         with pytest.raises(trc.TesseraContractError):
             trc._parse(bad_raw, commit="test", sha="test", path=str(trc.contract_path()))
+    stripped_libs = {**base, "serving_native_libraries": []}
+    with pytest.raises(TesseraServingRuntimePinError, match="tessera-wire-rs.so"):
+        trc.require_pin_native_extensions_match_contract(
+            contract, pin=parse_tessera_serving_runtime_pin(stripped_libs, where="stripped_libs"))
+    for bad_lib_pin in (
+        {k: v for k, v in base.items() if k != "serving_native_libraries"},
+        {**base, "serving_native_libraries": []},
+        {**base, "serving_native_libraries": base["serving_native_libraries"] * 2},
+    ):
+        p_lib = tmp_path / "bad_lib_pin.json"
+        p_lib.write_text(json.dumps(bad_lib_pin), encoding="utf-8")
+        with pytest.raises(ValueError):
+            module._load_tessera_native_libraries_from_pin(p_lib)
     for bad_contract in (
         dataclasses.replace(
             contract,
@@ -750,3 +841,23 @@ def test_stock_override_libraries_are_transcribed_and_fingerprinted(tmp_path, mo
     ):
         with pytest.raises(TesseraServingRuntimePinError):
             trc.require_pin_native_extensions_match_contract(bad_contract, pin=pin)
+
+
+def test_manifest_records_each_pinned_native_library_with_its_unavailable_meaning():
+    """#6050: the manifest says, per pinned library, whether it was found and what its absence means."""
+    module = _serve_fingerprint()
+    pinned = load_tessera_serving_runtime_pin().native_library_rows()
+    assert [row["name"] for row in pinned] == ["tessera-wire-rs.so"]
+
+    def rows(resident):
+        return [{**row, "resident": resident} for row in pinned]
+
+    manifest = module.self_manifest()
+    assert manifest["native_library_status"] == module.native_library_status(manifest["resident_extensions"])
+    assert module.native_library_status(["memfd:tessera-wire-rs.so"]) == rows(True)
+    assert module.native_library_status(["tessera_multi_term_nvfp4.so"]) == rows(False)
+    assert module.native_library_status(None) == rows(False)
+    assert pinned[0]["when_unavailable"] == {"status": "substituted", "decoder": "python_reference"}
+    # A projection of resident_extensions: it never moves the stack fingerprint.
+    flipped = {**manifest, "native_library_status": rows(True)}
+    assert module.fingerprint(flipped) == module.fingerprint(manifest)

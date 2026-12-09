@@ -1,14 +1,9 @@
 """ctypes bridge to the ``pq-io-rs`` cdylib (standard library and ``digests`` only).
 
-The library loads by default. :data:`PINS` names, per machine architecture,
-the published library and the SHA-256 of its bytes; ``PQ_IO_RS`` and
-``PQ_IO_RS_SHA256`` name another build instead. :func:`library` is ``None``,
-and every caller runs its Python reference, only where the pinned file does
-not exist (a host without the shared mount, such as the cloud CI gate, until
-the Bazel build provides the library). A pinned file that is not the pinned
-bytes, and an environment configuration that is set but wrong, raise on every
-call and never fall back: a silent fallback would leave no way to say which
-engine moved the bytes. The bytes that were hashed are the bytes that run, copied into a sealed
+:func:`prismaquant.rust_engines.locate_engine` finds the library and the SHA-256 of its
+bytes. A file that is not the pinned bytes, and a configuration that is set
+but wrong, raise on every call and never fall back: a silent fallback would
+leave no way to say which engine moved the bytes. The bytes that were hashed are the bytes that run, copied into a sealed
 memfd and loaded from that descriptor, which stays open for the process.
 
 The library takes descriptors the caller opened and fenced, and caller
@@ -32,13 +27,13 @@ from __future__ import annotations
 from collections import Counter
 from itertools import count
 import ctypes
-import errno
 import fcntl
 import os
 import stat
 import threading
 
 from .digests import bytes_sha256hex, is_sha256hex
+from .rust_engines import locate_engine
 
 LIB_ENV, SHA_ENV = "PQ_IO_RS", "PQ_IO_RS_SHA256"
 ABI_VERSION = 1
@@ -59,14 +54,6 @@ _SIGNATURES = {
     "ring_wait": [_P, _U64],
     "ring_counters": [_P, _P],
     "ring_close": [_P],
-}
-#: ``os.uname().machine`` -> (library path, SHA-256 of its bytes), built and published by
-#: ``rust/crates/pq-io-rs/flux-check.sh``.
-PINS = {
-    "x86_64": ("/mnt/shared/rust-bins/x86_64/pq-io-rs-5490b42a9ae0/libpq_io_rs.so",
-               "5490b42a9ae06c271b5e8f99ce834922d79b67865d25e966ad80faa0c0b55d1b"),
-    "aarch64": ("/mnt/shared/rust-bins/aarch64/pq-io-rs-613dce78508b/libpq_io_rs.so",
-                "613dce78508b4fd9590161d46e74fdc50742e4fb9231b9dd27632574a783e40f"),
 }
 _cache: dict = {}
 _lock = threading.Lock()
@@ -97,12 +84,8 @@ def _memfd() -> int:
     return fd
 
 
-def _io_rs_load(path: str, pin: str, absent_ok: bool) -> ctypes.CDLL | None:
-    """Open ``path`` refusing every symlink, hold its bytes to ``pin``, and load them sealed.
-
-    ``None`` only with ``absent_ok`` and a clean ``ENOENT`` on the no-follow
-    walk; a symlink, a permission error or any other failure raises.
-    """
+def _io_rs_load(path: str, pin: str) -> ctypes.CDLL:
+    """Open ``path`` refusing every symlink, hold its bytes to ``pin``, and load them sealed."""
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
     at = os.open("/", flags | os.O_DIRECTORY)
     try:
@@ -112,8 +95,6 @@ def _io_rs_load(path: str, pin: str, absent_ok: bool) -> ctypes.CDLL | None:
             os.close(parent)
         fd = os.open(leaf, flags | os.O_NONBLOCK, dir_fd=at)
     except OSError as exc:
-        if absent_ok and exc.errno == errno.ENOENT:
-            return None
         raise IoRsError(f"cannot open {LIB_ENV} {path!r}: {exc}") from exc
     finally:
         os.close(at)
@@ -142,25 +123,18 @@ def _io_rs_load(path: str, pin: str, absent_ok: bool) -> ctypes.CDLL | None:
     return lib  # the memfd stays open: the loader caches its name
 
 
-def library() -> ctypes.CDLL | None:
-    """The verified library, or ``None`` where neither the environment nor :data:`PINS` names one."""
-    path, pin = os.environ.get(LIB_ENV), os.environ.get(SHA_ENV)
-    absent_ok = path is None and pin is None
-    if absent_ok:
-        if (pinned := PINS.get(os.uname().machine)) is None:
-            return None
-        path, pin = pinned
-    if path is None:
-        raise IoRsError(f"{SHA_ENV} is set without {LIB_ENV}")
+def library() -> ctypes.CDLL:
+    """The verified library that :func:`prismaquant.rust_engines.locate_engine` finds."""
+    path, pin = locate_engine("pq-io-rs")
     if not is_sha256hex(pin):
         raise IoRsError(f"{LIB_ENV} requires its lowercase SHA-256 in {SHA_ENV}")
     if not path.startswith("/") or path.startswith("//") or os.path.normpath(path) != path:
         raise IoRsError(f"{LIB_ENV} must be a normalized absolute path, not {path!r}")
-    key = (path, pin, absent_ok)
+    key = (path, pin)
     with _lock:
         if key not in _cache:
             try:
-                _cache[key] = _io_rs_load(path, pin, absent_ok)
+                _cache[key] = _io_rs_load(path, pin)
             except IoRsError as exc:
                 _cache[key] = exc
         lib = _cache[key]

@@ -16,7 +16,7 @@ from .tessera_runtime_contract import evidence_admitted_cells, qualified_image
 
 
 # Residency mapping and GPU/serving stages require a Spark (#5489); CPU-only solve and export-arm run on x86_64 too.
-SPARK_STAGES = {"replay", "capture-routes", "capture-hessians", "stage1", "wire-shard", "stage2", "stage4"}
+SPARK_STAGES = {"replay", "capture-routes", "capture-hessians", "capture-mtp-hessians", "stage1", "wire-shard", "wire-mtp", "stage2", "stage4"}
 SPARK_PLACEMENT = dict(placement="aarch64", flux_submit_args=["--requires=aarch64"],
                        allowed_hosts=["sparky", "sparklina"],
                        placement_reason="PrismaQuant #5489: the solver and residency mapping require a Spark.")
@@ -73,16 +73,20 @@ def campaign_json(raw):
 def campaign_solve_json(raw, *, stage="solve"):
     """Retain decimal tokens only in the balanced policy of each solve case."""
     doc = campaign_json(raw)
+    require(isinstance(doc, dict), "campaign spec must be a JSON object")
     if stage == "jobs" and doc["stage"] != "solve":
         return doc
     section = {"jobs": "measurement", "replay": "solve", "solved": "inputs", "solve": None}[stage]
 
     def cases(document):
-        return (document[section] if section else document).get("cases", {})
+        container = document[section] if section else document
+        require(isinstance(container, dict) and isinstance(container.get("cases", {}), dict),
+                f"{section or 'solve spec'} must be an object whose cases are an object")
+        return container.get("cases", {})
 
     rows = cases(doc)
     fields = [(name, key) for name, case in rows.items()
-              if isinstance(policy := case.get("balanced_selection"), dict)
+              if isinstance(case, dict) and isinstance(policy := case.get("balanced_selection"), dict)
               for key, value in policy.items() if isinstance(value, float)]
     if fields:
         exact = cases(exact_receipt_json(raw))
@@ -178,6 +182,33 @@ def captured_trace(plan, spec, base):
     return trace
 
 
+#: New campaigns run grouped expert blocks, eight sequences per layer call (GB10 f6zXcxRvgRm: 4.06x the eager
+#: loop on a Qwen4 MoE block, closer to FP32). A plan pinned before this field existed ran eager, one at a time.
+NEW_CAMPAIGN_EXPERTS = dict(implementation="prismaquant_grouped", sequence_batch=8)
+PINNED_PLAN_EXPERTS = dict(implementation="eager", sequence_batch=1)
+
+
+def campaign_experts(plan):
+    """The campaign's (expert backend, sequences per forward). Routes, Hessians and Stage 1 all use them,
+    because each backend and each batch rounds differently."""
+    experts = plan.get("experts", PINNED_PLAN_EXPERTS)
+    require(experts.keys() == PINNED_PLAN_EXPERTS.keys()
+            and experts["implementation"] in ("eager", "prismaquant_grouped")
+            and type(experts["sequence_batch"]) is int and experts["sequence_batch"] >= 1
+            and (experts["implementation"] == "prismaquant_grouped" or experts["sequence_batch"] == 1),
+            f"invalid campaign experts {experts}: a batch above one needs grouped expert taps")
+    return experts["implementation"], experts["sequence_batch"]
+
+
+#: A fit Hessian captured before its expert backend was bound ran eager, one sequence per forward.
+LEGACY_HESSIAN_EXPERTS = dict(experts_implementation="eager", sequence_batch=1)
+
+
+def hessian_experts(plan):
+    """The expert backend and sequence batch a plan's fit Hessians are captured with: both change the rounding."""
+    return dict(zip(LEGACY_HESSIAN_EXPERTS, campaign_experts(plan)))
+
+
 def campaign_fit_draw(plan, spec, base):
     """Bind both the token population and its window boundaries to the producing checkpoint."""
     import torch
@@ -196,12 +227,21 @@ def campaign_fit_draw(plan, spec, base):
     bindings = dict(seqlen=fit.shape[1], fit_shape=list(fit.shape), fit_ids_file_sha256=spec["fit_ids"]["sha256"],
                     source_files_sha256=spec["source_files"]["sha256"], config_sha256=plan["config_sha256"],
                     index_sha256=plan["index_sha256"])
+    if (experts := hessian_experts(plan)) != LEGACY_HESSIAN_EXPERTS:  # a pinned eager B1 identity stays unchanged
+        bindings.update(experts)
     if plan["stacks"]:
         bindings.update(route_capture_sha256=spec["route_capture"]["sha256"],
                         routing_traces_sha256=spec["routing_traces"]["sha256"])
-    require(all(k not in calibration or calibration[k] == v for k, v in bindings.items()),
+    require(all(k not in calibration or calibration[k] == v for k, v in (experts | bindings).items()),
             "Hessian calibration conflicts with campaign bindings")
     return fit, calibration | bindings
+
+
+def require_fit_calibration(plan, provenance, calibration):
+    """A fit Hessian serves a plan only if it was captured on its calibration, expert backend and batch."""
+    provenance = LEGACY_HESSIAN_EXPERTS | provenance
+    require(all(k in provenance and provenance[k] == v for k, v in (calibration | hessian_experts(plan)).items()),
+            "wire capture and native calibration differ")
 
 
 def require_hessian_source(plan, expected, actual):
@@ -317,12 +357,16 @@ def normalize_stage2_native_extensions(observed, runtime):
     one bit-identical immutable runtime record filename -> sorted unique list[str] across all
     ranks, failing closed whenever runtime identity is not fully pinned.
     """
+    bank_sha = runtime.get("built_extensions_sha256")
+    if bank_sha is not None:
+        require(isinstance(bank_sha, str) and bool(_HEX64.fullmatch(bank_sha)), "invalid built_extensions_sha256")
     multi = any(len(digests) > 1 for by_file in observed.values() for digests in by_file.values())
     if not multi:
         return {
             rank: {filename: next(iter(digests)) for filename, digests in sorted(by_file.items())}
             for rank, by_file in sorted(observed.items())
         }
+    require(bank_sha is None, "built extension bank must produce one exact digest per extension")
     require(immutable_serving_runtime(runtime), "different mapped kernel build")
     return {
         rank: {filename: sorted(digests) for filename, digests in sorted(by_file.items())}
@@ -330,7 +374,7 @@ def normalize_stage2_native_extensions(observed, runtime):
     }
 
 
-def verify_served_native_extensions(loaded_by_rank, binaries, runtime, scope, *, contract):
+def verify_served_native_extensions(loaded_by_rank, binaries, runtime, scope, *, contract, expected_bank_sha256=None):
     """Verify Stage 4 loaded native extensions against Stage 2's recorded protocol (#5973)."""
     require(
         isinstance(binaries, dict) and set(binaries) == {str(r) for r in range(len(loaded_by_rank))},
@@ -341,6 +385,13 @@ def verify_served_native_extensions(loaded_by_rank, binaries, runtime, scope, *,
         "served kernel differs from Stage 2",
     )
     values = [val for by_file in binaries.values() for val in by_file.values()]
+    if expected_bank_sha256 is not None:
+        require(isinstance(expected_bank_sha256, str) and bool(_HEX64.fullmatch(expected_bank_sha256)),
+                "invalid Stage 2 built_extensions_sha256")
+        require(runtime.get("built_extensions_sha256") == expected_bank_sha256,
+                "served built extension bank differs from Stage 2")
+        require(all(isinstance(val, str) for val in values),
+                "built extension bank requires single-digest extension bindings")
     if all(isinstance(val, str) for val in values):
         for rank, loaded in enumerate(loaded_by_rank):
             expected = validate_native_extensions(binaries[str(rank)], "Stage 2 native extensions")
@@ -384,7 +435,10 @@ def measured_environment(plan, spec, lane, *, capture_only=False, launcher=True)
         expected = plan["environment"][key]
         require(expected.get("image") in (None, pins[key]["image"])
                 and re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", pins[key]["image"] or "")
-                and expected.get("packages", {}) == pins[key].get("packages", {}), f"unbound {key} environment")
+                and expected.get("packages", {}) == pins[key].get("packages", {})
+                and (expected.get("built_extensions") is None
+                     or expected["built_extensions"] == pins[key].get("built_extensions")),
+                f"unbound {key} environment")
     active = pins[lane]
     require(spec["image"] == active["image"]
             and (not launcher or spec["image"].endswith("@" + os.environ.get("PACT_IMAGE_DIGEST", ""))),
@@ -410,7 +464,8 @@ def cell_attests_launch(table, scope, op, pair, platform, m, image, *, rung=None
         rung, = set(op.reference_rungs)
     context = ServingContext(platform=platform, structure=op.structure, residency=scope.tessera_serve_mode,
                              runtime_image=image, execution_mode=scope.execution_mode,
-                             activation_contract=op.activation_contract)
+                             activation_contract=op.activation_contract,
+                             graph_mode=getattr(scope, "graph_mode", "none"))
     symbol, decoder = pair
     # The modular MoE census appends one backend suffix to the published symbol.
     base, _, suffix = symbol.partition(":")

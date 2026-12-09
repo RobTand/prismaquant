@@ -1,5 +1,6 @@
 """The serving pin supplies TP facts independently of the optional dev pin."""
 import json
+from dataclasses import replace
 from functools import cache
 
 import pytest
@@ -295,3 +296,38 @@ def test_native_verdict_keeps_mutable_predicates_owned(pinned_payload, monkeypat
     fresh = captured.native_rung_verdict(f"{E2M1}_R896", serving_context=context)
     assert fresh.admitted
     assert all(cell.predicates[-1][2] == [1024] for cell in fresh.cells)
+
+
+def test_attested_menu_prefilter_matches_exhaustive_route_admission(pinned_payload):
+    """Cell-derived candidate rungs in ``MENU_ATTESTED`` match exhaustive rung evaluation."""
+    context = _dense_e2m1_context(pinned_payload)
+    snapshot = runtime.installed_runtime_snapshot()
+    specs = menu.menu_families()
+    for step in (1, 16, 128):
+        observed = menu.expand_tessera_menu(
+            SHAPE, mode=menu.MENU_ATTESTED, families=specs,
+            step_q256=step, serving_context=context)
+        expected_names = []
+        for spec in specs:
+            lo, hi = spec.mathematical_q256_bounds
+            for rung in range(lo, hi + 1, step):
+                name = spec.format_name(rung)
+                admission = menu._route_admission(name, snapshot, serving_context=context)
+                if not admission.admits(menu.MENU_ATTESTED):
+                    continue
+                legal, _ = menu.tessera_tp_legal(
+                    spec, rung, SHAPE, tp_degree=1, parallel_kind=menu.PARALLEL_NONE,
+                    require_attested_world=True, structure=context.structure)
+                if not legal:
+                    continue
+                if admission.act_bits is not None and rung > int(admission.act_bits) * 256:
+                    continue
+                expected_names.append(name)
+        assert {r.format_name for r in observed} == set(expected_names)
+    # Activation mismatch still raises on the prefiltered path.
+    conflicting = replace(context, activation_contract="dynamic_fp8_e4m3_per_tensor")
+    with pytest.raises(menu.TesseraMenuError, match="conflicts with the serving context"):
+        menu.expand_tessera_menu(
+            SHAPE, mode=menu.MENU_ATTESTED,
+            families=[menu.get_tessera_family(E2M1)],
+            serving_context=conflicting)

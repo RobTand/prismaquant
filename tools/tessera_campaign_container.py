@@ -35,6 +35,11 @@ container_memory_budget_gb = _spec_contract["container_memory_budget_gb"]
 validate_container = _spec_contract["validate_container"]
 PACT_KERNEL_CACHE_TARGET = _spec_contract["PACT_KERNEL_CACHE_TARGET"]
 PACT_KERNEL_CACHE_ENV = _spec_contract["PACT_KERNEL_CACHE_ENV"]
+TESSERA_LOAD_BUILT_TARGET = _spec_contract["TESSERA_LOAD_BUILT_TARGET"]
+TESSERA_LOAD_BUILT_ENV = _spec_contract["TESSERA_LOAD_BUILT_ENV"]
+TESSERA_BUILT_SHA256_ENV = _spec_contract["TESSERA_BUILT_SHA256_ENV"]
+NATIVE_LIBRARY_RECORD_ENV = _spec_contract["NATIVE_LIBRARY_RECORD_ENV"]
+NATIVE_LIBRARY_RECORD_SUBDIR = _spec_contract["NATIVE_LIBRARY_RECORD_SUBDIR"]
 
 from tools.tessera_campaign_namespace import (
     establish_namespace_temporaries, namespace_adapter_request,
@@ -692,6 +697,8 @@ def _prepare_pact_kernel_cache(spec: dict, command: list[str]) -> Path | None:
         os.chmod(root, 0o700)
         for _key, subdir in PACT_KERNEL_CACHE_ENV:
             (root / subdir).mkdir(parents=True, exist_ok=True)
+        if spec.get("tessera_built") is not None:
+            (root / NATIVE_LIBRARY_RECORD_SUBDIR).mkdir(parents=True, exist_ok=True)
     except BaseException:
         shutil.rmtree(root, ignore_errors=True)
         raise
@@ -703,6 +710,60 @@ def _container_never_created(create_started: bool, record: dict, cidfile: Path) 
         return True
     rc = record.get("creation_returncode")
     return type(rc) is int and rc > 0 and record.get("cid") is None and not cidfile.exists()
+
+
+def _chmod_tree_writable(root: Path) -> None:
+    if root.exists():
+        os.chmod(root, 0o700)
+        for cur, dirs, files in os.walk(root):
+            cur_p = Path(cur)
+            os.chmod(cur_p, 0o700)
+            for name in dirs:
+                os.chmod(cur_p / name, 0o700)
+            for name in files:
+                os.chmod(cur_p / name, 0o600)
+
+
+def _prepare_pact_built_bank(spec: dict, command: list[str], cwd: str) -> Path | None:
+    """Copy and single-read verify a pinned TESSERA_LOAD_BUILT bank into a private sibling directory (#5973)."""
+    stage = _spec_contract["pact_container_stage"](spec, command)
+    built = spec.get("tessera_built")
+    if not stage or built is None:
+        return None
+    if not isinstance(built, dict) or set(built) != {"path", "build_json_sha256"}:
+        raise RuntimeError("tessera_built must declare path and build_json_sha256 only")
+    expected = _spec_contract["pinned_tessera_mount"](Path(cwd), stage)
+    pin = json.loads((Path(cwd) / "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json").read_bytes())
+    expectations = _spec_contract["_contract_built_expectations"](Path(expected["source"]), spec["container"]["image"], pin)
+    required_names = _spec_contract["_pinned_built_extension_names"](Path(cwd))
+    parent = _select_pact_local_cache_parent()
+    root = Path(tempfile.mkdtemp(prefix="pq-pact-built-", dir=parent))
+    try:
+        os.chmod(root, 0o700)
+        _spec_contract["stage_verified_built_extensions"](
+            stage, built["path"], built["build_json_sha256"], root,
+            required_names=required_names, **expectations,
+        )
+    except BaseException:
+        _chmod_tree_writable(root)
+        shutil.rmtree(root, ignore_errors=True)
+        raise
+    return root
+
+
+def _cleanup_pact_built_bank(built_dir: Path | None, record: dict) -> None:
+    if built_dir is None:
+        return
+    if not record.get("removed", False):
+        record["cleanup_errors"].append(
+            f"pact-built-bank: retained {built_dir} because container removal was not confirmed"
+        )
+        return
+    try:
+        _chmod_tree_writable(built_dir)
+        shutil.rmtree(built_dir)
+    except OSError as exc:
+        record["cleanup_errors"].append(f"pact-built-bank: {exc}")
 
 
 def _cleanup_pact_kernel_cache(cache_dir: Path | None, record: dict) -> None:
@@ -721,7 +782,8 @@ def _cleanup_pact_kernel_cache(cache_dir: Path | None, record: dict) -> None:
 
 def podman_command(spec: dict, command: list[str], *, cwd: str, image_id: str,
                    admission: dict, cidfile, content_sha256=None, environ=None,
-                   bounded=False, checkout_commit=None, pact_kernel_cache_dir=None) -> list[str]:
+                   bounded=False, checkout_commit=None, pact_kernel_cache_dir=None,
+                   pact_built_bank_dir=None) -> list[str]:
     validate_container(spec, bounded=bounded)
     environ = environ if environ is not None else {}
     attached, device = gpu_attachment(admission, environ)
@@ -754,12 +816,33 @@ def podman_command(spec: dict, command: list[str], *, cwd: str, image_id: str,
     mounts = [*spec["container"].get("mounts", []), *staged_mounts]
     pact_cache_env = {}
     if stage:
-        _spec_contract["validate_pact_mounts"](spec, stage, mounts, Path(cwd))
+        staged_bank = None
+        if spec.get("tessera_built") is not None:
+            if pact_kernel_cache_dir is None:
+                raise RuntimeError(
+                    f"{TESSERA_LOAD_BUILT_ENV} requires a writable PACT kernel cache for {NATIVE_LIBRARY_RECORD_ENV}"
+                )
+            if pact_built_bank_dir is None:
+                raise RuntimeError(f"{TESSERA_LOAD_BUILT_ENV} requires a private staged read-only bank snapshot")
+            staged_bank = Path(pact_built_bank_dir).resolve(strict=True)
+        _spec_contract["validate_pact_mounts"](spec, stage, mounts, Path(cwd), staged_built_dir=staged_bank)
+        if staged_bank is not None:
+            cache_resolved = Path(pact_kernel_cache_dir).resolve()
+            if (_spec_contract["mount_paths_overlap"](cache_resolved, Path(spec["tessera_built"]["path"]).resolve())
+                    or _spec_contract["mount_paths_overlap"](cache_resolved, staged_bank)):
+                raise RuntimeError(f"{NATIVE_LIBRARY_RECORD_ENV} must lie outside the built extension bank")
+            mounts = [
+                (dict(m, source=str(staged_bank), readonly=True) if m["target"] == str(TESSERA_LOAD_BUILT_TARGET) else m)
+                for m in mounts
+            ]
         if pact_kernel_cache_dir is not None:
             mounts = [*mounts, dict(source=str(pact_kernel_cache_dir),
                                     target=str(PACT_KERNEL_CACHE_TARGET), readonly=False)]
             pact_cache_env = {key: str(PACT_KERNEL_CACHE_TARGET / subdir)
                               for key, subdir in PACT_KERNEL_CACHE_ENV}
+            if spec.get("tessera_built") is not None:
+                pact_cache_env[NATIVE_LIBRARY_RECORD_ENV] = str(PACT_KERNEL_CACHE_TARGET / NATIVE_LIBRARY_RECORD_SUBDIR)
+                pact_cache_env[TESSERA_BUILT_SHA256_ENV] = spec["tessera_built"]["build_json_sha256"]
             if stage == "stage1":
                 pact_cache_env.update(TMPDIR=str(PACT_KERNEL_CACHE_TARGET), PYTHONDONTWRITEBYTECODE="1")
                 command = [command[0], "-B", *command[1:]]
@@ -854,16 +937,21 @@ def run_owned_container(spec: dict, command: list[str], *, cwd: str, image_id: s
     handlers = {sig: signal.signal(sig, interrupt) for sig in (signal.SIGTERM, signal.SIGINT)}
     attached = None
     pact_cache_dir = None
+    pact_built_dir = None
     create_started = False
     code = EXIT_CREATE_FAILED
     try:
         pact_cache_dir = _prepare_pact_kernel_cache(spec, command)
         if pact_cache_dir is not None:
             record["pact_kernel_cache_dir"] = str(pact_cache_dir)
+        pact_built_dir = _prepare_pact_built_bank(spec, command, cwd)
+        if pact_built_dir is not None:
+            record["pact_built_bank_dir"] = str(pact_built_dir)
         argv = podman_command(spec, command, cwd=cwd, image_id=image_id, admission=admission,
                               cidfile=cidfile, content_sha256=content_sha256, environ=environ,
                               bounded=bounded, checkout_commit=checkout_commit,
-                              pact_kernel_cache_dir=pact_cache_dir)
+                              pact_kernel_cache_dir=pact_cache_dir,
+                              pact_built_bank_dir=pact_built_dir)
         create_started = True
         made = subprocess.run(argv, capture_output=True, text=True, timeout=120)
         record["creation_returncode"] = made.returncode
@@ -916,6 +1004,7 @@ def run_owned_container(spec: dict, command: list[str], *, cwd: str, image_id: s
             record["cleanup_errors"].append(str(exc))
         finally:
             _cleanup_pact_kernel_cache(pact_cache_dir, record)
+            _cleanup_pact_built_bank(pact_built_dir, record)
             _save_record(path, record)
             from prismaquant.digests import bytes_sha256hex
             digest = bytes_sha256hex(path.read_bytes())

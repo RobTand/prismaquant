@@ -38,6 +38,7 @@ from .tessera_serving_pin_core import (
     TESSERA_SERVING_RUNTIME_REPOSITORY,
     TESSERA_SERVING_RUNTIME_VERSION_PENDING,
     TesseraServingNativeExtension,
+    TesseraServingNativeLibrary,
     TesseraServingOverrideLibrary,
     TesseraServingRuntimePin,
     TesseraServingRuntimePinError,
@@ -45,6 +46,8 @@ from .tessera_serving_pin_core import (
     _FULL_COMMIT_RE,
     _MEMBERS_BY_SCHEMA,
     _NATIVE_EXTENSION_MEMBERS,
+    _NATIVE_LIBRARY_MEMBERS,
+    _NATIVE_LIBRARY_NAME_RE,
     _OPTIONAL_MEMBERS,
     _OVERRIDE_LIBRARY_MEMBERS,
     _REQUIRED_MEMBERS,
@@ -95,8 +98,13 @@ def require_pinned_tessera_runtime(
     )
 
 
+_DEFAULT_LOAD_PIN = load_tessera_serving_runtime_pin
+
+
 def pinned_serving_source_sha256() -> str | None:
     """The serving code digest the tracked pin names, or ``None`` (#1561)."""
+    if load_tessera_serving_runtime_pin is _DEFAULT_LOAD_PIN:
+        return _load_tracked_pin().serving_source_sha256
     return load_tessera_serving_runtime_pin().serving_source_sha256
 
 

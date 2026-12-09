@@ -59,7 +59,7 @@ def kl_dispatch_counts(ranks, head, token_count, scope, launches, *, image, tabl
                 else:
                     require(record["platform"] in {launches[operator, p][-1] for p in scope.phases},
                             "KL head runtime differs from Stage 2")
-                    require(scope.execution_mode == "eager" and cell_attests_launch(
+                    require(scope.execution_mode in ("eager", "compiled") and cell_attests_launch(
                         table, scope, op, (record["symbol"], record["decoder"]), record["platform"], m, image),
                             "unqualified KL head launch")
     return native, fallback
@@ -277,7 +277,8 @@ def campaign_export_metadata(scope, *, image, platform, modules, assignment, man
     from .tessera_serving_scope import ServingTarget, scope_provenance
 
     require(scope.tessera_serve_mode == "resident", "export metadata requires a resident Stage 2 scope")
-    target = ServingTarget(platform, image, scope.execution_mode, scope.tessera_serve_mode)
+    target = ServingTarget(platform, image, scope.execution_mode, scope.tessera_serve_mode,
+                           graph_mode=getattr(scope, "graph_mode", "none"))
     contexts = {unit: target.context(manifest_structure(info))
                 for info in modules.values() for unit in info["member_order"] if unit in assignment}
     return {"tessera_serving_scope": scope_provenance(target, contexts, tp_degree=scope.tensor_parallel),
@@ -288,7 +289,10 @@ def matches_serving_scope(runtime, scope):
     return (runtime["contract_sha256"] == scope.contract_sha256 and runtime["tp"] == scope.tensor_parallel
             and runtime["image_digest"] == scope.runtime_image_digest and runtime["tessera_commit"] == scope.tessera_commit
             and runtime.get("serving_source_sha256") == scope.serving_source_sha256
-            and runtime["execution_mode"] == scope.execution_mode and runtime["decode_once"] == scope.tessera_e4m3_decode_once)
+            and runtime["execution_mode"] == scope.execution_mode
+            and runtime.get("graph_mode", "none") == scope.graph_mode
+            and bool(runtime.get("forward_compiled", False)) == scope.forward_compiled
+            and runtime["decode_once"] == scope.tessera_e4m3_decode_once)
 
 
 def served_arm(spec, base, output, plan, modules, assignment, runtime, call, forward, labels, manifest_ref, scope, scales,
@@ -313,6 +317,12 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     gate = spec["gate_ids"]["sha256"]
     receipt_pin = spec["receipt"]
     stage2 = read_pin(base, receipt_pin)
+    receipt_dir = pin(base, receipt_pin).path.parent
+    protocol_ref = stage2["evidence"]["protocol"]
+    require(protocol_ref["sha256"] == scope.protocol_sha256, "different Stage 2 protocol")
+    protocol = read_pin(receipt_dir, protocol_ref)
+    require(runtime.get("built_extensions_sha256") == protocol.get("built_extensions_sha256"),
+            "served built extension bank differs from Stage 2")
     if teacher:
         model = plan.get("model")
         require(isinstance(model, str) and model, "invalid teacher model")
@@ -337,10 +347,6 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     windows, losses, kl = [], [], []
     native = fallback = 0
     if not teacher:
-        receipt_dir = pin(base, receipt_pin).path.parent
-        protocol_ref = stage2["evidence"]["protocol"]
-        require(protocol_ref["sha256"] == scope.protocol_sha256, "different Stage 2 protocol")
-        protocol = read_pin(receipt_dir, protocol_ref)
         phases = tuple(scope.phases)
         if spec["kind"] == "pact":
             frontier = read_pin(base,spec["frontier"])
@@ -363,6 +369,16 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
                                            launches, forward, head=head_name)
         native = sum(len(ops) for phase in coverage.values() for ops in phase["ranks"])
         head_dispatches = []
+    graph_replay_ms = None
+    if scope.graph_mode == "full_replay":
+        graph_rows, _ = forward([ids[0][:1]], mode="graph_whole", routes={})
+        require(len(graph_rows) == scope.tensor_parallel
+                and all(type(row.get("rank")) is int and row["rank"] == r
+                        and type(row.get("graph_replays")) is int and row["graph_replays"] == 1
+                        and type(row.get("whole")) in (int, float) and isfinite(row["whole"]) and row["whole"] > 0
+                        for r, row in enumerate(graph_rows)),
+                "Stage 4 full_replay arm did not replay a FULL CUDA graph")
+        graph_replay_ms = max(row["whole"] for row in graph_rows)
     for i,tokens in enumerate(ids):
         rows,generations = forward([tokens], mode="logits", routes={})
         if not teacher:
@@ -415,6 +431,8 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
                    ppl=exp(mean(losses)), nll_per_sample=losses)
     arm = dict(arm_name=campaign_label(spec["arm"]), kind=spec["kind"],stage2_scope_digest=scope.digest(),runtime=runtime,
         teacher_logits=teacher_ref, model_sha256=scope.checkpoint_sha256, metrics=metrics,verdict="pass")
+    if graph_replay_ms is not None:
+        arm["graph_replay_ms"] = graph_replay_ms
     if teacher:
         write(output,"arm.json",codec.encoded(arm))
         return
@@ -423,7 +441,8 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     binaries = protocol["native_extensions"]
     require(codec.sha256(dict(packages=runtime["packages"], native_extensions=binaries)) == scope.kernel_build_sha256,
             "serving toolchain differs from Stage 2")
-    verify_served_native_extensions(call("extensions"), binaries, runtime, scope, contract=contract)
+    verify_served_native_extensions(call("extensions"), binaries, runtime, scope, contract=contract,
+                                    expected_bank_sha256=protocol.get("built_extensions_sha256"))
     rows = call("inventory",labels=labels)
     resident = [row["resident_cuda_bytes"] for row in rows]
     containers = {n:v["container_bytes"] for n,v in modules.items()}

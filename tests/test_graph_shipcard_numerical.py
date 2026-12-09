@@ -70,18 +70,45 @@ def test_scope_mismatches_refuse_in_both_modes(tmp_path, monkeypatch, numerical_
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", mode)
     model, card, record, receipt = graph_card
     # Change the receipt's measured tuple so producer observations stay coherent.
-    if field in {"image", "fabric"}:
-        receipt["runtime"][field] = value
+    if field == "fabric":
+        receipt["runtime"]["fabric"] = value
+    elif field == "image":
+        receipt["runtime"]["image"] = value
+        for arm in (*receipt["eager_pool"], *receipt["arms"]):
+            arm["image"] = value
     elif field == "model_config_sha256":
         receipt["model"]["config_sha256"] = value
+    elif field == "compilation_config":
+        receipt["arms"][0]["compilation_config"] = value
     else:
-        receipt["arms"][0][field] = value
+        for arm in (*receipt["eager_pool"], *receipt["arms"]):
+            arm[field] = value
         if field == "tensor_parallel_size":
             receipt["arms"][0]["graph"]["processes"] = receipt["arms"][0]["graph"]["processes"][:value]
     numerical_owner.finish(receipt)
+    if field != "tensor_parallel_size":
+        assert receipt["verdict"] == "equal"
     _replace_case_receipt(tmp_path, record, receipt)
     problems = verify(card, model_dir=model, required=["native_export.graph"])
     assert any(field in problem for problem in problems), problems
+
+
+@pytest.mark.parametrize("damage", [
+    "missing_eager_scope", "differing_eager_max_model_len", "differing_arm_image", "differing_arm_src_sha256",
+])
+def test_shared_rule_refuses_inconsistent_arm_shared_scope_or_header(tmp_path, graph_card, damage):
+    model, card, record, receipt = graph_card
+    if damage == "missing_eager_scope":
+        del receipt["eager_pool"][0]["max_model_len"]
+    elif damage == "differing_eager_max_model_len":
+        receipt["eager_pool"][0]["max_model_len"] += 128
+    elif damage == "differing_arm_image":
+        receipt["arms"][0]["image"] = "registry/other@sha256:" + "9" * 64
+    elif damage == "differing_arm_src_sha256":
+        receipt["arms"][0]["src_sha256"] = "9" * 64
+    _replace_case_receipt(tmp_path, record, receipt)
+    problems = verify(card, model_dir=model, required=["native_export.graph"])
+    assert len(problems) == 1 and "shared scope" in problems[0], problems
 
 
 @pytest.mark.parametrize("mode,refused", [("0", True), ("1", False)])

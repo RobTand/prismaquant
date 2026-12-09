@@ -37,7 +37,7 @@ def test_status_follows_complete_uncached_gate_evidence(tmp_path, monkeypatch):
     class Executor:
         def __init__(self, case):
             self.case = case
-            self.commands, self.cancelled = [], []
+            self.commands, self.cancelled, self.events = [], [], []
 
         def cancel(self, invocation):
             self.cancelled.append(invocation)
@@ -46,9 +46,11 @@ def test_status_follows_complete_uncached_gate_evidence(tmp_path, monkeypatch):
 
         def start(self, mode, command, cloud):
             self.commands.append((mode, command, cloud))
+            self.events.append('start')
             return str(len(self.commands))
 
         def finish(self, name, invocation, filename):
+            self.events.append('finish')
             assert invocation == {'plan': '1', 'shard-1': '2', 'shard-2': '3', 'hosted': '4'}[name]
             if name == 'plan':
                 return 0, plan
@@ -116,16 +118,18 @@ def test_status_follows_complete_uncached_gate_evidence(tmp_path, monkeypatch):
                 prequeue.prequeue(base, head, output, executor, post)
             except KeyboardInterrupt:
                 # A failed cancellation must not replace the interrupt.
-                assert (sorted(executor.cancelled), statuses) == (['2', '3'], [])
+                assert (sorted(executor.cancelled), statuses) == (['2', '3', '4'], [])
                 continue
             raise AssertionError('the interrupt did not reach the caller')
         assert prequeue.prequeue(base, head, output, executor, post) == (case != 'pass')
         assert statuses == [(base, head, expected, '1')]
         # Only a run that did not finish is cancelled.
         assert executor.cancelled == (['2'] if case == 'timeout' else [])
+        # The plan runs alone; then every shard and the hosted lane start before the first of them finishes.
+        assert executor.events == ['start', 'finish'] + ['start'] * 3 + ['finish'] * 3
         _, test, build, exception = executor.commands
         assert test[0] == 'test' and test[1][-2:] == [first, second]
-        # The gate's pool split: the heavier shard runs on cloud x64, paired with a self-hosted shard.
+        # The gate's pool split: the heavier shard runs on cloud x64, beside a self-hosted shard.
         assert [command[2] for command in executor.commands] == [False, True, False, False]
         # A gate cloud shard sends the headers that bbrun --cloud sends for a prequeue cloud shard.
         assert bazel_gate.CLOUD_HEADERS == bbrun.pool_headers(cloud=True)
@@ -135,6 +139,20 @@ def test_status_follows_complete_uncached_gate_evidence(tmp_path, monkeypatch):
         assert '--nocache_test_results' not in test[1]
         assert build[0] == 'build' and build[1][-1] == library and '--nouse_action_cache' not in build[1]
         assert json.loads(exception[1][-1]) == assignment
+
+
+def test_single_shard_prequeue_runs_on_cloud(monkeypatch):
+    from tools.ci import prequeue
+
+    base, head, test = 'b' * 40, 'a' * 40, '//tests:test_a'
+    plan = {'schema': 'prismaquant.bazel-shards.v1', 'mode': 'pr', 'base': base, 'head': head,
+            'selection': 'impacted', 'reason': [], 'hosted': [],
+            'architectures': {'amd64': {'population': [test], 'tests': [test], 'shards': [[test]]}},
+            'hosted_plan': {'schema': 'prismaquant.gate_plan.v1', 'mode': 'full', 'base_sha': base,
+                            'head_sha': head, 'selected': [{'path': 'tests/test_x.py'}], 'deselect': [],
+                            'population': {'version': 'fixture', 'size': 1}}}
+    jobs = prequeue.plan_jobs(plan, base, head)
+    assert [(job[0], job[-1]) for job in jobs] == [('shard-1', True), ('hosted', False)]
 
 
 def test_base_is_the_merge_base_with_origin_main(tmp_path, monkeypatch):
@@ -249,3 +267,29 @@ def test_finish_survives_a_transient_disconnect_and_keeps_its_source_checks(tmp_
         assert 'wrong source head' in str(error)
     else:
         raise AssertionError('a wrong source head passed')
+
+
+def test_concurrent_shards_share_their_pool_task_budget():
+    from tools.ci import bazel_gate, prequeue
+
+    base, head = 'b' * 40, 'a' * 40
+    tests = [f'//tests:test_{index}' for index in range(6)]
+    plan = {'schema': 'prismaquant.bazel-shards.v1', 'mode': 'pr', 'base': base, 'head': head,
+            'selection': 'fallback', 'reason': [], 'hosted': [],
+            'architectures': {'amd64': {'population': tests, 'tests': tests, 'shards': [[test] for test in tests]}},
+            'hosted_plan': {'schema': 'prismaquant.gate_plan.v1', 'mode': 'full', 'base_sha': base,
+                            'head_sha': head, 'selected': [{'path': 'tests/test_x.py'}], 'deselect': [],
+                            'population': {'version': 'fixture', 'size': 1}}}
+    shards = prequeue.plan_jobs(plan, base, head)[:-1]
+    jobs = [(cloud, int(next(flag for flag in command if flag.startswith('--jobs='))[7:]))
+            for _, _, command, _, _, cloud in shards]
+    assert jobs == [(True, 8)] * 2 + [(False, 9)] * 4
+    # bbrun accepts every planned shard command, with Remote.start's arguments.
+    from tools.ci import bbrun
+    for _, mode, command, _, _, cloud in shards:
+        args = bbrun.parse_args([mode, '--repo', prequeue.URL, '--commit', head, '--branch', 'b', '--timeout', '55',
+                                 '--detach', '--bazel-receipt', prequeue.PROGRAM, *(['--cloud'] if cloud else []),
+                                 '--', *command])
+        assert bbrun.build_run_request(args)['commit_sha'] == head
+    assert sum(count for cloud, count in jobs if cloud) <= bazel_gate.CLOUD_TASK_BUDGET
+    assert sum(count for cloud, count in jobs if not cloud) <= bazel_gate.AMD64_TASK_BUDGET

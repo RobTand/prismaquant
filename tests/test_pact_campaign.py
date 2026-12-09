@@ -68,6 +68,8 @@ def test_qwen4_plan_serves_all_candidates_only_on_its_pinned_image():
     capture = plan["environment"]["capture"]["image"]
     assert capture.endswith("@sha256:9ac6aa7cf7b7e49de82b1f36ab5e432cdc084b6f2625fc01c449bbeaab29eab7")
     assert plan["tensor_parallel"] == 1
+    # #5774 captured its routes and Hessians with the eager experts, one sequence per forward.
+    assert plan["experts"] == {"implementation": "eager", "sequence_batch": 1}
     assert {structure: len(set(formats)) for structure, formats in plan["candidate_formats"].items()} == {
         "dense": 4, "routed_moe": 3, "lm_head": 4,
     }
@@ -899,10 +901,12 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
         flags = {k: os.environ.get(k, "unset") for k in ("TESSERA_DENSE_FUSED", "TESSERA_FUSED_E4M3_MMA",
                                                         "VLLM_ENABLE_V1_MULTIPROCESSING", "VLLM_PLUGINS")}
         flags["engine_options"] = codec.text({k: v for k, v in measure.serving_options(plan, spec).items() if k != "model"})
+        protocol = put("protocol", {})
         scope.update(identity, runtime_image_digest=digest, profile_sha256=plan_pin["sha256"],
-                     checkpoint_sha256=shard["sha256"], runtime_flags=flags,
+                     checkpoint_sha256=shard["sha256"], runtime_flags=flags, protocol_sha256=protocol["sha256"],
                      tessera_e4m3_decode_once=os.environ.get("TESSERA_E4M3_DECODE_ONCE", "unset"))
-        spec.update(scope=put("scope", scope), receipt=put("stage2", {"scope": scope, "evidence": {"gate_ids": ids}}))
+        spec.update(scope=put("scope", scope),
+                    receipt=put("stage2", {"scope": scope, "evidence": {"gate_ids": ids, "protocol": protocol}}))
         name = "arm.json"
     else:
         monkeypatch.setattr("prismaquant.pact_campaign_offload.bind_export", lambda *a, **kw: [])
@@ -1817,16 +1821,21 @@ def capture_gold_teacher(tmp_path, put):
     receipt = receipt_fixture(tmp_path)
     receipt["scope"]["operators"] = {BF + "_R1024/q": op_row(BF, "q", ["q"], [1024])}
     def capture(*, model="Qwen/Qwen4-35B-A3B", dtype="bfloat16", shape=(2, 3), stored_dtype="float64",
-                gate_rows=((0, 1, 0), (1, 0, 2)), gate_dtype=torch.int64):
+                gate_rows=((0, 1, 0), (1, 0, 2)), gate_dtype=torch.int64, built_sha=None, protocol_built_sha=None):
         gate = write(tmp_path, "gate.safetensors", save({"input_ids": torch.tensor(gate_rows, dtype=gate_dtype)}))
         spec = dict(kind="teacher", arm="teacher", gate_ids=gate,
                     source_files=put("source.json", {"model.safetensors": receipt["scope"]["checkpoint_sha256"]}))
         flags = {"engine_options": codec.text({"dtype": dtype})}
+        proto_doc = {"built_extensions_sha256": protocol_built_sha} if protocol_built_sha is not None else {}
+        protocol = put("protocol.json", proto_doc)
+        receipt["evidence"]["protocol"] = protocol
+        receipt["scope"]["protocol_sha256"] = protocol["sha256"]
         receipt["scope"]["runtime_flags"] = flags
         scope = ComminglingScope.parse(receipt["scope"])
         runtime = dict(contract_sha256=scope.contract_sha256, tp=scope.tensor_parallel,
                        image_digest=scope.runtime_image_digest, tessera_commit=scope.tessera_commit,
-                       execution_mode=scope.execution_mode, decode_once=scope.tessera_e4m3_decode_once, flags=flags)
+                       execution_mode=scope.execution_mode, decode_once=scope.tessera_e4m3_decode_once, flags=flags,
+                       **({"built_extensions_sha256": built_sha} if built_sha is not None else {}))
         output = tmp_path / "gold"
         output.mkdir()
 
@@ -1873,6 +1882,7 @@ def test_gold_teacher_manifest_has_served_kl_metadata(capture_gold_teacher):
     ({"shape": (1, 3)}, "teacher window shape"),
     ({"shape": (2, 4)}, "teacher window shape"),
     ({"stored_dtype": "float32"}, "teacher window dtype"),
+    ({"protocol_built_sha": "a" * 64, "built_sha": "b" * 64}, "built extension bank differs"),
 ])
 def test_gold_teacher_refuses_invalid_metadata(tmp_path, capture_gold_teacher, options, error):
     with pytest.raises(ValueError, match=error):
@@ -2369,7 +2379,7 @@ def test_solver_and_native_capture_specs_require_the_sparks(tmp_path, campaign_c
     source.mkdir()
     evidence, topo = put("input.json", {}), put("topology.json", {"blocks": []})
     plan = put("plan.json", dict(model=str(source), shared_files={}, tensor_parallel=1, topology_sha256=topo["sha256"]))
-    for stage, inputs in [("solve", {"receipt":evidence,"scope":evidence,"schedule":evidence,"cases":{}}),
+    for stage, inputs in [("solve", {"receipt":evidence,"scope":evidence,"schedule":evidence,"cases":{"c":{}}}),
                           ("select", {"fill_control":{"shipcard":evidence}}),
                           ("capture-routes", {"fit_ids":evidence,"gate_ids":evidence})]:
         out = tmp_path/stage
@@ -2393,7 +2403,8 @@ def test_solver_and_native_capture_specs_require_the_sparks(tmp_path, campaign_c
             argv = argv[6:]
         else:
             assert row["gpus"] == 0
-        assert argv[:5] == ["python3", "-m", "prismaquant.pact_campaign", stage, str(out/f"{stage}.json")]
+        spec_name = "solve-specs/c.json" if stage == "solve" else f"{stage}.json"  # one solve job per case (#5819)
+        assert argv[:5] == ["python3", "-m", "prismaquant.pact_campaign", stage, str(out/spec_name)]
 
 
 @pytest.mark.parametrize("stage", ["replay", "stage1", "stage2"])
@@ -3167,10 +3178,11 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
         launches=dict.fromkeys(scope["phases"], pair))}
     if static:
         scope["operators"][operator]["quantizer"] = activation
-    stale_key = FP8 + "_R1024/q"
+    stale_mod = "e" if scenario == "routed_moe" else "q"
+    stale_key = f"{FP8}_R1024/{stale_mod}"
     if stale:
         stale_pair = REFUSED_DENSE_FP8 if scenario == "dense" else REFUSED_ROUTED_FP8
-        scope["operators"][stale_key] = op_row(FP8, "q", ["q"], [1024]) | {
+        scope["operators"][stale_key] = op_row(FP8, stale_mod, [stale_mod], [1024]) | {
             "structure": scenario, "launches": dict.fromkeys(scope["phases"], stale_pair)}
         if scenario == "routed_moe":
             scope.update(structure=scenario, routing_trace_sha256="b"*64, routing_histogram={"0": 1})
@@ -4744,6 +4756,115 @@ def test_legacy_case_named_balanced_selection(tmp_path, put, monkeypatch):
     assert ordinary == (output/"balanced_selection/frontier.json").read_bytes()
 
 
+def _solve_job_set(tmp_path, put, monkeypatch, cases, *, work_dir=None):
+    """Write a solve job set (cases in their declared order), run its case jobs in reverse, then the serial
+    solve and join-solve of the same pinned spec. Returns the published jobs directory and its rows."""
+    import json
+    from prismaquant import pact_campaign
+    from tests.pact_v2_fixtures import historical_frontier_inputs
+
+    monkeypatch.setattr(pact_campaign, "require_spark_host", lambda: None)
+    inputs = historical_frontier_inputs(tmp_path)
+    pins = {key: file_pin(inputs[key].path) for key in ("schedule", "receipt")}
+    case = dict(objective="decode_ms", caps=dict(wire=1, latency_ms=0.3, placement=None, resident=None),
+                workload=dict(unit="step", denominator=1, phases=[[1, 1]]))
+    published = tmp_path / "jobs"
+    solve = pins | dict(scope=put("scope.json", inputs["expected_scope"]), limits={}, goal="frontier",
+                        cases={name: case for name in cases})
+    # Hand-written, so the declared case order survives; the codec would sort the keys.
+    (tmp_path / "jobspec.json").write_text(json.dumps(
+        dict(stage="solve", work_dir=str(work_dir or tmp_path / "work"), measurement=solve)))
+    campaign_main(["jobs", str(tmp_path / "jobspec.json"), str(published)])
+    rows = campaign_json((published / "jobs.json").read_bytes())
+    for row in reversed(rows):  # the case jobs may finish in any order
+        campaign_main(row["argv"][3:])
+    campaign_main(["solve", str(published / "solve.json"), str(tmp_path / "serial")])
+    campaign_main(["join-solve", str(published / "join-solve.json"), str(tmp_path / "joined")])
+    return published, rows
+
+
+def _tree(root):
+    return {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+
+def _drop_one_point(summary):
+    """The summary with one of alpha's points left out, its files still on disk."""
+    points = summary["cases"]["alpha"]["points"]
+    points.pop(next(iter(points)))
+    return summary
+
+
+def test_case_labels_that_share_a_prefix_do_not_collide(tmp_path, put, monkeypatch):
+    """Case specs and case results live apart, even when work_dir is the jobs directory (#5819)."""
+    published, rows = _solve_job_set(tmp_path, put, monkeypatch, ("alpha", "alpha.json"), work_dir=tmp_path / "jobs")
+    assert [row["name"] for row in rows] == ["solve-alpha", "solve-alpha.json"]
+    assert _tree(tmp_path / "joined") == _tree(tmp_path / "serial")
+
+
+def test_per_case_solve_jobs_join_to_the_serial_summary(tmp_path, put, monkeypatch):
+    """One CPU solve job per case, joined in the declared order, writes the serial solve's bytes (#5819).
+
+    The operator declares zeta before alpha, so the case jobs follow that order. The pinned solve.json,
+    join-solve.json and every summary are canonical JSON, whose keys are sorted: the serial solve and the
+    join both write the cases in that one canonical order.
+    """
+    from prismaquant import pact_campaign
+
+    published, rows = _solve_job_set(tmp_path, put, monkeypatch, ("zeta", "alpha"))
+    assert [(row["name"], row["gpus"]) for row in rows] == [("solve-zeta", 0), ("solve-alpha", 0)]
+    assert _tree(tmp_path / "joined") == _tree(tmp_path / "serial")
+    assert list(campaign_json((tmp_path / "joined/stage3_frontier_summary.json").read_bytes())["cases"]) == list(
+        campaign_json((published / "solve.json").read_bytes())["cases"]) == ["alpha", "zeta"]
+    join = campaign_json((published / "join-solve.json").read_bytes())
+    roots = join["case_results"]
+    empty = put("jobs/empty-solve.json", campaign_json((published / "solve.json").read_bytes()) | {"cases": {}})
+    for index, (damaged, message) in enumerate((
+        (dict(join, case_results=dict(reversed(roots.items()))), "in the declared order"),
+        (dict(join, case_results={"zeta": roots["zeta"]}), "one case result per declared case"),
+        (dict(join, case_results=roots | {"extra": roots["alpha"]}), "one case result per declared case"),
+        (dict(solve={"path": "empty-solve.json", "sha256": empty["sha256"]}, case_results={}),
+         "one case result per declared case"),
+        (dict(join, case_results=roots | {"alpha": str(tmp_path / "serial")}), "belongs to another solve"),
+        (dict(join, case_results=roots | {"alpha": "relative/dir"}), "normalized absolute directory"),
+        (dict(join, extra=1), "invalid join-solve spec"),
+    )):
+        with pytest.raises(ValueError, match=message):
+            pact_campaign.join_solve(damaged, published, tmp_path / f"join-{index}")
+
+    alpha = Path(roots["alpha"])
+    summary = alpha / "stage3_frontier_summary.json"
+    original = summary.read_bytes()
+    for index, (raw, message) in enumerate((
+        (b"null", "must be a JSON object"), (b"[]", "must be a JSON object"),
+        (codec.encoded(campaign_json(original) | {"inputs": None}), "cases are an object"),
+        (codec.encoded(campaign_json(original) | {"extra": 1}), "belongs to another solve"),
+        (original.replace(b'"alpha/frontier.json"', b'"alpha/./frontier.json"'), "at another path"),
+        (codec.encoded(_drop_one_point(campaign_json(original))), "points differ from its frontier"),
+    )):
+        summary.write_bytes(raw)
+        with pytest.raises(ValueError, match=message):
+            pact_campaign.join_solve(join, published, tmp_path / f"join-summary-{index}")
+    summary.write_bytes(original)
+
+    frontier = alpha / "alpha" / "frontier.json"
+    outside = tmp_path / "outside-frontier.json"
+    outside.write_bytes(frontier.read_bytes())
+    frontier.unlink()
+    frontier.symlink_to(outside)  # identical bytes, but outside the case result
+    with pytest.raises(OSError):
+        pact_campaign.join_solve(join, published, tmp_path / "join-file-link")
+    frontier.unlink()
+    frontier.write_bytes(outside.read_bytes() + b" ")
+    with pytest.raises(ValueError, match="differs from its pin"):
+        pact_campaign.join_solve(join, published, tmp_path / "join-tampered")
+    frontier.write_bytes(outside.read_bytes())
+    moved = alpha.parent / "alpha-moved"
+    (alpha / "alpha").rename(moved)
+    (alpha / "alpha").symlink_to(moved, target_is_directory=True)
+    with pytest.raises(OSError):
+        pact_campaign.join_solve(join, published, tmp_path / "join-dir-link")
+
+
 @pytest.mark.parametrize("stage,section", [("solve", None), ("jobs", "measurement"), ("replay", "solve"), ("solved", "inputs")])
 def test_campaign_decimal_policy_slot(stage, section):
     from prismaquant.pact_campaign_io import campaign_solve_json
@@ -5543,15 +5664,16 @@ def test_campaign_case_inputs_omits_backend_so_replay_honors_frontier_backend(tm
     checks = replay_pareto_v2(doc, raw, digest, point_id=None, **inputs)
     assert checks
 
-    # Also verify _replay_campaign_frontier honors a Rust frontier's recorded backend even on a Python-default host.
+    # Also verify _replay_campaign_frontier honors a Rust frontier's recorded backend on a host with no engine.
     from prismaquant.pact_campaign_report import _replay_campaign_frontier
     monkeypatch.delenv("PACT_SOLVE_RS", raising=False)
     monkeypatch.delenv("PACT_SOLVE_RS_SHA256", raising=False)
     rust_doc = dict(doc, solver_backend="rust", solver_binary_sha256="b" * 64)
     rust_raw = DIRECT_ASCII_STRICT.encoded(rust_doc)
     rust_ref = write(tmp_path, "rust_frontier.json", rust_raw)
-    monkeypatch.setattr("prismaquant.io_buffers.rust_manifest_crate_pin", lambda _crate: None)
-    with pytest.raises(ValueError, match="trusted binary"):
+    monkeypatch.setattr("prismaquant.rust_engines._manifest_docs", lambda: ())
+    monkeypatch.setattr("prismaquant.rust_engines._engines", {})
+    with pytest.raises(ValueError, match="no pact-solve-rs engine"):
         _replay_campaign_frontier(
             tmp_path,
             {"frontier": rust_ref, "points": {p["point_id"]: {} for p in rust_doc["points"]}},
@@ -5961,3 +6083,423 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put):
         assemble_prices(price_spec | {"receipt": file_pin(proto_out / "commingling_penalties.json")},
                         tmp_path, tmp_path / "prices-proto",
                         lambda *a, **k: {"agreement": {"agrees": True}, "problems": []}, lambda _info: None)
+
+
+def test_pact_serving_built_extension_bank_mounts_and_refusals(tmp_path, campaign_checkout, put, monkeypatch):
+    from tessera.load_built import RECORD_ENV as TESSERA_RECORD_ENV
+    from tessera.serving.ext import LOAD_BUILT_ENV as TESSERA_LOAD_BUILT
+    from prismaquant.campaign_container_spec import (
+        NATIVE_LIBRARY_RECORD_ENV, TESSERA_BUILT_SHA256_ENV, TESSERA_LOAD_BUILT_ENV, TESSERA_LOAD_BUILT_TARGET,
+        pact_built_extensions_mount, validate_pact_mounts,
+    )
+    from prismaquant.pact_campaign_io import (
+        measured_environment, normalize_stage2_native_extensions, verify_served_native_extensions,
+    )
+    from prismaquant.tessera_contract_resource import contract_resource_path
+    from tests.container_admission import ADMISSION
+    from tools import tessera_campaign_container as runner
+    from tools.pact_runtime_measure import _verify_loaded_bank_records
+
+    assert TESSERA_LOAD_BUILT_ENV == TESSERA_LOAD_BUILT and NATIVE_LIBRARY_RECORD_ENV == TESSERA_RECORD_ENV
+    contract_path = contract_resource_path()
+    contract_doc = campaign_json(contract_path.read_bytes())
+    contract_sha = file_sha256hex(contract_path)
+    all_bare = tuple(sorted(
+        row["module_name_prefix"] for row in contract_doc["native_extensions"]
+        if not row["module_name_prefix"].endswith("_")
+    ))
+    image_digest = QWEN4_IMAGE.rpartition("@")[2]
+    pkgs = {"python": "3.12.16", "torch": "2.14.0+cu130", "cuda": "13.0"}
+
+    def make_bank(name_dir, *, mods=all_bare, doc_override=None, cflag_arch="sm_121", key_arch=None,
+                  cflags_override=None, symlink_so=False, symlink_manifest=False):
+        bank = tmp_path / name_dir
+        rows, first_so = [], None
+        for idx, mod in enumerate(mods):
+            mod_dir = bank / mod
+            mod_dir.mkdir(parents=True)
+            so_path = mod_dir / f"{mod}.so"
+            payload = f"\x7fELF-fake-{idx}".encode()
+            if symlink_so and idx == 0:
+                real_so = tmp_path / f"{name_dir}_real.so"
+                real_so.write_bytes(payload)
+                so_path.symlink_to(real_so)
+            else:
+                so_path.write_bytes(payload)
+            if first_so is None:
+                first_so = so_path
+            rows.append({
+                "key": f"{mod}:{key_arch or cflag_arch}", "name": mod,
+                "cflags": list(cflags_override) if cflags_override is not None else ["-O3", "-gencode", f"arch=compute_121,code={cflag_arch}"],
+                "library_so_sha256": file_sha256hex(so_path),
+                "library_canonical_code_sha256": "1" * 64, "cubin_canonical_sha256s": ["2" * 64],
+            })
+        doc = {
+            "schema": "prismaquant.tessera_extension_bank.v1", "image_digest": image_digest,
+            "contract_sha256": contract_sha, "tessera_commit": QWEN4_CODE["tessera_commit"],
+            "serving_source_sha256": QWEN4_CODE["serving_source_sha256"],
+            "platform_token": "sm_121", "packages": dict(pkgs), "libraries": rows,
+        }
+        for k, v in (doc_override or {}).items():
+            doc.pop(k, None) if v is None else doc.__setitem__(k, v)
+        raw, manifest = codec.encoded(doc), bank / "build.json"
+        if symlink_manifest:
+            real_m = tmp_path / f"{name_dir}_build.json"
+            real_m.write_bytes(raw)
+            manifest.symlink_to(real_m)
+        else:
+            manifest.write_bytes(raw)
+        return bank, file_sha256hex(manifest), first_so
+
+    bank, bank_sha, so_path = make_bank("valid-bank")
+    built_pin = {"path": str(bank), "build_json_sha256": bank_sha}
+    model = tmp_path / "model"
+    config = put("model/config.json", dict(architectures=[QWEN4_ARCH]))
+    fmt = BF + "_R1024"
+    topo = put("topo", {"blocks": [{"module": "q", "members": ["q"], "candidate_formats": [[fmt, fmt]]}]})
+    plan_base = dict(model=str(model), topology_sha256=topo["sha256"], tensor_parallel=1,
+                     stacks={}, fixed_members={}, shared_files={}, architectures=[QWEN4_ARCH],
+                     config_sha256=config["sha256"])
+    plan = put("plan", plan_base)
+    env_plan = put("plan-env", plan_base | {
+        "environment": {"capture": {"image": QWEN4_IMAGE, "packages": {}},
+                        "serving": {"image": QWEN4_IMAGE, "packages": {}, "built_extensions": built_pin}}
+    })
+    cwd, commit = campaign_checkout
+    cache_dir, stage_root = tmp_path / "pact-cache", tmp_path / "stage-root"
+    cache_dir.mkdir(); stage_root.mkdir()
+    monkeypatch.setattr(runner, "_select_pact_local_cache_parent", lambda: str(stage_root))
+
+    # Positive path on stage2 (spec) and stage4 (environment.serving) + private sibling snapshot (TOCTOU-free).
+    for stage in ("stage2", "stage4"):
+        out = tmp_path / f"jobs-{stage}"
+        arm = {"checkpoint": str(model)} | ({"placement": {"layout": "uniform"}, "assignment": put(f"asgn-{stage}", {"q": fmt})} if stage == "stage2" else {})
+        job_spec = dict(stage=stage, image=QWEN4_IMAGE, plan_inputs=plan if stage == "stage2" else env_plan,
+                        topology=topo, measurement={}, work_dir=str(tmp_path / f"work-{stage}"),
+                        experts_per_shard=1, arms={"arm": arm})
+        if stage == "stage2":
+            job_spec["built_extensions"] = built_pin
+        jobs(job_spec, tmp_path, out, out)
+        row, = campaign_json((out / "jobs.json").read_bytes())
+        launch = campaign_json(row["argv"][4].encode())
+        assert launch["tessera_built"] == built_pin
+        staged = runner._prepare_pact_built_bank(launch, row["argv"][6:], str(cwd))
+        assert staged is not None and not staged.is_relative_to(cache_dir)
+        argv = runner.podman_command(
+            launch, row["argv"][6:], cwd=str(cwd), image_id="sha256:" + "a" * 64,
+            admission=ADMISSION | {"source": {"checkout": str(cwd), "commit": commit}},
+            cidfile=tmp_path / f"cid-{stage}", pact_kernel_cache_dir=cache_dir, pact_built_bank_dir=staged,
+        )
+        assert f"type=bind,src={staged},dst={TESSERA_LOAD_BUILT_TARGET},readonly" in argv
+        assert f"type=bind,src={bank},dst={TESSERA_LOAD_BUILT_TARGET}" not in argv
+        assert f"{TESSERA_LOAD_BUILT_ENV}={TESSERA_LOAD_BUILT_TARGET}" in argv and f"{TESSERA_BUILT_SHA256_ENV}={bank_sha}" in argv
+        assert f"{NATIVE_LIBRARY_RECORD_ENV}=/run/prismaquant/kernel-cache/native-records" in argv
+        bad_staged = launch | {"container": launch["container"] | {"mounts": [
+            *launch["container"]["mounts"], {"source": str(staged.parent), "target": "/mnt/rw-staged", "readonly": False}]}}
+        with pytest.raises(RuntimeError, match="overlaps"):
+            runner.podman_command(bad_staged, row["argv"][6:], cwd=str(cwd), image_id="sha256:" + "a" * 64,
+                                  admission=ADMISSION | {"source": {"checkout": str(cwd), "commit": commit}},
+                                  cidfile=tmp_path / f"cid-bad-{stage}", pact_kernel_cache_dir=cache_dir, pact_built_bank_dir=staged)
+        cleanup_rec = {"removed": True, "cleanup_errors": []}
+        runner._cleanup_pact_built_bank(staged, cleanup_rec)
+        assert not staged.exists() and not cleanup_rec["cleanup_errors"]
+
+    # P1-2: environment override dropping or swapping plan built_extensions refuses in jobs & measured_environment.
+    dropped_env = put("dropped-env", {"capture": {"image": QWEN4_IMAGE, "packages": {}}, "serving": {"image": QWEN4_IMAGE, "packages": {}}})
+    with pytest.raises(ValueError, match="different campaign environment"):
+        jobs(dict(stage="stage4", image=QWEN4_IMAGE, plan_inputs=env_plan, environment=dropped_env, topology=topo,
+                  measurement={}, work_dir=str(tmp_path / "work-drop"), experts_per_shard=1, arms={"arm": {"checkpoint": str(model)}}),
+             tmp_path, tmp_path / "jobs-drop", tmp_path / "jobs-drop")
+    with pytest.raises(ValueError, match="unbound serving environment"):
+        measured_environment(read_pin(tmp_path, env_plan), {"image": QWEN4_IMAGE, "environment": read_pin(tmp_path, dropped_env)}, "serving", launcher=False)
+
+    # P1-4: missing/overlapping cache or missing staged bank refuses; writable bank overlap refuses.
+    adm = ADMISSION | {"source": {"checkout": str(cwd), "commit": commit}}
+    with pytest.raises(RuntimeError, match=NATIVE_LIBRARY_RECORD_ENV):
+        runner.podman_command(launch, row["argv"][6:], cwd=str(cwd), image_id="sha256:" + "a" * 64, admission=adm, cidfile=tmp_path / "c1")
+    with pytest.raises(RuntimeError, match="private staged"):
+        runner.podman_command(launch, row["argv"][6:], cwd=str(cwd), image_id="sha256:" + "a" * 64, admission=adm, cidfile=tmp_path / "c2", pact_kernel_cache_dir=cache_dir)
+    for bad_m in ({"source": str(bank), "target": "/mnt/rw", "readonly": False},
+                  {"source": str(tmp_path), "target": f"{TESSERA_LOAD_BUILT_TARGET}/sub", "readonly": True}):
+        bad = launch | {"container": launch["container"] | {"mounts": [*launch["container"]["mounts"], bad_m]}}
+        with pytest.raises(RuntimeError, match="overlaps"):
+            validate_pact_mounts(bad, "stage4", bad["container"]["mounts"], cwd)
+
+    # P1-1, P1-3, P1-5: strict build.json, runtime identity, full-roster, symlink, and tamper refusals.
+    kw = dict(image_digest=image_digest, contract_sha256=contract_sha, tessera_commit=QWEN4_CODE["tessera_commit"],
+              serving_source_sha256=QWEN4_CODE["serving_source_sha256"], platform_token="sm_121",
+              packages={"torch": "2.14.0+cu130"}, required_names=all_bare)
+    with pytest.raises(ValueError, match="digest differs"):
+        pact_built_extensions_mount("stage2", str(bank), "0" * 64, **kw)
+    for tag, bkw, err in (
+        ("wrong-img", dict(doc_override={"image_digest": "sha256:" + "f" * 64}), "image_digest differs"),
+        ("wrong-contract", dict(doc_override={"contract_sha256": "f" * 64}), "contract_sha256 differs"),
+        ("wrong-commit", dict(doc_override={"tessera_commit": "0" * 40}), "tessera_commit differs"),
+        ("wrong-source", dict(doc_override={"serving_source_sha256": "0" * 64}), "serving_source_sha256 differs"),
+        ("wrong-arch", dict(doc_override={"platform_token": "sm_86"}, cflag_arch="sm_86"), "platform_token differs"),
+        ("bad-key", dict(key_arch="sm_86", cflag_arch="sm_121"), "key must equal"),
+        ("bad-cflags", dict(key_arch="sm_121", cflags_override=["-O3", "-Dsm_121=1", "-gencode", "arch=compute_86,code=sm_86"]), "cflags must target"),
+        ("wrong-torch", dict(doc_override={"packages": pkgs | {"torch": "2.9.0"}}), "package 'torch' differs"),
+        ("partial-roster", dict(mods=all_bare[:-1]), "missing required pinned"),
+        ("bad-mod", dict(mods=(*all_bare[:-1], "tessera_routed_fused_value_abc123")), "exact pinned bare"),
+        ("sym-so", dict(symlink_so=True), "regular non-symlink"),
+        ("sym-manifest", dict(symlink_manifest=True), "regular non-symlink"),
+    ):
+        b_dir, b_sha, _ = make_bank(f"bad-{tag}", **bkw)
+        with pytest.raises(ValueError, match=err):
+            pact_built_extensions_mount("stage2", str(b_dir), b_sha, **kw)
+    fifo_bank = tmp_path / "fifo-bank"; fifo_bank.mkdir(); os.mkfifo(fifo_bank / "build.json")
+    with pytest.raises(ValueError, match="regular non-symlink"):
+        pact_built_extensions_mount("stage2", str(fifo_bank), bank_sha, **kw)
+    so_path.write_bytes(b"tampered")
+    with pytest.raises(ValueError, match="sha256 does not match"):
+        pact_built_extensions_mount("stage2", str(bank), bank_sha, **kw)
+
+    # P1-6: banked runs refuse multi-digest JIT mode and enforce exact Stage 2 -> Stage 4 bank binding & audit records.
+    ext_f, d1, d2 = f"{all_bare[0]}.so", "1" * 64, "2" * 64
+    rt = dict(**QWEN4_CODE, packages={"torch": "2.14.0+cu130"}, tp=1, flags={}, execution_mode="eager",
+              decode_once="0", contract_sha256=contract_sha, image_digest=image_digest, built_extensions_sha256=bank_sha)
+    with pytest.raises(ValueError, match="one exact digest"):
+        normalize_stage2_native_extensions({"0": {ext_f: {d1, d2}}}, rt)
+    scope = SimpleNamespace(serving_source_sha256=QWEN4_CODE["serving_source_sha256"])
+    verify_served_native_extensions([{ext_f: d1}], {"0": {ext_f: d1}}, rt, scope, contract=contract_doc, expected_bank_sha256=bank_sha)
+    with pytest.raises(ValueError, match="built extension bank differs"):
+        verify_served_native_extensions([{ext_f: d1}], {"0": {ext_f: d1}}, rt | {"built_extensions_sha256": "0" * 64}, scope, contract=contract_doc, expected_bank_sha256=bank_sha)
+    with pytest.raises(ValueError, match="single-digest"):
+        verify_served_native_extensions([{ext_f: d1}], {"0": {ext_f: [d1, d2]}}, rt, scope, contract=contract_doc, expected_bank_sha256=bank_sha)
+    rec_dir = tmp_path / "rec"; rec_dir.mkdir()
+    monkeypatch.setenv(NATIVE_LIBRARY_RECORD_ENV, str(rec_dir))
+    (rec_dir / "pid-1.jsonl").write_text(codec.text({"name": all_bare[0], "sha256": d1, "identity_check": "PASS", "build_json_sha256": bank_sha}) + "\n")
+    _verify_loaded_bank_records(bank_sha, {ext_f: d1}, [{ext_f: d1}])
+    with pytest.raises(ValueError, match="differs from pinned built extension bank"):
+        _verify_loaded_bank_records(bank_sha, {ext_f: d1}, [{ext_f: d2}])
+
+
+def test_compiled_full_replay_scope_gold_and_runtime_options(tmp_path, monkeypatch):
+    import argparse, copy
+    from math import log
+    from safetensors.torch import save
+    from prismaquant.commingling_receipt import ComminglingScope
+    from prismaquant.pact_campaign_gold import (
+        campaign_export_metadata, kl_dispatch_counts, matches_serving_scope, score_window, served_arm,
+    )
+    from prismaquant.pact_campaign_io import cell_attests_launch
+    from prismaquant.serving_scope_metadata import recipe_serving_metadata
+    from prismaquant.tessera_runtime_contract import RuntimeContractSnapshot, installed_runtime_snapshot
+    from prismaquant.tessera_serving_scope import ServingTarget, add_serving_scope_arguments, serving_target_from_args
+    from tools import pact_runtime_measure as measure
+
+    # 1. ComminglingScope + ServingTarget + serving_scope_metadata graph_mode wiring & eager digest invariance.
+    raw = receipt_fixture(tmp_path)["scope"] | {"tessera_e4m3_decode_once": "0", "operators": {f"{BF}_R1024/q": op_row(BF, "q", ["q"], [1024])}}
+    eager = ComminglingScope.parse(raw)
+    assert eager.graph_mode == "none" and ComminglingScope.parse(raw | {"graph_mode": "none"}).digest() == eager.digest()
+    compiled = ComminglingScope.parse(raw | {"execution_mode": "compiled", "graph_mode": "full_replay"})
+    assert compiled.execution_mode == "compiled" and compiled.graph_mode == "full_replay" and compiled.digest() != eager.digest()
+    for bad, err in ((raw | {"execution_mode": "eager", "graph_mode": "full_replay"}, "requires graph_mode='none'"),
+                     (raw | {"execution_mode": "compiled", "graph_mode": "piecewise"}, "invalid graph_mode"),
+                     (raw | {"execution_mode": "compiled", "tessera_e4m3_decode_once": "1"}, "conflicts with")):
+        with pytest.raises(ValueError, match=err): ComminglingScope.parse(bad)
+    t_eager = ServingTarget("sm_121", QWEN4_IMAGE, "eager", "resident")
+    t_cg = ServingTarget("sm_121", QWEN4_IMAGE, "compiled", "resident", graph_mode="full_replay")
+    assert "graph_mode" not in t_eager.as_dict() and t_cg.as_dict()["graph_mode"] == "full_replay"
+    parser = argparse.ArgumentParser(); add_serving_scope_arguments(parser)
+    assert serving_target_from_args(parser.parse_args([
+        "--tessera-platform", "sm_121", "--tessera-runtime-image", QWEN4_IMAGE,
+        "--tessera-execution-mode", "compiled", "--tessera-residency", "resident", "--tessera-graph-mode", "full_replay"])) == t_cg
+    meta = campaign_export_metadata(compiled, image=QWEN4_IMAGE, platform="sm_121",
+                                    modules={"q": {"member_order": ["q"]}}, assignment={"q": BF + "_R1024"}, manifest={})
+    assert meta["tessera_serving_scope"]["target"]["graph_mode"] == "full_replay"
+    assert recipe_serving_metadata({"tessera_serving_scope": meta["tessera_serving_scope"]})["tessera_serving_scope"]["target"]["graph_mode"] == "full_replay"
+
+    # 2. cell_attests_launch + kl_dispatch_counts respect (execution_mode="compiled", graph_mode="full_replay").
+    contract_doc = campaign_json(installed_runtime_snapshot().raw)
+    src_cell = next(c for c in contract_doc["lane_eligibility"]["cells"]
+                    if c["platform"] == "sm_121" and c["structure"] == "dense" and c["family"] == BF
+                    and c["regime"] == "batch" and c.get("qualification") == "device_qualified"
+                    and "resident" in c.get("requires_serve_flags", ("",))[0])
+    cg_cell = copy.deepcopy(src_cell)
+    cg_cell["id"] = "tessera_bf16_k1_dense_sm121_batch_resident_full_replay"
+    cg_cell["runtime"]["execution_modes"] = ["compiled"]; cg_cell["runtime"]["graph_mode"] = "full_replay"
+    for row in cg_cell["evidence"].get("kl", ()): row["execution_modes"] = ["compiled"]
+    contract_cg = copy.deepcopy(contract_doc); contract_cg["lane_eligibility"]["cells"] = [cg_cell]
+    table_cg = RuntimeContractSnapshot.from_bytes(codec.encoded(contract_cg), "compiled_test").eligibility
+    launch_pair = (cg_cell["executes"][0]["symbol"], cg_cell["executes"][0]["decoder"])
+    op_scope = ComminglingScope.parse(raw | {
+        "execution_mode": "compiled", "graph_mode": "full_replay", "serving_source_sha256": cg_cell["runtime"].get("serving_source_sha256"),
+        "operators": {f"{BF}_R1024/lm_head": op_row(BF, "lm_head", ["lm_head"], [1024]) | {"launches": {p: list(launch_pair) for p in raw["phases"]}}}})
+    op = op_scope.operators[f"{BF}_R1024/lm_head"]
+    assert cell_attests_launch(table_cg, op_scope, op, launch_pair, "sm_121", 16, cg_cell["runtime"]["image"])
+    assert not cell_attests_launch(table_cg, replace(op_scope, graph_mode="none"), op, launch_pair, "sm_121", 16, cg_cell["runtime"]["image"])
+    head = ("lm_head", {"format": f"{BF}_R1024", "family": BF, "contract": op.activation_contract, "local_shape": (1024, 1024)})
+    rec = {"kind": "dense", "state": "served", "reason": None, "symbol": launch_pair[0], "decoder": launch_pair[1],
+           "contract": op.activation_contract, "policy": f"{BF}:resident", "platform": "sm_121", "shape": "M16:N1024:K1024"}
+    launches = {(f"{BF}_R1024/lm_head", p): [*launch_pair, op.activation_contract, "sm_121"] for p in op_scope.phases}
+    ranks = [{"rank": 0, "dispatch": [{"records": {"lm_head": rec}, "fallback_dispatches": 0},
+                                      {"records": {"lm_head": rec | {"shape": "M1:N1024:K1024"}}, "fallback_dispatches": 0}]}]
+    assert kl_dispatch_counts(ranks, head, 17, op_scope, launches, image=cg_cell["runtime"]["image"], table=table_cg) == (2, 0)
+    with pytest.raises(ValueError, match="unqualified KL head launch"):
+        kl_dispatch_counts(ranks, head, 17, replace(op_scope, graph_mode="none"), launches, image=cg_cell["runtime"]["image"], table=table_cg)
+
+    # 3. C11 serving_execution_scope + serving_options + matches_serving_scope.
+    base_plan, base_spec = {"tensor_parallel": 1, "shared_files": {}, "engine_options": {"max_model_len": 2048}}, {"checkpoint": "/ckpt"}
+    assert measure.serving_options(base_plan, base_spec)["enforce_eager"] is True
+    with pytest.raises(ValueError, match="refuses compilation_config"):
+        measure.serving_options(base_plan, base_spec | {"engine_options": {"compilation_config": {"mode": "NONE"}}})
+    cg_plan = base_plan | {"execution_mode": "compiled", "graph_mode": "full_replay",
+                           "engine_options": {"max_model_len": 2048, "compilation_config": {"mode": "NONE", "cudagraph_mode": "FULL_DECODE_ONLY"}}}
+    opts = measure.serving_options(cg_plan, base_spec)
+    assert opts["enforce_eager"] is False and opts["compilation_config"]["cudagraph_mode"] == "FULL_DECODE_ONLY"
+    assert measure.serving_execution_scope(cg_plan, base_spec)[:3] == ("compiled", "full_replay", False)
+    for bad_opts, err in (({"compilation_config": {"mode": "NONE", "cudagraph_mode": "PIECEWISE"}}, "cudagraph_mode='FULL_DECODE_ONLY'"),
+                          ({"compilation_config": {"mode": "NONE", "cudagraph_mode": "FULL"}}, "cudagraph_mode='FULL_DECODE_ONLY'"),
+                          ({"compilation_config": {"mode": "VLLM_COMPILE", "cudagraph_mode": "FULL_DECODE_ONLY"}}, "mode='NONE'"),
+                          ({"compilation_config": {"cudagraph_mode": "FULL_DECODE_ONLY"}}, "mode='NONE'"),
+                          ({"compilation_config": {"mode": "NONE", "cudagraph_mode": "FULL_DECODE_ONLY"}, "enforce_eager": 0}, "enforce_eager=False")):
+        with pytest.raises(ValueError, match=err): measure.serving_execution_scope(cg_plan | {"engine_options": bad_opts}, base_spec)
+    with pytest.raises(ValueError, match="requires graph_mode='full_replay'"):
+        measure.serving_execution_scope(cg_plan | {"graph_mode": "none"}, base_spec)
+    assert measure.is_compiled_decode_phase("full_replay", batch_size=4, context_length=1)
+    assert not measure.is_compiled_decode_phase("full_replay", batch_size=1, context_length=4)
+    rt = dict(contract_sha256=compiled.contract_sha256, tp=1, image_digest=compiled.runtime_image_digest,
+              tessera_commit=compiled.tessera_commit, execution_mode="compiled", graph_mode="full_replay", decode_once=compiled.tessera_e4m3_decode_once)
+    assert matches_serving_scope(rt, compiled) and not matches_serving_scope(rt | {"graph_mode": "none"}, compiled)
+    assert not matches_serving_scope(rt | {"forward_compiled": True}, compiled)
+
+    # 4. Stage 4 served_arm on full_replay verifies live graph_whole replay (graph_replays==1) & records graph_replay_ms.
+    gate = write(tmp_path, "cg_gate.safetensors", save({"input_ids": torch.tensor(((0, 1, 0), (1, 0, 2)), dtype=torch.int64)}))
+    flags = {"engine_options": codec.text({"dtype": "bfloat16"})}
+    cg_proto = write(tmp_path, "cg_t_proto.json", b"{}")
+    cg_rec = receipt_fixture(tmp_path)
+    cg_rec["evidence"] = {"protocol": cg_proto}
+    cg_rec["scope"].update(execution_mode="compiled", graph_mode="full_replay", tessera_e4m3_decode_once="0",
+                           protocol_sha256=cg_proto["sha256"], runtime_flags=flags,
+                           operators={f"{BF}_R1024/q": op_row(BF, "q", ["q"], [1024])})
+    cg_scope = ComminglingScope.parse(cg_rec["scope"])
+    cg_rt = dict(contract_sha256=cg_scope.contract_sha256, tp=1, image_digest=cg_scope.runtime_image_digest,
+                 tessera_commit=cg_scope.tessera_commit, execution_mode="compiled", graph_mode="full_replay", decode_once="0", flags=flags)
+    seen_modes = []
+    def run_teacher(graph_replays, out_name):
+        out_dir = tmp_path / out_name; out_dir.mkdir()
+        def call(_action, *, tokens, destination, teacher):
+            logits = torch.tensor([0.25, 0.25, 0.5], dtype=torch.float64).log().expand(len(tokens), -1)
+            return [score_window(SimpleNamespace(rank=0, hidden=logits, score_logits=lambda x: (x, {})), tokens, destination, teacher)]
+        def fwd(prompts, *, mode, routes):
+            seen_modes.append(mode)
+            if mode == "graph_whole": return [{"rank": 0, "whole": 25.1, "graph_replays": graph_replays}], []
+            return [], [SimpleNamespace(outputs=[SimpleNamespace(token_ids=[2], logprobs=[{2: SimpleNamespace(logprob=log(0.5))}])])]
+        served_arm(dict(kind="teacher", arm="teacher", gate_ids=gate,
+                        source_files=write(tmp_path, f"src-{out_name}.json", codec.encoded({"m.safetensors": cg_scope.checkpoint_sha256})),
+                        receipt=write(tmp_path, f"rec-{out_name}.json", codec.encoded(cg_rec))),
+                   tmp_path, out_dir, dict(model="Qwen/Qwen4-35B-A3B", tensor_parallel=1), {}, {}, cg_rt, call, fwd, [], None, cg_scope, {}, contract_raw=None)
+        return campaign_json((out_dir / "arm.json").read_bytes())
+    assert run_teacher(1, "gold-cg-ok")["graph_replay_ms"] == 25.1 and "graph_whole" in seen_modes
+    with pytest.raises(ValueError, match="did not replay a FULL CUDA graph"): run_teacher(0, "gold-cg-fail")
+
+
+def test_compiled_full_replay_live_probe_and_stage2_trials(tmp_path, monkeypatch):
+    from prismaquant.commingling_receipt import ComminglingReceipt
+    from prismaquant.pact_campaign_receipt import compiled_decode_phase_names, slowest_rank_trials
+    from prismaquant.pact_v2_binder import PhysicalSchedule, PinnedFile, WorkloadSpec, bind_commingling_plan
+    from prismaquant.pact_v2_schedule_builder import (
+        BlockTopology, EdgeTopology, ModelTopology, assemble_commingling_receipt, build_physical_schedule,
+    )
+    from tools.pact_runtime_live import LiveProbe
+
+    # 1. C12 LiveProbe graph_whole times torch.cuda.CUDAGraph.replay without triggering Python apply/forward hooks.
+    tick = iter([10.0, 35.1, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0])
+    class FakeEvent:
+        def __init__(self, enable_timing=True): self.t = 0.0
+        def record(self): self.t = next(tick)
+        def elapsed_time(self, other): return other.t - self.t
+    class FakeGraph:
+        def replay(self): return "replayed"
+    class FakeMethod:
+        def __init__(self): self.calls = 0
+        def resident_tensors(self, mod): return []
+        def apply(self, layer, x): self.calls += 1; return x
+    class FakeLayer(torch.nn.Module):
+        def __init__(self): super().__init__(); self.quant_method = FakeMethod()
+        def forward(self, x): return self.quant_method.apply(self, x)
+    class FakeModel(torch.nn.Module):
+        def __init__(self): super().__init__(); self.q = FakeLayer()
+        def forward(self, input_ids, positions): return self.q(input_ids)
+    monkeypatch.setitem(sys.modules, "tessera.serving", SimpleNamespace(
+        telemetry=SimpleNamespace(start_route_trace=lambda _p: SimpleNamespace(count=lambda l, r: None), stop_route_trace=lambda: None)))
+    monkeypatch.setitem(sys.modules, "vllm.distributed", SimpleNamespace(
+        get_tensor_model_parallel_rank=lambda: 0, get_tensor_model_parallel_world_size=lambda: 1))
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.layers.vocab_parallel_embedding",
+                        SimpleNamespace(ParallelLMHead=type("FakeLMHead", (), {})))
+    monkeypatch.setattr(torch.cuda, "Event", FakeEvent, raising=False)
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", FakeGraph, raising=False)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+
+    model = FakeModel()
+    probe = LiveProbe(model, {"q": "q"}, {"q": {"fixed": False}}, 1, str(tmp_path), 1)
+    try:
+        g = FakeGraph()
+        probe.begin("graph_whole", [[1]], {})
+        model(torch.tensor([[1]]), torch.tensor([[0]]))  # eager prefill step inside max_tokens=2
+        g.replay()                                        # single FULL CUDA-graph decode replay
+        assert probe.finish() == {"rank": 0, "whole": 25.1, "graph_replays": 1}
+        assert probe.handles == {} and probe.counts == {} and model.q.quant_method.calls == 1
+        probe.begin("graph_whole", [[1]], {})
+        with pytest.raises(ValueError, match="expected 1 CUDA graph replay"): probe.finish()
+        probe.begin("whole", [[1]], {})
+        model(torch.tensor([1]), torch.tensor([0])); g.replay()
+        with pytest.raises(ValueError, match="unexpected CUDA graph replay"): probe.finish()
+    finally:
+        probe.stack.close()
+
+    # 2. slowest_rank_trials compiled decode validation + schedule builder / binder end-to-end coverage.
+    draw_ok = {"phase": "decode", "rep": 0, "order": ["a", "b"],
+               "A": {"isolated": {"a": 1.0, "b": 2.0}, "whole": 3.4, "graph_replays": 1},
+               "B": {"isolated": {"a": 1.1, "b": 2.1}, "whole": 3.6, "graph_replays": 1}}
+    combined = slowest_rank_trials([[draw_ok]], compiled_decode_phases=frozenset({"decode"}))
+    assert combined[0]["A"]["whole"] == 3.4 and combined[0]["A"]["graph_replays"] == 1
+    for bad_a in (draw_ok["A"] | {"graph_replays": 0}, draw_ok["A"] | {"joined": {"b": 1.0}}):
+        with pytest.raises(ValueError, match="invalid compiled CUDA graph event draw"):
+            slowest_rank_trials([[draw_ok | {"A": bad_a}]], compiled_decode_phases=frozenset({"decode"}))
+
+    ev = {"p": write(tmp_path, "cg_proto.json", b"{}")}
+    phases_cg = {"decode": {"M": 1, "batch_size": 1, "context_length": 1},
+                 "decode_b4": {"M": 4, "batch_size": 4, "context_length": 1},
+                 "prefill": {"M": 8, "batch_size": 1, "context_length": 8}}
+    assert compiled_decode_phase_names("full_replay", phases_cg) == frozenset({"decode", "decode_b4"})
+    assert compiled_decode_phase_names("none", phases_cg) == frozenset()
+    sc = receipt_fixture(tmp_path)["scope"] | {
+        "execution_mode": "compiled", "graph_mode": "full_replay", "tessera_e4m3_decode_once": "0",
+        "phases": phases_cg, "fixed_launches": {p: [] for p in phases_cg},
+        "operators": {f"{BF}_R1024/{m}": op_row(BF, m, [m], [1024]) | {"launches": {p: ["s", "d"] for p in phases_cg}} for m in ("a", "b")},
+    }
+    obs = {"mean_ms": 0.1, "ci95_ms": [0.09, 0.11], "matched_aa_q95_ms": 0.005, "evidence": "p", "aa_evidence": "p"}
+    backings = [{"rank": 0, "backing": f"b-{m}", "byte_count": 64, "owners": [{"operator": f"{BF}_R1024/{m}", "module": m, "tensor": "w"}]} for m in ("a", "b")]
+    ev["resident_tensors"] = write(tmp_path, "cg_back.json", codec.encoded({
+        "scope_sha256": ComminglingReceipt.parse(
+            assemble_commingling_receipt(scope=sc, ticks_per_ms=1000, evidence=ev, inventory_basis="decoded_copy_only",
+                                         resident_inventory=[]).receipt, directory=tmp_path, expected_scope=sc).scope_digest,
+        "modules": {f"{BF}_R1024/{m}": [m] for m in ("a", "b")}, "backings": backings,
+    }))
+    def mk_rec(b_phases):
+        return ComminglingReceipt.parse(assemble_commingling_receipt(
+            scope=sc, ticks_per_ms=1000, evidence=ev, inventory_basis="resident_tensors",
+            resident_inventory=[b | {"evidence": "resident_tensors"} for b in backings],
+            boundary_rows=[{"phase": p, "edge": "a->b", "left": ["s", "d"], "right": ["s", "d"], "observation": obs} for p in b_phases],
+            checkpoint_rows=[{"phase": p, "active_set": [BF], "observation": obs} for p in phases_cg],
+        ).receipt, directory=tmp_path, expected_scope=sc)
+    parsed_r = mk_rec(("prefill",))
+    topo = ModelTopology((BlockTopology(0, "a", "a", ("a",), "input", "a", candidate_formats=((f"{BF}_R1024", f"{BF}_R1024"),)),
+                          BlockTopology(0, "b", "b", ("b",), "input", "b", candidate_formats=((f"{BF}_R1024", f"{BF}_R1024"),))),
+                         (EdgeTopology("a->b", 0, 1),), fixed_resident=(0,))
+    sched = build_physical_schedule(
+        topo, parsed_r, {"a": {f"{BF}_R1024": 1.0}, "b": {f"{BF}_R1024": 1.0}}, {("a", f"{BF}_R1024"): 64, ("b", f"{BF}_R1024"): 64},
+        {(p, f"{BF}_R1024/{m}"): 1.0 for p in phases_cg for m in ("a", "b")}, byte_scope="wire",
+    )
+    s_pin = write(tmp_path, "cg_sched.json", sched.raw_bytes)
+    sched_obj = PhysicalSchedule.read(PinnedFile(tmp_path / s_pin["path"], s_pin["sha256"]))
+    wl = WorkloadSpec("request", 3, ((1, 1), (4, 1), (8, 1)))
+    bound = bind_commingling_plan(parsed_r, sched_obj, wl)
+    assert [(e.phase, e.equivalent_zero, bool(e.ticks)) for e in bound.edges] == [(0, True, False), (1, True, False), (2, False, True)]
+    assert all(t > 0 for t in next(iter(bound.checkpoint_ticks.values())))
+    for stray in ("decode", "decode_b4"):
+        with pytest.raises(ValueError, match="must not carry eager boundary rows"):
+            bind_commingling_plan(mk_rec(("prefill", stray)), sched_obj, wl)

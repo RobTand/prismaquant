@@ -200,6 +200,16 @@ def test_zero_count_capture_requires_routed_expert_and_zero_statistics(tmp_path,
     ('dual_router_scalar_source', 'mlp.experts.{e}.down_proj', False),
     ('dual_router_scalar_packed', 'block_sparse_moe.experts.{e}.w2', False),
     ('source_bad_w2_plus_packed', 'block_sparse_moe.experts.{e}.w2', False),
+    ('packed+index', 'mlp.experts.{e}.down_proj', True),
+    ('source+index', 'block_sparse_moe.experts.{e}.w1', True),
+    ('packed+unlisted_router', 'mlp.experts.{e}.down_proj', False),
+    ('source+unlisted_router', 'block_sparse_moe.experts.{e}.w1', False),
+    ('packed+unlisted_router_other_shard', 'mlp.experts.{e}.down_proj', False),
+    ('source+unindexed_shard', 'block_sparse_moe.experts.{e}.w1', False),
+    ('source+empty_unindexed_shard', 'block_sparse_moe.experts.{e}.w1', False),
+    ('packed+sibling', 'mlp.experts.{e}.down_proj', False),
+    ('source+sibling', 'block_sparse_moe.experts.{e}.w2', False),
+    ('packed+other_namespace', 'mlp.experts.{e}.down_proj', False),
 ])
 def test_zero_count_minimax_namespace_follows_authenticated_checkpoint(tmp_path, layout, unit_leaf, valid):
     from prismaquant.activation_cache_io import write_activation_cache_entry
@@ -214,6 +224,12 @@ def test_zero_count_minimax_namespace_follows_authenticated_checkpoint(tmp_path,
     with genuine_weight_initialization(), torch.random.fork_rng():
         torch.manual_seed(85)
         model = MiniMaxM2ForCausalLM(cfg).eval()
+    routes = []
+    with torch.no_grad(), model.model.layers[0].mlp.experts.register_forward_pre_hook(
+            lambda _m, args: routes.append(args[1].clone())):
+        model(input_ids=torch.tensor([[1, 2, 3]]), use_cache=False)
+    unused = next(i for i in range(8) if not (routes[0] == i).any())
+    layout, _, split = layout.partition('+')
     source = tmp_path / 'model'
     source.mkdir()
     if layout == 'packed':
@@ -247,11 +263,33 @@ def test_zero_count_minimax_namespace_follows_authenticated_checkpoint(tmp_path,
             else:
                 tensors[renamed] = value
         save_file(tensors, source / 'model.safetensors', metadata={'format': 'pt'})
-    routes = []
-    with torch.no_grad(), model.model.layers[0].mlp.experts.register_forward_pre_hook(
-            lambda _m, args: routes.append(args[1].clone())):
-        model(input_ids=torch.tensor([[1, 2, 3]]), use_cache=False)
-    unused = next(i for i in range(8) if not (routes[0] == i).any())
+    if split:  # Two indexed shards; an index omission or a packed/explicit clash on another expert.
+        from safetensors.torch import load_file
+        tensors = load_file(str(source / 'model.safetensors'))
+        (source / 'model.safetensors').unlink()
+        layer, bad, other = 'model.layers.0.', torch.zeros(15, 12), (unused + 1) % 8
+        if split == 'sibling' and layout == 'packed':
+            tensors[f'{layer}mlp.experts.{other}.down_proj.weight'] = bad
+        elif split == 'sibling':
+            tensors[f'{layer}block_sparse_moe.experts.down_proj'] = model.state_dict()[f'{layer}mlp.experts.down_proj']
+            del tensors[f'{layer}block_sparse_moe.experts.{unused}.w2.weight']
+        elif split == 'other_namespace':
+            tensors[f'{layer}block_sparse_moe.experts.{other}.w2.weight'] = bad
+        shards = [{k: v for k, v in tensors.items() if ('.gate.' in k or '.experts.' in k) == first}
+                  for first in (True, False)]
+        files = ['model-00001-of-00002.safetensors', 'model-00002-of-00002.safetensors']
+        weight_map = {key: file for file, shard in zip(files, shards) for key in shard}
+        unlisted = {layer + ('block_sparse_moe' if layout == 'packed' else 'mlp') + '.gate.weight': torch.tensor(0.0)}
+        if split.startswith('unlisted'):
+            shards[split.endswith('other_shard')].update(unlisted)
+        if split.endswith('unindexed_shard'):
+            save_file({} if split.startswith('empty') else unlisted, source / 'extra.safetensors',
+                      metadata={'format': 'pt'})
+        for file, shard in zip(files, shards):
+            save_file(shard, source / file, metadata={'format': 'pt'})
+        (source / 'model.safetensors.index.json').write_text(json.dumps({'metadata': {}, 'weight_map': weight_map}))
+    reason = ('unrouted expert' if not split else 'no matching routed checkpoint tensor'
+              if split in ('sibling', 'other_namespace') else 'tensors differ from the checkpoint index')
     name = f'model.layers.0.{unit_leaf.format(e=unused)}'
     is_down = name.endswith(('down_proj', 'w2'))
     out_dim, in_dim = (16, 12) if is_down else (12, 16)
@@ -266,12 +304,15 @@ def test_zero_count_minimax_namespace_follows_authenticated_checkpoint(tmp_path,
     capture_id['unrouted_experts'] = [name]
     root = tmp_path / 'capture'
     manifest = root / 'capture_manifest.json'
-    publish = lambda: cc.publish_capture(root, census_path=path, identity=capture_id,
+    checks = []
+    publish = lambda: cc.publish_capture(root, census_path=path, identity=capture_id, resource_check=checks.append,
         acts={name: x}, hessians={name: h}, counts=census['counts'], maxima={name: 0.0})
     if valid:
         assert publish()['path'] == str(manifest)
+        assert {f'{when}_capture_hash:{file}' for when in ('before', 'after')
+                for file in (files if split else ['model.safetensors'])} <= set(checks)
     else:
-        with pytest.raises(RuntimeError, match='unrouted expert'):
+        with pytest.raises(RuntimeError, match=reason):
             publish()
         assert not manifest.exists()
         file = write_activation_cache_entry(root / 'inputs', name, x, source=cc.SOURCE,
@@ -281,13 +322,13 @@ def test_zero_count_minimax_namespace_follows_authenticated_checkpoint(tmp_path,
     for policy in (None, _verified_policy()):
         load = lambda: cc.prefetch_capture(manifest, expected_identity=capture_id, census=census,
             census_path=path, names=[name], device='cpu', expected_sha256=cc.sha256(manifest),
-            verified_load_policy=policy)
+            verified_load_policy=policy, release_file_pages=True)
         if valid:
             (acts, hessians, counts, maxima), _ = load()
             assert counts == {name: 0} and maxima == {name: 0.0}
             assert torch.equal(acts[name], x) and torch.equal(hessians[name].view(torch.int32), h.view(torch.int32))
         else:
-            with pytest.raises(RuntimeError, match='unrouted expert'):
+            with pytest.raises(RuntimeError, match=reason):
                 load()
 
 
