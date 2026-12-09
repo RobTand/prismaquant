@@ -57,6 +57,18 @@ def scope(box):
 spec = load("tool", Path(__file__).with_name("target.py"))
 """,
     "tools/target.py": "import prismaquant.plugin\n",
+    "tools/ci/imports.py": """from importlib.util import spec_from_file_location
+from pathlib import Path
+ROOT = Path(__file__).resolve().parents[2]
+spec_from_file_location("generator", ROOT / "tools/bazel/generator.py")
+""",
+    "tools/bazel/generator.py": """from importlib.util import spec_from_file_location
+from pathlib import Path
+import prismaquant.foo
+ROOT = Path(__file__).resolve().parents[2]
+spec_from_file_location("selector", ROOT / "tools/ci/selector.py")
+""",
+    "tools/ci/selector.py": "import json\n",
     "tools/extensionless": "#!/usr/bin/env python3\nimport prismaquant.plugin\n",
     "tools/paths.py": "import sys\ntarget = 'prismaquant'; base = target; sys.path.append(base)\n",
     "tools/wide.py": f"data = [{'{}, ' * 1024}]\nimport prismaquant.foo\n",
@@ -143,6 +155,8 @@ import sys
 root = Path(sys.argv[1])
 graph = json.loads((root / "python.graph.json").read_text())
 assert "prismaquant/foo.py" in graph["edges"]["tools/wide.py"]
+# A handwritten tools/bazel file loaded by path brings what it imports and loads (#5669).
+assert {"prismaquant/foo.py", "tools/ci/selector.py"} <= set(graph["edges"]["tools/ci/imports.py"])
 assert "prismaquant/foo.py" in graph["edges"]["tests/test_import.py"]
 assert "prismaquant/driver.py" in graph["edges"]["tests/test_launch.py"]
 assert "numerator/config.json" in graph["data"]["tests/test_debug.py"]
