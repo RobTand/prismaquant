@@ -367,6 +367,14 @@ def _routed_total_cached(family, contract, library, degree, hidden, intermediate
     return total
 
 
+#: The resident table library each FP8 dense decoder executes (#6024): the plain window decoder keeps a 2-byte
+#: e4m3 table, the MMA decoder a 1-byte one, with or without the T=2 activation leg.
+_FP8_DENSE_LIBRARY = {
+    "native_fused_window_dense": "e4m3", "native_fused_window_dense_t2": "e4m3",
+    "native_fused_window_dense_e4m3mma": "e4m3mma", "native_fused_window_dense_e4m3mma_t2": "e4m3mma",
+}
+
+
 def _dense_native_library(native, op):
     from tessera.metadata import TESSERA_BF16, TESSERA_FP8
     if native == TESSERA_BF16:
@@ -374,12 +382,12 @@ def _dense_native_library(native, op):
     if native != TESSERA_FP8:
         return None
     launches = getattr(op, "launches", None) or {}
-    decoders = {pair[1] for pair in launches.values() if isinstance(pair, (tuple, list)) and len(pair) == 2}
-    if any(dec.startswith("native_fused_window_dense_e4m3mma") for dec in decoders):
-        return "e4m3mma"
-    if any(dec == "native_fused_window_dense" or dec.startswith("native_fused_window_dense_e4m3") for dec in decoders):
-        return "e4m3"
-    return "e4m3mma"
+    decoders = {pair[1] if isinstance(pair, (tuple, list)) and len(pair) == 2 else None for pair in launches.values()}
+    libraries = {_FP8_DENSE_LIBRARY.get(decoder) for decoder in decoders}
+    coverage.require(decoders and None not in libraries and len(libraries) == 1,
+                     f"FP8 dense census names no single known native decoder: {sorted(map(str, decoders))}")
+    library, = libraries
+    return library
 
 
 def _dense_window_bytes(op, rungs):
