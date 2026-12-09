@@ -4,8 +4,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "prismaquant"))  # stdlib-only owner
+from digests import DIRECT_ASCII_INDENT2_LAX  # noqa: E402
+sys.path.pop(0)
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -74,11 +80,11 @@ def main() -> int:
         "dtype": args.dtype,
         "distributed_executor_backend": args.distributed_executor_backend,
     }
-    print(json.dumps(result, indent=2, sort_keys=True))
+    print(DIRECT_ASCII_INDENT2_LAX.text(result))
     if args.output_json:
         path = Path(args.output_json)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+        path.write_text(DIRECT_ASCII_INDENT2_LAX.text(result) + "\n")
     return 0
 
 

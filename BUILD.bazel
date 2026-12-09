@@ -2516,6 +2516,12 @@ pq_py_library(
     srcs = [
         "tools/vllm_prompt_smoke.py",
     ],
+    data = [
+        "tools/vllm_prompt_smoke.py",
+    ],
+    deps = [
+        ":prismaquant/digests",
+    ],
 )
 
 pq_py_library(
@@ -3629,6 +3635,12 @@ pq_py_library(
     name = "tools/measure_wire_rehash_readers",
     srcs = [
         "tools/measure_wire_rehash_readers.py",
+    ],
+    data = [
+        "tools/measure_wire_rehash_readers.py",
+    ],
+    deps = [
+        ":prismaquant/digests",
     ],
 )
 
@@ -12796,6 +12808,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/digests",
         ":prismaquant/memory_management",
         "@pq_pip//torch",
     ],
@@ -13731,6 +13744,12 @@ pq_py_library(
     srcs = [
         "tools/dspark_memavailable_sampler.py",
     ],
+    data = [
+        "tools/dspark_memavailable_sampler.py",
+    ],
+    deps = [
+        ":prismaquant/digests",
+    ],
 )
 
 pq_py_library(
@@ -14011,6 +14030,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/digests",
         ":prismaquant/format_registry",
         ":prismaquant/joint_aura",
         ":prismaquant/joint_cost_quantum",
@@ -15278,6 +15298,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/digests",
         ":prismaquant/format_registry",
         ":prismaquant/joint_cost_quantum",
         ":prismaquant/nvfp4_activation_contract",

@@ -2015,8 +2015,8 @@ def quantum_argv(record: dict, *, record_path: Path, output_root: Path, timeout_
     handoff_chain_batch_size = None
     if emit_template is not None:
         handoff_chain_batch_size = _slice_chain_batch_size(record)
-    grace_wire = (None if not grace_stamps else json.dumps(
-        grace_stamps, sort_keys=True, separators=(",", ":"), allow_nan=False))
+    from prismaquant.digests import DIRECT_ASCII_STRICT
+    grace_wire = None if not grace_stamps else DIRECT_ASCII_STRICT.text(grace_stamps)
     band_arguments = quantum_row.QuantumBandArguments(
         handoff_binding, emit_template is not None, grace_wire)
     inputs = quantum_row.QuantumRunInputs(
