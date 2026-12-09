@@ -934,7 +934,7 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
             measure.measure_arm(stage, spec, tmp_path, tmp_path/"out")
         return
 
-    opened = {}
+    opened, begins = {}, []
 
     class Engine:
         def __init__(self, **options):
@@ -946,6 +946,8 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
             request = worker.keywords["request"]
             if request["action"] == "open":
                 opened.update(request["args"])
+            if request["action"] == "begin":  # Stage 2 sends the routes of a phase with its capture forward only.
+                begins.append((request["args"]["mode"], request["args"]["routes"]))
             if request["action"] == "logits":
                 import numpy as np
                 np.save(request["args"]["destination"], np.zeros((1, 6), dtype=np.float64))
@@ -1012,6 +1014,7 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
     # The Stage 2 census binds the content of each sidecar frame. A plan without sidecars has no such row.
     if stage == "stage2":
         assert census.get("wire_digests") == (side.digests or None)
+        assert begins[0] == ("capture", {}) and len(begins) > 8 and {r for _, r in begins[1:]} == {None}
 
 
 def test_vllm_apply_model_serialization_restores_previous_env_on_error(monkeypatch):
