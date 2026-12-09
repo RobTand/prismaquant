@@ -12,7 +12,7 @@ from .digests import DIRECT_ASCII_STRICT as codec
 from .io_engine import DigestVerifyPool
 from .rust_engines import fleet_root
 from .pact_campaign_plan import candidate_format, output_head_tensor, producer_blocks
-from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, X86_PLACEMENT, placement_feasible, placement_layout, qualified_image, wire_roles
+from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, X86_PLACEMENT, lane_bound, placement_feasible, placement_layout, qualified_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, write
 
 
@@ -273,12 +273,7 @@ def jobs(spec, base, output, published):
     if environment is not None:
         pins = read_pin(base, spec["environment"]) if "environment" in spec else environment
         for lane in (("capture",) if capture_only else ("capture", "serving")):
-            expected = environment[lane]
-            require(expected.get("image") in (None, pins[lane]["image"])
-                    and expected.get("packages", {}) == pins[lane].get("packages", {})
-                    and (expected.get("built_extensions") is None
-                         or expected["built_extensions"] == pins[lane].get("built_extensions")),
-                    "different campaign environment")
+            require(lane_bound(plan, pins, lane), "different campaign environment")
             if lane == "capture":
                 require(pins[lane].get("built_extensions") is None,
                         "built_extensions is only supported for serving stages (stage2, stage4)")

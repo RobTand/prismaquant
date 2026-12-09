@@ -423,6 +423,14 @@ def verify_served_native_extensions(loaded_by_rank, binaries, runtime, scope, *,
     require_contract_native_extensions(binaries, contract)
 
 
+def lane_bound(plan, pins, lane):
+    """Whether a job's pins for one lane are the plan's: the image, the packages and the built extensions."""
+    expected, actual = plan["environment"][lane], pins[lane]
+    return (expected.get("image") in (None, actual["image"])
+            and expected.get("packages", {}) == actual.get("packages", {})
+            and (expected.get("built_extensions") is None or expected["built_extensions"] == actual.get("built_extensions")))
+
+
 def measured_environment(plan, spec, lane, *, capture_only=False, launcher=True):
     """Bind the job's image pins to the plan; a launcher image must also be the running one."""
     import os
@@ -432,12 +440,7 @@ def measured_environment(plan, spec, lane, *, capture_only=False, launcher=True)
         return
     pins = spec["environment"]
     for key in (("capture",) if capture_only else plan["environment"]):
-        expected = plan["environment"][key]
-        require(expected.get("image") in (None, pins[key]["image"])
-                and re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", pins[key]["image"] or "")
-                and expected.get("packages", {}) == pins[key].get("packages", {})
-                and (expected.get("built_extensions") is None
-                     or expected["built_extensions"] == pins[key].get("built_extensions")),
+        require(lane_bound(plan, pins, key) and re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", pins[key]["image"] or ""),
                 f"unbound {key} environment")
     active = pins[lane]
     require(spec["image"] == active["image"]
