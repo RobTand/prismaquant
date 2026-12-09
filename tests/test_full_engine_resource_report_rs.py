@@ -22,6 +22,7 @@ from tests.full_engine_report_fixtures import CLOSED_STEPS, NON_STEP_ROWS, close
 
 PIN_ENV = "PQ_RESOURCE_REPORT_RS_SHA256"
 ENGINE, PIN = os.environ.get(bridge.ENV), os.environ.get(PIN_ENV)
+_RR_ENGINE = bridge._rr_engine
 needs_engine = pytest.mark.skipif(not (ENGINE and PIN), reason=f"{bridge.ENV} and {PIN_ENV} name no built engine")
 
 
@@ -136,6 +137,7 @@ def parity(monkeypatch, tmp_path, request):
     def run(doc, engine, mode, kwargs):
         for name, value in ((bridge.ENV, ENGINE), (PIN_ENV, PIN)):
             monkeypatch.setenv(name, value) if engine else monkeypatch.delenv(name, raising=False)
+        monkeypatch.setattr(bridge, "_rr_engine", _RR_ENGINE if engine else lambda: None)
         call = consumer.consume_full_engine_resource_report if mode == "consume" else consumer.read_full_engine_resource_report
         try:
             return "ok", call(written(tmp_path, doc), root=tmp_path, **kwargs)

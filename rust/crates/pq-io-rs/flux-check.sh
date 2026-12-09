@@ -26,8 +26,13 @@ suites=(tests/test_io_rs.py tests/test_io_engine.py tests/test_io_engine_sealed_
         tests/test_alloc_candidates_rs.py tests/test_capture_original_material.py)
 mode=${1:-full}
 [[ $mode == quick ]] && suites=(tests/test_io_rs.py "${@:2}")
-echo "== suites, Python engine"
-PYTHONPATH=$PYTHONPATH:$crate "$py" -m pytest -q -p no:cacheprovider -p no:xdist -p io_rs_python_engine "${suites[@]}"
+echo "== suites, Python engine"  # test_io_rs compares both engines itself
+python_suites=()
+for suite in "${suites[@]}"; do [[ $suite == tests/test_io_rs.py ]] || python_suites+=("$suite"); done
+if (( ${#python_suites[@]} )); then
+    PYTHONPATH=$PYTHONPATH:$crate "$py" -m pytest -q -p no:cacheprovider -p no:xdist -p io_rs_python_engine \
+        "${python_suites[@]}"
+fi
 echo "== suites, this build named by PQ_IO_RS"
 PQ_IO_RS=$lib PQ_IO_RS_SHA256=$sha "$py" -m pytest -q -p no:cacheprovider -p no:xdist -rA tests/test_io_rs.py \
     | grep -E "PASSED|FAILED|ERROR|spill |passed|failed" || true

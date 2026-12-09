@@ -22,6 +22,7 @@ import subprocess
 from .contract_checks import strict_json_loads
 from .digests import is_sha256hex
 from .io_buffers import SealedBuffer, open_nofollow_directory
+from .rust_engines import locate_engine
 
 ENV = "PQ_ALLOC_CANDIDATES_RS"
 PIN_ENV = "PQ_ALLOC_CANDIDATES_RS_SHA256"
@@ -30,11 +31,9 @@ RESULT = "prismaquant.alloc_candidates.fold.result.v1"
 _HEADER = frozenset({"schema", "sizes", "refused", "declined", "rows", "members"})
 
 
-def program() -> tuple[str, str] | None:
-    """``(path, pin)`` from the environment, or None when neither is set."""
-    path, pin = os.environ.get(ENV), os.environ.get(PIN_ENV)
-    if path is None and pin is None:
-        return None
+def program() -> tuple[str, str]:
+    """``(path, pin)`` of the engine that :func:`prismaquant.rust_engines.locate_engine` finds."""
+    path, pin = locate_engine("pq-alloc-candidates-rs")
     if not path or path.startswith("//") or os.path.normpath(path) != path or not os.path.isabs(path):
         raise ValueError(f"{ENV} must be the normalized absolute path of the binary, not {path!r}")
     if not is_sha256hex(pin):
