@@ -315,6 +315,42 @@ def test_recache_refits_indexed_per_expert_linear_scales():
     assert "n_packed_expert_scales_preserved" not in meta
 
 
+def test_recache_preserves_scales_the_replay_does_not_observe():
+    # #6079: the replay runs the base causal-LM forward, which never runs the
+    # MTP head. Calibrated keys the replay does not observe must keep their
+    # value, or export ships UNCALIBRATED_INPUT_GLOBAL_SCALE for them.
+    cache = _empty_cache()
+    unobserved = {
+        "mtp.fc": 1.5,
+        "mtp.layers.0.self_attn.q_proj": 2.5,
+        "model.layers.1.self_attn.o_proj": 3.0,
+    }
+    cache.activation_max_abs = {
+        **unobserved,
+        "model.layers.0.self_attn.q_proj": 2.0,
+        "model.layers.0.self_attn.k_proj": 6.0,
+    }
+    apply_activation_max_abs_to_cache(
+        cache,
+        {
+            "model.layers.0.self_attn.q_proj": 5.0,
+            # An unrouted or unexecuted Linear reports 0.0: not a measurement.
+            "model.layers.0.self_attn.k_proj": 0.0,
+        },
+    )
+    assert cache.activation_max_abs == {
+        **unobserved,
+        "model.layers.0.self_attn.q_proj": 5.0,
+        "model.layers.0.self_attn.k_proj": 6.0,
+    }
+    meta = cache.metadata["activation_recache"]
+    assert meta["n_unobserved_scales_preserved"] == 4
+    assert "n_packed_expert_scales_preserved" not in meta
+    delta = meta["activation_max_abs_delta"]
+    assert delta["n_common"] == 1
+    assert delta["ratio_min"] == delta["ratio_max"] == 5.0 / 2.0
+
+
 def test_lazy_fp8_fill_does_not_clobber_eager_scales_or_sidecar(tmp_path):
     # F-review majors: (1) a later FP8 render of the same qname must not
     # overwrite the activation scale the eager NVFP4 rung calibrated and
