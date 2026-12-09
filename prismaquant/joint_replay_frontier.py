@@ -27,7 +27,6 @@ broken row alive, which is the one thing the watchdog exists not to do.
 
 from __future__ import annotations
 
-import hashlib
 import json
 from typing import Iterable, Mapping, Sequence
 
@@ -130,12 +129,9 @@ def _framed(items: Sequence[tuple[str, str, str | None]]) -> bytes:
 
 
 def roster_sha256(roster: Iterable[str]) -> str:
-    digest = hashlib.sha256(b"prismaquant.joint_prepare.replay_roster.v1\n")
-    for name in roster:
-        row = json.dumps(name, ensure_ascii=False, separators=(",", ":")).encode()
-        digest.update(len(row).to_bytes(8, "big"))
-        digest.update(row)
-    return digest.hexdigest()
+    return _length_framed_bytes_sha256(
+        (json.dumps(name, ensure_ascii=False, separators=(",", ":")).encode() for name in roster),
+        prefix=b"prismaquant.joint_prepare.replay_roster.v1\n")
 
 
 def read_order_sha256(items: Sequence[tuple[str, str, str | None]]) -> str:
