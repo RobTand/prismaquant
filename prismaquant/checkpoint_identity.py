@@ -19,6 +19,9 @@ FORBIDDEN_LOAD_ENV_VARS = (
 
 
 CHECKPOINT_LOAD_ENV = "PQ_CHECKPOINT_LOAD"
+#: A serve manifest's ``checkpoint_identity_source`` when its identity was read from the
+#: live engine-load binding (``serve_fingerprint write --source-checkpoint``), not hashed from disk.
+ENGINE_LOAD_BINDING = "engine_load_binding"
 LOCAL_EXECUTOR_FLAG = "--distributed-executor-backend"
 _SERVE_VALUE_FLAGS = frozenset("""
     --served-model-name --host --port --max-model-len --max-num-seqs --max-num-batched-tokens

@@ -21,7 +21,7 @@ collecting evidence.
    `route.trace`: it names the trace files but not the engine-load checkpoint
    identity of the serve that wrote them (#5826). Fill `route.trace` with
    `fill-route-trace --serve-manifest`, with the manifest written by
-   `tools.serve_fingerprint write --source-checkpoint` while a serve started through
+   `tools.serve_fingerprint write --out <serve_manifest.json> --source-checkpoint` while a serve started through
    `prismaquant.serve_checkpoint` runs.
 
 Example worker command, after the coordinator supplies the finished window

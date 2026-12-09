@@ -31495,9 +31495,14 @@ checkpoint snapshot check from RobTand/tessera#2440.
 Open the shipcard before the census run so both snapshots include its weight
 content manifest. `route.trace` binds the same identity from the live serve
 (#5826): the traced serve's manifest is written while it serves by
-`tools.serve_fingerprint write --source-checkpoint <artifact>`, which reads the
-engine-load binding live (`verify_live_checkpoint_load`, the `ship_gate` check)
-into its `checkpoint_identity`. `fill-route-trace --serve-manifest` requires that
+`tools.serve_fingerprint write --out <serve_manifest.json> --source-checkpoint <artifact>`,
+which reads the engine-load binding live (`verify_live_checkpoint_load`, the
+`ship_gate` check) into its `checkpoint_identity` and stamps
+`checkpoint_identity_source: engine_load_binding` (excluded from the stack
+fingerprint). The fill reads the manifest without following a link, refuses
+duplicate keys, and refuses any manifest without that stamp (the disk-hashed
+`--artifact-dir` and bare `write` paths), without `source: server`, listener and
+`/v1/models` bindings and a `serve_session_id`, or with a malformed process list. `fill-route-trace --serve-manifest` requires that
 identity to equal the open artifact snapshot (it never re-hashes the artifact as
 the identity), requires every rank trace's header `pid` to be a process of that manifest,
 and records `model_sha`, `weight_content_sha256` and

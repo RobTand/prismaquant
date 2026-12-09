@@ -36,7 +36,10 @@ def _window_trace(window: dict) -> None:
     A U4 window names its trace files but not the weights its serve loaded, so a
     record built from it could carry another serve's trace under this artifact.
     """
-    phase = (window.get("route_trace_full_config") or {}).get("source_phase")
+    full = window.get("route_trace_full_config") or {}
+    if not isinstance(full, dict):
+        raise ValueError("route_trace_full_config must be an object")
+    phase = full.get("source_phase")
     if phase is None:
         return
     if not isinstance(phase, str):

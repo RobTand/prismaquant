@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from prismaquant.checkpoint_identity import (
-    CHECKPOINT_IDENTITY_FIELDS, checkpoint_identity_from_snapshot, parse_checkpoint_identity,
+    CHECKPOINT_IDENTITY_FIELDS, ENGINE_LOAD_BINDING, checkpoint_identity_from_snapshot, parse_checkpoint_identity,
 )
 from prismaquant.digests import (
     bytes_sha256hex,
@@ -336,12 +336,15 @@ def make_route_trace_record(
     if verdict["status"] != gate.AGREE:
         raise gate.TesseraRouteTraceError(verdict["detail"])
     identity = parse_checkpoint_identity(checkpoint_identity)
+    pids = set(serve_pids)
+    if not pids or not all(type(pid) is int and pid > 0 for pid in pids):
+        raise gate.TesseraRouteTraceError("the verified serve names no positive integer process ids")
     carried = []
     for label, payload in traces:
         if isinstance(payload, (str, bytes)):
             payload = json.loads(payload)
         pid = payload.get("pid")
-        if type(pid) is not int or pid not in set(serve_pids):
+        if type(pid) is not int or pid not in pids:
             raise gate.TesseraRouteTraceError(
                 f"{label}: trace pid {pid!r} is not a process of the verified serve")
         carried.append({"rank": label, "trace": deepcopy(payload)})
@@ -519,6 +522,36 @@ def _cmd_fill_route_census(args: argparse.Namespace, *, shipcard, make_record) -
     return 0
 
 
+#: A serve manifest is a few kilobytes; a larger file is not one.
+_MAX_SERVE_MANIFEST_BYTES = 16 * 1024 * 1024
+
+
+def _engine_load_manifest(path, shipcard) -> Mapping[str, Any]:
+    """The serve manifest, read without following a link, of a live serve with its engine-load binding.
+
+    Only ``serve_fingerprint write --source-checkpoint`` stamps
+    ``checkpoint_identity_source``; the other write paths hash the artifact
+    from disk and are refused here (#5826).
+    """
+    fd, _ = shipcard._open_regular_nofollow(None, path, kind="serve manifest")
+    with os.fdopen(fd, "rb") as handle:
+        raw = handle.read(_MAX_SERVE_MANIFEST_BYTES + 1)
+    if len(raw) > _MAX_SERVE_MANIFEST_BYTES:
+        raise ValueError(f"serve manifest exceeds {_MAX_SERVE_MANIFEST_BYTES} bytes")
+    manifest = shipcard._strict_json_object(raw, where=str(path))
+    processes = manifest.get("processes")
+    if (manifest.get("schema") != shipcard.SERVE_MANIFEST_SCHEMA or manifest.get("source") != "server"
+            or manifest.get("checkpoint_identity_source") != ENGINE_LOAD_BINDING
+            or not manifest.get("listener_binding") or not manifest.get("models_endpoint_binding")
+            or not is_sha256hex(manifest.get("serve_session_id"))):
+        raise ValueError("serve manifest was not written from a live serve with its engine-load binding "
+                         "(tools.serve_fingerprint write --source-checkpoint)")
+    if not isinstance(processes, list) or not processes or not all(
+            isinstance(row, Mapping) and type(row.get("pid")) is int and row["pid"] > 0 for row in processes):
+        raise ValueError("serve manifest processes carry malformed PID entries")
+    return manifest
+
+
 def _cmd_fill_route_trace(args: argparse.Namespace, *, shipcard, make_record) -> int:
     """Close `route.trace` from every rank's served route trace (#575)."""
     from prismaquant.tessera_route_trace_gate import (
@@ -527,9 +560,7 @@ def _cmd_fill_route_trace(args: argparse.Namespace, *, shipcard, make_record) ->
     )
 
     try:
-        manifest = json.loads(Path(args.serve_manifest).read_bytes())
-        if not isinstance(manifest, dict) or manifest.get("schema") != shipcard.SERVE_MANIFEST_SCHEMA:
-            raise ValueError(f"not a {shipcard.SERVE_MANIFEST_SCHEMA} manifest")
+        manifest = _engine_load_manifest(args.serve_manifest, shipcard)
     except (OSError, ValueError) as exc:
         print(f"[shipcard] REFUSED: cannot read serve manifest {args.serve_manifest}: {exc}", file=sys.stderr)
         return 2
@@ -544,7 +575,7 @@ def _cmd_fill_route_trace(args: argparse.Namespace, *, shipcard, make_record) ->
             make_record=make_record,
             tool=args.tool or "fill-route-trace",
             checkpoint_identity=identity,
-            serve_pids=[row["pid"] for row in manifest["processes"]],
+            serve_pids=[row["pid"] for row in manifest["processes"]],  # validated by _engine_load_manifest
             traces=rows,
             expected_ranks=args.expected_ranks,
             config_json=checkpoint_snapshot["read_artifact_file"]("config.json").decode("utf-8"),
