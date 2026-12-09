@@ -239,7 +239,7 @@ def _delta_w(
             raise RuntimeError(
                 f"require_production_cache: production-rendered weight missing "
                 f"for ({name!r}, {fmt!r}); refusing silent RTN fallback. Build the "
-                f"cache for this (Linear, format) or drop --require-production-cache.")
+                f"cache for this (Linear, format) or pass require_production_cache=False.")
     # Ahead of ``get_format``, which imports the owning lane's package to
     # synthesize its spec: the refusal is about the name, not the spec.
     if fr.requires_production_render(fmt):

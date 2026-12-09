@@ -7714,14 +7714,8 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
-        "//:prismaquant/cost_currency",
-        "//:prismaquant/lane_eligibility",
-        "//:prismaquant/tessera_campaign_table",
         "//:prismaquant/tessera_expert_projection",
         "//:prismaquant/tessera_formats",
-        "//:prismaquant/tessera_menu",
-        "//:prismaquant/tessera_runtime_contract",
-        ":lane_table_fixtures",
         "@pq_pip//pytest",
     ],
 )
@@ -10351,6 +10345,21 @@ pq_py_test(
     name = "test_nvfp4_served_codebook_residency",
     path = "tests/test_nvfp4_served_codebook_residency.py",
     library = ":test_nvfp4_served_codebook_residency_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_modeling_source_paths_bzlmod",
+    path = "tests/test_modeling_source_paths_bzlmod.py",
+    library = ":test_modeling_source_paths_bzlmod_lib",
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
@@ -13707,6 +13716,18 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_modeling_source_paths_bzlmod_lib",
+    srcs = [
+        "test_modeling_source_paths_bzlmod.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/original_diagnostic_inputs",
+        "@pq_pip//pytest",
+    ],
 )
 
 pq_py_library(
@@ -27455,6 +27476,9 @@ pq_py_library(
         "//:prismaquant/shipcard_cli",
         "//:prismaquant/shipcard_slots",
         "//:prismaquant/tessera_route_receipt",
+        "//:prismaquant/tessera_route_trace_gate",
+        "//:prismaquant/tessera_runtime_contract",
+        "//:prismaquant/tessera_serving_pin_core",
         "//:prismaquant/tessera_serving_scope",
         "//:prismaquant/tessera_shipcard",
         ":scoped_census_fixtures",
