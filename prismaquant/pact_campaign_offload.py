@@ -390,7 +390,9 @@ def export_arm(spec, base, output):
         mtp_shard = read_pin(base, spec["mtp_wires"])
         mtp_inputs = mtp_shard["inputs"]
         for key in ("plan_inputs", "topology", "source_files", "mtp_hessian_reference"):
-            require(spec.get(key, {}).get("sha256") == mtp_inputs.get(key, {}).get("sha256"),
+            expected_sha = spec[key].get("sha256") if isinstance(spec.get(key), dict) else None
+            actual_sha = mtp_inputs[key].get("sha256") if isinstance(mtp_inputs.get(key), dict) else None
+            require(bool(expected_sha) and expected_sha == actual_sha,
                     f"MTP wires and export-arm differ on {key}")
         require(spec.get("environment") == mtp_inputs.get("environment"),
                 "MTP wires and export-arm differ on environment")

@@ -950,6 +950,8 @@ def _collect_mtp_body_hidden(model, profile, fit, traces, guard, batches):
 
 
 def _fit_mtp_layer(model, profile, mtp_wrapper, fit, dense, packed, traces, max_rows, guard, *, batch=1):
+    import inspect
+
     require(fit.shape[1] >= 2, "MTP Hessian capture requires sequence length >= 2")
     batches = [range(s, min(s + batch, fit.shape[0])) for s in range(0, fit.shape[0], batch)]
     body, residuals, head_inputs = _collect_mtp_body_hidden(model, profile, fit, traces, guard, batches)
@@ -958,6 +960,8 @@ def _fit_mtp_layer(model, profile, mtp_wrapper, fit, dense, packed, traces, max_
                   for parent, exps in parents.items() for siblings in exps.values())
     grams = {names: _FitGram(cols) for names, cols in widths.items()}
     expected_tokens = fit.shape[0] * (fit.shape[1] - 1)
+    mtp_params = inspect.signature(mtp_wrapper.mtp.forward).parameters
+    needs_pos_mask = "position_embeddings" in mtp_params and "causal_mask" in mtp_params
     with torch.no_grad(), ExitStack() as scope:
         for name, mod in dense.items():
             def observe_linear(_mod, args, kwargs, _key=(name,)):
@@ -975,7 +979,18 @@ def _fit_mtp_layer(model, profile, mtp_wrapper, fit, dense, packed, traces, max_
             embeds = body.embed_tokens(next_ids)
             h_in = body_h[:, :-1]
             pos = torch.arange(h_in.shape[1], device=fit.device, dtype=torch.long).unsqueeze(0).expand(h_in.shape[0], -1)
-            mtp_wrapper.mtp(embeds, h_in, pos)
+            if needs_pos_mask:
+                from transformers.masking_utils import create_causal_mask
+                bsz, seqlen = h_in.shape[:2]
+                mtp_wrapper.mtp(
+                    inputs_embeds=embeds, body_hidden_states=h_in,
+                    position_embeddings=body.rotary_emb(embeds, pos.view(1, bsz, seqlen).expand(3, bsz, seqlen)),
+                    causal_mask=create_causal_mask(
+                        config=model.config, inputs_embeds=embeds, attention_mask=None,
+                        past_key_values=None, position_ids=pos),
+                    position_ids=pos)
+            else:
+                mtp_wrapper.mtp(embeds, h_in, pos)
     missing = {name for name in dense if grams[(name,)].count != expected_tokens}
     require(not missing, f"unexpected MTP dense fit row count for {sorted(missing)[:3]}")
     yield grams
