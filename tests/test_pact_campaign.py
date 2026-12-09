@@ -5191,6 +5191,20 @@ def test_ple_export_arm_uses_mounted_source_config(tmp_path, monkeypatch, campai
     assert row["argv"] == ["python3", "-I", "-B", str(campaign_checkout[0] / "tools/pact_host_stage.py"), "export-arm",
                            str(dest / "export-arm-sample.json"), str(tmp_path / "jobs" / "export-arm-sample")]
     assert campaign_json((dest / "export-arm-sample.json").read_bytes())["body_source"] == str(body)
+    cuda = request | dict(measurement=request["measurement"] | {"device": "cuda"})
+    jobs(cuda, inputs, tmp_path / "jobs-cuda", tmp_path / "jobs-cuda")
+    row, = campaign_json((tmp_path / "jobs-cuda" / "jobs.json").read_bytes())
+    assert (row["placement"], row["tensor_parallel"]) == ("aarch64", 1)
+    assert row["argv"][:4] == ["python3", "-m", "tools.tessera_campaign_container", "--spec"]
+    mounts = {m["target"]: (m["source"], m["readonly"]) for m in campaign_json(row["argv"][4].encode())["container"]["mounts"]}
+    for name, entry in table.items():  # In the container, the body view is the pinned mounts at body_source.
+        assert mounts[str(body / name)] == (str((prepared / entry["source"]).resolve()), True)
+    assert campaign_json((tmp_path / "jobs-cuda" / "export-arm-sample.json").read_bytes())["device"] == "cuda"
+    for refused, reason in ((cuda | dict(arms={"sample": {"device": "cpu"}}), "overrides campaign identity"),
+                            (request | dict(arms={"sample": {"device": "cuda"}}), "overrides campaign identity"),
+                            (request | dict(measurement=request["measurement"] | {"device": "rocm"}), "cpu or cuda")):
+        with pytest.raises(ValueError, match=reason):
+            jobs(refused, inputs, tmp_path / "jobs-refused", tmp_path / "jobs-refused")
     with pytest.raises(ValueError, match="empty measurement job set"):
         jobs(request | dict(arms={}), inputs, tmp_path / "jobs-empty", tmp_path / "jobs-empty")
     assert not (tmp_path / "jobs-empty" / "jobs.json").exists()
@@ -5252,6 +5266,7 @@ def test_ple_export_arm_uses_mounted_source_config(tmp_path, monkeypatch, campai
         export_arm(spec, inputs, out)
         (cmd, env), = exporter
         assert cmd[:4] == [sys.executable, "-B", "-m", "tessera.export_serving"] and env["PYTHONDONTWRITEBYTECODE"] == "1"
+        assert cmd[cmd.index("--device") + 1] == "cpu"
         assert env["PYTHONPATH"].split(os.pathsep) == [str(Path(m.__file__).resolve().parents[1])
                                                        for m in (sys.modules["prismaquant"], tessera)]
         binding = campaign_json((out / "export_binding.json").read_bytes())
@@ -6865,3 +6880,4 @@ def test_compiled_full_replay_live_probe_and_stage2_trials(tmp_path, monkeypatch
     for stray in ("decode", "decode_b4"):
         with pytest.raises(ValueError, match="must not carry eager boundary rows"):
             bind_commingling_plan(mk_rec(("prefill", stray)), sched_obj, wl)
+

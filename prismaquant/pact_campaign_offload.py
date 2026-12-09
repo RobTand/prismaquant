@@ -478,7 +478,7 @@ def export_arm(spec, base, output):
         manifest = write(directory,"manifest.json",codec.encoded(dict(schema=CACHE_SCHEMA,source=source_id,units=units)))
         destination = directory / "part" if head_image else checkpoint
         cmd = [sys.executable,"-B","-m","tessera.export_serving",str(source),str(destination),"--plan-json",str(plan_path),
-               "--device","cpu","--cached-units",str(directory/manifest["path"]),"--hessian",str(hessian_arg),
+               "--device",spec.get("device", "cpu"),"--cached-units",str(directory/manifest["path"]),"--hessian",str(hessian_arg),
                "--producer-authority",str(AUTHORITY_PATH),"--source-digest-cache",str(cache_path)]
         if head_image:
             cmd.extend(("--partition", "0/1", "--partition-runtime-image", head_image,

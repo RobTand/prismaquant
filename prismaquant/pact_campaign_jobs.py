@@ -341,10 +341,11 @@ def jobs(spec, base, output, published):
     if built_extensions is not None:
         common["built_extensions"] = built_extensions
     rows = []
-    if stage == "export-arm":
+    require(common.get("device", "cpu") in ("cpu", "cuda"), "device must be cpu or cuda")
+    if stage == "export-arm" and common.get("device", "cpu") == "cpu":
         # A host process: tools.pact_host_stage checks the producer tree before anything imports Tessera.
         for name, arm in spec["arms"].items():
-            require(not arm.keys() & {"image", "environment", "plan_inputs", "topology"}, "arm overrides campaign identity")
+            require(not arm.keys() & {"image", "environment", "plan_inputs", "topology", "device"}, "arm overrides campaign identity")
             fields = common | dict(arm=name, **arm)
             if plan["shared_files"]:
                 require_body_view(fields, base)
@@ -358,7 +359,7 @@ def jobs(spec, base, output, published):
         write(output, "jobs.json", codec.encoded(rows))
         return
     def add(name, inputs, ranks):
-        require(not inputs.keys() & {"image", "environment", "plan_inputs", "topology"}, "arm overrides campaign identity")
+        require(not inputs.keys() & {"image", "environment", "plan_inputs", "topology", "device"}, "arm overrides campaign identity")
         directories = {published.resolve()}
         fields = common | inputs
         wires = set()
@@ -376,9 +377,10 @@ def jobs(spec, base, output, published):
         if (capture or stage in ("stage2", "stage4")) and plan["shared_files"]:
             replica, = {Path(row["source"]).parent for row in plan["shared_files"]["files"].values()}
             mount(replica, replica)
-        if serving and plan["shared_files"]:
+        exported = serving or stage == "export-arm"  # A CUDA export reads its body view as mounts, like a serve.
+        if exported and plan["shared_files"]:
             view = payload["checkpoint_mounts"]
-            target = Path(payload["checkpoint"])
+            target = Path(payload["checkpoint" if serving else "body_source"])
             require(target.is_absolute(), "checkpoint mount target must be absolute")
             source_dir = pin(base,view).path.parent
             table = read_pin(base,view)
@@ -387,8 +389,8 @@ def jobs(spec, base, output, published):
                 require(Path(filename).name == filename and entry["read_only"] is True, "invalid checkpoint mount")
                 source = (source_dir/entry["source"]).resolve(strict=True)
                 mount(source, target/filename)
-        elif serving and not mounts:
-            target = Path(payload["checkpoint"]).resolve(strict=True)
+        elif exported and not mounts:
+            target = Path(payload["checkpoint"] if serving else plan["model"]).resolve(strict=True)
             mount(target, target)
         if serving and payload.get("kind") != "teacher":
             config = Path(plan["model"]) / "config.json"
@@ -492,7 +494,7 @@ def jobs(spec, base, output, published):
         if bundled:
             for name, bundle in _layer_bundles(shards, layer_width, plan, prefix):
                 add(name, dict(shards=bundle), 1)
-    elif serving:
+    elif serving or stage == "export-arm":
         if stage == "stage2":
             placements, orders = [], []
             for name, arm in spec["arms"].items():
@@ -504,7 +506,7 @@ def jobs(spec, base, output, published):
             require(len(set(orders)) <= 1, "submitted mixed arms use different execution orders")
             require_submitted_pairs(placements)
         for name, arm in spec["arms"].items():
-            add(f"{stage}-{campaign_label(name)}", dict(arm=name, **arm), plan["tensor_parallel"])
+            add(f"{stage}-{campaign_label(name)}", dict(arm=name, **arm), plan["tensor_parallel"] if serving else 1)
     require(rows, "empty measurement job set")
     write(output, "jobs.json", codec.encoded(rows))
 
