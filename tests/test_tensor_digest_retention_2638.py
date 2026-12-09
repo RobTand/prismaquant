@@ -242,3 +242,18 @@ def test_export_capture_hash_matches_the_framed_bytes():
     expected = hashlib.sha256(prefix + b"\0a\0" + a + b"\0z\0" + z).hexdigest()
     units = {"z": torch.tensor([2], dtype=torch.uint8), "a": torch.tensor([1], dtype=torch.uint8)}
     assert export.hessian_capture_sha256(units, {"model": Path("fixture")}) == expected
+
+
+SLICE1_MODULES = ("anchored_cost", "glm53_stock_reprice", "kl_fisher", "model_walk", "pipeline", "prefill_frontier",
+                  "streamed_boundary_artifacts", "tessera_expert_projection", "tessera_export_lane")
+
+
+def test_slice1_modules_keep_only_the_export_capture_site():
+    """#1301 slice 1 moved each other raw JSON or hashlib call in these modules onto a digests profile."""
+    from tools import duplication_inventory as inventory
+
+    kept = {name: {site.rsplit("::", 1)[1] for site in inventory._digest_sites(
+                f"prismaquant/{name}.py", ast.parse(_read_source(f"prismaquant/{name}.py")))}
+            for name in SLICE1_MODULES}
+    assert kept == {name: {"hessian_capture_sha256"} if name == "tessera_export_lane" else set()
+                    for name in SLICE1_MODULES}

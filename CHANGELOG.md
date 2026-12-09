@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- Route the JSON writers of eight package modules and the KL row seed onto `prismaquant.digests`
+  (part of #1301). Record the closure of all 20 #2646 byte-digest calls in the census.
 - Use the shared byte digest for five serve fingerprint identities (#2627).
   The standalone tool loads the owner from the source tree. The gold producer
   file lists are unchanged.
