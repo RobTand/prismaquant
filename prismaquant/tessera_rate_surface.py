@@ -65,7 +65,6 @@ reported as a measurement.
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import math
 import os
@@ -157,22 +156,20 @@ def _rs_may_execute(info: os.stat_result) -> bool:
 
 
 def _rs_read() -> bytes | None:
-    """The verified bytes of the engine, or None when ``PQ_RATE_SURFACE_RS`` is absent.
+    """The verified bytes of the engine that :func:`prismaquant.rust_engines.locate_engine` finds.
 
     The variable must name a normalized absolute path whose components are no links, ending in a regular file this
     process may execute. ``PQ_RATE_SURFACE_RS_SHA256``, when present, must be 64 lowercase hex digits and match
     the bytes, and it is an error without the path. Any defect raises RuntimeError before the caller judges its input.
     """
-    path, pin = os.environ.get("PQ_RATE_SURFACE_RS"), os.environ.get("PQ_RATE_SURFACE_RS_SHA256")
+    from .rust_engines import locate_engine
+
+    path, pin = locate_engine("pq-rate-surface-rs")
     if pin is not None:
         from .digests import is_sha256hex
 
         if not is_sha256hex(pin):
             raise RuntimeError("PQ_RATE_SURFACE_RS_SHA256 must be 64 lowercase hex digits")
-    if path is None:
-        if pin is not None:
-            raise RuntimeError("PQ_RATE_SURFACE_RS_SHA256 is set without PQ_RATE_SURFACE_RS")
-        return None
     if not os.path.isabs(path):
         raise RuntimeError("PQ_RATE_SURFACE_RS must be an absolute path")
     fd = _rs_open(path)
@@ -195,45 +192,15 @@ def _rs_read() -> bytes | None:
     return data
 
 
-def _rs_memfd_create(flags: int) -> int:
-    name = "pq-rate-surface-rs"
-    if hasattr(os, "memfd_create"):
-        return os.memfd_create(name, flags)
-    import ctypes  # a Python built without the wrapper: call libc, whose signature we state
-
-    libc = ctypes.CDLL(None, use_errno=True)
-    libc.memfd_create.argtypes = [ctypes.c_char_p, ctypes.c_uint]
-    libc.memfd_create.restype = ctypes.c_int
-    fd = libc.memfd_create(name.encode(), flags)
-    if fd < 0:
-        raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
-    return fd
-
-
-def _rs_seal(data: bytes) -> int:
-    """A read-only descriptor of a sealed in-memory copy of ``data``, so the executed bytes cannot change."""
-    flags = 1 | 2  # MFD_CLOEXEC | MFD_ALLOW_SEALING (some builds of os lack the names)
-    try:
-        writable = _rs_memfd_create(flags | 0x10)  # MFD_EXEC, known to kernels since 6.3
-    except OSError:
-        writable = _rs_memfd_create(flags)
-    try:
-        with os.fdopen(writable, "wb", closefd=False) as out:
-            out.write(data)
-        fcntl.fcntl(writable, 1033, 1 | 2 | 4 | 8)  # F_ADD_SEALS: SEAL | SHRINK | GROW | WRITE
-        # exec refuses a file that any descriptor holds open for writing, so run from a read-only reopen.
-        return os.open(f"/proc/self/fd/{writable}", os.O_RDONLY | os.O_CLOEXEC)
-    finally:
-        os.close(writable)
-
-
 @contextlib.contextmanager
 def _rs_engine(data: bytes | None):
     """Yield ``(argv, fd)`` for a sealed copy of the verified bytes ``data``, or None when there is no engine."""
     if data is None:
         yield None
         return
-    fd = _rs_seal(data)
+    from .rust_engines import seal_engine
+
+    fd = seal_engine(data, "pq-rate-surface-rs")
     try:
         yield [f"/proc/self/fd/{fd}"], fd
     finally:

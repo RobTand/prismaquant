@@ -161,6 +161,23 @@ def _no_spec_decode_problems(slot, record):
     ]
 
 
+def _engine_override_problems(where: str, overrides: Any) -> list[str]:
+    """A recorded ``engine_overrides`` is a JSON object; a tokenizer entry names its path and tree digest."""
+    from .digests import canonical_json, is_sha256hex
+
+    if not isinstance(overrides, Mapping):
+        return [f"{where}.engine_overrides is not an object"]
+    try:
+        canonical_json(overrides, where=where)
+    except ValueError as exc:
+        return [f"{where}.engine_overrides is not canonical JSON: {exc}"]
+    tokenizer = overrides.get("tokenizer", {"path": "-", "tree_sha256": "0" * 64})
+    if (not isinstance(tokenizer, Mapping) or set(tokenizer) != {"path", "tree_sha256"}
+            or not isinstance(tokenizer["path"], str) or not tokenizer["path"] or not is_sha256hex(tokenizer["tree_sha256"])):
+        return [f"{where}.engine_overrides.tokenizer must name a path and a tree_sha256"]
+    return []
+
+
 def _verify_native_export_record(
     slot: str,
     record: Mapping[str, Any],
@@ -228,6 +245,8 @@ def _verify_native_export_record(
             f"{slot}: max_new_tokens={max_new_tokens!r} is not a positive "
             "integer"
         )
+    if "engine_overrides" in metrics:
+        problems.extend(_engine_override_problems(f"{slot}: metrics", metrics["engine_overrides"]))
     if arm == "graph":
         problems.extend(
             _verify_graph_receipt(
@@ -329,6 +348,15 @@ def _verify_graph_receipt(
                 problems.append(f"{slot}: serve_scope.model_config_sha256 differs from the artifact config.json bytes")
         except OSError as exc:
             problems.append(f"{slot}: cannot read artifact config.json: {exc}")
+    if ("engine_overrides" in scope) != ("engine_overrides" in metrics):
+        problems.append(f"{slot}: serve_scope and metrics disagree on whether engine overrides were recorded")
+    elif "engine_overrides" in scope:
+        problems.extend(_engine_override_problems(f"{slot}: serve_scope", scope["engine_overrides"]))
+        try:
+            if canonical_json_bytes(scope["engine_overrides"], where=slot) != canonical_json_bytes(metrics["engine_overrides"], where=slot):
+                problems.append(f"{slot}: serve_scope.engine_overrides differs from the recorded engine overrides")
+        except ValueError as exc:
+            problems.append(f"{slot}: engine_overrides is not canonical JSON: {exc}")
     observed = metrics.get("graph_observation")
     if not isinstance(observed, Mapping) or observed.get("schema") != GRAPH_OBSERVATION_SCHEMA:
         return problems + [f"{slot}: missing producer graph_observation linkage"]
@@ -656,7 +684,7 @@ _SERVE_MANIFEST_FINGERPRINT_EXCLUDED = frozenset({
     "created", "launch_argv", "processes", "model", "container", "hostname",
     "serve_fingerprint", "schema", "served_model_name", "written_by",
     "attestation_phase", "measurement_parent_pid", "engine_descendant_pids",
-    "native_extension_status", "models_endpoint_session", "checkpoint_identity",
+    "native_extension_status", "native_library_status", "models_endpoint_session", "checkpoint_identity",
 })
 _TEACHER_EVIDENCE_PRIMARY_DIGEST_KEYS = ("dump_sha256", "teacher_sha256", "payload_sha256")
 _TEACHER_EVIDENCE_ALL_DIGEST_KEYS = _TEACHER_EVIDENCE_PRIMARY_DIGEST_KEYS + (
@@ -760,14 +788,18 @@ def _valid_teacher_evidence(value: Any) -> bool:
     )
 
 
-_CACHED_TESSERA_NATIVE_EXTENSIONS: tuple[dict[str, Any], ...] | None = None
+_CACHED_TESSERA_PIN_ROWS: dict[str, tuple[dict[str, Any], ...]] = {}
 
 
 def _tessera_native_extension_rows() -> tuple[dict[str, Any], ...]:
-    """Load pinned native-extension rows from the tracked pin JSON without importing tools/."""
-    global _CACHED_TESSERA_NATIVE_EXTENSIONS
-    if _CACHED_TESSERA_NATIVE_EXTENSIONS is not None:
-        return _CACHED_TESSERA_NATIVE_EXTENSIONS
+    """Pinned native-extension rows from the tracked pin JSON, without importing tools/."""
+    return _tessera_pin_rows("serving_native_extensions")
+
+
+def _tessera_pin_rows(key: str) -> tuple[dict[str, Any], ...]:
+    """One non-empty row table of the tracked pin JSON, read once."""
+    if key in _CACHED_TESSERA_PIN_ROWS:
+        return _CACHED_TESSERA_PIN_ROWS[key]
     from .schemas import strict_json_loads
 
     pin_path = (
@@ -780,11 +812,11 @@ def _tessera_native_extension_rows() -> tuple[dict[str, Any], ...]:
         duplicate=lambda key: ValueError(f"serving pin repeats JSON key {key!r}"),
         constant=lambda val: ValueError(f"serving pin has nonfinite constant {val!r}"),
     )
-    rows = payload.get("serving_native_extensions") if isinstance(payload, Mapping) else None
+    rows = payload.get(key) if isinstance(payload, Mapping) else None
     if not isinstance(rows, list) or not rows:
-        raise ValueError("serving pin carries no serving_native_extensions rows")
-    _CACHED_TESSERA_NATIVE_EXTENSIONS = tuple(dict(row) for row in rows)
-    return _CACHED_TESSERA_NATIVE_EXTENSIONS
+        raise ValueError(f"serving pin carries no {key} rows")
+    _CACHED_TESSERA_PIN_ROWS[key] = tuple(dict(row) for row in rows)
+    return _CACHED_TESSERA_PIN_ROWS[key]
 
 
 def _serve_manifest_fingerprint(manifest: Mapping[str, Any]) -> str:
@@ -851,6 +883,40 @@ def expected_native_extension_status(found: Sequence[str]) -> dict[str, dict[str
     return expected
 
 
+def expected_native_library_status(found: Sequence[str]) -> list[dict[str, Any]]:
+    """The pinned native-library rows (contract v84) projected through ``found``, as serve_fingerprint writes them."""
+    names = [Path(name).name for name in found]
+    return [
+        {
+            "name": entry["name"],
+            "filename_glob": entry["filename_glob"],
+            "match": entry["match"],
+            "resident": any(fnmatch.fnmatch(name, str(entry["filename_glob"])) for name in names),
+            "when_unavailable": dict(entry["when_unavailable"]),
+        }
+        for entry in _tessera_pin_rows("serving_native_libraries")
+    ]
+
+
+def _replay_native_library_status(manifest: Mapping[str, Any]) -> str | None:
+    """Replay ``native_library_status`` when carried; a manifest written before it (#6050) has no key."""
+    if "native_library_status" not in manifest:
+        return None
+    carried = manifest["native_library_status"]
+    raw_exts = manifest.get("resident_extensions")
+    if raw_exts is not None and not isinstance(raw_exts, list):
+        return "resident_extensions is not a list"
+    try:
+        expected = expected_native_library_status([str(name) for name in (raw_exts or ())])
+    except Exception as exc:
+        return f"native_library_status cannot be replayed: {exc}"
+    # `resident` is the one non-string leaf: 1/0 must not stand in for true/false.
+    if (not isinstance(carried, list) or carried != expected
+            or any(type(row.get("resident")) is not bool for row in carried)):
+        return "native_library_status disagrees with resident_extensions and the pinned library rows"
+    return None
+
+
 def _replay_native_extension_status(manifest: Mapping[str, Any]) -> str | None:
     """Replay ``native_extension_status`` against ``resident_extensions`` and the runtime pin."""
     carried = manifest.get("native_extension_status")
@@ -872,7 +938,7 @@ def _replay_native_extension_status(manifest: Mapping[str, Any]) -> str | None:
             f"not exactly the pinned runtime rows {sorted(expected)}"
         )
     for prefix, row in carried_by_prefix.items():
-        if row != expected[prefix]:
+        if row != expected[prefix] or type(row.get("resident")) is not bool:
             return (
                 f"native_extension_status for {prefix!r} disagrees with "
                 "resident_extensions"
@@ -956,7 +1022,7 @@ def _validate_arm_serve_manifest(
                     f"{label}: {src_name} differs from embedded serve_manifest"
                 )
 
-    ext_problem = _replay_native_extension_status(manifest)
+    ext_problem = _replay_native_extension_status(manifest) or _replay_native_library_status(manifest)
     if ext_problem is not None:
         problems.append(f"{label}: {ext_problem}")
     if manifest.get("residency_readable") is not True:

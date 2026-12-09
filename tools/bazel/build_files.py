@@ -761,6 +761,19 @@ def _profile_single_def(body, kind, name):
     return matches[0] if len(matches) == 1 else None
 
 
+def _profile_binding_sites(nodes, target):
+    """Every node in `nodes` that binds or declares `target`."""
+    return [*(node for node in nodes.of(ast.Name) if node.id == target and not isinstance(node.ctx, ast.Load)),
+            *(node for node in nodes.of(ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler,
+                                         ast.MatchAs, ast.MatchStar, ast.TypeVar, ast.TypeVarTuple, ast.ParamSpec)
+              if node.name == target),
+            *(node for node in nodes.of(ast.arg) if node.arg == target),
+            *(node for node in nodes.of(ast.MatchMapping) if node.rest == target),
+            *(node for node in nodes.of(ast.Global, ast.Nonlocal) if target in node.names),
+            *(alias for alias in nodes.of(ast.alias)
+              if alias.name == '*' or (alias.asname or alias.name.split('.')[0]) == target)]
+
+
 def _serving_profile_call_chain_ok(tree, functions):
     """Check that in-module loader wrappers and spec parsers read only SERVING_PROFILE_SPEC_FIELDS."""
     for node in walk(tree).of(ast.Import, ast.ImportFrom):
@@ -839,11 +852,18 @@ def _serving_profile_call_chain_ok(tree, functions):
                 if not isinstance(call.args[0], ast.Name):
                     return False
                 var = call.args[0].id
-                assigns = [stmt.value for stmt in walk(fn).of(ast.Assign)
-                           if len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name) and stmt.targets[0].id == var]
+                fn_nodes = walk(fn)
+                assigns = [(stmt.targets[0], stmt.value) for stmt in fn.body if isinstance(stmt, ast.Assign)
+                           and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name) and stmt.targets[0].id == var]
                 if len(assigns) != 1:
                     return False
-                match assigns[0]:
+                target, value = assigns[0]
+                callable_params = [p for p in (*fn.args.args, *fn.args.kwonlyargs) if p.arg == 'callable_path']
+                if (_profile_binding_sites(fn_nodes, var) != [target]
+                        or len(callable_params) != 1
+                        or _profile_binding_sites(fn_nodes, 'callable_path') != callable_params):
+                    return False
+                match value:
                     case ast.BoolOp(op=ast.Or(), values=[
                         ast.Name(id='callable_path'),
                         ast.Call(func=ast.Attribute(value=ast.Name(id='_LEGACY_RUNTIME_VALIDATORS'), attr='get'),
@@ -1003,10 +1023,13 @@ def serving_profile_modules(tree, unnamed, bindings):
         return None
 
     table = '_LEGACY_RUNTIME_VALIDATORS'
-    uses = {node for node in walk(tree).of(ast.Name) if node.id == table}
-    for attr in walk(tree).of(ast.Attribute):
-        if attr.attr == 'get' and isinstance(attr.ctx, ast.Load):
-            uses.discard(attr.value)
+    tree_nodes = walk(tree)
+    if any(not isinstance(site, ast.Name) for site in _profile_binding_sites(tree_nodes, table)):
+        return None
+    uses = {node for node in tree_nodes.of(ast.Name) if node.id == table}
+    for call in tree_nodes.of(ast.Call):
+        if isinstance(call.func, ast.Attribute) and call.func.attr == 'get':
+            uses.discard(call.func.value)
     modules, defs = set(), 0
     for stmt in tree.body:
         match stmt:

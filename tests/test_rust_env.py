@@ -5,6 +5,8 @@ import hashlib
 import json
 from pathlib import Path
 import platform
+import re
+import shutil
 
 import pytest
 
@@ -92,7 +94,7 @@ def _write_full_manifest(tmp_path: Path, *, arch: str | None = None) -> tuple[Pa
     return manifest, paths, shas
 
 
-def test_all_14_crates_and_29_env_keys(tmp_path: Path) -> None:
+def test_all_14_crates_and_30_env_keys(tmp_path: Path) -> None:
     manifest, paths, shas = _write_full_manifest(tmp_path)
     env = load_rust_env(manifest)
     expected_keys = {
@@ -101,10 +103,12 @@ def test_all_14_crates_and_29_env_keys(tmp_path: Path) -> None:
         for key in (path_env, sha_env, mode_pair[0] if mode_pair is not None else None)
         if key is not None
     }
+    expected_keys.add("PQ_TESSERA_ALLOCATOR_RS_SHA256")  # rust_engines.PIN_EXPORTS
     assert KNOWN_CRATES == EXPECTED_CRATE_CONTRACT
     assert ALLOWED_ENV_KEYS == expected_keys
-    assert len(expected_keys) == 29
+    assert len(expected_keys) == 30
     assert set(env) == expected_keys
+    assert env["PQ_TESSERA_ALLOCATOR_RS_SHA256"] == shas["pq-tessera-allocator-rs"]
     for name, (path_env, sha_env, mode_pair) in EXPECTED_CRATE_CONTRACT.items():
         assert env[path_env] == str(paths[name])
         if sha_env is not None:
@@ -241,122 +245,104 @@ def test_bazel_tests_receive_every_known_engine():
     assert {path_env for path_env, _, _ in KNOWN_CRATES.values()} <= os.environ.keys()
 
 
-def test_activate_default_rust_env_loads_and_respects_overrides(tmp_path):
-    from prismaquant.rust_env import (
-        MANIFEST_SCHEMA,
-        MANIFESTS_INDEX_SCHEMA,
-        KNOWN_CRATES,
-        activate_default_rust_env,
-    )
+def _engine_sources(monkeypatch, tmp_path, *, local=None, published=None):
+    """Point locate_engine at a local manifest and a published index under tmp_path."""
+    import prismaquant.rust_engines as rust_env
 
-    assert "pq-catalog-rs" in KNOWN_CRATES
-    art_dir = tmp_path / "bins"
-    art_dir.mkdir()
-    art = art_dir / "libpq_catalog_rs.so"
-    art.write_bytes(b"fake-catalog-elf")
-    sha = hashlib.sha256(art.read_bytes()).hexdigest()
-    index_path = tmp_path / "rust_bins_manifests.json"
-    index_path.write_text(json.dumps({
-        "schema": MANIFESTS_INDEX_SCHEMA,
-        "commit": "0" * 40,
-        "architectures": {
-            "x86_64": {
-                "schema": MANIFEST_SCHEMA,
-                "arch": "x86_64",
-                "commit": "0" * 40,
-                "crates": {
-                    "pq-catalog-rs": {
-                        "artifact": "libpq_catalog_rs.so",
-                        "kind": "cdylib",
-                        "path": str(art),
-                        "path_env": "PQ_CATALOG_RS",
-                        "sha256": sha,
-                        "sha256_env": "PQ_CATALOG_RS_SHA256",
-                    }
-                },
-            }
-        },
-    }))
-    env = {"PQ_CATALOG_RS": "/custom/override.so"}
-    loaded = activate_default_rust_env(index_path, expected_arch="x86_64", environ=env)
-    assert loaded == {}
-    assert env == {"PQ_CATALOG_RS": "/custom/override.so"}
-    fresh_env: dict[str, str] = {}
-    loaded_fresh = activate_default_rust_env(index_path, expected_arch="x86_64", environ=fresh_env)
-    assert loaded_fresh == {"PQ_CATALOG_RS": str(art), "PQ_CATALOG_RS_SHA256": sha}
-    assert fresh_env == {"PQ_CATALOG_RS": str(art), "PQ_CATALOG_RS_SHA256": sha}
+    monkeypatch.setattr(rust_env, "_engines", {})
+    monkeypatch.setattr(rust_env, "LOCAL_MANIFEST_PATH", tmp_path / "local.json")
+    monkeypatch.setattr(rust_env, "DEFAULT_MANIFESTS_PATH", tmp_path / "published.json")
+    monkeypatch.setattr(rust_env, "crate_source_sha256", lambda crate: f"sources of {crate}")
+    if local is not None:
+        doc = json.loads(local.read_text())
+        for crate, entry in doc["crates"].items():
+            entry["source_sha256"] = f"sources of {crate}"
+        rust_env.LOCAL_MANIFEST_PATH.write_text(json.dumps(doc))
+    if published is not None:
+        rust_env.DEFAULT_MANIFESTS_PATH.write_text(json.dumps({
+            "schema": rust_env.MANIFESTS_INDEX_SCHEMA,
+            "architectures": {platform.machine(): json.loads(published.read_text())}}))
+    return rust_env
 
 
-def test_activate_default_rust_env_absent_root_returns_empty(tmp_path):
-    from prismaquant.rust_env import (
-        MANIFEST_SCHEMA,
-        MANIFESTS_INDEX_SCHEMA,
-        activate_default_rust_env,
-    )
-
-    index_path = tmp_path / "rust_bins_manifests.json"
-    index_path.write_text(json.dumps({
-        "schema": MANIFESTS_INDEX_SCHEMA,
-        "commit": "0" * 40,
-        "architectures": {
-            "x86_64": {
-                "schema": MANIFEST_SCHEMA,
-                "arch": "x86_64",
-                "commit": "0" * 40,
-                "crates": {
-                    "pq-catalog-rs": {
-                        "artifact": "libpq_catalog_rs.so",
-                        "kind": "cdylib",
-                        "path": str(tmp_path / "nonexistent" / "libpq_catalog_rs.so"),
-                        "path_env": "PQ_CATALOG_RS",
-                        "sha256": "a" * 64,
-                        "sha256_env": "PQ_CATALOG_RS_SHA256",
-                    }
-                },
-            }
-        },
-    }))
-    env = {}
-    assert activate_default_rust_env(index_path, expected_arch="x86_64", environ=env) == {}
-    assert env == {}
+def test_engine_prefers_the_environment_then_the_local_then_the_published_build(tmp_path, monkeypatch):
+    local_dir, published_dir = tmp_path / "local", tmp_path / "published"
+    local_dir.mkdir()
+    published_dir.mkdir()
+    local, local_paths, local_shas = _write_full_manifest(local_dir)
+    published, published_paths, published_shas = _write_full_manifest(published_dir)
+    rust_env = _engine_sources(monkeypatch, tmp_path, published=published)
+    assert rust_env.locate_engine("pq-io-rs", {}) == (str(published_paths["pq-io-rs"]), published_shas["pq-io-rs"])
+    rust_env = _engine_sources(monkeypatch, tmp_path, local=local, published=published)
+    assert rust_env.locate_engine("pq-io-rs", {}) == (str(local_paths["pq-io-rs"]), local_shas["pq-io-rs"])
+    # A crate whose bridge has no pin variable still gets the manifest's pin.
+    assert rust_env.locate_engine("pq-tessera-allocator-rs", {}) == (
+        str(local_paths["pq-tessera-allocator-rs"]), local_shas["pq-tessera-allocator-rs"])
+    assert rust_env.locate_engine("pq-io-rs", {"PQ_IO_RS": "/env.so", "PQ_IO_RS_SHA256": "a" * 64}) == ("/env.so", "a" * 64)
+    with pytest.raises(RustEnvError, match="PQ_IO_RS_SHA256 is set without PQ_IO_RS"):
+        rust_env.locate_engine("pq-io-rs", {"PQ_IO_RS_SHA256": "a" * 64})
 
 
-def test_activate_default_rust_env_tampered_artifact_fails_closed(tmp_path):
-    from prismaquant.rust_env import (
-        MANIFEST_SCHEMA,
-        MANIFESTS_INDEX_SCHEMA,
-        RustEnvError,
-        activate_default_rust_env,
-    )
-
-    art_dir = tmp_path / "bins"
-    art_dir.mkdir()
-    art = art_dir / "libpq_catalog_rs.so"
-    art.write_bytes(b"tampered")
-    index_path = tmp_path / "rust_bins_manifests.json"
-    index_path.write_text(json.dumps({
-        "schema": MANIFESTS_INDEX_SCHEMA,
-        "commit": "0" * 40,
-        "architectures": {
-            "x86_64": {
-                "schema": MANIFEST_SCHEMA,
-                "arch": "x86_64",
-                "commit": "0" * 40,
-                "crates": {
-                    "pq-catalog-rs": {
-                        "artifact": "libpq_catalog_rs.so",
-                        "kind": "cdylib",
-                        "path": str(art),
-                        "path_env": "PQ_CATALOG_RS",
-                        "sha256": "b" * 64,
-                        "sha256_env": "PQ_CATALOG_RS_SHA256",
-                    }
-                },
-            }
-        },
-    }))
+def test_engine_refuses_a_missing_or_tampered_engine(tmp_path, monkeypatch):
+    rust_env = _engine_sources(monkeypatch, tmp_path)
+    with pytest.raises(RustEnvError, match=re.escape(f"no pq-io-rs engine: set PQ_IO_RS, or build the engines with {rust_env.BUILD_COMMAND}")):
+        rust_env.locate_engine("pq-io-rs", {})
+    manifest, paths, _ = _write_full_manifest(tmp_path)
+    rust_env = _engine_sources(monkeypatch, tmp_path, published=manifest)
+    paths["pq-io-rs"].write_bytes(b"tampered")
     with pytest.raises(RustEnvError, match="sha256 mismatch"):
-        activate_default_rust_env(index_path, expected_arch="x86_64", environ={})
+        rust_env.locate_engine("pq-io-rs", {})
+    paths["pq-io-rs"].unlink()
+    with pytest.raises(RustEnvError, match="cannot be opened"):
+        rust_env.locate_engine("pq-io-rs", {})
+
+
+def test_engine_skips_a_local_build_of_other_sources(tmp_path, monkeypatch):
+    local_dir, published_dir = tmp_path / "local", tmp_path / "published"
+    local_dir.mkdir()
+    published_dir.mkdir()
+    local, _, _ = _write_full_manifest(local_dir)
+    published, published_paths, published_shas = _write_full_manifest(published_dir)
+    rust_env = _engine_sources(monkeypatch, tmp_path, local=local, published=published)
+    monkeypatch.setattr(rust_env, "crate_source_sha256", lambda crate: "the sources after a checkout")
+    assert rust_env.locate_engine("pq-io-rs", {}) == (str(published_paths["pq-io-rs"]), published_shas["pq-io-rs"])
+
+
+def test_engine_checks_the_published_directory_of_each_crate_alone(tmp_path, monkeypatch):
+    manifest, paths, shas = _write_full_manifest(tmp_path)
+    doc = json.loads(manifest.read_text())
+    doc["crates"]["pq-io-rs"]["path"] = str(tmp_path / "gone" / "libpq_io_rs.so")
+    manifest.write_text(json.dumps(doc))
+    rust_env = _engine_sources(monkeypatch, tmp_path, published=manifest)
+    assert rust_env.locate_engine("pq-catalog-rs", {}) == (str(paths["pq-catalog-rs"]), shas["pq-catalog-rs"])
+    with pytest.raises(RustEnvError, match="no pq-io-rs engine"):
+        rust_env.locate_engine("pq-io-rs", {})
+
+
+def test_crate_source_digest_follows_the_build_inputs(tmp_path, monkeypatch):
+    import prismaquant.rust_engines as rust_engines
+
+    crate = tmp_path / "pq-x-rs"
+    (crate / "src").mkdir(parents=True)
+    (crate / "Cargo.toml").write_text("[package]\n")
+    (crate / "src" / "lib.rs").write_text("fn a() {}\n")
+    (crate / "bench.py").write_text("# not a build input\n")
+    monkeypatch.setattr(rust_engines, "CRATES_ROOT", tmp_path)
+    first = rust_engines.crate_source_sha256("pq-x-rs")
+    (crate / "bench.py").write_text("# changed\n")
+    assert rust_engines.crate_source_sha256("pq-x-rs") == first
+    (crate / "src" / "lib.rs").write_text("fn b() {}\n")
+    assert rust_engines.crate_source_sha256("pq-x-rs") != first
+
+
+def test_engine_skips_a_published_build_whose_root_is_not_on_this_host(tmp_path, monkeypatch):
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    manifest, _, _ = _write_full_manifest(gone)
+    rust_env = _engine_sources(monkeypatch, tmp_path, published=manifest)
+    shutil.rmtree(gone)
+    with pytest.raises(RustEnvError, match="no pq-io-rs engine"):
+        rust_env.locate_engine("pq-io-rs", {})
 
 
 @pytest.mark.parametrize('mode', ['auto', 'rust', 'python'])

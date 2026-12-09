@@ -218,7 +218,7 @@ def _wire_mount_roots(wires, blocked):
 
 def jobs(spec, base, output, published):
     stage = spec["stage"]
-    capture_only = stage in ("capture-routes", "capture-hessians")
+    capture_only = stage in ("capture-routes", "capture-hessians", "capture-mtp-hessians")
     capture = stage in PACT_CAPTURE_STAGES
     serving = stage in PACT_SERVING_STAGES
     root = Path(spec["work_dir"])
@@ -242,8 +242,23 @@ def jobs(spec, base, output, published):
         return dict(name=name, spec=job, hosts=1, **placement, **resources,
                     argv=["python3", "-m", PACT_MODULE, stage, str(published/job["path"]), str(results/name)])
     if stage in ("solve", "select"):
-        job = write(output, f"{stage}.json", codec.encoded(job_pins(spec["measurement"], base)))
-        write(output, "jobs.json", codec.encoded([job_row(stage, job, gpus=0)]))
+        pinned = job_pins(spec["measurement"], base)
+        job = write(output, f"{stage}.json", codec.encoded(pinned))
+        if stage == "select":
+            write(output, "jobs.json", codec.encoded([job_row(stage, job, gpus=0)]))
+            return
+        # One CPU job per case, each solving the spec narrowed to that case; join-solve then writes the
+        # summary in the declared case order (#5819).
+        require(isinstance(pinned.get("cases"), dict) and pinned["cases"], "specify solve cases")
+        # Case specs and case results live in separate directories, so no two case labels collide
+        # even when work_dir is this jobs directory (``alpha`` against ``alpha.json``).
+        results = root / "solve-results"
+        names = [campaign_label(name) for name in pinned["cases"]]
+        write(output, "join-solve.json", codec.encoded(
+            {"solve": job, "case_results": {name: str(results / f"solve-{name}") for name in names}}))
+        write(output, "jobs.json", codec.encoded([
+            job_row(f"solve-{name}", write(output, f"solve-specs/{name}.json", codec.encoded(pinned | {"cases": {name: case}})),
+                    results=results, gpus=0) for name, case in pinned["cases"].items()]))
         return
     require(capture or serving or stage in PACT_PRODUCER_STAGES, f"unknown measurement stage {stage}")
     from .flux_jobs import _source_identity
@@ -354,7 +369,7 @@ def jobs(spec, base, output, published):
         mounts = {}
         def mount(source, target, readonly=True):
             mounts[str(target)] = dict(source=str(source), target=str(target), readonly=readonly)
-        if capture or stage == "wire-shard" or (stage == "stage4" and payload.get("kind") == "teacher"):
+        if capture or stage in ("wire-shard", "wire-mtp") or (stage == "stage4" and payload.get("kind") == "teacher"):
             source = Path(plan["model"]).resolve(strict=True)
             mount(source, source)
         if (capture or stage in ("stage2", "stage4")) and plan["shared_files"]:
@@ -438,7 +453,9 @@ def jobs(spec, base, output, published):
         row = job_row(name, job, results, image=image, tensor_parallel=ranks)
         row["argv"] = ["python3", "-m", "tools.tessera_campaign_container", "--spec", launch_arg, "--", *row["argv"]]
         rows.append(row)
-    if stage in ("capture-routes", "capture-hessians"):
+    if stage in ("capture-routes", "capture-hessians", "capture-mtp-hessians", "wire-mtp"):
+        if stage in ("capture-mtp-hessians", "wire-mtp"):
+            require(plan.get("mtp_plan"), f"{stage} requires mtp_plan in plan_inputs")
         add(stage, {}, 1)
     elif stage in ("stage1", "wire-shard"):
         width = spec["experts_per_shard"]
