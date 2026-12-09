@@ -35,7 +35,7 @@ from prismaquant.layer_config import (
     row_matches_kl_scope,
     verified_resolved_assignment_payload,
 )
-from prismaquant.saturation_select import find_saturation_bpp
+from prismaquant.saturation_select import find_saturation_bpp, kneedle_chord_index
 from prismaquant.saturation_select import log_error_values as _log_error_values
 from prismaquant.footprint import (
     assignment_serialization_sha256,
@@ -319,14 +319,8 @@ def _kneedle_convex_decreasing(
     ys = [float(p["kl"]) for p in points]
     if log_error:
         ys = _log_error_values(ys)
-    xmin, xmax = min(xs), max(xs)
-    ymin, ymax = min(ys), max(ys)
-    if xmax == xmin or ymax == ymin:
-        return min(range(len(points)), key=lambda i: (ys[i], xs[i]))
-    x_norm = [(x - xmin) / (xmax - xmin) for x in xs]
-    y_norm = [(y - ymin) / (ymax - ymin) for y in ys]
-    diffs = [yn - (1.0 - xn) for xn, yn in zip(x_norm, y_norm)]
-    return min(range(len(diffs)), key=lambda i: diffs[i])
+    idx = kneedle_chord_index(xs, ys)
+    return min(range(len(points)), key=lambda i: (ys[i], xs[i])) if idx is None else idx
 
 
 def kneedle_comparison(points: Sequence[Mapping[str, float]]) -> dict:
