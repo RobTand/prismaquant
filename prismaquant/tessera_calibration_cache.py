@@ -14,7 +14,7 @@ import json
 import math
 import os
 from contextlib import contextmanager
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 import re
 import stat
@@ -467,16 +467,20 @@ class CaptureSourceAuthentication:
 
     @classmethod
     def recording(cls, root, producer_source, *, binding_sha256=None, fingerprints=None,
-                  resource_check=None, release_read_pages=False):
+                  resource_check=None, release_read_pages=False, closed_roster=False):
         """A streamed capture's owner: digests are recorded from its own reads.
 
         The roster is every file a capture identity names
         (:func:`capture_source_files`), plus any auxiliary file the census
         producer declares, which is authenticated but stays outside the
-        identity as it always has. ``fingerprints`` (a capture chain prep's
-        ``source_fingerprints``) holds every file this owner opens to the
-        object the prep stat. ``binding_sha256`` names what the owner is bound
-        to (the chain prep's seal), carried on its receipt.
+        identity as it always has. When ``closed_roster`` is true, the
+        authorized set is pinned strictly to the producer's declared inventory
+        (no directory scan is added, every opened file must carry an expected
+        digest, and an unpinned ``model.safetensors.index.json`` is refused).
+        ``fingerprints`` (a capture chain prep's ``source_fingerprints``) holds
+        every file this owner opens to the object the prep stat.
+        ``binding_sha256`` names what the owner is bound to (the chain prep's
+        seal), carried on its receipt.
 
         ``release_read_pages`` is the bounded capture's page policy: retained
         pages are dropped after a file's last consumer and at close. A payload
@@ -488,15 +492,28 @@ class CaptureSourceAuthentication:
                     resource_check=resource_check, release_read_pages=release_read_pages,
                     source_files=None)
         self._identity_json = None
-        roster = frozenset(path.name for path in capture_source_files(self.root))
-        if not roster:
-            raise RuntimeError('calibration capture needs a complete local source checkpoint')
+        if closed_roster:
+            roster = frozenset(self._expected)
+            if not roster:
+                raise RuntimeError('calibration capture needs a pinned source roster')
+            self._closed_roster = True
+            self._roster = roster
+            self._authorized = roster
+            if ('model.safetensors.index.json' not in self._authorized
+                    and os.path.lexists(self.root / 'model.safetensors.index.json')):
+                raise RuntimeError(
+                    f'unexpected checkpoint index outside pinned inventory: '
+                    f'{self.root / "model.safetensors.index.json"}')
+        else:
+            roster = frozenset(path.name for path in capture_source_files(self.root))
+            if not roster:
+                raise RuntimeError('calibration capture needs a complete local source checkpoint')
+            self._roster = roster
+            self._authorized = roster | frozenset(self._expected)
         if fingerprints is not None:
             if set(fingerprints) != roster:
                 raise RuntimeError('the capture source roster changed since its prep')
             fingerprints = dict(fingerprints)
-        self._roster = roster
-        self._authorized = roster | frozenset(self._expected)
         self._fingerprints = fingerprints
         return self
 
@@ -812,6 +829,7 @@ class CaptureSourceAuthentication:
             self._expected.setdefault(name, digest)
         _require_sha256_roster(self._expected, what='capture source roster')
         self._roster = None
+        self._closed_roster = False
         self._authorized = frozenset(self._expected)
         self._fingerprints = None
         self._released = set()
@@ -844,6 +862,16 @@ class CaptureSourceAuthentication:
             raise RuntimeError(f'capture source verification failed: {self._failure}')
         if self._closed:
             raise RuntimeError('capture source descriptor owner is closed')
+
+    @property
+    def is_closed_roster(self):
+        """True when every authorized file is pinned to a declared digest."""
+        return self._closed_roster or self._original is not None or not self.is_recording
+
+    def authorizes(self, path):
+        """True iff ``path`` belongs to this owner's authorized source roster."""
+        value = Path(os.path.abspath(path))
+        return value.parent == self.root and value.name in self._authorized
 
     def _name(self, path):
         value = Path(os.path.abspath(path))
@@ -999,6 +1027,11 @@ class CaptureSourceAuthentication:
             if self._readers:
                 raise RuntimeError('cannot verify capture source with active readers')
             self._require_open()
+            if (self._closed_roster and 'model.safetensors.index.json' not in self._authorized
+                    and os.path.lexists(self.root / 'model.safetensors.index.json')):
+                raise RuntimeError(
+                    f'unexpected checkpoint index outside pinned inventory: '
+                    f'{self.root / "model.safetensors.index.json"}')
             for name, state in self._files.items():
                 with state['lock']:
                     if state.get('active_payload_leases'):
@@ -1034,6 +1067,8 @@ class CaptureSourceAuthentication:
                                            consume=None if index is None else index.update)
             if state['sha256'] is None:
                 expected = self._expected.get(name)
+                if expected is None and self._closed_roster:
+                    raise RuntimeError(f'calibration source lacks a pinned producer digest: {name}')
                 if expected is not None:
                     seal_check('capture producer source', expected, digest, where=name,
                         refusal=lambda: RuntimeError(
@@ -1333,6 +1368,38 @@ class CaptureSourceAuthentication:
         try:
             with self._verifying():
                 yield state['fd']
+        finally:
+            self._reader_finished(state)
+
+    def dup_authenticated_descriptor(self, path):
+        """Authenticate ``path`` on its held descriptor and return ``(dup_fd, signature)``.
+
+        Hashes and verifies ``path`` against the owner's pinned producer digest
+        (dropping hash pages when page release is enabled) before duplicating
+        the held descriptor with ``FD_CLOEXEC``. Callers such as ``RowEmbedding``
+        keep reading the exact verified inode without reopening the pathname,
+        even after a resident loader closes this owner.
+        """
+        if self._original is not None:
+            raise RuntimeError('original material cannot duplicate raw source descriptors')
+        with self._lock:
+            name, state = self._file(path)
+            self._reader_started(state)
+        self._lease_started(state)
+        try:
+            with self._verifying():
+                self._authenticate(name, state, unconsumed=True)
+                with state['lock']:
+                    self._check_file(name, state)
+                    signature = file_stat_signature(state['before'])
+                    dup_fd = fcntl.fcntl(state['fd'], fcntl.F_DUPFD_CLOEXEC, 0)
+                    try:
+                        if file_stat_signature(os.fstat(dup_fd)) != signature:
+                            raise RuntimeError(f'authenticated source changed during consumption: {name}')
+                    except BaseException:
+                        os.close(dup_fd)
+                        raise
+                    return dup_fd, signature
         finally:
             self._reader_finished(state)
 
@@ -2020,7 +2087,7 @@ def _routed_checkpoint_layers(profile, config, text, layers):
     return {i for i in range(first, layers) if kinds[i] in ('sparse', 'moe', 'hash_moe')}
 
 
-def _require_checkpoint_experts(census, identity, names):
+def _require_checkpoint_experts(census, identity, names, *, resource_check=None, release_read_pages=False):
     requested = set(identity.get('unrouted_experts', ())).intersection(names)
     if not requested:
         return
@@ -2061,7 +2128,10 @@ def _require_checkpoint_experts(census, identity, names):
         raise RuntimeError('invalid unrouted expert scope: checkpoint profile has no routed layers')
     index = 'model.safetensors.index.json'
     index_data = source_json(index) if index in source_files else None
-    weight_map = index_data['weight_map'] if index_data is not None else None
+    weight_map = index_data.get('weight_map') if isinstance(index_data, dict) else None
+    if index_data is not None and (not isinstance(weight_map, dict) or not weight_map
+                                   or not all(isinstance(shard, str) for shard in weight_map.values())):
+        raise RuntimeError('invalid unrouted expert scope: malformed checkpoint index')
     prefix = profile.get('shard_regexes', {}).get('body_layer_prefix', 'model.layers')
     owner = 'feed_forward' if family == 'lfm2_moe' else 'mlp'
     rewrites = tuple(NameRewriteRule.from_dict(rule)
@@ -2084,30 +2154,61 @@ def _require_checkpoint_experts(census, identity, names):
     projections = {leaf: split_parents.get(leaf, (parent, len(leaves)))
                    for parent in packed_spec['param_names']
                    for leaves in (splits.get(parent, (parent,)),) for leaf in leaves}
-    headers = {}
 
-    def tensor_shape(key):
-        shard = 'model.safetensors' if weight_map is None else weight_map.get(key)
-        if not isinstance(shard, str):
-            return None
+    def shard_shapes(shard):
         expected = source_files.get(shard)
         if not is_sha256hex(expected) or not shard.endswith('.safetensors') or Path(shard).name != shard:
             raise RuntimeError(f'{shard}: unrouted expert shard has no authenticated digest')
-        if shard not in headers:
-            path = root / shard
-            prefix_bytes = []
-            with (open(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as handle,
-                  DescriptorShardReader(handle.fileno(), 'pt',
-                      consume_header=lambda prefix, body: prefix_bytes.extend((prefix, body))) as reader):
-                handle.seek(reader.header_digest[1])
-                blocks = iter(partial(handle.read, SOURCE_HASH_BLOCK_BYTES), b'')
-                if chunks_sha256hex(chain(prefix_bytes, blocks)) != expected:
-                    raise RuntimeError(f'{shard}: unrouted expert shard digest differs from capture')
-                headers[shard] = {name: reader.tensor_span(name)[3] for name in reader.keys()}
-        shape = headers[shard].get(key)
-        if shape is None and weight_map is not None:
-            raise RuntimeError(f'{key}: unrouted expert tensor missing from indexed shard {shard}')
-        return shape
+        prefix_bytes = []
+        with (open(os.open(root / shard, os.O_RDONLY | os.O_NONBLOCK), 'rb') as handle,
+              DescriptorShardReader(handle.fileno(), 'pt',
+                  consume_header=lambda prefix, body: prefix_bytes.extend((prefix, body))) as reader):
+            if release_read_pages and not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise RuntimeError('source hash page release requires a regular file')
+            handle.seek(reader.header_digest[1])
+
+            def blocks():  # The guarded sha256() loop, over the bytes after the header the reader took.
+                advised, page = 0, os.sysconf('SC_PAGE_SIZE')
+                while True:
+                    if resource_check is not None:
+                        resource_check(f'before_capture_hash:{shard}')
+                    if not (block := handle.read(SOURCE_HASH_BLOCK_BYTES)):
+                        return
+                    yield block
+                    if release_read_pages and (end := handle.tell()//page*page) > advised:
+                        os.posix_fadvise(handle.fileno(), advised, end - advised, os.POSIX_FADV_DONTNEED)
+                        advised = end
+                    if resource_check is not None:
+                        resource_check(f'after_capture_hash:{shard}')
+            if chunks_sha256hex(chain(prefix_bytes, blocks())) != expected:
+                raise RuntimeError(f'{shard}: unrouted expert shard digest differs from capture')
+            return {name: reader.tensor_span(name)[3] for name in reader.keys()}
+
+    if weight_map is None:
+        shapes = shard_shapes('model.safetensors')
+    else:
+        # Every authenticated shard must hold exactly the tensors the index maps to it, so no
+        # tensor the loader reads is invisible to the lookups below.
+        listed = {}
+        for key, shard in weight_map.items():
+            listed.setdefault(shard, set()).add(key)
+        shards = sorted({*listed, *(n for n in source_files if n.endswith('.safetensors'))})
+        shapes = {}
+        with _on_io_engine({shard: partial(shard_shapes, shard) for shard in shards}) as header_of:
+            for shard in shards:
+                shapes.update(header := header_of(shard))
+                if set(header) != listed.get(shard):
+                    raise RuntimeError(f'{shard}: unrouted expert shard tensors differ from the checkpoint index')
+    tensor_shape = shapes.get
+
+    @cache
+    def explicit_present(layer, parent, source_namespace):
+        """Whether any expert of ``layer`` stores ``parent`` explicitly in this namespace."""
+        leaves = [leaf for leaf, (p, _) in projections.items() if p == parent]
+        moe = f'{prefix}.{layer}.{owner}'
+        return any((apply_name_rewrites(f'{moe}.experts.{e}.{leaf}.weight', rewrites) if source_namespace
+                    else f'{source_prefix}{layer}.{owner}.experts.{e}.{leaf}.weight') in shapes
+                   for e in range(experts) for leaf in leaves)
 
     for name in sorted(requested):
         match = expert_name.fullmatch(name)
@@ -2144,21 +2245,13 @@ def _require_checkpoint_experts(census, identity, names):
         layout = (experts, shape[0] * branches, shape[1])
         explicit_shape = tensor_shape(weight)
         packed_shapes = [s for ext in ('', '.weight') if (s := tensor_shape(packed + ext)) is not None]
-        sibling_explicit = [k for k, (p, _) in namespace_projections.items() if p == parent]
         other_packed = (f'{hf_moe}.experts.{parent}' if has_src
                         else apply_name_rewrites(f'{moe}.experts.{parent}', rewrites))
-        other_keys = ()
-        if other_packed != packed:
-            other_explicit = (
-                [f'{hf_moe}.experts.{expert}.{leaf}.weight' for leaf, (p, _) in projections.items() if p == parent]
-                if has_src else
-                [apply_name_rewrites(f'{moe}.experts.{expert}.{leaf}.weight', rewrites)
-                 for leaf, (p, _) in projections.items() if p == parent])
-            other_keys = (*other_explicit, other_packed, other_packed + '.weight')
         if (tuple(identity['units'][name]) != shape or tuple(census['unit_shapes'][name]) != shape
-                or any(tensor_shape(key) is not None for key in other_keys)
+                or (other_packed != packed and (explicit_present(layer, parent, not has_src)
+                    or other_packed in shapes or other_packed + '.weight' in shapes))
                 or len(packed_shapes) > 1
-                or (packed_shapes and any(tensor_shape(k) is not None for k in sibling_explicit))
+                or (packed_shapes and explicit_present(layer, parent, has_src))
                 or (explicit_shape is None and not packed_shapes)
                 or (explicit_shape is not None and explicit_shape != shape)
                 or (packed_shapes and packed_shapes[0] != layout)):
@@ -2218,7 +2311,8 @@ def publish_capture(root, *, census_path, identity, acts=None, hessians=None,
     names = _capture_scope_names(census, identity)
     if sealed_identity.get('unrouted_experts') and bytes_sha256hex(census_raw) != sealed_identity['census_sha256']:
         raise RuntimeError('calibration capture census differs from the sealed digest')
-    _require_checkpoint_experts(census, sealed_identity, names)
+    _require_checkpoint_experts(census, sealed_identity, names, resource_check=resource_check,
+                               release_read_pages=release_file_pages)
     if len({activation_cache_filename(n) for n in names}) != len(names):
         raise RuntimeError('calibration unit filenames collide')
     if existing_entries is None and any(set(values or {}) != set(names)
@@ -2940,7 +3034,8 @@ def prefetch_capture(path, *, expected_identity=None, census, names, device, cen
             raise RuntimeError('unrouted calibration capture has nonzero statistics')
         census = _decode_capture_census(census_raw)
         _require_capture_counts(census['counts'], stored_identity, names)
-        _require_checkpoint_experts(census, stored_identity, names)
+        _require_checkpoint_experts(census, stored_identity, names, resource_check=resource_check,
+                                   release_read_pages=release_file_pages)
     if metadata_owner is None:
         execution = _load_execution(verified_load_policy, stored_identity, load_execution)
     if execution is not None:

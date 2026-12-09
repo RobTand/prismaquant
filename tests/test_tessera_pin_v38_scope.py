@@ -208,7 +208,7 @@ def test_layer43s_routed_e4m3_pick_passes_the_export_scope_gate(tmp_path, rung):
     for cell_id in REUSED.values():
         cell = next(c for c in table.cells if c.id == cell_id)
         claim = lane.lane_claim_for_cell(cell, table.lanes)
-        assert claim is not None and claim.extension == "tessera_routed_fused_e4m3"
+        assert claim is not None and claim.extension == "tessera_routed_fused_mma_e4m3"
         assert lane.cell_lane_admits(cell, rung, table.lanes) == (True, "")
         admits, _why, launches = lane.cell_rung_launches(cell, rung, table.lanes)
         assert admits and sorted(launches) == sorted(want)

@@ -70,12 +70,22 @@ def test_producer_record_reaches_lane_verifier(graph_card, boundary_verifier):
         **record["metrics"]["serve_scope"], "arm": "fixture-graph"})]
 
 
+def test_recorded_engine_overrides_reach_lane_verifier(graph_card, boundary_verifier):
+    model, card, record, receipt = graph_card
+    overrides = {"moe_backend": "triton", "trust_remote_code": False,
+                 "tokenizer": {"path": "/compat-tokenizer", "tree_sha256": "a" * 64}}
+    record["metrics"]["engine_overrides"] = record["metrics"]["serve_scope"]["engine_overrides"] = overrides
+    assert verify(card, model_dir=model, required=["native_export.graph"]) == []
+    assert boundary_verifier[0][1]["engine_overrides"] == overrides
+
+
 @pytest.mark.parametrize("damage", [
     "changed_bytes", "malformed", "duplicate_keys", "missing_file",
     "observation", "model_before", "model_after", "receipt_link",
     "resolved", "compilation", "rank_missing", "rank_duplicate",
     "rank_transport", "rank_image", "generation", "action", "arm",
-    "commit", "tool", "speculation", "config_bytes",
+    "commit", "tool", "speculation", "config_bytes", "engine_overrides",
+    "engine_overrides_null", "engine_overrides_list",
 ])
 def test_producer_binding_refuses_before_numerical_rule(graph_card, boundary_verifier, damage):
     model, card, record, receipt = graph_card
@@ -119,6 +129,12 @@ def test_producer_binding_refuses_before_numerical_rule(graph_card, boundary_ver
         record["spec_decode_detected"] = None
     elif damage == "config_bytes":
         (model / "config.json").write_text('{"model_type":"changed"}')
+    elif damage == "engine_overrides":
+        metrics["serve_scope"]["engine_overrides"] = {"moe_backend": "triton"}
+    elif damage == "engine_overrides_null":
+        metrics["engine_overrides"] = None
+    elif damage == "engine_overrides_list":
+        metrics["engine_overrides"] = metrics["serve_scope"]["engine_overrides"] = []
     problems = verify(card, model_dir=model, required=["native_export.graph"])
     assert any(problem.startswith("native_export.graph:") for problem in problems), problems
     assert boundary_verifier == []

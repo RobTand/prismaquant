@@ -6893,6 +6893,7 @@ pq_py_library(
         "//:prismaquant/container_runtime_identity",
         "//:prismaquant/digests",
         "//:prismaquant/schemas",
+        "//:tools/measure_served_gold",
         "//:tools/prismaquant_runtime_snapshot",
         "//:tools/serve_fingerprint",
         "@pq_pip//pytest",
@@ -14048,6 +14049,31 @@ pq_py_test(
 )
 
 pq_py_library(
+    name = "test_native_teacher_auth_5926_lib",
+    srcs = [
+        "test_native_teacher_auth_5926.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/model_runtime",
+        "//:prismaquant/ngram_source",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/pact_campaign_probe",
+        "//:prismaquant/pact_campaign_wire",
+        "//:prismaquant/row_embedding",
+        "//:prismaquant/sensitivity_probe",
+        "//:prismaquant/streaming_model",
+        "//:prismaquant/tessera_calibration_cache",
+        ":native_source_contract_fixtures",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
+        "@pq_pip//transformers",
+    ],
+)
+
+pq_py_library(
     name = "test_routed_executed_scale_grouping_lib",
     srcs = [
         "test_routed_executed_scale_grouping.py",
@@ -15898,6 +15924,7 @@ pq_py_library(
     data = [
         "//:files/prismaquant/tessera_runtime",
         "//:tools/measure_vllm_full_kl.py",
+        "//:tools/serve_fingerprint.py",
     ],
     deps = [
         "//:prismaquant/__init__",
@@ -17768,10 +17795,12 @@ pq_py_test(
     library = ":test_tessera_serve_fingerprint_lib",
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:experiments/stream_row_head_640/entry",
         "//:pqtel/__init__",
         "//:prismaquant/__init__",
         "//:prismaquant/lane_eligibility",
         "//:prismaquant/serve_checkpoint",
+        "//:prismaquant/tessera_campaign",
         "//:prismaquant/tessera_serving_runtime_pin",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
@@ -33789,9 +33818,17 @@ pq_py_library(
     srcs = [
         "test_probe_shard_reuse.py",
     ],
+    data = [
+        "//:pytest.ini",
+        "test_probe_shard_reuse.py",
+    ],
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/incremental_probe",
+        "//:prismaquant/model_profiles/__init__",
+        "//:prismaquant/model_profiles/registry",
+        "@pq_pip//pytest",
+        "@pq_pip//transformers",
     ],
 )
 
@@ -43016,6 +43053,23 @@ pq_py_library(
 )
 
 pq_py_test(
+    name = "test_native_teacher_auth_5926",
+    path = "tests/test_native_teacher_auth_5926.py",
+    library = ":test_native_teacher_auth_5926_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_2806_test_pruning_ledger",
     path = "tests/test_2806_test_pruning_ledger.py",
     library = ":test_2806_test_pruning_ledger_lib",
@@ -46458,7 +46512,6 @@ pq_py_test(
         "//:prismaquant/__init__",
         "//:prismaquant/serve_checkpoint",
         "//:prismaquant/tessera_serving_runtime_pin",
-        "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -47432,6 +47485,7 @@ pq_py_library(
     data = [
         "//:files/prismaquant/tessera_runtime",
         "//:tools/measure_vllm_wikitext_ppl.py",
+        "//:tools/serve_fingerprint.py",
     ],
     deps = [
         "//:prismaquant/__init__",

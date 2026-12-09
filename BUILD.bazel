@@ -2832,6 +2832,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/autoscale",
+        ":prismaquant/checkpoint_read_scope",
         ":prismaquant/digests",
         ":prismaquant/file_identity",
         ":prismaquant/io_engine",
@@ -13161,6 +13162,7 @@ pq_py_library(
     data = [
         "README.md",
         "prismaquant/container_runtime_identity.py",
+        "prismaquant/digests.py",
         "prismaquant/loopback_http.py",
         "prismaquant/measurement_fidelity.py",
         "prismaquant/shipcard.py",
@@ -13182,6 +13184,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/checkpoint_identity",
         ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/digests",
         ":prismaquant/io_buffers",
         ":prismaquant/loopback_http",
         ":prismaquant/mount_facts",
@@ -14225,6 +14228,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/digests",
         ":prismaquant/file_identity",
+        ":prismaquant/safetensors_header",
         ":prismaquant/source_read_plan",
     ],
 )
@@ -18217,6 +18221,8 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/checkpoint_read_scope",
+        ":prismaquant/dev_mode",
         ":prismaquant/digests",
         ":prismaquant/format_registry",
         ":prismaquant/grouped_experts",
@@ -18238,6 +18244,7 @@ pq_py_library(
         ":prismaquant/sensitivity_probe",
         ":prismaquant/streaming_model",
         ":prismaquant/tensor_digests",
+        ":prismaquant/tessera_calibration_cache",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",

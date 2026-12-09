@@ -43,11 +43,23 @@ CLOUD_TASK_BUDGET = 16
 # bbrun.pool_headers(cloud=True); tests/test_prequeue.py keeps the two equal.
 CLOUD_HEADERS = ['--remote_exec_header=x-buildbuddy-platform.use-self-hosted-executors=false',
                  '--remote_exec_header=x-buildbuddy-platform.Pool=default']
+# Pool throughput in gate_durations.json seconds per wall second, keyed by cloud: each pool's estimated seconds
+# over its median shard wall time, with all six shards concurrent at 8 cloud and 9 self-hosted jobs (fallback
+# prequeue Flux f7FLKbXEJGF, 2026-12-09 04:31-05:13Z): cloud x64 25,029.7 s in 587.4 s; selfhosted-amd64
+# 10,319.5 s in 2,410.9 s.
+POOL_RATES = {True: 25029.7 / 587.4, False: 10319.5 / 2410.9}
 
 
 def cloud_shard(index, count):
     """The lowest third of an amd64 PR run's shards, at least one, runs on cloud x64."""
     return 0 <= index < max(1, count // 3)
+
+
+def pool_jobs(cloud, peers):
+    """Concurrent shards of one pool share its task budget, with at most 16 jobs for each shard."""
+    if peers < 1:
+        raise GateError('a pool needs at least one shard')
+    return max(1, min(16, (CLOUD_TASK_BUDGET if cloud else AMD64_TASK_BUDGET) // peers))
 
 
 class GateError(RuntimeError):
@@ -148,7 +160,8 @@ def estimated_test_durations(tests, durations):
 def partition_population(population, *, shard_count=8, tests=None, durations=None, cloud=False):
     """Balance measured test time when available, otherwise stride by count.
 
-    With cloud, each cloud shard takes the longest tests that fit its equal share of the time."""
+    Each shard runs at its pool's rate divided among that pool's shards. Longest first, each
+    test goes to the shard that would finish it first, so cloud x64 takes the longest tests."""
     labels = sorted(set(population))
     if not labels:
         raise GateError('full population is empty')
@@ -166,13 +179,15 @@ def partition_population(population, *, shard_count=8, tests=None, durations=Non
         shards = [[] for _ in range(count)]
         estimated = estimated_test_durations(tests, durations)
         if estimated:
+            pools = [cloud and cloud_shard(index, count) for index in range(count)]
+            speeds = [POOL_RATES[pool] / pools.count(pool) for pool in pools]
             loads = [0] * count
-            front = sum(cloud_shard(index, count) for index in range(count)) if cloud else 0
-            target = sum(estimated.values()) / count
-            for label in sorted(tests, key=lambda label: (-estimated[label], label)):
-                index = min(range(front), key=lambda index: (loads[index], len(shards[index]), index), default=None)
-                if index is None or front < count and shards[index] and loads[index] + estimated[label] > target:
-                    index = min(range(front, count), key=lambda index: (loads[index], len(shards[index]), index))
+            ordered = sorted(tests, key=lambda label: (-estimated[label], label))
+            for position, label in enumerate(ordered):
+                # The last tests fill empty shards, so a slow pool's shard is never left without work.
+                empty = [index for index in range(count) if not shards[index]]
+                index = min(empty if len(ordered) - position <= len(empty) else range(count), key=lambda index: (
+                    (loads[index] + estimated[label]) / speeds[index], len(shards[index]), index))
                 shards[index].append(label)
                 loads[index] += estimated[label]
             for label in sorted(set(labels) - tests):
@@ -399,7 +414,7 @@ def execute_shard(manifest, *, root=None, runner=subprocess.run, fetch=None):
     cloud = on_cloud(manifest['index'])
     # Concurrent shards share their pool's budget. A record shard keeps 16, so that it leaves room for gates.
     peers = min(manifest.get('concurrent_shards', 1), sum(on_cloud(i) == cloud for i in range(count)))
-    jobs = min(16, (CLOUD_TASK_BUDGET if cloud else AMD64_TASK_BUDGET) // peers) if architecture == 'amd64' else 16
+    jobs = pool_jobs(cloud, peers) if architecture == 'amd64' else 16
     command = ['bazel', 'test' if tests else 'build', '--config=' + config, '--config=ci', f'--jobs={jobs}',
                *(CLOUD_HEADERS if cloud else []),
                '--spawn_strategy=remote,local', '--remote_local_fallback=false',

@@ -375,7 +375,8 @@ def _skeleton_config_and_class(config, *, multimodal: bool,
 
 
 def load_streaming_auto_config(source_model: str, staged_model: str, *,
-                               local_files_only: bool = False, trust_remote_code: bool = True):
+                               local_files_only: bool = False, trust_remote_code: bool = True,
+                               source_authentication=None):
     """Keep stock HF config loading behind one streaming input boundary."""
     from .checkpoint_read_scope import bound_checkpoint_for
     from prismaquant.model_runtime import initialize_model_runtime
@@ -386,6 +387,11 @@ def load_streaming_auto_config(source_model: str, staged_model: str, *,
     from prismaquant.staged_tier_policy import active_policy
 
     config_path = Path(source_model) / "config.json"
+    if source_authentication is not None:
+        if Path(source_model).resolve() != Path(staged_model).resolve():
+            raise RuntimeError("authenticated AutoConfig cannot reread a separate staged directory")
+        raw = json.dumps(source_authentication.read_json(config_path)).encode("utf-8")
+        return load_streaming_config_from_bytes(source_model, raw, trust_remote_code=trust_remote_code)
     owner = bound_checkpoint_for(config_path)
     if owner is not None:
         staged_config = Path(staged_model) / "config.json"
