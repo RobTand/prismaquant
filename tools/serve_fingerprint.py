@@ -2109,13 +2109,13 @@ def artifact_binding(
     ):
         raise ValueError("served artifact files differ from finalized inventory")
     owner = _digest_owner()
+    canonical = owner["DIRECT_ASCII_STRICT"].encoded(inventory)
     return {
         "schema": "prismaquant.served_artifact_binding/1",
         "resolved_path": str(resolved_root),
         "launch_model": str(launch_model) if launch_model is not None else None,
         "model_sha": compute_model_sha(resolved_root),
-        "artifact_inventory_sha256": owner["bytes_sha256hex"](
-            owner["DIRECT_ASCII_STRICT"].encoded(inventory)),
+        "artifact_inventory_sha256": owner["bytes_sha256hex"](canonical),
         "artifact_bytes": sum(observed.values()),
     }
 

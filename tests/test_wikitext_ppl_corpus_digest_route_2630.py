@@ -171,5 +171,5 @@ def test_gold_producer_identity_tracks_tool_and_tessera_pin(monkeypatch):
     pin = "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json"
     base[pin] = {"bytes": 5466, "sha256": "6131903c4aac96dab94f13744656f73a1c747e0e0f78f8083f34b38c25f3bfae"}
     fp = "tools/serve_fingerprint.py"
-    base[fp] = {"bytes": 155829, "sha256": "76ae6240cd87f3f86e87e948391f1a22d393bcbff6f0c5f1d229121fe93ca8bc"}
+    base[fp] = {"bytes": 155842, "sha256": "85a842e7f40647bd1a244e4e1c91e4e1df019a925702d66d9b647982a77389c2"}
     assert live == base
