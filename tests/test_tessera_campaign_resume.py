@@ -584,13 +584,17 @@ def test_main_producer_identity_resume_policy(monkeypatch, tmp_path, priced_camp
     assert unit_path(root, UNIT).read_bytes() == original_shard
 
 
-@pytest.mark.parametrize("suffix,contract", [("indexer.weights_proj", "a32"), ("kv_b_proj", "a16")])
-@pytest.mark.parametrize("format_name,profile_kind", [
-    ("TESSERA_E4M3_K1_R1024", "synthetic"),
-    ("TESSERA_BF16_K1_R1792", "synthetic"),
-    ("TESSERA_BF16_K1_R1792", "production"),
-])
-@pytest.mark.parametrize("dev_mode", ["0", "1"])
+_DIRECT_CASES = [(suffix, contract, format_name, profile_kind, "0")
+                 for suffix, contract in [("indexer.weights_proj", "a32"), ("kv_b_proj", "a16")]
+                 for format_name, profile_kind in [("TESSERA_E4M3_K1_R1024", "synthetic"),
+                                                   ("TESSERA_BF16_K1_R1792", "synthetic"),
+                                                   ("TESSERA_BF16_K1_R1792", "production")]]
+
+
+# dev_mode changes only seal_check sites, and this test breaks no seal; one dev-mode
+# case shows the damage refusal is integrity, not a seal, under the production default.
+@pytest.mark.parametrize("suffix,contract,format_name,profile_kind,dev_mode", [
+    *_DIRECT_CASES, ("kv_b_proj", "a16", "TESSERA_BF16_K1_R1792", "production", "1")])
 def test_direct_campaign_publishes_resumes_and_seeds_the_measured_price(
         monkeypatch, tmp_path, suffix, contract, format_name, profile_kind, dev_mode):
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", dev_mode)
