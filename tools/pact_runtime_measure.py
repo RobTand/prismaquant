@@ -7,7 +7,7 @@ from random import Random
 from statistics import mean
 import os
 
-from prismaquant.pact_campaign_plan import deployed, is_output_head, local_geometry, require_launch_geometry
+from prismaquant.pact_campaign_plan import deployed, dispatched_modules, is_output_head, local_geometry, require_launch_geometry
 from prismaquant.campaign_container_spec import (
     NATIVE_LIBRARY_RECORD_ENV,
     TESSERA_BUILT_SHA256_ENV,
@@ -344,7 +344,7 @@ def _measure_arm(stage, spec, base, output):
     from prismaquant.pact_campaign_io import loader_inventory
     loader_files = loader_inventory(checkpoint, snapshot=snapshot, readonly=True)
     snapshot.watch(checkpoint/"config.json")
-    modules, assignment = {}, {}
+    modules, assignment, dispatched = {}, {}, {}
     expected_order = None
     manifest_ref = None
     scales = {}
@@ -380,6 +380,8 @@ def _measure_arm(stage, spec, base, output):
         require(codec.encoded(config) == codec.encoded(source_model_config(plan)),
                 "export changed the source configuration")
         modules, assignment = deployed(plan, topo, manifest, config=config, files=binding["files"], contract=contract)
+        # The embedding and MTP sidecars have no block operator, so they have no label, launch record or scale here.
+        dispatched = dispatched_modules(plan, modules)
         validate_serving_targets(
             quantization, manifest["modules"], architectures=config.get("architectures"), contract=contract,
         )
@@ -388,7 +390,7 @@ def _measure_arm(stage, spec, base, output):
 
             _, expected_order = stage2_placement(spec, base, topo, assignment, spec.get("arm", "Stage 2"))
         if stage == "stage4" and kind == "uniform":
-            require(len(set(assignment.values()) | {info["format"] for info in modules.values()}) == 1, "uniform control requires one exact format")
+            require(len(set(assignment.values()) | {info["format"] for info in dispatched.values()}) == 1, "uniform control requires one exact format")
         rank_frames = bind_export(checkpoint, plan, binding, modules=modules, campaign=spec)
         if stage == "stage4" and rank_frames:
             prices = read_pin(base, spec["prices"])
@@ -398,12 +400,13 @@ def _measure_arm(stage, spec, base, output):
                     require(sum(row["bytes"] for row in frames.values()) == prices["rank_wire_bytes"][label][str(rank)],
                             f"served rank frame size differs for rank {rank}/{module}")
         from tools.pact_runtime_scales import checkpoint_scales
-        scales = checkpoint_scales(checkpoint, loader_files, modules)
+        scales = checkpoint_scales(checkpoint, loader_files, dispatched)
         require(assignment == read_pin(base, spec["assignment"]), "deployed assignment differs")
-    for name, info in modules.items():
+    for name, info in dispatched.items():
         info["fixed"] = name in topo["fixed_wire_manifest"]
         info["local_role_rows"], info["local_shape"] = local_geometry(info, plan)
-    names = {name: plan["runtime_modules"][name] for name in modules}
+    names = {name: plan["runtime_modules"][name] for name in dispatched}
+    gather = None if is_teacher else plan.get("embedding", {}).get("runtime_module")
     snapshot.require_unchanged()
     from vllm import LLM, SamplingParams
 
@@ -412,7 +415,7 @@ def _measure_arm(stage, spec, base, output):
     degree = plan["tensor_parallel"]
     require(torch.cuda.device_count() >= degree, "all TP ranks must be on the same host")
     from prismaquant.pact_campaign_gold import dispatch_labels
-    labels = dispatch_labels({m:v["format"] for m,v in modules.items()}, degree)
+    labels = dispatch_labels({m:v["format"] for m,v in dispatched.items()}, degree)
     sequence = 0
     campaign = codec.sha256(dict(stage=stage, spec=spec, base=str(base), output=str(output)))
     extension_patterns = [row["filename_glob"] for row in contract["native_extensions"]]
@@ -430,8 +433,8 @@ def _measure_arm(stage, spec, base, output):
     text_config = config.get("text_config", config)
     rope = text_config.get("rope_parameters") or text_config.get("rope_scaling") or {}
     channels = len(rope["mrope_section"]) if "mrope_section" in rope else 1
-    ranks = call("open", names=names, manifests=modules, expected_rank_count=degree, scratch=str(output),
-                 position_channels=channels)
+    ranks = call("open", names=names, manifests=dispatched, expected_rank_count=degree, scratch=str(output),
+                 position_channels=channels, embedding=gather)
     require(list(ranks) == list(range(degree)), "incomplete or unordered local vLLM ranks")
     def forward(prompts, *, mode, routes, stop_after=None):
         call("begin", mode=mode, prompts=prompts, routes=routes, stop_after=stop_after)
@@ -534,11 +537,16 @@ def _measure_arm(stage, spec, base, output):
         if bank_sha256 is not None:
             _verify_loaded_bank_records(bank_sha256, expected_bank_so, extensions)
         wire = {m:info["container_bytes"] for m,info in modules.items()}
+        sidecars = {m: info for m, info in modules.items() if m not in dispatched}
+        if sidecars:
+            from prismaquant.pact_campaign_gold import audit_wires
+            # No operator measures a sidecar. Stage 4 and the selection compare its served bytes with these digests.
+            sidecars = dict(wire_digests=audit_wires(checkpoint, sidecars, complete=False))
         rank_files = []
         for r in ranks:
             operators = {}
             from prismaquant.pact_campaign_plan import manifest_role_formats
-            for m,info in modules.items():
+            for m,info in dispatched.items():
                 roles = info["source_roles"]
                 operators[labels[r][m]] = dict(rank=r, modules=[m], structure="routed_moe" if "source_layout" in info else "dense",
                     family=manifest_role_formats(info)[0][0].split("_R")[0], activation_contract=info["contract"], quantizer=info["contract"],
@@ -547,7 +555,8 @@ def _measure_arm(stage, spec, base, output):
                     launches={ph:[rr[m]["symbol"],rr[m]["decoder"]] for ph,rr in records[r].items()})
             census = dict(**inventories[r], native_extensions=extensions[r], measurement=measurement, operators=operators, arm=spec["arm"], checkpoint_manifest_sha256=manifest_ref["sha256"],
                 isolated_stream_prime_cycles=spec["isolated_stream_prime_cycles"], placement=spec["placement"],
-                wire_container_bytes=wire, operative_scales=scales, isolated=times[r], launch_records=records[r], runtime=runtime)
+                wire_container_bytes=wire, operative_scales=scales, isolated=times[r], launch_records=records[r], runtime=runtime,
+                **sidecars)
             if plan.get("mixed_specs") or spec.get("mixed_specs"):
                 census["price_checks"] = capture_price_checks(contract, census, modules, plan, spec["image"])
             if degree > 1:

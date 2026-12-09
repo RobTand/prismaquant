@@ -57,7 +57,7 @@ def unit_structures(operators, members):
 
 def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     from .kl_measurement import summarize_per_sequence_kl
-    from .pact_campaign_gold import campaign_export_metadata, matches_serving_scope
+    from .pact_campaign_gold import campaign_export_metadata, matches_serving_scope, payload_accounting
     from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_bytes, read_pin, read_tensors, require, write
 
     from .pact_campaign_io import (
@@ -87,8 +87,8 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
         scope.tessera_commit, scope.contract_sha256, scope.serving_source_sha256,
         scope.runtime_image_digest, image=image, contract_raw=pinned_bytes(price_root, contract_ref),
         recorded_runtime=recorded_wave2c_runtime(replay_recipe) if historical else None)
+    plan = {} if historical else read_pin(price_root, inputs["plan_inputs"])
     if not historical:
-        plan = read_pin(price_root, inputs["plan_inputs"])
         require(inputs["plan_inputs"]["sha256"] == scope.profile_sha256
                 and plan["topology_sha256"] == inputs["topology"]["sha256"], "workload plan differs from scope")
         require(plan.get("tensor_parallel") == scope.tensor_parallel, "selection plan differs from tensor parallel degree")
@@ -139,16 +139,17 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             totals[key[0]] += backing["byte_count"]
         resident = [totals[rank] for rank in range(scope.tensor_parallel)]
         artifact = arm["artifact"]
+        wire, bpp = payload_accounting(plan, priced, artifact["container_bytes"])
         require(arm["resident_bytes"] == census["resident_bytes"] == sum(resident) and all(resident)
                 and arm["resident_delta_bytes"] == census["resident_delta_bytes"] == 0
                 and arm["unmatched_or_missing_native_dispatches"] == 0
                 and artifact["exported_wire_sha256"] == codec.sha256(artifact["wire_digests"])
-                and artifact["wire_bytes"] == sum(artifact["container_bytes"].values()),
+                and artifact["wire_bytes"] == wire,
                 f"{name}: resident or wire evidence differs")
         fixed = priced["fixed_frames"]
         require(artifact["quantizable_params"] == priced["quantizable_params"]
                 and all(artifact["container_bytes"].get(m) == size for m, size in fixed.items())
-                and artifact["payload_bpp"] == 8 * (artifact["wire_bytes"] - sum(fixed.values())) / priced["quantizable_params"],
+                and artifact["payload_bpp"] == bpp,
                 f"{name}: quantizable bits-per-parameter basis differs")
         row = {"label": name, "bpp": artifact["payload_bpp"], "kl": metrics["kl_mean"],
                **{key: metrics[key] for key in ("kl_stderr", "kl_max", "kl_p95", "kl_p99", "ppl")}}
@@ -188,8 +189,8 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
                     f"{name}: receipt differs from the served arm")
         if not historical:
             from .pact_campaign_gold import dispatch_labels, kl_head_module, workload_evidence, priced_workload, workload_phases
-            from .pact_campaign_plan import deployed
-            from .pact_campaign_prices import priced_frame_identities
+            from .pact_campaign_plan import deployed, dispatched_modules, sidecar_formats
+            from .pact_campaign_prices import priced_frame_identities, require_sidecar_frames
             require(served.get("workload_dispatch_sha256"), f"{name}: missing served workload coverage")
             require(evidence["protocol"]["sha256"] == scope.protocol_sha256
                     and evidence["gate_ids"]["sha256"] == gate, f"{name}: workload inputs differ from scope")
@@ -200,7 +201,9 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             modules, measured = deployed(plan, read_pin(price_root, inputs["topology"]), manifest)
             require(all(info.get("container_bytes") == artifact["container_bytes"].get(m) for m, info in modules.items()
                         if "container_bytes" in info) and codec.sha256(measured) == artifact["assignment_sha256"], f"{name}: workload manifest differs")
-            labels = dispatch_labels({m: info["format"] for m, info in modules.items()}, scope.tensor_parallel)
+            require_sidecar_frames(priced, {m: modules[m] for m in sidecar_formats(plan)}, artifact["wire_digests"])
+            dispatched = dispatched_modules(plan, modules)
+            labels = dispatch_labels({m: info["format"] for m, info in dispatched.items()}, scope.tensor_parallel)
             phases = tuple(scope.phases)
             if arm["kind"] == "pact":
                 frontier = read_pin(stage3, case["frontier"])
@@ -209,7 +212,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             head = kl_head_module(modules, plan)
             head_name = head[0] if head else None
             dispatch_scope, launches = priced_workload(scope, priced, modules, labels, table, image, head_name)
-            expected = workload_evidence(phases, protocol["gate_phases"], dispatch_scope, modules, labels, launches, head=head_name)
+            expected = workload_evidence(phases, protocol["gate_phases"], dispatch_scope, dispatched, labels, launches, head=head_name)
             token_count = read_tensors(receipt_root, evidence["gate_ids"])["input_ids"].shape[1] if head else None
             verify_workload_dispatch(served, artifact, gate, expected, labels, len(samples), head=head,
                                      frames_sha256=codec.sha256(priced_frame_identities(priced, modules)),
@@ -231,7 +234,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
                 ref = artifact["manifest"]
                 evidence_ref = next((v for k,v in evidence.items() if k.startswith("manifest/") and v["sha256"] == ref["sha256"]), None)
                 manifest = read_pin(receipt_root, evidence_ref) if evidence_ref else read_pin(arm_dir, ref)
-            uniform = {manifest_format(info)[0] for info in manifest["modules"].values()}
+            uniform = {manifest_format(info)[0] for info in (manifest["modules"] if historical else dispatched).values()}
             require(set(assignment.values()) <= uniform, f"{name}: control differs from served formats")
             row.update(uniform_control_standing(uniform, priced.get("allowed_formats"), historical=historical, name=name))
             digest = assignment_serialization_sha256(assignment)

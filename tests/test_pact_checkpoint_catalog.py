@@ -2494,6 +2494,26 @@ def test_qwen4_plan_and_export_nested_embedding_and_mtp_layers(tmp_path, monkeyp
         export_plan(exp_spec | {"platform": "ampere"}, tmp_path, tmp_path / "exp_a16")
     with pytest.raises(ValueError, match="cannot declare an activation contract"):
         build_campaign_plan(plan_spec | {"embedding_format": f"{FP4}_R896{T2}"}, tmp_path, tmp_path / "bad_emb")
+    # #6077: a TP2 plan keeps the rank shape of each MTP unit. The rank-frame slicer cuts the MTP frames with them.
+    from prismaquant.serving_profile_data import TensorParallelSpec
+
+    assert plan["rank_shapes"] == {} and "rank_shapes" not in plan["mtp_plan"]
+    placement = TensorParallelSpec.from_dict(dict(world_size=2, rules=[
+        dict(kind="column", when={"regex": r"\.(q_proj|k_proj|v_proj|qkv_proj|gate_proj|up_proj|gate_up_proj)$"}),
+        dict(kind="row", when={"regex": r"\.(o_proj|down_proj)$"})]))
+    monkeypatch.setattr("prismaquant.serving_profile_data.load_serving_profile_metadata",
+                        lambda _: SimpleNamespace(tensor_parallel=placement))
+    fp8 = dict(dense=[FORMATS[1]], routed_moe=[FORMATS[1]])
+    build_campaign_plan(plan_spec | dict(tensor_parallel=2, serving_profile="fixture", candidate_formats=fp8,
+                                         mtp_formats={k: v[0] for k, v in fp8.items()},
+                                         fixed_resident_by_rank=_replace(tmp_path, "resident.json", [0, 0])),
+                        tmp_path, tmp_path / "planned_tp2")
+    tp2 = _json(tmp_path / "planned_tp2" / "plan_inputs.json")
+    mtp_units = [unit for members in tp2["mtp_plan"]["members"].values() for unit in members]
+    assert tp2["mtp_plan"]["members"].keys() == plan["mtp_plan"]["members"].keys() and "rank_shapes" not in tp2["mtp_plan"]
+    assert set(mtp_units) <= tp2["rank_shapes"].keys()
+    assert tp2["rank_shapes"]["mtp.layers.0.self_attn.o_proj"] == [256, 128]
+    assert tp2["rank_shapes"]["mtp.layers.0.self_attn.q_proj"] == [128, 256]
 
 
 def test_package_embedding_gather_and_quantized_mtp_exact_resident_budget(tmp_path, monkeypatch, capsys):
