@@ -19718,7 +19718,7 @@ both original and derived inputs. The pipeline passes only the derived view to
 Tessera's translator, verifies its digest before and after translation, and
 includes it in plan cache settings. The original packed allocation remains the
 allocation and serving-census identity. No format, wire recipe or cost changes.
-Gate: `tests/test_tessera_packed_plan_handoff.py` uses the pinned producer's real
+Gate: `tests/test_tessera_materialization.py` uses the pinned producer's real
 translator; `tests/test_tessera_plan_input_binding.py` executes the shell arm.
 
 Re-stamped (2026-09-06, `codex/campaign-review-20260906`) for **packed
