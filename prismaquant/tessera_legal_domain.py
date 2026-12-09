@@ -314,6 +314,12 @@ TESSERA_SOURCE_STATES = {
         "wire_recipes.py": "a45c3115906b750027127ca682fa260ba5d554d4a6dc7ec29c6ace99df87295d",
         "grammar.py": "ba216df21824500f83cd347ec5da1c6eb112eaa67fd6bffc9c28d3121aebc0e8",
     },
+    "reader-pin-d4cc5464": {
+        "commit": "d4cc54645c7adee5cc89dcb1de49df25101d293f",
+        "export.py": "17806f10198b7a8696d49be3d7daba5cfc416bc913e76924d49abe570909f318",
+        "wire_recipes.py": "a45c3115906b750027127ca682fa260ba5d554d4a6dc7ec29c6ace99df87295d",
+        "grammar.py": "9bafb08dc651b8c7bef98e1f5a227b7d3995c00b86ea42f0860458bdc0c4b1d5",
+    },
     "unpinned-working-checkout-a9eb572e": {
         "commit": "a9eb572e1b90b17f716562192910681e65430fba",
         "export.py":
@@ -345,6 +351,7 @@ TESSERA_GRAMMAR_DIGESTS = frozenset({
     "9f7b3d5be84802ce3f5ae3288b02a0e03ea230d40fa47946b136bf1b31e95606",
     "a63724def606fde4cd531c6525084598ae944011add8c147a2ff086a0a324f6a",
     "ba216df21824500f83cd347ec5da1c6eb112eaa67fd6bffc9c28d3121aebc0e8",
+    "9bafb08dc651b8c7bef98e1f5a227b7d3995c00b86ea42f0860458bdc0c4b1d5",
 })
 
 #: The states whose ``export.py`` bytes produce the same wire for the two
@@ -364,6 +371,7 @@ TESSERA_EQUIVALENT_SOURCE_STATES = (
     "reader-pin-a5f3b232", "reader-pin-b40c93cb",
     "reader-pin-2dbac191", "reader-pin-fca4c6ce0", "reader-pin-8bf496ab",
     "reader-pin-ea05d50e", "reader-pin-d983ef2d", "reader-pin-47c9d81b", "reader-pin-4313b26b",
+    "reader-pin-d4cc5464",
 )
 
 
@@ -678,18 +686,20 @@ def live_pins() -> DomainPins:
 #: transitions ((256, 14), (3585, 15), (3841, 16)).
 #: At 130ae767 the exporter, wire recipes, and grammar match reader-pin-ea05d50e.
 #: At v83 the grammar caches schedules and groups equal column rates.
+#: At v86 (d4cc54645c) grammar.py adds importance_rate_schedule and require_span_rates;
+#: export.py, wire_recipes.py, and all primary legal-rate counts are unchanged.
 FROZEN_PINS = DomainPins(
-    reader_dev_pin_commit="4313b26ba64b188c0c4d5dd30287507788f64b48",
+    reader_dev_pin_commit="d4cc54645c7adee5cc89dcb1de49df25101d293f",
     reader_dev_pin_contract_sha256=(
-        "0b5170be878c81e9482c279d42193a3b866c883017756eec2a3d51ef98226d06"
+        "04fa6ed23f6e547d4a34d38fbaaf08c3c5d39f96f004e89b93eea3e563c5090c"
     ),
-    serving_runtime_pinned_commit="4313b26ba64b188c0c4d5dd30287507788f64b48",
+    serving_runtime_pinned_commit="d4cc54645c7adee5cc89dcb1de49df25101d293f",
     serving_runtime_pinned_version="0.1.0",
     serving_runtime_pinned_contract_sha256=(
-        "0b5170be878c81e9482c279d42193a3b866c883017756eec2a3d51ef98226d06"
+        "04fa6ed23f6e547d4a34d38fbaaf08c3c5d39f96f004e89b93eea3e563c5090c"
     ),
     producer_installed_contract_sha256=(
-        "0b5170be878c81e9482c279d42193a3b866c883017756eec2a3d51ef98226d06"
+        "04fa6ed23f6e547d4a34d38fbaaf08c3c5d39f96f004e89b93eea3e563c5090c"
     ),
 )
 

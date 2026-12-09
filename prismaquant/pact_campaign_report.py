@@ -694,6 +694,20 @@ def _campaign_prices(spec, base):
     return black, variants, menus, provenance, topology
 
 
+def _measured_embedding_resident_bytes(priced, runtime_module):
+    """Sum unique Stage 2 stock CUDA backings owned by an embedding_gather runtime module."""
+    source = Path(priced["input_directory"])
+    receipt = exact_receipt_json(pinned_bytes(source, priced["inputs"]["receipt"]))
+    fixed = set(map(tuple, priced["stock"]))
+    targets = {runtime_module, runtime_module + ".gather"}
+    total = 0
+    for row in receipt["resident_inventory"]:
+        owners = {(owner["operator"], owner["module"]) for owner in row["owners"]}
+        if owners & fixed and any(module in targets for _, module in owners & fixed):
+            total += row["byte_count"]
+    return total
+
+
 def _resident_backings(priced, prices_path, shards):
     """Project the replayed TP1 census onto the published frame shards."""
     source = Path(priced["input_directory"])

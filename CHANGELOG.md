@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- Use the shared byte digest for five serve fingerprint identities (#2627).
+  The standalone tool loads the owner from the source tree. The gold producer
+  file lists are unchanged.
 - Use the shared incremental SHA-256 state for Stage A seed payloads and
   Hessian capture identities (#2638). The callers keep their chunk and frame rules.
 - Route the T4 binding inspection journal digest through the shared owner

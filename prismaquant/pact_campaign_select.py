@@ -43,6 +43,18 @@ def uniform_control_standing(served_formats, allowed_formats, *, historical, nam
     return {"comparison_only": True} if len(served_formats) != 1 or excluded else {}
 
 
+def unit_structures(operators, members):
+    """Map each priced unit to its operator structure; one unit never spans dense and routed operators."""
+    from .pact_campaign_io import require
+    roles = {}
+    for op in operators.values():
+        for module in op.modules:
+            for unit in members.get(module, ()):
+                require(roles.setdefault(unit, op.structure) == op.structure,
+                        f"unit {unit} is claimed by operators of conflicting structures")
+    return roles
+
+
 def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     from .kl_measurement import summarize_per_sequence_kl
     from .pact_campaign_gold import campaign_export_metadata, matches_serving_scope
@@ -91,8 +103,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             and teacher["model_sha256"] == scope.checkpoint_sha256
             and teacher["stage2_scope_digest"] == scope.digest(), "teacher or Stage 2 scope differs")
     require(matches_serving_scope(teacher["runtime"], scope), "teacher runtime differs")
-    roles = {unit: op.structure for op in scope.operators.values() for module in op.modules
-             if module in priced["members"] for unit in priced["members"][module]}
+    roles = unit_structures(scope.operators, priced["members"])
     rows, arms = {}, {}
     controls = []
     promoted = 0

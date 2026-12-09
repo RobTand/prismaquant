@@ -1,5 +1,6 @@
 """CPU campaign fixtures. One worker prices at most two experts per routed stack."""
 from dataclasses import asdict
+from types import SimpleNamespace
 
 import pytest
 from tessera.fused_frame import pack_fused
@@ -13,6 +14,7 @@ from prismaquant.pact_campaign_mixed import frame_key
 from prismaquant.pact_campaign_plan import deployed, export_plan, format_entry
 from prismaquant.pact_campaign_prices import assemble_prices, priced_frame_identities
 from prismaquant.pact_campaign_report import _replay_accounting, _replay_owner_index
+from prismaquant.pact_campaign_select import unit_structures
 from prismaquant.pact_v2_binder import WorkloadCaps, prefill_workload
 from prismaquant.pact_v2_schedule_builder import BlockTopology, ModelTopology
 from tests.pact_v2_fixtures import BF, D, FP4, FP8
@@ -81,7 +83,8 @@ def codec_json(path):
 
 @pytest.mark.parametrize("family,contract,rates,error", [
     (FP4, NVFP4_T2, (512, 512, 768, 512, 512, 768), None),
-    (FP4, NVFP4_T2, (512, 512, 768, 768, 768, 768), "run tables"),
+    (FP4, NVFP4_T2, (512, 512, 768, 768, 768, 768), None),
+    (FP4, NVFP4_T2, (512, 768, 768, 512, 768, 768), "gate"),
     (BF, None, (512, 768, 768, 512, 768, 768), "gate"),
     (BF, None, (2048, 2048, 2304, 2048, 2048, 2304), "routed rung"),
     (FP8, FP8_T2, (512, 512, 832, 512, 512, 832), "fragment rung"),
@@ -96,8 +99,8 @@ def test_routed_export_capability(tmp_path, family, contract, rates, error):
     else:
         _, _, exported = do_export(tmp_path, module, choices, routed=True)
         validate_serving_plan(exported)
-        assert exported[module]["q256"] == 512
-        assert exported[module]["unit_q256"] == {members[2]: 768, members[5]: 768}
+        assert exported[module]["q256"] == rates[0]
+        assert exported[module]["unit_q256"] == {m: q for m, q in zip(members, rates, strict=True) if q != rates[0]}
 
 
 @pytest.mark.parametrize("second", [BF + "_R768", FP8 + "_R768@" + FP8_T2])
@@ -283,7 +286,8 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
         return dict(modules=result, totals=dict(on_disk_bytes=sum(v["container_bytes"] for v in result.values())))
 
     def head_bytes(q):
-        return 512*256*(q//256)//8 + 32768 + 2*256*4 + 16 + 256*8
+        # CUDA LANE_FUSED BF16 (value): words + module/role wscales + init + has_init + runs + bdesc + table16.
+        return 512*256*(q//256)//8 + 2*256*4 + 256*4 + 4 + 32 + 48*(256//32) + 32768
 
     arms = {}
     for end, arm in ((0, "lo"), (-1, "hi")):
@@ -957,3 +961,248 @@ def test_measured_only_tp_campaign_seals_synchronous_rank_time_and_producer_inpu
         with pytest.raises(ValueError, match="modeled time differs from exact capture"):
             assemble_stage2(common | fit_args | dict(arms=arms,fit_ids=fit,gate_ids=gate,source_files=files,
                 scope={"checkpoint_kind":"operator_fixture"}), tmp_path, tmp_path/("conflict-"+str(ref_ms)))
+
+
+def _enable_t2736_multiclass(monkeypatch):
+    monkeypatch.setattr("prismaquant.activation_operators._tessera_e2m1_multiclass_capable", lambda: True)
+
+
+def test_e2m1_multiclass_routed_pricing_compose_and_rdna_refusal(tmp_path, monkeypatch):
+    from tessera.metadata import NVFP4_ACTIVATION_CONTRACT
+    from prismaquant.commingling_receipt import RoutedClassAdditiveModel, e2m1_multiclass_supported
+    from prismaquant.pact_campaign_roles import validate_role_formats
+    from prismaquant.pact_v2_mixed_domain import (
+        _routed_formula, _routed_total, compose_routed_moe_mixed_options, routed_profiles,
+    )
+    from tests.pact_mixed_fixtures import routed_catalog_and_times, routed_size
+
+    roles = tuple(f"m.{e}.{p}" for e in range(4) for p in ("gate_proj", "up_proj", "down_proj"))
+    rungs = (512, 512, 512, 768, 768, 768, 1024, 1024, 1024, 512, 512, 1024)
+    # 0. Pinned v86 Tessera (d4cc54645, T#2736) supports multi-class CUDA E2M1 live; disabling capability fails closed.
+    assert e2m1_multiclass_supported()
+    with monkeypatch.context() as mp:
+        mp.setattr("prismaquant.activation_operators._tessera_e2m1_multiclass_capable", lambda: False)
+        assert not e2m1_multiclass_supported()
+        with pytest.raises(ValueError, match="experts disagree"):
+            routed_profiles(FP4, roles, 256, rungs)
+        with pytest.raises(ValueError, match="one expert class"):
+            _routed_total(FP4, NVFP4_T2, None, 1, 256, 256, (((512, 512), 2), ((1024, 1024), 2)))
+        with pytest.raises(ValueError, match="experts disagree"):
+            validate_role_formats({"a": f"{FP4}_R512@{NVFP4_T2}", "b": f"{FP4}_R1024@{NVFP4_T2}"},
+                                  matrix=[(512, 512, 512), (1024, 1024, 512)])
+
+    # 1. With live T#2736 capability, routed_profiles & validate_role_formats admit CUDA E2M1 multi-class while refusing gate/up splits.
+    assert e2m1_multiclass_supported()
+    assert routed_profiles(FP4, roles, 256, rungs) == ((512, 512), (768, 768), (1024, 1024), (512, 1024))
+    validate_role_formats({"a": f"{FP4}_R512@{NVFP4_T2}", "b": f"{FP4}_R1024@{NVFP4_T2}"},
+                          matrix=[(512, 512, 512), (1024, 1024, 512)])
+    with pytest.raises(ValueError, match="gate and up must share"):
+        routed_profiles(FP4, roles, 256, (512, 768, 512) + (512, 512, 512) * 3)
+
+    # 2. _routed_total adds exact +4*E bytes (int32 inverse) iff len(classes) > 1 (T1 & T2, 0 B exact).
+    for contract in (NVFP4_ACTIVATION_CONTRACT, NVFP4_T2):
+        e = 4
+        t512 = _routed_total(FP4, contract, None, 1, 256, 256, (((512, 512), e),))
+        t1024 = _routed_total(FP4, contract, None, 1, 256, 256, (((1024, 1024), e),))
+        t_mix2 = _routed_total(FP4, contract, None, 1, 256, 256, (((512, 512), e // 2), ((1024, 1024), e // 2)))
+        assert t512 == routed_size(FP4, [(512, 512)] * e) if contract == NVFP4_T2 else t512 > 0
+        assert (t512 + t1024) % 2 == 0 and t_mix2 == (t512 + t1024) // 2 + 4 * e
+
+    # 3. End-to-end routed_case(FP4, multiclass=True) parses & composes multi-class NVFP4_T2 options with +4*E B.
+    fp4_mc = tmp_path / "fp4-mc"; fp4_mc.mkdir()
+    receipt, ref, uses, losses, blobs, _size = routed_case(fp4_mc, FP4, 4, True)
+    op = receipt.scope.operators[uses[0].operator]
+    t768 = _routed_total(FP4, NVFP4_T2, None, 1, 256, 256, (((768, 768), 4),))
+    t1024 = _routed_total(FP4, NVFP4_T2, None, 1, 256, 256, (((1024, 1024), 4),))
+    wire, times = routed_catalog_and_times(receipt, uses, blobs)
+    menu = compose_routed_moe_mixed_options(receipt, uses, losses, blobs, granularity="expert_strata",
+                                            wire_bytes=wire, isolated_phase_ms=times, max_strata=4)
+    assert menu.options
+    for opt in menu.options:
+        profiles = routed_profiles(FP4, op.role_order, op.columns, [int(opt.assignment[m].split("@")[0].rsplit("_R", 1)[1]) for m in uses[0].members])
+        assert len(set(profiles)) == 2 and opt.resident_bytes == (_routed_formula(op, profiles, 1),)
+        if profiles.count((768, 768)) == 2 and profiles.count((1024, 1024)) == 2:
+            assert opt.resident_bytes == ((t768 + t1024) // 2 + 4 * 4,)
+
+    # 4. RDNA W4A4 keeps single-class refusal in both _routed_formula and RoutedClassAdditiveModel.parse.
+    from dataclasses import replace
+    rdna_lane = ("tessera::rdna_regdirect_routed_e2m1", "native_rdna_regdirect_routed_e2m1")
+    rdna_op = replace(op, activation_contract=NVFP4_ACTIVATION_CONTRACT, launches={D: rdna_lane})
+    with pytest.raises(ValueError, match="RDNA W4A4 serves one expert class per stack"):
+        _routed_formula(rdna_op, ((768, 768), (1024, 1024), (768, 768), (1024, 1024)), 1)
+    rdna_scope = replace(receipt.scope, operators={**receipt.scope.operators, uses[0].operator: rdna_op})
+    raw_m = codec_json(ref.path)["fused_models"][0]
+    bad_model = raw_m | {
+        "lane": list(rdna_lane),
+        "w13_deltas": [v | {"lane": list(rdna_lane)} for v in raw_m["w13_deltas"]],
+        "w2_deltas": [v | {"lane": list(rdna_lane)} for v in raw_m["w2_deltas"]],
+        "class_overhead_ticks": [v | {"lane": list(rdna_lane)} for v in raw_m["class_overhead_ticks"]],
+        "held_out": [t | {"lane": list(rdna_lane)} for t in raw_m["held_out"]],
+    }
+    with pytest.raises(ValueError, match="RDNA E2M1 requires a single expert class"):
+        RoutedClassAdditiveModel.parse(bad_model, rdna_scope, receipt.evidence)
+
+
+def test_fit_routed_class_models_and_join_stage2(tmp_path, monkeypatch):
+    from collections import Counter
+    from prismaquant.commingling_receipt import ComminglingReceipt
+    from prismaquant.pact_campaign_receipt import assemble_stage2, fit_routed_class_models
+    from prismaquant.pact_v2_mixed_domain import _routed_total
+    from prismaquant.tessera_runtime_contract import installed_runtime_snapshot
+    from tests.pact_mixed_fixtures import ROUTED_WINDOW_NVFP4_T2
+    from tests.pact_v2_fixtures import QWEN4_ARCH, QWEN4_CODE, QWEN4_IMAGE
+
+    _enable_t2736_multiclass(monkeypatch)
+    # 1. Standalone deterministic fit_routed_class_models on CUDA E2M1 multi-class (samples_ab_ms).
+    fp4_fit = tmp_path / "fp4-fit"; fp4_fit.mkdir()
+    receipt, _ref, uses, _losses, _blobs, _size = routed_case(fp4_fit, FP4, 4, True)
+    op_key = uses[0].operator
+    lane = list(ROUTED_WINDOW_NVFP4_T2)
+    def ab(ms, jitter=0.0):
+        return {"samples_ab_ms": [[ms - jitter, ms + jitter] if i % 2 == 0 else [ms + jitter, ms - jitter] for i in range(8)]}
+    fit_doc = {
+        "schema": "prismaquant.routed_class_fit.v1", "evidence_key": "routed_fit",
+        "models": [{
+            "operator": op_key, "phase": D, "lane": lane, "reference": ab(100.0),
+            "w13_controls": {"1024": ab(103.0)}, "w2_controls": {"1024": ab(98.0)},
+            "class_controls": {"1": ab(100.0), "2": ab(105.0)},
+            "held_out": [{"stratum": "corner", "q": [768, 768, 1024, 768, 1024, 768, 1024, 768], "measurement": ab(107.7, 0.2)}],
+        }],
+    }
+    models, ev_docs = fit_routed_class_models(fit_doc, tmp_path, scope=receipt.scope, ticks_per_ms=1000)
+    assert len(models) == 1 and models[0]["routing_histogram"] == [1, 2, 3, 4]
+    assert models[0]["reference_ticks"] == 100_000 and models[0]["class_count_bounds"] == [1, 2]
+    assert {r["rung"]: r["delta_ticks"] for r in models[0]["w13_deltas"]} == {768: 0, 1024: 3000}
+    assert {r["rung"]: r["delta_ticks"] for r in models[0]["class_overhead_ticks"]} == {1: 0, 2: 5000}
+    assert "routed_fit" in ev_docs and len(ev_docs["routed_fit"]["routed_controls"]) == 1
+
+    # Fail-closed standalone checks: held-out residual, conflicting ref, non-contiguous classes, reserved evidence key.
+    for bad, msg in (
+        (dict(fit_doc, models=[fit_doc["models"][0] | {"held_out": [{"stratum": "corner", "q": [768, 768, 1024, 768, 1024, 768, 1024, 768], "measurement": ab(120.0, 0.1)}]}]), "exceeds its A/A band"),
+        (dict(fit_doc, models=[fit_doc["models"][0] | {"w13_controls": {"768": ab(101.0), "1024": ab(103.0)}}]), "differs from reference_ticks"),
+        (dict(fit_doc, models=[fit_doc["models"][0] | {"class_controls": {"1": ab(100.0), "3": ab(108.0)}}]), "contiguous"),
+        (dict(fit_doc, evidence_key="isolated"), "invalid routed_class_fit evidence_key"),
+    ):
+        with pytest.raises(ValueError, match=msg):
+            fit_routed_class_models(bad, tmp_path, scope=receipt.scope, ticks_per_ms=1000)
+
+    # 2. Pinned Stage 2 {trials, census, module} arm fit wired end-to-end through join-stage2 (assemble_stage2).
+    import torch
+    from safetensors.torch import save
+    def put(name, doc): return write(tmp_path, name + ".json", codec.encoded(doc))
+    moe = "model.layers.0.mlp.experts"
+    projs = ("gate_proj", "up_proj", "down_proj")
+    members = [f"{moe}.{e}.{p}" for e in range(2) for p in projs]
+    fmt = lambda q: f"{FP4}_R{q}@{NVFP4_T2}"
+    snap = installed_runtime_snapshot()
+    fit_ids = write(tmp_path, "rf_fit.safetensors", save({"input_ids": torch.tensor([[1, 2], [3, 4]], dtype=torch.int64)}))
+    gate_ids = write(tmp_path, "rf_gate.safetensors", save({"input_ids": torch.tensor([[5, 6], [7, 8]], dtype=torch.int64)}))
+    route = write(tmp_path, "rf_route.safetensors", save({
+        "fit.layers.0.topk_ids": torch.tensor([[[0], [1]], [[1], [1]]], dtype=torch.int64),
+        "fit.layers.0.topk_weights": torch.ones((2, 2, 1), dtype=torch.float32),
+    }))
+    weights = put("rf_weights", {"m.safetensors": "a" * 64})
+    topo = put("rf_topo", asdict(ModelTopology((BlockTopology(0, "moe", moe, tuple(members), "h", moe,
+               candidate_formats=tuple((fmt(q), fmt(q)) for q in (768, 1024))),), (), fixed_resident=(0,))))
+    plan_doc = dict(model="m", lane="tessera", architectures=[QWEN4_ARCH], model_type="qwen4_moe",
+                    topology_sha256=topo["sha256"], environment={"serving": {"image": QWEN4_IMAGE}}, tensor_parallel=1,
+                    shared_files={}, output_head_tensor=None,
+                    stacks={moe: dict(layer=0, source=moe, source_layout="out_first_chunked", experts=2)},
+                    runtime_modules={moe: moe}, format_entries={fmt(q): dict(grid="E2M1x2", q256=q, activation_contract=NVFP4_T2) for q in (768, 1024)},
+                    expert_units={m: dict(tensor=m + ".weight", cols=256) for m in members})
+    plan = put("rf_plan", plan_doc)
+    capture = put("rf_cap", {"inputs": dict(fit_ids=fit_ids, gate_ids=gate_ids, plan_inputs=plan, topology=topo,
+                                            source_files=weights, image=QWEN4_IMAGE), "routing_traces": route})
+    protocol = dict(route_capture_sha256=capture["sha256"], source_files_sha256=weights["sha256"], split="fit",
+                    ids_sha256=fit_ids["sha256"], routing_sha256=route["sha256"], plan_inputs_sha256=plan["sha256"],
+                    phases={D: {"windows": [0], "context_length": 1}}, reps=8)
+    rt = dict(**QWEN4_CODE, packages={"tessera": "0.1.0"}, tp=1, flags={"engine_options": '{"dtype":"bfloat16"}'},
+              execution_mode="eager", decode_once="0", built_extensions_sha256="d" * 64,
+              contract_sha256=snap.sha256, image_digest=QWEN4_IMAGE.split("@")[1])
+    def make_arm(tag, profiles, ms, jitter=0.0, *, override_rt=None, override_ext=None, prime=2000):
+        rungs = [d if p == "down_proj" else g for g, d in profiles for p in projs]
+        op_id = f"{fmt(profiles[0][0])}/{moe}" if len(set(rungs)) == 1 else f"{tag}/{moe}"
+        roles = [dict(expert=e, group="w2" if p == "down_proj" else "w13", role=p, tensor=f"{moe}.{e}.{p}.weight",
+                      rows=256, cols=256, q256=d if p == "down_proj" else g, blob_bytes=16, cached_blob_sha256="c" * 64)
+                 for e, (g, d) in enumerate(profiles) for p in projs]
+        man = put(f"rf_man_{tag}", dict(modules={moe: dict(source_layout="out_first_chunked", member_order=members, source_roles=roles, roles=roles,
+                                                           container_bytes=96, contract=NVFP4_T2, format=fmt(profiles[0][0]))}, totals=dict(on_disk_bytes=96)))
+        op_d = dict(rank=0, modules=[moe], family=FP4, structure="routed_moe", quantizer=FP4, activation_contract=NVFP4_T2,
+                    role_order=members, role_rows=[256] * 6, columns=256, reference_rungs=rungs, alias="h", launches={D: lane})
+        stack_bytes = _routed_total(FP4, NVFP4_T2, None, 1, 256, 256, tuple(sorted(Counter(profiles).items())))
+        back = [dict(rank=0, backing="stock", byte_count=8, owners=[dict(operator="stock", module="norm", tensor="weight")]),
+                dict(rank=0, backing="stack", byte_count=stack_bytes, owners=[dict(operator=op_id, module=moe, tensor="stack")])]
+        lrec = dict(state="served", reason=None, symbol=lane[0], decoder=lane[1], contract=NVFP4_T2,
+                    policy=f"{FP4}:resident", platform="sm_121", shape="M1:N256:K256")
+        cen = put(f"rf_cen_{tag}", dict(arm=tag, rank=0, operators={op_id: op_d}, measurement=protocol, fixed_modules=["norm"],
+                  native_extensions=override_ext or {"fixture.so": "b" * 64}, checkpoint_manifest_sha256=man["sha256"],
+                  placement=dict(layout="uniform"), isolated_stream_prime_cycles=prime, backings=back,
+                  resident_cuda_bytes=sum(b["byte_count"] for b in back), launch_records={D: {moe: lrec}},
+                  wire_container_bytes={moe: 96}, runtime=override_rt or rt))
+        rows = [dict(phase=D, rep=i, order=[moe],
+                     A=dict(isolated={moe: ms - jitter if i % 2 == 0 else ms + jitter}, left={}, right={}, joined={}, whole=ms),
+                     B=dict(isolated={moe: ms + jitter if i % 2 == 0 else ms - jitter}, left={}, right={}, joined={}, whole=ms)) for i in range(8)]
+        tri = put(f"rf_tri_{tag}", dict(census_sha256=cen["sha256"], prime_cycles=prime, measurement=protocol, rows=rows))
+        return dict(census=[cen], trials=[tri], manifest=man)
+
+    lo_arm = make_arm("lo", [(768, 768), (768, 768)], 100.0)
+    hi_arm = make_arm("hi", [(1024, 1024), (1024, 1024)], 101.0)
+    w13_arm = make_arm("w13", [(1024, 768), (1024, 768)], 103.0)
+    w2_arm = make_arm("w2", [(768, 1024), (768, 1024)], 98.0)
+    k2_arm = make_arm("k2", [(768, 768), (1024, 768)], 107.25)
+    held_arm = make_arm("held", [(1024, 768), (768, 1024)], 104.25, 0.2)
+    src = lambda arm: {"trials": arm["trials"], "census": arm["census"], "module": moe}
+    base_entry = {
+        "operator": f"{fmt(768)}/{moe}", "phase": D, "lane": lane, "reference": src(lo_arm),
+        "w13_controls": {"1024": src(w13_arm)}, "w2_controls": {"1024": src(w2_arm)},
+        "class_controls": {"1": src(lo_arm), "2": src(k2_arm)},
+        "held_out": [{"stratum": "corner", "q": [1024, 768, 768, 1024], "measurement": src(held_arm)}],
+    }
+    rf_pin = put("rf_spec", {"schema": "prismaquant.routed_class_fit.v1", "models": [base_entry]})
+    out = tmp_path / "rf_stage2"
+    stage2_spec = dict(fit_ids=fit_ids, gate_ids=gate_ids, capture_image=QWEN4_IMAGE, route_capture=capture, routing_traces=route,
+                       arms={"lo": lo_arm, "hi": hi_arm}, plan_inputs=plan, topology=topo, source_files=weights,
+                       scope=dict(checkpoint_kind="operator_fixture"), image=QWEN4_IMAGE,
+                       required_fused_strata=["corner"], routed_class_fit=rf_pin)
+    assemble_stage2(stage2_spec, tmp_path, out)
+    rec = read_pin(out, codec_json(out / "receipt.pin.json"))
+    parsed_s2 = ComminglingReceipt.parse(rec, expected_scope=rec["scope"], directory=out)
+    assert len(parsed_s2.fused_models) == 1 and parsed_s2.fused_models[0].routing_histogram == (1, 3)
+    assert parsed_s2.fused_models[0].class_overhead_ticks[2].delta_ticks == 5_000_000
+    assert {"routed_fit", "routed_fit/spec"} <= set(rec["evidence"])
+    # Non-circular verify_controls: raw measured ticks + projection_delta_ticks recorded separately and re-derived.
+    fit_ev = read_pin(out, rec["evidence"]["routed_fit"])
+    k2_obs, = [r for r in fit_ev["routed_controls"][0]["observations"] if (r["group"], r["coordinate"]) == ("class_count", 2)]
+    assert k2_obs["ticks"] == 107_250_000 and k2_obs["projection_delta_ticks"] == 2_250_000 and k2_obs["q"] == [768, 768, 1024, 768]
+    k2_obs["projection_delta_ticks"] = 0
+    with pytest.raises(ValueError, match="projection delta differs"):
+        parsed_s2.fused_models[0].verify_controls(fit_ev, parsed_s2.scope)
+
+    # Fail-closed Stage 2 checks: runtime/bank drift, binary drift, prime drift, rungs, raw floats, held-out duplicating control.
+    bad_rt_arm = make_arm("badrt", [(1024, 768), (1024, 768)], 103.0, override_rt=rt | {"built_extensions_sha256": "e" * 64})
+    bad_ext_arm = make_arm("badext", [(1024, 768), (1024, 768)], 103.0, override_ext={"fixture.so": "e" * 64})
+    bad_prime_arm = make_arm("badpr", [(1024, 768), (1024, 768)], 103.0, prime=4000)
+    for tag, patch, msg in (
+        ("rt", {"w13_controls": {"1024": src(bad_rt_arm)}}, "census runtime differs from Stage 2 scope"),
+        ("ext", {"w13_controls": {"1024": src(bad_ext_arm)}}, "native_extensions at rank 0 differ"),
+        ("prime", {"w13_controls": {"1024": src(bad_prime_arm)}}, "does not match its rank census"),
+        ("rungs", {"w13_controls": {"1024": src(lo_arm)}}, "arm rungs differ"),
+        ("raw", {"w13_controls": {"1024": ab(103.0)}}, "requires pinned"),
+        ("dup_q", {"held_out": [{"stratum": "corner", "q": [768, 768, 1024, 768], "measurement": src(k2_arm)}]}, "duplicates a control arm"),
+        ("dup_pin", {"held_out": [{"stratum": "corner", "q": [1024, 768, 768, 1024], "measurement": src(k2_arm)}]}, "reuses a control arm"),
+    ):
+        bad_pin = put(f"rf_bad_{tag}", {"schema": "prismaquant.routed_class_fit.v1", "models": [base_entry | patch]})
+        with pytest.raises(ValueError, match=msg):
+            assemble_stage2(stage2_spec | {"routed_class_fit": bad_pin}, tmp_path, tmp_path / f"rf_bad_{tag}_out")
+
+
+@pytest.mark.parametrize("order", [("routed_moe", "dense"), ("dense", "routed_moe")])
+def test_unit_structures_refuse_conflicting_operator_structures(order):
+    ops = {f"op{i}": SimpleNamespace(modules=["m"], structure=s) for i, s in enumerate(order)}
+    with pytest.raises(ValueError, match="conflicting structures"):
+        unit_structures(ops, {"m": ["u"]})
+
+
+def test_unit_structures_allow_same_structure_owners_and_skip_unpriced_modules():
+    ops = {k: SimpleNamespace(modules=["m", "other"], structure="dense") for k in ("bf16", "e4m3", "e2m1")}
+    assert unit_structures(ops, {"m": ["u", "v"]}) == {"u": "dense", "v": "dense"}
