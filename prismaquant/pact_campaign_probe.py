@@ -265,62 +265,96 @@ def campaign_capture_guard(device):
 
 
 def native_teacher(plan, spec, base, output, *, device="cuda", source_authentication=None, resource_check=None,
-                   prefetch_headroom=None, load=None):
-    """The pinned source teacher. ``load`` defaults to the resident source loader."""
+                   prefetch_headroom=None, load=None, reload=False, scope=None):
+    """The pinned source teacher. ``load`` defaults to the resident source loader.
+
+    A ``reload`` re-authenticates the source without writing a second digest receipt.
+    """
     import os
     import torch
+    from .checkpoint_read_scope import require_single_checkpoint_config
+    from .dev_mode import CERTIFIED_VALUE, DEV_MODE_ENV
     from .model_profiles import detect_profile
+    from .pact_campaign_io import INDEX, loader_inventory, readonly_files
+    from .pact_campaign_offload import bind_shared_view
+    from .pact_campaign_wire import campaign_source
     from .streaming_model import load_resident_source_model
-    from .pact_campaign_io import campaign_json
+    from .tessera_calibration_cache import CaptureSourceAuthentication
 
     load = load or partial(load_resident_source_model, prefetch_headroom=prefetch_headroom)
-
     source = Path(plan["model"])
-    from .pact_campaign_io import loader_inventory, readonly_files
-    from .pact_campaign_offload import bind_shared_view
     loader_inventory(source, readonly=True)
-    config_path = source / "config.json"
-    config = (source_authentication.read_json(config_path) if source_authentication is not None
-              else campaign_json(config_path.read_bytes()))
-    profile = detect_profile(str(source), config=config)
-    from .pact_campaign_wire import campaign_source
-    source_files = (read_pin(base, spec["source_files"]) if source_authentication is not None
-                    else campaign_source(plan, spec, base, output)["files"])
-    if shared := plan["shared_files"]:
-        require(getattr(profile, "trust_remote_code", True) is False and getattr(profile, "file_backed_embedding", None),
-                "offloaded teacher requires a native-only profile with file-backed row loading")
-        directories = {str(Path(row["source"]).parent) for row in shared["files"].values()}
-        directory, = directories
-        from .ngram_source import open_replica
-        replica = Path(directory)
-        readonly_files([replica/"ngram.index.json", replica/"row-binding.json"])
-        mapping, binding = open_replica(source, replica)
-        require(binding == shared["row_binding"] and mapping == shared["weight_map"],
-                "native replica differs from authenticated index or binding")
-        bind_shared_view(shared, replica, mapping)
-
     target = torch.device(device)
-    with patch.dict(os.environ):
-        os.environ.pop("PRISMAQUANT_NGRAM_DIR", None)
+    with ExitStack() as local:
+        owner = source_authentication
+        if owner is None:
+            identity = campaign_source(plan, spec, base, output, receipt=not reload)
+            source_files = identity["files"]
+            config_sha256 = identity.get("config_sha256") or plan.get("config_sha256")
+            index_sha256 = (plan["index_sha256"] if "index_sha256" in plan
+                            else identity.get("auxiliary_sha256", {}).get(INDEX))
+            pinned = bool(source_files or config_sha256 is not None or "index_sha256" in plan)
+            if pinned:
+                require(bool(source_files) and bool(config_sha256),
+                        "pinned campaign teacher requires verified source_files and config_sha256")
+                producer = dict(
+                    files=dict(source_files),
+                    config_sha256=config_sha256,
+                    auxiliary_sha256={INDEX: index_sha256} if index_sha256 is not None else {},
+                )
+            else:
+                producer = dict(identity)
+            lifetime = local if scope is None else scope
+            lifetime.enter_context(patch.dict(os.environ, {DEV_MODE_ENV: CERTIFIED_VALUE}))
+            owner = lifetime.enter_context(CaptureSourceAuthentication.recording(
+                source, producer, resource_check=resource_check, release_read_pages=True,
+                closed_roster=pinned))
+        else:
+            source_files = read_pin(base, spec["source_files"])
+            if "index_sha256" in plan and plan["index_sha256"] is None:
+                require(not os.path.lexists(source / INDEX) and not owner.authorizes(source / INDEX),
+                        "unexpected checkpoint index outside pinned campaign inventory")
+
+        config = owner.read_json(source / "config.json")
+        require_single_checkpoint_config(config)
+        profile = detect_profile(str(source), config=config)
+        if shared := plan["shared_files"]:
+            require(getattr(profile, "trust_remote_code", True) is False and getattr(profile, "file_backed_embedding", None),
+                    "offloaded teacher requires a native-only profile with file-backed row loading")
+            directories = {str(Path(row["source"]).parent) for row in shared["files"].values()}
+            directory, = directories
+            from .ngram_source import open_replica
+            replica = Path(directory)
+            readonly_files([replica / "ngram.index.json", replica / "row-binding.json"])
+            mapping, binding = open_replica(source, replica, source_authentication=owner)
+            require(binding == shared["row_binding"] and mapping == shared["weight_map"],
+                    "native replica differs from authenticated index or binding")
+            bind_shared_view(shared, replica, mapping)
+
+        check = resource_check or campaign_capture_guard(target).check
+        if source_authentication is None and owner.resource_check is None:
+            owner.resource_check = check
+        with patch.dict(os.environ):
+            os.environ.pop("PRISMAQUANT_NGRAM_DIR", None)
+            if shared:
+                os.environ["PRISMAQUANT_NGRAM_DIR"] = directory
+            model = load(str(source), device=target, dtype=torch.bfloat16,
+                offload_folder=str(output / "source"), resource_check=check,
+                source_authentication=owner,
+                replica_binding=shared["row_binding"] if shared else None,
+                attn_implementation="eager").eval().requires_grad_(False)
+        # The expert backend is a campaign property: routes, Hessians and Stage 1 run the same forward.
+        from . import grouped_experts
+        from .pact_campaign_io import campaign_experts
+        if campaign_experts(plan)[0] == grouped_experts.IMPLEMENTATION:
+            grouped_experts.use(model)
         if shared:
-            os.environ["PRISMAQUANT_NGRAM_DIR"] = directory
-        model = load(str(source), device=target, dtype=torch.bfloat16,
-            offload_folder=str(output / "source"), resource_check=resource_check or campaign_capture_guard(target).check,
-            source_authentication=source_authentication,
-            replica_binding=shared["row_binding"] if shared and source_authentication is not None else None,
-            attn_implementation="eager").eval().requires_grad_(False)
-    # The expert backend is a campaign property: routes, Hessians and Stage 1 run the same forward.
-    from . import grouped_experts
-    from .pact_campaign_io import campaign_experts
-    if campaign_experts(plan)[0] == grouped_experts.IMPLEMENTATION:
-        grouped_experts.use(model)
-    if shared:
-        from .row_embedding import RowEmbedding
-        table, = [m for name,m in model.named_modules() if name.endswith(profile.file_backed_embedding)]
-        require(isinstance(table, RowEmbedding) and table.weight.untyped_storage().nbytes() == 0
-                and model._prismaquant_ngram_source["content_sha256"] == shared["row_binding"]["content_sha256"],
-                "native teacher did not load the pinned file-backed table")
-    return model, profile, source_files
+            from .row_embedding import RowEmbedding
+            table, = [m for name, m in model.named_modules() if name.endswith(profile.file_backed_embedding)]
+            require(isinstance(table, RowEmbedding) and table.weight.untyped_storage().nbytes() == 0
+                    and model._prismaquant_ngram_source["content_sha256"] == shared["row_binding"]["content_sha256"],
+                    "native teacher did not load the pinned file-backed table")
+        return model, profile, source_files
 
 
 def streamed_teacher(plan, spec, base, output, scope, *, device, resource_check, resource_probe):
@@ -335,7 +369,8 @@ def streamed_teacher(plan, spec, base, output, scope, *, device, resource_check,
         model, *rest = scope.enter_context(streamed_source_model(path, resource_probe=resource_probe, **kwargs))
         hooks.extend(rest)
         return model
-    return (*native_teacher(plan, spec, base, output, device=device, resource_check=resource_check, load=load), *hooks)
+    return (*native_teacher(plan, spec, base, output, device=device, resource_check=resource_check,
+                            load=load, scope=scope), *hooks)
 
 
 def capture_routes(model, stacks, splits, *, batch=1):

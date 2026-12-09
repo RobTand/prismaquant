@@ -467,16 +467,20 @@ class CaptureSourceAuthentication:
 
     @classmethod
     def recording(cls, root, producer_source, *, binding_sha256=None, fingerprints=None,
-                  resource_check=None, release_read_pages=False):
+                  resource_check=None, release_read_pages=False, closed_roster=False):
         """A streamed capture's owner: digests are recorded from its own reads.
 
         The roster is every file a capture identity names
         (:func:`capture_source_files`), plus any auxiliary file the census
         producer declares, which is authenticated but stays outside the
-        identity as it always has. ``fingerprints`` (a capture chain prep's
-        ``source_fingerprints``) holds every file this owner opens to the
-        object the prep stat. ``binding_sha256`` names what the owner is bound
-        to (the chain prep's seal), carried on its receipt.
+        identity as it always has. When ``closed_roster`` is true, the
+        authorized set is pinned strictly to the producer's declared inventory
+        (no directory scan is added, every opened file must carry an expected
+        digest, and an unpinned ``model.safetensors.index.json`` is refused).
+        ``fingerprints`` (a capture chain prep's ``source_fingerprints``) holds
+        every file this owner opens to the object the prep stat.
+        ``binding_sha256`` names what the owner is bound to (the chain prep's
+        seal), carried on its receipt.
 
         ``release_read_pages`` is the bounded capture's page policy: retained
         pages are dropped after a file's last consumer and at close. A payload
@@ -488,15 +492,28 @@ class CaptureSourceAuthentication:
                     resource_check=resource_check, release_read_pages=release_read_pages,
                     source_files=None)
         self._identity_json = None
-        roster = frozenset(path.name for path in capture_source_files(self.root))
-        if not roster:
-            raise RuntimeError('calibration capture needs a complete local source checkpoint')
+        if closed_roster:
+            roster = frozenset(self._expected)
+            if not roster:
+                raise RuntimeError('calibration capture needs a pinned source roster')
+            self._closed_roster = True
+            self._roster = roster
+            self._authorized = roster
+            if ('model.safetensors.index.json' not in self._authorized
+                    and os.path.lexists(self.root / 'model.safetensors.index.json')):
+                raise RuntimeError(
+                    f'unexpected checkpoint index outside pinned inventory: '
+                    f'{self.root / "model.safetensors.index.json"}')
+        else:
+            roster = frozenset(path.name for path in capture_source_files(self.root))
+            if not roster:
+                raise RuntimeError('calibration capture needs a complete local source checkpoint')
+            self._roster = roster
+            self._authorized = roster | frozenset(self._expected)
         if fingerprints is not None:
             if set(fingerprints) != roster:
                 raise RuntimeError('the capture source roster changed since its prep')
             fingerprints = dict(fingerprints)
-        self._roster = roster
-        self._authorized = roster | frozenset(self._expected)
         self._fingerprints = fingerprints
         return self
 
@@ -812,6 +829,7 @@ class CaptureSourceAuthentication:
             self._expected.setdefault(name, digest)
         _require_sha256_roster(self._expected, what='capture source roster')
         self._roster = None
+        self._closed_roster = False
         self._authorized = frozenset(self._expected)
         self._fingerprints = None
         self._released = set()
@@ -844,6 +862,16 @@ class CaptureSourceAuthentication:
             raise RuntimeError(f'capture source verification failed: {self._failure}')
         if self._closed:
             raise RuntimeError('capture source descriptor owner is closed')
+
+    @property
+    def is_closed_roster(self):
+        """True when every authorized file is pinned to a declared digest."""
+        return self._closed_roster or self._original is not None or not self.is_recording
+
+    def authorizes(self, path):
+        """True iff ``path`` belongs to this owner's authorized source roster."""
+        value = Path(os.path.abspath(path))
+        return value.parent == self.root and value.name in self._authorized
 
     def _name(self, path):
         value = Path(os.path.abspath(path))
@@ -999,6 +1027,11 @@ class CaptureSourceAuthentication:
             if self._readers:
                 raise RuntimeError('cannot verify capture source with active readers')
             self._require_open()
+            if (self._closed_roster and 'model.safetensors.index.json' not in self._authorized
+                    and os.path.lexists(self.root / 'model.safetensors.index.json')):
+                raise RuntimeError(
+                    f'unexpected checkpoint index outside pinned inventory: '
+                    f'{self.root / "model.safetensors.index.json"}')
             for name, state in self._files.items():
                 with state['lock']:
                     if state.get('active_payload_leases'):
@@ -1034,6 +1067,8 @@ class CaptureSourceAuthentication:
                                            consume=None if index is None else index.update)
             if state['sha256'] is None:
                 expected = self._expected.get(name)
+                if expected is None and self._closed_roster:
+                    raise RuntimeError(f'calibration source lacks a pinned producer digest: {name}')
                 if expected is not None:
                     seal_check('capture producer source', expected, digest, where=name,
                         refusal=lambda: RuntimeError(
@@ -1333,6 +1368,38 @@ class CaptureSourceAuthentication:
         try:
             with self._verifying():
                 yield state['fd']
+        finally:
+            self._reader_finished(state)
+
+    def dup_authenticated_descriptor(self, path):
+        """Authenticate ``path`` on its held descriptor and return ``(dup_fd, signature)``.
+
+        Hashes and verifies ``path`` against the owner's pinned producer digest
+        (dropping hash pages when page release is enabled) before duplicating
+        the held descriptor with ``FD_CLOEXEC``. Callers such as ``RowEmbedding``
+        keep reading the exact verified inode without reopening the pathname,
+        even after a resident loader closes this owner.
+        """
+        if self._original is not None:
+            raise RuntimeError('original material cannot duplicate raw source descriptors')
+        with self._lock:
+            name, state = self._file(path)
+            self._reader_started(state)
+        self._lease_started(state)
+        try:
+            with self._verifying():
+                self._authenticate(name, state, unconsumed=True)
+                with state['lock']:
+                    self._check_file(name, state)
+                    signature = file_stat_signature(state['before'])
+                    dup_fd = fcntl.fcntl(state['fd'], fcntl.F_DUPFD_CLOEXEC, 0)
+                    try:
+                        if file_stat_signature(os.fstat(dup_fd)) != signature:
+                            raise RuntimeError(f'authenticated source changed during consumption: {name}')
+                    except BaseException:
+                        os.close(dup_fd)
+                        raise
+                    return dup_fd, signature
         finally:
             self._reader_finished(state)
 
