@@ -26667,7 +26667,9 @@ The campaign plan's `experts` field (`{implementation, sequence_batch}`, read by
 `pact_campaign_io.campaign_experts`) names the expert backend and the sequences per forward. Both are campaign
 properties: the grouped and eager expert forwards round differently, and a router GEMM over B sequences may round
 differently from one over one, so the routing traces, the Hessians and Stage 1 must share both (the route check
-compares the teacher with traces of its own backend and batch). `native_teacher` installs
+compares the teacher with traces of its own backend and batch). On a CUDA device `native_teacher` binds each
+file-backed row lookup to the I/O engine pool, so routes, Hessians and Stage 1 read the shards of a lookup at the same
+time. `native_teacher` installs
 `prismaquant.grouped_experts` on every expert stack: the SiLU-gated block's forward and backward as grouped GEMMs in
 the eager loop's (expert, slot, token) row order, on CUDA through `prismaquant.kernels.triton_grouped` (tile tables on
 the device, no host synchronization; `torch.nn.functional.grouped_mm` copies its offsets to the host on sm121).

@@ -12577,6 +12577,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/digests",
+        "//:prismaquant/io_engine",
         "//:prismaquant/model_runtime",
         "//:prismaquant/ngram_source",
         "//:prismaquant/pact_campaign_io",
