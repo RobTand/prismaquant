@@ -242,3 +242,19 @@ def test_export_capture_hash_matches_the_framed_bytes():
     expected = hashlib.sha256(prefix + b"\0a\0" + a + b"\0z\0" + z).hexdigest()
     units = {"z": torch.tensor([2], dtype=torch.uint8), "a": torch.tensor([1], dtype=torch.uint8)}
     assert export.hessian_capture_sha256(units, {"model": Path("fixture")}) == expected
+
+
+SLICE1_MODULES = ("anchored_cost", "glm53_stock_reprice", "kl_fisher", "model_walk", "pipeline", "prefill_frontier",
+                  "streamed_boundary_artifacts", "tessera_expert_projection", "tessera_export_lane")
+
+
+def test_slice1_modules_keep_only_the_export_capture_site():
+    """#1301 slice 1 moved each other raw JSON or hashlib call in these modules onto a digests profile."""
+    def raw(node):
+        callee = ast.unparse(node.func) if isinstance(node, ast.Call) else ""
+        sorted_json = callee == "json.dumps" and any(k.arg == "sort_keys" for k in node.keywords)
+        return callee.startswith("hashlib.") or sorted_json
+    kept = {name: {scope.name for scope in ast.walk(ast.parse(_read_source(f"prismaquant/{name}.py")))
+                   if isinstance(scope, ast.FunctionDef) and any(map(raw, ast.walk(scope)))} for name in SLICE1_MODULES}
+    assert kept == {name: {"hessian_capture_sha256"} if name == "tessera_export_lane" else set()
+                    for name in SLICE1_MODULES}
