@@ -50,7 +50,7 @@ from contextlib import contextmanager, nullcontext
 import csv
 import fcntl
 import fnmatch
-from functools import partial
+from functools import cache, partial
 import hashlib
 import importlib
 import importlib.metadata as importlib_metadata
@@ -58,6 +58,7 @@ import ipaddress
 import json
 import os
 import re
+import runpy
 import shutil
 import socket
 import stat
@@ -540,6 +541,81 @@ TESSERA_STOCK_OVERRIDE_LIBRARIES = (
 )
 
 
+_NATIVE_LIBRARY_NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]*")
+
+
+def _load_tessera_native_libraries_from_pin(
+    path: str | os.PathLike,
+) -> tuple[dict[str, Any], ...]:
+    """The pin's ``serving_native_libraries`` rows (contract v84), or a refusal."""
+    where = str(path)
+    payload = _read_tessera_serving_pin_payload(path)
+    rows = payload.get("serving_native_libraries")
+    if not isinstance(rows, list) or not rows:
+        raise ValueError(
+            f"Tessera serving pin {where} publishes no non-empty "
+            "'serving_native_libraries' table: omitting published native "
+            "libraries would fingerprint a Rust-backed serve identically to fallback"
+        )
+    native_rows = _load_tessera_native_extensions_from_pin(path)
+    override_rows = _load_tessera_override_libraries_from_pin(path)
+    taken = {row["module_name_prefix"] for row in (*native_rows, *override_rows)}
+    parsed: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for index, row in enumerate(rows):
+        at = f"{where}.serving_native_libraries[{index}]"
+        if not isinstance(row, dict) or set(row) != {"name", "filename_glob", "match", "when_unavailable"}:
+            observed = sorted(row) if isinstance(row, dict) else []
+            raise ValueError(
+                f"{at}: expected exactly ['filename_glob', 'match', 'name', 'when_unavailable'], got {observed}"
+            )
+        name, glob, rule = row["name"], row["filename_glob"], row["match"]
+        if not isinstance(name, str) or _NATIVE_LIBRARY_NAME_RE.fullmatch(name) is None:
+            raise ValueError(f"{at}.name must be a lowercase library basename, got {name!r}")
+        if name in seen or name in taken:
+            raise ValueError(f"{at}.name {name!r} is declared twice")
+        seen.add(name)
+        if not isinstance(glob, str) or not glob:
+            raise ValueError(f"{at}.filename_glob must be a non-empty string")
+        if not (fnmatch.fnmatch(name, glob) or fnmatch.fnmatch(f"memfd:{name}", glob)):
+            raise ValueError(f"{at}.filename_glob {glob!r} must match {name!r} or 'memfd:{name}'")
+        if rule != MATCH_BASENAME_FNMATCH:
+            raise ValueError(f"{at}.match is {rule!r}; expected {MATCH_BASENAME_FNMATCH!r}")
+        when = row["when_unavailable"]
+        if not isinstance(when, dict) or set(when) != {"status", "decoder"}:
+            raise ValueError(f"{at}.when_unavailable must have exact keys ['decoder', 'status']")
+        status, decoder = when["status"], when["decoder"]
+        if not isinstance(status, str) or not status:
+            raise ValueError(f"{at}.when_unavailable.status must be a non-empty string")
+        if decoder is not None and (not isinstance(decoder, str) or not decoder):
+            raise ValueError(f"{at}.when_unavailable.decoder must be a non-empty string or null")
+        parsed.append({
+            "name": name,
+            "filename_glob": glob,
+            "match": rule,
+            "when_unavailable": {"status": status, "decoder": decoder},
+        })
+    combined = [*native_rows, *override_rows, *parsed]
+    for i, row_a in enumerate(combined):
+        for row_b in combined[i + 1:]:
+            if _library_matchers_overlap(row_a, row_b):
+                id_a = row_a.get("module_name_prefix", row_a.get("name"))
+                id_b = row_b.get("module_name_prefix", row_b.get("name"))
+                raise ValueError(
+                    f"{where}: library matchers {id_a!r} ({row_a['filename_glob']!r}) "
+                    f"and {id_b!r} ({row_b['filename_glob']!r}) overlap on loadable basenames"
+                )
+    return tuple(parsed)
+
+
+TESSERA_NATIVE_LIBRARIES = (
+    _load_tessera_native_libraries_from_pin(
+        Path(__file__).resolve().parents[1]
+        / TESSERA_SERVING_RUNTIME_PIN_RELATIVE
+    )
+)
+
+
 def _load_tessera_residency_env_from_pin(
     path: str | os.PathLike,
 ) -> str:
@@ -656,7 +732,7 @@ if not TESSERA_NATIVE_EXTENSIONS:
     raise ValueError(
         "TESSERA_NATIVE_EXTENSIONS is empty: a serve that maps the pinned "
         "runtime's decoder would fingerprint identically to a stock serve")
-for _entry in (*TESSERA_NATIVE_EXTENSIONS, *TESSERA_STOCK_OVERRIDE_LIBRARIES):
+for _entry in (*TESSERA_NATIVE_EXTENSIONS, *TESSERA_STOCK_OVERRIDE_LIBRARIES, *TESSERA_NATIVE_LIBRARIES):
     extension_predicate(_entry)
 del _entry
 
@@ -673,7 +749,8 @@ def matches_tracked_extension(path: str) -> bool:
         return True
     return any(extension_predicate(entry)(path, entry)
                for entry in (*TESSERA_NATIVE_EXTENSIONS,
-                             *TESSERA_STOCK_OVERRIDE_LIBRARIES))
+                             *TESSERA_STOCK_OVERRIDE_LIBRARIES,
+                             *TESSERA_NATIVE_LIBRARIES))
 
 
 def native_extension_status(
@@ -960,11 +1037,16 @@ def argv_identifies_vllm_engine(argv: Sequence[str]) -> bool:
     return has_vllm and has_engine
 
 
+@cache
+def _digest_owner():
+    return runpy.run_path(str(Path(__file__).resolve().parents[1] / "prismaquant/digests.py"))
+
+
 def _canonical_sha256(payload: object) -> str:
     canonical = json.dumps(
         payload, sort_keys=True, separators=(",", ":"), allow_nan=False
     ).encode("utf-8")
-    return hashlib.sha256(canonical).hexdigest()
+    return _digest_owner()["bytes_sha256hex"](canonical)
 
 
 def _read_process_environment(pid: str | int) -> dict[str, str] | None:
@@ -1078,7 +1160,7 @@ def host_identity(*, self_pid_fd=None, open_entry=_opened_proc_entry) -> dict[st
         "hostname": socket.gethostname(),
         "boot_id": _host_boot_id(),
         "machine_id_sha256": (
-            hashlib.sha256(machine_id.encode("ascii")).hexdigest()
+            _digest_owner()["bytes_sha256hex"](machine_id.encode("ascii"))
             if machine_id
             else None
         ),
@@ -1417,7 +1499,7 @@ def residency_scan(
             path = parts[5].strip()
             if path.endswith(" (deleted)"):
                 path = path[:-len(" (deleted)")]
-            if not path.startswith("/"):
+            if not (path.startswith("/") or path.startswith("memfd:")):
                 continue
             if ".so" not in path:
                 continue
@@ -2007,7 +2089,7 @@ def artifact_binding(
         "resolved_path": str(resolved_root),
         "launch_model": str(launch_model) if launch_model is not None else None,
         "model_sha": compute_model_sha(resolved_root),
-        "artifact_inventory_sha256": hashlib.sha256(canonical).hexdigest(),
+        "artifact_inventory_sha256": _digest_owner()["bytes_sha256hex"](canonical),
         "artifact_bytes": sum(observed.values()),
     }
 
@@ -2437,7 +2519,7 @@ def models_endpoint_binding_from_bytes(
     return {
         "schema": MODELS_ENDPOINT_BINDING_SCHEMA,
         "request_url": _models_endpoint_url(request_url),
-        "response_sha256": hashlib.sha256(raw).hexdigest(),
+        "response_sha256": _digest_owner()["bytes_sha256hex"](raw),
         "response_bytes": len(raw),
         "canonical_identity_sha256": _canonical_sha256(canonical_identity),
         **canonical_identity,
@@ -3204,7 +3286,7 @@ def fingerprint(manifest: Mapping[str, Any]) -> str:
     payload = fingerprint_payload(manifest)
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"),
                            default=str)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return _digest_owner()["bytes_sha256hex"](canonical.encode("utf-8"))
 
 
 def manifest_differences(

@@ -714,3 +714,34 @@ def test_graph_image_observes_container_manifest_instead_of_environment(monkeypa
     monkeypatch.setattr(native.subprocess, "check_output", inspect)
     assert native._graph_image() == image
     assert commands[0][-1] == container
+
+
+def test_native_export_qwen4_engine_options_and_pinned_tokenizer(native_graph, tmp_path, monkeypatch):
+    native, args, model, config, _ranks, calls = native_graph
+    compat_tok = tmp_path / "compat-tokenizer"; compat_tok.mkdir()
+    args.max_num_batched_tokens = 2048; args.engram_config = '{"disk_offload":true}'
+    args.moe_backend = "triton"; args.language_model_only = True; args.no_trust_remote_code = True; args.tokenizer = str(compat_tok)
+
+    # Default fake Engine ignores tokenizer kwarg -> _verify_loaded_engine_binding refuses silent fallback.
+    bad = native._run_arm(args, model, None, enforce_eager=True)
+    assert not bad["passed"] and "tokenizer differs from the verified load view" in bad["detail"]
+
+    # When vLLM honors the explicit tokenizer directory, all Qwen4 flags reach LLM(...) and pass binding.
+    orig_engine = sys.modules["vllm"].LLM
+    class TokEngine(orig_engine):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs); config.model_config.tokenizer = kwargs.get("tokenizer", kwargs["model"])
+    monkeypatch.setattr(sys.modules["vllm"], "LLM", TokEngine)
+    ok = native._run_arm(args, model, None, enforce_eager=True)
+    assert ok["passed"], ok
+    got = calls[-1]
+    assert got["trust_remote_code"] is False and got["engram_config"] == {"disk_offload": True}
+    assert got["moe_backend"] == "triton" and got["language_model_only"] is True
+    assert got["max_num_batched_tokens"] == 2048 and got["tokenizer"] == str(compat_tok.resolve())
+
+    args.engram_config = "[1, 2]"
+    bad_engram = native._run_arm(args, model, None, enforce_eager=True)
+    assert not bad_engram["passed"] and "engram_config must be an explicit JSON object" in bad_engram["detail"]
+    args.engram_config = None; args.tokenizer = "   "
+    bad_tok = native._run_arm(args, model, None, enforce_eager=True)
+    assert not bad_tok["passed"] and "non-empty local directory path" in bad_tok["detail"]

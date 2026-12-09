@@ -3,6 +3,7 @@
   "model": "/mnt/shared/models/Qwen4-35B-A3B",
   "lane": "tessera",
   "tensor_parallel": 1,
+  "experts": {"implementation": "eager", "sequence_batch": 1},
   "environment": {
     "capture": {"image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:9ac6aa7cf7b7e49de82b1f36ab5e432cdc084b6f2625fc01c449bbeaab29eab7", "packages": {"transformers": "5.26.0.dev0", "fla-core": "0.6.1", "torch": "2.14.0+cu130"}},
     "serving": {"image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799"}

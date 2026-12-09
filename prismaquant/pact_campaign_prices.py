@@ -144,6 +144,9 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
     catalog_doc = read_pin(base, spec["catalog"])
     catalog = catalog_doc["catalog"]
     protocol = evidence("protocol")
+    if not historical:
+        require(ev["protocol"].sha256 == receipt.scope.protocol_sha256,
+                "Stage 2 protocol evidence differs from sealed scope")
     cycles = protocol["trial_isolated_stream_prime_cycles"]
     require(cycles == protocol["census_isolated_stream_prime_cycles"] and int(cycles) > 0, "invalid stream priming")
     trace = evidence(spec["trial_evidence"])
@@ -177,10 +180,26 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             raise UnrecordedPriceChecks(census_key)
         manifest = evidence(f"manifest/{arm}")
         modules = manifest["modules"] if historical else deployed(inputs, topo_doc, manifest)[0]
+        extra_fixed = (
+            ({inputs["embedding"]["owner"]} if inputs.get("embedding") else set())
+            | (set(inputs["mtp_plan"]["formats"]) if inputs.get("mtp_plan") else set())
+        ) if not historical else set()
         head = next((name for name, info in modules.items() if is_output_head(info, head_plan)), None)
         require(census["arm"] == arm and census["checkpoint_manifest_sha256"] == ev[f"manifest/{arm}"].sha256
                 and census["isolated_stream_prime_cycles"] == cycles
-                and set(modules) == set(order) | pinned.keys(), f"manifest or census differs for {arm}")
+                and set(modules) == set(order) | pinned.keys() | extra_fixed, f"manifest or census differs for {arm}")
+        if not historical:
+            trials_key = f"trials/{arm}" + (f"/rank-{rank}" if degree > 1 else "")
+            require(trials_key in ev, f"missing Stage 2 trials evidence for {arm}")
+            protocol_trials = protocol.get("arms", {}).get(arm, {}).get("trials")
+            require(isinstance(protocol_trials, list) and rank < len(protocol_trials)
+                    and protocol_trials[rank].get("sha256") == ev[trials_key].sha256,
+                    f"Stage 2 trials evidence differs from sealed protocol for {arm}")
+            trials_doc = evidence(trials_key)
+            require(trials_doc.get("census_sha256") == ev[census_key].sha256
+                    and trials_doc.get("rows")
+                    and all(row.get("order") == order for row in trials_doc["rows"]),
+                    f"measured trace order differs from Stage 2 trials for {arm}")
         if degree > 1:
             producer = evidence(f"export/{arm}")
             frames = producer["rank_frames"][rank]
@@ -290,7 +309,22 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         owners = [(k, m) for k, op in census["operators"].items() for m in op["modules"]]
         owners += [(("stock" if not rank else f"rank{rank}/stock"), m) for m in census["fixed_modules"]]
         live = receipt.resident_bytes_by_rank(phase=phases[0], selected=owners)
-        total = sum(fixed_frames.values()) + sum(proofs[f"{fmt}/{module}"]["container_bytes"] for module, fmt in arm_formats.items())
+        extra_wire = sum(modules[m]["container_bytes"] for m in extra_fixed)
+        if not historical and (emb := inputs.get("embedding")):
+            emb_info = modules[emb["owner"]]
+            expected_ranks = emb["resident_bytes_by_rank"]
+            require(emb_info.get("resident_bytes_by_rank") == expected_ranks
+                    and emb_info.get("resident_bytes_resident_mode") == expected_ranks[0],
+                    f"embedding resident bytes differ from plan for {arm}")
+            emb_modules = {emb["runtime_module"], emb["runtime_module"] + ".gather"}
+            stock_op = "stock" if not rank else f"rank{rank}/stock"
+            measured_emb = receipt.resident_bytes_by_rank(
+                phase=phases[0],
+                selected=[(stock_op, m) for m in census["fixed_modules"] if m in emb_modules],
+            )[rank]
+            require(measured_emb == expected_ranks[rank],
+                    f"Stage 2 census embedding resident bytes {measured_emb} differ from EmbeddingShard {expected_ranks[rank]} for {arm}")
+        total = sum(fixed_frames.values()) + extra_wire + sum(proofs[f"{fmt}/{module}"]["container_bytes"] for module, fmt in arm_formats.items())
         require(total == manifest["totals"]["on_disk_bytes"] and live[rank] == census["resident_cuda_bytes"],
                 f"wire or resident totals differ for {arm}")
         if census["placement"]["layout"] == "uniform":
@@ -321,7 +355,14 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
     if planned:
         ordered = tuple(planned_blocks[module] for module in order)
         require(all(tuple(b.members) == members[b.module] for b in ordered), "producer role order differs from plan")
-        topology = replace(planned, blocks=ordered, edges=topology.edges, fixed_resident=live_fixed)
+        require(all(b.group_name and "->" not in b.group_name for b in ordered),
+                "invalid topology group_name containing edge delimiter")
+        expected_edges = tuple(
+            EdgeTopology(f"{left.group_name}->{right.group_name}", i, i + 1)
+            for i, (left, right) in enumerate(zip(ordered, ordered[1:]))
+        )
+        require(topology.edges == expected_edges, "measured trace edge classes differ from planned topology")
+        topology = replace(planned, blocks=ordered, edges=expected_edges, fixed_resident=live_fixed)
         wire.update({(m, pinned[m]): n for m, n in fixed_frames.items()})
     if specs:
         if degree > 1:

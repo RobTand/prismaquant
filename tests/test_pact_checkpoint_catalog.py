@@ -145,16 +145,23 @@ def _mixed_fixture_census(receipt, module, units, assignments, mixed):
     return records, prices
 
 
-def _reports(root, put, plan, topology, source, members, frames, wires, fixed_members, fixed_format, mixed, body, body_formats):
+def _reports(root, put, plan, topology, source, members, frames, wires, fixed_members, fixed_format, mixed, body, body_formats,
+             *, emb_stock=None):
     receipt = receipt_fixture(root)
     scope = receipt["scope"]
     scope.update(profile_sha256=plan["sha256"], structure="routed_moe",
                  routing_trace_sha256="b" * 64, routing_histogram={"0": 1}, tessera_e4m3_decode_once="0")
     fixed = gb_bytes("17")
     stock = "stock/fixed"
-    scope["operators"][stock] = op_row("stock", FIXED, (FIXED,), (1024,))
-    records = [census_row(0, "fixed", fixed, [(stock, FIXED, "weight")])]
-    fixed_frames, stock_owners, fixed_families = {}, [(stock, FIXED)], ()
+    base_mod = FIXED if emb_stock is None else "model.language_model.norm.weight"
+    stock_mods = (base_mod,) if emb_stock is None else (base_mod, emb_stock[0])
+    scope["operators"][stock] = op_row("stock", base_mod, stock_mods, (1024,) * len(stock_mods)) | {"modules": list(stock_mods)}
+    records = [census_row(0, "fixed", fixed, [(stock, base_mod, "weight")])]
+    fixed_frames, stock_owners, fixed_families = {}, [(stock, base_mod)], ()
+    if emb_stock is not None:
+        records.append(census_row(0, "embed", emb_stock[1], [(stock, emb_stock[0], "buffer.body")]))
+        fixed += emb_stock[1]
+        stock_owners.append((stock, emb_stock[0]))
     for module, units in fixed_members.items():
         wire, resident, _ = _prices(module, fixed_format)
         label = f"{fixed_format}/{module}"
@@ -316,8 +323,9 @@ def _expert_scheme(roles, rates, scheme, tensors, module):
 
 
 def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_scale=False, fixed_head=False,
-                   fixed_body=False, pure_text=False, text_mtp=False, fixed_format=FORMATS[2], mixed=None,
-                   body=BODY, planned=None, fixed_text=None, body_formats=None):
+                   fixed_body=False, pure_text=False, text_mtp=False, mtp_residency=False, fixed_format=FORMATS[2], mixed=None,
+                   body=BODY, planned=None, fixed_text=None, body_formats=None,
+                   embed_format=None, embed_resident_delta=0, mtp_wire_format=None):
     def put(name, value):
         return write(root, name, codec.encoded(value))
 
@@ -347,6 +355,7 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
     head_config = (dict(num_nextn_predict_layers=1, tie_word_embeddings=False) if text_mtp else {}) if pure_text else dict(
         vision_config=dict(model_type="clip_vision_model"),
         text_config=dict(tie_word_embeddings=tied, mtp_num_hidden_layers=1,
+                         mtp_use_dedicated_embeddings=not (passthrough or tied or mtp_residency),
                          mtp=dict(num_hidden_layers=1, layer_types=["full_attention"])))
     source_config = dict(model_type="qwen3" if pure_text else "llava", architectures=[architecture],
                          language_model_only=False, **head_config)
@@ -356,10 +365,22 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
         runtime[head] = censused_head_owner((architecture,), source_keys[head])
     runtime.update(planned.get("runtime_modules", {}))
     optional = ({MTP: 14} if text_mtp else {}) if pure_text else {VISION: 10, MTP: 14}
-    fixed_text = {FIXED: np.arange(4, dtype=np.float16).reshape(2, 2)} | (fixed_text or {})
+    emb_owner, emb_rt, emb_res = "model.language_model.embed_tokens", "language_model.model.embed_tokens", 0
+    mtp_mod, mtp_tensor = "mtp.layers.0.self_attn.o_proj", "mtp.layers.0.self_attn.o_proj.weight"
+    fixed_text = ({"model.language_model.norm.weight": np.ones(4, dtype=np.float16)} if embed_format else
+                  {FIXED: np.arange(4, dtype=np.float16).reshape(2, 2)}) | (fixed_text or {})
     if passthrough:
         fixed_text["lm_head.weight"] = np.zeros((2, 2), dtype=np.float16)
     fixed_text.update({key: np.arange(size // 2, dtype=np.float16) for key, size in optional.items()})
+    plan_extra = {}
+    if embed_format:
+        from prismaquant.pact_campaign_plan import _embedding_resident_bytes
+        emb_res = _embedding_resident_bytes("E2M1x2", 896, 512, 256, 1)[0]
+        plan_extra["embedding"] = dict(tensor=FIXED, owner=emb_owner, runtime_module=emb_rt, format=embed_format,
+                                       entry={"grid": "E2M1x2", "q256": 896}, shape=[512, 256], resident_bytes_by_rank=[emb_res])
+    if mtp_wire_format:
+        plan_extra["mtp_plan"] = dict(entries={mtp_tensor: {"grid": "E4M3", "q256": 1024}}, members={mtp_mod: [mtp_mod]},
+            formats={mtp_mod: mtp_wire_format}, stacks={}, source_keys={mtp_mod: mtp_tensor}, expert_units={}, runtime_modules={mtp_mod: mtp_mod})
     source_dir = root / "source"
     source_ref = put("source/config.json", source_config)
     original = source_dir / "original.safetensors"
@@ -378,7 +399,7 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
                                  shared_files=dict(files={ple.name: dict(source=str(ple), sha256=file_sha256hex(ple))},
                                                    weight_map={PLE: ple.name}), fixed_members=fixed_members, expert_units={},
                                  producer_modules=producers, source_keys=source_keys,
-                                 runtime_modules=runtime,
+                                 runtime_modules=runtime, **plan_extra,
                                  fixed_source_bytes=optional | {PLE: 4} | {k: v.nbytes for k, v in fixed_text.items()}, stacks={}))
     wires = {fmt: {} for fmt in FORMATS}
     arms, frames = [], {}
@@ -449,6 +470,24 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
             scales = (dict(w13=0.5, w2=0.25) if is_routed else dict(dense=0.5)) if static else None
             frames[f"{block_format_key(assignment)}/{module}"] = dict(container_bytes=frame, projections={}, roles_sha256=codec.sha256(roles),
                                            operative_scales=scales)
+        if embed_format:
+            eblob = bytes(range(16))
+            eframe = pack_fused([("embed_tokens", 512, eblob)])
+            tensors[emb_owner + ".wire_bytes"] = np.frombuffer(eframe, dtype=np.uint8)
+            modules[emb_owner] = dict(structure="embedding_gather", family="TESSERA_NVFP4", grid="E2M1x2", q256=896, rows=512, cols=256,
+                wire_bytes=len(eframe), container_bytes=len(eframe), resident_bytes_resident_mode=emb_res, resident_bytes_by_rank=[emb_res],
+                roles=[dict(tensor=FIXED, role="embed_tokens", rows=512, cols=256, q256=896, blob_bytes=len(eblob))])
+            groups[emb_owner] = dict(format="TESSERA", targets=[emb_owner], scheme=dict(structure="embedding_gather", family="TESSERA_NVFP4",
+                grid="E2M1x2", q256=896, body="WINDOW", plane="LUT", rows=512, columns=256, roles=[["embed_tokens", 512]], wire_bytes=len(eframe)))
+        if mtp_wire_format:
+            mblob = b"\x02\x02\x02"
+            mframe = pack_fused([("o_proj", 256, mblob)])
+            tensors[mtp_mod + ".wire_bytes"] = np.frombuffer(mframe, dtype=np.uint8)
+            modules[mtp_mod] = dict(structure="dense", family="TESSERA_FP8", grid="E4M3", q256=1024, wire_bytes=len(mframe),
+                container_bytes=len(mframe), resident_bytes_resident_mode=len(mframe),
+                roles=[dict(tensor=mtp_tensor, role="o_proj", rows=256, cols=256, q256=1024, cached_blob_sha256=bytes_sha256hex(mblob))])
+            groups[mtp_mod] = dict(format="TESSERA", targets=[mtp_mod], scheme=dict(structure="dense", family="TESSERA_FP8", grid="E4M3",
+                q256=1024, body="WINDOW", plane="CHANNEL", rows=256, columns=256, roles=[["o_proj", 256]], wire_bytes=len(mframe)))
         tensors.update(fixed_text)
         save_file(tensors, dest / "model.safetensors")
         conf = put(f"arm-{i}/{CONFIG}", dict(**source_config,
@@ -469,8 +508,9 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
                       tensors=dict.fromkeys(tensors, "model.safetensors"),
                       files={"model.safetensors": file_sha256hex(dest / "model.safetensors")}))
         arms.append(dict(checkpoint=dest.name, binding=binding))
+    emb_stock = (emb_rt + ".gather", emb_res + embed_resident_delta) if embed_format else None
     editions, baseline, scope_digest = _reports(root, put, plan, topology, source, members, frames, wires, fixed_members,
-                                                fixed_format, mixed, body, body_formats)
+                                                fixed_format, mixed, body, body_formats, emb_stock=emb_stock)
     resident = baseline["resident_by_rank"][0]
     binding = dict(basis="unique_cuda_resident_tensors", scope_digest=scope_digest,
                    plan_inputs_sha256=plan["sha256"], source_files_sha256=source["sha256"])
@@ -488,7 +528,7 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
         baseline_assignment_sha256=baseline["assignment_sha256"], baseline_census=baseline_ref,
         enabled_census=measure(key, size))) if size else None
              for key, size in (("vision", 0 if pure_text else 10),
-                               ("mtp", 22 if MTP in optional and (passthrough or tied or text_mtp) else 0))}
+                               ("mtp", (22 + (128 if mtp_wire_format else 0)) if MTP in optional and (passthrough or tied or text_mtp or mtp_residency) else 0))}
     tokenizer = Tokenizer(WordLevel({"[UNK]": 0, "test": 1}, unk_token="[UNK]"))
     assets = dict([
         ("tokenizer.json", write(root, "tokenizer.json", tokenizer.to_str().encode())),
@@ -1819,7 +1859,7 @@ def test_mixed_catalog_shares_frames_and_refuses_repinned_bytes(tmp_path, monkey
     ("hopper", BF, (1088, 1088, 1024), FORMATS[0], "excludes fixed format"),
     ("ampere", BF, (1088, 1088, 1024), FORMATS[1], "excludes fixed format"),
     ("blackwell", BF, (1088, 1088, 1024), "INT8", "excludes fixed format"),
-    ("blackwell", FP4, (768, 768, 896, 896, 896, 768), None, "experts disagree"),
+    ("blackwell", FP4, (768, 768, 896, 896, 896, 768), None, None),
     ("hopper", FP8, (768, 1024, 1024), None, "gate and up"),
     ("hopper", FP8, (768, 768, 1024, 1024, 1024, 768), None, None),
     ("ampere", BF, (1088, 1088, 1024, 1024, 1024, 1088), "PASSTHROUGH", None),
@@ -2238,3 +2278,210 @@ def test_stage2_measure_arm_threads_mounted_contract_without_export_serving_head
             runtime.measure_arm("stage2", request, tmp_path, tmp_path)
     finally:
         _cached_head_owner.cache_clear()
+
+
+def test_qwen4_mtp_shared_vocab_and_ast_probes(tmp_path, monkeypatch):
+    from prismaquant.pact_campaign_roles import (
+        _parse_embedding_cached_export_source, _parse_mtp_export_architectures_source,
+        _parse_qwen4_mtp_vocab_source, _parse_qwen4_mtp_wires_source, _parse_selective_embedding_owners_source,
+        _selective_embedding_owners, censused_embedding_owner, qwen4_mtp_shares_vocab,
+        tessera_supports_embedding_cached_export, tessera_supports_mtp_export,
+        tessera_supports_qwen4_mtp_shared_vocab, tessera_supports_qwen4_mtp_wires,
+    )
+    from prismaquant.pact_checkpoint_catalog import mtp_head_error
+
+    # Exercise all 5 real AST source parsers on negative (pre-feature) and positive (post-feature) source snippets.
+    assert not _parse_qwen4_mtp_vocab_source("x = 1")
+    assert _parse_qwen4_mtp_vocab_source("_QWEN4_DRAFT_ARCHITECTURE = 'Qwen4ExpMTP'\nclass _Qwen4DraftLoad: pass\n")
+    assert not _parse_qwen4_mtp_wires_source("def _qwen4_mtp_lookup(self, p): return None\n")
+    assert _parse_qwen4_mtp_wires_source(
+        "def _qwen4_mtp_lookup(self, p): return [('wire', self.target_scheme), ('ignore', self.ignore)]\n")
+    assert _parse_selective_embedding_owners_source("EMBEDDING_WEIGHT = 'model.embed_tokens.weight'\n") == {}
+    assert _parse_selective_embedding_owners_source(
+        "SELECTIVE_EMBEDDING_OWNERS = {'Qwen4MoeForConditionalGeneration': 'language_model.model.embed_tokens'}\n"
+    ) == {"Qwen4MoeForConditionalGeneration": "language_model.model.embed_tokens"}
+    assert _parse_mtp_export_architectures_source("MTP_DRAFT_ARCHITECTURES = {'A': 'B'}\n") == {}
+    assert _parse_mtp_export_architectures_source(
+        "MTP_DRAFT_ARCHITECTURES = {'Qwen4MoeForConditionalGeneration': 'Qwen4ExpMTP'}\ndef selected_mtp(n, s): return False\n"
+    ) == {"Qwen4MoeForConditionalGeneration": "Qwen4ExpMTP"}
+    old_exp = "def _m(): raise SystemExit('embedding_gather does not support --partition, --cached-units')\n"
+    new_exp = ("def _m():\n"
+               "    a = 'tied_vocab does not support --partition, --cached-units'\n"
+               "    b = 'embedding_gather does not support --require-lane'\n")
+    new_parts = "def merge_serving_parts(): return 'embedding_gather'\n"
+    assert not _parse_embedding_cached_export_source(old_exp, new_parts)
+    assert not _parse_embedding_cached_export_source(new_exp, "def merge_serving_parts(): return None\n")
+    assert _parse_embedding_cached_export_source(new_exp, new_parts)
+    # Contract v86 pin d4cc54645 ships all #6015 capabilities live (T#2753, T#2755, T#2765, T#2770).
+    assert tessera_supports_qwen4_mtp_shared_vocab()
+    assert tessera_supports_qwen4_mtp_wires()
+    assert tessera_supports_embedding_cached_export()
+    assert tessera_supports_mtp_export(("Qwen4MoeForConditionalGeneration",))
+    assert _selective_embedding_owners() == {"Qwen4MoeForConditionalGeneration": "language_model.model.embed_tokens"}
+    unselected_contract = {"construction": {"architectures": [{"architecture": "Qwen3ForCausalLM", "offered": [], "never_offered": [],
+        "disagreements": [], "selected_targets": ["lm_head"],
+        "offered_non_linear": [{"class": "VocabParallelEmbedding", "prefix_pattern": "model.embed_tokens"}]}]}}
+    with pytest.raises(ValueError, match="no admitted VocabParallelEmbedding"):
+        censused_embedding_owner(("Qwen3ForCausalLM",), "model.embed_tokens.weight", contract=unselected_contract)
+
+    qwen_cfg = dict(architectures=["Qwen4MoeForConditionalGeneration"],
+                    text_config=dict(tie_word_embeddings=False, mtp_num_hidden_layers=1, mtp_use_dedicated_embeddings=False))
+    tessera_head = {"lm_head.wire_bytes", "model.language_model.embed_tokens.weight"}
+    monkeypatch.setattr("prismaquant.pact_campaign_roles._tessera_qwen4_mtp_vocab_capable", lambda: False)
+    assert not qwen4_mtp_shares_vocab(qwen_cfg) and mtp_head_error(qwen_cfg, tessera_head) == MTP_HEAD_ERROR
+    monkeypatch.setattr("prismaquant.pact_campaign_roles._tessera_qwen4_mtp_vocab_capable", lambda: True)
+    assert qwen4_mtp_shares_vocab(qwen_cfg) and mtp_head_error(qwen_cfg, tessera_head) is None
+    assert mtp_head_error(qwen_cfg, {"lm_head.wire_bytes", "model.language_model.embed_tokens.wire_bytes"}) is None
+    # Root tie_word_embeddings=True wins over text_config=False (matching Tessera), dedicated/dual/missing refused.
+    assert not qwen4_mtp_shares_vocab(qwen_cfg | {"tie_word_embeddings": True})
+    assert mtp_head_error(qwen_cfg, tessera_head | {"mtp.embed_tokens.weight"}) is not None
+    assert mtp_head_error(qwen_cfg, tessera_head | {"lm_head.weight"}) is not None
+    assert mtp_head_error(qwen_cfg, {"lm_head.wire_bytes"}) is not None
+    assert not qwen4_mtp_shares_vocab(dict(qwen_cfg, text_config=qwen_cfg["text_config"] | {"mtp_use_dedicated_embeddings": True}))
+    assert not qwen4_mtp_shares_vocab(dict(architectures=["Qwen3ForCausalLM"], tie_word_embeddings=False))
+
+    spec = _make_campaign(tmp_path, monkeypatch, fixed_head=True, mtp_residency=True)
+    root = _package(tmp_path, spec)
+    verify_revision_trees(root)
+    opened, serving = _open(root), _json(root / "catalog" / SERVING)
+    assert opened.components["mtp"]["refusal"] is None and opened.components["mtp"]["shared_vocab"] is True
+    assert serving["mtp_duplicate_bytes"] == 0
+    choice = opened.select(gb_bytes("22"), "blackwell", vision=True, mtp=True)
+    assert any(s.startswith("lm-head-tessera_") for s in choice.shards) and "mtp-00001.safetensors" in choice.shards
+    assert opened._checkpoint_documents(choice, serving)[MANIFEST]["totals"]["per_rank"]["ranks"][0]["items"]["mtp_draft_embed_head_duplicate_bytes"] == 0
+    monkeypatch.setattr("prismaquant.pact_campaign_roles._tessera_qwen4_mtp_vocab_capable", lambda: False)
+    with pytest.raises(ValueError, match=re.escape(MTP_HEAD_ERROR)):
+        opened._checkpoint_documents(choice, serving)
+
+
+def test_qwen4_plan_and_export_nested_embedding_and_mtp_layers(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from fractions import Fraction
+    import inspect
+    from tessera.alphabet import grid_for_name
+    from tessera.embedding_layout import EmbeddingLayout
+    from tessera.grammar import bresenham_rate_schedule
+    from tessera.manifest import BodyKind, ScalePlaneKind, body_rate_cap
+    from tessera.wire_recipes import served_recipe
+    from prismaquant.pact_campaign_plan import _embedding_resident_bytes, build_campaign_plan, export_plan
+    from prismaquant.pact_campaign_roles import tessera_supports_mtp_export
+
+    # Closed-form _embedding_resident_bytes matches T#2755 EmbeddingLayout.resident_bytes() (+ 8 * groups on E2M1x2).
+    assert "8 * groups" in inspect.getsource(EmbeddingLayout.resident_bytes)
+    for gname, q in (("E2M1x2", 896), ("E4M3", 1024), ("BF16", 1024)):
+        grid = grid_for_name(gname)
+        rec = served_recipe(grid, q)
+        rates = bresenham_rate_schedule(Fraction(q * grid.arity, 256), 256, cap=body_rate_cap(BodyKind.WINDOW, grid))
+        meta = SimpleNamespace(rows=512, columns=256, grid=grid, body=BodyKind.WINDOW, rates=rates,
+                               manifest=SimpleNamespace(window_bits=rec.window_bits, geometry=SimpleNamespace(half_weights=16),
+                                                        scale_plane=SimpleNamespace(kind=rec.scale_plane, table=range(16) if rec.scale_plane == ScalePlaneKind.LUT else ())))
+        assert _embedding_resident_bytes(gname, q, 512, 256, 1) == [EmbeddingLayout(meta, 0, 512).resident_bytes()]
+
+    model = tmp_path / "qwen4"
+    model.mkdir()
+    cfg = dict(architectures=["Qwen4MoeForConditionalGeneration"], model_type="qwen4_moe",
+               vision_config=dict(model_type="clip_vision_model"),
+               text_config=dict(model_type="qwen4_moe_text", num_hidden_layers=1, num_experts=2, hidden_size=256,
+                                vocab_size=512, moe_intermediate_size=256, tie_word_embeddings=False,
+                                mtp_num_hidden_layers=1, mtp_use_dedicated_embeddings=False,
+                                mtp=dict(num_hidden_layers=1, layer_types=["full_attention"], rope_theta=10_000_000)))
+    (model / CONFIG).write_bytes(codec.encoded(cfg))
+    z = lambda *s: torch.zeros(*s, dtype=torch.bfloat16)
+    tensors = {
+        "model.language_model.embed_tokens.weight": z(512, 256), "lm_head.weight": z(512, 256),
+        "model.language_model.norm.weight": z(256), "model.language_model.layers.0.self_attn.o_proj.weight": z(256, 256),
+        "model.language_model.layers.0.mlp.experts.gate_up_proj": z(2, 512, 256),
+        "model.language_model.layers.0.mlp.experts.down_proj": z(2, 256, 256), "model.language_model.layers.0.mlp.gate.weight": z(2, 256),
+        "mtp.layers.0.mlp.experts.gate_up_proj": z(2, 512, 256), "mtp.layers.0.mlp.experts.down_proj": z(2, 256, 256),
+        "mtp.layers.0.mlp.gate.weight": z(2, 256), "mtp.fc_embedding.weight": z(256, 256), "mtp.pre_fc_norm_embedding.weight": z(256),
+        **{f"mtp.layers.0.self_attn.{p}_proj.weight": z(256, 256) for p in ("q", "k", "v", "o")},
+        **{f"mtp.layers.0.mlp.shared_expert.{p}_proj.weight": z(256, 256) for p in ("gate", "up", "down")},
+    }
+    save_torch_file(tensors, model / "model.safetensors")
+    fp8_t2 = f"{FP8}_R1024@e4m3_per_row_unfloored_t2"
+    plan_spec = dict(model="qwen4", tensor_parallel=1, lane="tessera", packed_source_layout="out_first_chunked",
+                     candidate_formats=dict(dense=[FORMATS[2]], routed_moe=[FORMATS[2]]),
+                     embedding_format=f"{FP4}_R896", mtp_formats=dict(routed_moe=fp8_t2, dense=FORMATS[2]))
+    # Fail-closed gates (always run, never skipped): pre-T#2765 (also non-Qwen4), pre-T#2755, pre-T#2747 PR 3, pre-T#2756.
+    monkeypatch.setattr("prismaquant.pact_campaign_roles._tessera_embedding_cached_export_capable", lambda: False)
+    with pytest.raises(ValueError, match="embedding_gather with --cached-units"):
+        build_campaign_plan(plan_spec, tmp_path, tmp_path / "pre_cached")
+    monkeypatch.setattr("prismaquant.pact_campaign_roles._tessera_embedding_cached_export_capable", lambda: True)
+    monkeypatch.setattr("prismaquant.pact_campaign_roles._selective_embedding_owners", dict)
+    with pytest.raises(ValueError, match="no admitted VocabParallelEmbedding"):
+        build_campaign_plan(plan_spec, tmp_path, tmp_path / "pre_sel")
+    monkeypatch.setattr("prismaquant.pact_campaign_roles._selective_embedding_owners",
+                        lambda: {"Qwen4MoeForConditionalGeneration": "language_model.model.embed_tokens"})
+    monkeypatch.setattr("prismaquant.pact_campaign_roles._mtp_export_architectures", dict)
+    with pytest.raises(ValueError, match="exporter does not support mtp_formats"):
+        build_campaign_plan(plan_spec, tmp_path, tmp_path / "pre_mtp_exp")
+    monkeypatch.setattr("prismaquant.pact_campaign_roles._mtp_export_architectures",
+                        lambda: {"Qwen4MoeForConditionalGeneration": "Qwen4ExpMTP"})
+    assert not tessera_supports_mtp_export(("DeepseekV4ForCausalLM",))
+    monkeypatch.setattr("prismaquant.pact_campaign_roles._tessera_qwen4_mtp_wires_capable", lambda: False)
+    with pytest.raises(ValueError, match="quantized Qwen4 MTP"):
+        build_campaign_plan(plan_spec, tmp_path, tmp_path / "pre_mtp_srv")
+    monkeypatch.setattr("prismaquant.pact_campaign_roles._tessera_qwen4_mtp_wires_capable", lambda: True)
+
+    out = tmp_path / "planned"
+    build_campaign_plan(plan_spec, tmp_path, out)
+    plan, topo = _json(out / "plan_inputs.json"), _json(out / "topology.json")
+    emb_res = _embedding_resident_bytes("E2M1x2", 896, 512, 256, 1)
+    assert plan["embedding"] == dict(
+        tensor="model.language_model.embed_tokens.weight", owner="model.language_model.embed_tokens",
+        runtime_module="language_model.model.embed_tokens", format=f"{FP4}_R896",
+        entry={"grid": "E2M1x2", "q256": 896}, shape=[512, 256], resident_bytes_by_rank=emb_res,
+    )
+    assert topo["fixed_resident"] == [sum(plan["fixed_source_bytes"].values()) + emb_res[0]]
+    assert set(plan["mtp_plan"]["formats"]) == {
+        "mtp.layers.0.mlp.experts", "mtp.layers.0.self_attn.qkv_proj", "mtp.layers.0.self_attn.o_proj",
+        "mtp.layers.0.mlp.shared_expert.gate_up_proj", "mtp.layers.0.mlp.shared_expert.down_proj",
+    }
+    assignment = {u: FORMATS[2] for b in topo["blocks"] for u in b["members"]}
+    exp_spec = dict(topology=dict(path="planned/topology.json", sha256=file_sha256hex(out / "topology.json")),
+                    plan_inputs=dict(path="planned/plan_inputs.json", sha256=file_sha256hex(out / "plan_inputs.json")),
+                    assignment=_replace(tmp_path, "assign.json", assignment), platform="blackwell")
+    exp_out = tmp_path / "exported"
+    export_plan(exp_spec, tmp_path, exp_out)
+    exported = _json(exp_out / "plan.json")
+    assert exported["model.language_model.embed_tokens.weight"] == {"grid": "E2M1x2", "q256": 896}
+    assert exported["mtp.layers.0.mlp.experts"]["source_layout"] == "out_first_chunked"
+    with pytest.raises(ValueError, match="a16 excludes MTP format"):
+        export_plan(exp_spec | {"platform": "ampere"}, tmp_path, tmp_path / "exp_a16")
+    with pytest.raises(ValueError, match="cannot declare an activation contract"):
+        build_campaign_plan(plan_spec | {"embedding_format": f"{FP4}_R896{T2}"}, tmp_path, tmp_path / "bad_emb")
+
+
+def test_package_embedding_gather_and_quantized_mtp_exact_resident_budget(tmp_path, monkeypatch, capsys):
+    from prismaquant.pact_campaign_plan import _embedding_resident_bytes
+
+    monkeypatch.setattr("prismaquant.pact_campaign_roles._tessera_qwen4_mtp_vocab_capable", lambda: True)
+    monkeypatch.setattr("prismaquant.pact_campaign_roles._tessera_qwen4_mtp_wires_capable", lambda: True)
+    monkeypatch.setattr("prismaquant.pact_campaign_roles._selective_embedding_owners",
+                        lambda: {"Qwen4MoeForConditionalGeneration": "language_model.model.embed_tokens"})
+    emb_res = _embedding_resident_bytes("E2M1x2", 896, 512, 256, 1)[0]
+    ok_dir = tmp_path / "ok"
+    ok_dir.mkdir()
+    spec = _make_campaign(ok_dir, monkeypatch, fixed_head=True, mtp_residency=True,
+                          embed_format=f"{FP4}_R896", mtp_wire_format=FORMATS[1])
+    root = _package(ok_dir, spec)
+    verify_revision_trees(root)
+    opened, serving = _open(root), _json(root / "catalog" / SERVING)
+    assert opened.components["base"]["resident_bytes"] == gb_bytes("19") + emb_res
+    a16 = opened.select(gb_bytes("22"), "a16", vision=False, mtp=False)
+    assert "embed-tokens-tessera_e2m1_k2_r896.safetensors" in a16.shards
+    assert a16.resident_bytes == gb_bytes("20.7") + emb_res
+    fp8_mtp = opened.select(gb_bytes("22"), "fp8", vision=False, mtp=True)
+    assert {"embed-tokens-tessera_e2m1_k2_r896.safetensors", "mtp-frame-000.safetensors"} <= set(fp8_mtp.shards)
+    items = opened._checkpoint_documents(fp8_mtp, serving)[MANIFEST]["totals"]["per_rank"]["ranks"][0]["items"]
+    assert items["embedding_gather_bytes"] == emb_res and items["mtp_draft_embed_head_duplicate_bytes"] == 0
+    with pytest.raises(ValueError, match="a16 excludes an MTP wire format"):
+        opened.select(gb_bytes("22"), "a16", vision=False, mtp=True)
+    # Stage 2 fixed_floor whose embedding resident bytes differ (e.g. BF16 or missing) fails closed at packaging.
+    bad_dir = tmp_path / "bad"
+    bad_dir.mkdir()
+    bad_spec = _make_campaign(bad_dir, monkeypatch, fixed_head=True, mtp_residency=True,
+                              embed_format=f"{FP4}_R896", embed_resident_delta=1024)
+    with pytest.raises(SystemExit, match="2"):
+        _package(bad_dir, bad_spec)
+    assert "Stage 2 fixed floor embedding resident bytes" in capsys.readouterr().err

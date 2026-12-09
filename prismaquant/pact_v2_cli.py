@@ -179,7 +179,7 @@ def build_parser(*, replay: bool) -> argparse.ArgumentParser:
     parser.add_argument("--pact-wire-cap-bytes", type=_byte_cap, required=True)
     parser.add_argument("--pact-resident-cap-bytes", type=_rank_caps, metavar="N[,N...]")
     parser.add_argument("--pact-placement-cap-bytes", type=_rank_caps, metavar="N[,N...]")
-    parser.add_argument("--pact-execution-mode", choices=("eager", "cuda_graph"))
+    parser.add_argument("--pact-execution-mode", choices=("eager", "compiled", "cuda_graph"))
     parser.add_argument("--pact-max-states", type=int, default=Limits.max_states)
     parser.add_argument("--pact-max-transitions", type=int, default=Limits.max_transitions)
     parser.add_argument("--pact-max-dominance-checks", type=int, default=Limits.max_dominance_checks)

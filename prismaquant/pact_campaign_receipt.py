@@ -2,19 +2,44 @@
 from collections import Counter, defaultdict
 from fractions import Fraction
 from functools import lru_cache
-from math import ceil, isfinite, sqrt
+from math import ceil, floor, isfinite, sqrt
 from operator import itemgetter
+import re
 from statistics import mean, stdev
 
-from .commingling_receipt import ComminglingScope, load_commingling_penalties
-from .digests import DIRECT_ASCII_STRICT as codec
-from .pact_campaign_io import campaign_label, campaign_json, fit_placements, placement_layout, pin, read_pin, require, write
+from .commingling_receipt import (
+    ComminglingScope, RoutedClassAdditiveModel, _window_uniform, expert_role_indices, load_commingling_penalties,
+)
+from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
+from .pact_campaign_io import (
+    campaign_label, campaign_json, fit_placements, pin, pinned_bytes, placement_layout, read_pin, require, write,
+)
 from .pact_campaign_io import (
     normalize_stage2_native_extensions, require_campaign_runtime, require_contract_native_extensions,
     require_plan_serving_image, validate_native_extensions,
 )
 from .pact_v2_schedule_builder import assemble_commingling_receipt
 from .student_t import student_t_upper_tail
+
+
+def _require_group_name(block, module):
+    group = block.get("group_name")
+    require(isinstance(group, str) and group and "->" not in group,
+            f"invalid or missing topology group_name for {module}")
+    return group
+
+
+def structural_edge_id(blocks, left, right):
+    return f"{_require_group_name(blocks[left], left)}->{_require_group_name(blocks[right], right)}"
+
+
+def pool_boundary_observations(cases):
+    """Pool rep-aligned (sum_ab, sum_aa, count) boundary sums across arms weighted by physical occurrence count."""
+    return [
+        (sum(ab for ab, _, _ in values) / sum(n for _, _, n in values),
+         sum(aa for _, aa, _ in values) / sum(n for _, _, n in values))
+        for values in zip(*cases, strict=True)
+    ]
 
 
 def canonical_owners(row):
@@ -92,7 +117,387 @@ def paired_observation(pairs):
     return dict(mean_ms=center,ci95_ms=[center-half,center+half],matched_aa_q95_ms=sorted(map(abs,aa))[ceil(.95*n)-1])
 
 
-def slowest_rank_trials(rank_trials):
+_RESERVED_FIT_EVIDENCE = frozenset((
+    "protocol", "trace", "resident_tensors", "synchronous_isolated",
+    "measured_whole_tuple", "producer_catalog", "routing_traces",
+    "isolated", "receipt", "backings", "commingling_penalties", "scope",
+    "fit_ids", "gate_ids", "route_capture", "source_token_spans",
+))
+
+
+def _parse_pos_int_key(key, label):
+    require(isinstance(key, str) and key.isdigit() and str(int(key)) == key and int(key) > 0,
+            f"invalid positive integer {label} key {key!r}")
+    return int(key)
+
+
+def _read_paired_ab_ms(source, base, *, phase, lane, op, scope, require_pinned_arms=False,
+                       expected_measurement=None, expected_runtime=None, expected_binaries=None, expected_prime=None):
+    require(isinstance(source, dict), "routed fit measurement source must be a JSON object")
+    if set(source) == {"samples_ab_ms"}:
+        require(not require_pinned_arms, "Stage 2 routed_class_fit requires pinned {trials, census, module} measurements")
+        raw = source["samples_ab_ms"]
+        require(isinstance(raw, list) and len(raw) >= 8, "routed fit requires at least 8 paired A/B samples")
+        pairs = []
+        for item in raw:
+            require(isinstance(item, (list, tuple)) and len(item) == 2
+                    and all(type(x) in (int, float) and isfinite(x) and x > 0 for x in item),
+                    "invalid paired A/B sample")
+            pairs.append((float(item[0]), float(item[1])))
+        return pairs, None, ()
+    require({"trials", "census", "module"} <= set(source) <= {"trials", "census", "module", "manifest"},
+            "routed fit source must specify either samples_ab_ms or {trials, census, module}")
+    trials_pins, census_pins, module = source["trials"], source["census"], source["module"]
+    manifest_pin = source.get("manifest")
+    degree = scope.tensor_parallel
+    require(isinstance(module, str) and module in op.modules and isinstance(trials_pins, list) and isinstance(census_pins, list)
+            and len(trials_pins) == len(census_pins) == degree,
+            "routed fit arm measurement requires one trial and census pin per TP rank for an operator module")
+    rank_series, arm_profiles, pin_refs = [], None, []
+    expected_phase = scope.phases[phase]
+    for r, (t_pin, c_pin) in enumerate(zip(trials_pins, census_pins, strict=True)):
+        census_doc = read_pin(base, c_pin)
+        trial_doc = read_pin(base, t_pin)
+        rt = census_doc.get("runtime", {})
+        meas = trial_doc.get("measurement", {})
+        prime = census_doc.get("isolated_stream_prime_cycles")
+        manifest_sha = census_doc.get("checkpoint_manifest_sha256")
+        require(trial_doc.get("census_sha256") == c_pin["sha256"] and census_doc.get("rank") == r
+                and type(prime) is int and prime > 0 and trial_doc.get("prime_cycles") == prime
+                and (expected_prime is None or prime == expected_prime)
+                and is_sha256hex(manifest_sha)
+                and (manifest_pin is None or manifest_sha == manifest_pin["sha256"])
+                and meas == census_doc.get("measurement")
+                and meas.get("split") == "fit"
+                and meas.get("plan_inputs_sha256") == scope.profile_sha256
+                and meas.get("routing_sha256") == scope.routing_trace_sha256,
+                "routed fit trial does not match its rank census or Stage 2 plan")
+        ph = meas.get("phases", {}).get(phase)
+        require(isinstance(ph, dict) and isinstance(ph.get("windows"), list) and ph["windows"]
+                and type(ph.get("context_length")) is int and ph["context_length"] > 0
+                and len(ph["windows"]) == expected_phase.batch_size
+                and ph["context_length"] == expected_phase.context_length
+                and len(ph["windows"]) * ph["context_length"] == expected_phase.M,
+                f"routed fit phase shape at {phase} differs from Stage 2 scope")
+        if expected_measurement is not None:
+            for mkey in ("source_files_sha256", "ids_sha256", "route_capture_sha256", "source_token_spans_sha256"):
+                require(meas.get(mkey) == expected_measurement.get(mkey),
+                        f"routed fit measurement {mkey} differs from Stage 2 scope")
+            require(ph == expected_measurement["phases"][phase],
+                    f"routed fit phase coordinates at {phase} differ from Stage 2 scope")
+        ext = validate_native_extensions(census_doc.get("native_extensions"))
+        if expected_binaries is not None:
+            exp_bin = expected_binaries.get(str(r))
+            require(isinstance(exp_bin, dict) and ext.keys() == exp_bin.keys() and all(
+                (ext[f] == v if isinstance(v, str) else ext[f] in v) for f, v in exp_bin.items()),
+                f"routed fit census native_extensions at rank {r} differ from Stage 2 binaries")
+        if expected_runtime is not None:
+            require(rt == expected_runtime, "routed fit census runtime differs from Stage 2 scope")
+        else:
+            require(rt.get("tp") == degree
+                    and rt.get("contract_sha256") == scope.contract_sha256
+                    and rt.get("tessera_commit") == scope.tessera_commit
+                    and rt.get("image_digest") == scope.runtime_image_digest
+                    and rt.get("serving_source_sha256") == scope.serving_source_sha256
+                    and rt.get("execution_mode") == scope.execution_mode
+                    and rt.get("graph_mode", "none") == scope.graph_mode
+                    and bool(rt.get("forward_compiled", False)) == scope.forward_compiled
+                    and rt.get("decode_once") == scope.tessera_e4m3_decode_once
+                    and rt.get("flags") == dict(scope.runtime_flags),
+                    "routed fit census runtime differs from Stage 2 scope")
+        rec = census_doc.get("launch_records", {}).get(phase, {}).get(module)
+        require(isinstance(rec, dict) and rec.get("state") == "served" and rec.get("reason") is None
+                and [rec.get("symbol"), rec.get("decoder")] == list(lane)
+                and rec.get("contract") == op.activation_contract,
+                f"routed fit census launch at {phase}/{module} differs from model lane")
+        matched_ops = [o for o in census_doc.get("operators", {}).values()
+                       if isinstance(o, dict) and o.get("modules") == [module]]
+        require(len(matched_ops) == 1, f"routed fit census missing unique operator for {module}")
+        op_c = matched_ops[0]
+        rungs = op_c.get("reference_rungs")
+        require(op_c.get("rank") == r and op_c.get("structure") == "routed_moe"
+                and op_c.get("family") == op.family
+                and op_c.get("activation_contract") in (None, op.activation_contract)
+                and op_c.get("columns") == op.columns
+                and tuple(op_c.get("role_rows", ())) == op.role_rows
+                and tuple(op_c.get("role_order", ())) == op.role_order
+                and isinstance(rungs, list) and len(rungs) == len(op.role_order)
+                and all(type(v) is int and v > 0 for v in rungs),
+                f"routed fit census operator geometry differs at {module}")
+        triples = [(rungs[g], rungs[u], rungs[d]) for g, u, d in expert_role_indices(op.role_order)]
+        require(all(g == u for g, u, _ in triples), f"routed fit census splits gate and up rungs at {module}")
+        rank_profiles = tuple((g, d) for g, _, d in triples)
+        require(arm_profiles in (None, rank_profiles), f"routed fit expert rungs differ across TP ranks at {module}")
+        arm_profiles = rank_profiles
+        rows = [row for row in trial_doc.get("rows", ()) if row.get("phase") == phase]
+        require(len(rows) >= 8 and meas.get("reps") == len(rows)
+                and [row.get("rep") for row in rows] == list(range(len(rows))),
+                f"incomplete paired routed fit trials at {phase}/{module}")
+        series = []
+        for row in rows:
+            a = row.get("A", {}).get("isolated", {}).get(module)
+            b = row.get("B", {}).get("isolated", {}).get(module)
+            require(type(a) in (int, float) and isfinite(a) and a > 0
+                    and type(b) in (int, float) and isfinite(b) and b > 0,
+                    f"invalid isolated routed fit draw at {phase}/{module}")
+            series.append((float(a), float(b)))
+        rank_series.append(series)
+        pin_refs.append((t_pin, c_pin))
+    require(len({len(s) for s in rank_series}) == 1, "routed fit trial counts differ across TP ranks")
+    pairs = [(max(s[i][0] for s in rank_series), max(s[i][1] for s in rank_series)) for i in range(len(rank_series[0]))]
+    return pairs, arm_profiles, tuple(pin_refs)
+
+
+def _paired_tick_summary(pairs, *, ticks_per_ms, min_ticks):
+    mean_exact = sum((Fraction(str(a)) + Fraction(str(b))) / 2 for a, b in pairs) / len(pairs)
+    ticks = round(mean_exact * ticks_per_ms)
+    ab = [(a + b) / 2 for a, b in pairs]
+    aa = [abs(b - a) for a, b in pairs]
+    n = len(pairs)
+    half_exact = Fraction(str(paired_critical_value(n - 1) * stdev(ab) / sqrt(n)))
+    aa_exact = Fraction(str(sorted(aa)[ceil(.95 * n) - 1]))
+    lo = floor((mean_exact - half_exact) * ticks_per_ms)
+    hi = ceil((mean_exact + half_exact) * ticks_per_ms)
+    band = floor(aa_exact * ticks_per_ms)
+    require(ticks >= min_ticks and lo >= min_ticks and lo <= ticks <= hi and band >= 0,
+            "invalid paired routed tick interval")
+    return ticks, [lo, hi], band
+
+
+def _operator_routing_histogram(op, scope):
+    experts = len(expert_role_indices(op.role_order))
+    expected = None
+    for module in op.modules:
+        layer = re.search(r"(?:^|\.)layers\.(\d+)\.", module)
+        prefix = f"{layer[1]}/" if layer else ""
+        layer_weights = {k: n for k, n in scope.routing_histogram.items()
+                         if (k.startswith(prefix) if prefix else "/" not in k)}
+        require(layer_weights.keys() == {f"{prefix}{e}" for e in range(experts)},
+                f"routing histogram missing or extra experts for {module}")
+        weights = [layer_weights[f"{prefix}{e}"] for e in range(experts)]
+        require(expected in (None, weights), "routing histogram differs across operator modules")
+        expected = weights
+    require(expected is not None and sum(expected) > 0, "empty operator routing histogram")
+    return expected
+
+
+def fit_routed_class_models(fit_spec, base, *, scope: ComminglingScope, ticks_per_ms: int = 1_000_000,
+                            default_evidence_key: str = "routed_fit", require_pinned_arms: bool = False,
+                            expected_measurement=None, expected_runtime=None, expected_binaries=None,
+                            expected_prime=None, audit_pins=None):
+    """Deterministically fit and verify routed_class_additive_v1 models from pinned paired Stage 2 measurements."""
+    require(type(ticks_per_ms) is int and ticks_per_ms > 0, "invalid ticks_per_ms")
+    require(isinstance(fit_spec, dict), "routed_class_fit must be a JSON object or pin")
+    if {"path", "sha256"} <= set(fit_spec) <= {"path", "sha256", "byte_count"}:
+        fit_base = pin(base, fit_spec).path.parent
+        raw_fit = pinned_bytes(base, fit_spec)
+        if "byte_count" in fit_spec:
+            require(type(fit_spec["byte_count"]) is int and len(raw_fit) == fit_spec["byte_count"],
+                    "routed_class_fit byte_count mismatch")
+        doc = campaign_json(raw_fit)
+        if audit_pins is not None:
+            audit_pins.append((base, "spec", fit_spec))
+    else:
+        fit_base = base
+        doc = fit_spec
+    require(isinstance(doc, dict) and set(doc) <= {"schema", "evidence_key", "models"}
+            and doc.get("schema") == "prismaquant.routed_class_fit.v1",
+            "invalid routed_class_fit schema or fields")
+    evidence_key = doc.get("evidence_key", default_evidence_key)
+    require(isinstance(evidence_key, str) and evidence_key == campaign_label(evidence_key)
+            and evidence_key not in _RESERVED_FIT_EVIDENCE,
+            f"invalid routed_class_fit evidence_key {evidence_key!r}")
+    specs = doc.get("models")
+    require(isinstance(specs, list) and specs, "routed_class_fit requires a non-empty models list")
+
+    fitted_models, control_captures, held_out_captures = [], [], []
+    seen_models = set()
+    for entry in specs:
+        require(isinstance(entry, dict)
+                and set(entry) == {"operator", "phase", "lane", "reference", "w13_controls", "w2_controls", "class_controls", "held_out"},
+                "invalid routed_class_fit model entry fields")
+        op_key, phase = entry["operator"], entry["phase"]
+        require(op_key in scope.operators and phase in scope.phases, f"unknown routed fit operator/phase {op_key}/{phase}")
+        op = scope.operators[op_key]
+        require(op.structure == "routed_moe" and len(set(op.reference_rungs)) == 1,
+                f"routed_class_fit requires a uniform routed reference operator: {op_key}")
+        ref_q = op.reference_rungs[0]
+        lane = entry["lane"]
+        require(isinstance(lane, list) and len(lane) == 2 and all(isinstance(s, str) and s for s in lane),
+                "invalid routed fit launch pair")
+        model_key = (op_key, phase, tuple(lane))
+        require(model_key not in seen_models, f"duplicate routed fit model {model_key}")
+        seen_models.add(model_key)
+
+        min_ticks = int(scope.phases[phase].single_token_decode)
+        weights = _operator_routing_histogram(op, scope)
+        total_weight = sum(weights)
+        read_kw = dict(phase=phase, lane=lane, op=op, scope=scope, require_pinned_arms=require_pinned_arms,
+                       expected_measurement=expected_measurement, expected_runtime=expected_runtime,
+                       expected_binaries=expected_binaries, expected_prime=expected_prime)
+        control_profiles = {((ref_q, ref_q),) * len(weights)}
+        control_pin_shas = set()
+
+        def _record_audit(refs):
+            if audit_pins is not None:
+                for t_pin, c_pin in refs:
+                    audit_pins.append((fit_base, "trials", t_pin))
+                    audit_pins.append((fit_base, "census", c_pin))
+
+        ref_pairs, ref_profiles, ref_refs = _read_paired_ab_ms(entry["reference"], fit_base, **read_kw)
+        _record_audit(ref_refs)
+        control_pin_shas.update((t["sha256"], c["sha256"]) for t, c in ref_refs)
+        if ref_profiles is not None:
+            require(ref_profiles == ((ref_q, ref_q),) * len(weights),
+                    "routed fit reference arm rungs differ from reference_q256")
+        ref_ticks, _, _ = _paired_tick_summary(ref_pairs, ticks_per_ms=ticks_per_ms, min_ticks=min_ticks)
+        require(ref_ticks > 0, "routed fit reference_ticks must be positive")
+        uniform = _window_uniform(tuple(lane))
+
+        def _fit_group(raw_map, label, *, identity_coord=None, adjust=None):
+            require(isinstance(raw_map, dict), f"routed fit {label} must be an object")
+            measured, raw_obs = {}, {}
+            for raw_k, src in raw_map.items():
+                coord = _parse_pos_int_key(raw_k, label)
+                require(coord not in measured, f"duplicate {label} coordinate {coord}")
+                pairs, profiles, refs = _read_paired_ab_ms(src, fit_base, **read_kw)
+                _record_audit(refs)
+                control_pin_shas.update((t["sha256"], c["sha256"]) for t, c in refs)
+                raw_ticks, _, _ = _paired_tick_summary(pairs, ticks_per_ms=ticks_per_ms, min_ticks=min_ticks)
+                if adjust is not None:
+                    adjusted, extra = adjust(coord, raw_ticks, profiles)
+                else:
+                    adjusted, extra = raw_ticks, {}
+                require(adjusted >= min_ticks, f"invalid adjusted timing for routed fit {label}[{coord}]")
+                measured[coord] = adjusted
+                raw_obs[coord] = {"group": label, "coordinate": coord, "ticks": raw_ticks, **extra}
+            if identity_coord is not None:
+                if identity_coord in measured:
+                    require(measured[identity_coord] == ref_ticks,
+                            f"routed fit {label}[{identity_coord}] differs from reference_ticks")
+                else:
+                    measured[identity_coord] = ref_ticks
+                    raw_obs[identity_coord] = {"group": label, "coordinate": identity_coord, "ticks": ref_ticks}
+            require(measured, f"empty routed fit {label}")
+            coords = sorted(measured)
+            deltas = [{"rung": c, "delta_ticks": measured[c] - ref_ticks, "lane": list(lane)} for c in coords]
+            obs_rows = [raw_obs[c] for c in coords]
+            return coords, deltas, obs_rows
+
+        def _check_proj(group):
+            def _adj(coord, raw_ticks, profiles):
+                expected = ((coord, ref_q) if group == "w13" else (ref_q, coord),) * len(weights)
+                control_profiles.add(expected)
+                if profiles is not None:
+                    require(profiles == expected, f"routed fit {group}[{coord}] arm rungs differ from {expected[0]}")
+                return raw_ticks, {}
+            return _adj
+
+        w13_rungs, w13_deltas, w13_obs = _fit_group(entry["w13_controls"], "w13", identity_coord=ref_q, adjust=_check_proj("w13"))
+        w2_rungs, w2_deltas, w2_obs = _fit_group(entry["w2_controls"], "w2", identity_coord=ref_q, adjust=_check_proj("w2"))
+        w13_map = {row["rung"]: row["delta_ticks"] for row in w13_deltas}
+        w2_map = {row["rung"]: row["delta_ticks"] for row in w2_deltas}
+
+        def _adjust_class(k, raw_ticks, profiles):
+            if profiles is None:
+                return raw_ticks, {}
+            require(len(set(profiles)) == k, f"routed fit class_count[{k}] arm has {len(set(profiles))} distinct classes")
+            require(all(g in w13_map and d in w2_map for g, d in profiles),
+                    f"routed fit class_count[{k}] arm uses uncovered rungs")
+            control_profiles.add(profiles)
+            proj_delta = round(Fraction(
+                sum(w * (w13_map[g] + w2_map[d]) for (g, d), w in zip(profiles, weights, strict=True)),
+                total_weight,
+            ))
+            extra = {"q": [v for pair in profiles for v in pair], "projection_delta_ticks": proj_delta}
+            return raw_ticks - proj_delta, extra
+
+        raw_class = entry["class_controls"]
+        require(isinstance(raw_class, dict), "routed fit class_controls must be an object")
+        class_keys = sorted(_parse_pos_int_key(k, "class_count") for k in raw_class)
+        identity_k = 1 if (not class_keys or class_keys[0] == 1) and uniform is not False else None
+        class_ks, class_deltas, class_obs = _fit_group(
+            raw_class, "class_count", identity_coord=identity_k, adjust=_adjust_class,
+        )
+        require(class_ks == list(range(class_ks[0], class_ks[-1] + 1)),
+                "routed fit class_controls must cover a contiguous class-count range")
+
+        raw_held = entry["held_out"]
+        require(isinstance(raw_held, list) and raw_held, "routed fit requires held_out verification trials")
+        held_trials, seen_held = [], set()
+        for trial in raw_held:
+            require(isinstance(trial, dict) and set(trial) <= {"stratum", "q", "measurement", "lane"}
+                    and {"stratum", "q", "measurement"} <= set(trial),
+                    "invalid routed fit held_out entry")
+            t_lane = trial.get("lane", lane)
+            require(t_lane == lane, "routed fit held_out lane differs from model lane")
+            stratum, q = trial["stratum"], trial["q"]
+            require(isinstance(stratum, str) and stratum and isinstance(q, list)
+                    and len(q) == 2 * len(weights) and all(type(v) is int and v > 0 for v in q),
+                    "invalid routed fit held_out stratum or expert tuple")
+            trial_profiles = tuple(zip(q[::2], q[1::2], strict=True))
+            require(trial_profiles not in control_profiles, "routed fit held_out tuple duplicates a control arm")
+            require((stratum, tuple(q)) not in seen_held, "duplicate routed fit held_out trial")
+            seen_held.add((stratum, tuple(q)))
+            h_pairs, h_profiles, h_refs = _read_paired_ab_ms(trial["measurement"], fit_base, **read_kw)
+            _record_audit(h_refs)
+            require({(t["sha256"], c["sha256"]) for t, c in h_refs}.isdisjoint(control_pin_shas),
+                    "routed fit held_out measurement reuses a control arm")
+            if h_profiles is not None:
+                require([v for pair in h_profiles for v in pair] == q,
+                        "routed fit held_out census rungs differ from declared q")
+            _, interval, band = _paired_tick_summary(h_pairs, ticks_per_ms=ticks_per_ms, min_ticks=min_ticks)
+            held_trials.append({
+                "stratum": stratum, "q": q, "lane": list(lane),
+                "observed_interval_ticks": interval, "aa_band_ticks": band, "aa_evidence": evidence_key,
+            })
+
+        model_doc = {
+            "kind": "routed_class_additive_v1",
+            "predicate": "executed_lane_and_routed_classes_v1",
+            "operator": op_key,
+            "phase": phase,
+            "lane": list(lane),
+            "reference_q256": ref_q,
+            "reference_ticks": ref_ticks,
+            "covered_w13_rungs": w13_rungs,
+            "covered_w2_rungs": w2_rungs,
+            "class_count_bounds": [class_ks[0], class_ks[-1]],
+            "routing_histogram": weights,
+            "w13_deltas": w13_deltas,
+            "w2_deltas": w2_deltas,
+            "class_overhead_ticks": class_deltas,
+            "held_out": held_trials,
+            "evidence": evidence_key,
+        }
+        control_captures.append({
+            "operator": op_key, "phase": phase, "lane": list(lane),
+            "reference_q256": ref_q, "reference_ticks": ref_ticks,
+            "observations": [*w13_obs, *w2_obs, *class_obs],
+        })
+        held_out_captures.append({
+            "operator": op_key, "phase": phase, "kind": "routed_class_additive_v1",
+            "lane": list(lane), "trials": held_trials,
+        })
+        fitted_models.append(model_doc)
+
+    evidence_doc = {"routed_controls": control_captures, "held_out": held_out_captures}
+    stub = {evidence_key: object()}
+    for model_doc in fitted_models:
+        parsed_model = RoutedClassAdditiveModel.parse(model_doc, scope, stub)
+        parsed_model.verify_controls(evidence_doc, scope)
+    fitted_models.sort(key=lambda m: (m["operator"], m["phase"], m["lane"]))
+    return fitted_models, {evidence_key: evidence_doc}
+
+
+def compiled_decode_phase_names(graph_mode, phase_shapes):
+    """Return single-token decode phase names (M == batch_size) under full_replay CUDA graphs."""
+    if graph_mode != "full_replay":
+        return frozenset()
+    return frozenset(p for p, s in phase_shapes.items() if s["M"] == s["batch_size"])
+
+
+def slowest_rank_trials(rank_trials, *, compiled_decode_phases=frozenset()):
     """Take the slowest measured rank for each synchronous event span."""
     combined = []
     for ranks in zip(*rank_trials, strict=True):
@@ -101,17 +506,32 @@ def slowest_rank_trials(rank_trials):
                     (first["phase"], first["rep"], first["order"]) for r in ranks),
                 "different trial order across ranks")
         draw = dict(first)
+        compiled_decode = first["phase"] in compiled_decode_phases
         for side in ("A", "B"):
             values = [row[side] for row in ranks]
-            for value in values:
-                order = first["order"]
-                require(value["joined"].keys() == value["right"].keys() == set(order[1:])
-                        and value["left"].keys() == set(order[:-1]) and value["isolated"].keys() == set(order)
-                        and all(isfinite(n) and n > 0 for n in [value["whole"], *value["joined"].values(),
-                            *value["left"].values(), *value["right"].values(), *value["isolated"].values()]), "invalid CUDA event draw")
-            draw[side] = {key: {m: max(v[key][m] for v in values) for m in values[0][key]}
-                          for key in ("joined", "left", "right", "isolated")}
-            draw[side]["whole"] = max(v["whole"] for v in values)
+            order = first["order"]
+            if compiled_decode:
+                for value in values:
+                    require(set(value) == {"isolated", "whole", "graph_replays"}
+                            and type(value["graph_replays"]) is int and value["graph_replays"] == 1
+                            and value["isolated"].keys() == set(order)
+                            and all(type(n) in (int, float) and isfinite(n) and n > 0
+                                    for n in [value["whole"], *value["isolated"].values()]),
+                            "invalid compiled CUDA graph event draw")
+                draw[side] = dict(
+                    isolated={m: max(v["isolated"][m] for v in values) for m in values[0]["isolated"]},
+                    whole=max(v["whole"] for v in values),
+                    graph_replays=1,
+                )
+            else:
+                for value in values:
+                    require(value["joined"].keys() == value["right"].keys() == set(order[1:])
+                            and value["left"].keys() == set(order[:-1]) and value["isolated"].keys() == set(order)
+                            and all(isfinite(n) and n > 0 for n in [value["whole"], *value["joined"].values(),
+                                *value["left"].values(), *value["right"].values(), *value["isolated"].values()]), "invalid CUDA event draw")
+                draw[side] = {key: {m: max(v[key][m] for v in values) for m in values[0][key]}
+                              for key in ("joined", "left", "right", "isolated")}
+                draw[side]["whole"] = max(v["whole"] for v in values)
         combined.append(draw)
     return combined
 
@@ -172,8 +592,8 @@ def _whole_tuple_observations(censuses, synchronous, operators, ticks_per_ms):
 
 def assemble_stage2(spec, base, output):
     evidence = {}
-    def copy(key, ref):
-        raw = pin(base,ref).path.read_bytes()
+    def copy(key, ref, root=base):
+        raw = pin(root, ref).path.read_bytes()
         bound = write(output, key + ".data", raw)
         require(bound["sha256"] == ref["sha256"], f"changed measurement at {key}")
         evidence[key] = bound
@@ -219,6 +639,7 @@ def assemble_stage2(spec, base, output):
     observed_binaries = {str(r): {} for r in ranks}
     censuses = defaultdict(list)
     boundaries, checkpoints = defaultdict(list), defaultdict(lambda:defaultdict(list))
+    group_geometry = {}
     runtime, phases, prime, order, phase_shapes = None,None,None,None,None
     assignments = {"fit":set(), "gate":set()}
     for arm, records in spec["arms"].items():
@@ -283,10 +704,18 @@ def assemble_stage2(spec, base, output):
             require(arm_inputs in (None, inputs), "different trials across ranks")
             arm_inputs = inputs
             by_name = {op["modules"][0]:op for op in census["operators"].values()}
+            for name, op in by_name.items():
+                if name in blocks:
+                    group = _require_group_name(blocks[name], name)
+                    geom = (op["structure"], tuple(op["role_rows"]), op["columns"])
+                    require(group_geometry.setdefault((r, group), geom) == geom,
+                            f"topology group_name {group!r} pools heterogeneous operator geometry at {name}")
             launches = {name: (op["family"], op["launches"]) for name, op in by_name.items()}
             require(arm_launches in (None, launches), "different native launches across ranks")
             arm_launches = launches
-        combined = slowest_rank_trials(rank_trials)
+        graph_mode = runtime.get("graph_mode", "none")
+        compiled_decode_phases = compiled_decode_phase_names(graph_mode, phase_shapes)
+        combined = slowest_rank_trials(rank_trials, compiled_decode_phases=compiled_decode_phases)
         variable = {k: op for k, op in by_name.items() if k in blocks}
         families = tuple(sorted({op["family"] for op in by_name.values()}))
         trace = combined[0]["order"]
@@ -301,32 +730,48 @@ def assemble_stage2(spec, base, output):
             synchronous.setdefault(arm,{})[phase] = {
                 name:mean(draw[side]["isolated"][name] for draw in rows for side in ("A","B")) for name in rows[0]["order"]}
             pairs,whole = defaultdict(list),[]
+            arm_edges = None
             for row in rows:
                 trace = row["order"]
                 require(order in (None,trace) and set(trace)==variable.keys() and len(trace)==len(variable), "different live order")
                 order = trace
-                prices=defaultdict(list)
-                for left,right in zip(trace,trace[1:]):
-                    edge=(f"{left}->{right}",tuple(by_name[left]["launches"][phase]),tuple(by_name[right]["launches"][phase]))
-                    a,b=(d["joined"][right]-d["left"][left]-d["right"][right] for d in (row["A"],row["B"]))
-                    prices[edge].append(((a+b)/2,b-a))
-                for edge,v in prices.items():
-                    pairs[edge].append(tuple(map(mean,zip(*v,strict=True))))
+                if phase not in compiled_decode_phases:
+                    prices=defaultdict(list)
+                    sequence = []
+                    for left,right in zip(trace,trace[1:]):
+                        edge=(structural_edge_id(blocks, left, right),tuple(by_name[left]["launches"][phase]),tuple(by_name[right]["launches"][phase]))
+                        a,b=(d["joined"][right]-d["left"][left]-d["right"][right] for d in (row["A"],row["B"]))
+                        prices[edge].append(((a+b)/2,b-a))
+                        sequence.append(edge)
+                    require(arm_edges in (None, sequence), "different edge sequence across reps")
+                    arm_edges = sequence
+                    for edge,v in prices.items():
+                        pairs[edge].append((sum(ab for ab,_ in v), sum(aa for _,aa in v), len(v)))
+                else:
+                    arm_edges = []
                 a,b=(d["whole"]-sum(d["isolated"].values()) for d in (row["A"],row["B"]))
                 whole.append(((a+b)/2,b-a))
             if layout!="alternating":
                 for edge,values in pairs.items():
                     boundaries[phase,*edge].append(values)
-            checkpoints[phase,families][layout].append((whole,list(pairs),Counter(op["family"] for op in by_name.values())))
+            checkpoints[phase,families][layout].append((whole,arm_edges,Counter(op["family"] for op in by_name.values())))
     require(order and set(blocks) <= set(order), "missing block trace")
     solver_order = [n for n in order if n in blocks]
     evidence["synchronous_isolated"] = write(output,"isolated.json",codec.encoded(synchronous))
-    edges = [[f"{l}->{r}",l,r] for l,r in zip(solver_order,solver_order[1:])]
+    edges = [[structural_edge_id(blocks, l, r),l,r] for l,r in zip(solver_order,solver_order[1:])]
     trace = dict(edges=edges) if edges else dict(edges=edges, order=solver_order)
     evidence["trace"] = write(output,"trace.json",codec.encoded(trace))
     binaries = normalize_stage2_native_extensions(observed_binaries, runtime)
-    evidence["protocol"] = write(output,"protocol.json",codec.encoded(dict(census_isolated_stream_prime_cycles=prime,
-                        trial_isolated_stream_prime_cycles=prime,gate_phases=coordinates.get("gate", coordinates["fit"]),arms=spec["arms"],native_extensions=binaries)))
+    protocol_doc = dict(
+        census_isolated_stream_prime_cycles=prime,
+        trial_isolated_stream_prime_cycles=prime,
+        gate_phases=coordinates.get("gate", coordinates["fit"]),
+        arms=spec["arms"],
+        native_extensions=binaries,
+    )
+    if "built_extensions_sha256" in runtime:
+        protocol_doc["built_extensions_sha256"] = runtime["built_extensions_sha256"]
+    evidence["protocol"] = write(output, "protocol.json", codec.encoded(protocol_doc))
     operators,backings = {},[]
     for rank in ranks:
         ops,rows=combined_backings(censuses[rank],phases,rank)
@@ -337,6 +782,8 @@ def assemble_stage2(spec, base, output):
         from .pact_campaign_io import read_tensors
         histogram = fit_histogram(plan, read_tensors(output, evidence["routing_traces"]), populations["fit"])
     files = read_pin(base, spec["source_files"])
+    graph_mode = runtime.get("graph_mode", "none")
+    forward_compiled = bool(runtime.get("forward_compiled", False))
     measured = dict(checkpoint_sha256=next(iter(files.values())) if len(files)==1 else codec.sha256(files),
         kernel_build_sha256=codec.sha256(dict(packages=runtime["packages"], native_extensions=binaries)),
         rank_ownership=[f"rank{r}" for r in ranks], fixed_launches={p: [] for p in phases},
@@ -345,13 +792,16 @@ def assemble_stage2(spec, base, output):
         routing_histogram=histogram, structure="routed_moe" if histogram else "dense", runtime_flags=runtime["flags"],
         runtime_image_digest=runtime["image_digest"],tessera_commit=runtime["tessera_commit"],contract_sha256=runtime["contract_sha256"],
         execution_mode=runtime["execution_mode"],tessera_serve_mode="resident",tessera_e4m3_decode_once=runtime["decode_once"],
-        forward_compiled=False,profile_sha256=spec["plan_inputs"]["sha256"],protocol_sha256=evidence["protocol"]["sha256"],
+        forward_compiled=forward_compiled,profile_sha256=spec["plan_inputs"]["sha256"],protocol_sha256=evidence["protocol"]["sha256"],
         routing_trace_sha256=evidence.get("routing_traces",{}).get("sha256"),required_fused_strata=spec.get("required_fused_strata", spec["scope"].get("required_fused_strata", [])))
+    if graph_mode != "none":
+        measured["graph_mode"] = graph_mode
     image = spec.get("runtime_image", spec.get("image"))
     if image is not None:
         require(spec.get("image", image) == image, "different requested runtime image")
         measured["runtime_image"] = image
     expected = spec["scope"]
+    require(expected.get("graph_mode", "none") == graph_mode, "requested graph_mode differs from measurement")
     if "serving_source_sha256" in runtime:
         measured["serving_source_sha256"] = runtime["serving_source_sha256"]
     require("serving_source_sha256" not in expected or
@@ -370,7 +820,7 @@ def assemble_stage2(spec, base, output):
                                      modules={k:v["modules"] for k,v in operators.items()},backings=backings)))
     def pooled(cases):
         return [tuple(map(mean,zip(*values,strict=True))) for values in zip(*cases,strict=True)]
-    boundary_rows = [dict(phase=ph,edge=edge,left=left,right=right,observation=dict(**paired_observation(pooled(v)),
+    boundary_rows = [dict(phase=ph,edge=edge,left=left,right=right,observation=dict(**paired_observation(pool_boundary_observations(v)),
                      evidence="protocol",aa_evidence="protocol")) for (ph,edge,left,right),v in boundaries.items()]
     mixed_specs = spec.get("mixed_specs", plan.get("mixed_specs", {}))
     mixed_capture = any(len(set(op["reference_rungs"])) > 1 for op in operators.values())
@@ -378,18 +828,57 @@ def assemble_stage2(spec, base, output):
     if mixed_specs or mixed_capture:
         rows = _whole_tuple_observations(censuses, synchronous, operators, ticks_per_ms)
         evidence["measured_whole_tuple"] = write(output, "measured-tuples.json", codec.encoded(rows))
-    require(parsed.tensor_parallel == 1 or not (mixed_specs or mixed_capture or spec.get("fused_models"))
+    require(parsed.tensor_parallel == 1 or not (mixed_specs or mixed_capture or spec.get("fused_models") or spec.get("routed_class_fit"))
             or "catalog" in spec, "mixed TP prices require the producer catalog")
     if "catalog" in spec:
         catalog = campaign_json(copy("producer_catalog", spec["catalog"]))
         require(catalog["plan_inputs"]["sha256"] == spec["plan_inputs"]["sha256"],
                 "producer catalog belongs to a different plan")
-    models = spec.get("fused_models", [])
-    require(isinstance(models, list) and (models or not parsed.required_fused_strata), "missing fused timing models")
+    raw_models = spec.get("fused_models", [])
+    require(isinstance(raw_models, list), "fused_models must be a list")
+    models = list(raw_models)
     for key, ref in spec.get("fused_evidence", {}).items():
         require(key not in evidence and key not in ("measured_whole_tuple", "producer_catalog")
                 and key == campaign_label(key), "duplicate fused model evidence")
         copy(key, ref)
+    if "routed_class_fit" in spec:
+        audit_pins = []
+        fitted_models, fitted_evidence = fit_routed_class_models(
+            spec["routed_class_fit"], base, scope=parsed, ticks_per_ms=ticks_per_ms,
+            require_pinned_arms=True,
+            expected_measurement={
+                "source_files_sha256": spec["source_files"]["sha256"],
+                "ids_sha256": evidence["fit_ids"]["sha256"],
+                "route_capture_sha256": evidence.get("route_capture", {}).get("sha256"),
+                "source_token_spans_sha256": evidence.get("source_token_spans", {}).get("sha256"),
+                "phases": coordinates["fit"],
+            },
+            expected_runtime=runtime, expected_binaries=binaries, expected_prime=prime,
+            audit_pins=audit_pins,
+        )
+        existing_keys = {(m.get("operator"), m.get("phase"), tuple(m.get("lane", ()))) for m in models if isinstance(m, dict)}
+        fit_key, = fitted_evidence.keys()
+        for key, doc in fitted_evidence.items():
+            require(key not in evidence and key not in ("measured_whole_tuple", "producer_catalog")
+                    and key == campaign_label(key), "duplicate fused model evidence")
+            evidence[key] = write(output, f"{key}.json", codec.encoded(doc))
+        seen_audit = set()
+        for pin_root, kind, ref in audit_pins:
+            dedup = (kind, ref["sha256"])
+            if dedup in seen_audit:
+                continue
+            seen_audit.add(dedup)
+            akey = f"{fit_key}/{kind}" if kind == "spec" else f"{fit_key}/{kind}/{ref['sha256'][:16]}"
+            require(akey not in evidence, f"duplicate routed fit audit evidence {akey}")
+            copy(akey, ref, pin_root)
+        if ("spec", spec["routed_class_fit"].get("sha256")) not in seen_audit and not isinstance(spec["routed_class_fit"].get("path"), str):
+            evidence[f"{fit_key}/spec"] = write(output, f"{fit_key}/spec.json", codec.encoded(spec["routed_class_fit"]))
+        for m in fitted_models:
+            mkey = (m["operator"], m["phase"], tuple(m["lane"]))
+            require(mkey not in existing_keys, f"duplicate fitted routed_class_additive_v1 model {mkey}")
+            existing_keys.add(mkey)
+            models.append(m)
+    require(models or not parsed.required_fused_strata, "missing fused timing models")
     args=dict(fused_models=models, scope=scope,ticks_per_ms=ticks_per_ms,evidence=evidence,inventory_basis="resident_tensors",
               resident_inventory=[dict(b,evidence="resident_tensors") for b in backings],boundary_rows=boundary_rows)
     frozen=assemble_commingling_receipt(**args).receipt["boundary_rows"]

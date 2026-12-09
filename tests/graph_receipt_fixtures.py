@@ -41,13 +41,19 @@ def graph_fixture(model, *, owner=None, tensor_parallel_size=2, model_sha=None):
         }
         for tokens in (1, 2)
     ]
+    shared_scope = {
+        **{key: scope[key] for key in (
+            "speculative_tokens", "max_model_len",
+            "max_num_seqs", "tensor_parallel_size")},
+        "image": scope["image"],
+        "src_sha256": scope["tessera_src_sha256"],
+    }
     graph = {
         "name": "fixture-graph", "pb_action": "fixture-equality-action",
         "execution": "graph", "enforce_eager": False,
         "dispatch_attempt": dispatch_attempt,
-        **{key: scope[key] for key in (
-            "compilation_config", "speculative_tokens", "max_model_len",
-            "max_num_seqs", "tensor_parallel_size")},
+        "compilation_config": scope["compilation_config"],
+        **shared_scope,
         "resolved": {"custom_ops": resolved["compilation_config"]["custom_ops"],
                      "ir_op_priority": resolved["ir_op_priority"]},
         "graph": {
@@ -81,7 +87,7 @@ def graph_fixture(model, *, owner=None, tensor_parallel_size=2, model_sha=None):
         "tessera": {"src_sha256": scope["tessera_src_sha256"]},
         "equality_set": {"choices_per_pass": choices},
         "eager_pool": [{"name": "fixture-eager", "execution": "eager",
-                        "enforce_eager": True, "passes": [
+                        "enforce_eager": True, **shared_scope, "passes": [
             {"name": name, "members": choices, "choices": choices}
             for name in ("fixture-eager", "fixture-eager-r2")]}],
         "arms": [graph], "verdict": "equal",

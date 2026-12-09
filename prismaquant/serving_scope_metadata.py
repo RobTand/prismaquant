@@ -87,7 +87,8 @@ def recipe_serving_metadata(payload: Mapping, *, base: Mapping | None = None, wh
         if set(scope) != {"target", "by_unit"} or not all(isinstance(v, Mapping) for v in scope.values()):
             raise ValueError(f"{where}: tessera_serving_scope requires target and by_unit objects")
         target = scope["target"]
-        if set(target) != {"platform", "runtime_image", "execution_mode", "residency"}:
+        required_target = {"platform", "runtime_image", "execution_mode", "residency"}
+        if not (required_target <= set(target) <= (required_target | {"graph_mode"})):
             raise ValueError(f"{where}: invalid tessera_serving_scope target fields: {sorted(target)}")
         try:
             ServingContext(structure=STRUCTURE_DENSE, **target)
