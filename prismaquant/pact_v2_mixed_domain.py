@@ -382,7 +382,8 @@ def _dense_native_library(native, op):
     if native != TESSERA_FP8:
         return None
     launches = getattr(op, "launches", None) or {}
-    pairs = list(launches.values()) if isinstance(launches, dict) else [launches]
+    # A parsed scope holds launches in a MappingProxyType; anything that is not a phase map refuses.
+    pairs = list(launches.values()) if isinstance(launches, Mapping) else [None]
     decoders = [pair[1] if isinstance(pair, (tuple, list)) and len(pair) == 2 else None for pair in pairs]
     libraries = {_FP8_DENSE_LIBRARY.get(decoder) if isinstance(decoder, str) else None for decoder in decoders}
     coverage.require(decoders and None not in libraries and len(libraries) == 1,
