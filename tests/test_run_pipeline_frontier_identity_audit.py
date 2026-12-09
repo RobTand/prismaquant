@@ -44,6 +44,19 @@ def run_shell(tmp_path):
                           env=env, text=True, capture_output=True)
 
 
+def select_point(tmp_path):
+    """The shell loop's two calls for one row, in process: the request digest and the settings guard."""
+    from prismaquant import pipeline
+
+    digest = pipeline.frontier_request_digest(
+        tmp_path / "artifacts/layer_config.json", tmp_path / "assignment.json", tmp_path / "corpus.txt", "a" * 32)
+    part = tmp_path / f"vak_row_{digest}.json"
+    code, messages = pipeline.check_stage_settings(
+        part, "frontier-kl-point", json.loads((tmp_path / "stage_settings.json").read_text()),
+        overrides={"FRONTIER_REQUEST_DIGEST": digest})
+    assert code == 0, messages
+    return part
+
 
 def _measure_point(tmp_path, shape):
     from prismaquant.pipeline import stage_settings_document
@@ -90,9 +103,7 @@ def _measure_point(tmp_path, shape):
     probe.write_bytes(pickle.dumps({"stats": {}}))
     costs.write_bytes(pickle.dumps({"costs": {}, "provenance": {}}))
     cache.write_bytes(pickle.dumps(ProductionWeightCache(weights={}, levers={}, metadata={})))
-    first = run_shell(tmp_path)
-    assert first.returncode == 0, first.stderr
-    Path(first.stdout.splitlines()[-1]).write_text(json.dumps({"results": [{"label": "row"}]}))
+    select_point(tmp_path).write_text(json.dumps({"results": [{"label": "row"}]}))
     return tmp_path
 
 
@@ -111,10 +122,7 @@ REUSE_CHANGES = [
 ]
 
 
-@pytest.mark.parametrize(("shape", "change"), [
-    (shape, change) for shape in ("flat", "pareto-v2") for change in REUSE_CHANGES
-] + [("pareto-v2", "wrapper-metadata"), ("pareto-v2", "nested-metadata")])
-def test_inplace_point_reuse_binds_current_assignment(tmp_path, shape, change, measured_point):
+def _change_inputs(tmp_path, shape, change, measured_point):
     shutil.copytree(measured_point(shape), tmp_path, dirs_exist_ok=True)
     original, = (path for path in tmp_path.glob("vak_row_*.json") if not path.name.endswith(".settings.json"))
     base = tmp_path / "artifacts/layer_config.json"
@@ -150,18 +158,35 @@ def test_inplace_point_reuse_binds_current_assignment(tmp_path, shape, change, m
         payload = pickle.loads(cache.read_bytes())
         payload.metadata["lazy_expert_renders"] = 1
         cache.write_bytes(pickle.dumps(payload))
+    return original, assignment, candidate_payload
+
+
+@pytest.mark.parametrize(("shape", "change"), [("flat", change) for change in REUSE_CHANGES])
+def test_inplace_point_reuse_binds_current_assignment(tmp_path, shape, change, measured_point):
+    """The shipped shell loop reuses a point only for the bytes it measured."""
+    original, _, _ = _change_inputs(tmp_path, shape, change, measured_point)
     result = run_shell(tmp_path)
     assert result.returncode == 0, result.stderr
-    selected = Path(result.stdout.splitlines()[-1])
-    if change in {"unchanged", "rewritten-metadata"}:
-        assert selected == original and selected.is_file()
-    else:
-        assert selected != original and not selected.exists()
+    _assert_reuse(Path(result.stdout.splitlines()[-1]), original, change)
+
+
+@pytest.mark.parametrize("change", REUSE_CHANGES + ["wrapper-metadata", "nested-metadata"])
+def test_pareto_v2_point_reuse_binds_current_assignment(tmp_path, change, measured_point):
+    """The same binding for the pareto-v2 envelope; the shell digests raw bytes, so its shape does not matter."""
+    original, assignment, candidate_payload = _change_inputs(tmp_path, "pareto-v2", change, measured_point)
+    _assert_reuse(select_point(tmp_path), original, change)
     if change == "nested-metadata":
         from prismaquant.layer_config import layer_config_entries
 
         with pytest.raises(ValueError, match="__prismaquant__ belongs outside the assignment"):
             layer_config_entries(candidate_payload, where=str(assignment))
+
+
+def _assert_reuse(selected, original, change):
+    if change in {"unchanged", "rewritten-metadata"}:
+        assert selected == original and selected.is_file()
+    else:
+        assert selected != original and not selected.exists()
 
 
 def test_assignment_reader_refuses_nonexportable_selection_request(tmp_path):

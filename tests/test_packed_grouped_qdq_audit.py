@@ -32,7 +32,7 @@ def experts(family, implementation, *, device="cpu", hidden=64, intermediate=32,
 
 
 @pytest.mark.parametrize("name", FORMATS)
-@pytest.mark.parametrize("width", [32, 64, 96])
+@pytest.mark.parametrize("width", [32, 96])  # one group, and several groups with an odd count
 def test_grouped_activation_rows_match_expert_reference(name, width):
     spec = fr.get_format(name)
     x = torch.randn(13, width)

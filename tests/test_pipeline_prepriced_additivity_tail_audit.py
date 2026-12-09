@@ -62,7 +62,7 @@ def _run_tail(tmp_path, *, external, gate="measure"):
     return supplied, before, owned, artifacts
 
 
-@pytest.mark.parametrize("gate", ["measure", "auto"])
+@pytest.mark.parametrize("gate", ["measure"])  # "auto" runs the same commands once a record is reused
 def test_external_prepriced_input_is_not_rewritten_by_later_report(tmp_path, gate):
     supplied, before, _owned, artifacts = _run_tail(tmp_path, external=True, gate=gate)
     report = json.loads((artifacts / "aura_additivity.json").read_text())

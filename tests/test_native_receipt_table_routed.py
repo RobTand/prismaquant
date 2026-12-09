@@ -887,9 +887,6 @@ GLM_ROUTE_SHAPE = f"M1:N{2 * GLM_INTERMEDIATE}:K{GLM_HIDDEN}"
 _QUALITY_MUTATIONS = {
     "full_hash": "joint rendered_weight",
     "full_shape": "render/source geometry differs",
-    "rank": "rank render proof",
-    "axis": "rank render proof",
-    "rows": "rank render proof",
     "rank_hash": "rank render proof",
     "wire": "qualified wire",
     "encoder": "qualified encoder",
@@ -944,12 +941,10 @@ def test_full_quality_and_rank_cut_are_independently_bound(tmp_path, mutation, g
         # The 3dcb defect, at the panel: a joint quality row that names THIS
         # rank's cut rather than the module's render.
         joint["rendered_weight"] = dict(member["rendered_weight"])
-    elif mutation in ("rank", "axis", "rows", "rank_hash"):
+    elif mutation == "rank_hash":
+        # One whole-proof check owns every field, so one forged nested digest exercises it.
         proof = member["rank_render_proof"]
-        if mutation == "rank_hash":
-            proof["rendered_weight"] = {**proof["rendered_weight"], "content_sha256": "0" * 64}
-        else:
-            proof[mutation] = {"rank": 1, "axis": "column", "rows": [1024, 2048]}[mutation]
+        proof["rendered_weight"] = {**proof["rendered_weight"], "content_sha256": "0" * 64}
     elif mutation == "wire":
         member["wire"]["blob_sha256"] = "0" * 64
     elif mutation == "encoder":
@@ -1017,11 +1012,15 @@ def test_the_frozen_joint_names_the_container_render_not_the_rank_cut(tmp_path, 
     assert "quality_rendered_weight" not in native._native_member_identity(member)
     assert frozen["runtime_binding"]["member_shapes"][member["unit"]] == [
         GLM_INTERMEDIATE // GLM_TP, GLM_HIDDEN]
+    # The fixture is rank 0, so its proof names the first window of the container.
+    assert member["rank_render_proof"]["rows"] == [0, GLM_INTERMEDIATE // GLM_TP]
+    assert member["rank_render_proof"]["cols"] == [0, GLM_HIDDEN]
+    assert member["rank_render_proof"]["rank"] == 0
 
 
-@pytest.mark.parametrize("rank", [0, 1])
-def test_the_rank_render_proof_moves_its_window_with_the_rank(tmp_path, rank, glm_quality_cell):
+def test_the_rank_render_proof_moves_its_window_with_the_rank(tmp_path, glm_quality_cell):
     """Each rank's proof names its own window of one unchanged container."""
+    rank = 1
     from prismaquant import native_moe_panel as native
     inputs, preflight, rows = glm_quality_cell
     inputs["shape"]["tensor_parallel_rank"] = rank
