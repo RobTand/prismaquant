@@ -3708,7 +3708,9 @@ at both its flat-census refusal and its scoped-v2 replay entry. The legacy
 v10 alias remains a version label, never a scope predicate: pinning v11
 must not admit unbound flat rows or reject a valid scoped census. #214
 fill/verify refusal assertions remain exact, and the installed-v11
-regression exercises actual table loading, scoped fill and replay.
+regression exercises actual table loading, scoped fill and replay. Both route.census and route.trace read
+the installed table only when the serving pin binds its exact bytes
+(`tessera_route_receipt._current_scoped_contract`, #6080).
 
 
 An isolated PB install at this exact commit imports root
