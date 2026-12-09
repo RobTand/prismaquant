@@ -1,9 +1,7 @@
 """pq-allocator-core-rs bridge (#5660): fail-closed configuration and engine parity.
 
-The configuration tests always run. The parity tests also always run: with
-``PQ_ALLOCATOR_CORE_RS_LIB`` unset both sides are the Python reference and the
-test asserts the kernel never ran; with it set, every in-domain case must be
-answered by Rust and match the reference exactly.
+The parity tests run the engine that ``rust_engines.locate_engine`` finds: every
+in-domain case must be answered by Rust and match the Python reference exactly.
 """
 from __future__ import annotations
 
@@ -26,15 +24,6 @@ from prismaquant import allocator_core_rs as rs, rust_engines
 from prismaquant.allocator_solver import Candidate, _dp_options, solve_allocation
 
 
-def _configured():
-    """True when an engine resolves: from its variables, this checkout's build or the fleet build."""
-    try:
-        return bool(rust_engines.locate_engine("pq-allocator-core-rs"))
-    except rust_engines.RustEnvError:
-        return False
-
-
-CONFIGURED = _configured()
 GOOD_PIN = "0" * 64
 _RUST_ENGINE = rs.allocator_core_engine
 
@@ -177,7 +166,7 @@ def test_numpy_overflow_reporting_matches_the_reference(monkeypatch, over):
             outcomes.append(_outcome(solve_allocation, *case))
     assert _same(*outcomes)
     assert outcomes[0][0] == ("raise" if over == "raise" else [("u1", "F1"), ("u0", "F1")])
-    assert rs.calls["dp"] - before == (CONFIGURED and over == "ignore")  # a reported event declines
+    assert rs.calls["dp"] - before == (over == "ignore")  # a reported event declines
 
 
 def test_concurrent_first_calls_load_the_library_once(clean_env):
@@ -271,7 +260,7 @@ def test_a_rate_type_that_compares_equal_to_float_declines(clean_env):
 
 def test_a_signaling_nan_gain_raises_invalid_as_numpy_does():
     snan = struct.unpack("<d", struct.pack("<Q", 0x7FF0000000000001))[0]
-    lib = rs.allocator_core_engine() if CONFIGURED else None
+    lib = rs.allocator_core_engine()
     for gain in (snan, math.nan):
         try:
             with np.errstate(invalid="raise"):
@@ -280,7 +269,7 @@ def test_a_signaling_nan_gain_raises_invalid_as_numpy_does():
         except FloatingPointError:
             numpy_raises = True
         assert numpy_raises == (gain is snan)
-        for invalid in ("raise", "ignore") if lib is not None else ():
+        for invalid in ("raise", "ignore"):
             got = rs.dp(lib, 2, [[(0, gain, 0)]], [0], [1], {"over": "ignore", "invalid": invalid})
             assert got is (rs.DECLINED if numpy_raises and invalid == "raise" else None)
 
@@ -424,4 +413,4 @@ def test_engine_parity_differential(monkeypatch):
         cases += 1
     print("allocator-core-rs differential", {"cases": cases, "answered": answered, "in_domain": in_domain})
     assert in_domain > cases // 3
-    assert answered == (in_domain if CONFIGURED else 0)
+    assert answered == in_domain

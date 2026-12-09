@@ -125,7 +125,10 @@ def main(case: str) -> None:
 
 
 if __name__ == "__main__":
-    if sys.argv[2:] == ["python"]:
+    engine = (sys.argv[2:] or ["rust"])[0]
+    if len(sys.argv) > 3 or engine not in ("python", "rust"):
+        sys.exit(__doc__)
+    if engine == "python":
         from prismaquant import anchored_cost_rs
         anchored_cost_rs.engine = lambda: None
     main(sys.argv[1])
