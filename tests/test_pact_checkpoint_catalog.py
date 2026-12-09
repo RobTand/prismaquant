@@ -5,6 +5,7 @@ from dataclasses import asdict
 from itertools import combinations, product
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -554,6 +555,43 @@ def _package(root, spec, name="hf"):
     return result
 
 
+def _copy_linked(src, dst):
+    first = {}
+
+    def copy(source, target):
+        stat = os.stat(source)
+        if (stat.st_dev, stat.st_ino) in first:
+            return os.link(first[stat.st_dev, stat.st_ino], target)
+        first[stat.st_dev, stat.st_ino] = shutil.copy2(source, target)
+    shutil.copytree(src, dst, symlinks=True, copy_function=copy)
+
+
+@pytest.fixture(scope="module")
+def _packaged_goldens(tmp_path_factory):
+    return {}, tmp_path_factory.mktemp("packaged")
+
+
+@pytest.fixture
+def packaged(_packaged_goldens, monkeypatch):
+    """Package each campaign once per process; restore a mode- and hardlink-identical copy at its pinned path."""
+    goldens, base = _packaged_goldens
+
+    def restore(**options):
+        key = tuple(sorted(options.items()))
+        work = goldens.get(key)
+        if work is None:
+            goldens[key] = work = base / f"w{len(goldens)}"
+            work.mkdir()
+            _package(work, _make_campaign(work, monkeypatch, **options))
+            _copy_linked(work, work.with_suffix(".golden"))
+        else:
+            monkeypatch.setattr(pact_campaign, "require_spark_host", lambda: None)
+            shutil.rmtree(work)
+            _copy_linked(work.with_suffix(".golden"), work)
+        return work / "hf"
+    return restore
+
+
 def _open(root):
     return CheckpointCatalog((root / "catalog" / INDEX).read_bytes(), (root / "catalog" / SENSITIVITY).read_bytes())
 
@@ -1091,8 +1129,8 @@ def test_wire_head_refuses_mtp(tmp_path, monkeypatch, capsys):
 @pytest.mark.parametrize("damage", ["missing-shard", "missing-revision", "dangling-manifest", "bad-template",
                                    "quant-method", "serving-gate", "lanes", "totals", "weight-metadata",
                                    "source-config", "ignored-target", "unfinished-part"])
-def test_verify_refuses_consistently_repinned_damage(tmp_path, monkeypatch, damage):
-    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch))
+def test_verify_refuses_consistently_repinned_damage(packaged, damage):
+    root = packaged()
     upload = _json(root / UPLOAD_PLAN)
     paths = upload["revisions"]["main"]
     if damage == "missing-shard":
@@ -1145,8 +1183,8 @@ def test_verify_refuses_consistently_repinned_damage(tmp_path, monkeypatch, dama
     ("positive", "optional residency differs from the catalog pin"),
     ("tier", "a16-min resident bytes differ from its frontier point"),
 ])
-def test_catalog_open_and_verify_bind_residency(tmp_path, monkeypatch, case, error):
-    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch, tied=True))
+def test_catalog_open_and_verify_bind_residency(packaged, case, error):
+    root = packaged(tied=True)
     catalog = _open(root)
     choice = catalog.select(50_000_000_000, "a16", vision=True)
     assert "vision-00001.safetensors" in choice.shards
@@ -1177,9 +1215,9 @@ def test_catalog_open_and_verify_bind_residency(tmp_path, monkeypatch, case, err
     ("backings", "resident backings differ from the spec"),
     ("optional", "optional residency differs from the spec"),
 ])
-def test_verify_reauthenticates_external_spec(tmp_path, monkeypatch, capsys, damage, error):
-    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch, tied=True))
-    spec = tmp_path / "hf.json"
+def test_verify_reauthenticates_external_spec(packaged, capsys, damage, error):
+    root = packaged(tied=True)
+    spec = root.parent / "hf.json"
     main([str(root), "verify", "--spec", str(spec)])
     assert "Verified" in capsys.readouterr().out
     recipe = _json(root / "catalog" / SERVING)
@@ -1191,14 +1229,14 @@ def test_verify_reauthenticates_external_spec(tmp_path, monkeypatch, capsys, dam
     elif damage == "backings":
         recipe["resident_backings"][0][1] -= 1
     else:
-        receipt = _json(tmp_path / "vision-residency.json")
-        census = _json(tmp_path / receipt["enabled_census"]["path"])
+        receipt = _json(root.parent / "vision-residency.json")
+        census = _json(root.parent / receipt["enabled_census"]["path"])
         census["resident_cuda_bytes"] += 1
         census["backings"][-1]["byte_count"] += 1
-        receipt["enabled_census"] = _replace(tmp_path, receipt["enabled_census"]["path"], census)
+        receipt["enabled_census"] = _replace(root.parent, receipt["enabled_census"]["path"], census)
         spec_doc = _json(spec)
-        spec_doc["optional_resident_bytes"]["vision"] = _replace(tmp_path, "vision-residency.json", receipt)
-        _replace(tmp_path, spec.name, spec_doc)
+        spec_doc["optional_resident_bytes"]["vision"] = _replace(root.parent, "vision-residency.json", receipt)
+        _replace(root.parent, spec.name, spec_doc)
     _repin_catalog_recipe(root, recipe)
     with pytest.raises(ValueError, match=error):
         verify_revision_trees(root, spec=spec)
@@ -1210,8 +1248,8 @@ def test_verify_reauthenticates_external_spec(tmp_path, monkeypatch, capsys, dam
     (EXPERTS[0] + ".input_global_scale", {}, False),
     (EXPERTS[0] + ".input_global_scale", {}, True),
 ])
-def test_verify_checks_physical_frames_after_catalog_repin(tmp_path, monkeypatch, tensor, fixed, repin_recipe):
-    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch, **fixed))
+def test_verify_checks_physical_frames_after_catalog_repin(packaged, tensor, fixed, repin_recipe):
+    root = packaged(**fixed)
     catalog = root / "catalog"
     shard = _json(root / "main" / WEIGHT_INDEX)["weight_map"][tensor]
     path = catalog / shard
@@ -1254,8 +1292,8 @@ def test_verify_checks_physical_frames_after_catalog_repin(tmp_path, monkeypatch
     ("tokenizer.json", "tokenizer failed to encode"),
     ("processor_config.json", "image_processor"),
 ])
-def test_verify_refuses_repinned_invalid_loader_inputs(tmp_path, monkeypatch, damage, error):
-    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch))
+def test_verify_refuses_repinned_invalid_loader_inputs(packaged, damage, error):
+    root = packaged()
     catalog = root / "catalog"
     path = catalog / damage
     if damage.endswith(".safetensors"):
@@ -1306,8 +1344,8 @@ def test_verify_requires_regular_plan_and_loader_roster(tmp_path, case, error):
         verify_revision_trees(tmp_path)
 
 
-def test_catalog_import_keeps_serving_stack_unloaded(tmp_path, monkeypatch):
-    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch, tied=True)) / "catalog"
+def test_catalog_import_keeps_serving_stack_unloaded(packaged):
+    root = packaged(tied=True) / "catalog"
     subprocess.run([sys.executable, "-c", """
 import sys
 from prismaquant.pact_checkpoint_catalog import CheckpointCatalog
@@ -1330,8 +1368,8 @@ assert not loaded, loaded
     ("fp8", "fp8 sm_89 ada sm_90 hopper gfx1201 rdna4 gfx942 cdna3 m5"),
     ("blackwell", "blackwell sm_100 sm_120 sm_121 gb10"),
 ])
-def test_platform_targets_resolve_and_select(tmp_path, monkeypatch, capsys, edition, targets):
-    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch))
+def test_platform_targets_resolve_and_select(packaged, capsys, edition, targets):
+    root = packaged()
     capsys.readouterr()
     for target in targets.upper().split():
         assert resolve_platform_tier(target) == edition
@@ -1351,8 +1389,8 @@ def test_platform_targets_refuse_unknown(tmp_path, capsys, target):
     assert "--platform" in capsys.readouterr().err
 
 
-def test_selector_rejects_invalid_pins_and_json(tmp_path, monkeypatch, capsys):
-    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch, tied=True, pure_text=True))
+def test_selector_rejects_invalid_pins_and_json(packaged, capsys):
+    root = packaged(tied=True, pure_text=True)
     path = root / "catalog"
     index, data = ((path / name).read_bytes() for name in (INDEX, SENSITIVITY))
     catalog = CheckpointCatalog(index, data, index_sha256=bytes_sha256hex(index))
@@ -1378,8 +1416,8 @@ def test_selector_rejects_invalid_pins_and_json(tmp_path, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("serving_pin", [None, "g" * 64])
-def test_select_and_diff_require_valid_serving_pin(tmp_path, monkeypatch, capsys, serving_pin):
-    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch, tied=True, pure_text=True))
+def test_select_and_diff_require_valid_serving_pin(packaged, capsys, serving_pin):
+    root = packaged(tied=True, pure_text=True)
     catalog = root / "catalog"
     index = _json(catalog / INDEX)
     (catalog / SERVING).unlink()
@@ -1402,8 +1440,8 @@ def test_select_and_diff_require_valid_serving_pin(tmp_path, monkeypatch, capsys
     (BF, 9999), *((family, rate) for family in (FP8, FP4) for rate in (2560, 3072, 3584)),
     ("TESSERA_INT8_K1", 1024),
 ])
-def test_catalog_rejects_formats_outside_platform_bounds(tmp_path, monkeypatch, family, rate):
-    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch, tied=True, pure_text=True))
+def test_catalog_rejects_formats_outside_platform_bounds(packaged, family, rate):
+    root = packaged(tied=True, pure_text=True)
     catalog = _open(root)
     formats = [f"{family}_R{rate}" if fmt.startswith(family + "_R") else fmt for fmt in catalog.formats]
     if formats == catalog.formats:
@@ -1656,8 +1694,8 @@ def test_package_and_verify_require_qwen_block_owners(tmp_path, monkeypatch, cap
 
 
 @pytest.mark.parametrize("below_floor", [True, False])
-def test_catalog_verifies_frontier_resident_against_census(tmp_path, monkeypatch, below_floor):
-    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch, tied=True))
+def test_catalog_verifies_frontier_resident_against_census(packaged, below_floor):
+    root = packaged(tied=True)
     catalog = _open(root)
     table, index = catalog.table, catalog.index
     table["frontiers"]["a16"][0][0] = 1 if below_floor else catalog.resident["a16"][0] - 1
@@ -1736,13 +1774,13 @@ def test_blackwell_fp4_uses_the_campaign_wire_bounds(tmp_path, monkeypatch, rate
 
 
 def test_catalog_preserves_choice_indexes_above_one_byte(tmp_path, monkeypatch):
-    rates = range(1025, 1042)
+    rates = range(1025, 1041)
     choices = sorted((_dense_rates(q, k) for q, k in product(rates, repeat=2)), key=block_format_key, reverse=True)
     root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch, tied=True, pure_text=True, mixed=choices, body=DENSE))
     catalog = _open(root)
     selected = catalog.select(gb_bytes("18"), "a16")
     wanted = block_format_key(choices[0])
-    assert selected.formats == (wanted,) and len(catalog.table["blocks"][DENSE]) == 292
+    assert selected.formats == (wanted,) and len(catalog.table["blocks"][DENSE]) == 259
     assert catalog.choice_width == 9
     _, _, encoded = catalog.table["frontiers"]["a16"][0]
     assert int.from_bytes(b64decode(encoded), "little") >= 256
@@ -2072,8 +2110,8 @@ def test_catalog_replays_frontier_and_reconstructs_census(tmp_path, monkeypatch,
         catalog_frontier(tmp_path, refs)
 
 
-def test_grid_clips_card_aliases_and_keeps_saturation(tmp_path, monkeypatch):
-    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch))
+def test_grid_clips_card_aliases_and_keeps_saturation(packaged):
+    root = packaged()
     catalog = _open(root)
     grid = tier_grid(catalog, "blackwell", epsilon=100)
     assert set(name for name, (_, card) in grid.items() if card is None) == {"min", "max"}

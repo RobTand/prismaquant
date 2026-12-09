@@ -4304,6 +4304,9 @@ def test_stage1_layer_jobs(tmp_path, tmp_path_factory, campaign_checkout, put, w
                     path: (str(path), ro) for path, ro in expected.items()}
 
 
+_STAGE1_BLOBS = {}  # Tessera blobs by (format, unit, packed, shape, weight bytes); encoding is deterministic
+
+
 @pytest.fixture
 def stage1_bundle(tmp_path, monkeypatch, put):
     from functools import partial
@@ -4407,10 +4410,13 @@ def stage1_bundle(tmp_path, monkeypatch, put):
                 catalog[fmt] = {}
                 for k, (unit, w) in enumerate(weights.items()):
                     filename = f"wire-{j}/{k}-{fmt}"
-                    blob = encode_linear_planes(w.float(), grid=grid, q256=q256, name=unit, body=recipe.body,
-                        span=recipe.span, scale_plane=recipe.scale_plane, window_bits=recipe.window_bits,
-                        window_seed=recipe.window_seed, window_sigma=recipe.window_sigma,
-                        channel_sigma=recipe.channel_sigma)[0].blob
+                    key = fmt, unit, bool(packed), tuple(w.shape), w.float().numpy().tobytes()
+                    if key not in _STAGE1_BLOBS:
+                        _STAGE1_BLOBS[key] = encode_linear_planes(w.float(), grid=grid, q256=q256, name=unit,
+                            body=recipe.body, span=recipe.span, scale_plane=recipe.scale_plane,
+                            window_bits=recipe.window_bits, window_seed=recipe.window_seed,
+                            window_sigma=recipe.window_sigma, channel_sigma=recipe.channel_sigma)[0].blob
+                    blob = _STAGE1_BLOBS[key]
                     ref = write(tmp_path, filename, blob)
                     catalog[fmt][unit] = dict(file=Path(filename).name, blob_sha256=ref["sha256"],
                         source_wire_sha256=ref["sha256"], blob_bytes=ref["byte_count"], identity=dict(source=tensor_identity(w), recipe=dict(q256=q256, **recipe.to_config())))
