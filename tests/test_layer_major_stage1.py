@@ -181,7 +181,7 @@ def test_layer_major_keeps_one_decoder_layer_resident():
 
 
 def test_layer_major_refuses_state_carried_across_layers():
-    from prismaquant.layer_major import layer_calls
+    from prismaquant.layer_major import layer_call
 
     class Layer(torch.nn.Module):
         def forward(self, hidden, shared):
@@ -200,7 +200,7 @@ def test_layer_major_refuses_state_carried_across_layers():
                 hidden = layer(hidden, shared=shared)
 
     with pytest.raises(ValueError, match="state besides its hidden input"):
-        layer_calls(Model(), torch.tensor([1, 2]))
+        layer_call(Model(), torch.tensor([1, 2]), 1)
 
 
 @pytest.mark.parametrize("batch", [1, 2])
@@ -503,23 +503,39 @@ def test_one_cotangent_slot_per_sequence_and_the_propagating_pass_is_the_last():
     run(layer, True)
     with refusal:
         run(layer, False)
+    layer = next(layers)
+    torn = sweep.windows(layer, lambda s, observe: nullcontext(), propagate=True)
+    next(torn)
+    torn.close()  # a propagating pass that stops after one group leaves a plane that no layer can read
+    for reader in (layer, layer - 1):
+        with pytest.raises(RuntimeError, match="input cotangents of layer None"):
+            run(reader, False)
 
 
-def test_the_model_prelude_runs_once_per_group_and_not_once_per_layer():
-    """One prelude pass per group gives every layer its arguments; only the head's logits run the prelude again."""
-    from contextlib import nullcontext
+def test_a_written_group_is_free_when_its_write_ends():
+    """The write-behind record keeps the keys of a group, not its tensors: 1 GB of cotangents for each Qwen4 group."""
+    import gc
+    from threading import Event
+    from time import monotonic
+    from weakref import ref
+    from prismaquant.layer_major import _Overlap
 
-    model, fit = tiny("qwen3_moe")
-    preludes = []
-    model.model.embed_tokens.register_forward_hook(lambda *_: preludes.append(1))
-    sweep = LayerMajor(model, fit, 1, PROBES, SEED, lambda *_: {})
-    del preludes[:]
-    sweep.forward()
-    assert sweep.count == 3 and len(preludes) == len(sweep.groups) == 3
-    for layer in sweep.reverse():
-        for _ in sweep.windows(layer, lambda s, observe: nullcontext(), propagate=layer > 1):
-            pass
-    assert len(preludes) == 2 * len(sweep.groups)
+    written = Event()
+
+    class Plane(dict):
+        def __setitem__(self, key, tensor):
+            super().__setitem__(key, tensor.clone())
+            written.set()
+
+    io, plane, tensor = _Overlap(torch.device("cpu")), Plane(), torch.ones(4)
+    held = ref(tensor)
+    io.put(plane, {(0, 0): tensor})
+    del tensor
+    assert written.wait(60)
+    limit = monotonic() + 60  # the pool thread drops its work item just after the write returns
+    while held() is not None and monotonic() < limit:
+        gc.collect()
+    assert held() is None and torch.equal(io.get(plane, (0, 0)), torch.ones(4))
 
 
 def test_a_yielded_window_is_free_before_the_next_forward():

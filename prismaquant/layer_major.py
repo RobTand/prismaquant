@@ -46,27 +46,24 @@ def _run(model, ids, replace):
         return model(input_ids=ids if ids.dim() == 2 else ids.unsqueeze(0), use_cache=False)
 
 
-def layer_calls(model, ids, moved=False):
-    """Layer 0's hidden input and the other arguments that the model gives each layer, from one prelude pass.
-    Each layer returns its input, or with ``moved`` a value that differs from it in every element."""
-    import torch
-    last, inputs, calls = len(_layers(model)) - 1, [], []
+def layer_call(model, ids, layer):
+    """Layer 0's hidden input and the other arguments that the model gives ``layer``."""
+    found = []
 
     def record(i, *args, **kwargs):
         hidden, args, kwargs = _hidden(args, kwargs)
         if i == 0:
-            inputs.append(hidden)
-        calls.append(_arguments(args, kwargs))
-        if i == last:
-            raise _Stop
-        # A sign flip, or one for a zero, changes every element in any dtype; hidden + 1 can round back in BF16.
-        return torch.where(hidden == 0, torch.ones_like(hidden), -hidden) if moved else hidden
+            found.append(hidden)
+        if i < layer:
+            return hidden
+        found.append(_arguments(args, kwargs))
+        raise _Stop
 
     try:
         _run(model, ids, record)
     except _Stop:
-        return inputs[0], calls
-    raise RuntimeError("the model forward never called its last decoder layer")
+        return found
+    raise RuntimeError(f"the model forward never called decoder layer {layer}")
 
 
 def verify_boundary(model, ids):
@@ -77,6 +74,23 @@ def verify_boundary(model, ids):
     the model's prelude and not from a layer output (no skip or side state).
     """
     import torch
+    last = len(_layers(model)) - 1
+
+    def record(moved):
+        calls = []
+
+        def replace(i, *args, **kwargs):
+            hidden, args, kwargs = _hidden(args, kwargs)
+            calls.append(_arguments(args, kwargs))
+            if i == last:
+                raise _Stop
+            # A sign flip, or one for a zero, changes every element in any dtype; hidden + 1 can round back in BF16.
+            return torch.where(hidden == 0, torch.ones_like(hidden), -hidden) if moved else hidden
+        try:
+            _run(model, ids, replace)
+        except _Stop:
+            return calls
+        raise RuntimeError("the model forward never called its last decoder layer")
 
     def same(a, b):
         if isinstance(a, torch.Tensor) or isinstance(b, torch.Tensor):
@@ -85,7 +99,7 @@ def verify_boundary(model, ids):
             return type(a) is type(b) and len(a) == len(b) and all(map(same, a, b))
         return a == b
 
-    for (args, kwargs), (moved, moved_kw) in zip(layer_calls(model, ids)[1], layer_calls(model, ids, True)[1], strict=True):
+    for (args, kwargs), (moved, moved_kw) in zip(record(False), record(True), strict=True):
         if not (kwargs.keys() == moved_kw.keys() and same(args, moved) and all(same(kwargs[k], moved_kw[k]) for k in kwargs)):
             raise ValueError("a decoder layer receives a value that an earlier layer computes")
 
@@ -114,18 +128,16 @@ class _Overlap:
         self.device, self.writes, self.reads = device, {}, {}
 
     def put(self, plane, slots):
-        """Write one group's ``{key: tensor}`` behind this thread; only the plane's previous group is joined first."""
         from .io_engine import ENGINE
         self._settle(plane)
         for key in slots:
             self.reads.pop((id(plane), key), None)
-        self.writes[id(plane)] = slots.keys(), ENGINE.submit(lambda: [plane.__setitem__(*slot) for slot in slots.items()])
+        # The key set, not a view of ``slots``: a view would hold the group's tensors until the next write.
+        self.writes[id(plane)] = frozenset(slots), ENGINE.submit(lambda: [plane.__setitem__(*slot) for slot in slots.items()])
 
     def _settle(self, plane, key=None):
-        keys, write = self.writes.get(id(plane), ((), None))
-        if write and (key is None or key in keys):
-            del self.writes[id(plane)]
-            write.result()
+        if (key is None or key in self.writes.get(id(plane), ((),))[0]) and (last := self.writes.pop(id(plane), None)):
+            last[1].result()
 
     def ahead(self, plane, key):
         from .io_engine import ENGINE
@@ -172,11 +184,10 @@ class LayerMajor:
         self.count = len(self.layers)
         self.install, self.release = install or (lambda layer, ahead: None), release or (lambda _: None)
         verify_boundary(model, fit[0])
-        h0, _ = layer_calls(model, fit[0])
+        h0, _ = layer_call(model, fit[0], 0)
         rows = range(len(fit))
-        self.io, self.calls, self.holds = _Overlap(fit.device), {}, None
-        # The hot cotangent plane takes the fastest tier first. Each layer's last pass writes the cotangents of
-        # its input over those of its output, one group at a time, so one slot per sequence serves every layer.
+        self.io, self.holds = _Overlap(fit.device), None
+        # The hot cotangent plane takes the fastest tier first. One slot per sequence serves every layer (``windows``).
         self.grads = place("cotangent", (probes, *h0.shape), h0.dtype, [(0, s) for s in rows])
         # Layer 0 takes its input from the model's own embedding, which is cheaper than a plane.
         slots = sorted({self._slot(layer) for layer in range(1, self.count + 1)})
@@ -192,14 +203,6 @@ class LayerMajor:
         # Inputs below the first scored layer roll through two slots.
         return layer - self.first + 2 if layer >= self.first else layer % 2
 
-    def _call(self, i, layer):
-        """Group ``i``'s layer 0 input, for layer 0 only, and the model's other arguments for ``layer``. One prelude
-        pass per group serves every layer of both sweeps, so a layer must not write to its arguments."""
-        h0 = None
-        if layer == 0 or i not in self.calls:
-            h0, self.calls[i] = layer_calls(self.model, self.fit[self.groups[i].start:self.groups[i].stop])
-        return h0 if layer == 0 else None, self.calls[i][layer]
-
     def forward(self):
         """Run each layer once over every sequence. Keep inputs from the first scored layer on."""
         import torch
@@ -210,7 +213,7 @@ class LayerMajor:
             try:
                 with torch.no_grad():
                     for i, group in enumerate(self.groups):
-                        h0, (args, kwargs) = self._call(i, layer)
+                        h0, (args, kwargs) = layer_call(self.model, self.fit[group.start:group.stop], layer)
                         h = h0 if layer == 0 else self._gather(self.hidden, self._slot(layer), group)
                         if layer and i + 1 < len(self.groups):
                             for s in self.groups[i + 1]:
@@ -225,8 +228,8 @@ class LayerMajor:
 
     def _gather(self, plane, slot, group, dim=0):
         import torch
-        parts = [self.io.get(plane, (slot, s)) for s in group]
-        return parts[0] if len(parts) == 1 else torch.cat(parts, dim)
+        # Always a copy: a device slot is never the tensor that a pass reads while a later write replaces it.
+        return torch.cat([self.io.get(plane, (slot, s)) for s in group], dim)
 
     def reverse(self):
         """The output head, then each layer from the last down to the first scored one."""
@@ -244,8 +247,7 @@ class LayerMajor:
         """Yield one scoring window per sequence.
 
         ``taps(sequences, observe)`` observes the priced projections of ``layer`` for one group of sequences.
-        With ``propagate``, the pass also writes the cotangents of the layer input over those of its output:
-        it is the last pass over ``layer``.
+        With ``propagate``, the last pass over ``layer`` also writes its input cotangents over its output cotangents.
         """
         import torch
         head = layer == self.count
@@ -253,10 +255,10 @@ class LayerMajor:
         if not head and self.holds != layer + 1:
             raise RuntimeError(f"the cotangent plane holds the input cotangents of layer {self.holds}, not of layer {layer + 1}")
         if propagate:
-            self.holds = layer
+            self.holds = None  # until the pass completes, the plane holds a mix that no layer can read
         for i, group in enumerate(self.groups):
             ids = self.fit[group.start:group.stop]
-            h0, call = (None, None) if head else self._call(i, layer)
+            h0, call = (None, None) if head else layer_call(self.model, ids, layer)
             h = (h0 if layer == 0 else self._gather(self.hidden, self._slot(layer), group)).detach().requires_grad_(True)
             if not head:
                 incoming = self._gather(self.grads, 0, group, dim=1)
@@ -294,7 +296,6 @@ class LayerMajor:
             below = torch.stack(below)
             cotangents = {o: torch.stack([probe[o] for probe in pulled]) for o in outputs}
             if propagate:
-                # After the copies above: a pulled gradient can be the device slot that this write replaces.
                 self.io.put(self.grads, {(0, s): below[:, b:b + 1] for b, s in enumerate(group)})
             # Release this group's graph before scoring its windows.
             windows = self._split(captured, cotangents, len(group), tokens, expected)
@@ -304,6 +305,8 @@ class LayerMajor:
                 yield window
                 del window
             del windows
+        if propagate:
+            self.holds = layer
 
     def _split(self, captured, cotangents, batch, tokens, dense):
         """One window per sequence of the group.

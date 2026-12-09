@@ -26694,7 +26694,6 @@ installed, because the decode reads the live source weight.
 The model's own forward supplies every decoder layer argument, so each layer call is the call of the full model.
 A layer that receives state other than its hidden input refuses: two recorder passes, which differ only in what each
 layer returns, must give every other layer argument bitwise equal, so no argument comes from an earlier layer.
-One recorder pass per group of sequences gives the arguments of every layer, and both sweeps use them.
 The forward sweep runs each layer once over every fit sequence and keeps only the layer inputs from the first scored layer on.
 The reverse sweep starts at the output head. It builds each probe's logit cotangent in closed form from the original
 row seeds, bit for bit the autograd gradient of `fisher_probe_scalar`, and starts the backward at the logits.
