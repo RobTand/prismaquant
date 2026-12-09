@@ -42788,7 +42788,7 @@
     {
      "filename_glob": "tessera_routed_fused_e4m3*.so",
      "lane": {
-      "decoder": "native_routed_fused_window",
+      "decoder": "native_routed_window_classes",
       "requires": {
        "body": "window",
        "column_rates": [
@@ -42832,19 +42832,19 @@
      ],
      "when_unavailable": {
       "resident": {
-       "decoder": "native_window_moe_compact",
-       "status": "substituted"
+       "decoder": null,
+       "status": "refused"
       },
       "streamed": {
-       "decoder": "native_window_moe_compact",
-       "status": "substituted"
+       "decoder": null,
+       "status": "refused"
       }
      }
     },
     {
      "filename_glob": "tessera_routed_fused_mma_e4m3*.so",
      "lane": {
-      "decoder": "native_routed_fused_window_e4m3mma",
+      "decoder": "native_routed_window_classes_e4m3mma",
       "requires": {
        "body": "window",
        "column_rates": [
@@ -42888,19 +42888,19 @@
      ],
      "when_unavailable": {
       "resident": {
-       "decoder": "native_window_moe_compact",
-       "status": "substituted"
+       "decoder": null,
+       "status": "refused"
       },
       "streamed": {
-       "decoder": "native_window_moe_compact",
-       "status": "substituted"
+       "decoder": null,
+       "status": "refused"
       }
      }
     },
     {
      "filename_glob": "tessera_routed_fused_value*.so",
      "lane": {
-      "decoder": "native_routed_fused_window_bf16",
+      "decoder": "native_routed_window_classes_bf16",
       "requires": {
        "body": "window",
        "column_rates": [
@@ -42950,12 +42950,12 @@
      ],
      "when_unavailable": {
       "resident": {
-       "decoder": "native_window_moe_compact_bf16",
-       "status": "substituted"
+       "decoder": null,
+       "status": "refused"
       },
       "streamed": {
-       "decoder": "native_window_moe_compact_bf16",
-       "status": "substituted"
+       "decoder": null,
+       "status": "refused"
       }
      }
     },
@@ -43022,6 +43022,17 @@
        "decoder": "torch_window",
        "status": "substituted"
       }
+     }
+    }
+   ],
+   "native_libraries": [
+    {
+     "filename_glob": "memfd:tessera-wire-rs.so*",
+     "match": "basename_fnmatch",
+     "name": "tessera-wire-rs.so",
+     "when_unavailable": {
+      "decoder": "python_reference",
+      "status": "substituted"
      }
     }
    ],
@@ -46072,8 +46083,8 @@
   ]
  },
  "pin": {
-  "commit": "4313b26ba64b188c0c4d5dd30287507788f64b48",
-  "contract_sha256": "0b5170be878c81e9482c279d42193a3b866c883017756eec2a3d51ef98226d06",
+  "commit": "d4cc54645c7adee5cc89dcb1de49df25101d293f",
+  "contract_sha256": "04fa6ed23f6e547d4a34d38fbaaf08c3c5d39f96f004e89b93eea3e563c5090c",
   "live_gate": "admits",
   "native_extension_rows": [
    {
@@ -46097,12 +46108,12 @@
     "module_name_prefix": "tessera_routed_fused_e4m3",
     "when_unavailable": {
      "resident": {
-      "decoder": "native_window_moe_compact",
-      "status": "substituted"
+      "decoder": null,
+      "status": "refused"
      },
      "streamed": {
-      "decoder": "native_window_moe_compact",
-      "status": "substituted"
+      "decoder": null,
+      "status": "refused"
      }
     }
    },
@@ -46112,12 +46123,12 @@
     "module_name_prefix": "tessera_routed_fused_mma_e4m3",
     "when_unavailable": {
      "resident": {
-      "decoder": "native_window_moe_compact",
-      "status": "substituted"
+      "decoder": null,
+      "status": "refused"
      },
      "streamed": {
-      "decoder": "native_window_moe_compact",
-      "status": "substituted"
+      "decoder": null,
+      "status": "refused"
      }
     }
    },
@@ -46127,12 +46138,12 @@
     "module_name_prefix": "tessera_routed_fused_value",
     "when_unavailable": {
      "resident": {
-      "decoder": "native_window_moe_compact_bf16",
-      "status": "substituted"
+      "decoder": null,
+      "status": "refused"
      },
      "streamed": {
-      "decoder": "native_window_moe_compact_bf16",
-      "status": "substituted"
+      "decoder": null,
+      "status": "refused"
      }
     }
    },

@@ -18,7 +18,9 @@ FUSED_LANES = ("tessera_routed_fused_e4m3", "tessera_routed_fused_value",
 COMPACT_E4M3 = ("tessera.native_window_moe.NativeWindowMoE.__call__",
                 "native_window_moe_compact")
 FUSED_E4M3 = ("tessera.routed_fused.FusedRoutedWindowMoE.__call__",
-              "native_routed_fused_window")
+              "native_routed_window_classes")
+FUSED_E4M3_V44 = ("tessera.routed_fused.FusedRoutedWindowMoE.__call__",
+                  "native_routed_fused_window")
 FUSED_LANE = FUSED_LANES[0]
 ROUTED_RATES = [1, 2, 3, 4, 5, 6, 7, 8]
 ALL_RATES = [1, 2, 3, 4, 5, 6, 7, 8]
@@ -49,6 +51,7 @@ def _v44(payload):
         requires = _row(payload, name)["lane"]["requires"]
         requires.pop(FIELD)
         requires["column_rates"] = [4]
+    _row(payload, FUSED_LANE)["lane"]["decoder"] = FUSED_E4M3_V44[1]
     block = payload["lane_eligibility"]
     block["cells"] = [cell for cell in block["cells"] if cell["platform"] == "sm_121"
                       and not cell["runtime"].get("exact_image_only")]
@@ -126,7 +129,7 @@ def test_a_routed_unit_at_rate_7_is_refused_with_the_field_named(payload, monkey
     assert cell.structure == "routed_moe"
     admits, why = lane.cell_lane_admits(cell, E4M3_RATE, lanes)
     assert not admits
-    assert FIELD in why and "[7]" in why and "compact adapter" in why, why
+    assert FIELD in why and "[7]" in why and "no compact serving fallback" in why, why
 
 
 def test_the_same_rung_as_a_dense_unit_passes(payload, monkeypatch):
@@ -167,7 +170,7 @@ def test_a_v44_shaped_table_still_reads_and_decides_as_v44_did(payload):
     for claim in table.lanes:
         assert FIELD not in (claim.requires or {})
     cell = next(cell for cell in table.cells if cell.id == GATED_CARRIER)
-    for rung, want in ((1024, {COMPACT_E4M3, FUSED_E4M3}), (896, {COMPACT_E4M3})):
+    for rung, want in ((1024, {COMPACT_E4M3, FUSED_E4M3_V44}), (896, {COMPACT_E4M3})):
         admits, why, launches = lane.cell_rung_launches(cell, rung, table.lanes)
         assert admits, why
         assert set(launches) == want, (rung, launches)

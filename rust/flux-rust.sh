@@ -28,7 +28,7 @@ if [[ -n ${FLUX_JOB_ID:-} ]]; then
     export CARGO_BUILD_JOBS=$1 RUST_TEST_THREADS=$1
     shift
     export PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
-    export PYTHONPATH="$PWD:/mnt/shared/tessera-pins/4313b26ba64b188c0c4d5dd30287507788f64b48/src"
+    export PYTHONPATH="$PWD:/mnt/shared/tessera-pins/d4cc54645c7adee5cc89dcb1de49df25101d293f/src"
     echo "revision=$rev host=$(hostname) cores=$CARGO_BUILD_JOBS"
     git rev-parse HEAD
     if [[ $# == 0 ]]; then

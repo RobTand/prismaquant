@@ -54,13 +54,17 @@ TWO_TERM_FP8_QUANT_LANE = "tessera_two_term_fp8_quant"
 RDNA_LANES = ("tessera_rdna_regdirect_a4_", "tessera_rdna_regdirect_bf16_",
               "tessera_rdna_regdirect_e4m3_")
 #: Exact routed cells whose declared launches invoke a ``FUSED_LANES``
-#: extension decoder (IMG-G routed E4M3 and routed E2M1; contract v70 scoped
-#: IMG-N routed E4M3 exclusively to ``native_routed_window_classes_e4m3mma``).
+#: extension decoder (IMG-G routed E4M3, routed E2M1, and IMG-N routed BF16/E4M3
+#: under contract v85's ``native_routed_window_classes*`` lane decoders).
 FUSED_ROUTED_CELLS = frozenset({
     "tessera_e4m3_k1_routed_moe_sm121_decode_resident",
     "tessera_e4m3_k1_routed_moe_sm121_batch_resident",
     "tessera_e2m1_k2_routed_moe_sm121_decode_resident",
     "tessera_e2m1_k2_routed_moe_sm121_batch_resident",
+    "tessera_bf16_k1_routed_moe_sm121_decode_resident_runtime_1bd4e9052e00b217fe52b40a9b9a9e2445b6cdd504bef051d8410d3fbc72a96e",
+    "tessera_bf16_k1_routed_moe_sm121_batch_resident_runtime_1bd4e9052e00b217fe52b40a9b9a9e2445b6cdd504bef051d8410d3fbc72a96e",
+    "tessera_e4m3_k1_routed_moe_sm121_decode_resident_runtime_1bd4e9052e00b217fe52b40a9b9a9e2445b6cdd504bef051d8410d3fbc72a96e",
+    "tessera_e4m3_k1_routed_moe_sm121_batch_resident_runtime_1bd4e9052e00b217fe52b40a9b9a9e2445b6cdd504bef051d8410d3fbc72a96e",
 })
 COMPACT_E4M3 = ("tessera.native_window_moe.NativeWindowMoE.__call__",
                 "native_window_moe_compact")
@@ -450,8 +454,12 @@ def test_the_pinned_lane_gated_cells_check_the_producer_plan(table):
     assert {(cell.family, cell.structure, cell.activation_contract, cell.regime)
             for cell in gated if cell.runtime_exact_image_only} == {
         (family, "routed_moe", operator, regime)
-        for family, operator in ((E4M3, "e4m3_per_row_unfloored_t2"),
-                                 (CLAIMING_FAMILY, "e2m1_group16_ue4m3_static"))
+        for family, operator in (
+            ("TESSERA_BF16_K1", "bf16_unquantized"),
+            (E4M3, "e4m3_per_row_unfloored_t2"),
+            (E4M3, "fp8_per_token_dynamic"),
+            (CLAIMING_FAMILY, "e2m1_group16_ue4m3_static"),
+        )
         for regime in ("batch", "decode")
     }
     for cell in table.cells:
@@ -484,8 +492,8 @@ def test_routed_e4m3_launches_keep_their_per_rung_scope(payload):
                         {COMPACT_E4M3, FUSED_E4M3, FUSED_MMA_E4M3})
             assert set(launches) == expected, (cell_id, rung, launches)
     assert {claim.decoder for claim in table.lanes if claim.requires is not None} == {
-        "window_gemv", "native_routed_fused_window", "native_routed_fused_window_bf16",
-        "native_routed_fused_window_e4m3mma", "native_routed_fused_window_e2m1",
+        "window_gemv", "native_routed_window_classes", "native_routed_window_classes_bf16",
+        "native_routed_window_classes_e4m3mma", "native_routed_fused_window_e2m1",
         "native_routed_regdirect_e4m3_t2", "native_rdna_regdirect_routed_bf16",
         "native_rdna_regdirect_routed_e4m3", "native_rdna_regdirect_routed_e2m1"}
 
