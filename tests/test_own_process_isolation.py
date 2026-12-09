@@ -229,7 +229,7 @@ def test_a_hanging_test_fails_alone_under_the_declared_per_test_bound(tmp_path_f
         assert set(outcomes) == {"test_before", "test_hangs", "test_after"}, (state, output)
         assert outcomes["test_hangs"][0] == "failed" and f"Timeout (>{float(BOUND_S)}s)" in outcomes["test_hangs"][1], (state, output)
         assert outcomes["test_before"] == outcomes["test_after"] == ("passed", ""), (state, output)
-    assert {_pid(out, "before"), _pid(out, "hangs"), _pid(out, "after")} == {proc.pid}
+        assert {_pid(out, "before"), _pid(out, "hangs"), _pid(out, "after")} == {proc.pid}, (state, output)
 
 
 @pytest.mark.parametrize("variant", ["plugin-disabled", "autoload-off-unnamed"])
