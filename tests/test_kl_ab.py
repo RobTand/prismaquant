@@ -43,6 +43,7 @@ BASE_MANIFEST = {
     "quantization": "compressed-tensors",
     "package_versions": {"vllm": "0.21.0", "torch": "2.11.0"},
     "resident_extensions": ["prismaquant/kernels/nvfp4_fused.so"],
+    "residency_readable": True,
     "launch_flags": ["vllm", "serve", "<path>", "--enforce-eager"],
     # excluded from the fingerprint:
     "created": "2026-07-30T10:00:00",
@@ -503,12 +504,12 @@ def records():
             serve_session_id=tag * 64, image="vllm-node:latest", gpu_name="NVIDIA GB10",
             driver_version="595.42", enforce_eager=True, quantization="compressed-tensors",
             package_versions={"vllm": "0.21.0", "torch": "2.11.0"},
-            resident_extensions=["prismaquant/kernels/nvfp4_fused.so"],
+            resident_extensions=["prismaquant/kernels/nvfp4_fused.so"], residency_readable=True,
             launch_flags=["vllm", "serve", "<path>", "--enforce-eager"],
             created="2026-07-30T10:00:00", model="/dqruns/a/exported",
             launch_argv=["vllm", "serve", "/dqruns/a/exported", "--enforce-eager"],
             processes=[{"pid": 1, "cmdline": "vllm serve"}],
-            performance_stack_fingerprint="79e1b26347a1cd5425a12958dc4eef2461684d4c324a183646f84f2273883375",
+            performance_stack_fingerprint="46bdeda2cfd1c5a3e9a763dc1b8968b17532c3aaf2dcb5b83530caee89b95e27",
             serve_fingerprint=fingerprint,
         )
         contract = dict(
@@ -534,8 +535,8 @@ def records():
             ),
         )
 
-    return (arm("a", 0.02, "6dbe51ff10e6afffc309770f6b58b1dec8270f8e7bd860be5ce68ffa7a63bb0e"),
-            arm("b", 0.01, "7180f09346e0dc2e1732189765e92f953913038e85bc86e161567be933c3648c"))
+    return (arm("a", 0.02, "ca3791fe060791138bedc30e488a4aa39bf64d8ffbbce0c59cff71429ad3c6b3"),
+            arm("b", 0.01, "c13e0faed8cb7150a8ddc56ff32338b9d228351492c25d616ed925e742cea650"))
 
 
 @pytest.mark.parametrize("entrypoint", ["compare", "cli"])

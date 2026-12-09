@@ -32941,7 +32941,8 @@ evidence either way and should be quoted as a range.
   in that exact tree and unions residency across all readable address spaces.
 * **`tools/kl_ab.py A.json B.json` validates both, then compares only the performance stack.**
   It recomputes each manifest's `performance_stack_fingerprint` and `serve_fingerprint`, checks
-  any top-level copies, and refuses stale, missing, or manifest-less current attestations.
+  any top-level copies, and refuses stale, missing, or manifest-less current attestations, and
+  any arm whose `residency_readable` is not `true` (#6078), even when both arms match.
   Matching performance stacks permit a delta even though the validated per-run serve
   fingerprints differ. Different performance stacks exit 3 with **no delta quoted** and name
   only the differing performance-projection keys; `--allow-cross-fingerprint` downgrades the
