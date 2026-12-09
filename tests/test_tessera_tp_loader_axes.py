@@ -59,7 +59,10 @@ def _rungs(family, *, tp_degree, parallel_kind):
         rung
         for rung in tm.expand_tessera_menu(
             SHAPE, mode=tm.MENU_RESEARCH, families=families,
-            tp_degree=tp_degree, parallel_kind=parallel_kind)
+            tp_degree=tp_degree, parallel_kind=parallel_kind,
+            # The axis leg takes no rung (tessera_tp_axis_legal), so a coarse
+            # step still gives real rungs for every axis answer.
+            step_q256=32)
         if rung.family == family
     ]
 
