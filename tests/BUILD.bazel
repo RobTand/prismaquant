@@ -10362,6 +10362,21 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_test(
+    name = "test_modeling_source_paths_bzlmod",
+    path = "tests/test_modeling_source_paths_bzlmod.py",
+    library = ":test_modeling_source_paths_bzlmod_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_tessera_campaign_namespace_1986_lib",
     srcs = [
@@ -13707,6 +13722,18 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_modeling_source_paths_bzlmod_lib",
+    srcs = [
+        "test_modeling_source_paths_bzlmod.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/original_diagnostic_inputs",
+        "@pq_pip//pytest",
+    ],
 )
 
 pq_py_library(
