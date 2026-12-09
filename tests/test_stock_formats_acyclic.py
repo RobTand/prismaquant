@@ -7,6 +7,7 @@ from prismaquant import format_registry
 from prismaquant.runtime_shape_validators import flashinfer_mxfp8_problem_size_accepts
 from prismaquant.source_format_contracts import source_format_for_kind
 from tools.ci.gate_select import dependencies
+import ast
 
 
 def test_stock_format_libraries_are_independent():
@@ -49,3 +50,19 @@ def test_registry_rebinding_reaches_stock_functions(monkeypatch):
     assert format_registry.aliases_for("PRIVATE-ALIAS") == ("PrivateRow", "private-alias")
     monkeypatch.setattr(format_registry, "act_bits_quantize_input", lambda bits: False)
     assert not spec.act_quant_changes_input
+
+
+# Moved from test_streaming_autoscale_acyclic (PQ #6031).
+# Keep the streaming and autoscale libraries outside the core import cycle.
+def test_streaming_libraries_are_singletons():
+    root = Path(__file__).resolve().parents[1]
+    names = ("autoscale", "layer_streaming", "streaming_model", "moe_imatrix", "export_gguf_direct")
+    libraries = {}
+    for rule in ast.parse((root / "BUILD.bazel").read_text()).body:
+        match rule:
+            case ast.Expr(value=ast.Call(func=ast.Name(id="pq_py_library"), keywords=args)):
+                fields = {arg.arg: arg.value for arg in args}
+                libraries[ast.literal_eval(fields["name"])] = ast.literal_eval(fields["srcs"])
+    for name in names:
+        target = "prismaquant/" + name
+        assert libraries[target] == [target + ".py"]

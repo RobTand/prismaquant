@@ -5,6 +5,8 @@ from transformers import AutoModelForCausalLM, Qwen2Config, Qwen2ForCausalLM
 
 import prismaquant.streaming_model as streaming
 from prismaquant import streaming_skeleton
+from typing import get_type_hints
+from prismaquant import streaming_model
 
 
 @pytest.mark.parametrize('resolved_class', [False, True])
@@ -32,3 +34,13 @@ def test_streaming_skeleton_preserves_requested_or_default_backend(tmp_path, mon
         streaming._build_streaming_context(str(source), device=torch.device('cpu'),
             dtype=torch.bfloat16, offload_folder=str(tmp_path / 'offload'), layers_per_shard=1, **kwargs)
     assert observed.value.args[0] == expected
+
+
+# Moved from test_streaming_model_annotations (PQ #6031).
+# Private streaming helper annotations resolve in their declaring module.
+@pytest.mark.parametrize("name,parameter", [
+    ("_init_rotary_inplace", "base_model"),
+])
+def test_streaming_module_annotation_resolves(name, parameter):
+    hints = get_type_hints(getattr(streaming_model, name))
+    assert hints[parameter] is torch.nn.Module
