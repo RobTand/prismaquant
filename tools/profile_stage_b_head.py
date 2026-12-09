@@ -386,9 +386,9 @@ def scoped_walk_sweep(config, *, start, slice_units, workers_order, walk=None):
 
 
 def load_record(path, sha256):
-    import hashlib
+    from prismaquant.digests import bytes_sha256hex
     raw = Path(path).read_bytes()
-    if hashlib.sha256(raw).hexdigest() != sha256:
+    if bytes_sha256hex(raw) != sha256:
         raise SystemExit(f"record digest mismatch at {path}")
     return json.loads(raw)
 

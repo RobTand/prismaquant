@@ -49,7 +49,6 @@ from __future__ import annotations
 
 import argparse
 import ast
-import hashlib
 import json
 import os
 import re
@@ -69,6 +68,7 @@ PIN_SOURCE = ROOT / "prismaquant" / "tessera_runtime_contract.py"
 _source_tree = runpy.run_path(str(ROOT / "prismaquant" / "tessera_producer_tree.py"))
 MANIFEST = _source_tree["MANIFEST"]
 tree_digest = _source_tree["tree_digest"]
+bytes_sha256hex = _source_tree["_digests"]["bytes_sha256hex"]
 source_manifest_holds = _source_tree["source_manifest_holds"]
 _write_manifest = _source_tree["write_source_manifest"]
 _reject_symlinks = _source_tree["reject_symlinks"]
@@ -505,7 +505,7 @@ def expected_identity(source: Path,
         if not contract.is_file():
             raise SystemExit(f"{source}: built wheel carries no {CONTRACT_IN_TREE}")
         digest, count = tree_digest(wheel_pkg)
-        contract_sha = hashlib.sha256(contract.read_bytes()).hexdigest()
+        contract_sha = bytes_sha256hex(contract.read_bytes())
     return {
         "contract_sha256": contract_sha,
         "package_sha256": digest,
