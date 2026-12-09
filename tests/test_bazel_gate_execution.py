@@ -259,17 +259,17 @@ def test_full_partition_balances_measured_test_time_and_keeps_every_build_target
 
 
 def test_shards_split_test_time_by_pool_rate():
-    tests = [f'//tests:test_{index}' for index in range(7)]
+    tests = [f'//tests:test_{index}' for index in range(22)]
     durations = dict.fromkeys(tests, 10)
-    # One cloud and one self-hosted shard: cloud runs about 2.4 times faster, so it takes 5 of 7 equal tests.
+    # One cloud and one self-hosted shard: cloud runs about 10 times faster, so it takes 20 of 22 equal tests.
     shards = gate.partition_population(tests, tests=tests, shard_count=2, durations=durations, cloud=True)
-    assert [len(shard) for shard in shards] == [5, 2]
+    assert [len(shard) for shard in shards] == [20, 2]
     # Two tests would both finish first on cloud, but each shard keeps one test.
     shards = gate.partition_population(tests[:2], tests=tests[:2], shard_count=2, durations=durations, cloud=True)
     assert [len(shard) for shard in shards] == [1, 1]
     # Without the cloud pool every shard has one rate.
     shards = gate.partition_population(tests, tests=tests, shard_count=2, durations=durations)
-    assert [len(shard) for shard in shards] == [4, 3]
+    assert [len(shard) for shard in shards] == [11, 11]
 
 
 def test_cloud_shards_take_the_longest_tests_and_their_pool_rate_share():
