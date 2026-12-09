@@ -1393,6 +1393,14 @@ def _loo_rows():
     ]
 
 
+def test_kneedle_degenerate_curves_fall_back_to_the_lowest_kl():
+    assert _kneedle_convex_decreasing([{"bpp": 4.0, "kl": 0.2}, {"bpp": 5.0, "kl": 0.1}]) == 1
+    assert _kneedle_convex_decreasing([{"bpp": 5.0, "kl": kl} for kl in (0.3, 0.1, 0.2)]) == 1
+    assert _kneedle_convex_decreasing([{"bpp": bpp, "kl": 0.1} for bpp in (6.0, 4.0, 5.0)]) == 1
+    assert _kneedle_convex_decreasing(
+        [{"bpp": bpp, "kl": 0.1} for bpp in (6.0, 4.0, 5.0)], log_error=False) == 1
+
+
 def test_leave_one_out_rebuilds_envelope_from_all_rows():
     rows = _loo_rows()
     frontier = _frontier_from_rows(rows)
