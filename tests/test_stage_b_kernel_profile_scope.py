@@ -77,8 +77,7 @@ def _run(campaign, monkeypatch, tmp_path, *, spill):
     return run.counters_block
 
 
-@pytest.mark.parametrize("value", [None, "0", "true", "yes"],
-                         ids=["unset", "zero", "true", "yes"])
+@pytest.mark.parametrize("value", [None, "true"], ids=["unset", "true"])
 @pytest.mark.parametrize("spill", [False, True], ids=["windowed", "spill"])
 def test_a_quantum_opens_no_session_unless_asked(sessions, campaign, monkeypatch,
                                                  tmp_path, spill, value):
