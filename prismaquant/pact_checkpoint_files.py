@@ -85,6 +85,17 @@ def frame_price_identity(price):
     return {key: price[key] for key in ("roles_sha256", "operative_scales")}
 
 
+def role_wire(module, role):
+    """Return the checkpoint tensor that holds the frame of a role."""
+    return role["wire"] if "source_layout" in module else module["source_module"] + ".wire_bytes"
+
+
+def sidecar_frame_identity(module, digests):
+    """Bind a frame that no operator measures: its roles, its container bytes and the digest of each of its wires."""
+    return dict(frame_identity(module, None), container_bytes=module["container_bytes"],
+                wire_digests={key: digests.get(key) for key in sorted({role_wire(module, role) for role in module["roles"]})})
+
+
 def role_blob_evidence(module):
     """Return the role field that binds each blob of a module, and the function that reads its value from a blob.
 

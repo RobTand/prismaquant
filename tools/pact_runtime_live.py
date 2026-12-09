@@ -90,7 +90,8 @@ class LiveProbe:
         if self.mode and self.mode != "graph_whole" and not self.cut:
             if (layer is self.embedding and record["kind"] == "embedding_gather"
                     and record["state"] == "served" and record["reason"] is None):
-                return  # The censused embedding owner dispatches its gather. No block operator owns this record.
+                self.gathers += 1  # The censused embedding owner dispatches its gather. No block operator owns this record.
+                return
             name = self.prefixes.get(id(layer))
             if not name or record["state"] != "served" or record["reason"] is not None:
                 self.unmatched += 1
@@ -148,7 +149,7 @@ class LiveProbe:
         self.handles, self.records = {}, {}
         self.graph_events = []
         self.counts.clear()
-        self.unmatched = 0
+        self.unmatched = self.gathers = 0
         self.hidden = None
 
     def before(self, model, args):
@@ -185,15 +186,16 @@ class LiveProbe:
             expected = captured[:captured.index(self.stop_after)+1]
             require(list(self.handles) == expected, "cut prefix differs from the captured order")
         require(self.hidden is not None, "missing measured forward")
-        self.check_dispatches(expected)
+        self.check_dispatches(expected, gathers=int(self.embedding is not None))
         order = [k for k in self.handles if k in self.variable]
         timed = [k for k in order if self.handles[k] is not None]
         isolated = {k: self.handles[k][0].elapsed_time(self.handles[k][1]) for k in timed}
         joined = {r: self.handles[l][0].elapsed_time(self.handles[r][1]) for l,r in zip(timed, timed[1:])}
         return dict(rank=self.rank, whole=self.start.elapsed_time(self.end), order=order, elapsed=isolated, joined=joined, records=self.records)
 
-    def check_dispatches(self, expected):
-        require(set(self.handles) == set(expected) and self.unmatched == 0
+    def check_dispatches(self, expected, gathers=0):
+        # A measured forward gathers its input embedding one time. The head projection gathers nothing.
+        require(set(self.handles) == set(expected) and self.unmatched == 0 and self.gathers == gathers
                 and self.counts == Counter(dict.fromkeys(expected, 1)),
                 "native dispatch census differs from the measured call")
 

@@ -16821,6 +16821,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/digests",
         ":prismaquant/pact_campaign_io",
+        ":prismaquant/pact_checkpoint_files",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
     ],

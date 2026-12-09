@@ -111,16 +111,17 @@ def score_window(probe, tokens, destination, teacher):
                 token=int(head.argmax()), logp=float(head.max()), vocab_size=mapped.shape[1])
 
 
-def audit_wires(checkpoint, modules):
+def audit_wires(checkpoint, modules, *, complete=True):
+    """Return the digest of each exported frame. An incomplete audit reads only the frames of the given modules."""
     from safetensors import safe_open
     from tessera.fused_frame import parse_fused
-    from .pact_checkpoint_files import role_blob_evidence
+    from .pact_checkpoint_files import role_blob_evidence, role_wire
 
     expected, readers = defaultdict(list), {}
     for info in modules.values():
         field, read = role_blob_evidence(info)
         for role in info["roles"]:
-            key = role["wire"] if "source_layout" in info else info["source_module"] + ".wire_bytes"
+            key = role_wire(info, role)
             expected[key].append((role["role"],role["rows"],role[field]))
             readers[key] = read
     digests, size = {}, 0
@@ -128,7 +129,7 @@ def audit_wires(checkpoint, modules):
         with safe_open(shard, framework="pt",device="cpu") as f:
             for key in f.keys():
                 if key not in expected:
-                    require(not key.endswith((".wire",".wire_bytes")), f"undeclared exported wire {key}")
+                    require(not complete or not key.endswith((".wire",".wire_bytes")), f"undeclared exported wire {key}")
                     continue
                 data = f.get_tensor(key).numpy().tobytes()
                 require(key not in digests and [(v.name,v.rows,readers[key](v.blob)) for v in parse_fused(data)] == expected[key],
@@ -348,7 +349,8 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         require((next(iter(source.values())) if len(source) == 1 else codec.sha256(source)) == scope.checkpoint_sha256,
                 "teacher differs from Stage 2 source")
     else:
-        from .pact_campaign_prices import frame_identity, priced_frame_identities
+        from .pact_campaign_plan import dispatched_modules, sidecar_formats
+        from .pact_campaign_prices import frame_identity, priced_frame_identities, require_sidecar_frames
 
         files = read_pin(base, spec["source_files"])
         require((next(iter(files.values())) if len(files)==1 else codec.sha256(files)) == scope.checkpoint_sha256,
@@ -376,13 +378,16 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         require_plan_serving_image(plan, image, contract=contract)
         dispatch_scope, launches = priced_workload(scope, priced, modules, labels, table, image, head_name)
         frames = priced_frame_identities(priced, modules)
-        for name, info in modules.items():
+        dispatched = dispatched_modules(plan, modules)
+        for name, info in dispatched.items():
             require(frames[name] == frame_identity(info, scales.get(name),
                     modeled="reference_operators" in priced["frames"][f"{info['format']}/{name}"]),
                     f"served roles or activation scales differ from priced wires at {name}")
-        from .pact_campaign_plan import dispatched_modules
+        if sidecars := {name: modules[name] for name in sidecar_formats(plan)}:
+            # No measured forward dispatches a sidecar through an operator. Compare its bytes before the workload.
+            require_sidecar_frames(priced, sidecars, audit_wires(Path(spec["checkpoint"]), sidecars, complete=False))
         coverage, platforms = run_workload(phases, protocol["gate_phases"], ids, dispatch_scope,
-                                           dispatched_modules(plan, modules), labels, launches, forward, head=head_name)
+                                           dispatched, labels, launches, forward, head=head_name)
         native = sum(len(ops) for phase in coverage.values() for ops in phase["ranks"])
         head_dispatches = []
     graph_replay_ms = None

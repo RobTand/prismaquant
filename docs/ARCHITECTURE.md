@@ -26290,9 +26290,25 @@ Stage 2 and Stage 4 treat the embedding and the MTP modules as sidecars
 operator, launch record, isolated time or B2 price: the embedding dispatches
 its own gather, and a serve without a draft model does not build the MTP
 modules. The live probe accepts a served `embedding_gather` record only from
-the censused embedding owner. `prices.json` binds each sidecar frame by its
-role digest and container bytes in `frames` and `rank_wire_bytes`; the served
-arm and the selection compare each sidecar frame with that identity. The
+the censused embedding owner, and each measured forward must have one such
+record: no record and two records are refused, and so is a record during the
+head projection. The Stage 2 census records the SHA-256 of each sidecar wire
+(`wire_digests`), because the exporter encodes the embedding frame and its
+role has a size and no content digest. `prices.json` binds each sidecar frame
+by its role digest, container bytes and wire digests in `frames`
+(`sidecar_frame_identity` in `pact_checkpoint_files.py`) and by its rank bytes
+in `rank_wire_bytes`. The served arm compares the bytes of the mounted
+checkpoint with that row before its workload, and the selection compares the
+recorded `artifact.wire_digests` and `container_bytes` with it
+(`require_sidecar_frames`). At TP>1 each rank reads the whole embedding frame
+and gathers the rows of `tessera.vocab_geometry.embedding_partition`, so the
+rank-frame record of the embedding has the parent digest and the local row
+count; the plan keeps the rank shape of each MTP unit in `rank_shapes`. The
+manifest prices the embedding for one rank that holds the whole vocabulary
+(`resident_bytes_resident_mode`) and for each rank of the TP size of its
+export (`totals.per_rank.tp_size`, which is 1 or the plan degree). The prices
+compare each count on that basis, and the live gather storage of each rank
+with the plan. The
 uniform endpoints, the schedule `fixed_wire`, the frontier points and the
 served `artifact.wire_bytes` use one wire basis: the block frames and the
 pinned `fixed_wire_manifest` frames (`payload_accounting` in

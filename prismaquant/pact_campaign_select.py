@@ -189,8 +189,8 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
                     f"{name}: receipt differs from the served arm")
         if not historical:
             from .pact_campaign_gold import dispatch_labels, kl_head_module, workload_evidence, priced_workload, workload_phases
-            from .pact_campaign_plan import deployed, dispatched_modules
-            from .pact_campaign_prices import priced_frame_identities
+            from .pact_campaign_plan import deployed, dispatched_modules, sidecar_formats
+            from .pact_campaign_prices import priced_frame_identities, require_sidecar_frames
             require(served.get("workload_dispatch_sha256"), f"{name}: missing served workload coverage")
             require(evidence["protocol"]["sha256"] == scope.protocol_sha256
                     and evidence["gate_ids"]["sha256"] == gate, f"{name}: workload inputs differ from scope")
@@ -201,6 +201,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             modules, measured = deployed(plan, read_pin(price_root, inputs["topology"]), manifest)
             require(all(info.get("container_bytes") == artifact["container_bytes"].get(m) for m, info in modules.items()
                         if "container_bytes" in info) and codec.sha256(measured) == artifact["assignment_sha256"], f"{name}: workload manifest differs")
+            require_sidecar_frames(priced, {m: modules[m] for m in sidecar_formats(plan)}, artifact["wire_digests"])
             dispatched = dispatched_modules(plan, modules)
             labels = dispatch_labels({m: info["format"] for m, info in dispatched.items()}, scope.tensor_parallel)
             phases = tuple(scope.phases)

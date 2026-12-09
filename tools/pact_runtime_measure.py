@@ -537,6 +537,11 @@ def _measure_arm(stage, spec, base, output):
         if bank_sha256 is not None:
             _verify_loaded_bank_records(bank_sha256, expected_bank_so, extensions)
         wire = {m:info["container_bytes"] for m,info in modules.items()}
+        sidecars = {m: info for m, info in modules.items() if m not in dispatched}
+        if sidecars:
+            from prismaquant.pact_campaign_gold import audit_wires
+            # No operator measures a sidecar. Stage 4 and the selection compare its served bytes with these digests.
+            sidecars = dict(wire_digests=audit_wires(checkpoint, sidecars, complete=False))
         rank_files = []
         for r in ranks:
             operators = {}
@@ -550,7 +555,8 @@ def _measure_arm(stage, spec, base, output):
                     launches={ph:[rr[m]["symbol"],rr[m]["decoder"]] for ph,rr in records[r].items()})
             census = dict(**inventories[r], native_extensions=extensions[r], measurement=measurement, operators=operators, arm=spec["arm"], checkpoint_manifest_sha256=manifest_ref["sha256"],
                 isolated_stream_prime_cycles=spec["isolated_stream_prime_cycles"], placement=spec["placement"],
-                wire_container_bytes=wire, operative_scales=scales, isolated=times[r], launch_records=records[r], runtime=runtime)
+                wire_container_bytes=wire, operative_scales=scales, isolated=times[r], launch_records=records[r], runtime=runtime,
+                **sidecars)
             if plan.get("mixed_specs") or spec.get("mixed_specs"):
                 census["price_checks"] = capture_price_checks(contract, census, modules, plan, spec["image"])
             if degree > 1:

@@ -12,10 +12,11 @@ from .pact_campaign_io import (
 )
 from .pact_campaign_mixed import campaign_mixed_specs, check_anchor_roles, wire_cells, modeled_frame, modeled_roles_digest, frame_key, require_producer_catalog
 from .pact_platform_tiers import allowed_formats_for_tier
-from .pact_checkpoint_files import frame_identity, frame_price_identity
+from .pact_checkpoint_files import frame_identity, frame_price_identity, sidecar_frame_identity
 from .pact_v2_block import BlockOption
 from .pact_campaign_plan import (
-    assignment_tag, deployed, format_entry, is_output_head, local_geometry, require_launch_geometry, sidecar_formats,
+    _embedding_resident_bytes, assignment_tag, deployed, format_entry, is_output_head, local_geometry,
+    require_launch_geometry, sidecar_formats,
 )
 from .pact_v2_schedule_builder import BlockTopology, EdgeTopology, ModelTopology, build_physical_schedule
 
@@ -30,6 +31,13 @@ def priced_frame_identities(priced, modules):
                     f"served modeled frame differs at {name}")
         identities[name] = frame_price_identity(frame)
     return identities
+
+
+def require_sidecar_frames(priced, sidecars, digests):
+    """Refuse a served sidecar frame whose roles, container bytes or wire content differ from its Stage 2 price."""
+    for name, info in sidecars.items():
+        require(priced["frames"][f"{info['format']}/{name}"] == sidecar_frame_identity(info, digests),
+                f"served sidecar frame differs from priced wires at {name}")
 
 
 def bind_static_costs(info, units, costs, scale_ref, scales, *, assignment=None):
@@ -313,17 +321,21 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             # No operator measures a sidecar. Bind the identity and the bytes of its frame to each later arm.
             info = modules[module]
             label, frame = f"{info['format']}/{module}", info["container_bytes"]
-            proof = dict(frame_identity(info, None), container_bytes=frame)
+            proof = sidecar_frame_identity(info, census.get("wire_digests", {}))
             local = frame if degree == 1 else census["rank_wire_bytes"][module]
-            require(frame > 0 and census["wire_container_bytes"][module] == frame and proofs.setdefault(label, proof) == proof
+            require(frame > 0 and census["wire_container_bytes"][module] == frame and all(proof["wire_digests"].values())
+                    and proofs.setdefault(label, proof) == proof
                     and local > 0 and rank_wire[label].setdefault(rank, local) == local,
                     f"sidecar frame differs for {arm}/{module}")
             extra_wire += frame
         if not historical and (emb := inputs.get("embedding")):
             emb_info = modules[emb["owner"]]
             expected_ranks = emb["resident_bytes_by_rank"]
-            require(emb_info.get("resident_bytes_by_rank") == expected_ranks
-                    and emb_info.get("resident_bytes_resident_mode") == expected_ranks[0],
+            # The manifest prices one rank that holds the whole vocabulary, and each rank of the TP size of its export.
+            whole, = _embedding_resident_bytes(emb["entry"]["grid"], emb["entry"]["q256"], *emb["shape"], 1)
+            fitted = manifest["totals"].get("per_rank", {}).get("tp_size")
+            require(emb_info.get("resident_bytes_resident_mode") == whole and fitted in (1, degree)
+                    and emb_info.get("resident_bytes_by_rank") == (expected_ranks if fitted == degree else [whole]),
                     f"embedding resident bytes differ from plan for {arm}")
             emb_modules = {emb["runtime_module"], emb["runtime_module"] + ".gather"}
             stock_op = "stock" if not rank else f"rank{rank}/stock"
