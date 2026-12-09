@@ -1296,7 +1296,7 @@ def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
 
 @pytest.mark.parametrize("change", ["none", "rank", "arm", "overlap", "coordinates", "crossed", "wire",
                                     "span_overlap", "span_touch", "span_missing", "valid_capture", "foreign_capture",
-                                    "singleton", "singleton_omitted", "singleton_wrong", "pricing", "stamped",
+                                    "singleton", "singleton_omitted", "singleton_wrong", "pricing", "stamped", "upgraded",
                                     "singleton_sidecars", "singleton_sidecars_producer", "singleton_sidecars_fit1",
                                     "singleton_sidecars_unfitted",
                                     "stamped_missing", "stamped_source", "stamped_commit", "stamped_contract",
@@ -1322,7 +1322,13 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
     launch_test = bool(batch)
     # #6077: an input embedding and one MTP module at TP2, beside a pinned frame that has fixed_wire > 0.
     sidecars = change.startswith("singleton_sidecars")
-    stamped = change.startswith("stamped") or case == "unplanned" or sliced or static or sidecars
+    stamped = change.startswith("stamped") or change == "upgraded" or case == "unplanned" or sliced or static or sidecars
+    code = QWEN4_CODE
+    if change == "upgraded":  # #6184: the plan pins one image; the two ranks and the prices use its audited upgrade
+        code, upgraded = QWEN4_UPGRADE_CODE, tmp_path / "upgraded.json"
+        upgraded.write_bytes(codec.encoded(upgraded_contract()))
+        pin_contract(monkeypatch, upgraded.read_bytes())
+        monkeypatch.setattr("prismaquant.tessera_contract_resource.contract_resource_path", lambda: upgraded)
     batch, width = (int(batch), 16) if launch_test else (1, 1)
     family, route, activation, launch = (
         (FP8, "TESSERA_FP8", "fp8_per_token_dynamic", ["tessera::window_gemm_dense", "native_window_gemm"])
@@ -1336,6 +1342,7 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
         family, route, activation = FP4, "TESSERA_NVFP4", "e2m1_group16_ue4m3_static"
         launch = ["tessera.routed_fused_e2m1.dense_forward_quantized", "native_fused_window_dense_e2m1"]
     image = QWEN3_IMAGE if unplanned_fault or rank_geometry else QWEN4_IMAGE if stamped else GLM_IMAGE
+    image = QWEN4_UPGRADE if change == "upgraded" else image
     rung = 896 if static else 1024
     fmt = f"{family}_R{rung}" + ("@" + activation if sliced else "")
     sampled_head = launch_test and image == GLM_IMAGE
@@ -1353,7 +1360,7 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
         fixed_wire_manifest=fixed, fixed_wire={"singleton": 81, "singleton_omitted": None}.get(change, 81 if sidecars else 0)))
     routed = change.endswith("_capture")
     stacks = {"experts": {"layer": 0, "experts": 2}} if routed else {}
-    plan_image = {"foreign_plan_image": QWEN4_IMAGE, "explicit_plan_image": QWEN4_IMAGE,
+    plan_image = {"foreign_plan_image": QWEN4_IMAGE, "explicit_plan_image": QWEN4_IMAGE, "upgraded": QWEN4_IMAGE,
                   "matching_plan_image": GLM_IMAGE}.get(change)
     rank_shapes = {unit: [1024, 1024] for unit in source_keys}
     if sliced:
@@ -1383,7 +1390,7 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
         rank_shapes[MTP] = [16, 256]
     if change != "absent_architecture":
         plan_doc["architectures"] = [{QWEN3_IMAGE: "Qwen3ForCausalLM",
-            GLM_IMAGE: "Glm5NextForConditionalGeneration", QWEN4_IMAGE: QWEN4_ARCH}[
+            GLM_IMAGE: "Glm5NextForConditionalGeneration", QWEN4_IMAGE: QWEN4_ARCH, QWEN4_UPGRADE: QWEN4_ARCH}[
                 QWEN4_IMAGE if change == "foreign_architecture" else image]]
     if change == "mixed_architecture":
         plan_doc["architectures"].insert(0, QWEN4_ARCH)
@@ -1509,7 +1516,7 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
                                           for n in order}
         if stamped:
             runtime = census["runtime"]
-            runtime.update(QWEN4_CODE)
+            runtime.update(code)
             if change == "stamped_missing":
                 del runtime["serving_source_sha256"]
             elif field := {"stamped_source": "serving_source_sha256", "stamped_commit": "tessera_commit",
@@ -1585,7 +1592,7 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
         assert [row["price"]["admitted_ticks"] for row in receipt["checkpoint_rows"]] == [250_000]
     assert sorted((b["rank"],b["byte_count"]) for b in receipt["resident_inventory"]) == sorted([
         (0,8),(0,100),(0,121),(1,8),(1,101),(1,122), *(enumerate(emb_resident) if sidecars else ())])
-    if launch_test or fixed or change in ("pricing", "stamped"):
+    if launch_test or fixed or change in ("pricing", "stamped", "upgraded"):
         catalog_units = {n:dict(blob_sha256="a"*64, source_wire_sha256="b"*64) for n in order}
         b2_units = {n:{fmt:dict(b2=i, shape=[1024,1024], wire_sha256="b"*64)} for i,n in enumerate(variable)}
         if sliced:
@@ -1636,7 +1643,8 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
             return
         priced = campaign_json((tmp_path/"prices/prices.json").read_bytes())
         if stamped:
-            assert {key: receipt["scope"][key] for key in QWEN4_CODE} == QWEN4_CODE
+            assert {key: receipt["scope"][key] for key in code} == code
+            assert (receipt["scope"]["runtime_image_digest"], priced["inputs"]["image"]) == (image.split("@")[1], image)
             assert priced["scope_digest"] == ComminglingScope.parse(receipt["scope"]).digest()
         if launch_test:
             assert (tmp_path/"prices/schedule.json").is_file()

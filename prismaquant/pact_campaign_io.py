@@ -546,6 +546,11 @@ def plan_serving_image(plan):
     return ((plan.get("environment") or {}).get("serving") or {}).get("image")
 
 
+def require_export_image(binding, plan, image):
+    """An export serves on the image of its export-arm. One that records no image is older than #6184 and used the plan image."""
+    require(binding.get("image", plan_serving_image(plan)) in (None, image), "export-arm used a different serving image")
+
+
 def at_plan_serving_image(plan, environment):
     """A job's environment pins with the serving image that the plan names. The artifacts of earlier stages record it."""
     pinned = plan_serving_image(plan)

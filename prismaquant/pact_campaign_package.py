@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 
 from . import io_rs
 from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, file_sha256hex
-from .pact_campaign_io import campaign_label, catalog_record, loader_inventory, pin, pinned_bytes, read_pin, role_digest, wire_roles, write
+from .pact_campaign_io import campaign_label, catalog_record, loader_inventory, pin, pinned_bytes, read_pin, require_export_image, role_digest, wire_roles, write
 from .pact_campaign_report import (
     _campaign_prices, _catalog_curves, _catalog_source, _edition_prices as _edition_prices, _measured_embedding_resident_bytes,
     _optional_residency, _resident_backings,
@@ -155,6 +155,7 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
         binding = read_pin(base, arm["binding"])
         require(binding["plan_inputs_sha256"] == inputs["plan_inputs"]["sha256"]
                 and binding["source_files_sha256"] == catalog["source_files"]["sha256"], "export source differs from wire catalog")
+        require_export_image(binding, plan, inputs.get("image"))  # the package holds exports for the image of the prices
         doc = read_pin(checkpoint, dict(path=MANIFEST, sha256=binding["manifest_sha256"]))
         current = read_pin(checkpoint, dict(path=CONFIG, sha256=binding["config_sha256"]))
         quant = current.pop("quantization_config")

@@ -17,7 +17,7 @@ from prismaquant.campaign_container_spec import (
     TESSERA_LOAD_BUILT_TARGET,
     verify_built_extensions_bank,
 )
-from prismaquant.pact_campaign_io import captured_trace, pinned_campaign_contract, plan_serving_image, readonly_files, require_plan_serving_image
+from prismaquant.pact_campaign_io import captured_trace, pinned_campaign_contract, readonly_files, require_export_image, require_plan_serving_image
 from prismaquant.pact_campaign_io import require_spark_host, runtime_result, serve_runtime_request, serving_cell_code
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
 from prismaquant.pact_campaign_io import measured_environment, campaign_label, pin, read_pin, require, source_model_config, write
@@ -371,9 +371,7 @@ def _measure_arm(stage, spec, base, output):
         require(binding["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
                 and binding["source_files_sha256"] == spec["source_files"]["sha256"]
                 and binding["manifest_sha256"] == spec["manifest_sha256"], "different body export binding")
-        # An export that records no image is older than #6184, so it used the plan's serving image.
-        require(binding.get("image", plan_serving_image(plan)) in (None, spec["image"]),
-                "export-arm used a different serving image")
+        require_export_image(binding, plan, spec["image"])
         manifest_path = checkpoint / "tessera_serving_manifest.json"
         readonly_files([manifest_path])
         snapshot.watch(manifest_path)

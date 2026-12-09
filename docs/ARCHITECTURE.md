@@ -26015,6 +26015,7 @@ only when `require_plan_serving_image` audits it against the pinned contract:
 `wire-shard`, `wire-mtp`, Stage 1 and each capture stage keep the exact comparison with the plan.
 A campaign uses one serving image for its later stages. `export_binding.json` records the image of `export-arm`,
 and Stage 2 and Stage 4 refuse an export for a different image. An export that records no image used the plan image.
+`package` refuses an export for an image that is not the image of the prices.
 `join-stage2` refuses arms with different runtime records. Stage 4 uses the image of the prices, and selection reads it from them.
 The MTP wires record the plan image, and `export-arm` accepts them when its environment is different only in the serving image.
 
