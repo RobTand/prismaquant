@@ -367,36 +367,44 @@ def _routed_total_cached(family, contract, library, degree, hidden, intermediate
     return total
 
 
+def _dense_native_library(native, op):
+    from tessera.metadata import TESSERA_BF16, TESSERA_FP8
+    if native == TESSERA_BF16:
+        return "value"
+    if native != TESSERA_FP8:
+        return None
+    launches = getattr(op, "launches", None) or {}
+    decoders = {pair[1] for pair in launches.values() if isinstance(pair, (tuple, list)) and len(pair) == 2}
+    if any(dec.startswith("native_fused_window_dense_e4m3mma") for dec in decoders):
+        return "e4m3mma"
+    if any(dec == "native_fused_window_dense" or dec.startswith("native_fused_window_dense_e4m3") for dec in decoders):
+        return "e4m3"
+    return "e4m3mma"
+
+
 def _dense_window_bytes(op, rungs):
-    from tessera.metadata import ACTIVATION_OPERATORS, NVFP4_T2, TESSERA_NVFP4
-    from tessera.resident_pricing import routed_fused_table_bytes
+    from tessera.metadata import ACTIVATION_OPERATORS, TESSERA_NVFP4
     from tessera.serving_plan import family_for
     from tessera.window_geometry import TILE_ROWS
-    from tessera.window_layout import WINDOW_GEMM_RATE_MAX, require_window_rates
 
     spec = get_tessera_family(op.family)
     native = family_for(spec.payload_grid())
     parts = _producer_parts()
     roles = [_projection_layout(op.family, op.structure, rows, op.columns, q)
              for rows, q in zip(op.role_rows, rungs, strict=True)]
-    if native != TESSERA_NVFP4:
-        return parts.dense_resident_bytes_resident_mode(native, sum(op.role_rows), op.columns,
-            native_roles=[dict(role, tile_rows=TILE_ROWS) for role in roles], activation_contract=op.activation_contract)
-
-    # Dense A4 retains the packed words, LUT16 plane and codebook, column states,
-    # two fp32 scalars, run pair and descriptors. Only the module owns an input scale.
-    group = ACTIVATION_OPERATORS[op.activation_contract]["group_size"]
-    total = parts.static_input_scale_bytes(native, op.activation_contract)
-    for role in roles:
-        rows, cols, rates, bits = role["rows"], role["cols"], role["rates"], role["window_bits"]
-        require_window_rates(rates, rate_max=WINDOW_GEMM_RATE_MAX)
-        coverage.require(rows % (spec.arity * group) == 0, "invalid native E2M1 dense rows")
-        tile_count = -(-(rows // spec.arity) // TILE_ROWS)
-        total += tile_count * TILE_ROWS * sum(rates) // 8 + routed_fused_table_bytes(bits, element_bytes=1)
-        total += rows * cols // (group * 2) + group + cols * 4 + 8
-        # Dynamic A4's launch owns just the descriptors and run pair, without a routed ratio.
-        total += parts.routed_fused_unit_bytes(bits, cols, family=native, activation_contract=NVFP4_T2)
-    return total
+    if native == TESSERA_NVFP4:
+        group = ACTIVATION_OPERATORS[op.activation_contract]["group_size"]
+        return parts.dense_resident_bytes_resident_mode(
+            native, sum(op.role_rows), op.columns,
+            native_roles=[dict(role, tile_rows=TILE_ROWS, arity=spec.arity, half=group) for role in roles],
+            activation_contract=op.activation_contract,
+        )
+    return parts.dense_resident_bytes_resident_mode(
+        native, sum(op.role_rows), op.columns,
+        native_roles=[dict(role, tile_rows=TILE_ROWS) for role in roles],
+        activation_contract=op.activation_contract,
+        native_library=_dense_native_library(native, op),
+    )
 
 
 def _formula(census, rungs):

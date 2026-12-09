@@ -686,8 +686,9 @@ def test_fallback_planner_maps_measured_file_times_into_six_balanced_shards(
     assert len(row['shards']) == 6
     assert sorted(label for shard in row['shards'] for label in shard) == sorted(tests)
     if timed:
+        # The two cloud shards run at the faster pool rate, so they take the six long tests.
         assert [sum(files[label[2:].replace(':', '/') + '.py'] for label in shard)
-                for shard in row['shards']] == [41] * 6
+                for shard in row['shards']] == [113, 112, 6, 5, 5, 5]
     else:
         assert [len(shard) for shard in row['shards']] == [2] * 6
 

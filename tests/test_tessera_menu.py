@@ -763,9 +763,9 @@ def test_the_answer_excludes_every_field_a_gate_does_not_read(dev_pin):
     # must show up as a diff of this literal rather than as a silent change of
     # what the fp4 lane is allowed to price.
     assert set(answer) == {"schema", "lane_schema", "quant_method",
-                           "native_extensions", "fused_module",
-                           "families", "cells", "required_regimes",
-                           "activation_quantizers"}
+                           "native_extensions", "native_libraries",
+                           "fused_module", "families", "cells",
+                           "required_regimes", "activation_quantizers"}
     flat = repr(answer)
     # ``native_extensions`` is answer because the §7.4 fingerprint gate reads
     # it; the two fields of it that name files in the RUNTIME's own tree move
