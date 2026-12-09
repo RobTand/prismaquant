@@ -1083,6 +1083,7 @@ def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
     assert mounts[str(src/"config.json")] == (str(src/"config.json"), True)
     assert mounts[str(shared)] == (str(shared), True)
     assert mounts["/run/prismaquant/flux-hostname"] == ("/etc/hostname", True)
+    assert mounts["/mnt/shared/rust-bins"] == ("/mnt/shared/rust-bins", True)
     env = dict(capture=dict(image="capture@sha256:"+"d"*64), serving=dict(image=None))
     hplan = write(tmp_path, "capture-plan.json", codec.encoded(plan | dict(environment=env, architectures=[], topology_sha256=topo["sha256"])))
     digest_cache, work = tmp_path/"digests", tmp_path/"work"
@@ -1094,6 +1095,7 @@ def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
     mounts = {m["target"]: (m["source"], m["readonly"]) for m in launch["mounts"]}
     for path in (src, shared, digest_cache, work):
         assert mounts[str(path)] == (str(path), path in (src, shared))
+    assert mounts["/mnt/shared/rust-bins"] == ("/mnt/shared/rust-bins", True)
     env["serving"]["image"] = GLM_IMAGE
     pins = write(tmp_path, "pins.json", codec.encoded(env))
     serving = dict(stage="stage2", plan_inputs=hplan, topology=topo, work_dir=str(work), environment=pins)

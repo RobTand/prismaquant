@@ -10,6 +10,7 @@ from .campaign_container_spec import mount_paths_overlap, pact_built_extensions_
 from .campaign_container_spec import validate_container, validate_pact_mounts
 from .digests import DIRECT_ASCII_STRICT as codec
 from .io_engine import DigestVerifyPool
+from .rust_engines import fleet_root
 from .pact_campaign_plan import candidate_format, output_head_tensor, producer_blocks
 from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, X86_PLACEMENT, placement_feasible, placement_layout, qualified_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, write
@@ -393,6 +394,7 @@ def jobs(spec, base, output, published):
             config = Path(plan["model"]) / "config.json"
             mount(config.resolve(strict=True), config)
         mount("/etc/hostname", SPARK_HOST_FILE)
+        mount(fleet_root(), fleet_root())  # The Rust engines are mandatory (cac2c364e).
         for tier in tiers or ():
             mount(tier["path"], tier["path"], readonly=False)
         writable = {results}

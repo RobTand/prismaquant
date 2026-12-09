@@ -275,6 +275,13 @@ def _manifest_docs() -> Iterable[tuple[str, object]]:
     yield f"{DEFAULT_MANIFESTS_PATH}[{platform.machine()}]", doc
 
 
+def fleet_root() -> str:
+    """The one directory that holds every published fleet engine, for a container to mount."""
+    doc = json.loads(DEFAULT_MANIFESTS_PATH.read_text(encoding="utf-8"))
+    return posixpath.commonpath([crate["path"] for arch in doc["architectures"].values()
+                                 for crate in arch["crates"].values()])
+
+
 def _usable(source: str, entry: object, crate: str) -> bool:
     """A local entry built from the current sources, or a published one whose directory is on this host."""
     if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
