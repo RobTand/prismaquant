@@ -22378,7 +22378,7 @@ consumer migrating onto the shared name-projection layer** (§8.8.1): `FisherAcc
 now builds one `NameProjection`, and the probe holds no private name mapping — the
 packed-expert shard-scope filter reads its block id through `NameProjection.block_id`
 (previously a positional `[:3]` qname slice of its own; value-identical on every qname
-shape reachable at that site, pinned by `tests/test_consumer_probe_name_projection.py`),
+shape reachable at that site, pinned by `tests/test_consumer_cost_name_projection.py`),
 and the Fisher skip set keys its embedding clause on the profile's declared
 `ModelProfile.embedding_name()` (previously a hardcoded `"model.embed_tokens"` substring
 test). Probe stats keys, inventories, and shard regexes are untouched, and the regression
