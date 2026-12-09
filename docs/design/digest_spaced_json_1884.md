@@ -108,7 +108,7 @@ accepted, mixed key sorting and unsupported values raise their old errors,
 and no input is reconstructed or canonicalized differently. The dedup outcome
 is load-bearing in the merged checkpoint provenance.
 
-`tests/test_digest_prepare_io_1301.py` freezes 25 actual old-production outcomes
+`tests/test_digest_profiles_1301.py` freezes 25 actual old-production outcomes
 from PB RED `2f65986b6b36be629cb1512a1eb5f0cd15c961257fb408bb08303fbbe9fd40fa`
 (base `8811ad5f1e9586ce0de9f5db7f64d1c8589f70d2`; source snapshot
 `4147891c92511ae6e1902efe7b4a8cd4f0c80132`). Nineteen byte/refusal tests passed;
