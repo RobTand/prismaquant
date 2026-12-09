@@ -24,6 +24,7 @@ broken on purpose and the specific refusal is pinned.
 from __future__ import annotations
 
 import pickle
+import shutil
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
@@ -425,17 +426,46 @@ def test_packed_fill_refuses_a_colliding_expert_pair_before_any_write(
     assert not any(cache_dir.iterdir())
 
 
-@pytest.mark.parametrize("replaced,resident", [(False, False), (True, False), (False, True), (True, True)],
-                         ids=["intact", "replaced-shard", "resident", "replaced-resident-shard"])
-def test_packed_retry_keeps_both_candidate_scores_for_one_weight(tmp_path, replaced, resident):
-    from prismaquant.activation_operators import FP8_T2, candidate_format
+def _tessera_packed_lm():
     from test_packed_expert_cross_domain_gate import TinyPackedExperts
 
-    weights = tmp_path / "weights"
-    cache = _packed_only_cache(weights)
     torch.manual_seed(11)
     model = TinyLM().eval()
     model.mlp.experts = TinyPackedExperts(intermediate_size=256)
+    return model
+
+
+@pytest.fixture(scope="module")
+def first_packed_fill(tmp_path_factory):
+    """One real TESSERA_E4M3_K1_R1024 fill per lever set; each test gets its own copy and the RNG state it left."""
+    filled = {}
+
+    def clone(weights, levers, **kwargs):
+        key = repr((levers, kwargs))
+        if key not in filled:
+            src = tmp_path_factory.mktemp("packed-fill") / "weights"
+            cache = _packed_only_cache(src)
+            assert "mlp.experts.down_proj" in fill_packed_expert_cache_entries(
+                cache, _tessera_packed_lm(), torch.arange(32).reshape(2, 16),
+                render_assignment={"mlp.experts.down_proj": "TESSERA_E4M3_K1_R1024"}, levers=levers,
+                profile=None, cache_dir=src, progress=False, **kwargs)
+            filled[key] = src, pickle.dumps(cache), torch.get_rng_state()
+        src, blob, state = filled[key]
+        shutil.copytree(src, weights)
+        cache, model = pickle.loads(blob), _tessera_packed_lm()
+        cache.cache_dir = str(weights)
+        torch.set_rng_state(state)
+        return cache, model
+    return clone
+
+
+@pytest.mark.parametrize("replaced,resident", [(False, False), (True, False), (False, True), (True, True)],
+                         ids=["intact", "replaced-shard", "resident", "replaced-resident-shard"])
+def test_packed_retry_keeps_both_candidate_scores_for_one_weight(tmp_path, first_packed_fill, replaced, resident):
+    from prismaquant.activation_operators import FP8_T2, candidate_format
+
+    weights = tmp_path / "weights"
+    cache, model = first_packed_fill(weights, {"gptq": False, "tessera_weights_only": True}, eval_rows_per_expert=8)
     rows = torch.arange(32).reshape(2, 16)
     name = "mlp.experts.down_proj"
     base = "TESSERA_E4M3_K1_R1024"
@@ -447,7 +477,6 @@ def test_packed_retry_keeps_both_candidate_scores_for_one_weight(tmp_path, repla
             levers={"gptq": False, "tessera_weights_only": True}, profile=None,
             eval_rows_per_expert=8, cache_dir=weights, progress=False)
 
-    assert name in fill(base)
     path = weights / cache.weights[name, base]
     if resident:
         loaded = cache.get(name, base)
@@ -494,28 +523,23 @@ def test_packed_retry_keeps_both_candidate_scores_for_one_weight(tmp_path, repla
 
 
 @pytest.mark.parametrize("replaced", [False, True], ids=["intact", "replaced-shard"])
-def test_packed_retry_verifies_backing_after_enabling_lru(tmp_path, replaced):
+def test_packed_retry_verifies_backing_after_enabling_lru(tmp_path, first_packed_fill, replaced):
     from prismaquant.activation_operators import FP8_T2, candidate_format
-    from test_packed_expert_cross_domain_gate import TinyPackedExperts
 
     bundle = tmp_path / "packed"
     weights = bundle / "weights"
-    torch.manual_seed(11)
-    model = TinyLM().eval()
-    model.mlp.experts = TinyPackedExperts(intermediate_size=256)
+    levers = {"gptq": True, "tessera_weights_only": True}
+    original, model = first_packed_fill(weights, levers)
     rows = torch.arange(32).reshape(2, 16)
     qname = "mlp.experts.down_proj"
     base = "TESSERA_E4M3_K1_R1024"
     t2 = candidate_format(base, FP8_T2)
-    levers = {"gptq": True, "tessera_weights_only": True}
 
     def fill(cache, fmt):
         return fill_packed_expert_cache_entries(cache, model, rows,
             render_assignment={qname: fmt}, levers=levers, profile=None,
             cache_dir=weights, progress=False)
 
-    original = _packed_only_cache(weights)
-    assert qname in fill(original, base)
     retry = _packed_only_cache(weights)
     retry.weights.update(original.weights)
     retry.levers.update(levers)
