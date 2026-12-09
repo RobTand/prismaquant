@@ -138289,5 +138289,38 @@
       "supplemental-json:prismaquant/allocator.py::main._write_layer_config@4780:42": {"current_location":[3837,42],"owner_route":"prismaquant.digests.INSERTION_ASCII_INDENT2_LAX.text"},
       "supplemental-json:prismaquant/allocator.py::main._write_layer_config@4784:16": {"current_location":[3841,24],"owner_route":"prismaquant.digests.INSERTION_ASCII_INDENT2_LAX.text"}
     }
+  },
+  "reconciliation_2646_closure": {
+    "issue": "prismaquant#2646",
+    "inspected_commit": "5d78281ab5cc6b5be459764b95579ddb1d292eac",
+    "route": "prismaquant.digests.bytes_sha256hex",
+    "migrated": {
+      "hashlib:prismaquant/allocator.py::main@5513:21": "live_byte_consumers_2646",
+      "hashlib:tools/build_glm_derivative_image.py::main@100:24": "live_byte_consumers_2646",
+      "hashlib:tools/build_glm_derivative_image.py::main@123:15": "live_byte_consumers_2646",
+      "hashlib:tools/build_glm_derivative_image.py::main@125:15": "live_byte_consumers_2646",
+      "hashlib:tools/build_glm_derivative_image.py::main@145:27": "live_byte_consumers_2646",
+      "hashlib:tools/build_glm_derivative_image.py::main@85:19": "live_byte_consumers_2646",
+      "hashlib:tools/capture_glm_routed_layers.py::main.publish@128:55": "live_byte_consumers_2646",
+      "hashlib:tools/capture_glm_routing_replay.py::main@99:85": "live_byte_consumers_2646",
+      "hashlib:tools/glm_mtp_capture.py::projection_phase@227:62": "live_byte_consumers_2646",
+      "hashlib:tools/materialize_wikitext_corpus.py::main@82:22": "live_byte_consumers_2646",
+      "hashlib:tools/inspect_t4_binding.py::main@12:211": "reconciliation_2646_live",
+      "hashlib:tools/check_t4_overlay_prepare.py::sha@36:11": "2ed5852b36f4b2dd9c1b36b8f1137736815d85f2",
+      "hashlib:tools/rebind_t4_qualified_results.py::sha@40:11": "2ed5852b36f4b2dd9c1b36b8f1137736815d85f2"
+    },
+    "deleted": {
+      "hashlib:tools/build_t4_recovery_request.py::sha@5:20": "d259dd4bf72c46cac842a847dd252534aa25ffd1",
+      "hashlib:tools/compose_tessera_cached_units.py::main@77:41": "d68f6edf672861d8466754d162bb74d8a206061d",
+      "hashlib:tools/pq282_equality/recheck_refusal_order.py::<module>@51:58": "fc8c26c43283a30244b81a6c65c6eb6e992c4e69",
+      "hashlib:tools/qualify_t4_overlay.py::decoder_provenance@19:303": "2110a43679f22dbd548e16a3ad0a6ebbd0bdcd47",
+      "hashlib:tools/stagea_produced_live_cycle.py::_digest@55:11": "1d5409e3b4859bc5c77cccf882cfe1b0a109abec"
+    },
+    "retained": {
+      "hashlib:tools/build_diverse_calibration.py::_json_digest@137:11": "prismaquant#2543",
+      "hashlib:tools/build_diverse_calibration.py::_sha256_text@132:11": "prismaquant#2543"
+    },
+    "reference": "A migrated value names the census section or commit that routed the call. A deleted value names the commit that removed the call. The corpus builder is a standalone stdlib-only tool; a digests import would add reach to test_diverse_calibration_builder.py, so #2543 owns its deployment contract.",
+    "test": "tests/test_digest_slice1_value_json_1301.py"
   }
 }
