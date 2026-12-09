@@ -9,7 +9,7 @@ from zipfile import ZipFile
 
 import pytest
 
-from prismaquant.commingling_receipt import ComminglingScope, load_commingling_penalties
+from prismaquant.commingling_receipt import _LAYOUT_COMMIT, ComminglingScope, load_commingling_penalties
 from prismaquant.digests import DIRECT_ASCII_STRICT, bytes_sha256hex
 from prismaquant.fused_tuple_pruner import EnumeratedTupleCandidate
 from prismaquant.pact_exact_v2 import CoverageError, Limits, price_assignment
@@ -499,13 +499,14 @@ def test_legacy_gb10_receipt_refuses_and_schema_adaptation_preserves_live_holds(
     assert all(term in doc["first_refusal"] for term in (f"{phase} edge", edge.edge_id, f"{phase} active_set"))
 
 
-@pytest.mark.parametrize("decode_once,expected", [("unset", 1_052_772), ("0", 100), ("1", 1_052_772)])
-def test_receipt_selects_decoded_bytes_and_preserves_binary64_duration(tmp_path, decode_once, expected):
+@pytest.mark.parametrize("decode_once,commit,expected", [
+    ("unset", _LAYOUT_COMMIT, 1_052_772), ("unset", "4"*40, 100), ("0", "4"*40, 100), ("1", "4"*40, 1_052_772)])
+def test_receipt_selects_decoded_bytes_and_preserves_binary64_duration(tmp_path, decode_once, commit, expected):
     wire = receipt_fixture(tmp_path)
     op = op_row(FP8, "x", ("x",), (1024,))
     register(wire, "x", op)
-    wire["scope"]["tessera_e4m3_decode_once"] = decode_once
-    if decode_once == "0":
+    wire["scope"].update(tessera_e4m3_decode_once=decode_once, tessera_commit=commit)
+    if expected == 100:
         wire["resident_inventory"].clear()
     wire["checkpoint_rows"] = [dict(phase=D, active_set=[FP8], price=price(0))]
     option = BlockOption({"x": FP8+"_R1024"}, 0.1, 100, {D: 0.1}, (OperatorUse("x", "x", ("x",)),),
@@ -663,7 +664,7 @@ def test_shared_fp8_alias_separates_t1_and_t2_and_default_scope_round_trips(tmp_
     from prismaquant.activation_operators import FP8_T2
 
     wire = receipt_fixture(tmp_path)
-    wire["scope"]["tessera_e4m3_decode_once"] = "unset"
+    wire["scope"].update(tessera_e4m3_decode_once="unset", tessera_commit=_LAYOUT_COMMIT)
     t1 = "fp8_per_token_dynamic"
     for key, activation in (("one", t1), ("two", FP8_T2)):
         register(wire, key, op_row(FP8, key, ("proj",), (1024,)) |
