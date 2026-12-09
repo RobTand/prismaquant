@@ -200,45 +200,36 @@ AUTOLOAD_OFF = (("-p", "pytest_timeout", f"--timeout={BOUND_S}"), {"PYTEST_DISAB
 STATES = {"autoload-on": AUTOLOAD_ON, "autoload-off": AUTOLOAD_OFF}
 
 
-@pytest.fixture(scope="module")
-def hang_sessions(tmp_path_factory):
-    """Run the four hanging-sample sessions at the same time, so that their bounds run out together."""
+def test_a_hanging_test_fails_alone_under_the_declared_per_test_bound(tmp_path_factory):
+    """The bound applies to each test, in the child and in process, in both plugin states (#1027).
+
+    The four sessions run at the same time, so their bounds run out together. The hang outlasts
+    one bound by itself, so ``test_after`` passes only if the module is not bounded as a whole.
+    pytest-timeout is the declared bound (``pyproject.toml`` test extra).
+    """
     files = {"child": ("sample_hangs.py", "sample_shared.py"), "in-process": ("sample_hangs.py",)}
     with ThreadPoolExecutor(4) as pool:
         futures = {(where, state): pool.submit(_session, tmp_path_factory.mktemp("hangs"), *files[where],
                                                extra=args, environ=environ)
                    for where in files for state, (args, environ) in STATES.items()}
-    return {key: future.result() for key, future in futures.items()}
-
-
-@pytest.mark.parametrize("state", sorted(STATES))
-def test_a_hanging_test_fails_alone_under_the_declared_per_test_bound(hang_sessions, state):
-    """The bound applies to each test in the child, not to the module (#1027).
-
-    The hang outlasts one bound by itself, so ``test_after`` passes only if the module is not
-    bounded as a whole. pytest-timeout is the declared bound (``pyproject.toml`` test extra).
-    """
-    proc, output, outcomes, out = hang_sessions["child", state]
-    assert proc.returncode == 1, output
-    assert set(outcomes) == {"test_before", "test_hangs", "test_after", "test_shared"}, output
-    kind, message = outcomes["test_hangs"]
-    assert kind == "failed", output
-    for word in (f"Timeout (>{float(BOUND_S)}s)", "pytest-timeout"):
-        assert word in message, message
-    for name in ("test_before", "test_after", "test_shared"):
-        assert outcomes[name] == ("passed", ""), output
-    child = {_pid(out, "before"), _pid(out, "hangs"), _pid(out, "after")}
-    assert len(child) == 1 and proc.pid not in child, output
-
-
-@pytest.mark.parametrize("state", sorted(STATES))
-def test_a_hanging_test_in_process_fails_alone_under_the_declared_bound(hang_sessions, state):
-    proc, output, outcomes, out = hang_sessions["in-process", state]
-    assert proc.returncode == 1, output
-    assert set(outcomes) == {"test_before", "test_hangs", "test_after"}, output
-    assert outcomes["test_hangs"][0] == "failed" and f"Timeout (>{float(BOUND_S)}s)" in outcomes["test_hangs"][1], output
-    assert outcomes["test_before"] == outcomes["test_after"] == ("passed", "")
-    assert {_pid(out, "before"), _pid(out, "hangs"), _pid(out, "after")} == {proc.pid}
+    for state in sorted(STATES):
+        proc, output, outcomes, out = futures["child", state].result()
+        assert proc.returncode == 1, (state, output)
+        assert set(outcomes) == {"test_before", "test_hangs", "test_after", "test_shared"}, (state, output)
+        kind, message = outcomes["test_hangs"]
+        assert kind == "failed", (state, output)
+        for word in (f"Timeout (>{float(BOUND_S)}s)", "pytest-timeout"):
+            assert word in message, (state, message)
+        for name in ("test_before", "test_after", "test_shared"):
+            assert outcomes[name] == ("passed", ""), (state, output)
+        child = {_pid(out, "before"), _pid(out, "hangs"), _pid(out, "after")}
+        assert len(child) == 1 and proc.pid not in child, (state, output)
+        proc, output, outcomes, out = futures["in-process", state].result()
+        assert proc.returncode == 1, (state, output)
+        assert set(outcomes) == {"test_before", "test_hangs", "test_after"}, (state, output)
+        assert outcomes["test_hangs"][0] == "failed" and f"Timeout (>{float(BOUND_S)}s)" in outcomes["test_hangs"][1], (state, output)
+        assert outcomes["test_before"] == outcomes["test_after"] == ("passed", ""), (state, output)
+        assert {_pid(out, "before"), _pid(out, "hangs"), _pid(out, "after")} == {proc.pid}, (state, output)
 
 
 @pytest.mark.parametrize("variant", ["plugin-disabled", "autoload-off-unnamed"])
