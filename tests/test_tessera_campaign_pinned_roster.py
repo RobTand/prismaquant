@@ -17,6 +17,10 @@ from prismaquant import tessera_campaign_wire as campaign_wire
 from prismaquant import tessera_calibration_forward as calibration_forward
 from prismaquant import tessera_campaign as tc
 from prismaquant.model_profiles.glm5_next import Glm5NextProfile
+from types import ModuleType, SimpleNamespace
+import sys
+import importlib.metadata
+import prismaquant
 
 P = "model.language_model.layers."
 KDA = ("q_proj", "k_proj", "v_proj", "b_proj", "forget_gate.f_a_proj", "forget_gate.f_b_proj",
@@ -460,3 +464,226 @@ def test_measure_anchor_direct_leaf_without_profile_refuses_before_encode(tmp_pa
             hessian_required=False, structure="dense")
     assert list(wire_dir.glob("*.tessera")) == []
     assert cache.weights == {}
+
+
+# --- moved from test_tessera_campaign_pins.py -----------------------------------------------
+# The campaign's priced population must obey the profile's immutable floor.
+
+class _CaptureBoundaryReached(Exception):
+    pass
+
+
+@pytest.mark.parametrize("custom_pin", [False, True])
+def test_main_excludes_exactly_the_existing_profile_pins(monkeypatch, tmp_path, custom_pin):
+    torch = pytest.importorskip("torch")
+    # ``tessera_campaign.main`` imports ``format_registry`` (compressed_tensors,
+    # which needs the real ``transformers``) on first use.  Load it before the
+    # fake ``transformers`` below replaces the real module, so this file does
+    # not depend on an earlier test having imported it.
+    from prismaquant import format_registry  # noqa: F401
+    from prismaquant import model_profiles, tessera_campaign, tessera_render
+    from prismaquant.model_profiles.lfm2_moe import Lfm2MoeProfile
+
+    model = torch.nn.Module()
+    model.model = torch.nn.Module()
+    layer = torch.nn.Module()
+    model.model.layers = torch.nn.ModuleList([layer])
+    layer.conv = torch.nn.Module()
+    layer.conv.in_proj = torch.nn.Linear(4, 4)
+    layer.conv.out_proj = torch.nn.Linear(4, 4)
+    layer.feed_forward = torch.nn.Module()
+    layer.feed_forward.gate = torch.nn.Linear(4, 4)
+    layer.feed_forward.w1 = torch.nn.Linear(4, 4)
+    layer.self_attn = torch.nn.Module()
+    layer.self_attn.q_proj = torch.nn.Linear(4, 4)
+    profile = Lfm2MoeProfile()
+    if custom_pin:
+        monkeypatch.setattr(profile, "pinned_names", lambda: ("self_attn.q_proj.weight",))
+    expected = {name for name, module in model.named_modules()
+                if isinstance(module, torch.nn.Linear) and not profile.is_pinned_name(name)}
+    assert len(expected) == (4 if custom_pin else 2)
+
+    transformers = ModuleType("transformers")
+    transformers.AutoModelForCausalLM = SimpleNamespace(
+        from_pretrained=lambda *_args, **_kwargs: model)
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+    monkeypatch.setattr(model_profiles, "detect_profile", lambda _path: profile)
+    monkeypatch.setattr(tessera_render, "tessera_encoder_hessian_status",
+                        lambda: {"accepted": True})
+    monkeypatch.setattr(tessera_campaign, "_calibration_tokens",
+                        lambda *_args: ([], "synthetic calibration"))
+
+    def capture(_model, targets, *_args, **_kwargs):
+        assert set(targets) == expected, "campaign attempted to price profile-pinned Linears"
+        raise _CaptureBoundaryReached
+
+    monkeypatch.setattr(calibration_forward, "capture_activation_statistics", capture)
+    with pytest.raises(_CaptureBoundaryReached):
+        tessera_campaign.main([
+            "--model", "synthetic-profile", "--out", str(tmp_path / "cost.pkl"),
+            "--cache-dir", str(tmp_path / "cache"), "--hessian", "off",
+            "--menu-mode", "research",
+        ])
+
+
+# --- moved from test_tessera_canonical_census.py --------------------------------------------
+# Canonical census provenance comes from the loaded model, not CLI labels.
+
+def _census_fixture(monkeypatch,tmp_path):
+    import torch
+    from transformers import AutoModelForCausalLM
+    from prismaquant import model_profiles, tessera_calibration_forward, tessera_campaign as tc, tessera_render
+
+    model = torch.nn.Module()
+    model.model = torch.nn.Module()
+    model.model.layers = torch.nn.ModuleList([torch.nn.Module()])
+    model.model.layers[0].proj = torch.nn.Linear(256, 32, bias=False, dtype=torch.bfloat16)
+    with torch.no_grad():
+        model.model.layers[0].proj.weight.copy_(
+            torch.randn(32, 256, generator=torch.Generator().manual_seed(186)))
+    model.config = SimpleNamespace(_attn_implementation='eager')
+    unit = 'model.layers.0.proj'
+    tokens = [torch.ones(1, 256, dtype=torch.long)]
+    rows = torch.randn(4, 256, generator=torch.Generator().manual_seed(183))
+    hessian = torch.eye(256)
+    monkeypatch.setattr(AutoModelForCausalLM, 'from_pretrained', lambda *a, **kw: model)
+    monkeypatch.delenv('PRISMAQUANT_NVFP4_INPUT_GSCALE_FP8_RANGE', raising=False)
+    monkeypatch.setattr(model_profiles, 'detect_profile', lambda _: model_profiles.DefaultProfile())
+    monkeypatch.setattr(tessera_render, 'tessera_encoder_hessian_status',
+                        lambda: dict(accepted=True, reason='CPU test fixture', kwargs=[], recipe={}))
+    monkeypatch.setattr(tc, '_calibration_tokens', lambda *a: (tokens, 'one draw'))
+    monkeypatch.setattr(tessera_calibration_forward, 'capture_activation_statistics',
+                        lambda *a, want_hessian, **kw: (
+                            {unit: rows}, {unit: hessian} if want_hessian else {},
+                            {unit: len(rows) if want_hessian else 0}, {unit: 3.0}))
+    monkeypatch.setattr(tc, 'expand_menus_for_targets',
+                        lambda weights, targets, **kw: {name: [] for name in targets})
+
+    def cost_payload(anchors, *args, provenance, **kwargs):
+        assert not anchors, "unverified checkpoint anchors reached the current cost payload"
+        return {**provenance, 'costs': {}, 'formats': []}
+
+    monkeypatch.setattr(tc, 'campaign_cost_payload', cost_payload)
+    contract = dict(schema='prismaquant.pretrained_initialization.v1',
+        scope='checkpoint_missing_state',status='completed',
+        transformers_version=importlib.metadata.version('transformers'))
+    calls = []
+    def getter(actual):
+        assert actual is model
+        calls.append(actual)
+        return dict(contract)
+    monkeypatch.setattr(prismaquant,'pretrained_initialization_contract',getter)
+    path = tmp_path/'census.json'
+    argv = ['--model', 'synthetic-current-model', '--out', str(tmp_path / 'cost.pkl'),
+            '--cache-dir', str(tmp_path / 'cache'), '--checkpoint', str(tmp_path / 'campaign.anchors.json'),
+            '--hessian', 'off', '--menu-mode', 'research', '--max-rounds', '1', '--census-out', str(path)]
+    return tc, argv, model, contract, calls, path
+
+
+def test_census_binds_actual_model_initialization_and_backend(monkeypatch,tmp_path):
+    import torch
+    tc,argv,model,contract,calls,path = _census_fixture(monkeypatch,tmp_path)
+    assert tc.main([*argv,'--attention-implementation','eager']) == 0
+    census = json.loads(path.read_text())
+    assert calls == [model]
+    assert census['model_load_contract'] == contract
+    assert census['attention_implementation'] == 'eager'
+    assert census['capture_runtime'] == dict(torch=torch.__version__,cuda=torch.version.cuda,
+        transformers=importlib.metadata.version('transformers'))
+
+
+def test_census_refuses_unrequested_backend(monkeypatch,tmp_path):
+    tc,argv,model,contract,calls,path = _census_fixture(monkeypatch,tmp_path)
+    with pytest.raises(SystemExit,match='2'):
+        tc.main(argv)
+    assert not calls and not path.exists()
+    model.config._attn_implementation = 'sdpa'
+    with pytest.raises(RuntimeError,match='backend differs'):
+        tc.main([*argv,'--attention-implementation','eager'])
+    assert not path.exists()
+
+
+def test_census_refuses_model_without_initialization_evidence(monkeypatch,tmp_path):
+    tc,argv,model,contract,calls,path = _census_fixture(monkeypatch,tmp_path)
+    def refuse(model):
+        raise ValueError('Missing or invalid pretrained initialization contract')
+    monkeypatch.setattr(prismaquant,'pretrained_initialization_contract',refuse)
+    with pytest.raises(ValueError,match='initialization contract'):
+        tc.main([*argv,'--attention-implementation','eager'])
+    assert not path.exists()
+
+
+# --- moved from test_tessera_campaign_head_roster.py ----------------------------------------
+# The campaign includes an output head only when the pinned lane admits it.
+
+def _linears(layer, group, leaves):
+    return tuple(f"model.language_model.layers.{layer}.{group}.{leaf}" for leaf in leaves.split())
+
+
+_KDA = "q_proj k_proj v_proj b_proj forget_gate.f_a_proj forget_gate.f_b_proj g_a_proj g_b_proj o_proj"
+_MLP = "gate_proj up_proj down_proj"
+_DENSE = _linears(0, "mlp", _MLP)
+_SHARED = _linears(3, "mlp.shared_experts", _MLP)
+_GLM_LINEARS = (
+    *_linears(0, "self_attn", _KDA), *_DENSE,
+    *_linears(3, "self_attn", "q_a_proj q_b_proj kv_a_proj_with_mqa kv_b_proj o_proj"),
+    *_linears(3, "self_attn.indexer", "wq_b wk weights_proj"),
+    *_linears(3, "mlp", "gate"), *_SHARED, *_linears(4, "self_attn", _KDA),
+    "lm_head", "model.language_model.embed_tokens",
+)
+
+
+@pytest.mark.parametrize("admitted", [False, True])
+def test_glm_head_roster_uses_lane_admission(admitted):
+    profile = Glm5NextProfile()
+    roster = tc.campaign_roster(_GLM_LINEARS, profile, head_admitted=admitted)
+    assert roster.lifted == ()
+    assert set(roster.dense) == set((*_DENSE, *_SHARED)) | ({"lm_head"} if admitted else set())
+    assert not profile.is_pinned_name("lm_head")
+
+
+def test_non_head_lift_keeps_its_census_scope(tmp_path):
+    profile = Glm5NextProfile()
+    name, = _linears(0, "self_attn", "q_proj")
+    roster = tc.campaign_roster(_GLM_LINEARS, profile, allow_pinned=name,
+                                pinned_roster_only=True, head_admitted=True)
+    assert roster.dense == roster.lifted == (name,)
+    body = SimpleNamespace(model="m", nsamples=4, seqlen=8, seed=0, layer_stride=1,
+                           allow_pinned=None, pinned_roster_only=False, calibration_input_receipt=None)
+    args = SimpleNamespace(**dict(vars(body), allow_pinned=name, pinned_roster_only=True))
+    payload = tc.calibration_census(
+        {name: 3}, {name: 1.0}, args=args, groups={name: [name]}, dense_targets=[name],
+        expert_targets=[], shapes={name: (2, 2)}, identity={"text_sha256": "t", "fit_ids_sha256": "f"},
+        pinned_roster=tc.pinned_roster_block(args, roster))
+    path = tmp_path / "census.json"
+    path.write_text(json.dumps(payload))
+    assert payload["pinned_roster"]["lifted"] == [name]
+    tc.load_calibration_census(path, request=args)
+    with pytest.raises(RuntimeError, match="must be the same scope"):
+        tc.load_calibration_census(path, request=body)
+
+
+def test_a_head_token_cannot_lift_any_unit():
+    with pytest.raises(ValueError, match="lift no profile-pinned Linear"):
+        tc.campaign_roster(_GLM_LINEARS, Glm5NextProfile(), allow_pinned="lm_head")
+
+
+def test_current_producer_body_plan_still_refuses_a_quantized_head(tmp_path):
+    import torch
+    from safetensors.torch import save_file
+    from prismaquant import tessera_plan_writer as writer
+
+    # Run the pinned producer's source-header census.
+    (tmp_path / 'config.json').write_text(json.dumps({
+        'architectures': ['Glm5NextForConditionalGeneration'], 'model_type': 'glm5_next'}))
+    save_file({'lm_head.weight': torch.ones(32, 32),
+               'model.language_model.layers.0.mlp.down_proj.weight': torch.ones(32, 32)},
+              tmp_path / 'model.safetensors')
+    surface = writer.tessera_surface()
+    _, shapes, _, _ = surface.quantizable(tmp_path)
+    assert 'lm_head.weight' not in shapes
+    with pytest.raises(writer.PlanError, match='absent from the producer.*body projection'):
+        writer.plan_from_assignment(
+            {'lm_head': {'tessera_format': 'TESSERA_E4M3_K1_R1024'}},
+            shapes, {}, {}, model=tmp_path, cover='as-allocated',
+            allow_disagreement=False, surface=surface, with_control=False)

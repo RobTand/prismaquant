@@ -19612,7 +19612,7 @@ records that descriptor, actual backend, and Torch/CUDA/Transformers versions.
 An uninitialized model or backend mismatch refuses before calibration. Ordinary
 campaigns retain their library attention default unless explicitly configured.
 First-model calibration uses explicit eager attention. Gate:
-`tests/test_tessera_canonical_census.py`.
+`tests/test_tessera_campaign_pinned_roster.py`.
 
 Re-stamped (2026-09-07, `codex/campaign-amax-residency-20260907`) for
 **resident calibration maxima**. Campaign collection keeps each unit's running
@@ -21197,7 +21197,7 @@ LFM's already-pinned router and short-convolution Linears cannot be priced as
 quantizable parameters. The profile still owns every pin; no new roster or
 default is introduced. Real main-entry regressions exercise both LFM's declared
 pins and a changed profile declaration, so the test cannot be satisfied by a
-private campaign pin list. Gate: `tests/test_tessera_campaign_pins.py`.
+private campaign pin list. Gate: `tests/test_tessera_campaign_pinned_roster.py`.
 
 Re-stamped (2026-09-04, `codex/pq183-packed-campaign`) for **packed
 source-unit capture** (§4.10; PrismaQuant #183). Shared routed-expert
