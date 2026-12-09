@@ -4766,13 +4766,14 @@ def test_per_case_solve_jobs_join_to_the_serial_summary(tmp_path, put, monkeypat
     pins = {key: file_pin(inputs[key].path) for key in ("schedule", "receipt")}
     case = dict(objective="decode_ms", caps=dict(wire=1, latency_ms=0.3, placement=None, resident=None),
                 workload=dict(unit="step", denominator=1, phases=[[1, 1]]))
+    # Declared out of alphabetical order: the join keeps the declared order, not a sorted one.
     solve = pins | dict(scope=put("scope.json", inputs["expected_scope"]), limits={}, goal="frontier",
-                        cases={"ordinary": case, "second": case})
+                        cases={"zeta": case, "alpha": case})
     put("jobspec.json", dict(stage="solve", work_dir=str(tmp_path / "work"), measurement=solve))
     published = tmp_path / "jobs"
     campaign_main(["jobs", str(tmp_path / "jobspec.json"), str(published)])
     rows = campaign_json((published / "jobs.json").read_bytes())
-    assert [(row["name"], row["gpus"]) for row in rows] == [("solve-ordinary", 0), ("solve-second", 0)]
+    assert [(row["name"], row["gpus"]) for row in rows] == [("solve-zeta", 0), ("solve-alpha", 0)]
     for row in reversed(rows):  # the case jobs may finish in any order
         campaign_main(row["argv"][3:])
     campaign_main(["solve", str(published / "solve.json"), str(tmp_path / "serial")])
@@ -4782,20 +4783,54 @@ def test_per_case_solve_jobs_join_to_the_serial_summary(tmp_path, put, monkeypat
         return {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
 
     assert tree(tmp_path / "joined") == tree(tmp_path / "serial")
+    assert list(campaign_json((tmp_path / "joined/stage3_frontier_summary.json").read_bytes())["cases"]) == ["zeta", "alpha"]
     join = campaign_json((published / "join-solve.json").read_bytes())
     roots = join["case_results"]
+    empty = put("jobs/empty-solve.json", campaign_json((published / "solve.json").read_bytes()) | {"cases": {}})
     for index, (damaged, message) in enumerate((
         (dict(join, case_results=dict(reversed(roots.items()))), "in the declared order"),
-        (dict(join, case_results={"ordinary": roots["ordinary"]}), "one case result per declared case"),
-        (dict(join, case_results={"ordinary": str(tmp_path / "serial"), "second": roots["second"]}),
-         "belongs to another solve"),
+        (dict(join, case_results={"zeta": roots["zeta"]}), "one case result per declared case"),
+        (dict(join, case_results=roots | {"extra": roots["alpha"]}), "one case result per declared case"),
+        (dict(solve={"path": "empty-solve.json", "sha256": empty["sha256"]}, case_results={}),
+         "one case result per declared case"),
+        (dict(join, case_results=roots | {"alpha": str(tmp_path / "serial")}), "belongs to another solve"),
+        (dict(join, case_results=roots | {"alpha": "relative/dir"}), "normalized absolute directory"),
+        (dict(join, extra=1), "invalid join-solve spec"),
     )):
         with pytest.raises(ValueError, match=message):
             pact_campaign.join_solve(damaged, published, tmp_path / f"join-{index}")
-    frontier = Path(roots["second"]) / "second" / "frontier.json"
-    frontier.write_bytes(frontier.read_bytes() + b" ")
-    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+
+    alpha = Path(roots["alpha"])
+    summary = alpha / "stage3_frontier_summary.json"
+    original = summary.read_bytes()
+    for index, (raw, message) in enumerate((
+        (b"null", "must be a JSON object"), (b"[]", "must be a JSON object"),
+        (codec.encoded(campaign_json(original) | {"inputs": None}), "cases are an object"),
+        (codec.encoded(campaign_json(original) | {"extra": 1}), "belongs to another solve"),
+        (original.replace(b'"alpha/frontier.json"', b'"alpha/./frontier.json"'), "at another path"),
+    )):
+        summary.write_bytes(raw)
+        with pytest.raises(ValueError, match=message):
+            pact_campaign.join_solve(join, published, tmp_path / f"join-summary-{index}")
+    summary.write_bytes(original)
+
+    frontier = alpha / "alpha" / "frontier.json"
+    outside = tmp_path / "outside-frontier.json"
+    outside.write_bytes(frontier.read_bytes())
+    frontier.unlink()
+    frontier.symlink_to(outside)  # identical bytes, but outside the case result
+    with pytest.raises(OSError):
+        pact_campaign.join_solve(join, published, tmp_path / "join-file-link")
+    frontier.unlink()
+    frontier.write_bytes(outside.read_bytes() + b" ")
+    with pytest.raises(ValueError, match="differs from its pin"):
         pact_campaign.join_solve(join, published, tmp_path / "join-tampered")
+    frontier.write_bytes(outside.read_bytes())
+    moved = alpha.parent / "alpha-moved"
+    (alpha / "alpha").rename(moved)
+    (alpha / "alpha").symlink_to(moved, target_is_directory=True)
+    with pytest.raises(OSError):
+        pact_campaign.join_solve(join, published, tmp_path / "join-dir-link")
 
 
 @pytest.mark.parametrize("stage,section", [("solve", None), ("jobs", "measurement"), ("replay", "solve"), ("solved", "inputs")])
