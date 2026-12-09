@@ -524,8 +524,15 @@ def _bind_problem(receipt, schedule, workload, caps, *, require_positive_times=F
             f"fixed_families {sorted(schedule.fixed_families)} must cover fixed Tessera owners {sorted(fixed_owner_families)}",
         )
 
+    compiled_decode = frozenset(
+        p for p in labels if receipt.scope.graph_mode == "full_replay" and receipt.scope.phases[p].single_token_decode
+    )
+    for p in compiled_decode:
+        coverage.require(not any(r.phase == p for r in receipt.boundary_rows),
+                         f"{p}: compiled full_replay decode phase must not carry eager boundary rows")
     traces = _physical_edges(receipt, schedule, blocks, labels)
-    reachable = {p: sorted({k for _, pairs in edges for k in pairs.values()}) for p, edges in traces.items()}
+    reachable = {p: ([] if p in compiled_decode else sorted({k for _, pairs in edges for k in pairs.values()}))
+                 for p, edges in traces.items()}
     sites = {p: sorted({key for o in options for key in o.sites.get(p, ())}) for p in labels}
     report = verify_coverage(receipt, required_phases=labels, reachable_edges=reachable,
                              reachable_sites=sites, reachable_active_sets=sorted(tuple(sorted(s)) for s in active_sets))
@@ -550,10 +557,13 @@ def _bind_problem(receipt, schedule, workload, caps, *, require_positive_times=F
     for i, p in enumerate(labels):
         counts = Counter(edge.edge_id for edge, _ in traces[p])
         for pos, (edge, pairs) in enumerate(traces[p]):
+            factor_id = edge.edge_id if counts[edge.edge_id] == 1 else f"{edge.edge_id}@{pos}:{edge.left}->{edge.right}"
+            if p in compiled_decode:
+                factors.append(EdgeFactor(i, factor_id, edge.left, edge.right, {}, True, edge.multiplicity))
+                continue
             rows = {pair: boundaries[p, k] for pair, k in pairs.items()}
             pooled = all(row.status == "equivalent_zero" for row in rows.values())
             prices = {} if pooled else {pair: row.admitted_ticks * receipt_tick for pair, row in rows.items()}
-            factor_id = edge.edge_id if counts[edge.edge_id] == 1 else f"{edge.edge_id}@{pos}:{edge.left}->{edge.right}"
             factors.append(EdgeFactor(i, factor_id, edge.left, edge.right, prices, pooled, edge.multiplicity))
     checkpoint = {(r.phase, r.active_set): r.price.admitted_ticks for r in receipt.checkpoint_rows}
     plan = PricedExecutionPlan(blocks, tuple(factors), fixed | fixed_backings, inventory.prices,

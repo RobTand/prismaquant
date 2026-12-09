@@ -515,7 +515,8 @@ def _bind_speculative_model(spec, model_dir, view_path):
     return spec
 
 
-def _verify_loaded_engine_binding(llm, view, spec, backend, tensor_parallel_size):
+def _verify_loaded_engine_binding(llm, view, spec, backend, tensor_parallel_size, *,
+                                  tokenizer_path=None, tokenizer_identity=None):
     engine = getattr(llm, "llm_engine", None)
     config = getattr(engine, "vllm_config", None)
     if config is None or not hasattr(config, "speculative_config"):
@@ -531,19 +532,22 @@ def _verify_loaded_engine_binding(llm, view, spec, backend, tensor_parallel_size
         if getattr(parallel, name, None) != expected:
             raise ValueError(f"resolved vLLM {name} differs from the local worker topology")
 
-    def check_path(value, label):
-        if not isinstance(value, str) or Path(value) != view.path:
+    def check_path(value, label, expected_path=view.path):
+        if not isinstance(value, str) or Path(value) != expected_path:
             raise ValueError(f"resolved vLLM {label} differs from the verified load view")
+
+    expected_tok = view.path if tokenizer_path is None else tokenizer_path
+    expected_tok_id = view.snapshot["root_identity"] if tokenizer_identity is None else tokenizer_identity
 
     def check_model(model, label):
         check_path(getattr(model, "model", None), label)
         tokenizer = getattr(model, "tokenizer", None)
-        check_path(tokenizer, f"{label} tokenizer")
+        check_path(tokenizer, f"{label} tokenizer", expected_path=expected_tok)
         try:
             info = Path(tokenizer).stat()
         except OSError as exc:
             raise ValueError(f"resolved vLLM {label} tokenizer differs from the verified load view") from exc
-        if view.snapshot["root_identity"] != {"device": info.st_dev, "inode": info.st_ino}:
+        if expected_tok_id != {"device": info.st_dev, "inode": info.st_ino}:
             raise ValueError(f"resolved vLLM {label} tokenizer differs from the verified load view")
         for name in ("hf_config_path", "model_weights"):
             value = getattr(model, name, None)
@@ -584,6 +588,43 @@ def _verify_loaded_engine_binding(llm, view, spec, backend, tensor_parallel_size
     return config
 
 
+def _optional_llm_kwargs(args):
+    from .digests import canonical_json
+
+    extra = {}
+    batched = getattr(args, "max_num_batched_tokens", None)
+    if batched is not None:
+        if type(batched) is not int or batched < 1:
+            raise ValueError("--max-num-batched-tokens must be a positive integer")
+        extra["max_num_batched_tokens"] = batched
+    engram = getattr(args, "engram_config", None)
+    if engram is not None:
+        parsed = canonical_json(json.loads(engram) if isinstance(engram, str) else engram,
+                                where="native_export: supplied engram_config")
+        if not isinstance(parsed, dict):
+            raise ValueError("engram_config must be an explicit JSON object")
+        extra["engram_config"] = parsed
+    moe_backend = getattr(args, "moe_backend", None)
+    if moe_backend is not None:
+        if not isinstance(moe_backend, str) or not moe_backend.strip():
+            raise ValueError("--moe-backend must be a non-empty string")
+        extra["moe_backend"] = moe_backend
+    if getattr(args, "language_model_only", False):
+        extra["language_model_only"] = True
+    tok_path = tok_identity = None
+    raw_tok = getattr(args, "tokenizer", None)
+    if raw_tok is not None:
+        if not isinstance(raw_tok, str) or not raw_tok.strip():
+            raise ValueError("--tokenizer must be a non-empty local directory path")
+        tok_path = Path(raw_tok).resolve(strict=True)
+        if not tok_path.is_dir():
+            raise ValueError("--tokenizer must be an existing directory")
+        st = tok_path.stat()
+        tok_identity = {"device": st.st_dev, "inode": st.st_ino}
+        extra["tokenizer"] = str(tok_path)
+    return extra, tok_path, tok_identity
+
+
 def _observe_arm(args, model_dir, view, spec, checkpoint_identity, *, backend, enforce_eager, arm, sweep_path):
     import copy
 
@@ -620,10 +661,11 @@ def _observe_arm(args, model_dir, view, spec, checkpoint_identity, *, backend, e
         from vllm import LLM, SamplingParams
 
         tensor_parallel_size = getattr(args, "tensor_parallel_size", 1)
+        extra_llm, tokenizer_path, tokenizer_identity = _optional_llm_kwargs(args)
         llm = LLM(
             model=str(view.path),
             quantization=NATIVE_QUANTIZATION,
-            trust_remote_code=True,
+            trust_remote_code=not bool(getattr(args, "no_trust_remote_code", False)),
             enforce_eager=enforce_eager,
             gpu_memory_utilization=args.gpu_memory_utilization,
             max_model_len=args.max_model_len,
@@ -632,8 +674,12 @@ def _observe_arm(args, model_dir, view, spec, checkpoint_identity, *, backend, e
             distributed_executor_backend=backend,
             speculative_config=copy.deepcopy(spec),
             **({"compilation_config": copy.deepcopy(compilation)} if not enforce_eager else {}),
+            **copy.deepcopy(extra_llm),
         )
-        config = _verify_loaded_engine_binding(llm, view, spec, backend, tensor_parallel_size)
+        config = _verify_loaded_engine_binding(
+            llm, view, spec, backend, tensor_parallel_size,
+            tokenizer_path=tokenizer_path, tokenizer_identity=tokenizer_identity,
+        )
         if not enforce_eager:
             scope, resolved, ranks = _graph_serve_scope(
                 llm, config, view.path, compilation, image=image,
@@ -742,7 +788,19 @@ def main():
     ap.add_argument("--gpu-memory-utilization", type=float, default=0.55)
     ap.add_argument("--max-model-len", type=int, default=2048)
     ap.add_argument("--max-num-seqs", type=int, default=1)
+    ap.add_argument("--max-num-batched-tokens", type=int, default=None,
+                    help="Optional vLLM max_num_batched_tokens override.")
     ap.add_argument("--tensor-parallel-size", type=int, default=1)
+    ap.add_argument("--engram-config", default=None,
+                    help="Optional JSON object supplied to vLLM engram_config (e.g. '{\"disk_offload\":true}').")
+    ap.add_argument("--moe-backend", default=None,
+                    help="Optional vLLM moe_backend setting (e.g. triton).")
+    ap.add_argument("--language-model-only", action="store_true",
+                    help="Pass language_model_only=True to vLLM.")
+    ap.add_argument("--no-trust-remote-code", action="store_true",
+                    help="Pass trust_remote_code=False to vLLM instead of True.")
+    ap.add_argument("--tokenizer", default=None,
+                    help="Optional explicit local compatibility tokenizer directory.")
     ap.add_argument("--compilation-config", default=None,
                     help="Exact JSON object supplied to the graph arm's vLLM engine.")
     ap.add_argument("--graph-receipt", default=None,

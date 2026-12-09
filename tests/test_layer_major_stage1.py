@@ -7,6 +7,7 @@ import re
 import pytest
 import torch
 
+from prismaquant import grouped_experts
 from prismaquant.hardware_tiers import Capability, planes, scratch_tiers
 from prismaquant.layer_major import LayerMajor
 from prismaquant.layer_streaming import _get_layer_list
@@ -441,7 +442,7 @@ def test_priced_expert_stacks_must_compute_through_f_linear():
 
     experts = tiny("qwen3_moe")[0].model.layers[0].mlp.experts
     experts.config._experts_implementation = "grouped_mm"
-    with pytest.raises(ValueError, match="grouped_mm backend, which the F.linear tap cannot observe"):
+    with pytest.raises(ValueError, match="grouped_mm backend, which no Stage 1 tap can observe"):
         _require_tappable_experts({"stack": (experts, {}, 0)})
     experts.config._experts_implementation = "eager"
     _require_tappable_experts({"stack": (experts, {}, 0)})
@@ -491,3 +492,96 @@ def test_a_yielded_window_is_free_before_the_next_forward():
         held[:] = [ref(t) for _, x, _, g in window for t in (x, g)]
         del window
     assert held and alive and not any(alive)
+
+
+def grouped(family, fit_rows=5):
+    model, fit = tiny(family)
+    model = grouped_experts.use(model.float())
+    fit = torch.cat([fit, fit.flip(1)])[:fit_rows]
+    return model, fit
+
+
+def sweep(model, fit, batch):
+    stacks = {at: layer.mlp.experts for at, layer in enumerate(model.model.layers)}
+    routes = capture_routes(model, stacks, {"fit": fit}, batch=batch)
+    dense, stacks, _, traces, _ = priced(model, fit, routes)
+    with ExitStack() as scope:
+        return run_layer_major(model, fit, dense, stacks, traces, resident_planes(scope), batch=batch)
+
+
+@pytest.mark.parametrize("family", ["qwen3_moe", "qwen4_exp"])
+def test_batched_sweep_matches_one_sequence_per_call(family):
+    model, fit = grouped(family)
+    one_taps, (one_b2, one_seen) = sweep(model, fit, 1)
+    for batch in (2, 5):
+        taps, (b2, seen) = sweep(model, fit, batch)
+        assert taps.keys() == one_taps.keys() and seen == one_seen
+        for key, (x, g) in one_taps.items():
+            torch.testing.assert_close(taps[key][0], x, rtol=1e-5, atol=1e-6)
+            torch.testing.assert_close(taps[key][1], g, rtol=1e-4, atol=1e-6)
+        assert b2.keys() == one_b2.keys()
+        assert b2 == pytest.approx(one_b2, rel=1e-4, abs=1e-12)
+
+
+def test_grouped_expert_taps_split_rows_per_sequence():
+    model, fit = grouped("qwen4_exp", 3)
+    taps, _ = sweep(model, fit, 3)
+    experts = [key for key in taps if "experts" in key[1][0]]
+    assert experts and {s for s, _ in experts} == {0, 1, 2}
+    for (s, names), (x, g) in taps.items():
+        assert g.shape[:2] == (PROBES, x.reshape(-1, x.shape[-1]).shape[0])
+
+
+def test_batched_sweep_refuses_eager_expert_taps():
+    model, fit = tiny("qwen4_exp")
+    dense, stacks, _, traces, _ = priced(model, fit)
+    with ExitStack() as scope, pytest.raises(ValueError, match="needs grouped expert taps"):
+        run_layer_major(model, fit, dense, stacks, traces, resident_planes(scope), batch=2)
+
+
+def test_grouped_backend_routes_are_a_campaign_property():
+    model, fit = tiny("qwen4_exp")
+    stacks = {at: layer.mlp.experts for at, layer in enumerate(model.model.layers)}
+    eager = capture_routes(model, stacks, {"fit": fit})
+    grouped_experts.use(model)
+    assert all(grouped_experts.active(stack) for stack in stacks.values())
+    routes = capture_routes(model, stacks, {"fit": fit})
+    assert routes.keys() == eager.keys()
+    assert all(routes[k].shape == eager[k].shape for k in routes)
+
+
+def test_campaign_experts_default_new_plans_to_grouped_batches_and_pinned_plans_to_eager():
+    from prismaquant.pact_campaign_io import NEW_CAMPAIGN_EXPERTS, campaign_experts
+
+    assert campaign_experts({"experts": NEW_CAMPAIGN_EXPERTS}) == ("prismaquant_grouped", 8)
+    assert campaign_experts({}) == ("eager", 1)
+    for bad in ({"implementation": "eager", "sequence_batch": 2}, {"implementation": "grouped_mm", "sequence_batch": 1},
+                {"implementation": "prismaquant_grouped", "sequence_batch": 0}, {"implementation": "eager"}):
+        with pytest.raises(ValueError, match="invalid campaign experts"):
+            campaign_experts({"experts": bad})
+
+
+def test_fit_hessians_bind_the_expert_backend_and_batch(monkeypatch):
+    from prismaquant import pact_campaign_io as io
+    from prismaquant.pact_campaign_io import NEW_CAMPAIGN_EXPERTS
+    from prismaquant.tensor_digests import token_ids_int32_sha256
+
+    fit = torch.tensor([[1, 2, 3]])
+    pinned = dict(text_sha256="a" * 64, fit_tokens=3, fit_ids_sha256=token_ids_int32_sha256(fit))
+    monkeypatch.setattr(io, "read_pin", lambda _base, _ref: dict(pinned))
+    monkeypatch.setattr(io, "read_tensors", lambda _base, _ref: {"input_ids": fit})
+    spec = {key: {"sha256": key} for key in ("calibration", "fit_ids", "source_files")}
+    batched = dict(config_sha256="c", index_sha256=None, stacks={}, experts=NEW_CAMPAIGN_EXPERTS)
+    legacy = {k: v for k, v in batched.items() if k != "experts"}
+    old, new = (io.campaign_fit_draw(plan, spec, None)[1] for plan in (legacy, batched))
+    assert old.keys() == new.keys() - {"experts_implementation", "sequence_batch"}, "a pinned identity stays unchanged"
+    assert (new["experts_implementation"], new["sequence_batch"]) == ("prismaquant_grouped", 8)
+    io.require_fit_calibration(legacy, old, old)  # a capture without the binding is eager, one sequence per forward
+    io.require_fit_calibration(batched, new, new)
+    for plan, provenance, calibration in ((legacy, new, old), (batched, old, new), (batched, dict(new, sequence_batch=1), new)):
+        with pytest.raises(ValueError, match="calibration differ"):
+            io.require_fit_calibration(plan, provenance, calibration)
+    pinned.update(experts_implementation="prismaquant_grouped", sequence_batch=8)
+    with pytest.raises(ValueError, match="conflicts with campaign bindings"):
+        io.campaign_fit_draw(legacy, spec, None)  # an eager B1 run never publishes a B8 calibration
+    assert io.campaign_fit_draw(batched, spec, None)[1] == new

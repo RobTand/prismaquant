@@ -27,6 +27,7 @@ class LiveProbe:
         self.handles, self.outputs = {}, {}
         self.counts = Counter()
         self.mode = None
+        self.graph_events = []
         self.torch = torch
         named = dict(model.named_modules())
         for name, runtime in names.items():
@@ -61,12 +62,26 @@ class LiveProbe:
                 original(layer, record)
                 self.record_dispatch(layer, record)
             self.stack.enter_context(patch.object(tracer, "count", count))
+            cuda_graph = getattr(torch.cuda, "CUDAGraph", None)
+            if cuda_graph is not None and callable(getattr(cuda_graph, "replay", None)):
+                original_replay = cuda_graph.replay
+                def replay(graph, *args, **kwargs):
+                    if self.mode == "graph_whole":
+                        start = self.event()
+                        result = original_replay(graph, *args, **kwargs)
+                        end = self.event()
+                        self.graph_events.append((start, end))
+                        return result
+                    if self.mode:
+                        self.graph_events.append((None, None))
+                    return original_replay(graph, *args, **kwargs)
+                self.stack.enter_context(patch.object(cuda_graph, "replay", replay))
         except BaseException:
             self.stack.close()
             raise
 
     def record_dispatch(self, layer, record):
-        if self.mode and not self.cut:
+        if self.mode and self.mode != "graph_whole" and not self.cut:
             name = self.prefixes.get(id(layer))
             if not name or record["state"] != "served" or record["reason"] is not None:
                 self.unmatched += 1
@@ -83,7 +98,7 @@ class LiveProbe:
         from inspect import signature
         parameters = signature(original)
         def run(layer, x, *args, **kwargs):
-            if not self.mode or self.cut:
+            if not self.mode or self.cut or self.mode == "graph_whole":
                 return original(layer, x, *args, **kwargs)
             require(layer is owner and name not in self.handles, f"duplicate native invocation at {name}")
             operands = (layer, x, *args)
@@ -122,16 +137,17 @@ class LiveProbe:
             self.inputs.clear()
             self.outputs.clear()
         self.handles, self.records = {}, {}
+        self.graph_events = []
         self.counts.clear()
         self.unmatched = 0
         self.hidden = None
 
     def before(self, model, args):
-        if self.mode:
+        if self.mode and self.mode != "graph_whole":
             self.start = self.event()
 
     def after(self, model, args, kwargs, hidden):
-        if not self.mode:
+        if not self.mode or self.mode == "graph_whole":
             return
         if not self.cut and self.handles.keys() == self.live.keys():
             self.end = self.event()
@@ -145,8 +161,15 @@ class LiveProbe:
         self.hidden = hidden.detach() if self.mode == "logits" else True
 
     def finish(self):
+        mode = self.mode
         self.mode = None
         self.torch.cuda.synchronize()
+        if mode == "graph_whole":
+            require(len(self.graph_events) == 1,
+                    f"compiled decode step expected 1 CUDA graph replay, observed {len(self.graph_events)}")
+            start, end = self.graph_events[0]
+            return dict(rank=self.rank, whole=start.elapsed_time(end), graph_replays=1)
+        require(not self.graph_events, "unexpected CUDA graph replay during eager probe step")
         expected = list(self.live)
         if self.stop_after is not None:
             captured = list(self.inputs)
@@ -172,6 +195,7 @@ class LiveProbe:
         finally:
             self.mode = None
         self.check_dispatches(self.head)
+        require(not self.graph_events, "unexpected CUDA graph replay during compute_logits")
         return logits, dict(records=self.records, fallback_dispatches=self.unmatched)
 
     def isolate(self, order, cycles):
