@@ -2970,7 +2970,7 @@ def fill_rank_slot(args, slot, lane, paths, make, not_verified, refused) -> int:
             return EXIT_NOT_VERIFIED
     try:
         with open_checkpoint_snapshot(
-            model_dir, card=card, verify_weight_content=slot == "route.sweep",
+            model_dir, card=card, verify_weight_content=slot in ("route.sweep", "route.trace"),
         ) as snapshot:
             record = make(rows, card=card, checkpoint_snapshot=snapshot)
             drift = snapshot["check_unchanged"]()

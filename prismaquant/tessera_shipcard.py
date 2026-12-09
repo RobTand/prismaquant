@@ -26,7 +26,9 @@ import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from prismaquant.checkpoint_identity import CHECKPOINT_IDENTITY_FIELDS
+from prismaquant.checkpoint_identity import (
+    CHECKPOINT_IDENTITY_FIELDS, checkpoint_identity_from_snapshot, parse_checkpoint_identity,
+)
 from prismaquant.digests import (
     bytes_sha256hex,
     canonical_json_bytes,
@@ -293,7 +295,8 @@ def make_route_trace_record(
     *,
     make_record,
     tool: str,
-    model_sha: str | None,
+    checkpoint_identity: Mapping[str, str],
+    serve_pids: Sequence[int],
     traces: Sequence[tuple[str, Any]],
     expected_ranks: int,
     config_json: str,
@@ -308,6 +311,12 @@ def make_route_trace_record(
     ``TesseraRouteTraceError`` when the observation disagrees with the price:
     neither produces a record, so the slot stays unfilled and publication
     refuses.  Only an agreeing verdict is written, and `verify` replays it.
+
+    ``checkpoint_identity`` is the engine-load binding the serve manifest
+    recorded from the live serve, never a hash of the artifact taken at fill
+    time, and every trace must come from one of that serve's processes
+    (``serve_pids``), so a trace from another serve cannot be carried under
+    this identity (#5826).
     """
     from copy import deepcopy
 
@@ -326,16 +335,21 @@ def make_route_trace_record(
         raise gate.RouteTraceNotVerified(verdict["detail"])
     if verdict["status"] != gate.AGREE:
         raise gate.TesseraRouteTraceError(verdict["detail"])
+    identity = parse_checkpoint_identity(checkpoint_identity)
     carried = []
     for label, payload in traces:
         if isinstance(payload, (str, bytes)):
             payload = json.loads(payload)
+        pid = payload.get("pid")
+        if type(pid) is not int or pid not in set(serve_pids):
+            raise gate.TesseraRouteTraceError(
+                f"{label}: trace pid {pid!r} is not a process of the verified serve")
         carried.append({"rank": label, "trace": deepcopy(payload)})
     return make_record(
         slot=ROUTE_TRACE_SLOT,
         tool=tool,
         passed=True,
-        model_sha=model_sha,
+        model_sha=identity["model_sha"],
         metrics={
             "n_ranks": len(carried),
             "n_priced_modules": sum(verdict["priced"].values()),
@@ -345,6 +359,7 @@ def make_route_trace_record(
         serve_fingerprint=serve_fingerprint,
         git_commit=git_commit,
         extra={
+            **identity,
             "route_traces": carried,
             "expected_ranks": expected_ranks,
             "platform": resolved,
@@ -354,16 +369,33 @@ def make_route_trace_record(
     )
 
 
+@replay_with_checkpoint_snapshot
 def verify_route_trace_record(
     slot: str,
     record: Mapping[str, Any],
     *,
     card: Mapping[str, Any] | None = None,
     model_dir: str | os.PathLike | None = None,
+    checkpoint_snapshot: Mapping[str, Any] | None = None,
 ) -> list[str]:
-    """Replay the served-vs-priced contract histogram from the carried traces."""
+    """Replay the served-vs-priced contract histogram from the carried traces.
+
+    The record's engine-load checkpoint identity must equal the open
+    artifact's: a trace filled before #5826 carries none and is refused.
+    """
     from prismaquant import tessera_route_trace_gate as gate
 
+    if checkpoint_snapshot is None:
+        return [f"{slot}: route.trace requires an open checkpoint snapshot to bind its weights"]
+    try:
+        identity = parse_checkpoint_identity({
+            key: record[key] for key in CHECKPOINT_IDENTITY_FIELDS if key in record})
+        artifact = checkpoint_identity_from_snapshot(checkpoint_snapshot)
+    except ValueError as exc:
+        return [f"{slot}: no engine-load checkpoint identity: {exc}"]
+    if identity != artifact:
+        return [f"{slot}: engine-load checkpoint identity differs from the artifact in "
+                + ", ".join(key for key in CHECKPOINT_IDENTITY_FIELDS if identity.get(key) != artifact.get(key))]
     traces = record.get("route_traces")
     config_json = record.get("config_json")
     expected = record.get("expected_ranks")
@@ -494,11 +526,25 @@ def _cmd_fill_route_trace(args: argparse.Namespace, *, shipcard, make_record) ->
         TesseraRouteTraceError,
     )
 
+    try:
+        manifest = json.loads(Path(args.serve_manifest).read_bytes())
+        if not isinstance(manifest, dict) or manifest.get("schema") != shipcard.SERVE_MANIFEST_SCHEMA:
+            raise ValueError(f"not a {shipcard.SERVE_MANIFEST_SCHEMA} manifest")
+    except (OSError, ValueError) as exc:
+        print(f"[shipcard] REFUSED: cannot read serve manifest {args.serve_manifest}: {exc}", file=sys.stderr)
+        return 2
+
     def make(rows, *, card, checkpoint_snapshot):
+        # The serve manifest's identity was read from the live engine-load binding when it was written
+        # (serve_fingerprint write --source-checkpoint); fill only compares it with the artifact.
+        identity = parse_checkpoint_identity(manifest.get("checkpoint_identity"))
+        if identity != checkpoint_identity_from_snapshot(checkpoint_snapshot):
+            raise ValueError("serve manifest engine-load checkpoint identity differs from the artifact")
         return make_route_trace_record(
             make_record=make_record,
             tool=args.tool or "fill-route-trace",
-            model_sha=checkpoint_snapshot["model_sha"],
+            checkpoint_identity=identity,
+            serve_pids=[row["pid"] for row in manifest["processes"]],
             traces=rows,
             expected_ranks=args.expected_ranks,
             config_json=checkpoint_snapshot["read_artifact_file"]("config.json").decode("utf-8"),
@@ -634,6 +680,11 @@ def register_cli(sub: argparse._SubParsersAction, *, shipcard, make_record) -> N
         "--platform", default=None,
         help="serving platform to price on (default: the card's "
              "tessera_serving_target; both, when present, must agree)")
+    p_trace.add_argument(
+        "--serve-manifest", required=True,
+        help="the traced serve's manifest, written while it serves by tools.serve_fingerprint write "
+             "--source-checkpoint <artifact>, which reads its engine-load checkpoint identity live; "
+             "every trace must come from one of its processes")
     p_trace.add_argument("--model-dir", default=None)
     p_trace.add_argument("--tool", default=None)
     p_trace.set_defaults(func=partial(_cmd_fill_route_trace, shipcard=shipcard, make_record=make_record))
