@@ -5,7 +5,7 @@ import pytest
 
 from experiments import measure_glm_tr3_vllm as served
 from prismaquant import shipcard_slots
-from tools.gold_measurement_fidelity import tr3_kl_fidelity
+from prismaquant.measurement_fidelity import tr3_kl_fidelity
 
 
 @pytest.fixture(scope="module")
