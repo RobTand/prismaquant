@@ -198,11 +198,9 @@ def _native_extension_status_problem(
     evidence about the rows it does carry, and the §7.4 refusal below fires
     on ``resident_extensions`` either way.
     """
-    if not isinstance(manifest, Mapping):
+    if not isinstance(manifest, Mapping) or "native_extension_status" not in manifest:
         return None
-    carried = manifest.get("native_extension_status")
-    if carried is None:
-        return None
+    carried = manifest["native_extension_status"]
     if not isinstance(carried, list):
         return "native_extension_status is not a list"
     try:
@@ -220,12 +218,17 @@ def _native_extension_status_problem(
                 f"native_extension_status carries {prefix!r}, which the "
                 "current tool rows do not publish"
             )
-        if dict(row) != dict(expected[prefix]):
+        if not _same_json(row, expected[prefix]):
             return (
                 f"native_extension_status for {prefix!r} disagrees with "
                 "resident_extensions"
             )
     return None
+
+
+def _same_json(a: Any, b: Any) -> bool:
+    """Equal as JSON text, so ``1``/``0`` never stand in for ``true``/``false``."""
+    return json.dumps(a, sort_keys=True, default=repr) == json.dumps(b, sort_keys=True, default=repr)
 
 
 def _native_library_status_problem(manifest: Mapping[str, Any]) -> str | None:
@@ -235,14 +238,17 @@ def _native_library_status_problem(manifest: Mapping[str, Any]) -> str | None:
     block must equal the projection of ``resident_extensions`` through the
     pinned library rows, row for row.
     """
-    carried = manifest.get("native_library_status") if isinstance(manifest, Mapping) else None
-    if carried is None:
+    if not isinstance(manifest, Mapping) or "native_library_status" not in manifest:
         return None
+    carried = manifest["native_library_status"]
+    raw_exts = manifest.get("resident_extensions")
+    if raw_exts is not None and not isinstance(raw_exts, list):
+        return "resident_extensions is not a list"
     try:
-        expected = native_library_status(manifest.get("resident_extensions"))
+        expected = native_library_status(raw_exts)
     except Exception as exc:
         return f"native_library_status cannot be replayed: {exc}"
-    if carried != expected:
+    if not _same_json(carried, expected):
         return "native_library_status disagrees with resident_extensions and the pinned library rows"
     return None
 
