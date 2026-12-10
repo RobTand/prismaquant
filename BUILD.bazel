@@ -8957,7 +8957,6 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_cache_io",
         ":prismaquant/build_rtn_cache",
-        ":prismaquant/campaign_tier_store",
         ":prismaquant/digests",
         ":prismaquant/exact_activation_contract",
         ":prismaquant/file_identity",

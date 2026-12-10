@@ -1,8 +1,6 @@
 """Campaign tier topology (PQ #6197): UMA rule, bandwidth order, HCA-local NUMA placement, bounded read-ahead."""
-import ctypes
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -188,25 +186,6 @@ def test_page_node_reads_the_node_of_a_touched_page():
     assert store.page_node(4096, machine="riscv64") is None
 
 
-def test_buffer_address_releases_its_export_so_the_buffer_can_close():
-    import mmap
-    buffer = mmap.mmap(-1, mmap.PAGESIZE)
-    assert store.buffer_address(buffer) % mmap.PAGESIZE == 0
-    buffer.close()  # raises BufferError while an export is held
-
-
-def test_a_scratch_store_binds_the_buffers_its_reads_fill(tmp_path):
-    from prismaquant.perturbed_x_cache import ExactCotangentScratch
-    bound = []
-    scratch = ExactCotangentScratch([dict(name="cotangent-0-0", dtype="float32", shape=[1024], tensor_bytes=4096)],
-                                    directory=tmp_path, max_bytes=4096, numa_bind=lambda a, n: bound.append((a, n)))
-    try:
-        buffer = scratch.aligned_buffer((0, 0))
-    finally:
-        scratch.close()
-    assert bound == [(buffer.data_ptr(), 4096)]
-
-
 def test_a_plane_read_fills_a_buffer_the_rdma_tier_bound(tmp_path, monkeypatch):
     from contextlib import ExitStack
     from prismaquant import perturbed_x_cache
@@ -225,7 +204,7 @@ def test_a_plane_read_fills_a_buffer_the_rdma_tier_bound(tmp_path, monkeypatch):
         plane[0, 0] = value
         got = plane[0, 0]
     assert torch.equal(got, value)
-    assert bound[0] == ("h", got.data_ptr(), 1024)  # the tensor the read filled was bound before its first touch
+    assert bound == [("h", got.data_ptr(), 1024)]  # the tensor the read filled was bound before its first touch
 
 
 # ---- bounded double-buffered read-ahead ------------------------------------------------------------------

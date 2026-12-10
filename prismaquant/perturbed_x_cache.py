@@ -385,7 +385,7 @@ class ExactCotangentScratch:
         raise ValueError("cotangent scratch requires local disk, or for a tier declared rdma an NFS mount over "
                          "RDMA (other NFS, tmpfs and overlay refused)")
 
-    def __init__(self, records, *, directory, max_bytes, max_tensor_bytes=None, rdma=False, numa_bind=None):
+    def __init__(self, records, *, directory, max_bytes, max_tensor_bytes=None, rdma=False):
         import tempfile
         if type(max_bytes) is not int or max_bytes <= 0:
             raise ValueError("cotangent scratch requires a positive byte ceiling")
@@ -393,8 +393,6 @@ class ExactCotangentScratch:
             max_tensor_bytes = max_bytes
         if type(max_tensor_bytes) is not int or max_tensor_bytes <= 0:
             raise ValueError("cotangent scratch requires a positive resident tensor ceiling")
-        # ``numa_bind(address, nbytes)`` places the host buffers that a read of this store fills.
-        self._numa_bind = numa_bind or (lambda address, nbytes: None)
         self._file = None
         self._slots = {}
         self._written = set()
@@ -493,8 +491,6 @@ class ExactCotangentScratch:
         if self._bounce is None:
             # Page-aligned, which is on any memory grid a device reports.
             self._bounce = mmap.mmap(-1, max(self.max_slot_bytes, mmap.PAGESIZE))
-            from .campaign_tier_store import buffer_address
-            self._numa_bind(buffer_address(self._bounce), len(self._bounce))
         return memoryview(self._bounce)[:size], True
 
     def aligned_buffer(self, key):
@@ -508,9 +504,7 @@ class ExactCotangentScratch:
         _offset, size, shape, dtype = self._slots[key]
         direct = self._direct
         block = mmap.PAGESIZE if direct is None else max(int(direct[0]), 1)
-        buffer = _aligned_buffer(size, block, False)
-        self._numa_bind(buffer.data_ptr(), size)
-        return buffer.view(dtype).view(shape)
+        return _aligned_buffer(size, block, False).view(dtype).view(shape)
 
     def seal(self, keys):
         """Make each written slot write-once: a later write to it refuses.
@@ -549,10 +543,8 @@ class ExactCotangentScratch:
     def __getitem__(self, key):
         if self._file is None or key not in self._written:
             raise RuntimeError("cotangent scratch slot is not ready")
-        _offset, size, shape, dtype = self._slots[key]
-        out = torch.empty(shape, dtype=dtype, device='cpu')
-        self._numa_bind(out.data_ptr(), size)  # before the read first touches the pages
-        return self.read_into(key, out)
+        _offset, _size, shape, dtype = self._slots[key]
+        return self.read_into(key, torch.empty(shape, dtype=dtype, device='cpu'))
 
     def read_into(self, key, out, *, bounce=True):
         """Read the slot at ``key`` into ``out`` and return ``out``.

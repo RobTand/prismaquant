@@ -121,14 +121,6 @@ def resolve_hca(hcas, declared=None):
     return None
 
 
-def buffer_address(buffer):
-    """The address of a writable buffer such as an ``mmap``; the export is released before this returns."""
-    view = ctypes.c_char.from_buffer(buffer)
-    address = ctypes.addressof(view)
-    del view
-    return address
-
-
 def _libc_syscall():
     return ctypes.CDLL(None, use_errno=True).syscall
 

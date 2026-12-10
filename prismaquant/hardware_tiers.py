@@ -101,14 +101,19 @@ class _Slab:
 
 
 class _Disk:
-    def __init__(self, store):
-        self.store = store
+    def __init__(self, store, numa_bind=None):
+        self.store, self.numa_bind = store, numa_bind
 
     def __setitem__(self, key, tensor):
         self.store[key] = tensor.detach().cpu()
 
     def __getitem__(self, key):
-        return self.store[key]
+        if self.numa_bind is None:
+            return self.store[key]
+        # An rdma tier's read fills a tensor on the direct-I/O grid, bound before its first touch: no bounce buffer.
+        out = self.store.aligned_buffer(key)
+        self.numa_bind(out.data_ptr(), out.numel() * out.element_size())
+        return self.store.read_into(key, out, bounce=False)
 
 
 def planes(tiers, scope, device):
@@ -135,13 +140,12 @@ def planes(tiers, scope, device):
                 try:
                     store = ExactCotangentScratch([dict(name=f"cotangent-{a}-{b}", dtype=str(dtype), shape=list(shape),
                                                         tensor_bytes=slot) for a, b in keys],
-                                                  directory=tier.name, max_bytes=total, rdma=tier.rdma,
-                                                  numa_bind=tier.numa_bind)
+                                                  directory=tier.name, max_bytes=total, rdma=tier.rdma)
                 except (OSError, ValueError) as error:
                     print(f"[scratch] {name} plane skips tier {tier.name}: {error}", flush=True)
                     continue
                 scope.callback(store.close)
-                plane = _Disk(store)
+                plane = _Disk(store, tier.numa_bind)
             placed[i] += total
             print(f"[scratch] {name} plane: {total} bytes on tier {tier.name}", flush=True)
             return plane

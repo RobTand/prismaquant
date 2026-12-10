@@ -26801,7 +26801,7 @@ memory, so no `pinned` tier exists there and a host copy costs `0 B`. An `rdma` 
 the only HCA on the host serves it, and with several no HCA is chosen. `campaign_tier_store.hca_binder`
 reads `/sys/class/infiniband/*/device/numa_node`, `/sys/devices/system/node/node*/{distance,cpulist,meminfo}` and each
 CPU's `physical_package_id`, orders the NUMA nodes of the HCA as its own node, the other nodes of its socket, then the
-other sockets, and binds the host buffers that the tier's reads fill (`ExactCotangentScratch(numa_bind=)` on the fresh read tensor, the aligned and the bounce buffer; `mbind`
+other sockets, and binds the host tensor that each read of the tier fills (`hardware_tiers._Disk` reads into an aligned buffer, bound before its first touch, so no bounce buffer stages it; `mbind`
 `MPOL_BIND` with `MPOL_MF_MOVE`) to the nearest groups that hold them. An HCA with `numa_node == -1`, a one-node host
 and a host without HCAs keep the kernel's default placement, and a refused `mbind` logs and keeps it too.
 `layer_major._Overlap` reads each plane through `campaign_tier_store.AsyncDoubleBufferedPrefetcher`, which holds at most
