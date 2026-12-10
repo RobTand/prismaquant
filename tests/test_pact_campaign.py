@@ -4,7 +4,7 @@ import struct
 import subprocess
 import sys
 from collections import Counter
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from functools import cache
@@ -2505,6 +2505,69 @@ def test_teacher_logits_consume_authenticated_snapshot(tmp_path, monkeypatch):
     probe = SimpleNamespace(rank=0, hidden=hidden, score_logits=lambda x: (x, {}))
     result = score_window(probe, [0,1,0], tmp_path/"arm.npy", pin)
     assert result["kl"] == pytest.approx(0., abs=1e-14)
+
+
+@pytest.mark.parametrize("served", [False, True], ids=["teacher", "served"])
+@pytest.mark.parametrize("interrupted", [False, True], ids=["complete", "interrupted"])
+def test_score_window_closes_mapping_before_snapshot_cleanup(tmp_path, monkeypatch, served, interrupted):
+    import numpy as np
+    from prismaquant import pact_campaign_gold as gold
+
+    logits = torch.tensor([[2., 1.]], dtype=torch.float64).expand(18, -1)
+    destination = tmp_path / "window.npy"
+    teacher = None
+    maps, snapshots, chunks = [], [], []
+    if served:
+        source = tmp_path / "teacher.npy"
+        np.save(source, logits[:-1].log_softmax(-1).numpy())
+        teacher = file_pin(source)
+        snapshot = gold.pinned_snapshot
+
+        @contextmanager
+        def check_before_unlink(*args):
+            with snapshot(*args) as path:
+                snapshots.append(path)
+                try:
+                    yield path
+                finally:
+                    assert path.is_file() and maps[0].closed
+
+        monkeypatch.setattr(gold, "pinned_snapshot", check_before_unlink)
+
+    owner, method = (np, "load") if served else (np.lib.format, "open_memmap")
+    open_mapping = getattr(owner, method)
+
+    def track_mapping(*args, **kwargs):
+        mapped = open_mapping(*args, **kwargs)
+        maps.append(mapped._mmap)
+        return mapped
+
+    monkeypatch.setattr(owner, method, track_mapping)
+
+    def score(batch):
+        if served:
+            assert snapshots[0].is_file()
+        if served or chunks:
+            assert not maps[0].closed
+        chunks.append(len(batch))
+        if interrupted and len(chunks) == 3:
+            raise RuntimeError("scoring interrupted")
+        return batch, {}
+
+    probe = SimpleNamespace(rank=0, hidden=logits, score_logits=score)
+    if interrupted:
+        with pytest.raises(RuntimeError, match="scoring interrupted"):
+            score_window(probe, [0] * 18, destination, teacher)
+    else:
+        result = score_window(probe, [0] * 18, destination, teacher)
+        assert result["vocab_size"] == 2 and result["token"] == 0
+        if served:
+            assert result["kl"] == pytest.approx(0., abs=1e-14)
+        else:
+            np.testing.assert_allclose(np.load(destination), logits[:-1].log_softmax(-1).numpy())
+    assert chunks == [16, 1, 1]
+    assert len(maps) == 1 and maps[0].closed
+    assert all(not path.parent.exists() for path in snapshots)
 
 
 def test_local_census_geometry_includes_each_rank_role():

@@ -26089,6 +26089,8 @@ Stage 4 writes `teacher_logits.json` for Tessera's `tools/served_kl.py`.
 The index binds the gate IDs, Stage 2 scope, and model digest.
 It records the plan's model, the BF16 serving dtype, and the full corpus shape.
 Each window entry records the file size, SHA-256, `float64` dtype, and shape of its NumPy file.
+The served arm keeps the verified teacher window on disk through scoring.
+It closes the memory map before it removes the snapshot directory on NFS.
 Stage 4 seals the priced role and operative activation scale identities in
 the workload evidence. Stage 5 checks the dispatch and frame evidence for
 each control and PACT point before selection.

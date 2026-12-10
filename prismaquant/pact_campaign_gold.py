@@ -1,4 +1,5 @@
 """Measure full-vocabulary teacher KL and admit only reconciled vLLM rank censuses."""
+from contextlib import ExitStack
 from math import exp, isclose, isfinite, sqrt
 from pathlib import Path
 from statistics import mean, stdev
@@ -73,10 +74,12 @@ def score_window(probe, tokens, destination, teacher):
     hidden = probe.hidden
     require(hidden.ndim == 2 and len(hidden) == len(tokens) > 1, "invalid served hidden states")
     mapped, losses, divergence, dispatch = None, [], [], []
-    if teacher and probe.rank == 0:
-        with pinned_snapshot(teacher["path"], teacher["sha256"], "teacher window", Path(destination).parent) as path:
+    with ExitStack() as scope, torch.inference_mode():
+        if teacher and probe.rank == 0:
+            path = scope.enter_context(pinned_snapshot(teacher["path"], teacher["sha256"], "teacher window",
+                                                       Path(destination).parent))
             mapped = np.load(path, mmap_mode="r", allow_pickle=False)
-    with torch.inference_mode():
+            scope.callback(mapped._mmap.close)
         first = 0
         for size in kl_chunk_rows(len(tokens)):
             start, first = first, first + size
@@ -92,6 +95,7 @@ def score_window(probe, tokens, destination, teacher):
             if mapped is None:
                 mapped = np.lib.format.open_memmap(destination, mode="w+", dtype=np.float64,
                                                    shape=(len(tokens)-1, logits.shape[-1]))
+                scope.callback(mapped._mmap.close)
             require(mapped.shape == (len(tokens)-1, logits.shape[-1]) and mapped.dtype == np.float64,
                     "teacher and served vocabulary differ")
             targets = torch.tensor(tokens[start+1:first+1],device=logp.device)[:,None]
@@ -101,6 +105,9 @@ def score_window(probe, tokens, destination, teacher):
                 divergence.extend(forward_kl_per_token(logp,ref).tolist())
             else:
                 mapped[start:first] = logp.cpu().numpy()
+        if mapped is not None:
+            vocab_size = mapped.shape[1]
+            del mapped
     probe.hidden = None
     evidence = dict(rank=probe.rank, dispatch=dispatch)
     if probe.rank:
@@ -108,7 +115,7 @@ def score_window(probe, tokens, destination, teacher):
     require(all(isfinite(x) for x in losses) and all(isfinite(x) and x >= -1e-12 for x in divergence), "invalid logits")
     head = logits[0].float().log_softmax(-1)
     return dict(**evidence, nll=mean(losses), kl=max(0.,mean(divergence)) if teacher else None,
-                token=int(head.argmax()), logp=float(head.max()), vocab_size=mapped.shape[1])
+                token=int(head.argmax()), logp=float(head.max()), vocab_size=vocab_size)
 
 
 def payload_accounting(plan, priced, containers):
