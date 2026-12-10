@@ -8,7 +8,7 @@ from unittest.mock import patch
 from .digests import DIRECT_ASCII_STRICT as codec
 from .layer_major import LayerMajor, call_batch
 from .pact_campaign_wire import STAGE1_TILE_ELEMENTS
-from .pact_campaign_io import shard_suffix, captured_trace, read_tensors, measured_environment, pin, pinned_snapshot, read_pin, require, write
+from .pact_campaign_io import shard_suffix, captured_trace, read_tensors, measured_environment, pin, pinned_snapshot, read_pin, require, require_trace_pair, write
 
 
 def block_projections(plan, block, members, modules, profile):
@@ -540,13 +540,14 @@ def _trace_unrouted(stacks, traces):
 
 
 def stage1_fit_draw(spec, base, device):
-    """The B2 fit tokens, bound to the Hessian calibration identity."""
+    """The B2 fit tokens, bound to the Hessian calibration identity and to any on-policy trace manifests."""
     from .tensor_digests import token_ids_int32_sha256
 
     fit = read_tensors(base, spec["fit_ids"])["input_ids"].long().to(device)
     calibration = read_pin(base, spec["calibration"])
     require(calibration["fit_ids_sha256"] == token_ids_int32_sha256(fit) and calibration["fit_tokens"] == fit.numel(),
             "Hessian and B2 draws differ")
+    require_trace_pair(spec, base, fit=fit, calibration=calibration)
     return fit
 
 

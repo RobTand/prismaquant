@@ -28677,6 +28677,28 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "test_on_policy_traces_lib",
+    srcs = [
+        "test_on_policy_traces.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/on_policy_prompts",
+        "//:prismaquant/on_policy_sampling",
+        "//:prismaquant/on_policy_traces",
+        "//:prismaquant/pact_campaign_gold",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/pact_campaign_probe",
+        "//:prismaquant/pact_campaign_receipt",
+        "//:prismaquant/tensor_digests",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
+    ],
+)
+
 pq_py_test(
     name = "test_dense_resume_union_gate_audit",
     path = "tests/test_dense_resume_union_gate_audit.py",
@@ -34602,6 +34624,23 @@ pq_py_library(
         ":tessera_serving_identity_snapshot",
         "@pq_pip//pytest",
     ],
+)
+
+pq_py_test(
+    name = "test_on_policy_traces",
+    path = "tests/test_on_policy_traces.py",
+    library = ":test_on_policy_traces_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_test(

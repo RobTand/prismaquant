@@ -10,6 +10,8 @@ import stat
 from .commingling_receipt import exact_receipt_json
 from .contract_checks import strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
+from .on_policy_prompts import SPLITS
+from .on_policy_traces import SPEC_KEYS, TraceDisjointnessError, verify_disjoint
 from .pact_exact_v2 import Limits
 from .pact_v2_binder import BalancedSelectionPolicy, PinnedFile, WorkloadCaps, WorkloadSpec
 from .tessera_runtime_contract import evidence_admitted_cells, qualified_image
@@ -224,6 +226,7 @@ def campaign_fit_draw(plan, spec, base):
             and is_sha256hex(calibration["text_sha256"]) and type(calibration["fit_tokens"]) is int
             and calibration["fit_ids_sha256"] == token_ids_int32_sha256(fit)
             and calibration["fit_tokens"] == fit.numel(), "Hessian calibration differs from fit IDs")
+    require_trace_pair(spec, base, fit=fit, calibration=calibration)
     bindings = dict(seqlen=fit.shape[1], fit_shape=list(fit.shape), fit_ids_file_sha256=spec["fit_ids"]["sha256"],
                     source_files_sha256=spec["source_files"]["sha256"], config_sha256=plan["config_sha256"],
                     index_sha256=plan["index_sha256"])
@@ -235,6 +238,30 @@ def campaign_fit_draw(plan, spec, base):
     require(all(k not in calibration or calibration[k] == v for k, v in (experts | bindings).items()),
             "Hessian calibration conflicts with campaign bindings")
     return fit, calibration | bindings
+
+
+def require_trace_pair(spec, base, *, fit=None, gate=None, calibration=None):
+    """Verify a PACT spec's on-policy traces at a stage entry; return their manifests, or ``None`` for a spec without them.
+
+    ``fit``/``gate`` are the token tensors the stage has read, ``calibration`` its identity record; each is
+    bound to its manifest and pinned file. A stage binds only what it read: Stage 0/1 read ``fit_ids`` and may
+    hold a standard-text ``gate_ids``, while Stage 4 reads ``gate_ids``. One trace without the other refuses: a calibration draw is only measured
+    against held-out tokens it is known not to share.
+    """
+    named = [key for key in SPEC_KEYS.values() if key in spec]
+    if not named:
+        return None
+    if len(named) != 2:
+        raise TraceDisjointnessError("spec", f"names {named} without {sorted(set(SPEC_KEYS.values()) - set(named))}")
+    fit_m, gate_m = (read_pin(base, spec[SPEC_KEYS[s]]) for s in SPLITS)
+    for manifest, key, tensor in ((fit_m, "fit_ids", fit), (gate_m, "gate_ids", gate)):
+        if tensor is not None and manifest.get("ids_file_sha256") != spec[key]["sha256"]:
+            raise TraceDisjointnessError(key, "pinned file is not the one the trace manifest names")
+    if calibration is not None and (calibration.get("text_sha256") != fit_m.get("text_sha256")
+                                    or calibration.get("fit_ids_sha256") != fit_m.get("packed_ids_sha256")):
+        raise TraceDisjointnessError("calibration", "identity differs from the calibration trace manifest")
+    verify_disjoint(fit_m, gate_m, calibration_ids=fit, held_out_ids=gate)
+    return fit_m, gate_m
 
 
 def require_fit_calibration(plan, provenance, calibration):

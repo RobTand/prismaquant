@@ -7,7 +7,7 @@ from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from .pact_checkpoint_files import audit_wires, require_sidecar_frames
 from .pact_campaign_io import (
     cell_attests_launch, campaign_json, campaign_label, pin, pinned_snapshot, read_pin, require, require_campaign_runtime,
-    require_plan_serving_image, verify_served_native_extensions, write,
+    require_plan_serving_image, require_trace_pair, verify_served_native_extensions, write,
 )
 
 
@@ -295,6 +295,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     require(matches_serving_scope(runtime, scope) and runtime["flags"] == scope.runtime_flags, "different Stage 2 runtime")
     teacher = spec["kind"] == "teacher"
     gate_ids = read_tensors(base, spec["gate_ids"])["input_ids"]
+    require_trace_pair(spec, base, gate=gate_ids)
     require(gate_ids.ndim == 2 and gate_ids.shape[0] >= 2 and gate_ids.shape[1] > 1, "need at least two gate windows")
     if teacher:
         require(gate_ids.dtype in (torch.int32, torch.int64) and int(gate_ids.min()) >= 0,
