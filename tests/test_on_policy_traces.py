@@ -7,7 +7,7 @@ import pytest
 import torch
 from safetensors.torch import load, save
 
-from prismaquant import on_policy_traces as traces
+from prismaquant import on_policy_prompts, on_policy_traces as traces
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from prismaquant.on_policy_prompts import DOMAINS, NGRAM_N, prompt_bank, prompt_ngrams, prompt_pack_sha256, prompt_text
 from prismaquant.on_policy_sampling import ChatSampler, CompletionsSampler, Request, Sampling
@@ -136,7 +136,7 @@ def test_pair_spans_satisfy_the_pact_span_check(tmp_path):
 
 
 def test_generation_refuses_colliding_banks(monkeypatch, tmp_path):
-    monkeypatch.setattr(traces, "prompt_bank", lambda split: prompt_bank("calibration"))
+    monkeypatch.setattr(on_policy_prompts, "prompt_bank", lambda split: prompt_bank("calibration"))
     with pytest.raises(TraceDisjointnessError) as raised:
         generate_pair(FakeModel(_model_dir(tmp_path)), FakeSampler(), CONFIG, tmp_path / "bad", backend="fake")
     assert raised.value.field == "prompt_pack"
@@ -199,7 +199,7 @@ def test_every_overlap_refuses_naming_its_field(tmp_path, case):
 def _collide(monkeypatch, tmp_path, edit):
     """Manifests whose held-out bank was edited and is self-consistent, so only the overlap checks can refuse."""
     model = FakeModel(_model_dir(tmp_path))
-    real = traces.prompt_bank
+    real = on_policy_prompts.prompt_bank
 
     def bank(split):
         prompts = copy.deepcopy(real(split))
@@ -207,7 +207,7 @@ def _collide(monkeypatch, tmp_path, edit):
             edit(prompts, real("calibration"))
         return prompts
 
-    monkeypatch.setattr(traces, "prompt_bank", bank)
+    monkeypatch.setattr(on_policy_prompts, "prompt_bank", bank)
     return [generate_trace(model, FakeSampler(), s, CONFIG, backend="fake").manifest for s in ("calibration", "held_out_eval")]
 
 
@@ -255,22 +255,22 @@ def test_stage4_style_binding_refuses_a_stale_packed_digest(tmp_path):
 
 def test_published_verify_checks_pins_and_calibration_records(tmp_path):
     out, _ = _pair(tmp_path)
-    traces.verify_published(out)
+    traces.verify_published_traces(out)
     record = out / "calibration" / "calibration.json"
     good = record.read_bytes()
     record.write_bytes(good.replace(b'"fit_tokens":640', b'"fit_tokens":639'))
     assert record.read_bytes() != good
     with pytest.raises(TraceDisjointnessError) as raised:
-        traces.verify_published(out)
+        traces.verify_published_traces(out)
     assert raised.value.field == "pins.calibration.calibration"
     with pytest.raises(TraceDisjointnessError) as raised:
         traces.load_trace(out / "calibration")
     assert raised.value.field == "calibration.json"
     record.write_bytes(good)
-    traces.verify_published(out)
+    traces.verify_published_traces(out)
     (out / "source_token_spans.json").write_bytes(b"{}")
     with pytest.raises(TraceDisjointnessError):
-        traces.verify_published(out)
+        traces.verify_published_traces(out)
 
 
 def _repin(out, edit):
@@ -300,7 +300,7 @@ def test_published_verify_binds_each_pin_to_the_exact_file_it_loads(tmp_path, ca
             pins["held_out_eval"]["manifest"]["path"] = "../calibration/manifest.json"
     _repin(out, edit)
     with pytest.raises(TraceDisjointnessError) as raised:
-        traces.verify_published(out)
+        traces.verify_published_traces(out)
     assert raised.value.field.startswith("pins")
 
 
@@ -438,7 +438,7 @@ def test_tokenizer_identity_covers_every_tokenizer_file_and_the_checkpoint(tmp_p
     assert plain.checkpoint == _checkpoint_oracle(base) and "model.safetensors" in plain.checkpoint["files"]
     (tmp_path / "empty").mkdir()
     with pytest.raises(ValueError, match="checkpoint directory"):
-        on_policy_sampling.checkpoint_identity(tmp_path / "empty")
+        on_policy_sampling.on_policy_checkpoint_identity(tmp_path / "empty")
 
 
 def test_sampling_refuses_greedy_and_bad_seed():

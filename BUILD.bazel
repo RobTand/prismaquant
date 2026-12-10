@@ -37,6 +37,17 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/tokenizer_files",
+    srcs = [
+        "prismaquant/tokenizer_files.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+    ],
+)
+
+pq_py_library(
     name = "archive/gridbook_lane_2026-09-02/tests/test_rtx4090_artifact_census",
     srcs = [
         "archive/gridbook_lane_2026-09-02/tests/test_rtx4090_artifact_census.py",
@@ -6503,7 +6514,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/digests",
+        ":prismaquant/tokenizer_files",
     ],
 )
 
@@ -8051,6 +8062,7 @@ pq_py_library(
         ":prismaquant/kl_measurement",
         ":prismaquant/on_policy_prompts",
         ":prismaquant/on_policy_sampling",
+        ":prismaquant/on_policy_verify",
         ":prismaquant/tensor_digests",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
@@ -12632,14 +12644,14 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/lane_eligibility",
         ":prismaquant/on_policy_prompts",
-        ":prismaquant/on_policy_traces",
+        ":prismaquant/on_policy_verify",
         ":prismaquant/pact_campaign_roles",
         ":prismaquant/pact_exact_v2",
         ":prismaquant/pact_v2_binder",
         ":prismaquant/tensor_digests",
         ":prismaquant/tessera_runtime_contract",
         ":prismaquant/tessera_serving_runtime_pin",
-        ":prismaquant/tokenizer_identity",
+        ":prismaquant/tokenizer_files",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
@@ -14720,6 +14732,21 @@ pq_py_library(
     deps = [
         ":archive/gridbook_lane_2026-09-02/tools/dsv4_afast_burn",
         ":tools/__init__",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/on_policy_verify",
+    srcs = [
+        "prismaquant/on_policy_verify.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/on_policy_prompts",
+        ":prismaquant/tensor_digests",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
     ],
 )
 
@@ -17451,7 +17478,8 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/digests",
         ":prismaquant/model_runtime",
-        ":prismaquant/tokenizer_identity",
+        ":prismaquant/on_policy_verify",
+        ":prismaquant/tokenizer_files",
         "@pq_pip//torch",
         "@pq_pip//transformers",
     ],
