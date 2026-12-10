@@ -27,14 +27,15 @@ class Capability(NamedTuple):
 
 def capability(device):
     """The device reports unified memory (``is_integrated``); no environment setting overrides it."""
+    import os
     import torch
-    from .io_spans import host_memory
 
     device = torch.device(device)
     if device.type == "cuda":
         props = torch.cuda.get_device_properties(device)
         return Capability("cuda", bool(getattr(props, "is_integrated", False)), int(props.total_memory))
-    return Capability(device.type, True, host_memory()[1])
+    # One pool serves a CPU or Apple device; the physical page count reads the same on Linux and macOS.
+    return Capability(device.type, True, os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"))
 
 
 class Tier(NamedTuple):

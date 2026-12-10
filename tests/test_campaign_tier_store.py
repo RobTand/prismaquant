@@ -10,7 +10,7 @@ import torch
 from prismaquant import campaign_tier_store as store
 from prismaquant import hardware_tiers, layer_major
 from prismaquant.campaign_tier_store import AsyncDoubleBufferedPrefetcher
-from prismaquant.hardware_tiers import Capability, planes, scratch_tiers
+from prismaquant.hardware_tiers import Capability, capability, planes, scratch_tiers
 from prismaquant.staged_tier_policy import parse_allowed_tiers, staged_tier_policy_test_context
 
 GB = 10**9
@@ -39,6 +39,14 @@ def test_a_unified_device_asks_the_guard_for_no_host_tier(tmp_path):
     assert [t.name for t in tiers] == ["device", str(tmp_path)]
     assert not tiers[0].admits(4096)
     assert calls == [0]  # only the device tier was asked, and with 0 host bytes charged
+
+
+def test_a_unified_non_cuda_device_sizes_itself_from_physical_pages_not_proc(monkeypatch):
+    # macOS has no /proc/meminfo; an Apple device is unified and its pool is the physical page count.
+    import os
+    monkeypatch.setattr(os, "sysconf", lambda name: {"SC_PHYS_PAGES": 1000, "SC_PAGE_SIZE": 4096}[name])
+    assert capability("cpu") == Capability("cpu", True, 4_096_000)
+    assert not capability("cpu").allow_host_ram_spill
 
 
 # ---- bandwidth order, RDMA absent -----------------------------------------------------------------------
