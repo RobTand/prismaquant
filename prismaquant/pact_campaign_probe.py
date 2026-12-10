@@ -8,7 +8,7 @@ from unittest.mock import patch
 from .digests import DIRECT_ASCII_STRICT as codec
 from .layer_major import LayerMajor, call_batch
 from .pact_campaign_wire import STAGE1_TILE_ELEMENTS
-from .pact_campaign_io import shard_suffix, captured_trace, read_tensors, measured_environment, pin, pinned_snapshot, read_pin, require, write
+from .pact_campaign_io import shard_suffix, captured_trace, read_tensors, measured_environment, pin, pinned_snapshot, read_pin, require, require_trace_pair, write
 
 
 def block_projections(plan, block, members, modules, profile):
@@ -539,6 +539,18 @@ def _trace_unrouted(stacks, traces):
     return frozenset(absent)
 
 
+def stage1_fit_draw(spec, base, device, plan):
+    """The B2 fit tokens, bound to the Hessian calibration identity and to any on-policy trace manifests."""
+    from .tensor_digests import token_ids_int32_sha256
+
+    stored = read_tensors(base, spec["fit_ids"])["input_ids"]  # verified as stored: a cast would hide its dtype
+    calibration = read_pin(base, spec["calibration"])
+    require(calibration["fit_ids_sha256"] == token_ids_int32_sha256(stored) and calibration["fit_tokens"] == stored.numel(),
+            "Hessian and B2 draws differ")
+    require_trace_pair(spec, base, plan=plan, fit=stored, calibration=calibration)
+    return stored.long().to(device)
+
+
 def stage1(spec, base, output, *, device="cuda"):
     with ExitStack() as lifetime:
         return _stage1(spec, base, output, device, lifetime)
@@ -559,7 +571,6 @@ def _stage1(spec, base, output, device, lifetime):
     from .memory_management import release_streamed_anchor_allocator_cache, reserve_allocation
     from .pact_campaign_wire import campaign_rosters, scored_wires, stage1_wire_catalog
     from .pact_campaign_workspace import stage1_space, stage1_waves, reserve_stage1_wave
-    from .tensor_digests import token_ids_int32_sha256
 
     plan = read_pin(base, spec["plan_inputs"])
     measured_environment(plan, spec, "capture")
@@ -573,7 +584,7 @@ def _stage1(spec, base, output, device, lifetime):
               for name, menu in block_menus.items()}
     quantizers = {name: bind_joint_served_quantizer({name: fmts}, context="PACT Stage 1 B2", structure_by_qname=structures)
                   for name, fmts in static.items()}
-    fit = read_tensors(base, spec["fit_ids"])["input_ids"].long().to(device)
+    fit = stage1_fit_draw(spec, base, device, plan)
     input_globals = {}
     if any(static.values()):
         from .nvfp4_activation_contract import NVFP4_SERVED_ACTIVATION_CONTRACT as contract
@@ -586,9 +597,6 @@ def _stage1(spec, base, output, device, lifetime):
         maxima = {n: contract.input_global_scale_from_max_abs(1.0) / scale for n, scale in input_globals.items()}
     else:
         maxima = {}
-    calibration = read_pin(base, spec["calibration"])
-    require(calibration["fit_ids_sha256"] == token_ids_int32_sha256(fit) and calibration["fit_tokens"] == fit.numel(),
-            "Hessian and B2 draws differ")
     start = monotonic()
     def progress(message):
         print(f"[stage1] {monotonic() - start:.3f}s {message}", flush=True)
