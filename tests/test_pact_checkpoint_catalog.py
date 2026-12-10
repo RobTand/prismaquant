@@ -2796,3 +2796,26 @@ def test_package_embedding_gather_and_quantized_mtp_exact_resident_budget(tmp_pa
     with pytest.raises(SystemExit, match="2"):
         _package(other_dir, other)
     assert "served sidecar frame differs from priced wires at model.language_model.embed_tokens" in capsys.readouterr().err
+
+
+def test_a_companion_ple_package_passes_the_real_verifier_and_rejects_a_changed_manifest(tmp_path, monkeypatch):
+    spec = _make_campaign(tmp_path, monkeypatch)
+    spec["companion_ple_mode"] = "host_pinned_bf16"
+    root = _package(tmp_path, spec)
+    upload = verify_revision_trees(root)  # the verifier that publication runs
+    path = root / "catalog" / "companion-ple.json"
+    assert upload["catalog"]["companion-ple.json"] == dict(bytes=path.stat().st_size, sha256=file_sha256hex(path))
+    assert "companion-ple.json" not in upload["main"]
+    assert {p.name for p in root.iterdir()} == upload.keys() | {UPLOAD_PLAN}
+    original = path.read_bytes()
+    assert b"BF16" in original
+    path.unlink()
+    path.write_bytes(original.replace(b"BF16", b"BF17"))  # one byte of the published file
+    with pytest.raises(ValueError, match="file identity"):
+        verify_revision_trees(root)
+    plan = _json(root / UPLOAD_PLAN)
+    plan["revisions"]["catalog"]["companion-ple.json"]["sha256"] = file_sha256hex(path)
+    (root / UPLOAD_PLAN).unlink()
+    (root / UPLOAD_PLAN).write_bytes(codec.encoded(plan))  # even a re-pinned plan cannot carry a manifest the catalog does not state
+    with pytest.raises(ValueError, match="differs from the catalog"):
+        verify_revision_trees(root)
