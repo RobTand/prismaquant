@@ -25,8 +25,6 @@ def test_host_ram_is_a_spill_tier_only_below_a_discrete_device(kind, unified, sp
     assert cap.allow_host_ram_spill is spills
     tiers = scratch_tiers(cap, [dict(path="/nvme", bytes_per_second=GB)], fits=None)
     assert ("pinned" in [t.name for t in tiers]) is spills
-    allowed = parse_allowed_tiers("pinned_host,rdma_ramdisk,ssd")
-    assert store.usable_tiers(cap, allowed) == (("pinned_host",) if spills else ()) + ("rdma_ramdisk", "ssd")
 
 
 def test_a_unified_device_asks_the_guard_for_no_host_tier(tmp_path):
@@ -141,17 +139,16 @@ def test_no_node_one_node_and_no_hca_hosts_are_never_bound(tmp_path):
     assert store.hca_binder(sys_root=tmp_path / "empty") is None
 
 
-def test_dual_hca_binds_each_rank_to_its_own_socket(tmp_path):
+def test_dual_hca_binds_each_declared_hca_to_its_own_socket(tmp_path):
     root = sysfs(tmp_path, DL380, [0, 0, 1, 1], {"rocep134s0": 2, "rocep55s0": 0})
     hcas = store.discover_hcas(root)
-    assert [store.resolve_hca(hcas, rank=r).name for r in range(4)] == ["rocep134s0", "rocep55s0"] * 2
-    assert store.resolve_hca(hcas) is None  # two HCAs and no rank: never a guess
+    assert store.resolve_hca(hcas) is None  # two HCAs and none declared: never a guess
     assert store.resolve_hca(hcas, "rocep55s0").numa_node == 0
     with pytest.raises(ValueError, match="not on this host"):
         store.resolve_hca(hcas, "mlx5_9")
     bound = []
-    for rank in (0, 1):
-        store.hca_binder(rank=rank, sys_root=root, bind=lambda a, n, nodes: bound.append(nodes))(4096, 4096)
+    for name in ("rocep134s0", "rocep55s0"):
+        store.hca_binder(name, sys_root=root, bind=lambda a, n, nodes: bound.append(nodes))(4096, 4096)
     assert bound == [(2,), (0,)]  # 2 and 0 are the HCAs' own nodes: no cross-socket node appears
 
 
@@ -208,6 +205,27 @@ def test_a_scratch_store_binds_the_buffers_its_reads_fill(tmp_path):
     finally:
         scratch.close()
     assert bound == [(buffer.data_ptr(), 4096)]
+
+
+def test_a_plane_read_fills_a_buffer_the_rdma_tier_bound(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+    from prismaquant import perturbed_x_cache
+    ram = tmp_path / "ram"
+    ram.mkdir()
+    mounts = perturbed_x_cache._mountinfo()
+    monkeypatch.setattr(perturbed_x_cache, "_mountinfo", lambda: mounts + (
+        f"9999 1 0:99 / {ram} rw,relatime - nfs4 host:/ram rw,vers=4.2,proto=rdma,nconnect=16\n"))
+    bound = []
+    tiers = scratch_tiers(Capability("cuda", True, 0),
+                          [dict(path=str(ram), bytes_per_second=11 * GB, rdma=True, max_bytes=1 << 20, hca="h")],
+                          fits=lambda **_: False, binder=lambda tier: (lambda a, n: bound.append((tier["hca"], a, n))))
+    with ExitStack() as scope:
+        plane = planes(tiers, scope, "cpu")("a", (256,), torch.float32, [(0, 0)])
+        value = torch.arange(256, dtype=torch.float32)
+        plane[0, 0] = value
+        got = plane[0, 0]
+    assert torch.equal(got, value)
+    assert bound[0] == ("h", got.data_ptr(), 1024)  # the tensor the read filled was bound before its first touch
 
 
 # ---- bounded double-buffered read-ahead ------------------------------------------------------------------

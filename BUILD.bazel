@@ -6066,10 +6066,6 @@ pq_py_library(
     srcs = [
         "prismaquant/campaign_tier_store.py",
     ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/staged_tier_policy",
-    ],
 )
 
 pq_py_library(
@@ -19453,6 +19449,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/companion_ple",
         ":prismaquant/digests",
         ":prismaquant/io_rs",
         ":prismaquant/pact_campaign_io",

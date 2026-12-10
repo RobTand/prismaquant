@@ -26,16 +26,6 @@ MPOL_F_NODE, MPOL_F_ADDR = 1 << 0, 1 << 1
 _SYSCALLS = {"x86_64": dict(mbind=237, get_mempolicy=239), "aarch64": dict(mbind=235, get_mempolicy=236)}
 
 
-def usable_tiers(cap, allowed):
-    """The declared staged tiers this device can use, fastest first.
-
-    ``pinned_host`` is dropped on unified memory (``0 B`` of host spill); ``rdma_ramdisk`` and ``ssd`` stay,
-    so an absent RDMA tier is the caller's graceful degrade to the next one.
-    """
-    from .staged_tier_policy import TIER_ORDER
-    return tuple(t for t in TIER_ORDER if t in allowed and (t != "pinned_host" or cap.allow_host_ram_spill))
-
-
 class Hca(NamedTuple):
     name: str
     numa_node: int | None  # None: the kernel reports -1, or no node
@@ -119,8 +109,8 @@ def node_free_bytes(sys_root=SYS):
     return free
 
 
-def resolve_hca(hcas, declared=None, rank=None):
-    """The HCA a tier uses: the declared one; else the only one; else ``rank % count``; else none (never a guess)."""
+def resolve_hca(hcas, declared=None):
+    """The HCA a tier uses: the declared one; else the only one; else none (never a guess)."""
     if declared is not None:
         match = [h for h in hcas if h.name == declared]
         if not match:
@@ -128,7 +118,7 @@ def resolve_hca(hcas, declared=None, rank=None):
         return match[0]
     if len(hcas) == 1:
         return hcas[0]
-    return hcas[rank % len(hcas)] if hcas and rank is not None else None
+    return None
 
 
 def buffer_address(buffer):
@@ -181,12 +171,12 @@ def page_node(address, *, syscall=None, machine=None):
     return node.value
 
 
-def hca_binder(declared=None, rank=None, *, sys_root=SYS, bind=mbind):
+def hca_binder(declared=None, *, sys_root=SYS, bind=mbind):
     """A ``bind(address, nbytes)`` hook for the buffers one RDMA tier fills, or None when nothing may be bound.
 
     None means no HCA, an HCA with no node, or a one-node host: the kernel's default placement stands.
     """
-    hca = resolve_hca(discover_hcas(sys_root), declared, rank)
+    hca = resolve_hca(discover_hcas(sys_root), declared)
     distances = numa_distances(sys_root)
     groups = bind_groups(hca.numa_node, distances, node_sockets(sys_root)) if hca else ()
     if len(distances) < 2 or not groups:

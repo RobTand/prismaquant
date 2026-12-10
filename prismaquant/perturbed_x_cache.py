@@ -549,8 +549,10 @@ class ExactCotangentScratch:
     def __getitem__(self, key):
         if self._file is None or key not in self._written:
             raise RuntimeError("cotangent scratch slot is not ready")
-        _offset, _size, shape, dtype = self._slots[key]
-        return self.read_into(key, torch.empty(shape, dtype=dtype, device='cpu'))
+        _offset, size, shape, dtype = self._slots[key]
+        out = torch.empty(shape, dtype=dtype, device='cpu')
+        self._numa_bind(out.data_ptr(), size)  # before the read first touches the pages
+        return self.read_into(key, out)
 
     def read_into(self, key, out, *, bounce=True):
         """Read the slot at ``key`` into ``out`` and return ``out``.

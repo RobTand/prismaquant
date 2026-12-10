@@ -7,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from . import io_rs
+from .companion_ple import require_universal_ple
 from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, file_sha256hex
 from .pact_campaign_io import campaign_label, catalog_record, loader_inventory, pin, pinned_bytes, priced_serving_image, read_pin, require_export_image, role_digest, wire_roles, write
 from .pact_campaign_report import (
@@ -284,8 +285,8 @@ def _components(fixed_floor, root, recipe, plan, shared, mapped, fixed, mtp_wire
             names = by_file[name]
             checked = checked_tensor_header(str(frozen))
             headers = {key: row for key, row in checked[0].items() if key != "__metadata__"}
-            require(headers.keys() == names and all(row["dtype"] == "BF16" for row in headers.values()),
-                    f"host PLE shard roster or dtype differs at {name}")
+            require(headers.keys() == names, f"host PLE shard roster differs at {name}")
+            require_universal_ple(headers, f" at {name}")
             parts = tensor_parts(root, dict.fromkeys(names, name), names, {str(frozen): checked})
             require_fixed_source_bytes({tensor: expected[tensor] for tensor in names},
                                        {tensor: end - begin for tensor, (_, (_, begin, end)) in parts.items()})

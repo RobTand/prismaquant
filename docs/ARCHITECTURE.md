@@ -298,7 +298,7 @@ As of: 2026-12-10, Refs #6197. `--allowed-tiers` accepts `ssd` unchanged, and a 
 `rdma_ramdisk,ssd` or `pinned_host,rdma_ramdisk,ssd` (`staged_tier_policy.TIER_ORDER`). Any other order, an unknown
 name, `pool`, `hdd` or a list without the final `ssd` refuses. The sealed launch paths (`staged_launch`,
 `stage_b_prep_io.bind_staged_reads`) still emit `ssd` only, and no reader attributes a staged path to `rdma_ramdisk` or
-`pinned_host` yet: the longer grammar is the declaration form that `campaign_tier_store.usable_tiers` reads.
+`pinned_host` yet: the longer grammar parses and activates the same strict policy, and nothing else reads it.
 
 As of: 2026-11-12, Refs #3421. Source: `prismaquant/residency_map.py`,
 `prismaquant/residency_shard_reader.py`, `prismaquant/io_engine.py`,
@@ -26798,10 +26798,10 @@ A tier that its file system or store refuses falls through to the next one. When
 at open or on an aligned read or write, the store keeps its synced, page-dropping buffered path.
 Tier facts come from the device and from sysfs (PQ #6197): `Capability.allow_host_ram_spill` is false on unified
 memory, so no `pinned` tier exists there and a host copy costs `0 B`. An `rdma` tier may name its `hca`; without a name
-the only HCA on the host serves it, and with several and no rank no HCA is chosen. `campaign_tier_store.hca_binder`
+the only HCA on the host serves it, and with several no HCA is chosen. `campaign_tier_store.hca_binder`
 reads `/sys/class/infiniband/*/device/numa_node`, `/sys/devices/system/node/node*/{distance,cpulist,meminfo}` and each
 CPU's `physical_package_id`, orders the NUMA nodes of the HCA as its own node, the other nodes of its socket, then the
-other sockets, and binds the host buffers that the tier's reads fill (`ExactCotangentScratch(numa_bind=)`, `mbind`
+other sockets, and binds the host buffers that the tier's reads fill (`ExactCotangentScratch(numa_bind=)` on the fresh read tensor, the aligned and the bounce buffer; `mbind`
 `MPOL_BIND` with `MPOL_MF_MOVE`) to the nearest groups that hold them. An HCA with `numa_node == -1`, a one-node host
 and a host without HCAs keep the kernel's default placement, and a refused `mbind` logs and keeps it too.
 `layer_major._Overlap` reads each plane through `campaign_tier_store.AsyncDoubleBufferedPrefetcher`, which holds at most
