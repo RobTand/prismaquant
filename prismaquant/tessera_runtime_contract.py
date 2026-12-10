@@ -449,18 +449,15 @@ TESSERA_DEV_PIN_ENV = "PRISMAQUANT_TESSERA_DEV_PIN"
 #: and bare-metal ROCm gfx1151/gfx1201 row_terms_v1 vectors (v72-v75), and marks
 #: fused_module activation_contract shared (v74).
 #: Contract v83 extends the Qwen4 rung ladders and records gfx1201 KL evidence.
-#: Re-pinned 2026-12-09 to d4cc54645c (contract v86, PQ #5774): publishes
-#: native_libraries (tessera-wire-rs.so; v84), moves routed fused window
-#: extensions to refused/class-launch decoders (v85), and adds the Qwen4ExpMTP
-#: draft construction census (v86).
-TESSERA_DEV_PIN_COMMIT = "d4cc54645c7adee5cc89dcb1de49df25101d293f"
+#: Contract v87 adds 12 Qwen4 cells and updates both Qwen4 construction rows.
+TESSERA_DEV_PIN_COMMIT = "e9e959e00ca3f80669c2bf38c7fc62ceedeb6378"
 
 #: sha256 of ``tessera/serving/runtime_contract.json`` at that commit -- the
 #: bytes a human read when the answer below was accepted.  Recorded, and
 #: compared into provenance against the bytes this run read, so prose-only
 #: drift is visible; it is not the refusal.
 TESSERA_DEV_PIN_CONTRACT_SHA256 = (
-    "04fa6ed23f6e547d4a34d38fbaaf08c3c5d39f96f004e89b93eea3e563c5090c"
+    "2941fc6c4d8fc8e73840fcd11fe1eb6388292f995cc9aedaf0b5423f62e0658c"
 )
 
 #: Reviewed admission values, separate from the installed runtime's identity.

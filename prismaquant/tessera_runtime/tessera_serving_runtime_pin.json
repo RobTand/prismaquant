@@ -1,10 +1,10 @@
 {
   "schema": "prismaquant.tessera_serving_runtime_pin.v2",
   "repository": "https://github.com/RobTand/tessera.git",
-  "commit": "d4cc54645c7adee5cc89dcb1de49df25101d293f",
+  "commit": "e9e959e00ca3f80669c2bf38c7fc62ceedeb6378",
   "version": "0.1.0",
   "version_is_release": false,
-  "contract_sha256": "04fa6ed23f6e547d4a34d38fbaaf08c3c5d39f96f004e89b93eea3e563c5090c",
+  "contract_sha256": "2941fc6c4d8fc8e73840fcd11fe1eb6388292f995cc9aedaf0b5423f62e0658c",
   "runtime_contract_schema": "tessera.runtime-contract.v1",
   "plugin_entry_point": "tessera = tessera.serving:register",
   "serving_residency_env": "TESSERA_SERVE_MODE",

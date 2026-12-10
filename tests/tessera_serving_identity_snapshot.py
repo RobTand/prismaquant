@@ -35,6 +35,7 @@ PQ #5774 records 11 native extensions and 20 Qwen4 cells on the v81 image.
 At d4cc54645/v86, native_libraries adds tessera-wire-rs.so (v84), routed fused
 window extensions move to refused/class-launch decoders (v85), and construction
 adds Qwen4ExpMTP (v86); all 54 cells and serving admission gates are unchanged.
+At e9e959e0/v87 the snapshot includes the 12 additional Qwen4 cells on the derivative image.
 The snapshot queries each Qwen4 cell with its declared activation contract.
 This is an admission snapshot, never compiled/model/performance qualification.
 
