@@ -50,7 +50,8 @@ PATH_ENV = 'PRISMAQUANT_STAGED_MANIFEST'
 SHA_ENV = 'PRISMAQUANT_STAGED_MANIFEST_SHA256'
 READ_ENV = 'PRISMAQUANT_READ_CONTRACT_SHA256'
 
-_KNOWN_TIERS = ("ssd",)
+#: Staged tiers by descending bandwidth. A declaration lists a subset in this order and ends in ``ssd``.
+TIER_ORDER = ("pinned_host", "rdma_ramdisk", "ssd")
 
 
 class TierPolicyRefused(Exception):
@@ -69,18 +70,21 @@ _STACK: list[frozenset[str] | None] = []
 def parse_allowed_tiers(value: str) -> frozenset[str]:
     """Parse ``--allowed-tiers`` into the permitted staged-tier set.
 
-    Grammar: ``ssd``, the only staged tier. ``pool``/``hdd`` are refused
+    Grammar: ``ssd`` (the legacy campaign declaration), or a bandwidth-ordered list that ends in
+    ``ssd`` (``rdma_ramdisk,ssd``; ``pinned_host,rdma_ramdisk,ssd``). The SSD stays the last
+    stage, so an absent faster tier degrades to it. ``pool``/``hdd`` are refused
     outright: legacy pool reads need explicit scoped user authorization on
     the sealed request (TIER-04), which this lane does not implement — the
     error says so rather than admitting the tier.
     """
     if type(value) is not str:
         raise ValueError("--allowed-tiers must be a comma-separated string")
-    tiers = frozenset(part.strip().lower() for part in value.split(",") if part.strip())
-    if tiers != frozenset(_KNOWN_TIERS):
+    names = [part.strip().lower() for part in value.split(",") if part.strip()]
+    tiers = frozenset(names)
+    if names != [tier for tier in TIER_ORDER if tier in tiers] or names[-1:] != ["ssd"]:
         raise ValueError(
-            "--allowed-tiers must be ssd; "
-            f"got {value!r}. pool/hdd bulk reads need explicit scoped user "
+            "--allowed-tiers must be ssd, or end in ssd after a bandwidth-ordered subset of "
+            f"{', '.join(TIER_ORDER[:-1])}; got {value!r}. pool/hdd bulk reads need explicit scoped user "
             "authorization on the sealed request (TIER-04, not implemented "
             "in this lane)")
     return tiers

@@ -7,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from . import io_rs
+from .companion_ple import require_universal_ple, write_into as write_companion_ple
 from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, file_sha256hex
 from .pact_campaign_io import campaign_label, catalog_record, loader_inventory, pin, pinned_bytes, priced_serving_image, read_pin, require_export_image, role_digest, wire_roles, write
 from .pact_campaign_report import (
@@ -284,8 +285,8 @@ def _components(fixed_floor, root, recipe, plan, shared, mapped, fixed, mtp_wire
             names = by_file[name]
             checked = checked_tensor_header(str(frozen))
             headers = {key: row for key, row in checked[0].items() if key != "__metadata__"}
-            require(headers.keys() == names and all(row["dtype"] == "BF16" for row in headers.values()),
-                    f"host PLE shard roster or dtype differs at {name}")
+            require(headers.keys() == names, f"host PLE shard roster differs at {name}")
+            require_universal_ple(headers, f" at {name}")
             parts = tensor_parts(root, dict.fromkeys(names, name), names, {str(frozen): checked})
             require_fixed_source_bytes({tensor: expected[tensor] for tensor in names},
                                        {tensor: end - begin for tensor, (_, (_, begin, end)) in parts.items()})
@@ -339,10 +340,10 @@ def _components(fixed_floor, root, recipe, plan, shared, mapped, fixed, mtp_wire
     return shards, components, duplicate
 
 
-def _publish_revisions(output, catalog_root, catalog, recipe, choices, readme):
+def _publish_revisions(output, catalog_root, catalog, recipe, choices, readme, companion=()):
     upload, loaders = {}, {}
     shared = catalog.shards | catalog.table["assets"]
-    for name in (INDEX, SENSITIVITY, SERVING):
+    for name in (INDEX, SENSITIVITY, SERVING, *companion):
         path = catalog_root / name
         path.chmod(0o444)
         shared[name] = dict(bytes=path.stat().st_size, sha256=file_sha256hex(path))
@@ -463,6 +464,7 @@ def package_campaign(spec, base, output):
                                      frontiers=frontiers, components=components, assets=assets,
                                      quantizable_params=priced["quantizable_params"], total_unique_params=plan["total_unique_params"]))
     sref = write(catalog_root, SENSITIVITY, sensitivity)
+    companion = write_companion_ple(catalog_root, spec.get("companion_ple_mode"), components["ple"])
     backings = _resident_backings(priced, pin(base, spec["variants"]["blackwell"]["prices"]).path, expected)
     serving = dict(schema=f"{SCHEMA}.serving.v1", config=config, quantization=quant, manifest=manifest, shards=recipe,
                    mtp_duplicate_bytes=mtp_duplicate, block_owners=owners,
@@ -528,4 +530,4 @@ def package_campaign(spec, base, output):
     write(catalog_root, INDEX, codec.encoded(index))
     catalog = CheckpointCatalog(codec.encoded(index), sensitivity)
     native = {name: choice for name, choice in choices.items() if not choice.required_engine_args}
-    _publish_revisions(output, catalog_root, catalog, serving, native | {"main": choices[flagship]}, readme.encode())
+    _publish_revisions(output, catalog_root, catalog, serving, native | {"main": choices[flagship]}, readme.encode(), companion)
