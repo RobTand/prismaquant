@@ -1816,8 +1816,15 @@ def test_catalog_prunes_wide_mixed_menu_and_preserves_native_revisions(tmp_path,
     plan = verify_revision_trees(root, spec=tmp_path / "hf.json")
     assert catalog.index["tiers"] == legacy.index["tiers"]
     assert plan.keys() == legacy_plan.keys()
-    for revision in plan.keys() - {"catalog", "main"}:
-        assert plan[revision] == legacy_plan[revision]
+    old_pin, new_pin = (codec.sha256(item.index).encode() for item in (legacy, catalog))
+    assert new_pin != old_pin
+    for revision in plan.keys() - {"catalog"}:
+        metadata = {MANIFEST, INDEX, SENSITIVITY} if revision == "main" else {MANIFEST}
+        assert plan[revision].keys() == legacy_plan[revision].keys()
+        assert all(plan[revision][f] == legacy_plan[revision][f] for f in plan[revision].keys() - metadata)
+        manifest = (legacy_root / revision / MANIFEST).read_bytes()
+        assert old_pin in manifest
+        assert (root / revision / MANIFEST).read_bytes() == manifest.replace(old_pin, new_pin, 1)
     assert catalog.table["loss_scale"] == legacy.table["loss_scale"]
     assert catalog.resident == legacy.resident
     used = set()
@@ -1830,7 +1837,7 @@ def test_catalog_prunes_wide_mixed_menu_and_preserves_native_revisions(tmp_path,
     assert catalog.select(gb_bytes("18"), "a16").formats == (wanted,)
     assert catalog.formats == sorted(used) and catalog.allowed["blackwell"] == used
     assert catalog.mixed_formats == {wanted: min(choices[0].values())}
-    assert catalog.choice_width == 1
+    assert catalog.choice_width == max(1, (len(used) - 1).bit_length()) < 9
     assert len(legacy.menus[0]) == 259 and len(catalog.menus[0]) == len(used)
     removed = legacy.shards.keys() - catalog.shards.keys()
     assert len(removed) == 259 - len(used)
