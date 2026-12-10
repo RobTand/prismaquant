@@ -842,6 +842,14 @@ def test_cached_legacy_glm_head_binds_the_image(tmp_path, monkeypatch, put):
     null_plan = put("null_head.json", plan | {"output_head_tensor": None})
     with pytest.raises(ValueError, match="different shared wire catalog"):
         export_arm(spec | {"image": QWEN4_IMAGE, "plan_inputs": null_plan}, tmp_path, tmp_path)
+    # These cached records are valid unweighted wires. Both missing pins must still refuse a weighted capture.
+    table = read_pin(tmp_path, spec["catalog"])
+    assert "hout_diag" not in table["catalog"][fmt]["lm_head"]["identity"]["calibration"]
+    weighted = put("weighted-manifest.json", {"identity": {"hout_diag_sha256": "a" * 64}})
+    reference = put("weighted.references.json", {"canonical_capture": weighted})
+    wrong_catalog = put("weighted-catalog.json", table | {"hessian_reference": reference})
+    with pytest.raises(ValueError, match="hout_diags presence differs"):
+        export_arm(spec | {"hessian_reference": reference, "catalog": wrong_catalog}, tmp_path, tmp_path)
     export_arm(spec, tmp_path, tmp_path)
     checkpoint = tmp_path / "checkpoint"
     manifest = campaign_json((checkpoint / "tessera_serving_manifest.json").read_bytes())

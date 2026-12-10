@@ -1359,6 +1359,12 @@ def test_capture_mtp_hessians_collection_wire_mtp_and_export_arm(tmp_path, monke
                     assignment=write(tmp_path, "assign.json", codec.encoded({})), image=img, source_digest_cache=str(tmp_path / "cache"), hessian_reference=body_h_pin)
     with pytest.raises(ValueError, match="requires pinned mtp_wires and mtp_hessian_reference"):
         offload.export_arm(exp_base, tmp_path, tmp_path / "exp-missing")
+    weighted_ref = weighted_receipt["hessian_reference"]
+    weighted_pin = dict(weighted_ref, path=str(weighted / weighted_ref["path"]))
+    legacy = dict(shard, inputs=shard["inputs"] | {"mtp_hessian_reference": weighted_pin})
+    legacy_pin = write(tmp_path, "unweighted-mtp.json", codec.encoded(legacy))
+    with pytest.raises(ValueError, match="mtp_hout_diags presence differs"):
+        offload.export_arm(exp_base | dict(mtp_wires=legacy_pin, mtp_hessian_reference=weighted_pin), tmp_path, tmp_path)
     bad_plan = write(tmp_path, "plan_nomtp.json", codec.encoded({k: v for k, v in plan.items() if k != "mtp_plan"}))
     bad_cat = write(tmp_path, "cat_nomtp.json", codec.encoded(dict(plan_inputs=bad_plan, source_files=base_inputs["source_files"], hessian_reference=body_h_pin, catalog={}, input_scales=None)))
     with pytest.raises(ValueError, match="unexpected mtp_wires"):

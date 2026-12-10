@@ -388,14 +388,19 @@ def _export_hout(spec, base, catalog, hessian, key):
     from .pact_campaign_io import read_tensors
     from .pact_campaign_fisher import validate_diags
 
-    ref = spec.get(key)
-    if key not in spec and key not in catalog:
+    # Tessera's legacy .pt payload embeds H and has no canonical capture manifest.
+    capture = {}
+    if hessian.path.suffix != ".pt":
+        reference = read_pin(base, {"path": str(hessian.path), "sha256": hessian.sha256})
+        capture = read_pin(hessian.path.parent, reference["canonical_capture"])["identity"]
+    require((key in spec) == (key in catalog) == ("hout_diag_sha256" in capture),
+            f"{key} presence differs between export, catalog and Hessian capture")
+    if key not in spec:
         return None
-    require(isinstance(ref, dict) and ref["sha256"] == (catalog.get(key) or {}).get("sha256"),
-            f"export and catalog differ on {key}")
-    reference = read_pin(base, {"path": str(hessian.path), "sha256": hessian.sha256})
-    capture = read_pin(hessian.path.parent, reference["canonical_capture"])["identity"]
-    require(ref["sha256"] == capture.get("hout_diag_sha256"), f"{key} differs from Hessian capture")
+    ref = spec[key]
+    require(isinstance(ref, dict) and isinstance(catalog[key], dict)
+            and ref["sha256"] == catalog[key]["sha256"] == capture["hout_diag_sha256"],
+            f"{key} differs between export, catalog and Hessian capture")
     diags = read_tensors(base, ref)
     validate_diags(diags, capture["units"])
     return diags

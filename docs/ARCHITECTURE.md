@@ -26532,6 +26532,7 @@ The canonical Hessian manifest binds the SHA-256 of `hout_diags.safetensors`. Us
 The wire producer checks the full unit roster and passes the map to Tessera's `ActivationSource.from_capture`.
 Stage 1 checks each cached unit against its output-weight digest, including each dense row slice.
 The catalog join compares the file pins. The exporter supplies the verified map through `--hout-diags`.
+For both body and MTP, the canonical manifest, catalog and export spec must agree on the presence and SHA-256 of the map.
 A weighted export needs a producer that accepts that option. Tessera d4041da91 also refuses weighted dense row slices.
 
 Stage 0 accepts `moe_hessian_eps` as a convex blend fraction in [0, 1].
