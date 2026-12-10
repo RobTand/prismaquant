@@ -41,7 +41,7 @@ class Hca(NamedTuple):
     numa_node: int | None  # None: the kernel reports -1, or no node
 
 
-def _read(path):
+def _sysfs_text(path):
     try:
         return Path(path).read_text().strip()
     except OSError:
@@ -52,7 +52,7 @@ def discover_hcas(sys_root=SYS):
     """Every InfiniBand/RoCE device, by name, with the NUMA node of its PCI function."""
     base = Path(sys_root) / "class/infiniband"
     names = sorted(p.name for p in base.iterdir()) if base.is_dir() else []
-    nodes = {name: _read(base / name / "device/numa_node") for name in names}
+    nodes = {name: _sysfs_text(base / name / "device/numa_node") for name in names}
     return [Hca(name, int(node) if node not in (None, "-1") else None) for name, node in nodes.items()]
 
 
@@ -60,7 +60,7 @@ def numa_distances(sys_root=SYS):
     """``{node: {other: distance}}``; the columns of ``nodeN/distance`` follow the sorted node ids."""
     base = Path(sys_root) / "devices/system/node"
     ids = sorted(int(p.name[4:]) for p in base.glob("node[0-9]*")) if base.is_dir() else []
-    rows = {node: (_read(base / f"node{node}/distance") or "").split() for node in ids}
+    rows = {node: (_sysfs_text(base / f"node{node}/distance") or "").split() for node in ids}
     return {node: dict(zip(ids, map(int, row))) for node, row in rows.items() if len(row) == len(ids)}
 
 
@@ -69,8 +69,8 @@ def node_sockets(sys_root=SYS):
     base = Path(sys_root) / "devices/system/node"
     sockets = {}
     for path in sorted(base.glob("node[0-9]*")) if base.is_dir() else []:
-        cpus = (_read(path / "cpulist") or "").split(",")[0].split("-")[0]
-        package = _read(Path(sys_root) / f"devices/system/cpu/cpu{cpus}/topology/physical_package_id") if cpus else None
+        cpus = (_sysfs_text(path / "cpulist") or "").split(",")[0].split("-")[0]
+        package = _sysfs_text(Path(sys_root) / f"devices/system/cpu/cpu{cpus}/topology/physical_package_id") if cpus else None
         if package is not None:
             sockets[int(path.name[4:])] = int(package)
     return sockets
@@ -112,7 +112,7 @@ def node_free_bytes(sys_root=SYS):
     base = Path(sys_root) / "devices/system/node"
     free = {}
     for path in base.glob("node[0-9]*") if base.is_dir() else []:
-        for line in (_read(path / "meminfo") or "").splitlines():
+        for line in (_sysfs_text(path / "meminfo") or "").splitlines():
             fields = line.split()
             if len(fields) >= 4 and fields[2] == "MemFree:":
                 free[int(path.name[4:])] = int(fields[3]) * 1024

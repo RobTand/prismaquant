@@ -15,6 +15,8 @@ one made without this module. A companion is a separate, explicit request that a
 import json
 from pathlib import Path
 
+from .digests import DIRECT_ASCII_STRICT as codec
+
 SCHEMA = "prismaquant.companion_ple.v1"
 FILENAME = "companion-ple.json"
 MODES = ("none", "host_pinned_bf16", "compressed_companion")
@@ -77,5 +79,5 @@ def write_manifest(output, spec):
     ple = json.loads((Path(output) / "catalog" / SENSITIVITY).read_bytes())["components"]["ple"]
     record = manifest(mode, ple)
     path = Path(output) / FILENAME
-    path.write_bytes(json.dumps(record, sort_keys=True, separators=(",", ":")).encode() + b"\n")
+    path.write_bytes(codec.encoded(record))
     return path

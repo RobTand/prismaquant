@@ -4,6 +4,7 @@ import json
 import pytest
 
 from prismaquant import companion_ple
+from prismaquant.digests import DIRECT_ASCII_STRICT as codec
 from prismaquant.companion_ple import CompanionPleRefused, manifest, parse_mode, write_manifest
 from prismaquant.pact_checkpoint_catalog import SENSITIVITY
 
@@ -43,7 +44,7 @@ def test_the_companion_manifest_round_trips_and_states_zero_quantization(tmp_pat
     assert record["dtype"] == "BF16" and record["resident_bytes"] == 0 and record["params"] == 1_000
     assert record["shards"] == ["ple-00001.safetensors", "ple-00002.safetensors"]
     assert record["placement"] == dict(discrete_gpu=["pinned_host", "rdma_gather"], unified_memory="resident")
-    assert path.read_bytes() == json.dumps(record, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+    assert path.read_bytes() == codec.encoded(record)
 
 
 def test_a_compressed_companion_is_refused_until_the_pinned_runtime_publishes_its_route(tmp_path):
