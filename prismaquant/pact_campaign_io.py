@@ -290,11 +290,15 @@ def route_gate_population(spec):
 
 
 def verify_route_populations(spec, base, plan, splits):
+    from .tensor_digests import token_ids_int32_sha256
+
     mode = route_gate_population(spec)
     policy_gate = mode == "on_policy"
     pair = require_trace_pair(spec, base, plan=plan, fit=splits["fit"], gate=splits["gate"] if policy_gate else None)
     if pair and not policy_gate:
-        require(spec["gate_ids"]["sha256"] != pair[1]["ids_file_sha256"], "standard_text gate names on-policy IDs")
+        require(spec["gate_ids"]["sha256"] != pair[1]["ids_file_sha256"]
+                and token_ids_int32_sha256(splits["gate"]) != pair[1]["packed_ids_sha256"],
+                "standard_text gate names on-policy IDs")
     return spec | {"route_gate_population": mode} if pair else spec
 
 

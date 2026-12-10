@@ -336,6 +336,8 @@ def _write_hessian_collection(directory: Path, references: list[tuple[Path, str]
     provenance = None
     commitments = {}
     for path_str, expected_sha in ordered:
+        require(Path(path_str).name.endswith(".references.json"),
+                f"Hessian collection child must be a canonical .references.json: {path_str}")
         with ReferenceHessians(path_str, canonical_capture=CANONICAL_CAPTURE) as child:
             require(child.document_sha256 == expected_sha, f"Hessian collection child checksum differs: {path_str}")
             if provenance is None:
@@ -383,14 +385,17 @@ def _require_hout_exporter(command, env):
     require("--hout-diags" in help_text.split(), "weighted export requires Tessera export_serving --hout-diags")
 
 
-def _export_hout(spec, base, catalog, hessian, key):
+def _export_hout(spec, base, catalog, hessian, key, *, require_canonical=False):
     """Authenticate the catalog's row weights against the Hessian that priced it."""
     from .pact_campaign_io import read_tensors
     from .pact_campaign_fisher import validate_diags
 
-    # Tessera's legacy .pt payload embeds H and has no canonical capture manifest.
+    # Body+MTP collections always open children as canonical ReferenceHessians, never legacy .pt payloads.
+    if require_canonical:
+        require(hessian.path.name.endswith(".references.json"),
+                f"{key} requires a canonical .references.json Hessian reference")
     capture = {}
-    if hessian.path.suffix != ".pt":
+    if require_canonical or hessian.path.suffix != ".pt":
         reference = read_pin(base, {"path": str(hessian.path), "sha256": hessian.sha256})
         capture = read_pin(hessian.path.parent, reference["canonical_capture"])["identity"]
     require((key in spec) == (key in catalog) == ("hout_diag_sha256" in capture),
@@ -452,10 +457,10 @@ def export_arm(spec, base, output, *, cached_producer=None):
     topology = read_pin(base,spec["topology"])
     for module, members in plan["fixed_members"].items():
         assignment.update(dict.fromkeys(members, topology["fixed_wire_manifest"][module]))
+    mtp_plan = plan.get("mtp_plan")
     hessian = pin(base,spec["hessian_reference"])
     require(hessian.sha256 == table["hessian_reference"]["sha256"] == file_sha256hex(hessian.path), "different fit capture")
-    hout = _export_hout(spec, base, table, hessian, "hout_diags")
-    mtp_plan = plan.get("mtp_plan")
+    hout = _export_hout(spec, base, table, hessian, "hout_diags", require_canonical=bool(mtp_plan))
     mtp_wires_bundle = None
     mtp_hessian = None
     if mtp_plan:
@@ -472,7 +477,7 @@ def export_arm(spec, base, output, *, cached_producer=None):
         require_mtp_wire_image(plan, spec, mtp_inputs)
         mtp_hessian = pin(base, spec["mtp_hessian_reference"])
         require(file_sha256hex(mtp_hessian.path) == mtp_hessian.sha256, "MTP fit Hessian reference differs from pin")
-        mtp_hout = _export_hout(spec, base, mtp_inputs, mtp_hessian, "mtp_hout_diags")
+        mtp_hout = _export_hout(spec, base, mtp_inputs, mtp_hessian, "mtp_hout_diags", require_canonical=True)
         require((hout is None) == (mtp_hout is None), "weighted export requires both body and MTP hout_diags")
         if mtp_hout is not None:
             require(hout.keys().isdisjoint(mtp_hout), "body and MTP hout_diags overlap")

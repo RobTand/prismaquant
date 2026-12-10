@@ -620,6 +620,11 @@ def test_stage0_reserved_trace_digests_and_route_gate_population(tmp_path):
         campaign_fit_draw(plan, plain, tmp_path)
     splits = {k: read_tensors(tmp_path, spec[k + "_ids"])["input_ids"] for k in ("fit", "gate")}
     assert verify_route_populations(spec, tmp_path, plan, splits)["route_gate_population"] == "on_policy"
+    from safetensors.torch import save as save_safetensors
+    reencoded = write(tmp_path, "reencoded-gate.safetensors", save_safetensors({"input_ids": splits["gate"]}))
+    assert reencoded["sha256"] != spec["gate_ids"]["sha256"]
+    with pytest.raises(ValueError, match="standard_text gate names on-policy IDs"):
+        verify_route_populations(dict(spec, gate_ids=reencoded, route_gate_population="standard_text"), tmp_path, plan, splits)
     text = _text_gate_spec(out, pins, spec)
     splits["gate"] = read_tensors(tmp_path, text["gate_ids"])["input_ids"]
     with pytest.raises(TraceDisjointnessError, match="gate_ids"):
