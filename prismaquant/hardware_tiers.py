@@ -19,6 +19,11 @@ class Capability(NamedTuple):
     unified: bool  # one physical pool serves the device and the host
     device_bytes: int
 
+    @property
+    def allow_host_ram_spill(self):
+        """Host RAM is a spill tier only below a discrete device; on unified memory a host copy frees nothing."""
+        return not self.unified
+
 
 def capability(device):
     """The device reports unified memory (``is_integrated``); no environment setting overrides it."""
@@ -37,9 +42,10 @@ class Tier(NamedTuple):
     bytes_per_second: float
     admits: Callable[[int], bool]  # whether the tier can hold this many bytes of planes
     rdma: bool = False
+    numa_bind: Callable[[int, int], object] | None = None  # places the host buffers an rdma tier's reads fill
 
 
-def scratch_tiers(cap, declared, *, fits, beside=(0, 0), headroom=0.10):
+def scratch_tiers(cap, declared, *, fits, beside=(0, 0), headroom=0.10, binder=None):
     """Memory first, then each declared directory, fastest first.
 
     ``fits(cpu_bytes=, device_bytes=)`` reads the memory guard. A memory tier
@@ -48,10 +54,11 @@ def scratch_tiers(cap, declared, *, fits, beside=(0, 0), headroom=0.10):
     memory one pool serves them. A directory keeps ``headroom`` of its file
     system free and holds at most its declared ``max_bytes``. An ``rdma`` tier
     declares ``max_bytes``: the hosts that share it must not each claim all of
-    its free bytes.
+    its free bytes. ``binder(declared_tier)`` (``campaign_tier_store.hca_binder``) returns the NUMA
+    placement hook of an ``rdma`` tier, which may name its ``hca``.
     """
     for d in declared:
-        if set(d) - {"path", "bytes_per_second", "max_bytes", "rdma"} or (d.get("rdma") and "max_bytes" not in d):
+        if set(d) - {"path", "bytes_per_second", "max_bytes", "rdma", "hca"} or (d.get("rdma") and "max_bytes" not in d):
             raise ValueError(f"invalid scratch tier {d}: an rdma tier declares max_bytes")
     def admits_disk(path, cap=math.inf):
         def admits(nbytes):
@@ -61,11 +68,11 @@ def scratch_tiers(cap, declared, *, fits, beside=(0, 0), headroom=0.10):
 
     device, host = beside
     memory = [Tier("device", math.inf, lambda nbytes: fits(cpu_bytes=host, device_bytes=device + nbytes))]
-    if not cap.unified:
+    if cap.allow_host_ram_spill:
         memory.append(Tier("pinned", math.inf, lambda nbytes: fits(cpu_bytes=host + nbytes, device_bytes=device)))
     disks = sorted(declared, key=lambda tier: -tier.get("bytes_per_second", 0))
     return memory + [Tier(d["path"], d.get("bytes_per_second", 0), admits_disk(d["path"], d.get("max_bytes", math.inf)),
-                          d.get("rdma", False)) for d in disks]
+                          d.get("rdma", False), binder(d) if binder and d.get("rdma") else None) for d in disks]
 
 
 class _Pinned(dict):
@@ -127,7 +134,8 @@ def planes(tiers, scope, device):
                 try:
                     store = ExactCotangentScratch([dict(name=f"cotangent-{a}-{b}", dtype=str(dtype), shape=list(shape),
                                                         tensor_bytes=slot) for a, b in keys],
-                                                  directory=tier.name, max_bytes=total, rdma=tier.rdma)
+                                                  directory=tier.name, max_bytes=total, rdma=tier.rdma,
+                                                  numa_bind=tier.numa_bind)
                 except (OSError, ValueError) as error:
                     print(f"[scratch] {name} plane skips tier {tier.name}: {error}", flush=True)
                     continue
