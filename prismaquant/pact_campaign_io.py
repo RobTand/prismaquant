@@ -11,8 +11,8 @@ from .commingling_receipt import exact_receipt_json
 from .contract_checks import strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .on_policy_prompts import SPLITS
-from .on_policy_traces import SPEC_KEYS, TraceDisjointnessError, verify_disjoint
-from .tokenizer_identity import build_tokenizer_identity
+from .on_policy_verify import SPEC_KEYS, TraceDisjointnessError, verify_disjoint
+from .tokenizer_files import build_tokenizer_identity
 from .pact_exact_v2 import Limits
 from .pact_v2_binder import BalancedSelectionPolicy, PinnedFile, WorkloadCaps, WorkloadSpec
 from .tessera_runtime_contract import evidence_admitted_cells, qualified_image

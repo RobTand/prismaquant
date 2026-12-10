@@ -18,14 +18,13 @@ from dataclasses import dataclass
 import importlib.metadata
 import json
 from pathlib import Path
-import re
 from typing import Protocol
 
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
-from .tokenizer_identity import build_tokenizer_identity
+from .on_policy_verify import IMAGE_REFERENCE
+from .tokenizer_files import build_tokenizer_identity
 
 INDEX = "model.safetensors.index.json"
-IMAGE_REFERENCE = re.compile(r"[^\s@]+@sha256:[0-9a-f]{64}")
 
 
 @dataclass(frozen=True)
@@ -64,7 +63,7 @@ class ModelTokens(Protocol):
     def decode(self, ids: Sequence[int]) -> str: ...
 
 
-def _fail(message):
+def _fail_on_policy_sampling(message):
     raise ValueError(f"on-policy sampling: {message}")
 
 
@@ -73,9 +72,9 @@ def _echoed_prompt_ids(response):
     copies = [c for c in (response.get("prompt_token_ids"), (response["choices"][0]).get("prompt_token_ids"))
               if c is not None]
     if any(not isinstance(c, list) or any(type(t) is not int for t in c) for c in copies):
-        _fail("prompt_token_ids must be a list of ints")
+        _fail_on_policy_sampling("prompt_token_ids must be a list of ints")
     if len({tuple(c) for c in copies}) > 1:
-        _fail("top-level and choice-level prompt_token_ids disagree")
+        _fail_on_policy_sampling("top-level and choice-level prompt_token_ids disagree")
     return copies[0] if copies else None
 
 
@@ -84,21 +83,21 @@ def _sampled_ids(response, *, expected_prompt_ids, served_model, require_echo, s
     follow the local prompt render, and were sampled by the named served model."""
     choices = response.get("choices")
     if not isinstance(choices, list) or len(choices) != 1:
-        _fail("server answer needs exactly one choice")
+        _fail_on_policy_sampling("server answer needs exactly one choice")
     if response.get("model") != served_model:
-        _fail(f"server answered as model {response.get('model')!r}, not {served_model!r}")
+        _fail_on_policy_sampling(f"server answered as model {response.get('model')!r}, not {served_model!r}")
     seen_models.add(response["model"])
     ids = choices[0].get("token_ids")
     if not isinstance(ids, list) or not ids or any(type(t) is not int or t < 0 for t in ids):
-        _fail("server answer carries no sampled token ids (return_token_ids unsupported)")
+        _fail_on_policy_sampling("server answer carries no sampled token ids (return_token_ids unsupported)")
     usage = response.get("usage") or {}
     if usage.get("completion_tokens") != len(ids):
-        _fail(f"sampled ids ({len(ids)}) differ from usage.completion_tokens ({usage.get('completion_tokens')})")
+        _fail_on_policy_sampling(f"sampled ids ({len(ids)}) differ from usage.completion_tokens ({usage.get('completion_tokens')})")
     echoed = _echoed_prompt_ids(response)
     if echoed is None and require_echo:
-        _fail("chat answer does not echo prompt_token_ids; template equality cannot be shown")
+        _fail_on_policy_sampling("chat answer does not echo prompt_token_ids; template equality cannot be shown")
     if echoed is not None and list(echoed) != list(expected_prompt_ids):
-        _fail("server rendered a different prompt than the local chat template")
+        _fail_on_policy_sampling("server rendered a different prompt than the local chat template")
     return ids
 
 
@@ -108,7 +107,7 @@ class _ServerSampler:
 
     def __init__(self, post: Callable[[str, dict], dict], model: str, image: str):
         if not IMAGE_REFERENCE.fullmatch(str(image)):
-            _fail("a server backend needs its serving image as name@sha256:<digest>")
+            _fail_on_policy_sampling("a server backend needs its serving image as name@sha256:<digest>")
         self.post, self.model, self.image, self.seen_models = post, model, image, set()
 
     @property
@@ -149,7 +148,7 @@ class ChatSampler(_ServerSampler):
         return payload
 
 
-def checkpoint_identity(directory) -> dict:
+def on_policy_checkpoint_identity(directory) -> dict:
     """The unquantized checkpoint by content: ``config.json``, the safetensors index and every weight shard,
     keyed as PACT's ``source_files`` pin keys them."""
     root = Path(directory)
@@ -157,7 +156,7 @@ def checkpoint_identity(directory) -> dict:
              *sorted(p.name for p in root.glob("*.safetensors"))]
     missing = [n for n in names if not (root / n).is_file()]
     if missing or not any(n.endswith(".safetensors") for n in names):
-        _fail(f"{root} is not a safetensors checkpoint directory ({missing or 'no weight shards'})")
+        _fail_on_policy_sampling(f"{root} is not a safetensors checkpoint directory ({missing or 'no weight shards'})")
     files = {name: file_sha256hex(root / name) for name in names}
     return dict(files=files, sha256=codec.sha256(files))
 
@@ -174,7 +173,7 @@ class HfTokenizer:
         self.directory = Path(directory)
         self.model_id = self.directory.name
         self.tokenizer_sha256 = build_tokenizer_identity(directory)["content_sha256"]
-        self.checkpoint = checkpoint_identity(directory)
+        self.checkpoint = on_policy_checkpoint_identity(directory)
         self.tokenizer = AutoTokenizer.from_pretrained(directory)
         config = self.directory / "generation_config.json"
         raw = config.read_bytes() if config.is_file() else None
@@ -219,5 +218,5 @@ class HfModel(HfTokenizer):
                                       pad_token_id=self.tokenizer.eos_token_id)
         ids = out[0, prompt.shape[1]:].tolist()
         if not ids:
-            _fail("generate returned no tokens")
+            _fail_on_policy_sampling("generate returned no tokens")
         return ids
