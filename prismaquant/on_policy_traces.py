@@ -25,13 +25,16 @@ from pathlib import Path
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, is_sha256hex, text_sha256hex
 from .on_policy_prompts import (DOMAINS, NGRAM_N, PACK_VERSION, SPLITS, prompt_bank, prompt_ngrams,
                                 prompt_pack_sha256, prompt_text)
-from .on_policy_sampling import Request, Sampling
+from .on_policy_sampling import IMAGE_REFERENCE, ChatSampler, CompletionsSampler, Request, Sampling
 
 SCHEMA = "prismaquant.on_policy_trace.v1"
 DUAL_SCHEMA = "prismaquant.on_policy_dual_eval.v1"
 #: PACT spec key per split role: the trace that is ``fit_ids`` and the one that is ``gate_ids``.
 SPEC_KEYS = {"calibration": "fit_trace", "held_out_eval": "gate_trace"}
 SPAN_SPLITS = {"calibration": "fit", "held_out_eval": "gate"}
+#: The files ``write_trace`` publishes per split, by pin name.
+PUBLISHED_FILES = {"ids": "ids.safetensors", "calibration": "calibration.json", "manifest": "manifest.json"}
+SERVING_BACKENDS = ("hf", CompletionsSampler.path, ChatSampler.path)
 
 
 class TraceDisjointnessError(ValueError):
@@ -149,8 +152,14 @@ def _manifest_fields(manifest, role, split):
     if (not isinstance(checkpoint, dict) or not isinstance(checkpoint.get("files"), dict)
             or "config.json" not in checkpoint["files"] or checkpoint.get("sha256") != codec.sha256(checkpoint["files"])):
         raise TraceDisjointnessError(f"{role}.checkpoint", "needs config.json and a files digest it matches")
-    if not isinstance(manifest["serving"], dict) or not manifest["serving"]:
-        raise TraceDisjointnessError(f"{role}.serving", "needs the serving provenance")
+    serving = manifest["serving"]
+    if not isinstance(serving, dict) or serving.get("backend") not in SERVING_BACKENDS:
+        raise TraceDisjointnessError(f"{role}.serving", f"backend must be one of {SERVING_BACKENDS}")
+    if serving["backend"] != "hf":  # the rules the server samplers enforce: an immutable image, one served model
+        name, answered = serving.get("served_model_name"), serving.get("response_models")
+        if (not IMAGE_REFERENCE.fullmatch(str(serving.get("image"))) or not isinstance(name, str) or not name
+                or not isinstance(answered, list) or set(answered) != {name}):
+            raise TraceDisjointnessError(f"{role}.serving", "needs an image@sha256 digest and responses from only the served model")
     pack, bank = manifest["prompt_pack"], prompt_bank(split)
     if not isinstance(pack, dict):
         raise TraceDisjointnessError(f"{role}.prompt_pack", "must be an object")
@@ -274,22 +283,35 @@ def verify_published(root: Path):
     """Everything ``generate`` published under ``root``: each file against ``pins.json``, each split against its own
     manifest and calibration record, the joint spans file, and the pair against the disjointness contract."""
     pins = json.loads((root / "pins.json").read_bytes())
+
+    def check(label, pin, path):
+        """One pin must name exactly the file this function loads, with that file's bytes and digest."""
+        if (not isinstance(pin, dict) or set(pin) != {"path", "sha256", "byte_count"} or pin["path"] != path.name
+                or bytes_sha256hex(path.read_bytes()) != pin["sha256"] or path.stat().st_size != pin["byte_count"]):
+            raise TraceDisjointnessError(f"pins.{label}", f"{path.relative_to(root)} is not the file its pin names")
+
+    if set(pins) != {*SPLITS, "source_token_spans"} or any(set(pins[s]) != set(PUBLISHED_FILES) for s in SPLITS):
+        raise TraceDisjointnessError("pins", "pins.json must pin exactly each split's ids, calibration and manifest and the joint spans")
     for split in SPLITS:
-        for name, pin in pins[split].items():
-            raw = (root / split / pin["path"]).read_bytes()
-            if bytes_sha256hex(raw) != pin["sha256"] or len(raw) != pin["byte_count"]:
-                raise TraceDisjointnessError(f"pins.{split}.{name}", f"{split}/{pin['path']} differs from its pin")
+        for name, filename in PUBLISHED_FILES.items():
+            check(f"{split}.{name}", pins[split][name], root / split / filename)
     loaded = {s: load_trace(root / s) for s in SPLITS}
-    raw = (root / pins["source_token_spans"]["path"]).read_bytes()
+    check("source_token_spans", pins["source_token_spans"], root / "source_token_spans.json")
     contract = {SPAN_SPLITS[s]: dict(ids_sha256=loaded[s][0]["ids_file_sha256"], rows=_spans(loaded[s][0])) for s in SPLITS}
-    if bytes_sha256hex(raw) != pins["source_token_spans"]["sha256"] or json.loads(raw) != contract:
-        raise TraceDisjointnessError("source_token_spans.json", "differs from its pin or from the manifests' windows")
+    if json.loads((root / "source_token_spans.json").read_bytes()) != contract:
+        raise TraceDisjointnessError("source_token_spans.json", "differs from the manifests' windows")
     (cal, cal_ids), (held, held_ids) = (loaded[s] for s in SPLITS)
     verify_disjoint(cal, held, calibration_ids=cal_ids, held_out_ids=held_ids)
     return cal, held
 
 
-def _gate_set(label, gate, *, expected_gate_sha256, expected_windows):
+def source_checkpoint_sha256(checkpoint) -> str:
+    """The value a PACT scope calls ``checkpoint_sha256``: the one weight shard's digest, or the digest of the shard map."""
+    shards = {name: sha for name, sha in checkpoint["files"].items() if name.endswith(".safetensors")}
+    return next(iter(shards.values())) if len(shards) == 1 else codec.sha256(shards)
+
+
+def _gate_set(label, gate, *, expected_gate_sha256, expected_windows, source_model_sha256):
     """One gate's teacher and quantized arms, each a passing served record on that gate, joined per arm name."""
     teacher, arms = gate["teacher"], gate["arms"]
     if not arms:
@@ -297,11 +319,16 @@ def _gate_set(label, gate, *, expected_gate_sha256, expected_windows):
     if (teacher.get("kind") != "teacher" or teacher.get("verdict") != "pass"
             or teacher["metrics"]["gate_ids_sha256"] != expected_gate_sha256):
         raise ValueError(f"dual eval {label}: teacher is not a passing teacher for gate {expected_gate_sha256}")
+    if teacher.get("model_sha256") != source_model_sha256:
+        raise ValueError(f"dual eval {label}: teacher is not the pair's source checkpoint")
     logits = teacher["metrics"]["teacher_logits_sha256"]
     out = {}
     for name, arm in sorted(arms.items()):
         metrics = arm["metrics"]
         values = metrics["kl_per_sample"]
+        artifact = arm.get("artifact") or {}
+        if not all(is_sha256hex(artifact.get(key)) for key in ("weight_content_sha256", "assignment_sha256")):
+            raise ValueError(f"dual eval {label}: {name} lacks a served-weight and assignment digest")
         if (arm.get("arm_name") != name or arm.get("kind") == "teacher" or arm.get("verdict") != "pass"
                 or not arm.get("native_dispatches", 0) > 0 or arm.get("fallback_dispatches") != 0):
             raise ValueError(f"dual eval {label}: {name} is not a passing served arm of that name")
@@ -333,9 +360,11 @@ def dual_kl_report(text, on_policy, *, pair, text_gate_ids_sha256):
     if text_gate_ids_sha256 == policy_sha:
         raise ValueError("dual eval needs two different gates")
     gates = {}
-    gates["text"], text_arms = _gate_set("text", text, expected_gate_sha256=text_gate_ids_sha256, expected_windows=None)
+    source = source_checkpoint_sha256(held_out_manifest["checkpoint"])
+    gates["text"], text_arms = _gate_set("text", text, expected_gate_sha256=text_gate_ids_sha256, expected_windows=None,
+                                         source_model_sha256=source)
     gates["on_policy"], policy_arms = _gate_set("on_policy", on_policy, expected_gate_sha256=policy_sha,
-                                                expected_windows=held_out_manifest["rows"])
+                                                expected_windows=held_out_manifest["rows"], source_model_sha256=source)
     if text_arms.keys() != policy_arms.keys():
         raise ValueError("dual eval needs the same arm names on both gates")
     keep = ("kl_p95", "kl_p99", "kl_max")

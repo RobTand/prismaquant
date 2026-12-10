@@ -241,16 +241,15 @@ def campaign_fit_draw(plan, spec, base):
     return fit, calibration | bindings
 
 
-def require_trace_pair(spec, base, *, plan=None, fit=None, gate=None, calibration=None, fit_pin=None, tokenizer=True):
+def require_trace_pair(spec, base, *, plan=None, fit=None, gate=None, calibration=None, fit_pin=None):
     """Verify a PACT spec's on-policy traces at a stage entry; return their manifests, or ``None`` for a spec without them.
 
     ``fit``/``gate`` are the token tensors the stage has read (``fit_pin`` is the authenticated pin the fit
     tensor came from when it is not ``spec["fit_ids"]``, as at Stage 4, where it is the Stage 2 receipt's),
     ``calibration`` its identity record, ``plan`` the campaign plan. Each tensor is bound to its manifest and
     pinned file, and the pair must be disjoint. With a plan, the traces must also have been sampled from this
-    campaign's own checkpoint (config, index and every pinned source shard) and, unless ``tokenizer`` is false,
-    its tokenizer: Stage 4 mounts only the served checkpoint, and its fit tokens already bind to the manifest
-    that Stage 0/1 checked against the model directory. A stage binds
+    campaign's own checkpoint (config, index and every pinned source shard) and tokenizer, read from the plan's
+    model directory, so a stage given traces must mount it. A stage binds
     only what it read: Stage 0/1 read ``fit_ids`` and may hold a standard-text ``gate_ids``. One trace without
     the other refuses: a calibration draw is only measured against held-out tokens it is known not to share.
     """
@@ -277,13 +276,12 @@ def require_trace_pair(spec, base, *, plan=None, fit=None, gate=None, calibratio
             weights = lambda table: {name: sha for name, sha in table.items() if name.endswith(".safetensors")}
             if weights(files) != weights(pinned) or not pinned.items() <= files.items():
                 raise TraceDisjointnessError("checkpoint", "sampled from different source files than the campaign pins")
-        if tokenizer:
-            try:
-                identity = build_tokenizer_identity(plan["model"])["content_sha256"]
-            except (KeyError, OSError, ValueError) as error:
-                raise TraceDisjointnessError("tokenizer_sha256", f"campaign tokenizer unreadable: {error}") from error
-            if identity != fit_m["tokenizer_sha256"]:
-                raise TraceDisjointnessError("tokenizer_sha256", "differs from the campaign model's tokenizer identity")
+        try:
+            identity = build_tokenizer_identity(plan["model"])["content_sha256"]
+        except (KeyError, OSError, ValueError) as error:
+            raise TraceDisjointnessError("tokenizer_sha256", f"campaign tokenizer unreadable: {error}") from error
+        if identity != fit_m["tokenizer_sha256"]:
+            raise TraceDisjointnessError("tokenizer_sha256", "differs from the campaign model's tokenizer identity")
     return fit_m, gate_m
 
 

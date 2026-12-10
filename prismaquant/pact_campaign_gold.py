@@ -309,7 +309,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         require("fit_ids" in evidence and evidence.get("gate_ids", {}).get("sha256") == spec["gate_ids"]["sha256"],
                 "on-policy traces need the Stage 2 receipt's own fit_ids and the same gate_ids")
         fit = read_tensors(receipt_dir, evidence["fit_ids"])["input_ids"]
-        require_trace_pair(spec, base, plan=plan, fit=fit, gate=gate_ids, fit_pin=evidence["fit_ids"], tokenizer=False)
+        require_trace_pair(spec, base, plan=plan, fit=fit, gate=gate_ids, fit_pin=evidence["fit_ids"])
     protocol_ref = stage2["evidence"]["protocol"]
     require(protocol_ref["sha256"] == scope.protocol_sha256, "different Stage 2 protocol")
     protocol = read_pin(receipt_dir, protocol_ref)

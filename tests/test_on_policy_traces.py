@@ -51,7 +51,7 @@ class FakeModel:
 
 
 class FakeSampler:
-    serving = {"backend": "fake"}
+    serving = {"backend": "hf", "device": "cpu"}
 
     def complete(self, request, sampling, seed):
         return [(seed * 31 + k * 17 + sum(request.prompt_ids)) % 500 + 3 for k in range(30)] + [2]
@@ -101,7 +101,7 @@ def test_trace_packs_full_rows_with_pact_identity(tmp_path):
     assert trace.calibration["fit_tokens"] == 640 and len(m["row_sha256"]) == 10 and m["dropped_tokens"] >= 0
     assert m["split_role"] == "calibration" and m["sampling"]["seed"] == 5
     assert m["tokenizer_sha256"] == model.tokenizer_sha256 and m["checkpoint"] == model.checkpoint
-    assert m["serving"] == {"backend": "fake"} and m["prompt_pack"]["ngram_n"] == NGRAM_N
+    assert m["serving"] == {"backend": "hf", "device": "cpu"} and m["prompt_pack"]["ngram_n"] == NGRAM_N
     assert m["prompt_pack"]["sha256"] == prompt_pack_sha256(m["prompt_pack"]["prompts"])
     again = generate_trace(model, FakeSampler(), "calibration", CONFIG, backend="fake")
     assert again.manifest == m and torch.equal(again.ids, trace.ids)
@@ -170,7 +170,7 @@ def test_every_overlap_refuses_naming_its_field(tmp_path, case):
         held = _retag(held, split_role="calibration")
         field = "held_out.split_role"
     elif case in ("model_id", "serving"):
-        held = _retag(held, **{case: "other" if case == "model_id" else {"backend": "elsewhere"}})
+        held = _retag(held, **{case: "other" if case == "model_id" else {"backend": "hf", "device": "cuda"}})
         field = case
     elif case == "tokenizer_sha256":
         held = _retag(held, tokenizer_sha256="2" * 64)
@@ -273,6 +273,37 @@ def test_published_verify_checks_pins_and_calibration_records(tmp_path):
         traces.verify_published(out)
 
 
+def _repin(out, edit):
+    pins = json.loads((out / "pins.json").read_bytes())
+    edit(pins)
+    (out / "pins.json").write_bytes(codec.encoded(pins))
+
+
+@pytest.mark.parametrize("case", ["ids_pin_names_the_other_split", "missing_manifest_pin", "spans_byte_count", "extra_pin",
+                                  "pin_path_traversal"])
+def test_published_verify_binds_each_pin_to_the_exact_file_it_loads(tmp_path, case):
+    out, _ = _pair(tmp_path)
+    if case == "ids_pin_names_the_other_split":
+        def edit(pins):
+            pins["calibration"]["ids"] = dict(pins["held_out_eval"]["ids"], path="../held_out_eval/ids.safetensors")
+    elif case == "missing_manifest_pin":
+        def edit(pins):
+            del pins["calibration"]["manifest"]
+    elif case == "spans_byte_count":
+        def edit(pins):
+            pins["source_token_spans"]["byte_count"] += 1
+    elif case == "extra_pin":
+        def edit(pins):
+            pins["held_out_eval"]["extra"] = pins["held_out_eval"]["ids"]
+    else:
+        def edit(pins):
+            pins["held_out_eval"]["manifest"]["path"] = "../calibration/manifest.json"
+    _repin(out, edit)
+    with pytest.raises(TraceDisjointnessError) as raised:
+        traces.verify_published(out)
+    assert raised.value.field.startswith("pins")
+
+
 # -- P1-3: a manifest cannot weaken its own overlap check ---------------------------------------------------------------
 
 
@@ -304,6 +335,20 @@ def test_manifest_cannot_weaken_its_overlap_check(tmp_path, case):
     with pytest.raises(TraceDisjointnessError) as raised:
         verify_disjoint(cal, held)
     assert raised.value.field == field
+
+
+def _served(**over):
+    return dict(backend="/v1/completions", served_model_name="m", image=IMAGE, response_models=["m"]) | over
+
+
+def test_server_serving_provenance_is_enforced_on_the_manifest(tmp_path):
+    cal, held, _, _ = _manifests(tmp_path)
+    verify_disjoint(_retag(cal, serving=_served()), _retag(held, serving=_served()))
+    for bad in (_served(image="registry.example/vllm:latest"), _served(image=None), _served(response_models=["m", "other"]),
+                _served(response_models=[]), _served(served_model_name=""), _served(backend="/v1/other")):
+        with pytest.raises(TraceDisjointnessError) as raised:
+            verify_disjoint(_retag(cal, serving=_served()), _retag(held, serving=bad))
+        assert raised.value.field == "held_out.serving", bad
 
 
 # -- samplers: P1-4 identity, P1-5 prompt echo ------------------------------------------------------------------------
@@ -585,6 +630,19 @@ def test_stage1_verifies_the_stored_dtype_before_casting(tmp_path):
     assert raised.value.field == "dtype"
 
 
+def test_stage4_refuses_a_tokenizer_mutated_in_both_manifests(tmp_path):
+    out, pins, spec, plan = _stage_fixture(tmp_path)
+    mutated = {}
+    for split, key in (("calibration", "fit_trace"), ("held_out_eval", "gate_trace")):
+        manifest = json.loads((out / split / "manifest.json").read_bytes()) | {"tokenizer_sha256": "2" * 64}
+        encoded = codec.encoded(manifest)
+        (out / f"{split}_mutated.json").write_bytes(encoded)
+        mutated[key] = {"path": f"pair/{split}_mutated.json", "sha256": bytes_sha256hex(encoded)}
+    with pytest.raises(TraceDisjointnessError) as raised:
+        _gold_call(tmp_path, dict(spec, **mutated), plan, evidence_fit="calibration")
+    assert raised.value.field == "tokenizer_sha256"
+
+
 def _gold_call(tmp_path, spec, plan, evidence_fit):
     """``served_arm`` against a Stage 2 receipt whose ``fit_ids`` evidence is ``evidence_fit`` (a split directory, or
     ``None`` for a receipt without it)."""
@@ -639,12 +697,17 @@ def test_stage4_gold_binds_both_manifests_to_the_stage2_receipt(tmp_path):
 TEXT_GATE = "1" * 64
 
 
-def _teacher(gate, logits, windows, model="m" * 64):
+MODEL = None  # the pair's source checkpoint digest, set by _gates
+
+
+def _teacher(gate, logits, windows, model=None):
+    model = model or MODEL
     return dict(kind="teacher", verdict="pass", model_sha256=model,
                 metrics=dict(gate_ids_sha256=gate, teacher_logits_sha256=logits, eval_window_count=windows))
 
 
-def _served(name, kl, gate, logits, *, model="m" * 64, weights="w" * 64, assignment="a" * 64, **over):
+def _arm(name, kl, gate, logits, *, model=None, weights="d" * 64, assignment="a" * 64, **over):
+    model = model or MODEL
     arm = dict(arm_name=name, kind="uniform", verdict="pass", model_sha256=model, native_dispatches=7,
                fallback_dispatches=0, teacher_logits=dict(sha256=logits),
                artifact=dict(weight_content_sha256=weights, assignment_sha256=assignment),
@@ -653,14 +716,16 @@ def _served(name, kl, gate, logits, *, model="m" * 64, weights="w" * 64, assignm
 
 
 def _gates(tmp_path):
+    global MODEL
     out, _ = _pair(tmp_path)
     held = json.loads((out / "held_out_eval" / "manifest.json").read_bytes())
+    MODEL = traces.source_checkpoint_sha256(held["checkpoint"])
     policy_gate, n = held["ids_file_sha256"], held["rows"]
     text = dict(teacher=_teacher(TEXT_GATE, "2" * 64, 2),
-                arms={"a": _served("a", [0.1, 0.3], TEXT_GATE, "2" * 64), "b": _served("b", [0.2, 0.2], TEXT_GATE, "2" * 64)})
+                arms={"a": _arm("a", [0.1, 0.3], TEXT_GATE, "2" * 64), "b": _arm("b", [0.2, 0.2], TEXT_GATE, "2" * 64)})
     policy = dict(teacher=_teacher(policy_gate, "4" * 64, n),
-                  arms={"a": _served("a", [0.2, 0.4] * (n // 2), policy_gate, "4" * 64),
-                        "b": _served("b", [0.1, 0.1] * (n // 2), policy_gate, "4" * 64)})
+                  arms={"a": _arm("a", [0.2, 0.4] * (n // 2), policy_gate, "4" * 64),
+                        "b": _arm("b", [0.1, 0.1] * (n // 2), policy_gate, "4" * 64)})
     return out, text, policy, policy_gate, n
 
 
@@ -687,17 +752,22 @@ def _metrics(gate, logits, kl):
 
 
 @pytest.mark.parametrize("edit", [
-    _arm_edit("on_policy", "a", artifact=dict(weight_content_sha256="x" * 64, assignment_sha256="a" * 64)),  # other weights
-    _arm_edit("on_policy", "a", artifact=dict(weight_content_sha256="w" * 64, assignment_sha256="x" * 64)),  # other assignment
+    _arm_edit("on_policy", "a", artifact=dict(weight_content_sha256="b" * 64, assignment_sha256="a" * 64)),  # other weights
+    _arm_edit("on_policy", "a", artifact=dict(weight_content_sha256="d" * 64, assignment_sha256="b" * 64)),  # other assignment
     _arm_edit("on_policy", "a", kind="pact"),
     _arm_edit("on_policy", "a", verdict="fail"),
     _arm_edit("on_policy", "a", fallback_dispatches=3),
     _arm_edit("on_policy", "a", native_dispatches=0),
     _arm_edit("on_policy", "a", arm_name="b"),
-    _arm_edit("on_policy", "a", model_sha256="z" * 64),
+    _arm_edit("on_policy", "a", model_sha256="c" * 64),
     _arm_edit("text", "a", metrics=_metrics(TEXT_GATE, "2" * 64, [0.1, float("nan")])),
     _arm_edit("text", "a", metrics=dict(_metrics(TEXT_GATE, "2" * 64, [0.1]), eval_window_count=2)),
     _arm_edit("text", "a", teacher_logits=dict(sha256="9" * 64)),
+    _arm_edit("on_policy", "a", artifact=dict(weight_content_sha256=None, assignment_sha256="a" * 64)),
+    _arm_edit("text", "a", artifact=dict(weight_content_sha256=None, assignment_sha256="a" * 64)),
+    _arm_edit("on_policy", "a", artifact=dict(weight_content_sha256="", assignment_sha256="a" * 64)),
+    _arm_edit("on_policy", "a", artifact=dict(weight_content_sha256="not-hex", assignment_sha256="a" * 64)),
+    _arm_edit("text", "a", artifact=dict(weight_content_sha256="d" * 64, assignment_sha256=None)),
 ])
 def test_dual_report_refuses_arms_that_are_not_one_checkpoint_on_two_gates(tmp_path, edit):
     out, text, policy, policy_gate, n = _gates(tmp_path)
@@ -706,12 +776,31 @@ def test_dual_report_refuses_arms_that_are_not_one_checkpoint_on_two_gates(tmp_p
         traces.dual_kl_report(text, policy, pair=out, text_gate_ids_sha256=TEXT_GATE)
 
 
+def test_dual_report_refuses_null_digests_on_both_gates(tmp_path):
+    out, text, policy, policy_gate, n = _gates(tmp_path)
+    for gate in (text, policy):
+        gate["arms"]["a"]["artifact"]["weight_content_sha256"] = None
+    with pytest.raises(ValueError, match="dual eval"):
+        traces.dual_kl_report(text, policy, pair=out, text_gate_ids_sha256=TEXT_GATE)
+
+
+def test_dual_report_binds_both_gates_to_the_pairs_source_checkpoint(tmp_path):
+    out, text, policy, policy_gate, n = _gates(tmp_path)
+    foreign = "c" * 64
+    for gate in (text, policy):
+        gate["teacher"]["model_sha256"] = foreign
+        for arm in gate["arms"].values():
+            arm["model_sha256"] = foreign
+    with pytest.raises(ValueError, match="source checkpoint"):
+        traces.dual_kl_report(text, policy, pair=out, text_gate_ids_sha256=TEXT_GATE)
+
+
 def test_dual_report_binds_each_gate_to_its_population_and_teacher(tmp_path):
     out, text, policy, policy_gate, n = _gates(tmp_path)
     kw = dict(pair=out, text_gate_ids_sha256=TEXT_GATE)
     assert traces.dual_kl_report(text, policy, **kw)["arms"]["a"]
-    wrong_gate = {**policy, "arms": {"a": _served("a", [0.2, 0.4] * (n // 2), TEXT_GATE, "4" * 64)}}
-    short = {**policy, "arms": {"a": _served("a", [0.2], policy_gate, "4" * 64)}}
+    wrong_gate = {**policy, "arms": {"a": _arm("a", [0.2, 0.4] * (n // 2), TEXT_GATE, "4" * 64)}}
+    short = {**policy, "arms": {"a": _arm("a", [0.2], policy_gate, "4" * 64)}}
     for bad_text, bad_policy, bad_kw in (
             (text, policy, dict(text_gate_ids_sha256=policy_gate)),                        # both gates the on-policy file
             (text, wrong_gate, {}),                                                         # on-policy arm scored on the text gate
