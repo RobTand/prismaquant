@@ -1369,3 +1369,52 @@ def test_capture_mtp_hessians_collection_wire_mtp_and_export_arm(tmp_path, monke
         offload.export_arm(exp_base | dict(mtp_wires=mtp_wire_pin, mtp_hessian_reference=mtp_h_pin, device="cuda"), tmp_path, exp_ok)
     assert seen["device"] == "cuda" and seen["hessian"].endswith(".collection.references.json") and seen["files"] and set(seen["manifest"]["units"]) == {"mtp.layers.0.self_attn.o_proj", *exp_units}
     assert {"model.language_model.layers.0", "mtp.layers.0.self_attn.o_proj"} <= seen["coll_units"]
+
+
+def test_routed_input_hessians_replay_and_publish(tmp_path, monkeypatch):
+    import sys
+    from dataclasses import make_dataclass
+    from prismaquant.pact_campaign_io import require_fit_calibration
+
+    _, fit, _ = fit_fixture(tmp_path, monkeypatch, "", 1)
+    # CI with the previous producer still exercises the replay and sink contracts.
+    try:
+        from tessera import moe_hessian_streaming
+    except ImportError:
+        def stream_layer(batches, *, width, experts, sink, eps, budget_bytes, device):
+            assert width == experts == 2 and budget_bytes == 144
+            for expert in range(experts):
+                xs, ps = zip(*batches())
+                x, p = torch.cat(xs), torch.cat(ps)[:, expert]
+                shared = x.T @ x / len(x)
+                local = (x.T * p) @ x / p.sum()
+                sink(expert, (1 - eps) * local + eps * shared)
+            receipt = dict(tokens=len(x), experts=2, chunk=1, passes=2, routed_mass=(3., 3.),
+                           routed_tokens=(3, 3), zero_mass_experts=(), peak_bytes=144, peak_batch_bytes=0)
+            return make_dataclass("LayerReceipt", receipt)(**receipt)
+        monkeypatch.setitem(sys.modules, "tessera.moe_hessian_streaming", SimpleNamespace(stream_layer=stream_layer))
+    spec = campaign_json((tmp_path / "spec.json").read_bytes())
+    spec.update(moe_hessian_eps=0.5, moe_hessian_budget_bytes=144)
+    out = tmp_path / "out"
+    out.mkdir()
+    stage.capture_hessians(spec, tmp_path, out, final_output=out)
+    census = campaign_json((out / "census.json").read_bytes())
+    first = "model.layers.0.mlp.experts"
+    assert census["moe_hessian_layers"][first]["routed_tokens"] == [3, 3]
+    assert census["moe_hessian_layers"][first]["passes"] == 2
+    manifest = campaign_json((out / "capture_manifest.json").read_bytes())
+    key = "model.language_model.layers.0.mlp.experts.0.gate_proj"
+    entry = torch.load(out / manifest["entries"][key]["path"], weights_only=True)
+    # Even expert sees (0,1), (2,1), (0,1). All tokens have sum(ids)=7, sum(ids^2)=15.
+    torch.testing.assert_close(entry["hessian"], torch.tensor([[23/12, 11/12], [11/12, 1.]]))
+    calibration = manifest["identity"]["calibration"]
+    assert calibration["moe_hessian_eps"] == 0.5
+    with pytest.raises(ValueError, match="routed Hessian"):
+        require_fit_calibration({}, calibration, calibration | {"moe_hessian_eps": 1})
+
+
+def test_requested_routed_hessians_require_streaming_producer(monkeypatch, tmp_path):
+    import sys
+    monkeypatch.setitem(sys.modules, "tessera.moe_hessian_streaming", None)
+    with pytest.raises(ValueError, match="requires Tessera moe_hessian_streaming"):
+        stage._RoutedFit({"moe_hessian_eps": 0}, tmp_path, {}, {})

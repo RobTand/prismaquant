@@ -26522,6 +26522,15 @@ Publish the directory after all files pass verification.
 Only an admitted proposal or a verified single-format control can win. A digest-pinned historical replay can retain other reference rows for comparison. The selector accepts `auto` or a finite nonnegative tail eta.
 Each priced projection must receive a nonzero cotangent in the fit population. Trial receipts pin the census for their rank and arm. Stage 2 checks token-window disjointness and phase coordinates across arms. The schedule and boundary receipt both price synchronous draws at the slowest rank for each draw. The exporter cuts each parent frame with the Tessera TP slicer. Before starting vLLM, each multi-rank measurement repeats the cut on the mounted checkpoint and verifies the frame size, parent digest, rank digest and ordered role hashes.
 Calibration can supply source token spans in the `source_token_spans` JSON metadata of both pinned ID tensors or in one pinned `source_token_spans` file. The file maps each split to its `ids_sha256` and `rows`. Each row names its `corpus`, `document`, inclusive token `start` and exclusive `end`. Stage 2 rejects fit/gate overlap within a document and incomplete or conflicting coordinates.
+Stage 0 accepts `moe_hessian_eps` as a convex blend fraction in [0, 1].
+It passes packed gate/up input rows and their authenticated router weights to Tessera's `stream_layer`.
+The shared term includes every layer token. An expert with zero routed mass receives the shared mean.
+The canonical gate/up entries count that full input population. The layer receipt records the selected token count and mass per expert.
+Down projections use the observed intermediate activations of each expert.
+The accumulator budget is `moe_hessian_budget_bytes` (1 GiB by default).
+The receipt records the chunk size, passes, zero-mass experts and peak bytes.
+Wire jobs must name the same blend fraction. Specs without it retain their original Gram capture.
+
 The campaign CLI exposes the trace generator at `pact_campaign on-policy-traces generate`.
 Stage 2 records both trace manifest digests on every measured arm when the request names them.
 The join checks each digest, verifies both token populations, and copies the manifests into receipt evidence.

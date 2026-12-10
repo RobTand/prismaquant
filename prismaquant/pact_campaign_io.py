@@ -214,6 +214,15 @@ def hessian_experts(plan):
     return dict(zip(LEGACY_HESSIAN_EXPERTS, campaign_experts(plan)))
 
 
+def routed_hessian_policy(spec):
+    if "moe_hessian_eps" not in spec:
+        require("moe_hessian_budget_bytes" not in spec, "moe_hessian_budget_bytes requires moe_hessian_eps")
+        return {}
+    eps = spec["moe_hessian_eps"]
+    require(type(eps) in (float, int) and 0 <= eps <= 1, "moe_hessian_eps must be a blend fraction in [0, 1]")
+    return dict(moe_hessian_mode="routing_weighted_gate_up", moe_hessian_eps=eps)
+
+
 def campaign_fit_draw(plan, spec, base):
     """Bind both the token population and its window boundaries to the producing checkpoint."""
     import torch
@@ -233,6 +242,11 @@ def campaign_fit_draw(plan, spec, base):
     bindings = dict(seqlen=fit.shape[1], fit_shape=list(fit.shape), fit_ids_file_sha256=spec["fit_ids"]["sha256"],
                     source_files_sha256=spec["source_files"]["sha256"], config_sha256=plan["config_sha256"],
                     index_sha256=plan["index_sha256"])
+    policy = routed_hessian_policy(spec)
+    require(plan["stacks"] or not policy, "moe_hessian_eps requires routed stacks")
+    require(not ({"moe_hessian_mode", "moe_hessian_eps"} & (calibration.keys() - policy.keys())),
+            "unexpected routed Hessian calibration")
+    bindings.update(policy)
     if (experts := hessian_experts(plan)) != LEGACY_HESSIAN_EXPERTS:  # a pinned eager B1 identity stays unchanged
         bindings.update(experts)
     if plan["stacks"]:
@@ -293,6 +307,9 @@ def require_trace_pair(spec, base, *, plan=None, fit=None, gate=None, calibratio
 
 def require_fit_calibration(plan, provenance, calibration):
     """A fit Hessian serves a plan only if it was captured on its calibration, expert backend and batch."""
+    require(provenance.get("moe_hessian_mode") == calibration.get("moe_hessian_mode")
+            and provenance.get("moe_hessian_eps") == calibration.get("moe_hessian_eps"),
+            "wire capture and routed Hessian calibration differ")
     provenance = LEGACY_HESSIAN_EXPERTS | provenance
     require(all(k in provenance and provenance[k] == v for k, v in (calibration | hessian_experts(plan)).items()),
             "wire capture and native calibration differ")
