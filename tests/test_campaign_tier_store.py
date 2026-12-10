@@ -55,7 +55,7 @@ def test_tiers_rank_by_bandwidth(cap, declared, order):
     assert [t.name for t in tiers] == order
 
 
-def test_an_absent_rdma_tier_degrades_to_the_next_tier(tmp_path, monkeypatch):
+def test_an_absent_rdma_tier_degrades_to_the_next_tier(tmp_path, capsys):
     nvme = tmp_path / "nvme"
     nvme.mkdir()
     gone = str(tmp_path / "missing-rdma")  # a mount that is not there
@@ -67,7 +67,8 @@ def test_an_absent_rdma_tier_degrades_to_the_next_tier(tmp_path, monkeypatch):
         plane = planes(tiers, scope, "cpu")("a", (16,), torch.float32, [(0, 0)])
         assert isinstance(plane, hardware_tiers._Disk)
         assert plane.store.__class__.__name__ == "ExactCotangentScratch"
-        assert str(nvme) in str(plane.store._file.name)
+    placed = capsys.readouterr().out
+    assert f"plane skips tier {gone}" in placed and f"a plane: 64 bytes on tier {nvme}" in placed
 
 
 # ---- sysfs: HCA to NUMA distance -------------------------------------------------------------------------
