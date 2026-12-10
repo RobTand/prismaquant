@@ -174,8 +174,9 @@ def captured_trace(plan, spec, base):
     inputs = capture["inputs"]
     for key in ("topology", "plan_inputs", "source_files", "fit_ids", "gate_ids"):
         require(inputs[key]["sha256"] == spec[key]["sha256"], f"route capture has different {key}")
-    require({k: v["sha256"] for k, v in trace_pins(inputs).items()} ==
-            {k: v["sha256"] for k, v in trace_pins(spec).items()}, "route capture has different on-policy traces")
+    traces = trace_digests(spec)
+    if traces:
+        require(traces == trace_digests(inputs), "route capture has different on-policy traces")
     planned = (plan.get("environment") or {}).get("capture", {}).get("image")
     environment = spec.get("environment", {}).get("capture", {}).get("image")
     image = spec.get("capture_image", environment or planned)
@@ -246,7 +247,7 @@ def campaign_fit_draw(plan, spec, base):
     require(not policy or plan["stacks"] or plan.get("mtp_plan", {}).get("stacks"), "moe_hessian_eps requires routed stacks")
     require(not ({"moe_hessian_mode", "moe_hessian_eps"} & (calibration.keys() - policy.keys())),
             "unexpected routed Hessian calibration")
-    bindings.update(policy)
+    bindings.update(policy, **trace_digests(spec))
     if (experts := hessian_experts(plan)) != LEGACY_HESSIAN_EXPERTS:  # a pinned eager B1 identity stays unchanged
         bindings.update(experts)
     if plan["stacks"]:
@@ -262,6 +263,10 @@ def trace_pins(spec):
     if named and len(named) != len(SPEC_KEYS):
         raise TraceDisjointnessError("spec", f"names {sorted(named)} without {sorted(set(SPEC_KEYS.values()) - named.keys())}")
     return named
+
+
+def trace_digests(spec):
+    return {key + "_sha256": pin["sha256"] for key, pin in trace_pins(spec).items()}
 
 
 def require_trace_pair(spec, base, *, plan=None, fit=None, gate=None, calibration=None, fit_pin=None):
@@ -310,6 +315,8 @@ def require_fit_calibration(plan, provenance, calibration):
     require(provenance.get("moe_hessian_mode") == calibration.get("moe_hessian_mode")
             and provenance.get("moe_hessian_eps") == calibration.get("moe_hessian_eps"),
             "wire capture and routed Hessian calibration differ")
+    require(all(provenance.get(k + "_sha256") == calibration.get(k + "_sha256") for k in SPEC_KEYS.values()),
+            "wire capture and on-policy calibration differ")
     provenance = LEGACY_HESSIAN_EXPERTS | provenance
     require(all(k in provenance and provenance[k] == v for k, v in (calibration | hessian_experts(plan)).items()),
             "wire capture and native calibration differ")

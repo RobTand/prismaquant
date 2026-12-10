@@ -457,11 +457,11 @@ def _measure_arm(stage, spec, base, output):
         split = "gate" if spec["placement"]["layout"] == "alternating" else "fit"
         ids_ref = spec[split+"_ids"]
         ids = read_tensors(base, ids_ref)["input_ids"]
-        from prismaquant.pact_campaign_io import require_trace_pair, trace_pins
+        from prismaquant.pact_campaign_io import require_trace_pair, trace_digests
         require_trace_pair(spec, base, plan=plan, **{split: ids})
         measurement = dict(source_files_sha256=spec["source_files"]["sha256"], split=split, ids_sha256=ids_ref["sha256"], routing_sha256=trace["sha256"] if trace else None,
             plan_inputs_sha256=spec["plan_inputs"]["sha256"], phases=spec["phases"], reps=spec["reps"])
-        measurement.update({k + "_sha256": v["sha256"] for k, v in trace_pins(spec).items()})
+        measurement.update(trace_digests(spec))
         if "source_token_spans" in spec:
             measurement["source_token_spans_sha256"] = spec["source_token_spans"]["sha256"]
         if expected_order is not None:

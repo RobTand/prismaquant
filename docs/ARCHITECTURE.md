@@ -26543,6 +26543,7 @@ The receipt records the chunk size, passes, zero-mass experts and peak bytes.
 Wire jobs must name the same blend fraction. Specs without it retain their original Gram capture.
 
 The campaign CLI exposes the trace generator at `pact_campaign on-policy-traces generate`.
+The fit Hessian reference binds both trace manifest digests when capture uses them.
 Stage 2 records both trace manifest digests on every measured arm when the request names them.
 The join checks each digest, verifies both token populations, and copies the manifests into receipt evidence.
 Gold checks these pins before it reads the fit evidence. Both Gold arms mount the source tokenizer read-only.

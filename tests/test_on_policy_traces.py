@@ -595,6 +595,8 @@ def test_stage0_fit_draw_verifies_traces(tmp_path):
     out, pins, spec, plan = _stage_fixture(tmp_path)
     fit, calibration = campaign_fit_draw(plan, spec, tmp_path)
     assert fit.shape == (10, 64) and calibration["fit_ids_sha256"] == token_ids_int32_sha256(fit)
+    assert calibration["fit_trace_sha256"] == spec["fit_trace"]["sha256"]
+    assert calibration["gate_trace_sha256"] == spec["gate_trace"]["sha256"]
     # The same spec without trace keys is the unchanged v87 path.
     plain = {k: v for k, v in spec.items() if k not in ("fit_trace", "gate_trace")}
     assert torch.equal(campaign_fit_draw(plan, plain, tmp_path)[0], fit)
