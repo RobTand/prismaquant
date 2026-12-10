@@ -10,8 +10,8 @@ from . import io_rs
 from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, file_sha256hex
 from .pact_campaign_io import campaign_label, catalog_record, loader_inventory, pin, pinned_bytes, priced_serving_image, read_pin, require_export_image, role_digest, wire_roles, write
 from .pact_campaign_report import (
-    _campaign_prices, _catalog_curves, _catalog_source, _edition_prices as _edition_prices, _measured_embedding_resident_bytes,
-    _optional_residency, _resident_backings,
+    _campaign_prices, _catalog_curves, _catalog_source, _edition_prices as _edition_prices, _frontier_pairs,
+    _measured_embedding_resident_bytes, _optional_residency, _resident_backings,
 )
 from .pact_campaign_roles import (
     block_format_key, optional_component, qwen4_mtp_shares_vocab, tier_admits, validate_serving_targets,
@@ -138,7 +138,7 @@ def _mtp_source_parts(spec, base, plan, scratch):
     return tensor_parts(scratch, mapping, {name for name in mapping if optional_component(name) == "mtp"}, {})
 
 
-def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fixed, extra_fixed, fixed_floor, residency,
+def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pruned, fixed, extra_fixed, fixed_floor, residency,
                   fixed_source, config, scratch):
     from .pact_campaign_offload import each_on_io_pool, passthrough_identity
     from .pact_campaign_plan import deployed, is_output_head
@@ -217,6 +217,8 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
                 parts = verified_module_tensors(native, original, scheme, frozen, mapped,
                                                 remainder, headers, head=is_output_head(info, plan))
                 remainder.difference_update(parts)
+                if (block, fmt) in pruned:
+                    continue
                 name = expected[block, fmt]
                 if name not in shards:
                     role_units = None
@@ -376,7 +378,7 @@ def _publish_revisions(output, catalog_root, catalog, recipe, choices, readme):
 
 
 def package_campaign(spec, base, output):
-    """Stage the full catalog and exact loader files for each published revision."""
+    """Stage the frontier catalog and exact loader files for each published revision."""
     from .pact_campaign_plan import block_owners, output_head_tensor
 
     required_assets = {"tokenizer_config.json", *spec.get("required_loader_assets", [])}
@@ -389,7 +391,11 @@ def package_campaign(spec, base, output):
     members = dict(sorted(priced["members"].items()))
     full = menus["blackwell"]
     scale, curves = _catalog_curves(priced, variants, menus)
-    mixed_formats = {key: min(roles.values()) for menu in full.values() for key, (_, _, _, roles) in menu.items()
+    used_pairs = _frontier_pairs(members, curves)
+    used_menus = {block: {fmt: row for fmt, row in menu.items() if (block, fmt) in used_pairs}
+                  for block, menu in full.items()}
+    pruned = {(block, fmt) for block, menu in full.items() for fmt in menu} - used_pairs
+    mixed_formats = {key: min(roles.values()) for menu in used_menus.values() for key, (_, _, _, roles) in menu.items()
                      if len(set(roles.values())) > 1}
     head = output_head_tensor(plan)
     def owner(module):
@@ -400,11 +406,14 @@ def package_campaign(spec, base, output):
                    if fmt not in ("BF16", "PASSTHROUGH")}
     require(fixed_wires.keys() == priced["fixed_frames"].keys(),
             "fixed frame roster differs from topology")
+    # Keep the original uniform shard numbers in native loader files.
+    uniform = {block: sorted(fmt for fmt, (_, _, _, roles) in menu.items() if fmt in roles.values())
+               for block, menu in full.items()}
     expected = {(module, fmt): (_head_filename(fmt) if owner(module) == "lm-head" else
                                 f"block-{i:03d}-{j:02d}.safetensors")
-                for i, module in enumerate(members) for j, fmt in enumerate(sorted(full[module].keys() - mixed_formats.keys()))}
+                for i, module in enumerate(members) for j, fmt in enumerate(uniform[module]) if (module, fmt) in used_pairs}
     expected.update({(module, key): f"block-{codec.sha256([module, key])}.safetensors"
-                     for module, menu in full.items() for key in menu.keys() & mixed_formats.keys()})
+                     for module, menu in used_menus.items() for key in menu.keys() & mixed_formats.keys()})
     fixed = {(module, fmt): (_head_filename(fmt) if owner(module) == "lm-head" else
                             f"fixed-{i:03d}.safetensors")
              for i, (module, fmt) in enumerate(sorted(fixed_wires.items()))}
@@ -417,11 +426,11 @@ def package_campaign(spec, base, output):
     all_fixed = fixed | extra_fixed
     require(len(set((expected | all_fixed).values())) == len(expected) + len(all_fixed), "shard filename collision")
     blocks = {module: {fmt: [expected[module, fmt], wire, resident, int(loss * scale)]
-                       for fmt, (wire, resident, loss, _) in sorted(full[module].items())}
+                       for fmt, (wire, resident, loss, _) in sorted(used_menus[module].items())}
               for module in members}
     width = max(1, (max(map(len, blocks.values())) - 1).bit_length())
     indexes = [{fmt: i for i, fmt in enumerate(menu)} for menu in blocks.values()]
-    frontiers = {edition: [(resident, loss, encode_choices([index[fmt] for index, fmt in zip(indexes, formats)], width))
+    frontiers = {edition: [(resident, loss, encode_choices([index[fmt] for index, fmt in zip(indexes, formats, strict=True)], width))
                            for resident, loss, formats in rows] for edition, rows in curves.items()}
     fixed_floor, = variants["blackwell"][1]["fixed_resident"]
     require(all([fixed_floor] == schedule["fixed_resident"] for _, schedule, _, _ in variants.values()),
@@ -435,7 +444,7 @@ def package_campaign(spec, base, output):
     residency = _optional_residency(spec, base, priced, variants)
     with TemporaryDirectory(prefix=".mtp-", dir=catalog_root) as scratch:
         shards, components, quant, manifest, mtp_duplicate = _arm_variants(
-            spec, base, catalog_root, recipe, priced, plan, topology, expected | all_fixed, fixed, extra_fixed,
+            spec, base, catalog_root, recipe, priced, plan, topology, expected | all_fixed, pruned, fixed, extra_fixed,
             fixed_floor, residency, fixed_source, config, Path(scratch))
     require(plan["quantizable_params"] == priced["quantizable_params"]
             and config["architectures"] == plan["architectures"], "export and price population differ from the plan")

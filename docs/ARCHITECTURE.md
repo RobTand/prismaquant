@@ -26391,6 +26391,8 @@ Resident bpp uses base resident parameters plus the selected optional parameters
 It excludes host PLE parameters. Qwen4 text-only uses 35,037,607,040 resident parameters.
 
 `OUT/catalog` owns the verified shard and asset bytes, including host PLE.
+The catalog stores a block and format only if an A16, FP8, or Blackwell frontier point selects it.
+The packager verifies each listed export, including frames outside these frontiers.
 `OUT/main` has only the flagship shards, loader metadata and assets, the
 README, and the two selection documents. Each native tier directory has its
 selected shards, loader metadata and assets. Revision trees use regular files.
@@ -26399,7 +26401,7 @@ checkpoint also share the three generated loader files. The upload plan records
 the exact files, sizes, and SHA-256 digests for each revision.
 Run `python -m prismaquant.pact_checkpoint_catalog OUT verify` before upload.
 Use `verify --spec SPEC` with the original package spec to authenticate the
-source config, fixed tensors, resident backings and optional residency receipts.
+source config, frontier block inventory, fixed tensors, resident backings and optional residency receipts.
 Keep the spec and its pinned inputs outside the publication.
 Without the spec, verification checks consistency within the publication.
 The verifier checks the published revision roster against the catalog.
