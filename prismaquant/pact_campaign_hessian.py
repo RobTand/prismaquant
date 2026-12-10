@@ -692,7 +692,6 @@ def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, _width, b
 
 def _fit_fisher(model, fit, roster, traces, batch, guard):
     import tempfile
-    from .campaign_tier_store import hca_binder
     from .hardware_tiers import capability, planes, scratch_tiers
     from .layer_major import reverse_fisher_batch, verify_boundary
 
@@ -722,8 +721,7 @@ def _fit_fisher(model, fit, roster, traces, batch, guard):
                 guard.reservation_probe(), "Fisher boundary placement", cpu_bytes=cpu_bytes, device_bytes=device_bytes)
 
         declared = campaign_json(os.environ.get("PRISMAQUANT_SCRATCH_TIERS", "[]").encode())
-        tiers = scratch_tiers(cap, declared or [dict(path=tempfile.gettempdir())], fits=fits,
-                              binder=lambda tier: hca_binder(tier.get("hca")))
+        tiers = scratch_tiers(cap, declared or [dict(path=tempfile.gettempdir())], fits=fits)
     else:
         config = getattr(model, "config", None)
         require(getattr(getattr(config, "text_config", config), "model_type", None) not in LAYER_REPLAY_MODELS,

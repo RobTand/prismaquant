@@ -6338,7 +6338,6 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_cache_io",
-        ":prismaquant/campaign_tier_store",
         ":prismaquant/dev_mode",
         ":prismaquant/digests",
         ":prismaquant/exact_activation_contract",
