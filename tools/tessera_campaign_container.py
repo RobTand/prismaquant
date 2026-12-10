@@ -1093,6 +1093,19 @@ def require_namespace_native_profile(spec: dict, admission: dict) -> None:
         raise RuntimeError("namespace native profile differs from the admitting launch")
 
 
+def stage2_l3(affinity, cpu_root=Path("/sys/devices/system/cpu")):
+    """Read the last-level cache shared by the CPUs in a Spark Stage 2 grant."""
+    clusters = set()
+    for cpu in affinity:
+        cache = cpu_root / f"cpu{cpu}" / "cache"
+        shared, = [entry / "shared_cpu_list" for entry in cache.glob("index*")
+                   if (entry / "level").read_text().strip() == "3"]
+        clusters.add(shared.read_text().strip())
+    if len(clusters) != 1:
+        raise RuntimeError(f"Spark Stage 2 requires one L3 cluster, got {sorted(clusters)} for {affinity}")
+    return clusters.pop()
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--spec", required=True)
@@ -1110,6 +1123,8 @@ def main(argv=None) -> int:
     admission = native_admission(os.environ)
     namespace_commit = validate_namespace_launch(spec, command, cwd=str(Path.cwd()), environ=os.environ)
     require_namespace_native_profile(spec, admission)
+    if spec.get("pact_stage") == "stage2":
+        print(json.dumps({"stage2_l3": stage2_l3(admission["affinity"]), "affinity": admission["affinity"]}), flush=True)
     requested = spec["container"]["image"]
     inspected = inspect_or_load(spec["container"])
     if not isinstance(inspected, list) or len(inspected) != 1 or not isinstance(inspected[0], dict):

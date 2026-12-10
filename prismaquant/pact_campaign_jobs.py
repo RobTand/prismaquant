@@ -486,6 +486,8 @@ def jobs(spec, base, output, published):
                     "Use fewer layers per shard or move the wires to a safe shared directory.")
         job = write(output, f"{name}.json", codec.encoded(payload))
         row = job_row(name, job, results, image=image, tensor_parallel=ranks)
+        if stage == "stage2":  # This row uses SPARK_PLACEMENT. Each GB10 L3 serves five performance cores.
+            row["cores"] = 5
         row["argv"] = ["python3", "-m", "tools.tessera_campaign_container", "--spec", launch_arg, "--", *row["argv"]]
         rows.append(row)
     if stage in ("capture-routes", "capture-hessians", "capture-mtp-hessians", "wire-mtp"):

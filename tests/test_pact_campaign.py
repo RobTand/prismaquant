@@ -661,6 +661,7 @@ def test_pact_job_binds_only_its_declared_tessera_input(stage, tmp_path, campaig
               work_dir=str(tmp_path/"work"), experts_per_shard=1, arms={"arm": arm}),
          tmp_path, out, out)
     row, = campaign_json((out/"jobs.json").read_bytes())
+    assert row.get("cores") == (5 if stage == "stage2" else None)
     launch = campaign_json(row["argv"][4].encode())
     cwd, commit = campaign_checkout
     def command(data, argv=None):
@@ -672,6 +673,7 @@ def test_pact_job_binds_only_its_declared_tessera_input(stage, tmp_path, campaig
     contract = root / "tessera/serving/runtime_contract.json"
     source, target = (root, "/tessera-producer") if producer else (contract, "/run/prismaquant/tessera_runtime_contract.json")
     argv = command(launch)
+    assert argv[argv.index("--cpuset-cpus") + 1] == ",".join(map(str, ADMISSION["affinity"]))
     assert launch["pact_stage"] == stage
     with pytest.raises(RuntimeError, match="declared PACT container stage"):
         command(launch | {"pact_stage": "capture-routes"})

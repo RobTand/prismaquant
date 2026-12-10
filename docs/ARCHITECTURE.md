@@ -25986,6 +25986,9 @@ to Tessera, because the CPU embedding encode exceeds the export time limit (#616
 PrismaQuant #5489 tracks a kernel hazard on dl380g10 in the Rust solver and residency mapping.
 The restricted CLI and Python entry points require a Spark host. Container jobs bind the host hostname file read-only so a private UTS hostname can identify the allocation. Selection with shipcard closure and direct checkpoint weight attestation also require a Spark. Generated jobs invoke the image's `python3` interpreter.
 Generate container rows from a clean, detached checkout with `python3 -B -m prismaquant.pact_campaign jobs`.
+Spark Stage 2 rows request five performance cores. Submitters must use the row's `cores` in the Flux reservation.
+The launcher reads each granted CPU's L3 cache group from sysfs and refuses a grant that spans groups.
+Podman uses the complete admitted CPU set. The launcher records the set and the shared L3 group.
 Each row declares the PACT stage and mounts the checkout read-only at `/workspace`.
 The launcher checks the stage command and its two path operands. It checks the checkout against the commit that Flux admitted.
 All capture stages use the capture image with strict FLA caching. `capture-routes` uses `PYTHONPATH=/workspace`.
