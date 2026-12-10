@@ -295,7 +295,6 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     require(matches_serving_scope(runtime, scope) and runtime["flags"] == scope.runtime_flags, "different Stage 2 runtime")
     teacher = spec["kind"] == "teacher"
     gate_ids = read_tensors(base, spec["gate_ids"])["input_ids"]
-    require_trace_pair(spec, base, gate=gate_ids)
     require(gate_ids.ndim == 2 and gate_ids.shape[0] >= 2 and gate_ids.shape[1] > 1, "need at least two gate windows")
     if teacher:
         require(gate_ids.dtype in (torch.int32, torch.int64) and int(gate_ids.min()) >= 0,
@@ -305,6 +304,12 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     receipt_pin = spec["receipt"]
     stage2 = read_pin(base, receipt_pin)
     receipt_dir = pin(base, receipt_pin).path.parent
+    if "fit_trace" in spec or "gate_trace" in spec:
+        evidence = stage2["evidence"]
+        require("fit_ids" in evidence and evidence.get("gate_ids", {}).get("sha256") == spec["gate_ids"]["sha256"],
+                "on-policy traces need the Stage 2 receipt's own fit_ids and the same gate_ids")
+        fit = read_tensors(receipt_dir, evidence["fit_ids"])["input_ids"]
+        require_trace_pair(spec, base, plan=plan, fit=fit, gate=gate_ids, fit_pin=evidence["fit_ids"], tokenizer=False)
     protocol_ref = stage2["evidence"]["protocol"]
     require(protocol_ref["sha256"] == scope.protocol_sha256, "different Stage 2 protocol")
     protocol = read_pin(receipt_dir, protocol_ref)

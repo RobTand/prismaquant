@@ -15,13 +15,17 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+import importlib.metadata
 import json
 from pathlib import Path
+import re
 from typing import Protocol
 
-from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
+from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
+from .tokenizer_identity import build_tokenizer_identity
 
-TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt", "chat_template.jinja")
+INDEX = "model.safetensors.index.json"
+IMAGE_REFERENCE = re.compile(r"[^\s@]+@sha256:[0-9a-f]{64}")
 
 
 @dataclass(frozen=True)
@@ -54,6 +58,7 @@ class ModelTokens(Protocol):
     """The target model's tokenizer side: exact chat template, decode, identity."""
     model_id: str
     tokenizer_sha256: str
+    checkpoint: dict
 
     def render(self, messages, tools, template_kwargs) -> list[int]: ...
     def decode(self, ids: Sequence[int]) -> str: ...
@@ -63,63 +68,98 @@ def _fail(message):
     raise ValueError(f"on-policy sampling: {message}")
 
 
-def _sampled_ids(response, *, expected_prompt_ids=None):
-    """The sampled ids of one server answer, refused unless the ids themselves came back and agree with the usage."""
+def _echoed_prompt_ids(response):
+    """The one prompt-id echo of an answer: top-level and choice-level copies must agree when both are present."""
+    copies = [c for c in (response.get("prompt_token_ids"), (response["choices"][0]).get("prompt_token_ids"))
+              if c is not None]
+    if any(not isinstance(c, list) or any(type(t) is not int for t in c) for c in copies):
+        _fail("prompt_token_ids must be a list of ints")
+    if len({tuple(c) for c in copies}) > 1:
+        _fail("top-level and choice-level prompt_token_ids disagree")
+    return copies[0] if copies else None
+
+
+def _sampled_ids(response, *, expected_prompt_ids, served_model, require_echo, seen_models):
+    """The sampled ids of one server answer, refused unless the ids themselves came back, agree with the usage,
+    follow the local prompt render, and were sampled by the named served model."""
     choices = response.get("choices")
     if not isinstance(choices, list) or len(choices) != 1:
         _fail("server answer needs exactly one choice")
-    choice = choices[0]
-    ids = choice.get("token_ids")
+    if response.get("model") != served_model:
+        _fail(f"server answered as model {response.get('model')!r}, not {served_model!r}")
+    seen_models.add(response["model"])
+    ids = choices[0].get("token_ids")
     if not isinstance(ids, list) or not ids or any(type(t) is not int or t < 0 for t in ids):
         _fail("server answer carries no sampled token ids (return_token_ids unsupported)")
     usage = response.get("usage") or {}
     if usage.get("completion_tokens") != len(ids):
         _fail(f"sampled ids ({len(ids)}) differ from usage.completion_tokens ({usage.get('completion_tokens')})")
-    echoed = choice.get("prompt_token_ids", response.get("prompt_token_ids"))
-    if expected_prompt_ids is not None and echoed is not None and list(echoed) != list(expected_prompt_ids):
+    echoed = _echoed_prompt_ids(response)
+    if echoed is None and require_echo:
+        _fail("chat answer does not echo prompt_token_ids; template equality cannot be shown")
+    if echoed is not None and list(echoed) != list(expected_prompt_ids):
         _fail("server rendered a different prompt than the local chat template")
     return ids
 
 
-class CompletionsSampler:
+class _ServerSampler:
+    """A vLLM endpoint over an injected ``post(path, payload) -> dict``, bound to one served model and image."""
+    path, require_echo = "", False
+
+    def __init__(self, post: Callable[[str, dict], dict], model: str, image: str):
+        if not IMAGE_REFERENCE.fullmatch(str(image)):
+            _fail("a server backend needs its serving image as name@sha256:<digest>")
+        self.post, self.model, self.image, self.seen_models = post, model, image, set()
+
+    @property
+    def serving(self):
+        return dict(backend=self.path, served_model_name=self.model, image=self.image,
+                    response_models=sorted(self.seen_models))
+
+    def payload(self, request, sampling, seed):
+        raise NotImplementedError
+
+    def complete(self, request, sampling, seed):
+        response = self.post(self.path, self.payload(request, sampling, seed))
+        return _sampled_ids(response, expected_prompt_ids=request.prompt_ids, served_model=self.model,
+                            require_echo=self.require_echo, seen_models=self.seen_models)
+
+
+class CompletionsSampler(_ServerSampler):
     """``/v1/completions`` with the locally rendered prompt ids as the prompt: no server-side template."""
+    path = "/v1/completions"
 
-    def __init__(self, post: Callable[[str, dict], dict], model: str):
-        self.post, self.model = post, model
-
-    def complete(self, request, sampling, seed):
-        payload = dict(model=self.model, prompt=list(request.prompt_ids), max_tokens=sampling.max_new_tokens,
-                       temperature=sampling.temperature, top_p=sampling.top_p, seed=seed, n=1,
-                       skip_special_tokens=False, return_token_ids=True)
-        return _sampled_ids(self.post("/v1/completions", payload), expected_prompt_ids=request.prompt_ids)
+    def payload(self, request, sampling, seed):
+        return dict(model=self.model, prompt=list(request.prompt_ids), max_tokens=sampling.max_new_tokens,
+                    temperature=sampling.temperature, top_p=sampling.top_p, seed=seed, n=1,
+                    skip_special_tokens=False, return_token_ids=True)
 
 
-class ChatSampler:
+class ChatSampler(_ServerSampler):
     """``/v1/chat/completions``; the server's own rendering must equal the local one, id for id."""
+    path, require_echo = "/v1/chat/completions", True
 
-    def __init__(self, post: Callable[[str, dict], dict], model: str):
-        self.post, self.model = post, model
-
-    def complete(self, request, sampling, seed):
+    def payload(self, request, sampling, seed):
         payload = dict(model=self.model, messages=list(request.messages), max_tokens=sampling.max_new_tokens,
                        temperature=sampling.temperature, top_p=sampling.top_p, seed=seed, n=1,
                        skip_special_tokens=False, return_token_ids=True,
                        chat_template_kwargs=dict(request.template_kwargs))
         if request.tools:
             payload["tools"] = list(request.tools)
-        response = self.post("/v1/chat/completions", payload)
-        if response.get("prompt_token_ids") is None and (response.get("choices") or [{}])[0].get("prompt_token_ids") is None:
-            _fail("chat answer does not echo prompt_token_ids; template equality cannot be shown")
-        return _sampled_ids(response, expected_prompt_ids=request.prompt_ids)
+        return payload
 
 
-def tokenizer_sha256(directory) -> str:
-    """One digest over the tokenizer files a model directory holds, named and in fixed order."""
+def checkpoint_identity(directory) -> dict:
+    """The unquantized checkpoint by content: ``config.json``, the safetensors index and every weight shard,
+    keyed as PACT's ``source_files`` pin keys them."""
     root = Path(directory)
-    files = {name: bytes_sha256hex((root / name).read_bytes()) for name in TOKENIZER_FILES if (root / name).is_file()}
-    if not files:
-        _fail(f"no tokenizer files under {root}")
-    return codec.sha256(files)
+    names = ["config.json", *([INDEX] if (root / INDEX).is_file() else []),
+             *sorted(p.name for p in root.glob("*.safetensors"))]
+    missing = [n for n in names if not (root / n).is_file()]
+    if missing or not any(n.endswith(".safetensors") for n in names):
+        _fail(f"{root} is not a safetensors checkpoint directory ({missing or 'no weight shards'})")
+    files = {name: file_sha256hex(root / name) for name in names}
+    return dict(files=files, sha256=codec.sha256(files))
 
 
 GENERATION_EXTRAS = ("top_k", "min_p", "repetition_penalty")
@@ -133,7 +173,8 @@ class HfTokenizer:
 
         self.directory = Path(directory)
         self.model_id = self.directory.name
-        self.tokenizer_sha256 = tokenizer_sha256(directory)
+        self.tokenizer_sha256 = build_tokenizer_identity(directory)["content_sha256"]
+        self.checkpoint = checkpoint_identity(directory)
         self.tokenizer = AutoTokenizer.from_pretrained(directory)
         config = self.directory / "generation_config.json"
         raw = config.read_bytes() if config.is_file() else None
@@ -162,6 +203,8 @@ class HfModel(HfTokenizer):
         initialize_model_runtime()
         super().__init__(directory)
         self.device = device
+        self.serving = dict(backend="hf", device=device, dtype=dtype, torch=torch.__version__,
+                            transformers=importlib.metadata.version("transformers"))
         self.model = AutoModelForCausalLM.from_pretrained(directory, dtype=getattr(torch, dtype)).to(device).eval()
 
     def complete(self, request, sampling, seed):

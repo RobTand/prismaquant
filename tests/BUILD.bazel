@@ -28693,6 +28693,7 @@ pq_py_library(
         "//:prismaquant/pact_campaign_probe",
         "//:prismaquant/pact_campaign_receipt",
         "//:prismaquant/tensor_digests",
+        "//:prismaquant/tokenizer_identity",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
         "@pq_pip//torch",

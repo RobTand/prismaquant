@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import json
+import math
 from pathlib import Path
 
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, is_sha256hex, text_sha256hex
@@ -46,7 +47,6 @@ class TraceConfig:
     seq_len: int = 1024
     target_tokens: int = 131072
     sampling: Sampling = Sampling()
-    ngram_n: int = NGRAM_N
 
 
 @dataclass
@@ -96,13 +96,13 @@ def generate_trace(model, sampler, split, config: TraceConfig, *, backend: str) 
     packed = token_ids_int32_sha256(ids)
     manifest = dict(
         schema=SCHEMA, split_role=split, model_id=model.model_id, tokenizer_sha256=model.tokenizer_sha256,
-        backend=backend, sampling=dict(temperature=config.sampling.temperature, top_p=config.sampling.top_p,
+        checkpoint=model.checkpoint, serving=sampler.serving, backend=backend, sampling=dict(temperature=config.sampling.temperature, top_p=config.sampling.top_p,
                                        max_new_tokens=config.sampling.max_new_tokens, seed=config.sampling.seed,
                                        generation_config=getattr(model, "generation_config", None)),
         seq_len=config.seq_len, rows=rows, target_tokens=config.target_tokens, dropped_tokens=len(stream) - kept,
         sequences=len(segments),
         prompt_pack=dict(id=f"on_policy_v{PACK_VERSION}/{split}", sha256=prompt_pack_sha256(bank),
-                         ngram_n=config.ngram_n, prompts=bank),
+                         ngram_n=NGRAM_N, prompts=bank),
         used_prompt_ids=sorted(used), domain_tokens=counts, text_sha256=text_sha256hex("\n\n".join(texts)),
         packed_ids_sha256=packed, row_sha256=_row_shas(ids))
     calibration = dict(text_sha256=manifest["text_sha256"], fit_tokens=ids.numel(), fit_ids_sha256=packed)
@@ -110,27 +110,61 @@ def generate_trace(model, sampler, split, config: TraceConfig, *, backend: str) 
 
 
 def bind_ids(manifest, ids):
-    """Refuse token ids that are not the ones the manifest was written for."""
+    """Refuse token ids that are not the ones the manifest was written for: integer dtype and token range
+    first, then shape, every row digest and the packed digest."""
+    import torch
+
+    from .tensor_digests import token_ids_int32_sha256
+
+    ids = ids.cpu()
+    if ids.ndim != 2 or ids.dtype not in (torch.int32, torch.int64):
+        raise TraceDisjointnessError("dtype", f"token ids must be a 2-D int32/int64 tensor, not {ids.dtype} {list(ids.shape)}")
     if list(ids.shape) != [manifest["rows"], manifest["seq_len"]]:
         raise TraceDisjointnessError("shape", f"ids {list(ids.shape)} differ from manifest "
                                               f"[{manifest['rows']}, {manifest['seq_len']}]")
-    shas = _row_shas(ids.cpu())
-    if shas != manifest["row_sha256"]:
+    if ids.numel() and (int(ids.min()) < 0 or int(ids.max()) >= 2 ** 31):
+        raise TraceDisjointnessError("token_range", "token ids outside the nonnegative int32 domain")
+    if _row_shas(ids) != manifest["row_sha256"]:
         raise TraceDisjointnessError("row_sha256", "token rows differ from the manifest's rows")
+    if token_ids_int32_sha256(ids) != manifest["packed_ids_sha256"]:
+        raise TraceDisjointnessError("packed_ids_sha256", "differs from the digest of the token ids")
 
 
 def _manifest_fields(manifest, role, split):
+    """One manifest checked against what its split must be: the versioned bank, the pinned n-gram policy, its
+    own counts and digests, and the model, checkpoint and serving identities it records."""
     if manifest.get("split_role") != split:
         raise TraceDisjointnessError(f"{role}.split_role", f"{manifest.get('split_role')!r} is not {split!r}")
-    need = ("schema", "split_role", "model_id", "tokenizer_sha256", "prompt_pack", "row_sha256", "packed_ids_sha256")
+    need = ("schema", "model_id", "tokenizer_sha256", "checkpoint", "serving", "prompt_pack", "used_prompt_ids",
+            "rows", "seq_len", "row_sha256", "packed_ids_sha256")
     missing = [k for k in need if k not in manifest]
     if missing or manifest["schema"] != SCHEMA:
         raise TraceDisjointnessError(f"{role}.schema", f"missing {missing} or schema is not {SCHEMA}")
-    pack = manifest["prompt_pack"]
-    if not isinstance(pack, dict) or not isinstance(pack.get("prompts"), list) or not is_sha256hex(pack.get("sha256")):
-        raise TraceDisjointnessError(f"{role}.prompt_pack", "needs prompts and a sha256")
-    if prompt_pack_sha256(pack["prompts"]) != pack["sha256"]:
-        raise TraceDisjointnessError(f"{role}.prompt_pack.sha256", "differs from the prompts it names")
+    rows, shas = manifest["rows"], manifest["row_sha256"]
+    if (type(rows) is not int or rows < 1 or type(manifest["seq_len"]) is not int or manifest["seq_len"] < 1
+            or not isinstance(shas, list) or len(shas) != rows or not all(map(is_sha256hex, shas))
+            or not is_sha256hex(manifest["packed_ids_sha256"]) or not is_sha256hex(manifest["tokenizer_sha256"])):
+        raise TraceDisjointnessError(f"{role}.rows", "rows, seq_len and digests are malformed")
+    checkpoint = manifest["checkpoint"]
+    if (not isinstance(checkpoint, dict) or not isinstance(checkpoint.get("files"), dict)
+            or "config.json" not in checkpoint["files"] or checkpoint.get("sha256") != codec.sha256(checkpoint["files"])):
+        raise TraceDisjointnessError(f"{role}.checkpoint", "needs config.json and a files digest it matches")
+    if not isinstance(manifest["serving"], dict) or not manifest["serving"]:
+        raise TraceDisjointnessError(f"{role}.serving", "needs the serving provenance")
+    pack, bank = manifest["prompt_pack"], prompt_bank(split)
+    if not isinstance(pack, dict):
+        raise TraceDisjointnessError(f"{role}.prompt_pack", "must be an object")
+    if pack.get("id") != f"on_policy_v{PACK_VERSION}/{split}":
+        raise TraceDisjointnessError(f"{role}.prompt_pack.id", f"{pack.get('id')!r} is not this split's versioned bank")
+    if pack.get("prompts") != bank or not bank:
+        raise TraceDisjointnessError(f"{role}.prompt_pack.prompts", "differs from the split's versioned prompt bank")
+    if pack.get("sha256") != prompt_pack_sha256(bank):
+        raise TraceDisjointnessError(f"{role}.prompt_pack.sha256", "differs from the bank it names")
+    if pack.get("ngram_n") != NGRAM_N:
+        raise TraceDisjointnessError(f"{role}.prompt_pack.ngram_n", f"{pack.get('ngram_n')!r} is not the pinned {NGRAM_N}")
+    used = manifest["used_prompt_ids"]
+    if not isinstance(used, list) or not used or not set(used) <= {p["prompt_id"] for p in bank}:
+        raise TraceDisjointnessError(f"{role}.used_prompt_ids", "must be a nonempty subset of the split's bank")
     return pack
 
 
@@ -139,20 +173,19 @@ def verify_disjoint(calibration, held_out, *, calibration_ids=None, held_out_ids
 
     Tokens are checked when supplied: the ids must be the manifest's own rows. Completion tokens are not
     n-gram checked, because the chat template, ``<think>`` and tool-call tokens repeat in every sample;
-    prompts are, at the pack's declared ``ngram_n`` words, and packed rows are compared exactly.
+    prompts are, at the pinned ``NGRAM_N`` words, and packed rows are compared exactly. Each manifest must also equal
+    its split's versioned prompt bank, so a manifest cannot weaken the comparison it is checked by.
     """
     packs = {}
     for role, manifest, split in (("calibration", calibration, "calibration"), ("held_out", held_out, "held_out_eval")):
         packs[role] = _manifest_fields(manifest, role, split)
-    for field in ("model_id", "tokenizer_sha256"):
+    for field in ("model_id", "tokenizer_sha256", "serving", "checkpoint"):
         if calibration[field] != held_out[field]:
             raise TraceDisjointnessError(field, f"{calibration[field]!r} != {held_out[field]!r}")
     cal, held = packs["calibration"], packs["held_out"]
     if cal["id"] == held["id"] or cal["sha256"] == held["sha256"]:
         raise TraceDisjointnessError("prompt_pack", "calibration and held-out use one prompt pack")
-    n = cal.get("ngram_n")
-    if type(n) is not int or n < 1 or held.get("ngram_n") != n:
-        raise TraceDisjointnessError("prompt_pack.ngram_n", "must be one positive integer on both traces")
+    n = NGRAM_N
     shared = {p["prompt_id"] for p in cal["prompts"]} & {p["prompt_id"] for p in held["prompts"]}
     if shared:
         raise TraceDisjointnessError("prompt_id", f"overlap {sorted(shared)[:3]}")
@@ -203,7 +236,7 @@ def generate_pair(model, sampler, config, out: Path, *, backend, eval_target_tok
     traces = {
         "calibration": generate_trace(model, sampler, "calibration", config, backend=backend),
         "held_out_eval": generate_trace(model, sampler, "held_out_eval",
-                                        TraceConfig(config.seq_len, eval_target_tokens, config.sampling, config.ngram_n),
+                                        TraceConfig(config.seq_len, eval_target_tokens, config.sampling),
                                         backend=backend)}
     verify_disjoint(traces["calibration"].manifest, traces["held_out_eval"].manifest,
                     calibration_ids=traces["calibration"].ids, held_out_ids=traces["held_out_eval"].ids)
@@ -212,11 +245,14 @@ def generate_pair(model, sampler, config, out: Path, *, backend, eval_target_tok
     contract = {SPAN_SPLITS[s]: pins[s].pop("spans") for s in SPLITS}
     pins["source_token_spans"] = _publish(out, "source_token_spans.json", codec.encoded(contract))
     _publish(out, "pins.json", codec.encoded(pins))
+    verify_published(out)
     return pins
 
 
 def load_trace(root: Path):
-    """``(manifest, ids)`` read back from ``write_trace`` output, each bound to its pinned bytes."""
+    """``(manifest, ids)`` read back from ``write_trace`` output, each bound to its pinned bytes, to its
+    ``calibration.json`` identity record and to the ``source_token_spans`` it carries."""
+    from safetensors import safe_open
     from safetensors.torch import load
 
     manifest = json.loads((root / "manifest.json").read_bytes())
@@ -225,37 +261,96 @@ def load_trace(root: Path):
         raise TraceDisjointnessError("ids_file_sha256", f"{root}/ids.safetensors is not the file the manifest names")
     ids = load(raw)["input_ids"]
     bind_ids(manifest, ids)
+    expected = dict(text_sha256=manifest["text_sha256"], fit_tokens=ids.numel(), fit_ids_sha256=manifest["packed_ids_sha256"])
+    if json.loads((root / "calibration.json").read_bytes()) != expected:
+        raise TraceDisjointnessError("calibration.json", "differs from the identity of the manifest's tokens")
+    with safe_open(str(root / "ids.safetensors"), framework="pt") as reader:
+        if json.loads(reader.metadata()["source_token_spans"]) != _spans(manifest):
+            raise TraceDisjointnessError("source_token_spans", "file metadata differs from the manifest's windows")
     return manifest, ids
 
 
-def dual_kl_report(text_arms, on_policy_arms):
-    """Join one set of Stage 4 arms scored on the standard text gate with the same arms scored on the on-policy gate.
+def verify_published(root: Path):
+    """Everything ``generate`` published under ``root``: each file against ``pins.json``, each split against its own
+    manifest and calibration record, the joint spans file, and the pair against the disjointness contract."""
+    pins = json.loads((root / "pins.json").read_bytes())
+    for split in SPLITS:
+        for name, pin in pins[split].items():
+            raw = (root / split / pin["path"]).read_bytes()
+            if bytes_sha256hex(raw) != pin["sha256"] or len(raw) != pin["byte_count"]:
+                raise TraceDisjointnessError(f"pins.{split}.{name}", f"{split}/{pin['path']} differs from its pin")
+    loaded = {s: load_trace(root / s) for s in SPLITS}
+    raw = (root / pins["source_token_spans"]["path"]).read_bytes()
+    contract = {SPAN_SPLITS[s]: dict(ids_sha256=loaded[s][0]["ids_file_sha256"], rows=_spans(loaded[s][0])) for s in SPLITS}
+    if bytes_sha256hex(raw) != pins["source_token_spans"]["sha256"] or json.loads(raw) != contract:
+        raise TraceDisjointnessError("source_token_spans.json", "differs from its pin or from the manifests' windows")
+    (cal, cal_ids), (held, held_ids) = (loaded[s] for s in SPLITS)
+    verify_disjoint(cal, held, calibration_ids=cal_ids, held_out_ids=held_ids)
+    return cal, held
 
-    Each argument maps arm name to its ``arm.json``. Selection keeps its one text ``gate_ids_sha256``; this
-    report shows the held-out on-policy KL beside it, so overfitting to the calibration traces is measured.
+
+def _gate_set(label, gate, *, expected_gate_sha256, expected_windows):
+    """One gate's teacher and quantized arms, each a passing served record on that gate, joined per arm name."""
+    teacher, arms = gate["teacher"], gate["arms"]
+    if not arms:
+        raise ValueError(f"dual eval {label}: no arms")
+    if (teacher.get("kind") != "teacher" or teacher.get("verdict") != "pass"
+            or teacher["metrics"]["gate_ids_sha256"] != expected_gate_sha256):
+        raise ValueError(f"dual eval {label}: teacher is not a passing teacher for gate {expected_gate_sha256}")
+    logits = teacher["metrics"]["teacher_logits_sha256"]
+    out = {}
+    for name, arm in sorted(arms.items()):
+        metrics = arm["metrics"]
+        values = metrics["kl_per_sample"]
+        if (arm.get("arm_name") != name or arm.get("kind") == "teacher" or arm.get("verdict") != "pass"
+                or not arm.get("native_dispatches", 0) > 0 or arm.get("fallback_dispatches") != 0):
+            raise ValueError(f"dual eval {label}: {name} is not a passing served arm of that name")
+        if (metrics["gate_ids_sha256"] != expected_gate_sha256 or metrics["teacher_logits_sha256"] != logits
+                or arm["teacher_logits"]["sha256"] != logits or arm["model_sha256"] != teacher["model_sha256"]):
+            raise ValueError(f"dual eval {label}: {name} was not scored on this gate against this teacher")
+        if (not isinstance(values, list) or len(values) != metrics["eval_window_count"]
+                or metrics["eval_window_count"] != teacher["metrics"]["eval_window_count"]
+                or (expected_windows is not None and len(values) != expected_windows) or not values
+                or any(type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in values)):
+            raise ValueError(f"dual eval {label}: {name} has empty, miscounted or non-finite per-window KL")
+        out[name] = arm
+    return dict(gate_ids_sha256=expected_gate_sha256, teacher_logits_sha256=logits), out
+
+
+def dual_kl_report(text, on_policy, *, pair, text_gate_ids_sha256):
+    """Join the same served arms scored on the standard text gate and on the held-out on-policy gate.
+
+    Each of ``text`` and ``on_policy`` is ``{"teacher": <teacher arm.json>, "arms": {name: <arm.json>}}``.
+    The on-policy gate must be the held-out ids file of ``pair``, a directory ``generate`` published and
+    ``verify_published`` accepts, with that trace's row count; the text gate is the one the caller names, and an arm name must denote one checkpoint (source model, assignment and
+    served-weight digests) on both. Selection keeps its one text ``gate_ids_sha256``; this report shows the
+    on-policy KL beside it, so overfitting to the calibration traces is measured.
     """
     from .kl_measurement import summarize_per_sequence_kl
 
-    if text_arms.keys() != on_policy_arms.keys() or not text_arms:
-        raise ValueError("dual eval needs the same nonempty arm names on both gates")
-    gates = {}
-    for label, arms in (("text", text_arms), ("on_policy", on_policy_arms)):
-        shas = {a["metrics"]["gate_ids_sha256"] for a in arms.values()}
-        teachers = {a["metrics"]["teacher_logits_sha256"] for a in arms.values()}
-        if len(shas) != 1 or len(teachers) != 1:
-            raise ValueError(f"dual eval {label} arms differ on gate_ids or teacher logits")
-        gates[label] = dict(gate_ids_sha256=shas.pop(), teacher_logits_sha256=teachers.pop())
-    if gates["text"]["gate_ids_sha256"] == gates["on_policy"]["gate_ids_sha256"]:
+    _, held_out_manifest = verify_published(Path(pair))
+    policy_sha = held_out_manifest["ids_file_sha256"]
+    if text_gate_ids_sha256 == policy_sha:
         raise ValueError("dual eval needs two different gates")
-    keep = ("kl_mean", "kl_p95", "kl_p99", "kl_max")
+    gates = {}
+    gates["text"], text_arms = _gate_set("text", text, expected_gate_sha256=text_gate_ids_sha256, expected_windows=None)
+    gates["on_policy"], policy_arms = _gate_set("on_policy", on_policy, expected_gate_sha256=policy_sha,
+                                                expected_windows=held_out_manifest["rows"])
+    if text_arms.keys() != policy_arms.keys():
+        raise ValueError("dual eval needs the same arm names on both gates")
+    keep = ("kl_p95", "kl_p99", "kl_max")
     arms = {}
     for name in sorted(text_arms):
+        a, b = text_arms[name], policy_arms[name]
+        if (a["kind"] != b["kind"] or a["model_sha256"] != b["model_sha256"]
+                or a["artifact"]["weight_content_sha256"] != b["artifact"]["weight_content_sha256"]
+                or a["artifact"]["assignment_sha256"] != b["artifact"]["assignment_sha256"]):
+            raise ValueError(f"dual eval: arm {name} is a different checkpoint on the two gates")
         row = {}
-        for label, source in (("text", text_arms), ("on_policy", on_policy_arms)):
-            summary = summarize_per_sequence_kl(source[name]["metrics"]["kl_per_sample"])
-            row[label] = dict(windows=len(summary["kl_per_sample"]),
-                              kl_mean=sum(summary["kl_per_sample"]) / len(summary["kl_per_sample"]),
-                              **{k: summary[k] for k in keep if k in summary})
+        for label, arm in (("text", a), ("on_policy", b)):
+            values = arm["metrics"]["kl_per_sample"]
+            summary = summarize_per_sequence_kl(values)
+            row[label] = dict(windows=len(values), kl_mean=sum(values) / len(values), **{k: summary[k] for k in keep})
         row["on_policy_minus_text_kl_mean"] = row["on_policy"]["kl_mean"] - row["text"]["kl_mean"]
         arms[name] = row
     return dict(schema=DUAL_SCHEMA, gates=gates, arms=arms)
@@ -281,6 +376,7 @@ def main(argv=None):
     gen.add_argument("--backend", choices=("hf", "completions", "chat"), default="hf")
     gen.add_argument("--base-url")
     gen.add_argument("--served-model-name")
+    gen.add_argument("--serving-image", help="name@sha256:<digest> of the serving container (server backends)")
     gen.add_argument("--device", default="cpu")
     gen.add_argument("--dtype", default="bfloat16")
     gen.add_argument("--seq-len", type=int, default=1024)
@@ -293,18 +389,25 @@ def main(argv=None):
     ver = sub.add_parser("verify", help="verify a generated pair directory is disjoint")
     ver.add_argument("directory", type=Path)
     dual = sub.add_parser("dual-report", help="join text-gate and on-policy-gate arm.json files")
+    dual.add_argument("--text-teacher", type=Path, required=True)
     dual.add_argument("--text", nargs="+", required=True, metavar="NAME=ARM_JSON")
+    dual.add_argument("--text-gate-ids-sha256", required=True)
+    dual.add_argument("--on-policy-teacher", type=Path, required=True)
     dual.add_argument("--on-policy", nargs="+", required=True, metavar="NAME=ARM_JSON")
+    dual.add_argument("--pair", type=Path, required=True, help="the directory `generate` published")
     args = parser.parse_args(argv)
     if args.command == "verify":
-        (cal, cal_ids), (held, held_ids) = (load_trace(args.directory / s) for s in SPLITS)
-        verify_disjoint(cal, held, calibration_ids=cal_ids, held_out_ids=held_ids)
+        cal, held = verify_published(args.directory)
         print(json.dumps(dict(disjoint=True, calibration=cal["packed_ids_sha256"], held_out=held["packed_ids_sha256"])))
         return 0
     if args.command == "dual-report":
-        def arms(items):
-            return {name: json.loads(Path(path).read_bytes()) for name, _, path in (i.partition("=") for i in items)}
-        print(json.dumps(dual_kl_report(arms(args.text), arms(args.on_policy)), indent=2, sort_keys=True))
+        def gate(teacher, items):
+            return dict(teacher=json.loads(teacher.read_bytes()),
+                        arms={name: json.loads(Path(path).read_bytes()) for name, _, path in (i.partition("=") for i in items)})
+        report = dual_kl_report(gate(args.text_teacher, args.text), gate(args.on_policy_teacher, args.on_policy),
+                                pair=args.pair,
+                                text_gate_ids_sha256=args.text_gate_ids_sha256)
+        print(json.dumps(report, indent=2, sort_keys=True))
         return 0
     from .on_policy_sampling import ChatSampler, CompletionsSampler, HfModel, HfTokenizer
 
@@ -313,7 +416,7 @@ def main(argv=None):
     else:  # the server owns the weights: load only the tokenizer side here
         model = HfTokenizer(args.model)
         sampler = (CompletionsSampler if args.backend == "completions" else ChatSampler)(
-            _http_post(args.base_url), args.served_model_name or model.model_id)
+            _http_post(args.base_url), args.served_model_name or model.model_id, args.serving_image)
     config = TraceConfig(args.seq_len, args.target_tokens,
                          Sampling(args.temperature, args.top_p, args.max_new_tokens, args.seed))
     pins = generate_pair(model, sampler, config, args.out, backend=args.backend,
