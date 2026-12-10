@@ -1327,7 +1327,7 @@ def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
 
 
 @pytest.mark.parametrize("change", ["none", "rank", "arm", "overlap", "coordinates", "crossed", "wire",
-                                    "span_overlap", "span_touch", "span_missing", "valid_capture", "foreign_capture", "on_policy", "swapped_trace",
+                                    "span_overlap", "span_touch", "span_missing", "valid_capture", "foreign_capture", "on_policy", "swapped_trace", "fused_trace",
                                     "singleton", "singleton_omitted", "singleton_wrong", "pricing", "stamped", "upgraded",
                                     "singleton_sidecars", "singleton_sidecars_producer", "singleton_sidecars_fit1",
                                     "singleton_sidecars_unfitted",
@@ -1604,7 +1604,9 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
                             row[side]["whole"] += 8
                 other["trials"][r] = put(f"u{r}", trial | dict(census_sha256=ref["sha256"], measurement=census["measurement"]))
         spec["arms"][second] = other
-    refusal = {"swapped_trace": "Stage 2 arm differs on gate_trace", "rank":"trial census", "arm":"trial census", "arm_image":"different arm runtime",
+    if change == "fused_trace":
+        spec["fused_evidence"] = {"gate_trace": gate}
+    refusal = {"fused_trace": "duplicate fused model evidence", "swapped_trace": "Stage 2 arm differs on trace pair", "rank":"trial census", "arm":"trial census", "arm_image":"different arm runtime",
                "overlap":"overlap", "coordinates":"coordinates",
                "wire":"rank wire", "span_overlap":"source token spans overlap", "span_missing":"missing source token spans",
                "foreign_capture":"capture.*topology",
@@ -3795,6 +3797,15 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
         assert not (gold_output / "arm.json").exists() and not (output / "selected_layer_config.json").exists()
         return
     if stamped:
+        for i, fields in enumerate(({"fit_trace_sha256": "f"*64}, {"fit_trace_sha256": "f"*64, "gate_trace_sha256": "a"*64})):
+            teacher_doc = read_pin(tmp_path, teacher)
+            forged = put(f"forged-teacher-{i}", teacher_doc | {"metrics": teacher_doc["metrics"] | fields})
+            forged_arm = put(f"forged-arm-{i}", control | {"metrics": control["metrics"] | fields})
+            with pytest.raises(ValueError, match="teacher differs from the selected traces"):
+                selection.select(spec | {"teacher": forged, "arms": [forged_arm]}, tmp_path, output)
+            with pytest.raises(ValueError, match="runtime, dispatch"):
+                selection.select(spec | {"arms": [forged_arm]}, tmp_path, output)
+    if stamped:
         for i, (field, replacement) in enumerate((("serving_source_sha256", None), ("serving_source_sha256", "0"*64),
                                                  ("tessera_commit", "0"*40), ("contract_sha256", "0"*64))):
             wrong_scope = scope | {field: replacement}
@@ -4884,7 +4895,7 @@ _STAGE1_BLOBS = {}  # Tessera blobs by (format, unit, packed, shape, weight byte
 
 
 @pytest.fixture
-def stage1_bundle(tmp_path, monkeypatch, put):
+def stage1_bundle(tmp_path, monkeypatch, put, request):
     from functools import partial
     from tessera.export import encode_linear_planes, served_recipe
     from tessera.fixture_build import fixture_build
@@ -4909,6 +4920,11 @@ def stage1_bundle(tmp_path, monkeypatch, put):
             return x + out * weights
 
     ids, forwards = torch.tensor([[0, 1, 0], [2, 4, 6]]), []
+    pair, model_plan = {}, {}
+    if getattr(request, "param", None) == "on_policy":
+        from tests.test_on_policy_traces import _stage_fixture
+        _, _, pair, model_plan = _stage_fixture(tmp_path)
+        ids = probe.read_tensors(tmp_path, pair["fit_ids"])["input_ids"].long()
     class Layer(torch.nn.Module):
         def __init__(self, index, **modules):
             super().__init__()
@@ -4928,7 +4944,7 @@ def stage1_bundle(tmp_path, monkeypatch, put):
             super().__init__()
             linear = partial(torch.nn.Linear, 32, 32, bias=False, dtype=torch.bfloat16)
             self.model = torch.nn.Module()
-            self.model.emb = torch.nn.Embedding(8, 32, dtype=torch.bfloat16)
+            self.model.emb = torch.nn.Embedding(max(8, int(ids.max()) + 1), 32, dtype=torch.bfloat16)
             self.model.layers = torch.nn.ModuleList([Layer(0, dense=linear(), experts=Experts()),
                                                      Layer(1, experts=Experts())])
             self.model.head = linear()
@@ -4959,7 +4975,7 @@ def stage1_bundle(tmp_path, monkeypatch, put):
         bounds.extend([(name, 0, 2), (name, 2, 4)])
     topo = dict(blocks=blocks, fixed_wire_manifest={fixed: menus[0]})
     topo_ref = put("topology.json", topo)
-    plan = dict(topology_sha256=topo_ref["sha256"], fixed_members={fixed: [fixed]}, stacks=stacks,
+    plan = model_plan | dict(topology_sha256=topo_ref["sha256"], fixed_members={fixed: [fixed]}, stacks=stacks,
                 expert_units=units, source_keys={n: n + ".weight" for n in (dense, fixed)})
     save_file(dict(input_ids=ids), tmp_path / "ids")
     save_file(probe.capture_routes(model, dict(enumerate(layer.experts for layer in model.model.layers)),
@@ -4970,6 +4986,7 @@ def stage1_bundle(tmp_path, monkeypatch, put):
                 routing_traces=file_pin(tmp_path / "routes"), calibration=put("calibration.json",
                     dict(fit_ids_sha256=token_ids_int32_sha256(ids), fit_tokens=ids.numel())))
     spec["gate_ids"] = spec["fit_ids"]
+    spec.update(pair)
     spec["route_capture"] = put("route_capture.json", dict(inputs=spec, routing_traces=spec["routing_traces"]))
     parts = []
     with fixture_build():
@@ -5010,7 +5027,7 @@ def stage1_bundle(tmp_path, monkeypatch, put):
                                  lambda _: None, lambda: dict(status="completed"), (0, 0), lambda: 0))
     snapshot = Mock(wraps=probe.pinned_snapshot)
     monkeypatch.setattr(probe, "streamed_teacher", teacher)
-    monkeypatch.setattr(probe, "campaign_capture_guard", lambda device: guard(2 << 20))
+    monkeypatch.setattr(probe, "campaign_capture_guard", lambda device: guard((64 if pair else 2) << 20))
     monkeypatch.setattr(probe, "pinned_snapshot", snapshot)
     return SimpleNamespace(spec=spec, parts=parts, guard=guard, teacher=teacher, snapshot=snapshot,
                            forwards=forwards, stage=probe.stage1, model=model)
@@ -5073,10 +5090,34 @@ def test_stage1_bundle_matches_single_shards(tmp_path, monkeypatch, stage1_bundl
     for shards, name in ((single, "joined-single"), (flat, "joined-bundle")):
         join_stage1(run.spec | {"shards": shards}, tmp_path, tmp_path / name)
     assert (tmp_path / "joined-single/catalog.json").read_bytes() == (tmp_path / "joined-bundle/catalog.json").read_bytes()
+    doc = read_pin(tmp_path, flat[0])
+    partial_pair = dict(doc, inputs=dict(doc["inputs"], fit_trace=run.spec["fit_ids"]))
+    with pytest.raises(ValueError, match="gate_trace"):
+        join_stage1(run.spec | {"shards": [write(tmp_path, "partial.json", codec.encoded(partial_pair))]},
+                    tmp_path, tmp_path / "partial-join")
     fixed, layer_calls = tmp_path / "fixed-only", len(run.forwards)
     run.stage(run.spec | {"shards": run.parts[-1:]}, tmp_path, fixed, device="cpu")
     assert run.teacher.call_count == 2 and len(run.forwards) == layer_calls
     assert read_pin(fixed, read_pin(fixed, file_pin(fixed / "bundle.pin.json")))["shards"][0]["sha256"] == single[-1]["sha256"]
+
+
+@pytest.mark.parametrize("stage1_bundle", ["on_policy"], indirect=True)
+def test_stage1_publishes_verified_trace_pair_in_costs_and_catalog(tmp_path, stage1_bundle):
+    from prismaquant.pact_campaign_jobs import join_stage1
+
+    run = stage1_bundle
+    binding = {key + "_sha256": file_sha256hex(tmp_path / run.spec[key]["path"]) for key in ("fit_trace", "gate_trace")}
+    bundle = tmp_path / "bundled"
+    bundle.mkdir()
+    run.stage(run.spec | {"shards": run.parts}, tmp_path, bundle, device="cpu")
+    refs = read_pin(bundle, read_pin(bundle, file_pin(bundle / "bundle.pin.json")))["shards"]
+    shards = [ref | {"path": str(bundle / ref["path"])} for ref in refs]
+    joined = tmp_path / "joined"
+    join_stage1(run.spec | {"shards": shards}, tmp_path, joined)
+    assert binding.items() <= campaign_json((joined / "catalog.json").read_bytes()).items()
+    costs = [read_pin(joined, ref) for ref in campaign_json((joined / "sensitivity.json").read_bytes())]
+    assert costs and all(binding.items() <= cost.items() for cost in costs)
+    assert any(cell["b2"] > 0 for cost in costs for menu in cost["per_unit"].values() for cell in menu.values())
 
 
 def test_stage1_reads_only_the_installed_layer(tmp_path, stage1_bundle):

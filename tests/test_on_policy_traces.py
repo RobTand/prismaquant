@@ -605,6 +605,42 @@ def test_stage0_fit_draw_verifies_traces(tmp_path):
         campaign_fit_draw(plan, dict(spec, gate_trace=spec["fit_trace"]), tmp_path)
 
 
+def test_stage0_reserved_trace_digests_and_route_gate_population(tmp_path):
+    from prismaquant.pact_campaign_io import campaign_fit_draw, captured_trace, read_pin, read_tensors, verify_route_populations, write
+
+    out, pins, spec, plan = _stage_fixture(tmp_path)
+    binding = {k + "_sha256": spec[k]["sha256"] for k in ("fit_trace", "gate_trace")}
+    with pytest.raises(TraceDisjointnessError, match="manifest path and SHA-256"):
+        campaign_fit_draw(plan, spec | {"gate_trace": dict(spec["gate_trace"], sha256=None)}, tmp_path)
+    cal = read_pin(tmp_path, spec["calibration"])
+    sealed = dict(spec, calibration=write(tmp_path, "sealed.json", codec.encoded(cal | binding)))
+    assert binding.items() <= campaign_fit_draw(plan, sealed, tmp_path)[1].items()
+    plain = {k: v for k, v in sealed.items() if k not in ("fit_trace", "gate_trace")}
+    with pytest.raises(TraceDisjointnessError, match="trace digests"):
+        campaign_fit_draw(plan, plain, tmp_path)
+    splits = {k: read_tensors(tmp_path, spec[k + "_ids"])["input_ids"] for k in ("fit", "gate")}
+    assert verify_route_populations(spec, tmp_path, plan, splits)["route_gate_population"] == "on_policy"
+    text = _text_gate_spec(out, pins, spec)
+    splits["gate"] = read_tensors(tmp_path, text["gate_ids"])["input_ids"]
+    with pytest.raises(TraceDisjointnessError, match="gate_ids"):
+        verify_route_populations(text, tmp_path, plan, splits)
+    text = dict(text, route_gate_population="standard_text")
+    assert verify_route_populations(text, tmp_path, plan, splits)["route_gate_population"] == "standard_text"
+    image = "fixture@sha256:" + "a" * 64
+    inputs = dict(text, topology=spec["fit_ids"], plan_inputs=spec["calibration"], image=image)
+    trace = write(tmp_path, "routes.data", b"routes")
+    joined = dict(inputs, routing_traces=trace, capture_image=image,
+                  route_capture=write(tmp_path, "routes.json", codec.encoded(dict(inputs=inputs, routing_traces=trace))))
+    assert captured_trace(plan, joined, tmp_path) == trace
+    for remove in (("route_gate_population",), ("fit_trace", "gate_trace")):
+        with pytest.raises(ValueError, match="different on-policy"):
+            captured_trace(plan, {k: v for k, v in joined.items() if k not in remove}, tmp_path)
+    unmarked = {k: v for k, v in inputs.items() if k != "route_gate_population"}
+    old = write(tmp_path, "unmarked.json", codec.encoded(dict(inputs=unmarked, routing_traces=trace)))
+    with pytest.raises(ValueError, match="unmarked route capture"):
+        captured_trace(plan, joined | {"route_capture": old, "route_gate_population": "on_policy"}, tmp_path)
+
+
 def test_stage1_fit_draw_verifies_traces(tmp_path):
     from prismaquant.pact_campaign_probe import stage1_fit_draw
 
@@ -645,7 +681,7 @@ def test_stage4_refuses_a_tokenizer_mutated_in_both_manifests(tmp_path):
     assert raised.value.field == "tokenizer_sha256"
 
 
-def _gold_call(tmp_path, spec, plan, evidence_fit):
+def _gold_call(tmp_path, spec, plan, evidence_fit, *, receipt_traces=True):
     """``served_arm`` against a Stage 2 receipt whose ``fit_ids`` evidence is ``evidence_fit`` (a split directory, or
     ``None`` for a receipt without it)."""
     from prismaquant.pact_campaign_gold import served_arm
@@ -655,6 +691,8 @@ def _gold_call(tmp_path, spec, plan, evidence_fit):
     sources = {"gate_ids": tmp_path / "pair" / "held_out_eval" / "ids.safetensors"}
     if evidence_fit:
         sources["fit_ids"] = tmp_path / "pair" / evidence_fit / "ids.safetensors"
+    if receipt_traces:
+        sources.update({k: tmp_path / spec[k]["path"] for k in ("fit_trace", "gate_trace")})
     pins = {}
     for key, source in sources.items():
         raw = source.read_bytes()
@@ -677,6 +715,8 @@ def _gold_call(tmp_path, spec, plan, evidence_fit):
 
 def test_stage4_gold_binds_both_manifests_to_the_stage2_receipt(tmp_path):
     out, pins, spec, plan = _stage_fixture(tmp_path)
+    with pytest.raises(ValueError, match="differs from Stage 2 evidence"):
+        _gold_call(tmp_path, spec, plan, evidence_fit="calibration", receipt_traces=False)
     # The receipt's fit population is the gate itself, while the spec names the genuine calibration manifest.
     with pytest.raises(TraceDisjointnessError) as raised:
         _gold_call(tmp_path, spec, plan, evidence_fit="held_out_eval")

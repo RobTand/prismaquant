@@ -13,7 +13,7 @@ from .io_engine import DigestVerifyPool
 from .rust_engines import fleet_root
 from .pact_campaign_plan import candidate_format, output_head_tensor, producer_blocks
 from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, X86_PLACEMENT, lane_bound, placement_feasible, placement_layout, require_plan_serving_image, wire_roles
-from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, trace_pins, write
+from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, recorded_trace_digests, trace_digests, trace_pins, write
 
 
 def execution_order(spec, base, roster):
@@ -554,6 +554,7 @@ def join_stage1(spec, base, output):
              for b in blocks for unit in b["members"]}
     seen = set()
     draw = None
+    requested = trace_digests(spec)
     with DigestVerifyPool() as verifier:
         for ref in spec["shards"]:
             shard = read_pin(base, ref)
@@ -561,6 +562,8 @@ def join_stage1(spec, base, output):
             inputs = shard["inputs"]
             require(inputs["topology"]["sha256"] == spec["topology"]["sha256"], "different Stage 1 topology")
             require(inputs["plan_inputs"]["sha256"] == spec["plan_inputs"]["sha256"], "different Stage 1 plan")
+            binding = trace_digests(inputs)
+            require(not requested or binding == requested, "Stage 1 trace pair differs from join spec")
             identity = [inputs.get(k) for k in ("plan_inputs", "calibration", "fit_ids", "route_capture", "routing_traces",
                                                 "fit_trace", "gate_trace", "hout_diags", "moe_hessian_eps", "hessian_reference", "input_scales", "source_files", "k_probes", "seed_base", "image", "environment")]
             require(draw in (None, identity), "shards used different calibration or source")
@@ -584,10 +587,11 @@ def join_stage1(spec, base, output):
                 cost = read_pin(root, shard["sensitivity"])
                 require(cost["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"] and roster == cost["per_unit"].keys(),
                         "wrong B2 sensitivity plan or roster")
+                require(recorded_trace_digests(cost) == binding, "B2 sensitivity trace pair differs from shard")
                 sensitivity.append(dict(shard["sensitivity"], path=str(pin(root, shard["sensitivity"]).path)))
 
     require(seen == units.keys() and all(all(n in catalog[f] for f in fmts) for n, fmts in units.items()),
             "incomplete Stage 1 measurements")
     write(output, "catalog.json", codec.encoded(dict(catalog=catalog, source_files=inputs["source_files"], hessian_reference=inputs["hessian_reference"], plan_inputs=inputs["plan_inputs"], input_scales=inputs.get("input_scales"),
-        **({"hout_diags": inputs["hout_diags"]} if "hout_diags" in inputs else {}))))
+        **binding, **({"hout_diags": inputs["hout_diags"]} if "hout_diags" in inputs else {}))))
     write(output, "sensitivity.json", codec.encoded(sensitivity))

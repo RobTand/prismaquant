@@ -8,7 +8,7 @@ from unittest.mock import patch
 from .digests import DIRECT_ASCII_STRICT as codec
 from .layer_major import LayerMajor, call_batch
 from .pact_campaign_wire import STAGE1_TILE_ELEMENTS
-from .pact_campaign_io import shard_suffix, captured_trace, read_tensors, measured_environment, pin, pinned_snapshot, read_pin, require, require_trace_pair, write
+from .pact_campaign_io import shard_suffix, captured_trace, read_tensors, measured_environment, pin, pinned_snapshot, read_pin, require, require_trace_pair, trace_digests, write
 
 
 def block_projections(plan, block, members, modules, profile):
@@ -793,7 +793,7 @@ def _stage1(spec, base, output, device, lifetime):
             cost = dict(served_quantizer=quantizers[name], plan_inputs_sha256=spec["plan_inputs"]["sha256"],
                 per_unit=cells, sequences_with_gradient={member: seen[member] for member in members},
                 total_seqs=len(fit), seq_len=fit.shape[1], k_probes=spec["k_probes"], seed_base=spec["seed_base"],
-                fit_ids_sha256=spec["fit_ids"]["sha256"],
+                fit_ids_sha256=spec["fit_ids"]["sha256"], **trace_digests(spec),
                 weights_sha256=next(iter(source_files.values())) if len(source_files) == 1 else codec.sha256(source_files),
                 routing_traces_sha256=trace_ref["sha256"] if trace_ref else None, token_scope="all", temperature=1.0,
                 probe_distribution="rademacher", components=["W", "A", "WA"],
