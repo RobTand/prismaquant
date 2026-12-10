@@ -304,7 +304,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     receipt_pin = spec["receipt"]
     stage2 = read_pin(base, receipt_pin)
     receipt_dir = pin(base, receipt_pin).path.parent
-    from .pact_campaign_io import trace_pins
+    from .pact_campaign_io import trace_digests, trace_pins
     for key, record in trace_pins(stage2["evidence"]).items():
         require(record["sha256"] == spec.get(key, {}).get("sha256"), f"Stage 4 differs from Stage 2 on {key}")
     if trace_pins(spec):
@@ -427,7 +427,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
             model=model, model_dtype=model_dtype)))
     else:
         teacher_ref = spec["teacher_logits"]
-    metrics = dict(eval_window_count=len(ids), teacher_logits_sha256=teacher_ref["sha256"], gate_ids_sha256=gate,
+    metrics = dict(**trace_digests(spec), eval_window_count=len(ids), teacher_logits_sha256=teacher_ref["sha256"], gate_ids_sha256=gate,
                    ppl=exp(mean(losses)), nll_per_sample=losses)
     arm = dict(arm_name=campaign_label(spec["arm"]), kind=spec["kind"],stage2_scope_digest=scope.digest(),runtime=runtime,
         teacher_logits=teacher_ref, model_sha256=scope.checkpoint_sha256, metrics=metrics,verdict="pass")

@@ -1319,7 +1319,7 @@ def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
 
 
 @pytest.mark.parametrize("change", ["none", "rank", "arm", "overlap", "coordinates", "crossed", "wire",
-                                    "span_overlap", "span_touch", "span_missing", "valid_capture", "foreign_capture",
+                                    "span_overlap", "span_touch", "span_missing", "valid_capture", "foreign_capture", "on_policy", "swapped_trace",
                                     "singleton", "singleton_omitted", "singleton_wrong", "pricing", "stamped", "upgraded",
                                     "singleton_sidecars", "singleton_sidecars_producer", "singleton_sidecars_fit1",
                                     "singleton_sidecars_unfitted",
@@ -1416,6 +1416,11 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
     plan_doc["runtime_modules"] = {name: profile.to_vllm_internal_name(name) for name in order}
     if sampled_head:
         plan_doc["runtime_modules"][right] = "language_model.lm_head"
+    on_policy = change in ("on_policy", "swapped_trace")
+    if on_policy:
+        from tests.test_on_policy_traces import _stage_fixture
+        _, _, pair, trace_plan = _stage_fixture(tmp_path)
+        plan_doc.update(trace_plan)
     plan = put("plan.json", plan_doc)
     def tokens(name, rows):
         metadata = {}
@@ -1429,6 +1434,8 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
     fit = tokens("fit", [[17]*width, [18]*width])
     gate = tokens("gate", [[18], [17]] if change == "overlap" else [[23]*width, [24]*width])
     source_files = put("files", {"model.safetensors":"1"*64})
+    if on_policy:
+        fit, gate, source_files = (pair[key] for key in ("fit_ids", "gate_ids", "source_files"))
     modules = {n: dict(family=route, activation_contract=activation, container_bytes=81+2*i, roles=[dict(
         tensor=source_keys[members[n][0]], rows=1024, cols=1024, q256=rung, cached_blob_sha256="a"*64)])
         for i,n in enumerate(order)}
@@ -1478,6 +1485,11 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
     inputs = dict(source_files_sha256=source_files["sha256"], split="fit", ids_sha256=fit["sha256"],routing_sha256=None,
         plan_inputs_sha256=plan["sha256"],phases={"decode":dict(windows=list(range(batch)),context_length=width)},reps=8)
     route_spec = {}
+    if on_policy:
+        route_spec.update({key: pair[key] for key in ("fit_trace", "gate_trace")})
+        inputs.update({key + "_sha256": ref["sha256"] for key, ref in route_spec.items()})
+        if change == "swapped_trace":
+            inputs["gate_trace_sha256"] = inputs["fit_trace_sha256"]
     if routed:
         capture_image = "capture@sha256:"+"a"*64
         capture_inputs = dict(plan_inputs=plan, topology=topo, source_files=source_files, fit_ids=fit, gate_ids=gate, image=capture_image)
@@ -1584,7 +1596,7 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
                             row[side]["whole"] += 8
                 other["trials"][r] = put(f"u{r}", trial | dict(census_sha256=ref["sha256"], measurement=census["measurement"]))
         spec["arms"][second] = other
-    refusal = {"rank":"trial census", "arm":"trial census", "arm_image":"different arm runtime",
+    refusal = {"swapped_trace": "Stage 2 arm differs on gate_trace", "rank":"trial census", "arm":"trial census", "arm_image":"different arm runtime",
                "overlap":"overlap", "coordinates":"coordinates",
                "wire":"rank wire", "span_overlap":"source token spans overlap", "span_missing":"missing source token spans",
                "foreign_capture":"capture.*topology",
@@ -1601,6 +1613,10 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
         assert not (out/"receipt.pin.json").exists()
         return
     receipt = campaign_json((out/"commingling_penalties.json").read_bytes())
+    if on_policy:
+        for key in ("fit_trace", "gate_trace", "fit_ids", "gate_ids"):
+            copied = receipt["evidence"][key]
+            assert file_sha256hex(out / copied["path"]) == pair[key]["sha256"] == copied["sha256"]
     if change == "crossed":
         times = read_pin(out, receipt["evidence"]["synchronous_isolated"])
         assert times["uniform"]["decode"]["qkv"] == 9

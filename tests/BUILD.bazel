@@ -7602,6 +7602,7 @@ pq_py_library(
         ":full_model_b2",
         ":pact_v2_fixtures",
         ":priced_model_screen",
+        ":test_on_policy_traces_lib",
         "@pq_pip//numpy",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
