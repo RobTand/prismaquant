@@ -1,5 +1,10 @@
 """Campaign tier topology (PQ #6197): UMA rule, bandwidth order, HCA-local NUMA placement, bounded read-ahead."""
+import ctypes
+import gc
+import sys
 import threading
+import weakref
+from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -13,6 +18,7 @@ from prismaquant.staged_tier_policy import parse_allowed_tiers, staged_tier_poli
 
 GB = 10**9
 WAIT = 60  # a failure bound, never an oracle
+SHORT = 10  # the same, where the pre-fix code blocks on purpose
 
 
 # ---- unified memory versus a discrete device ---------------------------------------------------------------
@@ -35,6 +41,16 @@ def test_a_unified_device_asks_the_guard_for_no_host_tier(tmp_path):
     assert [t.name for t in tiers] == ["device", str(tmp_path)]
     assert not tiers[0].admits(4096)
     assert calls == [0]  # only the device tier was asked, and with 0 host bytes charged
+
+
+@pytest.mark.parametrize("props, unified", [
+    (dict(is_integrated=True), True), (dict(is_integrated=False), False), (dict(is_integrated=0), False),
+    (dict(is_integrated=None), True), (dict(), True),  # topology the driver does not state is one shared pool
+])
+def test_only_an_explicit_discrete_report_enables_host_spill(monkeypatch, props, unified):
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: SimpleNamespace(total_memory=8 << 30, **props))
+    cap = capability("cuda")
+    assert cap == Capability("cuda", unified, 8 << 30) and cap.allow_host_ram_spill is (not unified)
 
 
 def test_a_unified_non_cuda_device_sizes_itself_from_physical_pages_not_proc(monkeypatch):
@@ -75,6 +91,21 @@ def test_an_absent_rdma_tier_degrades_to_the_next_tier(tmp_path, capsys):
     assert f"plane skips tier {gone}" in placed and f"a plane: 64 bytes on tier {nvme}" in placed
 
 
+def test_a_declared_hca_that_is_absent_skips_the_rdma_tier_and_keeps_ssd(tmp_path, capsys):
+    nvme = tmp_path / "nvme"
+    nvme.mkdir()
+    root = tmp_path / "sys"  # a host with no HCA at all
+    tiers = scratch_tiers(Capability("cuda", True, 0),
+                          [dict(path=str(tmp_path / "ram"), bytes_per_second=11 * GB, rdma=True, max_bytes=GB, hca="mlx5_9"),
+                           dict(path=str(nvme), bytes_per_second=GB)], fits=lambda **_: False,
+                          binder=lambda tier: store.hca_binder(tier.get("hca"), sys_root=root))
+    assert [t.name for t in tiers] == ["device", str(nvme)]
+    out = capsys.readouterr().out
+    assert "skips rdma tier" in out and "mlx5_9" in out
+    with pytest.raises(store.HcaUnavailable, match="mlx5_9"):
+        store.hca_binder("mlx5_9", sys_root=root)  # the identity check itself stays
+
+
 # ---- sysfs: HCA to NUMA distance -------------------------------------------------------------------------
 
 def sysfs(tmp_path, matrix, packages, hcas):
@@ -109,6 +140,69 @@ def test_snc_hcas_and_distances_are_read_from_sysfs(tmp_path):
     assert store.bind_groups(2, distances, sockets) == ((2,), (3,), (0, 1))
 
 
+def test_a_sibling_missing_its_own_distance_row_stays_in_the_hca_row(tmp_path):
+    root = sysfs(tmp_path, DL380, [0, 0, 1, 1], {"h": 2})
+    (root / "devices/system/node/node3/distance").unlink()
+    groups = store.bind_groups(2, store.numa_distances(root), store.node_sockets(root))
+    assert groups == ((2,), (3,), (0, 1))  # the HCA's own row names node 3, so it is not remote
+
+
+def test_a_node_of_unknown_socket_closes_the_remote_group(tmp_path):
+    root = sysfs(tmp_path, DL380, [0, 0, 1, 1], {"h": 2})
+    (root / "devices/system/node/node3/cpulist").unlink()  # node 3 might be the sibling; no remote node is then proven
+    groups = store.bind_groups(2, store.numa_distances(root), store.node_sockets(root))
+    assert groups == ((2,),)
+
+
+def test_a_sibling_whose_package_id_is_minus_one_is_an_unknown_socket(tmp_path):
+    # Linux reports physical_package_id -1 for a CPU it cannot place: that is unknown, not a socket of its own.
+    valid = sysfs(tmp_path / "ok", DL380, [0, 0, 1, 1], {"h": 2})
+    assert store.bind_groups(2, store.numa_distances(valid), store.node_sockets(valid)) == ((2,), (3,), (0, 1))
+    root = sysfs(tmp_path / "bad", DL380, [0, 0, 1, -1], {"h": 2})
+    assert 3 not in store.node_sockets(root)
+    assert store.bind_groups(2, store.numa_distances(root), store.node_sockets(root)) == ((2,),)  # no remote group
+    # Room on the own node is short: with node 3 unknown the buffer never spills to sockets 0 and 1.
+    for r in (valid, root):
+        (r / "devices/system/node/node2/meminfo").write_text("Node 2 MemTotal: 100 kB\nNode 2 MemFree: 1 kB\n")
+    bound = []
+    store.hca_binder(sys_root=valid, bind=lambda a, n, nodes: bound.append(nodes))(4096, 4096)
+    store.hca_binder(sys_root=root, bind=lambda a, n, nodes: bound.append(nodes))(4096, 4096)
+    assert bound == [(2, 3)]  # the control binds the socket; the -1 host binds nothing and spills to no other socket
+
+
+def test_a_host_that_states_only_the_hca_nodes_distance_row_still_binds(tmp_path):
+    root = sysfs(tmp_path, DL380, [0, 0, 1, 1], {"h": 2})
+    for node in (0, 1, 3):
+        (root / f"devices/system/node/node{node}/distance").unlink()
+    assert list(store.numa_distances(root)) == [2]  # one row, naming four nodes: not a one-node host
+    bound = []
+    binder = store.hca_binder(sys_root=root, bind=lambda a, n, nodes: bound.append(nodes))
+    assert binder is not None
+    binder(4096, 4096)
+    assert bound == [(2,)]
+
+
+def test_unknown_free_memory_is_not_zero_and_never_proves_an_overflow(tmp_path):
+    root = sysfs(tmp_path, DL380, [0, 0, 1, 1], {"h": 2})
+    groups = store.bind_groups(2, store.numa_distances(root), store.node_sockets(root))
+    known = {0: 900, 1: 900, 2: 100}  # node 3 reports no MemFree
+    assert store.placement_nodes(groups, 50, known) == (2,)
+    assert store.placement_nodes(groups, 150, known) is None  # node 3 may hold it: do not go remote, keep the default
+    assert store.placement_nodes(groups, 150, known | {3: 100}) == (2, 3)
+    assert store.placement_nodes(groups, 250, known | {3: 100}) == (2, 3, 0, 1)  # proven overflow only
+    assert store.placement_nodes(groups, 10**6, known | {3: 100}) is None  # nothing holds it: default placement
+    (root / "devices/system/node/node2/meminfo").write_text("Node 2 MemTotal: 100 kB\n")
+    assert 2 not in store.node_free_bytes(root)
+
+
+def test_a_bind_without_proven_local_room_keeps_default_placement(tmp_path, capsys):
+    root = sysfs(tmp_path, DL380, [0, 0, 1, 1], {"h": 2})
+    (root / "devices/system/node/node2/meminfo").write_text("Node 2 MemTotal: 100 kB\n")
+    called = []
+    store.hca_binder(sys_root=root, bind=lambda *a: called.append(a))(4096, 4096)
+    assert called == [] and "default placement stands" in capsys.readouterr().out
+
+
 def test_placement_stays_on_the_hca_socket_until_it_overflows(tmp_path):
     root = sysfs(tmp_path, DL380, [0, 0, 1, 1], {"h": 2})
     groups = store.bind_groups(2, store.numa_distances(root), store.node_sockets(root))
@@ -116,13 +210,13 @@ def test_placement_stays_on_the_hca_socket_until_it_overflows(tmp_path):
     assert store.placement_nodes(groups, 50, free(900, 900, 100, 100)) == (2,)
     assert store.placement_nodes(groups, 150, free(900, 900, 100, 100)) == (2, 3)  # sibling, never a socket hop
     assert store.placement_nodes(groups, 250, free(900, 900, 100, 100)) == (2, 3, 0, 1)  # hard overflow only
-    assert store.placement_nodes((), 1, {}) == ()
+    assert store.placement_nodes((), 1, {}) is None
     assert store.node_free_bytes(root) == {n: 80 * 1024 for n in range(4)}
 
 
 def test_without_socket_data_only_the_hca_node_is_local(tmp_path):
     distances = {0: {0: 10, 1: 21}, 1: {0: 21, 1: 10}}
-    assert store.bind_groups(0, distances, {}) == ((0,), (1,))
+    assert store.bind_groups(0, distances, {}) == ((0,),)  # no sibling is guessed and no remote node is proven
 
 
 @pytest.mark.parametrize("node", [None, 7])
@@ -142,7 +236,7 @@ def test_dual_hca_binds_each_declared_hca_to_its_own_socket(tmp_path):
     hcas = store.discover_hcas(root)
     assert store.resolve_hca(hcas) is None  # two HCAs and none declared: never a guess
     assert store.resolve_hca(hcas, "rocep55s0").numa_node == 0
-    with pytest.raises(ValueError, match="not on this host"):
+    with pytest.raises(store.HcaUnavailable, match="not on this host"):
         store.resolve_hca(hcas, "mlx5_9")
     bound = []
     for name in ("rocep134s0", "rocep55s0"):
@@ -160,7 +254,8 @@ def test_a_refused_bind_keeps_default_placement(tmp_path, capsys):
 
 # ---- mbind and get_mempolicy -----------------------------------------------------------------------------
 
-def test_mbind_sends_a_bind_policy_with_the_node_mask_and_moves_pages():
+def test_mbind_sends_a_bind_policy_with_the_node_mask_and_moves_pages(monkeypatch):
+    monkeypatch.setattr(store.sys, "platform", "linux")
     seen = []
     def syscall(number, *args):
         seen.append((number, args))
@@ -177,7 +272,30 @@ def test_mbind_sends_a_bind_policy_with_the_node_mask_and_moves_pages():
         store.mbind(0, 1, (0,), syscall=lambda *_: -1, machine="x86_64")
 
 
-def test_page_node_reads_the_node_of_a_touched_page():
+@pytest.mark.parametrize("nodes", [(0,), (63,), (64,), (127,), (0, 63), (5, 64, 127)])
+def test_the_node_mask_survives_the_kernels_maxnode_decrement(nodes, monkeypatch):
+    monkeypatch.setattr(store.sys, "platform", "linux")
+    seen = []
+    store.mbind(4096, 1, nodes, syscall=lambda *args: seen.append(args) or 0, machine="x86_64")
+    _, _, _, _, mask, maxnode, _ = seen[0]  # the syscall number, then its six arguments
+    usable = maxnode.value - 1  # mm/mempolicy.c get_nodes: maxnode-- before it reads the mask
+    bits = 8 * ctypes.sizeof(ctypes.c_ulong)
+    assert usable == len(mask) * bits
+    for node in nodes:
+        assert node < usable and mask[node // bits] >> (node % bits) & 1
+    assert sum(bin(word).count("1") for word in mask) == len(nodes)
+
+
+def test_a_linux_syscall_number_is_never_sent_from_another_platform(monkeypatch):
+    monkeypatch.setattr(store.sys, "platform", "darwin")
+    sent = []
+    assert store.mbind(0, 1, (0,), syscall=lambda *a: sent.append(a) or 0, machine="x86_64") is False
+    assert store.page_node(4096, syscall=lambda *a: sent.append(a) or 0, machine="x86_64") is None
+    assert sent == []
+
+
+def test_page_node_reads_the_node_of_a_touched_page(monkeypatch):
+    monkeypatch.setattr(store.sys, "platform", "linux")
     def syscall(number, node, mask, maxnode, address, flags):
         assert number == 239 and flags == store.MPOL_F_NODE | store.MPOL_F_ADDR and address.value == 4096
         node._obj.value = 3
@@ -186,25 +304,60 @@ def test_page_node_reads_the_node_of_a_touched_page():
     assert store.page_node(4096, machine="riscv64") is None
 
 
-def test_a_plane_read_fills_a_buffer_the_rdma_tier_bound(tmp_path, monkeypatch):
-    from contextlib import ExitStack
+def rdma_plane(tmp_path, monkeypatch, bound, shape=(256,)):
     from prismaquant import perturbed_x_cache
     ram = tmp_path / "ram"
     ram.mkdir()
     mounts = perturbed_x_cache._mountinfo()
     monkeypatch.setattr(perturbed_x_cache, "_mountinfo", lambda: mounts + (
         f"9999 1 0:99 / {ram} rw,relatime - nfs4 host:/ram rw,vers=4.2,proto=rdma,nconnect=16\n"))
-    bound = []
     tiers = scratch_tiers(Capability("cuda", True, 0),
                           [dict(path=str(ram), bytes_per_second=11 * GB, rdma=True, max_bytes=1 << 20, hca="h")],
-                          fits=lambda **_: False, binder=lambda tier: (lambda a, n: bound.append((tier["hca"], a, n))))
+                          fits=lambda **_: False, binder=lambda tier: (lambda a, n: bound.append((a, n))))
+    return tiers
+
+
+def test_a_plane_read_fills_whole_pages_that_only_it_owns(tmp_path, monkeypatch):
+    import mmap
+    from contextlib import ExitStack
+    bound = []
+    tiers = rdma_plane(tmp_path, monkeypatch, bound)
     with ExitStack() as scope:
-        plane = planes(tiers, scope, "cpu")("a", (256,), torch.float32, [(0, 0)])
+        plane = planes(tiers, scope, "cpu")("a", (256,), torch.float32, [(0, 0), (0, 1)])
         value = torch.arange(256, dtype=torch.float32)
         plane[0, 0] = value
+        plane[0, 1] = value + 1
+        first, second = plane[0, 0], plane[0, 1]
+    assert torch.equal(first, value) and torch.equal(second, value + 1)
+    (a, n), (b, m) = bound
+    # A 1,024 B slot owns one whole page: mbind never reaches a neighbour's heap bytes on a shared page.
+    assert a % mmap.PAGESIZE == b % mmap.PAGESIZE == 0 and n == m == mmap.PAGESIZE
+    assert (first.data_ptr(), second.data_ptr()) == (a, b) and abs(a - b) >= mmap.PAGESIZE
+
+
+def mapped(address):
+    with open("/proc/self/maps") as maps:
+        for line in maps:
+            low, high = (int(part, 16) for part in line.split()[0].split("-"))
+            if low <= address < high:
+                return True
+    return False
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="/proc/self/maps")
+def test_the_bound_pages_are_unmapped_when_the_read_tensor_is_dropped(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+    bound = []
+    tiers = rdma_plane(tmp_path, monkeypatch, bound)
+    with ExitStack() as scope:
+        plane = planes(tiers, scope, "cpu")("a", (256,), torch.float32, [(0, 0)])
+        plane[0, 0] = torch.zeros(256)
         got = plane[0, 0]
-    assert torch.equal(got, value)
-    assert bound == [("h", got.data_ptr(), 1024)]  # the tensor the read filled was bound before its first touch
+        address = got.data_ptr()
+        assert mapped(address)  # mapped while the tensor lives
+        del got
+        gc.collect()
+        assert not mapped(address)  # and gone with it
 
 
 # ---- bounded double-buffered read-ahead ------------------------------------------------------------------
@@ -243,7 +396,6 @@ def test_a_read_past_the_window_refuses_and_a_taken_read_frees_its_slot():
         io.ahead(plane, (0, 2))
     assert io.get(plane, (0, 0)).tolist() == [0]
     io.ahead(plane, (0, 2))  # the taken slot is free again
-    io.ahead(plane, (0, 2))  # a repeat replaces its own read; it takes no new slot
     io.close()
 
 
@@ -260,23 +412,87 @@ def test_a_write_over_a_slot_drops_its_read_ahead():
     assert ("w", (0, 0)) in plane.order
 
 
-def test_close_cancels_reads_that_never_started_and_joins_the_rest():
-    gate, ran = threading.Event(), []
-    def read(name):
-        ran.append(name)
+def test_a_repeated_read_of_an_unchanged_key_is_one_read():
+    submitted = []
+    with ThreadPoolExecutor(1) as pool:
+        prefetch = AsyncDoubleBufferedPrefetcher(lambda fn, *a: submitted.append(fn) or pool.submit(fn, *a), slots=1)
+        prefetch.ahead("k", lambda: [1])
+        prefetch.ahead("k", lambda: [2])
+        assert len(submitted) == 1 and prefetch.take("k") == [1]
+        assert not hasattr(prefetch, "replaced")  # nothing keeps a finished tensor until close
+
+
+def test_a_discard_joins_a_running_read_before_its_slot_is_reused():
+    started, gate, entered, order = threading.Event(), threading.Event(), threading.Event(), []
+    def read():
+        started.set()
         assert gate.wait(WAIT)
-        return name
+        order.append("read finished")
+    with ThreadPoolExecutor(2) as pool:
+        prefetch = AsyncDoubleBufferedPrefetcher(pool.submit, slots=1)
+        prefetch.ahead("k", read)
+        assert started.wait(WAIT)
+        future = prefetch.pending["k"]
+        real_cancel = future.cancel
+        future.cancel = lambda: (entered.set(), real_cancel())[1]  # discard must first try to cancel the read
+        def discard():
+            prefetch.discard("k")
+            order.append("slot free")
+        thread = threading.Thread(target=discard)
+        thread.start()
+        assert entered.wait(SHORT)
+        gate.set()
+        thread.join(WAIT)
+        assert order == ["read finished", "slot free"]  # the slot was free only after the running read ended
+        prefetch.ahead("k2", lambda: None)
+        prefetch.close()
+
+
+def test_a_discarded_read_releases_its_tensor_at_once():
+    class Blob:
+        pass
+    with ThreadPoolExecutor(1) as pool:
+        prefetch = AsyncDoubleBufferedPrefetcher(pool.submit, slots=1)
+        blob = Blob()
+        prefetch.ahead("k", lambda: blob)
+        prefetch.pending["k"].result()
+        ref = weakref.ref(blob)
+        del blob
+        prefetch.discard("k")
+        gc.collect()
+        assert ref() is None
+
+
+def test_close_cancels_queued_reads_and_never_waits_on_an_unrelated_task():
+    gate, ran, closed = threading.Event(), [], threading.Event()
+    with ThreadPoolExecutor(1) as pool:
+        blocker = pool.submit(gate.wait, WAIT)  # an unrelated task holds the shared pool's only worker
+        prefetch = AsyncDoubleBufferedPrefetcher(pool.submit, slots=2)
+        prefetch.ahead("a", lambda: ran.append("a"))  # queued behind the blocker
+        thread = threading.Thread(target=lambda: (prefetch.close(), closed.set()))
+        thread.start()
+        returned = closed.wait(SHORT)
+        gate.set()
+        thread.join(WAIT)
+        assert blocker.result(WAIT) and returned  # close() returned while the blocker still held the worker
+    assert ran == [] and prefetch.pending == {}
+
+
+def test_close_joins_a_read_that_is_running():
+    started, gate, ran = threading.Event(), threading.Event(), []
+    def read():
+        started.set()
+        assert gate.wait(WAIT)
+        ran.append("a")
     with ThreadPoolExecutor(1) as pool:
         prefetch = AsyncDoubleBufferedPrefetcher(pool.submit, slots=2)
-        prefetch.ahead("a", read, "a")
-        prefetch.ahead("b", read, "b")  # queued behind "a" on the one worker
-        closer = threading.Thread(target=prefetch.close)
-        closer.start()
+        prefetch.ahead("a", read)
+        assert started.wait(WAIT)
+        thread = threading.Thread(target=prefetch.close)
+        thread.start()
         gate.set()
-        closer.join(WAIT)
-        assert not closer.is_alive()
-    assert ran == ["a"]  # "b" was cancelled before it started, so it never read into a released buffer
-    assert prefetch.pending == {} and prefetch.replaced == []
+        thread.join(WAIT)
+        assert not thread.is_alive() and ran == ["a"]  # the buffer it fills outlives the read
 
 
 def test_a_failed_read_surfaces_on_take_and_close_still_returns():

@@ -5,24 +5,16 @@ import pytest
 
 from prismaquant import companion_ple
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
-from prismaquant.companion_ple import CompanionPleRefused, manifest, parse_mode, write_manifest
-from prismaquant.pact_checkpoint_catalog import SENSITIVITY
+from prismaquant.companion_ple import CompanionPleRefused, manifest, parse_mode, verify_published, write_into
 
 PLE = dict(shards=["ple-00002.safetensors", "ple-00001.safetensors"], resident_bytes=0, params=1_000)
-
-
-def catalog(root):
-    path = root / "catalog" / SENSITIVITY
-    path.parent.mkdir(parents=True)
-    path.write_text(json.dumps(dict(components=dict(ple=PLE))))
 
 
 def test_the_default_is_no_companion_and_writes_nothing(tmp_path):
     assert parse_mode(None) == companion_ple.DEFAULT_MODE == "none"
     assert manifest("none", PLE) is None
-    assert write_manifest(tmp_path, {}) is None
-    assert write_manifest(tmp_path, dict(companion_ple_mode="none")) is None
-    assert list(tmp_path.iterdir()) == []  # not even the catalog was read: a default export is byte-identical
+    assert write_into(tmp_path, None, PLE) == write_into(tmp_path, "none", PLE) == ()
+    assert list(tmp_path.iterdir()) == []  # a default package is byte-identical
 
 
 def test_main_keeps_zero_percent_of_the_ple_quantized():
@@ -36,8 +28,8 @@ def test_main_keeps_zero_percent_of_the_ple_quantized():
 
 
 def test_the_companion_manifest_round_trips_and_states_zero_quantization(tmp_path):
-    catalog(tmp_path)
-    path = write_manifest(tmp_path, dict(companion_ple_mode="host_pinned_bf16"))
+    assert write_into(tmp_path, "host_pinned_bf16", PLE) == (companion_ple.FILENAME,)
+    path = tmp_path / companion_ple.FILENAME
     record = json.loads(path.read_bytes())
     assert record == manifest("host_pinned_bf16", PLE)
     assert record["schema"] == "prismaquant.companion_ple.v1" and record["quantized_fraction"] == 0
@@ -45,15 +37,31 @@ def test_the_companion_manifest_round_trips_and_states_zero_quantization(tmp_pat
     assert record["shards"] == ["ple-00001.safetensors", "ple-00002.safetensors"]
     assert record["placement"] == dict(discrete_gpu=["pinned_host", "rdma_gather"], unified_memory="resident")
     assert path.read_bytes() == codec.encoded(record)
+    verify_published(tmp_path, {companion_ple.FILENAME: {}}, PLE)
+    verify_published(tmp_path, {}, PLE)  # nothing published, nothing to verify
+
+
+def test_a_published_manifest_that_differs_from_its_catalog_is_refused(tmp_path):
+    write_into(tmp_path, "host_pinned_bf16", PLE)
+    path = tmp_path / companion_ple.FILENAME
+    forged = dict(json.loads(path.read_bytes()), quantized_fraction=0.5)
+    path.write_bytes(codec.encoded(forged))
+    with pytest.raises(CompanionPleRefused, match="differs from the catalog"):
+        verify_published(tmp_path, {companion_ple.FILENAME: {}}, PLE)
+    path.write_bytes(b"not json")
+    with pytest.raises(CompanionPleRefused, match="unreadable"):
+        verify_published(tmp_path, {companion_ple.FILENAME: {}}, PLE)
+    write_into(tmp_path, "host_pinned_bf16", PLE)
+    with pytest.raises(CompanionPleRefused, match="differs from the catalog"):
+        verify_published(tmp_path, {companion_ple.FILENAME: {}}, dict(PLE, params=2))
 
 
 def test_a_compressed_companion_is_refused_until_the_pinned_runtime_publishes_its_route(tmp_path):
     with pytest.raises(CompanionPleRefused, match="pinned runtime contract publishes"):
         manifest("compressed_companion", PLE)
-    catalog(tmp_path)
     with pytest.raises(CompanionPleRefused):
-        write_manifest(tmp_path, dict(companion_ple_mode="compressed_companion"))
-    assert not (tmp_path / companion_ple.FILENAME).exists()
+        write_into(tmp_path, "compressed_companion", PLE)
+    assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.parametrize("bad", ["", "bf16", "host_pinned", "NONE", 1])

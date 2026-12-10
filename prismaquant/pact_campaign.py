@@ -409,8 +409,6 @@ def main(argv=None):
             elif args.stage == "package":
                 from .pact_campaign_package import package_campaign
                 package_campaign(spec, base, staged)
-                from .companion_ple import write_manifest
-                write_manifest(staged, spec)
             elif args.stage == "price":
                 price(spec, base, staged)
             elif args.stage == "export-arm":

@@ -26,14 +26,20 @@ class Capability(NamedTuple):
 
 
 def capability(device):
-    """The device reports unified memory (``is_integrated``); no environment setting overrides it."""
+    """The device reports unified memory (``is_integrated``); no environment setting overrides it.
+
+    Only an explicit ``is_integrated == False`` is discrete. A missing or ``None`` report is unified, so the
+    host-spill tier fails closed.
+    """
     import os
     import torch
 
     device = torch.device(device)
     if device.type == "cuda":
         props = torch.cuda.get_device_properties(device)
-        return Capability("cuda", bool(getattr(props, "is_integrated", False)), int(props.total_memory))
+        # Host spill needs an explicit discrete report; a driver that does not state it is one shared pool.
+        integrated = getattr(props, "is_integrated", None)
+        return Capability("cuda", integrated is None or bool(integrated), int(props.total_memory))
     # One pool serves a CPU or Apple device; the physical page count reads the same on Linux and macOS.
     return Capability(device.type, True, os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"))
 
@@ -56,7 +62,8 @@ def scratch_tiers(cap, declared, *, fits, beside=(0, 0), headroom=0.10, binder=N
     system free and holds at most its declared ``max_bytes``. An ``rdma`` tier
     declares ``max_bytes``: the hosts that share it must not each claim all of
     its free bytes. ``binder(declared_tier)`` (``campaign_tier_store.hca_binder``) returns the NUMA
-    placement hook of an ``rdma`` tier, which may name its ``hca``.
+    placement hook of an ``rdma`` tier, which may name its ``hca``; it raises ``LookupError`` when that HCA
+    is not on this host, and the tier is then left out with its reason printed.
     """
     for d in declared:
         if set(d) - {"path", "bytes_per_second", "max_bytes", "rdma", "hca"} or (d.get("rdma") and "max_bytes" not in d):
@@ -72,8 +79,15 @@ def scratch_tiers(cap, declared, *, fits, beside=(0, 0), headroom=0.10, binder=N
     if cap.allow_host_ram_spill:
         memory.append(Tier("pinned", math.inf, lambda nbytes: fits(cpu_bytes=host + nbytes, device_bytes=device)))
     disks = sorted(declared, key=lambda tier: -tier.get("bytes_per_second", 0))
+    def bound(d):
+        try:
+            return True, binder(d) if binder and d.get("rdma") else None
+        except LookupError as error:  # a declared HCA this host lacks: the tier is unavailable here, the next one serves
+            print(f"[scratch] skips rdma tier {d['path']}: {error}", flush=True)
+            return False, None
+    placed = [(d, *bound(d)) for d in disks]
     return memory + [Tier(d["path"], d.get("bytes_per_second", 0), admits_disk(d["path"], d.get("max_bytes", math.inf)),
-                          d.get("rdma", False), binder(d) if binder and d.get("rdma") else None) for d in disks]
+                          d.get("rdma", False), hook) for d, available, hook in placed if available]
 
 
 class _Pinned(dict):
@@ -101,8 +115,8 @@ class _Slab:
 
 
 class _Disk:
-    def __init__(self, store, numa_bind=None):
-        self.store, self.numa_bind = store, numa_bind
+    def __init__(self, store, numa_bind=None, shape=None, dtype=None):
+        self.store, self.numa_bind, self.shape, self.dtype = store, numa_bind, shape, dtype
 
     def __setitem__(self, key, tensor):
         self.store[key] = tensor.detach().cpu()
@@ -110,10 +124,16 @@ class _Disk:
     def __getitem__(self, key):
         if self.numa_bind is None:
             return self.store[key]
-        # An rdma tier's read fills a tensor on the direct-I/O grid, bound before its first touch: no bounce buffer.
-        out = self.store.aligned_buffer(key)
-        self.numa_bind(out.data_ptr(), out.numel() * out.element_size())
-        return self.store.read_into(key, out, bounce=False)
+        # An rdma tier's read fills pages that only this tensor owns, bound before their first touch: mbind
+        # moves whole pages, so a heap tensor would drag its neighbours' pages along. The mapping is page
+        # aligned, which any direct-I/O grid divides, and it ends with the tensor.
+        import mmap
+        import torch
+        size = math.prod(self.shape) * self.dtype.itemsize
+        pages = mmap.mmap(-1, -(-size // mmap.PAGESIZE) * mmap.PAGESIZE)
+        flat = torch.frombuffer(pages, dtype=torch.uint8)
+        self.numa_bind(flat.data_ptr(), len(pages))
+        return self.store.read_into(key, flat[:size].view(self.dtype).view(self.shape))
 
 
 def planes(tiers, scope, device):
@@ -145,7 +165,7 @@ def planes(tiers, scope, device):
                     print(f"[scratch] {name} plane skips tier {tier.name}: {error}", flush=True)
                     continue
                 scope.callback(store.close)
-                plane = _Disk(store, tier.numa_bind)
+                plane = _Disk(store, tier.numa_bind, shape, dtype)
             placed[i] += total
             print(f"[scratch] {name} plane: {total} bytes on tier {tier.name}", flush=True)
             return plane
