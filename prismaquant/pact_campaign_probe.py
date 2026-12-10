@@ -663,8 +663,9 @@ def _stage1(spec, base, output, device, lifetime):
     sigma = 16 * len(set(BF16_GRID.values)) + 8
     spaces, fixed_work, wires = {}, {}, []
     gpu_unpack = fit.device.type == "cuda" and find_spec("triton") is not None
+    diags = read_tensors(base, spec["hout_diags"]) if "hout_diags" in spec else None
     for i, ((sub_spec, block, _, formats), weights) in enumerate(zip(rosters, weights_by_shard, strict=True)):
-        root, catalog = stage1_wire_catalog(sub_spec, base, plan)
+        root, catalog = stage1_wire_catalog(sub_spec, base, plan, diags=diags)
         wires.append((root, catalog))
         require(set(formats) == catalog.keys(), "wire shard format roster differs")
         fixed_block = block["module"] in fixed

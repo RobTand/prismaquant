@@ -26528,12 +26528,14 @@ It divides the sum of squared gradients by the number of fit tokens. MTP uses it
 A missing unit, wrong width, nonfinite weight or nonpositive weight stops publication.
 The canonical Hessian manifest binds the SHA-256 of `hout_diags.safetensors`. Use its file pin as `hout_diags`, or `mtp_hout_diags` for MTP.
 The wire producer checks the full unit roster and passes the map to Tessera's `ActivationSource.from_capture`.
-Stage 1 and the catalog join compare the file pins. The exporter supplies the verified map through `--hout-diags`.
+Stage 1 checks each cached unit against its output-weight digest, including each dense row slice.
+The catalog join compares the file pins. The exporter supplies the verified map through `--hout-diags`.
 A weighted export needs a producer that accepts that option. Tessera d4041da91 also refuses weighted dense row slices.
 
 Stage 0 accepts `moe_hessian_eps` as a convex blend fraction in [0, 1].
 It passes packed gate/up input rows and their authenticated router weights to Tessera's `stream_layer`.
 The shared term includes every layer token. An expert with zero routed mass receives the shared mean.
+MTP uses its own teacher-forced draft activations and router weights for the same calculation.
 The canonical gate/up entries count that full input population. The layer receipt records the selected token count and mass per expert.
 Down projections use the observed intermediate activations of each expert.
 The accumulator budget is `moe_hessian_budget_bytes` (1 GiB by default).

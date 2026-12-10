@@ -243,7 +243,7 @@ def campaign_fit_draw(plan, spec, base):
                     source_files_sha256=spec["source_files"]["sha256"], config_sha256=plan["config_sha256"],
                     index_sha256=plan["index_sha256"])
     policy = routed_hessian_policy(spec)
-    require(plan["stacks"] or not policy, "moe_hessian_eps requires routed stacks")
+    require(not policy or plan["stacks"] or plan.get("mtp_plan", {}).get("stacks"), "moe_hessian_eps requires routed stacks")
     require(not ({"moe_hessian_mode", "moe_hessian_eps"} & (calibration.keys() - policy.keys())),
             "unexpected routed Hessian calibration")
     bindings.update(policy)

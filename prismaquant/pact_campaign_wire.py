@@ -436,7 +436,7 @@ def wire_mtp(spec, base, output, *, device="cuda"):
     return result
 
 
-def stage1_wire_catalog(spec, base, plan):
+def stage1_wire_catalog(spec, base, plan, *, diags=None):
 
     ref = spec["wire_shard"]
     root = pin(base, ref).path.resolve().parent
@@ -447,6 +447,27 @@ def stage1_wire_catalog(spec, base, plan):
     if plan["stacks"]:
         for key in ("route_capture", "routing_traces"):
             require(spec[key]["sha256"] == shard["inputs"][key]["sha256"], f"wire producer and B2 differ on {key}")
+    from tessera.tensor_digest import tensor_identity
+    if "hout_diags" in spec and diags is None:
+        from .pact_campaign_io import read_tensors
+        diags = read_tensors(base, spec["hout_diags"])
+    expected = {}
+    for group in shard["catalog"].values():
+        for member, record in group.items():
+            for role in wire_roles(record):
+                identity = role["identity"]
+                want = None
+                if diags is not None:
+                    tensor = (plan["expert_units"][member]["tensor"] if member in plan["expert_units"]
+                              else plan["source_keys"][member])
+                    vector = diags[tensor.removesuffix(".weight")]
+                    part = identity.get("dense_slice", {})
+                    bounds = (part.get("row_offset", 0), part.get("source_rows", len(vector)))
+                    if (member, bounds) not in expected:
+                        expected[member, bounds] = tensor_identity(vector.narrow(0, *bounds))
+                    want = expected[member, bounds]
+                require((identity.get("calibration") or {}).get("hout_diag") == want,
+                        f"{member}: wire output Fisher identity differs from the campaign")
     return root, shard["catalog"]
 
 

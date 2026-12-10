@@ -1320,6 +1320,16 @@ def test_capture_mtp_hessians_collection_wire_mtp_and_export_arm(tmp_path, monke
         torch.testing.assert_close(owner["mtp.layers.0.self_attn.o_proj"], expected_x.T @ expected_x, rtol=1e-5, atol=1e-6)
         assert sum(owner.counts[f"mtp.layers.0.mlp.experts.{e}.gate_proj"] for e in (0, 1)) == 4
 
+    # The same draft graph supplies output Fisher weights at its four shifted positions.
+    weighted = tmp_path / "mtp-fisher"
+    weighted.mkdir()
+    stage.capture_mtp_hessians(base_inputs | {"capture_hout_diag": True}, tmp_path, weighted, final_output=weighted)
+    from prismaquant.pact_campaign_io import read_tensors
+    weighted_receipt = campaign_json((weighted / "hessians.json").read_bytes())
+    values = read_tensors(weighted, weighted_receipt["hout_diags"])
+    assert values.keys() == {"mtp.layers.0.self_attn.o_proj", *exp_units}
+    assert all(v.shape == (d,) and bool((v > 0).all()) for v in values.values())
+
     # Fallback body replay enforces pinned route traces (fails closed on mismatch).
     routed = torch.nn.Module(); routed.forward = lambda h, idx, w: h
     teacher.model.language_model.layers[0] = torch.nn.Module()
@@ -1479,7 +1489,7 @@ def test_capture_hout_diags_and_open_exact_wire_source(tmp_path, monkeypatch):
                 return stage.tensor_identity(self.hout_diags[name])
 
             @classmethod
-            def from_capture(cls, path, *, canonical_capture, hout_diags):
+            def from_capture(cls, path, *, canonical_capture, hout_diags=None):
                 source = cls()
                 activation = producer.from_capture(path, canonical_capture=canonical_capture)
                 source.hessians, source.provenance = activation.hessians, activation.provenance
@@ -1539,3 +1549,22 @@ def test_weighted_export_requires_cli_option(tmp_path, has_option):
     else:
         with pytest.raises(ValueError, match="requires Tessera export_serving --hout-diags"):
             _require_hout_exporter(cmd, dict(os.environ))
+
+
+def test_stage1_wires_verify_output_weight_of_each_dense_slice(tmp_path):
+    from prismaquant.pact_campaign_wire import stage1_wire_catalog
+
+    parent = torch.tensor([1., 2., 3., 4.])
+    weights = write(tmp_path, "hout.safetensors", save({"layer.qkv": parent}))
+    plan = dict(stacks={}, source_keys={"qkv": "layer.qkv.weight"}, expert_units={})
+    spec = {"hout_diags": weights}
+    def shard(label, second):
+        roles = [dict(identity=dict(dense_slice=dict(row_offset=i, source_rows=2),
+                                    calibration=dict(hout_diag=stage.tensor_identity(vector))))
+                 for i, vector in ((0, parent[:2]), (2, second))]
+        return write(tmp_path, label, codec.encoded(dict(inputs=spec, catalog={"fmt": {"qkv": roles}})))
+    good = dict(spec, wire_shard=shard("good", parent[2:]))
+    _, catalog = stage1_wire_catalog(good, tmp_path, plan)
+    assert catalog["fmt"]["qkv"][1]["identity"]["calibration"]["hout_diag"]["shape"] == [2]
+    with pytest.raises(ValueError, match="wire output Fisher identity"):
+        stage1_wire_catalog(dict(spec, wire_shard=shard("wrong", parent[:2])), tmp_path, plan)
