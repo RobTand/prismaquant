@@ -24889,6 +24889,7 @@ pq_py_library(
         "//:prismaquant/model_profiles/qwen4_exp",
         "//:prismaquant/model_runtime",
         "//:prismaquant/pact_campaign",
+        "//:prismaquant/pact_campaign_fisher",
         "//:prismaquant/pact_campaign_hessian",
         "//:prismaquant/pact_campaign_io",
         "//:prismaquant/pact_campaign_jobs",

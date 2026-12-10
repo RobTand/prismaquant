@@ -60,10 +60,40 @@ def campaign_source(plan, spec, base, output, *, receipt=True):
     return identity
 
 
+@contextmanager
+def _wire_activation(plan, spec, base, *, mtp=False):
+    from tessera.export import ActivationSource
+    from .pact_campaign_io import read_tensors
+    from .pact_campaign_fisher import validate_diags
+    from .tessera_reuse_authority import CANONICAL_CAPTURE
+
+    prefix = "mtp_" if mtp else ""
+    hessian = pin(base, spec[prefix + "hessian_reference"])
+    require(hessian.path.name.endswith(".references.json") and file_sha256hex(hessian.path) == hessian.sha256,
+            "expected a pinned fit Hessian reference")
+    ref = spec.get(prefix + "hout_diags")
+    require(prefix + "hout_diags" not in spec or isinstance(ref, dict), "invalid hout_diags pin")
+    settings = {}
+    if ref is not None:
+        require(hasattr(ActivationSource, "hout_identity"),
+                "hout_diags requires a Tessera ActivationSource with output row weights")
+        settings["hout_diags"] = read_tensors(base, ref)
+    activation = ActivationSource.from_capture(hessian.path, canonical_capture=CANONICAL_CAPTURE, **settings)
+    with activation.hessians as owner:
+        require(owner.document_sha256 == hessian.sha256, "opened Hessian reference differs from pin")
+        identity = owner.canonical_manifest()["identity"]
+        require_hessian_source(plan, read_pin(base, spec["source_files"]), identity["source_files"])
+        require(identity.get("hout_diag_sha256") == (ref["sha256"] if ref else None),
+                "hout_diags differ from the Hessian capture")
+        if ref is not None:
+            validate_diags(settings["hout_diags"], identity["units"])
+        _, calibration = campaign_fit_draw(plan, spec, base)
+        require_fit_calibration(plan, activation.provenance, calibration)
+        yield activation
+
+
 def wire_shard(spec, base, output, *, device="cuda"):
     require_spark_host()
-    from tessera.export import ActivationSource
-    from .tessera_reuse_authority import CANONICAL_CAPTURE
     from .tessera_serving_runtime_pin import require_pinned_tessera_runtime
 
     plan = read_pin(base, spec["plan_inputs"])
@@ -74,15 +104,7 @@ def wire_shard(spec, base, output, *, device="cuda"):
     rosters = campaign_rosters(plan, read_pin(base, spec["topology"]), spec, "wire-shard")
     bundled = "shards" in spec
     require(not bundled or not (output.parent.is_symlink() or output.is_symlink()), "bundle output directory must not be a symlink")
-    hessian = pin(base, spec["hessian_reference"])
-    require(hessian.path.name.endswith(".references.json") and file_sha256hex(hessian.path) == hessian.sha256,
-            "expected a pinned fit Hessian reference")
-    activation = ActivationSource.from_capture(hessian.path, canonical_capture=CANONICAL_CAPTURE)
-    with activation.hessians as owner:
-        require(owner.document_sha256 == hessian.sha256, "opened Hessian reference differs from pin")
-        require_hessian_source(plan, read_pin(base, spec["source_files"]), owner.canonical_manifest()["identity"]["source_files"])
-        _, calibration = campaign_fit_draw(plan, spec, base)
-        require_fit_calibration(plan, activation.provenance, calibration)
+    with _wire_activation(plan, spec, base) as activation:
         checkpoint = _wire_checkpoint(plan, spec, base, output)
         refs = []
         for sub, block, members, formats in rosters:
@@ -178,6 +200,24 @@ def _wire_chunks(units, shapes, plane_count):
         yield chunk
 
 
+def _weighted_slice(activation, tensor, part, parent_rows, encoding_identity):
+    """Only a producer that prices the same rows can attest their cache identity."""
+    from inspect import signature
+    from tessera.tensor_digest import tensor_identity
+
+    if getattr(activation, "hout_diags", None) is None:
+        return {}
+    require(all({"row_slice", "parent_rows"} <= signature(fn).parameters.keys() for fn in
+                (activation.for_unit, activation.hout_identity, encoding_identity)),
+            f"{tensor}: weighted dense row slices require Tessera row_slice support")
+    rows = (part.row_offset, part.source_rows)
+    key = activation.unit_name(tensor)
+    wanted = tensor_identity(activation.hout_diags[key].narrow(0, *rows))
+    settings = {"row_slice": rows, "parent_rows": parent_rows}
+    require(activation.hout_identity(key, **settings) == wanted, f"{tensor}: wrong hout_diag slice identity")
+    return settings
+
+
 def _encode_chunk(chunk, read, device, recipes, planes, activation, partitions, scales, submit, *, file_prefix=""):
     from tessera.cached_unit import dense_role_input_identity, dense_role_name, encoding_input_identity
     from tessera.export import encode_linears_planes
@@ -187,9 +227,16 @@ def _encode_chunk(chunk, read, device, recipes, planes, activation, partitions, 
     for i, tensor, routed in chunk:
         weight = read(tensor, routed).to(device).contiguous()
         rows, cols = weight.shape
-        extras = {plane: activation.for_unit(tensor, cols, device, scale_plane=plane) for plane in planes}
+        whole_settings = None
         for j, part in enumerate(partitions.get(tensor, (None,))):
-            sliced = part is not None and part.source_rows != rows
+            sliced = part is not None and (part.row_offset != 0 or part.source_rows != rows)
+            settings = _weighted_slice(activation, tensor, part, rows, encoding_input_identity) if sliced else {}
+            if settings or whole_settings is None:
+                extras = {plane: activation.for_unit(tensor, cols, device, scale_plane=plane, **settings) for plane in planes}
+                if not settings:
+                    whole_settings = extras
+            else:
+                extras = whole_settings
             role = weight.narrow(0, part.row_offset, part.source_rows) if sliced else weight
             name = dense_role_name(part, rows) if sliced else tensor
             fp32 = role.float()
@@ -197,7 +244,7 @@ def _encode_chunk(chunk, read, device, recipes, planes, activation, partitions, 
                              rows=len(role), source_rows=rows, cols=cols)
             for f, (fmt, (grid, rate, recipe)) in enumerate(recipes.items()):
                 if sliced:
-                    inputs = encoding_input_identity(role, tensor, grid, rate, activation=activation)
+                    inputs = encoding_input_identity(role, tensor, grid, rate, activation=activation, **settings)
                     identity = dense_role_input_identity(inputs, part, rows, input_global_scale=scales.get(fmt))
                 else:
                     identity = cached_input_identity(None, role, tensor, routed, grid, rate, activation=activation)
@@ -324,11 +371,9 @@ def _encode_wire_shard(plan, spec, base, output, device, block, members, formats
 def wire_mtp(spec, base, output, *, device="cuda"):
     """Encode planned mtp.layers.* fixed-format wires against their canonical MTP Hessian reference."""
     from safetensors import safe_open
-    from tessera.export import ActivationSource
     from tessera.export_serving import grid_for, packed_expert_weight
     from tessera.wire_recipes import served_recipe
     from .pact_campaign_plan import format_entry
-    from .tessera_reuse_authority import CANONICAL_CAPTURE
     from .tessera_serving_runtime_pin import require_pinned_tessera_runtime
 
     require_spark_host()
@@ -341,15 +386,7 @@ def wire_mtp(spec, base, output, *, device="cuda"):
     require_pinned_tessera_runtime()
     if plan.get("environment"):
         qualified_image(plan, spec["image"])
-    hessian = pin(base, spec["mtp_hessian_reference"])
-    require(hessian.path.name.endswith(".references.json") and file_sha256hex(hessian.path) == hessian.sha256,
-            "expected a pinned MTP fit Hessian reference")
-    activation = ActivationSource.from_capture(hessian.path, canonical_capture=CANONICAL_CAPTURE)
-    with activation.hessians as owner:
-        require(owner.document_sha256 == hessian.sha256, "opened MTP Hessian reference differs from pin")
-        require_hessian_source(plan, read_pin(base, spec["source_files"]), owner.canonical_manifest()["identity"]["source_files"])
-        _, calibration = campaign_fit_draw(plan, spec, base)
-        require_fit_calibration(plan, activation.provenance, calibration)
+    with _wire_activation(plan, spec, base, mtp=True) as activation:
         model, source_map = _wire_checkpoint(plan, spec, base, output)
         source = Path(plan["model"])
         catalog = defaultdict(dict)
@@ -405,7 +442,7 @@ def stage1_wire_catalog(spec, base, plan):
     root = pin(base, ref).path.resolve().parent
     shard = read_pin(base, ref)
     for key in ("block", "start", "end", "plan_inputs", "topology", "source_files", "fit_ids", "calibration",
-                "hessian_reference", "input_scales", "environment", "fit_trace", "gate_trace"):
+                "hessian_reference", "input_scales", "environment", "fit_trace", "gate_trace", "hout_diags", "moe_hessian_eps"):
         require(spec.get(key) == shard["inputs"].get(key), f"wire producer and B2 differ on {key}")
     if plan["stacks"]:
         for key in ("route_capture", "routing_traces"):

@@ -561,7 +561,7 @@ def join_stage1(spec, base, output):
             inputs = shard["inputs"]
             require(inputs["topology"]["sha256"] == spec["topology"]["sha256"], "different Stage 1 topology")
             identity = [inputs.get(k) for k in ("plan_inputs", "calibration", "fit_ids", "route_capture", "routing_traces",
-                                                "fit_trace", "gate_trace", "hessian_reference", "input_scales", "source_files", "k_probes", "seed_base", "image", "environment")]
+                                                "fit_trace", "gate_trace", "hout_diags", "moe_hessian_eps", "hessian_reference", "input_scales", "source_files", "k_probes", "seed_base", "image", "environment")]
             require(draw in (None, identity), "shards used different calibration or source")
             draw = identity
             table = read_pin(root, shard["cache"])["catalog"]
@@ -587,5 +587,6 @@ def join_stage1(spec, base, output):
 
     require(seen == units.keys() and all(all(n in catalog[f] for f in fmts) for n, fmts in units.items()),
             "incomplete Stage 1 measurements")
-    write(output, "catalog.json", codec.encoded(dict(catalog=catalog, source_files=inputs["source_files"], hessian_reference=inputs["hessian_reference"], plan_inputs=inputs["plan_inputs"], input_scales=inputs.get("input_scales"))))
+    write(output, "catalog.json", codec.encoded(dict(catalog=catalog, source_files=inputs["source_files"], hessian_reference=inputs["hessian_reference"], plan_inputs=inputs["plan_inputs"], input_scales=inputs.get("input_scales"),
+        **({"hout_diags": inputs["hout_diags"]} if "hout_diags" in inputs else {}))))
     write(output, "sensitivity.json", codec.encoded(sensitivity))

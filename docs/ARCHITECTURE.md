@@ -26522,6 +26522,15 @@ Publish the directory after all files pass verification.
 Only an admitted proposal or a verified single-format control can win. A digest-pinned historical replay can retain other reference rows for comparison. The selector accepts `auto` or a finite nonnegative tail eta.
 Each priced projection must receive a nonzero cotangent in the fit population. Trial receipts pin the census for their rank and arm. Stage 2 checks token-window disjointness and phase coordinates across arms. The schedule and boundary receipt both price synchronous draws at the slowest rank for each draw. The exporter cuts each parent frame with the Tessera TP slicer. Before starting vLLM, each multi-rank measurement repeats the cut on the mounted checkpoint and verifies the frame size, parent digest, rank digest and ordered role hashes.
 Calibration can supply source token spans in the `source_token_spans` JSON metadata of both pinned ID tensors or in one pinned `source_token_spans` file. The file maps each split to its `ids_sha256` and `rows`. Each row names its `corpus`, `document`, inclusive token `start` and exclusive `end`. Stage 2 rejects fit/gate overlap within a document and incomplete or conflicting coordinates.
+With `capture_hout_diag: true`, Stage 0 samples labels from the teacher softmax with CPU generator seed 1.
+One summed cross-entropy backward pass per fit batch supplies every tapped projection's output gradients.
+It divides the sum of squared gradients by the number of fit tokens. MTP uses its teacher-forced draft logits and shifted token count.
+A missing unit, wrong width, nonfinite weight or nonpositive weight stops publication.
+The canonical Hessian manifest binds the SHA-256 of `hout_diags.safetensors`. Use its file pin as `hout_diags`, or `mtp_hout_diags` for MTP.
+The wire producer checks the full unit roster and passes the map to Tessera's `ActivationSource.from_capture`.
+Stage 1 and the catalog join compare the file pins. The exporter supplies the verified map through `--hout-diags`.
+A weighted export needs a producer that accepts that option. Tessera d4041da91 also refuses weighted dense row slices.
+
 Stage 0 accepts `moe_hessian_eps` as a convex blend fraction in [0, 1].
 It passes packed gate/up input rows and their authenticated router weights to Tessera's `stream_layer`.
 The shared term includes every layer token. An expert with zero routed mass receives the shared mean.

@@ -1418,3 +1418,124 @@ def test_requested_routed_hessians_require_streaming_producer(monkeypatch, tmp_p
     monkeypatch.setitem(sys.modules, "tessera.moe_hessian_streaming", None)
     with pytest.raises(ValueError, match="requires Tessera moe_hessian_streaming"):
         stage._RoutedFit({"moe_hessian_eps": 0}, tmp_path, {}, {})
+
+
+def test_output_fisher_matches_sampled_softmax_and_sums_shared_tap_rows():
+    from prismaquant.pact_campaign_fisher import OutputFisher
+    fisher = OutputFisher()
+    # The tap has two experts' rows and two projections per row.
+    output = torch.zeros(2, 4, dtype=torch.float32)
+    fisher.tap(("gate0", "up0"), output, (0, 1))
+    fisher.tap(("gate1", "up1"), output, (1, 2))
+    logits = output[:, :2] + output[:, 2:] * torch.tensor([[2., 3.], [4., 5.]])
+    fisher.backward(logits, 1)
+    keys = {k: k for k in ("gate0", "up0", "gate1", "up1")}
+    weights = fisher.finish(keys, dict.fromkeys(keys, (2, 4)), 2)
+    # At equal logits the sampled label gives squared gradient 1/4 on either class.
+    assert torch.equal(weights["gate0"], torch.tensor([.125, .125]))
+    assert torch.equal(weights["up0"], torch.tensor([.5, 1.125]))
+    assert torch.equal(weights["up1"], torch.tensor([2., 3.125]))
+
+
+def test_capture_hout_diags_and_open_exact_wire_source(tmp_path, monkeypatch):
+    from tessera import export
+    from prismaquant.pact_campaign_io import read_tensors
+    from prismaquant.pact_campaign_wire import _wire_activation
+
+    model, fit, _ = fit_fixture(tmp_path, monkeypatch, "", 1)
+    native = model.forward
+    def forward(input_ids, use_cache):
+        if not torch.is_grad_enabled():
+            return native(input_ids, use_cache)
+        ids = input_ids.flatten()
+        body = model.model.language_model
+        x = body.dense(torch.stack([ids, torch.ones_like(ids)], dim=-1).float())
+        index = (ids % 2).unsqueeze(-1)
+        for layer in body.layers:
+            x = layer.mlp.experts(x, index, torch.ones_like(index).float())
+        return SimpleNamespace(logits=model.lm_head(x) / 9)
+    monkeypatch.setattr(model, "forward", forward)
+    spec = campaign_json((tmp_path / "spec.json").read_bytes()) | {"capture_hout_diag": True}
+    out = tmp_path / "out"
+    out.mkdir()
+    stage.capture_hessians(spec, tmp_path, out, final_output=out)
+    receipt = campaign_json((out / "hessians.json").read_bytes())
+    diag = receipt["hout_diags"]
+    capture = read_pin(out, receipt["capture_manifest"])["identity"]
+    assert capture["hout_diag_sha256"] == file_sha256hex(out / diag["path"])
+    weights = read_tensors(out, diag)
+    assert weights.keys() == capture["units"].keys()
+    assert all(v.shape == (2,) and (v > 0).all() for v in weights.values())
+    spec.update({k: dict(receipt[k], path=str(out / receipt[k]["path"])) for k in ("hout_diags", "hessian_reference")})
+    plan = read_pin(tmp_path, spec["plan_inputs"])
+    producer = export.ActivationSource
+    if not hasattr(producer, "hout_identity"):
+        with pytest.raises(ValueError, match="Tessera ActivationSource"):
+            with _wire_activation(plan, spec, tmp_path):
+                pass
+        # T#2909 passes **settings to the ActivationSource constructor.
+        class Producer:
+            def hout_identity(self, name):
+                return stage.tensor_identity(self.hout_diags[name])
+
+            @classmethod
+            def from_capture(cls, path, *, canonical_capture, hout_diags):
+                source = cls()
+                activation = producer.from_capture(path, canonical_capture=canonical_capture)
+                source.hessians, source.provenance = activation.hessians, activation.provenance
+                source.hout_diags = hout_diags
+                return source
+        monkeypatch.setattr(export, "ActivationSource", Producer)
+    with _wire_activation(plan, spec, tmp_path) as source:
+        assert source.hout_identity("lm_head") == stage.tensor_identity(weights["lm_head"])
+    for wrong in ({"hout_diags": dict(spec["hout_diags"], sha256="0"*64)},
+                  {"hout_diags": write(tmp_path, "wrong.safetensors", save({"lm_head": weights["lm_head"]}))}):
+        with pytest.raises(ValueError, match="SHA-256|differ from the Hessian"):
+            with _wire_activation(plan, spec | wrong, tmp_path):
+                pass
+    del spec["hout_diags"]
+    with pytest.raises(ValueError, match="differ from the Hessian"):
+        with _wire_activation(plan, spec, tmp_path):
+            pass
+
+
+def test_weighted_slice_requires_producer_to_attest_the_selected_rows():
+    from prismaquant.pact_campaign_wire import _weighted_slice
+
+    parent = torch.arange(1, 9, dtype=torch.float32)
+    class Producer:
+        hout_diags = {"layer.qkv": parent}
+
+        @staticmethod
+        def unit_name(name):
+            return name.removesuffix(".weight")
+
+        def hout_identity(self, key, *, row_slice=None, parent_rows=None):
+            assert parent_rows == len(parent) and key == "layer.qkv"
+            off, n = row_slice
+            return stage.tensor_identity(parent[off:off+n])
+
+        for_unit = hout_identity
+
+    part = SimpleNamespace(row_offset=2, source_rows=4)
+    producer = Producer()
+    assert _weighted_slice(producer, "layer.qkv.weight", part, 8, producer.for_unit) == {
+        "row_slice": (2, 4), "parent_rows": 8}
+    with pytest.raises(ValueError, match="Tessera row_slice support"):
+        _weighted_slice(producer, "layer.qkv.weight", part, 8, lambda weight, tensor: None)
+
+
+@pytest.mark.parametrize("has_option", [False, True])
+def test_weighted_export_requires_cli_option(tmp_path, has_option):
+    import sys
+    from prismaquant.pact_campaign_offload import _require_hout_exporter
+
+    cli = tmp_path / "producer.py"
+    cli.write_text("import argparse\np = argparse.ArgumentParser()\n" +
+                   ("p.add_argument('--hout-diags')\n" if has_option else "") + "p.parse_args()\n")
+    cmd = [sys.executable, "-B", str(cli)]
+    if has_option:
+        _require_hout_exporter(cmd, dict(os.environ))
+    else:
+        with pytest.raises(ValueError, match="requires Tessera export_serving --hout-diags"):
+            _require_hout_exporter(cmd, dict(os.environ))

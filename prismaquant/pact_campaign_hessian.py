@@ -31,6 +31,7 @@ from .io_engine import ENGINE
 from .layer_streaming import _get_layer_list
 from .memory_management import reserve_allocation
 from .pact_campaign_io import INDEX, campaign_experts, campaign_fit_draw, require_hessian_source, require_spark_host, captured_trace, measured_environment, pin, pinned_snapshot, read_pin, require, write
+from .pact_campaign_fisher import OutputFisher
 from .pact_campaign_plan import producer_blocks
 from .pact_campaign_probe import block_projections, campaign_capture_guard, native_teacher, projection_taps, require_fit_routes
 from .source_read_plan import read_artifact_header
@@ -689,6 +690,42 @@ def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, _width, b
         yield {(name,): gram}
 
 
+def _fit_fisher(model, fit, layers, traces, batch):
+    dense, packed = {}, {}
+    for layer in layers.values():
+        for projections, stack in layer:
+            dense.update(projections)
+            if stack is not None:
+                module, groups = stack
+                for parent, experts in groups.items():
+                    packed.setdefault(module, {}).setdefault(parent, {}).update(experts)
+    fisher = OutputFisher()
+    def observe(names, _x, _weights, out, rows=None, **_):
+        fisher.tap(names, out, rows)
+    model.requires_grad_(False)
+    batches = [range(i, min(i + batch, len(fit))) for i in range(0, len(fit), batch)]
+    with torch.enable_grad():
+        for sequence, b in enumerate(batches):
+            seen = set()
+            stacks = [(m, packed[m], check) for m, _, check in _route_checks_for(traces, batches, sequence, seen)]
+            with projection_taps(dense, stacks, observe):
+                out = model(input_ids=fit[b.start:b.stop], use_cache=False)
+            require(seen == traces.keys(), "Fisher capture missed a routed stack")
+            fisher.backward(out.logits, len(b))
+    return fisher
+
+
+def _fisher_requested(spec):
+    enabled = spec.get("capture_hout_diag", False)
+    require(type(enabled) is bool, "capture_hout_diag must be boolean")
+    return enabled
+
+
+def _publish_fisher(fisher, output, keys, shapes, tokens):
+    from safetensors.torch import save
+    return write(output, "hout_diags.safetensors", save(fisher.finish(keys, shapes, tokens)))
+
+
 def _fit_entry_bytes(cols, rows):
     return 4 * cols * (cols + rows) + 16384
 
@@ -774,7 +811,7 @@ def _sync_capture(output):
         os.close(fd)
 
 
-def _publish_fit_reference(output, final_output, *, spec, calibration, counts, identities, census, manifest, max_file):
+def _publish_fit_reference(output, final_output, *, spec, calibration, counts, identities, census, manifest, max_file, hout=None):
     output = output.resolve()
     meta = {name: torch.empty(item["shape"], dtype=torch.float32, device="meta") for name, item in identities.items()}
     policy = dict(schema=LOAD_SCHEMA, max_metadata_bytes=MAX_METADATA_BYTES, max_file_bytes=max_file,
@@ -797,7 +834,9 @@ def _publish_fit_reference(output, final_output, *, spec, calibration, counts, i
     validation.unlink()
     ref = write(output, "hessian_capture.references.json", indent2_json_file_bytes(descriptor | published_paths))
     write(output, "hessians.json", codec.encoded(dict(inputs=spec, capture_manifest=manifest, census=census,
-                                                      hessian_reference=ref)))
+                                                      hessian_reference=ref, **({"hout_diags": hout} if hout else {}))))
+    if hout:
+        write(output, "hout_diags.pin.json", codec.encoded(hout))
     write(output, "hessian_capture.pin.json", codec.encoded(ref))
 
 
@@ -845,10 +884,16 @@ def capture_hessians(spec, base, output, *, final_output, device="cuda"):
                              batch=campaign_experts(plan)[1], routed=routed)
         entries, counts, maxima, identities, max_file = _write_fit_layers(
             output, passes, keys, guard, lease, cuda=fit.is_cuda, additional=routed.records if routed else ())
+        hout = None
+        if _fisher_requested(spec):
+            fisher = _fit_fisher(model, fit, layers, traces, campaign_experts(plan)[1])
+            hout = _publish_fisher(fisher, output, keys, shapes, fit.numel())
         lease.require_unchanged()
     runtime = dict(torch=torch.__version__, cuda=torch.version.cuda, transformers=version("transformers"))
     fields = dict(model_load_contract=model._prismaquant_resident_source_initialization,
                   capture_runtime=runtime, attention_implementation="eager")
+    if hout:
+        fields["hout_diag_sha256"] = hout["sha256"]
     if routed:
         require(routed.receipts.keys() == plan["stacks"].keys(), "incomplete routed Hessian layer receipts")
         fields.update(moe_hessian_mode=calibration["moe_hessian_mode"], moe_hessian_eps=routed.eps,
@@ -863,7 +908,7 @@ def capture_hessians(spec, base, output, *, final_output, device="cuda"):
     manifest = cache.validate_capture_contract(dict(schema=cache.SCHEMA, status="complete", identity=identity, entries=entries))
     record = write(output, "capture_manifest.json", codec.encoded(manifest))
     _publish_fit_reference(output, final_output, spec=spec, calibration=calibration, counts=counts, identities=identities,
-                           census=census, manifest=record, max_file=max_file)
+                           census=census, manifest=record, max_file=max_file, hout=hout)
     _sync_capture(output)
 
 
@@ -908,7 +953,7 @@ def _mtp_capture_roster(plan, mtp_modules):
     return dense, packed, keys, shapes
 
 
-def _capture_mtp_packed(experts, groups, grams, max_rows, hidden_states, top_k_index, top_k_weights, *, grouped=False):
+def _capture_mtp_packed(experts, groups, grams, max_rows, hidden_states, top_k_index, top_k_weights, *, grouped=False, fisher=None):
     require(top_k_index.ndim == 2 and top_k_index.shape[0] == hidden_states.shape[0]
             and top_k_weights.shape == top_k_index.shape, "unexpected MTP expert routing tensor shape")
     flat_ids = top_k_index.reshape(-1)
@@ -920,12 +965,14 @@ def _capture_mtp_packed(experts, groups, grams, max_rows, hidden_states, top_k_i
         out = grouped_experts.experts(experts, hidden_states, top_k_index, top_k_weights, record)
         starts = [0, *record["ends"].tolist()]
         require(starts[-1] == top_k_index.numel(), "MTP expert stack received sentinel expert ids")
-        for parent in ("gate_up_proj", "down_proj"):
+        for parent, tap in zip(("gate_up_proj", "down_proj"), record["taps"], strict=True):
             rows = record[parent]
             for expert, names in sorted(groups.get(parent, {}).items()):
                 start, end = starts[expert], starts[expert + 1]
                 if end > start:
-                    grams[names].accumulate(rows[start:end], max_rows)
+                    grams[names].accumulate(rows[start:end].detach(), max_rows)
+                    if fisher is not None:
+                        fisher.tap(names, tap, (start, end))
         return out
     slots = top_k_index.T.flatten()
     counts = slots.bincount(minlength=experts.num_experts + 1).tolist()
@@ -940,13 +987,19 @@ def _capture_mtp_packed(experts, groups, grams, max_rows, hidden_states, top_k_i
         end = start + count
         i, k = tokens[start:end], positions[start:end]
         x = hidden_states[i]
-        gate, up = torch.nn.functional.linear(x, experts.gate_up_proj[expert]).chunk(2, dim=-1)
+        gate_up = torch.nn.functional.linear(x, experts.gate_up_proj[expert])
+        if fisher is not None and expert in groups.get("gate_up_proj", {}):
+            fisher.tap(groups["gate_up_proj"][expert], gate_up)
+        gate, up = gate_up.chunk(2, dim=-1)
         z = experts.act_fn(gate) * up
-        y = torch.nn.functional.linear(z, experts.down_proj[expert]) * top_k_weights[i, k, None]
+        down = torch.nn.functional.linear(z, experts.down_proj[expert])
+        if fisher is not None and expert in groups.get("down_proj", {}):
+            fisher.tap(groups["down_proj"][expert], down)
+        y = down * top_k_weights[i, k, None]
         result.index_add_(0, i, y.to(result.dtype))
         for parent, rows in (("gate_up_proj", x), ("down_proj", z)):
             if names := groups.get(parent, {}).get(expert):
-                grams[names].accumulate(rows, max_rows)
+                grams[names].accumulate(rows.detach(), max_rows)
         start = end
     return result
 
@@ -1048,7 +1101,7 @@ def _collect_mtp_body_hidden(model, profile, fit, traces, guard, batches):
 
 
 def _fit_mtp_layer(model, profile, mtp_wrapper, fit, dense, packed, traces, max_rows, guard, *,
-                   batch=1, experts_impl="eager"):
+                   batch=1, experts_impl="eager", fisher=None):
     import inspect
 
     require(fit.shape[1] >= 2, "MTP Hessian capture requires sequence length >= 2")
@@ -1062,16 +1115,18 @@ def _fit_mtp_layer(model, profile, mtp_wrapper, fit, dense, packed, traces, max_
     expected_tokens = fit.shape[0] * (fit.shape[1] - 1)
     mtp_params = inspect.signature(mtp_wrapper.mtp.forward).parameters
     needs_pos_mask = "position_embeddings" in mtp_params and "causal_mask" in mtp_params
-    with torch.no_grad(), ExitStack() as scope:
+    with torch.set_grad_enabled(fisher is not None), ExitStack() as scope:
         for name, mod in dense.items():
             def observe_linear(_mod, args, kwargs, _key=(name,)):
                 x = args[0] if args else next(iter(kwargs.values()))
-                grams[_key].accumulate(x, max_rows)
+                grams[_key].accumulate(x.detach(), max_rows)
+            if fisher is not None:
+                scope.enter_context(mod.register_forward_hook(lambda _m, _args, out, n=name: fisher.tap((n,), out)))
             scope.enter_context(mod.register_forward_pre_hook(observe_linear, with_kwargs=True))
         for experts, groups in packed.items():
             scope.enter_context(patch.object(
                 experts, "forward",
-                partial(_capture_mtp_packed, experts, groups, grams, max_rows, grouped=use_grouped)))
+                partial(_capture_mtp_packed, experts, groups, grams, max_rows, grouped=use_grouped, fisher=fisher)))
         for sequence, b in enumerate(batches):
             body_h = profile.mtp_body_hidden(
                 residuals[sequence], None if head_inputs is None else head_inputs[sequence])
@@ -1084,7 +1139,7 @@ def _fit_mtp_layer(model, profile, mtp_wrapper, fit, dense, packed, traces, max_
                 from transformers.masking_utils import create_causal_mask
                 bsz, seqlen = h_in.shape[:2]
                 cache_key = "cache" if "cache" in inspect.signature(create_causal_mask).parameters else "past_key_values"
-                mtp_wrapper.mtp(
+                draft = mtp_wrapper.mtp(
                     inputs_embeds=embeds, body_hidden_states=h_in,
                     position_embeddings=body.rotary_emb(embeds, pos.view(1, bsz, seqlen).expand(3, bsz, seqlen)),
                     causal_mask=create_causal_mask(
@@ -1092,7 +1147,9 @@ def _fit_mtp_layer(model, profile, mtp_wrapper, fit, dense, packed, traces, max_
                         position_ids=pos, **{cache_key: None}),
                     position_ids=pos)
             else:
-                mtp_wrapper.mtp(embeds, h_in, pos)
+                draft = mtp_wrapper.mtp(embeds, h_in, pos)
+            if fisher is not None:
+                fisher.backward(model.lm_head(draft), len(b))
     missing = {name for name in dense if grams[(name,)].count != expected_tokens}
     require(not missing, f"unexpected MTP dense fit row count for {sorted(missing)[:3]}")
     yield grams
@@ -1162,14 +1219,18 @@ def capture_mtp_hessians(spec, base, output, *, final_output, device="cuda"):
         require(disk_usage(output).free >= required, f"insufficient disk space for MTP fit Hessians: need {required} bytes")
         modules = {profile.live_to_recipe_name(k): v for k, v in model.named_modules()}
         traces = _fit_route_tensors(plan, spec, base, output, fit, modules)
+        fisher = OutputFisher() if _fisher_requested(spec) else None
         passes = _fit_mtp_layer(model, profile, mtp_wrapper, fit, dense, packed, traces, max_rows, guard,
-                                batch=batch, experts_impl=experts_impl)
+                                batch=batch, experts_impl=experts_impl, fisher=fisher)
         entries, counts, maxima, identities, max_file = _write_fit_layers(
             output, passes, keys, guard, lease, cuda=fit.is_cuda)
+        hout = _publish_fisher(fisher, output, keys, shapes, len(fit) * (fit.shape[1] - 1)) if fisher else None
         lease.require_unchanged()
     runtime = dict(torch=torch.__version__, cuda=torch.version.cuda, transformers=version("transformers"))
     fields = dict(model_load_contract=model._prismaquant_resident_source_initialization,
                   capture_runtime=runtime, attention_implementation="eager")
+    if hout:
+        fields["hout_diag_sha256"] = hout["sha256"]
     census = write(output, "census.json", codec.encoded(dict(model=plan["model"], unit_shapes=shapes,
                     counts=counts, max_abs=maxima, **fields)))
     identity = cache.bind_capture_source(dict(schema=cache.SCHEMA, census_sha256=census["sha256"],
@@ -1181,5 +1242,5 @@ def capture_mtp_hessians(spec, base, output, *, final_output, device="cuda"):
     manifest = cache.validate_capture_contract(dict(schema=cache.SCHEMA, status="complete", identity=identity, entries=entries))
     record = write(output, "capture_manifest.json", codec.encoded(manifest))
     _publish_fit_reference(output, final_output, spec=spec, calibration=calibration, counts=counts, identities=identities,
-                           census=census, manifest=record, max_file=max_file)
+                           census=census, manifest=record, max_file=max_file, hout=hout)
     _sync_capture(output)
