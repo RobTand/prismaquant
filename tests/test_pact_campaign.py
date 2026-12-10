@@ -38,6 +38,72 @@ from prismaquant.tessera_runtime_contract import installed_runtime_snapshot
 from tests.pact_v2_fixtures import BF16_LAUNCH, QKVZ, QKVZ_UNITS, QWEN4_ARCH, QWEN4_CODE, QWEN4_IMAGE
 from tests.pact_v2_fixtures import BF, FP4, FP8, op_row, receipt_fixture
 from tools.pact_runtime_live import LiveProbe
+
+
+def _on_policy_stage_fixture(tmp_path):
+    """Build a self-contained disjoint on-policy trace pair using only pure verification leaves."""
+    from safetensors.torch import save as save_tensors
+    from prismaquant.digests import bytes_sha256hex
+    from prismaquant.on_policy_prompts import NGRAM_N, PACK_VERSION, prompt_bank, prompt_pack_sha256
+    from prismaquant.on_policy_verify import SCHEMA as TRACE_SCHEMA, _spans
+    from prismaquant.tensor_digests import token_ids_int32_sha256
+    from prismaquant.tokenizer_files import build_tokenizer_identity
+
+    model = tmp_path / "model"
+    model.mkdir(exist_ok=True)
+    cfg = b'{"model_type": "qwen3"}'
+    tok = b'{"model": {"vocab": {"a": 0}}}'
+    weights = b"weights"
+    (model / "config.json").write_bytes(cfg)
+    (model / "tokenizer.json").write_bytes(tok)
+    (model / "model.safetensors").write_bytes(weights)
+    files = {"config.json": bytes_sha256hex(cfg), "tokenizer.json": bytes_sha256hex(tok),
+             "model.safetensors": bytes_sha256hex(weights)}
+    checkpoint = {"files": files, "sha256": codec.sha256(files)}
+    tok_sha = build_tokenizer_identity(model)["content_sha256"]
+    out = tmp_path / "pair"
+    out.mkdir(exist_ok=True)
+    pins = {}
+    for split, rows_data in (("calibration", [[1, 2, 3, 4], [5, 6, 7, 8]]),
+                             ("held_out_eval", [[11, 12, 13, 14], [15, 16, 17, 18]])):
+        split_dir = out / split
+        split_dir.mkdir(exist_ok=True)
+        ids = torch.tensor(rows_data, dtype=torch.int64)
+        bank = prompt_bank(split)
+        pack = {"id": f"on_policy_v{PACK_VERSION}/{split}", "prompts": bank,
+                "sha256": prompt_pack_sha256(bank), "ngram_n": NGRAM_N}
+        manifest_stub = {"split_role": split, "rows": int(ids.shape[0]), "seq_len": int(ids.shape[1]), "prompt_pack": pack}
+        raw_ids = save_tensors({"input_ids": ids}, metadata={"source_token_spans": codec.text(_spans(manifest_stub))})
+        ids_pin = write(split_dir, "ids.safetensors", raw_ids)
+        packed = token_ids_int32_sha256(ids)
+        text_sha = bytes_sha256hex(f"trace-{split}".encode())
+        manifest = {
+            "schema": TRACE_SCHEMA, "split_role": split, "model_id": "model",
+            "tokenizer_sha256": tok_sha, "checkpoint": checkpoint, "serving": {"backend": "hf"},
+            "prompt_pack": pack, "used_prompt_ids": [bank[0]["prompt_id"]],
+            "rows": int(ids.shape[0]), "seq_len": int(ids.shape[1]),
+            "row_sha256": [token_ids_int32_sha256([row]) for row in ids],
+            "packed_ids_sha256": packed, "ids_file_sha256": ids_pin["sha256"], "text_sha256": text_sha,
+        }
+        man_pin = write(split_dir, "manifest.json", codec.encoded(manifest))
+        cal_pin = write(split_dir, "calibration.json", codec.encoded({
+            "dataset": pack["id"], "text_sha256": text_sha, "fit_ids_sha256": packed,
+            "fit_tokens": int(ids.numel()), "tokenizer_sha256": tok_sha,
+            "seq_len": int(ids.shape[1]), "n_seqs": int(ids.shape[0]),
+        }))
+        pins[split] = {"ids": ids_pin, "manifest": man_pin, "calibration": cal_pin}
+    src_pin = write(out, "source_files.json", codec.encoded({"model.safetensors": files["model.safetensors"]}))
+    rel = lambda rec, s: {"path": f"pair/{s}/{rec['path']}", "sha256": rec["sha256"]}
+    spec = dict(
+        fit_ids=rel(pins["calibration"]["ids"], "calibration"),
+        gate_ids=rel(pins["held_out_eval"]["ids"], "held_out_eval"),
+        calibration=rel(pins["calibration"]["calibration"], "calibration"),
+        fit_trace=rel(pins["calibration"]["manifest"], "calibration"),
+        gate_trace=rel(pins["held_out_eval"]["manifest"], "held_out_eval"),
+        source_files={"path": f"pair/{src_pin['path']}", "sha256": src_pin["sha256"]},
+    )
+    plan = dict(config_sha256=files["config.json"], index_sha256=None, stacks={}, model=str(model))
+    return spec, plan
 from tools.pact_runtime_measure import launch_agreement
 
 GLM_IMAGE = ("localhost/prismaquant/spark-vllm-nccl230@sha256:"
@@ -1434,8 +1500,7 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
         plan_doc["runtime_modules"][right] = "language_model.lm_head"
     on_policy = change in ("on_policy", "swapped_trace")
     if on_policy:
-        from tests.test_on_policy_traces import _stage_fixture
-        _, _, pair, trace_plan = _stage_fixture(tmp_path)
+        pair, trace_plan = _on_policy_stage_fixture(tmp_path)
         plan_doc.update(trace_plan)
     plan = put("plan.json", plan_doc)
     def tokens(name, rows):
@@ -4930,8 +4995,7 @@ def stage1_bundle(tmp_path, monkeypatch, put, request):
     ids, forwards = torch.tensor([[0, 1, 0], [2, 4, 6]]), []
     pair, model_plan = {}, {}
     if getattr(request, "param", None) == "on_policy":
-        from tests.test_on_policy_traces import _stage_fixture
-        _, _, pair, model_plan = _stage_fixture(tmp_path)
+        pair, model_plan = _on_policy_stage_fixture(tmp_path)
         ids = probe.read_tensors(tmp_path, pair["fit_ids"])["input_ids"].long()
     class Layer(torch.nn.Module):
         def __init__(self, index, **modules):

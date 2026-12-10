@@ -338,11 +338,7 @@ def _cached_producer_tree(spec):
 
 
 def main(argv=None):
-    argv = sys.argv[1:] if argv is None else argv
-    if argv[:1] == ["on-policy-traces"]:
-        from .on_policy_traces import main as traces_main
-        return traces_main(argv[1:])
-    parser = argparse.ArgumentParser(description=__doc__, epilog="Use on-policy-traces --help for trace generation and verification.")
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("wire-shard", "wire-mtp", "capture-routes", "capture-hessians",
                                           "capture-mtp-hessians", "placements", "jobs",
                                           "join-stage1", "join-stage2", "stage1", "stage2", "stage4", "plan",

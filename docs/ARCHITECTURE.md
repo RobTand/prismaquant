@@ -26551,7 +26551,7 @@ The accumulator budget is `moe_hessian_budget_bytes` (1 GiB by default).
 The receipt records the chunk size, passes, zero-mass experts and peak bytes.
 Wire jobs must name the same blend fraction. Specs without it retain their original Gram capture.
 
-The campaign CLI exposes the trace generator at `pact_campaign on-policy-traces generate`.
+Generate disjoint trace pairs via `python3 -m prismaquant.on_policy_traces generate`.
 The fit Hessian reference binds both verified manifest digests. A calibration file cannot introduce its own digests.
 Route capture checks both token files for an on-policy gate. Set `route_gate_population="standard_text"` on capture and its consumers to use a separate text gate with on-policy fit data.
 New traced route receipts name the gate population. An older traced receipt must bind its gate file to the held-out manifest.
