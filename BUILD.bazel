@@ -8060,6 +8060,23 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/on_policy_traces",
+    srcs = [
+        "prismaquant/on_policy_traces.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/kl_measurement",
+        ":prismaquant/on_policy_prompts",
+        ":prismaquant/on_policy_sampling",
+        ":prismaquant/tensor_digests",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "archive/hdq_2026-05-14/tools/w4a4_geodesic_sweep",
     srcs = [
         "archive/hdq_2026-05-14/tools/w4a4_geodesic_sweep.py",
@@ -12632,12 +12649,15 @@ pq_py_library(
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/lane_eligibility",
+        ":prismaquant/on_policy_prompts",
+        ":prismaquant/on_policy_traces",
         ":prismaquant/pact_campaign_roles",
         ":prismaquant/pact_exact_v2",
         ":prismaquant/pact_v2_binder",
         ":prismaquant/tensor_digests",
         ":prismaquant/tessera_runtime_contract",
         ":prismaquant/tessera_serving_runtime_pin",
+        ":prismaquant/tokenizer_identity",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
@@ -12778,6 +12798,17 @@ pq_py_library(
 filegroup(
     name = "files/tools/ci",
     srcs = glob(["tools/ci/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
+)
+
+pq_py_library(
+    name = "prismaquant/on_policy_prompts",
+    srcs = [
+        "prismaquant/on_policy_prompts.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+    ],
 )
 
 pq_py_library(
@@ -17426,6 +17457,21 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/digests",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/on_policy_sampling",
+    srcs = [
+        "prismaquant/on_policy_sampling.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/model_runtime",
+        ":prismaquant/tokenizer_identity",
+        "@pq_pip//torch",
+        "@pq_pip//transformers",
     ],
 )
 
