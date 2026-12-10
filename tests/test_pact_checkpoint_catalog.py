@@ -1795,25 +1795,123 @@ def test_blackwell_fp4_uses_the_campaign_wire_bounds(tmp_path, monkeypatch, rate
         CheckpointCatalog(codec.encoded(catalog.index | {"sensitivity_sha256": bytes_sha256hex(raw)}), raw)
 
 
-def test_catalog_preserves_choice_indexes_above_one_byte(tmp_path, monkeypatch):
+def test_catalog_prunes_wide_mixed_menu_and_preserves_native_revisions(tmp_path, monkeypatch):
     rates = range(1025, 1041)
     choices = sorted((_dense_rates(q, k) for q, k in product(rates, repeat=2)), key=block_format_key, reverse=True)
-    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch, tied=True, pure_text=True, mixed=choices, body=DENSE))
+    spec = _make_campaign(tmp_path, monkeypatch, tied=True, pure_text=True, mixed=choices, body=DENSE)
+    # Rebuild the old, internally consistent v2 catalog with its full 9-bit menu.
+    with monkeypatch.context() as patch:
+        full = {(DENSE, fmt) for fmt in (*FORMATS, *map(block_format_key, choices))}
+        patch.setattr("prismaquant.pact_campaign_package._frontier_pairs", lambda members, curves: full)
+        legacy_root = _package(tmp_path, spec, "legacy")
+    legacy = _open(legacy_root)
+    assert legacy.choice_width == 9
+    assert int.from_bytes(b64decode(legacy.table["frontiers"]["a16"][0][2]), "little") >= 256
+    legacy_plan = verify_revision_trees(legacy_root)
+    with pytest.raises(ValueError, match="block inventory differs from the spec frontiers"):
+        verify_revision_trees(legacy_root, spec=tmp_path / "legacy.json")
+
+    root = _package(tmp_path, spec)
     catalog = _open(root)
-    selected = catalog.select(gb_bytes("18"), "a16")
+    plan = verify_revision_trees(root, spec=tmp_path / "hf.json")
+    assert catalog.index["tiers"] == legacy.index["tiers"]
+    assert plan.keys() == legacy_plan.keys()
+    old_pin, new_pin = (codec.sha256(item.index).encode() for item in (legacy, catalog))
+    assert new_pin != old_pin
+    for revision in plan.keys() - {"catalog"}:
+        metadata = {MANIFEST, INDEX, SENSITIVITY} if revision == "main" else {MANIFEST}
+        assert plan[revision].keys() == legacy_plan[revision].keys()
+        assert all(plan[revision][f] == legacy_plan[revision][f] for f in plan[revision].keys() - metadata)
+        manifest = (legacy_root / revision / MANIFEST).read_bytes()
+        assert old_pin in manifest
+        assert (root / revision / MANIFEST).read_bytes() == manifest.replace(old_pin, new_pin, 1)
+    assert catalog.table["loss_scale"] == legacy.table["loss_scale"]
+    assert catalog.resident == legacy.resident
+    used = set()
+    for edition, budgets in legacy.resident.items():
+        for budget in budgets:
+            choice = legacy.select(budget, edition)
+            assert catalog.select(budget, edition) == choice
+            used.update(choice.formats)
     wanted = block_format_key(choices[0])
-    assert selected.formats == (wanted,) and len(catalog.table["blocks"][DENSE]) == 259
-    assert catalog.choice_width == 9
-    _, _, encoded = catalog.table["frontiers"]["a16"][0]
-    assert int.from_bytes(b64decode(encoded), "little") >= 256
-    wanted_shard = f"block-{codec.sha256([DENSE, wanted])}.safetensors"
-    assert wanted_shard in selected.shards
-    assert wanted_shard in verify_revision_trees(root)["a16-min"]
-    catalog.table["frontiers"]["a16"][0][2] = encode_choices((511,), 9)
-    raw = codec.encoded(catalog.table)
-    invalid = CheckpointCatalog(codec.encoded(catalog.index | {"sensitivity_sha256": bytes_sha256hex(raw)}), raw)
+    assert catalog.select(gb_bytes("18"), "a16").formats == (wanted,)
+    assert catalog.formats == sorted(used) and catalog.allowed["blackwell"] == used
+    assert catalog.mixed_formats == {wanted: min(choices[0].values())}
+    assert catalog.choice_width == max(1, (len(used) - 1).bit_length()) < 9
+    assert len(legacy.menus[0]) == 259 and len(catalog.menus[0]) == len(used)
+    removed = legacy.shards.keys() - catalog.shards.keys()
+    assert len(removed) == 259 - len(used)
+    recipe = _json(root / "catalog" / SERVING)
+    assert removed.isdisjoint(path.name for path in (root / "catalog").iterdir())
+    assert removed.isdisjoint(recipe["shards"]) and removed.isdisjoint(plan["catalog"])
+    assert removed.isdisjoint(name for names, _ in recipe["resident_backings"] for name in names)
+    old_bytes = sum(path.stat().st_size for path in (legacy_root / "catalog").glob("*.safetensors"))
+    new_bytes = sum(path.stat().st_size for path in (root / "catalog").glob("*.safetensors"))
+    assert old_bytes - new_bytes == sum(legacy.shards[f]["bytes"] for f in removed) > 0
+
+    legacy.table["frontiers"]["a16"][0][2] = encode_choices((511,), 9)
+    raw = codec.encoded(legacy.table)
+    invalid = CheckpointCatalog(codec.encoded(legacy.index | {"sensitivity_sha256": bytes_sha256hex(raw)}), raw)
     with pytest.raises(ValueError, match="frontier references a missing format"):
         invalid.select(gb_bytes("18"), "a16")
+
+
+def test_catalog_keeps_formats_used_only_by_lower_editions(tmp_path, monkeypatch):
+    prices = _prices
+
+    def block_prices(module, fmt):
+        wire, _, loss = prices(module, fmt)
+        return wire, 500_000_000, loss if module == BODY else FORMATS.index(fmt)
+
+    monkeypatch.setattr(sys.modules[__name__], "_prices", block_prices)
+    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch))
+    catalog = _open(root)
+    assert {block: {catalog.formats[row[0]] for row in menu}
+            for block, menu in catalog.table["blocks"].items()} == {BODY: {FORMATS[-1]}, HEAD: set(FORMATS)}
+    for edition, formats in MENUS.items():
+        assert catalog.select(gb_bytes("20"), edition).formats == (formats[0], FORMATS[-1])
+    verify_revision_trees(root, spec=tmp_path / "hf.json")
+
+
+@pytest.mark.parametrize("damage", ["binding", "image", "wire", "unowned"])
+def test_catalog_audits_pruned_uniform_exports(tmp_path, monkeypatch, capsys, damage):
+    prices = _prices
+
+    def block_prices(module, fmt):
+        wire, resident, loss = prices(module, fmt)
+        return wire, 500_000_000 if module == BODY else resident, loss
+
+    monkeypatch.setattr(sys.modules[__name__], "_prices", block_prices)
+    spec = _make_campaign(tmp_path, monkeypatch, tied=True)
+    root = _package(tmp_path, spec)
+    catalog = _open(root)
+    assert catalog.formats == [FORMATS[-1]] and catalog.choice_width == 1
+    assert all(catalog.select(gb_bytes("20"), edition).formats == (FORMATS[-1],) for edition in MENUS)
+    verify_revision_trees(root, spec=tmp_path / "hf.json")
+    arm = spec["exports"][0]
+    ref = arm["binding"]["path"]
+    binding = _json(tmp_path / ref)
+    if damage == "binding":
+        binding["source_files_sha256"] = "0" * 64
+        error = "export source differs"
+    elif damage == "image":
+        binding["image"] = "other.example/image@sha256:" + "0" * 64
+        error = "different serving image"
+    else:
+        path = tmp_path / arm["checkpoint"] / "model.safetensors"
+        tensors = load_file(path)
+        if damage == "wire":
+            tensors[EXPERTS[0] + ".wire"][-1] ^= np.uint8(0x80)
+            error = "wire frame differs from priced roles"
+        else:
+            tensors["extra.input_global_scale"] = np.ones(1, dtype=np.float32)
+            error = "unowned wire or scale"
+        save_file(tensors, path)
+        binding.update(files={path.name: file_sha256hex(path)}, tensors=dict.fromkeys(tensors, path.name))
+    arm["binding"] = _replace(tmp_path, ref, binding)
+    with pytest.raises(SystemExit, match="2"):
+        _package(tmp_path, spec, "bad")
+    assert error in capsys.readouterr().err and not (tmp_path / "bad").exists()
 
 
 @pytest.mark.parametrize("rate", [2560, 3072, 3584])

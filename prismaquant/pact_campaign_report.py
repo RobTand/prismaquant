@@ -717,6 +717,11 @@ def _catalog_curves(priced, variants, menus):
     return scale, curves
 
 
+def _frontier_pairs(members, curves):
+    return {(module, fmt) for rows in curves.values() for _, _, formats in rows
+            for module, fmt in zip(members, formats, strict=True)}
+
+
 def _campaign_prices(spec, base):
     require(spec["variants"].keys() == set(EDITIONS), "supply a16, fp8 and Blackwell reports")
     variants = {edition: catalog_frontier(base, spec["variants"][edition]) for edition in EDITIONS}
@@ -819,6 +824,10 @@ def authenticate_catalog_recipe(spec_path, catalog, recipe):
     priced, variants, menus, provenance, _ = _campaign_prices(spec, base)
     require(catalog.index["stage0_2"] == provenance, "Stage 0–2 provenance differs from the spec")
     scale, curves = _catalog_curves(priced, variants, menus)
+    shards = {(block, catalog.formats[fmt]): catalog.names[shard]
+              for block, menu in catalog.table["blocks"].items() for fmt, shard, *_ in menu}
+    require(shards.keys() == _frontier_pairs(sorted(priced["members"]), curves),
+            "catalog block inventory differs from the spec frontiers")
     for edition, rows in curves.items():
         published = [catalog.select(resident, edition) for resident in catalog.resident[edition]]
         require(catalog.table["loss_scale"] == scale
@@ -830,8 +839,6 @@ def authenticate_catalog_recipe(spec_path, catalog, recipe):
     require(codec.sha256(config) == recipe["config_sha256"], "source config differs from the spec")
     require(recipe["optional_residency"] == _optional_residency(spec, base, priced, variants),
             "optional residency differs from the spec")
-    shards = {(block, catalog.formats[fmt]): catalog.names[shard]
-              for block, menu in catalog.table["blocks"].items() for fmt, shard, *_ in menu}
     prices = pin(base, spec["variants"]["blackwell"]["prices"]).path
     require(recipe["resident_backings"] == _resident_backings(priced, prices, shards),
             "resident backings differ from the spec")
