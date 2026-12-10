@@ -56,8 +56,8 @@ def test_pinned_metadata_parses_in_a_fresh_serving_free_process(tmp_path):
     child = '''
 from prismaquant.tessera_runtime_contract import installed_runtime_snapshot
 snapshot = installed_runtime_snapshot()
-assert len(snapshot.eligibility.cells) == 54
-assert snapshot.sha256 == '04fa6ed23f6e547d4a34d38fbaaf08c3c5d39f96f004e89b93eea3e563c5090c'
+assert len(snapshot.eligibility.cells) == 66
+assert snapshot.sha256 == '2941fc6c4d8fc8e73840fcd11fe1eb6388292f995cc9aedaf0b5423f62e0658c'
 snapshot.require_exact_pin()
 from types import SimpleNamespace
 from tessera.metadata import BF16_ACTIVATION_CONTRACT, FP8_T2
@@ -70,7 +70,7 @@ assert _routed_library(('tessera::routed_window_classes', 'native_routed_window_
 from prismaquant.tessera_runtime_contract import TESSERA_DEV_PIN_COMMIT
 from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
 pin = load_tessera_serving_runtime_pin()
-assert pin.commit == pin.producer_commit == TESSERA_DEV_PIN_COMMIT == 'd4cc54645c7adee5cc89dcb1de49df25101d293f'
+assert pin.commit == pin.producer_commit == TESSERA_DEV_PIN_COMMIT == 'e9e959e00ca3f80669c2bf38c7fc62ceedeb6378'
 assert not any(name == 'tessera.serving' or name.startswith('tessera.serving.') for name in sys.modules)
 print('PUBLIC-METADATA-OK')
 '''
