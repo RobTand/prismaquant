@@ -3,7 +3,7 @@
 ``main`` ships the host PLE as BF16 and prices it at ``0 B`` resident (``pact_campaign_package``).
 That stays the only default: mode ``none`` writes nothing, so a default export is byte-identical to
 one made without this module. A companion is a separate, explicit request that adds one manifest,
-``companion-ple.json``, next to the packaged revisions:
+``companion-ple.json``, inside the catalog revision, where the revision verifier hashes it:
 
 * ``host_pinned_bf16``: the BF16 PLE shards stay unquantized. The manifest tells a serving plugin
   that it may map them onto pinned host RAM (a discrete GPU) or gather rows over RDMA; on unified
@@ -70,14 +70,27 @@ def manifest(mode, ple):
                 placement=dict(discrete_gpu=["pinned_host", "rdma_gather"], unified_memory="resident"))
 
 
-def write_manifest(output, spec):
-    """Write ``companion-ple.json`` into the packaged ``output`` when ``spec`` asks for a companion."""
-    from .pact_checkpoint_catalog import SENSITIVITY
-    mode = parse_mode(spec.get("companion_ple_mode"))
-    if mode == "none":
-        return None
-    ple = json.loads((Path(output) / "catalog" / SENSITIVITY).read_bytes())["components"]["ple"]
+def write_into(catalog_root, mode, ple):
+    """Write ``companion-ple.json`` into the catalog revision before it is published; return the names written.
+
+    Mode ``none`` writes nothing. The caller records each name's size and SHA-256 in the upload plan, so the
+    revision verifier covers the file like every other catalog file.
+    """
     record = manifest(mode, ple)
-    path = Path(output) / FILENAME
-    path.write_bytes(codec.encoded(record))
-    return path
+    if record is None:
+        return ()
+    (Path(catalog_root) / FILENAME).write_bytes(codec.encoded(record))
+    return (FILENAME,)
+
+
+def verify_published(catalog_root, files, ple):
+    """Refuse a published companion manifest that is not the one the catalog's PLE component states."""
+    if FILENAME not in files:
+        return
+    try:
+        record = json.loads((Path(catalog_root) / FILENAME).read_bytes())
+        expected = manifest(record["mode"], ple)
+    except (ValueError, KeyError, TypeError) as error:
+        raise CompanionPleRefused(f"unreadable companion PLE manifest: {error}") from error
+    if record != expected:
+        raise CompanionPleRefused("companion PLE manifest differs from the catalog's host PLE component")

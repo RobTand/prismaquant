@@ -3300,7 +3300,6 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
-        ":prismaquant/pact_checkpoint_catalog",
     ],
 )
 
@@ -5208,6 +5207,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/catalog_rs",
+        ":prismaquant/companion_ple",
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/pact_campaign_report",
@@ -9211,7 +9211,6 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/campaign_container_spec",
-        ":prismaquant/companion_ple",
         ":prismaquant/digests",
         ":prismaquant/fla_config_pin",
         ":prismaquant/pact_campaign_hessian",

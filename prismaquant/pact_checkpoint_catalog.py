@@ -513,6 +513,7 @@ class CheckpointCatalog:
 
 
 def _verify_catalog_revisions(output, revisions, spec):
+    from .companion_ple import FILENAME as COMPANION_PLE, verify_published as verify_companion_ple
     from .pact_checkpoint_files import validate_loader_assets, verify_catalog_shards
 
     root = output / "catalog"
@@ -523,9 +524,11 @@ def _verify_catalog_revisions(output, revisions, spec):
 
         authenticate_catalog_recipe(spec, catalog, recipe)
     assets = catalog.table["assets"]
-    require(revisions["catalog"] == catalog.shards | assets | {
+    companion = {name: revisions["catalog"][name] for name in revisions["catalog"].keys() & {COMPANION_PLE}}
+    require(revisions["catalog"] == catalog.shards | assets | companion | {
         name: revisions["catalog"][name] for name in (INDEX, SENSITIVITY, SERVING)
     }, "catalog shard or asset roster differs from sensitivity")
+    verify_companion_ple(root, companion, catalog.components["ple"])
     require(recipe["shards"].keys() == catalog.shards.keys(), "serving recipe shard roster differs from sensitivity")
     tiers = catalog.index["tiers"]
     published = {name: row for name, row in tiers.items() if row["native_revision"] is not None}
