@@ -7,7 +7,7 @@ from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from .pact_checkpoint_files import audit_wires, require_sidecar_frames
 from .pact_campaign_io import (
     cell_attests_launch, campaign_json, campaign_label, pin, pinned_snapshot, read_pin, require, require_campaign_runtime,
-    require_plan_serving_image, verify_served_native_extensions, write,
+    require_plan_serving_image, require_trace_pair, verify_served_native_extensions, write,
 )
 
 
@@ -304,6 +304,12 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     receipt_pin = spec["receipt"]
     stage2 = read_pin(base, receipt_pin)
     receipt_dir = pin(base, receipt_pin).path.parent
+    if "fit_trace" in spec or "gate_trace" in spec:
+        evidence = stage2["evidence"]
+        require("fit_ids" in evidence and evidence.get("gate_ids", {}).get("sha256") == spec["gate_ids"]["sha256"],
+                "on-policy traces need the Stage 2 receipt's own fit_ids and the same gate_ids")
+        fit = read_tensors(receipt_dir, evidence["fit_ids"])["input_ids"]
+        require_trace_pair(spec, base, plan=plan, fit=fit, gate=gate_ids, fit_pin=evidence["fit_ids"])
     protocol_ref = stage2["evidence"]["protocol"]
     require(protocol_ref["sha256"] == scope.protocol_sha256, "different Stage 2 protocol")
     protocol = read_pin(receipt_dir, protocol_ref)

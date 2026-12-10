@@ -447,7 +447,7 @@ def test_certified_mode_refuses_foreign_draw_provenance(tmp_path, monkeypatch, o
 
 
 @pytest.mark.parametrize('dev_mode', ['dev', 'certified'])
-@pytest.mark.parametrize('role', ['validation', 'test'])
+@pytest.mark.parametrize('role', ['validation', 'test', 'held_out_eval'])
 def test_final_benchmark_split_refuses_in_both_modes(tmp_path, monkeypatch, role, dev_mode):
     if dev_mode == 'certified':
         monkeypatch.setenv('PRISMAQUANT_DEV_MODE', '0')

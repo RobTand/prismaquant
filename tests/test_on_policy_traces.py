@@ -1,0 +1,816 @@
+"""On-policy calibration / held-out evaluation traces (#6196): banks, packing, disjointness, stage wiring."""
+import copy
+import json
+from types import SimpleNamespace
+
+import pytest
+import torch
+from safetensors.torch import load, save
+
+from prismaquant import on_policy_prompts, on_policy_traces as traces
+from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
+from prismaquant.on_policy_prompts import DOMAINS, NGRAM_N, prompt_bank, prompt_ngrams, prompt_pack_sha256, prompt_text
+from prismaquant.on_policy_sampling import ChatSampler, CompletionsSampler, Request, Sampling
+from prismaquant.on_policy_traces import (
+    TraceConfig, TraceDisjointnessError, bind_ids, generate_pair, generate_trace, verify_disjoint)
+from prismaquant.tensor_digests import token_ids_int32_sha256
+from prismaquant.tokenizer_identity import build_tokenizer_identity
+
+IMAGE = "registry.example/vllm@sha256:" + "a" * 64
+
+
+def _model_dir(tmp_path, name="model"):
+    root = tmp_path / name
+    root.mkdir(exist_ok=True)
+    (root / "config.json").write_bytes(b'{"architectures": ["Fake"]}')
+    (root / "tokenizer.json").write_bytes(b'{"model": {}}')
+    (root / "model.safetensors").write_bytes(b"weights")
+    return root
+
+
+def _checkpoint_oracle(directory):
+    """An independent spelling of the checkpoint identity: config, index and every weight shard by SHA-256."""
+    names = ["config.json", *(["model.safetensors.index.json"] if (directory / "model.safetensors.index.json").exists() else []),
+             *sorted(p.name for p in directory.glob("*.safetensors"))]
+    files = {name: bytes_sha256hex((directory / name).read_bytes()) for name in names}
+    return dict(files=files, sha256=codec.sha256(files))
+
+
+class FakeModel:
+    def __init__(self, directory):
+        self.model_id = directory.name
+        self.tokenizer_sha256 = build_tokenizer_identity(directory)["content_sha256"]
+        self.checkpoint = _checkpoint_oracle(directory)
+
+    def render(self, messages, tools, template_kwargs):
+        text = " ".join(m["content"] for m in messages) + "".join(t["function"]["name"] for t in tools)
+        return [1] + [ord(c) % 251 + 2 for c in text] + [2]
+
+    def decode(self, ids):
+        return " ".join(map(str, ids))
+
+
+class FakeSampler:
+    serving = {"backend": "hf", "device": "cpu"}
+
+    def complete(self, request, sampling, seed):
+        return [(seed * 31 + k * 17 + sum(request.prompt_ids)) % 500 + 3 for k in range(30)] + [2]
+
+
+CONFIG = TraceConfig(seq_len=64, target_tokens=640, sampling=Sampling(0.7, 0.95, 32, 5))
+
+
+def _trace(tmp_path, split="calibration", model=None):
+    model = model or FakeModel(_model_dir(tmp_path))
+    return generate_trace(model, FakeSampler(), split, CONFIG, backend="fake")
+
+
+def _pair(tmp_path):
+    out = tmp_path / "pair"
+    pins = generate_pair(FakeModel(_model_dir(tmp_path)), FakeSampler(), CONFIG, out, backend="fake",
+                         eval_target_tokens=256)
+    return out, pins
+
+
+def _manifests(tmp_path):
+    out, _ = _pair(tmp_path)
+    (cal, cal_ids), (held, held_ids) = (traces.load_trace(out / s) for s in ("calibration", "held_out_eval"))
+    return cal, held, cal_ids, held_ids
+
+
+def test_banks_cover_five_domains_and_share_nothing():
+    cal, held = prompt_bank("calibration"), prompt_bank("held_out_eval")
+    assert {p["domain"] for p in cal} == {p["domain"] for p in held} == set(DOMAINS)
+    assert len({p["prompt_id"] for p in cal} | {p["prompt_id"] for p in held}) == len(cal) + len(held)
+    assert {prompt_text(p) for p in cal}.isdisjoint({prompt_text(p) for p in held})
+    cal_grams = set().union(*(prompt_ngrams(prompt_text(p)) for p in cal))
+    assert all(cal_grams.isdisjoint(prompt_ngrams(prompt_text(p))) for p in held)
+    tool_names = lambda bank: {t["function"]["name"] for p in bank for t in p["tools"]}
+    assert tool_names(cal) and tool_names(cal).isdisjoint(tool_names(held))
+    assert prompt_pack_sha256(prompt_bank("calibration")) == prompt_pack_sha256(cal) != prompt_pack_sha256(held)
+    assert {p["domain"]: p["template_kwargs"] for p in cal}["reasoning"] == {"enable_thinking": True}
+
+
+def test_trace_packs_full_rows_with_pact_identity(tmp_path):
+    model = FakeModel(_model_dir(tmp_path))
+    trace = generate_trace(model, FakeSampler(), "calibration", CONFIG, backend="fake")
+    m = trace.manifest
+    assert list(trace.ids.shape) == [10, 64] and trace.ids.dtype == torch.int64
+    assert sum(m["domain_tokens"].values()) == 640 and set(m["domain_tokens"]) == set(DOMAINS)
+    assert m["packed_ids_sha256"] == token_ids_int32_sha256(trace.ids) == trace.calibration["fit_ids_sha256"]
+    assert trace.calibration["fit_tokens"] == 640 and len(m["row_sha256"]) == 10 and m["dropped_tokens"] >= 0
+    assert m["split_role"] == "calibration" and m["sampling"]["seed"] == 5
+    assert m["tokenizer_sha256"] == model.tokenizer_sha256 and m["checkpoint"] == model.checkpoint
+    assert m["serving"] == {"backend": "hf", "device": "cpu"} and m["prompt_pack"]["ngram_n"] == NGRAM_N
+    assert m["prompt_pack"]["sha256"] == prompt_pack_sha256(m["prompt_pack"]["prompts"])
+    again = generate_trace(model, FakeSampler(), "calibration", CONFIG, backend="fake")
+    assert again.manifest == m and torch.equal(again.ids, trace.ids)
+    other = generate_trace(model, FakeSampler(), "calibration",
+                           TraceConfig(64, 640, Sampling(0.7, 0.95, 32, 6)), backend="fake")
+    assert other.manifest["packed_ids_sha256"] != m["packed_ids_sha256"]
+
+
+def test_pair_files_are_exactly_pact_inputs(tmp_path):
+    out, pins = _pair(tmp_path)
+    for split in ("calibration", "held_out_eval"):
+        raw = (out / split / "ids.safetensors").read_bytes()
+        assert bytes_sha256hex(raw) == pins[split]["ids"]["sha256"]
+        assert set(load(raw)) == {"input_ids"}
+    contract = json.loads((out / "source_token_spans.json").read_bytes())
+    assert contract.keys() == {"fit", "gate"}
+    assert contract["fit"]["ids_sha256"] == pins["calibration"]["ids"]["sha256"]
+    manifest, ids = traces.load_trace(out / "calibration")
+    assert manifest["ids_file_sha256"] == pins["calibration"]["ids"]["sha256"] and ids.shape[0] == manifest["rows"]
+    assert json.loads((out / "calibration" / "calibration.json").read_bytes())["fit_ids_sha256"] == manifest["packed_ids_sha256"]
+    assert traces.main(["verify", str(out)]) == 0
+
+
+def test_pair_spans_satisfy_the_pact_span_check(tmp_path):
+    from prismaquant.pact_campaign_receipt import check_source_spans
+
+    out, _ = _pair(tmp_path)
+    contract = json.loads((out / "source_token_spans.json").read_bytes())
+    populations = {k: load((out / s / "ids.safetensors").read_bytes())["input_ids"]
+                   for k, s in (("fit", "calibration"), ("gate", "held_out_eval"))}
+    check_source_spans(populations, {k: v["rows"] for k, v in contract.items()})
+
+
+def test_generation_refuses_colliding_banks(monkeypatch, tmp_path):
+    monkeypatch.setattr(on_policy_prompts, "prompt_bank", lambda split: prompt_bank("calibration"))
+    with pytest.raises(TraceDisjointnessError) as raised:
+        generate_pair(FakeModel(_model_dir(tmp_path)), FakeSampler(), CONFIG, tmp_path / "bad", backend="fake")
+    assert raised.value.field == "prompt_pack"
+    assert not (tmp_path / "bad").exists()
+
+
+def _retag(manifest, **fields):
+    manifest = copy.deepcopy(manifest)
+    manifest.update(fields)
+    return manifest
+
+
+def test_disjoint_pair_passes(tmp_path):
+    cal, held, cal_ids, held_ids = _manifests(tmp_path)
+    verify_disjoint(cal, held, calibration_ids=cal_ids, held_out_ids=held_ids)
+
+
+@pytest.mark.parametrize("case", [
+    "split_missing", "split_swapped", "split_identical", "model_id", "tokenizer_sha256", "checkpoint", "serving",
+    "pack_sha_tampered", "pack_shared", "row_overlap", "ids_not_manifest"])
+def test_every_overlap_refuses_naming_its_field(tmp_path, case):
+    cal, held, cal_ids, held_ids = _manifests(tmp_path)
+    ids = {}
+    if case == "split_missing":
+        held = {k: v for k, v in held.items() if k != "split_role"}
+        field = "held_out.split_role"
+    elif case == "split_swapped":
+        cal, held = held, cal
+        field = "calibration.split_role"
+    elif case == "split_identical":
+        held = _retag(held, split_role="calibration")
+        field = "held_out.split_role"
+    elif case in ("model_id", "serving"):
+        held = _retag(held, **{case: "other" if case == "model_id" else {"backend": "hf", "device": "cuda"}})
+        field = case
+    elif case == "tokenizer_sha256":
+        held = _retag(held, tokenizer_sha256="2" * 64)
+        field = case
+    elif case == "checkpoint":
+        files = dict(held["checkpoint"]["files"], **{"model.safetensors": "3" * 64})
+        held = _retag(held, checkpoint=dict(files=files, sha256=codec.sha256(files)))
+        field = case
+    elif case == "pack_sha_tampered":
+        held = _retag(held, prompt_pack=dict(held["prompt_pack"], sha256="3" * 64))
+        field = "held_out.prompt_pack.sha256"
+    elif case == "pack_shared":
+        held = _retag(held, prompt_pack=copy.deepcopy(cal["prompt_pack"]))
+        field = "held_out.prompt_pack.id"
+    elif case == "row_overlap":
+        held = _retag(held, row_sha256=[cal["row_sha256"][0]] + held["row_sha256"][1:])
+        field = "row_sha256"
+    else:
+        ids = dict(calibration_ids=cal_ids, held_out_ids=held_ids.flip(0))
+        field = "row_sha256"
+    with pytest.raises(TraceDisjointnessError) as raised:
+        verify_disjoint(cal, held, **ids)
+    assert raised.value.field == field and field in str(raised.value)
+
+
+def _collide(monkeypatch, tmp_path, edit):
+    """Manifests whose held-out bank was edited and is self-consistent, so only the overlap checks can refuse."""
+    model = FakeModel(_model_dir(tmp_path))
+    real = on_policy_prompts.prompt_bank
+
+    def bank(split):
+        prompts = copy.deepcopy(real(split))
+        if split == "held_out_eval":
+            edit(prompts, real("calibration"))
+        return prompts
+
+    monkeypatch.setattr(on_policy_prompts, "prompt_bank", bank)
+    return [generate_trace(model, FakeSampler(), s, CONFIG, backend="fake").manifest for s in ("calibration", "held_out_eval")]
+
+
+@pytest.mark.parametrize("field, edit", [
+    ("prompt_id", lambda held, cal: held[0].update(prompt_id=cal[0]["prompt_id"])),
+    ("prompt_text", lambda held, cal: held[0].update(
+        messages=[{"role": "user", "content": cal[0]["messages"][0]["content"].upper() + "  "}], tools=[])),
+    ("prompt_ngram", lambda held, cal: held[0].update(messages=[{"role": "user", "content": "Unrelated opening. " + " ".join(
+        cal[0]["messages"][0]["content"].split()[:NGRAM_N]) + " and an unrelated ending."}], tools=[])),
+])
+def test_prompt_overlaps_refuse_in_the_verifier(monkeypatch, tmp_path, field, edit):
+    cal, held = _collide(monkeypatch, tmp_path, edit)
+    with pytest.raises(TraceDisjointnessError) as raised:
+        verify_disjoint(cal, held)
+    assert raised.value.field == field
+
+
+# -- P1-2: token digests ----------------------------------------------------------------------------------------------
+
+
+def test_bind_ids_checks_dtype_range_and_the_packed_digest(tmp_path):
+    cal, _, cal_ids, _ = _manifests(tmp_path)
+    bind_ids(cal, cal_ids)
+    bind_ids(cal, cal_ids.to(torch.int32))
+    with pytest.raises(TraceDisjointnessError) as raised:
+        bind_ids(dict(cal, packed_ids_sha256="0" * 64), cal_ids)
+    assert raised.value.field == "packed_ids_sha256"
+    for bad in (cal_ids.float(), cal_ids.bool(), cal_ids.to(torch.int16)):
+        with pytest.raises(TraceDisjointnessError) as raised:
+            bind_ids(cal, bad)
+        assert raised.value.field == "dtype"
+    wide = cal_ids.clone()
+    wide[0, 0] = 2 ** 32 + int(cal_ids[0, 0])  # wraps to the same int32 after the cast
+    with pytest.raises(TraceDisjointnessError) as raised:
+        bind_ids(cal, wide)
+    assert raised.value.field == "token_range"
+
+
+def test_stage4_style_binding_refuses_a_stale_packed_digest(tmp_path):
+    cal, held, cal_ids, held_ids = _manifests(tmp_path)
+    with pytest.raises(TraceDisjointnessError) as raised:
+        verify_disjoint(cal, dict(held, packed_ids_sha256="0" * 64), calibration_ids=cal_ids, held_out_ids=held_ids)
+    assert raised.value.field == "packed_ids_sha256"
+
+
+def test_published_verify_checks_pins_and_calibration_records(tmp_path):
+    out, _ = _pair(tmp_path)
+    traces.verify_published_traces(out)
+    record = out / "calibration" / "calibration.json"
+    good = record.read_bytes()
+    record.write_bytes(good.replace(b'"fit_tokens":640', b'"fit_tokens":639'))
+    assert record.read_bytes() != good
+    with pytest.raises(TraceDisjointnessError) as raised:
+        traces.verify_published_traces(out)
+    assert raised.value.field == "pins.calibration.calibration"
+    with pytest.raises(TraceDisjointnessError) as raised:
+        traces.load_trace(out / "calibration")
+    assert raised.value.field == "calibration.json"
+    record.write_bytes(good)
+    traces.verify_published_traces(out)
+    (out / "source_token_spans.json").write_bytes(b"{}")
+    with pytest.raises(TraceDisjointnessError):
+        traces.verify_published_traces(out)
+
+
+def _repin(out, edit):
+    pins = json.loads((out / "pins.json").read_bytes())
+    edit(pins)
+    (out / "pins.json").write_bytes(codec.encoded(pins))
+
+
+@pytest.mark.parametrize("case", ["ids_pin_names_the_other_split", "missing_manifest_pin", "spans_byte_count", "extra_pin",
+                                  "pin_path_traversal"])
+def test_published_verify_binds_each_pin_to_the_exact_file_it_loads(tmp_path, case):
+    out, _ = _pair(tmp_path)
+    if case == "ids_pin_names_the_other_split":
+        def edit(pins):
+            pins["calibration"]["ids"] = dict(pins["held_out_eval"]["ids"], path="../held_out_eval/ids.safetensors")
+    elif case == "missing_manifest_pin":
+        def edit(pins):
+            del pins["calibration"]["manifest"]
+    elif case == "spans_byte_count":
+        def edit(pins):
+            pins["source_token_spans"]["byte_count"] += 1
+    elif case == "extra_pin":
+        def edit(pins):
+            pins["held_out_eval"]["extra"] = pins["held_out_eval"]["ids"]
+    else:
+        def edit(pins):
+            pins["held_out_eval"]["manifest"]["path"] = "../calibration/manifest.json"
+    _repin(out, edit)
+    with pytest.raises(TraceDisjointnessError) as raised:
+        traces.verify_published_traces(out)
+    assert raised.value.field.startswith("pins")
+
+
+# -- P1-3: a manifest cannot weaken its own overlap check ---------------------------------------------------------------
+
+
+def _with_pack(manifest, **pack):
+    pack = dict(manifest["prompt_pack"], **pack)
+    if "prompts" in pack:
+        pack["sha256"] = prompt_pack_sha256(pack["prompts"])
+    return _retag(manifest, prompt_pack=pack)
+
+
+@pytest.mark.parametrize("case", ["empty_bank", "trimmed_bank", "huge_ngram", "foreign_prompt_id", "no_used_prompts"])
+def test_manifest_cannot_weaken_its_overlap_check(tmp_path, case):
+    cal, held, _, _ = _manifests(tmp_path)
+    if case == "empty_bank":
+        held = _with_pack(held, prompts=[])
+        field = "held_out.prompt_pack.prompts"
+    elif case == "trimmed_bank":
+        held = _with_pack(held, prompts=held["prompt_pack"]["prompts"][:3])
+        field = "held_out.prompt_pack.prompts"
+    elif case == "huge_ngram":
+        cal, held = (_with_pack(m, ngram_n=10_000) for m in (cal, held))
+        field = "calibration.prompt_pack.ngram_n"
+    elif case == "foreign_prompt_id":
+        held = _retag(held, used_prompt_ids=["held_out_eval/chat/9999"])
+        field = "held_out.used_prompt_ids"
+    else:
+        held = _retag(held, used_prompt_ids=[])
+        field = "held_out.used_prompt_ids"
+    with pytest.raises(TraceDisjointnessError) as raised:
+        verify_disjoint(cal, held)
+    assert raised.value.field == field
+
+
+def _served(**over):
+    return dict(backend="/v1/completions", served_model_name="m", image=IMAGE, response_models=["m"]) | over
+
+
+def test_server_serving_provenance_is_enforced_on_the_manifest(tmp_path):
+    cal, held, _, _ = _manifests(tmp_path)
+    verify_disjoint(_retag(cal, serving=_served()), _retag(held, serving=_served()))
+    for bad in (_served(image="registry.example/vllm:latest"), _served(image=None), _served(response_models=["m", "other"]),
+                _served(response_models=[]), _served(served_model_name=""), _served(backend="/v1/other")):
+        with pytest.raises(TraceDisjointnessError) as raised:
+            verify_disjoint(_retag(cal, serving=_served()), _retag(held, serving=bad))
+        assert raised.value.field == "held_out.serving", bad
+
+
+# -- samplers: P1-4 identity, P1-5 prompt echo ------------------------------------------------------------------------
+
+
+class _Server:
+    def __init__(self, answer):
+        self.answer, self.calls = answer, []
+
+    def __call__(self, path, payload):
+        self.calls.append((path, payload))
+        return self.answer
+
+
+REQUEST = Request((5, 6, 7), ({"role": "user", "content": "hi"},), (), {"enable_thinking": True})
+GOOD = {"model": "m", "choices": [{"token_ids": [11, 12, 2], "text": "x", "prompt_token_ids": [5, 6, 7]}],
+        "usage": {"completion_tokens": 3}}
+
+
+def _with_choice(**choice):
+    return dict(GOOD, choices=[dict(GOOD["choices"][0], **choice)])
+
+
+def test_completions_sampler_sends_prompt_ids_and_returns_sampled_ids():
+    server = _Server(GOOD)
+    sampler = CompletionsSampler(server, "m", IMAGE)
+    assert sampler.complete(REQUEST, Sampling(0.5, 0.9, 16, 1), 9) == [11, 12, 2]
+    (path, payload), = server.calls
+    assert path == "/v1/completions" and payload["prompt"] == [5, 6, 7] and payload["seed"] == 9
+    assert payload["return_token_ids"] is True and payload["skip_special_tokens"] is False
+    assert sampler.serving == dict(backend="/v1/completions", served_model_name="m", image=IMAGE, response_models=["m"])
+
+
+@pytest.mark.parametrize("answer", [
+    {"model": "m", "choices": [{"text": "only text"}], "usage": {"completion_tokens": 3}},
+    {"model": "m", "choices": [{"token_ids": [11, 12, 2]}], "usage": {"completion_tokens": 4}},
+    {"model": "m", "choices": [{"token_ids": [11, 12, 2], "prompt_token_ids": [5, 6, 8]}], "usage": {"completion_tokens": 3}}])
+def test_completions_sampler_refuses_unfaithful_answers(answer):
+    with pytest.raises(ValueError, match="on-policy sampling"):
+        CompletionsSampler(_Server(answer), "m", IMAGE).complete(REQUEST, Sampling(), 0)
+
+
+def test_chat_sampler_needs_the_servers_rendering_to_equal_ours():
+    server = _Server(GOOD)
+    assert ChatSampler(server, "m", IMAGE).complete(REQUEST, Sampling(), 0) == [11, 12, 2]
+    assert server.calls[0][0] == "/v1/chat/completions" and server.calls[0][1]["chat_template_kwargs"] == {"enable_thinking": True}
+    for answer in (_with_choice(prompt_token_ids=[5, 6, 9]), _with_choice(prompt_token_ids=None)):
+        with pytest.raises(ValueError, match="on-policy sampling"):
+            ChatSampler(_Server(answer), "m", IMAGE).complete(REQUEST, Sampling(), 0)
+
+
+@pytest.mark.parametrize("answer", [
+    dict(_with_choice(prompt_token_ids=None), prompt_token_ids=[5, 6, 9]),   # top-level wrong, choice-level null
+    dict(_with_choice(prompt_token_ids=[5, 6, 8]), prompt_token_ids=[5, 6, 7]),  # the two echoes disagree
+    dict(_with_choice(prompt_token_ids=None), prompt_token_ids=None)])        # no echo at all
+def test_chat_sampler_resolves_the_prompt_echo_once(answer):
+    with pytest.raises(ValueError, match="on-policy sampling"):
+        ChatSampler(_Server(answer), "m", IMAGE).complete(REQUEST, Sampling(), 0)
+    top_only = dict(_with_choice(prompt_token_ids=None), prompt_token_ids=[5, 6, 7])
+    assert ChatSampler(_Server(top_only), "m", IMAGE).complete(REQUEST, Sampling(), 0) == [11, 12, 2]
+
+
+def test_server_samplers_are_bound_to_one_served_model_and_image():
+    with pytest.raises(ValueError, match="on-policy sampling"):
+        CompletionsSampler(_Server(dict(GOOD, model="other")), "m", IMAGE).complete(REQUEST, Sampling(), 0)
+    for image in ("", "vllm:latest", "vllm@sha256:abc"):
+        with pytest.raises(ValueError, match="serving image"):
+            CompletionsSampler(_Server(GOOD), "m", image)
+
+
+def test_tokenizer_identity_covers_every_tokenizer_file_and_the_checkpoint(tmp_path, monkeypatch):
+    import sys
+
+    from prismaquant import on_policy_sampling
+
+    stub = SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda d: object()))
+    monkeypatch.setitem(sys.modules, "transformers", stub)
+    base = _model_dir(tmp_path, "a")
+    plain = on_policy_sampling.HfTokenizer(base)
+    for name, other in (("tokenizer.model", b"sentencepiece"), ("added_tokens.json", b'{"<x>": 9}'),
+                        ("chat_templates/tool.jinja", b"{{ tool }}")):
+        changed = _model_dir(tmp_path, "b-" + name.replace("/", "-"))
+        (changed / name).parent.mkdir(exist_ok=True)
+        (changed / name).write_bytes(other)
+        assert on_policy_sampling.HfTokenizer(changed).tokenizer_sha256 != plain.tokenizer_sha256, name
+    assert plain.tokenizer_sha256 == build_tokenizer_identity(base)["content_sha256"]
+    assert plain.checkpoint == _checkpoint_oracle(base) and "model.safetensors" in plain.checkpoint["files"]
+    (tmp_path / "empty").mkdir()
+    with pytest.raises(ValueError, match="checkpoint directory"):
+        on_policy_sampling.on_policy_checkpoint_identity(tmp_path / "empty")
+
+
+def test_sampling_refuses_greedy_and_bad_seed():
+    for args in ((0.0,), (0.7, 0.0), (0.7, 0.9, 0), (0.7, 0.9, 8, 1.5)):
+        with pytest.raises(ValueError):
+            Sampling(*args)
+
+
+def test_tokenizer_side_loads_no_weights_and_records_the_generation_config(tmp_path, monkeypatch):
+    import sys
+
+    from prismaquant import on_policy_sampling
+
+    model_dir = _model_dir(tmp_path)
+    config = json.dumps({"top_k": 20, "top_p": 0.95, "temperature": 0.6}).encode()
+    (model_dir / "generation_config.json").write_bytes(config)
+
+    class Boom:
+        @staticmethod
+        def from_pretrained(*a, **k):
+            raise AssertionError("weights were loaded")
+
+    stub = SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda d: object()), AutoModelForCausalLM=Boom)
+    monkeypatch.setitem(sys.modules, "transformers", stub)
+    side = on_policy_sampling.HfTokenizer(model_dir)
+    assert side.generation_config == {"sha256": bytes_sha256hex(config), "extras": {"top_k": 20}}
+    assert side.model_id == "model" and len(side.tokenizer_sha256) == 64
+    with pytest.raises(AssertionError, match="weights were loaded"):
+        on_policy_sampling.HfModel(model_dir)
+
+
+def test_manifest_records_the_generation_config(tmp_path):
+    class Configured(FakeModel):
+        generation_config = {"sha256": "5" * 64, "extras": {"top_k": 20}}
+
+    model = Configured(_model_dir(tmp_path))
+    manifest = generate_trace(model, FakeSampler(), "calibration", CONFIG, backend="fake").manifest
+    assert manifest["sampling"]["generation_config"] == {"sha256": "5" * 64, "extras": {"top_k": 20}}
+    assert _trace(tmp_path).manifest["sampling"]["generation_config"] is None
+
+
+# -- stage wiring -----------------------------------------------------------------------------------------------------
+
+
+def _plan(tmp_path):
+    root = tmp_path / "model"
+    return dict(config_sha256=bytes_sha256hex((root / "config.json").read_bytes()), index_sha256=None, stacks={},
+                model=str(root))
+
+
+def _spec_for(out, pins, plan_model):
+    """A PACT spec fragment pinning the pair under ``out`` (``out.parent`` is the pin base)."""
+    def pin(record, split):
+        return {"path": f"pair/{split}/{record['path']}", "sha256": record["sha256"]}
+    files = {k: v for k, v in _checkpoint_oracle(plan_model)["files"].items() if k.endswith(".safetensors")}  # shards only
+    raw = codec.encoded(files)
+    (out / "source_files.json").write_bytes(raw)
+    return dict(
+        fit_ids=pin(pins["calibration"]["ids"], "calibration"), gate_ids=pin(pins["held_out_eval"]["ids"], "held_out_eval"),
+        calibration=pin(pins["calibration"]["calibration"], "calibration"),
+        fit_trace=pin(pins["calibration"]["manifest"], "calibration"),
+        gate_trace=pin(pins["held_out_eval"]["manifest"], "held_out_eval"),
+        source_files={"path": "pair/source_files.json", "sha256": bytes_sha256hex(raw)})
+
+
+def _stage_fixture(tmp_path):
+    out, pins = _pair(tmp_path)
+    return out, pins, _spec_for(out, pins, tmp_path / "model"), _plan(tmp_path)
+
+
+def test_spec_without_traces_is_untouched(tmp_path):
+    from prismaquant.pact_campaign_io import require_trace_pair
+
+    assert require_trace_pair({"fit_ids": {}, "gate_ids": {}}, tmp_path) is None
+
+
+def test_one_trace_without_the_other_refuses(tmp_path):
+    from prismaquant.pact_campaign_io import require_trace_pair
+
+    with pytest.raises(TraceDisjointnessError) as raised:
+        require_trace_pair({"fit_trace": {}}, tmp_path)
+    assert raised.value.field == "spec"
+
+
+def test_require_trace_pair_binds_files_calibration_and_overlap(tmp_path):
+    from prismaquant.pact_campaign_io import require_trace_pair
+
+    out, pins, spec, plan = _stage_fixture(tmp_path)
+    fit = load((out / "calibration" / "ids.safetensors").read_bytes())["input_ids"]
+    gate = load((out / "held_out_eval" / "ids.safetensors").read_bytes())["input_ids"]
+    calibration = json.loads((out / "calibration" / "calibration.json").read_bytes())
+    fit_m, gate_m = require_trace_pair(spec, tmp_path, plan=plan, fit=fit, gate=gate, calibration=calibration)
+    assert (fit_m["split_role"], gate_m["split_role"]) == ("calibration", "held_out_eval")
+    with pytest.raises(TraceDisjointnessError) as raised:
+        require_trace_pair(dict(spec, gate_ids=spec["fit_ids"]), tmp_path, gate=gate)
+    assert raised.value.field == "gate_ids"
+    with pytest.raises(TraceDisjointnessError) as raised:
+        require_trace_pair(dict(spec, fit_ids=spec["gate_ids"]), tmp_path, fit=fit)
+    assert raised.value.field == "fit_ids"
+    with pytest.raises(TraceDisjointnessError) as raised:
+        require_trace_pair(spec, tmp_path, calibration=dict(calibration, text_sha256="4" * 64))
+    assert raised.value.field == "calibration"
+    with pytest.raises(TraceDisjointnessError) as raised:
+        require_trace_pair(spec, tmp_path, fit=fit.flip(0))
+    assert raised.value.field == "row_sha256"
+    swapped = dict(spec, fit_trace=spec["gate_trace"], gate_trace=spec["fit_trace"])
+    with pytest.raises(TraceDisjointnessError) as raised:
+        require_trace_pair(swapped, tmp_path)
+    assert raised.value.field == "calibration.split_role"
+
+
+def test_traces_must_come_from_the_campaigns_own_checkpoint_and_tokenizer(tmp_path):
+    from prismaquant.pact_campaign_io import require_trace_pair
+
+    out, pins, spec, plan = _stage_fixture(tmp_path)
+    require_trace_pair(spec, tmp_path, plan=plan)
+    with pytest.raises(TraceDisjointnessError) as raised:
+        require_trace_pair(spec, tmp_path, plan=dict(plan, config_sha256="9" * 64))
+    assert raised.value.field == "checkpoint"
+    foreign = _model_dir(tmp_path, "foreign")
+    (foreign / "model.safetensors").write_bytes(b"other weights")
+    forged = tmp_path / "pair" / "foreign_files.json"
+    forged.write_bytes(codec.encoded({k: v for k, v in _checkpoint_oracle(foreign)["files"].items() if k.endswith(".safetensors")}))
+    with pytest.raises(TraceDisjointnessError) as raised:
+        require_trace_pair(dict(spec, source_files={"path": "pair/foreign_files.json", "sha256": bytes_sha256hex(forged.read_bytes())}),
+                           tmp_path, plan=plan)
+    assert raised.value.field == "checkpoint"
+    (foreign / "tokenizer.json").write_bytes(b'{"model": {"other": 1}}')
+    with pytest.raises(TraceDisjointnessError) as raised:
+        require_trace_pair(spec, tmp_path, plan=dict(plan, model=str(foreign)))
+    assert raised.value.field == "tokenizer_sha256"
+
+
+def _text_gate_spec(out, pins, spec):
+    """The dual-eval Stage 0/1 spec: on-policy ``fit_ids``, a standard-text ``gate_ids``, both traces named."""
+    raw = save({"input_ids": torch.arange(2 * 64, dtype=torch.int64).reshape(2, 64) % 97 + 400})
+    (out / "text_gate.safetensors").write_bytes(raw)
+    return dict(spec, gate_ids={"path": "pair/text_gate.safetensors", "sha256": bytes_sha256hex(raw)})
+
+
+def test_dual_eval_spec_keeps_a_text_gate_at_stage_0_and_1(tmp_path):
+    from prismaquant.pact_campaign_io import campaign_fit_draw
+    from prismaquant.pact_campaign_probe import stage1_fit_draw
+
+    out, pins, spec, plan = _stage_fixture(tmp_path)
+    spec = _text_gate_spec(out, pins, spec)
+    assert campaign_fit_draw(plan, spec, tmp_path)[0].shape == (10, 64)
+    assert stage1_fit_draw(spec, tmp_path, "cpu", plan).shape == (10, 64)
+
+
+def test_stage0_fit_draw_verifies_traces(tmp_path):
+    from prismaquant.pact_campaign_io import campaign_fit_draw
+
+    out, pins, spec, plan = _stage_fixture(tmp_path)
+    fit, calibration = campaign_fit_draw(plan, spec, tmp_path)
+    assert fit.shape == (10, 64) and calibration["fit_ids_sha256"] == token_ids_int32_sha256(fit)
+    # The same spec without trace keys is the unchanged v87 path.
+    plain = {k: v for k, v in spec.items() if k not in ("fit_trace", "gate_trace")}
+    assert torch.equal(campaign_fit_draw(plan, plain, tmp_path)[0], fit)
+    # A calibration trace that is also the gate refuses at Stage 0.
+    with pytest.raises(TraceDisjointnessError):
+        campaign_fit_draw(plan, dict(spec, gate_trace=spec["fit_trace"]), tmp_path)
+
+
+def test_stage1_fit_draw_verifies_traces(tmp_path):
+    from prismaquant.pact_campaign_probe import stage1_fit_draw
+
+    out, pins, spec, plan = _stage_fixture(tmp_path)
+    fit = stage1_fit_draw(spec, tmp_path, "cpu", plan)
+    assert fit.dtype == torch.int64 and fit.shape == (10, 64)
+    with pytest.raises(TraceDisjointnessError):
+        stage1_fit_draw(dict(spec, gate_trace=spec["fit_trace"]), tmp_path, "cpu", plan)
+
+
+def test_stage1_verifies_the_stored_dtype_before_casting(tmp_path):
+    from prismaquant.pact_campaign_probe import stage1_fit_draw
+
+    out, pins, spec, plan = _stage_fixture(tmp_path)
+    ids = load((out / "calibration" / "ids.safetensors").read_bytes())["input_ids"]
+    raw = save({"input_ids": ids.float()})  # integral values: its int32 digest and every row digest are unchanged
+    (out / "float_fit.safetensors").write_bytes(raw)
+    manifest = json.loads((out / "calibration" / "manifest.json").read_bytes()) | {"ids_file_sha256": bytes_sha256hex(raw)}
+    encoded = codec.encoded(manifest)
+    (out / "float_manifest.json").write_bytes(encoded)
+    floated = dict(spec, fit_ids={"path": "pair/float_fit.safetensors", "sha256": bytes_sha256hex(raw)},
+                   fit_trace={"path": "pair/float_manifest.json", "sha256": bytes_sha256hex(encoded)})
+    with pytest.raises(TraceDisjointnessError) as raised:
+        stage1_fit_draw(floated, tmp_path, "cpu", plan)
+    assert raised.value.field == "dtype"
+
+
+def test_stage4_refuses_a_tokenizer_mutated_in_both_manifests(tmp_path):
+    out, pins, spec, plan = _stage_fixture(tmp_path)
+    mutated = {}
+    for split, key in (("calibration", "fit_trace"), ("held_out_eval", "gate_trace")):
+        manifest = json.loads((out / split / "manifest.json").read_bytes()) | {"tokenizer_sha256": "2" * 64}
+        encoded = codec.encoded(manifest)
+        (out / f"{split}_mutated.json").write_bytes(encoded)
+        mutated[key] = {"path": f"pair/{split}_mutated.json", "sha256": bytes_sha256hex(encoded)}
+    with pytest.raises(TraceDisjointnessError) as raised:
+        _gold_call(tmp_path, dict(spec, **mutated), plan, evidence_fit="calibration")
+    assert raised.value.field == "tokenizer_sha256"
+
+
+def _gold_call(tmp_path, spec, plan, evidence_fit):
+    """``served_arm`` against a Stage 2 receipt whose ``fit_ids`` evidence is ``evidence_fit`` (a split directory, or
+    ``None`` for a receipt without it)."""
+    from prismaquant.pact_campaign_gold import served_arm
+
+    receipt = tmp_path / "receipt"
+    receipt.mkdir(exist_ok=True)
+    sources = {"gate_ids": tmp_path / "pair" / "held_out_eval" / "ids.safetensors"}
+    if evidence_fit:
+        sources["fit_ids"] = tmp_path / "pair" / evidence_fit / "ids.safetensors"
+    pins = {}
+    for key, source in sources.items():
+        raw = source.read_bytes()
+        (receipt / f"{key}.data").write_bytes(raw)
+        pins[key] = {"path": f"{key}.data", "sha256": bytes_sha256hex(raw), "byte_count": len(raw)}
+    stage2 = codec.encoded({"evidence": pins})
+    (receipt / "stage2.json").write_bytes(stage2)
+    spec = dict(spec, kind="teacher", receipt={"path": "receipt/stage2.json", "sha256": bytes_sha256hex(stage2)})
+    del spec["fit_ids"]  # a gold spec pins only its gate tokens; the fit tokens come from the Stage 2 receipt
+    scope = SimpleNamespace(tessera_serve_mode="resident", tensor_parallel=1, runtime_flags={}, contract_sha256="c",
+                            runtime_image_digest="i", tessera_commit="t", serving_source_sha256="s",
+                            execution_mode="eager", graph_mode="none", forward_compiled=False, tessera_e4m3_decode_once=False)
+    runtime = dict(contract_sha256="c", tp=1, image_digest="i", tessera_commit="t", serving_source_sha256="s",
+                   execution_mode="eager", graph_mode="none", forward_compiled=False, decode_once=False, flags={})
+    call = lambda *a, **k: pytest.fail("scoring must not start")
+    return served_arm(spec, tmp_path, tmp_path / "o", plan=dict(plan, tensor_parallel=1), modules={}, assignment={},
+                      runtime=runtime, call=call, forward=call, labels=[], manifest_ref=None, scope=scope, scales=None,
+                      contract_raw=b"")
+
+
+def test_stage4_gold_binds_both_manifests_to_the_stage2_receipt(tmp_path):
+    out, pins, spec, plan = _stage_fixture(tmp_path)
+    # The receipt's fit population is the gate itself, while the spec names the genuine calibration manifest.
+    with pytest.raises(TraceDisjointnessError) as raised:
+        _gold_call(tmp_path, spec, plan, evidence_fit="held_out_eval")
+    assert raised.value.field == "fit_ids"
+    # A swapped manifest pair is refused even when the receipt is genuine.
+    with pytest.raises(TraceDisjointnessError) as raised:
+        _gold_call(tmp_path, dict(spec, fit_trace=spec["gate_trace"]), plan, evidence_fit="calibration")
+    assert raised.value.field == "fit_ids"
+    # A Stage 4 text-gate pass carries no trace keys; one that names them must gate on the on-policy file.
+    text_gate = _text_gate_spec(out, pins, spec)
+    with pytest.raises(ValueError, match="same gate_ids"):
+        _gold_call(tmp_path, text_gate, plan, evidence_fit="calibration")
+    # A receipt without fit evidence cannot show what the calibration population was.
+    with pytest.raises(ValueError, match="Stage 2 receipt's own fit_ids"):
+        _gold_call(tmp_path, spec, plan, evidence_fit=None)
+
+
+# -- P1-6: the dual report -----------------------------------------------------------------------------------------------
+
+TEXT_GATE = "1" * 64
+
+
+MODEL = None  # the pair's source checkpoint digest, set by _gates
+
+
+def _teacher(gate, logits, windows, model=None):
+    model = model or MODEL
+    return dict(kind="teacher", verdict="pass", model_sha256=model,
+                metrics=dict(gate_ids_sha256=gate, teacher_logits_sha256=logits, eval_window_count=windows))
+
+
+def _arm(name, kl, gate, logits, *, model=None, weights="d" * 64, assignment="a" * 64, **over):
+    model = model or MODEL
+    arm = dict(arm_name=name, kind="uniform", verdict="pass", model_sha256=model, native_dispatches=7,
+               fallback_dispatches=0, teacher_logits=dict(sha256=logits),
+               artifact=dict(weight_content_sha256=weights, assignment_sha256=assignment),
+               metrics=dict(gate_ids_sha256=gate, teacher_logits_sha256=logits, eval_window_count=len(kl), kl_per_sample=kl))
+    return arm | over
+
+
+def _gates(tmp_path):
+    global MODEL
+    out, _ = _pair(tmp_path)
+    held = json.loads((out / "held_out_eval" / "manifest.json").read_bytes())
+    MODEL = traces.source_checkpoint_sha256(held["checkpoint"])
+    policy_gate, n = held["ids_file_sha256"], held["rows"]
+    text = dict(teacher=_teacher(TEXT_GATE, "2" * 64, 2),
+                arms={"a": _arm("a", [0.1, 0.3], TEXT_GATE, "2" * 64), "b": _arm("b", [0.2, 0.2], TEXT_GATE, "2" * 64)})
+    policy = dict(teacher=_teacher(policy_gate, "4" * 64, n),
+                  arms={"a": _arm("a", [0.2, 0.4] * (n // 2), policy_gate, "4" * 64),
+                        "b": _arm("b", [0.1, 0.1] * (n // 2), policy_gate, "4" * 64)})
+    return out, text, policy, policy_gate, n
+
+
+def test_dual_report_joins_two_gates_per_arm(tmp_path):
+    out, text, policy, policy_gate, n = _gates(tmp_path)
+    report = traces.dual_kl_report(text, policy, pair=out, text_gate_ids_sha256=TEXT_GATE)
+    assert report["schema"] == traces.DUAL_SCHEMA
+    assert report["gates"]["text"]["gate_ids_sha256"] == TEXT_GATE and report["gates"]["on_policy"]["gate_ids_sha256"] == policy_gate
+    assert report["arms"]["a"]["text"]["kl_mean"] == pytest.approx(0.2)
+    assert report["arms"]["a"]["on_policy"]["windows"] == n
+    assert report["arms"]["a"]["on_policy_minus_text_kl_mean"] == pytest.approx(0.1)
+    assert report["arms"]["b"]["on_policy_minus_text_kl_mean"] == pytest.approx(-0.1)
+    assert {"kl_p95", "kl_p99", "kl_max", "windows"} <= report["arms"]["a"]["on_policy"].keys()
+
+
+def _arm_edit(gate, name, **fields):
+    def apply(text, policy, gate_sha):
+        (text if gate == "text" else policy)["arms"][name].update(fields)
+    return apply
+
+
+def _metrics(gate, logits, kl):
+    return dict(gate_ids_sha256=gate, teacher_logits_sha256=logits, eval_window_count=len(kl), kl_per_sample=kl)
+
+
+@pytest.mark.parametrize("edit", [
+    _arm_edit("on_policy", "a", artifact=dict(weight_content_sha256="b" * 64, assignment_sha256="a" * 64)),  # other weights
+    _arm_edit("on_policy", "a", artifact=dict(weight_content_sha256="d" * 64, assignment_sha256="b" * 64)),  # other assignment
+    _arm_edit("on_policy", "a", kind="pact"),
+    _arm_edit("on_policy", "a", verdict="fail"),
+    _arm_edit("on_policy", "a", fallback_dispatches=3),
+    _arm_edit("on_policy", "a", native_dispatches=0),
+    _arm_edit("on_policy", "a", arm_name="b"),
+    _arm_edit("on_policy", "a", model_sha256="c" * 64),
+    _arm_edit("text", "a", metrics=_metrics(TEXT_GATE, "2" * 64, [0.1, float("nan")])),
+    _arm_edit("text", "a", metrics=dict(_metrics(TEXT_GATE, "2" * 64, [0.1]), eval_window_count=2)),
+    _arm_edit("text", "a", teacher_logits=dict(sha256="9" * 64)),
+    _arm_edit("on_policy", "a", artifact=dict(weight_content_sha256=None, assignment_sha256="a" * 64)),
+    _arm_edit("text", "a", artifact=dict(weight_content_sha256=None, assignment_sha256="a" * 64)),
+    _arm_edit("on_policy", "a", artifact=dict(weight_content_sha256="", assignment_sha256="a" * 64)),
+    _arm_edit("on_policy", "a", artifact=dict(weight_content_sha256="not-hex", assignment_sha256="a" * 64)),
+    _arm_edit("text", "a", artifact=dict(weight_content_sha256="d" * 64, assignment_sha256=None)),
+])
+def test_dual_report_refuses_arms_that_are_not_one_checkpoint_on_two_gates(tmp_path, edit):
+    out, text, policy, policy_gate, n = _gates(tmp_path)
+    edit(text, policy, policy_gate)
+    with pytest.raises(ValueError, match="dual eval"):
+        traces.dual_kl_report(text, policy, pair=out, text_gate_ids_sha256=TEXT_GATE)
+
+
+def test_dual_report_refuses_null_digests_on_both_gates(tmp_path):
+    out, text, policy, policy_gate, n = _gates(tmp_path)
+    for gate in (text, policy):
+        gate["arms"]["a"]["artifact"]["weight_content_sha256"] = None
+    with pytest.raises(ValueError, match="dual eval"):
+        traces.dual_kl_report(text, policy, pair=out, text_gate_ids_sha256=TEXT_GATE)
+
+
+def test_dual_report_binds_both_gates_to_the_pairs_source_checkpoint(tmp_path):
+    out, text, policy, policy_gate, n = _gates(tmp_path)
+    foreign = "c" * 64
+    for gate in (text, policy):
+        gate["teacher"]["model_sha256"] = foreign
+        for arm in gate["arms"].values():
+            arm["model_sha256"] = foreign
+    with pytest.raises(ValueError, match="source checkpoint"):
+        traces.dual_kl_report(text, policy, pair=out, text_gate_ids_sha256=TEXT_GATE)
+
+
+def test_dual_report_binds_each_gate_to_its_population_and_teacher(tmp_path):
+    out, text, policy, policy_gate, n = _gates(tmp_path)
+    kw = dict(pair=out, text_gate_ids_sha256=TEXT_GATE)
+    assert traces.dual_kl_report(text, policy, **kw)["arms"]["a"]
+    wrong_gate = {**policy, "arms": {"a": _arm("a", [0.2, 0.4] * (n // 2), TEXT_GATE, "4" * 64)}}
+    short = {**policy, "arms": {"a": _arm("a", [0.2], policy_gate, "4" * 64)}}
+    for bad_text, bad_policy, bad_kw in (
+            (text, policy, dict(text_gate_ids_sha256=policy_gate)),                        # both gates the on-policy file
+            (text, wrong_gate, {}),                                                         # on-policy arm scored on the text gate
+            (text, short, {}),                                                              # window count differs from the trace's rows
+            (text, dict(policy, teacher=_teacher(TEXT_GATE, "4" * 64, n)), {}),             # teacher of another gate
+            (text, dict(policy, teacher=dict(_teacher(policy_gate, "4" * 64, n), verdict="fail")), {}),
+            (text, dict(teacher=policy["teacher"], arms={"b": policy["arms"]["b"]}), {}),   # different arm names
+            (text, dict(teacher=policy["teacher"], arms={}), {})):
+        with pytest.raises(ValueError, match="dual eval"):
+            traces.dual_kl_report(bad_text, bad_policy, **(kw | bad_kw))
+    (out / "held_out_eval" / "ids.safetensors").write_bytes(b"tampered")  # an unpublished/forged pair is refused
+    with pytest.raises(TraceDisjointnessError):
+        traces.dual_kl_report(text, policy, **kw)
