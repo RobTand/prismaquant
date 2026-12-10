@@ -700,6 +700,8 @@ def _fit_fisher(model, fit, layers, traces, batch):
                 for parent, experts in groups.items():
                     packed.setdefault(module, {}).setdefault(parent, {}).update(experts)
     fisher = OutputFisher()
+    for module, (ids, _) in traces.items():
+        fisher.record_routes(packed[module], ids, module.gate_up_proj.shape[0])
     def observe(names, _x, _weights, out, rows=None, **_):
         fisher.tap(names, out, rows)
     model.requires_grad_(False)
@@ -893,7 +895,7 @@ def capture_hessians(spec, base, output, *, final_output, device="cuda"):
     fields = dict(model_load_contract=model._prismaquant_resident_source_initialization,
                   capture_runtime=runtime, attention_implementation="eager")
     if hout:
-        fields["hout_diag_sha256"] = hout["sha256"]
+        fields.update(hout_diag_sha256=hout["sha256"], hout_diag_provenance=fisher.provenance)
     if routed:
         require(routed.receipts.keys() == plan["stacks"].keys(), "incomplete routed Hessian layer receipts")
         fields.update(moe_hessian_mode=calibration["moe_hessian_mode"], moe_hessian_eps=routed.eps,
@@ -960,6 +962,8 @@ def _capture_mtp_packed(experts, groups, grams, max_rows, hidden_states, top_k_i
     require(flat_ids.numel() == 0
             or (int(flat_ids.min()) >= 0 and int(flat_ids.max()) < experts.num_experts),
             "MTP expert routing ids out of bounds")
+    if fisher is not None:
+        fisher.record_routes(groups, top_k_index, experts.num_experts)
     if observations is not None:
         observations.append((hidden_states.detach(), top_k_index.detach(), top_k_weights.detach()))
     if grouped:
@@ -1240,7 +1244,7 @@ def capture_mtp_hessians(spec, base, output, *, final_output, device="cuda"):
     fields = dict(model_load_contract=model._prismaquant_resident_source_initialization,
                   capture_runtime=runtime, attention_implementation="eager")
     if hout:
-        fields["hout_diag_sha256"] = hout["sha256"]
+        fields.update(hout_diag_sha256=hout["sha256"], hout_diag_provenance=fisher.provenance)
     if routed:
         require(routed.receipts.keys() == plan["mtp_plan"]["stacks"].keys(), "incomplete MTP routed Hessian receipts")
         fields.update(moe_hessian_mode=calibration["moe_hessian_mode"], moe_hessian_eps=routed.eps,

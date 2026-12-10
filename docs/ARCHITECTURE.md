@@ -26527,7 +26527,10 @@ Calibration can supply source token spans in the `source_token_spans` JSON metad
 With `capture_hout_diag: true`, Stage 0 samples labels from the teacher softmax with CPU generator seed 1.
 One summed cross-entropy backward pass per fit batch supplies every tapped projection's output gradients.
 It divides the sum of squared gradients by the number of fit tokens. MTP uses its teacher-forced draft logits and shifted token count.
-A missing unit, wrong width, nonfinite weight or nonpositive weight stops publication.
+Actual router selections identify unrouted experts, independently of blended Hessian counts.
+An unrouted unit or an observed all-zero gradient receives constant unit weights. A missing tap on a routed unit stops capture.
+For a partially zero vector, only its zero rows receive the smaller of the least positive weight and 1e-12 times the largest weight.
+The canonical manifest lists both fallback populations and counts the floored rows per unit. Invalid shapes and nonfinite weights stop publication.
 The canonical Hessian manifest binds the SHA-256 of `hout_diags.safetensors`. Use its file pin as `hout_diags`, or `mtp_hout_diags` for MTP.
 The wire producer checks the full unit roster and passes the map to Tessera's `ActivationSource.from_capture`.
 Stage 1 checks each cached unit against its output-weight digest, including each dense row slice.

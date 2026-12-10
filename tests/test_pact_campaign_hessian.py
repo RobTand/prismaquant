@@ -1453,6 +1453,29 @@ def test_output_fisher_matches_sampled_softmax_and_sums_shared_tap_rows():
     assert torch.equal(weights["up1"], torch.tensor([2., 3.125]))
 
 
+def test_output_fisher_uses_routed_population_and_preserves_active_rows():
+    from prismaquant.pact_campaign_fisher import OutputFisher
+
+    fisher = OutputFisher()
+    groups = {"gate_up_proj": {0: ("gate0", "up0"), 1: ("gate1", "up1")}}
+    fisher.record_routes(groups, torch.tensor([[1], [1]]), 2)
+    out = torch.zeros(2, 6, requires_grad=True)
+    fisher.tap(("gate1", "up1"), out)
+    out.backward(torch.tensor([[0., 2., 4., 0., 0., 0.]]).expand(2, -1))
+    fisher.tokens = 2
+    keys = {k: k for k in ("gate0", "up0", "gate1", "up1")}
+    result = fisher.finish(keys, dict.fromkeys(keys, (3, 2)), 2)
+    assert all(torch.equal(result[k], torch.ones(3)) for k in ("gate0", "up0", "up1"))
+    torch.testing.assert_close(result["gate1"], torch.tensor([1.6e-11, 4., 16.]), rtol=1e-7, atol=0)
+    assert fisher.provenance == dict(unrouted_fallback_units=["gate0", "up0"], zero_grad_fallback_units=["up1"],
+                                     floored_zero_rows={"gate1": 1})
+    broken = OutputFisher()
+    broken.tokens = 2
+    broken.record_routes(groups, torch.tensor([[0], [1]]), 2)
+    with pytest.raises(ValueError, match="missing units"):
+        broken.finish(keys, dict.fromkeys(keys, (3, 2)), 2)
+
+
 def test_capture_hout_diags_and_open_exact_wire_source(tmp_path, monkeypatch):
     from tessera import export
     from prismaquant.pact_campaign_io import read_tensors
