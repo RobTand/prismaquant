@@ -170,6 +170,64 @@ class _Overlap:
             write.result()
 
 
+def reverse_fisher_batch(model, ids, layers, taps, place, pull_head):
+    """Keep one batch's detached decoder inputs. Rebuild one layer graph per reverse step."""
+    import torch
+
+    native = [layer.forward for layer in layers]
+    calls, last, head_inputs = [], [], []
+    boundary = None
+    io = _Overlap(ids.device)
+
+    @torch.no_grad()
+    def forward(i, *args, **kwargs):
+        nonlocal boundary
+        h, args, kwargs = _hidden(args, kwargs)
+        if i != len(calls):
+            raise ValueError("Fisher replay requires one call per decoder layer in order")
+        calls.append(_arguments(args, kwargs))
+        if i == 0:
+            boundary = place("Fisher boundaries", tuple(h.shape), h.dtype, [(k, 0) for k in range(len(layers))])
+        io.put(boundary, {(i, 0): h.detach()})
+        out = native[i](h, *args, **kwargs)
+        if i == len(layers) - 1:
+            residual = out[0] if isinstance(out, tuple) else out
+            last.append(residual.requires_grad_(True))
+        return out
+
+    def defer_head(h):
+        head_inputs.append(h)
+        return h
+
+    try:
+        # Retain the native final norm (including Qwen4's hyper-connection mixer) once per batch.
+        with torch.enable_grad(), patch.object(model.lm_head, "forward", defer_head):
+            head_input = _run(model, ids, forward).logits
+        if len(last) != 1 or len(head_inputs) != 1 or head_input is not head_inputs.pop():
+            raise ValueError("Fisher replay requires a native decoder followed by an unmodified logit head")
+        io.drain()
+        io.ahead(boundary, (len(layers) - 1, 0))
+        with taps(None):
+            head_grad = pull_head(head_input, model.lm_head)
+        incoming, = torch.autograd.grad(head_input, last.pop(), head_grad)
+        del head_grad, head_input
+        for i in reversed(range(len(layers))):
+            h = io.get(boundary, (i, 0)).detach().requires_grad_(True)
+            if i:
+                io.ahead(boundary, (i - 1, 0))
+            args, kwargs = calls.pop()
+            with torch.enable_grad(), taps(i):
+                out = layers[i](h, *args, **kwargs)
+                y = out[0] if isinstance(out, tuple) else out
+                y.backward(incoming)  # Also publish gradients to the grouped expert tap leaves.
+                if h.grad is None:
+                    raise ValueError("Fisher replay lost the decoder input cotangent")
+                incoming = h.grad.detach()
+            del out, y, h
+    finally:
+        io.close()
+
+
 class LayerMajor:
     """Layer inputs and probe cotangents for one exact reverse sweep.
 

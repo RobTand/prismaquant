@@ -830,7 +830,7 @@ def podman_command(spec: dict, command: list[str], *, cwd: str, image_id: str,
             if spec.get("tessera_built") is not None:
                 pact_cache_env[NATIVE_LIBRARY_RECORD_ENV] = str(PACT_KERNEL_CACHE_TARGET / NATIVE_LIBRARY_RECORD_SUBDIR)
                 pact_cache_env[TESSERA_BUILT_SHA256_ENV] = spec["tessera_built"]["build_json_sha256"]
-            if stage == "stage1":
+            if stage in ("stage1", "capture-hessians"):
                 pact_cache_env.update(TMPDIR=str(PACT_KERNEL_CACHE_TARGET), PYTHONDONTWRITEBYTECODE="1")
                 command = [command[0], "-B", *command[1:]]
     for mount in [workspace, *mounts]:

@@ -641,7 +641,7 @@ def test_on_policy_gold_mounts_source_checkpoint_and_manifests(tmp_path, campaig
 
 
 @pytest.mark.parametrize("stage", ["capture-hessians", "wire-shard", "stage2", "stage4"])
-def test_pact_job_binds_only_its_declared_tessera_input(stage, tmp_path, campaign_checkout, put):
+def test_pact_job_binds_only_its_declared_tessera_input(stage, tmp_path, tmp_path_factory, campaign_checkout, put):
     from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
     from tests.container_admission import ADMISSION
     from tools.tessera_campaign_container import podman_command
@@ -657,7 +657,10 @@ def test_pact_job_binds_only_its_declared_tessera_input(stage, tmp_path, campaig
     arm = {"checkpoint": str(model)}
     if stage == "stage2":
         arm.update(placement={"layout": "uniform"}, assignment=put("assignment", {"q": fmt}))
-    jobs(dict(stage=stage, image=QWEN4_IMAGE, plan_inputs=plan, topology=topo, measurement={},
+    scratch = {}
+    if stage == "capture-hessians":
+        scratch["scratch_tiers"] = [dict(path=str(tmp_path_factory.mktemp("fisher")), max_bytes=1 << 30)]
+    jobs(dict(**scratch, stage=stage, image=QWEN4_IMAGE, plan_inputs=plan, topology=topo, measurement={},
               work_dir=str(tmp_path/"work"), experts_per_shard=1, arms={"arm": arm}),
          tmp_path, out, out)
     row, = campaign_json((out/"jobs.json").read_bytes())
@@ -716,6 +719,11 @@ def test_pact_job_binds_only_its_declared_tessera_input(stage, tmp_path, campaig
         admission=ADMISSION | {"source": {"checkout": str(cwd), "commit": commit}},
         cidfile=tmp_path/"cid", pact_kernel_cache_dir=cache_host,
     )
+    if scratch:
+        path = scratch["scratch_tiers"][0]["path"]
+        assert f"type=bind,src={path},dst={path}" in argv_with_cache
+        assert campaign_json(launch["env"]["PRISMAQUANT_SCRATCH_TIERS"].encode()) == scratch["scratch_tiers"]
+        assert "TMPDIR=/run/prismaquant/kernel-cache" in argv_with_cache
     assert f"type=bind,src={cache_host},dst=/run/prismaquant/kernel-cache" in argv_with_cache
     assert "TRITON_CACHE_DIR=/run/prismaquant/kernel-cache/triton" in argv_with_cache
     assert "TORCHINDUCTOR_CACHE_DIR=/run/prismaquant/kernel-cache/inductor" in argv_with_cache

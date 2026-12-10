@@ -2,6 +2,14 @@
 import torch
 
 
+HEAD_CHUNK = 256
+HEAD_PLANE_BYTES = 32 << 20
+
+
+def _token_chunks(vocab):
+    return min(HEAD_CHUNK, max(1, HEAD_PLANE_BYTES // (4 * vocab)))
+
+
 class OutputFisher:
     def __init__(self):
         self.sums = {}
@@ -22,13 +30,39 @@ class OutputFisher:
                     self.sums[name] = part.clone()
         output.requires_grad_(True).register_hook(accumulate)
 
+    @torch.no_grad()
+    def cotangent(self, logits):
+        """The gradient of summed cross entropy for this contiguous run of token rows."""
+        p = logits.detach().flatten(0, -2).float().softmax(-1)
+        labels = torch.multinomial(p.cpu(), 1, generator=self.generator).to(p.device)
+        p.scatter_add_(1, labels, p.new_full(labels.shape, -1))
+        self.tokens += len(labels)
+        return p.reshape(logits.shape)
+
+    def pull_head(self, hidden, head):
+        """Pull one token chunk through the native head. Its hook sees the native output dtype."""
+        step = _token_chunks(head.out_features)
+        gradient = torch.empty_like(hidden)
+        for row in range(len(hidden)):
+            for start in range(0, hidden.shape[1], step):
+                cols = slice(start, start + step)
+                h = hidden[row:row + 1, cols].detach().requires_grad_(True)
+                with torch.enable_grad():
+                    logits = head(h)
+                grad, = torch.autograd.grad(logits, h, self.cotangent(logits))
+                gradient[row:row + 1, cols] = grad
+                del logits, grad
+        return gradient
+
     def backward(self, logits, sequences):
-        """Take one sampled-label cross-entropy pullback through all taps of this forward."""
-        logits = logits.float().reshape(sequences, -1, logits.shape[-1])
-        labels = torch.cat([torch.multinomial(row.detach().softmax(-1).cpu(), 1, generator=self.generator)
-                            for row in logits]).flatten().to(logits.device)
-        torch.nn.functional.cross_entropy(logits.flatten(0, 1), labels, reduction="sum").backward()
-        self.tokens += labels.numel()
+        """Small models without decoder boundaries use their native post-head operations."""
+        rows = logits.reshape(sequences, -1, logits.shape[-1])
+        gradient = torch.empty_like(rows)
+        step = _token_chunks(rows.shape[-1])
+        for row, dest in zip(rows, gradient, strict=True):
+            for chunk, out in zip(row.split(step), dest.split(step), strict=True):
+                out.copy_(self.cotangent(chunk))
+        logits.backward(gradient.reshape_as(logits))
 
     def record_routes(self, groups, ids, experts):
         counts = torch.bincount(ids.reshape(-1).long(), minlength=experts).tolist()

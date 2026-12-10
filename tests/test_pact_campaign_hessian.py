@@ -1063,12 +1063,12 @@ def test_stock_replay_accepts_installed_kernels_decorator_and_rejects_untrusted(
     assert stage._replay_layers(model) is None
 
 
-def test_batched_fit_hessians_with_grouped_experts_match_one_sequence_per_forward():
+@pytest.fixture
+def grouped_qwen4_draw():
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
     from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForCausalLM
     from prismaquant import grouped_experts
     from prismaquant.model_runtime import genuine_weight_initialization
-    from prismaquant.pact_campaign_probe import capture_routes
 
     cfg = Qwen4ExpTextConfig(
         vocab_size=64, hidden_size=16, num_hidden_layers=2, hc_count=4, hc_lowrank=4,
@@ -1085,6 +1085,14 @@ def test_batched_fit_hessians_with_grouped_experts_match_one_sequence_per_forwar
         torch.manual_seed(123)
         model = grouped_experts.use(Qwen4ExpForCausalLM(cfg).eval().requires_grad_(False))
         fit = torch.randint(0, 64, (5, 11))
+    return model, fit
+
+
+def test_batched_fit_hessians_with_grouped_experts_match_one_sequence_per_forward(grouped_qwen4_draw):
+    from prismaquant import grouped_experts
+    from prismaquant.pact_campaign_probe import capture_routes
+
+    model, fit = grouped_qwen4_draw
     stacks = {i: layer.mlp.experts for i, layer in enumerate(model.model.layers)}
     assert stage._replay_layers(model) is not None, "the registered grouped block replays layer by layer"
     from transformers.integrations import moe
@@ -1451,6 +1459,96 @@ def test_output_fisher_matches_sampled_softmax_and_sums_shared_tap_rows():
     assert torch.equal(weights["gate0"], torch.tensor([.125, .125]))
     assert torch.equal(weights["up0"], torch.tensor([.5, 1.125]))
     assert torch.equal(weights["up1"], torch.tensor([2., 3.125]))
+
+
+def test_layer_fisher_matches_full_cross_entropy_on_each_projection(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+    from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
+    from transformers.models.qwen3.modeling_qwen3 import Qwen3ForCausalLM
+    from prismaquant.model_runtime import genuine_weight_initialization
+    from prismaquant import pact_campaign_fisher
+    from tests.native_source_contract_fixtures import producer_cpu_guard
+
+    with torch.random.fork_rng(), genuine_weight_initialization():
+        torch.manual_seed(761)
+        model = Qwen3ForCausalLM(Qwen3Config(vocab_size=32, hidden_size=16, intermediate_size=32,
+            num_attention_heads=2, num_key_value_heads=1, head_dim=8, num_hidden_layers=3,
+            attn_implementation="eager")).eval().requires_grad_(False)
+    ids = torch.tensor([[1, 4, 2, 7, 9, 3, 8], [6, 0, 9, 2, 1, 5, 4]])
+    blocks = [{f"{i}.{n}": m for n, m in layer.named_modules() if isinstance(m, torch.nn.Linear)}
+              for i, layer in enumerate(model.model.layers)] + [{"lm_head": model.lm_head}]
+    expected = {}
+    def observe(name, module, args, out):
+        def received(g):
+            expected[name] = g.detach().reshape(-1, g.shape[-1]).float().square().sum(0)
+        out.requires_grad_(True).register_hook(received)
+    with ExitStack() as scope:
+        for block in blocks:
+            for name, module in block.items():
+                scope.enter_context(module.register_forward_hook(partial(observe, name)))
+        logits = model(input_ids=ids, use_cache=False).logits.float()
+        rng = torch.Generator().manual_seed(1)
+        labels = torch.cat([torch.multinomial(row.detach().softmax(-1), 1, generator=rng) for row in logits])
+        torch.nn.functional.cross_entropy(logits.flatten(0, 1), labels.flatten(), reduction="sum").backward()
+    assert stage._replay_layers(model) is not None
+    monkeypatch.setattr(pact_campaign_fisher, "HEAD_CHUNK", 3)
+    # Observe the real head input sizes and decoder recomputation order.
+    visited, chunks = [], []
+    native = stage._replay_layers(model)
+    monkeypatch.setattr(stage, "_replay_layers", lambda _: native)
+    with ExitStack() as scope:
+        scope.enter_context(model.lm_head.register_forward_hook(
+            lambda m, a, out: chunks.append(out.shape[-2]) if out.shape[-1] == 32 else None))
+        for i, layer in enumerate(model.model.layers):
+            scope.enter_context(layer.mlp.gate_proj.register_forward_pre_hook(
+                lambda m, a, index=i: visited.append((index, torch.is_grad_enabled()))))
+        fisher = stage._fit_fisher(model, ids, {i: [(b, None)] for i, b in enumerate(blocks)}, {}, 2,
+                                   producer_cpu_guard(tmp_path, monkeypatch))
+    assert visited == [(0, False), (1, False), (2, False), (2, True), (1, True), (0, True)]
+    assert chunks == [3, 3, 1, 3, 3, 1] and fisher.tokens == ids.numel()
+    assert fisher.sums.keys() == expected.keys() == set().union(*blocks)
+    for name, target in expected.items():
+        torch.testing.assert_close(fisher.sums[name] / ids.numel(), target / ids.numel(), rtol=1e-5, atol=1e-6)
+
+
+def test_grouped_qwen4_fisher_replays_native_routes_and_expert_gradients(grouped_qwen4_draw, tmp_path, monkeypatch):
+    from prismaquant import grouped_experts
+    from prismaquant.pact_campaign_probe import capture_routes
+    from tests.native_source_contract_fixtures import producer_cpu_guard
+
+    model, fit = grouped_qwen4_draw
+    stacks = {i: layer.mlp.experts for i, layer in enumerate(model.model.layers)}
+    routes = capture_routes(model, stacks, {"fit": fit}, batch=len(fit))
+    traces = {m: tuple(routes[f"fit.layers.{i}.{k}"] for k in ("topk_ids", "topk_weights")) for i, m in stacks.items()}
+    native = grouped_experts.experts
+    records = {}
+    def observe(module, hidden, ids, weights):
+        records[module] = {}
+        return native(module, hidden, ids, weights, records[module])
+
+    with monkeypatch.context() as scope:
+        scope.setattr(grouped_experts, "experts", observe)
+        logits = model(input_ids=fit, use_cache=False).logits.float()
+        rng = torch.Generator().manual_seed(1)
+        labels = torch.cat([torch.multinomial(row.detach().softmax(-1), 1, generator=rng) for row in logits])
+        torch.nn.functional.cross_entropy(logits.flatten(0, 1), labels.flatten(), reduction="sum").backward()
+    roster, expected = {}, {}
+    for i, module in stacks.items():
+        record = records[module]
+        groups = {}
+        for parent, roles, leaf in zip(("gate_up_proj", "down_proj"), (("gate", "up"), ("down",)), record["taps"], strict=True):
+            groups[parent] = {}
+            start = 0
+            for expert, end in enumerate(record["ends"].tolist()):
+                names = groups[parent][expert] = tuple(f"{i}.{expert}.{role}" for role in roles)
+                if end > start:
+                    expected.update(zip(names, leaf.grad[start:end].float().square().sum(0).chunk(len(roles)), strict=True))
+                start = end
+        roster[i] = [({}, (module, groups))]
+    fisher = stage._fit_fisher(model, fit, roster, traces, len(fit), producer_cpu_guard(tmp_path, monkeypatch))
+    assert fisher.sums.keys() == expected.keys() and any(v.any() for v in expected.values())
+    for name, vector in expected.items():
+        torch.testing.assert_close(fisher.sums[name] / fit.numel(), vector / fit.numel(), rtol=1e-5, atol=1e-6)
 
 
 def test_output_fisher_uses_routed_population_and_preserves_active_rows():

@@ -1,7 +1,7 @@
 """Capture the fit Hessians consumed by the PACT wire and arm exporters."""
 from collections import defaultdict
 from concurrent.futures import wait
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from functools import partial
 from importlib.metadata import version
@@ -30,7 +30,7 @@ from .exact_activation_contract import activation_cache_filename
 from .io_engine import ENGINE
 from .layer_streaming import _get_layer_list
 from .memory_management import reserve_allocation
-from .pact_campaign_io import INDEX, campaign_experts, campaign_fit_draw, require_hessian_source, require_spark_host, captured_trace, measured_environment, pin, pinned_snapshot, read_pin, require, write
+from .pact_campaign_io import INDEX, campaign_experts, campaign_fit_draw, campaign_json, require_hessian_source, require_spark_host, captured_trace, measured_environment, pin, pinned_snapshot, read_pin, require, write
 from .pact_campaign_fisher import OutputFisher
 from .pact_campaign_plan import producer_blocks
 from .pact_campaign_probe import block_projections, campaign_capture_guard, native_teacher, projection_taps, require_fit_routes
@@ -690,9 +690,14 @@ def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, _width, b
         yield {(name,): gram}
 
 
-def _fit_fisher(model, fit, layers, traces, batch):
+def _fit_fisher(model, fit, roster, traces, batch, guard):
+    import tempfile
+    from .campaign_tier_store import hca_binder
+    from .hardware_tiers import capability, planes, scratch_tiers
+    from .layer_major import reverse_fisher_batch, verify_boundary
+
     dense, packed = {}, {}
-    for layer in layers.values():
+    for layer in roster.values():
         for projections, stack in layer:
             dense.update(projections)
             if stack is not None:
@@ -702,18 +707,51 @@ def _fit_fisher(model, fit, layers, traces, batch):
     fisher = OutputFisher()
     for module, (ids, _) in traces.items():
         fisher.record_routes(packed[module], ids, module.gate_up_proj.shape[0])
+    model.requires_grad_(False)
+    replay = _replay_layers(model)
+    owners = {}
+    if replay:
+        _, head, layers = replay
+        owners = {module: i for i, layer in enumerate(layers) for module in layer.modules()}
+        require(set(dense.values()) - owners.keys() <= {head} and packed.keys() <= owners.keys(),
+                "Fisher capture projection outside the decoder and head")
+        verify_boundary(model, fit[0])
+        cap = capability(fit.device)
+        def fits(cpu_bytes, device_bytes):
+            return (not cap.unified or device_bytes <= 256 << 20) and reserve_allocation(
+                guard.reservation_probe(), "Fisher boundary placement", cpu_bytes=cpu_bytes, device_bytes=device_bytes)
+
+        declared = campaign_json(os.environ.get("PRISMAQUANT_SCRATCH_TIERS", "[]").encode())
+        tiers = scratch_tiers(cap, declared or [dict(path=tempfile.gettempdir())], fits=fits,
+                              binder=lambda tier: hca_binder(tier.get("hca")))
+    else:
+        config = getattr(model, "config", None)
+        require(getattr(getattr(config, "text_config", config), "model_type", None) not in LAYER_REPLAY_MODELS,
+                "Fisher capture requires verified native decoder boundaries for this model")
+
     def observe(names, _x, _weights, out, rows=None, **_):
         fisher.tap(names, out, rows)
-    model.requires_grad_(False)
+
     batches = [range(i, min(i + batch, len(fit))) for i in range(0, len(fit), batch)]
-    with torch.enable_grad():
-        for sequence, b in enumerate(batches):
+    for sequence, b in enumerate(batches):
+        @contextmanager
+        def taps(i):
+            selected = {m: trace for m, trace in traces.items() if owners.get(m) == i}
+            projections = {n: m for n, m in dense.items() if owners.get(m) == i}
             seen = set()
-            stacks = [(m, packed[m], check) for m, _, check in _route_checks_for(traces, batches, sequence, seen)]
-            with projection_taps(dense, stacks, observe):
-                out = model(input_ids=fit[b.start:b.stop], use_cache=False)
-            require(seen == traces.keys(), "Fisher capture missed a routed stack")
-            fisher.backward(out.logits, len(b))
+            stacks = [(m, packed[m], check) for m, _, check in _route_checks_for(selected, batches, sequence, seen)]
+            with projection_taps(projections, stacks, observe):
+                yield
+            require(seen == selected.keys(), "Fisher capture missed a routed stack")
+
+        ids = fit[b.start:b.stop]
+        if replay:
+            with ExitStack() as scope:
+                reverse_fisher_batch(model, ids, layers, taps, planes(tiers, scope, fit.device), fisher.pull_head)
+        else:
+            with torch.enable_grad(), taps(None):
+                out = model(input_ids=ids, use_cache=False)
+                fisher.backward(out.logits, len(b))
     return fisher
 
 
@@ -888,7 +926,7 @@ def capture_hessians(spec, base, output, *, final_output, device="cuda"):
             output, passes, keys, guard, lease, cuda=fit.is_cuda, additional=routed.records if routed else ())
         hout = None
         if _fisher_requested(spec):
-            fisher = _fit_fisher(model, fit, layers, traces, campaign_experts(plan)[1])
+            fisher = _fit_fisher(model, fit, layers, traces, campaign_experts(plan)[1], guard)
             hout = _publish_fisher(fisher, output, keys, shapes, fit.numel())
         lease.require_unchanged()
     runtime = dict(torch=torch.__version__, cuda=torch.version.cuda, transformers=version("transformers"))
@@ -1159,7 +1197,7 @@ def _fit_mtp_layer(model, profile, mtp_wrapper, fit, dense, packed, traces, max_
             else:
                 draft = mtp_wrapper.mtp(embeds, h_in, pos)
             if fisher is not None:
-                fisher.backward(model.lm_head(draft), len(b))
+                draft.backward(fisher.pull_head(draft, model.lm_head))
     missing = {name for name in dense if grams[(name,)].count != expected_tokens}
     require(not missing, f"unexpected MTP dense fit row count for {sorted(missing)[:3]}")
     for module, rows in observations.items():

@@ -264,7 +264,7 @@ levers or cost modes are requested.
 | `PRISMAQUANT_DISABLE_RTN_COMPILE` | `""` | `format_registry._make_rtn` | Pin the RTN quantize/dequantize hot path to eager instead of `torch.compile`. |
 | `PRISMAQUANT_IQ_COMPILE_SWEEP` | `1` | `gguf_iq_formats.py:181` | `torch.compile` the GGUF IQ-quant sweep kernels. |
 | `PRISMAQUANT_TMPDIR` | unset | `sensitivity_probe.py:88` (then `TMPDIR`, `sensitivity_probe.py:89`) | Scratch directory for probe temporaries. **Never point either at `/tmp`** — see the operational landmines. |
-| `PRISMAQUANT_SCRATCH_TIERS` | unset (job `TMPDIR`) | `pact_campaign_probe.stage1` via `hardware_tiers.scratch_tiers` | Host-declared JSON list of Stage 1 plane directories: `path`, `bytes_per_second` (fastest first), optional `max_bytes`, and `rdma: true` for an NFS-over-RDMA mount (which must then declare `max_bytes`). Placement never changes the bytes Stage 1 writes. |
+| `PRISMAQUANT_SCRATCH_TIERS` | unset (job `TMPDIR`) | `pact_campaign_hessian` and `pact_campaign_probe` use `hardware_tiers.scratch_tiers` | Stage 0 Fisher and Stage 1 replay plane directories: `path`, `bytes_per_second` (fastest first), optional `max_bytes`, and `rdma: true` for an NFS-over-RDMA mount (which must then declare `max_bytes`). Placement preserves the captured values. |
 | `PRISMAQUANT_VALIDATION_PROD_CACHE` / `_DIR` / `_LRU_GB` | unset / unset / `16` | `validation_harness.py:303` / `:308` / `:311` | Production cache wiring for the validation harness. |
 | `PRISMAQUANT_VALIDATION_SKIP_END_KL` | `0` | `validation_harness.py:248` | Skip end-KL in the harness (smoke only). |
 | `PRISMAQUANT_VALIDATION_WIKITEXT_STRIDE` | unset | `validation_harness.py:392` | WikiText stride for the harness PPL screen. |

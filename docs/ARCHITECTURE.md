@@ -26525,7 +26525,10 @@ Only an admitted proposal or a verified single-format control can win. A digest-
 Each priced projection must receive a nonzero cotangent in the fit population. Trial receipts pin the census for their rank and arm. Stage 2 checks token-window disjointness and phase coordinates across arms. The schedule and boundary receipt both price synchronous draws at the slowest rank for each draw. The exporter cuts each parent frame with the Tessera TP slicer. Before starting vLLM, each multi-rank measurement repeats the cut on the mounted checkpoint and verifies the frame size, parent digest, rank digest and ordered role hashes.
 Calibration can supply source token spans in the `source_token_spans` JSON metadata of both pinned ID tensors or in one pinned `source_token_spans` file. The file maps each split to its `ids_sha256` and `rows`. Each row names its `corpus`, `document`, inclusive token `start` and exclusive `end`. Stage 2 rejects fit/gate overlap within a document and incomplete or conflicting coordinates.
 With `capture_hout_diag: true`, Stage 0 samples labels from the teacher softmax with CPU generator seed 1.
-One summed cross-entropy backward pass per fit batch supplies every tapped projection's output gradients.
+On native decoders, Stage 0 runs the campaign batch without a gradient graph and stores its layer inputs in the campaign tier store.
+The native final normalization runs once per batch. The head reads contiguous token chunks and uses softmax minus the sampled one-hot label.
+The reverse pass restores one layer input at a time and releases its graph before it opens the previous layer.
+The boundary plane can use at most 256 MiB of unified memory. Larger planes use the declared `scratch_tiers` or the job-local temporary directory. MTP also pulls its head back in chunks.
 It divides the sum of squared gradients by the number of fit tokens. MTP uses its teacher-forced draft logits and shifted token count.
 Actual router selections identify unrouted experts, independently of blended Hessian counts.
 An unrouted unit or an observed all-zero gradient receives constant unit weights. A missing tap on a routed unit stops capture.

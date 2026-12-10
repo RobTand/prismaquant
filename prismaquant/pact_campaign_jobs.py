@@ -225,9 +225,9 @@ def jobs(spec, base, output, published):
     root = Path(spec["work_dir"])
     require(root.is_absolute(), "work_dir must be absolute")
     bundled = stage in ("stage1", "wire-shard") and "layers_per_shard" in spec
-    # Stage 1 plane tiers of the executing hosts: launch inputs, never payload, so no shard digest changes.
+    # Scratch placement belongs to the launch. It does not change the measurement identity.
     tiers = spec.get("scratch_tiers")
-    require(tiers is None or stage == "stage1" and isinstance(tiers, list) and tiers
+    require(tiers is None or stage in ("capture-hessians", "stage1") and isinstance(tiers, list) and tiers
             and all(isinstance(tier, dict) and Path(str(tier.get("path"))).is_absolute() for tier in tiers),
             "invalid scratch_tiers")
     prefix = "wire" if stage == "wire-shard" else "b2"
