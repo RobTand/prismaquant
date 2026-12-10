@@ -121,7 +121,7 @@ _RESERVED_FIT_EVIDENCE = frozenset((
     "protocol", "trace", "resident_tensors", "synchronous_isolated",
     "measured_whole_tuple", "producer_catalog", "routing_traces",
     "isolated", "receipt", "backings", "commingling_penalties", "scope",
-    "fit_ids", "gate_ids", "route_capture", "source_token_spans",
+    "fit_ids", "gate_ids", "fit_trace", "gate_trace", "route_capture", "source_token_spans",
 ))
 
 
@@ -635,7 +635,9 @@ def assemble_stage2(spec, base, output):
         copy("route_capture", spec["route_capture"])
     else:
         require("route_capture" not in spec and "routing_traces" not in spec, "routing evidence differs from topology")
-    for key in ("fit_ids","gate_ids","routing_traces"):
+    from .pact_campaign_io import require_trace_pair, trace_pins
+    traces = trace_pins(spec)
+    for key in ("fit_ids", "gate_ids", "routing_traces", *traces):
         if key in spec:
             copy(key,spec[key])
     from safetensors import safe_open
@@ -658,6 +660,7 @@ def assemble_stage2(spec, base, output):
         require(ids.ndim == 2 and ids.numel() and not ids.is_floating_point() and not ids.is_complex()
                 and ids.min().item() >= 0 and ids.max().item() < 2**31, "invalid token window")
         populations[split] = ids
+    require_trace_pair(spec, base, plan=plan, **populations)
     check_source_spans(populations, spans)
     window_ids = {s:{token_ids_int32_sha256([row]) for row in ids} for s,ids in populations.items()}
     require(window_ids["fit"].isdisjoint(window_ids["gate"]), "fit and gate token windows overlap")
@@ -707,6 +710,9 @@ def assemble_stage2(spec, base, output):
                     and inputs["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
                     and inputs["routing_sha256"] == (evidence["routing_traces"]["sha256"] if "routing_traces" in evidence else None),
                     "different arm calibration or topology")
+            for key in ("fit_trace", "gate_trace"):
+                require(inputs.get(key + "_sha256") == traces.get(key, {}).get("sha256"),
+                        f"Stage 2 arm differs on {key}")
             require((arm,r,records["manifest"]["sha256"]) == (census["arm"],census["rank"],census["checkpoint_manifest_sha256"])
                     and runtime in (None,census["runtime"]) and prime in (None,census["isolated_stream_prime_cycles"]), "different arm runtime")
             runtime,prime = census["runtime"],census["isolated_stream_prime_cycles"]

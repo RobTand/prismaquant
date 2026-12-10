@@ -457,8 +457,11 @@ def _measure_arm(stage, spec, base, output):
         split = "gate" if spec["placement"]["layout"] == "alternating" else "fit"
         ids_ref = spec[split+"_ids"]
         ids = read_tensors(base, ids_ref)["input_ids"]
+        from prismaquant.pact_campaign_io import require_trace_pair, trace_pins
+        require_trace_pair(spec, base, plan=plan, **{split: ids})
         measurement = dict(source_files_sha256=spec["source_files"]["sha256"], split=split, ids_sha256=ids_ref["sha256"], routing_sha256=trace["sha256"] if trace else None,
             plan_inputs_sha256=spec["plan_inputs"]["sha256"], phases=spec["phases"], reps=spec["reps"])
+        measurement.update({k + "_sha256": v["sha256"] for k, v in trace_pins(spec).items()})
         if "source_token_spans" in spec:
             measurement["source_token_spans_sha256"] = spec["source_token_spans"]["sha256"]
         if expected_order is not None:
@@ -579,7 +582,7 @@ def _measure_arm(stage, spec, base, output):
 def route_capture_job(spec, base, output):
     require_spark_host()
     from safetensors.torch import save_file
-    from prismaquant.pact_campaign_io import campaign_experts
+    from prismaquant.pact_campaign_io import campaign_experts, require_trace_pair
     from prismaquant.pact_campaign_probe import capture_routes, native_teacher, read_tensors
     from prismaquant.digests import file_sha256hex
 
@@ -592,7 +595,9 @@ def route_capture_job(spec, base, output):
     modules = {profile.live_to_recipe_name(n): m for n, m in model.named_modules()}
     stacks = {layout["layer"]: modules[name] for name, layout in plan["stacks"].items()}
     require(len(stacks) == len(plan["stacks"]) > 0, "route capture needs one expert stack per routed layer")
-    splits = {k: read_tensors(base, spec[k+"_ids"])["input_ids"].long().cuda() for k in ("fit", "gate")}
+    splits = {k: read_tensors(base, spec[k+"_ids"])["input_ids"] for k in ("fit", "gate")}
+    require_trace_pair(spec, base, plan=plan, fit=splits["fit"])
+    splits = {k: ids.long().cuda() for k, ids in splits.items()}
     path = output / "routing_traces.safetensors"
     # The batch is a campaign property: Stage 1 checks these routes against forwards of the same batch.
     save_file(capture_routes(model, stacks, splits, batch=campaign_experts(plan)[1]), path)

@@ -304,7 +304,10 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     receipt_pin = spec["receipt"]
     stage2 = read_pin(base, receipt_pin)
     receipt_dir = pin(base, receipt_pin).path.parent
-    if "fit_trace" in spec or "gate_trace" in spec:
+    from .pact_campaign_io import trace_pins
+    for key, record in trace_pins(stage2["evidence"]).items():
+        require(record["sha256"] == spec.get(key, {}).get("sha256"), f"Stage 4 differs from Stage 2 on {key}")
+    if trace_pins(spec):
         evidence = stage2["evidence"]
         require("fit_ids" in evidence and evidence.get("gate_ids", {}).get("sha256") == spec["gate_ids"]["sha256"],
                 "on-policy traces need the Stage 2 receipt's own fit_ids and the same gate_ids")

@@ -9224,6 +9224,7 @@ pq_py_library(
         ":prismaquant/campaign_container_spec",
         ":prismaquant/digests",
         ":prismaquant/fla_config_pin",
+        ":prismaquant/on_policy_traces",
         ":prismaquant/pact_campaign_hessian",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_jobs",

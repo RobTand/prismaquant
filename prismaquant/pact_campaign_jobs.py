@@ -13,7 +13,7 @@ from .io_engine import DigestVerifyPool
 from .rust_engines import fleet_root
 from .pact_campaign_plan import candidate_format, output_head_tensor, producer_blocks
 from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, X86_PLACEMENT, lane_bound, placement_feasible, placement_layout, require_plan_serving_image, wire_roles
-from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, write
+from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, trace_pins, write
 
 
 def execution_order(spec, base, roster):
@@ -392,7 +392,8 @@ def jobs(spec, base, output, published):
         mounts = {}
         def mount(source, target, readonly=True):
             mounts[str(target)] = dict(source=str(source), target=str(target), readonly=readonly)
-        if capture or stage in ("wire-shard", "wire-mtp") or (stage == "stage4" and payload.get("kind") == "teacher"):
+        traces = trace_pins(payload)
+        if capture or stage in ("wire-shard", "wire-mtp") or (serving and (traces or payload.get("kind") == "teacher")):
             source = Path(plan["model"]).resolve(strict=True)
             mount(source, source)
         if (capture or stage in ("stage2", "stage4")) and plan["shared_files"]:
@@ -410,10 +411,10 @@ def jobs(spec, base, output, published):
                 require(Path(filename).name == filename and entry["read_only"] is True, "invalid checkpoint mount")
                 source = (source_dir/entry["source"]).resolve(strict=True)
                 mount(source, target/filename)
-        elif exported and not mounts:
+        elif exported:
             target = Path(payload["checkpoint"] if serving else plan["model"]).resolve(strict=True)
             mount(target, target)
-        if serving and payload.get("kind") != "teacher":
+        if serving and not traces and payload.get("kind") != "teacher":
             config = Path(plan["model"]) / "config.json"
             mount(config.resolve(strict=True), config)
         mount("/etc/hostname", SPARK_HOST_FILE)
@@ -558,7 +559,7 @@ def join_stage1(spec, base, output):
             inputs = shard["inputs"]
             require(inputs["topology"]["sha256"] == spec["topology"]["sha256"], "different Stage 1 topology")
             identity = [inputs.get(k) for k in ("plan_inputs", "calibration", "fit_ids", "route_capture", "routing_traces",
-                                                "hessian_reference", "input_scales", "source_files", "k_probes", "seed_base", "image", "environment")]
+                                                "fit_trace", "gate_trace", "hessian_reference", "input_scales", "source_files", "k_probes", "seed_base", "image", "environment")]
             require(draw in (None, identity), "shards used different calibration or source")
             draw = identity
             table = read_pin(root, shard["cache"])["catalog"]

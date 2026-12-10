@@ -615,6 +615,31 @@ def file_pin(path, *, base=None):
     return dict(path=str(path if base is None else path.relative_to(base)), sha256=file_sha256hex(path))
 
 
+@pytest.mark.parametrize("kind", ["teacher", "uniform"])
+def test_on_policy_gold_mounts_source_checkpoint_and_manifests(tmp_path, campaign_checkout, put, kind):
+    model = tmp_path / "model"
+    checkpoint = model if kind == "teacher" else tmp_path / "export"
+    checkpoint.mkdir(exist_ok=True)
+    config = put("model/config.json", dict(architectures=[QWEN4_ARCH]))
+    topo = put("topo", {"blocks": []})
+    plan = put("plan", dict(model=str(model), topology_sha256=topo["sha256"], tensor_parallel=1,
+                            shared_files={}, architectures=[QWEN4_ARCH], config_sha256=config["sha256"]))
+    traces = {key: put(key + "/manifest.json", {"split": key}) for key in ("fit_trace", "gate_trace")}
+    request = dict(stage="stage4", image=QWEN4_IMAGE, plan_inputs=plan, topology=topo, measurement=traces,
+                   work_dir=str(tmp_path / "work"), arms={"arm": dict(kind=kind, checkpoint=str(checkpoint))})
+    out = tmp_path / "jobs"
+    jobs(request, tmp_path, out, out)
+    row, = campaign_json((out / "jobs.json").read_bytes())
+    payload = read_pin(out, row["spec"])
+    mounts = campaign_json(row["argv"][4].encode())["container"]["mounts"]
+    accessible = {Path(m["source"]) for m in mounts if m["readonly"] and m["source"] == m["target"]}
+    assert {model, checkpoint, tmp_path / "fit_trace", tmp_path / "gate_trace"} <= accessible
+    assert all(read_pin(out, payload[key]) == {"split": key} for key in traces)
+    del traces["gate_trace"]
+    with pytest.raises(ValueError, match="gate_trace"):
+        jobs(request, tmp_path, out, out)
+
+
 @pytest.mark.parametrize("stage", ["capture-hessians", "wire-shard", "stage2", "stage4"])
 def test_pact_job_binds_only_its_declared_tessera_input(stage, tmp_path, campaign_checkout, put):
     from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin

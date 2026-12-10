@@ -174,6 +174,8 @@ def captured_trace(plan, spec, base):
     inputs = capture["inputs"]
     for key in ("topology", "plan_inputs", "source_files", "fit_ids", "gate_ids"):
         require(inputs[key]["sha256"] == spec[key]["sha256"], f"route capture has different {key}")
+    require({k: v["sha256"] for k, v in trace_pins(inputs).items()} ==
+            {k: v["sha256"] for k, v in trace_pins(spec).items()}, "route capture has different on-policy traces")
     planned = (plan.get("environment") or {}).get("capture", {}).get("image")
     environment = spec.get("environment", {}).get("capture", {}).get("image")
     image = spec.get("capture_image", environment or planned)
@@ -241,6 +243,13 @@ def campaign_fit_draw(plan, spec, base):
     return fit, calibration | bindings
 
 
+def trace_pins(spec):
+    named = {key: spec[key] for key in SPEC_KEYS.values() if key in spec}
+    if named and len(named) != len(SPEC_KEYS):
+        raise TraceDisjointnessError("spec", f"names {sorted(named)} without {sorted(set(SPEC_KEYS.values()) - named.keys())}")
+    return named
+
+
 def require_trace_pair(spec, base, *, plan=None, fit=None, gate=None, calibration=None, fit_pin=None):
     """Verify a PACT spec's on-policy traces at a stage entry; return their manifests, or ``None`` for a spec without them.
 
@@ -253,11 +262,8 @@ def require_trace_pair(spec, base, *, plan=None, fit=None, gate=None, calibratio
     only what it read: Stage 0/1 read ``fit_ids`` and may hold a standard-text ``gate_ids``. One trace without
     the other refuses: a calibration draw is only measured against held-out tokens it is known not to share.
     """
-    named = [key for key in SPEC_KEYS.values() if key in spec]
-    if not named:
+    if not trace_pins(spec):
         return None
-    if len(named) != 2:
-        raise TraceDisjointnessError("spec", f"names {named} without {sorted(set(SPEC_KEYS.values()) - set(named))}")
     fit_m, gate_m = (read_pin(base, spec[SPEC_KEYS[s]]) for s in SPLITS)
     pins = {"fit_ids": fit_pin or spec.get("fit_ids"), "gate_ids": spec.get("gate_ids")}
     for manifest, key, tensor in ((fit_m, "fit_ids", fit), (gate_m, "gate_ids", gate)):

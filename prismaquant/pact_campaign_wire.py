@@ -405,7 +405,7 @@ def stage1_wire_catalog(spec, base, plan):
     root = pin(base, ref).path.resolve().parent
     shard = read_pin(base, ref)
     for key in ("block", "start", "end", "plan_inputs", "topology", "source_files", "fit_ids", "calibration",
-                "hessian_reference", "input_scales", "environment"):
+                "hessian_reference", "input_scales", "environment", "fit_trace", "gate_trace"):
         require(spec.get(key) == shard["inputs"].get(key), f"wire producer and B2 differ on {key}")
     if plan["stacks"]:
         for key in ("route_capture", "routing_traces"):
