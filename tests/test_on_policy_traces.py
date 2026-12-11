@@ -2,6 +2,7 @@
 import copy
 import json
 from pathlib import Path
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -109,6 +110,166 @@ def test_trace_packs_full_rows_with_pact_identity(tmp_path):
     other = generate_trace(model, FakeSampler(), "calibration",
                            TraceConfig(64, 640, Sampling(0.7, 0.95, 32, 6)), backend="fake")
     assert other.manifest["packed_ids_sha256"] != m["packed_ids_sha256"]
+
+
+@pytest.mark.parametrize("backend,server", [("completions", CompletionsSampler), ("chat", ChatSampler)])
+@pytest.mark.parametrize("kept,sequences,dropped", [(24, 8, 0), (16, 6, 2)])
+def test_concurrent_http_publishes_the_serial_bytes(tmp_path, backend, server, kept, sequences, dropped):
+    owner = threading.current_thread()
+    decoded = []
+
+    class Tokenizer(FakeModel):
+        def render(self, messages, tools, template_kwargs):
+            assert threading.current_thread() is owner
+            return [7]
+
+        def decode(self, ids):
+            assert threading.current_thread() is owner
+            decoded.append(ids[1])
+            return super().decode(ids)
+
+    model = Tokenizer(_model_dir(tmp_path))
+    sampling = Sampling(seed=50)
+    outputs = []
+    for width in (1, 4):
+        barrier = threading.Barrier(width, timeout=15)
+        finished = [threading.Event() for _ in range(8)]
+        responses = []
+        decoded.clear()
+
+        def post(path, payload):
+            seed = payload["seed"]
+            index = seed - sampling.seed
+            assert 0 <= index < 8
+            if width == 1:
+                assert threading.current_thread() is owner
+            else:
+                assert threading.current_thread() is not owner
+                barrier.wait()
+                if index % width < width - 1:
+                    assert finished[index + 1].wait(15)
+            responses.append(index)
+            finished[index].set()
+            return dict(model="m", prompt_token_ids=[7], choices=[{"token_ids": [seed, 9]}],
+                        usage={"completion_tokens": 2})
+
+        sampler = server(post, "m", IMAGE)
+        trace = generate_trace(model, sampler, "calibration", TraceConfig(4, kept, sampling, concurrency=width),
+                               backend=backend)
+        assert responses == (list(range(sequences)) if width == 1 else [3, 2, 1, 0, 7, 6, 5, 4])
+        assert decoded == list(range(50, 50 + sequences))
+        assert trace.ids.flatten().tolist() == [t for seed in decoded for t in (7, seed, 9)][:kept]
+        assert trace.manifest["sequences"] == sequences and trace.manifest["dropped_tokens"] == dropped
+        assert sampler.seen_models == {"m"}
+        root = tmp_path / str(width)
+        traces.write_trace(trace, root)
+        outputs.append({p.name: p.read_bytes() for p in root.iterdir()})
+    assert outputs[0] == outputs[1]
+
+
+@pytest.mark.parametrize("kept,failed_index", [(1, None), (512, 1)])
+def test_concurrent_errors_follow_the_consumed_prefix(tmp_path, kept, failed_index):
+    model = FakeModel(_model_dir(tmp_path))
+    later = threading.Event()
+    errors = [RuntimeError(f"request {i}") for i in range(3)]
+
+    def post(path, payload):
+        i = payload["seed"]
+        if i == 2:
+            later.set()
+            raise errors[2]
+        assert later.wait(15)
+        if i == 1:
+            raise errors[1]
+        return dict(model="m", choices=[{"token_ids": [11]}], usage={"completion_tokens": 1})
+
+    sampler = CompletionsSampler(post, "m", IMAGE)
+    config = TraceConfig(1, kept, concurrency=3)
+    if failed_index is None:
+        trace = generate_trace(model, sampler, "calibration", config, backend="completions")
+        assert trace.manifest["sequences"] == 1 and trace.ids.tolist() == [[1]]
+    else:
+        with pytest.raises(RuntimeError) as raised:
+            generate_trace(model, sampler, "calibration", config, backend="completions")
+        assert raised.value is errors[failed_index]
+
+
+def test_failed_first_request_does_not_record_a_later_model(tmp_path):
+    second = threading.Event()
+
+    def post(path, payload):
+        if payload["seed"] == 0:
+            assert second.wait(15)
+            raise OSError("first request failed")
+        second.set()
+        return dict(model="m", choices=[{"token_ids": [11]}], usage={"completion_tokens": 1})
+
+    sampler = CompletionsSampler(post, "m", IMAGE)
+    with pytest.raises(OSError, match="first request failed"):
+        generate_trace(FakeModel(_model_dir(tmp_path)), sampler, "calibration",
+                       TraceConfig(1, 1, concurrency=2), backend="completions")
+    assert sampler.seen_models == set()
+
+
+@pytest.mark.parametrize("kept", [1, 512])
+def test_render_failure_obeys_the_same_stop_index(tmp_path, kept):
+    error = ValueError("cannot render second prompt")
+    calls = []
+
+    class Tokenizer(FakeModel):
+        def render(self, messages, tools, template_kwargs):
+            calls.append(messages)
+            if len(calls) == 2:
+                raise error
+            return [7]
+
+    model = Tokenizer(_model_dir(tmp_path))
+    config = TraceConfig(1, kept, concurrency=4)
+    if kept == 1:
+        trace = generate_trace(model, FakeSampler(), "calibration", config, backend="fake")
+        assert trace.ids.tolist() == [[7]]
+    else:
+        with pytest.raises(ValueError) as raised:
+            generate_trace(model, FakeSampler(), "calibration", config, backend="fake")
+        assert raised.value is error
+
+
+@pytest.mark.parametrize("width", [0, -1, True, False, 1.0, "2", None])
+def test_trace_refuses_invalid_concurrency(width):
+    with pytest.raises(ValueError, match="concurrency"):
+        TraceConfig(concurrency=width)
+
+
+def test_hf_refuses_concurrency_before_loading_or_sampling(tmp_path):
+    with pytest.raises(ValueError, match="hf"):
+        generate_trace(None, None, "calibration", TraceConfig(concurrency=2), backend="hf")
+    with pytest.raises(ValueError, match="hf"):
+        traces.main(["generate", "--model", str(tmp_path), "--out", str(tmp_path), "--backend", "hf",
+                     "--concurrency", "2"])
+
+
+def test_cli_concurrency_applies_to_both_splits(monkeypatch, tmp_path):
+    from prismaquant import on_policy_sampling
+
+    owner = threading.current_thread()
+    barrier = threading.Barrier(4, timeout=15)
+
+    def post(path, payload):
+        assert threading.current_thread() is not owner
+        barrier.wait()
+        return dict(model="m", choices=[{"token_ids": [payload["seed"] + 3]}], usage={"completion_tokens": 1})
+
+    monkeypatch.setattr(on_policy_sampling, "HfTokenizer", FakeModel)
+    monkeypatch.setattr(traces, "_http_post", lambda base_url: post)
+    out = tmp_path / "output"
+    args = ["generate", "--model", str(_model_dir(tmp_path)), "--out", str(out), "--backend", "completions",
+            "--served-model-name", "m", "--serving-image", IMAGE, "--seq-len", "64",
+            "--target-tokens", "64", "--eval-target-tokens", "128", "--concurrency"]
+    with pytest.raises(ValueError, match="concurrency"):
+        traces.main([*args, "0"])
+    assert traces.main([*args, "4"]) == 0
+    fit, gate = traces.verify_published_traces(out)
+    assert (fit["rows"], gate["rows"]) == (1, 2)
 
 
 def test_pair_files_are_exactly_pact_inputs(tmp_path):
