@@ -986,7 +986,8 @@ def test_host_stage_ignores_inherited_python_paths_and_refuses_a_changed_tree(tm
     from prismaquant import campaign_container_spec
 
     root, checkout = Path(__file__).resolve().parents[1], tmp_path / "launcher"
-    for name in ("tools/pact_host_stage.py", "prismaquant/campaign_container_spec.py", "prismaquant/tessera_producer_tree.py",
+    for name in ("tools/pact_host_stage.py", "prismaquant/campaign_container_spec.py",
+                 "prismaquant/wire_producer_contract.py", "prismaquant/tessera_producer_tree.py",
                  "prismaquant/digests.py", "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json"):
         (checkout / name).parent.mkdir(parents=True, exist_ok=True)
         copyfile(root / name, checkout / name)
