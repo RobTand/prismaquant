@@ -56,8 +56,8 @@ def test_band_follows_future_rule_and_exclusions():
     assert d.rates[-1] == sparse_pact_anchors(d)[-1] == 4096 and 816 not in d.rates
     fp8 = continuous_domain(FP8,"routed_moe",FP8_T2)
     assert sparse_pact_anchors(fp8) == fp8.rates == (512, 768, 1024, 1280)
-    # This pin predates Tessera #2906. The dense E2M1 reader admits R128.
-    assert continuous_domain(FP4, "routed_moe", NVFP4_T2).rates[0] == 256
+    # This pin includes Tessera #2906; both dense and routed E2M1 admit R128.
+    assert continuous_domain(FP4, "routed_moe", NVFP4_T2).rates[0] == 128
 
 
 def test_alphabet_floor_kkt_and_raw_observation():
@@ -367,7 +367,7 @@ def test_native_rank_and_role_grids_follow_the_kernel():
     from tessera.metadata import REGDIRECT_LIBRARY
 
     st = RoutedStorage(FP4,NVFP4_T2,"sm_121",None,512,512,(("a"*64,)*3,))
-    assert st.legal_rates("gate_proj")[0] == 256
+    assert st.legal_rates("gate_proj")[0] == 128
     assert st.legal_rates("down_proj") == tuple(range(128,1025,16))
     t1 = replace(st,activation_contract=resolve_activation_contract(FP4),tp_size=2)
     assert 1024 in t1.legal_rates("down_proj")
