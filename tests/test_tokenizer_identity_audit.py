@@ -45,6 +45,7 @@ def test_empty_tokenizer_refuses_at_both_boundaries(tmp_path):
     "chat_template.jinja", "chat_template.json", "chat_templates/default.jinja",
     "chat_templates/tool_use.jinja", "chat_templates/nested/custom.jinja",
     "additional_chat_templates/default.jinja", "additional_chat_templates/tool_use.jinja",
+    "tokenizer-compat/tokenizer.json", "tokenizer-compat/chat_template.jinja",
 ])
 def test_template_add_change_and_delete_update_identity(tmp_path, relative_path):
     (tmp_path / "tokenizer.json").write_bytes(b"{}")

@@ -29,7 +29,7 @@ def build_tokenizer_identity(model_dir: str | os.PathLike) -> dict[str, object]:
     root = Path(model_dir).resolve(strict=True)
     files: dict[str, dict[str, object]] = {}
     paths = [root / name for name in _TOKENIZER_FILENAMES]
-    for directory in ("chat_templates", "additional_chat_templates"):
+    for directory in ("chat_templates", "additional_chat_templates", "tokenizer-compat"):
         paths.extend(sorted((root / directory).rglob("*")))
     for path in paths:
         if path.is_file():
