@@ -9,14 +9,14 @@ from .activation_operators import grid_activation_contract, requires_input_globa
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from .io_engine import ENGINE
 from .pact_campaign_io import bind_source, campaign_fit_draw, campaign_json, require_fit_calibration, shard_suffix, require_hessian_source, measured_environment, pin, read_pin, require, write, require_spark_host
-from .pact_campaign_plan import output_head_tensor, producer_blocks, requested_formats
+from .pact_campaign_plan import output_head_tensor, refinement_blocks, requested_formats
 from .pact_wire_catalog import physical_identity, physical_wire_copies
 from .pact_campaign_io import catalog_roles, publish_wire, qualified_image, role_digest, wire_roles
 
 
-def shard_roster(plan, topo, spec):
+def shard_roster(plan, topo, spec, *, blocks=None):
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "different wire topology")
-    block, = [b for b in producer_blocks(plan, topo) if b["module"] == spec["block"]]
+    block, = [b for b in (blocks if blocks is not None else refinement_blocks(plan, topo, spec, Path("."))) if b["module"] == spec["block"]]
     start, end = spec["start"], spec["end"]
     require(0 <= start < end <= len(block["members"]), "invalid wire shard bounds")
     if "unit_formats" not in spec:
@@ -25,12 +25,13 @@ def shard_roster(plan, topo, spec):
     return block, list(selected), list(dict.fromkeys(f for menu in selected.values() for f in menu))
 
 
-def campaign_rosters(plan, topology, spec, stage):
+def campaign_rosters(plan, topology, spec, stage, base=Path(".")):
+    blocks = refinement_blocks(plan, topology, spec, base)
     fields = {"block", "start", "end"}
     if stage == "Stage 1":
         fields.add("wire_shard")
     if "shards" not in spec:
-        return [(spec, *shard_roster(plan, topology, spec))]
+        return [(spec, *shard_roster(plan, topology, spec, blocks=blocks))]
     require(not fields & spec.keys(), f"bundled {stage} has single shard fields")
     items = spec["shards"]
     require(isinstance(items, list) and items, f"empty or invalid {stage} shards")
@@ -39,7 +40,7 @@ def campaign_rosters(plan, topology, spec, stage):
     for item in items:
         require(isinstance(item, dict) and item.keys() - {"unit_formats"} == fields, f"invalid {stage} sub-shard")
         sub_spec = common | item
-        block, members, formats = shard_roster(plan, topology, sub_spec)
+        block, members, formats = shard_roster(plan, topology, sub_spec, blocks=blocks)
         require(len(set(members)) == len(members) and seen.isdisjoint(members), f"overlapping {stage} shard members")
         require(stage != "wire-shard" or "unit_formats" in item or block["module"] not in plan["stacks"], "bundled wire shard contains a MoE stack")
         seen.update(members)
@@ -105,7 +106,7 @@ def wire_shard(spec, base, output, *, device="cuda"):
     require_pinned_tessera_runtime()
     if plan.get("environment"):
         qualified_image(plan, spec["image"])
-    rosters = campaign_rosters(plan, read_pin(base, spec["topology"]), spec, "wire-shard")
+    rosters = campaign_rosters(plan, read_pin(base, spec["topology"]), spec, "wire-shard", base)
     bundled = "shards" in spec
     require(not bundled or not (output.parent.is_symlink() or output.is_symlink()), "bundle output directory must not be a symlink")
     with _wire_activation(plan, spec, base) as activation:
@@ -342,7 +343,7 @@ def _encode_module(plan, spec, base, output, device, module, members, formats, a
 
     model, source_map = checkpoint
     owners = plan["mtp_plan"] if mtp else plan
-    entries = {fmt: format_entry(fmt) if mtp else plan["format_entries"][fmt] for fmt in formats}
+    entries = {fmt: plan["format_entries"][fmt] if not mtp and fmt in plan["format_entries"] else format_entry(fmt) for fmt in formats}
     kind = "routed_moe" if module in owners["stacks"] else "dense"
     recipes = {}
     for fmt in formats:

@@ -216,9 +216,11 @@ def continuous_proposals(request, templates, members, costs, receipt, schedule, 
         raise ValueError("continuous campaign budgets require a TP1 resident census")
     if set(request["reference_formats"]) != set(members):
         raise ValueError("reference_formats must cover every variable block")
+    fixed, = schedule["fixed_resident"]
+    if any(type(b.get("fixed_bytes", fixed)) is not int or b.get("fixed_bytes", fixed) != fixed for b in request["budgets"]):
+        raise ValueError("budget differs from captured fixed resident charge")
     if "adaptive" in request:
         return adaptive_proposals(request, templates, members, costs, receipt, schedule, catalog, serving_rates, blob_directory)
-    fixed, = schedule["fixed_resident"]
     phase = request.get("latency_phase")
     from collections import defaultdict
     references = reference_lanes(request)
@@ -392,10 +394,30 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
     config = dict(request["adaptive"])
     fit_identity = config.pop("fit_identity", receipt.scope_digest)
     layers = config.pop("layers", {})
-    planned = config.pop("candidate_formats", {})
+    planned = config.pop("candidate_formats", {})  # Seed lanes must all have a reference.
     scope = receipt.scope_digest
     fixed, = schedule["fixed_resident"]
     legal, exclusions = {}, []
+    from .pact_v2_binder import _Inventory
+    from .pact_v2_mixed_domain import _ROLE
+    from collections import defaultdict
+
+    backings = _Inventory(receipt)
+    phase = next(iter(receipt.scope.phases))
+    fixed_owners = {tuple(pair) for pair in schedule.get("fixed_owners", [
+        (key, module) for key, op in receipt.scope.operators.items() for module in op.modules if module not in members])}
+    if receipt.resident_bytes_by_rank(phase=phase, selected=fixed_owners) != (fixed,):
+        raise ValueError("fixed resident bytes differ from captured owners")
+    fixed_shared = set().union(*(backings.shared[o] for o in fixed_owners))
+    role_bytes = defaultdict(lambda: defaultdict(int))
+    for backing in receipt.resident_inventory:
+        owner_roles = {(o.operator, o.module, match[1] if (match := _ROLE.fullmatch(o.tensor)) else None)
+                       for o in backing.owners}
+        if len(owner_roles) == 1:
+            key, module, index = owner_roles.pop()
+            if index is not None:
+                role_bytes[key, module][int(index)] += backing.byte_count
+    selected_owners, storage_lanes, qualified = {}, {}, defaultdict(set)
     references = reference_lanes(request)
     for name, menu in planned.items():
         if any((name, *format_lane(f)[:2]) not in references for f in menu):
@@ -413,6 +435,10 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
         storage = (RoutedStorage(family, operator, request["platform"], info["native_library"], info["hidden_size"],
                                  info["intermediate_size"], ()) if routed else None)
         slices = None if routed else dense_source_slices(info)
+        if routed:
+            block["profile_groups"] = [group for g,u,d in expert_role_indices(op.role_order)
+                                       for group in ((op.role_order[g], op.role_order[u]), (op.role_order[d],))]
+            storage_lanes[name, family, operator] = storage
         domain = {}
         for i, unit in enumerate(op.role_order):
             role = expert_projection_name(unit) if routed else None
@@ -424,8 +450,7 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
             excluded = {}
             for q in rates:
                 f = op.candidate(q)
-                reason = ("serving" if q not in coverage[key] else "geometry" if q not in permitted else
-                          "plan_menu" if name in planned and f not in planned[name] else None)
+                reason = "serving" if q not in coverage[key] else "geometry" if q not in permitted else None
                 if reason:
                     excluded.setdefault(reason, []).append(q)
                 else:
@@ -434,12 +459,15 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
                 exclusions.append(dict(version=1, scope=scope, unit=unit, family=family, activation_contract=operator,
                                        rates=qs, reason=reason))
             domain[unit] = group
+            qualified[unit].update(group)
         if not all(domain.values()):
             continue
         for fmt in sorted(set.intersection(*(set(fs) for fs in domain.values()))):
             block["choices"].append(dict(assignment=dict.fromkeys(op.role_order, fmt)))
         if len(domain) > 1:
             block["relaxed_formats"].append(domain)
+    inventory = WireCatalog(catalog, directory, {(u, fam) for (n, fam, _), storage in storage_lanes.items()
+                                               if storage.uses_tables for u in members[n]})
     for rows in schedule["blocks"]:
         for row in rows:
             name = row["operators"][0]["module"]
@@ -448,19 +476,61 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
             uniform = next((c for c in block["choices"] if c["assignment"] == assignment), None)
             if uniform is None and not any(all(f in d[n] for n, f in assignment.items()) for d in block["relaxed_formats"]):
                 continue
-            # Only a physical census supplies a verified upper byte charge.
-            if row.get("time_source", "isolated") != "isolated":
-                continue
             if uniform is None:
                 uniform = dict(assignment=assignment, profile="captured")
                 block["choices"].append(uniform)
-            uniform["resident_bytes"], = row["resident_bytes"]
-            if phase := request.get("latency_phase"):
+            owners = [(u["operator"], u["module"]) for u in row["operators"]]
+            shared = set().union(*(backings.shared[o] for o in owners))
+            shared_size = {k: backings.prices[k][1][0] for k in shared}
+            size, = row["resident_bytes"]
+            # The Stage 3 binder reconciled modeled totals with the reference's shared backings.
+            if row.get("time_source", "isolated") not in ("isolated", "measured_whole_tuple"):
+                uniform["resident_lower_bytes"] = size - sum(shared_size.values())
+                continue
+            private = sum(backings.private[o] for o in owners)
+            if size != private + sum(shared_size.values()):
+                raise ValueError("option resident bytes differ from Stage 2 backing owners")
+            family, operator, _ = format_lane(next(iter(assignment.values())))
+            ref = references[name, family, operator]
+            storage = storage_lanes.get((name, family, operator))
+            if storage and storage.uses_tables:
+                keys, profiles = [], []
+                for indices in expert_role_indices(tuple(members[name])):
+                    group = [members[name][i] for i in indices]
+                    parts = [inventory.inspect(u, assignment[u]) for u in group]
+                    if any(part is None for part in parts):
+                        break
+                    keys.append(tuple(part[0][1] for part in parts))
+                    profiles.append(tuple(format_lane(assignment[group[i]])[2] for i in (0, 2)))
+                if len(keys) != len(expert_role_indices(tuple(members[name]))):
+                    continue
+                if replace(storage, table_keys=tuple(keys)).parts(profiles)[0] != size:
+                    raise ValueError("verified routed tables differ from Stage 2 resident census")
+            if not storage and len(owners) == 1:
+                # Captured private role tensors compose at the member's own rate.
+                slices = dense_source_slices(templates[f"{ref}/{name}"])
+                index = 0
+                for unit, parts in zip(members[name], slices, strict=True):
+                    floor = sum(role_bytes[owners[0]][j] for j in range(index, index+len(parts)))
+                    floors = block.setdefault("member_byte_floors", {}).setdefault(unit, {})
+                    fmt = assignment[unit]
+                    floors[fmt] = min(floors.get(fmt, floor), floor)
+                    index += len(parts)
+            extras = tuple((k, shared_size[k]) for k in sorted(shared - fixed_shared))
+            uniform.update(resident_bytes=private + sum(n for _, n in extras), private_bytes=private,
+                           resident_lower_bytes=private, shared_backings=extras)
+            selected_owners[name, tuple(assignment[u] for u in members[name])] = owners
+            if latency_phase := request.get("latency_phase"):
                 from fractions import Fraction
-                uniform["latency_ms"] = float(Fraction(row["phase_ms"][phase]))
-    inventory = WireCatalog(catalog, directory)
+                uniform["latency_ms"] = float(Fraction(row["phase_ms"][latency_phase]))
+    def replay(assignment):
+        selected = [*fixed_owners]
+        for name, units in members.items():
+            selected.extend(selected_owners[name, tuple(assignment[u] for u in units)])
+        return receipt.resident_bytes_by_rank(phase=phase, selected=selected)[0]
+
     report = propose(costs, legal, request["budgets"], inventory, fixed_bytes=fixed, scope=fit_identity,
-                     exclusions=exclusions, **config)
+                     exclusions=exclusions, resident_replay=replay, **config)
     proposals = []
     for release in report["releases"]:
         assignment = release["assignment"]
@@ -470,6 +540,7 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
             proposals.append(dict(budget=release["budget"], assignment=assignment, units=units, b2_fit=release["incumbent"],
                                   resident_cap_verified=True, resident_bytes=release["resident_bytes"]))
     return dict(schema="prismaquant.pact_continuous_proposals.v1", scope_sha256=scope,
-                currency="pact_v2_b2", proposals=proposals, acquisition=report, missing_evals=report["missing_evals"],
+                currency="pact_v2_b2", proposals=proposals, acquisition=report,
+                qualified_formats={n: sorted(fs) for n, fs in qualified.items()}, missing_evals=report["missing_evals"],
                 missing_wires=sorted((n, family, q) for n, f in report["missing_wires"]
                                      for family, _, q in [format_lane(f)]), next_batches=report["next_batches"])

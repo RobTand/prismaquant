@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
 from math import inf, isfinite, nextafter
 from functools import cache
+from heapq import heappop, heappush
 
 from .activation_operators import candidate_format, weight_format
 from .pact_campaign_roles import format_lane
@@ -93,9 +94,31 @@ def _outward(number, direction):
     return nextafter(value, direction) if (value > number if direction < 0 else value < number) else value
 
 
+def _unpriced_profile(domain, groups, cost, priced):
+    """Find the cheapest assignment outside the explicit menu, in increasing loss order."""
+    menus = [sorted((sum(cost(n, f) for n in group), f)
+                    for f in set.intersection(*(set(domain[n]) for n in group))) for group in groups]
+    if not all(menus):
+        return None, None
+    start = (0,) * len(groups)
+    queue, seen = [(sum(menu[0][0] for menu in menus), start)], {start}
+    while queue:
+        loss, offsets = heappop(queue)
+        assignment = {n: menu[j][1] for group, menu, j in zip(groups, menus, offsets) for n in group}
+        if tuple(sorted(assignment.items())) not in priced:
+            return assignment, loss
+        for i, (menu, j) in enumerate(zip(menus, offsets)):
+            if j+1 < len(menu):
+                step = (*offsets[:i], j+1, *offsets[i+1:])
+                if step not in seen:
+                    heappush(queue, (loss + menu[j+1][0] - menu[j][0], step))
+                    seen.add(step)
+    return None, None
+
+
 def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, tol=.005, abs_tol=0.,
             scope=None, pilot=None, features=None, exclusions=(), layers_per_shard=1,
-            load_seconds=1., encode_seconds=1., score_seconds=1., max_dp_work=250000):
+            load_seconds=1., encode_seconds=1., score_seconds=1., max_dp_work=250000, resident_replay=None):
     """Price a complete legal block menu using verified, same-draw Stage 1 rows.
 
     Each choice binds its assignment to an optimistic byte charge and an optional
@@ -152,6 +175,8 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
         if not roster or owners & roster:
             raise ValueError("invalid acquisition block ownership")
         owners.update(roster)
+        priced = {tuple(sorted(c["assignment"].items())) for c in choices}
+        floors = block.get("member_byte_floors", {})
         for domain in relaxations:
             # Independent member choices include every fused or K-class schedule.
             if domain.keys() != roster or not all(domain.values()):
@@ -160,9 +185,14 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
                 for fmt in formats:
                     family, operator, q = format_lane(fmt)
                     rates[n, family, operator].append(q)
+            groups = block.get("profile_groups", [(n,) for n in domain])
+            _, floor = _unpriced_profile(domain, groups, lambda n, f: floors.get(n, {}).get(f, 0), priced)
+            if floor is None:
+                continue
             for index in (0, 1):
-                cheapest = {n: min(fmts, key=lambda f: (cell(n, f)[index], f)) for n, fmts in domain.items()}
-                choices.append(dict(assignment=cheapest, profile="independent_members", relaxation=True))
+                cheapest, _ = _unpriced_profile(domain, groups, lambda n, f: cell(n, f)[index], priced)
+                if cheapest is not None and not any(c["assignment"] == cheapest for c in choices):
+                    choices.append(dict(assignment=cheapest, profile="mixed", relaxation=True, resident_lower_bytes=floor))
         for choice in choices:
             assignment = choice["assignment"]
             if assignment.keys() != roster:
@@ -180,7 +210,8 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
                           choice.get("profile", "uniform"), relaxed)
             opts.append(opt)
             if complete:
-                feasible.append(Choice(assignment, float(opt.lower), size, choice.get("latency_ms")))
+                feasible.append(Choice(assignment, float(opt.lower), choice.get("private_bytes", size),
+                                       choice.get("latency_ms"), choice.get("shared_backings", ())))
             for unit, fmt in cells:
                 family, op, q = format_lane(fmt)
                 rates[unit, family, op].append(q)
@@ -203,8 +234,8 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
         raise ValueError("invalid release weights")
     for m, budget in enumerate(budgets):
         fixed = budget.get("fixed_bytes", fixed_bytes)
-        if type(fixed) is not int or fixed < 0:
-            raise ValueError("invalid fixed resident charge")
+        if type(fixed) is not int or fixed != fixed_bytes:
+            raise ValueError("budget differs from captured fixed resident charge")
         cap = budget["resident_bytes"] - fixed
         if type(cap) is not int or cap < 0:
             raise ValueError("invalid release cap")
@@ -216,8 +247,15 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
                 try:
                     incumbent = water_fill(known, cap, latency_budget_ms=latency)
                 except ValueError as error:
-                    if latency is None or "infeasible" not in str(error).lower():
+                    if "infeasible" not in str(error).lower():
                         raise
+        resident = None
+        if incumbent is not None:
+            selected = {n: f for c in incumbent.values() for n, f in c.assignments.items()}
+            resident = (resident_replay(selected) if resident_replay else fixed + sum(c.resident_bytes for c in incumbent.values())
+                        + sum(dict(pair for c in incumbent.values() for pair in c.shared_backings).values()))
+            if resident > budget["resident_bytes"]:
+                raise ValueError("replayed resident census exceeds cap")
         upper = None if incumbent is None else sum(sum(cell(n, f)[0] for n, f in c.assignments.items())
                                                     for c in incumbent.values())
         remaining = {n: [r for r in rows if r.bytes_min + minimum - min_bytes[n] <= cap] for n, rows in menus.items()}
@@ -245,6 +283,9 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
             seed_size = min((r.bytes_min for r in options if not r.relaxation), default=None)
             for i, r in enumerate(options):
                 required = r.bytes_min + minimum - min_bytes[name]
+                if resident_replay and r.bytes_verified is not None:
+                    # Fix this option, omit other blocks and replay its union with fixed owners.
+                    required = max(required, r.bytes_verified + minimum - min_bytes[name])
                 if required > cap:
                     proof = dict(version=1, reason="resource", scope=scope, release=m, block=name, profile=r.profile,
                                  assignment=r.assignment, resident_lower_bytes=required, variable_cap=cap)
@@ -261,8 +302,7 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
                     seeds_needed.add((name, i))
                 gain = max(0, a-r.lower-price*r.bytes_min) if a is not None else 0
                 gains[name, i][m] = float(gain / max(upper or 1, Fraction(1, 10**30))) * weights[m]/sum(weights)
-        releases.append(dict(budget=budget, resident_bytes=None if incumbent is None else
-                             fixed + sum(c.resident_bytes for c in incumbent.values()), assignment=None if incumbent is None else
+        releases.append(dict(budget=budget, resident_bytes=resident, resident_cap_verified=incumbent is not None, assignment=None if incumbent is None else
                              {n: f for c in incumbent.values() for n, f in c.assignments.items()},
                              incumbent=_outward(upper, inf), dual_lower=_outward(dual, -inf), price=float(price),
                              lower=_outward(bound, -inf), certified=done, relaxation_feasible=dual is not None,
@@ -281,7 +321,7 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
             wires = {(n, weight_format(f)) for n, f in r.assignment.items() if not has_wire(n, f)}
             missing_wires.update(wires)
             missing_evals.update(r.missing)
-            if r.bytes_verified is None and not r.relaxation:
+            if r.bytes_verified is None:
                 resident_requests.append(dict(block=name, assignment=r.assignment, profile=r.profile))
             if not r.missing and not wires:
                 continue
@@ -311,6 +351,11 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
                     early[n][f] = max(thresholds[name])
         for n, f in sorted(evals):
             formats[n].append(f)
+        wire_formats = {n: set(fs) for n, fs in formats.items()}
+        for _, _, option, absent in items:
+            for n, f in option.assignment.items():
+                if (n, weight_format(f)) in absent:
+                    wire_formats.setdefault(n, set()).add(f)
         anchor = any((n, *format_lane(f)) in seeds for n, f in evals)
         def benefit(n, f):
             data = features.get(n, {})
@@ -322,7 +367,8 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
             energy = data.get("weight_energy", 1.) * data.get("hessian_trace_per_input", 1.)
             return route*energy*data.get("output_fisher_mass", 1.)*format_lane(f)[2]/256
         priority = max((benefit(n, f) for n, f in evals), default=0.)
-        batches.append(dict(layer_bundle=bundle, unit_formats=dict(formats), early_stop_bounds=dict(early), missing_evals=sorted(evals),
+        batches.append(dict(layer_bundle=bundle, unit_formats=dict(formats), wire_formats={n: sorted(fs) for n, fs in wire_formats.items()},
+                            early_stop_bounds=dict(early), missing_evals=sorted(evals),
                             missing_wires=sorted(wires), marginal_seconds=duration, normalized_gain=delta,
                             score=delta/duration, seed=any((n, i) in seeds_needed for n, i, _, _ in items),
                             anchor=anchor, expected_benefit=priority))
@@ -342,4 +388,4 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
                 releases=releases, certified=all(r["certified"] for r in releases), features=features,
                 seed_unit_formats=dict(seed_menu), deferred_extremes={n: fs for n, fs in deferred.items() if fs},
                 domain_exclusions=[*exclusions, *resources], forced_exclusions=pruned, missing_evals=sorted(missing_evals),
-                missing_wires=sorted(missing_wires), resident_requests=resident_requests, next_batches=batches)
+                missing_wires=sorted(missing_wires), resident_requests=resident_requests, missing_censuses=resident_requests, next_batches=batches)

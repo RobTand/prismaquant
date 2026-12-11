@@ -210,6 +210,16 @@ def test_noisy_pact_legacy_surface_retains_probe_values_and_refuses_off_grid(cur
         TesseraRateSurface("e",BF,"dense","b",(512,768),(1.,.5),(0.,-1.))
 
 
+def acquisition_receipt(operators, backings):
+    from types import SimpleNamespace
+    from prismaquant.commingling_receipt import ComminglingReceipt, ResidentInventoryRow, TensorOwner
+
+    scope = SimpleNamespace(tensor_parallel=1, operators=operators, phases={"decode": None}, digest=lambda: "a"*64)
+    inventory = tuple(ResidentInventoryRow(0, str(i), size, tuple(TensorOwner(*o) for o in owners), "census")
+                      for i, (size, owners) in enumerate(backings))
+    return ComminglingReceipt("fixture", scope, 1, {}, (), (), (), (), "resident_tensors", inventory)
+
+
 @pytest.mark.parametrize("only_anchors",[False,True])
 def test_qwen4_sliced_dense_proposal_reconciles_real_rank_bytes(tmp_path, only_anchors):
     from types import SimpleNamespace
@@ -222,15 +232,21 @@ def test_qwen4_sliced_dense_proposal_reconciles_real_rank_bytes(tmp_path, only_a
     fmt = lambda q: candidate_format(f"{FP4}_R{q}", NVFP4_T2)
     lane = ("tessera::fused_window_dense_e2m1_t2","native_fused_window_dense_e2m1_t2")
     op = OperatorScope(0,(name,),FP4,"dense",NVFP4_T2,units,(8192,4096),2048,(512,512),name,{"decode":lane},NVFP4_T2)
-    scope = SimpleNamespace(tensor_parallel=1,operators={f"{fmt(512)}/{name}":op})
-    receipt = SimpleNamespace(scope=scope,scope_digest="a"*64)
+    from dataclasses import replace
+    operators = {f"{fmt(q)}/{name}": replace(op, reference_rungs=(q,q)) for q in (512,640)}
+    operators["stock"] = SimpleNamespace(rank=0, modules=("fixed",))
+    captures = [(80, [("stock", "fixed", "bias")])]
     info = dict(member_order=units,source_roles=[dict(tensor=u,rows=n,cols=2048) for u,n in zip(units,(8192,4096))],format=fmt(512),contract=NVFP4_T2,
                 roles=[dict(tensor=units[i],rows=n,role=r) for i,n,r in ((0,2048,"q"),(0,2048,"k"),(0,4096,"v"),(1,4096,"z"))])
     assert dense_source_slices(info) == ((2048,2048,4096),(4096,))
     # v86-optb/stage3-opta/blackwell/prices/schedule.json. These two rank-local
     # censuses include all four wire slices and the single module overhead.
-    rows = [dict(operators=[{"module":name}],assignment=dict.fromkeys(units,fmt(q)),resident_bytes=[n])
+    rows = [dict(operators=[{"module":name, "operator":f"{fmt(q)}/{name}"}],assignment=dict.fromkeys(units,fmt(q)),resident_bytes=[n])
             for q,n in [(512,7178464),(640,8751328)]]
+    for row in rows:
+        key = row["operators"][0]["operator"]
+        captures.append((row["resident_bytes"][0], [(key, name, "weight")]))
+    receipt = acquisition_receipt(operators, captures)
     from prismaquant.pact_campaign_io import role_digest
     costs, catalog = {u:{} for u in units}, {}
     for q,ratio in [(512,1.),(640,.25)]:
@@ -252,12 +268,28 @@ def test_qwen4_sliced_dense_proposal_reconciles_real_rank_bytes(tmp_path, only_a
         adaptive = continuous_proposals(request | dict(adaptive={}), {f"{fmt(512)}/{name}": info},
             {name: units}, costs, receipt, {"fixed_resident": [80], "blocks": [rows]}, catalog, [],
             serving_rates={f"{fmt(512)}/{name}": {512, 640}}, blob_directory=tmp_path)
+        with pytest.raises(ValueError, match="captured fixed resident"):
+            continuous_proposals(request | dict(adaptive={}, budgets=[dict(resident_bytes=cap, fixed_bytes=0)]),
+                {f"{fmt(512)}/{name}": info}, {name: units}, costs, receipt, {"fixed_resident": [80], "blocks": [rows]},
+                catalog, [], serving_rates={f"{fmt(512)}/{name}": {512, 640}}, blob_directory=tmp_path)
         acquired = adaptive["acquisition"]
         assert not acquired["releases"][0]["certified"]  # Mixed siblings still have an optimistic byte bound.
         assert acquired["releases"][0]["incumbent"] == pytest.approx(8.01)
         assert adaptive["proposals"][0]["assignment"] == dict.fromkeys(units, fmt(512))
         assert acquired["estimates"][units[0]][fmt(512)]["interval_type"] == "exact"
         assert any(e["reason"] == "serving" and 576 in e["rates"] for e in acquired["domain_exclusions"])
+        mixed = dict(zip(units, (fmt(640), fmt(512))))
+        assert mixed in [r["assignment"] for r in acquired["missing_censuses"]]
+        operators["mixed"] = replace(op, reference_rungs=(640,512))
+        size = cap - 80
+        measured = dict(operators=[dict(operator="mixed", module=name)], resident_bytes=[size],
+                        assignment=mixed, time_source="measured_whole_tuple")
+        result = continuous_proposals(request | dict(adaptive={}), {f"{fmt(512)}/{name}": info}, {name: units},
+            costs, acquisition_receipt(operators, captures + [(size, [("mixed", name, "weight")])]),
+            {"fixed_resident": [80], "blocks": [rows + [measured]]}, catalog, [],
+            serving_rates={f"{fmt(512)}/{name}": {512, 640}}, blob_directory=tmp_path)
+        assert result["proposals"][0]["assignment"] == mixed
+        assert result["acquisition"]["certified"]
     row, = report["proposals"]
     assert row["resident_bytes"] == cap
     if only_anchors:
@@ -863,3 +895,62 @@ def test_gated_pilot_knee_has_no_linear_trend():
     assert centers[1] < min(centers[0], centers[2])
     assert sum(map(log, centers)) == pytest.approx(3*log(2.))
     assert centers[0] == pytest.approx(centers[2])
+
+
+def test_shared_table_incumbent_replays_six_bytes_and_keeps_unseeded_challenger(tmp_path):
+    from prismaquant.commingling_receipt import OperatorScope
+    from prismaquant.pact_continuous_campaign import continuous_proposals
+    from prismaquant.pact_campaign_io import role_digest
+
+    low, high = (f"{BF}_R{q}" for q in (512, 640))
+    operators, rows, backings, templates, catalog, costs = {}, [], [], {}, {}, {}
+    for unit in ("a", "b"):
+        menu = []
+        for f, q in ((low, 512), (high, 640)):
+            key = f"{f}/{unit}"
+            operators[key] = OperatorScope(0, (unit,), BF, "dense", resolve_activation_contract(BF), (unit,),
+                                           (512,), 512, (q,), unit, {}, resolve_activation_contract(BF))
+            backings.append((1, [(key, unit, "private")]))
+            menu.append(dict(operators=[dict(operator=key, module=unit)], assignment={unit:f},
+                             resident_bytes=[1 if f == low else 5]))
+            part = put_wire(tmp_path, key.replace("/", "_"), key.encode())
+            catalog.setdefault(f, {})[unit] = part
+            costs.setdefault(unit, {})[f] = dict(b2=float(f == low), wire_sha256=role_digest([part["blob_sha256"]]))
+        rows.append(menu)
+        templates[f"{low}/{unit}"] = dict(member_order=[unit], roles=[dict(tensor=unit, rows=512)],
+                                          source_roles=[dict(tensor=unit)])
+    backings.append((4, [(f"{high}/{n}", n, "table") for n in costs]))
+    receipt = acquisition_receipt(operators, backings)
+    request = dict(reference_formats=dict.fromkeys(costs, low), budgets=[dict(resident_bytes=6)],
+                   adaptive=dict(candidate_formats={n:[low] for n in costs}))
+    def run():
+        return continuous_proposals(request, templates, {n:[n] for n in costs}, costs, receipt,
+            dict(fixed_resident=[0], blocks=rows), catalog, [], serving_rates=dict.fromkeys(templates, {512,640}),
+            blob_directory=tmp_path)
+    held = costs["b"].pop(high)
+    open_gap = run()
+    assert high in open_gap["qualified_formats"]["b"]
+    assert open_gap["acquisition"]["releases"][0]["dual_lower"] == 0.
+    assert open_gap["acquisition"]["releases"][0]["incumbent"] == 1.
+    assert ("b", high) in open_gap["next_batches"][0]["missing_evals"]
+    costs["b"][high] = held
+    release, = run()["acquisition"]["releases"]
+    assert release["certified"] and release["assignment"] == {"a":high, "b":high}
+    assert (release["incumbent"], release["resident_bytes"]) == (0., 6)
+
+
+def test_mixed_profile_request_uses_physical_member_floors():
+    from prismaquant.pact_frontier_acquisition import propose
+
+    lo, hi = f"{BF}_R512", f"{BF}_R640"
+    domain = dict.fromkeys(("a", "b"), [lo, hi])
+    block = dict(layer=0, choices=[dict(assignment=dict.fromkeys(domain, f), resident_bytes=size)
+                                   for f, size in ((lo, 2), (hi, 6))], relaxed_formats=[domain],
+                 member_byte_floors={u:{lo:1, hi:3} for u in domain})
+    costs = {"a":{lo:{"b2":3.}, hi:{"b2":0.}}, "b":{lo:{"b2":0.}, hi:{"b2":2.}}}
+    doc = propose(costs, {"block":block}, [{"resident_bytes":2}, {"resident_bytes":4}],
+                  {(n, f) for n in domain for f in (lo, hi)})
+    tight, open_gap = doc["releases"]
+    assert tight["certified"] and tight["incumbent"] == tight["lower"] == 3.
+    assert not open_gap["certified"]
+    assert doc["missing_censuses"] == [dict(block="block", assignment={"a":hi, "b":lo}, profile="mixed")]

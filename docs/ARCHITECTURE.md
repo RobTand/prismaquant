@@ -26028,9 +26028,12 @@ The direct entry point is `pact_continuous_campaign.propose(observations, legal_
 Observations use the joined Stage 1 `per_unit` format. Supply one fit and probe scope per call.
 Each legal block declares its layer and complete choices. Each choice specifies an `assignment`,
 a `resident_lower_bytes` bound, and an optional verified `resident_bytes` census.
-The adapter records serving, geometry, and plan exclusions with the capture scope.
+The adapter records serving and geometry exclusions with the capture scope. The seed menu supplies reference lanes.
+The serving contract, image, TP geometry and explicit release policy determine the qualified rates.
 Independent member menus relax fused and routed class schedules. A relaxed choice can lower the bound.
-Only complete measured choices with verified wires and resident charges can supply a feasible incumbent.
+The additive dual charges private bytes. The incumbent solver counts each selected shared backing once,
+then replays the selected owners and fixed owners against the Stage 2 census. The fixed charge must match the schedule.
+A measured whole tuple can win. An unresolved mixed profile can request its own census through `missing_censuses`.
 
 The `seed_unit_formats` map snaps seed rates to legal choices. `deferred_extremes` lists endpoints outside that map.
 The report gives a resident price, a deterministic B2 lower bound, and the measured incumbent for each cap.
@@ -26052,14 +26055,19 @@ Optional route, Hessian, output Fisher, and weight-energy features carry their c
 
 `next_batches` ranks layer requests by normalized release gain per marginal second.
 One batch credits at most one gain per block and release. `missing_wires` counts physical weights.
-`missing_evals` counts unit and activation-format pairs. Pass a batch's `unit_formats` to wire and Stage 1 jobs.
+`missing_evals` counts unit and activation-format pairs. Wire jobs use `wire_formats`. Stage 1 jobs use `unit_formats`.
+Pin the Stage 3 continuous proposal as `refinement_domain` to score a qualified rate outside the seed menu.
 Use `layers_per_shard` to bundle requests. Set `prior_catalog` to a pinned joined catalog to reuse verified encodes.
 A sparse join requires the exact requested `unit_formats`. To extend a join, pass its catalog and sensitivity
 index pins in `previous` and use a new output directory. The catalog binds the sorted sensitivity
 shard digests. Joining and adaptive pricing verify this binding across directory and bundle layouts.
 Every variable-unit evaluation in a prior join needs a B2 row with the same ordered source-wire digests.
 Stage 1 requires the exact evaluation key even when a requested alias shares a physical wire.
-An optional `proposal` in the join spec reruns acquisition on the merged observations.
+For wire-only repair, submit the replacement manifest in `wire_shards` on an incremental join.
+The join verifies the wire and retains the exact measurement. A full join requires an exact price for every seed cell.
+A refinement join can retain finite-schedule prefixes. Both joins bind each sensitivity document to the source,
+routing, fit windows and joint probe protocol. Legacy indexes require their original shard caches.
+An optional `proposal` in the join spec uses the pinned topology. Resident charges stay pending until Stage 3.
 The Blackwell replay fixture contains the resident bytes and aggregate measured B2 of each uniform block
 from the archived v86-optb schedule (SHA-256 `05688249d858fe8e75d01a72f316e9649845aaf6a25e058a4c987ba08ece41e7`).
 Its regression test compares the 16, 18, 20, and 24 GB releases with the historical integer references.

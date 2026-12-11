@@ -600,7 +600,7 @@ def _stage1(spec, base, output, device, lifetime):
 
     plan = read_pin(base, spec["plan_inputs"])
     measured_environment(plan, spec, "capture")
-    rosters = campaign_rosters(plan, read_pin(base, spec["topology"]), spec, "Stage 1")
+    rosters = campaign_rosters(plan, read_pin(base, spec["topology"]), spec, "Stage 1", base)
     wires = []
     diags = read_tensors(base, spec["hout_diags"]) if "hout_diags" in spec else None
     for sub_spec, _, members, formats in rosters:

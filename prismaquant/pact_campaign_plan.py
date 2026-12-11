@@ -81,10 +81,29 @@ def requested_formats(block, members, unit_formats=None):
     for name in members:
         if name in unit_formats:
             formats = unit_formats[name]
+            legal = block.get("qualified_formats", {}).get(name, menu)
             require(isinstance(formats, list) and formats and len(formats) == len(set(formats))
-                    and set(formats) <= set(menu), f"invalid sparse formats for {name}")
-            selected[name] = [fmt for fmt in menu if fmt in formats]
+                    and set(formats) <= set(legal), f"invalid sparse formats for {name}")
+            selected[name] = [fmt for fmt in legal if fmt in formats]
     return selected
+
+
+def refinement_blocks(plan, topology, spec, base):
+    blocks = producer_blocks(plan, topology)
+    if "refinement_domain" not in spec:
+        return blocks
+    from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
+    doc = read_pin(base, spec["refinement_domain"])
+    require(doc["schema"] == "prismaquant.pact_continuous_proposals.v1"
+            and doc["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
+            and doc["topology_sha256"] == plan["topology_sha256"]
+            and doc["contract_sha256"] == load_tessera_serving_runtime_pin().contract_sha256
+            and doc["scope_sha256"] and doc["serving_image"], "different Stage 3 refinement domain")
+    expected = {u for b in topology["blocks"] for u in b["members"]}
+    domain = doc["qualified_formats"]
+    require(domain.keys() == expected, "wrong qualified format roster")
+    return [b | {"qualified_formats": {u: domain[u] for u in b["members"]}}
+            if b["module"] not in plan["fixed_members"] else b for b in blocks]
 
 
 def producer_blocks(plan, topology):

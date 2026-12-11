@@ -99,6 +99,12 @@ def require_b2_measurement(row):
         raise ValueError("different B2 components")
 
 
+def measurement_protocol(doc):
+    require_b2_measurement(doc)
+    return tuple(doc[k] for k in ("total_seqs", "k_probes", "seed_base", "seq_len",
+                                  "token_scope", "probe_distribution", "temperature", "components"))
+
+
 def observation_lower(row):
     """Read a complete price or a downward-rounded finite-schedule prefix."""
     if row.get("status") == "early_stopped_lower_bound":
@@ -277,6 +283,7 @@ class Choice:
     b2: float
     resident_bytes: int
     latency_ms: float | None = None
+    shared_backings: tuple = ()
 
 
 def water_fill(menus, byte_budget, *, latency_budget_ms=None):
@@ -301,6 +308,7 @@ def water_fill(menus, byte_budget, *, latency_budget_ms=None):
         if (not isfinite(latency_budget_ms) or latency_budget_ms < 0 or
                 any(c.latency_ms is None or not isfinite(c.latency_ms) or c.latency_ms < 0 for row in rows for c in row)):
             raise ValueError("latency cap requires a verified whole-option latency on every rung")
+    if latency_budget_ms is not None or any(c.shared_backings for row in rows for c in row):
         return _integer_allocation(names, rows, byte_budget, latency_budget_ms)
 
     hulls, events = [], []
@@ -369,19 +377,29 @@ def _integer_allocation(names, rows, byte_cap, latency_cap):
 
     options = [c for row in rows for c in row]
     count = len(options)
+    shared = dict(pair for c in options for pair in c.shared_backings)
+    columns = {k: count+i for i, k in enumerate(shared)}
+    width = count + len(shared)
     groups = np.repeat(np.arange(len(rows)), [len(row) for row in rows])
-    matrix = coo_matrix((np.ones(count), (groups, np.arange(count))), shape=(len(rows), count))
-    loss = np.array([c.b2 for c in options])
+    matrix = coo_matrix((np.ones(count), (groups, np.arange(count))), shape=(len(rows), width))
+    loss = np.array([c.b2 for c in options] + [0.] * len(shared))
     constraints = [LinearConstraint(matrix.tocsr(), 1, 1),
-                   LinearConstraint([c.resident_bytes for c in options], -np.inf, byte_cap)]
+                   LinearConstraint([c.resident_bytes for c in options] + list(shared.values()), -np.inf, byte_cap)]
+    pairs = [(j, columns[k]) for j, c in enumerate(options) for k, size in c.shared_backings]
+    if pairs:
+        # A selected option requires every backing it reads. Each backing has one budget column.
+        matrix = coo_matrix((np.tile([1, -1], len(pairs)),
+                             (np.repeat(np.arange(len(pairs)), 2), np.ravel(pairs))), shape=(len(pairs), width))
+        constraints.append(LinearConstraint(matrix.tocsr(), -np.inf, 0))
     if latency_cap is not None:
-        constraints.append(LinearConstraint([c.latency_ms for c in options], -np.inf, latency_cap))
-    result = milp(loss / (max(loss) or 1), integrality=np.ones(count), bounds=Bounds(0, 1),
+        constraints.append(LinearConstraint([c.latency_ms for c in options] + [0.] * len(shared), -np.inf, latency_cap))
+    result = milp(loss / (max(loss) or 1), integrality=np.ones(width), bounds=Bounds(0, 1),
                   constraints=constraints, options={"mip_rel_gap": 0.})
     if not result.success:
         raise ValueError(f"no verified allocation: {result.message}")
-    picked = [c for c, x in zip(options, result.x, strict=True) if x > .5]
-    if (len(picked) != len(rows) or sum(c.resident_bytes for c in picked) > byte_cap
+    picked = [c for c, x in zip(options, result.x[:count], strict=True) if x > .5]
+    shared_bytes = sum(dict(pair for c in picked for pair in c.shared_backings).values())
+    if (len(picked) != len(rows) or shared_bytes + sum(c.resident_bytes for c in picked) > byte_cap
             or latency_cap is not None and fsum(c.latency_ms for c in picked) > latency_cap):
         raise ValueError("integer result exceeds a cap")
     return dict(zip(names, picked, strict=True))

@@ -7064,6 +7064,7 @@ pq_py_library(
         ":prismaquant/pact_expert_classes",
         ":prismaquant/pact_frontier_acquisition",
         ":prismaquant/pact_stage2_affine",
+        ":prismaquant/pact_v2_binder",
         ":prismaquant/pact_v2_mixed_domain",
         ":prismaquant/tessera_menu",
         "@pq_pip//tessera_quant",
@@ -9726,6 +9727,7 @@ pq_py_library(
         ":prismaquant/io_engine",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_plan",
+        ":prismaquant/pact_campaign_roles",
         ":prismaquant/pact_continuous_surface",
         ":prismaquant/pact_frontier_acquisition",
         ":prismaquant/pact_platform_tiers",
@@ -12225,6 +12227,7 @@ pq_py_library(
         ":prismaquant/tessera_formats",
         ":prismaquant/tessera_menu",
         ":prismaquant/tessera_runtime_contract",
+        ":prismaquant/tessera_serving_runtime_pin",
         "@pq_pip//tessera_quant",
     ],
 )

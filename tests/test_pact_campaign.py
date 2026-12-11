@@ -7891,3 +7891,149 @@ def test_early_stop_squares_only_complete_signed_joint_scores(monkeypatch):
     result, seen = measure_b2(torch.tensor([[0], [0]]), {"q": None}, {("q", fmt): w/2}, [fmt], {},
                               1, structures={"q": "dense"}, windows=[window, window], early_stop_bounds={("q", fmt): 0.})
     assert result == {("q", fmt): 0.} and seen == {"q": 2}
+
+
+def test_join_binds_protocol_prefix_and_legacy_cache(stage1_bundle, tmp_path):
+    from prismaquant.pact_campaign_jobs import join_stage1
+
+    run = stage1_bundle
+    out = tmp_path / "source"
+    out.mkdir()
+    run.stage(run.spec | {"shards":run.parts}, tmp_path, out, device="cpu")
+    refs = [file_pin(out / r["path"]) for r in read_pin(out, file_pin(out / "bundle.json"))["shards"]]
+    root = Path(refs[0]["path"]).parent
+    shard = read_pin(root, refs[0])
+    doc = read_pin(root, shard["sensitivity"])
+    unit, = doc["per_unit"]
+    fmt = next(iter(doc["per_unit"][unit]))
+    partial = deepcopy(doc)
+    cell = partial["per_unit"][unit][fmt]
+    cell.update(b2_lower_bound=cell.pop("b2")/2, completed_windows=1, total_windows=2,
+                status="early_stopped_lower_bound", cost_source="early_stopped_lower_bound")
+    def changed(label, cost):
+        ref = write(root, label, codec.encoded(shard | dict(sensitivity=write(root, label+"-cost", codec.encoded(cost)))))
+        return file_pin(root / ref["path"])
+    for field, value in (("components", ["W"]), ("weights_sha256", "0"*64), ("routing_traces_sha256", None),
+                         ("temperature", 2.), ("seq_len", 1), ("token_scope", "last"), ("probe_distribution", "normal"),
+                         ("cost_currency", "mse"), ("total_seqs", 3), ("prefix", None)):
+        bad = changed(field, partial if field == "prefix" else doc | {field:value})
+        with pytest.raises(ValueError, match="B2"):
+            join_stage1(run.spec | {"shards":[bad, *refs[1:]]}, tmp_path, tmp_path / field)
+        assert not (tmp_path / field / "catalog.json").exists()
+    menu = {unit:list(doc["per_unit"][unit])}
+    join_stage1(run.spec | dict(shards=[bad], unit_formats=menu), tmp_path, tmp_path / "partial")
+    assert read_pin(tmp_path, file_pin(tmp_path / "partial/catalog.json"))["join_mode"] == "refinement"
+
+    seed = tmp_path / "seed"
+    join_stage1(run.spec | dict(shards=[refs[0]], unit_formats=menu), tmp_path, seed)
+    prior = read_pin(seed, file_pin(seed / "catalog.json"))
+    for key in ("stage1_draw_sha256", "stage1_inputs", "sensitivity_shards_sha256"):
+        prior.pop(key)
+    def extend(label, old):
+        previous = dict(sensitivity=file_pin(seed / "sensitivity.json"), catalog=write(tmp_path, label, codec.encoded(old)))
+        join_stage1(run.spec | dict(shards=[refs[0]], unit_formats=menu, previous=previous), tmp_path, tmp_path / (label+"-out"))
+    extend("legacy", prior)
+    for key in ("source_files", "hessian_reference", "hout_diags", "input_scales"):
+        with pytest.raises(ValueError, match="prior catalog differs"):
+            extend(key, prior | {key:dict(path="other", sha256="0"*64)})
+    wrong = deepcopy(prior)
+    wire_roles(wrong["catalog"][fmt][unit])[0]["rel_path"] = "elsewhere"
+    with pytest.raises(ValueError, match="differs from shard cache"):
+        extend("foreign-cache", wrong)
+
+    blocks = read_pin(tmp_path, run.spec["topology"])["blocks"]
+    roster = {b["module"]:dict(choices=[dict(assignment=dict.fromkeys(b["members"], f), resident_bytes=0)
+                                        for _, f in b["candidate_formats"]]) for b in blocks}
+    def propose(label, legal):
+        join_stage1(run.spec | dict(shards=refs, proposal=dict(legal_blocks=legal, budgets=[dict(resident_bytes=0)])),
+                    tmp_path, tmp_path / label)
+    propose("pending", roster)
+    release, = campaign_json((tmp_path / "pending/acquisition.json").read_bytes())["releases"]
+    assert release["resident_cap_verified"] is False and release["incumbent"] is None
+    roster[unit]["choices"][0]["assignment"] = {"forged":fmt}
+    with pytest.raises(ValueError, match="pinned topology"):
+        propose("forged", roster)
+
+
+def test_nonseed_refinement_and_wire_only_repair(wire_campaign, campaign_checkout, tmp_path, monkeypatch):
+    from collections import OrderedDict
+    from prismaquant import pact_campaign_probe as probe, pact_campaign_wire as wire
+    from prismaquant.pact_campaign_jobs import join_stage1
+    from prismaquant.pact_continuous_surface import WireCatalog
+    from prismaquant.pact_frontier_acquisition import propose
+
+    plan, spec, blocks, formats, weights = wire_campaign
+    block = blocks[0]
+    unit = block["members"][0]
+    fmt = BF + "_R768"
+    domain = {n:formats + [fmt] for b in blocks for n in b["members"]}
+    pin = write(tmp_path, "domain", codec.encoded(dict(schema="prismaquant.pact_continuous_proposals.v1",
+        plan_inputs_sha256=spec["plan_inputs"]["sha256"], topology_sha256=plan["topology_sha256"],
+        scope_sha256="a"*64, contract_sha256=installed_runtime_snapshot().sha256, serving_image=QWEN4_IMAGE,
+        qualified_formats=domain)))
+    spec |= dict(refinement_domain=pin, k_probes=2, seed_base=5774)
+    part = dict(block=block["module"], start=0, end=2, unit_formats={unit:[fmt]})
+    with pytest.raises(ValueError, match="invalid sparse formats"):
+        wire.wire_shard(spec | part | dict(unit_formats={unit:[BF+"_R784"]}), tmp_path, tmp_path/"illegal", device="cpu")
+    first = tmp_path / "wire"
+    wire.wire_shard(spec | part, tmp_path, first, device="cpu")
+
+    class Teacher(torch.nn.Module):
+        config = SimpleNamespace(hidden_size=64, vocab_size=64, num_hidden_layers=1)
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Module()
+            with torch.random.fork_rng(devices=[]):
+                torch.manual_seed(5774)
+                linear = torch.nn.Linear(64,64, bias=False, dtype=torch.bfloat16)
+            linear.weight = torch.nn.Parameter(weights[unit], requires_grad=False)
+            self.model.layers = torch.nn.ModuleList([torch.nn.Sequential(OrderedDict(a=linear))])
+        def forward(self, input_ids, use_cache):
+            x = torch.nn.functional.one_hot(input_ids, 64).bfloat16()
+            return SimpleNamespace(logits=self.model.layers[0](x))
+
+    files = read_pin(tmp_path, spec["source_files"])
+    teacher = Teacher()
+    monkeypatch.setattr(probe, "streamed_teacher", lambda *a, **kw: (teacher, SimpleNamespace(live_to_recipe_name=str),
+                        files, lambda *_:None, lambda _:None, lambda:dict(status="completed"), (0,0), lambda:0))
+    def reserve(label, *, reserve_bytes=0):
+        assert reserve_bytes <= 16 << 20
+        return {"host_mem_available_bytes": 16 << 20}
+    guard = SimpleNamespace(check=reserve, reservation_probe=lambda:reserve)
+    monkeypatch.setattr(probe, "campaign_capture_guard", lambda _:guard)
+    dest = tmp_path / "measure"
+    dest.mkdir()
+    probe.stage1(spec | part | dict(wire_shard=file_pin(first/"wire-shard.json")), tmp_path, dest, device="cpu")
+    joined = tmp_path / "joined"
+    join_stage1(spec | dict(unit_formats=part["unit_formats"], shards=[file_pin(dest/"shard.json")]), tmp_path, joined)
+    previous = {k:file_pin(joined/(k+".json")) for k in ("catalog","sensitivity")}
+    catalog = read_pin(joined, previous["catalog"])["catalog"]
+    obs = read_pin(dest, file_pin(dest/"sensitivity.json"))["per_unit"]
+    assert set(obs) == {unit} and obs[unit][fmt]["b2"] > 0.
+    for row in wire_roles(catalog[fmt][unit]):
+        Path(row["rel_path"]).unlink()
+    batch, = propose(obs, {"dense":dict(layer=0,choices=[dict(assignment={unit:fmt},resident_bytes=1)])},
+                     [dict(resident_bytes=1)], WireCatalog(catalog, joined))["next_batches"]
+    assert batch["missing_evals"] == [] and batch["wire_formats"] == {unit:[fmt]}
+    work = tmp_path/"jobs-work"
+    work.mkdir()
+    for stage in ("wire-shard", "stage1"):
+        out = tmp_path / (stage+"-jobs")
+        jobs(dict(stage=stage, plan_inputs=spec["plan_inputs"], topology=spec["topology"], refinement_domain=pin,
+                  measurement={}, image=QWEN4_IMAGE, experts_per_shard=1, work_dir=str(work), **batch), tmp_path, out, out)
+        jobs_out = campaign_json((out/"jobs.json").read_bytes())
+        if stage == "wire-shard":
+            job, = jobs_out
+            roster = read_pin(out, job["spec"])["unit_formats"]
+        else:
+            assert jobs_out == []
+    repair = tmp_path / "replacement"
+    wire.wire_shard(spec | part | dict(unit_formats=roster, prior_catalog=previous["catalog"]), tmp_path, repair, device="cpu")
+    merged = tmp_path / "merged"
+    join_stage1(spec | dict(previous=previous, unit_formats=roster, wire_shards=[file_pin(repair/"wire-shard.json")]),
+                tmp_path, merged)
+    table = campaign_json((merged/"catalog.json").read_bytes())["catalog"]
+    assert (merged/"sensitivity.json").read_bytes() == (joined/"sensitivity.json").read_bytes()
+    for row in wire_roles(table[fmt][unit]):
+        path = Path(row["rel_path"])
+        assert path.parent == repair and file_sha256hex(path) == row["blob_sha256"]

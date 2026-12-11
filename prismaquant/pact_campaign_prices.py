@@ -66,7 +66,7 @@ def require_price_traces(record, receipt):
 
 
 def cost_table(spec, base, receipt, *, replay_recipe=None):
-    from .pact_continuous_surface import observation_lower, require_b2_measurement
+    from .pact_continuous_surface import measurement_protocol, observation_lower, require_b2_measurement
     from .activation_operators import grid_activation_contract, requires_input_global_scale
     historical = recorded_wave2c(replay_recipe) and spec == (replay_recipe["price"] | {
         k: replay_recipe[k] for k in ("scope", "receipt")})
@@ -80,9 +80,7 @@ def cost_table(spec, base, receipt, *, replay_recipe=None):
         require(doc["weights_sha256"] == receipt.scope.checkpoint_sha256
                 and doc["routing_traces_sha256"] == receipt.scope.routing_trace_sha256
                 and doc["fit_ids_sha256"] == receipt.evidence["fit_ids"].sha256, "B2 calibration scope differs")
-        current = tuple(doc[k] for k in ("total_seqs", "k_probes", "seed_base", "seq_len",
-                                         "token_scope", "probe_distribution", "temperature", "components"))
-        require_b2_measurement(doc)
+        current = measurement_protocol(doc)
         require(protocol in (None, current), "B2 components used different probes")
         protocol = current
         if not historical:
@@ -416,7 +414,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         formats = ([fmt for _, fmt in planned_blocks[module].candidate_formats] if planned
                    else spec["candidate_formats"][structures[module]])
         if continuous is not None and "adaptive" in continuous:
-            formats = [fmt for fmt in formats if (module, fmt) in wire and
+            formats = [fmt for owner, fmt in wire if owner == module and
                        all("b2" in costs[u].get(fmt, {}) for u in members[module])]
             require(formats, f"{module}: Stage 3 needs a complete measured reference")
         for fmt in formats:
@@ -471,6 +469,9 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         accounting["affine_latency"] = affine_rows
     raw_schedule = priced.raw_bytes
     allowed = spec.get("allowed_formats")
+    if allowed is not None and continuous is not None and "adaptive" in continuous:
+        captured = {fmt for menu in priced.schedule["blocks"] for row in menu for fmt in row["assignment"].values()}
+        allowed = [fmt for fmt in allowed if fmt in captured or fmt in pinned.values()]
     tier = spec.get("platform_tier", inputs.get("platform_tier"))
     if tier is not None:
         require(set(pinned.values()) <= set(allowed_formats_for_tier(tier, pinned.values())),
@@ -507,7 +508,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                                       scales, assignment=option.assignment)
                 if use not in censuses:
                     censuses[use] = UniformCensuses(receipt, use)
-                rates = [inputs["format_entries"][option.assignment[m]]["q256"] for m in use.members]
+                rates = [format_entry(option.assignment[m])["q256"] for m in use.members]
                 size, lanes = modeled_use(censuses[use], rates, option.time_source, phases, use)
                 require(option.resident_bytes[op.rank] == size, "modeled census differs from schedule")
                 references.append(key)
@@ -534,6 +535,9 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             sizes = {phase: shape.batch_size if name == head else shape.M for phase, shape in receipt.scope.phases.items()}
             key = f"{fmt}/{name}"
             coverage[key] = captured_rates(table, receipt.scope, op, continuous["platform"], image, sizes)
+            if tier is not None:
+                permitted = set(allowed_formats_for_tier(tier, [op.candidate(q) for q in coverage[key]]))
+                coverage[key] = {q for q in coverage[key] if op.candidate(q) in permitted}
             if "allowed_formats" in spec:
                 coverage[key] = {q for q in coverage[key] if op.candidate(q) in spec["allowed_formats"]}
         if "adaptive" in continuous:
@@ -553,6 +557,9 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         report = continuous_proposals(continuous, continuous_templates, members, costs, receipt, selected_schedule,
                                       catalog, affine_rows, serving_rates=coverage,
                                       blob_directory=pin(base, spec["catalog"]).path.parent)
+        if "adaptive" in continuous:
+            report.update(plan_inputs_sha256=plan_ref["sha256"], topology_sha256=inputs["topology_sha256"],
+                          serving_image=image, contract_sha256=receipt.scope.contract_sha256)
         accounting["continuous_proposals"] = write(output, "continuous_proposals.json", codec.encoded(report))
     schedule = write(output, "schedule.json", raw_schedule)
     write(output, "prices.json", codec.encoded(dict(schedule=schedule, scope_digest=receipt.scope_digest,
