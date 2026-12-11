@@ -1667,6 +1667,7 @@ pq_py_library(
         ":prismaquant/commingling_receipt",
         ":prismaquant/digests",
         ":prismaquant/pact_campaign_io",
+        ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_cpu_placement",
         ":prismaquant/pact_stage2_affine",
         ":prismaquant/pact_v2_schedule_builder",
@@ -9424,6 +9425,18 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_wire_catalog",
+    srcs = [
+        "prismaquant/pact_wire_catalog.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_operators",
+        ":prismaquant/digests",
+    ],
+)
+
+pq_py_library(
     name = "tools/build_glm_derivative_image",
     srcs = [
         "tools/build_glm_derivative_image.py",
@@ -12740,6 +12753,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_roles",
         ":prismaquant/pact_exact_v2",
         ":prismaquant/pact_v2_binder",
+        ":prismaquant/pact_wire_catalog",
         ":prismaquant/tensor_digests",
         ":prismaquant/tessera_runtime_contract",
         ":prismaquant/tessera_serving_runtime_pin",
@@ -16247,6 +16261,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_fisher",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_plan",
+        ":prismaquant/pact_wire_catalog",
         ":prismaquant/tessera_reuse_authority",
         ":prismaquant/tessera_serving_runtime_pin",
         "@pq_pip//safetensors",
@@ -18952,6 +18967,7 @@ pq_py_library(
         ":prismaquant/activation_operators",
         ":prismaquant/digests",
         ":prismaquant/lane_eligibility",
+        ":prismaquant/pact_wire_catalog",
         ":prismaquant/tessera_runtime_contract",
         "@pq_pip//numpy",
         "@pq_pip//scipy",

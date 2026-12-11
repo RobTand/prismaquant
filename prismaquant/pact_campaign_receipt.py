@@ -12,7 +12,7 @@ from .commingling_receipt import (
 )
 from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
 from .pact_campaign_io import (
-    campaign_label, campaign_json, fit_placements, pin, pinned_bytes, placement_layout, read_pin, recorded_trace_digests, require, trace_digests, write,
+    campaign_label, campaign_json, catalog_roles, fit_placements, pin, pinned_bytes, placement_layout, read_pin, recorded_trace_digests, require, role_digest, trace_digests, write,
 )
 from .pact_campaign_io import (
     normalize_stage2_native_extensions, require_campaign_runtime, require_contract_native_extensions,
@@ -675,9 +675,24 @@ def assemble_stage2(spec, base, output):
     group_geometry = {}
     runtime, phases, prime, order, phase_shapes = None,None,None,None,None
     assignments = {"fit":set(), "gate":set()}
+    if "catalog" in spec:
+        catalog = campaign_json(copy("producer_catalog", spec["catalog"]))
+        require(catalog["plan_inputs"]["sha256"] == spec["plan_inputs"]["sha256"],
+                "producer catalog belongs to a different plan")
+        for fmt, units in catalog["catalog"].items():
+            for unit in units:
+                catalog_roles(catalog["catalog"], fmt, unit)
     for arm, records in spec["arms"].items():
         campaign_label(arm)
-        copy(f"manifest/{arm}",records["manifest"])
+        manifest = copy(f"manifest/{arm}",records["manifest"])
+        if "catalog" in spec:
+            from .pact_campaign_plan import deployed, dispatched_modules
+            modules, _ = deployed(plan, topo, campaign_json(manifest))
+            for info in dispatched_modules(plan, modules).values():
+                for unit, role in zip(info["member_order"], info["source_roles"], strict=True):
+                    parts = catalog_roles(catalog["catalog"], info["role_formats"][unit], unit)
+                    require(role_digest([p["blob_sha256"] for p in parts]) == role["cached_blob_sha256"],
+                            f"{unit}: Stage 2 manifest differs from producer catalog")
         if len(ranks) > 1:
             producer = campaign_json(copy(f"export/{arm}",records["export_binding"]))
             require(producer["manifest_sha256"] == records["manifest"]["sha256"]
@@ -880,10 +895,6 @@ def assemble_stage2(spec, base, output):
         evidence["measured_whole_tuple"] = write(output, "measured-tuples.json", codec.encoded(rows))
     require(parsed.tensor_parallel == 1 or not (mixed_specs or mixed_capture or spec.get("fused_models") or spec.get("routed_class_fit"))
             or "catalog" in spec, "mixed TP prices require the producer catalog")
-    if "catalog" in spec:
-        catalog = campaign_json(copy("producer_catalog", spec["catalog"]))
-        require(catalog["plan_inputs"]["sha256"] == spec["plan_inputs"]["sha256"],
-                "producer catalog belongs to a different plan")
     if affine:
         from .pact_stage2_affine import AffineLatency
         verified = []
