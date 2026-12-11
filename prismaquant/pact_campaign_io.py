@@ -8,15 +8,14 @@ import re
 import socket
 import stat
 
-from .activation_operators import weight_format
-from .wire_producer_contract import require_wire_serving_image, wire_producer_images
+from .wire_producer_contract import WIRE_GPU_ARCH, require_wire_serving_image, wire_producer_images
 from .commingling_receipt import exact_receipt_json
 from .contract_checks import strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex, is_sha256hex
 from .on_policy_prompts import SPLITS
 from .on_policy_verify import SPEC_KEYS, TraceDisjointnessError, verify_disjoint
 from .tokenizer_files import build_tokenizer_identity
-from .pact_wire_catalog import Wave2CRecords, physical_wire_copies, wire_roles
+from .pact_wire_catalog import Wave2CRecords, catalog_record, catalog_roles, role_digest, wire_roles
 from .pact_exact_v2 import Limits
 from .pact_v2_binder import BalancedSelectionPolicy, PinnedFile, WorkloadCaps, WorkloadSpec
 from .tessera_runtime_contract import evidence_admitted_cells, qualified_image
@@ -433,6 +432,11 @@ def campaign_label(value):
     return value
 
 
+def sensitivity_shards_digest(refs):
+    """Identify the joined Stage 1 shard contents across bundle layouts."""
+    return codec.sha256(sorted(ref["sha256"] for ref in refs))
+
+
 def shard_suffix(shard):
     return f"{campaign_label(shard['block'])}-{shard['start']}-{shard['end']}"
 
@@ -578,6 +582,29 @@ def lane_bound(plan, pins, lane, *, upgrade=False, contract=None):
                 and (expected.get("built_extensions") is None or expected["built_extensions"] == actual.get("built_extensions")))
     return (upgrade and lane == "serving" and expected | {"image": actual["image"]} == actual
             and bool(require_plan_serving_image(plan, actual["image"], contract=contract)))
+
+
+def expected_wire_producer(plan, spec):
+    from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
+
+    environment = spec.get("environment") or {}
+    images = wire_producer_images(plan.get("environment"), environment)
+    platform = spec.get("producer_platform", "aarch64-cuda")
+    if images:
+        require(platform in images and "producer_platform" in spec and spec["image"] == images[platform],
+                "wire producer image differs from the platform pin")
+    else:
+        require("producer_platform" not in spec and (not environment or spec["image"] == environment["serving"]["image"]),
+                "wire producer differs from the single campaign image")
+    pin = load_tessera_serving_runtime_pin()
+    return dict(platform=platform, image=spec["image"], gpu_arch=WIRE_GPU_ARCH[platform],
+                tessera_commit=pin.producer_commit, contract_sha256=pin.contract_sha256)
+
+
+def require_wire_producer_receipt(plan, shard):
+    inputs = shard["inputs"]
+    if wire_producer_images(plan.get("environment"), inputs.get("environment")) or "producer" in shard or "producer_platform" in inputs:
+        require(shard.get("producer") == expected_wire_producer(plan, inputs), "wire producer receipt differs")
 
 
 def measured_environment(plan, spec, lane, *, capture_only=False, launcher=True, upgrade=False, contract=None):
@@ -733,22 +760,6 @@ def require_plan_serving_image(plan, image, *, contract=None):
     """The qualified cells of a serving image that is the plan's, or the plan's runtime with other Tessera code."""
     require_wire_serving_image(plan.get("environment"), image)
     return qualified_image(plan, image, contract=contract, pinned=plan_serving_image(plan))
-
-
-def role_digest(digests):
-    return digests[0] if len(digests) == 1 else codec.sha256(digests)
-
-
-def catalog_record(catalog, fmt, unit):
-    """Select the evaluation receipt. Wave 2C stored only the bare weight format."""
-    key = weight_format(fmt) if isinstance(catalog, Wave2CRecords) and fmt not in catalog else fmt
-    record = catalog[key][unit]
-    physical_wire_copies(catalog, fmt, unit)
-    return record
-
-
-def catalog_roles(catalog, fmt, unit):
-    return wire_roles(catalog_record(catalog, fmt, unit))
 
 
 def publish_wire(target, size, digest, populate, *, source=None):

@@ -7587,6 +7587,8 @@ pq_py_library(
         "//:prismaquant/pact_campaign_wire",
         "//:prismaquant/pact_campaign_workspace",
         "//:prismaquant/pact_checkpoint_files",
+        "//:prismaquant/pact_continuous_surface",
+        "//:prismaquant/pact_frontier_acquisition",
         "//:prismaquant/pact_v2_binder",
         "//:prismaquant/pact_v2_cli",
         "//:prismaquant/pact_v2_promotion",
@@ -17865,6 +17867,7 @@ pq_py_test(
         "//:experiments/alloc_lead_asd/launch",
         "//:pqtel/__init__",
         "//:prismaquant/__init__",
+        "//:prismaquant/cost_currency",
         "//:prismaquant/digests",
         "//:prismaquant/kl_fisher",
         "//:prismaquant/lane_eligibility",
@@ -21979,6 +21982,9 @@ pq_py_library(
     srcs = [
         "test_pact_tier2.py",
     ],
+    data = [
+        "fixtures/pact_v86_blackwell_block_prices.json.gz",
+    ],
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_operators",
@@ -21992,7 +21998,9 @@ pq_py_library(
         "//:prismaquant/pact_continuous_surface",
         "//:prismaquant/pact_cpu_placement",
         "//:prismaquant/pact_expert_classes",
+        "//:prismaquant/pact_frontier_acquisition",
         "//:prismaquant/pact_stage2_affine",
+        "//:prismaquant/pact_wire_catalog",
         "//:prismaquant/tessera_allocator",
         "//:prismaquant/tessera_full_domain_acquisition",
         "//:prismaquant/tessera_menu",

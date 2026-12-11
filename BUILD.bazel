@@ -7062,7 +7062,9 @@ pq_py_library(
         ":prismaquant/pact_campaign_roles",
         ":prismaquant/pact_continuous_surface",
         ":prismaquant/pact_expert_classes",
+        ":prismaquant/pact_frontier_acquisition",
         ":prismaquant/pact_stage2_affine",
+        ":prismaquant/pact_v2_binder",
         ":prismaquant/pact_v2_mixed_domain",
         ":prismaquant/tessera_menu",
         "@pq_pip//tessera_quant",
@@ -9732,7 +9734,11 @@ pq_py_library(
         ":prismaquant/io_engine",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_plan",
+        ":prismaquant/pact_campaign_roles",
+        ":prismaquant/pact_continuous_surface",
+        ":prismaquant/pact_frontier_acquisition",
         ":prismaquant/pact_platform_tiers",
+        ":prismaquant/pact_wire_catalog",
         ":prismaquant/rust_engines",
         ":prismaquant/tessera_serving_runtime_pin",
         ":prismaquant/wire_producer_contract",
@@ -12229,6 +12235,7 @@ pq_py_library(
         ":prismaquant/tessera_formats",
         ":prismaquant/tessera_menu",
         ":prismaquant/tessera_runtime_contract",
+        ":prismaquant/tessera_serving_runtime_pin",
         "@pq_pip//tessera_quant",
     ],
 )
@@ -12751,7 +12758,6 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/activation_operators",
         ":prismaquant/commingling_receipt",
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
@@ -19566,6 +19572,19 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/base",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/pact_frontier_acquisition",
+    srcs = [
+        "prismaquant/pact_frontier_acquisition.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_operators",
+        ":prismaquant/pact_campaign_roles",
+        ":prismaquant/pact_continuous_surface",
     ],
 )
 
