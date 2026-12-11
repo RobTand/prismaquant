@@ -515,7 +515,7 @@ class PilotCalibration:
         self.models = {}
         self.coverage, self.min_layers, self.near_zero = coverage, min_layers, near_zero
         self.shrinkage, self.ridge, self.prices = shrinkage, ridge, tuple(prices)
-        if not (0 < coverage < 1 and min_layers >= 2 and shrinkage > 0 and ridge > 0 and near_zero > 0
+        if not (0 < coverage < 1 and min_layers >= 2 and shrinkage >= 0 and ridge > 0 and near_zero > 0
                 and prices and all(isfinite(p) and p >= 0 for p in prices)):
             raise ValueError("invalid pilot calibration policy")
         self.min_samples = min_samples if min_samples is not None else ceil(1/(1-coverage)-1e-12)
@@ -636,6 +636,7 @@ class PilotCalibration:
         if not outside:
             adjust, bands = self._model(scope, layer)
             gap, offset = _gap(curve, q)
+            center *= exp(adjust(scope.role, q))
             additive = center <= self.near_zero
             for role in (scope.role, None):
                 cells = {g: v for g, v in bands.get((role, additive), {}).items() if not offset % v[2]}
@@ -645,7 +646,6 @@ class PilotCalibration:
                     a, b = cells[left], cells[right]
                     # Interpolate log(1+scale), which includes zero-width empirical bands.
                     scale = float(np.expm1(np.interp(gap, [left, right], np.log1p([a[0], b[0]]))))
-                    center *= exp(adjust(scope.role, q))
                     lower, upper = ((max(0., center-scale), center+scale) if additive else
                                     (center*exp(-scale), center*exp(scale)))
                     return Estimate(center, max(0., nextafter(lower, -float("inf"))), nextafter(upper, float("inf")), "additive" if additive else "log", scale,

@@ -194,6 +194,10 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
 
     releases, gains, seeds_needed, forced = [], defaultdict(dict), set(), defaultdict(list)
     thresholds = defaultdict(list)
+    min_bytes = {name: min(r.bytes_min for r in rows) for name, rows in menus.items()}
+    minimum = sum(min_bytes.values())
+    resources = []
+    has_bands = any(e.calibrated and e.interval_type != "exact" for e in estimates.values())
     weights = [b.get("weight", 1.) for b in budgets]
     if not all(isfinite(w) and w > 0 for w in weights):
         raise ValueError("invalid release weights")
@@ -216,18 +220,20 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
                         raise
         upper = None if incumbent is None else sum(sum(cell(n, f)[0] for n, f in c.assignments.items())
                                                     for c in incumbent.values())
-        dual, price = _dual(menus, cap, "lower")
-        stat, _ = _dual(menus, cap, "statistical")
+        remaining = {n: [r for r in rows if r.bytes_min + minimum - min_bytes[n] <= cap] for n, rows in menus.items()}
+        dual, price = _dual(remaining, cap, "lower") if minimum <= cap else (None, Fraction(0))
+        stat, _ = _dual(remaining, cap, "statistical") if minimum <= cap and has_bands else (dual, price)
         def certified(bound):
             return upper is not None and bound is not None and (upper == 0 or
                 (upper-bound < Fraction(tol)*bound if bound > 0 else upper <= abs_tol))
         bound = dual
         if upper is not None and not certified(bound):
-            discrete = _integer_bound(menus, cap, max_dp_work)
+            discrete = _integer_bound(remaining, cap, max_dp_work)
             if discrete is not None:
                 bound = max(bound, discrete)
         done = certified(bound)
-        minima = {n: min(r.lower+price*r.bytes_min for r in rows) for n, rows in menus.items()}
+        minima = {n: min(r.lower+price*r.bytes_min for r in rows) for n, rows in
+                  (remaining if minimum <= cap else menus).items()}
         base = sum(minima.values()) - price*cap
         for name, options in menus.items():
             # Relax the rest of this block to zero loss and zero bytes. This
@@ -238,9 +244,16 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
                      for c in known[name]), default=None)
             seed_size = min((r.bytes_min for r in options if not r.relaxation), default=None)
             for i, r in enumerate(options):
+                required = r.bytes_min + minimum - min_bytes[name]
+                if required > cap:
+                    proof = dict(version=1, reason="resource", scope=scope, release=m, block=name, profile=r.profile,
+                                 assignment=r.assignment, resident_lower_bytes=required, variable_cap=cap)
+                    resources.append(proof)
+                    forced[name, i].append(proof)
+                    continue
                 fixed_lower = base - minima[name] + r.lower + price*r.bytes_min
                 if upper is not None and fixed_lower > upper:
-                    forced[name, i].append(dict(release=m, lower=_outward(fixed_lower, -inf), incumbent=_outward(upper, inf)))
+                    forced[name, i].append(dict(release=m, reason="forced_choice_lower_bound", lower=_outward(fixed_lower, -inf), incumbent=_outward(upper, inf)))
                     continue
                 if done or dual is None:
                     continue
@@ -255,7 +268,8 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
                              lower=_outward(bound, -inf), certified=done, relaxation_feasible=dual is not None,
                              relative_gap=(float((upper-bound)/bound) if upper is not None and bound else None),
                              statistical_relative_gap=(float((upper-stat)/stat) if upper is not None and stat else None),
-                             statistical_lower=_outward(stat, -inf), statistical_mode="marginal_pilot_intervals"))
+                             statistical_lower=_outward(stat, -inf),
+                             statistical_mode="marginal_pilot_intervals" if has_bands else "no_calibrated_cells"))
 
     candidates = defaultdict(list)
     missing_wires, missing_evals, resident_requests = set(), set(), []
@@ -314,8 +328,9 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
                             anchor=anchor, expected_benefit=priority))
     batches.sort(key=lambda b: (not b["seed"], -b["score"], not b["anchor"], -b["expected_benefit"],
                                 b["marginal_seconds"], b["layer_bundle"], b["missing_evals"]))
-    pruned = [dict(block=n, assignment=menus[n][i].assignment, reason="forced_choice_lower_bound", releases=proofs)
-              for (n, i), proofs in forced.items() if len(proofs) == len(budgets)]
+    pruned = [dict(block=n, assignment=menus[n][i].assignment,
+                   reason=proofs[0]["reason"] if len({p["reason"] for p in proofs}) == 1 else "release_bounds",
+                   releases=proofs) for (n, i), proofs in forced.items() if len(proofs) == len(budgets)]
     intervals = defaultdict(dict)
     for (n, f), estimate in estimates.items():
         row = asdict(estimate)
@@ -326,5 +341,5 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
                 schema="prismaquant.pact_frontier_acquisition.v1", currency="pact_v2_b2", scope=scope,
                 releases=releases, certified=all(r["certified"] for r in releases), features=features,
                 seed_unit_formats=dict(seed_menu), deferred_extremes={n: fs for n, fs in deferred.items() if fs},
-                domain_exclusions=list(exclusions), forced_exclusions=pruned, missing_evals=sorted(missing_evals),
+                domain_exclusions=[*exclusions, *resources], forced_exclusions=pruned, missing_evals=sorted(missing_evals),
                 missing_wires=sorted(missing_wires), resident_requests=resident_requests, next_batches=batches)

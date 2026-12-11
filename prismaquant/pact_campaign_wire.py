@@ -324,13 +324,17 @@ def _wire_writer(output, results):
 
 def _encode_wire_shard(plan, spec, base, output, device, block, members, formats, activation, *, checkpoint=None):
     checkpoint = checkpoint or _wire_checkpoint(plan, spec, base, output)
-    catalog = _encode_module(plan, spec, base, output, device, block["module"], members, formats, activation, checkpoint)
+    if "unit_formats" in spec:
+        selected = requested_formats(block, block["members"][spec["start"]:spec["end"]], spec["unit_formats"])
+        members, formats = list(selected), list(dict.fromkeys(f for menu in selected.values() for f in menu))
+    catalog = _encode_module(plan, spec, base, output, device, block["module"], members, formats, activation, checkpoint,
+                             block_members=block["members"])
     result = write(output, "wire-shard.json", codec.encoded(dict(inputs=spec, catalog=catalog)))
     write(output, "wire-shard.pin.json", codec.encoded(result))
     return result
 
 
-def _encode_module(plan, spec, base, output, device, module, members, formats, activation, checkpoint, *, mtp=False):
+def _encode_module(plan, spec, base, output, device, module, members, formats, activation, checkpoint, *, mtp=False, block_members=()):
     from safetensors import safe_open
     from tessera.export_serving import grid_for, packed_expert_weight
     from tessera.wire_recipes import served_recipe
@@ -356,9 +360,7 @@ def _encode_module(plan, spec, base, output, device, module, members, formats, a
 
     geometry = by_source.keys()
     if requested is not None and kind == "dense":
-        topology = read_pin(base, spec["topology"])
-        block, = [b for b in producer_blocks(plan, topology) if b["module"] == module]
-        geometry = [owners["source_keys"][n] for n in block["members"]]
+        geometry = [owners["source_keys"][n] for n in block_members]
     source = Path(plan["model"])
     slots, physical = defaultdict(list), {}
     reuse = None

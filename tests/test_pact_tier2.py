@@ -743,7 +743,8 @@ def test_multi_cap_refinement_replays_measured_optima_and_forced_bounds():
     for doc in results:
         for proof in doc["forced_exclusions"]:
             assert len(proof["releases"]) == len(budgets)
-            assert all(p["lower"] > p["incumbent"] for p in proof["releases"])
+            assert all(p["resident_lower_bytes"] > p["variable_cap"] if p["reason"] == "resource" else
+                       p["lower"] > p["incumbent"] for p in proof["releases"])
 
 
 def test_acquisition_counts_aliases_and_consumes_only_sound_partial_bounds():
@@ -834,3 +835,20 @@ def test_calibration_interpolates_gap_scale_and_refuses_unseen_operator():
     unseen = FitScope(FP8, resolve_activation_contract(FP8), "dense", "up", "fit", "window")
     est = model.estimate(t1, 528, unseen, 2)
     assert (est.calibrated, est.lower, est.upper) == (False, 0., float("inf"))
+
+
+def test_gated_pilot_knee_has_no_linear_trend():
+    from math import log
+    from prismaquant.pact_continuous_surface import FitScope, Pilot, PilotCalibration
+
+    c = curve("projection", {512: 1., 768: 1.})
+    scope = FitScope(BF, c.activation_contract, "dense", "projection", "draw", "window")
+    rates = (576, 640, 704)
+    pilots = [Pilot(layer, split, scope, c, q, truth, 1, "decision", str(q))
+              for layer, split in enumerate(("fit", "fit", "gate", "gate", "calibrate", "calibrate"))
+              for q, truth in zip(rates, (2., .25, 2.))]
+    model = PilotCalibration(pilots, min_samples=2)
+    centers = [model.estimate(c, q, scope, 6).center for q in rates]
+    assert centers[1] < min(centers[0], centers[2])
+    assert sum(map(log, centers)) == pytest.approx(3*log(2.))
+    assert centers[0] == pytest.approx(centers[2])
