@@ -107,12 +107,13 @@ class QualityScopeKey:
 
 
 def _fit_scoped_surface(scope, rates, rows):
-    from .tessera_rate_surface import SecondMomentRateSurface
+    from .tessera_rate_surface import SecondMomentRateSurface, TesseraFormatError, second_moment_probe_stats
 
     if len(rates) < 2:
         raise ValueError("insufficient_anchors")
     activation = None
-    energies, crosses = [], []
+    energies, crosses, losses, angular = [], [], [], []
+    probe_count = len(scope.probe_ids)
     for q in rates:
         row = rows[q]
         if scope.estimator == PER_SEQUENCE and row["probe_identity"]["calibration_shape"][0] > 1:
@@ -121,20 +122,24 @@ def _fit_scoped_surface(scope, rates, rows):
             components = row["signed_components_per_probe"]
         values = tuple(c["activation"] for c in components)
         residual = tuple(c["total"] - a for c, a in zip(components, values))
-        energy = fsum(w * w for w in residual)
-        cross = fsum(a * w for a, w in zip(values, residual))
-        if not isfinite(energy) or not isfinite(cross):
+        try:
+            energy, cross, loss, ang = second_moment_probe_stats(values, residual, divisor=probe_count)
+        except TesseraFormatError as exc:
+            raise ValueError("nonfinite_anchor_moments") from exc
+        if not (isfinite(energy) and isfinite(cross) and isfinite(loss) and isfinite(ang)):
             raise ValueError("nonfinite_anchor_moments")
         if activation is not None and activation != values:
             raise ValueError("activation_vectors_mismatch")
         activation = values
         energies.append(energy)
         crosses.append(cross)
+        losses.append(loss)
+        angular.append(ang)
     # Per-sequence squares sum within a draw. Only the independent probes divide the loss.
     return SecondMomentRateSurface(
         scope.unit, scope.family, scope.layout, JOINT_CURRENCY, scope.activation_contract,
-        len(scope.probe_ids), fsum(a * a for a in activation), rates, tuple(energies), tuple(crosses),
-        tuple(rows[q]["predicted_dloss_stderr"] for q in rates),
+        probe_count, fsum(a * a for a in activation), rates, tuple(energies), tuple(crosses),
+        tuple(rows[q]["predicted_dloss_stderr"] for q in rates), tuple(losses), tuple(angular),
     )
 
 

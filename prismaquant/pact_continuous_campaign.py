@@ -1,0 +1,377 @@
+"""Generate Tier 2 proposals from one Stage 3 price assembly."""
+from __future__ import annotations
+
+from dataclasses import replace
+from functools import lru_cache
+from itertools import groupby
+from math import fsum, isclose
+
+from .activation_operators import requires_input_global_scale
+from .commingling_receipt import expert_role_indices
+from .pact_campaign_roles import dense_source_slices, format_lane
+from .pact_continuous_surface import B2Curve, Choice, WireCatalog, plan_ondemand_wire_targets, water_fill
+from .pact_expert_classes import RoutedStorage, prepare_expert_partition
+from .pact_v2_mixed_domain import _dense_window_bytes, _scheme
+
+
+def captured_rates(table, scope, op, platform, image, phase_sizes):
+    """Intersect a captured launch in each requested regime with the published rate rule."""
+    from .pact_campaign_io import cell_attests_launch
+    from .pact_continuous_surface import continuous_domain
+
+    rates = continuous_domain(op.family, op.structure, op.activation_contract, "down_proj").rates
+    return {q for q in rates if all(
+        cell_attests_launch(table, scope, op, op.launches[phase], platform, m, image, rung=q)
+        for phase, m in phase_sizes.items())}
+
+
+def uniform_geometry_rates(op, info, platform, degree, rank, rates):
+    """Require every physical role to support this uniform rate on the measured rank."""
+    from .tessera_menu import tessera_shape_legal
+
+    if op.structure == "routed_moe":
+        layout = RoutedStorage(op.family, op.activation_contract, platform, info["native_library"],
+                               info["hidden_size"], info["intermediate_size"], (), degree, rank)
+        return rates.intersection(layout.legal_rates("gate_proj"), layout.legal_rates("down_proj"))
+    shapes = set()
+    for wire_rows, local_rows in zip(dense_source_slices(info), op.role_rows, strict=True):
+        if len(wire_rows) == 1:
+            shapes.add((local_rows, op.columns))
+        elif sum(wire_rows) == local_rows:
+            shapes.update((rows, op.columns) for rows in wire_rows)
+        else:
+            raise ValueError("affine latency needs the rank-local row count of each fused wire slice")
+    return {q for q in rates if all(tessera_shape_legal(op.family, q, shape, structure="dense")[0] for shape in shapes)}
+
+
+def _operator_menu(module, op, info, curves, storage, max_classes, resident_anchors, affine):
+    common = sorted(set.intersection(*(set(c.rates) for c in curves)))
+    if len({_scheme(op.family,q,op.structure,op.activation_contract) for c in curves for q in c.rates}) != 1:
+        raise ValueError(f"{module}: continuous rates span incompatible module schemes")
+    routed = op.structure == "routed_moe"
+    if routed:
+        triples = expert_role_indices(op.role_order)
+        def size(qs):
+            if any(qs[g] != qs[u] for g,u,_ in triples):
+                raise ValueError("gate and up need the same q256")
+            return storage.parts([(qs[g],qs[d]) for g,_,d in triples])[0]
+    else:
+        slices = dense_source_slices(info)
+        physical = replace(op, role_rows=tuple(n for group in slices for n in group))
+        owners = [i for i, group in enumerate(slices) for _ in group]
+        def size(qs):
+            return _dense_window_bytes(physical, [qs[i] for i in owners])
+    lut = routed and storage.uses_tables
+    for q, size_measured in resident_anchors.items():
+        if not lut and size([q]*len(curves)) != size_measured:
+            raise ValueError(f"{module} R{q}: resident formula differs from Stage 2 census")
+    def option(qs, ms=None):
+        return Choice({c.unit:op.candidate(q) for c,q in zip(curves,qs,strict=True)},
+                      fsum(c.prediction(q) for c,q in zip(curves,qs,strict=True)), size(qs), ms)
+    uniform = [option([q]*len(curves), affine[q]["latency_ms"] if q in affine else None) for q in common]
+
+    if lut:
+        uniform = [replace(c, resident_bytes=resident_anchors[q]) if q in resident_anchors else c
+                   for q,c in zip(common, uniform, strict=True)]
+    if routed:
+        by_name = {c.unit:c for c in curves}
+        partition = prepare_expert_partition(by_name, storage, max_classes=max_classes)
+        def select(price):
+            profiles, size_bytes, loss = partition(price)
+            assignments = {op.role_order[i]:op.candidate(q)
+                           for triple,(a,b) in zip(triples,profiles.tolist(),strict=True)
+                           for i,q in zip(triple,(a,a,b),strict=True)}
+            return Choice(assignments, loss, size_bytes)
+    else:
+        # The CUDA multi-role FP8 launch has one run-pair specialization.
+        # Each sibling may vary its mix within that pair.
+        def run_pair(q):
+            if op.family == "TESSERA_E4M3_K1" and len(curves) > 1:
+                lo, rem = divmod(q, 256)
+                return lo, lo + bool(rem)
+            return None
+        group_menus = [{key:tuple(values) for key, values in groupby(c.rates, key=run_pair)} for c in curves]
+        cohorts = [[menu[key] for menu in group_menus] for key in group_menus[0]
+                   if all(key in menu for menu in group_menus)]
+        # Keep the discrete Pareto frontier after adding each physical sibling.
+        # Two choices with the same bytes can share all future siblings in this cohort.
+        for cohort in cohorts:
+            base = [rates[0] for rates in cohort]
+            fixed = size(base)
+            states = {fixed: (0., ())}
+            for i, (curve, rates) in enumerate(zip(curves, cohort, strict=True)):
+                next_states = {}
+                choices = [(q, size(base[:i]+[q]+base[i+1:])-fixed, curve.prediction(q)) for q in rates]
+                for used, (loss, rungs) in states.items():
+                    for q, size_delta, b2 in choices:
+                        size_bytes = used + size_delta
+                        candidate = loss + b2, rungs + (q,)
+                        if size_bytes not in next_states or candidate < next_states[size_bytes]:
+                            next_states[size_bytes] = candidate
+                states = {}
+                best_loss = float("inf")
+                for size_bytes, candidate in sorted(next_states.items()):
+                    if candidate[0] < best_loss:
+                        states[size_bytes] = candidate
+                        best_loss = candidate[0]
+            for size_bytes, (_, rungs) in states.items():
+                choice = option(rungs)
+                if choice.resident_bytes != size_bytes:
+                    raise ValueError(f"{module}: dense source byte prices are not additive")
+                uniform.append(choice)
+        if not uniform:
+            raise ValueError(f"{module}: no jointly executable sibling choices")
+        def select(price):
+            return min(uniform, key=lambda c: (c.b2 + price*c.resident_bytes, c.resident_bytes))
+    return uniform, select
+
+
+def reference_lanes(request):
+    references = {}
+    for name, value in request["reference_formats"].items():
+        formats = [value] if isinstance(value, str) else value
+        if not isinstance(formats, list) or not formats:
+            raise ValueError(f"{name}: expected at least one uniform reference format")
+        for fmt in formats:
+            lane = (name, *format_lane(fmt)[:2])
+            if lane in references:
+                raise ValueError(f"{name}: repeated reference for one family and activation contract")
+            references[lane] = fmt
+    return references
+
+
+def _prepare_lane(name, reference, op, info, members, costs, catalog, request, block, serving_rates, ms):
+    if (tuple(members) != op.role_order or tuple(info["member_order"]) != op.role_order
+            or info["format"] != reference or info["contract"] != op.activation_contract):
+        raise ValueError(f"{name}: source roles or reference lane differ")
+    curves = [B2Curve.fit(u,op.family,op.structure,op.activation_contract,costs[u]) for u in op.role_order]
+    from .digests import is_sha256hex
+    from .pact_campaign_io import catalog_record, role_digest, wire_roles
+    static = requires_input_global_scale(op.activation_contract)
+    for curve, role in zip(curves, info["source_roles"], strict=True):
+        measured = costs[curve.unit][reference] if static else None
+        for q, digest in curve.wires:
+            fmt = op.candidate(q)
+            cell = costs[curve.unit][fmt]
+            if static and (cell["input_global_scale"], cell["input_scales_sha256"]) != (
+                    measured["input_global_scale"], measured["input_scales_sha256"]):
+                raise ValueError(f"{curve.unit}: B2 anchor activation scale differs from the reference")
+            if cell["shape"] != [role["rows"], role["cols"]] or not is_sha256hex(digest):
+                raise ValueError(f"{curve.unit}: B2 anchor differs from source geometry or wire")
+            record = catalog_record(catalog, fmt, curve.unit)
+            if role_digest([r["source_wire_sha256"] for r in wire_roles(record)]) != digest:
+                raise ValueError(f"{curve.unit}: B2 anchor wire differs from sparse catalog")
+    rows = {}
+    for option in block:
+        fmts = set(option["assignment"].values())
+        if len(fmts) == 1:
+            family, operator, q = format_lane(fmts.pop())
+            if (family, operator) == (op.family, op.activation_contract):
+                rows[q], = option["resident_bytes"]
+    if not rows:
+        raise ValueError(f"{name}: no uniform resident census")
+    storage = None
+    if op.structure == "routed_moe":
+        # Shared tables give the lower bound used for proposals. Physical winners
+        # are repriced from their own wire bytes before publishing a verified cap.
+        storage = RoutedStorage(op.family, op.activation_contract, request["platform"], info["native_library"],
+                                info["hidden_size"], info["intermediate_size"], (("0"*64,)*3,)*info["experts"])
+    elif not request["platform"].startswith("sm_"):
+        raise ValueError("continuous dense residency requires a captured CUDA lane")
+    from .tessera_menu import tessera_shape_legal
+    physical = dense_source_slices(info) if storage is None else ()
+    for i, c in enumerate(curves):
+        if storage is not None:
+            from .commingling_receipt import expert_projection_name
+            permitted = set(storage.legal_rates(expert_projection_name(c.unit)))
+        else:
+            permitted = {q for q in c.rates if all(tessera_shape_legal(op.family,q,(n,op.columns),
+                            structure="dense")[0] for n in physical[i])}
+        legal = tuple(q for q in c.rates if q in serving_rates and q in permitted)
+        if not legal:
+            raise ValueError(f"{c.unit}: no qualified deployment rates at the measured shape")
+        curves[i] = replace(c, rates=legal)
+    uniform, select = _operator_menu(name, op, info, curves, storage, request["max_classes"], rows, ms)
+    return curves, storage, uniform, select, rows
+
+
+def _latency_prices(rows, module, phase, op, scope_digest):
+    if not phase:
+        return {}
+    from .pact_stage2_affine import affine_cell, CELL_FIELDS
+
+    cell = affine_cell(module, phase, **{key: getattr(op, key) for key in CELL_FIELDS})
+    cell["scope_sha256"] = scope_digest
+    matches = [row for row in rows if row["cell"] == cell]
+    if len(matches) > 1:
+        raise ValueError(f"{module}: ambiguous verified affine cell")
+    return {p["q256"]: p for p in matches[0]["prices"]} if matches else {}
+
+
+def continuous_proposals(request, templates, members, costs, receipt, schedule, catalog, affine_rows, *,
+                         serving_rates, blob_directory):
+    """Keep proposals outside the admitted schedule. Bind every module to a captured lane."""
+    if receipt.scope.tensor_parallel != 1:
+        raise ValueError("continuous campaign budgets require a TP1 resident census")
+    if set(request["reference_formats"]) != set(members):
+        raise ValueError("reference_formats must cover every variable block")
+    fixed, = schedule["fixed_resident"]
+    phase = request.get("latency_phase")
+    from collections import defaultdict
+    references = reference_lanes(request)
+    menus, selects = defaultdict(dict), defaultdict(list)
+    curves_by_unit, timing, bounds, stacks, census = {}, {}, [], {}, {}
+    owners = {unit for group in members.values() for unit in group}
+    blocks = {b[0]["operators"][0]["module"]:b for b in schedule["blocks"]}
+    for lane, ref in references.items():
+        name, family, operator = lane
+        key = f"{ref}/{name}"
+        op = receipt.scope.operators[key]
+        timing[lane] = ms = _latency_prices(affine_rows, name, phase, op, receipt.scope_digest)
+        curves, stacks[lane], uniform, select, census[lane] = _prepare_lane(
+            name, ref, op, templates[key], members[name], costs, catalog, request,
+            blocks[name], serving_rates[key], ms)
+        curves_by_unit.update({(c.unit,family,operator):c for c in curves})
+        menus[name].update({tuple(c.assignments[u] for u in members[name]):c for c in reversed(uniform)})
+        selects[name].append(select)
+        bounds.append(fsum(max(value for _, value in c.anchors) for c in curves))
+    # A byte costs at least one integer byte. This price makes minimum bytes
+    # lexicographically prior to all possible variation in the fitted B2.
+    ceiling_price = fsum(bounds)+1.
+
+    @lru_cache(maxsize=None)
+    def priced(price):
+        def objective(choice):
+            return choice.b2 + price * choice.resident_bytes, choice.resident_bytes, choice.b2
+        selected = [min((f(price) for f in choices), key=objective) for choices in selects.values()]
+        for name, choice in zip(selects, selected, strict=True):
+            menus[name].setdefault(tuple(choice.assignments[u] for u in members[name]), choice)
+        return sum(c.resident_bytes for c in selected), fsum(c.b2 for c in selected)
+
+    lut_units = {(u, family) for (name, family, _), storage in stacks.items() if storage and storage.uses_tables
+                 for u in members[name]}
+    wires = WireCatalog(catalog, blob_directory, lut_units)
+
+    @lru_cache(maxsize=None)
+    def routed_replay(lane, formats):
+        name, _, _ = lane
+        units = members[name]
+        storage = stacks[lane]
+        triples = expert_role_indices(tuple(units))
+        rates = [format_lane(fmt)[2] for fmt in formats]
+        pairs = [(rates[g], rates[d]) for g, _, d in triples]
+        exact = True
+        if storage.uses_tables:
+            keys = []
+            for indices in triples:
+                group = []
+                for i in indices:
+                    found = wires.inspect(units[i], formats[i])
+                    if found is None:
+                        exact = False
+                        group.append(None)
+                    else:
+                        (part,) = found
+                        group.append(part[1])
+                keys.append(tuple(group))
+            if exact:
+                storage = replace(storage, table_keys=tuple(keys))
+        size, metadata = storage.parts(pairs)
+        if exact and len(set(rates)) == 1 and rates[0] in census[lane] and size != census[lane][rates[0]]:
+            raise ValueError(f"{name}: verified routed tables differ from Stage 2 resident census")
+        return size if exact else None, metadata
+
+    reports, winners = [], []
+    for cap in sorted({b["resident_bytes"] - fixed for b in request["budgets"] if b.get("isolated_latency_ms") is None}):
+        small, large = priced(ceiling_price), priced(0.)
+        if small[0] > cap:
+            raise ValueError("infeasible minimum resident bytes")
+        # Intersect the two support lines exactly. Each interior solution
+        # removes at least one allocation from the remaining finite bracket.
+        while small[0] < cap < large[0]:
+            price = (small[1]-large[1])/(large[0]-small[0])
+            middle = priced(price)
+            if not small[0] < middle[0] < large[0]:
+                break
+            if middle[0] <= cap:
+                small = middle
+            else:
+                large = middle
+    for budget in request["budgets"]:
+        cap = budget["resident_bytes"] - fixed
+        latency = budget.get("isolated_latency_ms")
+        if latency is None:
+            offered = {name:list(rows.values()) for name,rows in menus.items()}
+        else:
+            # The affine observations time uniform whole blocks. A split schedule
+            # requires its own measured latency evidence.
+            offered = {name:[c for c in rows.values() if c.latency_ms is not None] for name,rows in menus.items()}
+        while True:
+            pick = water_fill(offered, cap, latency_budget_ms=latency)
+            corrected = False
+            metadata, pending = {}, []
+            for name, choice in pick.items():
+                formats = tuple(choice.assignments[u] for u in members[name])
+                lane = (name, *format_lane(formats[0])[:2])
+                if stacks[lane] is None:
+                    continue
+                size, metadata[name] = routed_replay(lane, formats)
+                if size is None:
+                    pending.append(name)
+                elif size != choice.resident_bytes:
+                    # Correct the discrete menu and solve again even if this choice
+                    # still fits. A different block can use the released bytes.
+                    options = offered[name]
+                    options[options.index(choice)] = replace(choice, resident_bytes=size)
+                    corrected = True
+            if not corrected:
+                break
+        assignments = {u:f for c in pick.values() for u,f in c.assignments.items()}
+        winners.append(assignments)
+        rungs = {u:format_lane(f)[2] for u,f in assignments.items()}
+        row = dict(budget=budget, resident_bytes=fixed+sum(c.resident_bytes for c in pick.values()),
+                   b2_fit=fsum(c.b2 for c in pick.values()), assignment=assignments,
+                   units={u:curves_by_unit[u,*format_lane(fmt)[:2]].selection(rungs[u]) for u,fmt in assignments.items()})
+        replay = fsum(unit["b2_fit"] for unit in row["units"].values())
+        if (assignments.keys() != owners or row["resident_bytes"] > budget["resident_bytes"]
+                or not isclose(row["b2_fit"], replay, rel_tol=1e-12)):
+            raise ValueError("winning assignment differs from its B2 or resident budget on replay")
+        row["b2_fit"] = replay
+        row["expert_metadata"] = metadata
+        row["resident_cap_verified"] = not pending
+        if pending:
+            row["pending_resident_modules"] = sorted(pending)
+            row["projected_resident_bytes"] = row["resident_bytes"]
+            row["resident_bytes"] = None
+        lanes = {n:(n,*format_lane(next(iter(c.assignments.values())))[:2]) for n,c in pick.items()}
+        if latency is not None:
+            row["isolated_latency_ms"] = fsum(c.latency_ms for c in pick.values())
+            row["latency_prices"] = {n:timing[lanes[n]][rungs[next(iter(c.assignments))]] for n,c in pick.items()}
+        chosen_templates = {n:templates[f"{references[lane]}/{n}"] for n,lane in lanes.items()}
+        row["wire_frames"] = price_target_frames(chosen_templates, assignments, wires, blob_directory)
+        reports.append(row)
+    return dict(schema="prismaquant.pact_continuous_proposals.v1", scope_sha256=receipt.scope_digest,
+                currency="pact_v2_b2", proposals=reports, missing_wires=plan_ondemand_wire_targets(winners,wires))
+
+
+def price_target_frames(templates, assignment, catalog, directory):
+    """Price complete physical frames. Inspect every winning wire, including after a miss."""
+    from tessera.fused_frame import frame_bytes
+
+    wires = catalog if isinstance(catalog, WireCatalog) else WireCatalog(catalog, directory)
+    totals = {}
+    for module, info in templates.items():
+        groups = [list(g) for _,g in groupby(info["roles"],key=lambda role:role["tensor"])]
+        frames = []
+        for unit, group in zip(info["member_order"], groups, strict=True):
+            parts = wires.inspect(unit, assignment[unit])
+            if parts is not None:
+                names = [role["role"] for role, _ in zip(group, parts, strict=True)]
+                frames.append((names, sum(size for size, _ in parts)))
+        if len(frames) != len(groups):
+            totals[module] = None
+        elif "source_layout" in info:
+            totals[module] = sum(frame_bytes(names)+size for names,size in frames)
+        else:
+            totals[module] = frame_bytes([n for names,_ in frames for n in names])+sum(size for _,size in frames)
+    return totals

@@ -118,7 +118,7 @@ def paired_observation(pairs):
 
 
 _RESERVED_FIT_EVIDENCE = frozenset((
-    "protocol", "trace", "resident_tensors", "synchronous_isolated",
+    "protocol", "trace", "resident_tensors", "synchronous_isolated", "affine_latency",
     "measured_whole_tuple", "producer_catalog", "routing_traces",
     "isolated", "receipt", "backings", "commingling_penalties", "scope",
     "fit_ids", "gate_ids", "fit_trace", "gate_trace", "route_capture", "source_token_spans",
@@ -621,6 +621,7 @@ def _whole_tuple_observations(censuses, synchronous, operators, ticks_per_ms):
 
 def assemble_stage2(spec, base, output):
     evidence = {}
+    affine = [(request, {}) for request in spec.get("affine_latency", ())]
     def copy(key, ref, root=base):
         raw = pin(root, ref).path.read_bytes()
         bound = write(output, key + ".data", raw)
@@ -684,6 +685,8 @@ def assemble_stage2(spec, base, output):
                     and producer["source_files_sha256"] == spec["source_files"]["sha256"]
                     and len(producer["rank_frames"]) == len(ranks), "different producer rank manifest")
         rank_trials = []
+        placements = []
+        affine_rank_ops = []
         arm_inputs = None
         arm_launches = None
         for r in ranks:
@@ -734,9 +737,12 @@ def assemble_stage2(spec, base, output):
             phases,phase_shapes = tuple(shapes),shapes
             censuses[r].append(census)
             rank_trials.append(trials["rows"])
+            placements.append(census.get("isolated_cpu_placement", []))
             require(arm_inputs in (None, inputs), "different trials across ranks")
             arm_inputs = inputs
             by_name = {op["modules"][0]:op for op in census["operators"].values()}
+            if affine:
+                affine_rank_ops.append(by_name)
             for name, op in by_name.items():
                 if name in blocks:
                     group = _require_group_name(blocks[name], name)
@@ -762,6 +768,17 @@ def assemble_stage2(spec, base, output):
             require([v["rep"] for v in rows]==list(range(inputs["reps"])) and len(rows)>=8,"incomplete paired trials")
             synchronous.setdefault(arm,{})[phase] = {
                 name:mean(draw[side]["isolated"][name] for draw in rows for side in ("A","B")) for name in rows[0]["order"]}
+            for request, observations in affine:
+                from .pact_stage2_affine import affine_observation, arm_cell
+                module = request["module"]
+                op = by_name.get(module)
+                if (phase == request["phase"] and layout == "uniform" and op and op["family"] == request["family"]
+                        and op["activation_contract"] == request["activation_contract"] and len(set(op["reference_rungs"])) == 1):
+                    cell, anchor = affine_observation(request, op, rows, layout, records["trials"],
+                                                      synchronous[arm][phase][module])
+                    observations[arm] = cell, anchor, placements, all(
+                        arm_cell(module, phase, ops[module]) == cell
+                        and ops[module]["reference_rungs"] == op["reference_rungs"] for ops in affine_rank_ops)
             pairs,whole = defaultdict(list),[]
             arm_edges = None
             for row in rows:
@@ -867,6 +884,29 @@ def assemble_stage2(spec, base, output):
         catalog = campaign_json(copy("producer_catalog", spec["catalog"]))
         require(catalog["plan_inputs"]["sha256"] == spec["plan_inputs"]["sha256"],
                 "producer catalog belongs to a different plan")
+    if affine:
+        from .pact_stage2_affine import AffineLatency
+        verified = []
+        for request, observations in affine:
+            from .pact_cpu_placement import require_single_l3
+            seeds = request["arms"]
+            require(len(set(seeds)) == len(seeds) >= 3 and set(seeds) <= observations.keys(),
+                    "affine latency requires three distinct measured uniform arms")
+            cell = observations[seeds[0]][0]
+            require(all(observations[arm][0] == cell for arm in seeds), "affine arms change launch or geometry")
+            rates = [observations[arm][1]["q256"] for arm in seeds]
+            anchors = {}
+            for arm, (measured_cell, anchor, placements, same_ranks) in observations.items():
+                if measured_cell == cell and min(rates) <= anchor["q256"] <= max(rates):
+                    require(same_ranks, "affine arms change launch or geometry across ranks")
+                    for rank_placement in placements:
+                        require_single_l3(rank_placement)
+                    anchors[arm] = anchor
+            cell = dict(cell, scope_sha256=parsed.digest())
+            tolerance = {k:request[k] for k in ("abs_tol_ms", "rel_tol", "ci_scale")}
+            AffineLatency.fit(cell, anchors.values(), **tolerance)
+            verified.append(dict(cell=cell, anchors=anchors, tolerance=tolerance))
+        evidence["affine_latency"] = write(output, "affine_latency.json", codec.encoded(verified))
     raw_models = spec.get("fused_models", [])
     require(isinstance(raw_models, list), "fused_models must be a list")
     models = list(raw_models)

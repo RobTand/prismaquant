@@ -25973,6 +25973,48 @@ Stage 3 reads the cuts from that catalog. For measured assignments, it checks th
 It counts shared backings once and requires a 0 B resident difference on every rank.
 Tier comparisons use the formats present in the replayed menus and the verified fixed frames.
 
+**Tier 2 PACT continuous proposals (#6203).**
+
+Stage 1 fits each source member in PACT v2 B2 units, one half of the Fisher quadratic form.
+The rate domain intersects the published WINDOW rule, activation operator, native layout, and the q256 grid at step 16.
+The grid spacing is 0.0625 payload bits per weight. The encoder and runtime gates decide eligibility for export and serving.
+`sparse_pact_anchors` includes both endpoints of the qualified grid. It probes R256, R384, R512, and R640 for the low-rate CHANNEL scale plane wherever the active cell admits them.
+The routed E2M1 gate/up validator in the current pin refuses rates below R256.
+The register-direct FP8 T2 routed layout requires whole fragment rates.
+Each fitted surface stops at its outer measured anchors.
+
+An optional Stage 2 `affine_latency` list names the module, phase, family, activation contract, distinct uniform arms,
+`abs_tol_ms`, `rel_tol`, and `ci_scale` for each cell.
+All compatible measured arms between the endpoints must pass the endpoint-line residual test, including arms absent from the request.
+The receipt binds the held-out residual, terminal fit, launch, geometry, scope, and rank trial digests.
+Stage 3 returns the original observation at measured rates and labels interpolated times `affine_verified`.
+
+Pass a `continuous` object to Stage 3 price assembly to write `continuous_proposals.json`.
+Set `platform` to the measured platform. For each variable module, `reference_formats` contains one uniform
+format or a list of uniform formats. Each entry supplies the captured family and activation contract. The
+allocator compares their complete block choices at each byte price. Set `max_classes` in the range 1 through 4.
+Give each entry in `budgets` a TP1 rank-local `resident_bytes` cap.
+For an isolated latency cap, also set `latency_phase` and give the budget an `isolated_latency_ms` value.
+Only complete uniform blocks with verified timings enter that comparison.
+The affine fit prices neither boundary costs nor a mixed-role launch.
+
+The fit pools increasing B2 observations before it estimates a finite alphabet floor. Each segment interpolates its
+projected anchors in log loss above that floor. Interior holdouts compare this fit with a zero-floor log chord.
+The allocator uses the original B2 at each measured rate, including zeros and reversals. It uses the fit between observations.
+Integer replay considers each dense sibling upgrade that its shared launch supports. Each physical slice follows its source member.
+Each candidate expert class intersects the rate menus of its members. Gate and up share a rate. Down has its own rate.
+A dynamic program minimizes the sum of fitted B2 and the byte charge over contiguous sensitivity ranks.
+Tessera orders the resulting classes by rate profile and original expert ID.
+For routed LUT proposals, shared tables give a lower bound. Stage 3 reads each winning physical wire and prices
+the served table identities with Tessera. It solves the integer menu again when the exact charge changes a choice.
+If a required table is missing, the report gives `projected_resident_bytes`, sets `resident_cap_verified` to false,
+and leaves `resident_bytes` null. A verified uniform charge must agree with the Stage 2 census.
+Frame pricing and missing-wire requests use the same size and SHA-256 checks across activation variants.
+
+The allocator intersects the byte-price support lines and rounds to feasible whole choices.
+The wire request lists only missing winning source members, families, and rates across all budgets.
+Stage 4 encodes the winners and measures served KL. The proposal grants no promotion or serving admission.
+
 **PACT v2 campaigns (#5774).** Run
 `python -m prismaquant.pact_campaign replay configs/pact/lfm-wave2c-replay.json OUT`
 to rebuild Wave 2C from its B2 tables, Stage 2 receipts and Stage 4 served records.

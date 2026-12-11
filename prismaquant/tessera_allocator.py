@@ -706,6 +706,8 @@ class TesseraAllocatorCandidate:
     predicted_dloss_stderr: float | None
     servability: TesseraServabilityGate
     quality_provenance: Mapping[str, object] | None = None
+    cost_currency: str | None = None
+    wire_sha256: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.footprint, Mapping):
@@ -753,14 +755,23 @@ class TesseraAllocatorCandidate:
             price = complete_scientific_price(provenance,
                 format_name=f"{self.family}_R{self.body_rate_q256}")
             scope = provenance["quality_scope"]
+            if self.cost_currency not in (None, scope["currency"]):
+                raise TesseraFormatError("candidate currency differs from its scientific quantity")
+            object.__setattr__(self, "cost_currency", scope["currency"])
             if (price != self.predicted_dloss_mean or scope["unit"] != self.unit_name
                     or tuple(scope["shape"]) != self.shape):
                 raise TesseraFormatError("candidate differs from its complete scientific quantity")
+            origin = "interpolated" if provenance.get("cost_source") == CANONICAL_CHORD_SOURCE else "measured"
+            if self.variant_label not in (None, origin):
+                raise TesseraFormatError("candidate origin differs from its scientific quantity")
+            object.__setattr__(self, "variant_label", origin)
             # The chord protocol supplies a point price, not fractional uncertainty.
             if (provenance.get("cost_source") == CANONICAL_CHORD_SOURCE
                     and self.predicted_dloss_stderr is not None):
                 raise TesseraFormatError("canonical chord fractional uncertainty is unavailable; stderr must be null")
             object.__setattr__(self, "quality_provenance", _deep_freeze(provenance))
+        if self.wire_sha256 is not None and (self.variant_label != "measured" or not _SHA256.fullmatch(self.wire_sha256)):
+            raise TesseraFormatError("invalid measured wire identity")
 
     def require_measured_stderr(self, *, where: str) -> float:
         """Refuse a measured interval when this candidate has no uncertainty evidence."""
@@ -821,7 +832,7 @@ class TesseraAllocatorCandidate:
             "pre_render_recipe_identity_sha256": (
                 self.pre_render_recipe_identity_sha256
             ),
-            "rendered_wire_identity_sha256": None,
+            "rendered_wire_identity_sha256": self.wire_sha256,
             "predicted_dloss_mean": self.predicted_dloss_mean,
             "predicted_dloss_stderr": self.predicted_dloss_stderr,
             "predicted_dloss_objective": self.predicted_dloss_objective,
@@ -832,9 +843,11 @@ class TesseraAllocatorCandidate:
             "research_only": True,
             "producer_eligible": False,
         }
+        if self.cost_currency is not None:
+            body.update(cost_currency=self.cost_currency, objective_source=self.variant_label)
         if self.quality_provenance is not None:
             body["quality_provenance"] = _deep_thaw(self.quality_provenance)
-            body["objective_source"] = self.quality_provenance["cost_source"]
+            body["objective_source"] = self.quality_provenance.get("cost_source", self.variant_label)
         return {**body, "identity_sha256": _canonical_sha256(body)}
 
     @property
@@ -865,6 +878,8 @@ class TesseraAllocatorCandidate:
             # planes, not a separately deduplicated physical codebook.
             serialized_sidecar_identity=None,
             serving_lane=self.servability.serving_lane,
+            cost_currency=self.cost_currency, quality_origin=self.variant_label,
+            wire_sha256=self.wire_sha256, predicted_dloss_stderr=self.predicted_dloss_stderr,
         )
 
 
@@ -931,6 +946,8 @@ def build_tessera_allocator_candidate(
     predicted_dloss: float,
     predicted_dloss_stderr: float | None = 0.0,
     quality_provenance: Mapping[str, object] | None = None,
+    cost_currency: str | None = None,
+    wire_sha256: str | None = None,
     target_profile: str | None = "research",
     qname: str | None = None,
     packed_expert: bool | None = None,
@@ -1018,7 +1035,7 @@ def build_tessera_allocator_candidate(
         predicted_dloss_mean=mean,
         predicted_dloss_stderr=stderr,
         servability=gate,
-        quality_provenance=quality_provenance,
+        quality_provenance=quality_provenance, cost_currency=cost_currency, wire_sha256=wire_sha256,
     )
 
 
@@ -1048,6 +1065,8 @@ def _validate_unit_measurements(
         if not isinstance(record, TesseraAllocatorCandidate):
             raise TypeError("records must contain TesseraAllocatorCandidate")
         grouped.setdefault(record.unit_name, []).append(record)
+    if len({row.cost_currency for row in materialized}) > 1:
+        raise TesseraFormatError("solver menu mixes objective currencies")
     for unit_name, unit_records in grouped.items():
         shapes = {record.shape for record in unit_records}
         n_params = {record.n_params for record in unit_records}

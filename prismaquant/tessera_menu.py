@@ -110,6 +110,8 @@ from .tessera_formats import (
     TesseraFamily,
     TesseraFormatError,
     family_q256_bounds,
+    serving_rate_bounds,
+    TesseraRouteRefused,
     get_tessera_family,
     parse_tessera_format_name,
     scale_plane_name,
@@ -1359,6 +1361,16 @@ class MenuRung:
         return payload
 
 
+def _menu_format(spec, rate, context, *, recipe=None):
+    from .activation_operators import FAMILY_ACTIVATIONS, candidate_format
+
+    base = spec.format_name(rate, recipe=recipe)
+    operator = getattr(context, "activation_contract", None)
+    if operator in FAMILY_ACTIVATIONS.get(spec.name, ()):
+        return candidate_format(base, operator)
+    return base
+
+
 def _candidate_attested_rungs(
     spec: TesseraFamily, lo: int, hi: int, step: int,
     runtime, serving_context: "ServingContext | None",
@@ -1376,7 +1388,7 @@ def _candidate_attested_rungs(
     if serving_context is not None:
         try:
             serving_context = candidate_serving_context(
-                spec.format_name(lo), spec.name, serving_context)
+                _menu_format(spec, lo, serving_context), spec.name, serving_context)
         except LaneEligibilityError as exc:
             raise TesseraMenuError(str(exc)) from exc
     if isinstance(runtime, TesseraContract):
@@ -1472,15 +1484,23 @@ def expand_tessera_menu(
     source_cache: list[str | None] = []
     pin_ok: list[bool] = []
     out: list[MenuRung] = []
+    from .activation_operators import FAMILY_ACTIVATIONS
+    activation = getattr(serving_context, "activation_contract", None)
+    if families is None and activation and any(activation in FAMILY_ACTIVATIONS.get(s.name, ()) for s in specs):
+        specs = tuple(s for s in specs if activation in FAMILY_ACTIVATIONS.get(s.name, ()))
     for spec in specs:
-        lo, hi = spec.mathematical_q256_bounds
+        lo, hi = serving_rate_bounds(spec, structure)
         rungs = (
             _candidate_attested_rungs(spec, lo, hi, step, runtime, serving_context, source_cache)
             if mode == MENU_ATTESTED
             else range(lo, hi + 1, step)
         )
         for rung in rungs:
-            name = spec.format_name(rung)
+            try:
+                recipe = tessera_served_wire_recipe(spec, rung, structure=structure, refuse_unattested=False)
+                name = _menu_format(spec, rung, serving_context, recipe=recipe)
+            except TesseraRouteRefused:
+                continue
             admission = _route_admission(
                 name, runtime, serving_context=serving_context, tp_degree=tp_degree,
                 _serving_source_cache=source_cache, _pin_ok=pin_ok)

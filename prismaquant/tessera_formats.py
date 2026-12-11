@@ -450,7 +450,7 @@ def tessera_served_wire_recipe(
 ) -> "WireRecipe":
     """Read the served wire from Tessera's producer recipe and contract.
 
-    E2M1x2 uses WINDOW L14 for dense and routed serving at v68.
+    The structure selects the producer recipe and its rate cap.
     ``structure=None`` keeps the research recipe. ``refuse_unattested=False``
     resolves receipt identity without granting export or serving admission.
     The independent route gate checks the image, rung, structure, and TP scope.
@@ -1266,6 +1266,16 @@ def family_rate_cap(
     if BodyKind(wire.body) is BodyKind.WINDOW:
         return fam.payload_bits
     return fam.payload_bits - 1
+
+
+def serving_rate_bounds(family, structure):
+    """Bound a scoped menu by the published reader band. Each rung still needs its recipe and cell."""
+    spec = get_tessera_family(family)
+    if structure is not None:
+        for row in _packaged_contract()["formats"]:
+            if row["family"] == spec.name:
+                return tuple(row["reader_rate_range_q256"])
+    return spec.mathematical_q256_bounds
 
 
 def family_q256_bounds(

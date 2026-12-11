@@ -1722,7 +1722,7 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
         catalog_doc = {"catalog": {fmt: catalog_units}}
         b2_doc = dict(plan_inputs_sha256=plan["sha256"], weights_sha256="1"*64, routing_traces_sha256=None,
             fit_ids_sha256=fit["sha256"], total_seqs=2, k_probes=1, seed_base=42, seq_len=width,
-            token_scope="fixture", probe_distribution="fixture", temperature=1, components=[], per_unit=b2_units)
+            token_scope="fixture", probe_distribution="fixture", temperature=1, components=["W", "A", "WA"], per_unit=b2_units)
         if static:
             scale_ref = catalog_doc["input_scales"] = put("input_scales", {n: 2. for n in order})
             b2_doc["served_quantizer"] = registered_quantizer()
@@ -6549,7 +6549,7 @@ def test_stage2_join_native_extensions_immutable_runtime_and_refusals(tmp_path, 
     from prismaquant.tessera_runtime_contract import installed_runtime_snapshot
 
     snapshot = installed_runtime_snapshot()
-    rungs = (512, 1024)
+    rungs = (512, 1024, 768, 896)
     fmts = [f"{BF}_R{r}" for r in rungs]
     topo = put("topology.json", dict(
         blocks=[dict(layer_index=0, input_alias="input", module="qkv", members=["qkv"],
@@ -6576,7 +6576,7 @@ def test_stage2_join_native_extensions_immutable_runtime_and_refusals(tmp_path, 
 
     spec_seq = 0
 
-    def make_spec(ext_a, ext_b, *, packages=None, omit_source=False):
+    def make_spec(ext_a, ext_b, *, packages=None, omit_source=False, interior=()):
         nonlocal spec_seq
         spec_seq += 1
         rt = dict(
@@ -6588,7 +6588,10 @@ def test_stage2_join_native_extensions_immutable_runtime_and_refusals(tmp_path, 
         if omit_source:
             rt.pop("serving_source_sha256", None)
         arms = {}
-        for idx, (arm, rung, fmt, ext) in enumerate((("lo", 512, fmts[0], ext_a), ("hi", 1024, fmts[1], ext_b))):
+        measurements = [("lo",512,1.,ext_a),("hi",1024,2.,ext_b)]
+        measurements.extend((str(r),r,ms,ext_a) for r,ms in interior)
+        for idx, (arm, rung, ms, ext) in enumerate(measurements):
+            fmt = f"{BF}_R{rung}"
             tag = f"{spec_seq}-{arm}"
             manifest = put(f"manifest-{tag}", dict(
                 modules={"qkv": dict(
@@ -6611,6 +6614,8 @@ def test_stage2_join_native_extensions_immutable_runtime_and_refusals(tmp_path, 
                 arm=arm, rank=0, operators={op_key: op}, measurement=protocol_meta, fixed_modules=["norm"],
                 native_extensions=ext, checkpoint_manifest_sha256=manifest["sha256"],
                 placement=dict(layout="uniform"), isolated_stream_prime_cycles=2000,
+                isolated_cpu_placement=[dict(cpus=list(range(5)),core_siblings=[[i] for i in range(5)],
+                                             l3_shared=[list(range(5))]*5)],
                 backings=backings, resident_cuda_bytes=145 + idx,
                 launch_records={"decode": {"qkv": dict(
                     symbol=launch[0], decoder=launch[1], policy="TESSERA_BF16:resident",
@@ -6619,7 +6624,7 @@ def test_stage2_join_native_extensions_immutable_runtime_and_refusals(tmp_path, 
                 )}},
                 wire_container_bytes={"qkv": 81 + idx}, runtime=rt,
             ))
-            draw = dict(isolated={"qkv": 1.0 + idx}, left={}, right={}, joined={}, whole=1.0 + idx)
+            draw = dict(isolated={"qkv": ms}, left={}, right={}, joined={}, whole=ms)
             trials = put(f"trials-{tag}", dict(
                 census_sha256=census["sha256"], prime_cycles=2000, measurement=protocol_meta,
                 rows=[dict(phase="decode", rep=i, order=["qkv"], A=draw, B=draw) for i in range(8)],
@@ -6638,6 +6643,25 @@ def test_stage2_join_native_extensions_immutable_runtime_and_refusals(tmp_path, 
     assemble_stage2(make_spec({ext_name: d1}, {ext_name: d1}), tmp_path, out_single)
     proto_single = campaign_json((out_single / "protocol.json").read_bytes())
     assert proto_single["native_extensions"] == {"0": {ext_name: d1}}
+
+    for ms in (1.75,3.534):
+        spec = make_spec({ext_name:d1}, {ext_name:d1}, interior=[(768,1.5),(896,ms)])
+        spec["affine_latency"] = [dict(module="qkv", phase="decode", family=BF, activation_contract="bf16_unquantized",
+                                       arms=["lo","768","hi"], abs_tol_ms=.01, rel_tol=0., ci_scale=0.)]
+        output = tmp_path / f"affine-{ms}"
+        if ms == 1.75:
+            assemble_stage2(spec, tmp_path, output)
+            record, = campaign_json((output / "affine_latency.json").read_bytes())
+            assert record["anchors"]["896"]["ms"] == ms
+        else:
+            with pytest.raises(ValueError, match="R896 held-out"):
+                assemble_stage2(spec, tmp_path, output)
+
+    for reserved in ("fit_trace","gate_trace"):
+        spec = make_spec({ext_name:d1}, {ext_name:d1})
+        spec["fused_evidence"] = {reserved: spec["fit_ids"]}
+        with pytest.raises(ValueError, match="duplicate fused model evidence"):
+            assemble_stage2(spec, tmp_path, tmp_path / reserved)
 
     # 2. Ephemeral JIT builds under bit-identical immutable runtime record sorted observed digest set.
     out_multi = tmp_path / "multi"
@@ -6881,7 +6905,7 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
     b2 = put("b2.json", dict(
         plan_inputs_sha256=plan["sha256"], weights_sha256="1" * 64, routing_traces_sha256=None,
         fit_ids_sha256=fit["sha256"], total_seqs=2, k_probes=1, seed_base=42, seq_len=512,
-        token_scope="fixture", probe_distribution="fixture", temperature=1, components=[],
+        token_scope="fixture", probe_distribution="fixture", temperature=1, components=["W", "A", "WA"],
         per_unit={m: {fmt_lo: dict(b2=2.0, shape=[1024, 1024], wire_sha256="b" * 64),
                       fmt_hi: dict(b2=1.0, shape=[1024, 1024], wire_sha256="b" * 64)} for m in order},
     ))

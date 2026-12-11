@@ -194,6 +194,8 @@ def adaptive_acquisition_from_records(
     if any(r.family != spec.family for r in records):
         raise ValueError('quality unit records mix families')
     domain, refused, transitions = _shape_acquisition_domain(family, records[0].shape)
+    unit, shape = records[0].unit_name, records[0].shape
+    records = tuple(r for r in records if r.variant_label in (None, "measured"))
     if not {r.body_rate_q256 for r in records} <= set(domain.rates):
         raise ValueError("measured rate outside the producer-legal shape domain")
 
@@ -220,8 +222,8 @@ def adaptive_acquisition_from_records(
         max_new_points=max_new_points, refine=refine, boundary_policy=boundary_policy,
     )
     result.update({
-        'unit_name': records[0].unit_name,
-        'shape': list(records[0].shape),
+        'unit_name': unit,
+        'shape': list(shape),
         'alpha_loss_per_byte': alpha_loss_per_byte,
         'measured_record_identities': sorted(r.identity_sha256 for r in records),
         'decision_refiner': 'tessera_allocator.adaptive_trellis_rate_surface',
@@ -351,7 +353,8 @@ def joint_acquisition_from_cost_data(cost_data, unit_shapes, families, *,
             if (run.get("activation_contracts", {}).get(unit, {}).get(fmt)
                     != operator["activation"]):
                 raise ValueError("joint acquisition activation differs from the bound run")
-            if family.name not in records_by_family:
+            if (family.name not in records_by_family or
+                    any(row.get(key, "measured") != "measured" for key in ("variant_label", "provenance"))):
                 continue
             records_by_family[family.name].append(build_tessera_allocator_candidate(
                 unit, shape, family=family, body_rate_q256=rate, layout="tight",

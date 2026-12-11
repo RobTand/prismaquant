@@ -724,3 +724,19 @@ def test_the_engine_never_panics_on_extremes_and_exit_codes_are_distinct():
     assert run("{").returncode == 1 and run('{"op": "greedy", "units": [], "budget": 1.5}').returncode == 2
     with open("/dev/full", "wb") as full:  # a reply that cannot be written is an error, not a success
         assert subprocess.run([RS], input=b'{"op": "greedy", "units": [], "budget": 1}', stdout=full).returncode == 3
+
+def test_near_cancellation_at_interior_rung_matches_decimal_in_both_engines(monkeypatch, served):
+    from decimal import Decimal, localcontext
+
+    amplitude = Decimal(10)**8
+    with localcontext() as ctx:
+        ctx.prec = 70
+        residual = ((amplitude+1)**3 * (amplitude-1)).sqrt().sqrt()
+        expected = float((amplitude-residual)**2 / 2)
+    a = float(amplitude)
+    surface = _from_probes((a,a), {512:(-a-1,)*2,768:(-a+1,)*2})
+    _engine_env(monkeypatch, RS)
+    actual, = rates._rs_predict([(surface,[512,576,768])],rates._rs_read())
+    assert served == [("predict",0)]
+    assert actual[512] == actual[768] == .5
+    assert actual[576] == surface.predict(576) == pytest.approx(expected,rel=5e-8)
