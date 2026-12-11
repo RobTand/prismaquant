@@ -543,6 +543,11 @@ def test_jobs_serve_an_audited_upgrade_of_the_plan_serving_image(tmp_path, monke
     plan_doc, contract = read_pin(tmp_path, plan), campaign_json(raw)
     spec = dict(image=QWEN4_IMAGE, environment=environment(upgrade))
     measured_environment(plan_doc, spec, "serving", launcher=False, upgrade=True, contract=contract)
+    mixed = {"producers": {"x86_64-rocm": GLM_IMAGE}}
+    with pytest.raises(ValueError, match="pinned serving image"):
+        measured_environment(dict(plan_doc, environment=planned | mixed),
+                             dict(spec, environment=spec["environment"] | mixed), "serving",
+                             launcher=False, upgrade=True, contract=contract)
     assert at_plan_serving_image(plan_doc, spec["environment"]) == planned  # what the wires of an earlier stage record
     with pytest.raises(ValueError, match="unbound serving environment"):  # wire-shard, wire-mtp and Stage 1
         measured_environment(plan_doc, spec, "serving", launcher=False)
@@ -7542,3 +7547,107 @@ def test_published_engine_roots_fail_closed(tmp_path):
     with pytest.raises(ValueError, match="non-symlink"):
         published_engine_roots(tmp_path)
 
+
+
+def test_wire_producer_dispatch(tmp_path, campaign_checkout, put):
+    images = {"aarch64-cuda": GLM_IMAGE, "x86_64-rocm": "registry/amd@sha256:" + "a" * 64}
+    env = {"capture": {"image": GLM_IMAGE}, "serving": {"image": QWEN4_IMAGE}}
+    model = tmp_path / "model"
+    model.mkdir()
+    topology = put("topology", {"blocks": [dict(module=k, members=[k]) for k in ("a", "b")]})
+    plan = dict(model=str(model), topology_sha256=topology["sha256"], stacks={}, fixed_members={},
+                architectures=[QWEN4_ARCH], shared_files={})
+
+    def dispatch(name, environment):
+        target = tmp_path / name
+        jobs(dict(stage="wire-shard", image=QWEN4_IMAGE, topology=topology, work_dir=str(tmp_path / "work"),
+                  plan_inputs=put(name + "-plan", plan | dict(environment=environment)),
+                  experts_per_shard=1, measurement={}), tmp_path, target, target)
+        return [(r, read_pin(target, r["spec"]), json.loads(r["argv"][4]))
+                for r in json.loads((target / "jobs.json").read_bytes())]
+
+    for row, payload, launch in dispatch("legacy", env):
+        assert row["placement"] == "aarch64"
+        assert row["image"] == payload["image"] == launch["container"]["image"] == QWEN4_IMAGE
+        assert "producer_platform" not in payload
+    for index, invalid in enumerate(({}, {"x86_64-rocm": "registry/amd:latest"}, {"sparc-rocm": GLM_IMAGE})):
+        with pytest.raises(ValueError, match="producer"):
+            dispatch(f"invalid-{index}", env | {"producers": invalid})
+    pins = env | {"producers": images}
+    rows = dispatch("mixed", pins)
+    assert len(rows) == 2
+    for (row, payload, launch), (platform, image), placement in zip(rows, images.items(), ("aarch64", "host:celestia"), strict=True):
+        assert row["placement"] == placement and row["flux_submit_args"] == ["--requires=" + placement]
+        assert row["image"] == payload["image"] == launch["container"]["image"] == image
+        assert row["gpus"] == 1
+        assert payload["producer_platform"] == launch["producer_platform"] == platform
+        assert payload["environment"] == pins and payload["environment"]["serving"]["image"] == QWEN4_IMAGE
+
+
+def test_wire_producer_stage1_receipt(tmp_path, put):
+    from prismaquant import pact_campaign_wire as wire
+    from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
+
+    image = "registry/amd@sha256:" + "a" * 64
+    environment = dict(capture={"image": GLM_IMAGE}, serving={"image": QWEN4_IMAGE},
+                       producers={"x86_64-rocm": image, "aarch64-cuda": GLM_IMAGE})
+    plan = dict(stacks={}, environment=environment)
+    producer = dict(environment=environment, producer_platform="x86_64-rocm", image=image)
+    pin = load_tessera_serving_runtime_pin()
+    observed = dict(platform="x86_64-rocm", image=image, gpu_arch="gfx1201",
+                    tessera_commit=pin.producer_commit, contract_sha256=pin.contract_sha256)
+    def consume(label, inputs=producer, receipt=observed):
+        ref = put(label, dict(inputs=inputs, catalog={}, producer=receipt))
+        return wire.stage1_wire_catalog(dict(environment=environment, image=GLM_IMAGE, wire_shard=ref), tmp_path, plan)
+    assert consume("valid") == (tmp_path, {})
+    for field, bad in dict(image=QWEN4_IMAGE, platform="aarch64-cuda", gpu_arch="sm_121",
+                           tessera_commit="f" * 40, contract_sha256="f" * 64).items():
+        with pytest.raises(ValueError, match="producer"):
+            consume("bad-" + field, receipt=observed | {field: bad})
+    with pytest.raises(ValueError, match="producer"):
+        consume("no-receipt", receipt=None)
+    with pytest.raises(ValueError, match="environment"):
+        consume("wrong-serve", inputs=producer | dict(environment=environment | {"serving": {"image": image}}))
+
+
+def test_wire_producer_write_and_read(wire_campaign, tmp_path, monkeypatch, put):
+    import tessera
+    from prismaquant import pact_campaign_io as io, pact_campaign_wire as wire
+    from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
+
+    plan, common, blocks, _, _ = wire_campaign
+    amd = "registry/amd@sha256:" + "a" * 64
+    env = dict(serving={"image": QWEN4_IMAGE}, capture={"image": GLM_IMAGE}, producers={"x86_64-rocm": amd})
+    plan = plan | dict(environment=env, architectures=[QWEN4_ARCH])
+    block = blocks[0]
+    spec = common | dict(image=amd, environment=env, producer_platform="x86_64-rocm", plan_inputs=put("plan-gpu", plan),
+                         block=block["module"], start=0, end=len(block["members"]))
+    host = tmp_path / "hostname"
+    host.write_text("celestia\n")
+    monkeypatch.setattr(io, "SPARK_HOST_FILE", host)
+    monkeypatch.setattr(wire, "TESSERA_PRODUCER_TARGET", Path(tessera.__file__).resolve().parents[1])
+    monkeypatch.setenv("PACT_IMAGE_DIGEST", amd.split("@")[1])
+    monkeypatch.setenv("PACT_WIRE_PRODUCER_IMAGE", amd)
+    # Keep the encoder on CPU. Supply the two device observations at the runtime identity boundary.
+    provenance = wire._wire_provenance
+    def observed(plan, spec):
+        with monkeypatch.context() as hw:
+            hw.setattr(torch.version, "hip", "7.1")
+            hw.setattr(torch.cuda, "device_count", lambda: 1)
+            hw.setattr(torch.cuda, "get_device_properties", lambda _: SimpleNamespace(gcnArchName="gfx1201"))
+            return provenance(plan, spec)
+    monkeypatch.setattr(wire, "_wire_provenance", observed)
+    out = tmp_path / "mixed-wire"
+    wire.wire_shard(spec, tmp_path, out, device="cpu")
+    ref = json.loads((out / "wire-shard.pin.json").read_text())
+    shard = read_pin(out, ref)
+    pin = load_tessera_serving_runtime_pin()
+    assert shard["producer"] == dict(platform="x86_64-rocm", image=amd, gpu_arch="gfx1201",
+                                     tessera_commit=pin.producer_commit, contract_sha256=pin.contract_sha256)
+    assert shard["inputs"]["environment"]["serving"]["image"] == QWEN4_IMAGE
+    consumer = dict(spec, image=GLM_IMAGE, wire_shard=ref)
+    del consumer["producer_platform"]
+    assert wire.stage1_wire_catalog(consumer, out, plan) == (out, shard["catalog"])
+    monkeypatch.setenv("PACT_WIRE_PRODUCER_IMAGE", "alias@" + amd.split("@")[1])
+    with pytest.raises(ValueError, match="producer"):
+        observed(plan, spec)

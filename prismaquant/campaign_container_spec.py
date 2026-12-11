@@ -22,9 +22,11 @@ PACT_PRODUCER_STAGES = frozenset(("capture-hessians", "capture-mtp-hessians", "s
 PACT_SERVING_STAGES = frozenset(("stage2", "stage4"))
 PACT_CAPTURE_STAGES = frozenset(("capture-routes", "capture-hessians", "capture-mtp-hessians", "stage1"))
 PACT_CONTAINER_STAGES = PACT_CAPTURE_STAGES | PACT_PRODUCER_STAGES | PACT_SERVING_STAGES
+_wire_producer = runpy.run_path(str(Path(__file__).with_name("wire_producer_contract.py")))
+PRODUCER_IMAGE_ENV = _wire_producer["PRODUCER_IMAGE_ENV"]
 PACT_MODULE = "prismaquant.pact_campaign"
 TESSERA_PINS_ROOT = Path("/mnt/shared/tessera-pins")
-TESSERA_PRODUCER_TARGET = Path("/tessera-producer")
+TESSERA_PRODUCER_TARGET = _wire_producer["TESSERA_PRODUCER_TARGET"]
 TESSERA_CACHED_PRODUCER_TARGET = Path("/tessera-cached-producer")
 #: The launcher's checked ``cached_producer_commit``. A container export-arm job compares its job file with it.
 CACHED_PRODUCER_ENV = "PACT_CACHED_PRODUCER_COMMIT"
@@ -590,6 +592,9 @@ def validate_container(spec: dict, *, bounded: bool = False) -> None:
     not fall under. The dispatch path already knows which it is building and
     passes it.
     """
+    if "producer_platform" in spec and (spec.get("pact_stage") != "wire-shard"
+            or spec["producer_platform"] not in _wire_producer["WIRE_GPU_ARCH"]):
+        raise RuntimeError("producer_platform requires a supported wire-shard producer")
     container = spec.get("container")
     if not isinstance(container, dict) or set(container) - {"image", "mounts", "content_sha256", "archive", "gpu_runtime"}:
         raise RuntimeError("container must declare image and optional mounts/content_sha256/archive/gpu_runtime only")
@@ -656,6 +661,8 @@ def validate_container(spec: dict, *, bounded: bool = False) -> None:
     for name in LAUNCHER_STAGED_ENV:
         if name in env:
             raise RuntimeError(f"the {name} setting is supplied by the launcher, not by a spec")
+    if PRODUCER_IMAGE_ENV in env:
+        raise RuntimeError("the inspected launcher supplies the wire producer image")
     if NATIVE_LIBRARY_RECORD_ENV in env:
         raise RuntimeError(f"the {NATIVE_LIBRARY_RECORD_ENV} setting is supplied by the launcher, not by a spec")
     if TESSERA_BUILT_SHA256_ENV in env:

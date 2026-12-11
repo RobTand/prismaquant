@@ -7,6 +7,7 @@ import re
 import socket
 import stat
 
+from .wire_producer_contract import require_wire_serving_image, wire_producer_images
 from .commingling_receipt import exact_receipt_json
 from .contract_checks import strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, is_sha256hex
@@ -19,12 +20,17 @@ from .tessera_runtime_contract import evidence_admitted_cells, qualified_image
 
 
 # Residency mapping and GPU/serving stages require a Spark (#5489); CPU-only solve and export-arm run on x86_64 too.
-SPARK_STAGES = {"replay", "capture-routes", "capture-hessians", "capture-mtp-hessians", "stage1", "wire-shard", "wire-mtp", "stage2", "stage4"}
+SPARK_STAGES = {"replay", "capture-routes", "capture-hessians", "capture-mtp-hessians", "stage1", "wire-mtp", "stage2", "stage4"}
 SPARK_PLACEMENT = dict(placement="aarch64", flux_submit_args=["--requires=aarch64"],
                        allowed_hosts=["sparky", "sparklina"],
                        placement_reason="PrismaQuant #5489: the solver and residency mapping require a Spark.")
 X86_PLACEMENT = dict(placement="x86_64", flux_submit_args=["--requires=x86_64"],
                      placement_reason="PrismaQuant #5774: the CPU exporter reads the body on the storage host's local pool.")
+
+
+WIRE_PLACEMENT = {"aarch64-cuda": SPARK_PLACEMENT,
+                  "x86_64-rocm": dict(placement="host:celestia", flux_submit_args=["--requires=host:celestia"],
+                                      allowed_hosts=["celestia"], placement_reason="wire-shard requires the gfx1201 producer")}
 
 
 SPARK_HOST_FILE = Path("/run/prismaquant/flux-hostname")
@@ -57,15 +63,18 @@ def require_body_view(fields, base):
 
 
 def require_spark_host():
+    require_worker_host(SPARK_PLACEMENT)
+
+
+def require_worker_host(placement):
     host = socket.gethostname().partition(".")[0]
     if SPARK_HOST_FILE.exists():
         readonly_files([SPARK_HOST_FILE])
         physical = SPARK_HOST_FILE.read_text().strip().partition(".")[0]
     else:
-        require(not in_container(), SPARK_PLACEMENT["placement_reason"] + " Mount the host hostname file read-only.")
+        require(not in_container(), placement["placement_reason"] + " Mount the host hostname file read-only.")
         physical = host
-    require(host != "dl380g10" and physical in SPARK_PLACEMENT["allowed_hosts"],
-            SPARK_PLACEMENT["placement_reason"])
+    require(host != "dl380g10" and physical in placement["allowed_hosts"], placement["placement_reason"])
 
 
 def campaign_json(raw):
@@ -576,13 +585,21 @@ def measured_environment(plan, spec, lane, *, capture_only=False, launcher=True,
     import os
     from importlib.metadata import version
 
+    images = wire_producer_images(plan.get("environment"), spec.get("environment"))
     if plan.get("environment") is None:
         return
     pins = spec["environment"]
     for key in (("capture",) if capture_only else plan["environment"]):
+        if key == "producers":
+            continue
         require(re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", pins[key]["image"] or "")
                 and lane_bound(plan, pins, key, upgrade=upgrade, contract=contract), f"unbound {key} environment")
-    active = pins[lane]
+    if lane == "producer":
+        platform = spec.get("producer_platform")
+        require(platform in images, "missing campaign producer image for this platform")
+        active = {"image": images[platform]}
+    else:
+        active = pins[lane]
     require(spec["image"] == active["image"]
             and (not launcher or spec["image"].endswith("@" + os.environ.get("PACT_IMAGE_DIGEST", ""))),
             "launcher image differs from campaign")
@@ -711,6 +728,7 @@ def at_plan_serving_image(plan, environment):
 
 def require_plan_serving_image(plan, image, *, contract=None):
     """The qualified cells of a serving image that is the plan's, or the plan's runtime with other Tessera code."""
+    require_wire_serving_image(plan.get("environment"), image)
     return qualified_image(plan, image, contract=contract, pinned=plan_serving_image(plan))
 
 
