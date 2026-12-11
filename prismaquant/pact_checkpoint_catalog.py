@@ -101,7 +101,8 @@ def verify_revision_trees(output, *, spec=None):
 
     plan = output / UPLOAD_PLAN
     require(not plan.is_symlink() and plan.is_file(), "upload-plan.json must be a regular file")
-    revisions = _checked_json(plan.read_bytes(), None, "upload")["revisions"]
+    receipt = _checked_json(plan.read_bytes(), None, "upload")
+    revisions = receipt["revisions"]
     require({"main", "catalog"} <= revisions.keys(), "upload plan requires main and catalog revisions")
     for name, files in revisions.items():
         required = {INDEX, SENSITIVITY, SERVING} if name == "catalog" else set(LOADER_FILES)
@@ -149,7 +150,7 @@ def verify_revision_trees(output, *, spec=None):
                 f"file identity differs for {path}",
             )
         require(digests[inode] == expected_sha, f"file identity differs for {path}")
-    _verify_catalog_revisions(output, revisions, spec)
+    _verify_catalog_revisions(output, revisions, spec, receipt.get("reuse"))
     return revisions
 
 
@@ -360,7 +361,9 @@ class CheckpointCatalog:
             resident = CHECK.integer(tier["resident_bytes"], where=f"{name} resident bytes", minimum=floor) - extra
             edition = tier["edition"]
             row = bisect_right(self.resident[edition], resident) - 1
-            require(row >= 0 and self.table["frontiers"][edition][row][:2] == [resident, tier["loss_ticks"]]
+            point = (self.table["release_rows"][edition][tier["release"]][1:] if "release" in tier
+                     else self.table["frontiers"][edition][row])
+            require(row >= 0 and point[:2] == [resident, tier["loss_ticks"]]
                     and tier["resident_bytes"] <= tier["budget_bytes"],
                     f"{name} resident bytes differ from its frontier point")
 
@@ -389,7 +392,7 @@ class CheckpointCatalog:
         require(all(record["shards"] for record in heads), "requested optional head is absent")
         return heads
 
-    def select(self, budget_bytes, edition, *, vision=False, mtp=False, kv_reserve_bytes=0):
+    def select(self, budget_bytes, edition, *, vision=False, mtp=False, kv_reserve_bytes=0, release=None):
         """Return the published frontier point with the lowest loss that fits the budget, including the selected heads.
 
         A complete frontier gives the exact optimum for each budget. A catalog from sampled cases gives the exact
@@ -403,7 +406,11 @@ class CheckpointCatalog:
         cap = budget_bytes - kv_reserve_bytes
         row = bisect_right(self.resident[edition], cap - extra) - 1
         require(row >= 0, f"{edition} requires at least {self.resident[edition][0] + extra} resident bytes")
-        resident, loss, indices = self.table["frontiers"][edition][row]
+        if release is None:
+            resident, loss, indices = self.table["frontiers"][edition][row]
+        else:
+            bound, resident, loss, indices = self.table["release_rows"][edition][release]
+            require(resident + extra <= min(bound, cap), "named release exceeds its resident cap")
         from .catalog_rs import rs_decode_choices
 
         decoded_choices = rs_decode_choices(indices, len(self.menus), self.choice_width)
@@ -458,7 +465,7 @@ class CheckpointCatalog:
     def tier_diff(self, before, after):
         def selected(name):
             row = self.index["tiers"][self.index["flagship"] if name == "main" else name]
-            return set(self.select(row["resident_bytes"], row["edition"], vision=row["vision"], mtp=row["mtp"]).shards)
+            return set(self.select(row["resident_bytes"], row["edition"], vision=row["vision"], mtp=row["mtp"], release=row.get("release")).shards)
 
         left, right = selected(before), selected(after)
         added, removed = sorted(right - left), sorted(left - right)
@@ -512,7 +519,8 @@ class CheckpointCatalog:
         return dict(zip(LOADER_FILES, documents, strict=True))
 
 
-def _verify_catalog_revisions(output, revisions, spec):
+def _verify_catalog_revisions(output, revisions, spec, reuse):
+    from .pact_checkpoint_reuse import revision_reuse
     from .companion_ple import FILENAME as COMPANION_PLE, verify_published as verify_companion_ple
     from .pact_checkpoint_files import validate_loader_assets, verify_catalog_shards
 
@@ -555,15 +563,16 @@ def _verify_catalog_revisions(output, revisions, spec):
         for shard in shards:
             by_shard[shard].add(i)
     for edition, budgets in catalog.resident.items():
-        for budget in budgets:
-            choice = catalog.select(budget, edition)
+        named = catalog.table.get("release_rows", {}).get(edition, {})
+        for budget, release in [*((b, None) for b in budgets), *((r[1], n) for n, r in named.items())]:
+            choice = catalog.select(budget, edition, release=release)
             selected = set().union(*(by_shard[shard] for shard in choice.shards if shard in by_shard))
             require(budget == fixed + sum(backings[i][1] for i in selected),
                     f"{edition} frontier resident bytes differ from the replayed census")
     validate_loader_assets(root, assets, recipe["config"])
     loader_digests = {}
     for name, tier in (published | {"main": tiers[flagship]}).items():
-        choice = catalog.select(tier["resident_bytes"], tier["edition"], vision=tier["vision"], mtp=tier["mtp"])
+        choice = catalog.select(tier["resident_bytes"], tier["edition"], vision=tier["vision"], mtp=tier["mtp"], release=tier.get("release"))
         require(not choice.required_engine_args, f"revision {name} requires engine arguments")
         actual = revisions[name]
         expected = catalog.selected_files(choice)
@@ -578,6 +587,9 @@ def _verify_catalog_revisions(output, revisions, spec):
                                         for file, doc in catalog._checkpoint_documents(choice, recipe).items()}
         for file, digest in loader_digests[identity].items():
             require(actual[file]["sha256"] == digest, f"loader document {file} differs in revision {name}")
+    if reuse is not None or "release_rows" in catalog.table:
+        require(revision_reuse(revisions, recipe["shards"], catalog.index.get("release_ladders", {})) == reuse,
+                "packaged file or raw wire reuse differs from the upload receipt")
 
 
 def _budget_label(size):
@@ -631,7 +643,7 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if "-h" in argv or "--help" in argv:
         print("""Usage: REPOSITORY select --budget GB (--edition a16|fp8|blackwell | --platform TARGET)
-       [--vision | --no-vision] [--mtp | --no-mtp] [--kv-reserve GB]
+       [--release NAME] [--vision | --no-vision] [--mtp | --no-mtp] [--kv-reserve GB]
        [--output CHECKPOINT] [--acknowledge-engine-args]
        REPOSITORY diff BEFORE AFTER
        REPOSITORY verify [--spec SPEC]
@@ -643,7 +655,7 @@ Between two caps, the loss is not above the optimum of the lower cap.""")
         require(len(argv) >= 2, "expected REPOSITORY and select, diff, or verify")
         repository, command, *args = argv
         root = join(repository, "catalog")
-        value_flags = ("budget", "vram-budget", "edition", "platform", "kv-reserve", "output")
+        value_flags = ("budget", "vram-budget", "edition", "platform", "release", "kv-reserve", "output")
         select_options = (*[name + "=" for name in value_flags],
                           "vision", "no-vision", "mtp", "no-mtp", "acknowledge-engine-args")
         options, operands = gnu_getopt(args, "", select_options if command == "select" else
@@ -679,7 +691,7 @@ Between two caps, the loss is not above the optimum of the lower cap.""")
             result = catalog.tier_diff(*operands)
         else:
             choice = catalog.select(gb_bytes(flags["budget"]), tier, vision=flags.get("vision", False),
-                                    mtp=flags.get("mtp", False), kv_reserve_bytes=gb_bytes(flags.get("kv-reserve", "0")))
+                                    mtp=flags.get("mtp", False), release=flags.get("release"), kv_reserve_bytes=gb_bytes(flags.get("kv-reserve", "0")))
             result = catalog.describe(choice)
             result["shards"] = {name: catalog.shards[name] for name in choice.shards}
             if "output" in flags:

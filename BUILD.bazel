@@ -5237,6 +5237,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_report",
         ":prismaquant/pact_campaign_roles",
         ":prismaquant/pact_checkpoint_files",
+        ":prismaquant/pact_checkpoint_reuse",
     ],
 )
 
@@ -6635,6 +6636,17 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_release_master",
+    srcs = [
+        "prismaquant/pact_release_master.py",
+    ],
+    deps = [
+        "@pq_pip//numpy",
+        "@pq_pip//scipy",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/pact_hull",
     srcs = [
         "prismaquant/pact_hull.py",
@@ -7063,6 +7075,7 @@ pq_py_library(
         ":prismaquant/pact_continuous_surface",
         ":prismaquant/pact_expert_classes",
         ":prismaquant/pact_frontier_acquisition",
+        ":prismaquant/pact_release_schedule",
         ":prismaquant/pact_stage2_affine",
         ":prismaquant/pact_v2_binder",
         ":prismaquant/pact_v2_mixed_domain",
@@ -7626,6 +7639,13 @@ pq_py_library(
         ":archive/gridbook_lane_2026-09-02/prismaquant/validate_dspark_target_draft",
         ":prismaquant/__init__",
         "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/pact_release_sharing",
+    srcs = [
+        "prismaquant/pact_release_sharing.py",
     ],
 )
 
@@ -8391,6 +8411,7 @@ pq_py_library(
         ":prismaquant/pact_continuous_campaign",
         ":prismaquant/pact_continuous_surface",
         ":prismaquant/pact_platform_tiers",
+        ":prismaquant/pact_release_schedule",
         ":prismaquant/pact_stage2_affine",
         ":prismaquant/pact_v2_block",
         ":prismaquant/pact_v2_mixed_domain",
@@ -16036,6 +16057,22 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_release_schedule",
+    srcs = [
+        "prismaquant/pact_release_schedule.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/commingling_receipt",
+        ":prismaquant/digests",
+        ":prismaquant/pact_campaign_roles",
+        ":prismaquant/pact_release_master",
+        ":prismaquant/pact_release_sharing",
+        ":prismaquant/pact_wire_catalog",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/pact_platform_tiers",
     srcs = [
         "prismaquant/pact_platform_tiers.py",
@@ -17712,6 +17749,13 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_checkpoint_reuse",
+    srcs = [
+        "prismaquant/pact_checkpoint_reuse.py",
+    ],
+)
+
+pq_py_library(
     name = "tools/capture_glm_routed_layers",
     srcs = [
         "tools/capture_glm_routed_layers.py",
@@ -18339,6 +18383,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_receipt",
         ":prismaquant/pact_campaign_roles",
         ":prismaquant/pact_platform_tiers",
+        ":prismaquant/pact_release_schedule",
         ":prismaquant/pact_v2_binder",
         ":prismaquant/pact_v2_cli",
         ":prismaquant/pact_v2_promotion",
@@ -19666,6 +19711,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_roles",
         ":prismaquant/pact_checkpoint_catalog",
         ":prismaquant/pact_checkpoint_files",
+        ":prismaquant/pact_checkpoint_reuse",
         "@pq_pip//tessera_quant",
     ],
 )

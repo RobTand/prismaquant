@@ -5497,6 +5497,21 @@ pq_py_library(
 )
 
 pq_py_test(
+    name = "test_pact_release_sharing",
+    path = "tests/test_pact_release_sharing.py",
+    library = ":test_pact_release_sharing_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_produced_output_spool_real_pb",
     path = "tests/test_produced_output_spool_real_pb.py",
     library = ":test_produced_output_spool_real_pb_lib",
@@ -6724,6 +6739,23 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_pact_release_sharing_lib",
+    srcs = [
+        "test_pact_release_sharing.py",
+    ],
+    data = [
+        "fixtures/pact_v86_blackwell_block_prices.json.gz",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/pact_campaign_roles",
+        "//:prismaquant/pact_release_master",
+        "//:prismaquant/pact_release_sharing",
+        "@pq_pip//pytest",
+    ],
 )
 
 pq_py_library(
@@ -21997,6 +22029,7 @@ pq_py_library(
         "//:prismaquant/pact_cpu_placement",
         "//:prismaquant/pact_expert_classes",
         "//:prismaquant/pact_frontier_acquisition",
+        "//:prismaquant/pact_release_schedule",
         "//:prismaquant/pact_stage2_affine",
         "//:prismaquant/pact_wire_catalog",
         "//:prismaquant/tessera_allocator",
@@ -41015,6 +41048,8 @@ pq_py_library(
         "//:prismaquant/pact_campaign_report",
         "//:prismaquant/pact_campaign_roles",
         "//:prismaquant/pact_checkpoint_catalog",
+        "//:prismaquant/pact_checkpoint_reuse",
+        "//:prismaquant/pact_continuous_campaign",
         "//:prismaquant/pact_platform_tiers",
         "//:prismaquant/pact_v2_binder",
         "//:prismaquant/serving_profile_data",

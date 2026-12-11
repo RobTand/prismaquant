@@ -561,6 +561,16 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             report.update(plan_inputs_sha256=plan_ref["sha256"], topology_sha256=inputs["topology_sha256"],
                           serving_image=image, contract_sha256=receipt.scope.contract_sha256)
         accounting["continuous_proposals"] = write(output, "continuous_proposals.json", codec.encoded(report))
+    sharing = spec.get("release_sharing", (continuous or {}).get("release_sharing"))
+    if sharing is not None:
+        from .pact_release_schedule import share_releases
+        for row in receipt.resident_inventory:
+            owners = {owner.module for owner in row.owners}
+            require(len(owners) == 1 or owners.isdisjoint(members),
+                    "release sharing requires a single block owner for each variable resident backing")
+        selected = priced.schedule if allowed is None else subset_priced_schedule(priced.schedule, allowed, fixed_formats=pinned.values())
+        report = share_releases(sharing, selected, catalog, accounting["fixed_source_bytes_total"], members=members)
+        accounting["release_sharing"] = write(output, "release_sharing.json", codec.encoded(report))
     schedule = write(output, "schedule.json", raw_schedule)
     write(output, "prices.json", codec.encoded(dict(schedule=schedule, scope_digest=receipt.scope_digest,
         inputs=spec, input_directory=str(base), fixed_frames=fixed_frames, shared_bf16_bytes=shared, quantizable_params=sum(prod(s) for s in geometry.values()), uniform_endpoints=endpoints,

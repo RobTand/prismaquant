@@ -1,0 +1,100 @@
+"""Build the release master from Stage 3's measured TP prices and physical catalog."""
+from fractions import Fraction
+
+from .commingling_receipt import expert_role_indices
+from .digests import DIRECT_ASCII_STRICT as codec
+from .pact_campaign_roles import block_format_key, format_lane
+from .pact_release_master import ReleaseMaster
+from .pact_release_sharing import ReleaseBlock, ReleaseOption
+from .pact_wire_catalog import catalog_roles
+
+
+def measured_class_count(units, formats):
+    """Count captured gate/up and down profiles in the producer's original router order."""
+    profiles = []
+    for gate, up, down in expert_role_indices(units):
+        if formats[gate] != formats[up]:
+            raise ValueError("gate and up need the same measured class rate")
+        profiles.append((formats[gate], formats[down]))
+    return len(set(profiles))
+
+
+def release_problem(policy, schedule, catalog, fixed_source_bytes, *, members):
+    basis = policy.get("payload", "frame")
+    if basis not in ("frame", "role_payload", "packaged_layout"):
+        raise ValueError("unknown release payload basis")
+    budgets = policy["budgets"]
+    caps = [b["resident_by_rank"] if "resident_by_rank" in b else [b["resident_bytes"]]*len(schedule["fixed_resident"])
+            for b in budgets]
+    rank_order = policy.get("wire_order", {})
+    blocks, payload = {}, {}
+    max_classes = policy.get("max_classes", 4)
+    if type(max_classes) is not int or not 1 <= max_classes <= 4:
+        raise ValueError("max_classes must be in [1, 4]")
+    for rows in schedule["blocks"]:
+        name = rows[0]["operators"][0]["module"]
+        units = tuple(members[name])
+        options, sizes = [], {}
+        for row in rows:
+            formats = [row["assignment"][unit] for unit in units]
+            label = block_format_key(row["assignment"])
+            if row["assignment"].keys() != set(units):
+                raise ValueError("release option has incomplete role coverage")
+            if len(set(formats)) > 1 and any(".experts." in u for u in units):
+                if measured_class_count(units, formats) > max_classes:
+                    continue
+            rates = tuple((family, q) for family, _, q in map(format_lane, formats))
+            roles = [(r["blob_sha256"], r["blob_bytes"]) for unit, fmt in zip(units, formats)
+                     for r in catalog_roles(catalog, fmt, unit)]
+            if basis == "role_payload":
+                keys = tuple(dict.fromkeys(k for k, _ in roles))
+                objects = roles
+            else:
+                # Frame equality requires the same block, ordered role content, rates and measured length.
+                identity = [name, rates, roles, row["wire_bytes"]]
+                if basis == "packaged_layout":
+                    identity.append(label)
+                key = codec.sha256(identity)
+                keys, objects = (key,), [(key, row["wire_bytes"])]
+            for key, n in objects:
+                if sizes.setdefault(key, n) != n:
+                    raise ValueError("one payload digest has different lengths")
+            options.append(ReleaseOption(label, rates, keys, tuple(row["resident_bytes"]), Fraction(row["loss"])))
+        menus = tuple(tuple(r for r in options if r.fmt in b.get("formats", {}).get(name, (r.fmt,))) for b in budgets)
+        active = {key for menu in menus for row in menu for key in row.keys}
+        for k in active:
+            if payload.setdefault(k, sizes[k]) != sizes[k]:
+                raise ValueError("one shared file has different block prices")
+        order = None
+        if name in rank_order:
+            by_format = {r.fmt: r.keys for menu in menus for r in menu}
+            order = tuple(dict.fromkeys(k for fmt in rank_order[name] for k in by_format[fmt]))
+        blocks[name] = ReleaseBlock(menus, policy.get("order", "total"), policy.get("support_cap"), order)
+    if any(set(b.get("formats", {})) - blocks.keys() for b in budgets) or set(rank_order) - blocks.keys():
+        raise ValueError("unknown block in release policy")
+    return ReleaseMaster(blocks, payload, caps, [schedule["fixed_resident"]]*len(caps),
+                         fixed_payload=fixed_source_bytes + schedule["fixed_wire"], encoded=payload)
+
+
+def share_releases(policy, schedule, catalog, fixed_source_bytes, *, members):
+    master = release_problem(policy, schedule, catalog, fixed_source_bytes, members=members)
+    report = master.solve(**{k: policy[k] for k in ("gamma", "alpha", "incumbent", "indifference", "setup_tolerance") if k in policy})
+    return report | dict(scope_digest=schedule["scope_digest"], schedule_sha256=codec.sha256(schedule),
+                         policy=policy, payload_basis=policy.get("payload", "frame"))
+
+
+def verified_release_rows(policy, report, schedule, catalog, fixed_source_bytes, members):
+    """Reprice selected rows against the pinned schedule. Refuse stale or edited quality references."""
+    if (report["scope_digest"] != schedule["scope_digest"] or report["schedule_sha256"] != codec.sha256(schedule)
+            or report["policy"] != policy or report["currency"] != "pact_v2_b2"):
+        raise ValueError("release receipt differs from the priced schedule or policy")
+    master = release_problem(policy, schedule, catalog, fixed_source_bytes, members=members)
+    refs, _ = master.independent()
+    losses = master._totals(refs, independent=True)[1]
+    paths = {n: [r["formats"][n] for r in report["releases"]] for n in members}
+    checked = master.replay(paths, losses, alpha=policy.get("alpha", .005) if policy.get("gamma") is None else None)
+    if any(report[k] != v for k, v in checked.items()):
+        raise ValueError("published release differs from numerical hard-cap replay")
+    return [(budget.get("name", f"release-{i}"), row["cap_by_rank"][0], row["resident_by_rank"][0],
+             row["b2_exact"], tuple(row["formats"][n] for n in sorted(members)))
+            for i, (row, budget) in enumerate(zip(checked["releases"], policy["budgets"], strict=True))]

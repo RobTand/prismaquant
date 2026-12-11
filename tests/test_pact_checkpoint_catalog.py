@@ -2819,3 +2819,71 @@ def test_a_companion_ple_package_passes_the_real_verifier_and_rejects_a_changed_
     (root / UPLOAD_PLAN).write_bytes(codec.encoded(plan))  # even a re-pinned plan cannot carry a manifest the catalog does not state
     with pytest.raises(ValueError, match="differs from the catalog"):
         verify_revision_trees(root)
+
+
+def test_release_package_replays_named_assignments_and_hashes(tmp_path, monkeypatch, capsys):
+    from prismaquant.pact_continuous_campaign import share_releases
+
+    spec = _make_campaign(tmp_path, monkeypatch, tied=True, pure_text=True)
+    refs = spec["variants"]["blackwell"]
+    priced, schedule, _, _ = catalog_frontier(tmp_path, refs)
+    # Only the low and high evaluations can serve the declared release ladder.
+    policy = dict(budgets=[dict(name=n, resident_bytes=cap, formats={BODY: [fmt]}) for n, cap, fmt in
+                           (("small", 18*10**9, FORMATS[0]), ("again", 18*10**9, FORMATS[0]),
+                            ("large", 20*10**9, FORMATS[2]))])
+    catalog = _json(tmp_path / "wires.json")["catalog"]
+    fixed = sum(_json(tmp_path / "plan.json")["fixed_source_bytes"].values())
+    report = share_releases(policy, schedule, catalog, fixed, members=priced["members"])
+    refs.update(release_policy=policy, release_sharing=write(tmp_path, "shared.json", codec.encoded(report)))
+    spec["flagship"] = "blackwell-large"
+    root = _package(tmp_path, spec)
+    verified = verify_revision_trees(root, spec=tmp_path / "hf.json")
+    receipt = _json(root / UPLOAD_PLAN)
+    ladder = receipt["reuse"]["release_ladders"]["blackwell"]
+    small, again, large = ladder["revisions"]
+    assert (small, again, large) == ("blackwell-small", "blackwell-again", "blackwell-large")
+    assert verified[again] == verified[small]
+    shards = [{file_sha256hex(p): p.stat().st_size for p in (root / n).glob("*.safetensors")} for n in (small, large)]
+    changed, = shards[1].keys() - shards[0]
+    assert ladder["adjacent_new_file_bytes"] == [0, shards[1][changed]]
+    assert ladder["unique_packaged_bytes"] == sum((shards[0] | shards[1]).values())
+    assert ladder["shared_file_percent"] == 100*len(shards[0])/len(shards[0] | shards[1])
+    assert (ladder["release_role_incidences"], ladder["distinct_wire_digests"]) == (9, 3)
+    for name, fmt in ((small, FORMATS[0]), (large, FORMATS[2])):
+        modules = _json(root / name / MANIFEST)["modules"]
+        assert modules[BODY]["roles"][0]["q256"] == format_lane(fmt)[2]
+    print("package_reuse", codec.encoded(ladder).decode())
+    forged = report | {"repo_bytes": 0}
+    refs["release_sharing"] = write(tmp_path, "edited.json", codec.encoded(forged))
+    with pytest.raises(SystemExit) as refused:
+        _package(tmp_path, spec, "bad-shared")
+    rejection = capsys.readouterr()
+    assert refused.value.code == 2 and "numerical hard-cap replay" in rejection.err
+    print(rejection.out)
+
+
+def test_changed_expert_and_header_charge_whole_file(tmp_path):
+    import hashlib
+    from prismaquant.pact_campaign_package import _stable_shard
+    from prismaquant.pact_checkpoint_reuse import revision_reuse
+
+    files, recipes, before = {}, {}, None
+    for revision, values, suffix in (("one", (b"aa", b"zz"), "weight"), ("two", (b"aa", b"zy"), "weight"),
+                                     ("three", (b"aa", b"zy"), "renamed")):
+        source = tmp_path / revision
+        source.write_bytes(b"".join(values))
+        parts = {f"experts.{i}.{suffix}": (dict(dtype="U8", shape=[2]), (source, 2*i, 2*i+2)) for i in range(2)}
+        name = revision + ".safetensors"
+        _, record = _stable_shard(tmp_path / name, parts)
+        raw = (tmp_path / name).read_bytes()
+        assert record == dict(bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+        assert raw != before
+        before = raw
+        files[revision] = {name: record}
+        roles = [dict(cached_blob_sha256=hashlib.sha256(v).hexdigest()) for v in values]
+        recipes[name] = dict(modules={"routed": dict(roles=roles)})
+    summary = revision_reuse(files, recipes, {"stack": list(files)})["release_ladders"]["stack"]
+    sizes = [next(iter(rev.values()))["bytes"] for rev in files.values()]
+    assert summary["adjacent_new_file_bytes"] == sizes[1:]
+    assert summary["unique_packaged_bytes"] == sum(sizes) and summary["shared_file_percent"] == 0
+    assert summary["distinct_wire_digests"] == 3 and summary["release_role_incidences"] == 6
