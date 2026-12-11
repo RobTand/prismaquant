@@ -771,7 +771,9 @@ def _stage1(spec, base, output, device, lifetime):
                             pass
                         continue
                     reserve_stage1_wave(guard.check, wave, layer_spaces)
-                    renders, menus = {}, defaultdict(list)
+                    renders = {}
+                    menus = {member: [] for i, (_, block, members, _) in enumerate(rosters)
+                             if layer_of[i] == layer and block["module"] not in fixed for member in members}
                     progress(f"layer {layer}: decode {len(wave)} groups of physical wires")
                     for i, aliases in wave:
                         renders.update(decode(i, aliases))

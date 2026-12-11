@@ -897,6 +897,39 @@ def test_cached_qwen4_head_refuses_foreign_image_without_environment(tmp_path, m
             assert sorted(p.name for p in arm.iterdir()) == ["plan.json"]
 
 
+def test_cached_qwen4_head_exports_the_selected_activation_over_one_wire(tmp_path, monkeypatch, put):
+    from safetensors import safe_open
+    from tessera.fused import parse_fused
+    from prismaquant.pact_campaign_offload import export_arm
+
+    formats = (STATIC_NVFP4, STATIC_NVFP4 + "@e2m1_group16_ue4m3_dynamic_t2")
+    spec = cached_head_input(tmp_path, monkeypatch, arch=QWEN4_ARCH, model_type="qwen4_moe",
+                             image=QWEN4_IMAGE, formats=formats)
+    catalog = read_pin(tmp_path, spec["catalog"])["catalog"]
+    physical = Path(catalog[formats[0]]["lm_head"]["rel_path"])
+    assert catalog[formats[1]]["lm_head"]["rel_path"] == str(physical)
+    for fmt, method in zip(formats, ("tessera", "tessera_activation_v1"), strict=True):
+        arm = tmp_path / fmt
+        inputs = spec | {"assignment": put("pick-" + fmt, {"lm_head": fmt})}
+        export_plan(inputs, tmp_path, arm)
+        export_arm(inputs, tmp_path, arm)
+        checkpoint = arm / "checkpoint"
+        config = campaign_json((checkpoint / "config.json").read_bytes())
+        assert config["quantization_config"]["quant_method"] == method
+        manifest = checkpoint / "tessera_serving_manifest.json"
+        assert campaign_json((arm / "export_binding.json").read_bytes())["manifest_sha256"] == file_sha256hex(manifest)
+        index = campaign_json((checkpoint / "model.safetensors.index.json").read_bytes())["weight_map"]
+        key, = (k for k in index if k.endswith(".wire_bytes"))
+        with safe_open(checkpoint / index[key], framework="pt") as shard:
+            member, = parse_fused(shard.get_tensor(key).numpy().tobytes())
+            assert member.blob == physical.read_bytes()
+        scales = [k for k in index if k.endswith(".trellis_input_global_scale")]
+        assert len(scales) == int(fmt == STATIC_NVFP4)
+        if scales:
+            with safe_open(checkpoint / index[scales[0]], framework="pt") as shard:
+                assert shard.get_tensor(scales[0]).item() == 2.5
+
+
 def test_cached_legacy_glm_head_binds_the_image(tmp_path, monkeypatch, put):
     from safetensors import safe_open
     from tessera.fused import parse_fused

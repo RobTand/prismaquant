@@ -8985,6 +8985,7 @@ pq_py_library(
         "//:tools/__init__",
         "//:tools/pact_runtime_live",
         "@pq_pip//pytest",
+        "@pq_pip//tessera_quant",
         "@pq_pip//torch",
     ],
 )

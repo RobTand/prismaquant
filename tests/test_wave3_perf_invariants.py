@@ -172,3 +172,19 @@ def test_atomic_wire_publish_and_stage_recover_and_reuse(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="size or digest"):
         offload._stage_unit((source, missing, size, digest))
     assert not missing.exists() and target.read_bytes() == blob
+
+def test_export_gives_tessera_a_unique_name_per_unit_for_identical_bytes(tmp_path):
+    from prismaquant.digests import bytes_sha256hex
+    from tessera.cached_unit import CACHE_SCHEMA, CachedUnitBundle
+
+    blob = b"same bytes for two producer units"
+    digest = bytes_sha256hex(blob)
+    wire = tmp_path / "wire"
+    wire.write_bytes(blob)
+    rows = {u: dict(identity=dict(unit=u), rel_path=str(wire), blob_bytes=len(blob),
+                    blob_sha256=digest, source_wire_sha256=digest) for u in ("a", "b")}
+    root = tmp_path / "cache"
+    units, paths = offload._stage_cached_units(root, [(None, {"fmt": rows}, dict.fromkeys(rows, "fmt"))])
+    cache = CachedUnitBundle(dict(schema=CACHE_SCHEMA, source={}, units=units), root, set(rows), {})
+    assert len(paths) == 2 and paths[0] != paths[1] and paths[0].samefile(paths[1])
+    assert [cache.read(u) for u in rows] == [(blob, units[u]) for u in rows]

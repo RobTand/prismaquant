@@ -327,7 +327,7 @@ def _stage_unit(pair):
 def _stage_cached_units(directory, catalogs):
     from .pact_campaign_io import catalog_roles
 
-    units, staged = {}, {}
+    units, staged, bindings = {}, {}, []
     for root, catalog, assignments in catalogs:
         for name, fmt in assignments.items():
             for row in catalog_roles(catalog, fmt, name):
@@ -338,13 +338,20 @@ def _stage_cached_units(directory, catalogs):
                     require(path.is_relative_to(root), f"MTP wire path escapes shard root: {path}")
                 digest, size = row["blob_sha256"], row["blob_bytes"]
                 target = directory / (digest + ".tessera")
-                entry = staged.setdefault(target, (path, target, size, digest))
-                require(entry[2] == size, f"{name}: conflicting physical wire size")
+                if target in staged:
+                    require(staged[target][2] == size, f"{name}: conflicting physical wire size")
+                    # Tessera requires a distinct filename for every manifest unit.
+                    binding = directory / f"{digest}-{len(units)}.tessera"
+                    bindings.append((target, binding, size, digest))
+                    target = binding
+                else:
+                    staged[target] = (path, target, size, digest)
                 identity = row["identity"]
                 require(identity["unit"] not in units, "repeated producer unit")
                 units[identity["unit"]] = dict(file=target.name, blob_sha256=digest, blob_bytes=size, identity=identity)
     each_on_io_pool(_stage_unit, staged.values())
-    return units, staged
+    each_on_io_pool(_stage_unit, bindings)
+    return units, [*staged, *(target for _, target, _, _ in bindings)]
 
 
 def each_on_io_pool(fn, items):
