@@ -7805,6 +7805,9 @@ def test_sparse_stage1_prefix_and_incremental_join(tmp_path, stage1_bundle, monk
     refs = campaign_json((dest / "sensitivity.json").read_bytes())
     rows = [read_pin(dest, pin)["per_unit"][unit] for pin in refs]
     assert rows == [{other: exact[unit][other]}, {f: exact[unit][f]}]
+    mixed = prior | {"sensitivity": file_pin(dest / "sensitivity.json")}
+    with pytest.raises(ValueError, match="prior join indexes differ"):
+        join_stage1(run.spec | dict(previous=mixed, unit_formats={unit: [f]}, shards=[retry]), tmp_path, tmp_path / "mixed")
     with pytest.raises(ValueError, match="invalid sparse formats"):
         measure("illegal", ["invalid"])
     bad = read_pin(tmp_path, retry)

@@ -8,7 +8,7 @@ from .commingling_receipt import load_commingling_penalties
 from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
 from .pact_campaign_io import (
     Wave2CRecords, catalog_roles, cell_attests_launch, pin, pinned_bytes, read_pin, recorded_wave2c, recorded_wave2c_runtime,
-    require, require_campaign_runtime, require_plan_serving_image, role_digest, source_model_accounting, write,
+    require, require_campaign_runtime, require_plan_serving_image, role_digest, sensitivity_shards_digest, source_model_accounting, write,
 )
 from .pact_campaign_mixed import campaign_mixed_specs, check_anchor_roles, wire_cells, modeled_frame, modeled_roles_digest, frame_key, require_producer_catalog
 from .pact_platform_tiers import allowed_formats_for_tier
@@ -538,7 +538,10 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                 coverage[key] = {q for q in coverage[key] if op.candidate(q) in spec["allowed_formats"]}
         if "adaptive" in continuous:
             draw = catalog_doc.get("stage1_draw_sha256")
-            if draw is None:
+            if draw is not None:
+                require(catalog_doc["sensitivity_shards_sha256"] == sensitivity_shards_digest(spec["sensitivity"]),
+                        "adaptive prices differ from joined sensitivity shards")
+            else:
                 first = read_pin(base, spec["sensitivity"][0])
                 draw = codec.sha256([first[k] for k in ("fit_ids_sha256", "k_probes", "seed_base", "weights_sha256",
                                                         "routing_traces_sha256", "components", "probe_distribution",

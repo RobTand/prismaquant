@@ -14,6 +14,7 @@ from .rust_engines import fleet_root
 from .pact_campaign_plan import candidate_format, output_head_tensor, producer_blocks
 from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, X86_PLACEMENT, catalog_roles, lane_bound, placement_feasible, placement_layout, require_plan_serving_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, recorded_trace_digests, trace_digests, trace_pins, write
+from .pact_campaign_io import sensitivity_shards_digest
 
 
 def execution_order(spec, base, roster):
@@ -627,9 +628,10 @@ def join_stage1(spec, base, output):
     draw = prior.get("stage1_draw_sha256")
     if previous:
         root = pin(base, previous["sensitivity"]).path.parent
-        if draw:
-            require(prior.get("sensitivity_sha256") == previous["sensitivity"]["sha256"], "prior join indexes differ")
-        for ref in read_pin(base, previous["sensitivity"]):
+        refs = read_pin(base, previous["sensitivity"])
+        if "stage1_draw_sha256" in prior:
+            require(prior["sensitivity_shards_sha256"] == sensitivity_shards_digest(refs), "prior join indexes differ")
+        for ref in refs:
             path = pin(root, ref).path.resolve()
             if "stage1_draw_sha256" not in prior:
                 # Old joined indexes point directly to the original Stage 1 shard.
@@ -706,7 +708,9 @@ def join_stage1(spec, base, output):
             ref = write(output, f"refinement/{codec.sha256(keep)}-{ref['sha256']}.json", raw)
             ref = dict(ref, path=str((output / ref["path"]).resolve()))
         sensitivity.append(ref)
-    write(output, "catalog.json", codec.encoded(dict(catalog=catalog, stage1_draw_sha256=draw, sensitivity_sha256=codec.sha256(sensitivity), source_files=inputs["source_files"], hessian_reference=inputs["hessian_reference"], plan_inputs=inputs["plan_inputs"], input_scales=inputs.get("input_scales"),
+    write(output, "catalog.json", codec.encoded(dict(catalog=catalog, stage1_draw_sha256=draw,
+        sensitivity_shards_sha256=sensitivity_shards_digest(sensitivity), source_files=inputs["source_files"],
+        hessian_reference=inputs["hessian_reference"], plan_inputs=inputs["plan_inputs"], input_scales=inputs.get("input_scales"),
         **binding, **({"hout_diags": inputs["hout_diags"]} if "hout_diags" in inputs else {}))))
     write(output, "sensitivity.json", codec.encoded(sensitivity))
     if "proposal" in spec:

@@ -424,6 +424,11 @@ def campaign_label(value):
     return value
 
 
+def sensitivity_shards_digest(refs):
+    """Identify the joined Stage 1 shard contents across bundle layouts."""
+    return codec.sha256(sorted(ref["sha256"] for ref in refs))
+
+
 def shard_suffix(shard):
     return f"{campaign_label(shard['block'])}-{shard['start']}-{shard['end']}"
 
