@@ -19,7 +19,7 @@ def measured_class_count(units, formats):
     return len(set(profiles))
 
 
-def release_problem(policy, schedule, catalog, fixed_source_bytes, *, members):
+def _release_problem(policy, schedule, catalog, fixed_source_bytes, *, members):
     basis = policy.get("payload", "frame")
     if basis not in ("frame", "role_payload", "packaged_layout"):
         raise ValueError("unknown release payload basis")
@@ -27,7 +27,7 @@ def release_problem(policy, schedule, catalog, fixed_source_bytes, *, members):
     caps = [b["resident_by_rank"] if "resident_by_rank" in b else [b["resident_bytes"]]*len(schedule["fixed_resident"])
             for b in budgets]
     rank_order = policy.get("wire_order", {})
-    blocks, payload = {}, {}
+    blocks, payload, inventory = {}, {}, {}
     max_classes = policy.get("max_classes", 4)
     if type(max_classes) is not int or not 1 <= max_classes <= 4:
         raise ValueError("max_classes must be in [1, 4]")
@@ -46,15 +46,14 @@ def release_problem(policy, schedule, catalog, fixed_source_bytes, *, members):
             rates = tuple((family, q) for family, _, q in map(format_lane, formats))
             roles = [(r["blob_sha256"], r["blob_bytes"]) for unit, fmt in zip(units, formats)
                      for r in catalog_roles(catalog, fmt, unit)]
+            # Equal frames share ordered role content, geometry from the same block, rates and length.
+            frame = codec.sha256([name, rates, roles, row["wire_bytes"]])
+            inventory[name, label] = frame, row["wire_bytes"], roles
             if basis == "role_payload":
                 keys = tuple(dict.fromkeys(k for k, _ in roles))
                 objects = roles
             else:
-                # Frame equality requires the same block, ordered role content, rates and measured length.
-                identity = [name, rates, roles, row["wire_bytes"]]
-                if basis == "packaged_layout":
-                    identity.append(label)
-                key = codec.sha256(identity)
+                key = codec.sha256([frame, label]) if basis == "packaged_layout" else frame
                 keys, objects = (key,), [(key, row["wire_bytes"])]
             for key, n in objects:
                 if sizes.setdefault(key, n) != n:
@@ -73,12 +72,42 @@ def release_problem(policy, schedule, catalog, fixed_source_bytes, *, members):
     if any(set(b.get("formats", {})) - blocks.keys() for b in budgets) or set(rank_order) - blocks.keys():
         raise ValueError("unknown block in release policy")
     return ReleaseMaster(blocks, payload, caps, [schedule["fixed_resident"]]*len(caps),
-                         fixed_payload=fixed_source_bytes + schedule["fixed_wire"], encoded=payload)
+                         fixed_payload=fixed_source_bytes + schedule["fixed_wire"], encoded=payload), inventory
+
+
+def _payload_replay(releases, inventory, fixed):
+    frames, wires = [], []
+    for release in releases:
+        selected_frames, selected_wires = {}, {}
+        for pair in release["formats"].items():
+            frame, size, roles = inventory[pair]
+            selected_frames[frame] = size
+            for digest, length in roles:
+                if selected_wires.setdefault(digest, length) != length:
+                    raise ValueError("one physical wire digest has different lengths")
+        frames.append(selected_frames)
+        wires.append(selected_wires)
+
+    def totals(revisions):
+        union = {}
+        for group in revisions:
+            for key, n in group.items():
+                if union.setdefault(key, n) != n:
+                    raise ValueError("one physical object changed size across releases")
+        return sum(union.values()), [sum(after[k] for k in after.keys() - before)
+                                     for before, after in zip(revisions, revisions[1:])]
+
+    frame_bytes, new_frames = totals(frames)
+    wire_bytes, new_wires = totals(wires)
+    return dict(unique_frame_bytes=frame_bytes, frame_repo_bytes=fixed + frame_bytes,
+                adjacent_new_frame_bytes=new_frames, unique_role_wire_bytes=wire_bytes, adjacent_new_wire_bytes=new_wires)
 
 
 def share_releases(policy, schedule, catalog, fixed_source_bytes, *, members):
-    master = release_problem(policy, schedule, catalog, fixed_source_bytes, members=members)
+    master, inventory = _release_problem(policy, schedule, catalog, fixed_source_bytes, members=members)
     report = master.solve(**{k: policy[k] for k in ("gamma", "alpha", "incumbent", "indifference", "setup_tolerance") if k in policy})
+    for result in (report, report["independent"]):
+        result.update(_payload_replay(result["releases"], inventory, master.fixed_payload))
     return report | dict(scope_digest=schedule["scope_digest"], schedule_sha256=codec.sha256(schedule),
                          policy=policy, payload_basis=policy.get("payload", "frame"))
 
@@ -88,11 +117,12 @@ def verified_release_rows(policy, report, schedule, catalog, fixed_source_bytes,
     if (report["scope_digest"] != schedule["scope_digest"] or report["schedule_sha256"] != codec.sha256(schedule)
             or report["policy"] != policy or report["currency"] != "pact_v2_b2"):
         raise ValueError("release receipt differs from the priced schedule or policy")
-    master = release_problem(policy, schedule, catalog, fixed_source_bytes, members=members)
+    master, inventory = _release_problem(policy, schedule, catalog, fixed_source_bytes, members=members)
     refs, _ = master.independent()
     losses = master._totals(refs, independent=True)[1]
     paths = {n: [r["formats"][n] for r in report["releases"]] for n in members}
     checked = master.replay(paths, losses, alpha=policy.get("alpha", .005) if policy.get("gamma") is None else None)
+    checked.update(_payload_replay(checked["releases"], inventory, master.fixed_payload))
     if any(report[k] != v for k, v in checked.items()):
         raise ValueError("published release differs from numerical hard-cap replay")
     return [(budget.get("name", f"release-{i}"), row["cap_by_rank"][0], row["resident_by_rank"][0],

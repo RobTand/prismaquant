@@ -2834,6 +2834,10 @@ def test_release_package_replays_named_assignments_and_hashes(tmp_path, monkeypa
     catalog = _json(tmp_path / "wires.json")["catalog"]
     fixed = sum(_json(tmp_path / "plan.json")["fixed_source_bytes"].values())
     report = share_releases(policy, schedule, catalog, fixed, members=priced["members"])
+    assert report["adjacent_new_wire_bytes"] == [0, 4]
+    assert report["unique_role_wire_bytes"] == 5
+    assert report["adjacent_new_frame_bytes"] == [0, _prices(BODY, FORMATS[2])[0]]
+    assert report["frame_repo_bytes"] == report["repo_bytes"]
     refs.update(release_policy=policy, release_sharing=write(tmp_path, "shared.json", codec.encoded(report)))
     spec["flagship"] = "blackwell-large"
     root = _package(tmp_path, spec)

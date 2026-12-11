@@ -26105,7 +26105,7 @@ The solver checks every role's rate history and admits measured one-class fallba
 
 The restricted LP prices new paths at the resident and quality duals. Global opening variables charge shared objects
 across blocks. The integer master replays unscaled integer bytes and rational measured B2. It tightens missed
-constraints before recovery. The receipt records independent references, adjacent payload deltas, and the full pricing
+constraints before recovery. The receipt records independent references, separate frame and raw role-wire upgrade bytes, and the full pricing
 lower bound. An open gap applies to the complete measured menu. A closed gap certifies the named objective on that menu.
 An optional `incumbent` maps blocks to eval paths. `indifference` limits each release's additional B2 as a fraction
 of its reference. `setup_tolerance` limits the total objective difference in original objective units.
