@@ -13,7 +13,7 @@ from .io_engine import DigestVerifyPool
 from .rust_engines import fleet_root
 from .pact_campaign_plan import candidate_format, output_head_tensor, producer_blocks
 from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, X86_PLACEMENT, lane_bound, placement_feasible, placement_layout, require_plan_serving_image, wire_roles
-from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, write
+from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, recorded_trace_digests, trace_digests, trace_pins, write
 
 
 def execution_order(spec, base, roster):
@@ -225,9 +225,9 @@ def jobs(spec, base, output, published):
     root = Path(spec["work_dir"])
     require(root.is_absolute(), "work_dir must be absolute")
     bundled = stage in ("stage1", "wire-shard") and "layers_per_shard" in spec
-    # Stage 1 plane tiers of the executing hosts: launch inputs, never payload, so no shard digest changes.
+    # Scratch placement belongs to the launch. It does not change the measurement identity.
     tiers = spec.get("scratch_tiers")
-    require(tiers is None or stage == "stage1" and isinstance(tiers, list) and tiers
+    require(tiers is None or stage in ("capture-hessians", "stage1") and isinstance(tiers, list) and tiers
             and all(isinstance(tier, dict) and Path(str(tier.get("path"))).is_absolute() for tier in tiers),
             "invalid scratch_tiers")
     prefix = "wire" if stage == "wire-shard" else "b2"
@@ -392,7 +392,8 @@ def jobs(spec, base, output, published):
         mounts = {}
         def mount(source, target, readonly=True):
             mounts[str(target)] = dict(source=str(source), target=str(target), readonly=readonly)
-        if capture or stage in ("wire-shard", "wire-mtp") or (stage == "stage4" and payload.get("kind") == "teacher"):
+        traces = trace_pins(payload)
+        if capture or stage in ("wire-shard", "wire-mtp") or (serving and (traces or payload.get("kind") == "teacher")):
             source = Path(plan["model"]).resolve(strict=True)
             mount(source, source)
         if (capture or stage in ("stage2", "stage4")) and plan["shared_files"]:
@@ -410,10 +411,10 @@ def jobs(spec, base, output, published):
                 require(Path(filename).name == filename and entry["read_only"] is True, "invalid checkpoint mount")
                 source = (source_dir/entry["source"]).resolve(strict=True)
                 mount(source, target/filename)
-        elif exported and not mounts:
+        elif exported:
             target = Path(payload["checkpoint"] if serving else plan["model"]).resolve(strict=True)
             mount(target, target)
-        if serving and payload.get("kind") != "teacher":
+        if serving and not traces and payload.get("kind") != "teacher":
             config = Path(plan["model"]) / "config.json"
             mount(config.resolve(strict=True), config)
         mount("/etc/hostname", SPARK_HOST_FILE)
@@ -485,6 +486,8 @@ def jobs(spec, base, output, published):
                     "Use fewer layers per shard or move the wires to a safe shared directory.")
         job = write(output, f"{name}.json", codec.encoded(payload))
         row = job_row(name, job, results, image=image, tensor_parallel=ranks)
+        if stage == "stage2":  # This row uses SPARK_PLACEMENT. Each GB10 L3 serves five performance cores.
+            row["cores"] = 5
         row["argv"] = ["python3", "-m", "tools.tessera_campaign_container", "--spec", launch_arg, "--", *row["argv"]]
         rows.append(row)
     if stage in ("capture-routes", "capture-hessians", "capture-mtp-hessians", "wire-mtp"):
@@ -551,14 +554,18 @@ def join_stage1(spec, base, output):
              for b in blocks for unit in b["members"]}
     seen = set()
     draw = None
+    requested = trace_digests(spec)
     with DigestVerifyPool() as verifier:
         for ref in spec["shards"]:
             shard = read_pin(base, ref)
             root = pin(base, ref).path.resolve().parent
             inputs = shard["inputs"]
             require(inputs["topology"]["sha256"] == spec["topology"]["sha256"], "different Stage 1 topology")
+            require(inputs["plan_inputs"]["sha256"] == spec["plan_inputs"]["sha256"], "different Stage 1 plan")
+            binding = trace_digests(inputs)
+            require(not requested or binding == requested, "Stage 1 trace pair differs from join spec")
             identity = [inputs.get(k) for k in ("plan_inputs", "calibration", "fit_ids", "route_capture", "routing_traces",
-                                                "hessian_reference", "input_scales", "source_files", "k_probes", "seed_base", "image", "environment")]
+                                                "fit_trace", "gate_trace", "hout_diags", "moe_hessian_eps", "hessian_reference", "input_scales", "source_files", "k_probes", "seed_base", "image", "environment")]
             require(draw in (None, identity), "shards used different calibration or source")
             draw = identity
             table = read_pin(root, shard["cache"])["catalog"]
@@ -580,9 +587,11 @@ def join_stage1(spec, base, output):
                 cost = read_pin(root, shard["sensitivity"])
                 require(cost["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"] and roster == cost["per_unit"].keys(),
                         "wrong B2 sensitivity plan or roster")
+                require(recorded_trace_digests(cost) == binding, "B2 sensitivity trace pair differs from shard")
                 sensitivity.append(dict(shard["sensitivity"], path=str(pin(root, shard["sensitivity"]).path)))
 
     require(seen == units.keys() and all(all(n in catalog[f] for f in fmts) for n, fmts in units.items()),
             "incomplete Stage 1 measurements")
-    write(output, "catalog.json", codec.encoded(dict(catalog=catalog, source_files=inputs["source_files"], hessian_reference=inputs["hessian_reference"], plan_inputs=inputs["plan_inputs"], input_scales=inputs.get("input_scales"))))
+    write(output, "catalog.json", codec.encoded(dict(catalog=catalog, source_files=inputs["source_files"], hessian_reference=inputs["hessian_reference"], plan_inputs=inputs["plan_inputs"], input_scales=inputs.get("input_scales"),
+        **binding, **({"hout_diags": inputs["hout_diags"]} if "hout_diags" in inputs else {}))))
     write(output, "sensitivity.json", codec.encoded(sensitivity))

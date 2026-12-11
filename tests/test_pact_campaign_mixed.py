@@ -1189,6 +1189,9 @@ def test_fit_routed_class_models_and_join_stage2(tmp_path, monkeypatch):
     assert len(_read_paired_ab_ms(tp2_source("tp2same", ("a" * 64,) * 2), tmp_path, **rank_read)[0]) == 8
     with pytest.raises(ValueError, match="ranks come from different runs"):
         _read_paired_ab_ms(tp2_source("tp2mixed", ("a" * 64, "b" * 64)), tmp_path, **rank_read)
+    with pytest.raises(ValueError, match="measurement trace digests"):
+        _read_paired_ab_ms(src(blocked_arm), tmp_path, phase=D, lane=lane, op=rank_read["op"], scope=parsed_s2.scope,
+                           expected_measurement=protocol | {"fit_trace_sha256": "f"*64, "gate_trace_sha256": "b"*64})
     blocked_pin = put("rf_blocked", {"schema": "prismaquant.routed_class_fit.v1",
                                      "models": [base_entry | {"w13_controls": {"1024": src(blocked_arm)}}]})
     assemble_stage2(stage2_spec | {"routed_class_fit": blocked_pin}, tmp_path, tmp_path / "rf_blocked_out")

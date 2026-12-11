@@ -9,7 +9,7 @@ import stat
 
 from .commingling_receipt import exact_receipt_json
 from .contract_checks import strict_json_loads
-from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
+from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, is_sha256hex
 from .on_policy_prompts import SPLITS
 from .on_policy_verify import SPEC_KEYS, TraceDisjointnessError, verify_disjoint
 from .tokenizer_files import build_tokenizer_identity
@@ -174,6 +174,15 @@ def captured_trace(plan, spec, base):
     inputs = capture["inputs"]
     for key in ("topology", "plan_inputs", "source_files", "fit_ids", "gate_ids"):
         require(inputs[key]["sha256"] == spec[key]["sha256"], f"route capture has different {key}")
+    binding = trace_digests(spec)
+    mode = route_gate_population(spec)
+    require(binding == trace_digests(inputs) and mode == route_gate_population(inputs),
+            "route capture has different on-policy traces or gate population")
+    if binding and "route_gate_population" not in inputs:
+        # Older traced receipts did not record which gate they checked.
+        gate = read_pin(base, spec["gate_trace"])
+        require(gate["ids_file_sha256"] == inputs["gate_ids"]["sha256"] and mode == "on_policy",
+                "unmarked route capture differs from its on-policy gate")
     planned = (plan.get("environment") or {}).get("capture", {}).get("image")
     environment = spec.get("environment", {}).get("capture", {}).get("image")
     image = spec.get("capture_image", environment or planned)
@@ -212,6 +221,15 @@ def hessian_experts(plan):
     return dict(zip(LEGACY_HESSIAN_EXPERTS, campaign_experts(plan)))
 
 
+def routed_hessian_policy(spec):
+    if "moe_hessian_eps" not in spec:
+        require("moe_hessian_budget_bytes" not in spec, "moe_hessian_budget_bytes requires moe_hessian_eps")
+        return {}
+    eps = spec["moe_hessian_eps"]
+    require(type(eps) in (float, int) and 0 <= eps <= 1, "moe_hessian_eps must be a blend fraction in [0, 1]")
+    return dict(moe_hessian_mode="routing_weighted_gate_up", moe_hessian_eps=eps)
+
+
 def campaign_fit_draw(plan, spec, base):
     """Bind both the token population and its window boundaries to the producing checkpoint."""
     import torch
@@ -231,6 +249,11 @@ def campaign_fit_draw(plan, spec, base):
     bindings = dict(seqlen=fit.shape[1], fit_shape=list(fit.shape), fit_ids_file_sha256=spec["fit_ids"]["sha256"],
                     source_files_sha256=spec["source_files"]["sha256"], config_sha256=plan["config_sha256"],
                     index_sha256=plan["index_sha256"])
+    policy = routed_hessian_policy(spec)
+    require(not policy or plan["stacks"] or plan.get("mtp_plan", {}).get("stacks"), "moe_hessian_eps requires routed stacks")
+    require(not ({"moe_hessian_mode", "moe_hessian_eps"} & (calibration.keys() - policy.keys())),
+            "unexpected routed Hessian calibration")
+    bindings.update(policy, **trace_digests(spec))
     if (experts := hessian_experts(plan)) != LEGACY_HESSIAN_EXPERTS:  # a pinned eager B1 identity stays unchanged
         bindings.update(experts)
     if plan["stacks"]:
@@ -239,6 +262,61 @@ def campaign_fit_draw(plan, spec, base):
     require(all(k not in calibration or calibration[k] == v for k, v in (experts | bindings).items()),
             "Hessian calibration conflicts with campaign bindings")
     return fit, calibration | bindings
+
+
+def trace_pins(spec):
+    named = {key: spec[key] for key in SPEC_KEYS.values() if key in spec}
+    if named and len(named) != len(SPEC_KEYS):
+        raise TraceDisjointnessError("spec", f"names {sorted(named)} without {sorted(set(SPEC_KEYS.values()) - named.keys())}")
+    for key, ref in named.items():
+        if not (isinstance(ref, dict) and isinstance(ref.get("path"), str) and ref["path"] and is_sha256hex(ref.get("sha256"))):
+            raise TraceDisjointnessError(key, "requires a manifest path and SHA-256")
+    return named
+
+
+def trace_digests(spec):
+    return {key + "_sha256": pin["sha256"] for key, pin in trace_pins(spec).items()}
+
+
+def recorded_trace_digests(record):
+    return {field: record[field] for key in SPEC_KEYS.values() if (field := key + "_sha256") in record}
+
+
+def route_gate_population(spec):
+    traces = trace_pins(spec)
+    mode = spec.get("route_gate_population", "on_policy" if traces else "standard_text")
+    require(mode == "standard_text" or (mode == "on_policy" and traces), "invalid route_gate_population")
+    return mode
+
+
+def verify_route_populations(spec, base, plan, splits):
+    from .tensor_digests import token_ids_int32_sha256
+
+    mode = route_gate_population(spec)
+    policy_gate = mode == "on_policy"
+    pair = require_trace_pair(spec, base, plan=plan, fit=splits["fit"], gate=splits["gate"] if policy_gate else None)
+    if pair and not policy_gate:
+        require(spec["gate_ids"]["sha256"] != pair[1]["ids_file_sha256"]
+                and token_ids_int32_sha256(splits["gate"]) != pair[1]["packed_ids_sha256"],
+                "standard_text gate names on-policy IDs")
+    return spec | {"route_gate_population": mode} if pair else spec
+
+
+def receipt_trace_digests(spec, base, evidence, receipt_root, plan, *, gate=None):
+    """Verify the manifests and token files that Stage 2 actually published."""
+    binding = trace_digests(evidence)
+    requested = trace_digests(spec)
+    require((not requested and gate is None) or requested == binding, "trace pair differs from Stage 2 evidence")
+    if binding:
+        require("fit_ids" in evidence and "gate_ids" in evidence
+                and (gate is None or evidence["gate_ids"]["sha256"] == spec["gate_ids"]["sha256"]),
+                "on-policy traces need the Stage 2 receipt's own fit_ids and the same gate_ids")
+        verified = dict(evidence)
+        if "source_files" in spec:
+            verified["source_files"] = dict(spec["source_files"], path=str(pin(base, spec["source_files"]).path.resolve()))
+        require_trace_pair(verified, receipt_root, plan=plan, fit=read_tensors(receipt_root, evidence["fit_ids"])["input_ids"],
+                           gate=gate if gate is not None else read_tensors(receipt_root, evidence["gate_ids"])["input_ids"])
+    return binding
 
 
 def require_trace_pair(spec, base, *, plan=None, fit=None, gate=None, calibration=None, fit_pin=None):
@@ -253,11 +331,11 @@ def require_trace_pair(spec, base, *, plan=None, fit=None, gate=None, calibratio
     only what it read: Stage 0/1 read ``fit_ids`` and may hold a standard-text ``gate_ids``. One trace without
     the other refuses: a calibration draw is only measured against held-out tokens it is known not to share.
     """
-    named = [key for key in SPEC_KEYS.values() if key in spec]
-    if not named:
+    binding = trace_digests(spec)
+    if calibration is not None and (declared := recorded_trace_digests(calibration)) and declared != binding:
+        raise TraceDisjointnessError("calibration", "trace digests differ from the supplied manifest pair")
+    if not binding:
         return None
-    if len(named) != 2:
-        raise TraceDisjointnessError("spec", f"names {named} without {sorted(set(SPEC_KEYS.values()) - set(named))}")
     fit_m, gate_m = (read_pin(base, spec[SPEC_KEYS[s]]) for s in SPLITS)
     pins = {"fit_ids": fit_pin or spec.get("fit_ids"), "gate_ids": spec.get("gate_ids")}
     for manifest, key, tensor in ((fit_m, "fit_ids", fit), (gate_m, "gate_ids", gate)):
@@ -287,6 +365,11 @@ def require_trace_pair(spec, base, *, plan=None, fit=None, gate=None, calibratio
 
 def require_fit_calibration(plan, provenance, calibration):
     """A fit Hessian serves a plan only if it was captured on its calibration, expert backend and batch."""
+    require(provenance.get("moe_hessian_mode") == calibration.get("moe_hessian_mode")
+            and provenance.get("moe_hessian_eps") == calibration.get("moe_hessian_eps"),
+            "wire capture and routed Hessian calibration differ")
+    require(all(provenance.get(k + "_sha256") == calibration.get(k + "_sha256") for k in SPEC_KEYS.values()),
+            "wire capture and on-policy calibration differ")
     provenance = LEGACY_HESSIAN_EXPERTS | provenance
     require(all(k in provenance and provenance[k] == v for k, v in (calibration | hessian_experts(plan)).items()),
             "wire capture and native calibration differ")

@@ -2203,6 +2203,16 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_campaign_fisher",
+    srcs = [
+        "prismaquant/pact_campaign_fisher.py",
+    ],
+    deps = [
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "experiments/alloc_lead_asd/glm_row_binding",
     srcs = [
         "experiments/alloc_lead_asd/glm_row_binding.py",
@@ -6209,6 +6219,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/digests",
         ":prismaquant/io_engine",
+        ":prismaquant/pact_campaign_fisher",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_campaign_roles",
@@ -6332,11 +6343,14 @@ pq_py_library(
         ":prismaquant/exact_activation_contract",
         ":prismaquant/file_identity",
         ":prismaquant/grouped_experts",
+        ":prismaquant/hardware_tiers",
         ":prismaquant/io_engine",
+        ":prismaquant/layer_major",
         ":prismaquant/layer_streaming",
         ":prismaquant/memory_management",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/base",
+        ":prismaquant/pact_campaign_fisher",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_campaign_probe",
@@ -16151,6 +16165,7 @@ pq_py_library(
         ":prismaquant/activation_operators",
         ":prismaquant/digests",
         ":prismaquant/io_engine",
+        ":prismaquant/pact_campaign_fisher",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/tessera_reuse_authority",

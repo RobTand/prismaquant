@@ -89,7 +89,7 @@ def pinned_cached_producer_mount(checkout, commit):
     return pact_cached_producer_mount(commit, pin.get("producer_commit", pin.get("commit")))
 
 
-#: Stage 1 plane tiers the jobs request declares (``hardware_tiers.scratch_tiers``).
+#: Replay plane tiers the jobs request declares (``hardware_tiers.scratch_tiers``).
 SCRATCH_TIERS_ENV = "PRISMAQUANT_SCRATCH_TIERS"
 
 
@@ -450,11 +450,11 @@ def validate_pact_mounts(spec, stage, mounts, checkout, *, staged_built_dir=None
         protected = (Path("/mnt/shared"), Path(TESSERA_PINS_ROOT).resolve(), Path(checkout).resolve())
         inputs = [Path(m[side]) if side == "target" else Path(m[side]).resolve()
                   for m in mounts if m.get("readonly") for side in ("source", "target")]
-        if (stage != "stage1" or type(tier.get("max_bytes")) is not int or tier["max_bytes"] <= 0
+        if (stage not in ("stage1", "capture-hessians") or type(tier.get("max_bytes")) is not int or tier["max_bytes"] <= 0
                 or any(mount_paths_overlap(place, root) for place in (path, resolved) for root in protected)
                 or any(mount_paths_overlap(place, other) for place in (path, resolved) for other in inputs)
                 or not any(mount == dict(source=str(path), target=str(path), readonly=False) for mount in mounts)):
-            raise RuntimeError("a Stage 1 scratch tier needs a writable identity mount outside /mnt/shared, the pins, "
+            raise RuntimeError("a replay scratch tier needs a writable identity mount outside /mnt/shared, the pins, "
                                "the checkout and every read-only mount, and a positive max_bytes")
     if expected_built is not None:
         if expected_built not in spec["container"].get("mounts", []) or mounts.count(expected_built) != 1:
