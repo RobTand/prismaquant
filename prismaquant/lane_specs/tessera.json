@@ -56,7 +56,7 @@
       "id": "route.census",
       "runner": "python /home/rob/tessera/tools/tessera_route_census.py <checkpoint-dir> <out.json> --runtime-image <repository@sha256:digest>",
       "shipcard_slot": "route.census",
-      "description": "The required slot compares the plugin's per-module route observations with the artifact's priced activation contracts. PrismaQuant #5807 rejects a scoped census with missing or different checkpoint_identity during fill and replay. At the pinned Tessera commit e9e959e00, tools/tessera_route_census.py emits checkpoint_identity after the checkpoint snapshot check from RobTand/tessera#2440."
+      "description": "The required slot compares the plugin's per-module route observations with the artifact's priced activation contracts. PrismaQuant #5807 rejects a scoped census with missing or different checkpoint_identity during fill and replay. At the pinned Tessera commit 23b4a4c14, tools/tessera_route_census.py emits checkpoint_identity after the checkpoint snapshot check from RobTand/tessera#2440."
     },
     {
       "id": "route.trace",

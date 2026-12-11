@@ -70,9 +70,10 @@ Do not create a bookkeeping issue just to deliver a slice.
    `.in_proj_qkv.`, `.in_proj_z.`, `.in_proj_b.`, and `.in_proj_a.`.
    Each Qwen4 cell must declare `runtime.exact_image_only: true` with
    `must_understand: ["exact_image_only"]` and name the reviewed image.
-   Contract v87 names `sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799`
-   and its derivative `sha256:a9f987fdbd3e4493973ca4715eeb707620ef7d4fb3c8c391a0a9b7d730fbb70d`.
-   The derivative installs Tessera `16ac8ab3fa37`. Both carry the same patched file
+   Contract v88 names `sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799`
+   and its derivatives `sha256:a9f987fdbd3e4493973ca4715eeb707620ef7d4fb3c8c391a0a9b7d730fbb70d`
+   (Tessera `16ac8ab3fa37`) and `sha256:bb9a79c4709c1d2aed234b486b17175bac662764ac40e210b53794b63532259d`
+   (Tessera `980c6d76b353`). All carry the same patched file
    (SHA-256 `26bc836a98a0707cbefcebb90c93ef0d6f1ea31a3e1bcc262eeb64fe94fae3d6`). Each cell requires its full image reference.
    Admission is pinned to an **exact Tessera commit plus the SHA-256 of the
    `runtime_contract.json` that commit packages** (pin schema

@@ -39,12 +39,18 @@ git -C "$TS" cat-file -p "$SHA:src/tessera/serving/runtime_contract.json" | sha2
 The commands name the canonical remote rather than somebody's checkout,
 because a digest bound from a working tree records what that tree happened to
 contain, which nobody else can re-derive.
-## Current v87 pin
+## Current v88 pin
 
-The v2 producer and serving pin is `e9e959e00ca3f80669c2bf38c7fc62ceedeb6378`.
-The contract SHA-256 is `2941fc6c4d8fc8e73840fcd11fe1eb6388292f995cc9aedaf0b5423f62e0658c`.
-Contract v87 retains the 54 prior cells and adds 12 Qwen4 cells on `sha256:a9f987fdbd3e4493973ca4715eeb707620ef7d4fb3c8c391a0a9b7d730fbb70d`.
+The v2 producer and serving pin is `23b4a4c144900089d5bf3017d411fefa1ebc7887`.
+The contract SHA-256 is `dbca0f83ef2f5e0050c6125bb18d69c28596aa70ed41a669ecec895e14faa6f1`.
+Contract v88 retains the 66 prior cells and adds 16 Qwen4 cells on `sha256:bb9a79c4709c1d2aed234b486b17175bac662764ac40e210b53794b63532259d` (Tessera `980c6d76b353`, adding full-band E4M3 T1 `256..2048` dense/routed and restoring E2M1 T2 routed from `R128`).
 The Qwen4 model and draft construction rows now name this image.
+
+## Previous v87 pin
+
+The producer and serving pin was `e9e959e00ca3f80669c2bf38c7fc62ceedeb6378`.
+The contract SHA-256 was `2941fc6c4d8fc8e73840fcd11fe1eb6388292f995cc9aedaf0b5423f62e0658c`.
+Contract v87 retained the 54 prior cells and added 12 Qwen4 cells on `sha256:a9f987fdbd3e4493973ca4715eeb707620ef7d4fb3c8c391a0a9b7d730fbb70d`.
 
 ## Previous v86 pin
 

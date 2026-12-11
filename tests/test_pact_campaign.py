@@ -228,7 +228,7 @@ def test_qwen4_plan_serves_all_candidates_on_its_qualified_upgrade():
     qwen4 = {"architectures": [QWEN4_ARCH]}
     glm = "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a"
     unknown_image = image.split("@")[0] + "@sha256:" + "0" * 64
-    assert len(qualified_image(qwen4, image, pinned=pinned)) == 12
+    assert len(qualified_image(qwen4, image, pinned=pinned)) == 16
     with pytest.raises(ValueError, match="serving image differs from the construction census"):
         qualified_image(qwen4, pinned, pinned=pinned)
     with pytest.raises(ValueError, match="serving image differs from the construction census"):
@@ -272,7 +272,7 @@ def test_qwen4_image_binds_admitted_cells_and_construction_census():
         cell_id = cell["id"].split("_runtime_")[0] + "_runtime_" + canonical_json_sha256(scope, where="runtime")
         duplicates.append(cell | {"id": cell_id, "runtime": runtime})
     variant = contract | {"lane_eligibility": lane | {"cells": lane["cells"] + duplicates}}
-    assert len(variant["lane_eligibility"]["cells"]) == 78
+    assert len(variant["lane_eligibility"]["cells"]) == 98
     with pytest.raises(ValueError, match="differs from the construction census"):
         qualified_image(qwen4, mirror, contract=variant)
 
@@ -280,7 +280,7 @@ def test_qwen4_image_binds_admitted_cells_and_construction_census():
     cell = next(c for c in admitted if c["structure"] == "dense"
                 and c["activation_contract"] == "e4m3_per_row_unfloored_t2")
     cell["runtime"]["kernel_build"] = "different-toolchain"
-    assert len(lane["cells"]) == 66
+    assert len(lane["cells"]) == 82
     with pytest.raises(ValueError, match="differs from the campaign plan"):
         qualified_image(qwen4, QWEN4_IMAGE, contract=contract, pinned=QWEN4_PLAN_IMAGE)
 
