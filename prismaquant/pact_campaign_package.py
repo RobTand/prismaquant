@@ -12,7 +12,7 @@ from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, file_sha25
 from .pact_campaign_io import campaign_label, catalog_roles, loader_inventory, pin, pinned_bytes, priced_serving_image, read_pin, require_export_image, role_digest, write
 from .pact_campaign_report import (
     _campaign_prices, _catalog_curves, _catalog_source, _edition_prices as _edition_prices, _frontier_pairs,
-    _measured_embedding_resident_bytes, _optional_residency, _resident_backings,
+    _measured_embedding_resident_bytes, _optional_residency, _packaged_curves, _release_rows, _resident_backings,
 )
 from .pact_campaign_roles import (
     block_format_key, optional_component, qwen4_mtp_shares_vocab, tier_admits, validate_serving_targets,
@@ -25,6 +25,7 @@ from .pact_checkpoint_catalog import (
     require, required_engine_args,
     tier_grid, verify_revision_trees,
 )
+from .pact_checkpoint_reuse import revision_reuse
 from .pact_checkpoint_files import (
     audit_wires, checked_tensor_header, frame_identity, frame_module_identity, frame_price_identity, freeze_file,
     operative_frame_scales, require_fixed_source_bytes, require_fixed_source_identity, require_sidecar_frames, tensor_parts,
@@ -374,7 +375,8 @@ def _publish_revisions(output, catalog_root, catalog, recipe, choices, readme, c
             path.hardlink_to(catalog_root / filename)
         upload[name] = files | generated
     upload["catalog"] = shared
-    write(output, UPLOAD_PLAN, codec.encoded(dict(schema=f"{SCHEMA}.upload.v1", revisions=upload)))
+    reuse = revision_reuse(upload, recipe["shards"], catalog.index.get("release_ladders", {}))
+    write(output, UPLOAD_PLAN, codec.encoded(dict(schema=f"{SCHEMA}.upload.v1", revisions=upload, reuse=reuse)))
     verify_revision_trees(output)
 
 
@@ -392,7 +394,8 @@ def package_campaign(spec, base, output):
     members = dict(sorted(priced["members"].items()))
     full = menus["blackwell"]
     scale, curves = _catalog_curves(priced, variants, menus)
-    used_pairs = _frontier_pairs(members, curves)
+    releases = _release_rows(variants, scale)
+    used_pairs = _frontier_pairs(members, _packaged_curves(curves, releases))
     used_menus = {block: {fmt: row for fmt, row in menu.items() if (block, fmt) in used_pairs}
                   for block, menu in full.items()}
     pruned = {(block, fmt) for block, menu in full.items() for fmt in menu} - used_pairs
@@ -431,8 +434,13 @@ def package_campaign(spec, base, output):
               for module in members}
     width = max(1, (max(map(len, blocks.values())) - 1).bit_length())
     indexes = [{fmt: i for i, fmt in enumerate(menu)} for menu in blocks.values()]
-    frontiers = {edition: [(resident, loss, encode_choices([index[fmt] for index, fmt in zip(indexes, formats, strict=True)], width))
-                           for resident, loss, formats in rows] for edition, rows in curves.items()}
+    def packed(row):
+        resident, loss, formats = row
+        return resident, loss, encode_choices([idx[f] for idx, f in zip(indexes, formats, strict=True)], width)
+    frontiers = {edition: list(map(packed, rows)) for edition, rows in curves.items()}
+    release_rows = {edition: {campaign_label(n): [cap, *packed(row)] for n, cap, row in rows}
+                    for edition, rows in releases.items()}
+    require(all(len(release_rows[e]) == len(rows) for e, rows in releases.items()), "duplicate release name")
     fixed_floor, = variants["blackwell"][1]["fixed_resident"]
     require(all([fixed_floor] == schedule["fixed_resident"] for _, schedule, _, _ in variants.values()),
             "fixed resident floors differ")
@@ -462,6 +470,7 @@ def package_campaign(spec, base, output):
                                      mixed_formats=mixed_formats,
                                      fixed_formats=fixed_formats,
                                      frontiers=frontiers, components=components, assets=assets,
+                                     **({"release_rows": release_rows} if releases else {}),
                                      quantizable_params=priced["quantizable_params"], total_unique_params=plan["total_unique_params"]))
     sref = write(catalog_root, SENSITIVITY, sensitivity)
     companion = write_companion_ple(catalog_root, spec.get("companion_ple_mode"), components["ple"])
@@ -500,7 +509,13 @@ def package_campaign(spec, base, output):
             tier_admits(edition, fixed_formats[s], fixed=True) for s in components["mtp"]["shards"] if s in fixed_formats)
         for vision in (False, True) if components["vision"]["shards"] else (False,):
             for mtp in (False, True) if mtp_edition_ok else (False,):
-                for label, (choice, card) in tier_grid(catalog, edition, vision=vision, mtp=mtp, epsilon=epsilon).items():
+                if edition in releases:
+                    extra = sum(h["resident_bytes"] for h in catalog._heads(vision, mtp))
+                    grid = {label: (catalog.select(cap, edition, vision=vision, mtp=mtp, release=label), None)
+                            for label, cap, (resident, _, _) in releases[edition] if resident + extra <= cap}
+                else:
+                    grid = tier_grid(catalog, edition, vision=vision, mtp=mtp, epsilon=epsilon)
+                for label, (choice, card) in grid.items():
                     prefix = "" if card and edition == "blackwell" else f"{edition}-"
                     name = campaign_label(prefix + label + ("-vl" if vision else "") + ("-mtp" if mtp else ""))
                     require(name not in choices and name not in {"main", "catalog"}, f"tier name collision at {name}")
@@ -509,6 +524,11 @@ def package_campaign(spec, base, output):
                     del info["shards"]
                     del info["resident_params"]
                     info["native_revision"] = None if choice.required_engine_args else name
+                    if edition in releases:
+                        info["release"] = label
+                        if info["native_revision"]:
+                            ladder = edition + ("-vl" if vision else "") + ("-mtp" if mtp else "")
+                            index.setdefault("release_ladders", {}).setdefault(ladder, []).append(name)
                     index["tiers"][name] = info
     flagship = campaign_label(spec["flagship"])
     if flagship.endswith("-mtp") and (refusal := components["mtp"]["refusal"]):

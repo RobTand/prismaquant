@@ -147,9 +147,10 @@ class ExpertPartition:
     choice: Choice
     metadata: dict
     provenance: dict
+    unrestricted_lower_bound: float
 
 
-def prepare_expert_partition(curves, storage: RoutedStorage, *, max_classes):
+def prepare_expert_partition(curves, storage: RoutedStorage, *, max_classes, with_relaxation=False):
     """Prepare one stack's loss and resident tables for repeated KKT prices."""
     if type(max_classes) is not int or not 1 <= max_classes <= 4:
         raise ValueError("max_classes must be in [1, 4]")
@@ -241,6 +242,13 @@ def prepare_expert_partition(curves, storage: RoutedStorage, *, max_classes):
         _, indices, size, loss = best
         return np.column_stack((np.take(q13, indices[:,0]), np.take(q2, indices[:,1]))), size, loss
 
+    if with_relaxation:
+        def unrestricted(byte_price):
+            # Drop class occupancy and let each expert select both projections independently.
+            return (float((w13 + byte_price*deltas13).min(axis=1).sum()
+                          + (w2 + byte_price*deltas2).min(axis=1).sum())
+                    + byte_price * min(overhead.values()))
+        return partition, unrestricted
     return partition
 
 
@@ -271,7 +279,8 @@ def _profile_cuts(left, right, max_classes):
 def partition_experts(curves, storage: RoutedStorage, *, max_classes, byte_price):
     """Return the best proposal at this price and reconcile its complete native footprint."""
     order = tuple(curves)
-    profiles, size, loss = prepare_expert_partition(curves, storage, max_classes=max_classes)(byte_price)
+    partition, relaxed = prepare_expert_partition(curves, storage, max_classes=max_classes, with_relaxation=True)
+    profiles, size, loss = partition(byte_price)
     pairs = profiles.tolist()
     actual, metadata = storage.parts(pairs)
     if size != actual:
@@ -279,4 +288,4 @@ def partition_experts(curves, storage: RoutedStorage, *, max_classes, byte_price
     provenance = {order[i]:curves[order[i]].selection(q)
                   for triple,(gate,down) in zip(expert_role_indices(order),pairs,strict=True)
                   for i,q in zip(triple,(gate,gate,down),strict=True)}
-    return ExpertPartition(Choice({u:p["format"] for u,p in provenance.items()},loss,actual),metadata,provenance)
+    return ExpertPartition(Choice({u:p["format"] for u,p in provenance.items()},loss,actual),metadata,provenance,relaxed(byte_price))

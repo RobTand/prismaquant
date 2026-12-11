@@ -11,6 +11,7 @@ from .commingling_receipt import expert_role_indices
 from .pact_campaign_roles import dense_source_slices, format_lane
 from .pact_continuous_surface import B2Curve, Choice, WireCatalog, plan_ondemand_wire_targets, water_fill
 from .pact_frontier_acquisition import propose
+from .pact_release_schedule import share_releases as share_releases
 from .pact_expert_classes import RoutedStorage, prepare_expert_partition
 from .pact_v2_mixed_domain import _dense_window_bytes, _scheme
 

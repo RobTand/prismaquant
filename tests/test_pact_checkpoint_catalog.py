@@ -153,7 +153,7 @@ def _mixed_fixture_census(receipt, module, units, assignments, mixed):
 
 
 def _reports(root, put, plan, topology, source, members, frames, wires, fixed_members, fixed_format, mixed, body, body_formats,
-             *, emb_stock=None, optimum=False):
+             *, emb_stock=None, optimum=False, shared_lut=False):
     receipt = receipt_fixture(root)
     scope = receipt["scope"]
     scope.update(profile_sha256=plan["sha256"], structure="routed_moe",
@@ -260,6 +260,14 @@ def _reports(root, put, plan, topology, source, members, frames, wires, fixed_me
             for left, right in product(*map(sorted, lanes)):
                 receipt["boundary_rows"].append(dict(phase=phase, edge=edges[0].edge_id, left=left,
                                                      right=right, price=price(0)))
+    if shared_lut:
+        owners = []
+        for module in (BODY, HEAD):
+            key = f"{FORMATS[2]}/{module}"
+            private = next(row for row in records if row["backing"] == key)
+            private["byte_count"] -= 100_000_000
+            owners.append((key, module, "lut"))
+        records.append(census_row(0, "shared-lut", 100_000_000, owners))
     scope_digest = ComminglingScope.parse(scope).digest()
     receipt["inventory_basis"] = "resident_tensors"
     receipt["evidence"]["resident_tensors"] = put("census.json", dict(
@@ -345,7 +353,7 @@ def _expert_scheme(roles, rates, scheme, tensors, module):
 def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_scale=False, fixed_head=False,
                    fixed_body=False, pure_text=False, text_mtp=False, mtp_residency=False, fixed_format=FORMATS[2], mixed=None,
                    body=BODY, planned=None, fixed_text=None, body_formats=None,
-                   embed_format=None, embed_resident_delta=0, mtp_wire_format=None, embed_price_digest=None, optimum=False):
+                   embed_format=None, embed_resident_delta=0, mtp_wire_format=None, embed_price_digest=None, optimum=False, shared_lut=False):
     def put(name, value):
         return write(root, name, codec.encoded(value))
 
@@ -535,7 +543,7 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
         arms.append(dict(checkpoint=dest.name, binding=binding))
     emb_stock = (emb_rt + ".gather", emb_res + embed_resident_delta) if embed_format else None
     editions, baseline, scope_digest = _reports(root, put, plan, topology, source, members, frames, wires, fixed_members,
-                                                fixed_format, mixed, body, body_formats, emb_stock=emb_stock, optimum=optimum)
+                                                fixed_format, mixed, body, body_formats, emb_stock=emb_stock, optimum=optimum, shared_lut=shared_lut)
     resident = baseline["resident_by_rank"][0]
     binding = dict(basis="unique_cuda_resident_tensors", scope_digest=scope_digest,
                    plan_inputs_sha256=plan["sha256"], source_files_sha256=source["sha256"])
@@ -2819,3 +2827,135 @@ def test_a_companion_ple_package_passes_the_real_verifier_and_rejects_a_changed_
     (root / UPLOAD_PLAN).write_bytes(codec.encoded(plan))  # even a re-pinned plan cannot carry a manifest the catalog does not state
     with pytest.raises(ValueError, match="differs from the catalog"):
         verify_revision_trees(root)
+
+
+def test_release_package_replays_named_assignments_and_hashes(tmp_path, monkeypatch, capsys):
+    from prismaquant.pact_continuous_campaign import share_releases
+
+    spec = _make_campaign(tmp_path, monkeypatch, tied=True, pure_text=True)
+    refs = spec["variants"]["blackwell"]
+    priced, schedule, _, _ = catalog_frontier(tmp_path, refs)
+    # Only the low and high evaluations can serve the declared release ladder.
+    policy = dict(budgets=[dict(name=n, resident_bytes=cap, formats={BODY: [fmt]}) for n, cap, fmt in
+                           (("small", 18*10**9, FORMATS[0]), ("again", 18*10**9, FORMATS[0]),
+                            ("large", 20*10**9, FORMATS[2]))])
+    catalog = _json(tmp_path / "wires.json")["catalog"]
+    plan = _json(tmp_path / "plan.json")
+    report = share_releases(policy, schedule, catalog, plan, members=priced["members"], frames=priced["frames"])
+    assert report["adjacent_new_wire_bytes"] == [0, 4]
+    assert report["unique_role_wire_bytes"] == 5
+    assert report["adjacent_new_frame_bytes"] == [0, _prices(BODY, FORMATS[2])[0]]
+    assert report["frame_repo_bytes"] == report["repo_bytes"]
+    refs.update(release_policy=policy, release_sharing=write(tmp_path, "shared.json", codec.encoded(report)))
+    spec["flagship"] = "blackwell-large"
+    root = _package(tmp_path, spec)
+    verified = verify_revision_trees(root, spec=tmp_path / "hf.json")
+    receipt = _json(root / UPLOAD_PLAN)
+    ladder = receipt["reuse"]["release_ladders"]["blackwell"]
+    small, again, large = ladder["revisions"]
+    assert (small, again, large) == ("blackwell-small", "blackwell-again", "blackwell-large")
+    assert verified[again] == verified[small]
+    shards = [{file_sha256hex(p): p.stat().st_size for p in (root / n).glob("*.safetensors")} for n in (small, large)]
+    changed, = shards[1].keys() - shards[0]
+    assert ladder["adjacent_new_file_bytes"] == [0, shards[1][changed]]
+    assert ladder["unique_packaged_bytes"] == sum((shards[0] | shards[1]).values())
+    assert ladder["shared_file_percent"] == 100*len(shards[0])/len(shards[0] | shards[1])
+    assert (ladder["release_role_incidences"], ladder["distinct_wire_digests"]) == (4, 3)
+    assert ladder["raw_digest_reuse_percent"] == 25
+    for name, fmt in ((small, FORMATS[0]), (large, FORMATS[2])):
+        modules = _json(root / name / MANIFEST)["modules"]
+        assert modules[BODY]["roles"][0]["q256"] == format_lane(fmt)[2]
+    print("package_reuse", codec.encoded(ladder).decode())
+    forged = report | {"repo_bytes": 0}
+    refs["release_sharing"] = write(tmp_path, "edited.json", codec.encoded(forged))
+    with pytest.raises(SystemExit) as refused:
+        _package(tmp_path, spec, "bad-shared")
+    rejection = capsys.readouterr()
+    assert refused.value.code == 2 and "numerical hard-cap replay" in rejection.err
+    print(rejection.out)
+
+
+def test_changed_expert_and_header_charge_whole_file(tmp_path):
+    import hashlib
+    from prismaquant.pact_campaign_package import _stable_shard
+    from prismaquant.pact_checkpoint_reuse import revision_reuse
+
+    files, recipes, before = {}, {}, None
+    for revision, values, suffix in (("one", (b"aa", b"zz"), "weight"), ("two", (b"aa", b"zy"), "weight"),
+                                     ("three", (b"aa", b"zy"), "renamed")):
+        source = tmp_path / revision
+        source.write_bytes(b"".join(values))
+        parts = {f"experts.{i}.{suffix}": (dict(dtype="U8", shape=[2]), (source, 2*i, 2*i+2)) for i in range(2)}
+        name = revision + ".safetensors"
+        _, record = _stable_shard(tmp_path / name, parts)
+        raw = (tmp_path / name).read_bytes()
+        assert record == dict(bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+        assert raw != before
+        before = raw
+        files[revision] = {name: record}
+        roles = [dict(cached_blob_sha256=hashlib.sha256(v).hexdigest()) for v in values]
+        recipes[name] = dict(modules={"routed": dict(roles=roles)})
+    summary = revision_reuse(files, recipes, {"stack": list(files)})["release_ladders"]["stack"]
+    sizes = [next(iter(rev.values()))["bytes"] for rev in files.values()]
+    assert summary["adjacent_new_file_bytes"] == sizes[1:]
+    assert summary["unique_packaged_bytes"] == sum(sizes) and summary["shared_file_percent"] == 0
+    assert summary["distinct_wire_digests"] == 3 and summary["release_role_incidences"] == 6
+
+
+def test_external_release_refuses_cross_block_lut_in_reference_inventory(tmp_path, monkeypatch):
+    from prismaquant.pact_campaign_report import _campaign_prices
+    from prismaquant.pact_release_schedule import share_releases
+
+    spec = _make_campaign(tmp_path, monkeypatch, shared_lut=True)
+    refs = spec["variants"]["blackwell"]
+    prices, schedule, frontier, _ = catalog_frontier(tmp_path, refs)
+    best = next(point for point in frontier["points"] if point["loss"] == 0)
+    assert best["resident_by_rank"] == [gb_bytes("20.6")]
+    # The additive reference would count 20.7 GB and exclude this measured optimum.
+    policy = dict(budgets=[dict(resident_bytes=gb_bytes("20.6"))])
+    report = share_releases(policy, schedule, _json(tmp_path / "wires.json")["catalog"], _json(tmp_path / "plan.json"),
+                            members=prices["members"], frames=prices["frames"])
+    assert report["independent"]["releases"][0]["b2"] > 0
+    refs.update(release_policy=policy, release_sharing=write(tmp_path, "external.json", codec.encoded(report)))
+    with pytest.raises(ValueError, match="each resident backing in one block"):
+        _campaign_prices(spec, tmp_path)
+
+
+def test_release_payload_carries_scoped_embedding_and_mtp_wires_once(tmp_path, monkeypatch):
+    from prismaquant.pact_campaign_report import _campaign_prices
+    from prismaquant.pact_release_schedule import share_releases
+
+    spec = _make_campaign(tmp_path, monkeypatch, fixed_head=True, mtp_residency=True,
+                          embed_format=FORMATS[0], mtp_wire_format=FORMATS[1])
+    refs = spec["variants"]["blackwell"]
+    prices, schedule, _, _ = catalog_frontier(tmp_path, refs)
+    plan = _json(tmp_path / "plan.json")
+    policy = dict(budgets=[dict(name=name, resident_bytes=24*10**9) for name in ("one", "two")])
+    report = share_releases(policy, schedule, _json(tmp_path / "wires.json")["catalog"], plan,
+                            members=prices["members"], frames=prices["frames"])
+    frames = [pack_fused([("embed_tokens", 512, bytes(range(16)))]), pack_fused([("o_proj", 256, b"\x02"*3)])]
+    evidence = report["fixed_payload"]["sidecars"].values()
+    assert {digest for proof in evidence for digest in proof["wire_digests"].values()} == set(map(bytes_sha256hex, frames))
+    expected = sum(plan["fixed_source_bytes"].values()) + _prices(HEAD, FORMATS[2])[0] + sum(map(len, frames))
+    assert report["fixed_payload"]["bytes"] == expected
+    for result in (report, report["independent"]):
+        assert result["repo_bytes"] == result["frame_repo_bytes"] == expected + _prices(BODY, FORMATS[2])[0]
+        assert result["adjacent_new_frame_bytes"] == [0]
+    refs.update(release_policy=policy, release_sharing=write(tmp_path, "release.json", codec.encoded(report)))
+    _, variants, _, _, _ = _campaign_prices(spec, tmp_path)
+    assert [r[0] for r in variants["blackwell"][2]["release_rows"]] == ["one", "two"]
+
+    refs["release_sharing"] = write(tmp_path, "stale.json", codec.encoded(report | {"scope_digest": "f"*64}))
+    with pytest.raises(ValueError, match="differs from the priced schedule"):
+        _campaign_prices(spec, tmp_path)
+    refs["release_sharing"] = write(tmp_path, "restored.json", codec.encoded(report))
+    other = spec["variants"]["fp8"]
+    doc = _json(tmp_path / other["prices"]["path"])
+    sidecar = next(iter(report["fixed_payload"]["sidecars"]))
+    wires = doc["frames"][sidecar]["wire_digests"]
+    wires[next(iter(wires))] = "a"*64  # Same length, different bytes in the other edition.
+    other["prices"] = _replace(tmp_path, other["prices"]["path"], doc)
+    summary = _json(tmp_path / other["summary"]["path"]) | dict(prices_sha256=other["prices"]["sha256"])
+    other["summary"] = _replace(tmp_path, other["summary"]["path"], summary)
+    with pytest.raises(ValueError, match="edition sidecar frame evidence differs"):
+        _campaign_prices(spec, tmp_path)

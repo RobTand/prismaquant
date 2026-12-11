@@ -157,6 +157,13 @@ def test_class_dp_matches_exhaustive_partition_and_producer(k):
                            for w,(a,b) in zip((8.,1.,16.,2.),profiles))
                 best = min(best,loss+price*size)
     assert selected.choice.b2 + price*selected.choice.resident_bytes == pytest.approx(best)
+    from prismaquant.pact_expert_classes import prepare_expert_partition
+    from prismaquant.pact_release_schedule import measured_class_count
+    partition, relaxed = prepare_expert_partition(curves, storage, max_classes=k, with_relaxation=True)
+    assert relaxed(price) <= best + 1e-10
+    assert measured_class_count(tuple(curves), tuple(selected.choice.assignments[u] for u in curves)) <= k
+    uniform, exact_size, _ = partition(1e6)
+    assert len(set(map(tuple, uniform))) == 1 and exact_size == native_size(list(map(tuple, uniform.tolist())))
 
 
 def test_rdna_refuses_multiple_classes_and_unknown_expert_population():
