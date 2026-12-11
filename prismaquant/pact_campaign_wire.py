@@ -19,7 +19,9 @@ def shard_roster(plan, topo, spec):
     block, = [b for b in producer_blocks(plan, topo) if b["module"] == spec["block"]]
     start, end = spec["start"], spec["end"]
     require(0 <= start < end <= len(block["members"]), "invalid wire shard bounds")
-    selected = requested_formats(block, block["members"][start:end], spec.get("unit_formats"))
+    if "unit_formats" not in spec:
+        return block, block["members"][start:end], [fmt for _, fmt in block["candidate_formats"]]
+    selected = requested_formats(block, block["members"][start:end], spec["unit_formats"])
     return block, list(selected), list(dict.fromkeys(f for menu in selected.values() for f in menu))
 
 
@@ -244,11 +246,11 @@ def _encode_chunk(chunk, read, device, recipes, planes, activation, partitions, 
             rank_role = dict(role=routed["projection"] if routed else part.role, tensor=tensor,
                              rows=len(role), source_rows=rows, cols=cols)
             for group in aliases.values():
+                fmt = group[0][1]
                 if requested is not None:
                     group = [(f, fmt) for f, fmt in group if fmt in requested[i]]
                     if not group:
                         continue
-                fmt = group[0][1]
                 grid, rate, recipe = recipes[fmt]
                 inputs = (encoding_input_identity(role, tensor, grid, rate, activation=activation, **settings)
                           if sliced else cached_input_identity(None, role, tensor, routed, grid, rate, activation=activation))
@@ -259,7 +261,7 @@ def _encode_chunk(chunk, read, device, recipes, planes, activation, partitions, 
                         name=name, recipe=recipe.to_config(), grid=grid.name, q256=rate, inputs=physical_identity(identity)))
                     if wire_key not in slots and not (reuse and reuse(wire_key, i, fmt, j, identity)):
                         item = (wire_key, name, identity)
-                        prepared[aliases[grid.name, rate, recipe][0][1]][role.shape].append((item, fp32, extras[recipe.scale_plane]))
+                        prepared[fmt][role.shape].append((item, fp32, extras[recipe.scale_plane]))
                     slots[wire_key].append(((i, f, j), rank_role, identity))
 
     for fmt, shapes in prepared.items():

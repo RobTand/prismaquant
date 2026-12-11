@@ -525,10 +525,11 @@ class PilotCalibration:
         from math import gcd
         from functools import reduce
         from statistics import median, pstdev
-        key = scope.population(), layer
+        group = self.pilots[scope.population()]
+        key = scope.population(), layer if any(r.layer == layer for r in group) else None
         if key in self.models:
             return self.models[key]
-        rows = [r for r in self.pilots[scope.population()] if r.layer != layer]
+        rows = [r for r in group if r.layer != layer]
         train = [r for r in rows if r.split == "fit" and not r.exact
                  and min(r.loss, r.curve.prediction(r.q)) > self.near_zero]
         intercept, knee = {}, lambda q: 0.

@@ -21991,6 +21991,7 @@ pq_py_library(
         "//:prismaquant/pact_continuous_surface",
         "//:prismaquant/pact_cpu_placement",
         "//:prismaquant/pact_expert_classes",
+        "//:prismaquant/pact_frontier_acquisition",
         "//:prismaquant/pact_stage2_affine",
         "//:prismaquant/tessera_allocator",
         "//:prismaquant/tessera_full_domain_acquisition",

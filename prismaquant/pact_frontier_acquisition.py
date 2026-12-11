@@ -172,11 +172,15 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
         menus[name], measured[name] = opts, feasible
 
     releases, gains, seeds_needed, forced = [], defaultdict(dict), set(), defaultdict(list)
+    thresholds = defaultdict(list)
     weights = [b.get("weight", 1.) for b in budgets]
     if not all(isfinite(w) and w > 0 for w in weights):
         raise ValueError("invalid release weights")
     for m, budget in enumerate(budgets):
-        cap = budget["resident_bytes"] - budget.get("fixed_bytes", fixed_bytes)
+        fixed = budget.get("fixed_bytes", fixed_bytes)
+        if type(fixed) is not int or fixed < 0:
+            raise ValueError("invalid fixed resident charge")
+        cap = budget["resident_bytes"] - fixed
         if type(cap) is not int or cap < 0:
             raise ValueError("invalid release cap")
         latency = budget.get("isolated_latency_ms")
@@ -205,6 +209,10 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
         minima = {n: min(r.lower+price*r.bytes_min for r in rows) for n, rows in menus.items()}
         base = sum(minima.values()) - price*cap
         for name, options in menus.items():
+            # Relax the rest of this block to zero loss and zero bytes. This
+            # threshold also covers class schedules absent from physical menus.
+            if upper is not None:
+                thresholds[name].append(_outward(max(0, upper-base+minima[name]), inf))
             a = min((sum(cell(n, f)[0] for n, f in c.assignments.items())+price*c.resident_bytes
                      for c in known[name]), default=None)
             seed_size = min(r.bytes_min for r in options if not r.relaxation)
@@ -222,7 +230,9 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
         releases.append(dict(budget=budget, assignment=None if incumbent is None else
                              {n: f for c in incumbent.values() for n, f in c.assignments.items()},
                              incumbent=_outward(upper, inf), dual_lower=_outward(dual, -inf), price=float(price),
-                             lower=_outward(bound, -inf), certified=done, feasible=dual is not None,
+                             lower=_outward(bound, -inf), certified=done, relaxation_feasible=dual is not None,
+                             relative_gap=(float((upper-bound)/bound) if upper is not None and bound else None),
+                             statistical_relative_gap=(float((upper-stat)/stat) if upper is not None and stat else None),
                              statistical_lower=_outward(stat, -inf), statistical_mode="marginal_pilot_intervals"))
 
     candidates = defaultdict(list)
@@ -254,6 +264,11 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
         delta = sum(sum(blocks.values()) for blocks in by_release.values())
         seconds = load_seconds + encode_seconds*len(wires) + score_seconds*len(evals)
         formats = defaultdict(list)
+        early = defaultdict(dict)
+        for name, _, r, _ in items:
+            if len(thresholds[name]) == len(budgets):
+                for n, f in r.missing:
+                    early[n][f] = max(thresholds[name])
         for n, f in sorted(evals):
             formats[n].append(f)
         anchor = any((n, *format_lane(f)) in seeds for n, f in evals)
@@ -265,7 +280,7 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
             energy = data.get("weight_energy", 1.) * data.get("hessian_trace_per_input", 1.)
             return route*energy*data.get("output_fisher_mass", 1.)*format_lane(f)[2]/256
         priority = max((benefit(n, f) for n, f in evals), default=0.)
-        batches.append(dict(layer_bundle=bundle, unit_formats=dict(formats), missing_evals=sorted(evals),
+        batches.append(dict(layer_bundle=bundle, unit_formats=dict(formats), early_stop_bounds=dict(early), missing_evals=sorted(evals),
                             missing_wires=sorted(wires), marginal_seconds=seconds, normalized_gain=delta,
                             score=delta/seconds if seconds else 0., seed=any((n, i) in seeds_needed for n, i, _, _ in items),
                             anchor=anchor, expected_benefit=priority))
