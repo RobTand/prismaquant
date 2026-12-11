@@ -612,7 +612,8 @@ def _stage1(spec, base, output, device, lifetime):
             catalog = {f: {n: catalog[f][n] for n, menu in requested.items() if f in menu} for f in formats}
         else:
             require(catalog.keys() == set(formats), "wire shard format roster differs")
-            require(all(units.keys() == set(members) for units in catalog.values()), "wire shard member roster differs")
+            roster = set(members)
+            require(all(units.keys() == roster for units in catalog.values()), "wire shard member roster differs")
         wires.append((root, catalog))
     fixed = plan["fixed_members"]
     block_menus = defaultdict(set)

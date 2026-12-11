@@ -6246,8 +6246,14 @@ def test_stage1_refuses_sliced_static_wire_for_missing_dynamic_format(wire_campa
     del shard["catalog"][dynamic]
     slices = shard["catalog"][static][name]
     assert len(slices) == 2 and all(r["weight_wire_key"] and r["identity"]["input_global_scale"] == 2.5 for r in slices)
-    with pytest.raises(ValueError, match="wire shard format roster differs"):
-        stage1(spec | dict(wire_shard=put("missing-dynamic", shard)), tmp_path, dest, device="cpu")
+    missing = put("missing-dynamic", shard)
+    sparse = spec | dict(unit_formats={name: [dynamic]})
+    for request in (spec, sparse):
+        with pytest.raises(ValueError, match="wire shard format roster differs"):
+            stage1(request | dict(wire_shard=missing), tmp_path, dest, device="cpu")
+    shard["catalog"][dynamic] = {}
+    with pytest.raises(ValueError, match="wire shard member roster differs"):
+        stage1(sparse | dict(wire_shard=put("missing-member", shard)), tmp_path, dest, device="cpu")
     assert not (dest / "cache.json").exists() and not (dest / "sensitivity.json").exists()
 
 
@@ -7800,6 +7806,13 @@ def test_sparse_stage1_prefix_and_incremental_join(tmp_path, stage1_bundle, monk
     prior = {k: file_pin(joined / (k + ".json")) for k in ("catalog", "sensitivity")}
     retry, complete = measure("complete", [f])
     assert complete[unit] == {f: exact[unit][f]}
+    damaged = read_pin(joined, prior["catalog"])
+    sibling = next(n for n in exact if n != unit)
+    full_cache = read_pin(full, read_pin(full, file_pin(full / "shard.json"))["cache"])
+    damaged["catalog"][other][sibling] = full_cache["catalog"][other][sibling]
+    orphan = prior | {"catalog": write(tmp_path, "orphan-wire.json", codec.encoded(damaged))}
+    with pytest.raises(ValueError, match="incomplete prior B2 format menu"):
+        join_stage1(run.spec | dict(previous=orphan, unit_formats={unit: [f]}, shards=[retry]), tmp_path, tmp_path / "orphan")
     dest = tmp_path / "refined"
     join_stage1(run.spec | dict(previous=prior, unit_formats={unit: [f]}, shards=[retry]), tmp_path, dest)
     refs = campaign_json((dest / "sensitivity.json").read_bytes())

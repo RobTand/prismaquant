@@ -65,3 +65,15 @@ def physical_wire_copies(catalog, fmt, unit):
                     raise ValueError(f"{unit}: activation variants bind different weight wires for {fmt}")
             alternatives.append(role)
     return copies
+
+
+def catalog_record(catalog, fmt, unit):
+    """Select the evaluation receipt. Wave 2C stored only the bare weight format."""
+    key = weight_format(fmt) if isinstance(catalog, Wave2CRecords) and fmt not in catalog else fmt
+    record = catalog[key][unit]
+    physical_wire_copies(catalog, fmt, unit)
+    return record
+
+
+def catalog_roles(catalog, fmt, unit):
+    return wire_roles(catalog_record(catalog, fmt, unit))

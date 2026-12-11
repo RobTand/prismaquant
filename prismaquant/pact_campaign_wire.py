@@ -379,7 +379,7 @@ def _encode_module(plan, spec, base, output, device, module, members, formats, a
                         and physical_identity(row["identity"]) == physical_identity(identity)):
                     filename = key + ".tessera"
                     publish_wire(output / filename, row["blob_bytes"], row["blob_sha256"],
-                                 lambda dest: copyfile(path, dest))
+                                 lambda dest: copyfile(path, dest), source=path)
                     physical[key] = dict(row, file=filename, rel_path=filename)
                     return True
             return False

@@ -26057,6 +26057,8 @@ Use `layers_per_shard` to bundle requests. Set `prior_catalog` to a pinned joine
 A sparse join requires the exact requested `unit_formats`. To extend a join, pass its catalog and sensitivity
 index pins in `previous` and use a new output directory. The catalog binds the sorted sensitivity
 shard digests. Joining and adaptive pricing verify this binding across directory and bundle layouts.
+Every variable-unit evaluation in a prior join needs a B2 row with the same ordered source-wire digests.
+Stage 1 requires the exact evaluation key even when a requested alias shares a physical wire.
 An optional `proposal` in the join spec reruns acquisition on the merged observations.
 The Blackwell replay fixture contains the resident bytes and aggregate measured B2 of each uniform block
 from the archived v86-optb schedule (SHA-256 `05688249d858fe8e75d01a72f316e9649845aaf6a25e058a4c987ba08ece41e7`).

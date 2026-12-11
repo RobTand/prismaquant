@@ -422,10 +422,10 @@ class WireCatalog:
         return self.blobs[key]
 
     def require_observed_identity(self, unit, fmt, digest):
-        from .pact_wire_catalog import physical_wire_copies, role_digest
-        parts = physical_wire_copies(self.catalog, fmt, unit)
-        if parts and role_digest([copies[0]["blob_sha256"] for copies in parts]) != digest:
-            raise ValueError(f"{unit}: B2 observation differs from the physical wire")
+        from .pact_wire_catalog import catalog_roles, role_digest
+        roles = catalog_roles(self.catalog, fmt, unit)
+        if role_digest([r["source_wire_sha256"] for r in roles]) != digest:
+            raise ValueError(f"{unit}/{fmt}: B2 wire differs from catalog")
 
     def inspect(self, unit, fmt):
         """Return verified (bytes, table digest) per slice, or None for an incomplete wire."""

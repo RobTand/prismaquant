@@ -434,6 +434,8 @@ def test_missing_role_wires_keep_frame_pending_and_real_parts_count_once(tmp_pat
 
 def test_ordered_legacy_and_shared_wire_receipts(tmp_path):
     from prismaquant.pact_campaign_io import catalog_record
+    from prismaquant.pact_continuous_surface import WireCatalog
+    from prismaquant.pact_wire_catalog import Wave2CRecords, role_digest
 
     fmt = FP4 + "_R896"
     alias = fmt + "@" + NVFP4_T2
@@ -444,6 +446,15 @@ def test_ordered_legacy_and_shared_wire_receipts(tmp_path):
     legacy = {fmt: {"q": roles}}
     with pytest.raises(KeyError):
         catalog_record(legacy, alias, "q")
+    with pytest.raises(KeyError):
+        WireCatalog(legacy, tmp_path).require_observed_identity("q", alias, role_digest(["a"*64]*2))
+    original = ["b"*64, "c"*64]
+    reframed = Wave2CRecords(dict(schema="pact.lfm2_moe.wave2c.shared_export_cache.v1",
+            catalog={fmt: {"q": [row | dict(source_wire_sha256=d) for row, d in zip(roles, original, strict=True)]}}))
+    observed = WireCatalog(reframed, tmp_path)
+    observed.require_observed_identity("q", alias, role_digest(original))
+    with pytest.raises(ValueError, match="B2 wire differs"):
+        observed.require_observed_identity("q", alias, role_digest(original[::-1]))
     catalog = legacy | {alias: {"q": deepcopy(roles)}}
     other = catalog[alias]["q"]
     for i, row in enumerate(other):

@@ -585,6 +585,7 @@ def join_stage1(spec, base, output):
     require(previous is None or sparse is not None, "incremental join requires an explicit sparse roster")
     prior = read_pin(base, previous["catalog"]) if previous else {}
     catalog = prior.get("catalog", {})
+    fixed = {n for members in plan["fixed_members"].values() for n in members}
     docs, owners = [], {}
     def add_cost(ref, doc):
         i = len(docs)
@@ -593,9 +594,10 @@ def join_stage1(spec, base, output):
         for n, menu in doc["per_unit"].items():
             for f, row in menu.items():
                 lower = observation_lower(row)
+                require(n not in fixed and n in catalog.get(f, {}), f"{n}/{f}: B2 row without a variable wire")
                 roles = catalog_roles(catalog, f, n)
-                require(row["wire_sha256"] == role_digest([r["source_wire_sha256"] for r in roles]),
-                        "B2 observation differs from joined wire")
+                require(row.get("wire_sha256") == role_digest([r["source_wire_sha256"] for r in roles]),
+                        f"{n}/{f}: B2 wire differs from catalog")
                 key = n, f
                 if key in owners:
                     old = docs[owners[key]][2][n][f]
@@ -642,6 +644,8 @@ def join_stage1(spec, base, output):
                 draw = identity
             add_cost(dict(ref, path=str(path)), read_pin(root, ref))
         require(draw is not None, "missing prior Stage 1 draw")
+        require(all(f in units.get(n, ()) and (n in fixed or (n, f) in owners)
+                    for f, group in catalog.items() for n in group), "incomplete prior B2 format menu")
     seen = set()
     requested = trace_digests(spec)
     verified = set()
@@ -663,6 +667,9 @@ def join_stage1(spec, base, output):
             require((shard["block"], start, end) == (inputs["block"], inputs["start"], inputs["end"])
                     and 0 <= start < end <= len(block["members"]), "wrong B2 shard bounds")
             selected = requested_formats(block, block["members"][start:end], inputs.get("unit_formats"))
+            if sparse is None and "unit_formats" in inputs:
+                require(selected.keys() == set(block["members"][start:end]) and
+                        all(set(menu) == units[n] for n, menu in selected.items()), "incomplete B2 format menu")
             roster = {(n, f) for n, menu in selected.items() for f in menu}
             require(roster <= expected and (sparse is not None or roster.isdisjoint(seen)), "wrong B2 shard roster")
             seen.update(roster)
@@ -687,9 +694,9 @@ def join_stage1(spec, base, output):
                 verifier.verify(checks, error_message="corrupt Stage 1 wire")
             if shard["block"] not in plan["fixed_members"]:
                 cost = read_pin(root, shard["sensitivity"])
-                require(cost["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
-                        and roster == {(n, f) for n, menu in cost["per_unit"].items() for f in menu},
+                require(cost["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"] and cost["per_unit"].keys() == selected.keys(),
                         "wrong B2 sensitivity plan or roster")
+                require(all(cost["per_unit"][n].keys() == set(menu) for n, menu in selected.items()), "incomplete B2 format menu")
                 require(cost["fit_ids_sha256"] == inputs["fit_ids"]["sha256"]
                         and all(cost[k] == inputs[k] for k in ("seed_base", "k_probes")), "wrong B2 fit or probe draw")
                 for menu in cost["per_unit"].values():
