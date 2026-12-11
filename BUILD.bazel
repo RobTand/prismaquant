@@ -9020,6 +9020,13 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/wire_producer_contract",
+    srcs = [
+        "prismaquant/wire_producer_contract.py",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/perturbed_x_cache",
     srcs = [
         "prismaquant/perturbed_x_cache.py",
@@ -9728,6 +9735,7 @@ pq_py_library(
         ":prismaquant/pact_platform_tiers",
         ":prismaquant/rust_engines",
         ":prismaquant/tessera_serving_runtime_pin",
+        ":prismaquant/wire_producer_contract",
     ],
 )
 
@@ -12758,6 +12766,7 @@ pq_py_library(
         ":prismaquant/tessera_runtime_contract",
         ":prismaquant/tessera_serving_runtime_pin",
         ":prismaquant/tokenizer_files",
+        ":prismaquant/wire_producer_contract",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
@@ -13647,10 +13656,12 @@ pq_py_library(
         "prismaquant/rust_bins_manifests.json",
         "prismaquant/tessera_producer_tree.py",
         "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json",
+        "prismaquant/wire_producer_contract.py",
     ],
     deps = [
         ":prismaquant/digests",
         ":prismaquant/tessera_producer_tree",
+        ":prismaquant/wire_producer_contract",
     ],
 )
 
@@ -16264,6 +16275,7 @@ pq_py_library(
         ":prismaquant/pact_wire_catalog",
         ":prismaquant/tessera_reuse_authority",
         ":prismaquant/tessera_serving_runtime_pin",
+        ":prismaquant/wire_producer_contract",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
