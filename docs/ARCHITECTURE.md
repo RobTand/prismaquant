@@ -26057,6 +26057,7 @@ Optional route, Hessian, output Fisher, and weight-energy features carry their c
 One batch credits at most one gain per block and release. `missing_wires` counts physical weights.
 `missing_evals` counts unit and activation-format pairs. Wire jobs use `wire_formats`. Stage 1 jobs use `unit_formats`.
 Pin the Stage 3 continuous proposal as `refinement_domain` to score a qualified rate outside the seed menu.
+Pass the same pin to Stage 2 placement and export for a mixed census assignment. Each unit must admit its assigned rate.
 Use `layers_per_shard` to bundle requests. Set `prior_catalog` to a pinned joined catalog to reuse verified encodes.
 A sparse join requires the exact requested `unit_formats`. To extend a join, pass its catalog and sensitivity
 index pins in `previous` and use a new output directory. The catalog binds the sorted sensitivity
@@ -26065,6 +26066,7 @@ Every variable-unit evaluation in a prior join needs a B2 row with the same orde
 Stage 1 requires the exact evaluation key even when a requested alias shares a physical wire.
 For wire-only repair, submit the replacement manifest in `wire_shards` on an incremental join.
 The join verifies the wire and retains the exact measurement. A full join requires an exact price for every seed cell.
+For a legacy wire without a key, the join checks the ordered role identities, byte counts and both digests before it adopts the keyed replacement.
 A refinement join can retain finite-schedule prefixes. Both joins bind each sensitivity document to the source,
 routing, fit windows and joint probe protocol. Legacy indexes require their original shard caches.
 An optional `proposal` in the join spec uses the pinned topology. Resident charges stay pending until Stage 3.

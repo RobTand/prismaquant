@@ -7955,28 +7955,37 @@ def test_join_binds_protocol_prefix_and_legacy_cache(stage1_bundle, tmp_path):
         propose("forged", roster)
 
 
-def test_nonseed_refinement_and_wire_only_repair(wire_campaign, campaign_checkout, tmp_path, monkeypatch):
+def _measure_refinement(wire_campaign, tmp_path, monkeypatch, menu, *, legacy=False):
     from collections import OrderedDict
     from prismaquant import pact_campaign_probe as probe, pact_campaign_wire as wire
     from prismaquant.pact_campaign_jobs import join_stage1
-    from prismaquant.pact_continuous_surface import WireCatalog
-    from prismaquant.pact_frontier_acquisition import propose
 
     plan, spec, blocks, formats, weights = wire_campaign
     block = blocks[0]
     unit = block["members"][0]
-    fmt = BF + "_R768"
-    domain = {n:formats + [fmt] for b in blocks for n in b["members"]}
+    domain = {n:formats + menu for b in blocks for n in b["members"]}
     pin = write(tmp_path, "domain", codec.encoded(dict(schema="prismaquant.pact_continuous_proposals.v1",
         plan_inputs_sha256=spec["plan_inputs"]["sha256"], topology_sha256=plan["topology_sha256"],
         scope_sha256="a"*64, contract_sha256=installed_runtime_snapshot().sha256, serving_image=QWEN4_IMAGE,
         qualified_formats=domain)))
     spec |= dict(refinement_domain=pin, k_probes=2, seed_base=5774)
-    part = dict(block=block["module"], start=0, end=2, unit_formats={unit:[fmt]})
+    part = dict(block=block["module"], start=0, end=2, unit_formats={unit:menu})
     with pytest.raises(ValueError, match="invalid sparse formats"):
         wire.wire_shard(spec | part | dict(unit_formats={unit:[BF+"_R784"]}), tmp_path, tmp_path/"illegal", device="cpu")
     first = tmp_path / "wire"
     wire.wire_shard(spec | part, tmp_path, first, device="cpu")
+
+    wire_ref = file_pin(first/"wire-shard.json")
+    if legacy:
+        manifest = read_pin(first, wire_ref)
+        for fmt in menu:
+            for i, role in enumerate(wire_roles(manifest["catalog"][fmt][unit])):
+                del role["weight_wire_key"]
+                filename = f"{fmt}-{i}.tessera"
+                write(first, filename, (first / role["file"]).read_bytes())
+                role.update(file=filename, rel_path=filename)
+        write(first, "legacy.json", codec.encoded(manifest))
+        wire_ref = file_pin(first/"legacy.json")
 
     class Teacher(torch.nn.Module):
         config = SimpleNamespace(hidden_size=64, vocab_size=64, num_hidden_layers=1)
@@ -8003,12 +8012,23 @@ def test_nonseed_refinement_and_wire_only_repair(wire_campaign, campaign_checkou
     monkeypatch.setattr(probe, "campaign_capture_guard", lambda _:guard)
     dest = tmp_path / "measure"
     dest.mkdir()
-    probe.stage1(spec | part | dict(wire_shard=file_pin(first/"wire-shard.json")), tmp_path, dest, device="cpu")
+    probe.stage1(spec | part | dict(wire_shard=wire_ref), tmp_path, dest, device="cpu")
     joined = tmp_path / "joined"
     join_stage1(spec | dict(unit_formats=part["unit_formats"], shards=[file_pin(dest/"shard.json")]), tmp_path, joined)
     previous = {k:file_pin(joined/(k+".json")) for k in ("catalog","sensitivity")}
+    return spec, part, unit, joined, previous
+
+
+def test_nonseed_refinement_and_wire_only_repair(wire_campaign, campaign_checkout, tmp_path, monkeypatch):
+    from prismaquant import pact_campaign_wire as wire
+    from prismaquant.pact_campaign_jobs import join_stage1
+    from prismaquant.pact_continuous_surface import WireCatalog
+    from prismaquant.pact_frontier_acquisition import propose
+
+    fmt = BF + "_R768"
+    spec, part, unit, joined, previous = _measure_refinement(wire_campaign, tmp_path, monkeypatch, [fmt])
     catalog = read_pin(joined, previous["catalog"])["catalog"]
-    obs = read_pin(dest, file_pin(dest/"sensitivity.json"))["per_unit"]
+    obs = read_pin(joined, read_pin(joined, previous["sensitivity"])[0])["per_unit"]
     assert set(obs) == {unit} and obs[unit][fmt]["b2"] > 0.
     for row in wire_roles(catalog[fmt][unit]):
         Path(row["rel_path"]).unlink()
@@ -8019,7 +8039,7 @@ def test_nonseed_refinement_and_wire_only_repair(wire_campaign, campaign_checkou
     work.mkdir()
     for stage in ("wire-shard", "stage1"):
         out = tmp_path / (stage+"-jobs")
-        jobs(dict(stage=stage, plan_inputs=spec["plan_inputs"], topology=spec["topology"], refinement_domain=pin,
+        jobs(dict(stage=stage, plan_inputs=spec["plan_inputs"], topology=spec["topology"], refinement_domain=spec["refinement_domain"],
                   measurement={}, image=QWEN4_IMAGE, experts_per_shard=1, work_dir=str(work), **batch), tmp_path, out, out)
         jobs_out = campaign_json((out/"jobs.json").read_bytes())
         if stage == "wire-shard":
@@ -8037,3 +8057,99 @@ def test_nonseed_refinement_and_wire_only_repair(wire_campaign, campaign_checkou
     for row in wire_roles(table[fmt][unit]):
         path = Path(row["rel_path"])
         assert path.parent == repair and file_sha256hex(path) == row["blob_sha256"]
+
+
+def test_legacy_wire_only_repair_authenticates_sliced_aliases(wire_campaign, tmp_path, monkeypatch):
+    from prismaquant import pact_campaign_wire as wire
+    from prismaquant.pact_campaign_jobs import join_stage1
+
+    bare = FP8 + "_R768"
+    alias = bare + "@e4m3_per_row_unfloored_t2"
+    spec, part, unit, joined, previous = _measure_refinement(wire_campaign, tmp_path, monkeypatch, [bare, alias], legacy=True)
+    prior = read_pin(joined, previous["catalog"])
+    old = wire_roles(prior["catalog"][alias][unit])
+    assert len(old) == 2 and all("weight_wire_key" not in r for r in old)
+    for role in old:
+        Path(role["rel_path"]).unlink()
+    roster = {unit: [alias]}
+    repair = tmp_path / "replacement"
+    wire.wire_shard(spec | part | dict(unit_formats=roster, prior_catalog=previous["catalog"]), tmp_path, repair, device="cpu")
+    replacement = read_pin(repair, file_pin(repair / "wire-shard.json"))
+    def merge(label, manifest, old_catalog=previous["catalog"]):
+        write(repair, label + ".json", codec.encoded(manifest))
+        join_stage1(spec | dict(previous=previous | {"catalog": old_catalog}, unit_formats=roster,
+                                wire_shards=[file_pin(repair / (label + ".json"))]), tmp_path, tmp_path / label)
+
+    merge("merged", replacement)
+    merged = campaign_json((tmp_path / "merged/catalog.json").read_bytes())["catalog"]
+    for before, after in zip(old, wire_roles(merged[alias][unit]), strict=True):
+        path = Path(after["rel_path"])
+        assert path == repair / (after["weight_wire_key"] + ".tessera")
+        assert file_sha256hex(path) == before["blob_sha256"] and after["identity"] == before["identity"]
+    for sibling, repaired, before in zip(wire_roles(merged[bare][unit]), wire_roles(merged[alias][unit]),
+                                         wire_roles(prior["catalog"][bare][unit]), strict=True):
+        assert sibling == before | {"weight_wire_key": repaired["weight_wire_key"]}
+        assert file_sha256hex(Path(sibling["rel_path"])) == before["blob_sha256"]
+    assert (tmp_path / "merged/sensitivity.json").read_bytes() == (joined / "sensitivity.json").read_bytes()
+    for key, value in (("blob_bytes", 1), ("blob_sha256", "a"*64), ("source_wire_sha256", "a"*64),
+                       ("identity", old[0]["identity"] | {"input_global_scale": 9.0})):
+        bad = deepcopy(replacement)
+        wire_roles(bad["catalog"][alias][unit])[0][key] = value
+        with pytest.raises(ValueError, match="conflicting Stage 1 wire|invalid physical wire"):
+            merge(key, bad)
+    for fmt in (bare, alias):
+        wire_roles(prior["catalog"][fmt][unit])[0]["weight_wire_key"] = "a"*64
+    with pytest.raises(ValueError, match="conflicting Stage 1 wire"):
+        merge("wrong-key", replacement, write(tmp_path, "keyed-catalog.json", codec.encoded(prior)))
+
+
+def test_nonseed_mixed_census_placement_and_export(tmp_path, put, campaign_checkout):
+    from prismaquant.pact_campaign_jobs import plan_placements, stage2_placement
+    from prismaquant.pact_frontier_acquisition import propose
+
+    seed, high = BF + "_R512", BF + "_R640"
+    middle = BF + "_R576"
+    domain = {"q": [seed, middle, high], "k": [seed, middle]}
+    block = dict(module="qkv", members=list(domain), candidate_formats=[[seed, seed]])
+    topo = dict(blocks=[block], fixed_wire_manifest={})
+    topology = put("topology", topo)
+    config = put("model/config.json", dict(architectures=[QWEN4_ARCH]))
+    plan = put("plan", dict(topology_sha256=topology["sha256"], shared_files={}, passthrough={}, fixed_entries={},
+        model=str(tmp_path/"model"), architectures=[QWEN4_ARCH], tensor_parallel=1, config_sha256=config["sha256"],
+        stacks={}, source_keys={n:n+".weight" for n in domain}, format_entries={seed:dict(grid="BF16", q256=512)}))
+    costs = {"q": {seed: {"b2": 2.}, middle: {"b2": 1.}, high: {"b2": 0.}},
+             "k": {seed: {"b2": 1.}, middle: {"b2": 2.}}}
+    options = dict(layer=0, choices=[dict(assignment=dict.fromkeys(domain, seed), resident_bytes=2)], relaxed_formats=[domain])
+    acquisition = propose(costs, {"qkv": options}, [dict(resident_bytes=3)], {(n,f) for n, fs in domain.items() for f in fs})
+    census, = acquisition["missing_censuses"]
+    assignment = census["assignment"]
+    assert assignment == {"q": high, "k": seed}
+    pin = put("domain", dict(schema="prismaquant.pact_continuous_proposals.v1", scope_sha256="a"*64,
+        serving_image=QWEN4_IMAGE, contract_sha256=installed_runtime_snapshot().sha256, qualified_formats=domain,
+        plan_inputs_sha256=plan["sha256"], topology_sha256=topology["sha256"], acquisition=acquisition))
+    spec = dict(plan_inputs=plan, topology=topology)
+    arm = dict(assignment=put("choices", assignment), placement=dict(layout="uniform"), checkpoint=str(tmp_path/"model"))
+    for request, choices in ((spec, assignment), (spec | {"refinement_domain": pin}, {"q": seed, "k": high})):
+        with pytest.raises(ValueError, match="assignment outside"):
+            stage2_placement(request | arm, tmp_path, topo, choices, "mixed")
+        choice_pin = arm["assignment"] if choices == assignment else put("swapped", choices)
+        with pytest.raises(ValueError, match="assignment outside"):
+            export_plan(request | {"assignment": choice_pin}, tmp_path, tmp_path/"bad-export")
+    placements = tmp_path / "placements"
+    plan_placements(spec | dict(refinement_domain=pin, arms={"control": dict(pattern=[middle], run_length=1, layout="uniform")}),
+                    tmp_path, placements)
+    control = campaign_json((placements / "placements.json").read_bytes())["control"]
+    assert control["refinement_domain"]["sha256"] == pin["sha256"]
+    assert read_pin(placements, control["assignment"]) == {"q": middle, "k": middle}
+    for stage in ("stage2", "export-arm"):
+        out = tmp_path / stage
+        jobs(spec | dict(stage=stage, refinement_domain=pin, work_dir=str(tmp_path/"work"), measurement={},
+                         image=QWEN4_IMAGE, arms={"mixed": arm}), tmp_path, out, out)
+        job, = campaign_json((out/"jobs.json").read_bytes())
+        payload = read_pin(out, job["spec"])
+        if stage == "stage2":
+            assert stage2_placement(payload, out, topo, assignment, "mixed") == (("uniform", {BF: 1}), None)
+        else:
+            export_plan(payload, out, out)
+            assert {u: v["q256"] for u, v in campaign_json((out/"plan.json").read_bytes()).items()} == {
+                "q.weight": 640, "k.weight": 512}
