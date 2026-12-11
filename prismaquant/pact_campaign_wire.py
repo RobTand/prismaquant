@@ -7,7 +7,7 @@ from pathlib import Path
 import os
 
 from .activation_operators import grid_activation_contract, requires_input_global_scale, weight_format
-from .wire_producer_contract import PRODUCER_IMAGE_ENV, TESSERA_PRODUCER_TARGET, WIRE_GPU_ARCH, wire_producer_images
+from .wire_producer_contract import PRODUCER_IMAGE_ENV, TESSERA_PRODUCER_TARGET, WIRE_GPU_ARCH, probed_wire_gpu_arch, wire_producer_images
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from .io_engine import ENGINE
 from .pact_campaign_io import bind_source, campaign_fit_draw, campaign_json, require_fit_calibration, shard_suffix, require_hessian_source, measured_environment, pin, read_pin, require, write, require_spark_host
@@ -130,13 +130,12 @@ def _wire_provenance(plan, spec):
         return None  # Historical single-image jobs.
     import tessera
     import torch
-    from tessera.serving.backend import probed_platform_token
 
     expected = _expected_wire_producer(plan, spec)
     require(Path(tessera.__file__).resolve() == TESSERA_PRODUCER_TARGET / "tessera/__init__.py",
             "wire producer imported Tessera outside the pinned source mount")
     require(torch.cuda.device_count() == 1, "wire producer requires one visible GPU")
-    observed = dict(expected, image=os.environ.get(PRODUCER_IMAGE_ENV), gpu_arch=probed_platform_token(torch=torch))
+    observed = dict(expected, image=os.environ.get(PRODUCER_IMAGE_ENV), gpu_arch=probed_wire_gpu_arch(torch))
     require(observed == expected, "wire producer image or GPU differs from the campaign")
     return observed
 

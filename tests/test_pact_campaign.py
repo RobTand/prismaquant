@@ -7868,3 +7868,20 @@ def test_wire_producer_write_and_read(wire_campaign, tmp_path, monkeypatch, put)
     monkeypatch.setenv("PACT_WIRE_PRODUCER_IMAGE", "alias@" + amd.split("@")[1])
     with pytest.raises(ValueError, match="producer"):
         observed(plan, spec)
+    from prismaquant.wire_producer_contract import probed_wire_gpu_arch
+    rocm_torch = SimpleNamespace(
+        version=SimpleNamespace(hip="7.1"),
+        cuda=SimpleNamespace(get_device_properties=lambda _: SimpleNamespace(gcnArchName="gfx1201:sramecc-:xnack-")),
+    )
+    assert probed_wire_gpu_arch(rocm_torch) == "gfx1201"
+    cuda_torch = SimpleNamespace(
+        version=SimpleNamespace(hip=None),
+        cuda=SimpleNamespace(get_device_capability=lambda _: (12, 1)),
+    )
+    assert probed_wire_gpu_arch(cuda_torch) == "sm_121"
+    bad_rocm = SimpleNamespace(
+        version=SimpleNamespace(hip="7.1"),
+        cuda=SimpleNamespace(get_device_properties=lambda _: SimpleNamespace(gcnArchName=None)),
+    )
+    with pytest.raises(ValueError, match="gcnArchName"):
+        probed_wire_gpu_arch(bad_rocm)

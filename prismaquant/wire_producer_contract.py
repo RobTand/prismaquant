@@ -29,3 +29,17 @@ def require_wire_serving_image(planned, image):
         serving = (planned.get("serving") or {}).get("image")
         if not isinstance(serving, str) or not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", serving) or image != serving:
             raise ValueError("wire producers require the pinned serving image in the plan")
+
+
+def probed_wire_gpu_arch(torch_module) -> str:
+    """Measure the visible GPU ISA token without importing Tessera's serving package."""
+    if getattr(getattr(torch_module, "version", None), "hip", None):
+        name = getattr(torch_module.cuda.get_device_properties(0), "gcnArchName", None)
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("ROCm wire producer reports no gcnArchName")
+        token = name.strip().split(":", 1)[0]
+        if not re.fullmatch(r"gfx[0-9a-z]+", token):
+            raise ValueError(f"unexpected ROCm gcnArchName {name!r}")
+        return token
+    major, minor = torch_module.cuda.get_device_capability(0)
+    return f"sm_{major}{minor}"
