@@ -817,6 +817,7 @@ def test_wire_producer_rocm_argv(monkeypatch):
     from types import SimpleNamespace
     import stat
     runner = _runner()
+    monkeypatch.setattr(runner.os, "uname", lambda: SimpleNamespace(machine="x86_64"))
     source = ADMISSION["source"]
     document = dict(pact_stage="wire-shard", producer_platform="x86_64-rocm",
                     checkout_mount=dict(source=source["checkout"], commit=source["commit"], target="/workspace", readonly=True),
@@ -842,3 +843,10 @@ def test_wire_producer_rocm_argv(monkeypatch):
     for bad in ({}, {"HIP_VISIBLE_DEVICES": "0,1"}, devices | {"ROCR_VISIBLE_DEVICES": "1"}):
         with pytest.raises(RuntimeError, match="GPU|visible|VISIBLE"):
             create(bad)
+    monkeypatch.setattr(runner.os, "uname", lambda: SimpleNamespace(machine="aarch64"))
+    with pytest.raises(RuntimeError, match="worker architecture"):
+        create(devices)
+    document["producer_platform"] = "aarch64-cuda"
+    cuda = create({"CUDA_VISIBLE_DEVICES": "2"})
+    assert cuda[cuda.index("--device") + 1] == "nvidia.com/gpu=2"
+    assert "--device=/dev/kfd" not in cuda and "--group-add" not in cuda

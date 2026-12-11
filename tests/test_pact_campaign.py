@@ -7626,6 +7626,7 @@ def test_wire_producer_write_and_read(wire_campaign, tmp_path, monkeypatch, put)
     host = tmp_path / "hostname"
     host.write_text("celestia\n")
     monkeypatch.setattr(io, "SPARK_HOST_FILE", host)
+    monkeypatch.setattr(io.socket, "gethostname", lambda: "producer-container")
     monkeypatch.setattr(wire, "TESSERA_PRODUCER_TARGET", Path(tessera.__file__).resolve().parents[1])
     monkeypatch.setenv("PACT_IMAGE_DIGEST", amd.split("@")[1])
     monkeypatch.setenv("PACT_WIRE_PRODUCER_IMAGE", amd)
