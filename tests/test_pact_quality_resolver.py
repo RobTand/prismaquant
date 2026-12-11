@@ -199,11 +199,11 @@ def test_two_anchors_and_nonfinite_holdout_refuse_selection():
         assert is_measured_witness(get(512))
 
 
-def test_holdout_uses_measured_loss_when_moment_expansion_rounds_it_to_zero():
+def test_holdout_preserves_measured_loss_without_moment_cancellation():
     rows = {q: signed_row(q, (1, 0), (w, 0)) for q, w in zip(RATES, (-2.0, -1.0 + 2**-30, -0.5))}
     get = resolver_for(rows)[2]
     assert get(512).row["predicted_dloss"] == 2**-62
-    assert get(512).moments["predicted_dloss"] == 0
+    assert get(512).moments["predicted_dloss"] == 2**-62
     assert get(448).reason == "nonfinite_loo_band"
 
 
@@ -330,3 +330,24 @@ def test_missing_context_names_the_absent_field(axis):
 def test_invalid_uncertainty_controls_refuse(options):
     with pytest.raises(ValueError, match=next(iter(options))):
         resolver_for(aligned_rows(), **options)
+
+
+def test_scoped_resolver_preserves_stable_interior_minimum_under_cancellation():
+    from decimal import Decimal, localcontext
+
+    amplitude = Decimal(10) ** 8
+    with localcontext() as ctx:
+        ctx.prec = 70
+        residual = ((amplitude + 1) ** 3 * (amplitude - 1)).sqrt().sqrt()
+        expected = float((amplitude - residual) ** 2 / 2)
+    a = float(amplitude)
+    rows = {
+        512: signed_row(512, (a, a), (-a - 1.0, -a - 1.0)),
+        768: signed_row(768, (a, a), (-a + 1.0, -a + 1.0)),
+        896: signed_row(896, (a, a), (-a + 4.0, -a + 4.0)),
+    }
+    _, _, get = resolver_for(rows, interior=(576,))
+    gap = get(576)
+    assert isinstance(gap, QualityGap)
+    assert gap.reason == "unmeasured_interior_minimum"
+    assert gap.diagnostics["moments"]["predicted_dloss"] == pytest.approx(expected, rel=5e-8)

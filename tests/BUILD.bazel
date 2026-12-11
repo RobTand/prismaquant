@@ -21939,6 +21939,36 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_library(
+    name = "test_pact_tier2_lib",
+    srcs = [
+        "test_pact_tier2.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/activation_operators",
+        "//:prismaquant/commingling_receipt",
+        "//:prismaquant/digests",
+        "//:prismaquant/lane_eligibility",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/pact_campaign_prices",
+        "//:prismaquant/pact_campaign_roles",
+        "//:prismaquant/pact_continuous_campaign",
+        "//:prismaquant/pact_continuous_surface",
+        "//:prismaquant/pact_cpu_placement",
+        "//:prismaquant/pact_expert_classes",
+        "//:prismaquant/pact_stage2_affine",
+        "//:prismaquant/tessera_allocator",
+        "//:prismaquant/tessera_full_domain_acquisition",
+        "//:prismaquant/tessera_menu",
+        "//:prismaquant/tessera_rate_surface",
+        "//:prismaquant/tessera_runtime_contract",
+        "@pq_pip//pytest",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//torch",
+    ],
+)
+
 pq_py_test(
     name = "test_tensor_digest_owner_recipes_2638",
     path = "tests/test_tensor_digest_owner_recipes_2638.py",
@@ -29676,6 +29706,7 @@ pq_py_library(
         "//:prismaquant/rung_allowability",
         "//:prismaquant/tessera_allocator",
         "//:prismaquant/tessera_formats",
+        "//:prismaquant/tessera_full_domain_acquisition",
         "//:prismaquant/tessera_rate_surface",
         ":canonical_quality_fixtures",
         ":test_allocator_sibling_aggregation_lib",
@@ -40408,6 +40439,22 @@ pq_py_library(
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
     ],
+)
+
+pq_py_test(
+    name = "test_pact_tier2",
+    path = "tests/test_pact_tier2.py",
+    library = ":test_pact_tier2_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_library(

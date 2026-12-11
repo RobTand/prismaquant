@@ -1667,6 +1667,8 @@ pq_py_library(
         ":prismaquant/commingling_receipt",
         ":prismaquant/digests",
         ":prismaquant/pact_campaign_io",
+        ":prismaquant/pact_cpu_placement",
+        ":prismaquant/pact_stage2_affine",
         ":prismaquant/pact_v2_schedule_builder",
         ":prismaquant/student_t",
         ":prismaquant/tensor_digests",
@@ -7027,6 +7029,27 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_continuous_campaign",
+    srcs = [
+        "prismaquant/pact_continuous_campaign.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_operators",
+        ":prismaquant/commingling_receipt",
+        ":prismaquant/digests",
+        ":prismaquant/pact_campaign_io",
+        ":prismaquant/pact_campaign_roles",
+        ":prismaquant/pact_continuous_surface",
+        ":prismaquant/pact_expert_classes",
+        ":prismaquant/pact_stage2_affine",
+        ":prismaquant/pact_v2_mixed_domain",
+        ":prismaquant/tessera_menu",
+        "@pq_pip//tessera_quant",
+    ],
+)
+
+pq_py_library(
     name = "archive/gridbook_lane_2026-09-02/tests/test_dsv4_packed_expert_export_bridge",
     srcs = [
         "archive/gridbook_lane_2026-09-02/tests/test_dsv4_packed_expert_export_bridge.py",
@@ -8342,7 +8365,10 @@ pq_py_library(
         ":prismaquant/pact_campaign_mixed",
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_checkpoint_files",
+        ":prismaquant/pact_continuous_campaign",
+        ":prismaquant/pact_continuous_surface",
         ":prismaquant/pact_platform_tiers",
+        ":prismaquant/pact_stage2_affine",
         ":prismaquant/pact_v2_block",
         ":prismaquant/pact_v2_mixed_domain",
         ":prismaquant/pact_v2_schedule_builder",
@@ -10583,6 +10609,20 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_stage2_affine",
+    srcs = [
+        "prismaquant/pact_stage2_affine.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/pact_continuous_surface",
+        ":prismaquant/pact_cpu_placement",
+        "@pq_pip//scipy",
+    ],
+)
+
+pq_py_library(
     name = "archive/pq_experiments_2026-11-09/experiments/glm_native_moe_launch",
     srcs = [
         "archive/pq_experiments_2026-11-09/experiments/glm_native_moe_launch.py",
@@ -11124,6 +11164,24 @@ pq_py_library(
     name = "archive/gridbook_lane_2026-09-02/prismaquant/gridbook_format_contract",
     srcs = [
         "archive/gridbook_lane_2026-09-02/prismaquant/gridbook_format_contract.py",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/pact_expert_classes",
+    srcs = [
+        "prismaquant/pact_expert_classes.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_operators",
+        ":prismaquant/commingling_receipt",
+        ":prismaquant/pact_campaign_roles",
+        ":prismaquant/pact_continuous_surface",
+        ":prismaquant/pact_v2_mixed_domain",
+        ":prismaquant/tessera_formats",
+        "@pq_pip//numpy",
+        "@pq_pip//tessera_quant",
     ],
 )
 
@@ -11756,6 +11814,7 @@ pq_py_library(
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/joint_aura_rows",
+        ":prismaquant/pact_continuous_surface",
         ":prismaquant/rung_allowability",
         ":prismaquant/rust_engines",
         ":prismaquant/tessera_allocator",
@@ -12968,6 +13027,7 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/pact_campaign_gold",
         ":prismaquant/pact_campaign_io",
+        ":prismaquant/pact_cpu_placement",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
     ],
@@ -18065,6 +18125,13 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_cpu_placement",
+    srcs = [
+        "prismaquant/pact_cpu_placement.py",
+    ],
+)
+
+pq_py_library(
     name = "archive/gridbook_lane_2026-09-02/tests/test_aura_cb_reprice_preflight",
     srcs = [
         "archive/gridbook_lane_2026-09-02/tests/test_aura_cb_reprice_preflight.py",
@@ -18852,6 +18919,23 @@ pq_py_library(
         ":prismaquant/name_projection",
         ":prismaquant/native_render_policies",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/pact_continuous_surface",
+    srcs = [
+        "prismaquant/pact_continuous_surface.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_operators",
+        ":prismaquant/digests",
+        ":prismaquant/lane_eligibility",
+        ":prismaquant/tessera_runtime_contract",
+        "@pq_pip//numpy",
+        "@pq_pip//scipy",
+        "@pq_pip//tessera_quant",
     ],
 )
 

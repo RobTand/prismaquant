@@ -277,6 +277,8 @@ def make_scientific_price_sum(members: list, *, format_name: str) -> dict | None
         return None
     if any(value is None for value in prices):
         raise RungAllowabilityError("scientific sum cannot mix complete and unqualified quantities")
+    if len({item["unit"] for item in members}) != len(members):
+        raise RungAllowabilityError("scientific sum repeats a physical member")
     reference = members[0]["row"]["quality_scope"]
     for item in members:
         scope = item["row"]["quality_scope"]

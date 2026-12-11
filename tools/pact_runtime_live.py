@@ -2,6 +2,8 @@
 from collections import Counter
 from contextlib import ExitStack
 from pathlib import Path
+from functools import cached_property
+import os
 from unittest.mock import patch
 
 from prismaquant.pact_campaign_io import require, runtime_reply
@@ -210,7 +212,12 @@ class LiveProbe:
         require(not self.graph_events, "unexpected CUDA graph replay during compute_logits")
         return logits, dict(records=self.records, fallback_dispatches=self.unmatched)
 
+    @cached_property
+    def isolated_cpu_masks(self):
+        return set()
+
     def isolate(self, order, cycles):
+        self.isolated_cpu_masks.add(tuple(sorted(os.sched_getaffinity(0))))
         self.torch.cuda.synchronize()
         events, same = {}, []
         for name in order:
@@ -222,6 +229,7 @@ class LiveProbe:
             require(out.dtype == ref.dtype and out.shape == ref.shape, f"isolated output differs at {name}")
             same.append((out == ref).all())  # Value equality on the device: NaN differs and -0.0 equals 0.0.
         self.torch.cuda.synchronize()
+        self.isolated_cpu_masks.add(tuple(sorted(os.sched_getaffinity(0))))
         for name, ok in zip(order, self.torch.stack(same).tolist() if same else ()):
             require(ok, f"isolated output differs at {name}")
         return {name: a.elapsed_time(b) for name,(a,b) in events.items()}
@@ -271,7 +279,9 @@ class LiveProbe:
             for kind, items in (("parameter", mod.named_parameters),("buffer", mod.named_buffers)):
                 for tensor, value in items(recurse=False, remove_duplicate=False):
                     add(op,name,f"{kind}.{tensor}",value)
-        return dict(rank=self.rank, backings=list(by_storage.values()), fixed_modules=sorted(fixed),
+        from prismaquant.pact_cpu_placement import placement_evidence
+        return dict(rank=self.rank, isolated_cpu_placement=placement_evidence(self.isolated_cpu_masks),
+                    backings=list(by_storage.values()), fixed_modules=sorted(fixed),
                     resident_cuda_bytes=sum(row["byte_count"] for row in by_storage.values()))
 
 

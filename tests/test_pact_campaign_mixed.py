@@ -406,7 +406,7 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
         sensitivity=[put("b2", dict(per_unit=b2, plan_inputs_sha256=inputs["sha256"], weights_sha256=shard["sha256"],
             routing_traces_sha256=route["sha256"], fit_ids_sha256=tokens["fit_ids"]["sha256"], total_seqs=2,
             k_probes=1, seed_base=42, seq_len=2, token_scope="fixture", probe_distribution="fixture",
-            temperature=1, components=[]))], image=QWEN4_IMAGE,
+            temperature=1, components=["W", "A", "WA"]))], image=QWEN4_IMAGE,
         runtime_contract=write(tmp_path, "contract", installed_runtime_snapshot().raw))
     prices_dir = tmp_path/"prices"
     def capture_contract(*args, **kwargs):
@@ -915,7 +915,7 @@ def test_measured_only_tp_campaign_seals_synchronous_rank_time_and_producer_inpu
 
     sensitivity = put("b2",dict(per_unit=costs, plan_inputs_sha256=plan["sha256"], weights_sha256="1"*64,
         routing_traces_sha256=None, fit_ids_sha256=fit["sha256"], total_seqs=2, k_probes=1, seed_base=42,
-        seq_len=2, token_scope="fixture", probe_distribution="fixture", temperature=1, components=[]))
+        seq_len=2, token_scope="fixture", probe_distribution="fixture", temperature=1, components=["W", "A", "WA"]))
     inputs = common | dict(scope=put("scope",receipt["scope"]), receipt=ref | {"path":str(out/ref["path"])},
         runtime_contract=write(tmp_path,"contract",snapshot.raw), trial_evidence="trace", sensitivity=[sensitivity])
     assemble_prices(inputs,tmp_path,tmp_path/"prices",launch_agreement,operative_scales)
