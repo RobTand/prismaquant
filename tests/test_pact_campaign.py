@@ -6188,6 +6188,36 @@ def test_wire_aliases_share_encode_file_and_decode(wire_campaign, tmp_path, monk
             if kind == "dense":
                 assert unit["identity"].get("input_global_scale") == (2.5 if fmt == base else None)
 
+    if kind == "routed":
+        check_routed_alias_receipts(name, formats, catalog)
+
+
+def check_routed_alias_receipts(name, formats, catalog):
+    from prismaquant.pact_campaign_io import catalog_record
+    from prismaquant.pact_campaign_receipt import combined_backings, _whole_tuple_observations
+
+    table = installed_runtime_snapshot().eligibility
+    lanes = {c.activation_contract: c.executes[0] for c in table.cells if c.family == FP4 and c.structure == "routed_moe"
+             and c.regime == "decode" and c.runtime_image == QWEN4_PLAN_IMAGE and 896 in c.rungs_q256}
+    static, dynamic = "e2m1_group16_ue4m3_static", "e2m1_group16_ue4m3_dynamic_t2"
+    censuses, times = [], {}
+    for fmt, operator, resident, ms in zip(formats, (static, dynamic), (50, 80), (3, 7), strict=True):
+        key = fmt + "/" + name
+        digest = catalog_record(catalog, fmt, name)["blob_sha256"]
+        op = dict(modules=[name], reference_rungs=[896], activation_contract=operator, launches={"decode": lanes[operator]})
+        memory = [dict(backing=digest, byte_count=resident, owners=[dict(operator=key, module=name, tensor="w")]),
+                  dict(backing="norm", byte_count=2, owners=[dict(operator="stock", module="norm", tensor="w")])]
+        censuses.append(dict(arm=fmt, operators={key: op}, fixed_modules=["norm"], backings=memory,
+                             resident_cuda_bytes=resident + 2, placement={"layout": "uniform"}))
+        times[fmt] = {"decode": {name: ms}}
+    ops, memory = combined_backings(censuses, ["decode"], 0)
+    trials = _whole_tuple_observations({0: censuses}, times, ops, 1000)
+    sizes = {row["owners"][0]["operator"]: row["byte_count"] for row in memory}
+    assert lanes[static] != lanes[dynamic]
+    assert {r["operator"]: (r["lane"], trial["ticks"], sizes[r["operator"]])
+            for trial in trials for r in trial["readers"]} == {
+                formats[0] + "/" + name: (lanes[static], 3000, 50), formats[1] + "/" + name: (lanes[dynamic], 7000, 80)}
+
 
 def test_wire_shard_write_fails_before_receipts(wire_campaign, tmp_path, monkeypatch):
     from threading import current_thread, main_thread
