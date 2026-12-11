@@ -19,9 +19,9 @@ from prismaquant.pact_v2_binder import (
 
 BF, FP8, FP4 = "TESSERA_BF16_K1", "TESSERA_E4M3_K1", "TESSERA_E2M1_K2"
 QWEN4_IMAGE = ("192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:"
-               "a9f987fdbd3e4493973ca4715eeb707620ef7d4fb3c8c391a0a9b7d730fbb70d")
-QWEN4_CODE = dict(tessera_commit="16ac8ab3fa37432ceb1ef8036ac04f2f72f33b55",
-                 serving_source_sha256="9bfc839de777f59cb3b0cbfca4e6e28aeabdf7cfdd6e1fa22e0916976c45742a")
+               "bb9a79c4709c1d2aed234b486b17175bac662764ac40e210b53794b63532259d")
+QWEN4_CODE = dict(tessera_commit="980c6d76b3535192a0153ba3d639df8ab67ee441",
+                 serving_source_sha256="914fda95f27f49952c1134b73f889fee2fcc080108dd716838e726d9a7c2c8bf")
 QWEN4_ARCH = "Qwen4MoeForConditionalGeneration"
 BF16_LAUNCH = ("tessera::fused_window_dense", "native_fused_window_dense_bf16")
 QKVZ_UNITS = tuple("model.layers.1.linear_attn.in_proj_" + suffix for suffix in ("qkv", "z"))

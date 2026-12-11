@@ -155,3 +155,10 @@ The producer and serving pin is `e9e959e00ca3f80669c2bf38c7fc62ceedeb6378`.
 The contract SHA-256 is `2941fc6c4d8fc8e73840fcd11fe1eb6388292f995cc9aedaf0b5423f62e0658c`.
 The grammar SHA-256 is `87e5b33b8e8c11c5f3e2b97c5e5055ecef5d83dd6ec2ae248df4564b454891e4`.
 The new Qwen4 cells do not change the 14 GLM rows or their October estimates.
+
+## Contract v88 pin update, 2026-12-11
+
+The producer and serving pin is `23b4a4c144900089d5bf3017d411fefa1ebc7887`.
+The contract SHA-256 is `dbca0f83ef2f5e0050c6125bb18d69c28596aa70ed41a669ecec895e14faa6f1`.
+The grammar SHA-256 is `87e5b33b8e8c11c5f3e2b97c5e5055ecef5d83dd6ec2ae248df4564b454891e4`.
+The new Qwen4 cells do not change the 14 GLM rows or their October estimates.
