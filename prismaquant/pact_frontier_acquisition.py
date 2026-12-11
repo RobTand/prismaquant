@@ -5,7 +5,7 @@ from fractions import Fraction
 from math import inf, isfinite, nextafter
 from functools import cache
 
-from .activation_operators import weight_format
+from .activation_operators import candidate_format, weight_format
 from .pact_campaign_roles import format_lane
 from .pact_continuous_surface import Choice, WireCatalog, campaign_estimates, observation_lower, water_fill
 
@@ -102,14 +102,25 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
     verified resident census. A relaxation can challenge an incumbent but cannot win it.
     """
     if (not legal_blocks or not budgets or type(fixed_bytes) is not int or fixed_bytes < 0 or
-            not all(isfinite(v) and v >= 0 for v in (tol, abs_tol, load_seconds, encode_seconds, score_seconds))
-            or score_seconds == 0 or type(layers_per_shard) is not int or layers_per_shard < 1):
+            not all(isfinite(v) and v >= 0 for v in (tol, abs_tol))
+            or type(layers_per_shard) is not int or layers_per_shard < 1):
         raise ValueError("invalid acquisition policy")
     features = features or {}
-    estimates = campaign_estimates(observations, legal_blocks, scope, pilot) if pilot is not None else {}
+    if pilot and not scope:
+        raise ValueError("a pilot requires a fit identity")
+    estimates = campaign_estimates(observations, legal_blocks, scope or "unscoped", pilot or {})
     for n, f in features.items():
         if not f.get("capture_identity") or not f.get("normalization"):
             raise ValueError(f"{n}: ranking features need capture identity and normalization")
+    def seconds(table, *keys):
+        value = table
+        for k in keys:
+            if isinstance(value, dict):
+                value = value[k]
+        if type(value) not in (float, int) or not isfinite(value) or value < 0:
+            raise ValueError("invalid marginal seconds")
+        return value
+
     @cache
     def has_wire(unit, fmt):
         return (inventory.inspect(unit, fmt) is not None if isinstance(inventory, WireCatalog)
@@ -117,6 +128,8 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
     @cache
     def cell(unit, fmt):
         row = observations.get(unit, {}).get(fmt)
+        if row is not None and isinstance(inventory, WireCatalog):
+            inventory.require_observed_identity(unit, fmt, row["wire_sha256"])
         lower = Fraction(observation_lower(row)) if row is not None else Fraction(0)
         exact = row is not None and "b2" in row
         estimate = estimates.get((unit, fmt))
@@ -128,20 +141,25 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
                                                        lower=0., upper=inf, scale=inf)
         band = estimate.lower if estimate and estimate.calibrated and not exact else 0
         return lower, max(lower, Fraction(band)), exact
-    menus, measured, seeds = {}, {}, set()
+    menus, measured, seeds, seed_menu, deferred = {}, {}, set(), defaultdict(list), defaultdict(list)
     owners = set()
     for name, block in legal_blocks.items():
         opts, feasible = [], []
         rates = defaultdict(list)
-        roster = set(block["choices"][0]["assignment"])
+        choices = list(block.get("choices", ()))
+        relaxations = block.get("relaxed_formats", ())
+        roster = set(choices[0]["assignment"] if choices else next(iter(relaxations), {}))
         if not roster or owners & roster:
             raise ValueError("invalid acquisition block ownership")
         owners.update(roster)
-        choices = list(block["choices"])
-        for domain in block.get("relaxed_formats", ()):
+        for domain in relaxations:
             # Independent member choices include every fused or K-class schedule.
             if domain.keys() != roster or not all(domain.values()):
                 raise ValueError("incomplete class relaxation")
+            for n, formats in domain.items():
+                for fmt in formats:
+                    family, operator, q = format_lane(fmt)
+                    rates[n, family, operator].append(q)
             for index in (0, 1):
                 cheapest = {n: min(fmts, key=lambda f: (cell(n, f)[index], f)) for n, fmts in domain.items()}
                 choices.append(dict(assignment=cheapest, profile="independent_members", relaxation=True))
@@ -169,6 +187,9 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
         for (unit, family, op), domain in rates.items():
             anchors = snap_anchors(domain, seed_rates(block.get("structure", "dense"), family, op))
             seeds.update((unit, family, op, q) for q in anchors)
+            seed_menu[unit].extend(candidate_format(f"{family}_R{q}", op) for q in anchors)
+            deferred[unit].extend(candidate_format(f"{family}_R{q}", op) for q in
+                                  sorted({min(domain), max(domain)}-set(anchors)))
         menus[name], measured[name] = opts, feasible
 
     releases, gains, seeds_needed, forced = [], defaultdict(dict), set(), defaultdict(list)
@@ -215,7 +236,7 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
                 thresholds[name].append(_outward(max(0, upper-base+minima[name]), inf))
             a = min((sum(cell(n, f)[0] for n, f in c.assignments.items())+price*c.resident_bytes
                      for c in known[name]), default=None)
-            seed_size = min(r.bytes_min for r in options if not r.relaxation)
+            seed_size = min((r.bytes_min for r in options if not r.relaxation), default=None)
             for i, r in enumerate(options):
                 fixed_lower = base - minima[name] + r.lower + price*r.bytes_min
                 if upper is not None and fixed_lower > upper:
@@ -227,7 +248,8 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
                     seeds_needed.add((name, i))
                 gain = max(0, a-r.lower-price*r.bytes_min) if a is not None else 0
                 gains[name, i][m] = float(gain / max(upper or 1, Fraction(1, 10**30))) * weights[m]/sum(weights)
-        releases.append(dict(budget=budget, assignment=None if incumbent is None else
+        releases.append(dict(budget=budget, resident_bytes=None if incumbent is None else
+                             fixed + sum(c.resident_bytes for c in incumbent.values()), assignment=None if incumbent is None else
                              {n: f for c in incumbent.values() for n, f in c.assignments.items()},
                              incumbent=_outward(upper, inf), dual_lower=_outward(dual, -inf), price=float(price),
                              lower=_outward(bound, -inf), certified=done, relaxation_feasible=dual is not None,
@@ -262,7 +284,11 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
             for m, gain in gains[name, i].items():
                 by_release[m][name] = max(by_release[m].get(name, 0.), gain)
         delta = sum(sum(blocks.values()) for blocks in by_release.values())
-        seconds = load_seconds + encode_seconds*len(wires) + score_seconds*len(evals)
+        layers = {legal_blocks[n]["layer"] for n, _, _, _ in items}
+        load = sum(seconds(load_seconds, str(layer)) for layer in layers) if isinstance(load_seconds, dict) else seconds(load_seconds)
+        duration = load + sum(seconds(encode_seconds, *k) for k in wires) + sum(seconds(score_seconds, *k) for k in evals)
+        if duration <= 0:
+            raise ValueError("a nonempty acquisition batch needs positive marginal seconds")
         formats = defaultdict(list)
         early = defaultdict(dict)
         for name, _, r, _ in items:
@@ -276,13 +302,15 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
             data = features.get(n, {})
             if "expected_benefit" in data:
                 return data["expected_benefit"]
+            if data.get("route_count") == 0:
+                return 0.
             route = (1. if data.get("route_weight_included") else data.get("route_second_moment", 1.))
             energy = data.get("weight_energy", 1.) * data.get("hessian_trace_per_input", 1.)
             return route*energy*data.get("output_fisher_mass", 1.)*format_lane(f)[2]/256
         priority = max((benefit(n, f) for n, f in evals), default=0.)
         batches.append(dict(layer_bundle=bundle, unit_formats=dict(formats), early_stop_bounds=dict(early), missing_evals=sorted(evals),
-                            missing_wires=sorted(wires), marginal_seconds=seconds, normalized_gain=delta,
-                            score=delta/seconds if seconds else 0., seed=any((n, i) in seeds_needed for n, i, _, _ in items),
+                            missing_wires=sorted(wires), marginal_seconds=duration, normalized_gain=delta,
+                            score=delta/duration, seed=any((n, i) in seeds_needed for n, i, _, _ in items),
                             anchor=anchor, expected_benefit=priority))
     batches.sort(key=lambda b: (not b["seed"], -b["score"], not b["anchor"], -b["expected_benefit"],
                                 b["marginal_seconds"], b["layer_bundle"], b["missing_evals"]))
@@ -292,8 +320,11 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
     for (n, f), estimate in estimates.items():
         row = asdict(estimate)
         intervals[n][f] = row | {k: None for k in ("scale", "upper") if row[k] == inf}
-    return dict(estimates=dict(intervals), coverage=(pilot or {}).get("policy", {}).get("coverage", .9),
+    pending_profiles = [n for n, b in legal_blocks.items() if b.get("relaxed_formats") and
+                        not all(r["certified"] for r in releases)]
+    return dict(estimates=dict(intervals), pending_profile_modules=pending_profiles, coverage=(pilot or {}).get("policy", {}).get("coverage", .9),
                 schema="prismaquant.pact_frontier_acquisition.v1", currency="pact_v2_b2", scope=scope,
                 releases=releases, certified=all(r["certified"] for r in releases), features=features,
+                seed_unit_formats=dict(seed_menu), deferred_extremes={n: fs for n, fs in deferred.items() if fs},
                 domain_exclusions=list(exclusions), forced_exclusions=pruned, missing_evals=sorted(missing_evals),
                 missing_wires=sorted(missing_wires), resident_requests=resident_requests, next_batches=batches)

@@ -21978,6 +21978,9 @@ pq_py_library(
     srcs = [
         "test_pact_tier2.py",
     ],
+    data = [
+        "fixtures/pact_v86_blackwell_block_prices.json.gz",
+    ],
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_operators",

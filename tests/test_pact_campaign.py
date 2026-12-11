@@ -7860,3 +7860,18 @@ def test_sparse_jobs_encode_requested_physical_roles_and_reuse_joined_wire(
     for f, n in ((formats[0], a), (formats[1], b)):
         assert [r["blob_sha256"] for r in wire_roles(reused[f][n])] == [
             r["blob_sha256"] for r in wire_roles(catalog[f][n])]
+
+
+def test_early_stop_squares_only_complete_signed_joint_scores(monkeypatch):
+    from prismaquant.pact_campaign_probe import measure_b2
+    from prismaquant import perturbed_x_cache
+    # W subtracts half the output. The activation term on the rendered weight restores it.
+    monkeypatch.setattr(perturbed_x_cache, "_activation_qdq", lambda x, *a, **kw: x * 2)
+    w = torch.tensor([[4., 2.]])
+    x = torch.tensor([[1., 2.]])
+    g = torch.ones(1, 1, 1)
+    fmt = FP8 + "_R512@e4m3_per_row_unfloored_t2"
+    window = [(("q",), x, (w,), g)]
+    result, seen = measure_b2(torch.tensor([[0], [0]]), {"q": None}, {("q", fmt): w/2}, [fmt], {},
+                              1, structures={"q": "dense"}, windows=[window, window], early_stop_bounds={("q", fmt): 0.})
+    assert result == {("q", fmt): 0.} and seen == {"q": 2}

@@ -567,7 +567,7 @@ def join_stage1(spec, base, output):
     plan = read_pin(base, spec["plan_inputs"])
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "different Stage 1 topology")
     blocks = producer_blocks(plan, topology)
-    catalog, sensitivity = {}, []
+    sensitivity = []
     units = {unit: {f for _, f in b["candidate_formats"]}
              for b in blocks for unit in b["members"]}
     from .pact_campaign_plan import requested_formats
@@ -577,7 +577,9 @@ def join_stage1(spec, base, output):
 
     sparse = spec.get("unit_formats")
     expected = {(n, f) for n, menu in (units if sparse is None else sparse).items() for f in menu}
-    require(expected and all(n in units and f in units[n] for n, f in expected), "illegal join roster")
+    require(expected and all(n in units and f in units[n] for n, f in expected)
+            and (sparse is None or all(isinstance(fs, list) and fs and len(fs) == len(set(fs)) for fs in sparse.values())),
+            "illegal join roster")
     previous = spec.get("previous")
     require(previous is None or sparse is not None, "incremental join requires an explicit sparse roster")
     prior = read_pin(base, previous["catalog"]) if previous else {}
@@ -605,18 +607,40 @@ def join_stage1(spec, base, output):
                     require(all(old.get(k) == row.get(k) for k in fields)
                             and not (exact and other or exact and lower < old_value or other and old_value < lower),
                             "conflicting Stage 1 scores")
+                    if not exact and not other:
+                        steps = row["completed_windows"] - old["completed_windows"]
+                        require(row["total_windows"] == old["total_windows"] and
+                                (lower == old_value or steps * (lower - old_value) > 0),
+                                "conflicting Stage 1 prefix scores")
                     if other or not exact and lower <= old_value:
                         continue
                     del docs[owners[key]][2][n][f]
                 keep[n][f] = row
                 owners[key] = i
+    def draw_identity(inputs):
+        keys = ("plan_inputs", "calibration", "fit_ids", "route_capture", "routing_traces", "fit_trace", "gate_trace",
+                "hout_diags", "moe_hessian_eps", "hessian_reference", "input_scales", "source_files", "k_probes",
+                "seed_base", "image", "environment")
+        values = [inputs.get(k) for k in keys]
+        return codec.sha256([v["sha256"] if isinstance(v, dict) and "path" in v and "sha256" in v else v for v in values])
+
+    draw = prior.get("stage1_draw_sha256")
     if previous:
         root = pin(base, previous["sensitivity"]).path.parent
+        if draw:
+            require(prior.get("sensitivity_sha256") == previous["sensitivity"]["sha256"], "prior join indexes differ")
         for ref in read_pin(base, previous["sensitivity"]):
-            add_cost(dict(ref, path=str(pin(root, ref).path.resolve())), read_pin(root, ref))
+            path = pin(root, ref).path.resolve()
+            if "stage1_draw_sha256" not in prior:
+                # Old joined indexes point directly to the original Stage 1 shard.
+                original = read_pin(path.parent, campaign_json((path.parent / "shard.pin.json").read_bytes()))
+                require(original["sensitivity"]["sha256"] == ref["sha256"], "legacy Stage 1 shard differs")
+                identity = draw_identity(original["inputs"])
+                require(draw in (None, identity), "legacy shards used different calibration or source")
+                draw = identity
+            add_cost(dict(ref, path=str(path)), read_pin(root, ref))
+        require(draw is not None, "missing prior Stage 1 draw")
     seen = set()
-    draw = prior.get("stage1_draw_sha256")
-    require(not previous or draw, "prior joined catalog lacks its Stage 1 draw identity")
     requested = trace_digests(spec)
     verified = set()
     with DigestVerifyPool() as verifier:
@@ -628,14 +652,15 @@ def join_stage1(spec, base, output):
             require(inputs["plan_inputs"]["sha256"] == spec["plan_inputs"]["sha256"], "different Stage 1 plan")
             binding = trace_digests(inputs)
             require(not requested or binding == requested, "Stage 1 trace pair differs from join spec")
-            identity = [inputs.get(k) for k in ("plan_inputs", "calibration", "fit_ids", "route_capture", "routing_traces",
-                                                "fit_trace", "gate_trace", "hout_diags", "moe_hessian_eps", "hessian_reference", "input_scales", "source_files", "k_probes", "seed_base", "image", "environment")]
-            digest = codec.sha256(identity)
+            digest = draw_identity(inputs)
             require(draw in (None, digest), "shards used different calibration or source")
             draw = digest
             table = read_pin(root, shard["cache"])["catalog"]
             block, = [b for b in blocks if b["module"] == shard["block"]]
-            selected = requested_formats(block, block["members"][shard["start"]:shard["end"]], inputs.get("unit_formats"))
+            start, end = shard["start"], shard["end"]
+            require((shard["block"], start, end) == (inputs["block"], inputs["start"], inputs["end"])
+                    and 0 <= start < end <= len(block["members"]), "wrong B2 shard bounds")
+            selected = requested_formats(block, block["members"][start:end], inputs.get("unit_formats"))
             roster = {(n, f) for n, menu in selected.items() for f in menu}
             require(roster <= expected and (sparse is not None or roster.isdisjoint(seen)), "wrong B2 shard roster")
             seen.update(roster)
@@ -660,8 +685,14 @@ def join_stage1(spec, base, output):
                 verifier.verify(checks, error_message="corrupt Stage 1 wire")
             if shard["block"] not in plan["fixed_members"]:
                 cost = read_pin(root, shard["sensitivity"])
-                require(cost["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"] and roster == {(n, f) for n, menu in cost["per_unit"].items() for f in menu},
+                require(cost["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
+                        and roster == {(n, f) for n, menu in cost["per_unit"].items() for f in menu},
                         "wrong B2 sensitivity plan or roster")
+                require(cost["fit_ids_sha256"] == inputs["fit_ids"]["sha256"]
+                        and all(cost[k] == inputs[k] for k in ("seed_base", "k_probes")), "wrong B2 fit or probe draw")
+                for menu in cost["per_unit"].values():
+                    require(all(row.get("total_windows", cost["total_seqs"]) == cost["total_seqs"]
+                                for row in menu.values()), "wrong partial B2 window count")
                 require(recorded_trace_digests(cost) == binding, "B2 sensitivity trace pair differs from shard")
                 add_cost(dict(shard["sensitivity"], path=str(pin(root, shard["sensitivity"]).path.resolve())), cost)
 
@@ -675,7 +706,7 @@ def join_stage1(spec, base, output):
             ref = write(output, f"refinement/{codec.sha256(keep)}-{ref['sha256']}.json", raw)
             ref = dict(ref, path=str((output / ref["path"]).resolve()))
         sensitivity.append(ref)
-    write(output, "catalog.json", codec.encoded(dict(catalog=catalog, stage1_draw_sha256=draw, source_files=inputs["source_files"], hessian_reference=inputs["hessian_reference"], plan_inputs=inputs["plan_inputs"], input_scales=inputs.get("input_scales"),
+    write(output, "catalog.json", codec.encoded(dict(catalog=catalog, stage1_draw_sha256=draw, sensitivity_sha256=codec.sha256(sensitivity), source_files=inputs["source_files"], hessian_reference=inputs["hessian_reference"], plan_inputs=inputs["plan_inputs"], input_scales=inputs.get("input_scales"),
         **binding, **({"hout_diags": inputs["hout_diags"]} if "hout_diags" in inputs else {}))))
     write(output, "sensitivity.json", codec.encoded(sensitivity))
     if "proposal" in spec:

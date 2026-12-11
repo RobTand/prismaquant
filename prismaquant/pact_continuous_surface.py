@@ -4,7 +4,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from dataclasses import dataclass
 from functools import lru_cache
-from math import exp, expm1, fsum, isfinite, log
+from math import ceil, exp, expm1, fsum, isfinite, log, nextafter
 
 import numpy as np
 from scipy.optimize import brentq, isotonic_regression
@@ -102,7 +102,10 @@ def require_b2_measurement(row):
 def observation_lower(row):
     """Read a complete price or a downward-rounded finite-schedule prefix."""
     if row.get("status") == "early_stopped_lower_bound":
-        if (row.get("cost_source") != row["status"] or "b2" in row
+        if (any(row.get(k, "b2") not in ("b2", "pact_v2_b2") for k in ("currency", "cost_currency"))
+                or row.get("components", ["W", "A", "WA"]) != ["W", "A", "WA"]
+                or row.get("cost_source") != row["status"] or "b2" in row
+                or any(type(row.get(k)) is not int for k in ("completed_windows", "total_windows"))
                 or not 0 < row["completed_windows"] < row["total_windows"]):
             raise ValueError("invalid partial B2 receipt")
         value = row["b2_lower_bound"]
@@ -418,6 +421,12 @@ class WireCatalog:
                 self.blobs[key] = size, table_key
         return self.blobs[key]
 
+    def require_observed_identity(self, unit, fmt, digest):
+        from .pact_wire_catalog import physical_wire_copies, role_digest
+        parts = physical_wire_copies(self.catalog, fmt, unit)
+        if parts and role_digest([copies[0]["blob_sha256"] for copies in parts]) != digest:
+            raise ValueError(f"{unit}: B2 observation differs from the physical wire")
+
     def inspect(self, unit, fmt):
         """Return verified (bytes, table digest) per slice, or None for an incomplete wire."""
         weight = weight_format(fmt)
@@ -500,7 +509,7 @@ def _gap(curve, q):
 class PilotCalibration:
     """Fit corrections, compare decisions, and calibrate errors on disjoint layers."""
 
-    def __init__(self, pilots, *, prices=(0.,), coverage=.9, min_layers=2, shrinkage=8., ridge=1., near_zero=1e-12):
+    def __init__(self, pilots, *, prices=(0.,), coverage=.9, min_layers=2, min_samples=None, shrinkage=8., ridge=1., near_zero=1e-12):
         from collections import defaultdict
         self.pilots = defaultdict(list)
         self.models = {}
@@ -509,6 +518,9 @@ class PilotCalibration:
         if not (0 < coverage < 1 and min_layers >= 2 and shrinkage > 0 and ridge > 0 and near_zero > 0
                 and prices and all(isfinite(p) and p >= 0 for p in prices)):
             raise ValueError("invalid pilot calibration policy")
+        self.min_samples = min_samples if min_samples is not None else ceil(1/(1-coverage)-1e-12)
+        if type(self.min_samples) is not int or self.min_samples < 2:
+            raise ValueError("invalid minimum pilot evidence")
         splits = {}
         for row in pilots:
             c, s = row.curve, row.scope
@@ -519,6 +531,7 @@ class PilotCalibration:
                     or not isfinite(row.repeat_sd) or row.repeat_sd < 0):
                 raise ValueError("invalid or overlapping pilot evidence")
             self.pilots[s.population()].append(row)
+        self.layers = {p: {r.layer for r in rows} for p, rows in self.pilots.items()}
 
     def _model(self, scope, layer):
         from collections import defaultdict
@@ -526,7 +539,7 @@ class PilotCalibration:
         from functools import reduce
         from statistics import median, pstdev
         group = self.pilots[scope.population()]
-        key = scope.population(), layer if any(r.layer == layer for r in group) else None
+        key = scope.population(), layer if layer in self.layers.get(scope.population(), ()) else None
         if key in self.models:
             return self.models[key]
         rows = [r for r in group if r.layer != layer]
@@ -605,7 +618,7 @@ class PilotCalibration:
                         continue
                     err = abs(center-loss)+sd if additive else abs(log(center)-log(loss))+np.log1p(sd/loss)
                     errors[l].append(err)
-                if len(errors) >= self.min_layers:
+                if len(errors) >= self.min_layers and sum(map(len, errors.values())) >= self.min_samples:
                     all_errors = [e for group in errors.values() for e in group]
                     scale = np.quantile(all_errors, self.coverage, method="higher") + pstdev(map(median, errors.values()))
                     bands[role, additive][gap] = (float(scale), len(all_errors), step)
@@ -635,7 +648,7 @@ class PilotCalibration:
                     center *= exp(adjust(scope.role, q))
                     lower, upper = ((max(0., center-scale), center+scale) if additive else
                                     (center*exp(-scale), center*exp(scale)))
-                    return Estimate(center, lower, upper, "additive" if additive else "log", scale,
+                    return Estimate(center, max(0., nextafter(lower, -float("inf"))), nextafter(upper, float("inf")), "additive" if additive else "log", scale,
                                     a[1]+(b[1] if right != left else 0), scope, True, False)
         return Estimate(center, 0., float("inf"), "uncalibrated", float("inf"), 0, scope, False, outside)
 
@@ -652,12 +665,13 @@ def campaign_estimates(observations, blocks, fit_identity, pilot):
     lanes = defaultdict(set)
     units = {}
     for block in blocks.values():
-        for choice in block["choices"]:
+        for choice in block.get("choices", ()):
             for n, f in choice["assignment"].items():
                 lanes[n, *format_lane(f)[:2]].add(f)
                 units[n] = block
         for domain in block.get("relaxed_formats", ()):
             for n, formats in domain.items():
+                units[n] = block
                 for f in formats:
                     lanes[n, *format_lane(f)[:2]].add(f)
     def scope(n, f):
@@ -688,7 +702,8 @@ def campaign_estimates(observations, blocks, fit_identity, pilot):
             by_recipe[scope(n, f)].append(f)
         for s, menu in by_recipe.items():
             anchors = {f for f in menu if "b2" in observations.get(n, {}).get(f, {})}
-            curve = fit(n, s, anchors) if len(anchors) > 1 else None
+            shaped = all("shape" in observations[n][f] for f in anchors)
+            curve = fit(n, s, anchors) if len(anchors) > 1 and shaped else None
             for f in menu:
                 q = format_lane(f)[2]
                 if curve:
@@ -697,7 +712,9 @@ def campaign_estimates(observations, blocks, fit_identity, pilot):
                     y = observation_lower(observations[n][f])
                     estimates[n, f] = Estimate(y, y, y, "exact", 0., 1, s, True, False)
                 else:
-                    prior = observation_lower(observations[n][next(iter(anchors))]) if anchors else 0.
-                    estimates[n, f] = Estimate(prior, 0., float("inf"), "uncalibrated", float("inf"), 0,
-                                               s, False, True)
+                    nearest = min(anchors, key=lambda a: (abs(format_lane(a)[2]-q), a)) if anchors else None
+                    prior = observation_lower(observations[n][nearest]) if nearest else 0.
+                    rates = [format_lane(a)[2] for a in anchors]
+                    outside = not rates or not min(rates) <= q <= max(rates)
+                    estimates[n, f] = Estimate(prior, 0., float("inf"), "uncalibrated", float("inf"), 0, s, False, outside)
     return estimates

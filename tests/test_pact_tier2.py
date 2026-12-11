@@ -248,6 +248,16 @@ def test_qwen4_sliced_dense_proposal_reconciles_real_rank_bytes(tmp_path, only_a
     report = continuous_proposals(request,{f"{fmt(512)}/{name}":info},{name:units},costs,receipt,{"fixed_resident":[80],"blocks":[rows]},
                                   catalog, [], serving_rates={f"{fmt(512)}/{name}":{512,640} if only_anchors else set(range(512,641,16))},
                                   blob_directory=tmp_path)
+    if only_anchors:
+        adaptive = continuous_proposals(request | dict(adaptive={}), {f"{fmt(512)}/{name}": info},
+            {name: units}, costs, receipt, {"fixed_resident": [80], "blocks": [rows]}, catalog, [],
+            serving_rates={f"{fmt(512)}/{name}": {512, 640}}, blob_directory=tmp_path)
+        acquired = adaptive["acquisition"]
+        assert not acquired["releases"][0]["certified"]  # Mixed siblings still have an optimistic byte bound.
+        assert acquired["releases"][0]["incumbent"] == pytest.approx(8.01)
+        assert adaptive["proposals"][0]["assignment"] == dict.fromkeys(units, fmt(512))
+        assert acquired["estimates"][units[0]][fmt(512)]["interval_type"] == "exact"
+        assert any(e["reason"] == "serving" and 576 in e["rates"] for e in acquired["domain_exclusions"])
     row, = report["proposals"]
     assert row["resident_bytes"] == cap
     if only_anchors:
@@ -672,7 +682,7 @@ def test_layer_held_out_decision_selects_correction(gate_truth, expected):
         for layer in layers:
             rows.append(Pilot(layer, split, scope, c, 640, gate_truth if split == "gate" else 1., 1, "block", "mid"))
             rows.append(Pilot(layer, split, scope, c, 768, 2., 1, "block", "anchor"))
-    model = PilotCalibration(rows)
+    model = PilotCalibration(rows, min_samples=2)
     estimate = model.estimate(c, 640, scope, 6)
     assert (estimate.interval_type, estimate.evidence_count) == ("log", 2)
     assert estimate.center == pytest.approx(expected)
@@ -685,7 +695,7 @@ def test_layer_held_out_decision_selects_correction(gate_truth, expected):
         assert (est.calibrated, est.lower, est.upper, est.extrapolation) == (False, 0., float("inf"), q == 784)
     zero = curve("unit", {512: 0., 768: 0.})
     rows = [Pilot(layer, "calibrate", scope, zero, 640, 3., 1, "block", "mid", repeat_sd=1.) for layer in (0, 1)]
-    additive = PilotCalibration(rows).estimate(zero, 640, scope, 2)
+    additive = PilotCalibration(rows, min_samples=2).estimate(zero, 640, scope, 2)
     assert additive.interval_type == "additive" and additive.upper == pytest.approx(4.)
     reverse = curve("unit", {512: 3., 640: 0., 768: 2.})
     for q, raw in reverse.anchors:
@@ -759,3 +769,68 @@ def test_acquisition_counts_aliases_and_consumes_only_sound_partial_bounds():
     result = plan()
     assert result["certified"] and result["releases"][0]["dual_lower"] == 4.
     assert {row["assignment"]["unit"] for row in result["forced_exclusions"]} == {wire, alias}
+
+
+def test_frontier_acquisition_on_archived_blackwell_caps():
+    import gzip
+    import json
+    import re
+    from pathlib import Path
+    from prismaquant.activation_operators import weight_format
+    from prismaquant.pact_continuous_campaign import propose
+
+    # Uniform block B2 and TP1 bytes from the v86-optb Blackwell Stage 3 schedule.
+    artifact = Path("tests/fixtures/pact_v86_blackwell_block_prices.json.gz")
+    archive = json.loads(gzip.decompress(artifact.read_bytes()))
+    oracle = [.03389411498407377, .018470180379697467, .011190813655050817, .0036950091636933965]
+    budgets = [dict(resident_bytes=n*10**9) for n in (16, 18, 20, 24)]
+    assert len(archive["blocks"]) == 232 and sum(map(len, archive["blocks"].values())) == 3824
+    legal, measured, hidden, wires = {}, {}, {}, set()
+    for name, rows in archive["blocks"].items():
+        match = re.search(r"\.layers\.(\d+)\.", name)
+        legal[name] = dict(layer=int(match[1]) if match else 40, choices=[])
+        measured[name] = {}
+        for fmt, size, loss in rows:
+            legal[name]["choices"].append(dict(assignment={name: fmt}, resident_bytes=size))
+            mates = [f for f, _, _ in rows if f.partition("_R")[0] == fmt.partition("_R")[0]]
+            q = lambda f: int(weight_format(f).rpartition("_R")[2])
+            if q(fmt) in (min(map(q, mates)), max(map(q, mates))):
+                measured[name][fmt] = {"b2": loss}
+                wires.add((name, weight_format(fmt)))
+            else:
+                hidden[name, fmt] = loss
+    for step in range(4):
+        result = propose(measured, legal, budgets, wires, scope=archive["scope_digest"],
+                         fixed_bytes=archive["fixed_resident"], max_dp_work=0)
+        if result["certified"]:
+            break
+        batches = result["next_batches"]
+        assert batches
+        for batch in batches[:max(1, len(batches)//2) if step == 0 else len(batches)]:
+            for n, f in batch["missing_evals"]:
+                measured[n][f] = {"b2": hidden[n, f]}
+            wires.update(batch["missing_wires"])
+    assert step > 0 and result["certified"]
+    for release, reference in zip(result["releases"], oracle, strict=True):
+        assert release["lower"] <= reference * (1 + 1e-9)
+        assert release["incumbent"] < 1.005 * reference
+        assert 0 <= release["relative_gap"] < .005
+
+
+def test_calibration_interpolates_gap_scale_and_refuses_unseen_operator():
+    from prismaquant.pact_continuous_surface import FitScope, Pilot, PilotCalibration
+
+    scope = FitScope(FP8, resolve_activation_contract(FP8, FP8_T2), "dense", "up", "fit", "window")
+    rows = []
+    for layer in (0, 1):
+        for gap, factor in ((64, 2.), (128, 4.)):
+            c = curve("up", {512: 1., 512+gap: 1.}, family=FP8, activation=FP8_T2)
+            rows.append(Pilot(layer, "calibrate", scope, c, 528, factor, 1, "b", "p"))
+    model = PilotCalibration(rows, min_samples=2)
+    target = curve("up", {512: 1., 608: 1.}, family=FP8, activation=FP8_T2)
+    est = model.estimate(target, 528, scope, 2)
+    assert 2. < est.upper < 4. and est.evidence_count == 4
+    t1 = curve("up", {512: 1., 608: 1.}, family=FP8)
+    unseen = FitScope(FP8, resolve_activation_contract(FP8), "dense", "up", "fit", "window")
+    est = model.estimate(t1, 528, unseen, 2)
+    assert (est.calibrated, est.lower, est.upper) == (False, 0., float("inf"))

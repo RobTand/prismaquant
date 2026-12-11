@@ -15,7 +15,7 @@ from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256h
 from .on_policy_prompts import SPLITS
 from .on_policy_verify import SPEC_KEYS, TraceDisjointnessError, verify_disjoint
 from .tokenizer_files import build_tokenizer_identity
-from .pact_wire_catalog import Wave2CRecords, physical_wire_copies, wire_roles
+from .pact_wire_catalog import Wave2CRecords, physical_wire_copies, role_digest, wire_roles
 from .pact_exact_v2 import Limits
 from .pact_v2_binder import BalancedSelectionPolicy, PinnedFile, WorkloadCaps, WorkloadSpec
 from .tessera_runtime_contract import evidence_admitted_cells, qualified_image
@@ -715,10 +715,6 @@ def at_plan_serving_image(plan, environment):
 def require_plan_serving_image(plan, image, *, contract=None):
     """The qualified cells of a serving image that is the plan's, or the plan's runtime with other Tessera code."""
     return qualified_image(plan, image, contract=contract, pinned=plan_serving_image(plan))
-
-
-def role_digest(digests):
-    return digests[0] if len(digests) == 1 else codec.sha256(digests)
 
 
 def catalog_record(catalog, fmt, unit):

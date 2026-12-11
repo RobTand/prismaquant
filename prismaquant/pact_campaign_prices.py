@@ -536,9 +536,17 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             coverage[key] = captured_rates(table, receipt.scope, op, continuous["platform"], image, sizes)
             if "allowed_formats" in spec:
                 coverage[key] = {q for q in coverage[key] if op.candidate(q) in spec["allowed_formats"]}
-        if planned and "adaptive" in continuous:
-            continuous = continuous | {"adaptive": continuous["adaptive"] | {"candidate_formats": {
-                name: [f for _, f in b.candidate_formats] for name, b in planned_blocks.items()}}}
+        if "adaptive" in continuous:
+            draw = catalog_doc.get("stage1_draw_sha256")
+            if draw is None:
+                first = read_pin(base, spec["sensitivity"][0])
+                draw = codec.sha256([first[k] for k in ("fit_ids_sha256", "k_probes", "seed_base", "weights_sha256",
+                                                        "routing_traces_sha256", "components", "probe_distribution",
+                                                        "temperature", "seq_len", "total_seqs")])
+            adaptive = continuous["adaptive"] | {"fit_identity": draw}
+            if planned:
+                adaptive["candidate_formats"] = {n: [f for _, f in b.candidate_formats] for n, b in planned_blocks.items()}
+            continuous = continuous | {"adaptive": adaptive}
         report = continuous_proposals(continuous, continuous_templates, members, costs, receipt, selected_schedule,
                                       catalog, affine_rows, serving_rates=coverage,
                                       blob_directory=pin(base, spec["catalog"]).path.parent)

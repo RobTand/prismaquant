@@ -390,12 +390,17 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
     from .tessera_menu import tessera_shape_legal
 
     config = dict(request["adaptive"])
+    fit_identity = config.pop("fit_identity", receipt.scope_digest)
     layers = config.pop("layers", {})
     planned = config.pop("candidate_formats", {})
     scope = receipt.scope_digest
     fixed, = schedule["fixed_resident"]
     legal, exclusions = {}, []
-    for (name, family, operator), ref in reference_lanes(request).items():
+    references = reference_lanes(request)
+    for name, menu in planned.items():
+        if any((name, *format_lane(f)[:2]) not in references for f in menu):
+            raise ValueError(f"{name}: adaptive acquisition requires a reference for each planned lane")
+    for (name, family, operator), ref in references.items():
         key = f"{ref}/{name}"
         op, info = receipt.scope.operators[key], templates[key]
         if tuple(members[name]) != op.role_order or tuple(info["member_order"]) != op.role_order:
@@ -450,10 +455,21 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
                 uniform = dict(assignment=assignment, profile="captured")
                 block["choices"].append(uniform)
             uniform["resident_bytes"], = row["resident_bytes"]
+            if phase := request.get("latency_phase"):
+                from fractions import Fraction
+                uniform["latency_ms"] = float(Fraction(row["phase_ms"][phase]))
     inventory = WireCatalog(catalog, directory)
-    report = propose(costs, legal, request["budgets"], inventory, fixed_bytes=fixed, scope=scope,
+    report = propose(costs, legal, request["budgets"], inventory, fixed_bytes=fixed, scope=fit_identity,
                      exclusions=exclusions, **config)
+    proposals = []
+    for release in report["releases"]:
+        assignment = release["assignment"]
+        if assignment is not None:
+            units = {n: dict(format=f, measured_b2=costs[n][f]["b2"], b2_fit=costs[n][f]["b2"],
+                             wire_sha256=costs[n][f]["wire_sha256"], provenance="measured") for n, f in assignment.items()}
+            proposals.append(dict(budget=release["budget"], assignment=assignment, units=units, b2_fit=release["incumbent"],
+                                  resident_cap_verified=True, resident_bytes=release["resident_bytes"]))
     return dict(schema="prismaquant.pact_continuous_proposals.v1", scope_sha256=scope,
-                currency="pact_v2_b2", proposals=[], acquisition=report, missing_evals=report["missing_evals"],
+                currency="pact_v2_b2", proposals=proposals, acquisition=report, missing_evals=report["missing_evals"],
                 missing_wires=sorted((n, family, q) for n, f in report["missing_wires"]
                                      for family, _, q in [format_lane(f)]), next_batches=report["next_batches"])

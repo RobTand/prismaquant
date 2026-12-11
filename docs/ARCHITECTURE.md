@@ -26032,6 +26032,7 @@ The adapter records serving, geometry, and plan exclusions with the capture scop
 Independent member menus relax fused and routed class schedules. A relaxed choice can lower the bound.
 Only complete measured choices with verified wires and resident charges can supply a feasible incumbent.
 
+The `seed_unit_formats` map snaps seed rates to legal choices. `deferred_extremes` lists endpoints outside that map.
 The report gives a resident price, a deterministic B2 lower bound, and the measured incumbent for each cap.
 The dual includes deferred rates. When affordable, an integer Pareto solve tightens the bound.
 The default relative stop requires a positive lower bound and a gap below 0.5% of that bound at every release.
@@ -26050,12 +26051,15 @@ The statistical lower bound uses marginal pilot coverage. Only the deterministic
 Optional route, Hessian, output Fisher, and weight-energy features carry their capture identity and normalization.
 
 `next_batches` ranks layer requests by normalized release gain per marginal second.
-One batch credits at most one gain per block and release. `missing_wires` counts physical weights;
+One batch credits at most one gain per block and release. `missing_wires` counts physical weights.
 `missing_evals` counts unit and activation-format pairs. Pass a batch's `unit_formats` to wire and Stage 1 jobs.
 Use `layers_per_shard` to bundle requests. Set `prior_catalog` to a pinned joined catalog to reuse verified encodes.
 A sparse join requires the exact requested `unit_formats`. To extend a join, pass its catalog and sensitivity
 index pins in `previous` and use a new output directory. The join rejects conflicting receipts.
 An optional `proposal` in the join spec reruns acquisition on the merged observations.
+The Blackwell replay fixture contains the resident bytes and aggregate measured B2 of each uniform block
+from the archived v86-optb schedule (SHA-256 `05688249d858fe8e75d01a72f316e9649845aaf6a25e058a4c987ba08ece41e7`).
+Its regression test compares the 16, 18, 20, and 24 GB releases with the historical integer references.
 
 Stage 1 accepts nested `early_stop_bounds[unit][format]` thresholds in B2 units.
 After a complete sequence window, it rounds the accumulated joint squared score down before comparison.
