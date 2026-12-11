@@ -26600,6 +26600,9 @@ The receipt records the chunk size, passes, zero-mass experts and peak bytes.
 Wire jobs must name the same blend fraction. Specs without it retain their original Gram capture.
 
 Generate disjoint trace pairs via `python3 -m prismaquant.on_policy_traces generate`.
+The chat and completions backends accept `--concurrency N` for both splits. Each window holds at most N requests.
+The generator seeds each request by prompt index and consumes answers in that order until the token rows are full.
+With deterministic responses per seed, all published files match a sequential run. The default is 1. The local HF backend requires 1.
 The fit Hessian reference binds both verified manifest digests. A calibration file cannot introduce its own digests.
 Route capture checks both token files for an on-policy gate. Set `route_gate_population="standard_text"` on capture and its consumers to use a separate text gate with on-policy fit data.
 New traced route receipts name the gate population. An older traced receipt must bind its gate file to the held-out manifest.

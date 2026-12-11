@@ -90,6 +90,7 @@ from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, wait 
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
+from itertools import islice
 import math
 import os
 from pathlib import Path
@@ -1143,6 +1144,33 @@ class IOEngine:
 
 
 ENGINE = IOEngine()
+
+
+def ordered_io_windows(items, submit, workers):
+    """Submit one window at a time. Resolve each item on the caller's thread in input order.
+
+    Each submit returns a callable that waits for the result. Close the iterator
+    to cancel queued work and join running calls when the consumer stops early.
+    """
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
+        items = iter(items)
+        while True:
+            pending = []
+            error = None
+            try:
+                for item in islice(items, workers):
+                    pending.append((item, submit(pool, item)))
+            except Exception as exc:
+                error = exc  # Preparation failed after the preceding items were submitted.
+            for item, resolve in pending:
+                yield item, resolve()
+            if error is not None:
+                raise error
+            if len(pending) < workers:
+                return
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
 
 
 def read_stream(entries: Iterable[ReadEntry], *, budget: ReadBudget, ready=None,

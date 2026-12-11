@@ -116,11 +116,13 @@ def test_trace_packs_full_rows_with_pact_identity(tmp_path):
 @pytest.mark.parametrize("kept,sequences,dropped", [(24, 8, 0), (16, 6, 2)])
 def test_concurrent_http_publishes_the_serial_bytes(tmp_path, backend, server, kept, sequences, dropped):
     owner = threading.current_thread()
-    decoded = []
+    rendered, decoded = [], []
 
     class Tokenizer(FakeModel):
         def render(self, messages, tools, template_kwargs):
             assert threading.current_thread() is owner
+            assert len(rendered) // width * width == len(decoded)
+            rendered.append(messages)
             return [7]
 
         def decode(self, ids):
@@ -134,7 +136,8 @@ def test_concurrent_http_publishes_the_serial_bytes(tmp_path, backend, server, k
     for width in (1, 4):
         barrier = threading.Barrier(width, timeout=15)
         finished = [threading.Event() for _ in range(8)]
-        responses = []
+        responses, threads = [], []
+        rendered.clear()
         decoded.clear()
 
         def post(path, payload):
@@ -149,6 +152,7 @@ def test_concurrent_http_publishes_the_serial_bytes(tmp_path, backend, server, k
                 if index % width < width - 1:
                     assert finished[index + 1].wait(15)
             responses.append(index)
+            threads.append(threading.current_thread())
             finished[index].set()
             return dict(model="m", prompt_token_ids=[7], choices=[{"token_ids": [seed, 9]}],
                         usage={"completion_tokens": 2})
@@ -157,6 +161,8 @@ def test_concurrent_http_publishes_the_serial_bytes(tmp_path, backend, server, k
         trace = generate_trace(model, sampler, "calibration", TraceConfig(4, kept, sampling, concurrency=width),
                                backend=backend)
         assert responses == (list(range(sequences)) if width == 1 else [3, 2, 1, 0, 7, 6, 5, 4])
+        if width > 1:
+            assert all(not thread.is_alive() for thread in threads)
         assert decoded == list(range(50, 50 + sequences))
         assert trace.ids.flatten().tolist() == [t for seed in decoded for t in (7, seed, 9)][:kept]
         assert trace.manifest["sequences"] == sequences and trace.manifest["dropped_tokens"] == dropped
