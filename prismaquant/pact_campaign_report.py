@@ -10,8 +10,8 @@ from .activation_operators import candidate_format
 from .commingling_receipt import ComminglingReceipt, exact_receipt_json
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from .pact_campaign_io import (
-    campaign_case_inputs, campaign_json, campaign_label, campaign_solve_json, catalog_record, pin, pinned_bytes, read_pin, recorded_wave2c,
-    require, role_digest, source_model_accounting, wire_roles, write,
+    Wave2CRecords, campaign_case_inputs, campaign_json, campaign_label, campaign_solve_json, catalog_roles, pin, pinned_bytes, read_pin, recorded_wave2c,
+    require, role_digest, source_model_accounting, write,
 )
 from .pact_campaign_mixed import require_producer_catalog, frame_key, modeled_frame, wire_cells
 from .pact_campaign_plan import deployed, manifest_format
@@ -357,6 +357,7 @@ def report_campaign(spec, base, output, *, spec_base=None, replay_recipe=None):
     if history:
         require(recorded_wave2c(replay_recipe) and replay_recipe["report"] ==
                 {k: v for k, v in spec.items() if k not in ("prices", "solved")}, "unknown recorded report producer")
+        require(inputs["catalog"] == replay_recipe["price"]["catalog"], "different recorded Wave 2C catalog")
     receipt = exact_receipt_json(pinned_bytes(inputs_dir, inputs["receipt"]))
     combined = _read_b2(inputs_dir, inputs)
     solve = solved["inputs"]
@@ -365,7 +366,8 @@ def report_campaign(spec, base, output, *, spec_base=None, replay_recipe=None):
         allowed = _verified_variant_formats(priced, realized)
         require(solve["cases"].keys() == solved["cases"].keys(), "solved case roster differs")
     receipt_dir = pin(inputs_dir, inputs["receipt"]).path.parent
-    catalogue = read_pin(inputs_dir, inputs["catalog"])["catalog"]
+    catalog_doc = read_pin(inputs_dir, inputs["catalog"])
+    catalogue = Wave2CRecords(catalog_doc) if history else catalog_doc["catalog"]
 
     def publish(source_dir, record, name):
         return write(output, track / name, pinned_bytes(source_dir, record))
@@ -398,7 +400,7 @@ def report_campaign(spec, base, output, *, spec_base=None, replay_recipe=None):
             require(codec.sha256(mapping) == point["assignment_sha256"] == assign["sha256"], "replayed assignment differs")
             proof = dict(**_replay_accounting(priced, receipt, owner_index, point, front["sha256"]),
                 assignment=assign, proposal=proposal, payload_bpp=8 * (point["wire_bytes"] - fixed_wire) / priced["quantizable_params"],
-                cached_blob_sha256={u: role_digest([r["blob_sha256"] for r in wire_roles(catalog_record(catalogue, fmt, u))]) for u, fmt in mapping.items()},
+                cached_blob_sha256={u: role_digest([r["blob_sha256"] for r in catalog_roles(catalogue, fmt, u)]) for u, fmt in mapping.items()},
                 source_wire_sha256={u: combined[u][fmt]["wire_sha256"] for u, fmt in mapping.items()})
             live = proof["resident_by_rank"]
             if priced["shared_bf16_bytes"]:

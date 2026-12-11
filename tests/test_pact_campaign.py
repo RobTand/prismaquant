@@ -902,6 +902,39 @@ def test_cached_qwen4_head_refuses_foreign_image_without_environment(tmp_path, m
             assert sorted(p.name for p in arm.iterdir()) == ["plan.json"]
 
 
+def test_cached_qwen4_head_exports_the_selected_activation_over_one_wire(tmp_path, monkeypatch, put):
+    from safetensors import safe_open
+    from tessera.fused import parse_fused
+    from prismaquant.pact_campaign_offload import export_arm
+
+    formats = (STATIC_NVFP4, STATIC_NVFP4 + "@e2m1_group16_ue4m3_dynamic_t2")
+    spec = cached_head_input(tmp_path, monkeypatch, arch=QWEN4_ARCH, model_type="qwen4_moe",
+                             image=QWEN4_IMAGE, formats=formats)
+    catalog = read_pin(tmp_path, spec["catalog"])["catalog"]
+    physical = Path(catalog[formats[0]]["lm_head"]["rel_path"])
+    assert catalog[formats[1]]["lm_head"]["rel_path"] == str(physical)
+    for fmt, method in zip(formats, ("tessera", "tessera_activation_v1"), strict=True):
+        arm = tmp_path / fmt
+        inputs = spec | {"assignment": put("pick-" + fmt, {"lm_head": fmt})}
+        export_plan(inputs, tmp_path, arm)
+        export_arm(inputs, tmp_path, arm)
+        checkpoint = arm / "checkpoint"
+        config = campaign_json((checkpoint / "config.json").read_bytes())
+        assert config["quantization_config"]["quant_method"] == method
+        manifest = checkpoint / "tessera_serving_manifest.json"
+        assert campaign_json((arm / "export_binding.json").read_bytes())["manifest_sha256"] == file_sha256hex(manifest)
+        index = campaign_json((checkpoint / "model.safetensors.index.json").read_bytes())["weight_map"]
+        key, = (k for k in index if k.endswith(".wire_bytes"))
+        with safe_open(checkpoint / index[key], framework="pt") as shard:
+            member, = parse_fused(shard.get_tensor(key).numpy().tobytes())
+            assert member.blob == physical.read_bytes()
+        scales = [k for k in index if k.endswith(".trellis_input_global_scale")]
+        assert len(scales) == int(fmt == STATIC_NVFP4)
+        if scales:
+            with safe_open(checkpoint / index[scales[0]], framework="pt") as shard:
+                assert shard.get_tensor(scales[0]).item() == 2.5
+
+
 def test_cached_legacy_glm_head_binds_the_image(tmp_path, monkeypatch, put):
     from safetensors import safe_open
     from tessera.fused import parse_fused
@@ -1718,13 +1751,13 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
     assert sorted((b["rank"],b["byte_count"]) for b in receipt["resident_inventory"]) == sorted([
         (0,8),(0,100),(0,121),(1,8),(1,101),(1,122), *(enumerate(emb_resident) if sidecars else ())])
     if launch_test or fixed or change in ("pricing", "stamped", "upgraded"):
-        catalog_units = {n:dict(blob_sha256="a"*64, source_wire_sha256="b"*64) for n in order}
-        b2_units = {n:{fmt:dict(b2=i, shape=[1024,1024], wire_sha256="b"*64)} for i,n in enumerate(variable)}
+        catalog_units = {n:dict(blob_sha256="a"*64, source_wire_sha256="a"*64, blob_bytes=1) for n in order}
+        b2_units = {n:{fmt:dict(b2=i, shape=[1024,1024], wire_sha256="a"*64)} for i,n in enumerate(variable)}
         if sliced:
             del catalog_units[left], b2_units[left]
             for unit, rows, seals in zip(QKVZ_UNITS, (8192, 4096), ("abc", "d"), strict=True):
                 digests = [seal*64 for seal in seals]
-                records = [dict(blob_sha256=d, source_wire_sha256=d) for d in digests]
+                records = [dict(blob_sha256=d, source_wire_sha256=d, blob_bytes=1) for d in digests]
                 catalog_units[unit] = records if len(records) > 1 else records[0]
                 b2_units[unit] = {fmt: dict(b2=1, shape=[rows, 2048], wire_sha256=role_digest(digests))}
         catalog_doc = {"catalog": {fmt: catalog_units}}
@@ -3307,6 +3340,9 @@ def test_mixed_b2_uses_only_the_static_candidate_maximum():
         costs = prices([static, full, static + t2, full + t2], {"proj": 2.}, {"proj": structure})
         assert costs["proj", full] == costs["proj", static] > 0
         assert costs["proj", full + t2] == costs["proj", static + t2] > 0
+        assert costs["proj", static] != costs["proj", static + t2]
+        for fmt in (static, static + t2):
+            assert costs["proj", fmt] == prices([fmt], {"proj": 2.}, {"proj": structure})["proj", fmt]
 
 
 def test_b2_row_tiles_share_activation_matmuls(monkeypatch):
@@ -3543,6 +3579,8 @@ def test_stage1_binds_registered_quantizer_before_calibration(tmp_path, monkeypa
     topo = write(tmp_path, "topo", codec.encoded(dict(blocks=[block])))
     plan = write(tmp_path, "plan", codec.encoded(dict(stacks={}, fixed_members={}, topology_sha256=topo["sha256"])))
     spec = dict(block="q", start=0, end=1, plan_inputs=plan, topology=topo, fit_ids={"path":"ids"})
+    role = dict(identity={}, blob_sha256="a"*64, source_wire_sha256="a"*64, blob_bytes=1)
+    spec["wire_shard"] = write(tmp_path, "wire", codec.encoded(dict(inputs=spec, catalog={fmt: {"q": role}})))
     calls = []
     def register(*, require, context):
         assert require
@@ -4164,8 +4202,8 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
             receipt["checkpoint_rows"].append(dict(phase=phase, active_set=[family], price=price(checkpoint)))
         menu.append(BlockOption({"x": fmt}, loss, wire, dict(zip((D, P), times)), (OperatorUse(key, "x", ("x",)),),
                                 None, (0,), (0,)))
-        catalog[fmt] = {"x": {"blob_sha256": "a" * 64}}
-        b2[fmt] = {"wire_sha256": "b" * 64, "b2": loss}
+        catalog[fmt] = {"x": dict(blob_sha256="a" * 64, source_wire_sha256="a" * 64, blob_bytes=wire)}
+        b2[fmt] = {"wire_sha256": "a" * 64, "b2": loss}
         frames[key] = dict(container_bytes=wire, projections={})
 
     two_fixed_frames = change in ("fixed_roster", "missing_manifest", "missing_topology", "wrong_manifest_format")
@@ -5060,6 +5098,9 @@ def stage1_bundle(tmp_path, monkeypatch, put, request):
              FP4 + "_R1024@e2m1_group16_ue4m3_dynamic_t2", FP4 + "_R384@e2m1_group16_ue4m3_dynamic_t2"]
     dense, fixed = "layers.0.dense", "head"
     blocks = [dict(module=dense, layer_index=0, members=[dense], candidate_formats=[[f, f] for f in menus])]
+    if getattr(request, "param", None) == "fp8_alias":
+        base = menus[1].partition("@")[0]
+        blocks[0]["candidate_formats"].append([base, base])
     stacks, units, bounds = {}, {}, [(dense, 0, 1)]
     for i, name in enumerate(("layers.0.experts", "layers.1.experts")):
         members = [f"{name}.{e}.{r}" for e in range(2) for r in ("gate", "up")]
@@ -5193,6 +5234,68 @@ def test_stage1_bundle_matches_single_shards(tmp_path, monkeypatch, stage1_bundl
     run.stage(run.spec | {"shards": run.parts[-1:]}, tmp_path, fixed, device="cpu")
     assert run.teacher.call_count == 2 and len(run.forwards) == layer_calls
     assert read_pin(fixed, read_pin(fixed, file_pin(fixed / "bundle.pin.json")))["shards"][0]["sha256"] == single[-1]["sha256"]
+
+
+@pytest.mark.parametrize("stage1_bundle", ["fp8_alias"], indirect=True)
+def test_stage1_wave_prices_both_operators_on_one_physical_render(stage1_bundle, tmp_path, monkeypatch):
+    from prismaquant import pact_campaign_wire as wire, pact_campaign_workspace as workspace
+
+    run = stage1_bundle
+    item = run.parts[0]
+    unit = item["block"]
+    spec = run.spec | item
+    source = tmp_path / item["wire_shard"]["path"]
+    shard = read_pin(tmp_path, item["wire_shard"])
+    catalog = shard["catalog"]
+    fmt = FP8 + "_R2048"
+    alias = fmt + "@e4m3_per_row_unfloored_t2"
+    assert catalog[fmt][unit]["blob_sha256"] == catalog[alias][unit]["blob_sha256"]
+    decode, space = Mock(wraps=wire._decode_role), Mock(wraps=workspace.stage1_space)
+    monkeypatch.setattr(wire, "_decode_role", decode)
+    monkeypatch.setattr(workspace, "stage1_space", space)
+    def measure(inputs, label):
+        decode.reset_mock()
+        space.reset_mock()
+        dest = tmp_path / label
+        dest.mkdir()
+        run.stage(inputs, tmp_path, dest, device="cpu")
+        return campaign_json((dest / "sensitivity.json").read_bytes())
+    reference = measure(spec, "legacy")
+    assert decode.call_count == space.call_count == len(catalog)
+    cells = reference["per_unit"][unit]
+    assert cells[fmt]["b2"] != cells[alias]["b2"]
+    catalog[alias][unit]["file"] = catalog[fmt][unit]["file"]
+    shared = write(source.parent, "shared.json", codec.encoded(shard))
+    assert measure(spec | dict(wire_shard=shared | dict(path=str(source.parent / shared["path"]))), "shared") == reference
+    assert decode.call_count == space.call_count == len(catalog) - 1
+
+
+@pytest.mark.parametrize("stage1_bundle", ["fp8_alias"], indirect=True)
+def test_join_stage1_binds_every_b2_candidate_to_its_wire(stage1_bundle, tmp_path):
+    from prismaquant.pact_campaign_jobs import join_stage1
+
+    run = stage1_bundle
+    out = tmp_path / "bundle"
+    out.mkdir()
+    run.stage(run.spec | {"shards": run.parts}, tmp_path, out, device="cpu")
+    refs = [file_pin(out / r["path"]) for r in read_pin(out, file_pin(out / "bundle.json"))["shards"]]
+    join_stage1(run.spec | {"shards": refs}, tmp_path, tmp_path / "complete")
+    root = Path(refs[0]["path"]).parent
+    shard = read_pin(root, refs[0])
+    fmt = FP8 + "_R2048@e4m3_per_row_unfloored_t2"
+    for fault, reason in (("missing", "incomplete B2 format menu"), ("wrong", "B2 wire differs")):
+        cost = read_pin(root, shard["sensitivity"])
+        rows = cost["per_unit"][run.parts[0]["block"]]
+        if fault == "missing":
+            del rows[fmt]
+        else:
+            rows[fmt]["wire_sha256"] = "f" * 64
+        changed = shard | dict(sensitivity=write(root, fault + "-cost.json", codec.encoded(cost)))
+        write(root, fault + ".json", codec.encoded(changed))
+        dest = tmp_path / fault
+        with pytest.raises(ValueError, match=reason):
+            join_stage1(run.spec | {"shards": [file_pin(root / (fault + ".json")), *refs[1:]]}, tmp_path, dest)
+        assert not (dest / "catalog.json").exists() and not (dest / "sensitivity.json").exists()
 
 
 @pytest.mark.parametrize("stage1_bundle", ["on_policy"], indirect=True)
@@ -6055,9 +6158,17 @@ def test_wire_shard_serial_bytes_and_batch_schedule(wire_campaign, tmp_path, mon
     with sut.hessians:
         wire._encode_wire_shard(plan, spec, tmp_path, actual, "cpu", block, members, formats, sut)
         assert sut.hessians.receipt()["loaded_entries"] == 2 * len(members)
-    assert roles == ranks
-    for filename in ["wire-shard.json", "wire-shard.pin.json", *(r[2] for r in ranks)]:
-        assert (actual / filename).read_bytes() == (expected / filename).read_bytes()
+    assert [r[:2] for r in roles] == [r[:2] for r in ranks]
+    def catalog(root):
+        return read_pin(root, campaign_json((root / "wire-shard.pin.json").read_bytes()))
+    got, serial = catalog(actual), catalog(expected)
+    for fmt in formats:
+        for unit in members:
+            for record, old in zip(wire_roles(got["catalog"][fmt][unit]), wire_roles(serial["catalog"][fmt][unit]), strict=True):
+                assert record["file"] == record["rel_path"] == record.pop("weight_wire_key") + ".tessera"
+                assert (actual / record["file"]).read_bytes() == (expected / old["file"]).read_bytes()
+                record.update(file=old["file"], rel_path=old["rel_path"])
+    assert got == serial
     sources = {plan["expert_units"][n]["source_tensor"] if n in plan["expert_units"] else plan["source_keys"][n]
                for n in members}
     assert sorted(loads) == sorted(sources)
@@ -6067,6 +6178,110 @@ def test_wire_shard_serial_bytes_and_batch_schedule(wire_campaign, tmp_path, mon
     assert len(factors) == len(members)
     assert any(len(names) > 1 for names, _, _ in batches)
     assert len({width for _, shape, width in batches if shape == (32, 64)}) == 2
+
+
+@pytest.mark.parametrize("kind, role_count", [("dense", 2), ("head", 1), ("routed", 1)])
+def test_wire_aliases_share_encode_file_and_decode(wire_campaign, tmp_path, monkeypatch, kind, role_count):
+    from safetensors.torch import save
+    from tessera import export
+    from prismaquant import pact_campaign_wire as wire
+    from prismaquant.pact_campaign_offload import _stage_cached_units
+    from prismaquant.pact_campaign_plan import format_entry
+
+    plan, spec, blocks, _, weights = wire_campaign
+    block = {"dense": blocks[0], "routed": blocks[1], "head": dict(module="lm_head", members=["lm_head"])}[kind]
+    name = block["members"][0]
+    base = FP4 + "_R896"
+    dynamic = base + "@e2m1_group16_ue4m3_dynamic_t2"
+    formats = [base, dynamic]
+    plan["format_entries"].update({fmt: format_entry(fmt) for fmt in formats})
+    spec = spec | dict(input_scales=write(tmp_path, "scales", save({name + ".input_global_scale": torch.tensor(2.5)})))
+    encode, publish, decode, ranks = (Mock(wraps=fn) for fn in
+        (export.encode_linears_planes, wire._write_role, wire._decode_role, wire._capture_rank_sizes))
+    monkeypatch.setattr(export, "encode_linears_planes", encode)
+    monkeypatch.setattr(wire, "_write_role", publish)
+    monkeypatch.setattr(wire, "_decode_role", decode)
+    monkeypatch.setattr(wire, "_capture_rank_sizes", ranks)
+    directory = tmp_path / "wire"
+    with wire._wire_activation(plan, spec, tmp_path) as activation:
+        ref = wire._encode_wire_shard(plan, spec, tmp_path, directory, "cpu", block, [name], formats, activation)
+    catalog = read_pin(directory, ref)["catalog"]
+    assert encode.call_count == 1 and len(encode.call_args.args[0]) == role_count
+    assert publish.call_count == len(list(directory.glob("*.tessera"))) == len(ranks.call_args.args[-1]) == role_count
+    for static, other in zip(wire_roles(catalog[base][name]), wire_roles(catalog[dynamic][name]), strict=True):
+        assert static["weight_wire_key"] + ".tessera" == static["file"] == other["file"]
+        assert file_sha256hex(directory / static["file"]) == static["blob_sha256"] == other["blob_sha256"]
+        assert static["rank_blob_bytes"] == other["rank_blob_bytes"]
+    renders, cells = wire.scored_wires({name: weights[name]}, formats, directory, catalog, plan["source_keys"], {})
+    assert decode.call_count == role_count and renders[name, base] is renders[name, dynamic]
+    assert renders[name, base].dtype == weights[name].dtype and cells[name][base] == cells[name][dynamic]
+    for fmt in formats:
+        units, staged = _stage_cached_units(tmp_path / fmt, [(None, catalog, {name: fmt})])
+        assert len(staged) == role_count
+        for record in wire_roles(catalog[fmt][name]):
+            unit = units[record["identity"]["unit"]]
+            assert unit["identity"] == record["identity"] and (tmp_path / fmt / unit["file"]).read_bytes() == Path(record["file"]).read_bytes()
+            if kind == "dense":
+                assert unit["identity"].get("input_global_scale") == (2.5 if fmt == base else None)
+
+    if kind == "routed":
+        check_routed_alias_receipts(name, formats, catalog)
+
+
+def test_stage1_refuses_sliced_static_wire_for_missing_dynamic_format(wire_campaign, tmp_path, put):
+    from safetensors.torch import save
+    from prismaquant.pact_campaign_plan import format_entry
+    from prismaquant.pact_campaign_probe import stage1
+    from prismaquant.pact_campaign_wire import wire_shard
+
+    plan, spec, _, _, _ = wire_campaign
+    topology = read_pin(tmp_path, spec["topology"])
+    block = topology["blocks"][0]
+    name = block["members"][0]
+    static = FP4 + "_R896"
+    dynamic = static + "@e2m1_group16_ue4m3_dynamic_t2"
+    block["candidate_formats"] = [[fmt, fmt] for fmt in (static, dynamic)]
+    spec["topology"] = put("alias-topology", topology)
+    plan["format_entries"][static] = format_entry(static)
+    spec.update(plan_inputs=put("alias-plan", plan | dict(topology_sha256=spec["topology"]["sha256"])),
+                block=block["module"], start=0, end=1, input_scales=write(tmp_path, "scales",
+                    save({name + ".input_global_scale": torch.tensor(2.5)})))
+    root, dest = tmp_path / "wires", tmp_path / "stage1"
+    wire_shard(spec, tmp_path, root, device="cpu")
+    shard = read_pin(root, file_pin(root / "wire-shard.json"))
+    del shard["catalog"][dynamic]
+    slices = shard["catalog"][static][name]
+    assert len(slices) == 2 and all(r["weight_wire_key"] and r["identity"]["input_global_scale"] == 2.5 for r in slices)
+    with pytest.raises(ValueError, match="wire shard format roster differs"):
+        stage1(spec | dict(wire_shard=put("missing-dynamic", shard)), tmp_path, dest, device="cpu")
+    assert not (dest / "cache.json").exists() and not (dest / "sensitivity.json").exists()
+
+
+def check_routed_alias_receipts(name, formats, catalog):
+    from prismaquant.pact_campaign_io import catalog_record
+    from prismaquant.pact_campaign_receipt import combined_backings, _whole_tuple_observations
+
+    table = installed_runtime_snapshot().eligibility
+    lanes = {c.activation_contract: c.executes[0] for c in table.cells if c.family == FP4 and c.structure == "routed_moe"
+             and c.regime == "decode" and c.runtime_image == QWEN4_PLAN_IMAGE and 896 in c.rungs_q256}
+    static, dynamic = "e2m1_group16_ue4m3_static", "e2m1_group16_ue4m3_dynamic_t2"
+    censuses, times = [], {}
+    for fmt, operator, resident, ms in zip(formats, (static, dynamic), (50, 80), (3, 7), strict=True):
+        key = fmt + "/" + name
+        digest = catalog_record(catalog, fmt, name)["blob_sha256"]
+        op = dict(modules=[name], reference_rungs=[896], activation_contract=operator, launches={"decode": lanes[operator]})
+        memory = [dict(backing=digest, byte_count=resident, owners=[dict(operator=key, module=name, tensor="w")]),
+                  dict(backing="norm", byte_count=2, owners=[dict(operator="stock", module="norm", tensor="w")])]
+        censuses.append(dict(arm=fmt, operators={key: op}, fixed_modules=["norm"], backings=memory,
+                             resident_cuda_bytes=resident + 2, placement={"layout": "uniform"}))
+        times[fmt] = {"decode": {name: ms}}
+    ops, memory = combined_backings(censuses, ["decode"], 0)
+    trials = _whole_tuple_observations({0: censuses}, times, ops, 1000)
+    sizes = {row["owners"][0]["operator"]: row["byte_count"] for row in memory}
+    assert lanes[static] != lanes[dynamic]
+    assert {r["operator"]: (r["lane"], trial["ticks"], sizes[r["operator"]])
+            for trial in trials for r in trial["readers"]} == {
+                formats[0] + "/" + name: (lanes[static], 3000, 50), formats[1] + "/" + name: (lanes[dynamic], 7000, 80)}
 
 
 def test_wire_shard_write_fails_before_receipts(wire_campaign, tmp_path, monkeypatch):
@@ -6109,9 +6324,9 @@ def test_wire_writer_cancels_queued_writes_and_waits_for_running_write(tmp_path,
         monkeypatch.setattr(wire, "wait", finish_running)
         try:
             with pytest.raises(ValueError, match="encoding failed"), wire._wire_writer(tmp_path, {}) as submit:
-                submit(0, {}, "active.tessera", b"active", {})
+                submit("active", b"active", {})
                 assert started.wait(30)
-                submit(1, {}, "queued.tessera", b"queued", {})
+                submit("queued", b"queued", {})
                 raise ValueError("encoding failed")
             assert (tmp_path / "active.tessera").read_bytes() == b"active"
         finally:
@@ -6922,14 +7137,14 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
         assert lo < price["estimate_ticks"] < hi and price["aa_band_ticks"] > 0
 
     catalog = put("catalog.json", {"catalog": {
-        fmt: {m: dict(blob_sha256="a" * 64, source_wire_sha256="b" * 64) for m in order} for fmt in fmts
+        fmt: {m: dict(blob_sha256="a" * 64, source_wire_sha256="a" * 64, blob_bytes=1) for m in order} for fmt in fmts
     }})
     b2 = put("b2.json", dict(
         plan_inputs_sha256=plan["sha256"], weights_sha256="1" * 64, routing_traces_sha256=None,
         fit_ids_sha256=fit["sha256"], total_seqs=2, k_probes=1, seed_base=42, seq_len=512,
         token_scope="fixture", probe_distribution="fixture", temperature=1, components=["W", "A", "WA"],
-        per_unit={m: {fmt_lo: dict(b2=2.0, shape=[1024, 1024], wire_sha256="b" * 64),
-                      fmt_hi: dict(b2=1.0, shape=[1024, 1024], wire_sha256="b" * 64)} for m in order},
+        per_unit={m: {fmt_lo: dict(b2=2.0, shape=[1024, 1024], wire_sha256="a" * 64),
+                      fmt_hi: dict(b2=1.0, shape=[1024, 1024], wire_sha256="a" * 64)} for m in order},
     ))
     prices_dir = tmp_path / "prices-ok"
     price_spec = dict(

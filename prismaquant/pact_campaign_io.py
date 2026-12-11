@@ -2,18 +2,21 @@
 from collections.abc import Mapping
 from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import os
 import re
 import socket
 import stat
 
+from .activation_operators import weight_format
 from .wire_producer_contract import require_wire_serving_image, wire_producer_images
 from .commingling_receipt import exact_receipt_json
 from .contract_checks import strict_json_loads
-from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, is_sha256hex
+from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex, is_sha256hex
 from .on_policy_prompts import SPLITS
 from .on_policy_verify import SPEC_KEYS, TraceDisjointnessError, verify_disjoint
 from .tokenizer_files import build_tokenizer_identity
+from .pact_wire_catalog import Wave2CRecords, physical_wire_copies, wire_roles
 from .pact_exact_v2 import Limits
 from .pact_v2_binder import BalancedSelectionPolicy, PinnedFile, WorkloadCaps, WorkloadSpec
 from .tessera_runtime_contract import evidence_admitted_cells, qualified_image
@@ -732,20 +735,37 @@ def require_plan_serving_image(plan, image, *, contract=None):
     return qualified_image(plan, image, contract=contract, pinned=plan_serving_image(plan))
 
 
-def wire_roles(record):
-    """A checkpoint tensor has one wire record or an ordered list of sliced records."""
-    return record if isinstance(record, list) else [record]
-
-
 def role_digest(digests):
     return digests[0] if len(digests) == 1 else codec.sha256(digests)
 
 
 def catalog_record(catalog, fmt, unit):
-    from .activation_operators import weight_format
+    """Select the evaluation receipt. Wave 2C stored only the bare weight format."""
+    key = weight_format(fmt) if isinstance(catalog, Wave2CRecords) and fmt not in catalog else fmt
+    record = catalog[key][unit]
+    physical_wire_copies(catalog, fmt, unit)
+    return record
 
-    # Recorded Wave 2C units share weight wires across activation contracts.
-    return catalog[fmt if fmt in catalog else weight_format(fmt)][unit]
+
+def catalog_roles(catalog, fmt, unit):
+    return wire_roles(catalog_record(catalog, fmt, unit))
+
+
+def publish_wire(target, size, digest, populate, *, source=None):
+    """Verify a private file before atomic publication. A retry can replace a partial file."""
+    def matches(path):
+        return path.stat().st_size == size and file_sha256hex(path) == digest
+
+    if target.exists() and matches(target):
+        if source is not None and not source.samefile(target):
+            require(matches(source), f"{source}: physical wire size or digest differs from catalog")
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=target.parent) as tmp:
+        pending = Path(tmp) / target.name
+        populate(pending)
+        require(matches(pending), f"{target}: physical wire size or digest differs from catalog")
+        pending.replace(target)
 
 
 @contextmanager

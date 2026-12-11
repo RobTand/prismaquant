@@ -373,19 +373,15 @@ class WireCatalog:
     def __init__(self, catalog, directory, lut_units=()):
         self.directory = directory
         self.lut_units = lut_units
-        self.by_weight = {}
+        self.catalog = catalog
         self.cells = {}
         self.blobs = {}
-        for fmt, units in catalog.items():
-            self.by_weight.setdefault(weight_format(fmt), []).append(units)
 
     def _blob(self, part, table):
         from os import fstat
 
         path = self.directory / part["rel_path"]
         size, digest = part["blob_bytes"], part["blob_sha256"]
-        if part["source_wire_sha256"] != digest or type(size) is not int or size <= 0:
-            raise ValueError("invalid physical wire size or identity")
         key = path, size, digest, table
         if key not in self.blobs:
             try:
@@ -410,13 +406,10 @@ class WireCatalog:
         weight = weight_format(fmt)
         key = unit, weight
         if key not in self.cells:
-            aliases = [units[unit] for units in self.by_weight.get(weight, ()) if unit in units]
-            slices = [r if isinstance(r, list) else [r] for r in aliases]
+            from .pact_wire_catalog import physical_wire_copies
             table = (unit, weight.rsplit("_R", 1)[0]) in self.lut_units
             verified = []
-            for alternatives in zip(*slices, strict=True):
-                if len({(p["blob_bytes"], p["source_wire_sha256"], p["blob_sha256"]) for p in alternatives}) != 1:
-                    raise ValueError(f"{unit}: activation variants bind different weight wires for {fmt}")
+            for alternatives in physical_wire_copies(self.catalog, fmt, unit):
                 copies = [self._blob(p, table) for p in alternatives]
                 verified.append(next((v for v in copies if v is not None), None))
             self.cells[key] = tuple(verified) if verified and None not in verified else None
