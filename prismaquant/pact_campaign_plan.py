@@ -70,6 +70,23 @@ def legal_rank_shape(fmt, shape, degree, axis, structure):
     return shard_shape(shape, degree, axis)
 
 
+def requested_formats(block, members, unit_formats=None):
+    """Select legal evaluation cells in topology order."""
+    menu = [fmt for _, fmt in block["candidate_formats"]]
+    if unit_formats is None:
+        return dict.fromkeys(members, menu)
+    require(isinstance(unit_formats, dict) and unit_formats and unit_formats.keys() <= set(members),
+            "wrong sparse shard members")
+    selected = {}
+    for name in members:
+        if name in unit_formats:
+            formats = unit_formats[name]
+            require(isinstance(formats, list) and formats and len(formats) == len(set(formats))
+                    and set(formats) <= set(menu), f"invalid sparse formats for {name}")
+            selected[name] = [fmt for fmt in menu if fmt in formats]
+    return selected
+
+
 def producer_blocks(plan, topology):
     """Fixed Tessera frames need the same cached wires as solver-selected frames."""
     return [*topology["blocks"], *(

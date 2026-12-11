@@ -66,7 +66,7 @@ def require_price_traces(record, receipt):
 
 
 def cost_table(spec, base, receipt, *, replay_recipe=None):
-    from .pact_continuous_surface import require_b2_measurement
+    from .pact_continuous_surface import observation_lower, require_b2_measurement
     from .activation_operators import grid_activation_contract, requires_input_global_scale
     historical = recorded_wave2c(replay_recipe) and spec == (replay_recipe["price"] | {
         k: replay_recipe[k] for k in ("scope", "receipt")})
@@ -96,6 +96,9 @@ def cost_table(spec, base, receipt, *, replay_recipe=None):
         for unit, formats in doc["per_unit"].items():
             require(not costs[unit].keys() & formats.keys(), f"duplicate B2 prices for {unit}")
             for fmt, row in formats.items():
+                if "adaptive" in (spec.get("continuous") or {}) and "b2_lower_bound" in row:
+                    observation_lower(row)
+                    continue
                 require_b2_measurement(row)
                 value = row["b2"]
                 require(type(value) in (int, float) and isfinite(value) and value >= 0, f"invalid B2 at {unit}/{fmt}")
@@ -412,6 +415,10 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
     for module in order:
         formats = ([fmt for _, fmt in planned_blocks[module].candidate_formats] if planned
                    else spec["candidate_formats"][structures[module]])
+        if continuous is not None and "adaptive" in continuous:
+            formats = [fmt for fmt in formats if (module, fmt) in wire and
+                       all("b2" in costs[u].get(fmt, {}) for u in members[module])]
+            require(formats, f"{module}: Stage 3 needs a complete measured reference")
         for fmt in formats:
             for unit in members[module]:
                 losses[unit][fmt] = costs[unit][fmt]["b2"]
@@ -420,6 +427,8 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
     topology = ModelTopology(tuple(blocks), tuple(EdgeTopology(e[0], i, i+1) for i,e in enumerate(edges)), fixed_resident=live_fixed)
     if planned:
         ordered = tuple(planned_blocks[module] for module in order)
+        if continuous is not None and "adaptive" in continuous:
+            ordered = tuple(replace(b, candidate_formats=a.candidate_formats) for b, a in zip(ordered, blocks, strict=True))
         require(all(tuple(b.members) == members[b.module] for b in ordered), "producer role order differs from plan")
         require(all(b.group_name and "->" not in b.group_name for b in ordered),
                 "invalid topology group_name containing edge delimiter")
@@ -527,6 +536,9 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             coverage[key] = captured_rates(table, receipt.scope, op, continuous["platform"], image, sizes)
             if "allowed_formats" in spec:
                 coverage[key] = {q for q in coverage[key] if op.candidate(q) in spec["allowed_formats"]}
+        if planned and "adaptive" in continuous:
+            continuous = continuous | {"adaptive": continuous["adaptive"] | {"candidate_formats": {
+                name: [f for _, f in b.candidate_formats] for name, b in planned_blocks.items()}}}
         report = continuous_proposals(continuous, continuous_templates, members, costs, receipt, selected_schedule,
                                       catalog, affine_rows, serving_rates=coverage,
                                       blob_directory=pin(base, spec["catalog"]).path.parent)

@@ -10,6 +10,7 @@ from .activation_operators import requires_input_global_scale
 from .commingling_receipt import expert_role_indices
 from .pact_campaign_roles import dense_source_slices, format_lane
 from .pact_continuous_surface import B2Curve, Choice, WireCatalog, plan_ondemand_wire_targets, water_fill
+from .pact_frontier_acquisition import propose
 from .pact_expert_classes import RoutedStorage, prepare_expert_partition
 from .pact_v2_mixed_domain import _dense_window_bytes, _scheme
 
@@ -215,6 +216,8 @@ def continuous_proposals(request, templates, members, costs, receipt, schedule, 
         raise ValueError("continuous campaign budgets require a TP1 resident census")
     if set(request["reference_formats"]) != set(members):
         raise ValueError("reference_formats must cover every variable block")
+    if "adaptive" in request:
+        return adaptive_proposals(request, templates, members, costs, receipt, schedule, catalog, serving_rates, blob_directory)
     fixed, = schedule["fixed_resident"]
     phase = request.get("latency_phase")
     from collections import defaultdict
@@ -351,7 +354,9 @@ def continuous_proposals(request, templates, members, costs, receipt, schedule, 
         row["wire_frames"] = price_target_frames(chosen_templates, assignments, wires, blob_directory)
         reports.append(row)
     return dict(schema="prismaquant.pact_continuous_proposals.v1", scope_sha256=receipt.scope_digest,
-                currency="pact_v2_b2", proposals=reports, missing_wires=plan_ondemand_wire_targets(winners,wires))
+                currency="pact_v2_b2", proposals=reports,
+                missing_evals=sorted({(n, f) for a in winners for n, f in a.items() if f not in costs.get(n, {})}),
+                missing_wires=plan_ondemand_wire_targets(winners,wires))
 
 
 def price_target_frames(templates, assignment, catalog, directory):
@@ -375,3 +380,80 @@ def price_target_frames(templates, assignment, catalog, directory):
         else:
             totals[module] = frame_bytes([n for names,_ in frames for n in names])+sum(size for _,size in frames)
     return totals
+
+
+def adaptive_proposals(request, templates, members, costs, receipt, schedule, catalog, coverage, directory):
+    """Build the domain from the captured lanes before inspecting any B2 observations."""
+    import re
+    from .commingling_receipt import expert_projection_name
+    from .pact_continuous_surface import continuous_domain
+    from .tessera_menu import tessera_shape_legal
+
+    config = dict(request["adaptive"])
+    layers = config.pop("layers", {})
+    planned = config.pop("candidate_formats", {})
+    scope = receipt.scope_digest
+    fixed, = schedule["fixed_resident"]
+    legal, exclusions = {}, []
+    for (name, family, operator), ref in reference_lanes(request).items():
+        key = f"{ref}/{name}"
+        op, info = receipt.scope.operators[key], templates[key]
+        if tuple(members[name]) != op.role_order or tuple(info["member_order"]) != op.role_order:
+            raise ValueError(f"{name}: acquisition member order differs from the captured lane")
+        match = re.search(r"(?:^|\.)layers\.(\d+)\.", name)
+        layer = layers.get(name, int(match[1]) if match else -1)
+        block = legal.setdefault(name, dict(layer=layer, structure="head" if name.endswith("lm_head") else op.structure,
+                                            choices=[], relaxed_formats=[]))
+        routed = op.structure == "routed_moe"
+        storage = (RoutedStorage(family, operator, request["platform"], info["native_library"], info["hidden_size"],
+                                 info["intermediate_size"], ()) if routed else None)
+        slices = None if routed else dense_source_slices(info)
+        domain = {}
+        for i, unit in enumerate(op.role_order):
+            role = expert_projection_name(unit) if routed else None
+            rates = continuous_domain(family, op.structure, operator, role).rates
+            permitted = set(storage.legal_rates(role)) if routed else {
+                q for q in rates if all(tessera_shape_legal(family, q, (n, op.columns), structure="dense")[0]
+                                        for n in slices[i])}
+            group = []
+            excluded = {}
+            for q in rates:
+                f = op.candidate(q)
+                reason = ("serving" if q not in coverage[key] else "geometry" if q not in permitted else
+                          "plan_menu" if name in planned and f not in planned[name] else None)
+                if reason:
+                    excluded.setdefault(reason, []).append(q)
+                else:
+                    group.append(f)
+            for reason, qs in excluded.items():
+                exclusions.append(dict(version=1, scope=scope, unit=unit, family=family, activation_contract=operator,
+                                       rates=qs, reason=reason))
+            domain[unit] = group
+        if not all(domain.values()):
+            continue
+        for fmt in sorted(set.intersection(*(set(fs) for fs in domain.values()))):
+            block["choices"].append(dict(assignment=dict.fromkeys(op.role_order, fmt)))
+        if len(domain) > 1:
+            block["relaxed_formats"].append(domain)
+    for rows in schedule["blocks"]:
+        for row in rows:
+            name = row["operators"][0]["module"]
+            block = legal[name]
+            assignment = row["assignment"]
+            uniform = next((c for c in block["choices"] if c["assignment"] == assignment), None)
+            if uniform is None and not any(all(f in d[n] for n, f in assignment.items()) for d in block["relaxed_formats"]):
+                continue
+            # Only a physical census supplies a verified upper byte charge.
+            if row.get("time_source", "isolated") != "isolated":
+                continue
+            if uniform is None:
+                uniform = dict(assignment=assignment, profile="captured")
+                block["choices"].append(uniform)
+            uniform["resident_bytes"], = row["resident_bytes"]
+    inventory = WireCatalog(catalog, directory)
+    report = propose(costs, legal, request["budgets"], inventory, fixed_bytes=fixed, scope=scope,
+                     exclusions=exclusions, **config)
+    return dict(schema="prismaquant.pact_continuous_proposals.v1", scope_sha256=scope,
+                currency="pact_v2_b2", proposals=[], acquisition=report, missing_evals=report["missing_evals"],
+                missing_wires=sorted((n, family, q) for n, f in report["missing_wires"]
+                                     for family, _, q in [format_lane(f)]), next_batches=report["next_batches"])

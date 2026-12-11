@@ -7757,3 +7757,106 @@ def test_published_engine_roots_fail_closed(tmp_path):
     with pytest.raises(ValueError, match="non-symlink"):
         published_engine_roots(tmp_path)
 
+
+
+def test_sparse_stage1_prefix_and_incremental_join(tmp_path, stage1_bundle, monkeypatch):
+    from prismaquant import pact_campaign_probe as probe
+    from prismaquant.pact_campaign_jobs import join_stage1
+    from prismaquant.pact_continuous_surface import require_b2_measurement
+
+    run = stage1_bundle
+    full = tmp_path / "full"
+    full.mkdir()
+    part = run.parts[1]
+    unit = part["block"] + ".0.gate"
+    menu = list(read_pin(tmp_path, part["wire_shard"])["catalog"])
+    run.stage(run.spec | part, tmp_path, full, device="cpu")
+    exact = campaign_json((full / "sensitivity.json").read_bytes())["per_unit"]
+    f, other = menu[:2]
+    assert exact[unit][f]["b2"] > 0.
+    calls = []
+    scorer = probe._projection_scores
+    def count(n, w, g, x, rows, renders, contracts, maxima, **kwargs):
+        calls.extend((n, fmt) for _, fs in contracts.values() for fmt in fs)
+        return scorer(n, w, g, x, rows, renders, contracts, maxima, **kwargs)
+    monkeypatch.setattr(probe, "_projection_scores", count)
+    def measure(label, formats, **settings):
+        dest = tmp_path / label
+        dest.mkdir()
+        run.stage(run.spec | part | dict(unit_formats={unit: formats}, **settings), tmp_path, dest, device="cpu")
+        return file_pin(dest / "shard.json"), campaign_json((dest / "sensitivity.json").read_bytes())["per_unit"]
+    ref, sparse = measure("prefix", [f, other], early_stop_bounds={unit: {f: 0., other: exact[unit][other]["b2"]}})
+    assert sparse.keys() == {unit} and sparse[unit].keys() == {f, other}
+    row = sparse[unit][f]
+    assert row["status"] == row["cost_source"] == "early_stopped_lower_bound"
+    assert row["completed_windows"] == 1 and row["total_windows"] == 2
+    assert 0. < row["b2_lower_bound"] <= exact[unit][f]["b2"]
+    assert calls.count((unit, f)) == 1 and calls.count((unit, other)) == 2 and len(calls) == 3
+    assert sparse[unit][other] == exact[unit][other] and "b2" not in row
+    with pytest.raises(ValueError, match="measured"):
+        require_b2_measurement(row)
+    joined = tmp_path / "seed"
+    join_stage1(run.spec | dict(unit_formats={unit: [f, other]}, shards=[ref]), tmp_path, joined)
+    prior = {k: file_pin(joined / (k + ".json")) for k in ("catalog", "sensitivity")}
+    retry, complete = measure("complete", [f])
+    assert complete[unit] == {f: exact[unit][f]}
+    dest = tmp_path / "refined"
+    join_stage1(run.spec | dict(previous=prior, unit_formats={unit: [f]}, shards=[retry]), tmp_path, dest)
+    refs = campaign_json((dest / "sensitivity.json").read_bytes())
+    rows = [read_pin(dest, pin)["per_unit"][unit] for pin in refs]
+    assert rows == [{other: exact[unit][other]}, {f: exact[unit][f]}]
+    with pytest.raises(ValueError, match="invalid sparse formats"):
+        measure("illegal", ["invalid"])
+    bad = read_pin(tmp_path, retry)
+    doc = read_pin(Path(retry["path"]).parent, bad["sensitivity"])
+    doc["per_unit"][unit][f]["b2"] = 0.
+    root = Path(retry["path"]).parent
+    bad["sensitivity"] = write(root, "bad-cost.json", codec.encoded(doc))
+    bad_ref = write(root, "bad-shard.json", codec.encoded(bad))
+    with pytest.raises(ValueError, match="conflicting Stage 1 scores"):
+        join_stage1(run.spec | dict(previous=prior, unit_formats={unit: [f]},
+                    shards=[bad_ref | dict(path=str(root / bad_ref["path"]))]), tmp_path, tmp_path / "bad-join")
+
+
+def test_sparse_jobs_encode_requested_physical_roles_and_reuse_joined_wire(
+        wire_campaign, campaign_checkout, tmp_path, monkeypatch):
+    from tessera import export
+    from prismaquant import pact_campaign_wire as wire
+
+    plan, spec, blocks, formats, _ = wire_campaign
+    a, b = blocks[0]["members"]
+    expert = blocks[1]["members"][0]
+    selected = {a: [formats[0]], b: [formats[1]], expert: [formats[0]]}
+    work, out = tmp_path / "jobs-work", tmp_path / "sparse-jobs"
+    work.mkdir()
+    jobs(dict(stage="wire-shard", plan_inputs=spec["plan_inputs"], topology=spec["topology"],
+              measurement={}, image=QWEN4_IMAGE, work_dir=str(work), experts_per_shard=1,
+              layers_per_shard=2, unit_formats=selected), tmp_path, out, out)
+    job, = campaign_json((out / "jobs.json").read_bytes())
+    shards = read_pin(out, job["spec"])["shards"]
+    assert [s["unit_formats"] for s in shards] == [{a: [formats[0]], b: [formats[1]]}, {expert: [formats[0]]}]
+    encode = Mock(wraps=export.encode_linears_planes)
+    monkeypatch.setattr(export, "encode_linears_planes", encode)
+    dest = tmp_path / "first-wires"
+    wire.wire_shard(spec | dict(shards=shards), tmp_path, dest, device="cpu")
+    # One split source (two slices), one whole dense source and one routed source.
+    assert sum(len(call.args[0]) for call in encode.call_args_list) == 4
+    refs = read_pin(dest, file_pin(dest / "bundle.json"))["shards"]
+    catalog = {}
+    for ref in refs:
+        root = (dest / ref["path"]).parent
+        for f, units in read_pin(dest, ref)["catalog"].items():
+            for n, record in units.items():
+                for r in wire_roles(record):
+                    r["rel_path"] = str(root / r["file"])
+                catalog.setdefault(f, {})[n] = record
+    assert {(n, f) for f, units in catalog.items() for n in units} == {(n, fs[0]) for n, fs in selected.items()}
+    prior = write(tmp_path, "prior.json", codec.encoded(dict(catalog=catalog) |
+                  {k: spec[k] for k in ("plan_inputs", "source_files", "hessian_reference")}))
+    encode.reset_mock()
+    wire.wire_shard(spec | shards[0] | dict(prior_catalog=prior), tmp_path, tmp_path / "reused", device="cpu")
+    assert encode.call_count == 0
+    reused = read_pin(tmp_path / "reused", file_pin(tmp_path / "reused/wire-shard.json"))["catalog"]
+    for f, n in ((formats[0], a), (formats[1], b)):
+        assert [r["blob_sha256"] for r in wire_roles(reused[f][n])] == [
+            r["blob_sha256"] for r in wire_roles(catalog[f][n])]

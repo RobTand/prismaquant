@@ -659,3 +659,103 @@ def test_routed_winner_reprices_distinct_tables_and_requests_absent_wire(tmp_pat
         assert row["resident_cap_verified"] is False and row["resident_bytes"] is None
         assert row["pending_resident_modules"] == [module] and row["projected_resident_bytes"] == shared
     assert pending["missing_wires"] == [(units[2],FP8,high)]
+
+
+@pytest.mark.parametrize("gate_truth,expected", [(1., 1.), (8., 4.)])
+def test_layer_held_out_decision_selects_correction(gate_truth, expected):
+    from prismaquant.pact_continuous_surface import FitScope, Pilot, PilotCalibration
+
+    scope = FitScope(BF, resolve_activation_contract(BF), "dense", "down", "draw", "window")
+    c = curve("unit", {512: 8., 768: 2.})
+    rows = []
+    for split, layers in (("fit", (0, 1)), ("gate", (2, 3)), ("calibrate", (4, 5))):
+        for layer in layers:
+            rows.append(Pilot(layer, split, scope, c, 640, gate_truth if split == "gate" else 1., 1, "block", "mid"))
+            rows.append(Pilot(layer, split, scope, c, 768, 2., 1, "block", "anchor"))
+    model = PilotCalibration(rows)
+    estimate = model.estimate(c, 640, scope, 6)
+    assert (estimate.interval_type, estimate.evidence_count) == ("log", 2)
+    assert estimate.center == pytest.approx(expected)
+    assert estimate.lower <= 1. <= estimate.upper
+    if expected == 4.:
+        assert estimate.center == c.prediction(640)
+    assert model.estimate(c, 640, scope, 4).interval_type == "uncalibrated"
+    for q in (528, 784):
+        est = model.estimate(c, q, scope, 6)
+        assert (est.calibrated, est.lower, est.upper, est.extrapolation) == (False, 0., float("inf"), q == 784)
+    zero = curve("unit", {512: 0., 768: 0.})
+    rows = [Pilot(layer, "calibrate", scope, zero, 640, 3., 1, "block", "mid", repeat_sd=1.) for layer in (0, 1)]
+    additive = PilotCalibration(rows).estimate(zero, 640, scope, 2)
+    assert additive.interval_type == "additive" and additive.upper == pytest.approx(4.)
+    reverse = curve("unit", {512: 3., 640: 0., 768: 2.})
+    for q, raw in reverse.anchors:
+        exact = model.estimate(reverse, q, scope, 6)
+        assert (exact.center, exact.lower, exact.upper, exact.interval_type) == (raw, raw, raw, "exact")
+
+
+def test_multi_cap_refinement_replays_measured_optima_and_forced_bounds():
+    from prismaquant.pact_continuous_campaign import propose
+    from prismaquant.pact_frontier_acquisition import snap_anchors
+
+    assert snap_anchors([256, 288, 320], [272, 320]) == [256, 320]
+    assert snap_anchors([256, 288, 320], [256, 256]) == [256, 288, 320]
+    assert snap_anchors([256], []) == [256]
+    fmts = [f"{BF}_R{q}" for q in (256, 768, 1024, 2048)]
+    truth = {"hot": (10., 8., 4., .01), "cold": (5., 4., 2., .02)}
+    legal = {u: dict(layer=i, structure="head", choices=[
+        dict(assignment={u: f}, resident_bytes=size) for f, size in zip(fmts, (1, 2, 3, 4))])
+        for i, u in enumerate(truth)}
+    coverage = {"cold": dict(route_count=0, fallback_diagonal=False, capture_identity="fit", normalization="per_token"),
+                "hot": dict(route_count=2, fallback_diagonal=True, capture_identity="fit", normalization="per_token")}
+    budgets = [dict(resident_bytes=n) for n in (4, 5, 8)]
+    wires, observations = set(), {n: {} for n in truth}
+    initial = propose(observations, legal, budgets, wires, features=coverage)
+    assert initial["features"] == coverage
+    assert all(r["incumbent"] is None and r["lower"] == 0 for r in initial["releases"])
+    assert initial["next_batches"][0]["seed"]
+    results = []
+    for _ in range(9):
+        doc = propose(observations, legal, budgets, wires)
+        results.append(doc)
+        if doc["certified"]:
+            break
+        batch = doc["next_batches"][0]
+        for n, f in batch["missing_evals"]:
+            assert f not in observations[n]
+            observations[n][f] = {"b2": truth[n][fmts.index(f)]}
+        wires.update(batch["missing_wires"])
+    for cap, r in zip((4, 5, 8), results[-1]["releases"]):
+        oracle = min(truth["hot"][i]+truth["cold"][j] for i, j in product(range(4), repeat=2) if i+j+2 <= cap)
+        assert r["certified"] and r["lower"] <= oracle <= r["incumbent"]
+        assert r["incumbent"]-r["lower"] < .005*r["lower"]
+        assert r["incumbent"] == pytest.approx(oracle)
+    assert results[-1]["releases"][-1]["assignment"]["cold"] == fmts[-1]
+    for doc in results:
+        for proof in doc["forced_exclusions"]:
+            assert len(proof["releases"]) == len(budgets)
+            assert all(p["lower"] > p["incumbent"] for p in proof["releases"])
+
+
+def test_acquisition_counts_aliases_and_consumes_only_sound_partial_bounds():
+    from prismaquant.pact_continuous_campaign import propose
+
+    known, wire = f"{BF}_R512", f"{FP8}_R512"
+    alias = candidate_format(wire, FP8_T2)
+    block = {"b": dict(layer=0, choices=[dict(assignment={"unit": f}, resident_bytes=1) for f in (known, wire, alias)])}
+    observations = {"unit": {known: {"b2": 4.}}}
+    inventory = {("unit", known)}
+    def plan():
+        return propose(observations, block, [dict(resident_bytes=1)], inventory,
+                       load_seconds=1., encode_seconds=2., score_seconds=3.)
+    batch, = plan()["next_batches"]
+    assert batch["normalized_gain"] == 1.
+    assert batch["marginal_seconds"] == 9. and batch["missing_wires"] == [("unit", wire)]
+    assert batch["missing_evals"] == [("unit", wire), ("unit", alias)]
+    inventory.add(("unit", wire))
+    assert plan()["next_batches"][0]["marginal_seconds"] == 7.
+    partial = dict(status="early_stopped_lower_bound", cost_source="early_stopped_lower_bound",
+                   b2_lower_bound=5., completed_windows=1, total_windows=2)
+    observations["unit"].update({wire: partial, alias: partial})
+    result = plan()
+    assert result["certified"] and result["releases"][0]["dual_lower"] == 4.
+    assert {row["assignment"]["unit"] for row in result["forced_exclusions"]} == {wire, alias}

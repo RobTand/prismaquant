@@ -7586,6 +7586,7 @@ pq_py_library(
         "//:prismaquant/pact_campaign_wire",
         "//:prismaquant/pact_campaign_workspace",
         "//:prismaquant/pact_checkpoint_files",
+        "//:prismaquant/pact_continuous_surface",
         "//:prismaquant/pact_v2_binder",
         "//:prismaquant/pact_v2_cli",
         "//:prismaquant/pact_v2_promotion",

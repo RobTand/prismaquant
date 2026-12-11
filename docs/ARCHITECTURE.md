@@ -26021,6 +26021,48 @@ The allocator intersects the byte-price support lines and rounds to feasible who
 The wire request lists only missing winning source members, families, and rates across all budgets.
 Stage 4 encodes the winners and measures served KL. The proposal grants no promotion or serving admission.
 
+**Adaptive Stage 1 acquisition (#6218).**
+
+Set `continuous.adaptive` to an object to write an acquisition report during Stage 3 pricing.
+The direct entry point is `pact_continuous_campaign.propose(observations, legal_blocks, budgets, inventory)`.
+Observations use the joined Stage 1 `per_unit` format. Supply one fit and probe scope per call.
+Each legal block declares its layer and complete choices. Each choice specifies an `assignment`,
+a `resident_lower_bytes` bound, and an optional verified `resident_bytes` census.
+The adapter records serving, geometry, and plan exclusions with the capture scope.
+Independent member menus relax fused and routed class schedules. A relaxed choice can lower the bound.
+Only complete measured choices with verified wires and resident charges can supply a feasible incumbent.
+
+The report gives a resident price, a deterministic B2 lower bound, and the measured incumbent for each cap.
+The dual includes deferred rates. When affordable, an integer Pareto solve tightens the bound.
+The default relative stop requires a positive lower bound and a gap below 0.5% of that bound at every release.
+A zero incumbent certifies zero loss. An absolute tolerance can cover a zero lower bound.
+A forced-choice exclusion records the lower bound with that choice fixed and the incumbent for each release.
+An unknown resident charge produces a resident request.
+
+The optional `pilot` names measured alternatives, seed anchors, recipe identities, and distinct fit, decision-gate,
+and calibration layers. The correction uses role residuals shrunk toward the structure median.
+It retains a centered ridge knee only as part of a correction that improves held-out fixed-price decisions.
+Measured rates retain their raw B2, including zero and reversals. Each estimate records the family, operator,
+structure, role, recipe, fit identity, interval type, evidence count, scale, and extrapolation flag.
+Positive losses use empirical log-error bands. Near-zero losses use absolute errors.
+Unknown support has lower bound zero and an unbounded upper endpoint (JSON null).
+The statistical lower bound uses marginal pilot coverage. Only the deterministic bound controls the stop.
+Optional route, Hessian, output Fisher, and weight-energy features carry their capture identity and normalization.
+
+`next_batches` ranks layer requests by normalized release gain per marginal second.
+One batch credits at most one gain per block and release. `missing_wires` counts physical weights;
+`missing_evals` counts unit and activation-format pairs. Pass a batch's `unit_formats` to wire and Stage 1 jobs.
+Use `layers_per_shard` to bundle requests. Set `prior_catalog` to a pinned joined catalog to reuse verified encodes.
+A sparse join requires the exact requested `unit_formats`. To extend a join, pass its catalog and sensitivity
+index pins in `previous` and use a new output directory. The join rejects conflicting receipts.
+An optional `proposal` in the join spec reruns acquisition on the merged observations.
+
+Stage 1 accepts nested `early_stop_bounds[unit][format]` thresholds in B2 units.
+After a complete sequence window, it rounds the accumulated joint squared score down before comparison.
+A strict excess skips that candidate in later windows. Its row records `early_stopped_lower_bound`,
+`b2_lower_bound`, and window counts. Exact-price consumers require a completed measurement.
+The objective throughout acquisition is the finite probe schedule's B2. Stage 4 measures served KL.
+
 **PACT v2 campaigns (#5774).** Run
 `python -m prismaquant.pact_campaign replay configs/pact/lfm-wave2c-replay.json OUT`
 to rebuild Wave 2C from its B2 tables, Stage 2 receipts and Stage 4 served records.
