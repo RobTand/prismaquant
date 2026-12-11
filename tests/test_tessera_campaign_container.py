@@ -796,3 +796,57 @@ def test_stage2_grant_uses_one_l3(tmp_path):
     assert stage2_l3([15, 19], tmp_path) == "10-19"
     with pytest.raises(RuntimeError, match="one L3"):
         stage2_l3([9, 15], tmp_path)
+
+
+def test_wire_producer_inspection_binds_repository_digest_and_architecture(monkeypatch):
+    runner = _runner()
+    ref = "registry/amd@sha256:" + "1" * 64
+    data = inspection() | dict(Architecture="amd64", RepoDigests=[ref])
+    for architecture, references in (("amd64", [ref]), ("arm64", [ref]), ("amd64", ["alias@" + ref.split("@")[1]]),
+                                     ("amd64", []), ("amd64", [ref.replace("1", "2")])):
+        observed = data | dict(Architecture=architecture, RepoDigests=references)
+        monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, json.dumps([observed])))
+        if architecture == "amd64" and references == [ref]:
+            assert runner.inspect_or_load({"image": ref}, producer_platform="x86_64-rocm")[0]["Id"] == data["Id"]
+        else:
+            with pytest.raises(ValueError, match="producer"):
+                runner.inspect_or_load({"image": ref}, producer_platform="x86_64-rocm")
+
+
+def test_wire_producer_rocm_argv(monkeypatch):
+    from types import SimpleNamespace
+    import stat
+    runner = _runner()
+    monkeypatch.setattr(runner.os, "uname", lambda: SimpleNamespace(machine="x86_64"))
+    source = ADMISSION["source"]
+    document = dict(pact_stage="wire-shard", producer_platform="x86_64-rocm",
+                    checkout_mount=dict(source=source["checkout"], commit=source["commit"], target="/workspace", readonly=True),
+                    container={"image": "registry/amd@sha256:" + "a" * 64})
+    command = ["python3", "-m", runner._spec_contract["PACT_MODULE"], "wire-shard", "/spec", "/out"]
+    monkeypatch.setitem(runner._spec_contract, "validate_pact_mounts", lambda *a, **k: None)
+    real_stat = Path.stat
+    def device_stat(path, *a, **k):
+        if str(path) in ("/dev/kfd", "/dev/dri"):
+            return SimpleNamespace(st_gid=990, st_mode=stat.S_IFCHR if str(path) == "/dev/kfd" else stat.S_IFDIR)
+        return real_stat(path, *a, **k)
+    monkeypatch.setattr(Path, "stat", device_stat)
+    devices = {"HIP_VISIBLE_DEVICES": "0", "ROCR_VISIBLE_DEVICES": "0"}
+    def create(environ):
+        return runner.podman_command(document, command, cwd=source["checkout"], image_id="sha256:" + "a" * 64,
+            admission=with_admission(gpus=1), cidfile=CIDFILE, environ=environ)
+    argv = create(devices)
+    assert "--device=/dev/kfd" in argv and "--device=/dev/dri" in argv
+    assert argv[argv.index("--group-add") + 1] == "990"
+    assert "HIP_VISIBLE_DEVICES=0" in argv and "ROCR_VISIBLE_DEVICES=0" in argv
+    assert argv[argv.index("--cpuset-cpus") + 1] == "21,22,23,30"
+    assert not any("nvidia" in arg for arg in argv)
+    for bad in ({}, {"HIP_VISIBLE_DEVICES": "0,1"}, devices | {"ROCR_VISIBLE_DEVICES": "1"}):
+        with pytest.raises(RuntimeError, match="GPU|visible|VISIBLE"):
+            create(bad)
+    monkeypatch.setattr(runner.os, "uname", lambda: SimpleNamespace(machine="aarch64"))
+    with pytest.raises(RuntimeError, match="worker architecture"):
+        create(devices)
+    document["producer_platform"] = "aarch64-cuda"
+    cuda = create({"CUDA_VISIBLE_DEVICES": "2"})
+    assert cuda[cuda.index("--device") + 1] == "nvidia.com/gpu=2"
+    assert "--device=/dev/kfd" not in cuda and "--group-add" not in cuda

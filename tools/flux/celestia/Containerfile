@@ -1,0 +1,6 @@
+FROM 192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000
+ARG TESSERA_WHEEL_SHA256
+RUN --mount=type=bind,source=.,target=/wheels,ro \
+    set -eu; set -- /wheels/tessera_quant-*.whl; test "$#" -eq 1; \
+    printf '%s  %s\n' "$TESSERA_WHEEL_SHA256" "$1" | sha256sum -c -; \
+    python3 -m pip install --no-index --no-deps "$1"

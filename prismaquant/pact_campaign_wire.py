@@ -1,17 +1,19 @@
-"""Build a bounded wire shard in the serving producer and read it in the HF capture image."""
+"""Encode a bounded wire shard and verify its receipt in the capture image."""
 from collections import defaultdict
 from concurrent.futures import FIRST_COMPLETED, wait
 from contextlib import ExitStack, contextmanager
 from itertools import batched, groupby
 from pathlib import Path
+import os
 
 from .activation_operators import grid_activation_contract, requires_input_global_scale, weight_format
+from .wire_producer_contract import PRODUCER_IMAGE_ENV, TESSERA_PRODUCER_TARGET, WIRE_GPU_ARCH, probed_wire_gpu_arch, wire_producer_images
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from .io_engine import ENGINE
 from .pact_campaign_io import bind_source, campaign_fit_draw, campaign_json, require_fit_calibration, shard_suffix, require_hessian_source, measured_environment, pin, read_pin, require, write, require_spark_host
 from .pact_campaign_plan import output_head_tensor, producer_blocks
 from .pact_wire_catalog import physical_identity
-from .pact_campaign_io import catalog_roles, publish_wire, qualified_image, role_digest, wire_roles
+from .pact_campaign_io import WIRE_PLACEMENT, catalog_roles, publish_wire, qualified_image, require_worker_host, role_digest, wire_roles
 
 
 def shard_roster(plan, topo, spec):
@@ -93,15 +95,54 @@ def _wire_activation(plan, spec, base, *, mtp=False):
         yield activation
 
 
-def wire_shard(spec, base, output, *, device="cuda"):
-    require_spark_host()
+def _expected_wire_producer(plan, spec):
+    from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
+
+    environment = spec.get("environment") or {}
+    images = wire_producer_images(plan.get("environment"), environment)
+    platform = spec.get("producer_platform", "aarch64-cuda")
+    if images:
+        require(platform in images and "producer_platform" in spec and spec["image"] == images[platform],
+                "wire producer image differs from the platform pin")
+    else:
+        require("producer_platform" not in spec and (not environment or spec["image"] == environment["serving"]["image"]),
+                "wire producer differs from the single campaign image")
+    pin = load_tessera_serving_runtime_pin()
+    return dict(platform=platform, image=spec["image"], gpu_arch=WIRE_GPU_ARCH[platform],
+                tessera_commit=pin.producer_commit, contract_sha256=pin.contract_sha256)
+
+
+def _wire_provenance(plan, spec):
     from .tessera_serving_runtime_pin import require_pinned_tessera_runtime
 
-    plan = read_pin(base, spec["plan_inputs"])
-    measured_environment(plan, spec, "serving")
+    images = wire_producer_images(plan.get("environment"), spec.get("environment"))
+    if images:
+        require(spec.get("producer_platform") in images, "missing wire producer platform")
+        require_worker_host(WIRE_PLACEMENT[spec["producer_platform"]])
+    else:
+        require("producer_platform" not in spec, "unbound wire producer platform")
+        require_spark_host()
+    measured_environment(plan, spec, "producer" if images else "serving")
     require_pinned_tessera_runtime()
     if plan.get("environment"):
-        qualified_image(plan, spec["image"])
+        qualified_image(plan, spec["environment"]["serving"]["image"])
+    if not images and PRODUCER_IMAGE_ENV not in os.environ:
+        return None  # Historical single-image jobs.
+    import tessera
+    import torch
+
+    expected = _expected_wire_producer(plan, spec)
+    require(Path(tessera.__file__).resolve() == TESSERA_PRODUCER_TARGET / "tessera/__init__.py",
+            "wire producer imported Tessera outside the pinned source mount")
+    require(torch.cuda.device_count() == 1, "wire producer requires one visible GPU")
+    observed = dict(expected, image=os.environ.get(PRODUCER_IMAGE_ENV), gpu_arch=probed_wire_gpu_arch(torch))
+    require(observed == expected, "wire producer image or GPU differs from the campaign")
+    return observed
+
+
+def wire_shard(spec, base, output, *, device="cuda"):
+    plan = read_pin(base, spec["plan_inputs"])
+    producer = _wire_provenance(plan, spec)
     rosters = campaign_rosters(plan, read_pin(base, spec["topology"]), spec, "wire-shard")
     bundled = "shards" in spec
     require(not bundled or not (output.parent.is_symlink() or output.is_symlink()), "bundle output directory must not be a symlink")
@@ -112,7 +153,7 @@ def wire_shard(spec, base, output, *, device="cuda"):
             directory = output / shard_suffix(sub) if bundled else output
             require(not bundled or not directory.is_symlink(), "wire shard directory must not be a symlink")
             ref = _encode_wire_shard(plan, sub, base, directory, device, block, members, formats, activation,
-                                     checkpoint=checkpoint)
+                                     checkpoint=checkpoint, producer=producer)
             refs.append(dict(ref, path=str(directory.relative_to(output) / ref["path"])))
         if bundled:
             ref = write(output, "bundle.json", codec.encoded(dict(shards=refs)))
@@ -315,10 +356,13 @@ def _wire_writer(output, results):
         wait([future for future in pending if not future.cancel()])
 
 
-def _encode_wire_shard(plan, spec, base, output, device, block, members, formats, activation, *, checkpoint=None):
+def _encode_wire_shard(plan, spec, base, output, device, block, members, formats, activation, *, checkpoint=None, producer=None):
     checkpoint = checkpoint or _wire_checkpoint(plan, spec, base, output)
     catalog = _encode_module(plan, spec, base, output, device, block["module"], members, formats, activation, checkpoint)
-    result = write(output, "wire-shard.json", codec.encoded(dict(inputs=spec, catalog=catalog)))
+    shard = dict(inputs=spec, catalog=catalog)
+    if producer is not None:
+        shard["producer"] = producer
+    result = write(output, "wire-shard.json", codec.encoded(shard))
     write(output, "wire-shard.pin.json", codec.encoded(result))
     return result
 
@@ -385,6 +429,7 @@ def _encode_module(plan, spec, base, output, device, module, members, formats, a
     return catalog
 
 
+
 def wire_mtp(spec, base, output, *, device="cuda"):
     """Encode planned mtp.layers.* fixed-format wires against their canonical MTP Hessian reference."""
     from .tessera_serving_runtime_pin import require_pinned_tessera_runtime
@@ -419,6 +464,8 @@ def stage1_wire_catalog(spec, base, plan, *, diags=None):
     for key in ("block", "start", "end", "plan_inputs", "topology", "source_files", "fit_ids", "calibration",
                 "hessian_reference", "input_scales", "environment", "fit_trace", "gate_trace", "hout_diags", "moe_hessian_eps"):
         require(spec.get(key) == shard["inputs"].get(key), f"wire producer and B2 differ on {key}")
+    if wire_producer_images(plan.get("environment"), spec.get("environment")) or "producer" in shard or "producer_platform" in shard["inputs"]:
+        require(shard.get("producer") == _expected_wire_producer(plan, shard["inputs"]), "wire producer receipt differs")
     if plan["stacks"]:
         for key in ("route_capture", "routing_traces"):
             require(spec[key]["sha256"] == shard["inputs"][key]["sha256"], f"wire producer and B2 differ on {key}")
