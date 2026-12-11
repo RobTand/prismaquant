@@ -2,7 +2,7 @@
 from functools import lru_cache
 
 from .activation_operators import weight_format
-from .digests import is_sha256hex
+from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
 
 
 class Wave2CRecords(dict):
@@ -17,6 +17,10 @@ class Wave2CRecords(dict):
 def wire_roles(record):
     """A checkpoint tensor has one wire record or an ordered list of sliced records."""
     return record if isinstance(record, list) else [record]
+
+
+def role_digest(digests):
+    return digests[0] if len(digests) == 1 else codec.sha256(digests)
 
 
 def physical_identity(identity):
@@ -61,3 +65,15 @@ def physical_wire_copies(catalog, fmt, unit):
                     raise ValueError(f"{unit}: activation variants bind different weight wires for {fmt}")
             alternatives.append(role)
     return copies
+
+
+def catalog_record(catalog, fmt, unit):
+    """Select the evaluation receipt. Wave 2C stored only the bare weight format."""
+    key = weight_format(fmt) if isinstance(catalog, Wave2CRecords) and fmt not in catalog else fmt
+    record = catalog[key][unit]
+    physical_wire_copies(catalog, fmt, unit)
+    return record
+
+
+def catalog_roles(catalog, fmt, unit):
+    return wire_roles(catalog_record(catalog, fmt, unit))

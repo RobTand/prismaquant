@@ -2,6 +2,7 @@
 from collections import defaultdict
 from contextlib import ExitStack, contextmanager
 from functools import cache, partial
+from math import inf, isfinite, nextafter
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,7 +12,7 @@ from .pact_campaign_wire import STAGE1_TILE_ELEMENTS
 from .pact_campaign_io import shard_suffix, captured_trace, read_tensors, measured_environment, pin, pinned_snapshot, read_pin, require, require_trace_pair, trace_digests, write
 
 
-def block_projections(plan, block, members, modules, profile):
+def block_projections(plan, block, members, modules, profile, *, sparse=False):
     """Resolve producer members to their native Linear or packed parameter views."""
     weights, dense, groups = {}, {}, defaultdict(dict)
     member_set = set(members)
@@ -24,7 +25,7 @@ def block_projections(plan, block, members, modules, profile):
             roles = profile.packed_expert_projection_names(parent)
             expert = unit["expert"]
             names = tuple(f"{block['module']}.{expert}.{role}" for role in roles)
-            require(set(names) <= member_set, "expert shard splits a native projection")
+            require(sparse or set(names) <= member_set, "expert shard splits a native projection")
             groups[parent][expert] = names
             weights[name] = getattr(module, parent)[expert].chunk(len(roles), 0)[names.index(name)]
             packed = module, groups
@@ -167,7 +168,7 @@ def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima, *, 
     return {fmt: w_sum[fmt] + a_sum[fmt] if fmt in a_sum else w_sum[fmt] for fmt in w_sum}
 
 
-def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozenset(), *, structures=None, windows):
+def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozenset(), *, structures=None, windows, early_stop_bounds=None):
     """Accumulate half the squared joint W+A+WA projection per sequence and probe over tap ``windows``."""
     import torch
     from .format_registry import get_format
@@ -191,6 +192,11 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
     totals, seen = {}, {}
     require(probes > 0 and fit_ids.ndim == 2 and fit_ids.numel() > 0, "empty B2 calibration")
 
+    thresholds = dict(early_stop_bounds or {})
+    require(thresholds.keys() <= renders.keys() and all(type(v) in (int, float) and isfinite(v) and v >= 0
+            for v in thresholds.values()), "invalid Stage 1 early-stop threshold")
+    stopped = {}
+
     def accumulate(window):
         deltas, uses = {}, defaultdict(int)
         for _, x, _, _ in window:
@@ -198,8 +204,10 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
         for names, x, weights, gradient in window:
             rows = x.reshape(-1, x.shape[-1]).float()
             for name, w, g in zip(names, weights, gradient.split([w.shape[0] for w in weights], -1), strict=True):
+                if name not in menus:  # Unrequested sibling of a packed projection.
+                    continue
                 seen[name] = seen.get(name, 0) + g.any()
-                if not menus[name]:
+                if not contracts[name]:
                     continue
                 scores = _projection_scores(name, w, g.squeeze(0), x, rows, renders, contracts[name],
                                             maxima, deltas=deltas.setdefault(x, {}))
@@ -210,9 +218,28 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
             if not uses[x]:
                 deltas.pop(x, None)
 
-    for window in windows:
+    completed = 0
+    for completed, window in enumerate(windows, 1):
         accumulate(window)
         del window
+        if thresholds and completed < len(fit_ids):
+            keys = [key for key in thresholds if key in totals]
+            partial = torch.stack([totals[key] for key in keys]).tolist() if keys else ()
+            for (name, fmt), value in zip(keys, partial, strict=True):
+                require(isfinite(value), "nonfinite partial B2")
+                lower = nextafter(value, -inf)
+                if lower > thresholds[name, fmt]:
+                    stopped[name, fmt] = dict(status="early_stopped_lower_bound", cost_source="early_stopped_lower_bound",
+                                              b2_lower_bound=lower, completed_windows=completed, total_windows=len(fit_ids))
+                    del thresholds[name, fmt]
+                    for key, (_, active) in list(contracts[name].items()):
+                        if fmt in active:
+                            active.remove(fmt)
+                            if not active:
+                                del contracts[name][key]
+                            break
+    if early_stop_bounds:
+        require(completed == len(fit_ids), "incomplete Stage 1 window schedule")
     seen = {name:count.item() for name,count in seen.items()}
     require(unrouted.isdisjoint(seen) and not any(n in unrouted for n, _ in totals),
             "trace-unrouted owner received a gradient")
@@ -224,9 +251,8 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
     require(not missing, f"priced owners received no gradient: {sorted(missing)[:3]}")
     inactive = [n for n, count in seen.items() if not count and n not in unrouted]
     require(not inactive, f"priced owners have no nonzero cotangent: {inactive[:3]}")
-    from math import isfinite
     require(all(isfinite(v) for v in result.values()), "nonfinite B2")
-    return result, dict(seen)
+    return result | stopped, dict(seen)
 
 
 def campaign_capture_guard(device):
@@ -574,17 +600,26 @@ def _stage1(spec, base, output, device, lifetime):
 
     plan = read_pin(base, spec["plan_inputs"])
     measured_environment(plan, spec, "capture")
-    rosters = campaign_rosters(plan, read_pin(base, spec["topology"]), spec, "Stage 1")
+    rosters = campaign_rosters(plan, read_pin(base, spec["topology"]), spec, "Stage 1", base)
     wires = []
     diags = read_tensors(base, spec["hout_diags"]) if "hout_diags" in spec else None
     for sub_spec, _, members, formats in rosters:
         root, catalog = stage1_wire_catalog(sub_spec, base, plan, diags=diags)
-        require(catalog.keys() == set(formats), "wire shard format roster differs")
-        roster = set(members)
-        require(all(units.keys() == roster for units in catalog.values()), "wire shard member roster differs")
+        if "unit_formats" in sub_spec:
+            requested = sub_spec["unit_formats"]
+            require(set(formats) <= catalog.keys(), "wire shard format roster differs")
+            require(all(n in catalog[f] for n, menu in requested.items() for f in menu), "wire shard member roster differs")
+            catalog = {f: {n: catalog[f][n] for n, menu in requested.items() if f in menu} for f in formats}
+        else:
+            require(catalog.keys() == set(formats), "wire shard format roster differs")
+            roster = set(members)
+            require(all(units.keys() == roster for units in catalog.values()), "wire shard member roster differs")
         wires.append((root, catalog))
     fixed = plan["fixed_members"]
-    block_menus = {b["module"]: formats for _, b, _, formats in rosters if b["module"] not in fixed}
+    block_menus = defaultdict(set)
+    for _, block, _, formats in rosters:
+        if block["module"] not in fixed:
+            block_menus[block["module"]].update(formats)
     structures = {name: "routed_moe" if name in plan["stacks"] else "dense" for name in block_menus}
     member_structures = {m: structures[b["module"]] for _, b, members, _ in rosters if b["module"] not in fixed
                          for m in members}
@@ -638,8 +673,8 @@ def _stage1(spec, base, output, device, lifetime):
     # Each projection belongs to the decoder layer that owns its module; the rest are the head's.
     owner = {id(m): i for i, layer in enumerate(_get_layer_list(model)[1]) for m in layer.modules()}
     weights_by_shard, layer_of, dense, stacks = [], [], {}, {}
-    for _, block, members, _ in rosters:
-        weights, block_dense, packed = block_projections(plan, block, members, modules, profile)
+    for sub, block, members, _ in rosters:
+        weights, block_dense, packed = block_projections(plan, block, members, modules, profile, sparse="unit_formats" in sub)
         weights_by_shard.append(weights)
         layer_of.append(min(owner.get(id(m), config.num_hidden_layers) for m in [*block_dense.values(), *(packed or ())[:1]]))
         name = block["module"]
@@ -672,12 +707,13 @@ def _stage1(spec, base, output, device, lifetime):
     sigma = 16 * len(set(BF16_GRID.values)) + 8
     spaces, fixed_work, group_members = {}, {}, {}
     gpu_unpack = fit.device.type == "cuda" and find_spec("triton") is not None
-    for i, ((_, block, _, formats), weights) in enumerate(zip(rosters, weights_by_shard, strict=True)):
+    for i, ((sub_spec, block, _, formats), weights) in enumerate(zip(rosters, weights_by_shard, strict=True)):
         root, catalog = wires[i]
+        menus = sub_spec.get("unit_formats", dict.fromkeys(weights, formats))
         fixed_block = block["module"] in fixed
         groups = defaultdict(list)
         for name in weights:
-            for group in render_groups(catalog, formats, name, root):
+            for group in render_groups(catalog, menus[name], name, root):
                 groups[tuple(fmt for fmt, _ in group)].append(name)
         for aliases, names in groups.items():
             group_members[i, aliases] = names
@@ -700,9 +736,9 @@ def _stage1(spec, base, output, device, lifetime):
     identities = [{} for _ in rosters]
     def decode(i, aliases):
         # The views of an installed layer: a streamed layer has new storage at each install.
-        _, block, members, _ = rosters[i]
+        sub, block, members, _ = rosters[i]
         root, catalog = wires[i]
-        weights = block_projections(plan, block, members, modules, profile)[0]
+        weights = block_projections(plan, block, members, modules, profile, sparse="unit_formats" in sub)[0]
         selected = {n: weights[n] for n in group_members[i, aliases]}
         rendered, cells = scored_wires(selected, aliases, root, catalog, plan["source_keys"], identities[i])
         for member, candidates in cells.items():
@@ -727,6 +763,9 @@ def _stage1(spec, base, output, device, lifetime):
     if fixed_work and spaces:
         release_streamed_anchor_allocator_cache(fit.device)
     result, seen = {}, {}
+    thresholds = {(n, f): v for n, menu in (spec.get("early_stop_bounds") or {}).items() for f, v in menu.items()}
+    require(thresholds.keys() <= {(n, f) for (i, aliases), names in group_members.items() if (i, aliases) in spaces
+                                  for n in names for f in aliases}, "unknown Stage 1 early-stop cell")
     with ExitStack() as scope:
         if spaces:
             # The reverse sweep always recomputes the head, priced or not.
@@ -780,7 +819,8 @@ def _stage1(spec, base, output, device, lifetime):
                         for member in group_members[i, aliases]:
                             menus[member].extend(aliases)
                     scores, counts = measure_b2(fit, dense_at, renders, menus, maxima, spec["k_probes"], unrouted,
-                                                structures=member_structures, windows=windows)
+                                                structures=member_structures, windows=windows,
+                                                early_stop_bounds={k: thresholds[k] for k in renders if k in thresholds} if thresholds else None)
                     require(counts_at is None or counts_at == counts, "gradient counts differ across Stage 1 waves")
                     counts_at = counts
                     result.update(scores)
@@ -800,7 +840,8 @@ def _stage1(spec, base, output, device, lifetime):
         if name not in fixed:
             for member, candidates in cells.items():
                 for fmt, row in candidates.items():
-                    row["b2"] = result[member, fmt]
+                    score = result[member, fmt]
+                    row.update(score if isinstance(score, dict) else {"b2": score})
                     if fmt in static[name]:
                         row.update(input_scales_sha256=spec["input_scales"]["sha256"],
                                    input_global_scale=input_globals[member])

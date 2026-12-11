@@ -7,40 +7,44 @@ from pathlib import Path
 import os
 
 from .activation_operators import grid_activation_contract, requires_input_global_scale, weight_format
-from .wire_producer_contract import PRODUCER_IMAGE_ENV, TESSERA_PRODUCER_TARGET, WIRE_GPU_ARCH, probed_wire_gpu_arch, wire_producer_images
+from .wire_producer_contract import PRODUCER_IMAGE_ENV, TESSERA_PRODUCER_TARGET, probed_wire_gpu_arch, wire_producer_images
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from .io_engine import ENGINE
 from .pact_campaign_io import bind_source, campaign_fit_draw, campaign_json, require_fit_calibration, shard_suffix, require_hessian_source, measured_environment, pin, read_pin, require, write, require_spark_host
-from .pact_campaign_plan import output_head_tensor, producer_blocks
-from .pact_wire_catalog import physical_identity
-from .pact_campaign_io import WIRE_PLACEMENT, catalog_roles, publish_wire, qualified_image, require_worker_host, role_digest, wire_roles
+from .pact_campaign_plan import output_head_tensor, refinement_blocks, requested_formats
+from .pact_wire_catalog import physical_identity, physical_wire_copies
+from .pact_campaign_io import WIRE_PLACEMENT, catalog_roles, expected_wire_producer, require_wire_producer_receipt, publish_wire, qualified_image, require_worker_host, role_digest, wire_roles
 
 
-def shard_roster(plan, topo, spec):
+def shard_roster(plan, topo, spec, *, blocks=None):
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "different wire topology")
-    block, = [b for b in producer_blocks(plan, topo) if b["module"] == spec["block"]]
+    block, = [b for b in (blocks if blocks is not None else refinement_blocks(plan, topo, spec, Path("."))) if b["module"] == spec["block"]]
     start, end = spec["start"], spec["end"]
     require(0 <= start < end <= len(block["members"]), "invalid wire shard bounds")
-    return block, block["members"][start:end], [fmt for _, fmt in block["candidate_formats"]]
+    if "unit_formats" not in spec:
+        return block, block["members"][start:end], [fmt for _, fmt in block["candidate_formats"]]
+    selected = requested_formats(block, block["members"][start:end], spec["unit_formats"])
+    return block, list(selected), list(dict.fromkeys(f for menu in selected.values() for f in menu))
 
 
-def campaign_rosters(plan, topology, spec, stage):
+def campaign_rosters(plan, topology, spec, stage, base=Path(".")):
+    blocks = refinement_blocks(plan, topology, spec, base)
     fields = {"block", "start", "end"}
     if stage == "Stage 1":
         fields.add("wire_shard")
     if "shards" not in spec:
-        return [(spec, *shard_roster(plan, topology, spec))]
+        return [(spec, *shard_roster(plan, topology, spec, blocks=blocks))]
     require(not fields & spec.keys(), f"bundled {stage} has single shard fields")
     items = spec["shards"]
     require(isinstance(items, list) and items, f"empty or invalid {stage} shards")
     common = {k: v for k, v in spec.items() if k != "shards"}
     rosters, seen = [], set()
     for item in items:
-        require(isinstance(item, dict) and item.keys() == fields, f"invalid {stage} sub-shard")
+        require(isinstance(item, dict) and item.keys() - {"unit_formats"} == fields, f"invalid {stage} sub-shard")
         sub_spec = common | item
-        block, members, formats = shard_roster(plan, topology, sub_spec)
+        block, members, formats = shard_roster(plan, topology, sub_spec, blocks=blocks)
         require(len(set(members)) == len(members) and seen.isdisjoint(members), f"overlapping {stage} shard members")
-        require(stage != "wire-shard" or block["module"] not in plan["stacks"], "bundled wire shard contains a MoE stack")
+        require(stage != "wire-shard" or "unit_formats" in item or block["module"] not in plan["stacks"], "bundled wire shard contains a MoE stack")
         seen.update(members)
         rosters.append((sub_spec, block, members, formats))
     return rosters
@@ -95,23 +99,6 @@ def _wire_activation(plan, spec, base, *, mtp=False):
         yield activation
 
 
-def _expected_wire_producer(plan, spec):
-    from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
-
-    environment = spec.get("environment") or {}
-    images = wire_producer_images(plan.get("environment"), environment)
-    platform = spec.get("producer_platform", "aarch64-cuda")
-    if images:
-        require(platform in images and "producer_platform" in spec and spec["image"] == images[platform],
-                "wire producer image differs from the platform pin")
-    else:
-        require("producer_platform" not in spec and (not environment or spec["image"] == environment["serving"]["image"]),
-                "wire producer differs from the single campaign image")
-    pin = load_tessera_serving_runtime_pin()
-    return dict(platform=platform, image=spec["image"], gpu_arch=WIRE_GPU_ARCH[platform],
-                tessera_commit=pin.producer_commit, contract_sha256=pin.contract_sha256)
-
-
 def _wire_provenance(plan, spec):
     from .tessera_serving_runtime_pin import require_pinned_tessera_runtime
 
@@ -131,7 +118,7 @@ def _wire_provenance(plan, spec):
     import tessera
     import torch
 
-    expected = _expected_wire_producer(plan, spec)
+    expected = expected_wire_producer(plan, spec)
     require(Path(tessera.__file__).resolve() == TESSERA_PRODUCER_TARGET / "tessera/__init__.py",
             "wire producer imported Tessera outside the pinned source mount")
     require(torch.cuda.device_count() == 1, "wire producer requires one visible GPU")
@@ -143,7 +130,7 @@ def _wire_provenance(plan, spec):
 def wire_shard(spec, base, output, *, device="cuda"):
     plan = read_pin(base, spec["plan_inputs"])
     producer = _wire_provenance(plan, spec)
-    rosters = campaign_rosters(plan, read_pin(base, spec["topology"]), spec, "wire-shard")
+    rosters = campaign_rosters(plan, read_pin(base, spec["topology"]), spec, "wire-shard", base)
     bundled = "shards" in spec
     require(not bundled or not (output.parent.is_symlink() or output.is_symlink()), "bundle output directory must not be a symlink")
     with _wire_activation(plan, spec, base) as activation:
@@ -255,7 +242,7 @@ def _weighted_slice(activation, tensor, part, parent_rows, encoding_identity):
     return settings
 
 
-def _encode_chunk(chunk, read, device, recipes, planes, activation, partitions, scales, slots, submit):
+def _encode_chunk(chunk, read, device, recipes, planes, activation, partitions, scales, slots, submit, requested=None, reuse=None):
     from .tessera_serving_runtime_pin import TESSERA_SERVING_RUNTIME_PINNED_PRODUCER_COMMIT
     from tessera.cached_unit import dense_role_input_identity, dense_role_name, encoding_input_identity
     from tessera.export import encode_linears_planes
@@ -285,6 +272,10 @@ def _encode_chunk(chunk, read, device, recipes, planes, activation, partitions, 
                              rows=len(role), source_rows=rows, cols=cols)
             for group in aliases.values():
                 fmt = group[0][1]
+                if requested is not None:
+                    group = [(f, fmt) for f, fmt in group if fmt in requested[i]]
+                    if not group:
+                        continue
                 grid, rate, recipe = recipes[fmt]
                 inputs = (encoding_input_identity(role, tensor, grid, rate, activation=activation, **settings)
                           if sliced else cached_input_identity(None, role, tensor, routed, grid, rate, activation=activation))
@@ -293,7 +284,7 @@ def _encode_chunk(chunk, read, device, recipes, planes, activation, partitions, 
                                 if sliced else inputs)
                     wire_key = codec.sha256(dict(producer=TESSERA_SERVING_RUNTIME_PINNED_PRODUCER_COMMIT,
                         name=name, recipe=recipe.to_config(), grid=grid.name, q256=rate, inputs=physical_identity(identity)))
-                    if wire_key not in slots:
+                    if wire_key not in slots and not (reuse and reuse(wire_key, i, fmt, j, identity)):
                         item = (wire_key, name, identity)
                         prepared[fmt][role.shape].append((item, fp32, extras[recipe.scale_plane]))
                     slots[wire_key].append(((i, f, j), rank_role, identity))
@@ -358,7 +349,11 @@ def _wire_writer(output, results):
 
 def _encode_wire_shard(plan, spec, base, output, device, block, members, formats, activation, *, checkpoint=None, producer=None):
     checkpoint = checkpoint or _wire_checkpoint(plan, spec, base, output)
-    catalog = _encode_module(plan, spec, base, output, device, block["module"], members, formats, activation, checkpoint)
+    if "unit_formats" in spec:
+        selected = requested_formats(block, block["members"][spec["start"]:spec["end"]], spec["unit_formats"])
+        members, formats = list(selected), list(dict.fromkeys(f for menu in selected.values() for f in menu))
+    catalog = _encode_module(plan, spec, base, output, device, block["module"], members, formats, activation, checkpoint,
+                             block_members=block["members"])
     shard = dict(inputs=spec, catalog=catalog)
     if producer is not None:
         shard["producer"] = producer
@@ -367,7 +362,7 @@ def _encode_wire_shard(plan, spec, base, output, device, block, members, formats
     return result
 
 
-def _encode_module(plan, spec, base, output, device, module, members, formats, activation, checkpoint, *, mtp=False):
+def _encode_module(plan, spec, base, output, device, module, members, formats, activation, checkpoint, *, mtp=False, block_members=()):
     from safetensors import safe_open
     from tessera.export_serving import grid_for, packed_expert_weight
     from tessera.wire_recipes import served_recipe
@@ -375,7 +370,7 @@ def _encode_module(plan, spec, base, output, device, module, members, formats, a
 
     model, source_map = checkpoint
     owners = plan["mtp_plan"] if mtp else plan
-    entries = {fmt: format_entry(fmt) if mtp else plan["format_entries"][fmt] for fmt in formats}
+    entries = {fmt: plan["format_entries"][fmt] if not mtp and fmt in plan["format_entries"] else format_entry(fmt) for fmt in formats}
     kind = "routed_moe" if module in owners["stacks"] else "dense"
     recipes = {}
     for fmt in formats:
@@ -384,33 +379,57 @@ def _encode_module(plan, spec, base, output, device, module, members, formats, a
         recipes[fmt] = grid, rate, served_recipe(grid, rate, kind)
     require(len(recipes) == len(formats), "duplicate wire format")
     planes = tuple(dict.fromkeys(recipe.scale_plane for _, _, recipe in recipes.values()))
+    requested = [set(spec["unit_formats"][n]) for n in members] if "unit_formats" in spec else None
     by_source = defaultdict(list)
     for i, name in enumerate(members):
         routed = owners["expert_units"].get(name)
         tensor = routed["tensor"] if routed else owners["source_keys"][name]
         by_source[routed["source_tensor"] if routed else tensor].append((i, tensor, routed))
 
+    geometry = by_source.keys()
+    if requested is not None and kind == "dense":
+        geometry = [owners["source_keys"][n] for n in block_members]
     source = Path(plan["model"])
     slots, physical = defaultdict(list), {}
+    reuse = None
+    if "prior_catalog" in spec:
+        from shutil import copyfile
+        prior = read_pin(base, spec["prior_catalog"])
+        for field in ("plan_inputs", "source_files", "hessian_reference", "hout_diags"):
+            require(prior.get(field) == spec.get(field), f"prior wire catalog differs on {field}")
+        def reuse(key, i, fmt, j, identity):
+            copies = physical_wire_copies(prior["catalog"], fmt, members[i])
+            if not copies:
+                return False
+            for row in copies[j]:
+                path = Path(row["rel_path"])
+                if (row.get("weight_wire_key") == key and path.is_file()
+                        and physical_identity(row["identity"]) == physical_identity(identity)):
+                    filename = key + ".tessera"
+                    publish_wire(output / filename, row["blob_bytes"], row["blob_sha256"],
+                                 lambda dest: copyfile(path, dest), source=path)
+                    physical[key] = dict(row, file=filename, rel_path=filename)
+                    return True
+            return False
     with _wire_writer(output, physical) as submit:
         if kind == "dense":
             with ExitStack() as stack:
                 files = {file: stack.enter_context(safe_open(source / file, framework="pt", device="cpu"))
-                         for file in dict.fromkeys(source_map[key] for key in by_source)}
-                shapes = {key: files[source_map[key]].get_slice(key).get_shape() for key in by_source}
+                         for file in dict.fromkeys(source_map[key] for key in geometry)}
+                shapes = {key: files[source_map[key]].get_slice(key).get_shape() for key in geometry}
                 owner = module if mtp else plan["producer_modules"][module]
                 parts, scales = _dense_roles(plan, spec, base, owner, owners["runtime_modules"][module], shapes, model, entries)
                 def read(tensor, routed):
                     return files[source_map[tensor]].get_tensor(tensor)
                 for chunk in _wire_chunks((u for units in by_source.values() for u in units), shapes, len(planes)):
-                    _encode_chunk(chunk, read, device, recipes, planes, activation, parts, scales, slots, submit)
+                    _encode_chunk(chunk, read, device, recipes, planes, activation, parts, scales, slots, submit, requested, reuse)
         else:
             for key, units in by_source.items():
                 with safe_open(source / source_map[key], framework="pt", device="cpu") as handle:
                     packed = handle.get_tensor(key)
                     for chunk in _wire_chunks(units, {}, len(planes)):
                         _encode_chunk(chunk, lambda _, unit: packed_expert_weight(packed, unit), device,
-                                      recipes, planes, activation, {}, {}, slots, submit)
+                                      recipes, planes, activation, {}, {}, slots, submit, requested, reuse)
                     del packed
 
     if not mtp and plan["tensor_parallel"] > 1:
@@ -464,8 +483,7 @@ def stage1_wire_catalog(spec, base, plan, *, diags=None):
     for key in ("block", "start", "end", "plan_inputs", "topology", "source_files", "fit_ids", "calibration",
                 "hessian_reference", "input_scales", "environment", "fit_trace", "gate_trace", "hout_diags", "moe_hessian_eps"):
         require(spec.get(key) == shard["inputs"].get(key), f"wire producer and B2 differ on {key}")
-    if wire_producer_images(plan.get("environment"), spec.get("environment")) or "producer" in shard or "producer_platform" in shard["inputs"]:
-        require(shard.get("producer") == _expected_wire_producer(plan, shard["inputs"]), "wire producer receipt differs")
+    require_wire_producer_receipt(plan, shard)
     if plan["stacks"]:
         for key in ("route_capture", "routing_traces"):
             require(spec[key]["sha256"] == shard["inputs"][key]["sha256"], f"wire producer and B2 differ on {key}")

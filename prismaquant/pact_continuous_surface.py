@@ -4,7 +4,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from dataclasses import dataclass
 from functools import lru_cache
-from math import exp, expm1, fsum, isfinite, log
+from math import ceil, exp, expm1, fsum, isfinite, log, nextafter
 
 import numpy as np
 from scipy.optimize import brentq, isotonic_regression
@@ -91,10 +91,36 @@ def require_b2_measurement(row):
     """Legacy Stage 1 rows inherit the measured B2 currency from the shard."""
     if any(row.get(k, "b2") not in ("b2", "pact_v2_b2") for k in ("currency", "cost_currency")):
         raise ValueError("different B2 currency")
+    if "b2_lower_bound" in row or row.get("status") == "early_stopped_lower_bound":
+        raise ValueError("B2 price requires a complete measured observation")
     if any(row.get(k, "measured") != "measured" for k in ("cost_source", "provenance", "variant_label")):
         raise ValueError("B2 price requires a measured observation")
     if row.get("components", ["W", "A", "WA"]) != ["W", "A", "WA"]:
         raise ValueError("different B2 components")
+
+
+def measurement_protocol(doc):
+    require_b2_measurement(doc)
+    return tuple(doc[k] for k in ("total_seqs", "k_probes", "seed_base", "seq_len",
+                                  "token_scope", "probe_distribution", "temperature", "components"))
+
+
+def observation_lower(row):
+    """Read a complete price or a downward-rounded finite-schedule prefix."""
+    if row.get("status") == "early_stopped_lower_bound":
+        if (any(row.get(k, "b2") not in ("b2", "pact_v2_b2") for k in ("currency", "cost_currency"))
+                or row.get("components", ["W", "A", "WA"]) != ["W", "A", "WA"]
+                or row.get("cost_source") != row["status"] or "b2" in row
+                or any(type(row.get(k)) is not int for k in ("completed_windows", "total_windows"))
+                or not 0 < row["completed_windows"] < row["total_windows"]):
+            raise ValueError("invalid partial B2 receipt")
+        value = row["b2_lower_bound"]
+    else:
+        require_b2_measurement(row)
+        value = row["b2"]
+    if type(value) not in (float, int) or not isfinite(value) or value < 0:
+        raise ValueError("invalid B2 observation")
+    return value
 
 
 @lru_cache
@@ -257,6 +283,7 @@ class Choice:
     b2: float
     resident_bytes: int
     latency_ms: float | None = None
+    shared_backings: tuple = ()
 
 
 def water_fill(menus, byte_budget, *, latency_budget_ms=None):
@@ -281,6 +308,7 @@ def water_fill(menus, byte_budget, *, latency_budget_ms=None):
         if (not isfinite(latency_budget_ms) or latency_budget_ms < 0 or
                 any(c.latency_ms is None or not isfinite(c.latency_ms) or c.latency_ms < 0 for row in rows for c in row)):
             raise ValueError("latency cap requires a verified whole-option latency on every rung")
+    if latency_budget_ms is not None or any(c.shared_backings for row in rows for c in row):
         return _integer_allocation(names, rows, byte_budget, latency_budget_ms)
 
     hulls, events = [], []
@@ -349,19 +377,29 @@ def _integer_allocation(names, rows, byte_cap, latency_cap):
 
     options = [c for row in rows for c in row]
     count = len(options)
+    shared = dict(pair for c in options for pair in c.shared_backings)
+    columns = {k: count+i for i, k in enumerate(shared)}
+    width = count + len(shared)
     groups = np.repeat(np.arange(len(rows)), [len(row) for row in rows])
-    matrix = coo_matrix((np.ones(count), (groups, np.arange(count))), shape=(len(rows), count))
-    loss = np.array([c.b2 for c in options])
+    matrix = coo_matrix((np.ones(count), (groups, np.arange(count))), shape=(len(rows), width))
+    loss = np.array([c.b2 for c in options] + [0.] * len(shared))
     constraints = [LinearConstraint(matrix.tocsr(), 1, 1),
-                   LinearConstraint([c.resident_bytes for c in options], -np.inf, byte_cap)]
+                   LinearConstraint([c.resident_bytes for c in options] + list(shared.values()), -np.inf, byte_cap)]
+    pairs = [(j, columns[k]) for j, c in enumerate(options) for k, size in c.shared_backings]
+    if pairs:
+        # A selected option requires every backing it reads. Each backing has one budget column.
+        matrix = coo_matrix((np.tile([1, -1], len(pairs)),
+                             (np.repeat(np.arange(len(pairs)), 2), np.ravel(pairs))), shape=(len(pairs), width))
+        constraints.append(LinearConstraint(matrix.tocsr(), -np.inf, 0))
     if latency_cap is not None:
-        constraints.append(LinearConstraint([c.latency_ms for c in options], -np.inf, latency_cap))
-    result = milp(loss / (max(loss) or 1), integrality=np.ones(count), bounds=Bounds(0, 1),
+        constraints.append(LinearConstraint([c.latency_ms for c in options] + [0.] * len(shared), -np.inf, latency_cap))
+    result = milp(loss / (max(loss) or 1), integrality=np.ones(width), bounds=Bounds(0, 1),
                   constraints=constraints, options={"mip_rel_gap": 0.})
     if not result.success:
         raise ValueError(f"no verified allocation: {result.message}")
-    picked = [c for c, x in zip(options, result.x, strict=True) if x > .5]
-    if (len(picked) != len(rows) or sum(c.resident_bytes for c in picked) > byte_cap
+    picked = [c for c, x in zip(options, result.x[:count], strict=True) if x > .5]
+    shared_bytes = sum(dict(pair for c in picked for pair in c.shared_backings).values())
+    if (len(picked) != len(rows) or shared_bytes + sum(c.resident_bytes for c in picked) > byte_cap
             or latency_cap is not None and fsum(c.latency_ms for c in picked) > latency_cap):
         raise ValueError("integer result exceeds a cap")
     return dict(zip(names, picked, strict=True))
@@ -401,6 +439,12 @@ class WireCatalog:
                 self.blobs[key] = size, table_key
         return self.blobs[key]
 
+    def require_observed_identity(self, unit, fmt, digest):
+        from .pact_wire_catalog import catalog_roles, role_digest
+        roles = catalog_roles(self.catalog, fmt, unit)
+        if role_digest([r["source_wire_sha256"] for r in roles]) != digest:
+            raise ValueError(f"{unit}/{fmt}: B2 wire differs from catalog")
+
     def inspect(self, unit, fmt):
         """Return verified (bytes, table digest) per slice, or None for an incomplete wire."""
         weight = weight_format(fmt)
@@ -424,3 +468,271 @@ def plan_ondemand_wire_targets(assignments, existing_catalog, *, directory=None)
     wanted = {(unit, weight_format(fmt)) for assignment in assignments for unit, fmt in assignment.items()}
     return sorted((unit, family, q) for unit, fmt in wanted if wires.inspect(unit, fmt) is None
                   for family, _, q in (_parse_format_lane(fmt),))
+
+
+@dataclass(frozen=True)
+class FitScope:
+    family: str
+    activation_contract: str
+    structure: str
+    role: str
+    fit_identity: str
+    recipe: str
+
+    def curve_lane(self):
+        return self.family, self.activation_contract, "dense" if self.structure == "head" else self.structure
+
+    def population(self):
+        return self.family, self.activation_contract, self.structure, self.fit_identity, self.recipe
+
+
+@dataclass(frozen=True)
+class Estimate:
+    center: float
+    lower: float
+    upper: float
+    interval_type: str
+    scale: float
+    evidence_count: int
+    scope: FitScope
+    calibrated: bool
+    extrapolation: bool
+
+
+@dataclass(frozen=True)
+class Pilot:
+    """One measured alternative. The curve contains only the pilot's seed knots."""
+    layer: int
+    split: str
+    scope: FitScope
+    curve: B2Curve
+    q: int
+    loss: float
+    resident_bytes: int
+    decision: str
+    option: str
+    repeat_sd: float = 0.
+
+    @property
+    def exact(self):
+        return self.q in self.curve.model.rates
+
+
+def _gap(curve, q):
+    rates = curve.model.rates
+    hi = bisect_right(rates, q)
+    return rates[hi] - rates[hi-1], q - rates[hi-1]
+
+
+class PilotCalibration:
+    """Fit corrections, compare decisions, and calibrate errors on disjoint layers."""
+
+    def __init__(self, pilots, *, prices=(0.,), coverage=.9, min_layers=2, min_samples=None, shrinkage=8., ridge=1., near_zero=1e-12):
+        from collections import defaultdict
+        self.pilots = defaultdict(list)
+        self.models = {}
+        self.coverage, self.min_layers, self.near_zero = coverage, min_layers, near_zero
+        self.shrinkage, self.ridge, self.prices = shrinkage, ridge, tuple(prices)
+        if not (0 < coverage < 1 and min_layers >= 2 and shrinkage >= 0 and ridge > 0 and near_zero > 0
+                and prices and all(isfinite(p) and p >= 0 for p in prices)):
+            raise ValueError("invalid pilot calibration policy")
+        self.min_samples = min_samples if min_samples is not None else ceil(1/(1-coverage)-1e-12)
+        if type(self.min_samples) is not int or self.min_samples < 2:
+            raise ValueError("invalid minimum pilot evidence")
+        splits = {}
+        for row in pilots:
+            c, s = row.curve, row.scope
+            if (row.split not in {"fit", "gate", "calibrate"} or splits.setdefault(row.layer, row.split) != row.split
+                    or (c.family, c.activation_contract, c.structure) != s.curve_lane() or not s.fit_identity
+                    or not s.recipe or row.q not in c.rates or not isfinite(row.loss) or row.loss < 0
+                    or row.exact and c.prediction(row.q) != row.loss or row.resident_bytes < 0
+                    or not isfinite(row.repeat_sd) or row.repeat_sd < 0):
+                raise ValueError("invalid or overlapping pilot evidence")
+            self.pilots[s.population()].append(row)
+        self.layers = {p: {r.layer for r in rows} for p, rows in self.pilots.items()}
+
+    def _model(self, scope, layer):
+        from collections import defaultdict
+        from math import gcd
+        from functools import reduce
+        from statistics import median, pstdev
+        group = self.pilots[scope.population()]
+        key = scope.population(), layer if layer in self.layers.get(scope.population(), ()) else None
+        if key in self.models:
+            return self.models[key]
+        rows = [r for r in group if r.layer != layer]
+        train = [r for r in rows if r.split == "fit" and not r.exact
+                 and min(r.loss, r.curve.prediction(r.q)) > self.near_zero]
+        intercept, knee = {}, lambda q: 0.
+        if len({r.layer for r in train}) >= self.min_layers:
+            z = [log(r.loss) - log(r.curve.prediction(r.q)) for r in train]
+            parent = median(z)
+            intercept[None] = parent
+            for role in {r.scope.role for r in train}:
+                values = [v for r, v in zip(train, z) if r.scope.role == role]
+                intercept[role] = (len(values)*median(values) + self.shrinkage*parent)/(len(values)+self.shrinkage)
+            q = np.array([r.q for r in train])
+            knots = np.unique(q)
+            if len(knots) >= 3:
+                lo, width = knots[0], knots[-1] - knots[0]
+                x = (q-lo)/width
+                cuts = (np.unique(np.quantile(knots, [.25, .5, .75]))-lo)/width
+                trend = np.column_stack((np.ones_like(x), x))
+                hinges = np.maximum(0., x[:, None]-cuts)
+                linear = np.linalg.lstsq(trend, hinges, rcond=None)[0]
+                basis = hinges-trend @ linear
+                y = np.array([v-intercept[r.scope.role] for r, v in zip(train, z)])
+                chol = np.linalg.cholesky(basis.T @ basis + self.ridge*np.eye(len(cuts)))
+                coef = np.linalg.solve(chol.T, np.linalg.solve(chol, basis.T @ y))
+                def knee(q):
+                    x = (q-lo)/width
+                    return float((np.maximum(0., x-cuts) - [1., x] @ linear) @ coef)
+
+        def correction(role, q):
+            return intercept.get(role, intercept.get(None, 0.)) + knee(q)
+
+        # A gate choice can contain multiple source members of one executable block.
+        decisions = defaultdict(lambda: defaultdict(list))
+        for r in rows:
+            if r.split == "gate":
+                decisions[r.layer, r.decision][r.option].append(r)
+        delta = []
+        for options in decisions.values():
+            units = [sorted(r.curve.unit for r in group) for group in options.values()]
+            if any(group != units[0] or len(set(group)) != len(group) for group in units):
+                raise ValueError("incomplete pilot decision alternatives")
+            losses = {}
+            for opt, group in options.items():
+                base = [r.curve.prediction(r.q) for r in group]
+                losses[opt] = (fsum(base), fsum(v if r.exact else v*exp(correction(r.scope.role, r.q))
+                                               for v, r in zip(base, group)), fsum(r.loss for r in group),
+                               sum(r.resident_bytes for r in group))
+            for price in self.prices:
+                def picked(index):
+                    opt = min(losses, key=lambda o: (losses[o][index]+price*losses[o][3], o))
+                    return losses[opt][2]+price*losses[opt][3]
+                delta.append(picked(1)-picked(0))
+        enabled = len({layer for layer, _ in decisions}) >= self.min_layers and fsum(delta) < 0
+        adjust = correction if enabled else lambda role, q: 0.
+        samples = defaultdict(list)
+        for r in rows:
+            if r.split == "calibrate" and not r.exact:
+                center = r.curve.prediction(r.q)*exp(adjust(r.scope.role, r.q))
+                gap, offset = _gap(r.curve, r.q)
+                for role in (r.scope.role, None):
+                    samples[role, gap].append((r.layer, offset, center, r.loss, r.repeat_sd))
+        bands = defaultdict(dict)
+        for (role, gap), sample in samples.items():
+            # Retain the tested rate lattice. A coarse pilot cannot qualify step 16.
+            step = reduce(gcd, (v[1] for v in sample), gap)
+            positive_contains_zero = any(center > self.near_zero and loss <= self.near_zero
+                                         for _, _, center, loss, _ in sample)
+            for additive in (True, False):
+                if not additive and positive_contains_zero:
+                    continue
+                errors = defaultdict(list)
+                for l, _, center, loss, sd in sample:
+                    if (center <= self.near_zero) != additive or not additive and loss <= self.near_zero:
+                        continue
+                    err = abs(center-loss)+sd if additive else abs(log(center)-log(loss))+np.log1p(sd/loss)
+                    errors[l].append(err)
+                if len(errors) >= self.min_layers and sum(map(len, errors.values())) >= self.min_samples:
+                    all_errors = [e for group in errors.values() for e in group]
+                    scale = np.quantile(all_errors, self.coverage, method="higher") + pstdev(map(median, errors.values()))
+                    bands[role, additive][gap] = (float(scale), len(all_errors), step)
+        self.models[key] = adjust, bands
+        return adjust, bands
+
+    def estimate(self, curve, q, scope, layer):
+        if (curve.family, curve.activation_contract, curve.structure) != scope.curve_lane():
+            raise ValueError("curve differs from pilot scope")
+        rates = curve.model.rates
+        outside = q < rates[0] or q > rates[-1]
+        center = curve.prediction(min(max(q, rates[0]), rates[-1]))
+        if q in rates:
+            return Estimate(center, center, center, "exact", 0., 1, scope, True, False)
+        if not outside:
+            adjust, bands = self._model(scope, layer)
+            gap, offset = _gap(curve, q)
+            center *= exp(adjust(scope.role, q))
+            additive = center <= self.near_zero
+            for role in (scope.role, None):
+                cells = {g: v for g, v in bands.get((role, additive), {}).items() if not offset % v[2]}
+                below, above = [g for g in cells if g <= gap], [g for g in cells if g >= gap]
+                if below and above:
+                    left, right = max(below), min(above)
+                    a, b = cells[left], cells[right]
+                    # Interpolate log(1+scale), which includes zero-width empirical bands.
+                    scale = float(np.expm1(np.interp(gap, [left, right], np.log1p([a[0], b[0]]))))
+                    lower, upper = ((max(0., center-scale), center+scale) if additive else
+                                    (center*exp(-scale), center*exp(scale)))
+                    return Estimate(center, max(0., nextafter(lower, -float("inf"))), nextafter(upper, float("inf")), "additive" if additive else "log", scale,
+                                    a[1]+(b[1] if right != left else 0), scope, True, False)
+        return Estimate(center, 0., float("inf"), "uncalibrated", float("inf"), 0, scope, False, outside)
+
+
+def campaign_estimates(observations, blocks, fit_identity, pilot):
+    """Bind pilot alternatives to the campaign's existing sensitivity rows."""
+    from collections import defaultdict
+    format_lane = _parse_format_lane
+
+    if not fit_identity:
+        raise ValueError("pilot estimates need the campaign fit identity")
+    recipes = pilot.get("recipes", {})
+    policy = pilot.get("policy", {})
+    lanes = defaultdict(set)
+    units = {}
+    for block in blocks.values():
+        for choice in block.get("choices", ()):
+            for n, f in choice["assignment"].items():
+                lanes[n, *format_lane(f)[:2]].add(f)
+                units[n] = block
+        for domain in block.get("relaxed_formats", ()):
+            for n, formats in domain.items():
+                units[n] = block
+                for f in formats:
+                    lanes[n, *format_lane(f)[:2]].add(f)
+    def scope(n, f):
+        family, op, _ = format_lane(f)
+        return FitScope(family, op, units[n].get("structure", "dense"), n.rsplit(".", 1)[-1],
+                        fit_identity, recipes.get(f, "unknown"))
+    def fit(n, s, anchors):
+        return B2Curve.fit(n, s.family, "routed_moe" if s.structure == "routed_moe" else "dense",
+                           s.activation_contract, {f: observations[n][f] for f in anchors})
+
+    pilots = []
+    for spec in pilot.get("alternatives", ()):
+        n, f, anchors = spec["unit"], spec["format"], spec["anchors"]
+        s = scope(n, f)
+        if (f not in lanes[n, s.family, s.activation_contract] or s.recipe == "unknown"
+                or any(scope(n, a) != s for a in anchors)):
+            raise ValueError("pilot crosses a recipe or legal lane")
+        curve = fit(n, s, anchors)
+        row = observations[n][f]
+        require_b2_measurement(row)
+        pilots.append(Pilot(units[n]["layer"], spec["split"], s, curve, format_lane(f)[2], row["b2"],
+                            spec["resident_bytes"], spec["decision"], spec["option"], spec.get("repeat_sd", 0.)))
+    calibration = PilotCalibration(pilots, **policy)
+    estimates = {}
+    for (n, family, op), formats in lanes.items():
+        by_recipe = defaultdict(list)
+        for f in formats:
+            by_recipe[scope(n, f)].append(f)
+        for s, menu in by_recipe.items():
+            anchors = {f for f in menu if "b2" in observations.get(n, {}).get(f, {})}
+            shaped = all("shape" in observations[n][f] for f in anchors)
+            curve = fit(n, s, anchors) if len(anchors) > 1 and shaped else None
+            for f in menu:
+                q = format_lane(f)[2]
+                if curve:
+                    estimates[n, f] = calibration.estimate(curve, q, s, units[n]["layer"])
+                elif f in anchors:
+                    y = observation_lower(observations[n][f])
+                    estimates[n, f] = Estimate(y, y, y, "exact", 0., 1, s, True, False)
+                else:
+                    nearest = min(anchors, key=lambda a: (abs(format_lane(a)[2]-q), a)) if anchors else None
+                    prior = observation_lower(observations[n][nearest]) if nearest else 0.
+                    rates = [format_lane(a)[2] for a in anchors]
+                    outside = not rates or not min(rates) <= q <= max(rates)
+                    estimates[n, f] = Estimate(prior, 0., float("inf"), "uncalibrated", float("inf"), 0, s, False, outside)
+    return estimates
