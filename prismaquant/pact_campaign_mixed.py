@@ -7,7 +7,7 @@ from pathlib import Path
 from tessera.fused_frame import frame_bytes
 
 from .digests import file_sha256hex
-from .pact_campaign_io import catalog_record, require, role_digest, wire_roles
+from .pact_campaign_io import catalog_roles, require, role_digest
 from .pact_campaign_plan import assignment_tag
 from .pact_campaign_roles import modeled_roles_digest, role_shape
 
@@ -36,7 +36,7 @@ def check_anchor_roles(info, choices, catalog, template):
     require([role_shape(r) for r in roles] == [role_shape(r) for r in template["roles"]],
             "captured wire geometry differs between anchors")
     for (unit, fmt), (_, group) in zip(choices.items(), groupby(roles, key=lambda r: r["tensor"]), strict=True):
-        records = wire_roles(catalog_record(catalog, fmt, unit))
+        records = catalog_roles(catalog, fmt, unit)
         for role, record in zip(group, records, strict=True):
             header = frame_bytes((role["role"],)) if "source_layout" in info else 0
             require(role["blob_bytes"] == header + record["blob_bytes"]
@@ -50,8 +50,7 @@ def verified_blob_bytes(record, directory):
         nonlocal size
         size += len(chunk)
     digest = file_sha256hex(directory / record["rel_path"], consume=count)
-    require(digest == record["blob_sha256"] == record["source_wire_sha256"]
-            and type(record["blob_bytes"]) is int and size == record["blob_bytes"] and size > 0,
+    require(digest == record["blob_sha256"] and size == record["blob_bytes"],
             "producer blob size or digest differs from catalog")
     return size
 
@@ -78,7 +77,7 @@ def wire_cells(module, info, block, specs, catalog, costs, wire, blobs, *, direc
     for tag, fmt in block.candidate_formats:
         records = []
         for unit, group in zip(members, groups, strict=True):
-            parts = wire_roles(catalog_record(catalog, fmt, unit))
+            parts = catalog_roles(catalog, fmt, unit)
             cost = costs[unit][fmt]
             require(len(parts) == len(group) and list(cost["shape"]) == [sum(r["rows"] for r in group), group[0]["cols"]]
                     and cost["wire_sha256"] == role_digest([r["source_wire_sha256"] for r in parts]),

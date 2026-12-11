@@ -113,21 +113,100 @@ def test_staging_runs_on_the_pool_and_raises_the_first_failure_in_item_order(eng
 
 
 def test_stage_unit_links_copies_across_devices_and_refuses_other_errors(tmp_path, engine, monkeypatch):
+    from prismaquant.digests import file_sha256hex
+
     wires = [tmp_path / f"wire-{i}" for i in range(3)]
     for i, wire in enumerate(wires):
         wire.write_bytes(bytes([i]) * 4)
-    staged = [(wire, tmp_path / f"unit-{i}.tessera") for i, wire in enumerate(wires)]
+    staged = [(wire, tmp_path / f"unit-{i}.tessera", 4, file_sha256hex(wire)) for i, wire in enumerate(wires)]
     offload.each_on_io_pool(offload._stage_unit, staged)
-    assert all(target.samefile(wire) for wire, target in staged)
-    offload.each_on_io_pool(os.unlink, [target for _, target in staged])
-    assert not any(target.exists() for _, target in staged) and all(wire.exists() for wire in wires)
+    assert all(target.samefile(wire) for wire, target, *_ in staged)
+    offload.each_on_io_pool(os.unlink, [target for _, target, *_ in staged])
+    assert not any(target.exists() for _, target, *_ in staged) and all(wire.exists() for wire in wires)
     for code, copied in ((errno.EXDEV, True), (errno.EPERM, False)):
         def refuse(*_, code=code):
             raise OSError(code, os.strerror(code))
         monkeypatch.setattr(os, "link", refuse)
         if copied:
             offload.each_on_io_pool(offload._stage_unit, staged)
-            assert all(t.read_bytes() == w.read_bytes() and not t.samefile(w) for w, t in staged)
+            assert all(t.read_bytes() == w.read_bytes() and not t.samefile(w) for w, t, *_ in staged)
         else:
+            staged[0][1].unlink()
             with pytest.raises(PermissionError):
                 offload._stage_unit(staged[0])
+
+def test_atomic_wire_publish_and_stage_recover_and_reuse(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from prismaquant.digests import bytes_sha256hex
+    from prismaquant.pact_campaign_io import publish_wire
+
+    blob = b"verified wire"
+    digest, size = bytes_sha256hex(blob), len(blob)
+    source, target = tmp_path / "source", tmp_path / "staged"
+    source.write_bytes(b"stale")
+    barrier = threading.Barrier(2, timeout=30)
+    def concurrent_write(pending):
+        pending.write_bytes(blob)
+        barrier.wait()
+        assert source.read_bytes() in (b"stale", blob)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        writes = [pool.submit(publish_wire, source, size, digest, concurrent_write) for _ in range(2)]
+        for job in writes:
+            job.result()
+        assert source.read_bytes() == blob
+        publish_wire(source, size, digest, lambda _: pytest.fail("rewrote verified wire"))
+        target.write_bytes(b"partial")
+        link = os.link
+        def concurrent_link(*args):
+            barrier.wait()
+            return link(*args)
+        monkeypatch.setattr(os, "link", concurrent_link)
+        stages = [pool.submit(offload._stage_unit, (source, target, size, digest)) for _ in range(2)]
+        for job in stages:
+            job.result()
+    assert target.read_bytes() == blob and target.samefile(source)
+    monkeypatch.setattr(os, "link", link)
+    source.unlink()
+    source.write_bytes(b"x" * size)
+    missing = tmp_path / "missing"
+    with pytest.raises(ValueError, match="size or digest"):
+        offload._stage_unit((source, missing, size, digest))
+    assert not missing.exists() and target.read_bytes() == blob
+
+def test_export_gives_tessera_a_unique_name_per_unit_for_identical_bytes(tmp_path):
+    from prismaquant.digests import bytes_sha256hex
+    from tessera.cached_unit import CACHE_SCHEMA, CachedUnitBundle
+
+    blob = b"same bytes for two producer units"
+    digest = bytes_sha256hex(blob)
+    wire = tmp_path / "wire"
+    wire.write_bytes(blob)
+    rows = {u: dict(identity=dict(unit=u), rel_path=str(wire), blob_bytes=len(blob),
+                    blob_sha256=digest, source_wire_sha256=digest) for u in ("a", "b")}
+    root = tmp_path / "cache"
+    units, paths = offload._stage_cached_units(root, [(None, {"fmt": rows}, dict.fromkeys(rows, "fmt"))])
+    cache = CachedUnitBundle(dict(schema=CACHE_SCHEMA, source={}, units=units), root, set(rows), {})
+    assert len(paths) == 2 and paths[0] != paths[1] and paths[0].samefile(paths[1])
+    assert [cache.read(u) for u in rows] == [(blob, units[u]) for u in rows]
+
+
+@pytest.mark.parametrize("fault", ["missing", "digest", "size"])
+def test_export_checks_each_selected_source_in_either_order(tmp_path, fault):
+    from prismaquant.digests import bytes_sha256hex
+
+    blob = b"wire"
+    digest = bytes_sha256hex(blob)
+    rows = {u: dict(identity=dict(unit=u), rel_path=str(tmp_path / u), blob_bytes=len(blob),
+                    blob_sha256=digest, source_wire_sha256=digest) for u in ("good", "bad")}
+    (tmp_path / "good").write_bytes(blob)
+    if fault != "missing":
+        (tmp_path / "bad").write_bytes(b"xxxx" if fault == "digest" else b"x")
+    for order in (rows, list(reversed(rows))):
+        dest = tmp_path / next(iter(order))
+        for reused in (False, True):
+            cache = dest.with_name(dest.name + f"-cache-{reused}")
+            if reused:
+                cache.mkdir()
+                (cache / (digest + ".tessera")).write_bytes(blob)
+            with pytest.raises(FileNotFoundError if fault == "missing" else ValueError):
+                offload._stage_cached_units(cache, [(None, {"fmt": rows}, dict.fromkeys(order, "fmt"))])

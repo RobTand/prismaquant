@@ -26715,8 +26715,15 @@ or format tags in runs of `run_length` adjacent blocks. The block menu supplies
 the exact dense or routed format. Pass the emitted assignments to `export-arm`,
 which calls Tessera with `--cached-units`, the fit Hessian and the scored wires.
 For a row-sliced owner, the producer records a cache unit for each attested
-source range. Each slice uses its parent's Hessian and the runtime scale.
-Stage 1 reconstructs each native projection in row order for B2. Prices bind
+source range. Each slice uses its parent's Hessian. The producer derives
+`weight_wire_key` before encoding from the Tessera producer revision and seal,
+encoder unit name, source and slice or expert identity, recipe, and calibration.
+Activation operators with the same inputs share one verified physical file.
+Each full candidate format keeps its own producer receipt, including the served
+scale for a static dense slice. Current campaigns require the exact evaluation format key.
+The pinned Wave 2C replay uses bare weight keys. Its B2 digest identifies the original
+wire and its export digest identifies the reframed file. Stage 1 decodes the ordered files once per shared
+render in a wave and scores W+A+WA separately for each activation operator. Prices bind
 the ordered slice digests for fixed and variable frames. Stage 4 checks the physical frame. The exporter
 requires Tessera's per-slice cached-unit API for this path.
 By default, the `jobs` command emits one `wire-shard` job per block or contiguous expert shard in the qualified serving image.
@@ -26931,8 +26938,8 @@ A routed projection receives zero B2 and zero gradient sequences only when its e
 Each live routed stack must match that trace. A tap for an absent expert or a missing nonzero cotangent for any other owner refuses pricing.
 Read the relative shard pins in `bundle.json` and resolve their paths from the bundle directory.
 Pass the resulting flat list to `join-stage1`.
-`join-stage1` checks the published shard
-and wire digests before it emits the shared catalog. Stage 2 measures the
+`join-stage1` verifies each physical wire and requires every planned B2 candidate
+to match the ordered source wire digests before it emits the shared catalog. Stage 2 measures the
 configured prompt shapes with matched CUDA event draws on each rank. Each
 edge subtracts the cut left prefix and primed isolated right operator from their
 joined span. The span includes intervening stock work, as in the Wave 2C receipt.
