@@ -26727,6 +26727,7 @@ A dense bundle counts as one job. Each job retains the complete environment and 
 | `aarch64-cuda` | `aarch64`, Spark hosts | Assigned NVIDIA CDI index, `sm_121` |
 | `x86_64-rocm` | `host:celestia` | `/dev/kfd`, `/dev/dri`, numeric KFD group, `gfx1201` |
 
+Enrollment of `host:celestia` in the live Flux resource graph is staged separately for post-`v88` activation; until enrolled, `host:celestia` placement fails closed at Flux preflight.
 The launcher checks the local image's repository digest and OCI architecture. It runs the image by ID with the admitted CPU set.
 Flux takes `/tmp/celestia_gpu.lock` for the celestia GPU job. The ROCm worker uses the native GPU visibility mask. The producer checks the visible GPU and the imported Tessera source.
 Each new container writes the producer image, platform, measured GPU ISA, pinned Tessera producer commit and runtime contract digest in `wire-shard.json`.
@@ -26738,10 +26739,8 @@ It has Python 3.12, ROCm PyTorch, NumPy, safetensors, Triton and Ninja.
 The wire-specific Python dependency to add is `tessera-quant` from the pinned producer commit.
 The campaign mounts PrismaQuant under `/workspace` and the verified Tessera source under `/tessera-producer`.
 Tessera reads its version from installed distribution metadata when only its source directory is mounted.
-A CPU trace of dense and routed encodes and the TP rank-size subprocess recorded direct imports from PrismaQuant, Tessera, Torch, NumPy and safetensors.
-SciPy serves the continuous solver and Stage 2 affine fit. [Wire import trace](https://app.buildbuddy.io/invocation/bf69bf1e-170b-4c03-ac5a-30eb3bababc6)
-A device-free import trace loaded the wire helpers, encoder and TP reader in the pinned ROCm base.
-The imported dependencies included `amdsmi`, `dill`, `setuptools`, `tqdm` and `typing_extensions` from the base image.
+A BuildBuddy CPU trace (`torch+cpu`) of dense and routed encodes and the TP rank-size subprocess recorded direct imports from PrismaQuant, Tessera, Torch, NumPy and safetensors; SciPy serves the continuous solver and Stage 2 affine fit. [Wire import trace](https://app.buildbuddy.io/invocation/bf69bf1e-170b-4c03-ac5a-30eb3bababc6)
+Separately, a device-free import check inside the pinned ROCm base image verified module loading of the wire helpers, encoder and TP reader (importing `amdsmi`, `dill`, `setuptools`, `tqdm` and `typing_extensions` from the base image).
 The trace covers module loading. Kernel compilation can load more of Torch's dependencies.
 The producer mounts the published Rust engines for its own CPU architecture.
 
