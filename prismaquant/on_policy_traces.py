@@ -17,15 +17,19 @@ gold scoring. A spec without ``fit_trace``/``gate_trace`` is untouched.
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from contextlib import closing
+from dataclasses import dataclass, replace
+from itertools import count
 import json
 import math
 from pathlib import Path
+import sys
 
 from . import on_policy_prompts
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, is_sha256hex, text_sha256hex
 from .on_policy_prompts import DOMAINS, NGRAM_N, PACK_VERSION, SPLITS, prompt_pack_sha256
-from .on_policy_sampling import ChatSampler, CompletionsSampler, Request, Sampling
+from .on_policy_sampling import (ChatSampler, CompletionsSampler, Request, RequestCancelled, Sampling,
+                                 require_concurrent_sampler, submit_completion)
 from .on_policy_verify import (IMAGE_REFERENCE, PUBLISHED_FILES, SCHEMA, SERVING_BACKENDS, SPAN_SPLITS,
                                SPEC_KEYS, TraceDisjointnessError, _manifest_fields, _row_shas, _spans,
                                bind_ids, load_trace, source_checkpoint_sha256, verify_disjoint,
@@ -39,6 +43,15 @@ class TraceConfig:
     seq_len: int = 1024
     target_tokens: int = 131072
     sampling: Sampling = Sampling()
+    concurrency: int = 1
+
+    def __post_init__(self):
+        if type(self.concurrency) is not int or self.concurrency < 1 or self.concurrency > sys.maxsize:
+            raise ValueError(f"on-policy concurrency must be an integer in [1, {sys.maxsize}]")
+
+    def check_backend(self, backend):
+        if backend == "hf" and self.concurrency > 1:
+            raise ValueError("the hf backend requires concurrency=1")
 
 
 @dataclass
@@ -48,32 +61,52 @@ class Trace:
     calibration: dict
 
 
+def _trace_requests(model, bank, seed):
+    by_domain = {d: [p for p in bank if p["domain"] == d] for d in DOMAINS}
+    for i in count():
+        domain = DOMAINS[i % len(DOMAINS)]
+        prompt = by_domain[domain][(i // len(DOMAINS)) % len(by_domain[domain])]
+        request = Request(prompt_ids=tuple(model.render(prompt["messages"], prompt["tools"], prompt["template_kwargs"])),
+                          messages=tuple(prompt["messages"]), tools=tuple(prompt["tools"]),
+                          template_kwargs=prompt["template_kwargs"])
+        yield prompt, request, seed + i
+
+
 def generate_trace(model, sampler, split, config: TraceConfig, *, backend: str) -> Trace:
     """Sample until ``target_tokens // seq_len`` full rows exist; the unfilled remainder is dropped and counted."""
     import torch
 
     from .tensor_digests import token_ids_int32_sha256
 
+    config.check_backend(backend)
+    if config.concurrency > 1:
+        require_concurrent_sampler(sampler)
     rows = config.target_tokens // config.seq_len
     if rows < 1:
         raise ValueError("on-policy trace target_tokens is below one seq_len row")
     bank = on_policy_prompts.prompt_bank(split)
-    by_domain = {d: [p for p in bank if p["domain"] == d] for d in DOMAINS}
+    requests = _trace_requests(model, bank, config.sampling.seed)
+    if config.concurrency == 1:
+        samples = ((item, sampler.complete(item[1], config.sampling, item[2])) for item in requests)
+    else:
+        from .io_engine import ordered_io_windows
+
+        def submit(pool, item):
+            _, request, seed = item
+            return submit_completion(pool, sampler, request, config.sampling, seed)
+
+        samples = ordered_io_windows(requests, submit, config.concurrency)
     stream, segments, texts, used = [], [], [], set()
-    i = 0
-    while len(stream) < rows * config.seq_len:
-        domain = DOMAINS[i % len(DOMAINS)]
-        prompt = by_domain[domain][(i // len(DOMAINS)) % len(by_domain[domain])]
-        request = Request(prompt_ids=tuple(model.render(prompt["messages"], prompt["tools"], prompt["template_kwargs"])),
-                          messages=tuple(prompt["messages"]), tools=tuple(prompt["tools"]),
-                          template_kwargs=prompt["template_kwargs"])
-        sequence = list(request.prompt_ids) + list(sampler.complete(request, config.sampling, config.sampling.seed + i))
-        stream += sequence
-        segments.append((domain, len(sequence)))
-        texts.append(model.decode(sequence))
-        used.add(prompt["prompt_id"])
-        i += 1
     kept = rows * config.seq_len
+    with closing(samples):
+        for (prompt, request, _), completion in samples:
+            sequence = list(request.prompt_ids) + list(completion)
+            stream += sequence
+            segments.append((prompt["domain"], len(sequence)))
+            texts.append(model.decode(sequence))
+            used.add(prompt["prompt_id"])
+            if len(stream) >= kept:
+                break
     ids = torch.tensor(stream[:kept], dtype=torch.int64).reshape(rows, config.seq_len)
     counts, left = dict.fromkeys(DOMAINS, 0), kept
     for domain, length in segments:
@@ -121,7 +154,7 @@ def generate_pair(model, sampler, config, out: Path, *, backend, eval_target_tok
     traces = {
         "calibration": generate_trace(model, sampler, "calibration", config, backend=backend),
         "held_out_eval": generate_trace(model, sampler, "held_out_eval",
-                                        TraceConfig(config.seq_len, eval_target_tokens, config.sampling),
+                                        replace(config, target_tokens=eval_target_tokens),
                                         backend=backend)}
     verify_disjoint(traces["calibration"].manifest, traces["held_out_eval"].manifest,
                     calibration_ids=traces["calibration"].ids, held_out_ids=traces["held_out_eval"].ids)
@@ -209,14 +242,86 @@ def dual_kl_report(text, on_policy, *, pair, text_gate_ids_sha256):
 
 
 def _http_post(base_url):
-    import urllib.request
+    import http.client
+    import socket
+    import urllib.error
+    import urllib.parse
 
-    def post(path, payload):
-        request = urllib.request.Request(base_url.rstrip("/") + path, data=json.dumps(payload).encode(),
-                                         headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(request, timeout=3600) as response:
-            return json.loads(response.read())
-    return post
+    if not base_url:
+        raise ValueError("on-policy server backend requires --base-url")
+    parsed = urllib.parse.urlsplit(str(base_url))
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"on-policy server --base-url must be an http(s) URL, got {base_url!r}")
+    base_path = parsed.path.rstrip("/")
+    host = parsed.hostname
+    port = parsed.port
+    use_https = parsed.scheme == "https"
+
+    class _AbortableMixin:
+        def __init__(self, *args, cancel=None, abort_hooks=None, **kwargs):
+            self._cancel = cancel
+            self._abort_hooks = abort_hooks
+            super().__init__(*args, **kwargs)
+
+        def connect(self):
+            if self._cancel is not None and self._cancel.cancelled:
+                raise RequestCancelled("on-policy HTTP request cancelled")
+            super().connect()
+            if self._cancel is not None:
+                sock = self.sock
+
+                def _abort():
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except (OSError, ValueError):
+                        pass
+                    try:
+                        sock.close()
+                    except (OSError, ValueError):
+                        pass
+
+                if self._abort_hooks is not None:
+                    self._abort_hooks.append(_abort)
+                self._cancel.register(_abort)
+                if self._cancel.cancelled:
+                    raise RequestCancelled("on-policy HTTP request cancelled")
+
+    class _AbortableHTTPConnection(_AbortableMixin, http.client.HTTPConnection):
+        pass
+
+    class _AbortableHTTPSConnection(_AbortableMixin, http.client.HTTPSConnection):
+        pass
+
+    conn_cls = _AbortableHTTPSConnection if use_https else _AbortableHTTPConnection
+
+    class _HttpPost:
+        def __call__(self, path, payload):
+            return self.post_cancellable(path, payload, None)
+
+        def post_cancellable(self, path, payload, cancel):
+            if cancel is not None and cancel.cancelled:
+                raise RequestCancelled("on-policy HTTP request cancelled")
+            full_path = base_path + path
+            body = json.dumps(payload).encode()
+            abort_hooks = []
+            conn = conn_cls(host, port, timeout=3600, cancel=cancel, abort_hooks=abort_hooks)
+            response = None
+            try:
+                conn.request("POST", full_path, body=body, headers={"Content-Type": "application/json"})
+                response = conn.getresponse()
+                if response.status < 200 or response.status >= 300:
+                    url = f"{parsed.scheme}://{parsed.netloc}{full_path}"
+                    raise urllib.error.HTTPError(url, response.status, response.reason, response.headers, None)
+                return json.loads(response.read())
+            finally:
+                if cancel is not None:
+                    for hook in abort_hooks:
+                        cancel.unregister(hook)
+                if response is not None:
+                    response.close()
+                conn.close()
+
+    return _HttpPost()
 
 
 def main(argv=None):
@@ -226,6 +331,7 @@ def main(argv=None):
     gen.add_argument("--out", type=Path, required=True)
     gen.add_argument("--model", type=Path, required=True, help="target model directory (tokenizer + HF weights)")
     gen.add_argument("--backend", choices=("hf", "completions", "chat"), default="hf")
+    gen.add_argument("--concurrency", type=int, default=1, help="maximum concurrent HTTP requests (default: 1)")
     gen.add_argument("--base-url")
     gen.add_argument("--served-model-name")
     gen.add_argument("--serving-image", help="name@sha256:<digest> of the serving container (server backends)")
@@ -263,14 +369,15 @@ def main(argv=None):
         return 0
     from .on_policy_sampling import ChatSampler, CompletionsSampler, HfModel, HfTokenizer
 
+    config = TraceConfig(args.seq_len, args.target_tokens,
+                         Sampling(args.temperature, args.top_p, args.max_new_tokens, args.seed), args.concurrency)
+    config.check_backend(args.backend)
     if args.backend == "hf":
         model = sampler = HfModel(args.model, device=args.device, dtype=args.dtype)
     else:  # the server owns the weights: load only the tokenizer side here
         model = HfTokenizer(args.model)
         sampler = (CompletionsSampler if args.backend == "completions" else ChatSampler)(
             _http_post(args.base_url), args.served_model_name or model.model_id, args.serving_image)
-    config = TraceConfig(args.seq_len, args.target_tokens,
-                         Sampling(args.temperature, args.top_p, args.max_new_tokens, args.seed))
     pins = generate_pair(model, sampler, config, args.out, backend=args.backend,
                          eval_target_tokens=args.eval_target_tokens)
     print(codec.text(pins))

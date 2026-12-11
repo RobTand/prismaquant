@@ -14,10 +14,12 @@ reasoning and tool-call parsers can move or strip tokens.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from copy import copy
 from dataclasses import dataclass
 import importlib.metadata
 import json
 from pathlib import Path
+from threading import Lock
 from typing import Protocol
 
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
@@ -78,27 +80,52 @@ def _echoed_prompt_ids(response):
     return copies[0] if copies else None
 
 
-def _sampled_ids(response, *, expected_prompt_ids, served_model, require_echo, seen_models):
-    """The sampled ids of one server answer, refused unless the ids themselves came back, agree with the usage,
-    follow the local prompt render, and were sampled by the named served model."""
-    choices = response.get("choices")
-    if not isinstance(choices, list) or len(choices) != 1:
-        _fail_on_policy_sampling("server answer needs exactly one choice")
-    if response.get("model") != served_model:
-        _fail_on_policy_sampling(f"server answered as model {response.get('model')!r}, not {served_model!r}")
-    seen_models.add(response["model"])
-    ids = choices[0].get("token_ids")
-    if not isinstance(ids, list) or not ids or any(type(t) is not int or t < 0 for t in ids):
-        _fail_on_policy_sampling("server answer carries no sampled token ids (return_token_ids unsupported)")
-    usage = response.get("usage") or {}
-    if usage.get("completion_tokens") != len(ids):
-        _fail_on_policy_sampling(f"sampled ids ({len(ids)}) differ from usage.completion_tokens ({usage.get('completion_tokens')})")
-    echoed = _echoed_prompt_ids(response)
-    if echoed is None and require_echo:
-        _fail_on_policy_sampling("chat answer does not echo prompt_token_ids; template equality cannot be shown")
-    if echoed is not None and list(echoed) != list(expected_prompt_ids):
-        _fail_on_policy_sampling("server rendered a different prompt than the local chat template")
-    return ids
+class RequestCancelled(RuntimeError):
+    """Raised inside a worker when a discarded in-flight sampling request is aborted."""
+
+
+class RequestCancellation:
+    """Thread-safe cancellation handle that interrupts an in-flight transport."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._cancelled = False
+        self._callbacks: list[Callable[[], None]] = []
+
+    @property
+    def cancelled(self) -> bool:
+        with self._lock:
+            return self._cancelled
+
+    def register(self, callback: Callable[[], None]) -> None:
+        run_now = False
+        with self._lock:
+            if self._cancelled:
+                run_now = True
+            else:
+                self._callbacks.append(callback)
+        if run_now:
+            callback()
+
+    def unregister(self, callback: Callable[[], None]) -> None:
+        with self._lock:
+            try:
+                self._callbacks.remove(callback)
+            except ValueError:
+                pass
+
+    def cancel(self) -> None:
+        with self._lock:
+            if self._cancelled:
+                return
+            self._cancelled = True
+            callbacks = list(self._callbacks)
+            self._callbacks.clear()
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception:
+                pass
 
 
 class _ServerSampler:
@@ -109,19 +136,88 @@ class _ServerSampler:
         if not IMAGE_REFERENCE.fullmatch(str(image)):
             _fail_on_policy_sampling("a server backend needs its serving image as name@sha256:<digest>")
         self.post, self.model, self.image, self.seen_models = post, model, image, set()
+        self._models_lock = Lock()
 
     @property
     def serving(self):
-        return dict(backend=self.path, served_model_name=self.model, image=self.image,
-                    response_models=sorted(self.seen_models))
+        with self._models_lock:
+            return dict(backend=self.path, served_model_name=self.model, image=self.image,
+                        response_models=sorted(self.seen_models))
 
     def payload(self, request, sampling, seed):
         raise NotImplementedError
 
+    def _sampled_ids(self, response, expected_prompt_ids):
+        """The sampled ids of one server answer, refused unless the ids themselves came back, agree with the usage,
+        follow the local prompt render, and were sampled by the named served model."""
+        choices = response.get("choices")
+        if not isinstance(choices, list) or len(choices) != 1:
+            _fail_on_policy_sampling("server answer needs exactly one choice")
+        if response.get("model") != self.model:
+            _fail_on_policy_sampling(f"server answered as model {response.get('model')!r}, not {self.model!r}")
+        with self._models_lock:
+            self.seen_models.add(response["model"])
+        ids = choices[0].get("token_ids")
+        if not isinstance(ids, list) or not ids or any(type(t) is not int or t < 0 for t in ids):
+            _fail_on_policy_sampling("server answer carries no sampled token ids (return_token_ids unsupported)")
+        usage = response.get("usage") or {}
+        if usage.get("completion_tokens") != len(ids):
+            _fail_on_policy_sampling(f"sampled ids ({len(ids)}) differ from usage.completion_tokens ({usage.get('completion_tokens')})")
+        echoed = _echoed_prompt_ids(response)
+        if echoed is None and self.require_echo:
+            _fail_on_policy_sampling("chat answer does not echo prompt_token_ids; template equality cannot be shown")
+        if echoed is not None and list(echoed) != list(expected_prompt_ids):
+            _fail_on_policy_sampling("server rendered a different prompt than the local chat template")
+        return ids
+
     def complete(self, request, sampling, seed):
         response = self.post(self.path, self.payload(request, sampling, seed))
-        return _sampled_ids(response, expected_prompt_ids=request.prompt_ids, served_model=self.model,
-                            require_echo=self.require_echo, seen_models=self.seen_models)
+        return self._sampled_ids(response, request.prompt_ids)
+
+    def _complete_cancellable(self, request, sampling, seed, cancel: RequestCancellation):
+        if cancel.cancelled:
+            raise RequestCancelled("on-policy request cancelled")
+        payload = self.payload(request, sampling, seed)
+        post_cancellable = getattr(self.post, "post_cancellable", None)
+        if post_cancellable is not None:
+            response = post_cancellable(self.path, payload, cancel)
+        else:
+            response = self.post(self.path, payload)
+        if cancel.cancelled:
+            raise RequestCancelled("on-policy request cancelled")
+        return self._sampled_ids(response, request.prompt_ids)
+
+
+def require_concurrent_sampler(sampler) -> None:
+    """Fail closed unless ``sampler`` supports isolated ordered concurrent provenance commits."""
+    if not isinstance(sampler, _ServerSampler):
+        raise ValueError(
+            "on-policy concurrency > 1 requires a CompletionsSampler or ChatSampler "
+            f"(got {type(sampler).__name__})"
+        )
+
+
+def submit_completion(pool, sampler, request, sampling, seed):
+    """Return ``(resolve, cancel)``. Only a consumed server answer contributes provenance."""
+    require_concurrent_sampler(sampler)
+    worker = copy(sampler)
+    worker.seen_models = set()
+    worker._models_lock = Lock()
+    cancel = RequestCancellation()
+    future = pool.submit(worker._complete_cancellable, request, sampling, seed, cancel)
+
+    def result():
+        try:
+            return future.result()
+        finally:
+            with sampler._models_lock:
+                sampler.seen_models.update(worker.seen_models)
+
+    def cancel_request():
+        cancel.cancel()
+        future.cancel()
+
+    return result, cancel_request
 
 
 class CompletionsSampler(_ServerSampler):
