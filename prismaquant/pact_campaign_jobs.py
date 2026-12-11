@@ -8,13 +8,14 @@ import re
 from .campaign_container_spec import PACT_CAPTURE_STAGES, PACT_MODULE, PACT_PRODUCER_STAGES, PACT_PROTECTED_TARGETS, PACT_SERVING_STAGES
 from .campaign_container_spec import mount_paths_overlap, pact_built_extensions_mount, pact_cached_producer_mount, pact_container_environment, pact_tessera_mount
 from .campaign_container_spec import require_unwritable_rust_engines, validate_container, validate_pact_mounts
-from .digests import DIRECT_ASCII_STRICT as codec
+from .wire_producer_contract import wire_producer_images
+from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
 from .io_engine import DigestVerifyPool
 from .rust_engines import fleet_root
-from .pact_campaign_plan import candidate_format, output_head_tensor, refinement_blocks
-from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, X86_PLACEMENT, catalog_roles, lane_bound, placement_feasible, placement_layout, require_plan_serving_image, wire_roles
+from .pact_campaign_plan import assignment_menus, candidate_format, output_head_tensor, refinement_blocks, refinement_domain
+from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, WIRE_PLACEMENT, X86_PLACEMENT, catalog_roles, lane_bound, placement_feasible, placement_layout, require_plan_serving_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, recorded_trace_digests, trace_digests, trace_pins, write
-from .pact_campaign_io import sensitivity_shards_digest
+from .pact_campaign_io import require_wire_producer_receipt, sensitivity_shards_digest
 
 
 def execution_order(spec, base, roster):
@@ -53,6 +54,7 @@ def plan_placements(spec, base, output):
     """Expand cyclic runs of menu choices into complete Stage 2 assignments."""
     topology = read_pin(base, spec["topology"])
     blocks = placement_blocks(spec, base, topology)
+    domain = refinement_domain(spec, base, topology, serving_image=spec.get("image"))
     assignments, placements = {}, []
     for name, policy in spec["arms"].items():
         campaign_label(name)
@@ -71,7 +73,9 @@ def plan_placements(spec, base, output):
                 require(0 <= choice < len(menu), f"placement menu index outside {block['module']}")
                 fmt = menu[choice][1]
             else:
-                table = dict(menu)
+                table = ({f: f for f in set.intersection(*assignment_menus(block, domain).values())}
+                         if domain else {})
+                table.update(menu)
                 fmt = table.get(choice)
                 if fmt is None and isinstance(choice, str):
                     try:
@@ -80,13 +84,15 @@ def plan_placements(spec, base, output):
                         fmt = None
                 require(fmt is not None, f"placement choice outside {block['module']}")
             assignment.update(dict.fromkeys(block["members"], fmt))
-        placements.append(require_placement(blocks, topology, layout, assignment, name))
+        placements.append(require_placement(blocks, topology, layout, assignment, name, domain=domain))
         assignments[name] = layout, assignment
     require(assignments, "empty placement set")
     require_submitted_pairs(placements)
     arms = {}
     for name, (layout, assignment) in assignments.items():
         arms[name] = dict(placement=dict(layout=layout), assignment=write(output, f"{name}.json", codec.encoded(assignment)))
+        if domain:
+            arms[name]["refinement_domain"] = job_pins(spec["refinement_domain"], base)
         if "execution_order" in spec:
             arms[name]["placement"]["execution_order"] = job_pins(spec["execution_order"], base)
     write(output, "placements.json", codec.encoded(arms))
@@ -98,16 +104,22 @@ def placement_blocks(spec, base, topology):
     return [blocks[m] for m in order]
 
 
-def require_placement(blocks, topology, layout, assignment, name):
+def _placement_lane(fmt):
+    return fmt.split("_R")[0], fmt.partition("@")[2]
+
+
+def require_placement(blocks, topology, layout, assignment, name, *, domain=None):
     require(assignment.keys() == {unit for block in blocks for unit in block["members"]},
             f"{name}: placement assignment differs from the topology roster")
     menus, families = [], []
     for block in blocks:
-        formats = {assignment[unit] for unit in block["members"]}
-        menu = {fmt for _, fmt in block["candidate_formats"]}
-        contracts = {(fmt.split("_R")[0], fmt.partition("@")[2]) for fmt in formats}
-        require(len(contracts) == 1 and formats <= menu, f"{name}: assignment outside {block['module']}")
-        menus.append({fmt.split("_R")[0] for fmt in menu})
+        per_unit = assignment_menus(block, domain)
+        contracts = {_placement_lane(assignment[u]) for u in per_unit}
+        require(len(contracts) == 1 and all(assignment[u] in menu for u, menu in per_unit.items()),
+                f"{name}: assignment outside {block['module']}")
+        if layout != "uniform":
+            shared = set.intersection(*({_placement_lane(f) for f in menu} for menu in per_unit.values()))
+            menus.append({family for family, _ in shared})
         families.append(contracts.pop()[0])
     require(placement_layout(families) == layout, f"{name}: layout differs from the selected families")
     counts = Counter(families)
@@ -132,7 +144,8 @@ def stage2_placement(spec, base, topology, assignment, name):
     ordered = "execution_order" in placement
     require(layout == "uniform" or ordered, "mixed measurement needs the bootstrap execution order")
     blocks = placement_blocks(spec | placement, base, topology)
-    result = require_placement(blocks, topology, layout, assignment, name)
+    domain = refinement_domain(spec, base, topology, serving_image=spec.get("image"))
+    result = require_placement(blocks, topology, layout, assignment, name, domain=domain)
     return result, tuple(block["module"] for block in blocks) if ordered else None
 
 
@@ -282,8 +295,10 @@ def jobs(spec, base, output, published):
         source = Path(tessera_mount["source"])
         contract = pinned_campaign_contract((source if serving else source / "tessera/serving/runtime_contract.json").read_bytes())
     environment = plan.get("environment")
+    pins = read_pin(base, spec["environment"]) if "environment" in spec else environment
+    producers = wire_producer_images(environment, pins)
+    producer_platforms = sorted(producers) if stage == "wire-shard" else []
     if environment is not None:
-        pins = read_pin(base, spec["environment"]) if "environment" in spec else environment
         for lane in (("capture",) if capture_only else ("capture", "serving")):
             require(lane_bound(plan, pins, lane, upgrade=upgrade, contract=contract), "different campaign environment")
             if lane == "capture":
@@ -338,10 +353,14 @@ def jobs(spec, base, output, published):
                 packages=expected_pkgs,
                 required_names=required_names,
             )
-    common = {k: dict(spec[k], path=str(pin(base, spec[k]).path.resolve())) for k in ("plan_inputs", "topology")}
-    require(not (common.keys() | {"image", "environment", "built_extensions", "cached_producer_commit"}) & spec["measurement"].keys(),
+    common = {k: dict(spec[k], path=str(pin(base, spec[k]).path.resolve()))
+              for k in ("plan_inputs", "topology", "refinement_domain") if k in spec}
+    require(not (common.keys() | {"producer_platform", "image", "environment", "built_extensions", "cached_producer_commit"}) & spec["measurement"].keys(),
             "measurement overrides campaign or topology pins")
     common.update(spec["measurement"], image=image)
+    if "refinement_domain" in common:
+        require(all(arm.get("refinement_domain", common["refinement_domain"])["sha256"] == common["refinement_domain"]["sha256"]
+                    for arm in spec.get("arms", {}).values()), "arm overrides refinement domain")
     if environment is not None:
         common["environment"] = pins
     if built_extensions is not None:
@@ -353,7 +372,7 @@ def jobs(spec, base, output, published):
     if stage == "export-arm" and common.get("device", "cpu") == "cpu":
         # A host process: tools.pact_host_stage checks the producer tree before anything imports Tessera.
         for name, arm in spec["arms"].items():
-            require(not arm.keys() & {"image", "environment", "plan_inputs", "topology", "device", "cached_producer_commit"}, "arm overrides campaign identity")
+            require(not arm.keys() & {"producer_platform", "image", "environment", "plan_inputs", "topology", "device", "cached_producer_commit"}, "arm overrides campaign identity")
             fields = common | dict(arm=name, **arm)
             if plan["shared_files"]:
                 require_body_view(fields, base)
@@ -381,9 +400,14 @@ def jobs(spec, base, output, published):
         return catalogs[ref["sha256"]]
 
     def add(name, inputs, ranks):
-        require(not inputs.keys() & {"image", "environment", "plan_inputs", "topology", "device", "cached_producer_commit"}, "arm overrides campaign identity")
+        require(not inputs.keys() & {"producer_platform", "image", "environment", "plan_inputs", "topology", "device", "cached_producer_commit"}, "arm overrides campaign identity")
         directories = {published.resolve()}
         fields = common | inputs
+        platform = producer_platforms[len(rows) % len(producer_platforms)] if producer_platforms else "aarch64-cuda"
+        placement = WIRE_PLACEMENT[platform]
+        if producer_platforms:
+            fields.update(producer_platform=platform, image=producers[platform])
+        row_image = fields["image"]
         wires = set()
         shards = fields.pop("shards") if bundled and "shards" in inputs else None
         results = bundle_root if shards is not None else root
@@ -424,7 +448,7 @@ def jobs(spec, base, output, published):
             config = Path(plan["model"]) / "config.json"
             mount(config.resolve(strict=True), config)
         mount("/etc/hostname", SPARK_HOST_FILE)
-        rust = fleet_root(SPARK_PLACEMENT["placement"])
+        rust = fleet_root(platform.split("-")[0])
         mount(rust, rust)  # The Rust engines are mandatory (cac2c364e).
         for tier in tiers or ():
             mount(tier["path"], tier["path"], readonly=False)
@@ -470,11 +494,13 @@ def jobs(spec, base, output, published):
             mounts[checked["target"]] = checked
         launch = dict(
             pact_stage=stage,
-            container=dict(image=image, mounts=list(mounts.values())),
+            container=dict(image=row_image, mounts=list(mounts.values())),
             checkout_mount=checkout,
-            env=pact_container_environment(stage, image, tiers and codec.text(tiers), cached_producer=cached_producer,
+            env=pact_container_environment(stage, row_image, tiers and codec.text(tiers), cached_producer=cached_producer,
                                            built_extensions=built_mount is not None),
         )
+        if producer_platforms:
+            launch["producer_platform"] = platform
         if cached_mount:
             launch["tessera_cached_producer"] = cached_producer
         if built_mount:
@@ -492,7 +518,9 @@ def jobs(spec, base, output, published):
                     f"{stage} mounts exceed the Linux argument limit ({len(launch_arg) + 1} bytes). "
                     "Use fewer layers per shard or move the wires to a safe shared directory.")
         job = write(output, f"{name}.json", codec.encoded(payload))
-        row = job_row(name, job, results, image=image, tensor_parallel=ranks)
+        row = job_row(name, job, results, placement=placement, image=row_image, tensor_parallel=ranks)
+        if producer_platforms:
+            row["gpus"] = 1
         if stage == "stage2":  # This row uses SPARK_PLACEMENT. Each GB10 L3 serves five performance cores.
             row["cores"] = 5
         row["argv"] = ["python3", "-m", "tools.tessera_campaign_container", "--spec", launch_arg, "--", *row["argv"]]
@@ -514,8 +542,6 @@ def jobs(spec, base, output, published):
         if stage == "stage1" and sparse == {} and wire_formats:
             write(output, "jobs.json", codec.encoded([]))
             return
-        if "refinement_domain" in spec:
-            common["refinement_domain"] = spec["refinement_domain"]
         blocks = refinement_blocks(plan, topology, common, base)
         if sparse is not None:
             require(isinstance(sparse, dict) and sparse and sparse.keys() <= {u for b in blocks for u in b["members"]},
@@ -571,6 +597,32 @@ def jobs(spec, base, output, published):
     write(output, "jobs.json", codec.encoded(rows))
 
 
+def _join_wire_record(catalog, fmt, unit, record, *, repair):
+    from .pact_wire_catalog import physical_wire_copies
+
+    group = catalog.setdefault(fmt, {})
+    if unit in group:
+        old, new = wire_roles(group[unit]), wire_roles(record)
+        fields = ("blob_sha256", "source_wire_sha256", "blob_bytes", "identity", "rank_blob_bytes")
+        require(len(old) == len(new), "conflicting Stage 1 wire")
+        upgrade = False
+        for prior, replacement in zip(old, new, strict=True):
+            require(all(prior.get(k) == replacement.get(k) for k in fields), "conflicting Stage 1 wire")
+            key = replacement.get("weight_wire_key")
+            if key != prior.get("weight_wire_key"):
+                require(repair and prior.get("weight_wire_key") is None and is_sha256hex(key)
+                        and isinstance(prior.get("identity"), dict) and prior["identity"], "conflicting Stage 1 wire")
+                upgrade = True
+        if upgrade:
+            # The prior catalog verifies all physical copies. Keep each alias's own scale and file.
+            for copies, replacement in zip(physical_wire_copies(catalog, fmt, unit), new, strict=True):
+                if (key := replacement.get("weight_wire_key")) is not None:
+                    for copy in copies:
+                        copy["weight_wire_key"] = key
+    group[unit] = record
+    physical_wire_copies(catalog, fmt, unit)
+
+
 def join_stage1(spec, base, output):
     topology = read_pin(base, spec["topology"])
     plan = read_pin(base, spec["plan_inputs"])
@@ -582,7 +634,6 @@ def join_stage1(spec, base, output):
     from .pact_campaign_plan import requested_formats
     from .pact_continuous_surface import observation_lower, require_b2_measurement, measurement_protocol
     from .pact_campaign_io import role_digest
-    from .pact_wire_catalog import physical_wire_copies
 
     sparse = spec.get("unit_formats")
     wire_refs = spec.get("wire_shards", [])
@@ -707,6 +758,7 @@ def join_stage1(spec, base, output):
                 require(all(pin_identity(inputs.get(k)) == pin_identity(draw_inputs.get(k))
                             for k in keys if k not in ("image", "k_probes", "seed_base")),
                         "replacement wire uses different calibration or source")
+                require_wire_producer_receipt(plan, shard)
                 table = shard["catalog"]
                 shard = inputs
             else:
@@ -735,15 +787,9 @@ def join_stage1(spec, base, output):
                             checks.append(check)
                             verified.add(check)
                         role["rel_path"] = str(path)
-                    old = catalog.setdefault(fmt, {}).get(n)
                     if repair:
-                        require(old is not None and (n in fixed or (n, fmt) in owners), "wire repair lacks prior observation")
-                    if old is not None:
-                        fields = ("blob_sha256", "source_wire_sha256", "blob_bytes", "identity", "weight_wire_key", "rank_blob_bytes")
-                        require([[r.get(k) for k in fields] for r in wire_roles(old)]
-                                == [[r.get(k) for k in fields] for r in wire_roles(record)], "conflicting Stage 1 wire")
-                    catalog[fmt][n] = record
-                    physical_wire_copies(catalog, fmt, n)
+                        require(n in catalog.get(fmt, {}) and (n in fixed or (n, fmt) in owners), "wire repair lacks prior observation")
+                    _join_wire_record(catalog, fmt, n, record, repair=repair)
                 verifier.verify(checks, error_message="corrupt Stage 1 wire")
             if not repair and shard["block"] not in plan["fixed_members"]:
                 cost = read_pin(root, shard["sensitivity"])

@@ -621,13 +621,30 @@ def _require_admission(admission: dict) -> None:
         raise RuntimeError("container admission is missing or malformed")
 
 
-def gpu_attachment(admission: dict, environ) -> tuple:
+def _rocm_visibility(environ):
+    masks = {key: environ[key] for key in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES") if key in environ}
+    indices = set(masks.values())
+    if "CUDA_VISIBLE_DEVICES" in environ:
+        indices.add(environ["CUDA_VISIBLE_DEVICES"])
+    if len(indices) != 1 or not re.fullmatch("[0-9]+", index := indices.pop()):
+        raise RuntimeError("ROCm requires one consistent native GPU visibility index")
+    return masks or {"HIP_VISIBLE_DEVICES": index}
+
+
+def gpu_attachment(admission: dict, environ, producer_platform=None) -> tuple:
     """Whether to attach a GPU, decided by the native admission.
 
-    A CPU admission withholds every device. A GPU admission attaches only the
-    one device Flux assigned in ``CUDA_VISIBLE_DEVICES``; any other value refuses.
+    A CPU admission withholds every device. The native visibility mask selects one GPU.
     """
     _require_admission(admission)
+    if producer_platform is not None:
+        if admission["gpus"] != 1 or os.uname().machine != producer_platform.split("-")[0]:
+            raise RuntimeError("worker architecture or native GPU grant differs from the producer platform")
+        if producer_platform == "x86_64-rocm":
+            if not Path("/dev/kfd").is_char_device() or not Path("/dev/dri").is_dir():
+                raise RuntimeError("ROCm producer requires /dev/kfd and /dev/dri")
+            _rocm_visibility(environ)
+            return True, "/dev/kfd"
     if admission["gpus"] == 0:
         return False, "native admission reserved no GPU"
     index = environ.get("CUDA_VISIBLE_DEVICES", "")
@@ -773,7 +790,7 @@ def podman_command(spec: dict, command: list[str], *, cwd: str, image_id: str,
                    pact_built_bank_dir=None) -> list[str]:
     validate_container(spec, bounded=bounded)
     environ = environ if environ is not None else {}
-    attached, device = gpu_attachment(admission, environ)
+    attached, device = gpu_attachment(admission, environ, spec.get("producer_platform"))
     budget_gb = container_memory_budget_gb(spec)
     if budget_gb is not None and budget_gb > admission["memory_gib"]:
         raise RuntimeError(
@@ -783,7 +800,11 @@ def podman_command(spec: dict, command: list[str], *, cwd: str, image_id: str,
             "--cgroups=disabled", "--network=none", "--env-host=false",
             "--cpuset-cpus", ",".join(map(str, admission["affinity"])),
             "--entrypoint", "", "--workdir", "/workspace"]
-    if attached:
+    device_env = {}
+    if device == "/dev/kfd":
+        argv += ["--device=/dev/kfd", "--device=/dev/dri", "--group-add", str(Path(device).stat().st_gid)]
+        device_env = {"TMPDIR": "/tmp", **_rocm_visibility(environ)}
+    elif attached:
         argv += ["--device", device]
     if os.uname().machine == "aarch64":
         argv += ["--userns=keep-id", "--user=1000:1000"]
@@ -843,7 +864,9 @@ def podman_command(spec: dict, command: list[str], *, cwd: str, image_id: str,
     cache_defaults, _pinned = container_cache_environment(spec, scratch)
     publication = {key: environ[key] for key in ("FLUX_JOB_ID", "OUT") if key in environ}
     forwarded = {SAFE_PATH_ENV: "1", **cache_defaults, **pact_cache_env, **spec.get("env", {}),
-                 **bounded_defaults, **staged_env, **scratch, **publication}
+                 **bounded_defaults, **staged_env, **scratch, **publication, **device_env}
+    if stage == "wire-shard":
+        forwarded[_spec_contract["PRODUCER_IMAGE_ENV"]] = spec["container"]["image"]
     for key, value in sorted(forwarded.items()):
         argv += ["--env", f"{key}={value}"]
     if content_sha256 is not None:
@@ -963,6 +986,10 @@ def run_owned_container(spec: dict, command: list[str], *, cwd: str, image_id: s
                 or host["CpusetCpus"] != ",".join(map(str, admission["affinity"]))
                 or record["inspection"]["Devices"]):
             raise RuntimeError("actual container id, image, cpuset or devices differ from admission")
+        if spec.get("producer_platform") == "x86_64-rocm":
+            record["inspection"]["GroupAdd"] = host.get("GroupAdd")
+            if record["inspection"]["GroupAdd"] != [argv[argv.index("--group-add") + 1]]:
+                raise RuntimeError("actual container group differs from the ROCm producer grant")
         _save_record(path, record)
         attached = subprocess.Popen([PODMAN, "start", "--attach", cid])
         record["returncode"] = attached.wait()
@@ -1039,7 +1066,7 @@ def checkout_commit(cwd: str) -> str | None:
     return commit
 
 
-def inspect_or_load(container):
+def inspect_or_load(container, *, producer_platform=None):
     requested = container["image"]
     found = subprocess.run([PODMAN, "image", "inspect", requested], capture_output=True, text=True)
     if found.returncode:
@@ -1054,6 +1081,8 @@ def inspect_or_load(container):
     rows = json.loads(found.stdout)
     if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
         raise RuntimeError("the container engine returned no unique image inspection")
+    if producer_platform is not None:
+        _runtime_identity["require_producer_image"](rows[0], requested, producer_platform)
     image_id = rows[0].get("Id")
     if isinstance(image_id, str):
         rows[0]["Id"] = "sha256:" + image_id.removeprefix("sha256:")
@@ -1126,7 +1155,10 @@ def main(argv=None) -> int:
     if spec.get("pact_stage") == "stage2":
         print(json.dumps({"stage2_l3": stage2_l3(admission["affinity"]), "affinity": admission["affinity"]}), flush=True)
     requested = spec["container"]["image"]
-    inspected = inspect_or_load(spec["container"])
+    if spec.get("pact_stage") == "wire-shard":
+        inspected = inspect_or_load(spec["container"], producer_platform=spec.get("producer_platform", "aarch64-cuda"))
+    else:
+        inspected = inspect_or_load(spec["container"])
     if not isinstance(inspected, list) or len(inspected) != 1 or not isinstance(inspected[0], dict):
         raise RuntimeError("the container engine returned no unique image inspection")
     image_id = inspected[0].get("Id")
@@ -1137,7 +1169,7 @@ def main(argv=None) -> int:
     if declared is not None and declared != content_digest:
         raise RuntimeError(f"container image content differs for {requested!r}: "
                            f"expected {declared}, observed {content_digest}")
-    with_gpu, gpu_reason = gpu_attachment(admission, os.environ)
+    with_gpu, gpu_reason = gpu_attachment(admission, os.environ, spec.get("producer_platform"))
     imports = verify_pinned_import(spec, cwd=str(Path.cwd()))
     commit = namespace_commit if namespace_commit is not None else checkout_commit(str(Path.cwd()))
     print(json.dumps({"schema": "prismaquant.tessera_campaign_container.v1",

@@ -48,6 +48,16 @@ class RuntimeIdentityError(ValueError):
     """The producer runtime cannot be identified exactly."""
 
 
+def require_producer_image(image, reference, platform):
+    """Verify the repository digest and Linux image architecture from Podman inspect."""
+    architecture = {"aarch64-cuda": "arm64", "x86_64-rocm": "amd64"}.get(platform)
+    digests = image.get("RepoDigests")
+    if (not architecture or image.get("Architecture") != architecture or image.get("Os") != "linux"
+            or not isinstance(reference, str) or not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", reference)
+            or not isinstance(digests, list) or reference not in digests):
+        raise RuntimeIdentityError(f"inspected producer image differs from {platform} pin {reference!r}")
+
+
 def image_content_sha256(image: Mapping[str, Any]) -> str:
     """Bind executable image content independently of the local Docker store.
 

@@ -46,7 +46,7 @@ class FluxResources:
             value = getattr(self, name)
             if type(value) is not int or value < low:
                 raise ValueError(f'{name} must be an integer >= {low}')
-        if self.placement not in {'portable', *_PROPERTIES, *(f'host:{h}' for h in _HOSTS)}:
+        if self.placement not in {'portable', *_PROPERTIES, 'host:celestia', *(f'host:{h}' for h in _HOSTS)}:
             raise ValueError('unsupported placement; host placement requires caller data/runtime justification')
 
 
@@ -291,7 +291,8 @@ def _shape(resources):
             + (f';gpu={resources.gpus}]' if resources.gpus else ']'))
 
 
-_PAYLOAD = r'''
+def _payload(roots):
+    return r'''
 import json, os, pathlib, shutil, signal, socket, subprocess, sys
 out = pathlib.Path(os.environ['OUT'])
 expected_commit, memory_gib, command = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
@@ -300,8 +301,7 @@ def git(*args):
 if git('rev-parse', 'HEAD') != expected_commit or git('status', '--porcelain', '--untracked-files=all', '--ignored') or git('branch', '--show-current'):
     raise RuntimeError('source checkout changed after submission')
 host = socket.gethostname().split('.')[0]
-roots = {'dl380g10': ('/home/rob/tl-gates/flux-validation', 'xfs'),
-         'sparky': ('/tmp/flux-vanilla', 'ext4'), 'sparklina': ('/tmp/flux-vanilla', 'ext4')}
+''' + roots + r'''
 fallback_root, expected_fs = roots[host]
 provided_root = os.environ.get('FLUX_SCRATCH')
 root = fallback_root if provided_root is None else provided_root
@@ -376,6 +376,11 @@ sys.exit(128 - code if code < 0 else code)
 '''
 
 
+# Saved launches authenticate the exact Python payload, including this host table.
+_PAYLOAD = _payload("""roots = {'dl380g10': ('/home/rob/tl-gates/flux-validation', 'xfs'),
+         'sparky': ('/tmp/flux-vanilla', 'ext4'), 'sparklina': ('/tmp/flux-vanilla', 'ext4')}""")
+
+
 def _native_arguments(argv, source, resources, record_dir, dependencies, environment, staged_input,
                       *, profile=_PROFILE):
     if profile == _PROFILE:
@@ -395,7 +400,12 @@ def _native_arguments(argv, source, resources, record_dir, dependencies, environ
     if resources.placement != 'portable':
         args.append(f'--requires={resources.placement}')
     args.extend(f'--dependency=afterok:{value}' for value in dependencies)
-    args.extend(['/usr/bin/python3', '-s', '-c', _PAYLOAD, source['commit'], str(resources.memory_gib), *command])
+    payload = _PAYLOAD
+    if resources.placement == 'host:celestia':
+        payload = _payload("roots = {'celestia': ('/tmp', 'tmpfs')}")
+        if resources.gpus:
+            command = ['/usr/bin/flock', '--no-fork', '/tmp/celestia_gpu.lock', *command]
+    args.extend(['/usr/bin/python3', '-s', '-c', payload, source['commit'], str(resources.memory_gib), *command])
     return args
 
 

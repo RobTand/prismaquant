@@ -88,20 +88,35 @@ def requested_formats(block, members, unit_formats=None):
     return selected
 
 
-def refinement_blocks(plan, topology, spec, base):
-    blocks = producer_blocks(plan, topology)
+def refinement_domain(spec, base, topology, *, plan=None, serving_image=None):
     if "refinement_domain" not in spec:
-        return blocks
+        return {}
     from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
     doc = read_pin(base, spec["refinement_domain"])
+    if plan is None:
+        plan = read_pin(base, spec["plan_inputs"])
     require(doc["schema"] == "prismaquant.pact_continuous_proposals.v1"
             and doc["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
-            and doc["topology_sha256"] == plan["topology_sha256"]
+            and doc["topology_sha256"] == plan["topology_sha256"] == spec["topology"]["sha256"]
             and doc["contract_sha256"] == load_tessera_serving_runtime_pin().contract_sha256
-            and doc["scope_sha256"] and doc["serving_image"], "different Stage 3 refinement domain")
+            and doc["scope_sha256"] and doc["serving_image"] and serving_image in (None, doc["serving_image"]),
+            "different Stage 3 refinement domain")
     expected = {u for b in topology["blocks"] for u in b["members"]}
     domain = doc["qualified_formats"]
     require(domain.keys() == expected, "wrong qualified format roster")
+    return domain
+
+
+def assignment_menus(block, domain):
+    seed = {fmt for _, fmt in block["candidate_formats"]}
+    return {u: seed.union(domain[u]) if domain else seed for u in block["members"]}
+
+
+def refinement_blocks(plan, topology, spec, base):
+    blocks = producer_blocks(plan, topology)
+    domain = refinement_domain(spec, base, topology, plan=plan)
+    if not domain:
+        return blocks
     return [b | {"qualified_formats": {u: domain[u] for u in b["members"]}}
             if b["module"] not in plan["fixed_members"] else b for b in blocks]
 
@@ -778,6 +793,7 @@ def export_plan(spec, base, output):
                     for tensor, fmt in fixed.items()})
     expected = {unit for block in topology["blocks"] for unit in block["members"]}
     require(assignment.keys() == expected, "export assignment differs from planned members")
+    domain = refinement_domain(spec, base, topology, plan=inputs, serving_image=spec.get("image"))
     for index, block in enumerate(topology["blocks"]):
         members = block["members"]
         module = block["module"]
@@ -794,10 +810,15 @@ def export_plan(spec, base, output):
                                 f"{module}: invalid QKVZ slices")
         choices = {unit: assignment[unit] for unit in members}
         formats = set(choices.values())
-        require(formats <= {fmt for _, fmt in block["candidate_formats"]} and all(tier_admits(edition, fmt) for fmt in formats),
+        menus = assignment_menus(block, domain)
+        require(all(f in menus[u] for u, f in choices.items()) and all(tier_admits(edition, fmt) for fmt in formats),
                 f"export assignment outside menu for {block['module']}")
         stack = inputs["stacks"].get(block["module"])
-        selected = {unit: _checked_export_entry(inputs["format_entries"][fmt], fmt, unit) for unit, fmt in choices.items()}
+        seed = {fmt for _, fmt in block["candidate_formats"]}
+        entries_by_format = inputs["format_entries"]
+        checked = {f: _checked_export_entry(entries_by_format[f] if f in seed or f in entries_by_format else format_entry(f),
+                                            f, module) for f in formats}
+        selected = {unit: checked[fmt] for unit, fmt in choices.items()}
         if len(formats) > 1:
             selected = {unit: dict(entry, activation_contract=format_lane(choices[unit])[1])
                         for unit, entry in selected.items()}

@@ -26057,6 +26057,7 @@ Optional route, Hessian, output Fisher, and weight-energy features carry their c
 One batch credits at most one gain per block and release. `missing_wires` counts physical weights.
 `missing_evals` counts unit and activation-format pairs. Wire jobs use `wire_formats`. Stage 1 jobs use `unit_formats`.
 Pin the Stage 3 continuous proposal as `refinement_domain` to score a qualified rate outside the seed menu.
+Pass the same pin to Stage 2 placement and export for a mixed census assignment. Each unit must admit its assigned rate.
 Use `layers_per_shard` to bundle requests. Set `prior_catalog` to a pinned joined catalog to reuse verified encodes.
 A sparse join requires the exact requested `unit_formats`. To extend a join, pass its catalog and sensitivity
 index pins in `previous` and use a new output directory. The catalog binds the sorted sensitivity
@@ -26065,6 +26066,7 @@ Every variable-unit evaluation in a prior join needs a B2 row with the same orde
 Stage 1 requires the exact evaluation key even when a requested alias shares a physical wire.
 For wire-only repair, submit the replacement manifest in `wire_shards` on an incremental join.
 The join verifies the wire and retains the exact measurement. A full join requires an exact price for every seed cell.
+For a legacy wire without a key, the join checks the ordered role identities, byte counts and both digests before it adopts the keyed replacement.
 A refinement join can retain finite-schedule prefixes. Both joins bind each sensitivity document to the source,
 routing, fit windows and joint probe protocol. Legacy indexes require their original shard caches.
 An optional `proposal` in the join spec uses the pinned topology. Resident charges stay pending until Stage 3.
@@ -26162,7 +26164,7 @@ Stage 2 checks the runtime identity and admits the measured image for the archit
 Current pricing, Gold and Stage 5 repeat the plan image check. All declared architecture names must resolve to the same construction census entry.
 The construction census fallback requires one declared kernel build across the matched cells.
 
-**Serving-image upgrade (PQ #6184).** A campaign can change its serving image after Stage 1 and keep its artifacts.
+**Serving-image upgrade (PQ #6184).** A plan without `environment.producers` can change its serving image after Stage 1 and keep its artifacts.
 `export-arm`, Stage 2, `join-stage2`, pricing, Stage 4 and selection accept a serving image that is not the plan image
 only when `require_plan_serving_image` audits it against the pinned contract:
 
@@ -26837,6 +26839,37 @@ render in a wave and scores W+A+WA separately for each activation operator. Pric
 the ordered slice digests for fixed and variable frames. Stage 4 checks the physical frame. The exporter
 requires Tessera's per-slice cached-unit API for this path.
 By default, the `jobs` command emits one `wire-shard` job per block or contiguous expert shard in the qualified serving image.
+To use multiple producer images, set `environment.producers` in the campaign plan.
+Map each worker platform to a full `repository@sha256:<64 lowercase hex digits>` reference.
+One entry selects one platform. With both entries, the planner assigns consecutive jobs to alternating platforms in sorted key order.
+A dense bundle counts as one job. Each job retains the complete environment and the plan's qualified `serving.image`.
+
+| Producer key | Flux placement | Device inside the producer |
+| --- | --- | --- |
+| `aarch64-cuda` | `aarch64`, Spark hosts | Assigned NVIDIA CDI index, `sm_121` |
+| `x86_64-rocm` | `host:celestia` | `/dev/kfd`, `/dev/dri`, numeric KFD group, `gfx1201` |
+
+Enrollment of `host:celestia` in the live Flux resource graph is staged separately for post-`v88` activation; until enrolled, `host:celestia` placement fails closed at Flux preflight.
+The launcher checks the local image's repository digest and OCI architecture. It runs the image by ID with the admitted CPU set.
+Flux takes `/tmp/celestia_gpu.lock` for the celestia GPU job. The ROCm worker uses the native GPU visibility mask. The producer checks the visible GPU and the imported Tessera source.
+Each new container writes the producer image, platform, measured GPU ISA, pinned Tessera producer commit and runtime contract digest in `wire-shard.json`.
+Stage 1 checks this receipt against the plan when it opens each wire. Historical single-image shards can omit the producer receipt.
+The receipt binds the origin of the wire bytes. Bit parity between GPU architectures requires a separate measurement.
+
+**Celestia image dependencies.** The base image for `tools/flux/celestia/Containerfile` is the amd64 `vllm-rocm:0.30.0.dev0-rocm714-gfx1201` image by digest.
+It has Python 3.12, ROCm PyTorch, NumPy, safetensors, Triton and Ninja.
+The wire-specific Python dependency to add is `tessera-quant` from the pinned producer commit.
+The campaign mounts PrismaQuant under `/workspace` and the verified Tessera source under `/tessera-producer`.
+Tessera reads its version from installed distribution metadata when only its source directory is mounted.
+A BuildBuddy CPU trace (`torch+cpu`) of dense and routed encodes and the TP rank-size subprocess recorded direct imports from PrismaQuant, Tessera, Torch, NumPy and safetensors; SciPy serves the continuous solver and Stage 2 affine fit. [Wire import trace](https://app.buildbuddy.io/invocation/bf69bf1e-170b-4c03-ac5a-30eb3bababc6)
+Separately, a device-free import check inside the pinned ROCm base image verified module loading of the wire helpers, encoder and TP reader (importing `amdsmi`, `dill`, `setuptools`, `tqdm` and `typing_extensions` from the base image).
+The trace covers module loading. Kernel compilation can load more of Torch's dependencies.
+The producer mounts the published Rust engines for its own CPU architecture.
+
+Build a wheel from the tracked Tessera producer commit. Put that wheel in an otherwise empty directory.
+Build the image with that directory as context and the verified wheel digest as `TESSERA_WHEEL_SHA256`.
+Pin the resulting registry repository digest in the campaign plan. The base digest identifies the unmodified vLLM image.
+
 A positive `layers_per_shard` groups dense blocks by layer range under `work_dir/wire-bundles`.
 The untied output head follows the decoder layers. Each MoE shard keeps its own job.
 A bundle verifies its checkpoint and fit capture once. Stage 1 reads each original shard receipt through the bundle pin.
