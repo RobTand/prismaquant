@@ -2,7 +2,11 @@
 import copy
 import json
 from pathlib import Path
+import socket
+import sys
+import threading
 from types import SimpleNamespace
+import urllib.error
 
 import pytest
 import torch
@@ -109,6 +113,351 @@ def test_trace_packs_full_rows_with_pact_identity(tmp_path):
     other = generate_trace(model, FakeSampler(), "calibration",
                            TraceConfig(64, 640, Sampling(0.7, 0.95, 32, 6)), backend="fake")
     assert other.manifest["packed_ids_sha256"] != m["packed_ids_sha256"]
+
+
+@pytest.mark.parametrize("backend,server", [("completions", CompletionsSampler), ("chat", ChatSampler)])
+@pytest.mark.parametrize("kept,sequences,dropped", [(24, 8, 0), (16, 6, 2)])
+def test_concurrent_http_publishes_the_serial_bytes(tmp_path, backend, server, kept, sequences, dropped):
+    owner = threading.current_thread()
+    rendered, decoded = [], []
+
+    class Tokenizer(FakeModel):
+        def render(self, messages, tools, template_kwargs):
+            assert threading.current_thread() is owner
+            assert len(rendered) // width * width == len(decoded)
+            rendered.append(messages)
+            return [7]
+
+        def decode(self, ids):
+            assert threading.current_thread() is owner
+            decoded.append(ids[1])
+            return super().decode(ids)
+
+    model = Tokenizer(_model_dir(tmp_path))
+    sampling = Sampling(seed=50)
+    outputs = []
+    for width in (1, 4):
+        barrier = threading.Barrier(width, timeout=15)
+        finished = [threading.Event() for _ in range(8)]
+        responses, threads = [], []
+        rendered.clear()
+        decoded.clear()
+
+        def post(path, payload):
+            seed = payload["seed"]
+            index = seed - sampling.seed
+            assert 0 <= index < 8
+            if width == 1:
+                assert threading.current_thread() is owner
+            else:
+                assert threading.current_thread() is not owner
+                barrier.wait()
+                if index % width < width - 1:
+                    assert finished[index + 1].wait(15)
+            responses.append(index)
+            threads.append(threading.current_thread())
+            finished[index].set()
+            return dict(model="m", prompt_token_ids=[7], choices=[{"token_ids": [seed, 9]}],
+                        usage={"completion_tokens": 2})
+
+        sampler = server(post, "m", IMAGE)
+        trace = generate_trace(model, sampler, "calibration", TraceConfig(4, kept, sampling, concurrency=width),
+                               backend=backend)
+        assert responses == (list(range(sequences)) if width == 1 else [3, 2, 1, 0, 7, 6, 5, 4])
+        if width > 1:
+            assert all(not thread.is_alive() for thread in threads)
+        assert decoded == list(range(50, 50 + sequences))
+        assert trace.ids.flatten().tolist() == [t for seed in decoded for t in (7, seed, 9)][:kept]
+        assert trace.manifest["sequences"] == sequences and trace.manifest["dropped_tokens"] == dropped
+        assert sampler.seen_models == {"m"}
+        root = tmp_path / str(width)
+        traces.write_trace(trace, root)
+        outputs.append({p.name: p.read_bytes() for p in root.iterdir()})
+    assert outputs[0] == outputs[1]
+
+
+@pytest.mark.parametrize("kept,failed_index", [(1, None), (512, 1)])
+def test_concurrent_errors_follow_the_consumed_prefix(tmp_path, kept, failed_index):
+    model = FakeModel(_model_dir(tmp_path))
+    later = threading.Event()
+    errors = [RuntimeError(f"request {i}") for i in range(3)]
+
+    def post(path, payload):
+        i = payload["seed"]
+        if i == 2:
+            later.set()
+            raise errors[2]
+        assert later.wait(15)
+        if i == 1:
+            raise errors[1]
+        return dict(model="m", choices=[{"token_ids": [11]}], usage={"completion_tokens": 1})
+
+    sampler = CompletionsSampler(post, "m", IMAGE)
+    config = TraceConfig(1, kept, concurrency=3)
+    if failed_index is None:
+        trace = generate_trace(model, sampler, "calibration", config, backend="completions")
+        assert trace.manifest["sequences"] == 1 and trace.ids.tolist() == [[1]]
+    else:
+        with pytest.raises(RuntimeError) as raised:
+            generate_trace(model, sampler, "calibration", config, backend="completions")
+        assert raised.value is errors[failed_index]
+
+
+def test_failed_first_request_does_not_record_a_later_model(tmp_path):
+    second = threading.Event()
+
+    def post(path, payload):
+        if payload["seed"] == 0:
+            assert second.wait(15)
+            raise OSError("first request failed")
+        second.set()
+        return dict(model="m", choices=[{"token_ids": [11]}], usage={"completion_tokens": 1})
+
+    sampler = CompletionsSampler(post, "m", IMAGE)
+    with pytest.raises(OSError, match="first request failed"):
+        generate_trace(FakeModel(_model_dir(tmp_path)), sampler, "calibration",
+                       TraceConfig(1, 1, concurrency=2), backend="completions")
+    assert sampler.seen_models == set()
+
+
+@pytest.mark.parametrize("kept", [1, 512])
+def test_render_failure_obeys_the_same_stop_index(tmp_path, kept):
+    error = ValueError("cannot render second prompt")
+    calls = []
+
+    class Tokenizer(FakeModel):
+        def render(self, messages, tools, template_kwargs):
+            calls.append(messages)
+            if len(calls) == 2:
+                raise error
+            return [7]
+
+    def post(path, payload):
+        return dict(model="m", choices=[{"token_ids": [11]}], usage={"completion_tokens": 1})
+
+    model = Tokenizer(_model_dir(tmp_path))
+    sampler = CompletionsSampler(post, "m", IMAGE)
+    config = TraceConfig(1, kept, concurrency=4)
+    if kept == 1:
+        trace = generate_trace(model, sampler, "calibration", config, backend="completions")
+        assert trace.ids.tolist() == [[7]]
+    else:
+        with pytest.raises(ValueError) as raised:
+            generate_trace(model, sampler, "calibration", config, backend="completions")
+        assert raised.value is error
+
+
+@pytest.mark.parametrize("width", [0, -1, True, False, 1.0, "2", None, sys.maxsize + 1])
+def test_trace_refuses_invalid_concurrency(width):
+    with pytest.raises(ValueError, match="concurrency"):
+        TraceConfig(concurrency=width)
+
+
+def test_concurrency_refuses_unsupported_samplers_before_submission(tmp_path):
+    called = []
+
+    class CustomSampler(FakeSampler):
+        def complete(self, request, sampling, seed):
+            called.append(seed)
+            return super().complete(request, sampling, seed)
+
+    model = FakeModel(_model_dir(tmp_path))
+    with pytest.raises(ValueError, match="CompletionsSampler or ChatSampler"):
+        generate_trace(model, CustomSampler(), "calibration", TraceConfig(1, 1, concurrency=2), backend="completions")
+    assert called == []
+
+
+@pytest.mark.parametrize("mode", ["early_stop", "earliest_error"])
+def test_discarded_in_flight_request_is_cancelled_before_join(tmp_path, mode):
+    started = threading.Event()
+    aborted = threading.Event()
+    boom = LookupError("first request failed")
+
+    class CancellablePost:
+        def __call__(self, path, payload):
+            raise AssertionError("concurrent server sampler must use post_cancellable")
+
+        def post_cancellable(self, path, payload, cancel):
+            if payload["seed"] == 0:
+                assert started.wait(15)
+                if mode == "earliest_error":
+                    raise boom
+                return dict(model="m", choices=[{"token_ids": [11]}], usage={"completion_tokens": 1})
+            cancel.register(aborted.set)
+            started.set()
+            assert aborted.wait(15)
+            raise RuntimeError("cancelled worker exited")
+
+    sampler = CompletionsSampler(CancellablePost(), "m", IMAGE)
+    model = FakeModel(_model_dir(tmp_path))
+    config = TraceConfig(1, 1, concurrency=2)
+    if mode == "early_stop":
+        trace = generate_trace(model, sampler, "calibration", config, backend="completions")
+        assert trace.manifest["sequences"] == 1
+        assert sampler.seen_models == {"m"}
+    else:
+        with pytest.raises(LookupError) as raised:
+            generate_trace(model, sampler, "calibration", config, backend="completions")
+        assert raised.value is boom
+        assert sampler.seen_models == set()
+    assert aborted.is_set()
+
+
+@pytest.mark.parametrize("mode,stall_after_headers", [
+    ("early_stop", False),
+    ("early_stop", True),
+    ("http_error", True),
+])
+def test_http_post_aborts_stalled_discarded_socket_request(tmp_path, mode, stall_after_headers):
+    stalled_ready = threading.Event()
+    stalled_closed = threading.Event()
+    stalled_timed_out = threading.Event()
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", 0))
+    port = server.getsockname()[1]
+    server.listen(4)
+    server.settimeout(15)
+    stop_server = threading.Event()
+    handlers = []
+
+    def _read_request(conn):
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        head, _, rest = buf.partition(b"\r\n\r\n")
+        length = 0
+        for line in head.decode("latin1").splitlines()[1:]:
+            if line.lower().startswith("content-length:"):
+                length = int(line.split(":", 1)[1].strip())
+        while len(rest) < length:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            rest += chunk
+        return json.loads(rest[:length])
+
+    def _handle(conn):
+        conn.settimeout(15)
+        try:
+            payload = _read_request(conn)
+            if payload["seed"] == 0:
+                assert stalled_ready.wait(15)
+                if mode == "http_error":
+                    body = b'{"error": "boom"}'
+                    conn.sendall(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: "
+                                 + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+                else:
+                    body = json.dumps(dict(model="m", choices=[{"token_ids": [11]}],
+                                           usage={"completion_tokens": 1})).encode()
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                                 + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+                return
+            if stall_after_headers:
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                             b"Content-Length: 4096\r\nConnection: close\r\n\r\n{\"partial\":")
+            stalled_ready.set()
+            while not stop_server.is_set():
+                try:
+                    data = conn.recv(1)
+                except TimeoutError:
+                    stalled_timed_out.set()
+                    return
+                except OSError:
+                    stalled_closed.set()
+                    return
+                if not data:
+                    stalled_closed.set()
+                    return
+        finally:
+            conn.close()
+
+    def _accept_loop():
+        for _ in range(2):
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                break
+            t = threading.Thread(target=_handle, args=(conn,), daemon=True)
+            t.start()
+            handlers.append(t)
+
+    acceptor = threading.Thread(target=_accept_loop, daemon=True)
+    acceptor.start()
+    try:
+        sampler = CompletionsSampler(traces._http_post(f"http://127.0.0.1:{port}"), "m", IMAGE)
+        model = FakeModel(_model_dir(tmp_path))
+        config = TraceConfig(1, 1, concurrency=2)
+        if mode == "early_stop":
+            trace = generate_trace(model, sampler, "calibration", config, backend="completions")
+            assert trace.manifest["sequences"] == 1
+        else:
+            with pytest.raises(urllib.error.HTTPError) as raised:
+                generate_trace(model, sampler, "calibration", config, backend="completions")
+            assert raised.value.code == 500
+        assert stalled_closed.wait(15)
+        assert not stalled_timed_out.is_set()
+    finally:
+        stop_server.set()
+        server.close()
+        acceptor.join(timeout=5)
+        for t in handlers:
+            t.join(timeout=5)
+
+
+def test_generate_pair_concurrent_matches_serial_every_published_file(tmp_path):
+    published = ("calibration/ids.safetensors", "calibration/calibration.json", "calibration/manifest.json",
+                 "held_out_eval/ids.safetensors", "held_out_eval/calibration.json", "held_out_eval/manifest.json",
+                 "source_token_spans.json", "pins.json")
+    model = FakeModel(_model_dir(tmp_path))
+    outputs = []
+    for width in (1, 4):
+        def post(path, payload):
+            seed = payload["seed"]
+            return dict(model="m", choices=[{"token_ids": [seed + 10, seed + 20]}],
+                        usage={"completion_tokens": 2})
+
+        sampler = CompletionsSampler(post, "m", IMAGE)
+        out = tmp_path / f"pair_{width}"
+        generate_pair(model, sampler, TraceConfig(16, 32, Sampling(0.7, 0.95, 16, 7), concurrency=width),
+                      out, backend="completions", eval_target_tokens=32)
+        outputs.append({rel: (out / rel).read_bytes() for rel in published})
+    assert outputs[0] == outputs[1]
+
+
+def test_hf_refuses_concurrency_before_loading_or_sampling(tmp_path):
+    with pytest.raises(ValueError, match="hf"):
+        generate_trace(None, None, "calibration", TraceConfig(concurrency=2), backend="hf")
+    with pytest.raises(ValueError, match="hf"):
+        traces.main(["generate", "--model", str(tmp_path), "--out", str(tmp_path), "--backend", "hf",
+                     "--concurrency", "2"])
+
+
+def test_cli_concurrency_applies_to_both_splits(monkeypatch, tmp_path):
+    from prismaquant import on_policy_sampling
+
+    owner = threading.current_thread()
+    barrier = threading.Barrier(4, timeout=15)
+
+    def post(path, payload):
+        assert threading.current_thread() is not owner
+        barrier.wait()
+        return dict(model="m", choices=[{"token_ids": [payload["seed"] + 3]}], usage={"completion_tokens": 1})
+
+    monkeypatch.setattr(on_policy_sampling, "HfTokenizer", FakeModel)
+    monkeypatch.setattr(traces, "_http_post", lambda base_url: post)
+    out = tmp_path / "output"
+    args = ["generate", "--model", str(_model_dir(tmp_path)), "--out", str(out), "--backend", "completions",
+            "--served-model-name", "m", "--serving-image", IMAGE, "--seq-len", "64",
+            "--target-tokens", "64", "--eval-target-tokens", "128", "--concurrency"]
+    with pytest.raises(ValueError, match="concurrency"):
+        traces.main([*args, "0"])
+    assert traces.main([*args, "4"]) == 0
+    fit, gate = traces.verify_published_traces(out)
+    assert (fit["rows"], gate["rows"]) == (1, 2)
 
 
 def test_pair_files_are_exactly_pact_inputs(tmp_path):

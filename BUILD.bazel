@@ -8115,6 +8115,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
+        ":prismaquant/io_engine",
         ":prismaquant/kl_measurement",
         ":prismaquant/on_policy_prompts",
         ":prismaquant/on_policy_sampling",
