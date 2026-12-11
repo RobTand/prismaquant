@@ -294,6 +294,12 @@ accepts only `ssd`, and every emitter writes `ssd`. The `ram` tier, the
 `staged_lease.acquire_entries_window` are removed. Test scopes do not narrow.
 Dated entries below that describe a RAM tier or a `ram,ssd` policy are historical.
 
+As of: 2026-12-10, Refs #6197. `--allowed-tiers` accepts `ssd` unchanged, and a bandwidth-ordered list that ends in `ssd`:
+`rdma_ramdisk,ssd` or `pinned_host,rdma_ramdisk,ssd` (`staged_tier_policy.TIER_ORDER`). Any other order, an unknown
+name, `pool`, `hdd` or a list without the final `ssd` refuses. The sealed launch paths (`staged_launch`,
+`stage_b_prep_io.bind_staged_reads`) still emit `ssd` only, and no reader attributes a staged path to `rdma_ramdisk` or
+`pinned_host` yet: the longer grammar parses and activates the same strict policy, and nothing else reads it.
+
 As of: 2026-11-12, Refs #3421. Source: `prismaquant/residency_map.py`,
 `prismaquant/residency_shard_reader.py`, `prismaquant/io_engine.py`,
 `prismaquant/perturbed_x_cache.py`, `prismaquant/tessera_joint_aura.py`,
@@ -26875,6 +26881,33 @@ it. Disk tiers use `ExactCotangentScratch`, which accepts a local disk, and for 
 mount with `proto=rdma`, such as a RAM disk exported by another host. Never declare a ZFS export as a scratch tier.
 A tier that its file system or store refuses falls through to the next one. When a file system refuses `O_DIRECT`,
 at open or on an aligned read or write, the store keeps its synced, page-dropping buffered path.
+Tier facts come from the device and from sysfs (PQ #6197). `Capability.allow_host_ram_spill` is true only when the
+CUDA device explicitly reports `is_integrated` false; a missing or `None` report is one shared pool, so the host-spill
+tier fails closed. On unified memory no `pinned` tier exists and a host copy frees `0 B`: it only takes shared-pool
+memory. An `rdma` tier may name its `hca`; without a name the only HCA on the host serves it, and with several no HCA
+is chosen. A tier that names an HCA the host lacks is left out with its reason printed, and the next tier serves.
+`campaign_tier_store.hca_binder` reads `/sys/class/infiniband/*/device/numa_node`,
+`/sys/devices/system/node/node*/{distance,cpulist,meminfo}` and each CPU's `physical_package_id`. It takes the candidate
+nodes from the HCA node's own distance row and orders them as its own node, the other nodes of its socket, then the
+other sockets. The other sockets are a group only when every candidate's socket is known. A buffer binds to the fewest
+nearest groups whose known `MemFree` holds it, and a group is left behind only when every node so far reports its
+`MemFree`: an unknown `MemFree` is not `0` and never proves an overflow. When no group is proven, an HCA has
+`numa_node == -1`, the host has one node or no HCA, or `mbind` is refused, the kernel's default placement stands and the
+reason is printed. `hardware_tiers._Disk` reads an RDMA-tier slot into its own page-aligned anonymous mapping, rounded up
+to whole pages and bound before its first touch, because `mbind` moves every page it covers; the tensor keeps the
+mapping and the mapping ends with it. The mask passes `maxnode = words * 64 + 1`, since `get_nodes` in
+`mm/mempolicy.c` decrements it, and `mbind` and `get_mempolicy` dispatch only on Linux x86-64 and arm64.
+`layer_major._Overlap` reads each plane through `campaign_tier_store.AsyncDoubleBufferedPrefetcher`, which holds at most
+one sequence group of reads ahead of the compute that uses the previous group, treats a repeat for a key as the same
+read, refuses a read past that window, frees a discarded slot only after its read has ended, and on close cancels the
+reads that never started and joins only the reads that are running.
+NVMe is a campaign scratch tier only; it is never a decode streaming tier.
+`companion_ple.py` is the opt-in companion PLE manifest: mode `none` (the default) writes nothing, so the universal
+release keeps `0 %` of the PLE quantized (BF16, `0 B` resident). `host_pinned_bf16` makes `package_campaign` write
+`companion-ple.json` (`prismaquant.companion_ple.v1`) into the `catalog` revision when the stage spec sets
+`companion_ple_mode`. The upload plan records its size and SHA-256, and `verify_revision_trees` refuses the revision
+when the file differs from the plan or from the manifest that the catalog's host PLE component states.
+`compressed_companion` refuses until the pinned runtime contract publishes its route (principle 14).
 Before decoding, it checks the largest layer recompute against the guard.
 For each layer it plans the waves of that layer's shard-format pairs against the CPU cap, device envelope and physical host floor.
 It first decodes formats that leave the least room for earlier renders. It verifies fixed wires once and releases their renders before scoring.
