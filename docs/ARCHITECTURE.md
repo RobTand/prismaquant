@@ -26080,6 +26080,59 @@ A strict excess skips that candidate in later windows. Its row records `early_st
 `b2_lower_bound`, and window counts. Exact-price consumers require a completed measurement.
 The objective throughout acquisition is the finite probe schedule's B2. Stage 4 measures served KL.
 
+**Shared release assignments (#6218, #6193).**
+
+Set `release_sharing` in the Stage 3 price request or its `continuous` object.
+Supply an ordered `budgets` list. Each release accepts a `name`, a `resident_bytes` cap for every rank,
+or explicit `resident_by_rank` caps. Its optional `formats` map restricts each block to the named evaluations.
+Stage 3 reads measured schedule B2, TP resident bytes and the physical wire catalog. Fixed residency includes the
+pinned components. Variable block charges include LUTs. Each variable resident backing must have one block owner.
+The release report grants no serving or promotion admission.
+
+The default release objective minimizes unique measured frame bytes with a 0.5% B2 allowance per release.
+Set `alpha` to one allowance or a list in release order. Set `gamma` to minimize the sum of normalized release
+losses plus the price per decimal GB. The independent references use the same measured menu and per-rank limits.
+The fixed payload counts source tensors, pinned frames, quantized embedding frames and planned MTP sidecars once.
+The priced plan binds sidecar roles, frame lengths and wire digests across the release ladder. A local encode costs zero to repeat.
+Set `payload` to `role_payload` to price physical role digests or `packaged_layout` to count each distinct
+block evaluation layout once. The latter estimates frame payload. Package publication measures whole-file bytes.
+
+The default total wire order sorts by rank-local resident bytes and evaluation ID. A per-block `wire_order`
+can supply explicit format IDs. Each family's q256 must increase or stay constant. Compatible evaluations
+share their verified opening. The single-wire prefix DP takes O(MC) time for M releases and C wire ranks.
+A `support_cap` K adds a count axis and costs O(MCK). Set `order` to `family` to permit family re-entry.
+For up to eight releases the family solver partitions release subsets. It pays once for every open wire.
+Small mixed-class and overlapping role menus enumerate feasible schedules and charge their union of physical keys.
+The solver checks every role's rate history and admits measured one-class fallbacks under higher class limits.
+`prepare_expert_partition(..., with_relaxation=True)` also returns the independent-expert lower bound for the ordered cut search.
+
+The restricted LP prices new paths at the resident and quality duals. Global opening variables charge shared objects
+across blocks. The integer master replays unscaled integer bytes and rational measured B2. When an assignment exceeds a cap, the master excludes that assignment and keeps the original limits.
+Independent references require a closed MIP gap and an optimal solver verdict under those limits. Packaging uses the same reference solve.
+The master seeds a verified incumbent before integer recovery. If the LP columns admit only a fractional solution,
+integer feasibility search adds legal block paths under the remaining byte and B2 limits. The receipt records independent references, separate frame and raw role-wire upgrade bytes, and the full pricing
+lower bound. An open gap applies to the complete measured menu. A closed gap certifies the named objective on that menu.
+An optional `incumbent` maps blocks to eval paths. Supplying `indifference` also enables hysteresis.
+It limits each release's additional B2 as a fraction
+of its reference. `setup_tolerance` limits the total objective difference in original objective units.
+The receipt records retained B2 regret. The same hard caps apply to every incumbent.
+
+Stage 3 writes a pinned `release_sharing.json`. The catalog reads the edition's priced receipt or an explicit
+`variants.<edition>.release_sharing` pin with its `release_policy`. It replays the assignments against the pinned schedule.
+Each named release retains its own eval assignments, including releases with the same byte budget.
+Packaging retains only selected block formats across the editions. Fixed, PLE, vision and MTP shards use the regular
+catalog and loader checks. The upload receipt counts each raw cached digest once per revision. Its raw reuse percentage is the fraction
+of release-digest incidences saved by sharing across revisions. It also hashes each complete safetensors file.
+It gives unique packaged bytes, the percentage of distinct files used by multiple revisions, and adjacent new-file
+bytes per ordered native release ladder. The catalog total includes all materialized shards. Stage 4 still measures served KL.
+
+The five-cap Blackwell fixture includes the wire lengths from the same archived schedule as its B2 and resident prices.
+At 16, 20, 24, 28 and 32 GB, the 0.5% B2 replay used 93,497,121,425 repository bytes.
+The independent releases used 95,548,950,548 bytes. The full pricing lower bound was 93,111,735,687 bytes.
+The last three releases used one assignment. The remote test log includes the exact resident and loss replay.
+Run `bazel test --config=remote --nocache_test_results --test_arg=-s //tests:test_pact_release_sharing`.
+[Blackwell CPU replay](https://app.buildbuddy.io/invocation/6bf477b0-0e96-42a7-b190-09f2c7d87ae9)
+
 **PACT v2 campaigns (#5774).** Run
 `python -m prismaquant.pact_campaign replay configs/pact/lfm-wave2c-replay.json OUT`
 to rebuild Wave 2C from its B2 tables, Stage 2 receipts and Stage 4 served records.

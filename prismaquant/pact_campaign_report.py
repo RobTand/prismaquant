@@ -14,7 +14,7 @@ from .pact_campaign_io import (
     require, role_digest, source_model_accounting, write,
 )
 from .pact_campaign_mixed import require_producer_catalog, frame_key, modeled_frame, wire_cells
-from .pact_campaign_plan import deployed, manifest_format
+from .pact_campaign_plan import deployed, manifest_format, sidecar_formats
 from .pact_campaign_roles import EDITIONS, OPTIONAL_HEADS, block_format_key, tier_admits, validate_role_formats
 from .pact_platform_tiers import PLATFORM_TIERS, format_family, platform_tier
 from .pact_v2_binder import PhysicalSchedule, WorkloadSpec, replay_pareto_v2
@@ -600,6 +600,11 @@ def format_mixing_tier_breakdown(variant_reports, base, *, tier_by_variant=None)
     return compare_variant_frontiers(variant_reports, base, tier_by_variant=tier_by_variant)["matched_resident_budgets"]
 
 
+def _require_block_local_prices(receipt, modules):
+    from .pact_release_schedule import require_block_local_backings
+    require_block_local_backings(({o["module"] for o in r["owners"]} for r in receipt["resident_inventory"]), modules)
+
+
 def _optimum_curve(solved, schedule, receipt, modules):
     """Join verified resident-capped optimum cases into one curve that holds both ends of the resident range."""
     require(all(f["goal"] == "optimum" and f["complete"] is True and f["status"] == "complete" and len(f["points"]) == 1
@@ -607,9 +612,7 @@ def _optimum_curve(solved, schedule, receipt, modules):
             "catalog cases require complete optimum solves with one point and only a resident cap")
     scales = {f["loss_scale"] for f in solved}
     require(len(scales) == 1, "catalog cases have different loss scales")
-    # The solver prices a backing with owners in two modules once. The block minimums then do not sum to the model minimum.
-    require(all(len(owners := {owner["module"] for owner in row["owners"]}) == 1 or owners.isdisjoint(modules)
-                for row in receipt["resident_inventory"]), "catalog cases require each resident backing in one block")
+    _require_block_local_prices(receipt, modules)
     blocks = [[(Fraction(row["loss"]), row["resident_bytes"][0]) for row in block] for block in schedule["blocks"]]
     fixed, = schedule["fixed_resident"]
     floor = fixed + sum(min(resident for _, resident in block) for block in blocks)
@@ -644,6 +647,8 @@ def catalog_frontier(base, refs):
     receipt = exact_receipt_json(pinned_bytes(inputs_root, inputs["receipt"]))
     require(receipt["scope"]["tensor_parallel"] == 1 and receipt["inventory_basis"] == "resident_tensors",
             "catalog requires a single-card resident tensor census")
+    if "release_sharing" in refs or "release_sharing" in priced:
+        _require_block_local_prices(receipt, priced["members"])
     solve = campaign_solve_json(pinned_bytes(root, report["solved"]), stage="solved")["inputs"]
     sources, _, physical, realized, _ = _stage3_inputs(priced, pin(base, refs["prices"]).path.parent, receipt,
                                                        _read_b2(inputs_root, inputs), solve)
@@ -700,7 +705,10 @@ def _catalog_curves(priced, variants, menus):
     curves = {}
     for edition, (_, _, frontier, _) in variants.items():
         candidates = []
-        for point in frontier["points"]:
+        if "release_rows" in frontier:
+            candidates.extend((resident, int(Fraction(loss) * scale), formats)
+                              for _, _, resident, loss, formats in frontier["release_rows"])
+        for point in (() if "release_rows" in frontier else frontier["points"]):
             assignment = point["assignment"]
             require(assignment.keys() == units, "frontier point has an incomplete block assignment")
             formats = tuple(block_format_key({unit: assignment[unit] for unit in row}) for row in members.values())
@@ -717,6 +725,16 @@ def _catalog_curves(priced, variants, menus):
             if not rows or row[1] < rows[-1][1]:
                 rows.append(row)
     return scale, curves
+
+
+def _release_rows(variants, scale):
+    return {edition: [(name, cap, (resident, int(Fraction(loss) * scale), fmts))
+                      for name, cap, resident, loss, fmts in frontier["release_rows"]]
+            for edition, (_, _, frontier, _) in variants.items() if "release_rows" in frontier}
+
+
+def _packaged_curves(curves, releases):
+    return curves | {edition: [r for _, _, r in rows] for edition, rows in releases.items()}
 
 
 def _frontier_pairs(members, curves):
@@ -758,6 +776,27 @@ def _campaign_prices(spec, base):
             keys.extend(f"{fmt}/{module}" for fmt in expected)
         for key in keys:
             require(black["frames"][key] == prices["frames"][key], f"edition frame evidence differs at {key}")
+    for edition, (prices, schedule, frontier, _) in variants.items():
+        refs = spec["variants"][edition]
+        sharing = refs.get("release_sharing", prices.get("release_sharing"))
+        if sharing is None:
+            continue
+        from .pact_release_schedule import verified_release_rows
+
+        root = Path(prices["input_directory"])
+        inputs = prices["inputs"]
+        policy = refs.get("release_policy", inputs.get("release_sharing", inputs.get("continuous", {}).get("release_sharing")))
+        require(policy is not None, "release packaging requires a bound policy")
+        report = (read_pin(base, sharing) if "release_sharing" in refs
+                  else read_pin(pin(base, refs["prices"]).path.parent, sharing))
+        plan = read_pin(root, inputs["plan_inputs"])
+        for module, fmt in sidecar_formats(plan).items():
+            key = f"{fmt}/{module}"
+            require(all(other["frames"][key] == prices["frames"][key] for other, _, _, _ in variants.values()),
+                    f"edition sidecar frame evidence differs at {key}")
+        catalog = read_pin(root, inputs["catalog"])["catalog"]
+        frontier["release_rows"] = verified_release_rows(policy, report, schedule, catalog, plan,
+                                                         members=prices["members"], frames=prices["frames"])
     return black, variants, menus, provenance, topology
 
 
@@ -828,13 +867,38 @@ def authenticate_catalog_recipe(spec_path, catalog, recipe):
     scale, curves = _catalog_curves(priced, variants, menus)
     shards = {(block, catalog.formats[fmt]): catalog.names[shard]
               for block, menu in catalog.table["blocks"].items() for fmt, shard, *_ in menu}
-    require(shards.keys() == _frontier_pairs(sorted(priced["members"]), curves),
+    releases = _release_rows(variants, scale)
+    require(shards.keys() == _frontier_pairs(sorted(priced["members"]), _packaged_curves(curves, releases)),
             "catalog block inventory differs from the spec frontiers")
     for edition, rows in curves.items():
         published = [catalog.select(resident, edition) for resident in catalog.resident[edition]]
         require(catalog.table["loss_scale"] == scale
                 and [(choice.resident_bytes, choice.loss_ticks, choice.formats) for choice in published] == rows,
                 f"{edition} frontier differs from the spec")
+    require(catalog.table.get("release_rows", {}).keys() == releases.keys(), "catalog release editions differ")
+    for edition, rows in releases.items():
+        stored = catalog.table["release_rows"][edition]
+        require(list(sorted(stored)) == sorted(name for name, _, _ in rows), "catalog release names differ")
+        for name, cap, (resident, loss, formats) in rows:
+            choice = catalog.select(cap, edition, release=name)
+            require((choice.budget_bytes, choice.resident_bytes, choice.loss_ticks, choice.formats)
+                    == (cap, resident, loss, formats) and stored[name][0] == cap, "catalog release assignment differs")
+        tiers = catalog.index["tiers"]
+        for vision, mtp in ((False, False), (True, False), (False, True), (True, True)):
+            ladder = edition + ("-vl" if vision else "") + ("-mtp" if mtp else "")
+            expected = []
+            for label, cap, _ in rows:
+                name = edition + "-" + label + ladder[len(edition):]
+                tier = tiers.get(name)
+                if tier is None:
+                    require(vision or mtp, "catalog omitted a named text release")
+                    continue
+                require((tier.get("release"), tier["budget_bytes"], tier["edition"], tier["vision"], tier["mtp"])
+                        == (label, cap, edition, vision, mtp), "named tier differs from the release policy")
+                if tier["native_revision"] is not None:
+                    expected.append(name)
+            require(catalog.index.get("release_ladders", {}).get(ladder, []) == expected,
+                    "native release order differs from the release policy")
     _, config, fixed = _catalog_source(spec, base, priced)
     require(codec.encoded(recipe["fixed_source"]) == codec.encoded(fixed),
             "fixed source inventory differs from the spec")
