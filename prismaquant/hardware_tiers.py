@@ -19,17 +19,29 @@ class Capability(NamedTuple):
     unified: bool  # one physical pool serves the device and the host
     device_bytes: int
 
+    @property
+    def allow_host_ram_spill(self):
+        """Host RAM is a spill tier only below a discrete device; on unified memory a host copy frees nothing."""
+        return not self.unified
+
 
 def capability(device):
-    """The device reports unified memory (``is_integrated``); no environment setting overrides it."""
+    """The device reports unified memory (``is_integrated``); no environment setting overrides it.
+
+    Only an explicit ``is_integrated == False`` is discrete. A missing or ``None`` report is unified, so the
+    host-spill tier fails closed.
+    """
+    import os
     import torch
-    from .io_spans import host_memory
 
     device = torch.device(device)
     if device.type == "cuda":
         props = torch.cuda.get_device_properties(device)
-        return Capability("cuda", bool(getattr(props, "is_integrated", False)), int(props.total_memory))
-    return Capability(device.type, True, host_memory()[1])
+        # Host spill needs an explicit discrete report; a driver that does not state it is one shared pool.
+        integrated = getattr(props, "is_integrated", None)
+        return Capability("cuda", integrated is None or bool(integrated), int(props.total_memory))
+    # One pool serves a CPU or Apple device; the physical page count reads the same on Linux and macOS.
+    return Capability(device.type, True, os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"))
 
 
 class Tier(NamedTuple):
@@ -37,9 +49,10 @@ class Tier(NamedTuple):
     bytes_per_second: float
     admits: Callable[[int], bool]  # whether the tier can hold this many bytes of planes
     rdma: bool = False
+    numa_bind: Callable[[int, int], object] | None = None  # places the host buffers an rdma tier's reads fill
 
 
-def scratch_tiers(cap, declared, *, fits, beside=(0, 0), headroom=0.10):
+def scratch_tiers(cap, declared, *, fits, beside=(0, 0), headroom=0.10, binder=None):
     """Memory first, then each declared directory, fastest first.
 
     ``fits(cpu_bytes=, device_bytes=)`` reads the memory guard. A memory tier
@@ -48,10 +61,12 @@ def scratch_tiers(cap, declared, *, fits, beside=(0, 0), headroom=0.10):
     memory one pool serves them. A directory keeps ``headroom`` of its file
     system free and holds at most its declared ``max_bytes``. An ``rdma`` tier
     declares ``max_bytes``: the hosts that share it must not each claim all of
-    its free bytes.
+    its free bytes. ``binder(declared_tier)`` (``campaign_tier_store.hca_binder``) returns the NUMA
+    placement hook of an ``rdma`` tier, which may name its ``hca``; it raises ``LookupError`` when that HCA
+    is not on this host, and the tier is then left out with its reason printed.
     """
     for d in declared:
-        if set(d) - {"path", "bytes_per_second", "max_bytes", "rdma"} or (d.get("rdma") and "max_bytes" not in d):
+        if set(d) - {"path", "bytes_per_second", "max_bytes", "rdma", "hca"} or (d.get("rdma") and "max_bytes" not in d):
             raise ValueError(f"invalid scratch tier {d}: an rdma tier declares max_bytes")
     def admits_disk(path, cap=math.inf):
         def admits(nbytes):
@@ -61,11 +76,18 @@ def scratch_tiers(cap, declared, *, fits, beside=(0, 0), headroom=0.10):
 
     device, host = beside
     memory = [Tier("device", math.inf, lambda nbytes: fits(cpu_bytes=host, device_bytes=device + nbytes))]
-    if not cap.unified:
+    if cap.allow_host_ram_spill:
         memory.append(Tier("pinned", math.inf, lambda nbytes: fits(cpu_bytes=host + nbytes, device_bytes=device)))
     disks = sorted(declared, key=lambda tier: -tier.get("bytes_per_second", 0))
+    def bound(d):
+        try:
+            return True, binder(d) if binder and d.get("rdma") else None
+        except LookupError as error:  # a declared HCA this host lacks: the tier is unavailable here, the next one serves
+            print(f"[scratch] skips rdma tier {d['path']}: {error}", flush=True)
+            return False, None
+    placed = [(d, *bound(d)) for d in disks]
     return memory + [Tier(d["path"], d.get("bytes_per_second", 0), admits_disk(d["path"], d.get("max_bytes", math.inf)),
-                          d.get("rdma", False)) for d in disks]
+                          d.get("rdma", False), hook) for d, available, hook in placed if available]
 
 
 class _Pinned(dict):
@@ -93,14 +115,25 @@ class _Slab:
 
 
 class _Disk:
-    def __init__(self, store):
-        self.store = store
+    def __init__(self, store, numa_bind=None, shape=None, dtype=None):
+        self.store, self.numa_bind, self.shape, self.dtype = store, numa_bind, shape, dtype
 
     def __setitem__(self, key, tensor):
         self.store[key] = tensor.detach().cpu()
 
     def __getitem__(self, key):
-        return self.store[key]
+        if self.numa_bind is None:
+            return self.store[key]
+        # An rdma tier's read fills pages that only this tensor owns, bound before their first touch: mbind
+        # moves whole pages, so a heap tensor would drag its neighbours' pages along. The mapping is page
+        # aligned, which any direct-I/O grid divides, and it ends with the tensor.
+        import mmap
+        import torch
+        size = math.prod(self.shape) * self.dtype.itemsize
+        pages = mmap.mmap(-1, -(-size // mmap.PAGESIZE) * mmap.PAGESIZE)
+        flat = torch.frombuffer(pages, dtype=torch.uint8)
+        self.numa_bind(flat.data_ptr(), len(pages))
+        return self.store.read_into(key, flat[:size].view(self.dtype).view(self.shape))
 
 
 def planes(tiers, scope, device):
@@ -132,7 +165,7 @@ def planes(tiers, scope, device):
                     print(f"[scratch] {name} plane skips tier {tier.name}: {error}", flush=True)
                     continue
                 scope.callback(store.close)
-                plane = _Disk(store)
+                plane = _Disk(store, tier.numa_bind, shape, dtype)
             placed[i] += total
             print(f"[scratch] {name} plane: {total} bytes on tier {tier.name}", flush=True)
             return plane

@@ -561,6 +561,7 @@ def _stage1(spec, base, output, device, lifetime):
     import tempfile
     from time import monotonic
     import torch
+    from .campaign_tier_store import hca_binder
     from .hardware_tiers import capability, planes, scratch_tiers
     from .pact_campaign_io import campaign_json
     from .pact_campaign_io import campaign_experts
@@ -728,7 +729,7 @@ def _stage1(spec, base, output, device, lifetime):
             tiers = scratch_tiers(capability(fit.device), declared or [dict(path=tempfile.gettempdir())],
                                   fits=lambda **charge: reserve_allocation(guard.reservation_probe(),
                                                                            "Stage 1 scratch tier", **charge),
-                                  beside=(peak, host))
+                                  beside=(peak, host), binder=lambda tier: hca_binder(tier.get("hca")))
             # Entered after its planes, so its exit joins all plane I/O before they close.
             sweep = scope.enter_context(LayerMajor(model, fit, first, spec["k_probes"], spec["seed_base"],
                                                    planes(tiers, scope, fit.device), install=install,

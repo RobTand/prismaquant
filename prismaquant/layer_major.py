@@ -124,19 +124,20 @@ def call_batch(layer, count, batch):
 class _Overlap:
     """Plane reads ahead and writes behind on the IO engine while the layer computes.
 
-    Each plane has one group of writes in flight, one slot at a time, and each slot at
-    most one read ahead: one group of I/O hides behind one group of compute. A read of
-    a slot first waits, on this thread, for the group that writes it.
+    Each plane has one group of writes in flight, one slot at a time, and each plane at most
+    ``ahead`` reads in flight (one sequence group): one group of I/O hides behind one group of
+    compute. A read of a slot first waits, on this thread, for the group that writes it.
     """
 
-    def __init__(self, device):
-        self.device, self.writes, self.reads = device, {}, {}
+    def __init__(self, device, ahead=1):
+        self.device, self.writes, self.ahead_slots, self.reads = device, {}, ahead, {}
 
     def put(self, plane, slots):
         from .io_engine import ENGINE
         self._settle(plane)
         for key in slots:
-            self.reads.pop((id(plane), key), None)
+            if prefetch := self.reads.get(id(plane)):
+                prefetch.discard(key)
         # The key set, not a view of ``slots``: a view would hold the group's tensors until the next write.
         self.writes[id(plane)] = frozenset(slots), ENGINE.submit(lambda: [plane.__setitem__(*slot) for slot in slots.items()])
 
@@ -145,13 +146,15 @@ class _Overlap:
             last[1].result()
 
     def ahead(self, plane, key):
+        from .campaign_tier_store import AsyncDoubleBufferedPrefetcher
         from .io_engine import ENGINE
         self._settle(plane, key)
-        self.reads[id(plane), key] = ENGINE.submit(plane.__getitem__, key)
+        prefetch = self.reads.setdefault(id(plane), AsyncDoubleBufferedPrefetcher(ENGINE.submit, self.ahead_slots))
+        prefetch.ahead(key, plane.__getitem__, key)
 
     def get(self, plane, key):
-        if read := self.reads.pop((id(plane), key), None):
-            return read.result().to(self.device)
+        if (prefetch := self.reads.get(id(plane))) and key in prefetch:
+            return prefetch.take(key).to(self.device)
         self._settle(plane, key)
         return plane[key].to(self.device)
 
@@ -159,7 +162,9 @@ class _Overlap:
         """Join every read and write, so none outlives the planes; the caller's error stays primary."""
         from concurrent.futures import wait
         writes = [write for _, write in self.writes.values()]
-        wait([*writes, *self.reads.values()])
+        wait(writes)
+        for prefetch in self.reads.values():
+            prefetch.close()
         self.writes.clear()
         self.reads.clear()
         return writes
@@ -249,7 +254,7 @@ class LayerMajor:
         self.install, self.release = install or (lambda layer, ahead: None), release or (lambda _: None)
         verify_boundary(model, fit[0])
         h0, _ = layer_call(model, fit[0], 0)
-        self.io, self.holds = _Overlap(fit.device), None
+        self.io, self.holds = _Overlap(fit.device, batch), None
         # The hot cotangent plane takes the fastest tier first. One slot per sequence serves every layer (``windows``).
         self.grads = place("cotangent", (probes, *h0.shape), h0.dtype, [(0, s) for s in rows])
         # Layer 0 takes its input from the model's own embedding, which is cheaper than a plane.
