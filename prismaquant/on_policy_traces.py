@@ -258,9 +258,9 @@ def _http_post(base_url):
     use_https = parsed.scheme == "https"
 
     class _AbortableMixin:
-        def __init__(self, *args, cancel=None, **kwargs):
+        def __init__(self, *args, cancel=None, abort_hooks=None, **kwargs):
             self._cancel = cancel
-            self._abort_hook = None
+            self._abort_hooks = abort_hooks
             super().__init__(*args, **kwargs)
 
         def connect(self):
@@ -280,16 +280,11 @@ def _http_post(base_url):
                     except (OSError, ValueError):
                         pass
 
-                self._abort_hook = _abort
+                if self._abort_hooks is not None:
+                    self._abort_hooks.append(_abort)
                 self._cancel.register(_abort)
                 if self._cancel.cancelled:
                     raise RequestCancelled("on-policy HTTP request cancelled")
-
-        def close(self):
-            if self._cancel is not None and self._abort_hook is not None:
-                self._cancel.unregister(self._abort_hook)
-                self._abort_hook = None
-            super().close()
 
     class _AbortableHTTPConnection(_AbortableMixin, http.client.HTTPConnection):
         pass
@@ -308,7 +303,9 @@ def _http_post(base_url):
                 raise RequestCancelled("on-policy HTTP request cancelled")
             full_path = base_path + path
             body = json.dumps(payload).encode()
-            conn = conn_cls(host, port, timeout=3600, cancel=cancel)
+            abort_hooks = []
+            conn = conn_cls(host, port, timeout=3600, cancel=cancel, abort_hooks=abort_hooks)
+            response = None
             try:
                 conn.request("POST", full_path, body=body, headers={"Content-Type": "application/json"})
                 response = conn.getresponse()
@@ -317,6 +314,11 @@ def _http_post(base_url):
                     raise urllib.error.HTTPError(url, response.status, response.reason, response.headers, None)
                 return json.loads(response.read())
             finally:
+                if cancel is not None:
+                    for hook in abort_hooks:
+                        cancel.unregister(hook)
+                if response is not None:
+                    response.close()
                 conn.close()
 
     return _HttpPost()

@@ -303,10 +303,15 @@ def test_discarded_in_flight_request_is_cancelled_before_join(tmp_path, mode):
     assert aborted.is_set()
 
 
-@pytest.mark.parametrize("mode", ["early_stop", "http_error"])
-def test_http_post_aborts_stalled_discarded_socket_request(tmp_path, mode):
-    stalled_connected = threading.Event()
+@pytest.mark.parametrize("mode,stall_after_headers", [
+    ("early_stop", False),
+    ("early_stop", True),
+    ("http_error", True),
+])
+def test_http_post_aborts_stalled_discarded_socket_request(tmp_path, mode, stall_after_headers):
+    stalled_ready = threading.Event()
     stalled_closed = threading.Event()
+    stalled_timed_out = threading.Event()
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind(("127.0.0.1", 0))
@@ -340,7 +345,7 @@ def test_http_post_aborts_stalled_discarded_socket_request(tmp_path, mode):
         try:
             payload = _read_request(conn)
             if payload["seed"] == 0:
-                assert stalled_connected.wait(15)
+                assert stalled_ready.wait(15)
                 if mode == "http_error":
                     body = b'{"error": "boom"}'
                     conn.sendall(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: "
@@ -351,15 +356,22 @@ def test_http_post_aborts_stalled_discarded_socket_request(tmp_path, mode):
                     conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
                                  + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
                 return
-            stalled_connected.set()
+            if stall_after_headers:
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                             b"Content-Length: 4096\r\nConnection: close\r\n\r\n{\"partial\":")
+            stalled_ready.set()
             while not stop_server.is_set():
                 try:
                     data = conn.recv(1)
+                except TimeoutError:
+                    stalled_timed_out.set()
+                    return
                 except OSError:
-                    break
+                    stalled_closed.set()
+                    return
                 if not data:
-                    break
-            stalled_closed.set()
+                    stalled_closed.set()
+                    return
         finally:
             conn.close()
 
@@ -387,6 +399,7 @@ def test_http_post_aborts_stalled_discarded_socket_request(tmp_path, mode):
                 generate_trace(model, sampler, "calibration", config, backend="completions")
             assert raised.value.code == 500
         assert stalled_closed.wait(15)
+        assert not stalled_timed_out.is_set()
     finally:
         stop_server.set()
         server.close()
