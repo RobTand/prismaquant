@@ -18530,7 +18530,6 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/activation_operators",
         ":prismaquant/campaign_tier_store",
         ":prismaquant/checkpoint_read_scope",
         ":prismaquant/dev_mode",

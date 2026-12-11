@@ -7,7 +7,7 @@ from math import isfinite, prod
 from .commingling_receipt import load_commingling_penalties
 from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
 from .pact_campaign_io import (
-    catalog_roles, cell_attests_launch, pin, pinned_bytes, read_pin, recorded_wave2c, recorded_wave2c_runtime,
+    Wave2CRecords, catalog_roles, cell_attests_launch, pin, pinned_bytes, read_pin, recorded_wave2c, recorded_wave2c_runtime,
     require, require_campaign_runtime, require_plan_serving_image, role_digest, source_model_accounting, write,
 )
 from .pact_campaign_mixed import campaign_mixed_specs, check_anchor_roles, wire_cells, modeled_frame, modeled_roles_digest, frame_key, require_producer_catalog
@@ -173,7 +173,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
     costs = cost_table(spec, base, receipt, replay_recipe=replay_recipe)
     catalog_doc = read_pin(base, spec["catalog"])
     require_price_traces(catalog_doc, receipt)
-    catalog = catalog_doc["catalog"]
+    catalog = Wave2CRecords(catalog_doc) if historical else catalog_doc["catalog"]
     protocol = evidence("protocol")
     if not historical:
         require(ev["protocol"].sha256 == receipt.scope.protocol_sha256,

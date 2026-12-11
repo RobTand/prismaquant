@@ -50,8 +50,7 @@ def verified_blob_bytes(record, directory):
         nonlocal size
         size += len(chunk)
     digest = file_sha256hex(directory / record["rel_path"], consume=count)
-    require(digest == record["blob_sha256"] == record["source_wire_sha256"]
-            and type(record["blob_bytes"]) is int and size == record["blob_bytes"] and size > 0,
+    require(digest == record["blob_sha256"] and size == record["blob_bytes"],
             "producer blob size or digest differs from catalog")
     return size
 

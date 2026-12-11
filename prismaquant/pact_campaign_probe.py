@@ -569,14 +569,20 @@ def _stage1(spec, base, output, device, lifetime):
     from importlib.util import find_spec
     from tessera.alphabet import BF16_GRID
     from .memory_management import release_streamed_anchor_allocator_cache, reserve_allocation
-    from .activation_operators import weight_format
-    from .pact_campaign_io import catalog_record
     from .pact_campaign_wire import campaign_rosters, render_groups, scored_wires, stage1_wire_catalog
     from .pact_campaign_workspace import stage1_space, stage1_waves, reserve_stage1_wave
 
     plan = read_pin(base, spec["plan_inputs"])
     measured_environment(plan, spec, "capture")
     rosters = campaign_rosters(plan, read_pin(base, spec["topology"]), spec, "Stage 1")
+    wires = []
+    diags = read_tensors(base, spec["hout_diags"]) if "hout_diags" in spec else None
+    for sub_spec, _, members, formats in rosters:
+        root, catalog = stage1_wire_catalog(sub_spec, base, plan, diags=diags)
+        require(catalog.keys() == set(formats), "wire shard format roster differs")
+        roster = set(members)
+        require(all(units.keys() == roster for units in catalog.values()), "wire shard member roster differs")
+        wires.append((root, catalog))
     fixed = plan["fixed_members"]
     block_menus = {b["module"]: formats for _, b, _, formats in rosters if b["module"] not in fixed}
     structures = {name: "routed_moe" if name in plan["stacks"] else "dense" for name in block_menus}
@@ -664,16 +670,10 @@ def _stage1(spec, base, output, device, lifetime):
         return _stage1_layer_bytes(config, layer, fit.shape[1], width, *taps_at.get(layer, ({}, [])), traces,
                                    spec["k_probes"], boundary, batch)
     sigma = 16 * len(set(BF16_GRID.values)) + 8
-    spaces, fixed_work, wires, group_members = {}, {}, [], {}
+    spaces, fixed_work, group_members = {}, {}, {}
     gpu_unpack = fit.device.type == "cuda" and find_spec("triton") is not None
-    diags = read_tensors(base, spec["hout_diags"]) if "hout_diags" in spec else None
-    for i, ((sub_spec, block, _, formats), weights) in enumerate(zip(rosters, weights_by_shard, strict=True)):
-        root, catalog = stage1_wire_catalog(sub_spec, base, plan, diags=diags)
-        require({fmt if fmt in catalog else weight_format(fmt) for fmt in formats} == catalog.keys(),
-                "wire shard format roster differs")
-        require(all(units.keys() == weights.keys() for units in catalog.values()), "wire shard member roster differs")
-        catalog = {fmt: {n: catalog_record(catalog, fmt, n) for n in weights} for fmt in formats}
-        wires.append((root, catalog))
+    for i, ((_, block, _, formats), weights) in enumerate(zip(rosters, weights_by_shard, strict=True)):
+        root, catalog = wires[i]
         fixed_block = block["module"] in fixed
         groups = defaultdict(list)
         for name in weights:

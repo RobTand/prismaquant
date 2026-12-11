@@ -40,6 +40,42 @@ assert pact_campaign_plan.manifest_format(dict(family="TESSERA_BF16", roles=[dic
 """)
 
 
+def test_wave2c_prices_reframed_export_bytes_against_original_b2(tmp_path):
+    from prismaquant.pact_campaign_io import Wave2CRecords, catalog_roles
+    from prismaquant.pact_campaign_mixed import wire_cells
+
+    fmt = FP4 + "_R896"
+    alias = fmt + "@" + NVFP4_T2
+    source_sha = bytes_sha256hex(b"original B2 wire")
+    export = write(tmp_path, "q.wire", b"reframed export")
+    row = dict(rel_path="q.wire", blob_bytes=15, blob_sha256=export["sha256"], source_wire_sha256=source_sha,
+               plane_digest="a"*64, identity=dict(unit="q.weight"))
+    document = dict(schema="pact.lfm2_moe.wave2c.shared_export_cache.v1", catalog={fmt: {"q": row}})
+    catalog = Wave2CRecords(document)
+    assert catalog_roles(catalog, alias, "q") == [row]
+    block = BlockTopology(0, "q", "q", ("q",), "input", "q", candidate_formats=(("896", alias),))
+    info = dict(roles=[dict(tensor="q.weight", role="q", rows=32, cols=64)])
+    costs = {"q": {alias: dict(shape=[32, 64], wire_sha256=source_sha)}}
+    blobs = {}
+    frames = {("q", alias): len(pack_fused([("q", 32, b"reframed export")]))}
+    _, cells, _ = wire_cells("q", info, block, (), catalog, costs, frames, blobs, directory=tmp_path)
+    assert blobs["q", alias] == 15 and cells["q", alias][0][0]["cached_blob_sha256"] == export["sha256"]
+    costs["q"][alias]["wire_sha256"] = export["sha256"]
+    with pytest.raises(ValueError, match="catalog or B2 differs"):
+        wire_cells("q", info, block, (), catalog, costs, {}, {}, directory=tmp_path)
+    for direct in (row, row | dict(weight_wire_key="b"*64)):
+        with pytest.raises(ValueError, match="invalid physical wire"):
+            catalog_roles({fmt: {"q": direct}}, fmt, "q")
+    catalog[alias] = {}
+    with pytest.raises(KeyError):
+        catalog_roles(catalog, alias, "q")
+    for key in ("blob_sha256", "source_wire_sha256"):
+        for bad in ("x"*64, "f"*64):
+            catalog[alias]["q"] = row | {key: bad}
+            with pytest.raises(ValueError):
+                catalog_roles(catalog, fmt, "q")
+
+
 @pytest.mark.parametrize("tier,count", [("a16",1), ("fp8",2), ("blackwell",3)])
 def test_campaign_plan_filters_the_physical_menu(tmp_path, tier, count):
     import torch

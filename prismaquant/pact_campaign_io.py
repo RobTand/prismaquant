@@ -15,7 +15,7 @@ from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256h
 from .on_policy_prompts import SPLITS
 from .on_policy_verify import SPEC_KEYS, TraceDisjointnessError, verify_disjoint
 from .tokenizer_files import build_tokenizer_identity
-from .pact_wire_catalog import physical_wire_copies, wire_roles
+from .pact_wire_catalog import Wave2CRecords, physical_wire_copies, wire_roles
 from .pact_exact_v2 import Limits
 from .pact_v2_binder import BalancedSelectionPolicy, PinnedFile, WorkloadCaps, WorkloadSpec
 from .tessera_runtime_contract import evidence_admitted_cells, qualified_image
@@ -723,7 +723,8 @@ def role_digest(digests):
 
 def catalog_record(catalog, fmt, unit):
     """Select the evaluation receipt. Wave 2C stored only the bare weight format."""
-    record = catalog[fmt if fmt in catalog else weight_format(fmt)][unit]
+    key = weight_format(fmt) if isinstance(catalog, Wave2CRecords) and fmt not in catalog else fmt
+    record = catalog[key][unit]
     physical_wire_copies(catalog, fmt, unit)
     return record
 
@@ -732,16 +733,15 @@ def catalog_roles(catalog, fmt, unit):
     return wire_roles(catalog_record(catalog, fmt, unit))
 
 
-def publish_wire(target, size, digest, populate):
+def publish_wire(target, size, digest, populate, *, source=None):
     """Verify a private file before atomic publication. A retry can replace a partial file."""
     def matches(path):
         return path.stat().st_size == size and file_sha256hex(path) == digest
 
-    try:
-        if matches(target):
-            return
-    except FileNotFoundError:
-        pass
+    if target.exists() and matches(target):
+        if source is not None and not source.samefile(target):
+            require(matches(source), f"{source}: physical wire size or digest differs from catalog")
+        return
     target.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=target.parent) as tmp:
         pending = Path(tmp) / target.name

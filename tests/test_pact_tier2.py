@@ -432,7 +432,8 @@ def test_ordered_legacy_and_shared_wire_receipts(tmp_path):
                                 dense_slice=dict(row_offset=i, source_rows=1, padding_rows=0, tensor="q"),
                                 input_global_scale=2.5)) for i in (0, 1)]
     legacy = {fmt: {"q": roles}}
-    assert catalog_record(legacy, alias, "q") is roles
+    with pytest.raises(KeyError):
+        catalog_record(legacy, alias, "q")
     catalog = legacy | {alias: {"q": deepcopy(roles)}}
     other = catalog[alias]["q"]
     for i, row in enumerate(other):

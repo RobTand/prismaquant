@@ -188,3 +188,25 @@ def test_export_gives_tessera_a_unique_name_per_unit_for_identical_bytes(tmp_pat
     cache = CachedUnitBundle(dict(schema=CACHE_SCHEMA, source={}, units=units), root, set(rows), {})
     assert len(paths) == 2 and paths[0] != paths[1] and paths[0].samefile(paths[1])
     assert [cache.read(u) for u in rows] == [(blob, units[u]) for u in rows]
+
+
+@pytest.mark.parametrize("fault", ["missing", "digest", "size"])
+def test_export_checks_each_selected_source_in_either_order(tmp_path, fault):
+    from prismaquant.digests import bytes_sha256hex
+
+    blob = b"wire"
+    digest = bytes_sha256hex(blob)
+    rows = {u: dict(identity=dict(unit=u), rel_path=str(tmp_path / u), blob_bytes=len(blob),
+                    blob_sha256=digest, source_wire_sha256=digest) for u in ("good", "bad")}
+    (tmp_path / "good").write_bytes(blob)
+    if fault != "missing":
+        (tmp_path / "bad").write_bytes(b"xxxx" if fault == "digest" else b"x")
+    for order in (rows, list(reversed(rows))):
+        dest = tmp_path / next(iter(order))
+        for reused in (False, True):
+            cache = dest.with_name(dest.name + f"-cache-{reused}")
+            if reused:
+                cache.mkdir()
+                (cache / (digest + ".tessera")).write_bytes(blob)
+            with pytest.raises(FileNotFoundError if fault == "missing" else ValueError):
+                offload._stage_cached_units(cache, [(None, {"fmt": rows}, dict.fromkeys(order, "fmt"))])

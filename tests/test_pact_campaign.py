@@ -3573,6 +3573,8 @@ def test_stage1_binds_registered_quantizer_before_calibration(tmp_path, monkeypa
     topo = write(tmp_path, "topo", codec.encoded(dict(blocks=[block])))
     plan = write(tmp_path, "plan", codec.encoded(dict(stacks={}, fixed_members={}, topology_sha256=topo["sha256"])))
     spec = dict(block="q", start=0, end=1, plan_inputs=plan, topology=topo, fit_ids={"path":"ids"})
+    role = dict(identity={}, blob_sha256="a"*64, source_wire_sha256="a"*64, blob_bytes=1)
+    spec["wire_shard"] = write(tmp_path, "wire", codec.encoded(dict(inputs=spec, catalog={fmt: {"q": role}})))
     calls = []
     def register(*, require, context):
         assert require
@@ -5262,6 +5264,34 @@ def test_stage1_wave_prices_both_operators_on_one_physical_render(stage1_bundle,
     assert decode.call_count == space.call_count == len(catalog) - 1
 
 
+@pytest.mark.parametrize("stage1_bundle", ["fp8_alias"], indirect=True)
+def test_join_stage1_binds_every_b2_candidate_to_its_wire(stage1_bundle, tmp_path):
+    from prismaquant.pact_campaign_jobs import join_stage1
+
+    run = stage1_bundle
+    out = tmp_path / "bundle"
+    out.mkdir()
+    run.stage(run.spec | {"shards": run.parts}, tmp_path, out, device="cpu")
+    refs = [file_pin(out / r["path"]) for r in read_pin(out, file_pin(out / "bundle.json"))["shards"]]
+    join_stage1(run.spec | {"shards": refs}, tmp_path, tmp_path / "complete")
+    root = Path(refs[0]["path"]).parent
+    shard = read_pin(root, refs[0])
+    fmt = FP8 + "_R2048@e4m3_per_row_unfloored_t2"
+    for fault, reason in (("missing", "incomplete B2 format menu"), ("wrong", "B2 wire differs")):
+        cost = read_pin(root, shard["sensitivity"])
+        rows = cost["per_unit"][run.parts[0]["block"]]
+        if fault == "missing":
+            del rows[fmt]
+        else:
+            rows[fmt]["wire_sha256"] = "f" * 64
+        changed = shard | dict(sensitivity=write(root, fault + "-cost.json", codec.encoded(cost)))
+        write(root, fault + ".json", codec.encoded(changed))
+        dest = tmp_path / fault
+        with pytest.raises(ValueError, match=reason):
+            join_stage1(run.spec | {"shards": [file_pin(root / (fault + ".json")), *refs[1:]]}, tmp_path, dest)
+        assert not (dest / "catalog.json").exists() and not (dest / "sensitivity.json").exists()
+
+
 @pytest.mark.parametrize("stage1_bundle", ["on_policy"], indirect=True)
 def test_stage1_publishes_verified_trace_pair_in_costs_and_catalog(tmp_path, stage1_bundle):
     from prismaquant.pact_campaign_jobs import join_stage1
@@ -6190,6 +6220,35 @@ def test_wire_aliases_share_encode_file_and_decode(wire_campaign, tmp_path, monk
 
     if kind == "routed":
         check_routed_alias_receipts(name, formats, catalog)
+
+
+def test_stage1_refuses_sliced_static_wire_for_missing_dynamic_format(wire_campaign, tmp_path, put):
+    from safetensors.torch import save
+    from prismaquant.pact_campaign_plan import format_entry
+    from prismaquant.pact_campaign_probe import stage1
+    from prismaquant.pact_campaign_wire import wire_shard
+
+    plan, spec, _, _, _ = wire_campaign
+    topology = read_pin(tmp_path, spec["topology"])
+    block = topology["blocks"][0]
+    name = block["members"][0]
+    static = FP4 + "_R896"
+    dynamic = static + "@e2m1_group16_ue4m3_dynamic_t2"
+    block["candidate_formats"] = [[fmt, fmt] for fmt in (static, dynamic)]
+    spec["topology"] = put("alias-topology", topology)
+    plan["format_entries"][static] = format_entry(static)
+    spec.update(plan_inputs=put("alias-plan", plan | dict(topology_sha256=spec["topology"]["sha256"])),
+                block=block["module"], start=0, end=1, input_scales=write(tmp_path, "scales",
+                    save({name + ".input_global_scale": torch.tensor(2.5)})))
+    root, dest = tmp_path / "wires", tmp_path / "stage1"
+    wire_shard(spec, tmp_path, root, device="cpu")
+    shard = read_pin(root, file_pin(root / "wire-shard.json"))
+    del shard["catalog"][dynamic]
+    slices = shard["catalog"][static][name]
+    assert len(slices) == 2 and all(r["weight_wire_key"] and r["identity"]["input_global_scale"] == 2.5 for r in slices)
+    with pytest.raises(ValueError, match="wire shard format roster differs"):
+        stage1(spec | dict(wire_shard=put("missing-dynamic", shard)), tmp_path, dest, device="cpu")
+    assert not (dest / "cache.json").exists() and not (dest / "sensitivity.json").exists()
 
 
 def check_routed_alias_receipts(name, formats, catalog):

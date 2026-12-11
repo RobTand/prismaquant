@@ -321,13 +321,14 @@ def _stage_unit(pair):
             if exc.errno != errno.EXDEV:
                 raise
             copyfile(path, pending)
-    publish_wire(target, size, digest, populate)
+    publish_wire(target, size, digest, populate, source=path)
 
 
 def _stage_cached_units(directory, catalogs):
+    from .io_engine import DigestVerifyPool
     from .pact_campaign_io import catalog_roles
 
-    units, staged, bindings = {}, {}, []
+    units, staged, bindings, other_sources = {}, {}, [], {}
     for root, catalog, assignments in catalogs:
         for name, fmt in assignments.items():
             for row in catalog_roles(catalog, fmt, name):
@@ -340,6 +341,8 @@ def _stage_cached_units(directory, catalogs):
                 target = directory / (digest + ".tessera")
                 if target in staged:
                     require(staged[target][2] == size, f"{name}: conflicting physical wire size")
+                    if path != staged[target][0]:
+                        other_sources[path, digest, digest, size] = None
                     # Tessera requires a distinct filename for every manifest unit.
                     binding = directory / f"{digest}-{len(units)}.tessera"
                     bindings.append((target, binding, size, digest))
@@ -349,6 +352,8 @@ def _stage_cached_units(directory, catalogs):
                 identity = row["identity"]
                 require(identity["unit"] not in units, "repeated producer unit")
                 units[identity["unit"]] = dict(file=target.name, blob_sha256=digest, blob_bytes=size, identity=identity)
+    with DigestVerifyPool() as verifier:
+        verifier.verify(list(other_sources), error_message="selected wire size or digest differs from catalog")
     each_on_io_pool(_stage_unit, staged.values())
     each_on_io_pool(_stage_unit, bindings)
     return units, [*staged, *(target for _, target, _, _ in bindings)]
