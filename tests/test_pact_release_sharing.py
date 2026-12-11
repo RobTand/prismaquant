@@ -121,3 +121,71 @@ def test_eval_duals_and_incumbent_regret():
     assert retained["hysteresis_b2_charge"] == ["0", "1"]
     denied = problem.solve(alpha=[.02, 0], incumbent=incumbent, indifference=1)
     assert denied["releases"][1]["formats"] == {"b": "accurate"}
+
+
+def _one_block_schedule(sizes, losses, rates, *, aliases=False):
+    from prismaquant.digests import bytes_sha256hex
+    rows, catalog = [], {}
+    for size, price, (rate, fee) in zip(sizes, losses, rates, strict=True):
+        for m, loss in enumerate(price):
+            fmt = f"TESSERA_E4M3_K1_R{rate}" + ("@e4m3_per_row_unfloored_t2" if aliases and m else "")
+            wire = bytes_sha256hex(bytes([rate % 251]) * fee)
+            catalog[fmt] = {"w": dict(blob_sha256=wire, source_wire_sha256=wire, blob_bytes=fee)}
+            rows.append(dict(operators=[dict(module="b")], assignment={"w": fmt}, resident_bytes=[size],
+                             wire_bytes=fee, loss=loss))
+    return (dict(scope_digest="e" * 64, blocks=[rows], fixed_resident=[0], fixed_wire=0),
+            catalog, {"fixed_source_bytes": {}}, {"b": ["w"]})
+
+
+def test_independent_reference_keeps_legal_on_cap_option_and_refuses_unproven_reference(monkeypatch):
+    from prismaquant import pact_release_master
+    from prismaquant.pact_release_schedule import share_releases, verified_release_rows
+
+    cap = 16 * 10**9
+    schedule, catalog, plan, members = _one_block_schedule(
+        [cap+1, cap, cap-10**8], [[1], [100], [150]], [(1152, 2), (1088, 3), (1024, 1)])
+    policy = dict(budgets=[dict(resident_bytes=cap)])
+    args = dict(members=members, frames={})
+    report = share_releases(policy, schedule, catalog, plan, **args)
+    release, = report["releases"]
+    assert (release["b2_exact"], release["reference_b2_exact"], release["resident_by_rank"]) == ("100", "100", [cap])
+    assert verified_release_rows(policy, report, schedule, catalog, plan, **args)[0][3] == "100"
+    cheap = schedule["blocks"][0][-1]["assignment"]["w"]
+    forged = report | {"releases": [release | {"formats": {"b": cheap}}]}
+    with pytest.raises(ValueError, match="hard B2 cap"):
+        verified_release_rows(policy, forged, schedule, catalog, plan, **args)
+
+    # HiGHS has a feasible loss-150 incumbent and a loss-100 bound at timeout.
+    from numpy import array
+    from scipy.optimize import OptimizeResult
+    monkeypatch.setattr(pact_release_master, "milp", lambda *a, **kw: OptimizeResult(
+        x=array([0., 0., 1.]), status=1, mip_gap=1/3, mip_dual_bound=100e5, message="Time limit"))
+    with pytest.raises(ValueError, match="independent B2 optimum is unproven"):
+        share_releases(policy, schedule, catalog, plan, **args)
+    with pytest.raises(ValueError, match="independent B2 optimum is unproven"):
+        verified_release_rows(policy, report, schedule, catalog, plan, **args)
+
+
+@pytest.mark.parametrize(("extra_block", "incumbent"), [(False, False), (True, False), (True, True)])
+def test_integer_feasibility_outside_fractional_lp(extra_block, incumbent):
+    from prismaquant.pact_release_schedule import share_releases
+
+    schedule, catalog, plan, members = _one_block_schedule(
+        [1, 1, 1], [(200, 202), (201, 201), (202, 200)], [(1024, 1), (1088, 3), (1152, 1)], aliases=True)
+    menus = [list(catalog)[m::2] for m in range(2)]
+    expected = {"b": tuple(menu[1] for menu in menus)}
+    if extra_block:
+        row = schedule["blocks"][0][0]
+        fmt = row["assignment"]["w"]
+        catalog[fmt]["side"] = catalog[fmt]["w"]
+        members["side"] = ["side"]
+        schedule["blocks"].append([row | dict(operators=[dict(module="side")], assignment={"side": fmt}, loss=0)])
+        expected["side"] = (fmt, fmt)
+    policy = dict(support_cap=1, budgets=[dict(resident_bytes=2, formats={"b": menu}) for menu in menus])
+    if incumbent:
+        policy["incumbent"] = expected
+    result = share_releases(policy, schedule, catalog, plan, members=members, frames={})
+    for m, row in enumerate(result["releases"]):
+        assert row["formats"] == {name: path[m] for name, path in expected.items()}
+        assert (row["b2_exact"], row["reference_b2_exact"]) == ("201", "200")
+    assert result["repo_bytes"] == 3 + int(extra_block)

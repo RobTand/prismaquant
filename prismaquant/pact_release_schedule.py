@@ -2,7 +2,8 @@
 from fractions import Fraction
 
 from .commingling_receipt import expert_role_indices
-from .digests import DIRECT_ASCII_STRICT as codec
+from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
+from .pact_campaign_plan import sidecar_formats
 from .pact_campaign_roles import block_format_key, format_lane
 from .pact_release_master import ReleaseMaster
 from .pact_release_sharing import ReleaseBlock, ReleaseOption
@@ -19,7 +20,30 @@ def measured_class_count(units, formats):
     return len(set(profiles))
 
 
-def _release_problem(policy, schedule, catalog, fixed_source_bytes, *, members):
+def require_block_local_backings(owners_by_backing, modules):
+    """Summing block prices is exact only if variable modules own disjoint backings."""
+    for owners in owners_by_backing:
+        if len(owners) > 1 and not owners.isdisjoint(modules):
+            raise ValueError("additive resident prices require each resident backing in one block")
+
+
+def _fixed_payload(plan, frames, schedule):
+    sidecars = {}
+    for module, fmt in sidecar_formats(plan).items():
+        label = f"{fmt}/{module}"
+        proof = frames[label]
+        if (type(proof["container_bytes"]) is not int or proof["container_bytes"] <= 0
+                or not proof["wire_digests"] or not all(map(is_sha256hex, proof["wire_digests"].values()))
+                or not is_sha256hex(proof["roles_sha256"])):
+            raise ValueError(f"invalid fixed sidecar price for {label}")
+        sidecars[label] = proof
+    fixed = sum(plan["fixed_source_bytes"].values()) + schedule["fixed_wire"]
+    return dict(bytes=fixed + sum(p["container_bytes"] for p in sidecars.values()), sidecars=sidecars,
+                plan_digest=codec.sha256(plan))
+
+
+def _release_problem(policy, schedule, catalog, plan, *, members, frames):
+    fixed = _fixed_payload(plan, frames, schedule)
     basis = policy.get("payload", "frame")
     if basis not in ("frame", "role_payload", "packaged_layout"):
         raise ValueError("unknown release payload basis")
@@ -72,7 +96,7 @@ def _release_problem(policy, schedule, catalog, fixed_source_bytes, *, members):
     if any(set(b.get("formats", {})) - blocks.keys() for b in budgets) or set(rank_order) - blocks.keys():
         raise ValueError("unknown block in release policy")
     return ReleaseMaster(blocks, payload, caps, [schedule["fixed_resident"]]*len(caps),
-                         fixed_payload=fixed_source_bytes + schedule["fixed_wire"], encoded=payload), inventory
+                         fixed_payload=fixed["bytes"], encoded=payload), inventory, fixed
 
 
 def _payload_replay(releases, inventory, fixed):
@@ -103,21 +127,23 @@ def _payload_replay(releases, inventory, fixed):
                 adjacent_new_frame_bytes=new_frames, unique_role_wire_bytes=wire_bytes, adjacent_new_wire_bytes=new_wires)
 
 
-def share_releases(policy, schedule, catalog, fixed_source_bytes, *, members):
-    master, inventory = _release_problem(policy, schedule, catalog, fixed_source_bytes, members=members)
+def share_releases(policy, schedule, catalog, plan, *, members, frames):
+    master, inventory, fixed = _release_problem(policy, schedule, catalog, plan, members=members, frames=frames)
     report = master.solve(**{k: policy[k] for k in ("gamma", "alpha", "incumbent", "indifference", "setup_tolerance") if k in policy})
     for result in (report, report["independent"]):
         result.update(_payload_replay(result["releases"], inventory, master.fixed_payload))
     return report | dict(scope_digest=schedule["scope_digest"], schedule_sha256=codec.sha256(schedule),
-                         policy=policy, payload_basis=policy.get("payload", "frame"))
+                         policy=policy, fixed_payload=fixed, payload_basis=policy.get("payload", "frame"))
 
 
-def verified_release_rows(policy, report, schedule, catalog, fixed_source_bytes, members):
+def verified_release_rows(policy, report, schedule, catalog, plan, *, members, frames):
     """Reprice selected rows against the pinned schedule. Refuse stale or edited quality references."""
     if (report["scope_digest"] != schedule["scope_digest"] or report["schedule_sha256"] != codec.sha256(schedule)
             or report["policy"] != policy or report["currency"] != "pact_v2_b2"):
         raise ValueError("release receipt differs from the priced schedule or policy")
-    master, inventory = _release_problem(policy, schedule, catalog, fixed_source_bytes, members=members)
+    master, inventory, fixed = _release_problem(policy, schedule, catalog, plan, members=members, frames=frames)
+    if report["fixed_payload"] != fixed:
+        raise ValueError("release fixed payload differs from the priced plan or sidecar frames")
     refs, _ = master.independent()
     losses = master._totals(refs, independent=True)[1]
     paths = {n: [r["formats"][n] for r in report["releases"]] for n in members}

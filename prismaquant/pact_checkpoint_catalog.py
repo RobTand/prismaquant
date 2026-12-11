@@ -393,10 +393,11 @@ class CheckpointCatalog:
         return heads
 
     def select(self, budget_bytes, edition, *, vision=False, mtp=False, kv_reserve_bytes=0, release=None):
-        """Return the published frontier point with the lowest loss that fits the budget, including the selected heads.
+        """Select a named release or the lowest-loss published point that fits with the requested heads.
 
-        A complete frontier gives the exact optimum for each budget. A catalog from sampled cases gives the exact
-        optimum at each sampled cap. Between two caps, the loss is not above the optimum of the lower cap.
+        A complete frontier gives the exact optimum for each budget. Independent optimum cases give the
+        minimum loss at their sampled caps. Named shared releases can spend their configured B2 allowance
+        to reduce repository storage.
         """
         edition = resolve_platform_tier(edition)
         require(type(budget_bytes) is int and type(kv_reserve_bytes) is int
@@ -647,9 +648,9 @@ def main(argv=None):
        [--output CHECKPOINT] [--acknowledge-engine-args]
        REPOSITORY diff BEFORE AFTER
        REPOSITORY verify [--spec SPEC]
-select gives the published point with the lowest loss that fits the budget.
-A catalog from sampled cases is exact at each sampled cap.
-Between two caps, the loss is not above the optimum of the lower cap.""")
+Without --release, select gives the lowest-loss published point that fits the budget.
+Independent optimum cases give the minimum loss at their sampled caps.
+A named shared release can spend its configured B2 allowance to reduce repository storage.""")
         return
     try:
         require(len(argv) >= 2, "expected REPOSITORY and select, diff, or verify")

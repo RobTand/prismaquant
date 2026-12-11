@@ -5505,6 +5505,7 @@ pq_py_test(
         "//:pqtel/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -6751,10 +6752,14 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/digests",
         "//:prismaquant/pact_campaign_roles",
         "//:prismaquant/pact_release_master",
+        "//:prismaquant/pact_release_schedule",
         "//:prismaquant/pact_release_sharing",
+        "@pq_pip//numpy",
         "@pq_pip//pytest",
+        "@pq_pip//scipy",
     ],
 )
 
@@ -41051,6 +41056,7 @@ pq_py_library(
         "//:prismaquant/pact_checkpoint_reuse",
         "//:prismaquant/pact_continuous_campaign",
         "//:prismaquant/pact_platform_tiers",
+        "//:prismaquant/pact_release_schedule",
         "//:prismaquant/pact_v2_binder",
         "//:prismaquant/serving_profile_data",
         "//:prismaquant/tessera_formats",

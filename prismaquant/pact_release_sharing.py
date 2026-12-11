@@ -164,6 +164,21 @@ class ReleaseBlock:
 
     def feasible(self, path):
         rows = [menu[f] for menu, f in zip(self.options, path, strict=True)]
+        return self._feasible_prefix(rows)
+
+    def feasible_paths(self, menus):
+        """Enumerate legal columns from resource-filtered menus, pruning invalid prefixes."""
+        def extend(rows):
+            if len(rows) == len(menus):
+                yield rows
+                return
+            for row in menus[len(rows)]:
+                prefix = (*rows, row)
+                if self._feasible_prefix(prefix):
+                    yield from extend(prefix)
+        yield from extend(())
+
+    def _feasible_prefix(self, rows):
         ranks = [self.rank[self._layout(r)] for r in rows]
         return ((self.order != "total" or ranks == sorted(ranks))
                 and self._monotone(r.rates for r in rows)

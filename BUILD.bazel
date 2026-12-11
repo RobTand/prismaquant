@@ -16065,6 +16065,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/commingling_receipt",
         ":prismaquant/digests",
+        ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_campaign_roles",
         ":prismaquant/pact_release_master",
         ":prismaquant/pact_release_sharing",

@@ -14,7 +14,7 @@ from .pact_campaign_io import (
     require, role_digest, source_model_accounting, write,
 )
 from .pact_campaign_mixed import require_producer_catalog, frame_key, modeled_frame, wire_cells
-from .pact_campaign_plan import deployed, manifest_format
+from .pact_campaign_plan import deployed, manifest_format, sidecar_formats
 from .pact_campaign_roles import EDITIONS, OPTIONAL_HEADS, block_format_key, tier_admits, validate_role_formats
 from .pact_platform_tiers import PLATFORM_TIERS, format_family, platform_tier
 from .pact_v2_binder import PhysicalSchedule, WorkloadSpec, replay_pareto_v2
@@ -600,6 +600,11 @@ def format_mixing_tier_breakdown(variant_reports, base, *, tier_by_variant=None)
     return compare_variant_frontiers(variant_reports, base, tier_by_variant=tier_by_variant)["matched_resident_budgets"]
 
 
+def _require_block_local_prices(receipt, modules):
+    from .pact_release_schedule import require_block_local_backings
+    require_block_local_backings(({o["module"] for o in r["owners"]} for r in receipt["resident_inventory"]), modules)
+
+
 def _optimum_curve(solved, schedule, receipt, modules):
     """Join verified resident-capped optimum cases into one curve that holds both ends of the resident range."""
     require(all(f["goal"] == "optimum" and f["complete"] is True and f["status"] == "complete" and len(f["points"]) == 1
@@ -607,9 +612,7 @@ def _optimum_curve(solved, schedule, receipt, modules):
             "catalog cases require complete optimum solves with one point and only a resident cap")
     scales = {f["loss_scale"] for f in solved}
     require(len(scales) == 1, "catalog cases have different loss scales")
-    # The solver prices a backing with owners in two modules once. The block minimums then do not sum to the model minimum.
-    require(all(len(owners := {owner["module"] for owner in row["owners"]}) == 1 or owners.isdisjoint(modules)
-                for row in receipt["resident_inventory"]), "catalog cases require each resident backing in one block")
+    _require_block_local_prices(receipt, modules)
     blocks = [[(Fraction(row["loss"]), row["resident_bytes"][0]) for row in block] for block in schedule["blocks"]]
     fixed, = schedule["fixed_resident"]
     floor = fixed + sum(min(resident for _, resident in block) for block in blocks)
@@ -644,6 +647,8 @@ def catalog_frontier(base, refs):
     receipt = exact_receipt_json(pinned_bytes(inputs_root, inputs["receipt"]))
     require(receipt["scope"]["tensor_parallel"] == 1 and receipt["inventory_basis"] == "resident_tensors",
             "catalog requires a single-card resident tensor census")
+    if "release_sharing" in refs or "release_sharing" in priced:
+        _require_block_local_prices(receipt, priced["members"])
     solve = campaign_solve_json(pinned_bytes(root, report["solved"]), stage="solved")["inputs"]
     sources, _, physical, realized, _ = _stage3_inputs(priced, pin(base, refs["prices"]).path.parent, receipt,
                                                        _read_b2(inputs_root, inputs), solve)
@@ -785,9 +790,13 @@ def _campaign_prices(spec, base):
         report = (read_pin(base, sharing) if "release_sharing" in refs
                   else read_pin(pin(base, refs["prices"]).path.parent, sharing))
         plan = read_pin(root, inputs["plan_inputs"])
+        for module, fmt in sidecar_formats(plan).items():
+            key = f"{fmt}/{module}"
+            require(all(other["frames"][key] == prices["frames"][key] for other, _, _, _ in variants.values()),
+                    f"edition sidecar frame evidence differs at {key}")
         catalog = read_pin(root, inputs["catalog"])["catalog"]
-        frontier["release_rows"] = verified_release_rows(policy, report, schedule, catalog,
-                                                         sum(plan["fixed_source_bytes"].values()), black["members"])
+        frontier["release_rows"] = verified_release_rows(policy, report, schedule, catalog, plan,
+                                                         members=prices["members"], frames=prices["frames"])
     return black, variants, menus, provenance, topology
 
 

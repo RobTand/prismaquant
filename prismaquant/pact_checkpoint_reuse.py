@@ -15,15 +15,16 @@ def revision_reuse(revisions, recipe, ladders):
                 digests.add(digest)
         by_revision[name] = digests
 
-    roles = {shard: [role["cached_blob_sha256"] for mod in row["modules"].values() for role in mod["roles"]
-                     if "cached_blob_sha256" in role] for shard, row in recipe.items()}
+    roles = {shard: {role["cached_blob_sha256"] for mod in row["modules"].values() for role in mod["roles"]
+                     if "cached_blob_sha256" in role} for shard, row in recipe.items()}
 
     def summarize(names):
         files = Counter(digest for name in names for digest in by_revision[name])
-        uses = Counter(shard for name in names for shard in revisions[name] if shard in roles)
-        incidences = sum(n * len(roles[shard]) for shard, n in uses.items())
-        distinct = {digest for shard in uses for digest in roles[shard]}
-        return dict(revisions=names, release_role_incidences=incidences, distinct_wire_digests=len(distinct),
+        wires = Counter(digest for name in names for digest in
+                        {k for shard in revisions[name] for k in roles.get(shard, ())})
+        incidences = wires.total()
+        return dict(revisions=names, release_role_incidences=incidences, distinct_wire_digests=len(wires),
+                    raw_digest_reuse_percent=100 * (incidences - len(wires)) / incidences if incidences else 0.,
                     unique_packaged_files=len(files), unique_packaged_bytes=sum(sizes[k] for k in files),
                     shared_file_percent=100 * sum(n >= 2 for n in files.values()) / len(files) if files else 0.,
                     adjacent_new_file_bytes=[sum(sizes[k] for k in by_revision[b] - by_revision[a])

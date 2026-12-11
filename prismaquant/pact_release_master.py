@@ -2,6 +2,7 @@
 from collections import defaultdict
 from fractions import Fraction
 from math import inf, isfinite, nextafter
+from time import monotonic
 
 import numpy as np
 from scipy.optimize import Bounds, LinearConstraint, linprog, milp
@@ -29,25 +30,27 @@ class _RecoveryFailure(ValueError):
 
 
 def _mip(eq, resources, limits, objective, owners, verify):
-    """Retry on the original integer/rational replay. Tighten only rows that actually missed."""
-    limits = np.array(limits, dtype=float)
+    """Keep the original resource limits. Cut only assignments that fail exact replay."""
     matrix = vstack((eq, resources), format="csc")
     lo = np.r_[np.ones(eq.shape[0]), np.full(len(limits), -inf)]
-    for _ in range(3):
+    hi = np.r_[np.ones(eq.shape[0]), limits]
+    deadline = monotonic() + 70
+    while (remaining := deadline - monotonic()) > 0:
         result = milp(objective, integrality=np.ones(len(objective)), bounds=Bounds(0, 1),
-                      constraints=LinearConstraint(matrix, lo, np.r_[np.ones(eq.shape[0]), limits]),
-                      options={"threads": 1, "mip_rel_gap": 0., "time_limit": 70.})
+                      constraints=LinearConstraint(matrix, lo, hi),
+                      options={"threads": 1, "mip_rel_gap": 0., "time_limit": remaining})
         if result.x is None:
             raise _RecoveryFailure(f"no feasible restricted integer master: {result.message}")
         selected = np.flatnonzero(result.x[:len(owners)] > .5)
         if list(owners[selected]) != list(range(eq.shape[0])):
             raise ValueError("integer master omitted a block")
-        misses = verify(selected)
-        if not misses:
+        if not verify(selected):
             return selected, result
-        for k in misses:
-            limits[k] -= max(2e-6, abs(limits[k]) * 2e-6)
-    raise _RecoveryFailure("integer master missed a hard cap on replay")
+        # Each block chooses exactly one column. This cut excludes precisely this path tuple.
+        cut = csr_matrix((np.ones(len(selected)), selected, [0, len(selected)]), shape=(1, matrix.shape[1]))
+        matrix = vstack((matrix, cut), format="csc")
+        lo, hi = np.r_[lo, -inf], np.r_[hi, len(selected) - 1]
+    raise _RecoveryFailure("integer master time limit during hard-cap replay")
 
 
 def _one_per_block(owners, n):
@@ -96,9 +99,11 @@ class ReleaseMaster:
                 owners = np.repeat(np.arange(len(menus)), list(map(len, menus)))
                 resource = np.array([row.resident for row in options]).T
                 def misses(p):
-                    return np.flatnonzero(resource[:, p].sum(axis=1) > cap).tolist()
+                    return any(sum(options[j].resident[k] for j in p) > limit for k, limit in enumerate(cap))
                 p, result = _mip(_one_per_block(owners, len(menus)), csr_matrix(resource / self.scale),
                                  np.array(cap) / self.scale, [1e5 * float(r.loss) for r in options], owners, misses)
+                if result.status != 0 or result.mip_gap != 0:
+                    raise ValueError("independent B2 optimum is unproven on the original resident domain")
                 picks, gap = [options[j] for j in p], result.mip_gap
             for path, row in zip(refs.values(), picks, strict=True):
                 path.append(row.fmt)
@@ -140,6 +145,36 @@ class ReleaseMaster:
         return dict(releases=releases, unique_frame_bytes=size(union), repo_bytes=self.fixed_payload + size(union),
                     incremental_encode_cost=sum(self.encode_cost.get(k, 0) for k in union - self.encoded),
                     adjacent_new_wire_bytes=[size(after - before) for before, after in zip(keys, keys[1:])])
+
+    def _feasible_columns(self, quality):
+        """Search exact integer paths when the restricted columns admit only a fractional mix."""
+        blocks = list(self.blocks.items())
+        limits = [(*cap, quality[m]) if quality else cap for m, cap in enumerate(self.remaining)]
+        def use(row):
+            return (*row.resident, row.loss) if quality else row.resident
+
+        # Reserve the least possible use of each resource by the blocks still to come.
+        floors = [[tuple(min(col) for col in zip(*(use(row) for row in menu))) for menu in block.menus]
+                  for _, block in blocks]
+        free = [tuple(v - sum(block[m][k] for block in floors) for k, v in enumerate(limit))
+                for m, limit in enumerate(limits)]
+        choices = {}
+        def search(i, free):
+            if i == len(blocks):
+                return True
+            name, block = blocks[i]
+            available = [tuple(a + b for a, b in zip(room, floor)) for room, floor in zip(free, floors[i])]
+            menus = [[r for r in menu if all(a <= b for a, b in zip(use(r), room))]
+                     for menu, room in zip(block.menus, available)]
+            if not all(menus):
+                return False
+            for rows in block.feasible_paths(menus):
+                choices[name] = tuple(r.fmt for r in rows)
+                remaining = [tuple(b - a for b, a in zip(room, use(r))) for room, r in zip(available, rows)]
+                if search(i + 1, remaining):
+                    return True
+            return False
+        return choices if search(0, free) else None
 
     def solve(self, *, alpha=.005, gamma=None, incumbent=None, indifference=None, setup_tolerance=0):
         """Minimize payload at per-release B2 caps, or normalized B2 plus gamma per decimal GB."""
@@ -188,6 +223,28 @@ class ReleaseMaster:
             _, seed = block.price([{f: 0 for f in menu} for menu in block.options], {k: 0 for layout in block.layouts for k in layout},
                                   self.encoded)
             add(name, seed)
+
+        nested = all(self.blocks[n].feasible(path) for n, path in refs.items())
+        old = None
+        tolerance = None
+        if incumbent is not None:
+            if not isfinite(setup_tolerance) or setup_tolerance < 0 or (setup_tolerance and indifference is None):
+                raise ValueError("incumbent hysteresis needs explicit per-release regret allowances")
+            if indifference is not None:
+                tolerance = _fractions(indifference, self.count)
+            try:
+                old = self.replay(incumbent, ref, alpha=allowance)
+            except (ValueError, KeyError):
+                pass
+            if old is not None:
+                for name, path in incumbent.items():
+                    add(name, path)
+        fallback = incumbent if old is not None else refs if nested else None
+        if fallback is None and len(names) == 1:
+            fallback = self._feasible_columns(quality)
+            if fallback is not None:
+                for name, path in fallback.items():
+                    add(name, path)
 
         def price(dual, phase, exact=False):
             # The final pass uses rational prices and losses to give a lower bound in original units.
@@ -257,31 +314,37 @@ class ReleaseMaster:
                 if p not in pool[name] and v < marginal - 1e-11:
                     add(name, p)
                     grew = True
-            if not grew:
-                if phase:
-                    raise ValueError("no feasible release LP under the requested caps")
-                break
+            if grew:
+                continue
+            if phase:
+                raise ValueError("no feasible release LP under the requested caps")
 
-        def selected(p):
-            return {names[entries[j][0]]: entries[j][1] for j in p}
-        def misses(p):
-            resident, losses, _ = self._totals(selected(p))
-            res = [i*self.degree+k for i, cap in enumerate(self.caps) for k, b in enumerate(cap) if resident[i][k] > b]
-            return res + [self.count*self.degree+i for i, q in enumerate(quality) if losses[i] > q]
-        nested = all(self.blocks[n].feasible(path) for n, path in refs.items())
-        if gamma == 0 and nested and not any(ref_gaps):
-            report = independent.copy()
-            status = "nested independent integer optima"
-        else:
-            try:
-                p, opt = _mip(eq, resources, bounds, objective, owners, misses)
-                report = self.replay(selected(p), ref, alpha=allowance)
-                status = opt.message
-            except _RecoveryFailure as exc:
-                if not nested:
-                    raise
+            def selected(p):
+                return {names[entries[j][0]]: entries[j][1] for j in p}
+            def misses(p):
+                resident, losses, _ = self._totals(selected(p))
+                return (any(v > b for row, cap in zip(resident, self.caps) for v, b in zip(row, cap))
+                        or any(loss > q for loss, q in zip(losses, quality)))
+            if gamma == 0 and nested:
                 report = independent.copy()
-                status = f"replayed independent incumbent: {exc}"
+                status = "nested independent integer optima"
+                break
+            try:
+                picks, opt = _mip(eq, resources, bounds, objective, owners, misses)
+            except _RecoveryFailure as exc:
+                if fallback is None:
+                    fallback = self._feasible_columns(quality)
+                    if fallback is None:
+                        raise ValueError("no integer release assignment meets the original caps") from exc
+                    for name, path in fallback.items():
+                        add(name, path)
+                    continue
+                report = self.replay(fallback, ref, alpha=allowance)
+                status = f"replayed feasible incumbent: {exc}"
+            else:
+                report = self.replay(selected(picks), ref, alpha=allowance)
+                status = opt.message
+            break
         lower, _, _ = price(dual, False, exact=True)
         def score(receipt):
             loss = sum(w * Fraction(row["b2_exact"]) for w, row in zip(base_loss, receipt["releases"]))
@@ -289,22 +352,14 @@ class ReleaseMaster:
         # A nested independent path is also a feasible integer incumbent (including on MIP timeout).
         if nested and score(independent) <= score(report):
             report = independent.copy()
-        if incumbent is not None:
-            if indifference is None or not isfinite(setup_tolerance) or setup_tolerance < 0:
-                raise ValueError("incumbent hysteresis needs explicit per-release regret allowances")
-            tolerance = _fractions(indifference, self.count)
-            try:
-                old = self.replay(incumbent, ref, alpha=allowance)
-            except (ValueError, KeyError):
-                old = None
-            if old is not None:
-                regret = [max(Fraction(0), Fraction(a["b2_exact"]) - Fraction(b["b2_exact"]))
-                          for a, b in zip(old["releases"], report["releases"])]
-                setup = Fraction(str(setup_tolerance)) / (self.scale if capped else 1)
-                if (all(d <= t*r for d, t, r in zip(regret, tolerance, ref))
-                        and score(old) - score(report) <= setup):
-                    report = old
-                    report["hysteresis_b2_charge"] = [str(d) for d in regret]
+        if old is not None and tolerance is not None:
+            regret = [max(Fraction(0), Fraction(a["b2_exact"]) - Fraction(b["b2_exact"]))
+                      for a, b in zip(old["releases"], report["releases"])]
+            setup = Fraction(str(setup_tolerance)) / (self.scale if capped else 1)
+            if (all(d <= t*r for d, t, r in zip(regret, tolerance, ref))
+                    and score(old) - score(report) <= setup):
+                report = old
+                report["hysteresis_b2_charge"] = [str(d) for d in regret]
         primal = score(report)
         lower += weight * self.fixed_payload
         if lower > primal:

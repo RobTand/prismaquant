@@ -26090,7 +26090,8 @@ The release report grants no serving or promotion admission.
 The default release objective minimizes unique measured frame bytes with a 0.5% B2 allowance per release.
 Set `alpha` to one allowance or a list in release order. Set `gamma` to minimize the sum of normalized release
 losses plus the price per decimal GB. The independent references use the same measured menu and per-rank limits.
-The fixed payload includes fixed source bytes and fixed frames once. A local encode costs zero to repeat.
+The fixed payload counts source tensors, pinned frames, quantized embedding frames and planned MTP sidecars once.
+The priced plan binds sidecar roles, frame lengths and wire digests across the release ladder. A local encode costs zero to repeat.
 Set `payload` to `role_payload` to price physical role digests or `packaged_layout` to count each distinct
 block evaluation layout once. The latter estimates frame payload. Package publication measures whole-file bytes.
 
@@ -26104,10 +26105,13 @@ The solver checks every role's rate history and admits measured one-class fallba
 `prepare_expert_partition(..., with_relaxation=True)` also returns the independent-expert lower bound for the ordered cut search.
 
 The restricted LP prices new paths at the resident and quality duals. Global opening variables charge shared objects
-across blocks. The integer master replays unscaled integer bytes and rational measured B2. It tightens missed
-constraints before recovery. The receipt records independent references, separate frame and raw role-wire upgrade bytes, and the full pricing
+across blocks. The integer master replays unscaled integer bytes and rational measured B2. When an assignment exceeds a cap, the master excludes that assignment and keeps the original limits.
+Independent references require a closed MIP gap and an optimal solver verdict under those limits. Packaging uses the same reference solve.
+The master seeds a verified incumbent before integer recovery. If the LP columns admit only a fractional solution,
+integer feasibility search adds legal block paths under the remaining byte and B2 limits. The receipt records independent references, separate frame and raw role-wire upgrade bytes, and the full pricing
 lower bound. An open gap applies to the complete measured menu. A closed gap certifies the named objective on that menu.
-An optional `incumbent` maps blocks to eval paths. `indifference` limits each release's additional B2 as a fraction
+An optional `incumbent` maps blocks to eval paths. Supplying `indifference` also enables hysteresis.
+It limits each release's additional B2 as a fraction
 of its reference. `setup_tolerance` limits the total objective difference in original objective units.
 The receipt records retained B2 regret. The same hard caps apply to every incumbent.
 
@@ -26115,7 +26119,8 @@ Stage 3 writes a pinned `release_sharing.json`. The catalog reads the edition's 
 `variants.<edition>.release_sharing` pin with its `release_policy`. It replays the assignments against the pinned schedule.
 Each named release retains its own eval assignments, including releases with the same byte budget.
 Packaging retains only selected block formats across the editions. Fixed, PLE, vision and MTP shards use the regular
-catalog and loader checks. The upload receipt counts raw cached role digests and complete safetensors SHA-256 values.
+catalog and loader checks. The upload receipt counts each raw cached digest once per revision. Its raw reuse percentage is the fraction
+of release-digest incidences saved by sharing across revisions. It also hashes each complete safetensors file.
 It gives unique packaged bytes, the percentage of distinct files used by multiple revisions, and adjacent new-file
 bytes per ordered native release ladder. The catalog total includes all materialized shards. Stage 4 still measures served KL.
 
