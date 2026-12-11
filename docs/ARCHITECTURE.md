@@ -2806,9 +2806,9 @@ checkpoint names and provides the GLM leaf mapping. Scoped route receipts replay
 carried launcher declarations through `tessera.image_metadata` with explicit
 receipt inputs. Shape guards, refusal payloads and exact replay equality remain
 active. Package-root resource traversal reads the exact packaged JSON.
-The producer and serving pin is `e9e959e00ca3f80669c2bf38c7fc62ceedeb6378` under schema v2.
-Contract v87 uses lane schema v12, has 66 cells, and has SHA-256
-`2941fc6c4d8fc8e73840fcd11fe1eb6388292f995cc9aedaf0b5423f62e0658c`.
+The producer and serving pin is `23b4a4c144900089d5bf3017d411fefa1ebc7887` under schema v2.
+Contract v88 uses lane schema v12, has 82 cells, and has SHA-256
+`dbca0f83ef2f5e0050c6125bb18d69c28596aa70ed41a669ecec895e14faa6f1`.
 E2M1 R896 cells name dense and routed units on IMG-G `f8dbe1a0` at TP1 only, covering R896 on `run_tables: [[7]]` beside `TESSERA_E2M1_K2` `allowable_rungs` `[128, 1024]` (v71).
 PrismaQuant admits dense and routed units within those cells.
 Tessera #1719 removes the routed E2M1 start-state requirement. Whole TP1 units pass the lane predicate.
@@ -26742,9 +26742,9 @@ requires the capture image digest for Stage 0. Later measurement stages require 
 The capture job also checks the pinned Transformers, Torch and FLA versions.
 Qwen4 uses the verified `qwen4-5774-capture` image by its registry digest.
 The plan pins `sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799`.
-Contract v87 retains its 20 cells and adds 12 on `sha256:a9f987fdbd3e4493973ca4715eeb707620ef7d4fb3c8c391a0a9b7d730fbb70d`, a derivative with Tessera `16ac8ab3fa37`.
-The Qwen4 construction census selects the derivative for serving. Both images carry the mapper patch approved in Tessera #2425.
-The SHA-256 of `vllm/model_executor/models/qwen3_5.py` is `26bc836a98a0707cbefcebb90c93ef0d6f1ea31a3e1bcc262eeb64fe94fae3d6` on both images.
+Contract v88 retains its 20 cells and v87's 12 cells on `sha256:a9f987fdbd3e4493973ca4715eeb707620ef7d4fb3c8c391a0a9b7d730fbb70d`, and adds 16 cells on `sha256:bb9a79c4709c1d2aed234b486b17175bac662764ac40e210b53794b63532259d`, a derivative with Tessera `980c6d76b353` (adding full-band E4M3 T1 `256..2048` dense/routed and restoring E2M1 T2 routed from `R128`).
+The Qwen4 construction census selects the v88 derivative for serving. All three images carry the mapper patch approved in Tessera #2425.
+The SHA-256 of `vllm/model_executor/models/qwen3_5.py` is `26bc836a98a0707cbefcebb90c93ef0d6f1ea31a3e1bcc262eeb64fe94fae3d6` on all three images.
 The image-bound cells cover eager, resident TP1 decode and batch for the plan's BF16, FP8 T2, and E2M1 T2 candidates.
 The dense FP8 T2 menu includes R1024 as the uniform FP8 control and R1088 as a second candidate.
 `join-stage2` assembles their
@@ -31739,7 +31739,7 @@ checkpoint is unchanged after collection. The fill and frozen publication
 replay refuse a scoped census with missing or different `checkpoint_identity`
 digests (#5807). The fill reads and hashes the shards through an open checkpoint
 snapshot. It refuses a symlink at the checkpoint root or a weight manifest
-that differs from the shard bytes. At the pinned Tessera commit `e9e959e00`,
+that differs from the shard bytes. At the pinned Tessera commit `23b4a4c14`,
 `tools/tessera_route_census.py` emits `checkpoint_identity` after the
 checkpoint snapshot check from RobTand/tessera#2440.
 Open the shipcard before the census run so both snapshots include its weight

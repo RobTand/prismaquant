@@ -174,7 +174,8 @@ class HfTokenizer:
         self.model_id = self.directory.name
         self.tokenizer_sha256 = build_tokenizer_identity(directory)["content_sha256"]
         self.checkpoint = on_policy_checkpoint_identity(directory)
-        self.tokenizer = AutoTokenizer.from_pretrained(directory)
+        compat = self.directory / "tokenizer-compat"
+        self.tokenizer = AutoTokenizer.from_pretrained(compat if compat.is_dir() else directory)
         config = self.directory / "generation_config.json"
         raw = config.read_bytes() if config.is_file() else None
         self.generation_config = None if raw is None else dict(

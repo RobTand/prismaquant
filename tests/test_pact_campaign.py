@@ -228,7 +228,7 @@ def test_qwen4_plan_serves_all_candidates_on_its_qualified_upgrade():
     qwen4 = {"architectures": [QWEN4_ARCH]}
     glm = "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a"
     unknown_image = image.split("@")[0] + "@sha256:" + "0" * 64
-    assert len(qualified_image(qwen4, image, pinned=pinned)) == 12
+    assert len(qualified_image(qwen4, image, pinned=pinned)) == 16
     with pytest.raises(ValueError, match="serving image differs from the construction census"):
         qualified_image(qwen4, pinned, pinned=pinned)
     with pytest.raises(ValueError, match="serving image differs from the construction census"):
@@ -272,7 +272,7 @@ def test_qwen4_image_binds_admitted_cells_and_construction_census():
         cell_id = cell["id"].split("_runtime_")[0] + "_runtime_" + canonical_json_sha256(scope, where="runtime")
         duplicates.append(cell | {"id": cell_id, "runtime": runtime})
     variant = contract | {"lane_eligibility": lane | {"cells": lane["cells"] + duplicates}}
-    assert len(variant["lane_eligibility"]["cells"]) == 78
+    assert len(variant["lane_eligibility"]["cells"]) == 98
     with pytest.raises(ValueError, match="differs from the construction census"):
         qualified_image(qwen4, mirror, contract=variant)
 
@@ -280,7 +280,7 @@ def test_qwen4_image_binds_admitted_cells_and_construction_census():
     cell = next(c for c in admitted if c["structure"] == "dense"
                 and c["activation_contract"] == "e4m3_per_row_unfloored_t2")
     cell["runtime"]["kernel_build"] = "different-toolchain"
-    assert len(lane["cells"]) == 66
+    assert len(lane["cells"]) == 82
     with pytest.raises(ValueError, match="differs from the campaign plan"):
         qualified_image(qwen4, QWEN4_IMAGE, contract=contract, pinned=QWEN4_PLAN_IMAGE)
 
@@ -418,7 +418,7 @@ def test_legacy_construction_census_requires_one_kernel_build(absent):
     contract = campaign_json(installed_runtime_snapshot().raw)
     plan = {"architectures": ["Lfm2MoeForCausalLM"]}
     cells = qualified_image(plan, LFM_IMAGE, contract=contract)
-    assert len(cells) == 8 and len(contract["lane_eligibility"]["cells"]) == 66
+    assert len(cells) == 8 and len(contract["lane_eligibility"]["cells"]) == 82
     if absent:
         for cell in cells:
             del cell["runtime"]["kernel_build"]
@@ -444,7 +444,7 @@ def test_serving_image_upgrade_is_the_plan_runtime_with_other_tessera_code(chang
                                  image_id="94c90f57a60dd5070c728a0ceaec5ee69cb327a375abb3a06e9415064b585f33")
     cells = contract["lane_eligibility"]["cells"]
     new = [cell for cell in cells if cell["runtime"]["image"] == QWEN4_IMAGE]
-    assert len(new) == 12 and len(cells) == 66
+    assert len(new) == 16 and len(cells) == 82
     if change in ("vllm", "torch", "kernel_build"):  # one cell of the upgraded image was measured on another base
         new[0]["runtime"][change] += ".post1"
     elif change == "no_code":
@@ -466,7 +466,7 @@ def test_serving_image_upgrade_is_the_plan_runtime_with_other_tessera_code(chang
             require_plan_serving_image(plan, image, contract=contract)
         return
     admitted = require_plan_serving_image(plan, image, contract=contract)
-    assert len(admitted) == 12
+    assert len(admitted) == 16
     assert {cell["runtime"]["image"] for cell in admitted} == {QWEN4_IMAGE}
     assert serving_cell_code(admitted) == tuple(QWEN4_CODE.values())
     with pytest.raises(ValueError, match="construction census"):  # the census moved, so the plan image is not served again
@@ -596,7 +596,7 @@ def test_matched_cells_must_agree_on_code_and_resident_mode(change, refusal):
     from prismaquant.pact_campaign_io import serving_cell_code
 
     cells = qualified_image({"architectures": ["Qwen4MoeForConditionalGeneration"]}, QWEN4_IMAGE)
-    assert len(cells) == 12
+    assert len(cells) == 16
     assert serving_cell_code(cells) == tuple(QWEN4_CODE.values())
     with pytest.raises(ValueError, match=refusal):
         serving_cell_code([cells[0] | change, *cells[1:]])
@@ -1067,13 +1067,14 @@ def test_qwen4_public_head_menu_checks_producer_shape(tmp_path, put, rows, cols,
     assert STATIC_NVFP4 not in menu
     assert ("TESSERA_E2M1_K2_R896@e2m1_group16_ue4m3_dynamic_t2" in menu) is nvfp4
     assert ("TESSERA_E4M3_K1_R1024@e4m3_per_row_unfloored_t2" in menu) is fp8
-    assert "TESSERA_E4M3_K1_R1024" not in menu
+    assert ("TESSERA_E4M3_K1_R1024" in menu) is fp8
 
 
 @pytest.mark.parametrize(("model_type", "architectures", "image", "admitted"), [
     pytest.param("qwen4_moe", [QWEN4_ARCH], QWEN4_PLAN_IMAGE, (), id="qwen4-on-old-image"),
     pytest.param("qwen4_moe", [QWEN4_ARCH], GLM_IMAGE, (), id="qwen4-on-glm"),
     pytest.param("qwen4_moe", [QWEN4_ARCH], QWEN4_IMAGE, (
+        "TESSERA_E4M3_K1_R1024",
         "TESSERA_E4M3_K1_R1024@e4m3_per_row_unfloored_t2",
         "TESSERA_E4M3_K1_R1088@e4m3_per_row_unfloored_t2",
         "TESSERA_BF16_K1_R1024", "TESSERA_E2M1_K2_R896@e2m1_group16_ue4m3_dynamic_t2",
@@ -1113,7 +1114,7 @@ def test_standalone_head_binds_construction_image(tmp_path, put, model_type, arc
             assert not menu
         return
 
-    for fmt in sorted(set(admitted) | {fp8, "TESSERA_E4M3_K1_R1024@e4m3_per_row_unfloored_t2"}):
+    for fmt in sorted(set(admitted) | {fp8, STATIC_NVFP4, "TESSERA_E4M3_K1_R1024@e4m3_per_row_unfloored_t2"}):
         scope = scope_provenance(target, {"lm_head": replace(context, activation_contract=candidate_activation(fmt))})
         assignment = put(f"{fmt}.json", {"lm_head": fmt, "__prismaquant__": {
             "export_container": "tessera", "tessera_serving_scope": scope,
@@ -1435,7 +1436,8 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
         (FP8, "TESSERA_FP8", "fp8_per_token_dynamic", ["tessera::window_gemm_dense", "native_window_gemm"])
         if launch_test else (BF, "TESSERA_BF16", "bf16_unquantized", ["bf16.kernel", "resident"]))
     if case == "unplanned":
-        launch = list(REFUSED_DENSE_FP8)
+        # Legacy window_gemm_dense (QWEN3_IMAGE) is unqualified on QWEN4_IMAGE.
+        launch = ["tessera::window_gemm_dense", "native_window_gemm"]
     if sliced:
         activation = "e4m3_per_row_unfloored_t2"
         launch = ["tessera::fused_window_dense_t2", "native_fused_window_dense_e4m3mma_t2"]
@@ -1925,7 +1927,7 @@ def test_campaign_head_topology_and_export(tmp_path, monkeypatch, head_campaign,
         body_fmt = head_fmt
         menus.update(dense=[body_fmt], lm_head=[head_fmt])
         if mode == "qwen_fp8_evidence":
-            menus["lm_head"].append("TESSERA_E4M3_K1_R1024")
+            menus["lm_head"].append(STATIC_NVFP4)
         del menus[alias]
     if mode == "unknown_alias":
         config.update(model_type="qwen3", architectures=["Qwen3ForCausalLM"])
@@ -2228,7 +2230,7 @@ def test_fresh_lfm_wave2c_export_plans(tmp_path):
     """The Wave 2C exporter omitted routers that Tessera passes through by default."""
     # Keep the complete checkpoint name population with small, shape-valid matrices.
     config = dict(model_type="lfm2_moe", architectures=["Lfm2MoeForCausalLM"], num_hidden_layers=24,
-                  num_dense_layers=2, num_experts=32, num_experts_per_tok=4, hidden_size=128, moe_intermediate_size=128)
+                  num_dense_layers=2, num_experts=32, num_experts_per_tok=4, hidden_size=256, moe_intermediate_size=256)
     write(tmp_path, "config.json", codec.encoded(config))
     names, routers = [], []
     for layer in range(24):
@@ -2241,7 +2243,16 @@ def test_fresh_lfm_wave2c_export_plans(tmp_path):
             routers.append(prefix + "feed_forward.gate.weight")
         owners = [f"experts.{i}." for i in range(32)] if layer >= 2 else [""]
         names.extend(prefix + f"feed_forward.{owner}{role}.weight" for owner in owners for role in ("w1", "w3", "w2"))
-    save_file({n:torch.zeros(128,128,dtype=torch.uint8) for n in names + routers}, tmp_path/"model.safetensors")
+    # build_campaign_plan only reads the safetensors header; give real 256x256 shapes a sparse payload.
+    size = 256 * 256
+    offset, meta = 0, {}
+    for n in names + routers:
+        meta[n] = dict(dtype="U8", shape=[256, 256], data_offsets=[offset, offset + size])
+        offset += size
+    header = codec.encoded(meta)
+    with (tmp_path / "model.safetensors").open("wb") as shard:
+        shard.write(struct.pack("<Q", len(header)) + header)
+        shard.truncate(shard.tell() + offset)
     e2 = "TESSERA_E2M1_K2_R896@e2m1_group16_ue4m3_dynamic_t2"
     e4 = "TESSERA_E4M3_K1_R1088@e4m3_per_row_unfloored_t2"
     pilot = "TESSERA_E4M3_K1_R1024@e4m3_per_row_unfloored_t2"
@@ -3735,11 +3746,16 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
     if static:
         scope["operators"][operator]["quantizer"] = activation
     stale_mod = "e" if scenario == "routed_moe" else "q"
-    stale_key = f"{FP8}_R1024/{stale_mod}"
+    stale_key = f"{FP4}_R896/{stale_mod}"
     if stale:
-        stale_pair = REFUSED_DENSE_FP8 if scenario == "dense" else REFUSED_ROUTED_FP8
-        scope["operators"][stale_key] = op_row(FP8, stale_mod, [stale_mod], [1024]) | {
-            "structure": scenario, "launches": dict.fromkeys(scope["phases"], stale_pair)}
+        stale_pair = (
+            ("tessera.routed_fused_e2m1.dense_forward_quantized", "native_fused_window_dense_e2m1")
+            if scenario == "dense"
+            else ("tessera.routed_fused_e2m1.FusedRoutedE2M1MoE.__call__", "native_routed_fused_window_e2m1")
+        )
+        scope["operators"][stale_key] = op_row(FP4, stale_mod, [stale_mod], [896]) | {
+            "structure": scenario, "activation_contract": "e2m1_group16_ue4m3_static",
+            "launches": dict.fromkeys(scope["phases"], stale_pair)}
         if scenario == "routed_moe":
             scope.update(structure=scenario, routing_trace_sha256="b"*64, routing_histogram={"0": 1})
     coordinates = {p: {"windows": [0], "context_length": shape["M"]} for p, shape in scope["phases"].items()}

@@ -322,8 +322,8 @@ TESSERA_SOURCE_STATES = {
         "wire_recipes.py": "a45c3115906b750027127ca682fa260ba5d554d4a6dc7ec29c6ace99df87295d",
         "grammar.py": "9bafb08dc651b8c7bef98e1f5a227b7d3995c00b86ea42f0860458bdc0c4b1d5",
     },
-    "reader-pin-e9e959e0": {
-        "commit": "e9e959e00ca3f80669c2bf38c7fc62ceedeb6378",
+    "reader-pin-23b4a4c1": {
+        "commit": "23b4a4c144900089d5bf3017d411fefa1ebc7887",
         "export.py": "17806f10198b7a8696d49be3d7daba5cfc416bc913e76924d49abe570909f318",
         "wire_recipes.py": "a45c3115906b750027127ca682fa260ba5d554d4a6dc7ec29c6ace99df87295d",
         "grammar.py": "87e5b33b8e8c11c5f3e2b97c5e5055ecef5d83dd6ec2ae248df4564b454891e4",
@@ -380,7 +380,7 @@ TESSERA_EQUIVALENT_SOURCE_STATES = (
     "reader-pin-a5f3b232", "reader-pin-b40c93cb",
     "reader-pin-2dbac191", "reader-pin-fca4c6ce0", "reader-pin-8bf496ab",
     "reader-pin-ea05d50e", "reader-pin-d983ef2d", "reader-pin-47c9d81b", "reader-pin-4313b26b",
-    "reader-pin-d4cc5464", "reader-pin-e9e959e0",
+    "reader-pin-d4cc5464", "reader-pin-23b4a4c1",
 )
 
 
@@ -698,18 +698,21 @@ def live_pins() -> DomainPins:
 #: At v86 (d4cc54645c) grammar.py adds importance_rate_schedule and require_span_rates;
 #: export.py, wire_recipes.py, and all primary legal-rate counts are unchanged.
 #: At v87 require_span_rates refuses boolean and noninteger rates.
+#: At v88 (23b4a4c144) export.py, wire_recipes.py, and grammar.py match v87 (e9e959e0);
+#: includes T#2906/#2949 multi-class E2M1x2 arity=2, T#2909 hout_diag, T#2910 routing-weighted MoE Hessians,
+#: T#2948 Kronecker-Fisher column score hdiag, and 16 Qwen4 v88 cells (incl. full-band E4M3 T1 256..2048).
 FROZEN_PINS = DomainPins(
-    reader_dev_pin_commit="e9e959e00ca3f80669c2bf38c7fc62ceedeb6378",
+    reader_dev_pin_commit="23b4a4c144900089d5bf3017d411fefa1ebc7887",
     reader_dev_pin_contract_sha256=(
-        "2941fc6c4d8fc8e73840fcd11fe1eb6388292f995cc9aedaf0b5423f62e0658c"
+        "dbca0f83ef2f5e0050c6125bb18d69c28596aa70ed41a669ecec895e14faa6f1"
     ),
-    serving_runtime_pinned_commit="e9e959e00ca3f80669c2bf38c7fc62ceedeb6378",
+    serving_runtime_pinned_commit="23b4a4c144900089d5bf3017d411fefa1ebc7887",
     serving_runtime_pinned_version="0.1.0",
     serving_runtime_pinned_contract_sha256=(
-        "2941fc6c4d8fc8e73840fcd11fe1eb6388292f995cc9aedaf0b5423f62e0658c"
+        "dbca0f83ef2f5e0050c6125bb18d69c28596aa70ed41a669ecec895e14faa6f1"
     ),
     producer_installed_contract_sha256=(
-        "2941fc6c4d8fc8e73840fcd11fe1eb6388292f995cc9aedaf0b5423f62e0658c"
+        "dbca0f83ef2f5e0050c6125bb18d69c28596aa70ed41a669ecec895e14faa6f1"
     ),
 )
 

@@ -1,6 +1,7 @@
 """On-policy calibration / held-out evaluation traces (#6196): banks, packing, disjointness, stage wiring."""
 import copy
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -424,16 +425,25 @@ def test_tokenizer_identity_covers_every_tokenizer_file_and_the_checkpoint(tmp_p
 
     from prismaquant import on_policy_sampling
 
-    stub = SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda d: object()))
+    loaded_from = []
+    stub = SimpleNamespace(AutoTokenizer=SimpleNamespace(
+        from_pretrained=lambda d: loaded_from.append(Path(d)) or object()))
     monkeypatch.setitem(sys.modules, "transformers", stub)
     base = _model_dir(tmp_path, "a")
     plain = on_policy_sampling.HfTokenizer(base)
+    assert loaded_from == [base]
     for name, other in (("tokenizer.model", b"sentencepiece"), ("added_tokens.json", b'{"<x>": 9}'),
-                        ("chat_templates/tool.jinja", b"{{ tool }}")):
+                        ("chat_templates/tool.jinja", b"{{ tool }}"),
+                        ("tokenizer-compat/chat_template.jinja", b"{{ messages }}")):
         changed = _model_dir(tmp_path, "b-" + name.replace("/", "-"))
         (changed / name).parent.mkdir(exist_ok=True)
         (changed / name).write_bytes(other)
-        assert on_policy_sampling.HfTokenizer(changed).tokenizer_sha256 != plain.tokenizer_sha256, name
+        loaded_from.clear()
+        tok = on_policy_sampling.HfTokenizer(changed)
+        assert tok.tokenizer_sha256 != plain.tokenizer_sha256, name
+        expected_dir = changed / "tokenizer-compat" if name.startswith("tokenizer-compat/") else changed
+        assert loaded_from == [expected_dir]
+        assert tok.checkpoint == _checkpoint_oracle(changed)
     assert plain.tokenizer_sha256 == build_tokenizer_identity(base)["content_sha256"]
     assert plain.checkpoint == _checkpoint_oracle(base) and "model.safetensors" in plain.checkpoint["files"]
     (tmp_path / "empty").mkdir()
