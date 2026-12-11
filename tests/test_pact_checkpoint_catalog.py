@@ -441,7 +441,7 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
                 q256 = int(rate.split("@")[0])
                 label = unit.rsplit(".", 1)[1] if module == body else "weight"
                 blob = bytes([format_index + 1]) * (1 + format_index * (j == 0) if is_routed else 2 + format_index)
-                if fmt not in FORMATS:
+                if f"{family}_R{q256}" not in FORMATS:
                     blob += bytes([q256 % 251])
                 digest = bytes_sha256hex(blob)
                 wires.setdefault(fmt, {})[unit] = dict(blob_sha256=digest, source_wire_sha256=digest, blob_bytes=len(blob))
