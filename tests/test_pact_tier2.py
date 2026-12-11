@@ -474,8 +474,10 @@ def test_affine_requires_observed_single_l3_physical_cores(tmp_path):
         require_single_l3([])
 
 
-def test_captured_fp8_grid_uses_its_own_operator_image_and_launch():
+def test_captured_fp8_grid_uses_its_own_operator_image_and_launch(tmp_path):
     from types import SimpleNamespace
+    from prismaquant.pact_campaign_io import catalog_record
+    from prismaquant.pact_campaign_receipt import combined_backings, _whole_tuple_observations
     from prismaquant.pact_continuous_campaign import captured_rates
 
     table = installed_runtime_snapshot().eligibility
@@ -497,6 +499,28 @@ def test_captured_fp8_grid_uses_its_own_operator_image_and_launch():
     covered = set.union(*(grid(legacy,t1.activation_contract,pair) for pair in legacy.executes))
     assert covered == set(range(768,1265,16))
     assert not grid(t2,t1.activation_contract) and not grid(t1,FP8_T2)
+
+    formats = [candidate_format(FP8 + "_R1024", c.activation_contract) for c in (t1, t2)]
+    wire = put_wire(tmp_path, "role.tessera", b"one physical role")
+    catalog = {fmt: {"proj": wire.copy()} for fmt in formats}
+    censuses, times = [], {}
+    for fmt, cell, resident, ms in zip(formats, (t1, t2), (50, 80), (3, 7), strict=True):
+        key = fmt + "/proj"
+        digest = catalog_record(catalog, fmt, "proj")["blob_sha256"]
+        op = dict(modules=["proj"], reference_rungs=[1024], activation_contract=cell.activation_contract,
+                  launches={"decode": cell.executes[0]})
+        memory = [dict(backing=digest, byte_count=resident, owners=[dict(operator=key, module="proj", tensor="w")]),
+                  dict(backing="norm", byte_count=2, owners=[dict(operator="stock", module="norm", tensor="w")])]
+        censuses.append(dict(arm=fmt, operators={key: op}, fixed_modules=["norm"], backings=memory,
+                             resident_cuda_bytes=resident+2, placement={"layout": "uniform"}))
+        times[fmt] = {"decode": {"proj": ms}}
+    ops, memory = combined_backings(censuses, ["decode"], 0)
+    trials = _whole_tuple_observations({0: censuses}, times, ops, 1000)
+    keys = [fmt + "/proj" for fmt in formats]
+    assert t1.executes[0] != t2.executes[0]
+    assert {r["owners"][0]["operator"]: r["byte_count"] for r in memory} == {keys[0]: 50, keys[1]: 80, "stock": 2}
+    assert {r["readers"][0]["operator"]: (r["readers"][0]["lane"], r["ticks"]) for r in trials} == {
+        keys[0]: (t1.executes[0], 3000), keys[1]: (t2.executes[0], 7000)}
 
 
 def test_affine_receipt_replays_paired_draws_and_publishes_only_qualified_rungs():

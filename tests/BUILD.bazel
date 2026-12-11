@@ -21985,6 +21985,7 @@ pq_py_library(
         "//:prismaquant/lane_eligibility",
         "//:prismaquant/pact_campaign_io",
         "//:prismaquant/pact_campaign_prices",
+        "//:prismaquant/pact_campaign_receipt",
         "//:prismaquant/pact_campaign_roles",
         "//:prismaquant/pact_continuous_campaign",
         "//:prismaquant/pact_continuous_surface",
