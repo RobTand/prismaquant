@@ -58,7 +58,7 @@ def unit_structures(operators, members):
 def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     from .kl_measurement import summarize_per_sequence_kl
     from .pact_campaign_gold import campaign_export_metadata, matches_serving_scope, payload_accounting
-    from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_bytes, read_pin, read_tensors, require, write
+    from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_bytes, read_pin, read_tensors, require, receipt_trace_digests, recorded_trace_digests, write
 
     from .pact_campaign_io import (
         recorded_wave2c, recorded_wave2c_runtime, require_campaign_runtime, require_plan_serving_image, require_spark_host,
@@ -95,9 +95,12 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
         require_plan_serving_image(plan, image, contract=contract)
     receipt_root = pin(price_root, receipt_ref).path.parent
     evidence = read_pin(price_root, receipt_ref)["evidence"]
+    binding = receipt_trace_digests(spec, base, evidence, receipt_root, plan)
     teacher = read_pin(base, spec["teacher"])
     teacher_sha = teacher["metrics"]["teacher_logits_sha256"]
     gate = teacher["metrics"]["gate_ids_sha256"]
+    require(recorded_trace_digests(teacher["metrics"]) == binding
+            and (not binding or gate == evidence["gate_ids"]["sha256"]), "teacher differs from the selected traces")
     require(teacher["kind"] == "teacher" and teacher["verdict"] == "pass"
             and teacher["teacher_logits"]["sha256"] == teacher_sha
             and teacher["model_sha256"] == scope.checkpoint_sha256
@@ -116,6 +119,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
         metrics = arm["metrics"]
         require(arm["stage2_scope_digest"] == scope.digest()
                 and matches_serving_scope(arm["runtime"], scope)
+                and recorded_trace_digests(metrics) == binding
                 and metrics["gate_ids_sha256"] == gate and metrics["teacher_logits_sha256"] == teacher_sha
                 and metrics["kl_tail_domain"] == "sequence" and metrics["kl_max"] == max(metrics["kl_per_sample"])
                 and len(metrics["kl_per_sample"]) == metrics["eval_window_count"] == teacher["metrics"]["eval_window_count"]

@@ -12,7 +12,7 @@ from .commingling_receipt import (
 )
 from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
 from .pact_campaign_io import (
-    campaign_label, campaign_json, fit_placements, pin, pinned_bytes, placement_layout, read_pin, require, write,
+    campaign_label, campaign_json, fit_placements, pin, pinned_bytes, placement_layout, read_pin, recorded_trace_digests, require, trace_digests, write,
 )
 from .pact_campaign_io import (
     normalize_stage2_native_extensions, require_campaign_runtime, require_contract_native_extensions,
@@ -121,7 +121,7 @@ _RESERVED_FIT_EVIDENCE = frozenset((
     "protocol", "trace", "resident_tensors", "synchronous_isolated",
     "measured_whole_tuple", "producer_catalog", "routing_traces",
     "isolated", "receipt", "backings", "commingling_penalties", "scope",
-    "fit_ids", "gate_ids", "route_capture", "source_token_spans",
+    "fit_ids", "gate_ids", "fit_trace", "gate_trace", "route_capture", "source_token_spans",
 ))
 
 
@@ -202,6 +202,8 @@ def _read_paired_ab_ms(source, base, *, phase, lane, op, scope, require_pinned_a
                 and len(ph["windows"]) * ph["context_length"] == expected_phase.M,
                 f"routed fit phase shape at {phase} differs from Stage 2 scope")
         if expected_measurement is not None:
+            require(recorded_trace_digests(meas) == recorded_trace_digests(expected_measurement),
+                    "routed fit measurement trace digests differ from Stage 2 scope")
             for mkey in ("source_files_sha256", "ids_sha256", "route_capture_sha256", "source_token_spans_sha256"):
                 require(meas.get(mkey) == expected_measurement.get(mkey),
                         f"routed fit measurement {mkey} differs from Stage 2 scope")
@@ -635,7 +637,9 @@ def assemble_stage2(spec, base, output):
         copy("route_capture", spec["route_capture"])
     else:
         require("route_capture" not in spec and "routing_traces" not in spec, "routing evidence differs from topology")
-    for key in ("fit_ids","gate_ids","routing_traces"):
+    from .pact_campaign_io import require_trace_pair, trace_pins
+    traces = trace_pins(spec)
+    for key in ("fit_ids", "gate_ids", "routing_traces", *traces):
         if key in spec:
             copy(key,spec[key])
     from safetensors import safe_open
@@ -658,6 +662,7 @@ def assemble_stage2(spec, base, output):
         require(ids.ndim == 2 and ids.numel() and not ids.is_floating_point() and not ids.is_complex()
                 and ids.min().item() >= 0 and ids.max().item() < 2**31, "invalid token window")
         populations[split] = ids
+    require_trace_pair(spec, base, plan=plan, **populations)
     check_source_spans(populations, spans)
     window_ids = {s:{token_ids_int32_sha256([row]) for row in ids} for s,ids in populations.items()}
     require(window_ids["fit"].isdisjoint(window_ids["gate"]), "fit and gate token windows overlap")
@@ -707,6 +712,7 @@ def assemble_stage2(spec, base, output):
                     and inputs["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
                     and inputs["routing_sha256"] == (evidence["routing_traces"]["sha256"] if "routing_traces" in evidence else None),
                     "different arm calibration or topology")
+            require(recorded_trace_digests(inputs) == trace_digests(spec), "Stage 2 arm differs on trace pair")
             require((arm,r,records["manifest"]["sha256"]) == (census["arm"],census["rank"],census["checkpoint_manifest_sha256"])
                     and runtime in (None,census["runtime"]) and prime in (None,census["isolated_stream_prime_cycles"]), "different arm runtime")
             runtime,prime = census["runtime"],census["isolated_stream_prime_cycles"]
@@ -865,7 +871,7 @@ def assemble_stage2(spec, base, output):
     require(isinstance(raw_models, list), "fused_models must be a list")
     models = list(raw_models)
     for key, ref in spec.get("fused_evidence", {}).items():
-        require(key not in evidence and key not in ("measured_whole_tuple", "producer_catalog")
+        require(key not in evidence and key not in _RESERVED_FIT_EVIDENCE
                 and key == campaign_label(key), "duplicate fused model evidence")
         copy(key, ref)
     if "routed_class_fit" in spec:
@@ -874,6 +880,7 @@ def assemble_stage2(spec, base, output):
             spec["routed_class_fit"], base, scope=parsed, ticks_per_ms=ticks_per_ms,
             require_pinned_arms=True,
             expected_measurement={
+                **trace_digests(spec),
                 "source_files_sha256": spec["source_files"]["sha256"],
                 "ids_sha256": evidence["fit_ids"]["sha256"],
                 "route_capture_sha256": evidence.get("route_capture", {}).get("sha256"),
@@ -887,7 +894,7 @@ def assemble_stage2(spec, base, output):
         existing_keys = {(m.get("operator"), m.get("phase"), tuple(m.get("lane", ()))) for m in models if isinstance(m, dict)}
         fit_key, = fitted_evidence.keys()
         for key, doc in fitted_evidence.items():
-            require(key not in evidence and key not in ("measured_whole_tuple", "producer_catalog")
+            require(key not in evidence and key not in _RESERVED_FIT_EVIDENCE
                     and key == campaign_label(key), "duplicate fused model evidence")
             evidence[key] = write(output, f"{key}.json", codec.encoded(doc))
         seen_audit = set()

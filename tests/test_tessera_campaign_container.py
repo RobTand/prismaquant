@@ -783,3 +783,16 @@ def test_tessera_load_built_launcher_boundaries_and_builder_masking(tmp_path, mo
         bank_builder.build_bank(tmp_path / "out", list(bank_builder.DEFAULT_MODULES), image_digest="sha256:" + "a" * 64)
     with pytest.raises(ValueError, match="non-empty subset"):
         bank_builder.build_bank(tmp_path / "out", ["rogue_ext"], image_digest="sha256:" + "a" * 64)
+
+
+def test_stage2_grant_uses_one_l3(tmp_path):
+    from tools.tessera_campaign_container import stage2_l3
+
+    for cpu in (5, 9, 15, 19):
+        directory = tmp_path / f"cpu{cpu}/cache/index3"
+        directory.mkdir(parents=True)
+        (directory / "level").write_text("3")
+        (directory / "shared_cpu_list").write_text("0-9" if cpu < 10 else "10-19")
+    assert stage2_l3([15, 19], tmp_path) == "10-19"
+    with pytest.raises(RuntimeError, match="one L3"):
+        stage2_l3([9, 15], tmp_path)
