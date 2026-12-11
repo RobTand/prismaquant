@@ -80,6 +80,54 @@ def _echoed_prompt_ids(response):
     return copies[0] if copies else None
 
 
+class RequestCancelled(RuntimeError):
+    """Raised inside a worker when a discarded in-flight sampling request is aborted."""
+
+
+class RequestCancellation:
+    """Thread-safe cancellation handle that interrupts an in-flight transport."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._cancelled = False
+        self._callbacks: list[Callable[[], None]] = []
+
+    @property
+    def cancelled(self) -> bool:
+        with self._lock:
+            return self._cancelled
+
+    def register(self, callback: Callable[[], None]) -> None:
+        run_now = False
+        with self._lock:
+            if self._cancelled:
+                run_now = True
+            else:
+                self._callbacks.append(callback)
+        if run_now:
+            callback()
+
+    def unregister(self, callback: Callable[[], None]) -> None:
+        with self._lock:
+            try:
+                self._callbacks.remove(callback)
+            except ValueError:
+                pass
+
+    def cancel(self) -> None:
+        with self._lock:
+            if self._cancelled:
+                return
+            self._cancelled = True
+            callbacks = list(self._callbacks)
+            self._callbacks.clear()
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception:
+                pass
+
+
 class _ServerSampler:
     """A vLLM endpoint over an injected ``post(path, payload) -> dict``, bound to one served model and image."""
     path, require_echo = "", False
@@ -126,14 +174,37 @@ class _ServerSampler:
         response = self.post(self.path, self.payload(request, sampling, seed))
         return self._sampled_ids(response, request.prompt_ids)
 
+    def _complete_cancellable(self, request, sampling, seed, cancel: RequestCancellation):
+        if cancel.cancelled:
+            raise RequestCancelled("on-policy request cancelled")
+        payload = self.payload(request, sampling, seed)
+        post_cancellable = getattr(self.post, "post_cancellable", None)
+        if post_cancellable is not None:
+            response = post_cancellable(self.path, payload, cancel)
+        else:
+            response = self.post(self.path, payload)
+        if cancel.cancelled:
+            raise RequestCancelled("on-policy request cancelled")
+        return self._sampled_ids(response, request.prompt_ids)
+
+
+def require_concurrent_sampler(sampler) -> None:
+    """Fail closed unless ``sampler`` supports isolated ordered concurrent provenance commits."""
+    if not isinstance(sampler, _ServerSampler):
+        raise ValueError(
+            "on-policy concurrency > 1 requires a CompletionsSampler or ChatSampler "
+            f"(got {type(sampler).__name__})"
+        )
+
 
 def submit_completion(pool, sampler, request, sampling, seed):
-    """Return an ordered result reader. Only a consumed server answer contributes provenance."""
-    if not isinstance(sampler, _ServerSampler):
-        return pool.submit(sampler.complete, request, sampling, seed).result
+    """Return ``(resolve, cancel)``. Only a consumed server answer contributes provenance."""
+    require_concurrent_sampler(sampler)
     worker = copy(sampler)
     worker.seen_models = set()
-    future = pool.submit(worker.complete, request, sampling, seed)
+    worker._models_lock = Lock()
+    cancel = RequestCancellation()
+    future = pool.submit(worker._complete_cancellable, request, sampling, seed, cancel)
 
     def result():
         try:
@@ -141,7 +212,12 @@ def submit_completion(pool, sampler, request, sampling, seed):
         finally:
             with sampler._models_lock:
                 sampler.seen_models.update(worker.seen_models)
-    return result
+
+    def cancel_request():
+        cancel.cancel()
+        future.cancel()
+
+    return result, cancel_request
 
 
 class CompletionsSampler(_ServerSampler):

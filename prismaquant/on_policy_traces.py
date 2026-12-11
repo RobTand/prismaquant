@@ -23,11 +23,13 @@ from itertools import count
 import json
 import math
 from pathlib import Path
+import sys
 
 from . import on_policy_prompts
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, is_sha256hex, text_sha256hex
 from .on_policy_prompts import DOMAINS, NGRAM_N, PACK_VERSION, SPLITS, prompt_pack_sha256
-from .on_policy_sampling import ChatSampler, CompletionsSampler, Request, Sampling, submit_completion
+from .on_policy_sampling import (ChatSampler, CompletionsSampler, Request, RequestCancelled, Sampling,
+                                 require_concurrent_sampler, submit_completion)
 from .on_policy_verify import (IMAGE_REFERENCE, PUBLISHED_FILES, SCHEMA, SERVING_BACKENDS, SPAN_SPLITS,
                                SPEC_KEYS, TraceDisjointnessError, _manifest_fields, _row_shas, _spans,
                                bind_ids, load_trace, source_checkpoint_sha256, verify_disjoint,
@@ -44,8 +46,8 @@ class TraceConfig:
     concurrency: int = 1
 
     def __post_init__(self):
-        if type(self.concurrency) is not int or self.concurrency < 1:
-            raise ValueError("on-policy concurrency must be a positive integer")
+        if type(self.concurrency) is not int or self.concurrency < 1 or self.concurrency > sys.maxsize:
+            raise ValueError(f"on-policy concurrency must be an integer in [1, {sys.maxsize}]")
 
     def check_backend(self, backend):
         if backend == "hf" and self.concurrency > 1:
@@ -77,6 +79,8 @@ def generate_trace(model, sampler, split, config: TraceConfig, *, backend: str) 
     from .tensor_digests import token_ids_int32_sha256
 
     config.check_backend(backend)
+    if config.concurrency > 1:
+        require_concurrent_sampler(sampler)
     rows = config.target_tokens // config.seq_len
     if rows < 1:
         raise ValueError("on-policy trace target_tokens is below one seq_len row")
@@ -238,14 +242,84 @@ def dual_kl_report(text, on_policy, *, pair, text_gate_ids_sha256):
 
 
 def _http_post(base_url):
-    import urllib.request
+    import http.client
+    import socket
+    import urllib.error
+    import urllib.parse
 
-    def post(path, payload):
-        request = urllib.request.Request(base_url.rstrip("/") + path, data=json.dumps(payload).encode(),
-                                         headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(request, timeout=3600) as response:
-            return json.loads(response.read())
-    return post
+    if not base_url:
+        raise ValueError("on-policy server backend requires --base-url")
+    parsed = urllib.parse.urlsplit(str(base_url))
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"on-policy server --base-url must be an http(s) URL, got {base_url!r}")
+    base_path = parsed.path.rstrip("/")
+    host = parsed.hostname
+    port = parsed.port
+    use_https = parsed.scheme == "https"
+
+    class _AbortableMixin:
+        def __init__(self, *args, cancel=None, **kwargs):
+            self._cancel = cancel
+            self._abort_hook = None
+            super().__init__(*args, **kwargs)
+
+        def connect(self):
+            if self._cancel is not None and self._cancel.cancelled:
+                raise RequestCancelled("on-policy HTTP request cancelled")
+            super().connect()
+            if self._cancel is not None:
+                sock = self.sock
+
+                def _abort():
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except (OSError, ValueError):
+                        pass
+                    try:
+                        sock.close()
+                    except (OSError, ValueError):
+                        pass
+
+                self._abort_hook = _abort
+                self._cancel.register(_abort)
+                if self._cancel.cancelled:
+                    raise RequestCancelled("on-policy HTTP request cancelled")
+
+        def close(self):
+            if self._cancel is not None and self._abort_hook is not None:
+                self._cancel.unregister(self._abort_hook)
+                self._abort_hook = None
+            super().close()
+
+    class _AbortableHTTPConnection(_AbortableMixin, http.client.HTTPConnection):
+        pass
+
+    class _AbortableHTTPSConnection(_AbortableMixin, http.client.HTTPSConnection):
+        pass
+
+    conn_cls = _AbortableHTTPSConnection if use_https else _AbortableHTTPConnection
+
+    class _HttpPost:
+        def __call__(self, path, payload):
+            return self.post_cancellable(path, payload, None)
+
+        def post_cancellable(self, path, payload, cancel):
+            if cancel is not None and cancel.cancelled:
+                raise RequestCancelled("on-policy HTTP request cancelled")
+            full_path = base_path + path
+            body = json.dumps(payload).encode()
+            conn = conn_cls(host, port, timeout=3600, cancel=cancel)
+            try:
+                conn.request("POST", full_path, body=body, headers={"Content-Type": "application/json"})
+                response = conn.getresponse()
+                if response.status < 200 or response.status >= 300:
+                    url = f"{parsed.scheme}://{parsed.netloc}{full_path}"
+                    raise urllib.error.HTTPError(url, response.status, response.reason, response.headers, None)
+                return json.loads(response.read())
+            finally:
+                conn.close()
+
+    return _HttpPost()
 
 
 def main(argv=None):
