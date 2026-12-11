@@ -309,15 +309,42 @@ def arm_view(spec, base, output):
 
 def _stage_unit(pair):
     """Hard-link one cached wire. Copy it when the wire is on another file system."""
-    path, target = pair
     import errno
     from shutil import copyfile
-    try:
-        os.link(path, target)
-    except OSError as exc:
-        if exc.errno != errno.EXDEV:
-            raise
-        copyfile(path, target)
+    from .pact_campaign_io import publish_wire
+
+    path, target, size, digest = pair
+    def populate(pending):
+        try:
+            os.link(path, pending)
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+            copyfile(path, pending)
+    publish_wire(target, size, digest, populate)
+
+
+def _stage_cached_units(directory, catalogs):
+    from .pact_campaign_io import catalog_roles
+
+    units, staged = {}, {}
+    for root, catalog, assignments in catalogs:
+        for name, fmt in assignments.items():
+            for row in catalog_roles(catalog, fmt, name):
+                path = Path(row["rel_path"])
+                if root is not None:
+                    require(not path.is_absolute(), f"MTP wire path must be relative: {path}")
+                    path = (root / path).resolve()
+                    require(path.is_relative_to(root), f"MTP wire path escapes shard root: {path}")
+                digest, size = row["blob_sha256"], row["blob_bytes"]
+                target = directory / (digest + ".tessera")
+                entry = staged.setdefault(target, (path, target, size, digest))
+                require(entry[2] == size, f"{name}: conflicting physical wire size")
+                identity = row["identity"]
+                require(identity["unit"] not in units, "repeated producer unit")
+                units[identity["unit"]] = dict(file=target.name, blob_sha256=digest, blob_bytes=size, identity=identity)
+    each_on_io_pool(_stage_unit, staged.values())
+    return units, staged
 
 
 def each_on_io_pool(fn, items):
@@ -427,7 +454,7 @@ def export_arm(spec, base, output, *, cached_producer=None):
     from tessera.checkpoint_identity import SourceSnapshot, source_identity
     from tessera.source_digest_cache import SourceDigestCache
     import tessera
-    from .pact_campaign_io import container_stage, require_body_view, wire_roles
+    from .pact_campaign_io import container_stage, require_body_view
     from .tessera_reuse_authority import AUTHORITY_PATH
     from .pact_campaign_io import measured_environment, require_plan_serving_image, require_spark_host
     from .pact_campaign_plan import output_head_tensor
@@ -513,34 +540,11 @@ def export_arm(spec, base, output, *, cached_producer=None):
         _require_hout_exporter(exporter, env)
     with TemporaryDirectory(dir=output,prefix=".cache-") as tmp:
         directory = Path(tmp)
-        units, staged = {}, []
-        for name,fmt in assignment.items():
-            for row in wire_roles(table["catalog"][fmt][name]):
-                target = f"unit-{len(units)}.tessera"
-                staged.append((Path(row["rel_path"]), directory / target))
-                identity = row["identity"]
-                require(identity["unit"] not in units, "repeated producer unit")
-                units[identity["unit"]] = dict(file=target,blob_sha256=row["blob_sha256"],blob_bytes=row["blob_bytes"],identity=identity)
+        catalogs = [(None, table["catalog"], assignment)]
         if mtp_wires_bundle is not None:
-            mtp_root, mtp_catalog = mtp_wires_bundle
-            for mod, fmt in sorted(mtp_plan["formats"].items()):
-                require(fmt in mtp_catalog, f"MTP wire catalog missing format {fmt} for {mod}")
-                for name in mtp_plan["members"][mod]:
-                    require(name in mtp_catalog[fmt], f"MTP wire catalog missing unit {name} at {fmt}")
-                    for row in wire_roles(mtp_catalog[fmt][name]):
-                        raw_path = Path(row["rel_path"])
-                        require(not raw_path.is_absolute(), f"MTP wire path must be relative: {raw_path}")
-                        path = (mtp_root / raw_path).resolve()
-                        require(path.is_relative_to(mtp_root), f"MTP wire path escapes shard root: {raw_path}")
-                        require(row.get("source_wire_sha256") == row["blob_sha256"],
-                                f"MTP wire source digest differs from blob digest at {name}")
-                        target = f"unit-{len(units)}.tessera"
-                        staged.append((path, directory / target))
-                        identity = row["identity"]
-                        require(identity["unit"] not in units, "repeated producer unit")
-                        units[identity["unit"]] = dict(file=target, blob_sha256=row["blob_sha256"],
-                                                       blob_bytes=row["blob_bytes"], identity=identity)
-        each_on_io_pool(_stage_unit, staged)
+            mtp_assignments = {name: fmt for mod, fmt in mtp_plan["formats"].items() for name in mtp_plan["members"][mod]}
+            catalogs.append((*mtp_wires_bundle, mtp_assignments))
+        units, staged = _stage_cached_units(directory, catalogs)
         hessian_arg = (_write_hessian_collection(directory, [(hessian.path, hessian.sha256),
                                                              (mtp_hessian.path, mtp_hessian.sha256)])
                        if mtp_hessian is not None else hessian.path)
@@ -568,7 +572,7 @@ def export_arm(spec, base, output, *, cached_producer=None):
             from tessera.serving_parts import merge_serving_parts
 
             merge_serving_parts([destination], checkpoint, source, move=True, source_digest_cache=source_cache)
-        each_on_io_pool(os.unlink, (target for _, target in staged))  # rmtree removes the rest, and all of it after a failure
+        each_on_io_pool(os.unlink, staged)  # rmtree removes the rest, and all of it after a failure
     config = campaign_json((checkpoint / "config.json").read_bytes())
     quantization = config.pop("quantization_config")
     require(codec.encoded(config) == codec.encoded(source_config),

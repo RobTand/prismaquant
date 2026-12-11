@@ -444,7 +444,7 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
                 if fmt not in FORMATS:
                     blob += bytes([q256 % 251])
                 digest = bytes_sha256hex(blob)
-                wires.setdefault(fmt, {})[unit] = dict(blob_sha256=digest)
+                wires.setdefault(fmt, {})[unit] = dict(blob_sha256=digest, source_wire_sha256=digest, blob_bytes=len(blob))
                 role = dict(tensor=source_keys[unit], rows=256, cols=256,
                             role=label, q256=q256, cached_blob_sha256=digest)
                 wire = unit + ".wire" if is_routed else native + ".wire_bytes"

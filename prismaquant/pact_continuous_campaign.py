@@ -146,7 +146,7 @@ def _prepare_lane(name, reference, op, info, members, costs, catalog, request, b
         raise ValueError(f"{name}: source roles or reference lane differ")
     curves = [B2Curve.fit(u,op.family,op.structure,op.activation_contract,costs[u]) for u in op.role_order]
     from .digests import is_sha256hex
-    from .pact_campaign_io import catalog_record, role_digest, wire_roles
+    from .pact_campaign_io import catalog_roles, role_digest
     static = requires_input_global_scale(op.activation_contract)
     for curve, role in zip(curves, info["source_roles"], strict=True):
         measured = costs[curve.unit][reference] if static else None
@@ -158,8 +158,8 @@ def _prepare_lane(name, reference, op, info, members, costs, catalog, request, b
                 raise ValueError(f"{curve.unit}: B2 anchor activation scale differs from the reference")
             if cell["shape"] != [role["rows"], role["cols"]] or not is_sha256hex(digest):
                 raise ValueError(f"{curve.unit}: B2 anchor differs from source geometry or wire")
-            record = catalog_record(catalog, fmt, curve.unit)
-            if role_digest([r["source_wire_sha256"] for r in wire_roles(record)]) != digest:
+            roles = catalog_roles(catalog, fmt, curve.unit)
+            if role_digest([r["source_wire_sha256"] for r in roles]) != digest:
                 raise ValueError(f"{curve.unit}: B2 anchor wire differs from sparse catalog")
     rows = {}
     for option in block:

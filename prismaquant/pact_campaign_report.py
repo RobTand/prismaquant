@@ -10,8 +10,8 @@ from .activation_operators import candidate_format
 from .commingling_receipt import ComminglingReceipt, exact_receipt_json
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from .pact_campaign_io import (
-    campaign_case_inputs, campaign_json, campaign_label, campaign_solve_json, catalog_record, pin, pinned_bytes, read_pin, recorded_wave2c,
-    require, role_digest, source_model_accounting, wire_roles, write,
+    campaign_case_inputs, campaign_json, campaign_label, campaign_solve_json, catalog_roles, pin, pinned_bytes, read_pin, recorded_wave2c,
+    require, role_digest, source_model_accounting, write,
 )
 from .pact_campaign_mixed import require_producer_catalog, frame_key, modeled_frame, wire_cells
 from .pact_campaign_plan import deployed, manifest_format
@@ -398,7 +398,7 @@ def report_campaign(spec, base, output, *, spec_base=None, replay_recipe=None):
             require(codec.sha256(mapping) == point["assignment_sha256"] == assign["sha256"], "replayed assignment differs")
             proof = dict(**_replay_accounting(priced, receipt, owner_index, point, front["sha256"]),
                 assignment=assign, proposal=proposal, payload_bpp=8 * (point["wire_bytes"] - fixed_wire) / priced["quantizable_params"],
-                cached_blob_sha256={u: role_digest([r["blob_sha256"] for r in wire_roles(catalog_record(catalogue, fmt, u))]) for u, fmt in mapping.items()},
+                cached_blob_sha256={u: role_digest([r["blob_sha256"] for r in catalog_roles(catalogue, fmt, u)]) for u, fmt in mapping.items()},
                 source_wire_sha256={u: combined[u][fmt]["wire_sha256"] for u, fmt in mapping.items()})
             live = proof["resident_by_rank"]
             if priced["shared_bf16_bytes"]:

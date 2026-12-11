@@ -7,8 +7,8 @@ from math import isfinite, prod
 from .commingling_receipt import load_commingling_penalties
 from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
 from .pact_campaign_io import (
-    catalog_record, cell_attests_launch, pin, pinned_bytes, read_pin, recorded_wave2c, recorded_wave2c_runtime,
-    require, require_campaign_runtime, require_plan_serving_image, role_digest, source_model_accounting, wire_roles, write,
+    catalog_roles, cell_attests_launch, pin, pinned_bytes, read_pin, recorded_wave2c, recorded_wave2c_runtime,
+    require, require_campaign_runtime, require_plan_serving_image, role_digest, source_model_accounting, write,
 )
 from .pact_campaign_mixed import campaign_mixed_specs, check_anchor_roles, wire_cells, modeled_frame, modeled_roles_digest, frame_key, require_producer_catalog
 from .pact_platform_tiers import allowed_formats_for_tier
@@ -316,7 +316,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                 measured = proofs.setdefault(label, identity.copy())
                 require(all(measured[k] == v for k,v in identity.items()), "same frame has different producer roles or activation scales")
             for unit, role in zip(units, roles, strict=True):
-                records = wire_roles(catalog_record(catalog, choices[unit], unit))
+                records = catalog_roles(catalog, choices[unit], unit)
                 require(role["cached_blob_sha256"] == role_digest([r["blob_sha256"] for r in records]),
                         f"exported and cached roles differ for {unit}/{fmt}")
             if module in pinned:
@@ -333,7 +333,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             projected = defaultdict(int)
             for unit, role in zip(units, roles, strict=True):
                 entry = costs[unit][choices[unit]]
-                cached = wire_roles(catalog_record(catalog, choices[unit], unit))
+                cached = catalog_roles(catalog, choices[unit], unit)
                 shape = role["rows"], role["cols"]
                 require(list(shape) == entry["shape"] and geometry.setdefault(unit, shape) == shape
                         and op.candidate(role["q256"]) == choices[unit] and isfinite(entry["b2"]) and entry["b2"] >= 0

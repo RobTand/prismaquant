@@ -902,8 +902,16 @@ def test_measured_only_tp_campaign_seals_synchronous_rank_time_and_producer_inpu
 
     common = dict(plan_inputs=plan, topology=topology, catalog=catalog, image=image)
     out = tmp_path/"stage2"
-    assemble_stage2(common | dict(arms=arms,fit_ids=fit,gate_ids=gate,source_files=files,
-                                  scope={"checkpoint_kind":"operator_fixture"}), tmp_path, out)
+    request = common | dict(arms=arms, fit_ids=fit, gate_ids=gate, source_files=files,
+                            scope={"checkpoint_kind":"operator_fixture"})
+    from copy import deepcopy
+    foreign = deepcopy(cells)
+    row = foreign[formats[1024]][members[0]]
+    row.update(source_wire_sha256="c"*64, blob_sha256="c"*64)
+    with pytest.raises(ValueError, match="Stage 2 manifest differs"):
+        assemble_stage2(request | {"catalog": put("foreign-catalog", dict(catalog=foreign, plan_inputs=plan))},
+                        tmp_path, tmp_path/"foreign-stage2")
+    assemble_stage2(request, tmp_path, out)
     ref = codec_json(out/"receipt.pin.json")
     receipt = read_pin(out, ref)
     assert receipt["fused_models"] == [] and receipt["scope"]["runtime_image"] == image

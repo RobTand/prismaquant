@@ -569,7 +569,9 @@ def _stage1(spec, base, output, device, lifetime):
     from importlib.util import find_spec
     from tessera.alphabet import BF16_GRID
     from .memory_management import release_streamed_anchor_allocator_cache, reserve_allocation
-    from .pact_campaign_wire import campaign_rosters, scored_wires, stage1_wire_catalog
+    from .activation_operators import weight_format
+    from .pact_campaign_io import catalog_record
+    from .pact_campaign_wire import campaign_rosters, render_groups, scored_wires, stage1_wire_catalog
     from .pact_campaign_workspace import stage1_space, stage1_waves, reserve_stage1_wave
 
     plan = read_pin(base, spec["plan_inputs"])
@@ -662,18 +664,27 @@ def _stage1(spec, base, output, device, lifetime):
         return _stage1_layer_bytes(config, layer, fit.shape[1], width, *taps_at.get(layer, ({}, [])), traces,
                                    spec["k_probes"], boundary, batch)
     sigma = 16 * len(set(BF16_GRID.values)) + 8
-    spaces, fixed_work, wires = {}, {}, []
+    spaces, fixed_work, wires, group_members = {}, {}, [], {}
     gpu_unpack = fit.device.type == "cuda" and find_spec("triton") is not None
     diags = read_tensors(base, spec["hout_diags"]) if "hout_diags" in spec else None
     for i, ((sub_spec, block, _, formats), weights) in enumerate(zip(rosters, weights_by_shard, strict=True)):
         root, catalog = stage1_wire_catalog(sub_spec, base, plan, diags=diags)
+        require({fmt if fmt in catalog else weight_format(fmt) for fmt in formats} == catalog.keys(),
+                "wire shard format roster differs")
+        require(all(units.keys() == weights.keys() for units in catalog.values()), "wire shard member roster differs")
+        catalog = {fmt: {n: catalog_record(catalog, fmt, n) for n in weights} for fmt in formats}
         wires.append((root, catalog))
-        require(set(formats) == catalog.keys(), "wire shard format roster differs")
         fixed_block = block["module"] in fixed
-        for fmt in formats:
-            request = stage1_space(weights, catalog[fmt], cuda=fit.device.type != "cpu", sigma_bytes=sigma,
-                                   graph_bytes=0 if fixed_block else layer_bytes(layer_of[i]), gpu_unpack=gpu_unpack)
-            (fixed_work if fixed_block else spaces)[i, fmt] = request
+        groups = defaultdict(list)
+        for name in weights:
+            for group in render_groups(catalog, formats, name, root):
+                groups[tuple(fmt for fmt, _ in group)].append(name)
+        for aliases, names in groups.items():
+            group_members[i, aliases] = names
+            request = stage1_space({n: weights[n] for n in names}, catalog[aliases[0]], cuda=fit.device.type != "cpu",
+                                   sigma_bytes=sigma, graph_bytes=0 if fixed_block else layer_bytes(layer_of[i]),
+                                   gpu_unpack=gpu_unpack)
+            (fixed_work if fixed_block else spaces)[i, aliases] = request
     first = min((layer_of[i] for i, _ in spaces), default=config.num_hidden_layers)
     recompute = {layer: layer_bytes(layer) for layer in range(first, config.num_hidden_layers + 1)}
     largest = _stage1_sweep_bytes(config, fit.shape[1], boundary, batch, recompute)
@@ -687,12 +698,13 @@ def _stage1(spec, base, output, device, lifetime):
 
     cells_by_shard = [defaultdict(dict) for _ in rosters]
     identities = [{} for _ in rosters]
-    def decode(i, fmt):
+    def decode(i, aliases):
         # The views of an installed layer: a streamed layer has new storage at each install.
         _, block, members, _ = rosters[i]
         root, catalog = wires[i]
         weights = block_projections(plan, block, members, modules, profile)[0]
-        rendered, cells = scored_wires(weights, [fmt], root, catalog, plan["source_keys"], identities[i])
+        selected = {n: weights[n] for n in group_members[i, aliases]}
+        rendered, cells = scored_wires(selected, aliases, root, catalog, plan["source_keys"], identities[i])
         for member, candidates in cells.items():
             cells_by_shard[i][member].update(candidates)
         return rendered
@@ -704,9 +716,9 @@ def _stage1(spec, base, output, device, lifetime):
         if layer < count:
             install(layer, next((after for after in walk[position + 1:] if after < count), None))
         try:
-            for i, fmt in fixed_work:
+            for i, aliases in fixed_work:
                 if layer_of[i] == layer:
-                    decode(i, fmt)
+                    decode(i, aliases)
         finally:
             if layer < count:
                 release(layer)
@@ -759,13 +771,12 @@ def _stage1(spec, base, output, device, lifetime):
                             pass
                         continue
                     reserve_stage1_wave(guard.check, wave, layer_spaces)
-                    renders, formats_by_shard = {}, defaultdict(list)
-                    progress(f"layer {layer}: decode {len(wave)} shard-format pairs")
-                    for i, fmt in wave:
-                        renders.update(decode(i, fmt))
-                        formats_by_shard[i].append(fmt)
-                    menus = {member: formats_by_shard[i] for i, (_, block, members, _) in enumerate(rosters)
-                             if layer_of[i] == layer and block["module"] not in fixed for member in members}
+                    renders, menus = {}, defaultdict(list)
+                    progress(f"layer {layer}: decode {len(wave)} groups of physical wires")
+                    for i, aliases in wave:
+                        renders.update(decode(i, aliases))
+                        for member in group_members[i, aliases]:
+                            menus[member].extend(aliases)
                     scores, counts = measure_b2(fit, dense_at, renders, menus, maxima, spec["k_probes"], unrouted,
                                                 structures=member_structures, windows=windows)
                     require(counts_at is None or counts_at == counts, "gradient counts differ across Stage 1 waves")

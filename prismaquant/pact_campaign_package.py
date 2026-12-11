@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from . import io_rs
 from .companion_ple import require_universal_ple, write_into as write_companion_ple
 from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, file_sha256hex
-from .pact_campaign_io import campaign_label, catalog_record, loader_inventory, pin, pinned_bytes, priced_serving_image, read_pin, require_export_image, role_digest, wire_roles, write
+from .pact_campaign_io import campaign_label, catalog_roles, loader_inventory, pin, pinned_bytes, priced_serving_image, read_pin, require_export_image, role_digest, write
 from .pact_campaign_report import (
     _campaign_prices, _catalog_curves, _catalog_source, _edition_prices as _edition_prices, _frontier_pairs,
     _measured_embedding_resident_bytes, _optional_residency, _resident_backings,
@@ -187,7 +187,7 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
                     f"export frame identity differs from prices at {block}/{fmt}")
             for unit, role in zip(info["member_order"], info["source_roles"], strict=True):
                 role_format = info["role_formats"][unit]
-                wires = wire_roles(catalog_record(catalog["catalog"], role_format, unit))
+                wires = catalog_roles(catalog["catalog"], role_format, unit)
                 require(role["cached_blob_sha256"] == role_digest([row["blob_sha256"] for row in wires]),
                         f"export used different cached wires at {unit}/{role_format}")
         arms.append((checkpoint, binding, doc, groups, deployed_modules))

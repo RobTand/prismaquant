@@ -422,6 +422,38 @@ def test_missing_role_wires_keep_frame_pending_and_real_parts_count_once(tmp_pat
         plan_ondemand_wire_targets([assignments], aliases, directory=tmp_path)
 
 
+def test_ordered_legacy_and_shared_wire_receipts(tmp_path):
+    from prismaquant.pact_campaign_io import catalog_record
+
+    fmt = FP4 + "_R896"
+    alias = fmt + "@" + NVFP4_T2
+    roles = [dict(file=f"{i}", blob_bytes=5, blob_sha256="a"*64, source_wire_sha256="a"*64,
+                  identity=dict(unit="q", source="w", recipe={}, calibration="h", encoder_source_sha256="e"*64,
+                                dense_slice=dict(row_offset=i, source_rows=1, padding_rows=0, tensor="q"),
+                                input_global_scale=2.5)) for i in (0, 1)]
+    legacy = {fmt: {"q": roles}}
+    assert catalog_record(legacy, alias, "q") is roles
+    catalog = legacy | {alias: {"q": deepcopy(roles)}}
+    other = catalog[alias]["q"]
+    for i, row in enumerate(other):
+        row["file"] = f"old-alias-{i}"
+        del row["identity"]["input_global_scale"]
+    assert catalog_record(catalog, alias, "q") is other
+    with pytest.raises(KeyError):
+        catalog_record(legacy | {alias: {}}, alias, "q")
+    for patch in (dict(blob_bytes=True), dict(blob_bytes=6), dict(blob_sha256="b"*64),
+                  dict(source_wire_sha256="b"*64), dict(weight_wire_key="c"*64)):
+        with pytest.raises(ValueError):
+            catalog_record(legacy | {alias: {"q": [other[0] | patch, other[1]]}}, fmt, "q")
+    for key in ("unit", "source", "calibration", "recipe", "encoder_source_sha256", "dense_slice"):
+        with pytest.raises(ValueError, match="different weight wires"):
+            catalog_record(legacy | {alias: {"q": [other[0] | dict(identity=other[0]["identity"] | {key: "wrong"}),
+                                                    other[1]]}}, fmt, "q")
+    for wrong in (other[:1], other[::-1]):
+        with pytest.raises(ValueError):
+            catalog_record(legacy | {alias: {"q": wrong}}, alias, "q")
+
+
 def test_affine_requires_observed_single_l3_physical_cores(tmp_path):
     from prismaquant.pact_cpu_placement import placement_evidence, require_single_l3
 

@@ -1358,7 +1358,8 @@ def test_capture_mtp_hessians_collection_wire_mtp_and_export_arm(tmp_path, monke
     pact_campaign.main(["wire-mtp", str(tmp_path / wire_spec["path"]), str(wire_out)])
     shard = read_pin(wire_out, campaign_json((wire_out / "wire-shard.pin.json").read_bytes()))
     assert set(shard["catalog"]["TESSERA_BF16_K1_R1024"]) == {"mtp.layers.0.self_attn.o_proj"} and set(shard["catalog"]["TESSERA_BF16_K1_R768"]) == set(exp_units)
-    assert all(rec["source_wire_sha256"] == rec["blob_sha256"] and (wire_out / rec["rel_path"]).is_file() for g in shard["catalog"].values() for rec in g.values())
+    assert all(rec["source_wire_sha256"] == rec["blob_sha256"] and rec["rel_path"] == rec["weight_wire_key"] + ".tessera"
+               and file_sha256hex(wire_out / rec["rel_path"]) == rec["blob_sha256"] for g in shard["catalog"].values() for rec in g.values())
 
     body_h_pin, mtp_h_pin = dict(path=str(body_ref_path), sha256=file_sha256hex(body_ref_path)), dict(path=str(mtp_ref_path), sha256=file_sha256hex(mtp_ref_path))
     mtp_wire_pin = dict(path=str(wire_out / "wire-shard.json"), sha256=file_sha256hex(wire_out / "wire-shard.json"))
@@ -1693,7 +1694,8 @@ def test_stage1_wires_verify_output_weight_of_each_dense_slice(tmp_path):
     plan = dict(stacks={}, source_keys={"qkv": "layer.qkv.weight"}, expert_units={})
     spec = {"hout_diags": weights}
     def shard(label, second):
-        roles = [dict(identity=dict(dense_slice=dict(row_offset=i, source_rows=2),
+        roles = [dict(blob_bytes=1, blob_sha256="a"*64, source_wire_sha256="a"*64,
+                      identity=dict(dense_slice=dict(row_offset=i, source_rows=2),
                                     calibration=dict(hout_diag=stage.tensor_identity(vector))))
                  for i, vector in ((0, parent[:2]), (2, second))]
         return write(tmp_path, label, codec.encoded(dict(inputs=spec, catalog={"fmt": {"qkv": roles}})))

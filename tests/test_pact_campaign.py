@@ -1712,13 +1712,13 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
     assert sorted((b["rank"],b["byte_count"]) for b in receipt["resident_inventory"]) == sorted([
         (0,8),(0,100),(0,121),(1,8),(1,101),(1,122), *(enumerate(emb_resident) if sidecars else ())])
     if launch_test or fixed or change in ("pricing", "stamped", "upgraded"):
-        catalog_units = {n:dict(blob_sha256="a"*64, source_wire_sha256="b"*64) for n in order}
-        b2_units = {n:{fmt:dict(b2=i, shape=[1024,1024], wire_sha256="b"*64)} for i,n in enumerate(variable)}
+        catalog_units = {n:dict(blob_sha256="a"*64, source_wire_sha256="a"*64, blob_bytes=1) for n in order}
+        b2_units = {n:{fmt:dict(b2=i, shape=[1024,1024], wire_sha256="a"*64)} for i,n in enumerate(variable)}
         if sliced:
             del catalog_units[left], b2_units[left]
             for unit, rows, seals in zip(QKVZ_UNITS, (8192, 4096), ("abc", "d"), strict=True):
                 digests = [seal*64 for seal in seals]
-                records = [dict(blob_sha256=d, source_wire_sha256=d) for d in digests]
+                records = [dict(blob_sha256=d, source_wire_sha256=d, blob_bytes=1) for d in digests]
                 catalog_units[unit] = records if len(records) > 1 else records[0]
                 b2_units[unit] = {fmt: dict(b2=1, shape=[rows, 2048], wire_sha256=role_digest(digests))}
         catalog_doc = {"catalog": {fmt: catalog_units}}
@@ -3301,6 +3301,9 @@ def test_mixed_b2_uses_only_the_static_candidate_maximum():
         costs = prices([static, full, static + t2, full + t2], {"proj": 2.}, {"proj": structure})
         assert costs["proj", full] == costs["proj", static] > 0
         assert costs["proj", full + t2] == costs["proj", static + t2] > 0
+        assert costs["proj", static] != costs["proj", static + t2]
+        for fmt in (static, static + t2):
+            assert costs["proj", fmt] == prices([fmt], {"proj": 2.}, {"proj": structure})["proj", fmt]
 
 
 def test_b2_row_tiles_share_activation_matmuls(monkeypatch):
@@ -4158,8 +4161,8 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
             receipt["checkpoint_rows"].append(dict(phase=phase, active_set=[family], price=price(checkpoint)))
         menu.append(BlockOption({"x": fmt}, loss, wire, dict(zip((D, P), times)), (OperatorUse(key, "x", ("x",)),),
                                 None, (0,), (0,)))
-        catalog[fmt] = {"x": {"blob_sha256": "a" * 64}}
-        b2[fmt] = {"wire_sha256": "b" * 64, "b2": loss}
+        catalog[fmt] = {"x": dict(blob_sha256="a" * 64, source_wire_sha256="a" * 64, blob_bytes=wire)}
+        b2[fmt] = {"wire_sha256": "a" * 64, "b2": loss}
         frames[key] = dict(container_bytes=wire, projections={})
 
     two_fixed_frames = change in ("fixed_roster", "missing_manifest", "missing_topology", "wrong_manifest_format")
@@ -5054,6 +5057,9 @@ def stage1_bundle(tmp_path, monkeypatch, put, request):
              FP4 + "_R1024@e2m1_group16_ue4m3_dynamic_t2", FP4 + "_R384@e2m1_group16_ue4m3_dynamic_t2"]
     dense, fixed = "layers.0.dense", "head"
     blocks = [dict(module=dense, layer_index=0, members=[dense], candidate_formats=[[f, f] for f in menus])]
+    if getattr(request, "param", None) == "fp8_alias":
+        base = menus[1].partition("@")[0]
+        blocks[0]["candidate_formats"].append([base, base])
     stacks, units, bounds = {}, {}, [(dense, 0, 1)]
     for i, name in enumerate(("layers.0.experts", "layers.1.experts")):
         members = [f"{name}.{e}.{r}" for e in range(2) for r in ("gate", "up")]
@@ -5187,6 +5193,40 @@ def test_stage1_bundle_matches_single_shards(tmp_path, monkeypatch, stage1_bundl
     run.stage(run.spec | {"shards": run.parts[-1:]}, tmp_path, fixed, device="cpu")
     assert run.teacher.call_count == 2 and len(run.forwards) == layer_calls
     assert read_pin(fixed, read_pin(fixed, file_pin(fixed / "bundle.pin.json")))["shards"][0]["sha256"] == single[-1]["sha256"]
+
+
+@pytest.mark.parametrize("stage1_bundle", ["fp8_alias"], indirect=True)
+def test_stage1_wave_prices_both_operators_on_one_physical_render(stage1_bundle, tmp_path, monkeypatch):
+    from prismaquant import pact_campaign_wire as wire, pact_campaign_workspace as workspace
+
+    run = stage1_bundle
+    item = run.parts[0]
+    unit = item["block"]
+    spec = run.spec | item
+    source = tmp_path / item["wire_shard"]["path"]
+    shard = read_pin(tmp_path, item["wire_shard"])
+    catalog = shard["catalog"]
+    fmt = FP8 + "_R2048"
+    alias = fmt + "@e4m3_per_row_unfloored_t2"
+    assert catalog[fmt][unit]["blob_sha256"] == catalog[alias][unit]["blob_sha256"]
+    decode, space = Mock(wraps=wire._decode_role), Mock(wraps=workspace.stage1_space)
+    monkeypatch.setattr(wire, "_decode_role", decode)
+    monkeypatch.setattr(workspace, "stage1_space", space)
+    def measure(inputs, label):
+        decode.reset_mock()
+        space.reset_mock()
+        dest = tmp_path / label
+        dest.mkdir()
+        run.stage(inputs, tmp_path, dest, device="cpu")
+        return campaign_json((dest / "sensitivity.json").read_bytes())
+    reference = measure(spec, "legacy")
+    assert decode.call_count == space.call_count == len(catalog)
+    cells = reference["per_unit"][unit]
+    assert cells[fmt]["b2"] != cells[alias]["b2"]
+    catalog[alias][unit]["file"] = catalog[fmt][unit]["file"]
+    shared = write(source.parent, "shared.json", codec.encoded(shard))
+    assert measure(spec | dict(wire_shard=shared | dict(path=str(source.parent / shared["path"]))), "shared") == reference
+    assert decode.call_count == space.call_count == len(catalog) - 1
 
 
 @pytest.mark.parametrize("stage1_bundle", ["on_policy"], indirect=True)
@@ -6049,9 +6089,17 @@ def test_wire_shard_serial_bytes_and_batch_schedule(wire_campaign, tmp_path, mon
     with sut.hessians:
         wire._encode_wire_shard(plan, spec, tmp_path, actual, "cpu", block, members, formats, sut)
         assert sut.hessians.receipt()["loaded_entries"] == 2 * len(members)
-    assert roles == ranks
-    for filename in ["wire-shard.json", "wire-shard.pin.json", *(r[2] for r in ranks)]:
-        assert (actual / filename).read_bytes() == (expected / filename).read_bytes()
+    assert [r[:2] for r in roles] == [r[:2] for r in ranks]
+    def catalog(root):
+        return read_pin(root, campaign_json((root / "wire-shard.pin.json").read_bytes()))
+    got, serial = catalog(actual), catalog(expected)
+    for fmt in formats:
+        for unit in members:
+            for record, old in zip(wire_roles(got["catalog"][fmt][unit]), wire_roles(serial["catalog"][fmt][unit]), strict=True):
+                assert record["file"] == record["rel_path"] == record.pop("weight_wire_key") + ".tessera"
+                assert (actual / record["file"]).read_bytes() == (expected / old["file"]).read_bytes()
+                record.update(file=old["file"], rel_path=old["rel_path"])
+    assert got == serial
     sources = {plan["expert_units"][n]["source_tensor"] if n in plan["expert_units"] else plan["source_keys"][n]
                for n in members}
     assert sorted(loads) == sorted(sources)
@@ -6061,6 +6109,51 @@ def test_wire_shard_serial_bytes_and_batch_schedule(wire_campaign, tmp_path, mon
     assert len(factors) == len(members)
     assert any(len(names) > 1 for names, _, _ in batches)
     assert len({width for _, shape, width in batches if shape == (32, 64)}) == 2
+
+
+@pytest.mark.parametrize("kind, role_count", [("dense", 2), ("head", 1), ("routed", 1)])
+def test_wire_aliases_share_encode_file_and_decode(wire_campaign, tmp_path, monkeypatch, kind, role_count):
+    from safetensors.torch import save
+    from tessera import export
+    from prismaquant import pact_campaign_wire as wire
+    from prismaquant.pact_campaign_offload import _stage_cached_units
+    from prismaquant.pact_campaign_plan import format_entry
+
+    plan, spec, blocks, _, weights = wire_campaign
+    block = {"dense": blocks[0], "routed": blocks[1], "head": dict(module="lm_head", members=["lm_head"])}[kind]
+    name = block["members"][0]
+    base = FP4 + "_R896"
+    dynamic = base + "@e2m1_group16_ue4m3_dynamic_t2"
+    formats = [base, dynamic]
+    plan["format_entries"].update({fmt: format_entry(fmt) for fmt in formats})
+    spec = spec | dict(input_scales=write(tmp_path, "scales", save({name + ".input_global_scale": torch.tensor(2.5)})))
+    encode, publish, decode, ranks = (Mock(wraps=fn) for fn in
+        (export.encode_linears_planes, wire._write_role, wire._decode_role, wire._capture_rank_sizes))
+    monkeypatch.setattr(export, "encode_linears_planes", encode)
+    monkeypatch.setattr(wire, "_write_role", publish)
+    monkeypatch.setattr(wire, "_decode_role", decode)
+    monkeypatch.setattr(wire, "_capture_rank_sizes", ranks)
+    directory = tmp_path / "wire"
+    with wire._wire_activation(plan, spec, tmp_path) as activation:
+        ref = wire._encode_wire_shard(plan, spec, tmp_path, directory, "cpu", block, [name], formats, activation)
+    catalog = read_pin(directory, ref)["catalog"]
+    assert encode.call_count == 1 and len(encode.call_args.args[0]) == role_count
+    assert publish.call_count == len(list(directory.glob("*.tessera"))) == len(ranks.call_args.args[-1]) == role_count
+    for static, other in zip(wire_roles(catalog[base][name]), wire_roles(catalog[dynamic][name]), strict=True):
+        assert static["weight_wire_key"] + ".tessera" == static["file"] == other["file"]
+        assert file_sha256hex(directory / static["file"]) == static["blob_sha256"] == other["blob_sha256"]
+        assert static["rank_blob_bytes"] == other["rank_blob_bytes"]
+    renders, cells = wire.scored_wires({name: weights[name]}, formats, directory, catalog, plan["source_keys"], {})
+    assert decode.call_count == role_count and renders[name, base] is renders[name, dynamic]
+    assert renders[name, base].dtype == weights[name].dtype and cells[name][base] == cells[name][dynamic]
+    for fmt in formats:
+        units, staged = _stage_cached_units(tmp_path / fmt, [(None, catalog, {name: fmt})])
+        assert len(staged) == role_count
+        for record in wire_roles(catalog[fmt][name]):
+            unit = units[record["identity"]["unit"]]
+            assert unit["identity"] == record["identity"] and (tmp_path / fmt / unit["file"]).read_bytes() == Path(record["file"]).read_bytes()
+            if kind == "dense":
+                assert unit["identity"].get("input_global_scale") == (2.5 if fmt == base else None)
 
 
 def test_wire_shard_write_fails_before_receipts(wire_campaign, tmp_path, monkeypatch):
@@ -6103,9 +6196,9 @@ def test_wire_writer_cancels_queued_writes_and_waits_for_running_write(tmp_path,
         monkeypatch.setattr(wire, "wait", finish_running)
         try:
             with pytest.raises(ValueError, match="encoding failed"), wire._wire_writer(tmp_path, {}) as submit:
-                submit(0, {}, "active.tessera", b"active", {})
+                submit("active", b"active", {})
                 assert started.wait(30)
-                submit(1, {}, "queued.tessera", b"queued", {})
+                submit("queued", b"queued", {})
                 raise ValueError("encoding failed")
             assert (tmp_path / "active.tessera").read_bytes() == b"active"
         finally:
@@ -6916,14 +7009,14 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
         assert lo < price["estimate_ticks"] < hi and price["aa_band_ticks"] > 0
 
     catalog = put("catalog.json", {"catalog": {
-        fmt: {m: dict(blob_sha256="a" * 64, source_wire_sha256="b" * 64) for m in order} for fmt in fmts
+        fmt: {m: dict(blob_sha256="a" * 64, source_wire_sha256="a" * 64, blob_bytes=1) for m in order} for fmt in fmts
     }})
     b2 = put("b2.json", dict(
         plan_inputs_sha256=plan["sha256"], weights_sha256="1" * 64, routing_traces_sha256=None,
         fit_ids_sha256=fit["sha256"], total_seqs=2, k_probes=1, seed_base=42, seq_len=512,
         token_scope="fixture", probe_distribution="fixture", temperature=1, components=["W", "A", "WA"],
-        per_unit={m: {fmt_lo: dict(b2=2.0, shape=[1024, 1024], wire_sha256="b" * 64),
-                      fmt_hi: dict(b2=1.0, shape=[1024, 1024], wire_sha256="b" * 64)} for m in order},
+        per_unit={m: {fmt_lo: dict(b2=2.0, shape=[1024, 1024], wire_sha256="a" * 64),
+                      fmt_hi: dict(b2=1.0, shape=[1024, 1024], wire_sha256="a" * 64)} for m in order},
     ))
     prices_dir = tmp_path / "prices-ok"
     price_spec = dict(

@@ -8978,7 +8978,9 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/digests",
         "//:prismaquant/io_engine",
+        "//:prismaquant/pact_campaign_io",
         "//:prismaquant/pact_campaign_offload",
         "//:tools/__init__",
         "//:tools/pact_runtime_live",

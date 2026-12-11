@@ -12,7 +12,7 @@ from .digests import DIRECT_ASCII_STRICT as codec
 from .io_engine import DigestVerifyPool
 from .rust_engines import fleet_root
 from .pact_campaign_plan import candidate_format, output_head_tensor, producer_blocks
-from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, X86_PLACEMENT, lane_bound, placement_feasible, placement_layout, require_plan_serving_image, wire_roles
+from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, X86_PLACEMENT, catalog_roles, lane_bound, placement_feasible, placement_layout, require_plan_serving_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, recorded_trace_digests, trace_digests, trace_pins, write
 
 
@@ -555,6 +555,7 @@ def join_stage1(spec, base, output):
     seen = set()
     draw = None
     requested = trace_digests(spec)
+    verified = set()
     with DigestVerifyPool() as verifier:
         for ref in spec["shards"]:
             shard = read_pin(base, ref)
@@ -577,9 +578,12 @@ def join_stage1(spec, base, output):
                 require(group.keys() == roster and all(fmt in units[n] for n in group), "wrong wire shard roster")
                 checks = []
                 for n, record in group.items():
-                    for role in wire_roles(record):
+                    for role in catalog_roles(table, fmt, n):
                         path = root / role["file"]
-                        checks.append((path, role["blob_sha256"], role["source_wire_sha256"], role["blob_bytes"]))
+                        check = (path, role["blob_sha256"], role["source_wire_sha256"], role["blob_bytes"])
+                        if check not in verified:
+                            checks.append(check)
+                            verified.add(check)
                         role["rel_path"] = str(path)
                     catalog.setdefault(fmt, {})[n] = record
                 verifier.verify(checks, error_message="corrupt Stage 1 wire")
