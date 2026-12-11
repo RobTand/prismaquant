@@ -39,6 +39,14 @@ class FluxJobsTests(unittest.TestCase):
         start = args.index('/usr/bin/python3', args.index(jobs._PAYLOAD))
         self.assertEqual(args[start:start + 4], ['/usr/bin/python3', '-s', '-m', 'prismaquant.staged_launch'])
 
+    def test_wire_producer_celestia_submission(self):
+        resources = jobs.FluxResources(3, 7, 1, 100, placement="host:celestia")
+        _, run = self.submit_fixture(resources=resources)
+        command = run.call_args.args[0]
+        self.assertIn("--requires=host:celestia", command)
+        self.assertIn("--resources-shape=slot/[core=3;memory=7;gpu=1]", command)
+        self.assertEqual(command[-5:], ["/usr/bin/flock", "--no-fork", "/tmp/celestia_gpu.lock", "/bin/echo", "known"])
+
     def test_native_allocation_sets_are_finite_and_unique(self):
         self.assertEqual(jobs._allocation_ids('1-3,7'), {1, 2, 3, 7})
         for value in ('', '1-999999999', '2-1', '1,1', '1-2,2-3', '-1', '0-4096', 1):

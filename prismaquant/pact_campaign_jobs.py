@@ -8,13 +8,14 @@ import re
 from .campaign_container_spec import PACT_CAPTURE_STAGES, PACT_MODULE, PACT_PRODUCER_STAGES, PACT_PROTECTED_TARGETS, PACT_SERVING_STAGES
 from .campaign_container_spec import mount_paths_overlap, pact_built_extensions_mount, pact_cached_producer_mount, pact_container_environment, pact_tessera_mount
 from .campaign_container_spec import require_unwritable_rust_engines, validate_container, validate_pact_mounts
+from .wire_producer_contract import wire_producer_images
 from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
 from .io_engine import DigestVerifyPool
 from .rust_engines import fleet_root
 from .pact_campaign_plan import assignment_menus, candidate_format, output_head_tensor, refinement_blocks, refinement_domain
-from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, X86_PLACEMENT, catalog_roles, lane_bound, placement_feasible, placement_layout, require_plan_serving_image, wire_roles
+from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, WIRE_PLACEMENT, X86_PLACEMENT, catalog_roles, lane_bound, placement_feasible, placement_layout, require_plan_serving_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, recorded_trace_digests, trace_digests, trace_pins, write
-from .pact_campaign_io import sensitivity_shards_digest
+from .pact_campaign_io import require_wire_producer_receipt, sensitivity_shards_digest
 
 
 def execution_order(spec, base, roster):
@@ -294,8 +295,10 @@ def jobs(spec, base, output, published):
         source = Path(tessera_mount["source"])
         contract = pinned_campaign_contract((source if serving else source / "tessera/serving/runtime_contract.json").read_bytes())
     environment = plan.get("environment")
+    pins = read_pin(base, spec["environment"]) if "environment" in spec else environment
+    producers = wire_producer_images(environment, pins)
+    producer_platforms = sorted(producers) if stage == "wire-shard" else []
     if environment is not None:
-        pins = read_pin(base, spec["environment"]) if "environment" in spec else environment
         for lane in (("capture",) if capture_only else ("capture", "serving")):
             require(lane_bound(plan, pins, lane, upgrade=upgrade, contract=contract), "different campaign environment")
             if lane == "capture":
@@ -352,7 +355,7 @@ def jobs(spec, base, output, published):
             )
     common = {k: dict(spec[k], path=str(pin(base, spec[k]).path.resolve()))
               for k in ("plan_inputs", "topology", "refinement_domain") if k in spec}
-    require(not (common.keys() | {"image", "environment", "built_extensions", "cached_producer_commit"}) & spec["measurement"].keys(),
+    require(not (common.keys() | {"producer_platform", "image", "environment", "built_extensions", "cached_producer_commit"}) & spec["measurement"].keys(),
             "measurement overrides campaign or topology pins")
     common.update(spec["measurement"], image=image)
     if "refinement_domain" in common:
@@ -369,7 +372,7 @@ def jobs(spec, base, output, published):
     if stage == "export-arm" and common.get("device", "cpu") == "cpu":
         # A host process: tools.pact_host_stage checks the producer tree before anything imports Tessera.
         for name, arm in spec["arms"].items():
-            require(not arm.keys() & {"image", "environment", "plan_inputs", "topology", "device", "cached_producer_commit"}, "arm overrides campaign identity")
+            require(not arm.keys() & {"producer_platform", "image", "environment", "plan_inputs", "topology", "device", "cached_producer_commit"}, "arm overrides campaign identity")
             fields = common | dict(arm=name, **arm)
             if plan["shared_files"]:
                 require_body_view(fields, base)
@@ -397,9 +400,14 @@ def jobs(spec, base, output, published):
         return catalogs[ref["sha256"]]
 
     def add(name, inputs, ranks):
-        require(not inputs.keys() & {"image", "environment", "plan_inputs", "topology", "device", "cached_producer_commit"}, "arm overrides campaign identity")
+        require(not inputs.keys() & {"producer_platform", "image", "environment", "plan_inputs", "topology", "device", "cached_producer_commit"}, "arm overrides campaign identity")
         directories = {published.resolve()}
         fields = common | inputs
+        platform = producer_platforms[len(rows) % len(producer_platforms)] if producer_platforms else "aarch64-cuda"
+        placement = WIRE_PLACEMENT[platform]
+        if producer_platforms:
+            fields.update(producer_platform=platform, image=producers[platform])
+        row_image = fields["image"]
         wires = set()
         shards = fields.pop("shards") if bundled and "shards" in inputs else None
         results = bundle_root if shards is not None else root
@@ -440,7 +448,7 @@ def jobs(spec, base, output, published):
             config = Path(plan["model"]) / "config.json"
             mount(config.resolve(strict=True), config)
         mount("/etc/hostname", SPARK_HOST_FILE)
-        rust = fleet_root(SPARK_PLACEMENT["placement"])
+        rust = fleet_root(platform.split("-")[0])
         mount(rust, rust)  # The Rust engines are mandatory (cac2c364e).
         for tier in tiers or ():
             mount(tier["path"], tier["path"], readonly=False)
@@ -486,11 +494,13 @@ def jobs(spec, base, output, published):
             mounts[checked["target"]] = checked
         launch = dict(
             pact_stage=stage,
-            container=dict(image=image, mounts=list(mounts.values())),
+            container=dict(image=row_image, mounts=list(mounts.values())),
             checkout_mount=checkout,
-            env=pact_container_environment(stage, image, tiers and codec.text(tiers), cached_producer=cached_producer,
+            env=pact_container_environment(stage, row_image, tiers and codec.text(tiers), cached_producer=cached_producer,
                                            built_extensions=built_mount is not None),
         )
+        if producer_platforms:
+            launch["producer_platform"] = platform
         if cached_mount:
             launch["tessera_cached_producer"] = cached_producer
         if built_mount:
@@ -508,7 +518,9 @@ def jobs(spec, base, output, published):
                     f"{stage} mounts exceed the Linux argument limit ({len(launch_arg) + 1} bytes). "
                     "Use fewer layers per shard or move the wires to a safe shared directory.")
         job = write(output, f"{name}.json", codec.encoded(payload))
-        row = job_row(name, job, results, image=image, tensor_parallel=ranks)
+        row = job_row(name, job, results, placement=placement, image=row_image, tensor_parallel=ranks)
+        if producer_platforms:
+            row["gpus"] = 1
         if stage == "stage2":  # This row uses SPARK_PLACEMENT. Each GB10 L3 serves five performance cores.
             row["cores"] = 5
         row["argv"] = ["python3", "-m", "tools.tessera_campaign_container", "--spec", launch_arg, "--", *row["argv"]]
@@ -746,6 +758,7 @@ def join_stage1(spec, base, output):
                 require(all(pin_identity(inputs.get(k)) == pin_identity(draw_inputs.get(k))
                             for k in keys if k not in ("image", "k_probes", "seed_base")),
                         "replacement wire uses different calibration or source")
+                require_wire_producer_receipt(plan, shard)
                 table = shard["catalog"]
                 shard = inputs
             else:
