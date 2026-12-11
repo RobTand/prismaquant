@@ -72,6 +72,15 @@ def test_actual_streamed_joint_rows_retain_raw_cross_terms_and_run_identity(join
     assert report["joint_aura_identity_sha256"] == joint_payload["provenance"]["joint_aura_identity_sha256"]
 
 
+def test_estimated_rung_with_copied_probe_fields_remains_open_for_acquisition(joint_payload):
+    payload = copy.deepcopy(joint_payload)
+    unit, _ = selection(payload)
+    payload["costs"][unit][FORMATS[0]]["variant_label"] = "interpolated"
+    report, = acquire(payload)["reports"]
+    assert set(report["joint_measurement_records"]) == set(FORMATS[1:])
+    assert report["measured_q256"] == sorted(int(fmt.split("_R")[1]) for fmt in FORMATS[1:])
+
+
 def test_wholly_unmeasured_family_is_a_request_not_a_dropped_domain(joint_payload):
     name, shape = selection(joint_payload)
     report = joint_acquisition_from_cost_data(joint_payload, {name: shape},

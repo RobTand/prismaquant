@@ -5,7 +5,7 @@ from fractions import Fraction
 from math import isfinite, prod
 
 from .commingling_receipt import load_commingling_penalties
-from .digests import DIRECT_ASCII_STRICT as codec
+from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
 from .pact_campaign_io import (
     catalog_record, cell_attests_launch, pin, pinned_bytes, read_pin, recorded_wave2c, recorded_wave2c_runtime,
     require, require_campaign_runtime, require_plan_serving_image, role_digest, source_model_accounting, wire_roles, write,
@@ -45,7 +45,28 @@ def bind_static_costs(info, units, costs, scale_ref, scales, *, assignment=None)
                 f"B2 activation scale differs from catalog or served export at {unit}")
 
 
+def _trace_pair(record):
+    pair = []
+    for key in ("fit_trace", "gate_trace"):
+        values = []
+        if key in record:
+            ref = record[key]
+            values.append(ref.get("sha256") if isinstance(ref, dict) else getattr(ref, "sha256", ref))
+        if key + "_sha256" in record:
+            values.append(record[key + "_sha256"])
+        if values:
+            require(all(is_sha256hex(v) and v == values[0] for v in values), f"invalid {key} binding")
+            pair.append(values[0])
+    require(len(pair) in (0, 2), "fit and gate trace bindings must occur together")
+    return tuple(pair)
+
+
+def require_price_traces(record, receipt):
+    require(_trace_pair(record) == _trace_pair(receipt.evidence), "Stage 1 traces differ from Stage 2")
+
+
 def cost_table(spec, base, receipt, *, replay_recipe=None):
+    from .pact_continuous_surface import require_b2_measurement
     from .activation_operators import grid_activation_contract, requires_input_global_scale
     historical = recorded_wave2c(replay_recipe) and spec == (replay_recipe["price"] | {
         k: replay_recipe[k] for k in ("scope", "receipt")})
@@ -53,6 +74,7 @@ def cost_table(spec, base, receipt, *, replay_recipe=None):
     protocol = quantizer = None
     for ref in spec["sensitivity"]:
         doc = read_pin(base, ref)
+        require_price_traces(doc, receipt)
         require(doc.get("plan_inputs_sha256") == receipt.scope.profile_sha256 or historical and "plan_inputs_sha256" not in doc,
                 "B2 teacher plan differs from Stage 2")
         require(doc["weights_sha256"] == receipt.scope.checkpoint_sha256
@@ -60,6 +82,7 @@ def cost_table(spec, base, receipt, *, replay_recipe=None):
                 and doc["fit_ids_sha256"] == receipt.evidence["fit_ids"].sha256, "B2 calibration scope differs")
         current = tuple(doc[k] for k in ("total_seqs", "k_probes", "seed_base", "seq_len",
                                          "token_scope", "probe_distribution", "temperature", "components"))
+        require_b2_measurement(doc)
         require(protocol in (None, current), "B2 components used different probes")
         protocol = current
         if not historical:
@@ -72,6 +95,10 @@ def cost_table(spec, base, receipt, *, replay_recipe=None):
                 quantizer = registered
         for unit, formats in doc["per_unit"].items():
             require(not costs[unit].keys() & formats.keys(), f"duplicate B2 prices for {unit}")
+            for fmt, row in formats.items():
+                require_b2_measurement(row)
+                value = row["b2"]
+                require(type(value) in (int, float) and isfinite(value) and value >= 0, f"invalid B2 at {unit}/{fmt}")
             costs[unit].update(formats)
     return costs
 
@@ -145,6 +172,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         require(inputs["topology_sha256"] == spec["topology"]["sha256"], "price inputs differ from topology")
     costs = cost_table(spec, base, receipt, replay_recipe=replay_recipe)
     catalog_doc = read_pin(base, spec["catalog"])
+    require_price_traces(catalog_doc, receipt)
     catalog = catalog_doc["catalog"]
     protocol = evidence("protocol")
     if not historical:
@@ -163,6 +191,11 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
     require(not specs or planned, "mixed pricing requires a pinned topology")
     mixed_modules = {order[i] for i in specs}
     templates, blobs, catalog_frames = {}, {}, {}
+    continuous = spec.get("continuous")
+    continuous_templates, reference_keys = {}, set()
+    if continuous is not None:
+        from .pact_continuous_campaign import reference_lanes
+        reference_keys = {(lane[0], fmt) for lane,fmt in reference_lanes(continuous).items()}
     fixed_frames = {}
     shared = inputs.get("shared_files", {}).get("payload_bytes", 0)
     names = {k.removeprefix("manifest/") for k in ev if k.startswith("manifest/")}
@@ -174,6 +207,15 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
     wire, members, geometry, structures, proofs, qualified, endpoints = {}, {}, {}, {}, {}, {}, {}
     synchronous = evidence("synchronous_isolated") if "synchronous_isolated" in ev else None
     require(synchronous is not None or degree == 1 and not planned, "missing synchronous isolated draws")
+    affine_records = evidence("affine_latency") if "affine_latency" in ev else ()
+    affine_cells = {}
+    for record in affine_records:
+        cell = record["cell"]
+        for arm in record["anchors"]:
+            key = arm, cell["module"], cell["phase"]
+            require(key not in affine_cells, "duplicate affine cell for a measured arm")
+            affine_cells[key] = record
+    affine_grids = {}
     times = defaultdict(list)
     head_plan = {"output_head_tensor": "lm_head.weight"} if historical else inputs
     for (arm, rank), census_key in sorted(wanted.items()):
@@ -230,6 +272,9 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                 require(tuple(rows) == op.role_rows and shape[1] == op.columns, f"rank geometry differs for {key}")
                 info["local_shape"] = shape
                 require(info["contract"] == op.activation_contract, f"operator activation contract differs for {key}")
+            if not rank and (module, fmt) in reference_keys:
+                require(not historical and not mixed_capture, "continuous prices require a captured uniform reference")
+                continuous_templates[label] = info
             if module in mixed_modules and rank == 0:
                 check_anchor_roles(info, choices, catalog, templates.setdefault(module, info))
             for phase in phases:
@@ -243,6 +288,12 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                     m = shape.batch_size if module == head else shape.M
                     if not historical:
                         require_launch_geometry(module, info, rec, m)
+                    if (arm, module, phase) in affine_cells:
+                        from .pact_continuous_campaign import captured_rates, uniform_geometry_rates
+                        rates = captured_rates(table, receipt.scope, op, rec["platform"], image, {phase:m})
+                        rates = uniform_geometry_rates(op, info, rec["platform"], degree, rank, rates)
+                        cell_key = codec.sha256(affine_cells[arm,module,phase]["cell"])
+                        affine_grids.setdefault(cell_key, rates.copy()).intersection_update(rates)
                     matches = []
                     for rung in dict.fromkeys(op.reference_rungs):
                         if checks is None:
@@ -404,6 +455,11 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         {k: str(v) for k, v in isolated.items()}, byte_scope="tsrfuse1_quantizable_container_bytes",
         expected_scope_digest=receipt.scope_digest, mixed_specs=specs, role_blob_bytes=blobs)
     accounting = dict(source_model_accounting(inputs), fixed_source_bytes=inputs.get("fixed_source_bytes")) if inputs else {}
+    affine_rows = []
+    if affine_records:
+        from .pact_stage2_affine import replay_affine_prices
+        affine_rows = replay_affine_prices(affine_records, receipt, evidence, synchronous, affine_grids)
+        accounting["affine_latency"] = affine_rows
     raw_schedule = priced.raw_bytes
     allowed = spec.get("allowed_formats")
     tier = spec.get("platform_tier", inputs.get("platform_tier"))
@@ -454,6 +510,27 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                         "modeled frame differs from exact capture")
             proofs[label] = frame
             rank_wire[label] = dict(enumerate(local))
+    if continuous is not None:
+        from .pact_continuous_campaign import captured_rates, continuous_proposals
+        for module, fmt in reference_keys:
+            require(all(v["platform"] == continuous["platform"] for v in qualified[f"{fmt}/{module}"].values()),
+                    f"continuous platform differs from measured cell at {module}")
+        if any(len(members[name]) > 1 for name in continuous["reference_formats"]):
+            require(contract["fused_module"]["fields"]["q256"] == "per_member",
+                    "runtime requires shared rates within a fused block")
+        selected_schedule = priced.schedule if allowed is None else subset_priced_schedule(priced.schedule, allowed, fixed_formats=pinned.values())
+        coverage = {}
+        for name, fmt in reference_keys:
+            op = receipt.scope.operators[f"{fmt}/{name}"]
+            sizes = {phase: shape.batch_size if name == head else shape.M for phase, shape in receipt.scope.phases.items()}
+            key = f"{fmt}/{name}"
+            coverage[key] = captured_rates(table, receipt.scope, op, continuous["platform"], image, sizes)
+            if "allowed_formats" in spec:
+                coverage[key] = {q for q in coverage[key] if op.candidate(q) in spec["allowed_formats"]}
+        report = continuous_proposals(continuous, continuous_templates, members, costs, receipt, selected_schedule,
+                                      catalog, affine_rows, serving_rates=coverage,
+                                      blob_directory=pin(base, spec["catalog"]).path.parent)
+        accounting["continuous_proposals"] = write(output, "continuous_proposals.json", codec.encoded(report))
     schedule = write(output, "schedule.json", raw_schedule)
     write(output, "prices.json", codec.encoded(dict(schedule=schedule, scope_digest=receipt.scope_digest,
         inputs=spec, input_directory=str(base), fixed_frames=fixed_frames, shared_bf16_bytes=shared, quantizable_params=sum(prod(s) for s in geometry.values()), uniform_endpoints=endpoints,

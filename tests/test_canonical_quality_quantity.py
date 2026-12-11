@@ -289,7 +289,16 @@ def test_canonical_densify_does_not_publish_anchor_stderr_as_fractional_uncertai
         anchor_scopes={768: _anchor(shape=(64, 256)), 1024: _anchor(rate=1024, shape=(64, 256))})
     built = densify_rate_surface(surface, (64, 256), q256_values=[896, 1024],
         allowability_scope={"kernel_kind": "dense", "m": 8})
-    half = built[0]
+    from dataclasses import replace
+    from prismaquant.tessera_full_domain_acquisition import adaptive_acquisition_from_records
+
+    half, observed = built
+    measured = replace(observed, variant_label=None, quality_provenance=dict(
+        predicted_dloss=0.5, quality_scope=_anchor(rate=1024, shape=(64, 256))))
+    report = adaptive_acquisition_from_records(FAMILY, [half, measured], max_new_points=0)
+    assert report["measured_q256"] == [1024]
+    assert report["measured_record_identities"] == [measured.identity_sha256]
+    assert measured.to_solver_candidate().quality_origin == "measured"
     assert half.predicted_dloss_stderr is None
     assert half.quality_provenance["canonical_quality"]["anchors"] == (768, 1024)
     assert half.quality_provenance["anchor_diagnostics"]["stderr"] == (0.1, 0.2)
@@ -408,3 +417,16 @@ def test_canonical_chord_frozen_provenance_round_trip(canonical_chord_candidate,
     assert candidate.as_dict() == original
 
 
+
+
+def test_scientific_sum_checks_unique_physical_members_on_write_and_read():
+    from prismaquant.rung_allowability import complete_scientific_price, make_scientific_price_sum
+
+    name, row = next(iter(anchor_rows(currency="served_kl").items()))
+    member = dict(format=name, unit="u", row=row)
+    total = make_scientific_price_sum([member], format_name=name)
+    assert complete_scientific_price(total) == 1.0
+    with pytest.raises(RungAllowabilityError, match="repeats"):
+        make_scientific_price_sum([member, member], format_name=name)
+    with pytest.raises(RungAllowabilityError, match="repeats"):
+        complete_scientific_price(total | dict(canonical_members=[member, member], predicted_dloss=2.0))

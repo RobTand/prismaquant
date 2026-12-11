@@ -71,7 +71,7 @@ import os
 import stat
 import subprocess
 import sys
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Mapping, Sequence, TYPE_CHECKING
 
 from tessera.errors import GrammarError
@@ -267,8 +267,8 @@ def _rs_predict(pairs, data) -> list[dict[int, float]] | None:
         if type(surface) is SecondMomentRateSurface:
             kind = dict(kind="moment", q=list(surface.anchor_q256), energy=_rs_floats(surface.anchor_weight_energy),
                         cross=_rs_floats(surface.anchor_cross_moment), activation=_rs_floats((surface.activation_energy,))[0],
-                        probes=surface.probe_count)
-        elif type(surface) is TesseraRateSurface and surface.allowability is None:
+                        probes=surface.probe_count, angular=[surface._angular(i) for i in range(len(surface.anchor_q256))])
+        elif type(surface) is TesseraRateSurface and surface.allowability is None and surface.b2_fit is None:
             kind = dict(kind="chord", q=list(surface.anchor_q256), d=_rs_floats(surface.anchor_dloss))
         else:
             raise TypeError("a canonical or subclassed surface prices itself")
@@ -279,7 +279,13 @@ def _rs_predict(pairs, data) -> list[dict[int, float]] | None:
     if out is None:
         return None
     rows = _rs_reply(out, "predicted", len(pairs), lambda i, row: _rs_is_floats(len(pairs[i][1]))(i, row))
-    return [dict(zip(rungs, row)) for (_, rungs), row in zip(pairs, rows)]
+    result = []
+    for (surface, rungs), row in zip(pairs, rows, strict=True):
+        prices = dict(zip(rungs, row, strict=True))
+        if type(surface) is SecondMomentRateSurface and surface.observed_losses is not None:
+            prices.update((q, v) for q, v in zip(surface.anchor_q256, surface.observed_losses) if q in prices)
+        result.append(prices)
+    return result
 
 
 def uniform_column_schedule(
@@ -381,6 +387,8 @@ class TesseraRateSurface:
     anchor_stderr: tuple[float, ...]
     allowability: object | None = None
     anchor_scopes: Mapping[int, Mapping] | None = None
+    activation_contract: str | None = None
+    b2_fit: tuple | None = field(init=False, default=None, repr=False)
 
     def __post_init__(self) -> None:
         if len(self.anchor_q256) < 2:
@@ -406,11 +414,27 @@ class TesseraRateSurface:
                 if scope["format"] != get_tessera_family(self.family).format_name(rate):
                     raise TesseraFormatError("quality surface anchor differs from its actual format and rate")
                 _require_joint_anchor(scope, self.anchor_dloss[index])
+        if any(type(q) is not int for q in self.anchor_q256):
+            raise TesseraFormatError("anchor rates must be integers")
+        if any(not math.isfinite(s) or s < 0 for s in self.anchor_stderr):
+            raise TesseraFormatError("anchor stderr must be finite and nonnegative")
         for left, right in zip(self.anchor_q256, self.anchor_q256[1:]):
             if left >= right:
                 raise TesseraFormatError(
                     "anchor rates must be strictly increasing"
                 )
+        if self.currency in ("pact_v2_b2", "b2") and self.allowability is None:
+            from .activation_operators import resolve_activation_contract
+            from .pact_continuous_surface import continuous_domain, fit_b2_decay
+
+            structure = "dense" if self.layout == "tight" else self.layout
+            domain = continuous_domain(self.family, structure,
+                                       resolve_activation_contract(self.family, self.activation_contract))
+            losses = _finite_values(self.anchor_dloss, "PACT B2")
+            if min(losses) < 0 or not set(self.anchor_q256) <= set(domain.rates):
+                raise TesseraFormatError("invalid PACT B2 observations or rates")
+            object.__setattr__(self, "b2_fit", (fit_b2_decay(self.anchor_q256, losses), domain))
+            return
         for value in self.anchor_dloss:
             if not math.isfinite(value) or value < 0.0 or (self.allowability is None and value == 0.0):
                 raise TesseraFormatError(
@@ -434,6 +458,11 @@ class TesseraRateSurface:
         lower, upper, weight = _anchor_bracket(self.anchor_q256, body_rate_q256)
         if lower == upper:
             return self.anchor_dloss[lower]
+        if self.b2_fit is not None:
+            model, domain = self.b2_fit
+            if body_rate_q256 not in domain.rates:
+                raise TesseraFormatError("rate outside PACT B2 proposal grid")
+            return model.predict(body_rate_q256)
         if self.allowability is not None:
             return float(self.canonical_price(body_rate_q256)["predicted_dloss"])
         return _log2_chord(self.anchor_dloss[lower], self.anchor_dloss[upper], weight)
@@ -517,6 +546,8 @@ class SecondMomentRateSurface:
     anchor_weight_energy: tuple[float, ...]
     anchor_cross_moment: tuple[float, ...]
     anchor_stderr: tuple[float, ...]
+    observed_losses: tuple[float, ...] | None = None
+    anchor_angular: tuple[float, ...] | None = None
 
     def __post_init__(self) -> None:
         for field in ("unit_name", "family", "layout", "currency", "activation_contract"):
@@ -543,7 +574,7 @@ class SecondMomentRateSurface:
         from .activation_operators import FAMILY_ACTIVATIONS
 
         route = routes[0]
-        compatible = (route.contract, *FAMILY_ACTIVATIONS.get(self.family, ())[1:])
+        compatible = (route.contract, *FAMILY_ACTIVATIONS.get(self.family, ()))
         if self.activation_contract not in compatible:
             raise TesseraFormatError(
                 f"{self.family}: activation_contract {self.activation_contract!r} disagrees "
@@ -559,6 +590,16 @@ class SecondMomentRateSurface:
             if len(values) != len(rates):
                 raise TesseraFormatError(f"{field} must have one value per anchor")
             object.__setattr__(self, field, values)
+        if self.observed_losses is not None:
+            direct = _finite_values(self.observed_losses, "observed_losses")
+            if len(direct) != len(rates) or min(direct) < 0:
+                raise TesseraFormatError("observed_losses must cover each anchor with a nonnegative loss")
+            object.__setattr__(self, "observed_losses", direct)
+        if self.anchor_angular is not None:
+            angular = _finite_values(self.anchor_angular, "anchor_angular")
+            if len(angular) != len(rates) or not all(0 <= x <= 2 for x in angular):
+                raise TesseraFormatError("anchor_angular requires one signed cosine offset in [0, 2] per rung")
+            object.__setattr__(self, "anchor_angular", angular)
         energies = self.anchor_weight_energy
         if energies[-1] <= 0 or any(left <= right for left, right in zip(energies, energies[1:])):
             raise TesseraFormatError("anchor weight energy must be positive and strictly decreasing")
@@ -597,7 +638,7 @@ class SecondMomentRateSurface:
 
     @property
     def anchor_dloss(self) -> tuple[float, ...]:
-        return tuple(self._loss(e, c) for e, c in zip(self.anchor_weight_energy, self.anchor_cross_moment))
+        return self.observed_losses or tuple(self._loss(e, c) for e, c in zip(self.anchor_weight_energy, self.anchor_cross_moment))
 
     def _cross_bound(self, energy: float) -> float:
         return math.sqrt(self.activation_energy) * math.sqrt(energy)
@@ -608,17 +649,33 @@ class SecondMomentRateSurface:
         bound = self._cross_bound(self.anchor_weight_energy[index])
         return min(1.0, max(-1.0, self.anchor_cross_moment[index] / bound))
 
+    def _angular(self, index: int) -> float:
+        return self.anchor_angular[index] if self.anchor_angular is not None else 1.0 + self._cosine(index)
+
     def predict_components(self, body_rate_q256: int) -> dict[str, float]:
         """Keep measured moments at anchors. Interpolate energy and cosine between them."""
         lo, hi, weight = _anchor_bracket(self.anchor_q256, body_rate_q256)
         energy, cosine = self.anchor_weight_energy[lo], self._cosine(lo)
         if lo == hi:
             cross = self.anchor_cross_moment[lo]
+            loss = self.observed_losses[lo] if self.observed_losses is not None else self._loss(energy, cross)
         else:
             energy = _log2_chord(energy, self.anchor_weight_energy[hi], weight)
             cosine = (1.0 - weight) * cosine + weight * self._cosine(hi)
             cross = cosine * self._cross_bound(energy)
-        return dict(predicted_dloss=self._loss(energy, cross), activation_floor=self.activation_floor,
+            # The signed residual adds to the activation vector. Near cancellation,
+            # square the norm difference before adding the nonnegative angular loss.
+            activation = self.activation_energy
+            norm = math.sqrt(activation)
+            delta = math.sqrt(energy) - norm
+            if activation and all(abs(self.anchor_weight_energy[i]-activation) < 0.5*activation for i in (lo, hi)):
+                logs = [math.log1p((self.anchor_weight_energy[i]-activation)/activation) for i in (lo, hi)]
+                delta = norm * math.expm1(0.5*((1-weight)*logs[0] + weight*logs[1]))
+            angular = (1-weight)*self._angular(lo) + weight*self._angular(hi)
+            loss = delta/(2*self.probe_count)*delta + self._cross_bound(energy)/self.probe_count*angular
+            if not math.isfinite(loss):
+                raise TesseraFormatError("second-moment loss exceeds the finite range")
+        return dict(predicted_dloss=loss, activation_floor=self.activation_floor,
                     weight_term=energy / (2 * self.probe_count), cross_term=cross / self.probe_count,
                     cross_cosine=cosine, weight_energy=energy, cross_moment=cross,
                     activation_energy=self.activation_energy, probe_count=self.probe_count)
@@ -660,6 +717,26 @@ def _probe_stderr(activation: tuple[float, ...], residual: tuple[float, ...]) ->
     return 0.5 * scale * stderr * scale
 
 
+def second_moment_probe_stats(
+    activation: Sequence[float],
+    residual: Sequence[float],
+    *,
+    divisor: int | None = None,
+) -> tuple[float, float, float, float]:
+    """Return stable (weight_energy, cross_moment, observed_loss, angular) for aligned signed probes."""
+    count = len(activation) if divisor is None else divisor
+    if count < 1:
+        raise TesseraFormatError("probe divisor must be positive")
+    joint = [a + r for a, r in zip(activation, residual, strict=True)]
+    scale = max(map(abs, joint))
+    loss = 0.0 if not scale else scale * (math.fsum((v / scale) ** 2 for v in joint) / (2 * count)) * scale
+    norm = math.hypot(*activation)
+    weight_norm = math.hypot(*residual)
+    angular = (min(2.0, 0.5 * math.fsum((a / norm + r / weight_norm) ** 2 for a, r in zip(activation, residual)))
+               if norm and weight_norm else 1.0)
+    return _probe_dot(residual, residual), _probe_dot(activation, residual), loss, angular
+
+
 def second_moment_surface_from_probes(
     unit_name: str, family: str, layout: str, currency: str, activation_contract: str,
     activation_probes: Sequence[float], weight_residual_probes: Mapping[int, Sequence[float]],
@@ -682,17 +759,20 @@ def second_moment_surface_from_probes(
         or anchor_stderr.keys() != weight_residual_probes.keys()
     ):
         raise TesseraFormatError("anchor_stderr must name the same integer rungs as the residual probes")
-    energies, crosses, errors = [], [], []
+    energies, crosses, errors, losses, angular = [], [], [], [], []
     for q in rates:
         residual = _finite_values(weight_residual_probes[q], f"weight_residual_probes[{q}]")
         if len(residual) != len(activation):
             raise TesseraFormatError(f"rung {q} must have one weight residual per activation probe")
-        energies.append(_probe_dot(residual, residual))
-        crosses.append(_probe_dot(activation, residual))
+        energy, cross, loss, ang = second_moment_probe_stats(activation, residual)
+        losses.append(loss)
+        angular.append(ang)
+        energies.append(energy)
+        crosses.append(cross)
         errors.append(_probe_stderr(activation, residual) if anchor_stderr is None else anchor_stderr[q])
     return SecondMomentRateSurface(unit_name, family, layout, currency, activation_contract,
                                    len(activation), _probe_dot(activation, activation), rates,
-                                   tuple(energies), tuple(crosses), tuple(errors))
+                                   tuple(energies), tuple(crosses), tuple(errors), tuple(losses), tuple(angular))
 
 
 def densify_rate_surface(
@@ -708,6 +788,7 @@ def densify_rate_surface(
     sidecar_header_bytes: int = 0,
     allowability_scope: Mapping | None = None,
     tensor_parallel: int = 1,
+    measured_wires: Mapping[int, str] | None = None,
 ) -> tuple[TesseraAllocatorCandidate, ...]:
     """Price a dense set of rungs from one interpolated surface.
 
@@ -722,15 +803,16 @@ def densify_rate_surface(
     dims = tuple(shape)
     if len(dims) != 2:
         raise TesseraFormatError("shape must be two dimensions")
+    requested = map(_integer_rung, q256_values)
     if isinstance(surface, SecondMomentRateSurface):
-        requested = map(_integer_rung, q256_values)
         allowability = canonical_price = None
     else:
-        requested = map(int, q256_values)
         allowability, canonical_price = surface.allowability, surface.canonical_price
         if allowability is not None and surface.anchor_scopes:
             if any(tuple(scope["shape"]) != dims for scope in surface.anchor_scopes.values()):
                 raise TesseraFormatError("quality surface differs from the actual source shape")
+    if measured_wires is not None and not measured_wires.keys() <= set(surface.anchor_q256):
+        raise TesseraFormatError("rendered wire identity requires a measured anchor")
     columns = dims[1]
     from .tessera_allocator import build_tessera_allocator_candidate
 
@@ -739,6 +821,8 @@ def densify_rate_surface(
     priced = engine is not None and _rs_predict([(surface, rungs)], engine)
     for rate in rungs:
         structure = (allowability_scope or {}).get("kernel_kind")
+        if isinstance(surface, TesseraRateSurface) and surface.b2_fit is not None:
+            structure = structure or ("dense" if surface.layout == "tight" else surface.layout)
         wire = tessera_served_wire_recipe(surface.family, rate, structure=structure,
                                          refuse_unattested=False)
         if allowability is not None:
@@ -783,7 +867,8 @@ def densify_rate_surface(
                 predicted_dloss=((priced[0][rate] if priced else surface.predict(rate)) if canonical is None
                                  else canonical["predicted_dloss"]),
                 predicted_dloss_stderr=surface.predict_stderr(rate),
-                quality_provenance=canonical,
+                quality_provenance=canonical, cost_currency=surface.currency,
+                wire_sha256=(measured_wires or {}).get(rate),
                 target_profile=target_profile,
                 qname=qname,
                 packed_expert=packed_expert,
@@ -822,7 +907,10 @@ def rate_surface_solver_menu(
 
     flat: list[TesseraAllocatorCandidate] = []
     for unit_name in sorted(densified):
-        flat.extend(densified[unit_name])
+        for record in densified[unit_name]:
+            if record.unit_name != unit_name or record.cost_currency != currencies[unit_name]:
+                raise TesseraFormatError("surface unit or measured currency differs from the requested solver menu")
+            flat.append(record)
     return tessera_solver_candidate_menu(flat, fail_on_denied=fail_on_denied)
 
 
@@ -853,20 +941,21 @@ def leave_one_anchor_out(
         anchors = dict(anchor_q256=omit(surface.anchor_q256), anchor_stderr=omit(surface.anchor_stderr))
         if isinstance(surface, SecondMomentRateSurface):
             kept = replace(surface, **anchors, anchor_weight_energy=omit(surface.anchor_weight_energy),
-                           anchor_cross_moment=omit(surface.anchor_cross_moment))
+                           anchor_cross_moment=omit(surface.anchor_cross_moment),
+                           anchor_angular=omit(surface.anchor_angular) if surface.anchor_angular is not None else None,
+                           observed_losses=omit(surface.observed_losses) if surface.observed_losses is not None else None)
         else:
-            kept = TesseraRateSurface(surface.unit_name, surface.family, surface.layout, surface.currency,
-                                      anchor_dloss=omit(measured), **anchors)
+            kept = replace(surface, anchor_dloss=omit(measured), **anchors)
         rate = surface.anchor_q256[index]
         truth = measured[index]
         if observed_dloss is not None:
             truth, = _finite_values((observed_dloss.get(rate),), f"observed_dloss[{rate}]")
-            if truth < 0 or (truth == 0 and not isinstance(surface, SecondMomentRateSurface)):
+            if truth < 0 or (truth == 0 and isinstance(surface, TesseraRateSurface) and surface.b2_fit is None):
                 raise TesseraFormatError(f"invalid observed loss at rung {rate}")
         predicted = kept.predict(rate)
         row = dict(q256=float(rate), true_dloss=truth, predicted_dloss=predicted)
         errors.append(row)
-        if isinstance(surface, SecondMomentRateSurface):
+        if isinstance(surface, SecondMomentRateSurface) or surface.b2_fit is not None:
             row["abs_error"] = abs(predicted - truth)
             if truth == 0.0 and predicted == 0.0:
                 row["log2_error"] = 0.0
@@ -905,6 +994,10 @@ def _greedy_allocate(score: Mapping[str, Mapping[int, float]],
     only for separable convex per-unit curves; the regret comparison stays
     valid because both arms run this same rule.
     """
+    # A zero-byte upgrade dominates the higher-loss option at that same price.
+    # Normalize the inputs before either engine sees them.
+    if any(len({unit_bytes[u][q] for q in row}) < len(row) for u, row in score.items()):
+        score = {u: {q: row[q] for q in _distinct_prices(row, unit_bytes[u])} for u, row in score.items()}
     # A caller that already read and verified the engine passes its bytes (or None) so the file is read once per call.
     engine = _rs_read() if _engine is _UNSET else _engine
     if engine is not None:
@@ -923,6 +1016,13 @@ def _greedy_allocate(score: Mapping[str, Mapping[int, float]],
                 raise RuntimeError("pq-rate-surface-rs chose an assignment over the byte budget")
             return assignment
     return _greedy_allocate_reference(score, unit_bytes, byte_budget)
+
+
+def _distinct_prices(row, sizes):
+    cheapest = {}
+    for q in sorted(row, key=lambda r: (row[r], r)):
+        cheapest.setdefault(sizes[q], q)
+    return cheapest.values()
 
 
 def _greedy_allocate_reference(score, unit_bytes, byte_budget):
@@ -996,6 +1096,12 @@ def allocation_regret(
         raise TesseraFormatError("byte_budget must be a positive integer")
 
     names = list(surfaces)
+    if (not names or set(names) != set(truth) or set(names) != set(unit_bytes)
+            or len({s.currency for s in surfaces.values()}) != 1
+            or any(not row or row.keys() != unit_bytes[u].keys()
+                   or any(type(v) not in (float, int) or not math.isfinite(v) or v < 0 for v in row.values())
+                   for u, row in truth.items())):
+        raise TesseraFormatError("regret requires aligned, finite nonnegative truth in one currency")
     priced = engine is not None and _rs_predict([(surfaces[n], truth[n]) for n in names], engine)
     predicted_score = {
         unit_name: priced[i] if priced else {
@@ -1653,6 +1759,8 @@ def _rs_transfer(samples, unit_bytes, draws, seed, reference, targets, budgets, 
         names, stacks, resamples = _rs_payload(samples, targets, draws, seed)
         for name, stack in zip(names, stacks):
             stack["bytes"] = [unit_bytes[name][r] for r in menu]
+            if len(set(stack["bytes"])) != len(menu):
+                raise TypeError("equal byte prices require per-draw dominance checks")
         return dict(reference_q256=reference, targets=list(targets), menu=menu, budgets=budgets,
                     stacks=stacks, draws=resamples)
 

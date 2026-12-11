@@ -476,3 +476,17 @@ def module_role_formats(module, unit_by_tensor):
               if module.get("structure") == "routed_moe" else None)
     validate_role_formats(formats, matrix=matrix)
     return formats, contract
+
+
+def dense_source_slices(info):
+    """Bind every physical wire slice to the source member that supplies its B2."""
+    from itertools import groupby
+
+    groups = tuple((tensor, tuple(r["rows"] for r in group)) for tensor, group in
+                   groupby(info["roles"], key=lambda role: role["tensor"]))
+    sources = info["source_roles"]
+    if ([tensor for tensor, _ in groups] != [r["tensor"] for r in sources]
+            or len(sources) != len(info["member_order"])
+            or len(set(info["member_order"])) != len(sources)):
+        raise ValueError("dense member order differs from contiguous producer slices")
+    return tuple(rows for _, rows in groups)

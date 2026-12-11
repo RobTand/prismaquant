@@ -1,0 +1,628 @@
+"""PACT proposal oracles. Each test uses one CPU and less than 2 GiB."""
+from copy import deepcopy
+from hashlib import sha256
+from itertools import combinations, product
+from math import exp
+
+import pytest
+from tessera.expert_classes import normalize_expert_metadata
+
+from prismaquant.activation_operators import FP8_T2, NVFP4_T2, candidate_format, resolve_activation_contract
+from prismaquant.pact_continuous_surface import (
+    B2Curve, Choice, continuous_domain, pact_rate_domain, plan_ondemand_wire_targets, sparse_pact_anchors, water_fill,
+)
+from prismaquant.pact_expert_classes import RoutedStorage, partition_experts
+from prismaquant.pact_stage2_affine import AffineLatency, affine_observation, replay_affine_prices
+from prismaquant.tessera_runtime_contract import installed_runtime_snapshot
+
+BF = "TESSERA_BF16_K1"
+FP4 = "TESSERA_E2M1_K2"
+FP8 = "TESSERA_E4M3_K1"
+
+
+def curve(name, values, *, structure="dense", family=BF, activation=None):
+    activation = resolve_activation_contract(family, activation)
+    rows = {candidate_format(f"{family}_R{q}",activation): {"b2":v, "shape":[512,512]} for q,v in values.items()}
+    return B2Curve.fit(name, family, structure, activation, rows)
+
+
+@pytest.mark.parametrize("family,expected", [(BF,(256,3584)),(FP8,(256,2048)),(FP4,(128,1024))])
+def test_contract_band_and_sparse_anchor_knees(family, expected):
+    d = continuous_domain(family, "dense", resolve_activation_contract(family))
+    assert (d.rates[0],d.rates[-1]) == expected
+    assert d.rates == tuple(range(expected[0],expected[1]+1,16))
+    q = sparse_pact_anchors(d)
+    assert (q[0], q[-1]) == expected
+    expected_anchors = {BF:(256,384,512,640,768,1024,1536,2048,2816,3584),
+                        FP8:(256,384,512,640,768,1024,1408,1792,2048),
+                        FP4:(128,256,384,512,640,768,896,1024)}
+    assert q == expected_anchors[family]
+    assert {256,384,512,640} <= set(q)
+    restricted = {r for r in d.rates if 784 <= r <= 1264}
+    subset = sparse_pact_anchors(d,qualified_rates=restricted)
+    assert (subset[0], subset[-1]) == (min(restricted), max(restricted))
+    assert set(subset) <= restricted
+    if family == BF:
+        assert sparse_pact_anchors(d, qualified_rates=range(2080, 2305)) == (2080, 2192, 2304)
+
+
+def test_band_follows_future_rule_and_exclusions():
+    entry = deepcopy(installed_runtime_snapshot().published_formats[BF])
+    rule = entry["allowable_rungs"]
+    rule["range_q256"][1] = 4096
+    rule["run_tables"].extend([[14,15],[15],[15,16],[16]])
+    rule["excluded_q256"] = [816]
+    d = pact_rate_domain(entry, "dense", resolve_activation_contract(BF))
+    assert d.rates[-1] == sparse_pact_anchors(d)[-1] == 4096 and 816 not in d.rates
+    fp8 = continuous_domain(FP8,"routed_moe",FP8_T2)
+    assert sparse_pact_anchors(fp8) == fp8.rates == (512, 768, 1024, 1280)
+    # This pin predates Tessera #2906. The dense E2M1 reader admits R128.
+    assert continuous_domain(FP4, "routed_moe", NVFP4_T2).rates[0] == 256
+
+
+def test_alphabet_floor_kkt_and_raw_observation():
+    values = {q: 0.25 + 8*exp(-(q-256)/64) for q in (256,512,1024)}
+    c = curve("q", values)
+    assert c.prediction(400) == pytest.approx(.25+8*exp(-144/64))
+    assert c.kkt_rate(8/64*exp(-144/64)) == pytest.approx(400)
+    assert c.selection(400)["provenance"] == "interpolated" and c.selection(400)["measured_b2"] is None
+    assert c.selection(512)["measured_b2"] == values[512]
+    with pytest.raises(ValueError, match="outside"):
+        c.prediction(1040)
+
+
+def test_noisy_and_zero_routed_b2():
+    c = curve("e", {512:1e-8, 640:3e-9, 768:3.5e-9, 896:2e-9}, structure="routed_moe")
+    pred = [c.prediction(q) for q in c.rates if q not in (640, 768)]
+    assert (c.prediction(640), c.prediction(768)) == (3e-9, 3.5e-9)
+    assert pred[0] > pred[-1] and all(x >= y >= 0 for x,y in zip(pred,pred[1:]))
+    assert c.selection(768)["measured_b2"] == 3.5e-9 and c.selection(640)["provenance"] == "measured"
+    z = curve("unused",{512:0,768:0},structure="routed_moe")
+    assert z.prediction(640) == 0 and z.kkt_rate(0) == 512
+
+
+def put_wire(directory, name, data):
+    (directory / name).write_bytes(data)
+    digest = sha256(data).hexdigest()
+    return dict(rel_path=name, source_wire_sha256=digest, blob_sha256=digest, blob_bytes=len(data))
+
+
+def test_byte_and_latency_caps_and_winning_wire_union(tmp_path):
+    menus = {unit:[Choice({unit:f"{BF}_R{q}"}, loss, size, ms) for q,loss,size,ms in choices]
+             for unit,choices in {"q":[(512,9,20,1),(528,4,30,2),(544,2,40,3)],
+                                  "k":[(512,8,10,1),(528,2,20,3)]}.items()}
+    ref = water_fill(menus,50)
+    assert [ref[u].assignments[u] for u in ("q","k")] == [f"{BF}_R528",f"{BF}_R528"]
+    assert sum(c.resident_bytes for c in ref.values()) == 50
+    fast = water_fill(menus,50,latency_budget_ms=4)
+    assert [fast[u].assignments[u] for u in ("q","k")] == [f"{BF}_R544",f"{BF}_R512"]
+    targets = plan_ondemand_wire_targets([c.assignments for m in (ref,fast,ref) for c in m.values()],
+                                         {f"{BF}_R512":{"k":put_wire(tmp_path,"k",b"k")},
+                                          f"{BF}_R528":{"q":put_wire(tmp_path,"q",b"q")}},directory=tmp_path)
+    assert targets == [("k",BF,528),("q",BF,544)]
+    with pytest.raises(ValueError,match="infeasible"):
+        water_fill(menus,29)
+
+
+def experts():
+    curves = {}
+    for e, weight in enumerate((8.,1.,16.,2.)):
+        for p, mult in (("gate_proj",.9),("up_proj",.8),("down_proj",.35)):
+            n = f"a.experts.{e}.{p}"
+            curves[n] = curve(n, {512:weight*mult,528:weight*mult/2,544:weight*mult/4},structure="routed_moe")
+    return curves
+
+
+@pytest.mark.parametrize("k",[1,2,3,4])
+def test_class_dp_matches_exhaustive_partition_and_producer(k):
+    curves = experts()
+    storage = RoutedStorage(BF,resolve_activation_contract(BF),"sm_121","value",512,512,(("a"*64,)*3,)*4)
+    price = 0.0006
+    selected = partition_experts(curves,storage,max_classes=k,byte_price=price)
+    metadata = selected.metadata
+    ids = metadata["expert_ids"]
+    groups = {"w13":[], "w2":[]}
+    def fmt_q(e,p):
+        return int(selected.choice.assignments[f"a.experts.{e}.{p}"].split("_R")[1])
+    for e in ids:
+        gate,up,down = [fmt_q(e,p) for p in ("gate_proj","up_proj","down_proj")]
+        assert gate == up
+        groups["w13"].append([gate,up])
+        groups["w2"].append([down])
+    assert normalize_expert_metadata(ids,metadata["expert_classes"],groups) == metadata
+    # Exhaust all cuts and all rung pairs. Independently count BF16 packed words,
+    # weight scales, init, has_init, descriptor tensors, table, inverse and counters.
+    from tessera.resident_pricing import lut_stack_resident_bytes
+    from tessera.table_plan import routed_table_plan
+    samples = [512,528,544]
+    def native_size(profiles):
+        layouts = [dict(rows=512,cols=512,rates=(q//256,)*(512-(q%256)*2)+(q//256+1,)*((q%256)*2),
+                        projection=p,expert=e,window_bits=14,table_sha256="a"*64)
+                   for e,(a,b) in enumerate(profiles) for p,q in zip(("gate_proj","up_proj","down_proj"),(a,a,b))]
+        return sum(lut_stack_resident_bytes("TESSERA_BF16",4,layouts,class_count=len(set(profiles)),
+                                            tile_rows=512,table_element_bytes=2,table_plan=routed_table_plan))
+    chosen = [(fmt_q(e,"up_proj"),fmt_q(e,"down_proj")) for e in range(4)]
+    assert selected.choice.resident_bytes == native_size(chosen)
+    base = native_size([(512,512)]*4)
+    best = float("inf")
+    for count in range(1,k+1):
+        for cuts in combinations(range(1,4),count-1):
+            for pairs in product(product(samples,repeat=2),repeat=count):
+                profiles = [None]*4
+                for a,b,pair in zip((0,*cuts),(*cuts,4),pairs):
+                    for e in (1,3,0,2)[a:b]:
+                        profiles[e] = pair
+                size = base + sum((2*(a-512)+b-512)*128 for a,b in profiles)+8*(len(set(profiles))-1)
+                loss = sum(w*(1.7*2**(-(a-512)/16)+.35*2**(-(b-512)/16))
+                           for w,(a,b) in zip((8.,1.,16.,2.),profiles))
+                best = min(best,loss+price*size)
+    assert selected.choice.b2 + price*selected.choice.resident_bytes == pytest.approx(best)
+
+
+def test_rdna_refuses_multiple_classes_and_unknown_expert_population():
+    from dataclasses import replace
+    st = RoutedStorage(FP4,NVFP4_T2,"gfx1201",None,512,512,(("a"*64,)*3,)*4)
+    with pytest.raises(ValueError,match="multi-class"):
+        partition_experts(experts(),st,max_classes=2,byte_price=0)
+    with pytest.raises(ValueError,match="expert"):
+        partition_experts(dict(list(experts().items())[1:]),replace(st,platform="sm_121"),max_classes=1,byte_price=0)
+
+
+def test_affine_uniform_qwen4_measured_provenance_and_refusals():
+    # v86-optb/stage2/joined-opta isolated.json, layer 0 linear_attn.out_proj, decode.
+    measured = [0.033850000239908695,0.03630800126120448,0.04609600058756769]
+    pins = ["93d2155b68e594f4fec044538823d14d005b5c6ad6f0d0f7f1348ae1e47774da",
+            "6374eb1c8aef31a474a3a719d30935b5da8b4c4ded9860ed13df534f3c60b6ef",
+            "bc0e6872454d62805337464d5aca63099515872a7356498a144139a5fa05e444"]
+    anchors = [dict(q256=q,ms=m,ci95_halfwidth_ms=0.,trials_sha256=[p]) for q,m,p in zip((512,640,768),measured,pins)]
+    cell = dict(family=FP4,activation_contract=NVFP4_T2,phase="decode",structure="dense",
+                launch=["tessera::fused_window_dense_e2m1_t2","native_fused_window_dense_e2m1_t2"],
+                scope_sha256="1"*64,module="model.layers.0.linear_attn.out_proj")
+    fit = lambda rows,tol: AffineLatency.fit(cell,rows,abs_tol_ms=tol,rel_tol=0.,ci_scale=1.)
+    model = fit(anchors,.004)
+    row = model.price(704)
+    assert row["latency_source"] == "affine_verified" and row["trials_sha256"] == pins
+    assert row["latency_ms"] == pytest.approx(sum(measured)/3+(measured[2]-measured[0])/4)
+    assert row["max_held_out_residual_ms"] == pytest.approx(.00366499915)
+    assert model.price(640)["latency_ms"] == measured[1] and model.price(640)["latency_source"] == "measured"
+    with pytest.raises(ValueError,match="outside"):
+        model.price(784)
+    with pytest.raises(ValueError,match="held-out"):
+        fit(anchors,.003)
+    with pytest.raises(ValueError,match="interior"):
+        fit(anchors[::2],1)
+    with pytest.raises(ValueError,match="negative"):
+        fit([a|{"ms":10-i} for i,a in enumerate(anchors)],0)
+    assert fit([a|{"ms":1+i} for i,a in enumerate(anchors)],0).price(704)["latency_ms"] == 2.5
+
+
+@pytest.mark.parametrize("currency", ["pact_v2_b2", "b2"])
+def test_noisy_pact_legacy_surface_retains_probe_values_and_refuses_off_grid(currency):
+    from prismaquant.tessera_rate_surface import TesseraRateSurface
+
+    s = TesseraRateSurface("expert", BF, "routed_moe", currency, (512,640,768,896),
+                           (1e-8,3e-9,3.5e-9,2e-9), (0.,)*4)
+    assert s.predict(640) == 3e-9 and s.predict(768) == 3.5e-9
+    assert s.predict(656) >= s.predict(672) >= s.predict(688) >= s.predict(896)
+    with pytest.raises(ValueError,match="grid"):
+        s.predict(655)
+    with pytest.raises(ValueError,match="stderr"):
+        TesseraRateSurface("e",BF,"dense","b",(512,768),(1.,.5),(0.,-1.))
+
+
+@pytest.mark.parametrize("only_anchors",[False,True])
+def test_qwen4_sliced_dense_proposal_reconciles_real_rank_bytes(tmp_path, only_anchors):
+    from types import SimpleNamespace
+    from prismaquant.commingling_receipt import OperatorScope
+    from prismaquant.pact_continuous_campaign import continuous_proposals
+    from prismaquant.pact_campaign_roles import dense_source_slices
+
+    name = "model.layers.0.linear_attn.in_proj_qkvz"
+    units = tuple(f"model.layers.0.linear_attn.{role}" for role in ("in_proj_qkv","in_proj_z"))
+    fmt = lambda q: candidate_format(f"{FP4}_R{q}", NVFP4_T2)
+    lane = ("tessera::fused_window_dense_e2m1_t2","native_fused_window_dense_e2m1_t2")
+    op = OperatorScope(0,(name,),FP4,"dense",NVFP4_T2,units,(8192,4096),2048,(512,512),name,{"decode":lane},NVFP4_T2)
+    scope = SimpleNamespace(tensor_parallel=1,operators={f"{fmt(512)}/{name}":op})
+    receipt = SimpleNamespace(scope=scope,scope_digest="a"*64)
+    info = dict(member_order=units,source_roles=[dict(tensor=u,rows=n,cols=2048) for u,n in zip(units,(8192,4096))],format=fmt(512),contract=NVFP4_T2,
+                roles=[dict(tensor=units[i],rows=n,role=r) for i,n,r in ((0,2048,"q"),(0,2048,"k"),(0,4096,"v"),(1,4096,"z"))])
+    assert dense_source_slices(info) == ((2048,2048,4096),(4096,))
+    # v86-optb/stage3-opta/blackwell/prices/schedule.json. These two rank-local
+    # censuses include all four wire slices and the single module overhead.
+    rows = [dict(operators=[{"module":name}],assignment=dict.fromkeys(units,fmt(q)),resident_bytes=[n])
+            for q,n in [(512,7178464),(640,8751328)]]
+    from prismaquant.pact_campaign_io import role_digest
+    costs, catalog = {u:{} for u in units}, {}
+    for q,ratio in [(512,1.),(640,.25)]:
+        catalog[fmt(q)] = {}
+        for i,(unit,n,mass) in enumerate(zip(units,(8192,4096),(8.,.01),strict=True)):
+            parts = []
+            for j in range((3,1)[i]):
+                filename = f"wire-{i}-{q}-{j}"
+                parts.append(put_wire(tmp_path, filename, filename.encode()))
+            catalog[fmt(q)][unit] = parts if i == 0 else parts[0]
+            costs[unit][fmt(q)] = dict(b2=mass*ratio,shape=[n,2048],
+                                       wire_sha256=role_digest([p["source_wire_sha256"] for p in parts]))
+    cap = 7178464 + 64*8192 + 80
+    request = dict(platform="sm_121",reference_formats={name:fmt(512)},budgets=[{"resident_bytes":cap}],max_classes=4)
+    report = continuous_proposals(request,{f"{fmt(512)}/{name}":info},{name:units},costs,receipt,{"fixed_resident":[80],"blocks":[rows]},
+                                  catalog, [], serving_rates={f"{fmt(512)}/{name}":{512,640} if only_anchors else set(range(512,641,16))},
+                                  blob_directory=tmp_path)
+    row, = report["proposals"]
+    assert row["resident_bytes"] == cap
+    if only_anchors:
+        feasible = [(8*(1 if a == 512 else .25) + .01*(1 if b == 512 else .25), a, b)
+                    for a,b in product((512,640), repeat=2)
+                    if 7178464 + 8192*(a-512) + 4096*(b-512) + 80 <= cap]
+        loss, a, b = min(feasible)
+        assert (a,b) == (512,640)
+        assert row["assignment"] == dict(zip(units,(fmt(a),fmt(b))))
+        assert row["b2_fit"] == loss and report["missing_wires"] == []
+        return
+    assert row["assignment"] == {units[0]:fmt(576),units[1]:fmt(512)}
+    assert report["missing_wires"] == [(units[0],FP4,576)]
+    assert [row["units"][u]["provenance"] for u in units] == ["interpolated","measured"]
+
+
+def test_affine_observation_binds_paired_trials_and_refuses_mixed_arms():
+    request = dict(family=FP4,activation_contract=NVFP4_T2,module="q",phase="decode")
+    op = dict(family=FP4,activation_contract=NVFP4_T2,reference_rungs=[512],structure="dense",
+              role_order=["q"],role_rows=[512],columns=256, launches={"decode":["a","b"]})
+    trials = [{"A":{"isolated":{"q":1.}},"B":{"isolated":{"q":3.}}}]*8
+    cell, anchor = affine_observation(request,op,trials,"uniform",[{"sha256":"1"*64}],2.)
+    assert anchor == dict(q256=512,ms=2.,ci95_halfwidth_ms=0.,trials_sha256=["1"*64])
+    assert cell["launch"] == ["a","b"] and cell["module"] == "q"
+    with pytest.raises(ValueError,match="uniform"):
+        affine_observation(request,op|{"reference_rungs":[512,640]},trials,"uniform",[],2.)
+
+
+def test_measurement_intake_refuses_repinned_screens(tmp_path):
+    from types import SimpleNamespace
+    from prismaquant.pact_campaign_prices import cost_table
+    from prismaquant.pact_campaign_io import write
+    from prismaquant.digests import DIRECT_ASCII_STRICT as codec
+
+    ref = SimpleNamespace(sha256="a"*64)
+    receipt = SimpleNamespace(scope=SimpleNamespace(checkpoint_sha256=ref.sha256, routing_trace_sha256=None,
+                                                    profile_sha256=ref.sha256), evidence={"fit_ids":ref})
+    doc = dict(plan_inputs_sha256=ref.sha256, weights_sha256=ref.sha256, routing_traces_sha256=None,
+               fit_ids_sha256=ref.sha256, total_seqs=256, seq_len=512, k_probes=16, seed_base=7000,
+               token_scope="all", probe_distribution="rademacher", temperature=1., components=["W","A","WA"])
+    fmt = BF+"_R1024"
+    def read(overrides, cell):
+        data = doc | dict(per_unit={"lm_head":{fmt:dict(shape=[248320,2048],wire_sha256="b"*64,b2=.125) | cell}}) | overrides
+        return cost_table({"sensitivity":[write(tmp_path,codec.sha256(data)+".json",codec.encoded(data))]},tmp_path,receipt)
+    assert read({}, {})["lm_head"][fmt]["b2"] == .125
+    for record, cell in [({"components":["weight_mse"]}, {}), ({},{"cost_source":"interpolated"}),
+                         ({},{"currency":"weight_mse"})]:
+        with pytest.raises(ValueError,match="B2"):
+            read(record,cell)
+
+
+def test_surface_to_solver_keeps_currency_wire_and_measurement_origin():
+    from prismaquant.tessera_rate_surface import TesseraRateSurface, densify_rate_surface, rate_surface_solver_menu
+    from prismaquant.tessera_full_domain_acquisition import adaptive_acquisition_from_records
+
+    def records(unit, currency, losses=(4.,1.)):
+        surface = TesseraRateSurface(unit, FP8,"tight",currency,(256,512),losses,(.2,.1))
+        return densify_rate_surface(surface,(256,256),q256_values=[256,384,512],measured_wires={256:"a"*64,512:"b"*64})
+    rows = records("p","b2")
+    candidates = rate_surface_solver_menu({"p":rows},currencies={"p":"b2"})["p"]
+    registry = {(c.quality_origin,c.wire_sha256):c for c in candidates}
+    assert registry["measured","a"*64].predicted_dloss_stderr == .2
+    assert registry["interpolated",None].cost_currency == "b2"
+    with pytest.raises(ValueError,match="currency"):
+        rate_surface_solver_menu({"p":rows,"v":records("v","weight_mse")},currencies={"p":"b2","v":"b2"})
+    from prismaquant.tessera_allocator import tessera_pareto_frontier, tessera_rate_distortion_hull
+    screen = records("p","weight_mse",(.125,.0625))[0]
+    measured = rows[-1]
+    assert screen.memory_bytes < measured.memory_bytes and screen.predicted_dloss_mean < measured.predicted_dloss_mean
+    for prune in (tessera_pareto_frontier,tessera_rate_distortion_hull):
+        with pytest.raises(ValueError,match="currenc"):
+            prune([screen,measured])
+    result = adaptive_acquisition_from_records(FP8,rows,max_new_points=1)
+    assert result["measured_q256"] == [256,512]
+    assert result["measured_record_identities"] == sorted([rows[0].identity_sha256,rows[2].identity_sha256])
+
+
+def test_price_trace_pair_binds_catalog_and_measurements_to_receipt():
+    from types import SimpleNamespace
+    from prismaquant.pact_campaign_prices import require_price_traces
+
+    record = {"fit_trace_sha256": "1"*64, "gate_trace_sha256": "2"*64}
+    receipt = SimpleNamespace(evidence={k.removesuffix("_sha256"):SimpleNamespace(sha256=v) for k,v in record.items()})
+    require_price_traces(record, receipt)
+    require_price_traces({"fit_trace":{"sha256":"1"*64}, "gate_trace":{"sha256":"2"*64}}, receipt)
+    for bad in ({}, {"fit_trace_sha256":"1"*64}, record | {"gate_trace_sha256":"3"*64},
+                record | {"fit_trace":{"sha256":"0"*64}}):
+        with pytest.raises(ValueError, match="trace"):
+            require_price_traces(bad, receipt)
+    with pytest.raises(ValueError, match="trace"):
+        require_price_traces(record, SimpleNamespace(evidence={}))
+    require_price_traces({}, SimpleNamespace(evidence={}))
+
+
+def test_direct_joint_observation_survives_cancellation_and_free_upgrade():
+    from prismaquant import tessera_rate_surface as rs
+
+    surface = rs.second_moment_surface_from_probes("u",FP8,"tight","b2",resolve_activation_contract(FP8),
+        (1e8,1e8),{512:(-1e8-1,)*2,768:(-1e8+1,)*2})
+    assert surface.anchor_dloss == (.5,.5)
+    assert surface.predict(512) == .5 and surface.predict_components(768)["predicted_dloss"] == .5
+    assert rs._greedy_allocate({"u":{512:4.,768:1.}},{"u":{512:100,768:100}},100) == {"u":768}
+
+
+def test_discrete_budget_replays_the_ungrouped_oracle():
+    # Greedy gain/byte picks A and strands one byte. B and C can use all four.
+    menus = {u:[Choice({u:"low"},loss,1),Choice({u:"high"},0.,1+step)]
+             for u,loss,step in [("a",5.,3),("b",3.,2),("c",3.,2)]}
+    for cap in range(3,11):
+        pick = water_fill(menus,cap)
+        feasible = (p for p in product(*menus.values()) if sum(c.resident_bytes for c in p) <= cap)
+        assert sum(c.b2 for c in pick.values()) == min(sum(c.b2 for c in p) for p in feasible)
+
+
+def test_native_rank_and_role_grids_follow_the_kernel():
+    from dataclasses import replace
+    from tessera.metadata import REGDIRECT_LIBRARY
+
+    st = RoutedStorage(FP4,NVFP4_T2,"sm_121",None,512,512,(("a"*64,)*3,))
+    assert st.legal_rates("gate_proj")[0] == 256
+    assert st.legal_rates("down_proj") == tuple(range(128,1025,16))
+    t1 = replace(st,activation_contract=resolve_activation_contract(FP4),tp_size=2)
+    assert 1024 in t1.legal_rates("down_proj")
+    assert not replace(t1,tp_size=4).legal_rates("down_proj")
+    fp8 = replace(st,family=FP8,activation_contract=FP8_T2,library=REGDIRECT_LIBRARY)
+    assert fp8.legal_rates("down_proj") == (512,768,1024,1280)
+    general = replace(fp8,activation_contract=resolve_activation_contract(FP8),library="e4m3")
+    assert general.legal_rates("gate_proj") == tuple(range(256,2049,16))
+    bf = replace(general,family=BF,activation_contract=resolve_activation_contract(BF),library="value")
+    assert bf.legal_rates("gate_proj") == tuple(range(256,2049,16))
+    assert replace(bf,tp_size=4).legal_rates("down_proj") == tuple(range(256,2049,256))
+    assert not replace(bf,tp_size=8).legal_rates("down_proj")
+
+
+def test_missing_role_wires_keep_frame_pending_and_real_parts_count_once(tmp_path):
+    from hashlib import sha256
+    from prismaquant.pact_continuous_campaign import price_target_frames
+    from tessera.fused_frame import frame_bytes
+
+    units = ["in_proj_b", "in_proj_a"]
+    roles = ["in_proj_b", "in_proj_a"]
+    template = {"unit":{"member_order":units,"roles":[dict(tensor=u,role=r) for u,r in zip(units,roles)]}}
+    fmt = BF+"_R1024"
+    assignment = dict.fromkeys(units,fmt)
+    catalog = {fmt:{}}
+    for u, n in zip(units,(65111,67559)):
+        assert price_target_frames(template,assignment,catalog,tmp_path) == {"unit":None}
+        data = bytes(n)
+        (tmp_path/u).write_bytes(data)
+        digest = sha256(data).hexdigest()
+        catalog[fmt][u] = dict(rel_path=u, source_wire_sha256=digest,blob_sha256=digest,blob_bytes=n)
+    expected = 132670 + frame_bytes(roles)
+    assert price_target_frames(template,assignment,catalog,tmp_path)["unit"] == expected
+    # Two activation operators share the same physical wire on different source owners.
+    fp8 = FP8 + "_R1024"
+    t2 = fp8 + "@" + FP8_T2
+    aliases = {fp8:{units[0]:catalog[fmt][units[0]]}, t2:{units[1]:catalog[fmt][units[1]]}}
+    assignments = dict.fromkeys(units, fp8)
+    assert not plan_ondemand_wire_targets([assignments], aliases, directory=tmp_path)
+    assert price_target_frames(template, assignments, aliases, tmp_path)["unit"] == expected
+    (tmp_path/units[0]).unlink()
+    (tmp_path/units[1]).unlink()
+    assert price_target_frames(template,assignments,aliases,tmp_path)["unit"] is None
+    assert plan_ondemand_wire_targets([assignments,dict.fromkeys(units,t2)], aliases, directory=tmp_path) == [
+        (u,FP8,1024) for u in sorted(units)]
+    (tmp_path/units[1]).write_bytes(bytes(67558)+b"x")
+    with pytest.raises(ValueError,match="size or digest"):
+        price_target_frames(template,assignments,aliases,tmp_path)
+    (tmp_path/units[1]).write_bytes(bytes(67559))
+    aliases[t2][units[0]] = aliases[t2][units[1]]
+    with pytest.raises(ValueError, match="different weight wires"):
+        plan_ondemand_wire_targets([assignments], aliases, directory=tmp_path)
+
+
+def test_affine_requires_observed_single_l3_physical_cores(tmp_path):
+    from prismaquant.pact_cpu_placement import placement_evidence, require_single_l3
+
+    for cpu in range(5):
+        tree = tmp_path/f"cpu{cpu}"
+        cache = tree/"cache/index3"
+        cache.mkdir(parents=True)
+        (cache/"level").write_text("3")
+        (cache/"shared_cpu_list").write_text("0-4")
+        (tree/"topology").mkdir()
+        (tree/"topology/thread_siblings_list").write_text(str(cpu))
+    masks = {tuple(range(5))}
+    require_single_l3(placement_evidence(masks,tmp_path))
+    (tmp_path/"cpu4/cache/index3/shared_cpu_list").write_text("4-8")
+    with pytest.raises(ValueError,match="one L3"):
+        require_single_l3(placement_evidence(masks,tmp_path))
+    with pytest.raises(ValueError,match="one observed"):
+        require_single_l3([])
+
+
+def test_captured_fp8_grid_uses_its_own_operator_image_and_launch():
+    from types import SimpleNamespace
+    from prismaquant.pact_continuous_campaign import captured_rates
+
+    table = installed_runtime_snapshot().eligibility
+    families = [c for c in table.cells if c.family == FP8 and c.platform == "sm_121"
+                and c.structure == "routed_moe" and c.regime == "decode"]
+    def grid(cell, operator, launch=None):
+        scope = SimpleNamespace(tessera_serve_mode="resident", execution_mode="eager",
+                                serving_source_sha256=cell.runtime_serving_source_sha256 or None)
+        op = SimpleNamespace(family=FP8, structure="routed_moe", activation_contract=operator,
+                             launches={"decode":launch or cell.executes[0]})
+        return captured_rates(table,scope,op,"sm_121",cell.runtime_image,{"decode":1})
+
+    t2 = next(c for c in families if c.activation_contract == FP8_T2)
+    t1 = next(c for c in families if c.runtime_image == t2.runtime_image and c.activation_contract != FP8_T2)
+    assert grid(t2,FP8_T2) == {512,768,1024,1280}
+    # The T1 control on this exact Qwen image has a repetitive smoke receipt.
+    assert not grid(t1,t1.activation_contract)
+    legacy = next(c for c in families if c.id == "tessera_e4m3_k1_routed_moe_sm121_decode_resident")
+    covered = set.union(*(grid(legacy,t1.activation_contract,pair) for pair in legacy.executes))
+    assert covered == set(range(768,1265,16))
+    assert not grid(t2,t1.activation_contract) and not grid(t1,FP8_T2)
+
+
+def test_affine_receipt_replays_paired_draws_and_publishes_only_qualified_rungs():
+    from types import SimpleNamespace
+    from prismaquant.digests import DIRECT_ASCII_STRICT as codec
+
+    placements = [dict(cpus=list(range(5)),core_siblings=[[i] for i in range(5)],l3_shared=[list(range(5))]*5)]
+    artifacts, refs, times, anchors = {}, {}, {}, {}
+    request = dict(family=BF, activation_contract=resolve_activation_contract(BF), module="q", phase="decode")
+    def measure(q, ms):
+        arm = str(q)
+        op = dict(**{k:request[k] for k in ("family","activation_contract")}, modules=["q"],structure="dense",
+                  role_order=["q"],role_rows=[256],columns=512,reference_rungs=[q],launches={"decode":["x","y"]})
+        census = dict(arm=arm,rank=0,isolated_cpu_placement=placements,placement={"layout":"uniform"},operators={arm:op})
+        sample = {"isolated":{"q":ms}}
+        trials = dict(census_sha256=codec.sha256(census), rows=[dict(phase="decode",rep=i,A=sample,B=sample) for i in range(8)])
+        for key, artifact in (("census/"+arm,census),("trials/"+arm,trials)):
+            artifacts[key] = artifact
+            refs[key] = SimpleNamespace(sha256=codec.sha256(artifact))
+        times[arm] = {"decode":{"q":ms}}
+        return affine_observation(request,op,trials["rows"],"uniform",[{"sha256":codec.sha256(trials)}],ms)
+    for q in (512,768,1024):
+        cell, anchors[str(q)] = measure(q, q/256)
+    cell["scope_sha256"] = "d"*64
+    receipt = SimpleNamespace(evidence=refs,scope_digest=cell["scope_sha256"],scope=SimpleNamespace(tensor_parallel=1))
+    records = [dict(cell=cell,anchors=anchors,tolerance=dict(abs_tol_ms=0.,rel_tol=0.,ci_scale=1.))]
+    def replay():
+        return replay_affine_prices(records,receipt,artifacts.__getitem__,times,{codec.sha256(cell):{512,640,768,1024}})
+    result, = replay()
+    assert [(r["q256"],r["latency_ms"]) for r in result["prices"]] == [(512,2.),(640,2.5),(768,3.),(1024,4.)]
+    assert result["prices"][1]["latency_source"] == "affine_verified"
+    artifacts["census/768"]["isolated_cpu_placement"] = []
+    with pytest.raises(ValueError,match="one observed"):
+        replay()
+    artifacts["census/768"]["isolated_cpu_placement"] = placements
+    anchors["768"]["ms"] += .01
+    with pytest.raises(ValueError,match="sealed"):
+        replay()
+    anchors["768"]["ms"] -= .01
+    _, contradictory = measure(896, 3.534)
+    with pytest.raises(ValueError,match="896 omitted"):
+        replay()
+    anchors["896"] = contradictory
+    with pytest.raises(ValueError,match="R896 held-out"):
+        replay()
+
+
+def test_affine_price_binds_decoder_geometry_and_scope():
+    from types import SimpleNamespace
+    from prismaquant.pact_continuous_campaign import _latency_prices
+    from prismaquant.pact_stage2_affine import affine_cell
+
+    fields = dict(family=FP8, activation_contract=FP8_T2, structure="routed_moe", columns=512,
+                  role_order=["gate","up","down"],role_rows=[256,256,512],launches={"decode":["x","decoder_a"]})
+    op = SimpleNamespace(**fields)
+    cell = dict(affine_cell("m","decode",**fields), scope_sha256="f"*64)
+    row = {"cell":cell, "prices":[{"q256":768,"latency_ms":1.5}]}
+    other = [dict(row,cell=cell|v,prices=[{"q256":768,"latency_ms":9.}]) for v in
+             ({"launch":["x","decoder_b"]},{"columns":1024},{"role_order":["up","gate","down"]},{"scope_sha256":"b"*64})]
+    assert _latency_prices(other+[row],"m","decode",op,"f"*64)[768]["latency_ms"] == 1.5
+    assert not _latency_prices(other,"m","decode",op,"f"*64)
+    with pytest.raises(ValueError, match="ambiguous"):
+        _latency_prices([row,row],"m","decode",op,"f"*64)
+
+
+def test_class_local_envelopes_retain_private_rungs():
+    from dataclasses import replace
+
+    curves = {}
+    for e, (lo, hi, mass) in enumerate(((512,768,.01),(768,1024,100.))):
+        for proj in ("gate_proj","up_proj","down_proj"):
+            name = f"mlp.experts.{e}.{proj}"
+            c = curve(name,{lo:mass,hi:mass/2},structure="routed_moe")
+            curves[name] = replace(c, rates=(lo,hi))
+    storage = RoutedStorage(BF,resolve_activation_contract(BF),"sm_121","value",512,512,(("a"*64,)*3,)*2)
+    price = 0.0001
+    def objective(pairs):
+        size, _ = storage.parts(pairs)
+        loss = sum((.01,100.)[e] * sum(1 if q == (512,768)[e] else .5 for q in (a,a,b))
+                   for e,(a,b) in enumerate(pairs))
+        return loss + price*size
+    candidates = product(product((512,768),repeat=2),product((768,1024),repeat=2))
+    best = min(candidates, key=objective)
+    assert best == ((512,512),(1024,1024))
+    choice = partition_experts(curves,storage,max_classes=2,byte_price=price).choice
+    assert choice.b2 + price*choice.resident_bytes == pytest.approx(objective(best))
+    assert list(choice.assignments.values()) == [BF+"_R512"]*3+[BF+"_R1024"]*3
+
+
+def test_public_menu_preserves_pinned_routed_t2_operator():
+    from prismaquant.lane_eligibility import ServingContext
+    from prismaquant.tessera_menu import expand_tessera_menu
+
+    cell = next(c for c in installed_runtime_snapshot().eligibility.cells if c.family == FP8 and
+                c.platform == "sm_121" and c.structure == "routed_moe" and c.activation_contract == FP8_T2)
+    ctx = ServingContext(platform=cell.platform,structure=cell.structure,residency="resident",
+                         runtime_image=cell.runtime_image,execution_mode="eager",activation_contract=FP8_T2)
+    menu = expand_tessera_menu((512,512),step_q256=16,serving_context=ctx)
+    assert {row.format_name for row in menu} == {f"{FP8}_R{q}@{FP8_T2}" for q in (512,768,1024,1280)}
+
+
+def test_routed_winner_reprices_distinct_tables_and_requests_absent_wire(tmp_path):
+    from types import SimpleNamespace
+    import torch
+    from tessera.alphabet import E4M3_GRID
+    from tessera.encode import EncodedUnit
+    from tessera.manifest import BodyKind, ScalePlaneKind
+    from tessera.unit_artifact import build_unit_artifact
+    from prismaquant.commingling_receipt import OperatorScope
+    from prismaquant.pact_continuous_campaign import continuous_proposals
+
+    module = "mlp.experts"
+    units = tuple(f"{module}.0.{p}_proj" for p in ("gate","up","down"))
+    fmt = lambda q: f"{FP8}_R{q}"
+    act = resolve_activation_contract(FP8)
+    low, high = 768, 1024
+    op = OperatorScope(0,(module,),FP8,"routed_moe",act,units,(512,)*3,512,(low,)*3,module,{},act)
+    key = f"{fmt(low)}/{module}"
+    receipt = SimpleNamespace(scope_digest="a"*64,scope=SimpleNamespace(tensor_parallel=1,operators={key:op}))
+    roles = [dict(tensor=u,rows=512,cols=512,role=p) for u,p in zip(units,("w1","w3","w2"))]
+    template = dict(member_order=units,source_roles=roles,roles=roles,format=fmt(low),contract=act,experts=1,
+                    native_library="e4m3",hidden_size=512,intermediate_size=512)
+    zero = torch.zeros((512,512),dtype=torch.uint8)
+    empty = torch.empty(0,dtype=torch.uint8)
+    costs = {u:{} for u in units}
+    catalog = {}
+    for q,code in ((low,32),(high,40)):
+        encoded = EncodedUnit(rates=(q//256,)*512, anchors=zero, codes=zero, body_bits=zero, completion_bits=zero,
+                              scale_base=empty,scale_refine=empty,release_index=empty.long(),release_code=empty.long(),
+                              sse=0.,body=BodyKind.WINDOW,window_bits=14,window_codes=torch.full((1<<14,),code),
+                              scale_plane=ScalePlaneKind.CHANNEL,scale_rows=torch.ones(512,dtype=torch.float16),completion_limit=0)
+        catalog[fmt(q)] = {}
+        for u in units:
+            blob = build_unit_artifact(encoded,u,E4M3_GRID,q,fixture_id=None)[2]
+            record = put_wire(tmp_path, f"{q}-{u}", blob)
+            catalog[fmt(q)][u] = record
+            costs[u][fmt(q)] = dict(shape=[512,512],wire_sha256=record["blob_sha256"],
+                                    b2=(100. if u == units[2] else 1.) if q == low else .25)
+    storage = RoutedStorage(FP8,act,"sm_121","e4m3",512,512,(("a"*64,)*3,))
+    base = storage.parts([(low,low)])[0]
+    shared = storage.parts([(low,high)])[0]
+    exact = shared + 2*(1 << 14)  # The e4m3 value library materializes 16-bit table entries.
+    block = [dict(operators=[dict(module=module)],assignment=dict.fromkeys(units,fmt(low)),resident_bytes=[base])]
+    request = dict(platform="sm_121",reference_formats={module:fmt(low)},max_classes=1,
+                   budgets=[dict(resident_bytes=b) for b in (shared,exact)])
+    def propose():
+        return continuous_proposals(request,{key:template},{module:units},costs,receipt,
+                                    dict(fixed_resident=[0],blocks=[block]),catalog,[],
+                                    serving_rates={key:{low,high}},blob_directory=tmp_path)
+    report = propose()
+    fallback, mixed = report["proposals"]
+    assert fallback["resident_cap_verified"] and fallback["resident_bytes"] == base
+    assert fallback["assignment"] == dict.fromkeys(units,fmt(low))
+    assert mixed["resident_cap_verified"] and mixed["resident_bytes"] == exact
+    assert mixed["assignment"] == dict(zip(units,(fmt(low),fmt(low),fmt(high)))) and not report["missing_wires"]
+    (tmp_path / catalog[fmt(high)][units[2]]["rel_path"]).unlink()
+    pending = propose()
+    for row in pending["proposals"]:
+        assert row["resident_cap_verified"] is False and row["resident_bytes"] is None
+        assert row["pending_resident_modules"] == [module] and row["projected_resident_bytes"] == shared
+    assert pending["missing_wires"] == [(units[2],FP8,high)]

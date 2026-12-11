@@ -179,6 +179,7 @@ pub enum Surface {
         q: Vec<i64>,
         energy: Vec<f64>,
         cross: Vec<f64>,
+        angular: Option<Vec<f64>>,
         activation: f64,
         probes: i64,
     },
@@ -246,6 +247,7 @@ struct Moment<'a> {
     q: &'a [i64],
     energy: &'a [f64],
     cross: &'a [f64],
+    angular: Option<&'a [f64]>,
     activation: f64,
     probes: f64,
 }
@@ -290,15 +292,35 @@ impl Moment<'_> {
             return refuse("malformed second-moment anchors");
         }
         let (lo, hi, weight) = bracket(q, rung)?;
-        let (mut energy, mut cosine) = (*at(self.energy, lo)?, self.cosine(lo)?);
-        let cross = if lo == hi {
-            *at(self.cross, lo)?
+        let low = *at(self.energy, lo)?;
+        if lo == hi {
+            return self.loss(low, *at(self.cross, lo)?);
+        }
+        let high = *at(self.energy, hi)?;
+        let energy = log2_chord(low, high, weight)?;
+        let a = self.activation;
+        let norm = a.sqrt();
+        let delta = if a > 0.0 && (low - a).abs() < 0.5 * a && (high - a).abs() < 0.5 * a {
+            let log_ratio =
+                (1.0 - weight) * ((low - a) / a).ln_1p() + weight * ((high - a) / a).ln_1p();
+            norm * (0.5 * log_ratio).exp_m1()
         } else {
-            energy = log2_chord(energy, *at(self.energy, hi)?, weight)?;
-            cosine = (1.0 - weight) * cosine + weight * self.cosine(hi)?;
-            cosine * self.bound(energy)
+            energy.sqrt() - norm
         };
-        self.loss(energy, cross)
+        let angular = |i| match self.angular {
+            Some(values) if values.len() == n && values.iter().all(|v| (0.0..=2.0).contains(v)) => {
+                at(values, i).copied()
+            }
+            Some(_) => refuse("invalid angular observations"),
+            None => Ok(1.0 + self.cosine(i)?),
+        };
+        let offset = (1.0 - weight) * angular(lo)? + weight * angular(hi)?;
+        let loss = delta / (2.0 * self.probes) * delta + self.bound(energy) / self.probes * offset;
+        if loss.is_finite() {
+            Ok(loss)
+        } else {
+            refuse("second-moment loss exceeds the finite range")
+        }
     }
 }
 
@@ -309,6 +331,7 @@ fn predict(query: &Query) -> R<Vec<f64>> {
             q,
             energy,
             cross,
+            angular,
             activation,
             probes,
         } => {
@@ -319,6 +342,7 @@ fn predict(query: &Query) -> R<Vec<f64>> {
                 q,
                 energy,
                 cross,
+                angular: angular.as_deref(),
                 activation: *activation,
                 probes: *probes as f64,
             };
@@ -907,12 +931,26 @@ mod tests {
             q: &[0, 4],
             energy: &[4.0, 1.0],
             cross: &[0.0, -1.0],
+            angular: None,
             activation: 1.0,
             probes: 1.0,
         };
         assert_eq!(m.predict(0), Ok(2.5));
         assert_eq!(m.predict(4), Ok(0.0));
         assert!(m.predict(5).is_err());
+    }
+
+    #[test]
+    fn nearly_opposite_probes_retain_interior_loss() {
+        let m = Moment {
+            q: &[512, 768],
+            energy: &[2.00000004e16, 1.99999996e16],
+            cross: &[-2.00000002e16, -1.99999998e16],
+            angular: Some(&[0., 0.]),
+            activation: 2e16,
+            probes: 2.,
+        };
+        assert!((m.predict(576).unwrap() - 0.125).abs() < 1e-8);
     }
 
     #[test]

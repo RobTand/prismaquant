@@ -149,6 +149,10 @@ class Candidate:
     # provenance fields: the DP reads bytes and cost, and expansion reads
     # this.
     member_formats: dict[str, str] | None = None
+    cost_currency: str | None = None
+    quality_origin: str | None = None
+    wire_sha256: str | None = None
+    predicted_dloss_stderr: float | None = None
 
 
 class RuntimeFrontierLimitError(ValueError):
