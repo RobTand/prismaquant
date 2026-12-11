@@ -87,11 +87,10 @@ def _routed_rates(family, activation, platform, library, hidden, intermediate, t
     from tessera.errors import GrammarError
     from tessera.fragment_geometry import require_routed_stack
     from tessera.grammar import Q256_UNIT
-    from tessera.metadata import routed_native_library
+    from tessera.metadata import ROUTES, TESSERA_NVFP4, routed_native_library
     from tessera.serving_plan import family_for
     from tessera.export_serving import routed_unit_rank_cut
     from tessera.routed_fused import fused_routed_unit_shape_refusal
-    from tessera.serving.dispatch_spec import e2m1_shape_reason
 
     if projection not in PROJECTIONS or type(tp) is not int or tp < 1 or not 0 <= rank < tp:
         raise ValueError("invalid routed projection or rank")
@@ -114,7 +113,9 @@ def _routed_rates(family, activation, platform, library, hidden, intermediate, t
             if activation == FP8_T2:
                 require_routed_stack(hidden,intermediate,[{"q256":{"w13":[q,q],"w2":[q]}}],tp)
             elif platform.startswith("sm_") and family == "TESSERA_E2M1_K2":
-                if e2m1_shape_reason(cut["rows"],cut["cols"],structure="routed_moe",projection=projection):
+                col_mult = ROUTES[TESSERA_NVFP4]["columns_multiple"]
+                row_mult = 256 if down else 128
+                if cut["cols"] < 256 or cut["cols"] % col_mult or cut["rows"] <= 0 or cut["rows"] % row_mult:
                     continue
             elif platform.startswith("sm_"):
                 if fused_routed_unit_shape_refusal(library,projection.removesuffix("_proj"),rows=cut["rows"],

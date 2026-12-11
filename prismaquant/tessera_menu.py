@@ -1362,9 +1362,13 @@ class MenuRung:
 
 
 def _menu_format(spec, rate, context, *, recipe=None):
-    from .activation_operators import candidate_format
+    from .activation_operators import FAMILY_ACTIVATIONS, candidate_format
 
-    return candidate_format(spec.format_name(rate, recipe=recipe), getattr(context, "activation_contract", None))
+    base = spec.format_name(rate, recipe=recipe)
+    operator = getattr(context, "activation_contract", None)
+    if operator in FAMILY_ACTIVATIONS.get(spec.name, ()):
+        return candidate_format(base, operator)
+    return base
 
 
 def _candidate_attested_rungs(
@@ -1482,9 +1486,9 @@ def expand_tessera_menu(
     out: list[MenuRung] = []
     from .activation_operators import FAMILY_ACTIVATIONS
     activation = getattr(serving_context, "activation_contract", None)
+    if families is None and activation and any(activation in FAMILY_ACTIVATIONS.get(s.name, ()) for s in specs):
+        specs = tuple(s for s in specs if activation in FAMILY_ACTIVATIONS.get(s.name, ()))
     for spec in specs:
-        if activation and activation not in FAMILY_ACTIVATIONS.get(spec.name, ()):
-            continue
         lo, hi = serving_rate_bounds(spec, structure)
         rungs = (
             _candidate_attested_rungs(spec, lo, hi, step, runtime, serving_context, source_cache)
