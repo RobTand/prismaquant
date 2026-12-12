@@ -579,10 +579,10 @@ def _admit_stage1_window(guard, window, recompute, fixed):
         return all(work._replace(host=work.host + host, decode=work.decode + device).check(check)
                    for work in fixed)
 
-    if any(window):
-        window.admit(guard.check, guard.reservation_probe, reserve)
-    else:
+    if isinstance(window, tuple):
         reserve(guard.check)
+    else:
+        window.admit(guard.check, guard.reservation_probe, reserve)
     return tuple(window)
 
 

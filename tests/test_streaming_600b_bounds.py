@@ -79,6 +79,17 @@ def test_stage1_work_can_remove_the_second_window(tmp_path, monkeypatch, recompu
     assert not window.prefetch and guard.last["future_device_allocation_bytes"] == 74 * GIB
 
 
+def test_stage1_fixed_window_keeps_both_charges(tmp_path, monkeypatch):
+    guard = guard_at(tmp_path, monkeypatch, available=27 * GIB, cpu=4 * GIB, unified=False)
+    window = (2 * GIB, 3 * GIB)
+    work = Stage1Space(renders=GIB, host=GIB, decode=4 * GIB)
+    assert _admit_stage1_window(guard, window, GIB, [work]) == window
+    assert guard.last["future_device_allocation_bytes"] == 7 * GIB
+    assert guard.last["future_allocation_bytes"] == 4 * GIB
+    with pytest.raises(RuntimeError, match="capture physical memory refusal"):
+        _admit_stage1_window(guard, window, 6 * GIB + 1, [])
+
+
 @pytest.mark.parametrize("layers,capacity", [(2, 169), (1, 148), (0, 147)])
 def test_streamed_walk_uses_only_the_admitted_window(tmp_path, monkeypatch, capsys, layers, capacity):
     from safetensors.torch import save_file
