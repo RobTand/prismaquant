@@ -73,7 +73,7 @@ def _prices(module, fmt):
     return frame, increments[i] + 500_000_000, (19, 8, 0)[i]
 
 
-def _mixed_fixture_census(receipt, module, units, assignments, mixed):
+def _mixed_fixture_census(root, receipt, module, units, assignments, mixed):
     from tessera.expert_classes import build_expert_metadata
     from tessera.export_serving import grid_for, routed_stack_resident_bytes
     from tessera.serving_plan import family_for
@@ -86,25 +86,25 @@ def _mixed_fixture_census(receipt, module, units, assignments, mixed):
     def coordinates(assignment):
         return tuple(format_lane(assignment[unit])[2] for unit in units)
 
-    sample = mixed[0]
-    family, activation, _ = format_lane(next(iter(sample.values())))
+    family, activation, _ = format_lane(next(iter(mixed[0].values())))
     formats = sorted({fmt for row in mixed for fmt in row.values()}, key=lambda fmt: format_lane(fmt)[2])
     rungs = [format_lane(fmt)[2] for fmt in formats]
     anchor = f"{formats[0]}/{module}"
     routed = module == BODY
-    scope = receipt["scope"]
-    runtime = load_tessera_serving_runtime_pin()
+    scope, runtime = receipt["scope"], load_tessera_serving_runtime_pin()
     scope.update(tessera_commit=runtime.commit, contract_sha256=runtime.contract_sha256)
     cases = {block_format_key(row): row for row in [*assignments, *(dict.fromkeys(units, fmt) for fmt in formats)]
              if all(format_lane(fmt)[:2] == (family, activation) for fmt in row.values())}
     if routed:
         grid = grid_for({BF: "BF16", FP8: "E4M3", FP4: "E2M1x2"}[family])
+        bits, = {served_recipe(grid, q, "routed_moe").window_bits for q in rungs}
+        table = write(root, "served-table", bytes((1 << bits) * (1 if family == FP4 else 2)))
         library = {BF: "value", FP8: "e4m3", FP4: None}[family]
         uniform = ROUTED_WINDOW_NVFP4_T2 if library is None else routed_class_launch_pair(library, uniform=True)
         classes = routed_class_launch_pair(library) if library is not None else uniform
         experts = len(units) // 3
         scope.update(required_fused_strata=["fixture"], routing_histogram={f"0/{e}": 1 for e in range(experts)})
-        sample_rates = coordinates(sample)
+        sample_rates = coordinates(mixed[0])
         pairs = list(zip(sample_rates[::3], sample_rates[2::3]))
         count = len(set(pairs))
         lane = uniform if count == 1 else classes
@@ -130,11 +130,11 @@ def _mixed_fixture_census(receipt, module, units, assignments, mixed):
             config = build_expert_metadata(dict(w13=[[g, g] for g, _ in pairs], w2=[[d] for _, d in pairs]))
             layouts = []
             for i, (unit, q) in enumerate(zip(units, qs, strict=True)):
-                recipe = served_recipe(grid, q, "routed_moe")
-                rates = get_tessera_family(family).column_schedule(q, 256, recipe=recipe)
+                receipt["evidence"][f"served_table.0.{module}.{family}.{activation}.{i}.{q}"] = table
+                rates = get_tessera_family(family).column_schedule(q, 256, recipe=served_recipe(grid, q, "routed_moe"))
                 layouts.append(dict(expert=i // 3, group="w2" if i % 3 == 2 else "w13", rows=256, cols=256,
-                                    projection=unit.rsplit(".", 1)[-1], rates=list(rates), window_bits=recipe.window_bits,
-                                    table_sha256=bytes_sha256hex(bytes((1 << recipe.window_bits) * (1 if family == FP4 else 2)))))
+                                    projection=unit.rsplit(".", 1)[-1], rates=list(rates), window_bits=bits,
+                                    table_sha256=table["sha256"]))
             size = sum(routed_stack_resident_bytes(family_for(grid), len(pairs), layouts,
                        expert_classes=config["expert_classes"], native_library=library, activation_contract=activation))
             lane = uniform if len(set(pairs)) == 1 else classes
@@ -188,7 +188,7 @@ def _reports(root, put, plan, topology, source, members, frames, wires, fixed_me
             assignments.extend(mixed)
         mixed_prices = {}
         if module == body and mixed:
-            backing_rows, mixed_prices = _mixed_fixture_census(receipt, module, units, assignments, mixed)
+            backing_rows, mixed_prices = _mixed_fixture_census(root, receipt, module, units, assignments, mixed)
             records.extend(backing_rows)
         for assignment in assignments:
             fmt = block_format_key(assignment)
