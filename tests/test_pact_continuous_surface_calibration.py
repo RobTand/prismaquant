@@ -44,6 +44,7 @@ def test_conformal_rank_uses_the_worst_cell_across_roles_and_offsets_in_each_lay
     else:
         factor = 2 if groups == 19 else 8
         assert band.calibrated and (band.lower, band.upper) == pytest.approx((1/factor, factor))
+        assert band.lower <= 1/factor and band.upper >= factor
     if groups == 9:
         assert model.estimate(curve(), 576, SCOPE, 0).upper == inf
     assert model.estimate(curve(), 528, SCOPE, 20).upper == inf
@@ -144,6 +145,8 @@ def test_gate_permits_one_measurement_in_distinct_whole_options():
         rows.extend(replace(common, option=option) for option in ("mid", "anchor"))
     band = PilotCalibration(rows).estimate(rows[0].curve, 576, SCOPE, 8)
     assert band.center == pytest.approx(5.5)
+    with pytest.raises(ValueError, match="conflict"):
+        PilotCalibration([*rows[:-1], replace(rows[-1], loss=2.)])
 
 
 def test_duplicate_fit_rows_do_not_change_role_shrinkage():
