@@ -191,6 +191,21 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
     specs = campaign_mixed_specs(spec.get("mixed_specs", inputs.get("mixed_specs", {})), planned, order)
     require(not specs or planned, "mixed pricing requires a pinned topology")
     mixed_modules = {order[i] for i in specs}
+    if any(k.startswith("served_table.") for k in ev):
+        from .pact_continuous_surface import WireCatalog
+        from .pact_v2_mixed_domain import table_evidence
+        wires = WireCatalog(catalog, pin(base, spec["catalog"]).path.parent,
+                            {(u, op.family) for op in receipt.scope.operators.values()
+                             if op.structure == "routed_moe" for u in op.role_order})
+        for op in receipt.scope.operators.values():
+            if op.structure != "routed_moe":
+                continue
+            for i, (unit, q) in enumerate(zip(op.role_order, op.reference_rungs, strict=True)):
+                for module in op.modules:
+                    if ref := ev.get(table_evidence(op, module, i, q)):
+                        parts = wires.inspect(unit, op.candidate(q))
+                        require(parts and len(parts) == 1 and parts[0][1] == ref.sha256,
+                                f"{unit}: served table differs from producer wire")
     templates, blobs, catalog_frames = {}, {}, {}
     continuous = spec.get("continuous")
     continuous_templates, reference_keys = {}, set()
@@ -558,7 +573,19 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                                       catalog, affine_rows, serving_rates=coverage,
                                       blob_directory=pin(base, spec["catalog"]).path.parent)
         if "adaptive" in continuous:
-            report.update(plan_inputs_sha256=plan_ref["sha256"], topology_sha256=inputs["topology_sha256"],
+            from .pact_campaign_plan import refinement_domain
+            previous = refinement_domain(spec, base, topo_doc, plan=inputs, serving_image=image)
+            realized = {}
+            for rows in selected_schedule["blocks"]:
+                module = rows[0]["operators"][0]["module"]
+                seed = {f for _, f in planned_blocks[module].candidate_formats}
+                realized[module] = sorted({f for row in rows for f in row["assignment"].values()})
+                extra = set(realized[module]) - seed
+                for unit in members[module]:
+                    require(extra <= set(report["qualified_formats"][unit]) and
+                            (not previous or extra <= set(previous[unit])), f"unqualified refinement at {unit}")
+            accounting["adaptive_formats"] = realized
+            report.update(realized_formats=realized, plan_inputs_sha256=plan_ref["sha256"], topology_sha256=inputs["topology_sha256"],
                           serving_image=image, contract_sha256=receipt.scope.contract_sha256)
         accounting["continuous_proposals"] = write(output, "continuous_proposals.json", codec.encoded(report))
     sharing = spec.get("release_sharing", (continuous or {}).get("release_sharing"))

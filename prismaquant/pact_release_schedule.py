@@ -64,7 +64,7 @@ def _release_problem(policy, schedule, catalog, plan, *, members, frames):
             label = block_format_key(row["assignment"])
             if row["assignment"].keys() != set(units):
                 raise ValueError("release option has incomplete role coverage")
-            if len(set(formats)) > 1 and any(".experts." in u for u in units):
+            if len(set(formats)) > 1 and name in plan.get("stacks", {}):
                 if measured_class_count(units, formats) > max_classes:
                     continue
             rates = tuple((family, q) for family, _, q in map(format_lane, formats))

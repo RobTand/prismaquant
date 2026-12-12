@@ -2,9 +2,9 @@
 from collections import defaultdict
 from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
-from math import inf, isfinite, nextafter
-from functools import cache
-from heapq import heappop, heappush
+from math import inf, isfinite, nextafter, prod
+from functools import cache, lru_cache
+from heapq import heapify, heappop, heappush
 
 from .activation_operators import candidate_format, weight_format
 from .pact_campaign_roles import format_lane
@@ -39,6 +39,8 @@ class _Option:
     complete: bool
     profile: str
     relaxation: bool
+    shared: tuple
+    latency: Fraction | None
 
 
 def _dual(menus, cap, field):
@@ -64,26 +66,27 @@ def _dual(menus, cap, field):
     return max(0, loss + price*(size-cap)), price
 
 
-def _integer_bound(menus, cap, limit):
-    """Pareto DP over optimistic integer choices. A size limit returns no bound."""
-    states = {0: Fraction(0)}
-    for options in menus.values():
-        points = {}
-        for r in options:
-            if r.bytes_min <= cap:
-                points[r.bytes_min] = min(points.get(r.bytes_min, r.lower), r.lower)
-        if len(points)*len(states) > limit:
+def _integer_bound(menus, cap, limit, latency):
+    """Retain shared owners until their last possible use. Drop only dominated byte totals."""
+    last = {k: i for i, rows in enumerate(menus.values()) for r in rows for k, _ in r.shared}
+    states = {(frozenset(), 0, 0): Fraction(0)}
+    for i, rows in enumerate(menus.values()):
+        if len(rows)*len(states) > limit:
             return None
         expanded = {}
-        for size, cost in points.items():
-            for used, loss in states.items():
-                if size+used <= cap:
-                    total = loss+cost
-                    expanded[size+used] = min(expanded.get(size+used, total), total)
-        states, best = {}, inf
-        for size, loss in sorted(expanded.items()):
-            if loss < best:
-                states[size] = best = loss
+        for (held, elapsed, used), loss in states.items():
+            for r in rows:
+                size = used + r.bytes_min + sum(n for k,n in r.shared if k not in held)
+                delay = elapsed + (r.latency or 0) if latency is not None else 0
+                if size > cap or latency is not None and delay > latency:
+                    continue
+                live = frozenset(k for k in held.union(k for k,_ in r.shared) if last[k] > i)
+                key = live, delay, size
+                expanded[key] = min(expanded.get(key, inf), loss+r.lower)
+        states, best = {}, {}
+        for key, loss in sorted(expanded.items(), key=lambda item: item[0][2]):
+            if loss < best.get(key[:2], inf):
+                states[key] = best[key[:2]] = loss
     return min(states.values(), default=None)
 
 
@@ -94,9 +97,9 @@ def _outward(number, direction):
     return nextafter(value, direction) if (value > number if direction < 0 else value < number) else value
 
 
-def _unpriced_profile(domain, groups, cost, priced):
+def _unpriced_profile(domain, groups, cost, priced, accepts=None):
     """Find the cheapest assignment outside the explicit menu, in increasing loss order."""
-    menus = [sorted((sum(cost(n, f) for n in group), f)
+    menus = [sorted((sum(cost(n, f) for n in group), format_lane(f)[2], f)
                     for f in set.intersection(*(set(domain[n]) for n in group))) for group in groups]
     if not all(menus):
         return None, None
@@ -104,8 +107,8 @@ def _unpriced_profile(domain, groups, cost, priced):
     queue, seen = [(sum(menu[0][0] for menu in menus), start)], {start}
     while queue:
         loss, offsets = heappop(queue)
-        assignment = {n: menu[j][1] for group, menu, j in zip(groups, menus, offsets) for n in group}
-        if tuple(sorted(assignment.items())) not in priced:
+        assignment = {n: menu[j][2] for group, menu, j in zip(groups, menus, offsets) for n in group}
+        if tuple(sorted(assignment.items())) not in priced and (accepts is None or accepts(assignment)):
             return assignment, loss
         for i, (menu, j) in enumerate(zip(menus, offsets)):
             if j+1 < len(menu):
@@ -114,6 +117,103 @@ def _unpriced_profile(domain, groups, cost, priced):
                     heappush(queue, (loss + menu[j+1][0] - menu[j][0], step))
                     seen.add(step)
     return None, None
+
+
+def _single_upgrade(domain, groups, size, loss, priced, cap, fits, smallest):
+    """Rank individual moves from the minimum-byte stack before pricing whole assignments."""
+    base, minimum = _unpriced_profile(domain, groups, size, ())
+    moves = []
+    for i, group in enumerate(groups):
+        unit = group[0]
+        old = base[unit]
+        for fmt in set.intersection(*(set(domain[n]) for n in group)):
+            if fmt == old or minimum + sum(size(n, fmt) - size(n, old) for n in group) > cap:
+                continue
+            delta = sum(loss(n, fmt) - loss(n, old) for n in group)
+            moves.append((delta, format_lane(fmt)[2], fmt != smallest[unit], i, fmt))
+    heapify(moves)
+    while moves:
+        _, _, _, i, fmt = heappop(moves)
+        candidate = base | dict.fromkeys(groups[i], fmt)
+        if tuple(sorted(candidate.items())) not in priced and fits(candidate):
+            return candidate
+    return smallest
+
+
+def _mixed_choices(block, domain, cell, priced, caps):
+    groups = block.get("profile_groups", [(n,) for n in domain])
+    floors = block.get("member_byte_floors", {})
+    def size(n, f):
+        return floors.get(n, {}).get(f, 0)
+    smallest, floor = _unpriced_profile(domain, groups, size, priced)
+    if floor is None:
+        return
+    routed = block.get("structure") == "routed_moe"
+    lane = format_lane(next(iter(domain.values()))[0])[:2]
+    limit = block.get("class_limits", {}).get(lane, block.get("max_classes", 4))
+    pairs = list(zip(groups[::2], groups[1::2])) if routed else []
+    opening = block.get("class_opening_bytes", {}).get(lane, 0)
+    if opening:
+        # A single expert class can still have distinct gate/up and down rates.
+        shared = [tuple(n for pair in pairs for n in pair[j]) for j in (0, 1)]
+        _, single = _unpriced_profile(domain, shared, size, priced)
+        floor = min(floor + opening, single if single is not None else inf)
+    if floor > caps[-1]:
+        return
+
+    def classes(assignment):
+        return len({(assignment[g[0]], assignment[d[0]]) for g,d in pairs})
+    @lru_cache(maxsize=16)
+    def charge(items):
+        assignment = dict(items)
+        minimum = sum(size(n, f) for n, f in items) + (opening if classes(assignment) > 1 else 0)
+        return max(minimum, block["profile_bytes"](assignment)) if "profile_bytes" in block else minimum
+
+    # A lower bound can combine independent minima. A request must pay for its own profile.
+    seen, requested = set(), set()
+    for index in (0, 1):
+        def loss(n, f):
+            return cell(n, f)[index]
+        cheapest, _ = _unpriced_profile(domain, groups, loss, priced)
+        key = tuple(cheapest.items())
+        if key in seen:
+            continue
+        seen.add(key)
+        search = groups
+        if len(pairs) > limit and (limit == 1 or prod(len(domain[g[0]]) for g in groups) > 4096):
+            # Couple experts before the search on large stacks. Preserve the independent bound above.
+            order = sorted(pairs, key=lambda p: tuple(format_lane(cheapest[g[0]])[2] for g in p))
+            search = [tuple(n for pair in order[i*len(order)//limit:(i+1)*len(order)//limit] for n in pair[j])
+                      for i in range(limit) for j in (0,1)]
+        exhaustive = prod(len(domain[g[0]]) for g in search) <= 4096
+        for cap in caps:
+            if floor > cap:
+                continue
+            def fits(a):
+                return classes(a) <= limit and charge(tuple(a.items())) <= cap
+            candidate = cheapest
+            if not fits(candidate):
+                if exhaustive:
+                    candidate, _ = _unpriced_profile(domain, search, loss, priced, fits)
+                    if candidate is None and (search == groups or limit == 1):
+                        # Every executable profile left in this domain exceeds the cap.
+                        floor = cap + 1
+                        continue
+                elif search != groups:
+                    candidate, _ = _unpriced_profile(domain, search, loss, priced)
+                    if candidate and not fits(candidate):
+                        candidate, _ = _unpriced_profile(domain, search, size, priced)
+                # One expert can fit even if its entire group cannot.
+                if not candidate or not fits(candidate):
+                    candidate = (_single_upgrade(domain, groups, size, loss, priced, cap, fits, smallest)
+                                 if routed and limit > 1 else smallest)
+            if candidate and fits(candidate):
+                key = tuple(sorted(candidate.items()))
+                if key not in requested:
+                    yield dict(assignment=candidate, profile="mixed", resident_lower_bytes=charge(tuple(candidate.items())))
+                    requested.add(key)
+        if floor <= caps[-1]:
+            yield dict(assignment=cheapest, profile="independent", relaxation=True, resident_lower_bytes=floor)
 
 
 def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, tol=.005, abs_tol=0.,
@@ -166,6 +266,11 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
         return lower, max(lower, Fraction(band)), exact
     menus, measured, seeds, seed_menu, deferred = {}, {}, set(), defaultdict(list), defaultdict(list)
     owners = set()
+    # Reserve mandatory private bytes in the other blocks before choosing a census to request.
+    floors = {name: min((r.get("private_bytes", r.get("resident_lower_bytes", r.get("resident_bytes"))) or 0
+                         for r in block.get("choices", ())), default=0)
+              for name, block in legal_blocks.items() if not block.get("relaxed_formats")}
+    caps = sorted({b["resident_bytes"] - fixed_bytes - sum(floors.values()) for b in budgets})
     for name, block in legal_blocks.items():
         opts, feasible = [], []
         rates = defaultdict(list)
@@ -176,7 +281,6 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
             raise ValueError("invalid acquisition block ownership")
         owners.update(roster)
         priced = {tuple(sorted(c["assignment"].items())) for c in choices}
-        floors = block.get("member_byte_floors", {})
         for domain in relaxations:
             # Independent member choices include every fused or K-class schedule.
             if domain.keys() != roster or not all(domain.values()):
@@ -185,14 +289,7 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
                 for fmt in formats:
                     family, operator, q = format_lane(fmt)
                     rates[n, family, operator].append(q)
-            groups = block.get("profile_groups", [(n,) for n in domain])
-            _, floor = _unpriced_profile(domain, groups, lambda n, f: floors.get(n, {}).get(f, 0), priced)
-            if floor is None:
-                continue
-            for index in (0, 1):
-                cheapest, _ = _unpriced_profile(domain, groups, lambda n, f: cell(n, f)[index], priced)
-                if cheapest is not None and not any(c["assignment"] == cheapest for c in choices):
-                    choices.append(dict(assignment=cheapest, profile="mixed", relaxation=True, resident_lower_bytes=floor))
+            choices.extend(_mixed_choices(block, domain, cell, priced, caps))
         for choice in choices:
             assignment = choice["assignment"]
             if assignment.keys() != roster:
@@ -201,17 +298,27 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
             lower, band, known = zip(*(cell(n, f) for n, f in cells))
             missing = frozenset(k for k, ok in zip(cells, known) if not ok)
             size = choice.get("resident_bytes")
-            floor = choice.get("resident_lower_bytes", size if size is not None else 0)
+            shared = tuple(choice.get("shared_backings", ()))
+            private = choice.get("private_bytes", size)
+            floor = choice.get("resident_lower_bytes", private if private is not None else 0)
             if (type(floor) is not int or floor < 0 or size is not None and (type(size) is not int or size < floor)):
                 raise ValueError("invalid resident interval")
+            if size is not None:
+                if type(private) is not int or private < 0 or size != private + sum(n for _,n in shared):
+                    raise ValueError("shared backing prices differ from census")
+                floor = private
+            delay = choice.get("latency_ms")
+            if delay is not None:
+                delay = Fraction(str(delay))
+                if delay < 0:
+                    raise ValueError("invalid measured latency")
             relaxed = choice.get("relaxation", False)
             complete = size is not None and not relaxed and not missing and all(has_wire(*k) for k in cells)
             opt = _Option(assignment, sum(lower), sum(band), floor, size, missing, complete,
-                          choice.get("profile", "uniform"), relaxed)
+                          choice.get("profile", "uniform"), relaxed, shared, delay)
             opts.append(opt)
             if complete:
-                feasible.append(Choice(assignment, float(opt.lower), choice.get("private_bytes", size),
-                                       choice.get("latency_ms"), choice.get("shared_backings", ())))
+                feasible.append(Choice(assignment, float(opt.lower), private, None if delay is None else float(delay), shared))
             for unit, fmt in cells:
                 family, op, q = format_lane(fmt)
                 rates[unit, family, op].append(q)
@@ -227,6 +334,8 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
     thresholds = defaultdict(list)
     min_bytes = {name: min(r.bytes_min for r in rows) for name, rows in menus.items()}
     minimum = sum(min_bytes.values())
+    min_delay = {name: min(r.latency or 0 for r in rows) for name, rows in menus.items()}
+    total_delay = sum(min_delay.values())
     resources = []
     has_bands = any(e.calibrated and e.interval_type != "exact" for e in estimates.values())
     weights = [b.get("weight", 1.) for b in budgets]
@@ -258,20 +367,36 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
                 raise ValueError("replayed resident census exceeds cap")
         upper = None if incumbent is None else sum(sum(cell(n, f)[0] for n, f in c.assignments.items())
                                                     for c in incumbent.values())
-        remaining = {n: [r for r in rows if r.bytes_min + minimum - min_bytes[n] <= cap] for n, rows in menus.items()}
-        dual, price = _dual(remaining, cap, "lower") if minimum <= cap else (None, Fraction(0))
-        stat, _ = _dual(remaining, cap, "statistical") if minimum <= cap and has_bands else (dual, price)
+        remaining = {n: [] for n in menus}
+        excluded = set()
+        for name, options in menus.items():
+            for i, r in enumerate(options):
+                required = (r.bytes_min if r.bytes_verified is None else r.bytes_verified) + minimum - min_bytes[name]
+                delay = (r.latency or 0) + total_delay - min_delay[name]
+                if required <= cap and (latency is None or delay <= Fraction(str(latency))):
+                    remaining[name].append(r)
+                    continue
+                proof = dict(version=1, reason="resource", scope=scope, release=m, block=name, profile=r.profile,
+                             assignment=r.assignment, resident_lower_bytes=required, variable_cap=cap)
+                if latency is not None:
+                    proof.update(latency_lower_ms=_outward(delay, -inf), latency_cap_ms=latency)
+                resources.append(proof)
+                forced[name, i].append(proof)
+                excluded.add((name, i))
+        possible = all(remaining.values())
+        dual, price = _dual(remaining, cap, "lower") if possible else (None, Fraction(0))
+        stat, _ = _dual(remaining, cap, "statistical") if possible and has_bands else (dual, price)
         def certified(bound):
             return upper is not None and bound is not None and (upper == 0 or
                 (upper-bound < Fraction(tol)*bound if bound > 0 else upper <= abs_tol))
         bound = dual
         if upper is not None and not certified(bound):
-            discrete = _integer_bound(remaining, cap, max_dp_work)
+            discrete = _integer_bound(remaining, cap, max_dp_work, None if latency is None else Fraction(str(latency)))
             if discrete is not None:
                 bound = max(bound, discrete)
         done = certified(bound)
         minima = {n: min(r.lower+price*r.bytes_min for r in rows) for n, rows in
-                  (remaining if minimum <= cap else menus).items()}
+                  (remaining if possible else menus).items()}
         base = sum(minima.values()) - price*cap
         for name, options in menus.items():
             # Relax the rest of this block to zero loss and zero bytes. This
@@ -282,15 +407,7 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
                      for c in known[name]), default=None)
             seed_size = min((r.bytes_min for r in options if not r.relaxation), default=None)
             for i, r in enumerate(options):
-                required = r.bytes_min + minimum - min_bytes[name]
-                if resident_replay and r.bytes_verified is not None:
-                    # Fix this option, omit other blocks and replay its union with fixed owners.
-                    required = max(required, r.bytes_verified + minimum - min_bytes[name])
-                if required > cap:
-                    proof = dict(version=1, reason="resource", scope=scope, release=m, block=name, profile=r.profile,
-                                 assignment=r.assignment, resident_lower_bytes=required, variable_cap=cap)
-                    resources.append(proof)
-                    forced[name, i].append(proof)
+                if (name, i) in excluded or r.relaxation:
                     continue
                 fixed_lower = base - minima[name] + r.lower + price*r.bytes_min
                 if upper is not None and fixed_lower > upper:
@@ -310,6 +427,21 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
                              statistical_relative_gap=(float((upper-stat)/stat) if upper is not None and stat else None),
                              statistical_lower=_outward(stat, -inf),
                              statistical_mode="marginal_pilot_intervals" if has_bands else "no_calibrated_cells"))
+
+    # Dense composition reads every uniform anchor even when it cannot win on its own.
+    dependencies = set()
+    for name, rows in menus.items():
+        if legal_blocks[name].get("structure") == "routed_moe":
+            continue
+        anchors = {next(iter(r.assignment.values())): i for i, r in enumerate(rows) if len(set(r.assignment.values())) == 1}
+        for i, r in enumerate(rows):
+            if (name, i) in gains and r.bytes_verified is None and len(set(r.assignment.values())) > 1:
+                for fmt in set(r.assignment.values()):
+                    if fmt not in anchors:
+                        continue
+                    anchor = name, anchors[fmt]
+                    gains[anchor].update(gains[name, i])
+                    dependencies.add(anchor)
 
     candidates = defaultdict(list)
     missing_wires, missing_evals, resident_requests = set(), set(), []
@@ -345,8 +477,8 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
             raise ValueError("a nonempty acquisition batch needs positive marginal seconds")
         formats = defaultdict(list)
         early = defaultdict(dict)
-        for name, _, r, _ in items:
-            if len(thresholds[name]) == len(budgets):
+        for name, i, r, _ in items:
+            if (name, i) not in dependencies and len(thresholds[name]) == len(budgets):
                 for n, f in r.missing:
                     early[n][f] = max(thresholds[name])
         for n, f in sorted(evals):
@@ -376,7 +508,7 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
                                 b["marginal_seconds"], b["layer_bundle"], b["missing_evals"]))
     pruned = [dict(block=n, assignment=menus[n][i].assignment,
                    reason=proofs[0]["reason"] if len({p["reason"] for p in proofs}) == 1 else "release_bounds",
-                   releases=proofs) for (n, i), proofs in forced.items() if len(proofs) == len(budgets)]
+                   releases=proofs) for (n, i), proofs in forced.items() if len(proofs) == len(budgets) and (n,i) not in dependencies]
     intervals = defaultdict(dict)
     for (n, f), estimate in estimates.items():
         row = asdict(estimate)
