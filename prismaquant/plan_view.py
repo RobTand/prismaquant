@@ -36,16 +36,51 @@ class NumericClass:
 
     def __post_init__(self) -> None:
         for name, value in self.to_dict().items():
-            _check.string(value, where=name)
+            _check.string(value, where=f"numeric_class.{name}")
+        digest = _check.sha256(self.image_digest.lower().removeprefix("sha256:"), where="numeric_class.image_digest")
+        object.__setattr__(self, "image_digest", "sha256:" + digest)
 
     def to_dict(self) -> dict[str, str]:
         return {f.name: getattr(self, f.name) for f in fields(self)}
 
     @classmethod
-    def from_dict(cls, value: Mapping[str, object]) -> NumericClass:
+    def from_dict(cls, value: object) -> NumericClass:
         keys = frozenset(f.name for f in fields(cls))
-        doc = _check.exact_mapping(value, keys=keys, where="numeric_class")
-        return cls(**{key: _check.string(doc[key], where=key) for key in keys})
+        doc: _Doc = _check.exact_mapping(value, keys=keys, where="numeric_class")
+        return cls(**doc)
+
+
+@dataclass(frozen=True, slots=True)
+class CampaignNumericScope:
+    capture: NumericClass
+    serving: NumericClass
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.capture, NumericClass) or not isinstance(self.serving, NumericClass):
+            raise ValueError("capture and serving must each be a NumericClass")
+
+    @classmethod
+    def from_dict(cls, value: object) -> CampaignNumericScope:
+        doc = _check.exact_mapping(value, keys=frozenset(("capture", "serving")), where="numeric_scope")
+        return cls(NumericClass.from_dict(doc["capture"]), NumericClass.from_dict(doc["serving"]))
+
+
+def expected_numeric_class(*records: _Doc, lane: Literal["capture", "serving"] = "capture") -> NumericClass | None:
+    """Resolve campaign and job requirements. Only the worker can supply an observation."""
+    expected = set()
+    for record in records:
+        if "numeric_scope" in record:
+            scope = record["numeric_scope"]
+            if not isinstance(scope, CampaignNumericScope):
+                scope = CampaignNumericScope.from_dict(scope)
+            expected.add(scope.capture if lane == "capture" else scope.serving)
+        for key in ("expected_numeric_class", "numeric_class"):
+            if key in record:
+                value = record[key]
+                expected.add(value if isinstance(value, NumericClass) else NumericClass.from_dict(value))
+    if len(expected) > 1:
+        raise ValueError(f"conflicting Stage 1 numeric_class for {lane}")
+    return next(iter(expected), None)
 
 
 def check_numeric_class_compat(expected: NumericClass, observed: NumericClass) -> None:

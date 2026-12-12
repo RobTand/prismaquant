@@ -16,7 +16,8 @@ from .pact_campaign_plan import assignment_menus, candidate_format, output_head_
 from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, WIRE_PLACEMENT, X86_PLACEMENT, catalog_roles, lane_bound, placement_feasible, placement_layout, require_plan_serving_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, recorded_trace_digests, trace_digests, trace_pins, write
 from .pact_campaign_io import expected_wire_producer, require_wire_producer_receipt, sensitivity_shards_digest
-from .pact_shard_planner import plan_shards
+from .pact_shard_planner import HostEnvelope, LayerCostProfile, ShardPlan, plan_shards
+from .plan_view import NumericClass, expected_numeric_class
 from .pact_wire_catalog import check_wire_origins, physical_role, physical_wire_copies
 
 
@@ -175,19 +176,26 @@ def job_pins(value, base, *, directories=None):
     return value
 
 
-def _layer_parts(shards, plan):
-    layers, head = defaultdict(list), []
+def _layer_parts(shards, plan, count=None):
+    layers, head, scored = defaultdict(list), [], set()
+    tensor = output_head_tensor(plan)
     for block, shard in shards:
         name = block["module"]
-        if "layer_index" in block:
-            layers[block["layer_index"]].append(shard)
-        elif match := re.search(r"(?:^|\.)layers\.(\d+)\.", name):
-            layers[int(match[1])].append(shard)
+        index = block.get("layer_index", plan.get("stacks", {}).get(name, {}).get("layer"))
+        if tensor and plan["source_keys"].get(name) == tensor:
+            if count is not None:
+                require(index is None or type(index) is int and index == count, "head differs from the layer roster")
+                index = count
+            (head if index is None else layers[index]).append(shard)
         else:
-            require((tensor := output_head_tensor(plan)) and plan["source_keys"].get(name) == tensor,
-                    f"missing layer index for {name}")
-            head.append(shard)
-    return layers, head
+            if index is None and (match := re.search(r"(?:^|\.)layers\.(\d+)\.", name)):
+                index = int(match[1])
+            require(type(index) is int and index >= 0, f"missing layer index for {name}")
+            require(count is None or index < count, "Stage 1 layer profiles differ from the bundle roster")
+            layers[index].append(shard)
+        if name not in plan.get("fixed_members", {}):
+            scored.add(index)
+    return layers, head, scored
 
 
 def _bundle(layers, span, prefix, chunk):
@@ -195,7 +203,7 @@ def _bundle(layers, span, prefix, chunk):
 
 
 def _layer_bundles(shards, width, plan, prefix):
-    layers, head = _layer_parts(shards, plan)
+    layers, head, _ = _layer_parts(shards, plan)
     if head:
         last_layer = max(layers, default=-1)
         if prefix == "wire":
@@ -205,14 +213,41 @@ def _layer_bundles(shards, width, plan, prefix):
         yield _bundle(layers, list(indices), prefix, chunk)
 
 
-def plan_stage1_bundles(shards, plan, layers, hosts, **memory):
-    """Return the schedule and jobs-style bundles in matching order. Include head scoring in the last profile."""
-    parts, head = _layer_parts(shards, plan)
-    require(parts.keys() == set(range(len(layers))), "Stage 1 layer profiles differ from the bundle roster")
-    schedule = plan_shards(layers, hosts, **memory)
-    parts[len(layers) - 1].extend(head)
-    return schedule, tuple(_bundle(parts, range(s.first, s.last + 1), "b2", i)
+def plan_stage1_bundles(shards, plan, layers, hosts, *, head=None, **memory):
+    """Match the requested work to decoder profiles. An empty repair roster needs no B2 jobs."""
+    count = len(layers)
+    parts, _, scored = _layer_parts(shards, plan, count)
+    if not parts:
+        return ShardPlan((), 0.), ()
+    if count in parts and head is None:
+        # Legacy profiles include the head score in the last decoder profile.
+        if count - 1 in parts:
+            parts[count - 1].extend(parts.pop(count))
+            if count in scored:
+                scored.remove(count)
+                scored.add(count - 1)
+        else:
+            require(count, "head needs decoder profiles")
+            head = LayerCostProfile(0, 0, layers[-1].score_s, layers[-1].score_workspace_bytes)
+    schedule = plan_shards(layers, hosts, head=head, score_layers=sorted(scored),
+                           fixed_layers=sorted(parts.keys() - scored), **memory)
+    indices = sorted(parts)
+    return schedule, tuple(_bundle(parts, [j for j in indices if s.first <= j <= s.last], "b2", i)
                            for i, s in enumerate(schedule.shards))
+
+
+def _planned_bundles(spec, base, shards, plan):
+    profile = read_pin(base, spec["stage1_planning"])
+    require(profile.pop("plan_inputs_sha256", None) == spec["plan_inputs"]["sha256"],
+            "Stage 1 profiles belong to a different plan")
+    layers = [LayerCostProfile(**item) for item in profile.pop("layers")]
+    hosts = [HostEnvelope(**item) for item in profile.pop("hosts")]
+    require(all(h.name in SPARK_PLACEMENT["allowed_hosts"] for h in hosts), "ineligible Stage 1 host")
+    if "head" in profile:
+        profile["head"] = LayerCostProfile(**profile["head"])
+    schedule, bundles = plan_stage1_bundles(shards, plan, layers, hosts, **profile)
+    for shard, (name, bundle) in zip(schedule.shards, bundles, strict=True):
+        yield name, bundle, shard.host
 
 
 def _bundled_wire_pins(root):
@@ -258,16 +293,20 @@ def jobs(spec, base, output, published):
     serving = stage in PACT_SERVING_STAGES
     root = Path(spec["work_dir"])
     require(root.is_absolute(), "work_dir must be absolute")
-    bundled = stage in ("stage1", "wire-shard") and "layers_per_shard" in spec
+    planned = "stage1_planning" in spec
+    require(not planned or stage == "stage1" and "layers_per_shard" not in spec,
+            "stage1_planning requires Stage 1 without layers_per_shard")
+    bundled = planned or stage in ("stage1", "wire-shard") and "layers_per_shard" in spec
     # Scratch placement belongs to the launch. It does not change the measurement identity.
     tiers = spec.get("scratch_tiers")
     require(tiers is None or stage in ("capture-hessians", "stage1") and isinstance(tiers, list) and tiers
             and all(isinstance(tier, dict) and Path(str(tier.get("path"))).is_absolute() for tier in tiers),
             "invalid scratch_tiers")
     prefix = "wire" if stage == "wire-shard" else "b2"
-    if bundled:
+    if bundled and not planned:
         layer_width = spec["layers_per_shard"]
         require(type(layer_width) is int and layer_width >= 1, "invalid layers_per_shard")
+    if bundled:
         require(not spec["measurement"].keys() & {"block", "start", "end", "wire_shard", "shards"},
                 f"bundled {stage} has single shard fields")
         root = root.resolve()
@@ -378,6 +417,11 @@ def jobs(spec, base, output, published):
     require(not (common.keys() | {"producer_platform", "image", "environment", "built_extensions", "cached_producer_commit"}) & spec["measurement"].keys(),
             "measurement overrides campaign or topology pins")
     common.update(spec["measurement"], image=image)
+    if capture or serving:
+        expected = expected_numeric_class(plan, spec, common, lane="capture" if capture else "serving")
+        if expected is not None:
+            require(image.endswith("@" + expected.image_digest), "numeric_class differs from the job image")
+            common["expected_numeric_class"] = expected.to_dict()
     if "refinement_domain" in common:
         require(all(arm.get("refinement_domain", common["refinement_domain"])["sha256"] == common["refinement_domain"]["sha256"]
                     for arm in spec.get("arms", {}).values()), "arm overrides refinement domain")
@@ -419,12 +463,15 @@ def jobs(spec, base, output, published):
             catalogs[ref["sha256"]] = dirs
         return catalogs[ref["sha256"]]
 
-    def add(name, inputs, ranks):
+    def add(name, inputs, ranks, *, host=None):
         require(not inputs.keys() & {"producer_platform", "image", "environment", "plan_inputs", "topology", "device", "cached_producer_commit"}, "arm overrides campaign identity")
         directories = {published.resolve()}
         fields = common | inputs
         platform = producer_platforms[len(rows) % len(producer_platforms)] if producer_platforms else "aarch64-cuda"
         placement = WIRE_PLACEMENT[platform]
+        if host is not None:
+            placement = placement | dict(placement=f"host:{host}", allowed_hosts=[host],
+                                         flux_submit_args=[f"--requires=host:{host}"])
         if producer_platforms:
             fields.update(producer_platform=platform, image=producers[platform])
         row_image = fields["image"]
@@ -597,7 +644,10 @@ def jobs(spec, base, output, published):
                 else:
                     shards.append((b, shard))
                 start = end
-        if bundled:
+        if planned:
+            for name, bundle, host in _planned_bundles(spec, base, shards, plan):
+                add(name, dict(shards=bundle), 1, host=host)
+        elif bundled:
             for name, bundle in _layer_bundles(shards, layer_width, plan, prefix):
                 add(name, dict(shards=bundle), 1)
     elif serving or stage == "export-arm":
@@ -641,17 +691,6 @@ def _join_wire_record(catalog, fmt, unit, record, *, repair):
     catalog.setdefault(fmt, {})[unit] = record
 
 
-def _numeric_class(*records):
-    declarations = [record["numeric_class"] for record in records if "numeric_class" in record]
-    if not declarations:
-        return None
-    value = declarations[0]
-    require(isinstance(value, dict) and value.keys() == {"device_arch", "dtype_contract", "grouped_backend", "image_digest"}
-            and all(isinstance(v, str) and v.strip() for v in value.values()), "invalid Stage 1 numeric_class")
-    require(all(other == value for other in declarations), "conflicting Stage 1 numeric_class")
-    return value
-
-
 def join_stage1(spec, base, output, *, final_output=None):
     topology = read_pin(base, spec["topology"])
     plan = read_pin(base, spec["plan_inputs"])
@@ -681,26 +720,27 @@ def join_stage1(spec, base, output, *, final_output=None):
     require(shard_refs or wire_refs, "empty Stage 1 join")
     first = read_pin(base, shard_refs[0]) if shard_refs else prior
     draw_inputs = first["inputs"] if shard_refs else prior.get("stage1_inputs", spec)
-    prior_class = _numeric_class(prior, prior.get("stage1_inputs", {}))
-    numeric_class = _numeric_class(first, draw_inputs) if shard_refs else prior_class
-    pinned = _numeric_class(spec, plan)
-    require(pinned is None or pinned == numeric_class, "Stage 1 numeric_class differs from the campaign")
-    require(not previous or prior_class == numeric_class, "prior Stage 1 numeric_class differs")
-    if numeric_class and "image" in draw_inputs:
-        require(isinstance(draw_inputs["image"], str), "invalid Stage 1 numeric_class draw image")
-        digest = draw_inputs["image"].rpartition("@")[2]
-        require(numeric_class["image_digest"] in (digest, digest.removeprefix("sha256:")),
-                "Stage 1 numeric_class differs from the draw image")
+    def observed(receipt):
+        return NumericClass.from_dict(receipt["numeric_class"]) if "numeric_class" in receipt else None
+    numeric_class = observed(first)
+    require(not previous or observed(prior) == numeric_class, "prior Stage 1 numeric_class differs")
+    historical = numeric_class is None and spec.get("allow_historical_replay") is True
     keys = ("plan_inputs", "calibration", "fit_ids", "route_capture", "routing_traces", "fit_trace", "gate_trace",
             "hout_diags", "moe_hessian_eps", "hessian_reference", "input_scales", "source_files", "k_probes",
             "seed_base", "image", "environment")
     def pin_identity(value):
         return value["sha256"] if isinstance(value, dict) and "path" in value and "sha256" in value else value
     def draw_identity(inputs, receipt):
-        require(_numeric_class(receipt, inputs) == numeric_class, "shards used different Stage 1 numeric_class")
+        require(observed(receipt) == numeric_class, "shards used different Stage 1 numeric_class")
+        expected_class = expected_numeric_class(spec, plan, inputs)
+        require(expected_class is None or historical or expected_class == numeric_class,
+                "missing or conflicting Stage 1 numeric_class")
         identity = [pin_identity(inputs.get(k)) for k in keys]
         if numeric_class is not None:
-            identity.append(numeric_class)
+            if "image" in inputs:
+                require(isinstance(inputs["image"], str) and inputs["image"].rpartition("@")[2] == numeric_class.image_digest,
+                        "Stage 1 numeric_class differs from the draw image")
+            identity.append(numeric_class.to_dict())
         return codec.sha256(identity)
     binding = trace_digests(draw_inputs)
     require(all(pin_identity(spec[k]) == pin_identity(draw_inputs.get(k)) for k in keys if k in spec),
@@ -858,7 +898,7 @@ def join_stage1(spec, base, output, *, final_output=None):
     metadata = {k: inputs[k] for k in ("source_files", "hessian_reference", "plan_inputs", "hout_diags") if k in inputs}
     metadata.update(input_scales=inputs.get("input_scales"), stage1_inputs={k: inputs[k] for k in keys if k in inputs}, **binding)
     if numeric_class is not None:
-        metadata["stage1_inputs"]["numeric_class"] = numeric_class
+        metadata["numeric_class"] = metadata["stage1_inputs"]["numeric_class"] = numeric_class.to_dict()
     if sparse is not None:
         metadata["join_mode"] = "refinement"
     if "proposal" in spec:

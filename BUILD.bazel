@@ -5754,6 +5754,8 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/kl_fisher",
         ":prismaquant/layer_major",
+        ":prismaquant/pact_shard_planner",
+        ":prismaquant/plan_view",
     ],
 )
 
@@ -9827,6 +9829,7 @@ pq_py_library(
         ":prismaquant/pact_platform_tiers",
         ":prismaquant/pact_shard_planner",
         ":prismaquant/pact_wire_catalog",
+        ":prismaquant/plan_view",
         ":prismaquant/rust_engines",
         ":prismaquant/tessera_serving_runtime_pin",
         ":prismaquant/wire_producer_contract",
@@ -18771,11 +18774,13 @@ pq_py_library(
         ":prismaquant/pact_campaign_wire",
         ":prismaquant/pact_campaign_workspace",
         ":prismaquant/perturbed_x_cache",
+        ":prismaquant/plan_view",
         ":prismaquant/row_embedding",
         ":prismaquant/sensitivity_probe",
         ":prismaquant/streaming_model",
         ":prismaquant/tensor_digests",
         ":prismaquant/tessera_calibration_cache",
+        ":prismaquant/wire_producer_contract",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
@@ -19448,6 +19453,7 @@ pq_py_library(
         ":prismaquant/io_engine",
         ":prismaquant/kl_fisher",
         ":prismaquant/layer_streaming",
+        ":prismaquant/pact_shard_planner",
         "@pq_pip//torch",
     ],
 )

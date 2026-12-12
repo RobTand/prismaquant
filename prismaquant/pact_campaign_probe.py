@@ -677,6 +677,26 @@ def _stage1(spec, base, output, device, lifetime):
     from .layer_streaming import _get_layer_list
     config = getattr(model.config, "text_config", model.config)
     modules = {profile.live_to_recipe_name(k): v for k, v in model.named_modules()}
+    from .plan_view import NumericClass, check_numeric_class_compat, expected_numeric_class
+    from .wire_producer_contract import probed_wire_gpu_arch
+    expected = expected_numeric_class(plan, spec)
+    image = os.environ.get("PACT_IMAGE_DIGEST")
+    require(image is not None or expected is None, "missing launcher image for Stage 1 numeric_class")
+    observation = {}
+    if image is not None:
+        arch = fit.device.type
+        if arch == "cuda":
+            require(fit.device.index == 0, "Stage 1 requires the single visible capture device")
+            arch = probed_wire_gpu_arch(torch)
+        backends = {getattr(getattr(modules[name], "config", None), "_experts_implementation", None) or "eager"
+                    for name in plan["stacks"]}
+        require(not backends or backends == {campaign_experts(plan)[0]}, "different Stage 1 expert backend")
+        weight = model.get_output_embeddings().weight if hasattr(model, "get_output_embeddings") else next(model.parameters())
+        require(weight.device == fit.device and weight.dtype == torch.bfloat16, "Stage 1 requires a resident BF16 teacher")
+        observed = NumericClass(arch, "bf16", next(iter(backends), "eager"), image)
+        if expected is not None:
+            check_numeric_class_compat(expected, observed)
+        observation["numeric_class"] = observed.to_dict()
     # Each projection belongs to the decoder layer that owns its module; the rest are the head's.
     owner = {id(m): i for i, layer in enumerate(_get_layer_list(model)[1]) for m in layer.modules()}
     weights_by_shard, layer_of, dense, stacks = [], [], {}, {}
@@ -861,7 +881,7 @@ def _stage1(spec, base, output, device, lifetime):
                 probe_distribution="rademacher", components=["W", "A", "WA"],
                 weight_delta_contract="source_dtype_render_and_delta_with_fp32_accumulation")
             cost_ref["sensitivity"] = write(directory, "sensitivity.json", codec.encoded(cost))
-        manifest = dict(block=name, start=start, end=end, inputs=sub_spec,
+        manifest = dict(block=name, start=start, end=end, inputs=sub_spec, **observation,
             hessian_sha256=spec["hessian_reference"]["sha256"], **cost_ref,
             cache=write(directory, "cache.json", codec.encoded(dict(catalog=cache))))
         ref = write(directory, "shard.json", codec.encoded(manifest))
