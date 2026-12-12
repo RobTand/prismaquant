@@ -303,6 +303,24 @@ def test_numeric_class(field: str) -> None:
         NumericClass.from_dict(raw | {"other": "value"})
 
 
+def test_capture_and_serving_keep_distinct_canonical_images() -> None:
+    from prismaquant.plan_view import CampaignNumericScope
+
+    capture = dict(device_arch="sm_121", dtype_contract="bf16", grouped_backend="eager", image_digest="AB" * 32)
+    serving = capture | dict(grouped_backend="vllm", image_digest="sha256:" + "C" * 64)
+    scope = CampaignNumericScope.from_dict(dict(capture=capture, serving=serving))
+    assert scope.capture.to_dict() == capture | dict(image_digest="sha256:" + "ab" * 32)
+    assert scope.serving.image_digest == "sha256:" + "c" * 64
+    with pytest.raises(ValueError, match="serving"):
+        CampaignNumericScope.from_dict(dict(capture=capture))
+
+
+@pytest.mark.parametrize("digest", ["latest", "a" * 63, "g" * 64, "sha256:" * 2 + "a" * 64, "sha512:" + "a" * 64])
+def test_numeric_class_requires_a_complete_sha256(digest: str) -> None:
+    with pytest.raises(ValueError, match="image_digest"):
+        NumericClass.from_dict(dict(device_arch="cpu", dtype_contract="bf16", grouped_backend="eager", image_digest=digest))
+
+
 @pytest.mark.parametrize(("hidden", "width", "layer_bytes"), [(2048, 512, 1610612736), (7168, 2048, 22548578304)])
 def test_qwen4_35b_and_deepseek_671b_reverse(hidden: int, width: int, layer_bytes: int) -> None:
     plan = dict(tensor_parallel=1, producer_modules={}, source_keys={}, runtime_modules={MOE: MOE},

@@ -3,6 +3,8 @@ from dataclasses import replace
 from fractions import Fraction
 from itertools import permutations
 from math import inf, nan
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -19,6 +21,27 @@ from prismaquant.sequence_group_sharding import (
 NUMERIC = dict(device_arch="cpu", dtype_contract="fp64", grouped_backend="eager", image_digest="sha256:" + "a" * 64)
 DRAW = dict(seq_len=3, vocab_size=7, k_probes=3, probe_seed=101, trace_digest="b" * 64, numeric_class=NUMERIC)
 CELL = ("up", "INT8_W8A16")
+
+
+def test_planning_and_head_sizing_need_only_the_standard_library():
+    subprocess.run([sys.executable, "-S", "-c", f"""
+import sys
+from prismaquant.sequence_group_sharding import plan_sequence_groups
+plan = plan_sequence_groups(4, 2, **{DRAW!r})
+assert plan.sweep_work(40, [40])["boundary_slots"] == (6, 6)
+assert plan.sweep_work(40, [21])["boundary_slots"] == (44, 44)
+assert "prismaquant.kl_fisher" not in sys.modules
+assert {{key.split(".")[0] for key in sys.modules}} <= sys.stdlib_module_names | {{"prismaquant", "__main__"}}
+"""], check=True)
+
+
+def test_digest_spelling_does_not_change_draw_or_worker_identity():
+    plan = plan_sequence_groups(4, 2, **DRAW)
+    alternate = NUMERIC | dict(image_digest="A" * 64)
+    assert replace(plan, numeric_class=alternate) == plan
+    left, right = _partials(plan)
+    result = reduce_sequence_group_scores(plan, [left, replace(right, numeric_class=alternate)])
+    assert result.token_sum == 3
 
 
 def test_capacity_order_and_batch_boundaries():

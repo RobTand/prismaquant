@@ -1,5 +1,5 @@
-"""Stage 1 planning and joins. One CPU, two fit tokens, and less than 1 MiB of fixture data per worker."""
-from dataclasses import replace
+"""Stage 1 planning and joins. One CPU, one thread and 4 GiB per worker. No model downloads."""
+from dataclasses import asdict, replace
 from itertools import combinations, permutations
 from types import SimpleNamespace
 
@@ -8,8 +8,9 @@ import pytest
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
 from prismaquant.layer_major import LayerMajor
 from prismaquant.pact_campaign_io import campaign_json, read_pin, write
-from prismaquant.pact_campaign_jobs import join_stage1, plan_stage1_bundles
+from prismaquant.pact_campaign_jobs import jobs, join_stage1, plan_stage1_bundles
 from prismaquant.pact_shard_planner import HostEnvelope, LayerCostProfile, plan_shards
+from tests.test_pact_campaign import campaign_checkout, put, stage1_bundle
 
 
 GIB = 1 << 30
@@ -39,6 +40,73 @@ def test_boundary_counts_match_the_worker_including_the_head():
         worker = SimpleNamespace(first=first)
         assert shard.first == shard.last == first
         assert shard.boundary_slots == len({LayerMajor._slot(worker, i) for i in range(1, 41)})
+
+
+@pytest.mark.parametrize("limit", [110_058_520_576, 110 * GIB])
+def test_qwen4_v86_separates_the_head_under_the_capture_limit(limit):
+    # Model the recorded refusal with 1 GiB slots and synthetic layer times and workspace.
+    layers = [LAYER] * 40
+    layers[21] = replace(LAYER, score_workspace_bytes=20 * GIB)
+    hosts = [HostEnvelope(h.name, limit) for h in SPARKS]
+    head = LayerCostProfile(0, 2, 3, 126_739_490_368 - 82 * GIB)
+    parts = [(dict(module=f"model.layers.{i}.proj"), i) for i in range(40)] + [(dict(module="lm_head"), 40)]
+    schedule, bundles = plan_stage1_bundles(parts, dict(source_keys={"lm_head": "lm_head.weight"}), layers, hosts,
+                                            head=head, beside_bytes=60 * GIB, prelude_bytes=0, boundary_slot_bytes=GIB)
+    assert bundles == (("b2-chunk-0-l0-20", list(range(21))), ("b2-chunk-1-l21-39", list(range(21, 40))),
+                       ("b2-chunk-2-l40-40", [40]))
+    front, back, tail = schedule.shards
+    assert front.host != back.host == tail.host
+    assert [(s.first, s.last, s.boundary_slots, s.cost_s) for s in schedule.shards] == [
+        (0, 20, 40, 185), (21, 39, 22, 137), (40, 40, 3, 45)]
+    assert max(s.peak_bytes for s in schedule.shards) <= limit < tail.peak_bytes + 19 * GIB == 126_739_490_368
+
+
+def test_sparse_scores_pay_for_unscored_traversal_but_skip_their_workspaces():
+    layers = [replace(LAYER, score_s=100, score_workspace_bytes=10**15)] * 8
+    layers[2] = layers[6] = LAYER
+    parts = [(dict(module="later", layer_index=6), "b"), (dict(module="early", layer_index=2), "a")]
+    schedule, bundles = plan_stage1_bundles(parts, {}, layers, SPARKS[:1], boundary_slot_bytes=1)
+    assert bundles == (("b2-chunk-0-l2-6", ["a", "b"]),)
+    assert schedule.makespan_s == 31  # Startup 5, full forward 8, reverse 12 and two scores.
+    assert schedule == plan_shards(layers, SPARKS[:1], score_layers=[2, 6], boundary_slot_bytes=1)
+
+
+def test_head_only_fixed_only_and_wire_only_repairs():
+    plan = dict(source_keys={"lm_head": "lm_head.weight"}, fixed_members={"fixed": ["fixed"]})
+    args = plan, [LAYER] * 8, SPARKS
+    schedule, bundles = plan_stage1_bundles([(dict(module="lm_head"), "head")], *args, boundary_slot_bytes=1)
+    assert bundles == (("b2-chunk-0-l8-8", ["head"]),)
+    assert schedule.shards[0].boundary_slots == 3
+    schedule, bundles = plan_stage1_bundles([(dict(module="fixed", layer_index=3), "fixed")], *args,
+                                            boundary_slot_bytes=10**15)
+    assert bundles == (("b2-chunk-0-l3-3", ["fixed"]),)
+    assert schedule.shards[0].boundary_slots == 0
+    empty, bundles = plan_stage1_bundles([], *args, boundary_slot_bytes=1)
+    assert empty.shards == bundles == () and empty.makespan_s == 0
+
+
+def test_pinned_planning_assigns_the_host_to_each_job(campaign_checkout, put, tmp_path):
+    work, out = tmp_path / "work", tmp_path / "jobs"
+    (tmp_path / "model").mkdir()
+    blocks = [dict(module=f"layers.{i}.dense", members=[f"proj{i}"], layer_index=i) for i in (0, 4)]
+    topology = put("topo", dict(blocks=blocks))
+    plan = put("plan", dict(topology_sha256=topology["sha256"], model=str(tmp_path / "model"), shared_files={},
+                            fixed_members={}, stacks={}))
+    for block in blocks:
+        root = work / f"wire-{block['module']}-0-1"
+        ref = write(root, "wire-shard.json", codec.encoded(dict(inputs=dict(block=block["module"], start=0, end=1))))
+        write(root, "wire-shard.pin.json", codec.encoded(ref))
+    profile = dict(plan_inputs_sha256=plan["sha256"], layers=[asdict(LAYER)] * 5, boundary_slot_bytes=1,
+                   hosts=list(map(asdict, reversed(SPARKS))))
+    spec = dict(stage="stage1", image="capture@" + NUMERIC["image_digest"], plan_inputs=plan, topology=topology,
+                measurement={}, work_dir=str(work), experts_per_shard=1, stage1_planning=put("profile", profile))
+    jobs(spec, tmp_path, out, out)
+    rows = campaign_json((out / "jobs.json").read_bytes())
+    assert [(row["name"], row["placement"], row["allowed_hosts"]) for row in rows] == [
+        ("b2-chunk-0-l0-0", "host:sparklina", ["sparklina"]), ("b2-chunk-1-l4-4", "host:sparky", ["sparky"])]
+    assert [read_pin(out, row["spec"])["shards"][0]["block"] for row in rows] == [b["module"] for b in blocks]
+    with pytest.raises(ValueError, match="plan"):
+        jobs(spec | dict(stage1_planning=put("wrong", dict(profile, plan_inputs_sha256="0" * 64))), tmp_path, out, out)
 
 
 def test_memory_forces_three_sweeps_and_counts_serial_work():
@@ -112,6 +180,20 @@ NUMERIC = dict(device_arch="sm_121", dtype_contract="bf16", grouped_backend="gro
                image_digest="sha256:" + "a" * 64)
 
 
+def test_worker_observes_the_runtime_on_every_shard(tmp_path, stage1_bundle, monkeypatch):
+    run = stage1_bundle
+    digest = run.spec["image"].split("@")[1]
+    monkeypatch.setenv("PACT_IMAGE_DIGEST", digest)
+    out = tmp_path / "observed"
+    run.stage(run.spec | dict(shards=run.parts), tmp_path, out, device="cpu")
+    refs = read_pin(out, read_pin(out, campaign_json((out / "bundle.pin.json").read_bytes())))["shards"]
+    observed = dict(device_arch="cpu", grouped_backend="eager", dtype_contract="bf16", image_digest=digest)
+    assert [read_pin(out, ref)["numeric_class"] for ref in refs] == [observed] * len(run.parts)
+    with pytest.raises(ValueError, match="device_arch"):
+        run.stage(run.spec | run.parts[0] | dict(expected_numeric_class=observed | dict(device_arch="sm_121")),
+                  tmp_path, tmp_path / "wrong", device="cpu")
+
+
 @pytest.fixture
 def draw(tmp_path):
     import torch
@@ -156,7 +238,8 @@ def test_legacy_and_typed_draws_and_refinement(draw, tmp_path):
     assert legacy["stage1_draw_sha256"] == codec.sha256([
         inputs["plan_inputs"]["sha256"], None, inputs["fit_ids"]["sha256"], *[None] * 8,
         inputs["source_files"]["sha256"], 1, 42, None, None])
-    receipts[0]["inputs"]["numeric_class"] = receipts[1]["numeric_class"] = NUMERIC
+    receipts[0]["numeric_class"] = receipts[1]["numeric_class"] = NUMERIC
+    receipts[0]["inputs"]["numeric_class"] = NUMERIC
     typed = join("typed", numeric_class=NUMERIC)
     assert typed == join("agreed")
     assert typed["stage1_inputs"]["numeric_class"] == NUMERIC
@@ -168,7 +251,8 @@ def test_legacy_and_typed_draws_and_refinement(draw, tmp_path):
              for name in ("catalog", "sensitivity")}
     refine = dict(previous=prior, unit_formats={"up": ["BF16"], "down": ["BF16"]})
     assert join("same", **refine)["stage1_draw_sha256"] == typed["stage1_draw_sha256"]
-    receipts[0]["inputs"]["numeric_class"] = receipts[1]["numeric_class"] = NUMERIC | dict(device_arch="gfx1201")
+    receipts[0]["inputs"]["numeric_class"] = receipts[0]["numeric_class"] = receipts[1]["numeric_class"] = (
+        NUMERIC | dict(device_arch="gfx1201"))
     with pytest.raises(ValueError, match="prior Stage 1 numeric_class"):
         join("cross", **refine)
 
@@ -178,12 +262,38 @@ def test_legacy_and_typed_draws_and_refinement(draw, tmp_path):
 def test_numeric_class_must_agree_with_shards_and_campaign(draw, other):
     receipts, join = draw
     receipts[0]["numeric_class"] = NUMERIC
-    receipts[1]["inputs"]["numeric_class"] = NUMERIC | other
+    receipts[1]["numeric_class"] = NUMERIC | other
     with pytest.raises(ValueError, match="numeric_class"):
         join("mixed")
-    receipts[1]["inputs"]["numeric_class"] = NUMERIC
+    receipts[1]["numeric_class"] = NUMERIC
     with pytest.raises(ValueError, match="numeric_class"):
         join("pin", numeric_class=NUMERIC | other)
+    with pytest.raises(ValueError, match="numeric_class"):
+        join("expected", expected_numeric_class=NUMERIC | other, allow_historical_replay=True)
+
+
+def test_only_pinned_worker_observations_can_bind_the_draw(draw):
+    receipts, join = draw
+    expected = dict(expected_numeric_class=NUMERIC)
+    legacy = join("legacy")
+    for value in (False, 1, "true"):
+        with pytest.raises(ValueError, match="numeric_class"):
+            join(f"absent-{value}", **expected, allow_historical_replay=value)
+    assert join("history", **expected, allow_historical_replay=True) == legacy
+    for row in receipts:
+        row["inputs"]["numeric_class"] = NUMERIC
+    with pytest.raises(ValueError, match="numeric_class"):
+        join("copied", **expected)
+    receipts[0]["numeric_class"] = NUMERIC
+    with pytest.raises(ValueError, match="numeric_class"):
+        join("mixed", **expected, allow_historical_replay=True)
+    receipts[1]["numeric_class"] = NUMERIC | dict(image_digest="A" * 64)
+    scope = dict(capture=NUMERIC, serving=NUMERIC | dict(image_digest="b" * 64))
+    joined = join("canonical", numeric_scope=scope)
+    assert joined["stage1_inputs"]["numeric_class"] == NUMERIC
+    assert joined == join("expected", **expected)
+    with pytest.raises(ValueError, match="numeric_class"):
+        join("wrong-lane", numeric_scope=scope | dict(capture=scope["serving"]))
 
 
 def test_missing_malformed_and_conflicting_declarations_fail_closed(draw):
