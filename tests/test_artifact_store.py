@@ -7,11 +7,10 @@ import json
 import os
 import stat
 from threading import Barrier
-from types import SimpleNamespace
 
 import pytest
 
-from prismaquant.artifact_store import ArtifactKey, ArtifactStore, FsByteReservation, SourceFence, publish_atomic
+from prismaquant.artifact_store import ArtifactKey, ArtifactStore, SourceFence, publish_atomic
 
 
 def digest(data):
@@ -19,20 +18,20 @@ def digest(data):
 
 
 def test_dag_key_and_campaign_pin(tmp_path):
-    pins = {"inputs": {"é": "2" * 64}, "after": {"probe": "3" * 64}}
+    pins = {"é": "2" * 64, "probe": "3" * 64}
     key = ArtifactKey.from_pins("join", "1" * 64, pins)
     identity = dict(stage="join", input_pins=pins, spec_digest="1" * 64)
     expected = digest(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode())
     pins.clear()
-    store = ArtifactStore(tmp_path, reservations=FsByteReservation(stat_provider=lambda _: (1, 100, 80)))
+    store = ArtifactStore(tmp_path)
     assert store.path(key) == tmp_path / expected
     pin = store.publish(key, iter([b"ab", b"cd"]), byte_count=4, sha256=digest(b"abcd"))
     assert pin == dict(path=expected, sha256=digest(b"abcd"), byte_count=4)
     assert (tmp_path / pin["path"]).read_bytes() == b"abcd"
-    other = ArtifactKey("join", "1" * 64, "4" * 64)
+    other = ArtifactKey("join", "1" * 64, {"é": "4" * 64})
     assert other.node_key != key.node_key
-    with pytest.raises(OSError, match="ceiling"):
-        store.publish(other, b"123456789")
+    with pytest.raises(ValueError, match="declared size"):
+        store.publish(other, b"123456789", byte_count=8)
     assert not store.path(other).exists()
     with pytest.raises(ValueError):
         ArtifactKey("join", "A" * 64, "1" * 64)
@@ -137,39 +136,17 @@ def test_publish_orders_syncs_and_removes_failed_stages(tmp_path, monkeypatch):
     assert not target.stat().st_mode & 0o222
 
 
-def test_reservations_follow_device_and_release_on_failure():
-    def usage(path):
-        return (2 if path == "other" else 1, 1000, 800)
+def test_direct_key_binds_flat_roles_to_the_same_canonical_bytes():
+    from prismaquant.artifact_store import compute_node_key
 
-    tracker = FsByteReservation(stat_provider=usage)
-    with pytest.raises(RuntimeError, match="worker"):
-        with tracker.reserve("root", 70), tracker.reserve("other", 80), tracker.reserve("alias", 10):
-            with pytest.raises(OSError, match="ceiling"):
-                with FsByteReservation(stat_provider=usage).reserve("alias", 1):
-                    pytest.fail("overcommit")
-            raise RuntimeError("worker")
-    with tracker.reserve("root", 80), tracker.reserve("other", 80):
-        with pytest.raises(OSError, match="ceiling"):
-            with tracker.reserve("root", 1):
-                pytest.fail("overcommit")
-
-
-def test_statvfs_admits_exact_ceiling_and_refuses_one_more_byte(tmp_path, monkeypatch):
-    blocks = (1 << 39) + 1
-    usage = SimpleNamespace(f_blocks=100 * blocks, f_bavail=20 * blocks, f_frsize=4096)
-    monkeypatch.setattr(os, "statvfs", lambda fd: usage)
-    tracker = FsByteReservation()
-    with tracker.reserve(tmp_path, 8 * blocks * 4096):
-        with pytest.raises(OSError, match="ceiling"):
-            with tracker.reserve(tmp_path, 1):
-                pytest.fail("one byte above ceiling")
-
-
-@pytest.mark.parametrize("usage, request_bytes", [
-    ((0, 100, 0), 1), ((1, 100, -1), 1), ((1, 10, 11), 1), ((1, 1 << 63, 0), 0),
-    ((1, 100, 0), -1), ((1, 100, 0), True), ((1, 100, 0), 1 << 63),
-])
-def test_invalid_filesystem_or_request_fails_closed(usage, request_bytes):
+    pins = {"trials": "b" * 64, "census": "b" * 64}
+    expected = digest(b'{"input_pins":{"census":"' + b'b' * 64 + b'","trials":"' + b'b' * 64
+                      + b'"},"spec_digest":"' + b'a' * 64 + b'","stage":"join"}')
+    assert compute_node_key("join", "a" * 64, pins) == expected
+    assert ArtifactKey("join", "a" * 64, pins).node_key == expected
+    assert ArtifactKey.from_pins("join", "a" * 64, pins).node_key == expected
+    assert ArtifactKey("join", "a" * 64, {"trials": "b" * 64}).node_key != expected
+    assert compute_node_key("join", "a" * 64, {"census": "b" * 64}) != compute_node_key(
+        "join", "a" * 64, {"trials": "b" * 64})
     with pytest.raises(ValueError):
-        with FsByteReservation(stat_provider=lambda _: usage).reserve("output", request_bytes):
-            pytest.fail("invalid reservation")
+        ArtifactKey("join", "a" * 64, "b" * 64)

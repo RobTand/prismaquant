@@ -1,12 +1,12 @@
 """Campaign jobs. Only the backend can interpret a submission ID."""
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import NewType, Protocol
 
 from .contract_checks import Contract
-from .digests import DIRECT_ASCII_STRICT
+from .dag_identity import ArtifactKey, DiskUsage, compute_node_key  # noqa: F401
 
 check = Contract()
 SubmissionId = NewType("SubmissionId", str)
@@ -24,11 +24,7 @@ class JobState(StrEnum):
 class FailureClass(StrEnum):
     CONTRACT_FAILURE = "CONTRACT_FAILURE"
     RESOURCE_REFUSAL = "RESOURCE_REFUSAL"
-    INFRA_FAULT = "INFRA_FAULT"
-
-
-def compute_node_key(stage: str, spec_digest: str, input_pins: Mapping[str, object]) -> str:
-    return DIRECT_ASCII_STRICT.sha256(dict(stage=stage, spec_digest=spec_digest, input_pins=dict(input_pins)))
+    TRANSIENT_INFRA = "TRANSIENT_INFRA"
 
 
 @dataclass(frozen=True)
@@ -42,6 +38,7 @@ class ResourceReq:
     output_bytes: int = 0
     exclusive: str | None = None
     ttl_s: int = 600
+    extra_bytes: Mapping[str, int] = field(default_factory=dict)
 
     def __post_init__(self):
         for name in ("cores", "memory_gib", "walltime_s", "ttl_s"):
@@ -49,6 +46,9 @@ class ResourceReq:
         check.integer(self.gpus, where="gpus", minimum=0)
         check.integer(self.output_bytes, where="output_bytes", minimum=0)
         check.absolute_posix_path(self.filesystem, where="filesystem")
+        for path, size in check.mapping(self.extra_bytes, where="extra_bytes").items():
+            check.absolute_posix_path(path, where="storage pool")
+            check.integer(size, where="extra_bytes", minimum=0)
         check.string(self.placement, where="placement")
         if self.exclusive is not None:
             check.string(self.exclusive, where="exclusive")
@@ -61,8 +61,11 @@ class JobSpec:
     resource_req: ResourceReq = ResourceReq()
     after_keys: tuple[str, ...] = ()
     attempt: int = 1
+    operation: str | None = None
 
     def __post_init__(self):
+        if self.operation is not None:
+            check.string(self.operation, where="operation")
         check.sha256(self.node_key, where="node_key")
         check.integer(self.attempt, where="attempt", minimum=1)
         check.require(isinstance(self.argv, tuple) and self.argv and self.argv[0]
@@ -126,5 +129,5 @@ class JobBackend(Protocol):
     def poll(self, ids: Sequence[SubmissionId]) -> Mapping[SubmissionId, JobStatus]: ...
     def cancel(self, id: SubmissionId) -> None: ...
     def acquire_exclusive_lease(self, host_or_pool: str, owner: str, ttl_s: int) -> ExclusiveLease: ...
-    def reclaim_expired_leases(self) -> None: ...
+    def reclaim_expired_leases(self, *, protected: frozenset[str] = frozenset()) -> None: ...
     def status_lines(self, ids: Sequence[SubmissionId]) -> list[str]: ...
