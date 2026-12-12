@@ -136,6 +136,71 @@ def test_without_headroom_only_the_demanded_group_is_read(tmp_path):
         assert stream.demand(1) == (2 * SIZE, 2 * SIZE)
 
 
+def test_demand_settles_inflight_reads_and_holds_admission_until_take(tmp_path, monkeypatch):
+    started, finish = threading.Event(), threading.Event()
+    decoded = []
+
+    def decode(raw, receipt, staged):
+        if not decoded:
+            started.set()
+            assert finish.wait(30)
+        decoded.append(bytes(raw))
+        return _decode(raw, receipt, staged)
+
+    entries, contents = _stream_files(tmp_path, groups=1, decoder=decode)
+    budget = io_engine.FixedBudget(buffer_bytes=SIZE, headroom=2 * SIZE)
+    with io_engine.read_stream(entries, budget=budget) as stream:
+        try:
+            assert started.wait(30)
+            wait = stream._cond.wait
+            def settle(timeout=None):
+                finish.set()
+                return wait(timeout)
+            monkeypatch.setattr(stream._cond, "wait", settle)
+            assert stream.demand(0) == (SIZE, SIZE)
+            stream.release()  # Pump with the first entry held and no room for the second.
+            assert _quiet(stream) == (SIZE, 1) and decoded == [contents["g0e0"]]
+            assert stream.reclaim(SIZE) == 0
+            assert [item.value for item in stream.take(0)] == list(contents.values())
+        finally:
+            finish.set()
+
+
+@pytest.mark.parametrize("failure", ["gate", "read"])
+def test_worker_budget_failure_reaches_take_and_releases_pin(tmp_path, monkeypatch, failure):
+    entries, _ = _stream_files(tmp_path, groups=2, per_group=1)
+    pins, errors = [], []
+    failed = threading.Event()
+
+    def pin(members, live, **kw):
+        pins.append("pinned")
+        live.append(SimpleNamespace(__exit__=lambda *_: pins.append("released")))
+
+    def headroom(held):
+        if held or (failure == "gate" and pins):
+            failed.set()
+            raise OSError("budget unavailable")
+        return 2 * SIZE if failure == "gate" else 0
+
+    monkeypatch.setattr(io_engine, "pin_group", pin)
+    stream = io_engine.read_stream(entries, budget=SimpleNamespace(buffer_bytes=SIZE, headroom_bytes=headroom))
+    def consume():
+        try:
+            with stream:
+                if failure == "gate":
+                    assert failed.wait(30)
+                stream.take(0)
+        except BaseException as exc:
+            errors.append(exc)
+
+    consumer = threading.Thread(target=consume, daemon=True)
+    consumer.start()
+    consumer.join(60)
+    assert not consumer.is_alive(), "take or close lost the worker notification"
+    assert len(errors) == 1 and isinstance(errors[0], OSError) and str(errors[0]) == "budget unavailable"
+    assert pins == ["pinned", "released"]
+
+
 def test_the_headroom_is_the_read_ahead_depth(tmp_path):
     """Read ahead only while the next entry fits; a release frees room, a take does not.
 
