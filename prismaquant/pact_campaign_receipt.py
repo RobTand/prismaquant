@@ -631,8 +631,8 @@ def _affine_record(cell, anchors, request):
     from .pact_stage2_affine import AffineLatency
 
     tolerance = {k: request[k] for k in ("abs_tol_ms", "rel_tol", "ci_scale")}
-    AffineLatency.fit(cell, anchors.values(), **tolerance)
-    return dict(cell=cell, anchors=anchors, tolerance=tolerance)
+    fit = AffineLatency.fit(cell, anchors.values(), **tolerance)
+    return dict(cell=cell, anchors=anchors, tolerance=tolerance, **fit.residuals())
 
 
 def assemble_stage2(spec, base, output):

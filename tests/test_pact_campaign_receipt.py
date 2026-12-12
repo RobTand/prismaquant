@@ -26,6 +26,18 @@ def test_affine_bound_includes_both_endpoints_and_the_observed_error():
             affine_record(2, widths)
     with pytest.raises(ValueError, match="R768 held-out"):
         affine_record(2.02, (0, .04, 0))
+    with pytest.raises(ValueError, match="R768 held-out"):
+        affine_record(2, (0, .06, 0), scale=0)
+    with pytest.raises(ValueError, match="R768 held-out"):
+        affine_record(2, (0, .03, 0), scale=2)
+
+
+def test_affine_receipt_distinguishes_ols_from_the_endpoint_chord():
+    clean = affine_record(2, (.01, .01, .01))
+    assert clean["max_fitted_residual_ms"] == clean["max_held_out_residual_ms"] == 0
+    record = affine_record(2.03, (.01, .01, .01))
+    assert record["max_held_out_residual_ms"] == pytest.approx(.03)
+    assert record["max_fitted_residual_ms"] == pytest.approx(.02)
 
 
 @pytest.mark.parametrize("compiled", [False, True])
