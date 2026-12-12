@@ -49,7 +49,7 @@ def test_five_cap_integer_replay():
     joint = master.solve()
     ref = joint["independent"]
     assert ref["repo_bytes"]/1e9 == pytest.approx(95.549, abs=.01)
-    assert 93.10e9 <= joint["pricing_lower_bound"] <= joint["repo_bytes"] <= 93.55e9
+    assert 93.10e9 <= joint["pricing_lower_bound"] <= joint["repo_bytes"] <= 93.55e9, joint["integer_status"]
     expected = [.033894115, .011190814] + [.003695009]*3
     assert [r["b2"] for r in ref["releases"]] == pytest.approx(expected, abs=1e-8)
     for r in joint["releases"]:
@@ -57,7 +57,7 @@ def test_five_cap_integer_replay():
         assert Fraction(r["b2_exact"]) <= Fraction(201, 200)*Fraction(r["reference_b2_exact"])
     weighted = master.solve(gamma=0)
     assert [r["b2_exact"] for r in weighted["releases"]] == [r["b2_exact"] for r in ref["releases"]]
-    print("five_cap", json.dumps({k: joint[k] for k in ("repo_bytes", "pricing_lower_bound", "status",
+    print("five_cap", json.dumps({k: joint[k] for k in ("repo_bytes", "pricing_lower_bound", "status", "integer_status",
                                                          "adjacent_new_wire_bytes")}),
           "independent", ref["repo_bytes"],
           "replay", [(r["b2"], r["relative_b2_delta"], r["resident_by_rank"]) for r in joint["releases"]])

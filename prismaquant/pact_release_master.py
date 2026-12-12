@@ -38,7 +38,9 @@ def _mip(eq, resources, limits, objective, owners, verify):
     while (remaining := deadline - monotonic()) > 0:
         result = milp(objective, integrality=np.ones(len(objective)), bounds=Bounds(0, 1),
                       constraints=LinearConstraint(matrix, lo, hi),
-                      options={"threads": 1, "mip_rel_gap": 0., "time_limit": remaining})
+                      # A tolerance of 1e-6 accepts 1,000 excess bytes in GB units.
+                      options={"threads": 1, "mip_rel_gap": 0., "time_limit": remaining,
+                               "mip_feasibility_tolerance": 1e-10})
         if result.x is None:
             raise _RecoveryFailure(f"no feasible restricted integer master: {result.message}")
         selected = np.flatnonzero(result.x[:len(owners)] > .5)
