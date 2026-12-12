@@ -100,6 +100,23 @@ def test_postmerge_has_one_serial_controller_for_both_architectures():
     assert not (ROOT / '.github/hosted-known-failures.txt').exists()
 
 
+def test_merge_queue_requires_the_two_pull_request_checks():
+    ci = workflows()['ci.yml']
+    queue, = yaml.safe_load((ROOT / '.mergify.yml').read_text())['queue_rules']
+    names = [ci['jobs'][job]['name'] for job in ('allowlists', 'imports')]
+    # The draft's checks are the merge verdict.
+    assert queue['merge_conditions'] == ['check-success = gate'] + [f'check-success = {name}' for name in names]
+    # A failed check keeps the original PR out of the queue. The 8 heads of TL3b App PRs that #6317 read
+    # had no workflow run, so a necessary success there can keep such a PR out.
+    assert all(f'-check-failure = {name}' in queue['queue_conditions'] for name in names)
+    assert not any(str(condition).startswith('check-success = ') and condition != 'check-success = prequeue'
+                   for condition in queue['queue_conditions'])
+    # Mergify opens each draft as a pull request. The two jobs run on it: no branch, path or author filter.
+    assert set(ci['on']['pull_request']) == {'types'}
+    assert {'opened', 'synchronize'} <= set(ci['on']['pull_request']['types'])
+    assert all(ci['jobs'][job]['if'] == "github.event_name == 'pull_request'" for job in ('allowlists', 'imports'))
+
+
 def test_hosted_lane_preserves_python_floor_policy_and_own_cgroup_routing():
     job = workflows()['bazel-hosted.yml']['jobs']['tests']
     steps = job['steps']

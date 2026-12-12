@@ -2,7 +2,8 @@
 
 Every change reaches `main` through Mergify's merge queue. The configuration
 is [`.mergify.yml`](../.mergify.yml). Original PR heads require `prequeue`.
-Temporary batch drafts require `gate`. Development tests run
+Temporary batch drafts require `gate`, `boundary allowlists only shrink`
+and `import surface`. Development tests run
 as admitted Flux jobs; cite their job IDs and results in the PR body.
 
 ## Before you queue
@@ -27,7 +28,13 @@ line `Closes #<N>`, `Fixes #<N>`, `Resolves #<N>`, `Refs #<N>` or `Part of #<N>`
 and a branch `prismaquant-<N>[-suffix]` (`ig/`, `pg/`, `pg-train/` and `release`
 branches are exempt). Mergify does not check that the issue exists or is open, or
 that the branch number equals the issue number; you keep those rules yourself.
-The draft requires `gate` alone. Mergify would also apply any classic required
+The draft requires three checks: `gate`, `boundary allowlists only shrink` and
+`import surface`. The last two are jobs of `.github/workflows/ci.yml`, which runs
+on each pull request and thus on each draft. If one of the two has failed on
+your PR head, Mergify keeps the PR out of the queue. A PR head with no run of
+the two jobs can enter the queue. PQ #6317 read 8 heads of TL3b App PRs, the
+newest from 2026-12-02, and none had a workflow run; the cause is not known.
+Mergify would also apply any classic required
 check to the batch draft, so keep required status checks out of classic protection.
 
 ## Queue and dequeue
@@ -43,7 +50,7 @@ check to the batch draft, so keep required status checks out of classic protecti
 Mergify checks up to eight PRs in a draft, and up to two drafts at a time, in
 `queue` label order. A PR with the `priority` label goes next after the running drafts.
 For each batch, Mergify opens a temporary draft on a `mergify/merge-queue/` branch.
-The draft contains the newest `main` and those PRs. Its `gate` must pass before merge.
+The draft contains the newest `main` and those PRs. Its three required checks must pass before merge.
 An external merge resets the check. Original PR heads stay unchanged.
 
 Mergify merges each PR of a passing batch with a merge commit. Mergify splits a failed batch

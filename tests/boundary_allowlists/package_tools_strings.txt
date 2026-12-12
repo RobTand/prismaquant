@@ -4,8 +4,6 @@
 prismaquant/boundary_control.py	path	tools/measure_boundary_control.py
 prismaquant/boundary_control.py	path	tools/prismaquant_source_bootstrap.py
 prismaquant/boundary_control.py	path	tools/serve_fingerprint.py
-prismaquant/calibration_data.py	path	tools/build_diverse_calibration.py
-prismaquant/dag_flux_backend.py	path	tools/fxe.sh
 prismaquant/day0_model_intake.py	path	tools/vllm_prompt_smoke.py
 prismaquant/day0_model_intake.py	path	tools/vllm_prompt_smoke.py
 prismaquant/day0_model_intake.py	path	tools/vllm_prompt_smoke.py
@@ -27,7 +25,3 @@ prismaquant/ship_gates.py	launch	tools.measure_vllm_wikitext_ppl
 prismaquant/tessera_campaign_rows.py	launch	tools.tessera_campaign_container
 prismaquant/tessera_campaign_rows.py	path	tools
 prismaquant/tessera_export_lane.py	path	tools/tessera_construction_census.py
-prismaquant/tessera_runtime_contract.py	path	tools/serve_fingerprint.py
-prismaquant/tessera_shipcard.py	launch	tools.serve_fingerprint
-prismaquant/tessera_shipcard.py	launch	tools.serve_fingerprint
-prismaquant/validate_quantized_model.py	launch	tools.serve_fingerprint
