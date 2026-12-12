@@ -19,9 +19,9 @@ PROFILE_SPECS = ROOT / "prismaquant" / "model_profiles" / "specs"
 
 def test_profiles_leave_the_output_head_unpinned():
     specs = {p.stem: load_structure_spec(p.stem) for p in PROFILE_SPECS.glob("*.json")}
-    assert len(specs) == 11
+    assert len(specs) == 13
     assert {name for name, spec in specs.items() if spec.pinned_names} == {
-        "glm5_next", "lfm2_moe", "qwen4_exp",
+        "deepseek_v3", "glm5_next", "kimi_k2", "lfm2_moe", "qwen4_exp",
     }
     for spec in specs.values():
         assert not {"lm_head", "head"}.intersection(spec.pinned_names)
