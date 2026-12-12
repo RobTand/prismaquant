@@ -33,6 +33,7 @@ import json
 import os
 import pickle
 import shutil
+import tempfile
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -278,8 +279,6 @@ def _run_streaming(args, formats, levers, dtype) -> int:
         return 2
 
     render_assignment, serving_metadata = _cache_recipe_intake(layer_config, args.render_scope)
-    output_path = Path(args.output)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
     device = require_cuda_hot_path("build_production_cache")
     print(f"[build-prod-cache] streaming device={device}", flush=True)
 
@@ -374,45 +373,35 @@ def _run_streaming(args, formats, levers, dtype) -> int:
         include_qnames=include_qnames,
         col_weights=col_weights,
     )
-    elapsed = time.monotonic() - t0
+    return _publish_cache(cache, args, time.monotonic() - t0, render_assignment, include_qnames)
 
+
+def _publish_cache(cache, args, elapsed, assignment, include_qnames, *, qnames=None, formats=None):
+    cache.metadata["max_act_rows"] = args.max_act_rows
     try:
-        coverage_assignment = _filter_assignment_to_include_qnames(
-            render_assignment, include_qnames,
-        )
-        validate_render_assignment_cache_coverage(
-            cache, coverage_assignment,
-        )
-        print("[build-prod-cache] coverage check passed", flush=True)
-    except RuntimeError as e:
-        if args.allow_incomplete:
-            print(f"[build-prod-cache] WARNING: {e}", flush=True)
-            print(
-                "[build-prod-cache] --allow-incomplete: writing cache anyway.",
-                flush=True,
-            )
+        if assignment is not None:
+            selected = _filter_assignment_to_include_qnames(assignment, include_qnames)
+            validate_render_assignment_cache_coverage(cache, selected)
         else:
-            print(f"[build-prod-cache] FAIL: {e}", flush=True)
+            cache.validate_coverage(qnames, formats)
+    except RuntimeError as error:
+        if not args.allow_incomplete:
+            print(f"[build-prod-cache] FAIL: {error}", flush=True)
             return 2
+        print(f"[build-prod-cache] WARNING: --allow-incomplete: {error}", flush=True)
+    else:
+        print("[build-prod-cache] coverage check passed", flush=True)
 
-    compacted = (
-        cache.compact_for_pickle()
-        if hasattr(cache, "compact_for_pickle")
-        else 0
-    )
+    compacted = cache.compact_for_pickle()
     if compacted:
-        print(
-            f"[build-prod-cache] compacted {compacted} resident cache tensors "
-            "back to path references before writing",
-            flush=True,
-        )
-    with open(output_path, "wb") as fh:
-        pickle.dump(cache, fh, protocol=pickle.HIGHEST_PROTOCOL)
-    print(
-        f"[build-prod-cache] wrote {len(cache)} entries to "
-        f"{output_path} ({elapsed:.1f}s)",
-        flush=True,
-    )
+        print(f"[build-prod-cache] compacted {compacted} resident cache tensors", flush=True)
+    output = Path(args.output)
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        index = Path(tmp) / output.name
+        with index.open("wb") as fh:
+            pickle.dump(cache, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        index.replace(output)
+    print(f"[build-prod-cache] wrote {len(cache)} entries to {output} ({elapsed:.1f}s)", flush=True)
     return 0
 
 
@@ -832,7 +821,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             include_qnames=include_qnames,
             col_weights=col_weights,
         )
-        cache.metadata["max_act_rows"] = args.max_act_rows
         packed = _model_has_packed_experts(model, profile)
         if packed and (render_assignment is not None or args.render_packed_experts):
             from prismaquant.production_weight_cache import fill_packed_expert_cache_entries
@@ -860,72 +848,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif packed:
             print("[build-prod-cache] packed experts omitted from the score cache", flush=True)
 
-        elapsed = time.monotonic() - t0
-        # Strict coverage validation: every (qname, NVFP4) must be present
-        # before we ship.  Catches naming-alias mismatches, GPTQ Cholesky
-        # failures, and any other silent gaps that would otherwise fall
-        # through to RTN at hook time.
-        try:
-            if render_assignment is not None:
-                coverage_assignment = _filter_assignment_to_include_qnames(
-                    render_assignment, include_qnames,
-                )
-                validate_render_assignment_cache_coverage(
-                    cache, coverage_assignment)
-            else:
-                # #130: `qnames` is the hooked enumeration; coverage is owed
-                # only over what this call was asked to RENDER.
-                cache.validate_coverage(
-                    render_only if render_only is not None else qnames,
-                    formats,
-                )
-            print("[build-prod-cache] coverage check passed", flush=True)
-        except RuntimeError as e:
-            if args.allow_incomplete:
-                print(f"[build-prod-cache] WARNING: {e}", flush=True)
-                print(
-                    "[build-prod-cache] --allow-incomplete: writing cache "
-                    "anyway.  Downstream consumers running with "
-                    "PRISMAQUANT_STRICT_PRODUCTION_CACHE=1 will refuse "
-                    "this cache.",
-                    flush=True,
-                )
-            else:
-                print(f"[build-prod-cache] FAIL: {e}", flush=True)
-                print(
-                    "[build-prod-cache] aborting.  Pass --allow-incomplete "
-                    "to write the cache anyway, or fix the underlying "
-                    "render failures.",
-                    flush=True,
-                )
-                return 2
-
-        compacted = (
-            cache.compact_for_pickle()
-            if hasattr(cache, "compact_for_pickle")
-            else 0
-        )
-        if compacted:
-            print(
-                f"[build-prod-cache] compacted {compacted} resident cache "
-                "tensors back to path references before writing",
-                flush=True,
-            )
-        import tempfile
-        with tempfile.TemporaryDirectory(dir=output_path.parent) as tmp:
-            index = Path(tmp) / output_path.name
-            with index.open("wb") as fh:
-                pickle.dump(cache, fh, protocol=pickle.HIGHEST_PROTOCOL)
-            index.replace(output_path)
-        print(
-            f"[build-prod-cache] wrote {len(cache)} entries to "
-            f"{output_path} ({elapsed:.1f}s)",
-            flush=True,
-        )
+        # Only the requested render set needs coverage, even if we hooked more names.
+        return _publish_cache(cache, args, time.monotonic() - t0, render_assignment, include_qnames,
+                              qnames=render_only if render_only is not None else qnames, formats=formats)
     finally:
         if cleanup is not None:
             shutil.rmtree(cleanup, ignore_errors=True)
-    return 0
 
 
 if __name__ == "__main__":

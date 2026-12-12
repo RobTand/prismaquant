@@ -934,7 +934,7 @@ def _cache_binding(path, declared, assignment_path, cache_dir, expected):
     if not assignment_path or not cache_dir:
         raise ValueError("cache settings require the assignment path and cache directory")
     cache, digest = read_production_cache_index(path, expected_sha256=expected)
-    meta = cache.metadata
+    meta = cache.metadata or {}
     if (DIRECT_UTF8_STRICT.sha256(cache.levers) != declared["RENDER_LEVERS_SHA256"]
             or meta.get("max_act_rows") != int(declared["PRODUCTION_CACHE_MAX_ACT_ROWS"])):
         raise ValueError("production cache render options differ from the request")

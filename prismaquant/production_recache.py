@@ -544,7 +544,7 @@ def main(argv: list[str] | None = None) -> int:
         args.production_weight_cache, expected_sha256=args.raw_index_sha256)
     render_digest = DIRECT_UTF8_STRICT.sha256(cache.levers)
     if ((args.render_levers_sha256 is not None and args.render_levers_sha256 != render_digest)
-            or (args.max_act_rows is not None and args.max_act_rows != cache.metadata.get("max_act_rows"))):
+            or (args.max_act_rows is not None and args.max_act_rows != (cache.metadata or {}).get("max_act_rows"))):
         raise ValueError("raw production cache differs from the requested render")
 
     work_root = Path(args.work_root) if args.work_root else output.parent / "recache_work"

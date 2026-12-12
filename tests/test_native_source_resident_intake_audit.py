@@ -7,6 +7,7 @@ design for the enumerated doubles and the CPU-placement-only RTN adaptation.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import hashlib
 import json
 from importlib.machinery import ModuleSpec
 from pathlib import Path
@@ -226,6 +227,40 @@ def test_actual_resident_caller_receives_decoded_source(
                 "--cache-dir", str(owned_root / "rtn"), "--n-calib-samples", "1", "--calib-seqlen", "4"])
             producer.main()
     assert seen == [caller]
+
+
+def test_streamed_index_replaces_previous_file_and_enters_recache(owned_root, monkeypatch, source_checkpoints):
+    from prismaquant import build_production_cache as producer, production_recache
+
+    root, weights = source_checkpoints[False]
+    tokens = _setup(owned_root, monkeypatch)
+    monkeypatch.setattr(producer, "require_cuda_hot_path", gpu_guard.require_cuda_hot_path)
+    monkeypatch.setattr(producer, "_load_cache_calibration", lambda *_: tokens)
+    monkeypatch.setattr(streaming_model, "mem_available_bytes", lambda: 4 << 30)
+    monkeypatch.setenv("PREFETCH_WORKERS", "1")
+    key = next(name for name in weights if name.endswith(".self_attn.o_proj.weight"))
+    owner = key.removesuffix(".weight")
+    assignment = owned_root / "assignment.json"
+    assignment.write_text(json.dumps({owner: "FP8_E4M3"}))
+    acts = owned_root / "act"
+    acts.mkdir()
+    torch.save({"inputs": torch.ones(4, weights[key].shape[1]), "name": owner},
+               acts / (owner.replace(".", "__") + ".pt"))
+    raw, output = owned_root / "raw.pkl", owned_root / "recached.pkl"
+    raw.write_bytes(b"previous")
+    common = ["--model", str(root), "--max-act-rows", "3"]
+    with raw.open("rb") as previous:
+        assert producer.main([*common, "--streaming", "--formats", "FP8_E4M3", "--enable", "none",
+            "--render-scope", "assignment", "--render-layer-config", str(assignment), "--output", str(raw),
+            "--activation-cache-dir", str(acts), "--cache-dir", str(owned_root / "weights")]) == 0
+        assert previous.read() == b"previous"
+    digest = hashlib.sha256(raw.read_bytes()).hexdigest()
+    monkeypatch.setattr(production_recache, "measure_production_activation_max_abs", lambda *a, **kw: {owner: 1.})
+    assert production_recache.main([*common, "--layer-config", str(assignment), "--device", "cpu",
+        "--production-weight-cache", str(raw), "--raw-index-sha256", digest, "--output", str(output)]) == 0
+    meta = pickle.loads(output.read_bytes()).metadata
+    assert meta["streaming"] and meta["max_act_rows"] == 3
+    assert meta["activation_recache"]["raw_index_sha256"] == digest
 
 
 def test_recache_refuses_cpu_device_map_before_model_load(owned_root, monkeypatch, source_checkpoints):
