@@ -669,8 +669,14 @@ class PilotCalibration:
             for price in self.prices:
                 def picked(index):
                     opt = min(losses, key=lambda o: (losses[o][index]+price*losses[o][3], o))
-                    return losses[opt][2]+price*losses[opt][3]
-                delta.append(picked(1)-picked(0))
+                    return losses[opt][2:]
+                base_loss, base_bytes = picked(0)
+                corrected_loss, corrected_bytes = picked(1)
+                # Exclude the common byte charge before testing for a breakpoint tie.
+                charge = price * (corrected_bytes - base_bytes)
+                diff = (corrected_loss - base_loss) + charge
+                scale = max(abs(base_loss), abs(corrected_loss), abs(charge))
+                delta.append(0. if isfinite(diff) and abs(diff) <= 1e-12 * scale else diff)
         return len({layer for layer, _ in decisions}) >= self.min_layers and min(delta) < 0 and max(delta) <= 0
 
     def _conformal_bands(self, samples):
