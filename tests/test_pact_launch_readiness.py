@@ -1,7 +1,9 @@
 """Check PACT launch instructions against frozen model bytes and an offline Hub."""
 
 import json
+from pathlib import Path
 import shlex
+from shutil import copytree
 
 import pytest
 import torch
@@ -30,6 +32,8 @@ FORMATS = ("TESSERA_E2M1_K2_R896", "TESSERA_E4M3_K1_R1024", "TESSERA_BF16_K1_R10
 REPO = "rdtand/qwen-launch"
 DISK = ["--engram-config", '{"disk_offload":true}']
 HF = ["--tokenizer-mode", "hf"]
+HISTOGRAM = dict(schema=shipcard.ROUTE_HISTOGRAM_SCHEMA, units_total=1,
+                 route_status_counts={"unattested": 1}, activation_contracts={"bf16_unquantized": 1})
 
 
 def _open(package):
@@ -139,6 +143,8 @@ def test_each_model_revision_passes_publisher_structure_before_evidence(package)
         assert publish_artifact._canonical_shipcard_problem(root, root / "shipcard.json") is None
         card, missing = publish_artifact.check_shipcard(root, root / "shipcard.json")
         assert card and card["model_sha"] == compute_model_sha(root) and missing
+        assert all(problem.endswith(": UNFILLED") for problem in missing), missing
+        assert card["build"]["route_histogram"] == HISTOGRAM
         assert read_weight_content_manifest(root)["files"] == {
             k: v for k, v in plan[name].items() if k.endswith(".safetensors")}
         readme = (root / "README.md").read_text()
@@ -212,12 +218,15 @@ def test_cli_distinguishes_sources(capsys):
     assert "LOCAL_PACKAGE_ROOT" in text and "--hub REPO_ID" in text
 
 
-def test_hub_pins_one_commit_and_announces_only_selected_bytes(package, monkeypatch, capsys):
+@pytest.mark.parametrize("relative", ["./checkpoint", "alias/output with spaces"])
+def test_hub_pins_one_commit_and_announces_only_selected_bytes(package, monkeypatch, capsys, relative):
     from io import StringIO
     from types import SimpleNamespace
     import huggingface_hub as hub
 
-    root, dest = package / "catalog", package.parent / "output with spaces"
+    monkeypatch.chdir(package.parent)
+    Path("alias").symlink_to(package.parent, target_is_directory=True)
+    root, dest = package / "catalog", Path(relative)
     commit = "b" * 40
     cached = "ngram-00001.safetensors"
     calls = []
@@ -242,7 +251,7 @@ def test_hub_pins_one_commit_and_announces_only_selected_bytes(package, monkeypa
                 assert name in (INDEX, SENSITIVITY, SERVING)
                 return str(root / name)
             assert '"phase":"checkpoint"' in log.getvalue()
-            path = dest.parent / local_dir / name
+            path = Path(local_dir) / name
             path.write_bytes((root / name).read_bytes())
             return str(path)
 
@@ -255,11 +264,11 @@ def test_hub_pins_one_commit_and_announces_only_selected_bytes(package, monkeypa
     assert "sm_89" in log.getvalue() and "No verified revision" in log.getvalue()
     calls.clear()
     capsys.readouterr()
-    main([*args, "sm_121", "--output", str(dest), "--acknowledge-engine-args"])
+    main([*args, "sm_121", "--output", relative, "--acknowledge-engine-args"])
     output = json.loads(capsys.readouterr().out)
     assert output["catalog_commit"] == commit and calls[:3] == [INDEX, SENSITIVITY, SERVING]
     assert "UMA" in output["ple_guidance"]
-    assert shlex.split(output["serve_command"])[3] == str(dest)
+    assert shlex.split(output["serve_command"])[3] == str(dest.resolve())
     selected = set(output["shards"]) | _open(package).table["assets"].keys()
     assert set(calls[3:]) == selected - {cached}
     assert (dest / cached).samefile(root / cached)
@@ -307,3 +316,110 @@ def test_launch_requirements_follow_the_assets_and_measured_options():
     assert list(launch_args(dict(assets={}), dict(model_type="qwen4_moe"), ple, "cuda")) == HF + DISK
     assert option_args(dict(max_model_len=8192, moe_backend="triton")) == (
         "--max-model-len", "8192", "--moe-backend", "triton")
+
+
+@pytest.mark.parametrize("field", ["repo_id", "common_engine_args"])
+def test_hub_requires_published_launch_metadata(package, monkeypatch, capsys, field):
+    root = package / "catalog"
+    index = _open(package).index
+    del index[field]
+    if field == "common_engine_args":
+        for tier in index["tiers"].values():
+            tier["required_engine_args"] = tier["required_engine_args"][4:]
+
+    class Offline:
+        revision = "c" * 40
+
+        def __call__(self, name):
+            return changed if name == INDEX else root / name
+
+    changed = package.parent / "index.json"
+    changed.write_bytes(codec.encoded(index))
+    monkeypatch.setattr("prismaquant.pact_checkpoint_files.HubFiles", lambda repo, report: Offline())
+    with pytest.raises(SystemExit, match="2"):
+        main(["--hub", REPO, "diff", "blackwell-min", "blackwell-min-vl"])
+    assert field in capsys.readouterr().err
+
+
+def test_published_index_requires_a_canonical_repository(package):
+    catalog = _open(package)
+    with pytest.raises(ValueError, match="repo_id"):
+        CheckpointCatalog(codec.encoded(catalog.index | dict(repo_id="other/model")), codec.encoded(catalog.table))
+
+
+@pytest.mark.parametrize("damage", [
+    None, "schema", "created", "model_dir", "reserved_file_bytes", "model_sha", "research_only",
+    "forced_unverified", "missing slot", "unfilled", "tampered slot", "bad digest",
+])
+def test_pinned_shipcard_intake(package, monkeypatch, damage):
+    # Substitute only the device measurements. Real verification checks each slot and its artifact identity.
+    class Measurement:
+        @staticmethod
+        def replay(record, **kwargs):
+            return [] if record["passed"] else ["failed measurement"]
+
+    root = package / "main"
+    card = shipcard.load_shipcard(root / "shipcard.json")
+    card["build"]["route_histogram"] = HISTOGRAM
+    required = shipcard.required_slots(card, model_dir=root)
+    monkeypatch.setattr(shipcard, "ship_slot_registry", lambda: dict.fromkeys(required, Measurement))
+    slots = card["slots"]
+    for key in required:
+        slots[key] = dict(slot=key, model_sha=card["model_sha"], passed=True)
+    evidence = b'{"fixture":"offline"}'
+    digest = bytes_sha256hex(evidence)
+    slots["route.census"]["census_evidence_sha256"] = digest
+    write(package.parent, shipcard.route_census_evidence_name(digest), evidence)
+    if damage == "research_only":
+        card["build"]["research_only"] = True
+    elif damage == "missing slot":
+        del slots["native_export.eager"]
+    elif damage == "unfilled":
+        slots["native_export.eager"] = None
+    elif damage == "tampered slot":
+        slots["native_export.eager"]["model_sha"] = "0" * 64
+    elif damage and damage != "bad digest":
+        card[damage] = {"reserved_file_bytes": True, "model_sha": "0" * 64, "forced_unverified": True}.get(damage, " ")
+    pin = write(package.parent, "pinned.json", codec.encoded(card))
+    if damage == "bad digest":
+        pin["sha256"] = "0" * 64
+    output = package.parent / "second"
+    source = copytree(package / "catalog", output / "catalog")
+    catalog = _open(output)
+    recipe = json.loads((source / SERVING).read_bytes())
+    choice = catalog.select(30 * 10**9, "blackwell", vision=True)
+    choices = {"main": choice, "blackwell-min-vl": choice}
+
+    def publish():
+        _publish_revisions(output, source, catalog, recipe, choices, (), package.parent, {"main": pin}, shipcard)
+
+    if damage:
+        with pytest.raises(ValueError, match="shipcard|SHA-256 mismatch"):
+            publish()
+        assert not (output / "upload-plan.json").exists()
+    else:
+        publish()
+        plan = verify_revision_trees(output, shipcard=shipcard)
+        assert plan["main"]["shipcard.json"]["sha256"] == pin["sha256"]
+        assert plan["main"][shipcard.route_census_evidence_name(digest)]["sha256"] == digest
+        assert publish_artifact.check_shipcard(output / "main", output / "main/shipcard.json") == (card, [])
+
+
+@pytest.mark.parametrize("damage", ["schema", "model_sha", "research_only", "slots", "route.census"])
+def test_frozen_tree_rejects_repinned_card_damage(package, damage):
+    path = package / "main/shipcard.json"
+    card = shipcard.load_shipcard(path)
+    if damage == "research_only":
+        card["build"]["research_only"] = True
+    elif damage == "route.census":
+        card["slots"][damage] = "invalid"
+    else:
+        card[damage] = "0" * 64
+    raw = codec.encoded(card)
+    path.write_bytes(raw)
+    receipt = package / "upload-plan.json"
+    plan = json.loads(receipt.read_bytes())
+    plan["revisions"]["main"]["shipcard.json"] = dict(bytes=len(raw), sha256=bytes_sha256hex(raw))
+    receipt.write_bytes(codec.encoded(plan))
+    with pytest.raises(ValueError, match="shipcard"):
+        verify_revision_trees(package, **({"shipcard": shipcard} if damage == "model_sha" else {}))
