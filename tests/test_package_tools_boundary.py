@@ -120,6 +120,9 @@ def test_scanner_spells_a_reach_whole_and_reads_no_message():
     source = ('raise SystemExit(run(["python3", "-m", "tools.a"]))\n'
               'p.add_argument("--x", help=call("tools/b.py"))\nrun("python -m tools.c", shell=True)\n')
     assert sorted(tools_references(source)) == [("launch", "tools.a"), ("launch", "tools.c"), ("path", "tools/b.py")]
+    # help= is a message only in an argparse call. In another call it is data that code can run.
+    source = 'A = dict(help="tools.serve_fingerprint")\np.add_argument("--x", help="use tools.serve_fingerprint here")\n'
+    assert tools_references(source) == [("launch", "tools.serve_fingerprint")]
 
 
 def test_scanner_sees_path_calls_and_only_the_tools_of_this_repository():
@@ -133,6 +136,14 @@ def test_scanner_sees_path_calls_and_only_the_tools_of_this_repository():
     # A piece of an f-string is the start of a path. tools/pact_host_stage.py is in the repository.
     source = 'A = f"{source}/tools/pact_{stage}.py"\nB = "/mnt/shared/lead/tools/fxe.sh"\n'
     assert tools_references(source, _repository()) == [("path", "tools/pact_")]
+    # "." and ".." name the same file. A path that leaves tools is not a path of tools.
+    source = ('A = f"{root}/tools/./host_stage.py"\nB = f"{root}/tools/./host_{stage}.py"\n'
+              'C = f"{root}/tools/ci/../host_stage.py"\nD = "/mnt/shared/tools/fxe.sh"\nE = "/source/tools/../to"\n')
+    assert sorted(tools_references(source, ["tools/host_stage.py", "tools/ci/x.py"])) == [
+        ("path", "tools/./host_"), ("path", "tools/./host_stage.py"), ("path", "tools/ci/../host_stage.py")]
+    # The same on the tools tree of the repository, which has tools/pact_host_stage.py.
+    source = 'A = f"{root}/tools/./pact_{stage}.py"\nB = "/mnt/shared/tools/fxe.sh"\n'
+    assert tools_references(source, _repository()) == [("path", "tools/./pact_")]
 
 
 def test_package_references_to_tools_equal_the_frozen_allowlists():

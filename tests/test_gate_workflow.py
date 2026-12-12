@@ -112,7 +112,8 @@ def test_merge_queue_requires_the_two_pull_request_checks():
     assert not any(str(condition).startswith('check-success = ') and condition != 'check-success = prequeue'
                    for condition in queue['queue_conditions'])
     # Mergify opens each draft as a pull request. The two jobs run on it: no branch, path or author filter.
-    assert set(ci['on']['pull_request']) == {'types'} and 'opened' in ci['on']['pull_request']['types']
+    assert set(ci['on']['pull_request']) == {'types'}
+    assert {'opened', 'synchronize'} <= set(ci['on']['pull_request']['types'])
     assert all(ci['jobs'][job]['if'] == "github.event_name == 'pull_request'" for job in ('allowlists', 'imports'))
 
 
