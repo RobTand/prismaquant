@@ -1,13 +1,15 @@
 """Measure full-vocabulary teacher KL and admit only reconciled vLLM rank censuses."""
 from contextlib import ExitStack
+from io import BytesIO
+import os
 from math import exp, isclose, isfinite, sqrt
 from pathlib import Path
 from statistics import mean, stdev
 
-from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
+from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256
 from .pact_checkpoint_files import audit_wires, require_sidecar_frames
 from .pact_campaign_io import (
-    cell_attests_launch, campaign_json, campaign_label, pin, pinned_snapshot, read_pin, require, require_campaign_runtime,
+    cell_attests_launch, campaign_json, campaign_label, pin, read_pin, require, require_campaign_runtime,
     receipt_trace_digests, require_plan_serving_image, verify_served_native_extensions, write,
 )
 
@@ -66,20 +68,49 @@ def kl_dispatch_counts(ranks, head, token_count, scope, launches, *, image, tabl
     return native, fallback
 
 
-def score_window(probe, tokens, destination, teacher):
+LOGIT_SCHEMA = "prismaquant.pact_teacher_logits.v2"
+# NumPy has no native BF16. Store its bits without a numerical conversion.
+LOGIT_DTYPES = {"bfloat16": "uint16", "float16": "float16", "float32": "float32"}
+
+
+def _window_layout(shape, dtype):
     import numpy as np
+
+    require(dtype in LOGIT_DTYPES or dtype == "float64", "invalid teacher window dtype")
+    storage = np.dtype(LOGIT_DTYPES.get(dtype, dtype))
+    header = BytesIO()
+    np.lib.format.write_array_header_1_0(header, dict(descr=storage.str, fortran_order=False, shape=tuple(shape)))
+    return header.getvalue(), header.tell() + shape[0] * shape[1] * storage.itemsize
+
+
+def _open_window(path, mode):
+    from .staged_manifest import open_regular
+
+    return open(open_regular(Path(path).absolute()) if mode == "rb" else path, mode)
+
+
+def _check_window(stream, record, shape):
+    # A legacy file pin without metadata refers only to FP64 log probabilities.
+    header, size = _window_layout(shape, record.get("dtype", "float64"))
+    raw = stream.read(len(header))
+    require(raw == header, "teacher window shape or teacher window dtype differs from the NumPy header")
+    require(record.get("shape", shape) == shape and record.get("byte_count", size) == size
+            and os.fstat(stream.fileno()).st_size == size, "invalid teacher window shape or byte count")
+    return raw
+
+
+def score_window(probe, tokens, destination, teacher):
     import torch
     from .kl_fisher import forward_kl_per_token
 
     hidden = probe.hidden
     require(hidden.ndim == 2 and len(hidden) == len(tokens) > 1, "invalid served hidden states")
-    mapped, losses, divergence, dispatch = None, [], [], []
+    losses, divergence, dispatch = [], [], []
     with ExitStack() as scope, torch.inference_mode():
-        if teacher and probe.rank == 0:
-            path = scope.enter_context(pinned_snapshot(teacher["path"], teacher["sha256"], "teacher window",
-                                                       Path(destination).parent))
-            mapped = np.load(path, mmap_mode="r", allow_pickle=False)
-            scope.callback(mapped._mmap.close)
+        if not probe.rank:
+            digest = IncrementalSha256()
+            stream = scope.enter_context(_open_window(destination, "wb") if teacher is None
+                                         else _open_window(teacher["path"], "rb"))
         first = 0
         for size in kl_chunk_rows(len(tokens)):
             start, first = first, first + size
@@ -90,32 +121,49 @@ def score_window(probe, tokens, destination, teacher):
             if probe.rank:
                 del logits
                 continue
-            logp = logits.double().log_softmax(-1)
-            del logits
             if start == 0:
-                require(all(0 <= t < logp.shape[-1] for t in tokens), "gate_ids token outside vocabulary")
-            if mapped is None:
-                mapped = np.lib.format.open_memmap(destination, mode="w+", dtype=np.float64,
-                                                   shape=(len(tokens)-1, logp.shape[-1]))
-                scope.callback(mapped._mmap.close)
-            require(mapped.shape == (len(tokens)-1, logp.shape[-1]) and mapped.dtype == np.float64,
-                    "teacher and served vocabulary differ")
-            targets = torch.tensor(tokens[start+1:first+1],device=logp.device)[:,None]
-            losses.extend((-logp.gather(-1,targets)).flatten().tolist())
-            if teacher:
-                ref = torch.from_numpy(mapped[start:first].copy()).to(logp.device)
-                divergence.extend(forward_kl_per_token(logp,ref).tolist())
-                del ref
+                vocab_size = logits.shape[-1]
+                require(all(0 <= t < vocab_size for t in tokens), "gate_ids token outside vocabulary")
+                shape = [len(tokens) - 1, vocab_size]
+                if teacher is None:
+                    dtype = str(logits.dtype).removeprefix("torch.")
+                    header, byte_count = _window_layout(shape, dtype)
+                    stream.write(header)
+                else:
+                    dtype = teacher.get("dtype", "float64")
+                    header = _check_window(stream, teacher, shape)
+                storage = getattr(torch, dtype)
+                digest.update(header)
+            require(logits.shape == (size, vocab_size), "teacher and served vocabulary differ")
+            logp = logits.double().log_softmax(-1)
+            if teacher is None:
+                require(logits.dtype == storage, "teacher window dtype changed")
+                # Only legacy FP64 windows contain log probabilities.
+                raw = (logp if dtype == "float64" else logits).contiguous().cpu().view(torch.uint8).numpy().data
+                stream.write(raw)
+                digest.update(raw)
             else:
-                mapped[start:first] = logp.cpu().numpy()
+                ref = torch.empty(logp.shape, dtype=storage, device="cpu")
+                raw = ref.view(torch.uint8).numpy().data
+                require(stream.readinto(raw) == raw.nbytes, "short teacher window")
+                digest.update(raw)
+                ref = ref.to(logp.device)
+                if dtype != "float64":
+                    ref = ref.double().log_softmax(-1)
+                divergence.extend(forward_kl_per_token(logp, ref).tolist())
+                del ref
+            del logits, raw
+            targets = torch.tensor(tokens[start+1:first+1], device=logp.device)[:, None]
+            losses.extend((-logp.gather(-1, targets)).flatten().tolist())
             del logp
-        if mapped is not None:
-            vocab_size = mapped.shape[1]
-            del mapped
+        if not probe.rank and teacher is not None:
+            require(not stream.read(1) and digest.hexdigest() == teacher["sha256"], "teacher window digest differs")
     probe.hidden = None
     evidence = dict(rank=probe.rank, dispatch=dispatch)
     if probe.rank:
         return evidence
+    if teacher is None:
+        evidence["window"] = dict(shape=shape, dtype=dtype, byte_count=byte_count, sha256=digest.hexdigest())
     require(all(isfinite(x) for x in losses) and all(isfinite(x) and x >= -1e-12 for x in divergence), "invalid logits")
     head = logits[0].float().log_softmax(-1)
     return dict(**evidence, nll=mean(losses), kl=max(0.,mean(divergence)) if teacher else None,
@@ -294,7 +342,6 @@ def matches_serving_scope(runtime, scope):
 
 def served_arm(spec, base, output, plan, modules, assignment, runtime, call, forward, labels, manifest_ref, scope, scales,
                *, contract_raw):
-    import numpy as np
     import torch
 
     from .kl_measurement import summarize_per_sequence_kl
@@ -343,6 +390,13 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         gold_dir = pin(base,spec["teacher_logits"]).path.parent
         require(gold["scope_digest"] == scope.digest() and gold["gate_ids_sha256"] == gate and gold["model_sha256"] == scope.checkpoint_sha256
                 and len(gold["windows"]) == len(ids), "wrong held-out teacher")
+        dtype = gold.get("stored_dtype")
+        require((gold.get("schema") == LOGIT_SCHEMA and dtype in LOGIT_DTYPES)
+                or ("schema" not in gold and dtype == "float64"), "invalid teacher window schema or dtype")
+        shape = [len(ids[0])-1, gold["vocab_size"]]
+        require(gold["shape"] == [len(ids), *shape] and all(
+            w.get("dtype") == dtype and w.get("shape") == shape and "byte_count" in w
+            for w in gold["windows"]), "invalid teacher window metadata")
     windows, losses, kl = [], [], []
     native = fallback = 0
     if not teacher:
@@ -412,21 +466,23 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
                 "served sampler differs from full-vocabulary head")
         losses.append(value["nll"])
         if teacher:
-            window = np.lib.format.open_memmap(path, mode="r")
+            window = value["window"]
             shape = [len(tokens) - 1, value["vocab_size"]]
-            require(window.dtype == np.float64, "invalid teacher window dtype")
-            require(list(window.shape) == shape and (not windows or windows[0]["shape"] == shape),
-                    "invalid teacher window shape")
-            windows.append(dict(path=path.name, sha256=file_sha256hex(path), byte_count=path.stat().st_size,
-                                dtype="float64", shape=shape))
+            with _open_window(path, "rb") as stream:
+                _check_window(stream, window, shape)
+            require(not windows or (windows[0]["shape"], windows[0]["dtype"]) == (shape, window["dtype"]),
+                    "invalid teacher window shape or dtype")
+            windows.append(dict(window, path=path.name))
         else:
             kl.append(value["kl"])
     if teacher:
         positions, vocab = windows[0]["shape"]
+        dtype = windows[0]["dtype"]
         require(int(gate_ids.max()) < vocab, "teacher gate_ids token outside vocabulary")
         teacher_ref = write(output, "teacher_logits.json", codec.encoded(dict(
             windows=windows, gate_ids_sha256=gate, scope_digest=scope.digest(), model_sha256=scope.checkpoint_sha256,
-            shape=[len(windows), positions, vocab], vocab_size=vocab, stored_dtype="float64",
+            shape=[len(windows), positions, vocab], vocab_size=vocab, stored_dtype=dtype,
+            **({"schema": LOGIT_SCHEMA} if dtype in LOGIT_DTYPES else {}),
             model=model, model_dtype=model_dtype)))
     else:
         teacher_ref = spec["teacher_logits"]

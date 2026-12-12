@@ -71,6 +71,40 @@ def option(fmt, family, q, keys, loss=1, size=(2,)):
     return ReleaseOption(fmt, ((family, q),), tuple(keys), size, Fraction(loss))
 
 
+def test_binding_cap_prefers_resident_then_format_even_at_zero_gap():
+    from prismaquant.pact_release_master import _exact_reference
+
+    x, y = (option(f, "A", 1, [f], 0, (n,)) for f, n in (("x", 4), ("y", 6)))
+    b1, b2 = (option(f, "B", 1, [f], loss, (n,)) for f, loss, n in (("b1", 5, 3), ("b2", 1, 7)))
+    # At price 1 the gap is 3. Both feasible pairs cost 5, but y uses two more bytes.
+    assert _exact_reference([[x, y], [b1, b2]], (10,), [y, b1], [Fraction(1)]) == [x, b1]
+
+    a, b, c = (option(f, "A", 1, [f], 0, (2, n)) for f, n in (("a", 3), ("b", 3), ("c", 4)))
+    assert _exact_reference([[c, b, a]], (2, 4), [c], [1, 0]) == [a]
+    # The first block decides a tie between (x, z) and (z, x) at the same total bytes.
+    z = option("z", "A", 1, ["z"], 3, (1,))
+    assert _exact_reference([[z, x], [x, z]], (5,), [z, x], [1]) == [x, z]
+
+
+def test_highs_receives_zero_absolute_and_relative_gaps(monkeypatch):
+    from scipy.optimize._highspy import _core
+    from prismaquant.pact_continuous_surface import Choice, water_fill
+
+    engines, highs = [], _core._Highs
+    def record():
+        engines.append(highs())
+        return engines[-1]
+    monkeypatch.setattr(_core, "_Highs", record)
+    menu = (option("lo", "A", 1, ["a"], 2, (1,)), option("hi", "A", 2, ["b"], 1, (2,)))
+    master = ReleaseMaster({"a": ReleaseBlock((menu,))}, {"a": 1, "b": 2}, [1], [0])
+    assert master.independent() == ({"a": ["lo"]}, [0.])
+    choices = [Choice({"a": r.fmt}, float(r.loss), r.resident[0], 1.) for r in menu]
+    assert water_fill({"a": choices}, 1, latency_budget_ms=1)["a"] == choices[0]
+    # The independent solve also runs a continuous LP. Inspect only the integer models.
+    assert [engine.getOptionValue(key) for engine in engines if len(engine.getLp().integrality_)
+            for key in ("mip_abs_gap", "mip_rel_gap")] == [(_core.HighsStatus.kOk, 0.)] * 4
+
+
 def test_reentry_aliases_and_wire_order():
     a = option("T1", "A", 1, ["a"])
     alias = option("T2", "A", 1, ["a"])
@@ -159,9 +193,12 @@ def test_independent_reference_keeps_legal_on_cap_option_and_refuses_unproven_re
     with pytest.raises(ValueError, match="hard B2 cap"):
         verified_release_rows(policy, forged, schedule, catalog, plan, **args)
 
-    # HiGHS has a feasible loss-150 incumbent and a loss-100 bound at timeout.
+    # Exact replay repairs a loss-150 incumbent on success. A timeout still refuses it.
     from numpy import array
     from scipy.optimize import OptimizeResult
+    monkeypatch.setattr(pact_release_master, "milp", lambda *a, **kw: OptimizeResult(
+        x=array([0., 0., 1.]), status=0, mip_gap=1/3, message="Optimal within tolerance"))
+    assert verified_release_rows(policy, report, schedule, catalog, plan, **args)[0][3] == "100"
     monkeypatch.setattr(pact_release_master, "milp", lambda *a, **kw: OptimizeResult(
         x=array([0., 0., 1.]), status=1, mip_gap=1/3, mip_dual_bound=100e5, message="Time limit"))
     with pytest.raises(ValueError, match="independent B2 optimum is unproven"):

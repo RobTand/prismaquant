@@ -723,8 +723,8 @@ def exercise_stage4(root, monkeypatch, request, prices_dir, table, scope, point,
         for i, r in enumerate(manifest["modules"][body]["roles"]):
             inventory[body+f".roles.{i}"] = 10+i+4*(r["q256"] == 1088)
 
-        logits = torch.arange(8, dtype=torch.float32) * (0.5 if kind == "uniform" else 1.)
-        sample = SimpleNamespace(token_ids=[7], logprobs=[{7:SimpleNamespace(logprob=logits.log_softmax(-1)[7].item())}])
+        logits = torch.arange(8, dtype=torch.bfloat16) * (0.5 if kind == "uniform" else 1.)
+        sample = SimpleNamespace(token_ids=[7], logprobs=[{7:SimpleNamespace(logprob=logits.float().log_softmax(-1)[7].item())}])
         def forward(windows, *, mode, routes):
             return [dict(rank=0, records=records)], [SimpleNamespace(outputs=[sample])]
         def call(method, **kwargs):
@@ -737,10 +737,29 @@ def exercise_stage4(root, monkeypatch, request, prices_dir, table, scope, point,
             probe = SimpleNamespace(rank=0, hidden=logits.repeat(len(kwargs["tokens"]), 1),
                 score_logits=lambda h: (h, dict(records={head:records[head]}, fallback_dispatches=0)))
             return [gold.score_window(probe, **kwargs)]
-        gold.served_arm(spec, root, out, plan, deployed_modules, actual, runtime, call, forward, labels,
-                        manifest_ref, scope, {}, contract_raw=contract)
-        if kind != "teacher":
+        def serve(arm):
+            gold.served_arm(arm, root, out, plan, deployed_modules, actual, runtime, call, forward, labels,
+                            manifest_ref, scope, {}, contract_raw=contract)
+        if kind == "uniform":
+            invalid = write(root, "gold-teacher/invalid.json", codec.encoded(index | {"schema": "unknown"}))
+            with pytest.raises(ValueError, match="teacher window schema"):
+                serve(spec | {"teacher_logits": invalid})
+            last = root / "gold-teacher" / index["windows"][-1]["path"]
+            original = last.read_bytes()
+            last.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+            with pytest.raises(ValueError, match="teacher window digest"):
+                serve(spec)
+            assert not (out/"arm.json").exists()
+            last.write_bytes(original)
+        serve(spec)
+        if kind == "teacher":
+            teacher = logits.double().log_softmax(-1)
+            index = codec_json(out/"teacher_logits.json")
+            assert index["schema"] == "prismaquant.pact_teacher_logits.v2" and index["stored_dtype"] == "bfloat16"
+        else:
             arm = codec_json(out/"arm.json")
+            expected = (teacher.exp() * (teacher - logits.double().log_softmax(-1))).sum().item()
+            assert arm["metrics"]["kl_per_sample"] == [expected, expected]
             assert arm["resident_delta_bytes"] == 0 and arm["artifact"]["wire_bytes"] == sum(t.numel() for t in frames.values())
             arms.append(file_ref(out/"arm.json"))
     selection = dict(arms=arms, mode="best-kl", teacher=file_ref(root/"gold-teacher/arm.json"), scope=request["scope"],
