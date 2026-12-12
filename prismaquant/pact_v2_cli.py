@@ -78,7 +78,9 @@ class PactV2Sweep:
     @classmethod
     def from_args(cls, args):
         if find_spec("tessera") is None:
-            raise ValueError("PACT solve and replay require Tessera. Run 'pip install tessera-quant'.")
+            from .tessera_serving_pin_core import tessera_install_command
+
+            raise ValueError(f"PACT solve and replay require Tessera. Run {tessera_install_command()}")
         from .pact_v2_binder import BalancedSelectionPolicy, PinnedFile, WorkloadCaps
 
         pins = {key: PinnedFile(getattr(args, key), getattr(args, key + "_sha256")) for key in _FILE_FLAGS}

@@ -63,7 +63,7 @@ def test_module_without_tessera(tmp_path, command, flag):
     for name in FILE_FLAGS.values():
         args.extend([f"--pact-{name}", "in", f"--pact-{name}-sha256", "0" * 64])
     result = run(*args, "--pact-objective", "decode_ms", "--pact-wire-cap-bytes", "1", "--pact-latency-cap-ms", "1")
-    assert result.returncode == 2 and "pip install tessera-quant" in result.stderr, result.stderr
+    assert result.returncode == 2 and 'pip install "tessera-quant[serve]' in result.stderr, result.stderr
     assert "Traceback" not in result.stderr and not (tmp_path / "out").exists()
 
 
