@@ -6,9 +6,12 @@ Tessera, so this standard-library step checks the tree first. It then runs
 the stage with only the checkout and that tree on the import path, and with
 no bytecode writes.
 """
+import json
 import os
 from pathlib import Path
+import platform
 import runpy
+import socket
 import sys
 
 CHECKOUT = Path(__file__).resolve().parents[1]
@@ -17,7 +20,14 @@ _spec = runpy.run_path(str(CHECKOUT / "prismaquant/campaign_container_spec.py"))
 
 def host_stage_command(stage, operands, *, environ, executable):
     """Return the stage command and its environment, or refuse."""
-    worker = stage == "run" and (operands == ["--check-worker"] or len(operands) == 5 and operands[0] == "--worker")
+    if stage == "run" and operands[:1] == ["--python-map"]:
+        host = socket.gethostname().split(".")[0]
+        executable = _spec["worker_python"](json.loads(operands[1]), host, platform.machine())
+        if not Path(executable).is_file() or not os.access(executable, os.X_OK):
+            raise ValueError(f"execution.python is not executable on {host}: {executable}")
+        operands = operands[2:]
+    probe = operands[:1] == ["--check-worker"] and operands[1:] in ([], ["host"], ["container"])
+    worker = stage == "run" and (probe or len(operands) == 5 and operands[0] == "--worker")
     if not (worker or stage == "export-arm" and len(operands) == 2):
         raise SystemExit(f"usage: python -I -B {Path(__file__).name} export-arm SPEC OUTPUT | run --worker ... | run --check-worker")
     if "PACT_IMAGE_DIGEST" in environ:

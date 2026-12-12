@@ -16,6 +16,22 @@ from .digests import DIRECT_ASCII_STRICT
 from .staged_manifest import decode_document, publish_staged_json, read_document, unlink_owned
 
 _SPARKS = ("sparky", "sparklina")
+_RUNTIME = {"XDG_RUNTIME_DIR": "/run/user/1000"}
+
+
+def worker_hosts(req):
+    placement = req.placement
+    if req.exclusive:
+        placement = "gb10" if req.exclusive == "gb10" else f"host:{req.exclusive}"
+    if placement == "portable":
+        return tuple(flux._HOSTS)
+    if placement in {"gb10", "aarch64", "unified-memory"}:
+        return _SPARKS
+    if placement == "x86_64":
+        return ("dl380g10",)
+    check.require(placement.startswith("host:") and placement[5:] in {*flux._HOSTS, "celestia"},
+                  f"unsupported worker placement {placement}")
+    return (placement[5:],)
 
 
 @dataclass(frozen=True)
@@ -74,6 +90,17 @@ class FluxBackend:
     @cached_property
     def _source(self):
         return flux._source_identity(self.checkout)
+
+    def check_worker(self, host, argv):
+        self.records.mkdir(parents=True, exist_ok=True)
+        directory = Path(tempfile.mkdtemp(prefix="preflight-", dir=self.records)) / host
+        saved = flux.submit_job(argv, checkout=self.checkout, record_dir=directory, environment=_RUNTIME,
+                                resources=flux.FluxResources(1, 2, 0, 120, f"host:{host}"))
+        result = flux.collect_job(saved, wait=True)
+        check.require(result.status == "succeeded" and result.payload_exit == 0 and not result.query_error,
+                      f"worker import failed on {host}: {result.query_error or result.status}, "
+                      f"exit {result.payload_exit}, see {directory}/stderr")
+        return read_document(directory / "stdout", 4096)[0].decode().strip()
 
     def _saved(self, sid):
         key, attempt, native = sid.split("/")
@@ -139,7 +166,7 @@ class FluxBackend:
         shares = req.gpus if placement == "host:celestia" else 4 * req.gpus
         resources = flux.FluxResources(req.cores, req.memory_gib, shares, req.walltime_s, placement)
         return dict(argv=argv, resources=resources, afterok=tuple(dep.job_id for dep in dependencies),
-                    environment={"XDG_RUNTIME_DIR": "/run/user/1000"})
+                    environment=_RUNTIME)
 
     def validate_record(self, spec, record, after):
         saved = self._saved(record.submission_id)

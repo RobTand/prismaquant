@@ -17421,6 +17421,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/artifact_store",
+        ":prismaquant/campaign_container_spec",
         ":prismaquant/catalog_rs",
         ":prismaquant/commingling_receipt",
         ":prismaquant/cost_stage_checkpoint",
@@ -17429,6 +17430,7 @@ pq_py_library(
         ":prismaquant/dag_protocol",
         ":prismaquant/dag_reconciler",
         ":prismaquant/digests",
+        ":prismaquant/flux_jobs",
         ":prismaquant/io_buffers",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_jobs",
@@ -17440,6 +17442,8 @@ pq_py_library(
         ":prismaquant/tessera_calibration_cache",
         "@pq_pip//safetensors",
         "@pq_pip//scipy",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//torch",
     ],
 )
 

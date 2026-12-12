@@ -13,6 +13,7 @@ from dataclasses import asdict
 from functools import lru_cache
 import os
 from pathlib import Path
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -277,16 +278,48 @@ def _prepare(docs, name, parents, row=None):
 
 
 def _worker_launcher(profile):
-    python = check.absolute_posix_path(profile.get("python", sys.executable), where="execution.python")
-    require(Path(python).is_file() and os.access(python, os.X_OK), f"execution.python is not executable: {python}")
-    return python, "-I", "-B", str(Path(__file__).resolve().parents[1] / "tools/pact_host_stage.py"), "run"
+    from .flux_jobs import _HOSTS
+
+    paths = profile.get("python", sys.executable)
+    launcher = ("-I", "-B", str(Path(__file__).resolve().parents[1] / "tools/pact_host_stage.py"), "run")
+    if isinstance(paths, str):
+        return check.absolute_posix_path(paths, where="execution.python"), *launcher
+    paths = check.mapping(paths, where="execution.python")
+    require(paths and paths.keys() <= {*_HOSTS, "celestia", "x86_64", "aarch64", "default"},
+            "execution.python needs a nonempty map of hosts, architectures or default")
+    for name, path in paths.items():
+        check.absolute_posix_path(path, where=f"execution.python.{name}")
+    return "/usr/bin/python3", *launcher, "--python-map", codec.text(paths)
+
+
+def _preflight(graph, docs, backend):
+    from .campaign_container_spec import worker_python
+    from .dag_flux_backend import _SPARKS, worker_hosts
+
+    paths = docs["execution"].get("python", sys.executable)
+    gpu_export = docs.get("measurement", {}).get("export", {}).get("device") == "cuda"
+    compute = {}
+    for name, node in graph.nodes.items():
+        stage = stage_of(name)
+        container = (stage in GPU and name not in {"wire", "stage1", "stage4"}) or (stage == "export-arm" and gpu_export)
+        for host in worker_hosts(node.resource_req):
+            compute[host] = compute.get(host, False) or not container
+    launcher = graph.nodes["plan"].argv[:-2]
+    for host, host_compute in compute.items():
+        python = worker_python(paths, host, "aarch64" if host in _SPARKS else "x86_64")
+        try:
+            observed = backend.check_worker(host, (*launcher, "--check-worker", "host" if host_compute else "container"))
+        except OSError as exc:
+            raise ValueError(f"worker import failed on {host} for {python}: {exc}") from exc
+        require(observed == f"{host} {python}", f"worker import failed on {host} for {python}: {observed!r}")
 
 
 def _graph(docs, out, until, source, planned=None):
     profile = docs["execution"]
     launcher = _worker_launcher(profile)
+    revisions = check.mapping(profile.get("revisions", {}), where="execution.revisions")
     policy = docs.get("measurement", {})
-    rows, teacher = {}, None
+    rows, teacher, plan_digest = {}, None, None
     if TARGETS.index(until) >= TARGETS.index("wire"):
         from .pact_campaign_jobs import shard_rows
         if planned is None:
@@ -295,10 +328,11 @@ def _graph(docs, out, until, source, planned=None):
             plan = campaign_json(codec.encoded(plan))
         else:
             plan, topology = (_doc(planned[k]) for k in ("plan_inputs", "topology"))
+        plan_digest = codec.sha256(plan)
         for stage in ("wire", "stage1"):
             options = docs["draw"][stage]
             spec = dict(options, stage="wire-shard" if stage == "wire" else stage,
-                        plan_inputs=dict(sha256=codec.sha256(plan)), topology=dict(sha256=plan["topology_sha256"]),
+                        plan_inputs=dict(sha256=plan_digest), topology=dict(sha256=plan["topology_sha256"]),
                         measurement=options.get("measurement", {}) | _draw_inputs(docs["draw"]))
             rows[stage] = {}
             for row in shard_rows(spec, Path("/"), plan, topology):
@@ -324,8 +358,8 @@ def _graph(docs, out, until, source, planned=None):
             placement = "aarch64"
         return Node((*launcher, "--worker", stage),
                     resource_req=_stage_resources(profile, name, placement),
-                    revision=profile.get("revisions", {}).get(name),
-                    input_pins=dict(code=codec.sha256(source), python=codec.sha256(launcher[0]), output_root=codec.sha256(str(out))))
+                    revision=revisions.get(name),
+                    input_pins=dict(code=codec.sha256(source), output_root=codec.sha256(str(out))))
 
     @lru_cache(maxsize=1)
     def wire_roster(path, digest):
@@ -344,9 +378,18 @@ def _graph(docs, out, until, source, planned=None):
             row = row | dict(inputs=inputs)
         return _prepare(docs, name, parents, row)
 
-    return CampaignGraph.pact(tuple(policy.get("arms", {})), policy.get("canary"), build, until=until,
-                              routed="capture-routes" in docs.get("draw", {}), root=out / "objects",
-                              rows=rows, teacher=teacher, prepare=prepare, accept=accept, store=CampaignStore)
+    def accept_planned(stage, request, output):
+        refs = accept(stage, request, output)
+        if stage == "plan" and plan_digest:
+            require(refs["plan_inputs"]["sha256"] == plan_digest, "worker plan differs from preflight")
+        return refs
+
+    graph = CampaignGraph.pact(tuple(policy.get("arms", {})), policy.get("canary"), build, until=until,
+                               routed="capture-routes" in docs.get("draw", {}), root=out / "objects",
+                               rows=rows, teacher=teacher, prepare=prepare, accept=accept_planned, store=CampaignStore)
+    unknown = revisions.keys() - graph.nodes.keys()
+    require(not unknown, f"unknown execution.revisions nodes: {sorted(unknown)}")
+    return graph
 
 
 def coverage(spec):
@@ -764,11 +807,8 @@ def run_campaign(spec, out, *, until="verify", dry_run=False, backend=None, ledg
     else:
         source = flux._source_git(checkout, "rev-parse", "--verify", "HEAD^{commit}")
     require(profile.get("commit", source) == source, "different source checkout")
-    pending_plan = not dry_run and TARGETS.index(until) >= TARGETS.index("wire")
-    graph = _graph(docs, out, "plan" if pending_plan else until, source)
-    def describe(graph):
-        return {n: dict(after=node.after, resources=asdict(node.resource_req)) for n, node in graph.nodes.items()}
-    nodes = describe(graph)
+    graph = _graph(docs, out, until, source)
+    nodes = {n: dict(after=node.after, resources=asdict(node.resource_req)) for n, node in graph.nodes.items()}
     plan = dict(schema="prismaquant.pact_status.v1", recipe=bytes_sha256hex(raw), target=until, source=source,
                 targets=list(TARGETS[:TARGETS.index(until) + 1]), nodes=nodes, limits=limits)
 
@@ -777,19 +817,15 @@ def run_campaign(spec, out, *, until="verify", dry_run=False, backend=None, ledg
 
     if "measurement" in docs and docs["plan"]["tensor_parallel"] > 1:
         name = f"measure[{docs['measurement']['canary']}]"
-        if pending_plan or name in nodes:
+        if name in nodes:
             return plan | dict(exit_code=3, reason="RESOURCE_REFUSAL", first_unmet=name,
                                requested_ranks=docs["plan"]["tensor_parallel"], available_ranks=1)
     if dry_run:
         return _preview_campaign(graph, plan, saved.get("attempts", {}), gate)
-    if native:
-        launcher = _worker_launcher(profile)
-        probe = subprocess.run([*launcher, "--check-worker"], cwd=checkout, text=True, capture_output=True,
-                               env=flux._environment(records, {}), timeout=60)
-        require(probe.returncode == 0 and probe.stdout.strip() == launcher[0],
-                f"worker import failed for {launcher[0]}: {probe.stderr.strip()}")
     require_share(out)
     require_share(records)
+    if hasattr(backend, "check_worker"):
+        _preflight(graph, docs, backend)
     publish_atomic(out / "revisions", raw, name=plan["recipe"])
 
     with closing(ControllerLedger(ledger)) as db:
@@ -797,11 +833,6 @@ def run_campaign(spec, out, *, until="verify", dry_run=False, backend=None, ledg
         previous = set()
         while True:
             result = controller.reconcile()
-            if pending_plan and "plan" in result.accepted:
-                controller.graph = _graph(docs, out, until, source, result.accepted["plan"])
-                plan["nodes"] = describe(controller.graph)
-                pending_plan = False
-                continue
             snapshot = campaign_snapshot(plan, result, records)
             atomic_write_bytes(out / "status.json", codec.encoded(snapshot))
             if snapshot["exit_code"] != 4:
@@ -830,10 +861,17 @@ def resolve_campaign(out, node, *, backend=None, ledger=LEDGER, records=RECORDS)
 
 
 def main(argv):
-    if argv == ["run", "--check-worker"]:
-        import safetensors.torch  # noqa: F401
-        import scipy.optimize  # noqa: F401
-        print(sys.executable)
+    if argv[:2] == ["run", "--check-worker"] and argv[2:] in ([], ["host"], ["container"]):
+        import tessera  # noqa: F401
+        from . import pact_campaign_jobs  # noqa: F401
+        if argv[2:] != ["container"]:
+            import torch  # noqa: F401
+            import safetensors.torch  # noqa: F401
+            import scipy.optimize  # noqa: F401
+        if argv[2:]:
+            print(socket.gethostname().split(".")[0], sys.executable)
+        else:
+            print(sys.executable)
         return 0
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)

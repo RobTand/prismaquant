@@ -261,7 +261,10 @@ class Reconciler:
         result.records[name] = record
         try:
             expected = bound.attempt(record.attempt)
-            check.require(spec.argv == expected.argv and spec.operation == expected.operation
+            # A terminal pin authenticates the original intent, including its exact launcher.
+            sealed = pin.exists() and bound.request is not None
+            check.require((spec.argv == expected.argv or sealed and spec.argv[-3:] == expected.argv[-3:])
+                          and spec.operation == expected.operation
                           and spec.after_keys == expected.after_keys, "saved request differs")
             if not pin.exists() and record.submission_id and hasattr(self.backend, "validate_record"):
                 adopted = self.backend.reconcile(record.node_key)

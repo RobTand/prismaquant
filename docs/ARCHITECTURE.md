@@ -26140,10 +26140,15 @@ Use `--dry-run` to preview the rows and claims at the checkout commit without pu
 Use `status OUT` to read the last observation without Flux or SQLite.
 
 `pact_campaign_reconcile.py` binds the recipe to the graph in `dag_graph.py`.
-Set `execution.python` to an absolute Python executable available at the same path on each eligible host.
-It defaults to the controller interpreter. The controller checks imports in the Flux environment before the first intent.
-Each worker starts with `-I -B`. The host launcher verifies the pinned Tessera producer tree before it sets
-`PYTHONPATH` to the checkout and that tree. Host stages use this interpreter. Container commands use the image Python.
+Set `execution.python` to one absolute executable path or a map of absolute paths.
+For example, use `{"x86_64":"/x/bin/python","aarch64":"/arm/bin/python","sparky":"/spark/bin/python"}`.
+The launcher selects the short host name first, then the architecture, then `default`.
+An omitted setting uses the controller interpreter path. A map must cover each eligible host.
+The isolated launcher (`-I -B`) verifies the pinned Tessera tree before it sets `PYTHONPATH` to the checkout and that tree.
+Before the first intent, the controller plans the rows and checks each eligible host once in the scrubbed Flux environment.
+Each check uses one CPU core and no GPU or lease. It imports the worker and Tessera.
+Hosts that can compute or join also check Torch, safetensors and SciPy. Containers use the image Python.
+The controller refuses a worker plan that differs from the plan used for these checks.
 `pact_campaign_jobs.py` plans one Flux job per wire shard, Stage 1 bundle or Stage 4 arm.
 Each row has its own placement, walltime, retry history and output tree.
 Set CPU placement and claims in `execution.stages` under `join-wire`, `join-stage1`, `join-stage2` or `join-stage4`.
@@ -26163,7 +26168,9 @@ A verified terminal failure without a matching classification releases the claim
 An `UNKNOWN` attempt keeps both. Confirm that the job and all its processes have stopped.
 Then use `resolve OUT NODE --abandon` to record a terminal failure and release the resources.
 To retry, change `execution.revisions[NODE]` and update the execution document pin.
-This changes the key for that node and its descendants. Resource changes alone keep the key.
+Use an exact node name in the selected graph. For example, `stage1` names the join only.
+This changes the key for that node and its descendants. Resource and Python path changes keep the key.
+The intent and Flux submission retain the exact original command.
 
 **PACT v2 campaigns (#5774).** Run
 `python -m prismaquant.pact_campaign replay configs/pact/lfm-wave2c-replay.json OUT`
