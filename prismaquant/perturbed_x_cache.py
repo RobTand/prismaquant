@@ -380,7 +380,6 @@ class ExactCotangentScratch:
                          "RDMA (other NFS, tmpfs and overlay refused)")
 
     def __init__(self, records, *, directory, max_bytes, max_tensor_bytes=None, rdma=False):
-        import tempfile
         if type(max_bytes) is not int or max_bytes <= 0:
             raise ValueError("cotangent scratch requires a positive byte ceiling")
         if max_tensor_bytes is None:
@@ -421,8 +420,7 @@ class ExactCotangentScratch:
             self.max_slot_bytes = max(self.max_slot_bytes, size)
         if not self._slots or self.tensor_bytes > max_bytes:
             raise RuntimeError("cotangent scratch exceeds its sealed disk byte ceiling")
-        root = self._require_scratch_root(directory, rdma)
-        self._file = tempfile.TemporaryFile(prefix='pq-cotangent-', dir=root)
+        self._file = _scratch_file('pq-cotangent-', self._require_scratch_root(directory, rdma))
         self._direct = None
         self._bounce = None
         try:
@@ -800,7 +798,6 @@ class StageBSpillScratch:
         live grid refuses with :class:`SpillGridRefused` before the file is
         allocated: its reservation would exceed the sealed one.
         """
-        import tempfile
         self._file = None
         if type(max_bytes) is not int or max_bytes <= 0:
             raise ValueError("Stage B spill requires a positive byte ceiling")
@@ -822,7 +819,7 @@ class StageBSpillScratch:
         root = self.require_local_root(directory, rdma=True) if rdma else self.require_local_root(directory)
         self.root = root
         self.allocated = 0
-        self._file = tempfile.TemporaryFile(prefix='pq-stage-b-spill-', dir=root)
+        self._file = _scratch_file('pq-stage-b-spill-', root)
         try:
             fd = self._file.fileno()
             filesystem = os.fstatvfs(fd).f_bsize
@@ -945,13 +942,35 @@ def _mount(resolved):
     try:
         fd = os.open(resolved, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            facts = find_mount(resolved, table=MOUNTINFO, mount_id=descriptor_mount_id(fd),
-                               read_mount_id=descriptor_mount_id)
+            _ROOT_MOUNT_IDS[resolved] = mount_id = descriptor_mount_id(fd)
+            facts = find_mount(resolved, table=MOUNTINFO, mount_id=mount_id, read_mount_id=descriptor_mount_id)
         finally:
             os.close(fd)
     except (OSError, ValueError):
         facts = None
     return ('', {}) if facts is None else (facts.filesystem, facts.options)
+
+
+#: The mount ID that each scratch root had when :func:`_mount` matched it to its mount table entry.
+_ROOT_MOUNT_IDS = {}
+
+
+def _scratch_file(prefix, root):
+    """A new unnamed file in ``root``, refused unless it is on the mount that the check of ``root`` read.
+
+    The check closes the directory before the file exists. A mount or a link that changes in between puts the
+    file on another file system, and the file's own mount ID shows it. A refused file is closed with nothing
+    allocated, and it has no name to remove.
+    """
+    import tempfile
+    file = tempfile.TemporaryFile(prefix=prefix, dir=root)
+    try:
+        if root in _ROOT_MOUNT_IDS and descriptor_mount_id(file.fileno()) != _ROOT_MOUNT_IDS[root]:
+            raise ValueError(f"scratch root {root} is not on the mount that its check read; a file there is refused")
+    except BaseException:
+        file.close()
+        raise
+    return file
 
 
 def _nfs_over_rdma(fstype, options):

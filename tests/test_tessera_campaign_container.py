@@ -462,6 +462,86 @@ def test_only_the_listed_ambient_names_are_read(tmp_path):
     assert environ.seen <= set(runner.AMBIENT_SETTINGS), sorted(environ.seen - set(runner.AMBIENT_SETTINGS))
 
 
+# --- #6312 item 2: a Stage B spill reaches the rdma scratch tiers that its launch declares
+
+RAM = {"source": "/ram", "target": "/ram"}
+
+
+def _spill_launch(tiers, mounts):
+    """A Stage B spec with its spill root on a local disk, and the environment that its row seals."""
+    runner = _runner()
+    sealed = {runner.STAGE_B_SPILL_ENV[0]: "/nvme/scratch/spill", runner.STAGE_B_SPILL_ENV[1]: "4096",
+              runner.SCRATCH_TIERS_ENV: tiers if isinstance(tiers, str) else json.dumps(tiers)}
+    data = spec()
+    data["container"]["mounts"] = [{"source": "/nvme/scratch", "target": "/nvme/scratch"}, *mounts]
+    data["env"].update(sealed)
+    return runner, data, sealed
+
+
+def test_a_stage_b_launch_gets_the_rdma_tier_bind_and_the_tier_list():
+    ram = "/mnt/shared/ram/spill"  # an NFS over RDMA RAM disk can be below the read-only bind of /mnt/shared
+    tiers = [dict(path="/nvme/other", bytes_per_second=1.5e9),  # a local tier is not a spill home: it needs no bind
+             dict(path=ram, bytes_per_second=11e9, rdma=True, max_bytes=1 << 30)]
+    runner, data, sealed = _spill_launch(tiers, [{"source": "/mnt/shared", "target": "/mnt/shared", "readonly": True},
+                                                 {"source": ram, "target": ram}])
+    # The dispatcher builds the row environment from the spec alone; the launcher then finds the list in its own.
+    assert runner.local_scratch_request_environment(data) == sealed
+    argv = runner.podman_command(data, ["python3"], cwd="/worker/snapshot", admission=ADMISSION, cidfile=CIDFILE,
+                                 image_id="sha256:x", environ=sealed)
+    assert argv[argv.index(f"type=bind,src={ram},dst={ram}") - 1] == "--mount"
+    assert argv[argv.index(f"{runner.SCRATCH_TIERS_ENV}={json.dumps(tiers)}") - 1] == "--env"
+    spill_only = {name: sealed[name] for name in runner.STAGE_B_SPILL_ENV}
+    for launch in (spill_only, spill_only | {runner.SCRATCH_TIERS_ENV: "[]"}):  # not the list that the spec holds
+        with pytest.raises(RuntimeError, match="disagrees with the sealed launch"):
+            runner.local_scratch_environment(data, launch)
+    # Without a declared spill the list is not this rule's: a PACT stage checks its own tiers.
+    del data["env"][runner.STAGE_B_SPILL_ENV[0]], data["env"][runner.STAGE_B_SPILL_ENV[1]]
+    assert runner.local_scratch_request_environment(data) == {}
+
+
+@pytest.mark.parametrize("tier, mounts, match", [
+    ({}, [], "writable identity bind"),
+    ({}, [RAM | {"readonly": True}], "writable identity bind"),
+    ({}, [{"source": "/elsewhere", "target": "/ram"}], "writable identity bind"),
+    ({}, [RAM, {"source": "/x", "target": "/ram/tier/inner"}], "nested container mounts"),
+    ({}, [RAM, {"source": "/ram/tier/inputs", "target": "/inputs", "readonly": True}], "source of a read-only mount"),
+    ({"max_bytes": "64"}, [RAM], "positive byte ceiling"),
+    ({"max_bytes": 0}, [RAM], "positive byte ceiling"),
+    ({"max_bytes": True}, [RAM], "positive byte ceiling"),
+    ({"path": "/ram/../nvme/scratch"}, [RAM], "canonical absolute root"),
+    ({"path": "/mnt/shared"}, [{"source": "/mnt/shared", "target": "/mnt/shared"}], "canonical absolute root"),
+    ({"path": 7}, [RAM], "canonical absolute root"),
+    ({"path": "/mnt/shared/tessera-pins/ram"}, [{"source": "/mnt/shared", "target": "/mnt/shared"}], "overlaps the Tessera pins"),
+    ({"path": "/nvme/scratch/spill/ram"}, [], "other scratch"),
+    ({"path": "/nvme/scratch"}, [], "other scratch"),
+])
+def test_an_rdma_tier_without_its_own_writable_identity_bind_refuses_the_launch(tier, mounts, match):
+    declared = {"path": "/ram/tier", "rdma": True, "max_bytes": 1 << 20, "bytes_per_second": 11e9} | tier
+    runner, data, sealed = _spill_launch([declared], mounts)
+    with pytest.raises(RuntimeError, match=match):
+        runner.local_scratch_environment(data, sealed)
+    with pytest.raises(RuntimeError, match=match):
+        runner.podman_command(data, ["python3"], cwd="/worker/snapshot", admission=ADMISSION, cidfile=CIDFILE,
+                              image_id="sha256:x", environ=sealed)
+
+
+@pytest.mark.parametrize("tiers", ["{", "7", '{"path": "/ram/tier"}', '[{"rdma": true, "max_bytes": 4096}]',
+                                   '[{"rdma": true, "path": "/ram/tier"}]', '["/ram/tier"]'])
+def test_a_tier_list_that_is_not_a_list_of_tier_objects_refuses_the_launch(tiers):
+    runner, data, sealed = _spill_launch(tiers, [RAM])
+    with pytest.raises(RuntimeError, match="must be a JSON list of objects"):
+        runner.local_scratch_environment(data, sealed)
+
+
+def test_an_rdma_tier_behind_a_symlink_refuses_the_launch(tmp_path):
+    (tmp_path / "real").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "real")
+    tier = dict(path=str(tmp_path / "link" / "tier"), rdma=True, max_bytes=4096)
+    runner, data, sealed = _spill_launch([tier], [{"source": str(tmp_path), "target": str(tmp_path)}])
+    with pytest.raises(RuntimeError, match="scratch path contains a symlink"):
+        runner.local_scratch_environment(data, sealed)
+
+
 # --- the bounded capture environment the pass requires before it touches CUDA
 
 def _bounded_spec(**env_overrides):

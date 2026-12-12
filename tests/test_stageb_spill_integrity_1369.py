@@ -398,9 +398,12 @@ def test_stage_b_spill_takes_rdma_tiers_fastest_first_and_falls_back_to_its_decl
     table = tmp_path / "mountinfo"
     table.write_text("1 0 8:1 / / rw - ext4 /dev/root rw\n" + "".join(
         f"9{i} 1 0:9{i} / {path} rw - nfs4 host:/ram rw,proto=rdma\n" for i, path in enumerate((slow, fast))))
-    ids = {(os.stat(path).st_dev, os.stat(path).st_ino): 90 + i for i, path in enumerate((slow, fast))}
+    ids = {os.path.realpath(path): 90 + i for i, path in enumerate((slow, fast))}
     monkeypatch.setattr(cache, "MOUNTINFO", table)
-    monkeypatch.setattr(cache, "descriptor_mount_id", lambda fd: ids.get((os.fstat(fd).st_dev, os.fstat(fd).st_ino), 1))
+    def mount_id(fd):  # of an open directory, or of the unnamed file that the spill made in it
+        place = os.readlink(f"/proc/self/fd/{fd}")
+        return ids.get(place, ids.get(os.path.dirname(place), 1))
+    monkeypatch.setattr(cache, "descriptor_mount_id", mount_id)
     opened, check = [], cache.StageBSpillScratch.require_local_root.__func__
     monkeypatch.setattr(cache.StageBSpillScratch, "require_local_root", classmethod(
         lambda cls, directory, rdma=False: opened.append(Path(directory)) or check(cls, directory, rdma)))

@@ -1702,7 +1702,9 @@ def layer_read_threads() -> int:
             return max(1, int(raw))
         except ValueError:
             pass
-    return max(1, min(8, len(os.sched_getaffinity(0)) // 2))
+    # macOS has no CPU affinity call: there the host core count stands in.
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+    return max(1, min(8, cpus // 2))
 
 
 def _layer_read_pool(threads: int, *, allow_resize: bool = True) -> ThreadPoolExecutor:

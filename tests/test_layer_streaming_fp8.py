@@ -321,3 +321,10 @@ def test_layer_read_threads_follow_the_cpu_affinity_not_the_host_core_count(monk
     assert LS.layer_read_threads() == 3
     monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0})
     assert LS.layer_read_threads() == 1
+    # #6312 item 5: a platform with no affinity call (macOS) takes the host core count, and 1 when that is unknown.
+    monkeypatch.delattr(os, "sched_getaffinity")
+    assert LS.layer_read_threads() == 8
+    monkeypatch.setattr(os, "cpu_count", lambda: 6)
+    assert LS.layer_read_threads() == 3
+    monkeypatch.setattr(os, "cpu_count", lambda: None)
+    assert LS.layer_read_threads() == 1
