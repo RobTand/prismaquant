@@ -534,21 +534,30 @@ class HubFiles:
         self.sizes = {s.rfilename: s.size for s in info.siblings}
         self.cached = {}
 
-    def download_bytes(self, files):
+    def estimate(self, files, *, output=None):
         from huggingface_hub import try_to_load_from_cache
+        from pathlib import Path
 
-        total = 0
+        self.cached, self.links = {}, set()
+        download = disk = 0
         for name, record in files.items():
-            require(self.sizes.get(name) == record["bytes"], f"Hub file size differs for {name}")
+            size = record["bytes"]
+            require(type(size) is int and size > 0 and self.sizes.get(name) == size, f"Hub file size differs for {name}")
             path = try_to_load_from_cache(self.repo, name, revision=self.revision)
             if isinstance(path, str):
-                self.cached[name] = path
+                source = self.cached[name] = Path(path).resolve(strict=True)
+                stat = source.stat()
+                require(S_ISREG(stat.st_mode) and stat.st_size == size, f"file identity differs for {name}")
+                if output and not stat.st_mode & 0o222 and stat.st_dev == output.stat().st_dev:
+                    self.links.add(name)
+                    continue
             else:
-                total += record["bytes"]
-        return total
+                download += size
+            disk += size
+        return download, disk
 
     def __call__(self, name):
-        size = self.download_bytes({name: {"bytes": self.sizes[name]}})
+        size, _ = self.estimate({name: {"bytes": self.sizes[name]}})
         self.report(name, size, size)
         return self.cached.get(name) or self.api.hf_hub_download(self.repo, name, revision=self.revision)
 
@@ -559,14 +568,13 @@ class HubFiles:
 
         def transfer(name):
             record, dest = files[name], output / name
-            if name in self.cached:
-                source = Path(self.cached[name]).resolve(strict=True)
-                if source.stat().st_mode & 0o222 or source.stat().st_dev != output.stat().st_dev:
-                    return freeze_file(source, dest, record["sha256"], record["bytes"])
-                dest.hardlink_to(source)
+            if name in self.links:
+                dest.hardlink_to(self.cached[name])
+            elif name in self.cached:
+                return freeze_file(self.cached[name], dest, record["sha256"], record["bytes"])
             else:
                 path = Path(self.api.hf_hub_download(self.repo, name, revision=self.revision, local_dir=scratch))
-                require(path == Path(scratch) / name and not path.is_symlink(), f"unexpected Hub path for {name}")
+                require(path == Path(scratch).resolve() / name and not path.is_symlink(), f"unexpected Hub path for {name}")
                 path.rename(dest)
                 dest.chmod(0o444)
             require(S_ISREG(dest.lstat().st_mode) and dest.stat().st_size == record["bytes"]

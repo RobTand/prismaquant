@@ -13,7 +13,7 @@ from .pact_campaign_roles import (
     qwen4_mtp_shares_vocab, resolve_platform_tier, tessera_supports_qwen4_mtp_wires, tie_word_embeddings_flags,
     tier_admits,
 )
-from .pact_platform_tiers import device_platform, format_operator, operator_problem
+from .pact_platform_tiers import device_platform, format_operator, operator_problem, platform_contract
 
 GB = 10**9
 INDEX = "manifests/index.json"
@@ -200,11 +200,33 @@ def launch_args(spec, config, ple, backend):
     compat = any("tokenizer-compat" in Path(ref["path"]).parts for ref in spec["assets"].values())
     qwen = config.get("model_type") in ("qwen4_exp", "qwen4_moe")
     mode = spec.get("tokenizer_mode", "hf" if compat or qwen else "auto")
-    require(mode in ("auto", "hf") and (not compat or mode == "hf"), "compatibility assets require --tokenizer-mode hf")
+    require(mode in ("auto", "hf") and (not (compat or qwen) or mode == "hf"),
+            "Qwen4 and compatibility assets require --tokenizer-mode hf")
     cuda_ple = bool(ple["shards"]) and backend == "cuda"
     disk = spec.get("engram_disk_offload", cuda_ple and (qwen or "repo_id" in spec))
     require(type(disk) is bool and (not disk or cuda_ple), "Engram disk offload requires CUDA and PLE shards")
     return (HF_ENGINE_ARGS if mode == "hf" else ()) + (DISK_ENGINE_ARGS if disk else ())
+
+
+def engine_options(plan):
+    """Keep the measured context, cache and backend options. Head selection owns the other flags."""
+    return {key: plan[key] for key in ("max_model_len", "max_num_seqs", "max_num_batched_tokens",
+                                       "gpu_memory_utilization", "kv_cache_memory_bytes", "moe_backend",
+                                       "load_format", "safetensors_load_strategy") if key in plan}
+
+
+def option_args(options):
+    require(options == engine_options(options), "unknown catalog engine option")
+    args = []
+    for key, value in engine_options(options).items():
+        if key in ("moe_backend", "load_format", "safetensors_load_strategy"):
+            require(isinstance(value, str) and flat_filename(value), f"invalid {key}")
+        elif key == "gpu_memory_utilization":
+            require(type(value) in (float, int) and 0 < value <= 1, f"invalid {key}")
+        else:
+            CHECK.integer(value, where=key, minimum=1)
+        args.extend(("--" + key.replace("_", "-"), str(value)))
+    return tuple(args)
 
 
 def serve_command(model, args, revision=None):
@@ -306,6 +328,7 @@ class CheckpointCatalog:
         require(self.text_engine_args in ((), TEXT_ENGINE_ARGS)
                 and self.common_args in ((), HF_ENGINE_ARGS, DISK_ENGINE_ARGS, HF_ENGINE_ARGS + DISK_ENGINE_ARGS),
                 "invalid catalog engine arguments")
+        self.common_args += option_args(self.index.get("engine_options", {}))
         require(self.components.keys() == {"base", "ple", *HEADS}, "invalid component roster")
         base_shards = set(self.components["base"]["shards"])
         mtp_shards = set(self.components["mtp"]["shards"])
@@ -394,6 +417,8 @@ class CheckpointCatalog:
         for name, tier in self.index["tiers"].items():
             require(tier["required_engine_args"] == list(self.engine_args(tier["vision"], tier["mtp"])),
                     f"tier {name} engine arguments differ")
+            require(flat_filename(name) and tier["native_revision"] == self.native_revision(name, tier["vision"], tier["mtp"]),
+                    f"native revision differs for {name}")
             extra = sum(head["resident_bytes"] for head in self._heads(tier["vision"], tier["mtp"]))
             resident = CHECK.integer(tier["resident_bytes"], where=f"{name} resident bytes", minimum=floor) - extra
             edition = tier["edition"]
@@ -420,9 +445,9 @@ class CheckpointCatalog:
     def engine_args(self, vision, mtp):
         return self.common_args + (() if vision else self.text_engine_args) + (MTP_ENGINE_ARGS if mtp else ())
 
-    def native(self, choice):
-        return not choice.mtp and (choice.vision or not self.text_engine_args
-                                   or list(choice.required_engine_args) == self.index.get("flagship_engine_args"))
+    def native_revision(self, name, vision, mtp):
+        declared = name == self.index.get("flagship") and self.index.get("flagship_engine_args") == list(self.engine_args(vision, mtp))
+        return name if not mtp and (vision or not self.text_engine_args or declared) else None
 
     @property
     def frame_formats(self):
@@ -496,6 +521,11 @@ class CheckpointCatalog:
         choice = CheckpointChoice(edition, tuple(formats), tuple(sorted(shards)), resident + extra, loss,
                                   wire, cap, kv_reserve_bytes, vision, mtp, self.engine_args(vision, mtp))
         device = device_platform(target)
+        if device:
+            from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_exact_tessera_runtime_pin
+
+            require_exact_tessera_runtime_pin(load_tessera_serving_runtime_pin(),
+                                             installed_contract_sha256=bytes_sha256hex(platform_contract()[0]))
         if device and (problem := self._device_problem(device, choice)):
             for name, tier in self.index["tiers"].items():
                 if (tier["native_revision"] == name and tier["resident_bytes"] <= cap
@@ -567,10 +597,9 @@ class CheckpointCatalog:
             self.write_checkpoint(choice, recipe, stage)
             files = self.selected_files(choice)
             hub = isinstance(fetch, HubFiles)
-            download = fetch.download_bytes(files) if hub else 0
+            download, disk = fetch.estimate(files, output=stage) if hub else (0, sum(r["bytes"] for r in files.values()))
             if report:
-                disk = sum(r["bytes"] for r in files.values()) + sum(p.stat().st_size for p in stage.iterdir())
-                report("checkpoint", download, disk)
+                report("checkpoint", download, disk + sum(p.stat().st_size for p in stage.iterdir()))
             if hub:
                 fetch.stage(files, stage)
             else:
@@ -593,13 +622,11 @@ class CheckpointCatalog:
             return {}
         files, header = {}, ""
         if repo:
-            from .shipcard import WEIGHT_CONTENT_MANIFEST_SCHEMA
-
             require(re.fullmatch(r"rdtand/[A-Za-z0-9][A-Za-z0-9._-]*", repo), "expected repo_id rdtand/<repository>")
             template = Path(__file__).resolve().parents[1] / "licenses" / "PRISMAQUANT-WEIGHTS-LICENSE-1.0.md"
             license_text = template.read_text(encoding="utf-8").replace("<repository>", repo.split("/")[1])
             files[LICENSE_FILE] = license_text.encode()
-            files[WEIGHT_CONTENT] = codec.encoded(dict(schema=WEIGHT_CONTENT_MANIFEST_SCHEMA, algorithm="sha256",
+            files[WEIGHT_CONTENT] = codec.encoded(dict(schema=self.index["weight_content_schema"], algorithm="sha256",
                                                        files={s: self.shards[s] for s in choice.shards}))
             summary = license_text[license_text.index("> **TL;DR.**"):].split("\n\n", 1)[0]
             terms = license_text.split("Each release states these values in its model card:\n\n", 1)[1].split("\n\n", 1)[0]
@@ -615,8 +642,8 @@ class CheckpointCatalog:
                 "Include `tessera` in any `VLLM_PLUGINS` list. Use one GPU without expert parallelism.\n\n")
         if repo:
             text += f"Use the campaign image `{self.index['serving_image']}`.\n\n"
-        text += ("\x60\x60\x60sh\n" + serve_command(repo or "./main", choice.required_engine_args, name if repo else None)
-                 + "\n\x60\x60\x60\n\n"
+        text += ("```sh\n" + serve_command(repo or "./main", choice.required_engine_args, name if repo else None)
+                 + "\n```\n\n"
                  f"GPU weights use {choice.resident_bytes} B. This excludes KV cache and workspace. "
                  f"Activation operators: {', '.join(info['activation_operators'])}.\n\n")
         if info["ple_storage_bytes"]:
@@ -627,8 +654,8 @@ class CheckpointCatalog:
                  "materialize from `catalog` with `--acknowledge-engine-args`. "
                  "Pass the manifest's `required_engine_args` to vLLM.\n")
         if self.text_engine_args:
-            text += ("\nText-only launch after materialization to `./checkpoint`\n\n\x60\x60\x60sh\n"
-                     + serve_command("./checkpoint", self.engine_args(False, False)) + "\n\x60\x60\x60\n")
+            text += ("\nText-only launch after materialization to `./checkpoint`\n\n```sh\n"
+                     + serve_command("./checkpoint", self.engine_args(False, False)) + "\n```\n")
         if "mtp" in self.optional_residency:
             text += f"\nFor MTP, also pass `{join(MTP_ENGINE_ARGS)}`.\n"
         elif refusal := self.components["mtp"]["refusal"]:
@@ -671,16 +698,20 @@ def _verify_catalog_revisions(output, revisions, spec, reuse):
     assets = catalog.table["assets"]
     if spec is not None:
         from pathlib import Path
-        from .pact_campaign_io import campaign_json
+        from .pact_campaign_io import campaign_json, priced_serving_image, read_pin
         from .pact_campaign_report import authenticate_catalog_recipe
 
         authenticate_catalog_recipe(spec, catalog, recipe)
         source = campaign_json(Path(spec).read_bytes())
         require({k: v["sha256"] for k, v in source["assets"].items()} == {k: v["sha256"] for k, v in assets.items()},
                 "loader assets differ from the spec")
+        priced = read_pin(Path(spec).resolve().parent, source["variants"]["blackwell"]["prices"])
+        plan = read_pin(Path(priced["input_directory"]), priced["inputs"]["plan_inputs"])
         require(all(catalog.index.get(k) == source.get(k) for k in ("repo_id", "flagship", "flagship_engine_args"))
+                and ("repo_id" not in source or catalog.index["serving_image"] == priced_serving_image(priced))
+                and catalog.index.get("engine_options", {}) == engine_options(plan["engine_options"])
                 and catalog.common_args == launch_args(source, recipe["config"], catalog.components["ple"],
-                                                       recipe["manifest"]["pricing_backend"]),
+                                                       recipe["manifest"]["pricing_backend"]) + option_args(catalog.index.get("engine_options", {})),
                 "catalog launch settings differ from the spec")
         for name, ref in source.get("shipcards", {}).items():
             require(revisions[name][SHIPCARD]["sha256"] == ref["sha256"], f"shipcard differs from the spec at {name}")
@@ -728,7 +759,6 @@ def _verify_catalog_revisions(output, revisions, spec, reuse):
     loader_digests = {}
     for name, tier in (published | {"main": tiers[flagship]}).items():
         choice = catalog.select(tier["resident_bytes"], tier["edition"], vision=tier["vision"], mtp=tier["mtp"], release=tier.get("release"))
-        require(catalog.native(choice), f"revision {name} requires undeclared engine arguments")
         actual = revisions[name]
         expected = catalog.selected_files(choice)
         if name == "main":
@@ -739,15 +769,23 @@ def _verify_catalog_revisions(output, revisions, spec, reuse):
         elif name == "main":
             expected[REVISION_README] = actual[REVISION_README]
         if "repo_id" in catalog.index:
-            from .shipcard import SCHEMA as CARD_SCHEMA, compute_model_sha, load_shipcard, required_slots
+            from .pact_checkpoint_files import loader_json
+            from .shipcard_evidence import route_census_evidence_name
 
             require(SHIPCARD in actual, f"missing shipcard in revision {name}")
-            card = load_shipcard(output / name / SHIPCARD)
-            require(card.get("schema") == CARD_SCHEMA and card.get("model_sha") == compute_model_sha(output / name)
-                    and card.get("artifact_bytes") == sum(catalog.shards[s]["bytes"] for s in choice.shards)
-                    and set(required_slots(card, model_dir=output / name)) <= card["slots"].keys(),
-                    f"shipcard differs in revision {name}")
+            card = loader_json((output / name / SHIPCARD).read_bytes())
+            CHECK.sha256(card.get("model_sha"), where=f"{name} model_sha")
             expected[SHIPCARD] = actual[SHIPCARD]
+            if census := card["slots"].get("route.census"):
+                digest = CHECK.sha256(census.get("census_evidence_sha256"), where="route census")
+                evidence = route_census_evidence_name(digest)
+                require(evidence in actual and actual[evidence]["sha256"] == digest,
+                        f"route census evidence differs in revision {name}")
+                expected[evidence] = actual[evidence]
+            model = {k: v for k, v in actual.items() if k != SHIPCARD and (not census or k != evidence)}
+            require(card["build"]["revision"] == name and card["build"]["files_sha256"] == codec.sha256(model)
+                    and card["artifact_bytes"] == sum(catalog.shards[s]["bytes"] for s in choice.shards),
+                    f"shipcard differs in revision {name}")
         require(expected == {key: value for key, value in actual.items() if key not in LOADER_FILES},
                 f"shard or asset roster differs in revision {name}")
         identity = (choice.edition, choice.shards, choice.vision, choice.mtp)
@@ -861,8 +899,10 @@ A named shared release can spend its configured B2 allowance to reduce repositor
                 except ValueError as exc:
                     raise ValueError(f"--platform: {exc}") from exc
         def report(phase, download, disk):
-            print(codec.text(dict(phase=phase, download_bytes=download, additional_disk_bytes=disk)),
-                  file=sys.stderr, flush=True)
+            sizes = dict(download_bytes=download, additional_disk_bytes=disk)
+            if phase == "checkpoint":
+                result.update(sizes)
+            print(codec.text(dict(phase=phase, **sizes)), file=sys.stderr, flush=True)
 
         if hub:
             from .pact_checkpoint_files import HubFiles
@@ -879,9 +919,6 @@ A named shared release can spend its configured B2 allowance to reduce repositor
                                     mtp=flags.get("mtp", False), release=flags.get("release"), kv_reserve_bytes=gb_bytes(flags.get("kv-reserve", "0")))
             result = catalog.describe(choice)
             result["shards"] = {name: catalog.shards[name] for name in choice.shards}
-            files = catalog.selected_files(choice)
-            result["download_bytes"] = fetch.download_bytes(files) if hub else 0
-            result["additional_disk_bytes"] = sum(r["bytes"] for r in files.values())
             if result["ple_host_bytes"]:
                 result["ple_guidance"] = ("CPU offload uses host RAM. On UMA, CPU and GPU share RAM. "
                                           """CUDA disk offload: --engram-config '{"disk_offload":true}'""")
@@ -889,8 +926,11 @@ A named shared release can spend its configured B2 allowance to reduce repositor
                 dest = Path(flags["output"])
                 catalog.materialize(choice, fetch, dest, report=report,
                                     acknowledge_engine_args=flags.get("acknowledge-engine-args", False))
-                result["additional_disk_bytes"] += sum((dest / f).stat().st_size for f in LOADER_FILES)
                 result["serve_command"] = serve_command(str(dest), choice.required_engine_args)
+            else:
+                files = catalog.selected_files(choice)
+                download, disk = fetch.estimate(files) if hub else (0, sum(r["bytes"] for r in files.values()))
+                result.update(download_bytes=download, additional_disk_bytes=disk)
         if hub:
             result["catalog_commit"] = fetch.revision
         print(codec.text(result))

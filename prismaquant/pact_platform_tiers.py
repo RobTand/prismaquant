@@ -101,23 +101,28 @@ def device_platform(target: str) -> str | None:
 
 
 @lru_cache(maxsize=1)
-def _platform_table():
-    from .lane_eligibility import load_eligibility_table
+def platform_contract():
+    """Use the same bytes for the offline operator matrix and the selector's runtime pin."""
+    import json
     from .tessera_contract_resource import contract_resource_path
-    from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_exact_tessera_runtime_pin
 
-    table = load_eligibility_table(contract_path=contract_resource_path())
-    require_exact_tessera_runtime_pin(load_tessera_serving_runtime_pin(), installed_contract_sha256=table.contract_sha256)
-    return table
+    raw = contract_resource_path().read_bytes()
+    platforms = json.loads(raw)["lane_eligibility"]["platforms"]
+    supported = {}
+    for device, row in sorted(platforms.items()):
+        for family, operators in row["activation_contracts"].items():
+            if row["executes"].get(family):
+                for operator in operators:
+                    supported.setdefault((family, operator), []).append(device)
+    return raw, supported
 
 
 def operator_problem(device, fmt):
     family, operator = format_operator(fmt)
-    table = _platform_table()
-    if table.platform_backs(family, device, activation_contract=operator):
+    supported = platform_contract()[1].get((family, operator), ())
+    if device in supported:
         return None
-    supported = sorted(p for p in table.platform_entries if table.platform_backs(family, p, activation_contract=operator))
-    return f"{device} lacks verified support for {family} {operator} (requires {', '.join(supported) or 'an unpublished device'})"
+    return f"{device} lacks verified support for {family} {operator} (requires {', '.join(supported) or 'a qualified device'})"
 
 
 def tier_admits_format(tier: str, format_name: str) -> bool:

@@ -4,32 +4,127 @@ import json
 import shlex
 
 import pytest
+import torch
+from safetensors.torch import save
+from tessera.fused_frame import pack_fused
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+
+from prismaquant import shipcard
 
 from prismaquant.activation_operators import FP8_T2, NVFP4_T2
-from prismaquant.pact_checkpoint_catalog import INDEX, MANIFEST, SENSITIVITY, SERVING, main, verify_revision_trees
+from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
+from prismaquant.model_profiles import profile_from_config
+from prismaquant.pact_campaign_io import write
+from prismaquant.pact_campaign_package import _publish_revisions
+from prismaquant.pact_checkpoint_catalog import (
+    EDITIONS, INDEX, INDEX_SCHEMA, MANIFEST, SCHEMA, SENSITIVITY, SENSITIVITY_SCHEMA, SERVING,
+    CheckpointCatalog, launch_args, main, option_args, verify_revision_trees,
+)
+from prismaquant.pact_checkpoint_files import frame_module_identity
 from prismaquant.pact_platform_tiers import tier_admits_format
 from prismaquant.shipcard import compute_model_sha, read_weight_content_manifest
-from tests.test_pact_checkpoint_catalog import FORMATS, _json, _make_campaign, _open, _package
 from tools import publish_artifact
 
+FORMATS = ("TESSERA_E2M1_K2_R896", "TESSERA_E4M3_K1_R1024", "TESSERA_BF16_K1_R1024")
 REPO = "rdtand/qwen-launch"
 DISK = ["--engram-config", '{"disk_offload":true}']
 HF = ["--tokenizer-mode", "hf"]
 
 
+def _open(package):
+    root = package / "catalog"
+    return CheckpointCatalog((root / INDEX).read_bytes(), (root / SENSITIVITY).read_bytes())
+
+
 @pytest.fixture
-def package(tmp_path, monkeypatch):
-    spec = _make_campaign(tmp_path, monkeypatch, tied=True)
-    for name in ("tokenizer.json", "tokenizer_config.json"):
-        path = tmp_path / "tokenizer-compat" / name
-        path.parent.mkdir(exist_ok=True)
-        (tmp_path / name).rename(path)
-        spec["assets"][name]["path"] = f"tokenizer-compat/{name}"
-    return _package(tmp_path, spec | {"repo_id": REPO})
+def package(tmp_path):
+    """One dense frame, tied embeddings and two optional heads. No solver or network."""
+    output = tmp_path / "package"
+    root = output / "catalog"
+    config = dict(model_type="llava", architectures=["Qwen4MoeForConditionalGeneration"],
+                  vision_config=dict(model_type="clip_vision_model"),
+                  text_config=dict(tie_word_embeddings=True, mtp_num_hidden_layers=1))
+    module = "model.language_model.layers.0.self_attn.o_proj"
+    runtime = profile_from_config(config).to_vllm_internal_name(module)
+    ple = "model.language_model.layers.0.ple.ngram_embedding.shard_0.weight"
+    shards, rows, components, identities, residency = {}, {}, {}, {}, {}
+
+    def put(name, data):
+        ref = write(root, name, data)
+        (root / name).chmod(0o444)
+        return dict(bytes=len(data), sha256=ref["sha256"])
+
+    for key, name in (("base", "model.language_model.embed_tokens.weight"), ("ple", ple),
+                      ("vision", "model.visual.proj.weight"), ("mtp", "mtp.proj.weight")):
+        filename = ("ngram" if key == "ple" else key) + "-00001.safetensors"
+        tensor = torch.zeros((16, 2) if key == "base" else (2,), dtype=torch.bfloat16)
+        shards[filename] = put(filename, save({name: tensor}))
+        size = tensor.nbytes
+        identities[name] = ["BF16", list(tensor.shape), bytes_sha256hex(bytes(size))]
+        rows[filename] = dict(tensors=[name], modules={}, groups={}, payload_bytes=size, passthrough_bytes=size)
+        component = components[key] = dict(shards=[filename], params=tensor.numel(), resident_bytes=0 if key == "ple" else size)
+        if key in ("vision", "mtp"):
+            component["resident_receipt_sha256"] = codec.sha256(key)
+            residency[key] = dict(bytes=size, sha256=codec.sha256(key))
+    components["mtp"]["refusal"] = None
+    components["base"]["params"] += 256**2
+    fixed = dict(tensors=identities, bytes={k: r["payload_bytes"] for r in rows.values() for k in r["tensors"]},
+                 ple_weight_map={ple: "ngram-00001.safetensors"})
+    wire = pack_fused([("o_proj", 256, b"wire")])
+    size = len(wire)
+    filename, tensor = "body.safetensors", module + ".wire_bytes"
+    shards[filename] = put(filename, save({tensor: torch.tensor(list(wire), dtype=torch.uint8)}))
+    roles = [dict(tensor=module + ".weight", role="o_proj", rows=256, cols=256, q256=1024,
+                  cached_blob_sha256=bytes_sha256hex(b"wire"))]
+    frame = dict(family="TESSERA_BF16", structure="dense", q256=1024, roles=roles, wire_bytes=size,
+                 container_bytes=size, resident_bytes_resident_mode=size)
+    scheme = dict(family="TESSERA_BF16", structure="dense", grid="BF16", body="WINDOW", plane="CHANNEL",
+                  q256=1024, rows=256, columns=256, roles=[["o_proj", 256]], wire_bytes=size)
+    group = dict(format="TESSERA", targets=[module], scheme=scheme)
+    rows[filename] = dict(tensors=[tensor], payload_bytes=size, passthrough_bytes=0, runtime_module=runtime,
+                          modules={module: frame}, groups={module: group})
+    frames = {filename: dict(frame_module_identity(module, runtime), roles_sha256=codec.sha256(roles), operative_scales=None)}
+    backings = [[[], 64], [[filename], size]]
+    tokenizer = Tokenizer(WordLevel({"[UNK]": 0, "Hello": 1}, unk_token="[UNK]"))
+    assets = {name: put(name, data) for name, data in {
+        "tokenizer.json": tokenizer.to_str().encode(),
+        "tokenizer_config.json": b'{"tokenizer_class":"TokenizersBackend"}',
+        "chat_template.jinja": b"{{ messages[0].content }}",
+        "preprocessor_config.json": b'{"image_processor_type":"CLIPImageProcessorPil"}',
+        "processor_config.json": b'{"processor_class":"LlavaProcessor"}',
+    }.items()}
+    table = dict(schema=SENSITIVITY_SCHEMA, shards=shards, components=components, assets=assets,
+                 blocks={module: [[0, sorted(shards).index(filename), size, size, 0]]}, formats=[FORMATS[2]],
+                 mixed_formats={}, fixed_formats={}, choice_width=1, loss_scale=1, quantizable_params=256**2,
+                 total_unique_params=256**2 + 38, frontiers={e: [[64 + size, 0, "AA=="]] for e in EDITIONS})
+    spec = dict(repo_id=REPO, assets={"tokenizer.json": dict(path="tokenizer-compat/tokenizer.json")})
+    common = launch_args(spec, config, components["ple"], "cuda")
+    recipe = dict(schema=f"{SCHEMA}.serving.v1", config=config, config_sha256=codec.sha256(config),
+                  common_engine_args=common, optional_residency=residency, shards=rows, fixed_source=fixed,
+                  block_owners={module: [module, runtime]}, fixed_blocks={}, resident_backings=backings,
+                  quantization=dict(format="mixed-precision"), manifest=dict(git={}, source={}, serving_gate={},
+                  requires_lanes=[], pricing_backend="cuda", routed_moe=dict(modules=[]), fp4_attested={}, per_rank=False))
+    put(SERVING, codec.encoded(recipe))
+    put(SENSITIVITY, codec.encoded(table))
+    index = dict(schema=INDEX_SCHEMA, flagship="blackwell-min-vl", catalog_revision="catalog", repo_id=REPO,
+                 text_only_engine_args=["--language-model-only"], common_engine_args=common, tiers={},
+                 optional_residency_sha256=codec.sha256(residency), serving_sha256=codec.sha256(recipe),
+                 sensitivity_sha256=codec.sha256(table), priced_frames_sha256=codec.sha256(frames),
+                 fixed_source_sha256=codec.sha256(fixed), resident_backings_sha256=codec.sha256(backings),
+                 serving_image="test@sha256:" + "a"*64, weight_content_schema=shipcard.WEIGHT_CONTENT_MANIFEST_SCHEMA)
+    catalog = CheckpointCatalog(codec.encoded(index), codec.encoded(table))
+    for name, vision in (("blackwell-min", False), ("blackwell-min-vl", True)):
+        choice = catalog.select(30 * 10**9, "blackwell", vision=vision)
+        index["tiers"][name] = dict(catalog.describe(choice), native_revision=catalog.native_revision(name, vision, False))
+    put(INDEX, codec.encoded(index))
+    _publish_revisions(output, root, _open(output), recipe, {"main": choice, "blackwell-min-vl": choice},
+                       (), tmp_path, {}, shipcard)
+    return output
 
 
 def test_each_model_revision_passes_publisher_structure_before_evidence(package):
-    plan = verify_revision_trees(package, spec=package.parent / "hf.json")
+    plan = verify_revision_trees(package)
     assert "shipcard.json" not in plan["catalog"]
     for name in plan.keys() - {"catalog"}:
         root = package / name
@@ -46,7 +141,7 @@ def test_each_model_revision_passes_publisher_structure_before_evidence(package)
         assert shlex.split(launch) == [
             "TESSERA_SERVE_MODE=resident", "vllm", "serve", REPO, "--revision", name,
             "--dtype", "bfloat16", "--tensor-parallel-size", "1", "--enforce-eager", *HF, *DISK]
-        assert _json(root / MANIFEST)["required_engine_args"] == HF + DISK
+        assert json.loads((root / MANIFEST).read_bytes())["required_engine_args"] == HF + DISK
         assert "UMA" in readme and "4 B" in readme
 
 
@@ -61,7 +156,7 @@ def test_flagship_and_local_choices_keep_distinct_flags_and_ple_costs(package):
     assert info["resident_bytes"] == choice.resident_bytes
     dest = package.parent / "local"
     catalog.materialize(choice, (package / "catalog").joinpath, dest, acknowledge_engine_args=True)
-    assert _json(dest / MANIFEST)["required_engine_args"] == HF + DISK + [
+    assert json.loads((dest / MANIFEST).read_bytes())["required_engine_args"] == HF + DISK + [
         "--language-model-only", "--speculative-config", '{"method":"mtp","num_speculative_tokens":1}']
 
 
@@ -136,9 +231,11 @@ def test_hub_pins_one_commit_and_announces_only_selected_bytes(package, monkeypa
     assert all((dest / name).read_bytes() == (root / name).read_bytes() for name in selected)
     assert not (dest / ".cache").exists()
     assert output["download_bytes"] == sum((root / name).stat().st_size for name in selected - {cached})
+    new_bytes = sum(p.stat().st_size for p in dest.iterdir() if p.name != cached)
+    assert output["additional_disk_bytes"] == new_bytes
     assert json.loads(log.getvalue().splitlines()[-1]) == dict(
         phase="checkpoint", download_bytes=output["download_bytes"],
-        additional_disk_bytes=sum(p.stat().st_size for p in dest.iterdir()))
+        additional_disk_bytes=new_bytes)
     corrupt = dest.parent / cached
     corrupt.write_bytes(b"x" * (root / cached).stat().st_size)
     monkeypatch.setattr(hub, "try_to_load_from_cache",
@@ -148,12 +245,28 @@ def test_hub_pins_one_commit_and_announces_only_selected_bytes(package, monkeypa
     assert "file identity differs" in log.getvalue() and not (dest.parent / "bad").exists()
 
 
-def test_text_only_flagship_requires_exact_declared_arguments(tmp_path, monkeypatch, capsys):
-    spec = _make_campaign(tmp_path, monkeypatch, tied=True)
-    spec.update(flagship="blackwell-min", flagship_engine_args=["--language-model-only"])
-    root = _package(tmp_path, spec)
-    assert _json(root / "main" / MANIFEST)["required_engine_args"] == ["--language-model-only"]
-    assert not (root / "main/vision-00001.safetensors").exists()
-    with pytest.raises(SystemExit, match="2"):
-        _package(tmp_path, spec | {"flagship_engine_args": ["--trust-remote-code"]}, "unsafe")
-    assert "flagship engine arguments differ" in capsys.readouterr().err
+def test_text_only_flagship_requires_exact_declared_arguments(package):
+    catalog = _open(package)
+    name = "blackwell-min"
+    index = catalog.index
+    index.update(flagship=name, flagship_engine_args=HF + DISK + ["--language-model-only"])
+    index["tiers"][name]["native_revision"] = name
+    text = CheckpointCatalog(codec.encoded(index), codec.encoded(catalog.table))
+    choice = text.select(30 * 10**9, "blackwell")
+    assert "vision-00001.safetensors" not in choice.shards
+    assert list(choice.required_engine_args) == index["flagship_engine_args"]
+    index["flagship_engine_args"] = ["--trust-remote-code"]
+    with pytest.raises(ValueError, match="native revision differs"):
+        CheckpointCatalog(codec.encoded(index), codec.encoded(catalog.table))
+
+
+def test_launch_requirements_follow_the_assets_and_measured_options():
+    spec = dict(assets={"tokenizer.json": dict(path="tokenizer-compat/tokenizer.json")})
+    ple = dict(shards=["ngram.safetensors"])
+    with pytest.raises(ValueError, match="tokenizer-mode hf"):
+        launch_args(spec | dict(tokenizer_mode="auto"), {}, ple, "cuda")
+    with pytest.raises(ValueError, match="requires CUDA"):
+        launch_args(spec | dict(engram_disk_offload=True), {}, ple, "hip")
+    assert list(launch_args(dict(assets={}), dict(model_type="qwen4_moe"), ple, "cuda")) == HF + DISK
+    assert option_args(dict(max_model_len=8192, moe_backend="triton")) == (
+        "--max-model-len", "8192", "--moe-backend", "triton")
