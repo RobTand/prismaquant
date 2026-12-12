@@ -1,4 +1,4 @@
-"""Version 1 of the standalone PACT search protocol."""
+"""PACT search with expanded (v1) or interned (v2) requests and v1 results."""
 from __future__ import annotations
 
 import os
@@ -12,6 +12,8 @@ from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT, FILE_BLOCK_BYTES, chunks_sha256hex, is_sha256hex
 
 REQUEST = "prismaquant.pact_solve.request.v1"
+INTERNED = "prismaquant.pact_solve.request.v2"
+MAX_REQUEST_BYTES = 256 * 1024 * 1024
 RESULT = "prismaquant.pact_solve.result.v1"
 _response = Contract(ValueError, "invalid pact-solve-rs response: ")
 _COUNTERS = {"transitions", "coverage_transitions", "tuple_extensions", "peak_states", "pruned_by_bound", "dominance_checks"}
@@ -54,6 +56,30 @@ def _wire(problem, goal, limits, baseline):
     return request, position
 
 
+def _compact(request):
+    # The validated plan fixes member order across every option in a block.
+    blocks = request["blocks"]
+    members = [[k for k, _ in menu[0]["assignment"]] for menu in blocks]
+    formats = sorted({f for menu in blocks for o in menu for _, f in o["assignment"]})
+    index = {f: i for i, f in enumerate(formats)}
+    return request | dict(schema=INTERNED, assignment_table=dict(members=members, formats=formats),
+                          blocks=[[o | {"assignment": [index[f] for _, f in o["assignment"]]}
+                                   for o in menu] for menu in blocks])
+
+
+def _frame(request):
+    payload = DIRECT_ASCII_STRICT.encoded(request)
+    if len(payload) > MAX_REQUEST_BYTES:
+        raise ValueError(f"pact-solve-rs {request['schema']} needs {len(payload)} bytes, limit {MAX_REQUEST_BYTES}. "
+                         "Reduce the block menus or use the Python backend.")
+    return payload
+
+
+def _solver_json(data):
+    return strict_json_loads(data, duplicate=lambda k: ValueError(f"duplicate solver field {k}"),
+                             constant=lambda n: ValueError(f"invalid solver number {n}"))
+
+
 def _pact_solve_exchange(request):
     from .rust_engines import locate_engine
 
@@ -66,20 +92,31 @@ def _pact_solve_exchange(request):
         executable, pin = locate_engine("pact-solve-rs")
     if not is_sha256hex(pin or ""):
         raise ValueError("Rust PACT requires a trusted binary SHA-256 in PACT_SOLVE_RS_SHA256")
+    compact = request["schema"] == REQUEST and any(
+        len(menu) > 1 or len(menu[0]["assignment"]) > 1 for menu in request["blocks"])
+    payload = _frame(_compact(request) if compact else request)
     from .io_buffers import sealed_executable
     with Path(executable).open("rb") as source, sealed_executable("pact-solve-rs", source) as program:
         fd = program.fileno()
         digest = chunks_sha256hex(iter(lambda: program.read(FILE_BLOCK_BYTES), b""))
         if digest != pin:
             raise ValueError("pact-solve-rs binary SHA-256 mismatch")
-        child = subprocess.run([f"/proc/self/fd/{fd}"], pass_fds=(fd,), input=DIRECT_ASCII_STRICT.encoded(request),
-                               capture_output=True)
+
+        def run(data):
+            return subprocess.run([f"/proc/self/fd/{fd}"], pass_fds=(fd,), input=data, capture_output=True)
+
+        child = run(payload)
+        # A v1 reader rejects the first key before reading any options. Use the same sealed binary.
+        if compact and child.returncode == 2 and not child.stdout and b"unknown field `assignment_table`" in child.stderr:
+            match _solver_json(child.stderr):
+                case {"schema": "prismaquant.pact_solve.error.v1", "code": "invalid_request", "message": str(message)}:
+                    if message.startswith("unknown field `assignment_table`,"):
+                        child = run(_frame(request))
     if child.returncode:
         raise ValueError(f"pact-solve-rs exited {child.returncode}: {child.stderr.decode(errors='replace')[:2000]}")
     if os.environ.get("PACT_SOLVE_RS_PROFILE"):
         sys.stderr.write(child.stderr.decode(errors="replace"))
-    return strict_json_loads(child.stdout, duplicate=lambda k: ValueError(f"duplicate solver field {k}"),
-                             constant=lambda n: ValueError(f"invalid solver number {n}")), digest
+    return _solver_json(child.stdout), digest
 
 
 def solve(problem, goal, limits, baseline, reprice):
