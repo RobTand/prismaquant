@@ -254,3 +254,105 @@ def test_cli_waits_for_empty_host_then_recovers_lost_ack_in_one_call(native, tmp
                  "--records", str(backend.records)], backend=backend) == 0
     assert ticks == [0, 1] and drains == {"sparky": "foreign"}
     assert len(calls) == 1 and "--requires=host:sparklina" in calls[0]
+
+
+@pytest.fixture
+def spark(native, monkeypatch):
+    from types import SimpleNamespace
+
+    backend, _ = native
+    state = SimpleNamespace(now=10, drains={}, jobs={}, exit=None)
+    backend.clock = lambda: state.now
+
+    def fxe(host, *args):
+        if args == ("resource", "drain", "-no", "{reason}"):
+            return state.drains.get(host, "")
+        if args == ("resource", "undrain", "0"):
+            del state.drains[host]
+        elif args[:3] == ("resource", "drain", "0"):
+            assert host not in state.drains
+            state.drains[host] = args[-1]
+        else:
+            assert args[0] == "jobs"
+            return "\n".join(job for job, phase in state.jobs.items()
+                             if "--filter=running" not in args or phase in ("RUN", "CLEANUP"))
+        return ""
+
+    def collect(saved, *, wait=False):
+        status = "running" if state.exit is None else "succeeded" if state.exit == 0 else "failed"
+        return flux.ExecutionResult(status, saved.job_id, saved.record_dir, state.exit)
+
+    monkeypatch.setattr(adapter, "_fv1e", fxe)
+    monkeypatch.setattr(flux, "collect_job", collect)
+    monkeypatch.setattr(flux, "cancel_job", collect)
+    return state
+
+
+EXCLUSIVE = replace(TASK, resource_req=ResourceReq(exclusive="sparky", ttl_s=5, memory_gib=80, gpus=4))
+
+
+def test_retry_drain_survives_previous_failure_across_restart(native, spark):
+    backend, calls = native
+    first = backend.submit(EXCLUSIVE, after=())
+    spark.exit = 75
+    backend.reclaim_expired_leases()
+    assert not spark.drains
+    spark.now += 1
+    spark.jobs["other"] = "RUN"
+    retry = replace(EXCLUSIVE, attempt=2)
+    with pytest.raises(BlockingIOError):
+        backend.submit(retry, after=())
+    reason = spark.drains["sparky"]
+    assert len(calls) == 1
+    restarted = adapter.FluxBackend(backend.checkout, backend.records, clock=backend.clock)
+    spark.now += 1
+    restarted.reclaim_expired_leases()
+    assert spark.drains == {"sparky": reason}
+    spark.jobs.clear()
+    second = restarted.submit(retry, after=())
+    assert second.previous == (first.submission_id,) and len(calls) == 2
+    spark.exit = 0
+    restarted.reclaim_expired_leases()
+    assert not spark.drains
+
+
+def test_pending_jobs_do_not_block_a_drained_rank_after_cleanup(native, spark):
+    backend, calls = native
+    spark.jobs.update(queued="SCHED", finishing="CLEANUP")
+    with pytest.raises(BlockingIOError):
+        backend.submit(EXCLUSIVE, after=())
+    assert not calls
+    del spark.jobs["finishing"]
+    backend.submit(EXCLUSIVE, after=())
+    assert "--requires=host:sparky" in calls[0] and "sparky" in spark.drains
+
+
+def test_shared_lease_cleanup_does_not_admit_another_checkout(native, spark, monkeypatch):
+    backend, _ = native
+    backend.submit(EXCLUSIVE, after=())
+    monkeypatch.setattr(flux, "_source_identity", lambda root: {"checkout": str(root), "commit": "e" * 40})
+    other = adapter.FluxBackend(backend.checkout.with_name("other"), backend.records, clock=backend.clock)
+    with pytest.raises(ValueError, match="saved source"):
+        other.reconcile(TASK.node_key)
+    spark.now += 10
+    other.reclaim_expired_leases()
+    assert "sparky" in spark.drains
+    spark.exit = 0
+    other.reclaim_expired_leases()
+    assert not spark.drains
+
+
+def test_exit_255_is_unknown_only_for_a_saved_ssh_launch(native, spark):
+    backend, _ = native
+    local = backend.submit(EXCLUSIVE, after=()).submission_id
+    remote = backend.submit(JobSpec("b" * 64, TASK.argv, ResourceReq(placement="host:void")), after=()).submission_id
+    spark.exit = 255
+    restarted = adapter.FluxBackend(backend.checkout, backend.records, clock=backend.clock, proxy_hosts=())
+    jobs = restarted.poll([local, remote])
+    assert jobs[remote].state == JobState.UNKNOWN
+    with pytest.raises(RuntimeError, match="unconfirmed"):
+        restarted.cancel(remote)
+    assert jobs[local].failure == FailureClass.CONTRACT_FAILURE
+    restarted.cancel(local)
+    restarted.reclaim_expired_leases()
+    assert not spark.drains
