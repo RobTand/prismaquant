@@ -241,6 +241,18 @@ def test_cuda_graph_output_clone_can_return_static_replay_tensor(monkeypatch):
     assert static_output.tolist() == [2.0, 2.0]
 
 
+@pytest.mark.parametrize("integrated,budget", [(False, 22), (True, 6)])
+def test_only_unified_memory_charges_host_deficit_to_cuda(monkeypatch, integrated, budget):
+    for side in ("GPU", "HOST"):
+        for unit in ("FRACTION", "GB"):
+            monkeypatch.delenv(f"PRISMAQUANT_{side}_MEM_RESERVE_{unit}", raising=False)
+    monkeypatch.delenv("PRISMAQUANT_UMA_MEMORY_INFO", raising=False)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: SimpleNamespace(is_integrated=integrated))
+    monkeypatch.setattr(mm, "cuda_memory_info", lambda _: (16 << 30, 24 << 30))
+    monkeypatch.setattr(mm, "_host_memory_info", lambda: (2 << 30, 64 << 30))
+    assert mm._dynamic_gpu_memory_budget_bytes(torch.device("cuda")) == budget << 30
+
+
 def test_cuda_memory_info_uses_host_available_for_integrated_uma(monkeypatch):
     monkeypatch.delenv("PRISMAQUANT_UMA_MEMORY_INFO", raising=False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
