@@ -2,7 +2,6 @@
 
 from collections import Counter, defaultdict
 from contextlib import ExitStack
-from fractions import Fraction
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -15,15 +14,15 @@ from .pact_campaign_report import (
     _measured_embedding_resident_bytes, _optional_residency, _packaged_curves, _release_rows, _resident_backings,
 )
 from .pact_campaign_roles import (
-    block_format_key, optional_component, qwen4_mtp_shares_vocab, tier_admits, validate_serving_targets,
+    block_format_key, optional_component, qwen4_mtp_shares_vocab, validate_serving_targets,
 )
 from .pact_checkpoint_catalog import (
-    CONFIG, EDITIONS, HEADS, INDEX, INDEX_SCHEMA, LICENSE_FILE, LOADER_FILES, MANIFEST, REVISION_README, SCHEMA,
+    CONFIG, HEADS, INDEX, INDEX_SCHEMA, LICENSE_FILE, LOADER_FILES, MANIFEST, REVISION_README, SCHEMA,
     SENSITIVITY, SENSITIVITY_SCHEMA, SERVING,
     SHIPCARD, UPLOAD_PLAN, WEIGHT_CONTENT, WEIGHT_INDEX, engine_options, launch_args, option_args,
     CheckpointCatalog, available_heads, encode_block_menus, encode_choices, flat_filename, mtp_head_error,
     require, required_engine_args, revision_shipcard,
-    tier_grid, verify_revision_trees,
+    catalog_tiers, verify_revision_trees,
 )
 from .pact_checkpoint_reuse import revision_reuse
 from .pact_checkpoint_files import (
@@ -553,34 +552,9 @@ def package_campaign(spec, base, output, *, shipcard=None):
     if "flagship_engine_args" in spec:
         index["flagship_engine_args"] = spec["flagship_engine_args"]
     catalog = CheckpointCatalog(codec.encoded(index), sensitivity)
-    choices = {}
-    epsilon = Fraction(str(spec.get("epsilon", "0.0005")))
-    for edition in EDITIONS:
-        mtp_edition_ok = "mtp" in residency and all(
-            tier_admits(edition, fixed_formats[s], fixed=True) for s in components["mtp"]["shards"] if s in fixed_formats)
-        for vision in (False, True) if components["vision"]["shards"] else (False,):
-            for mtp in (False, True) if mtp_edition_ok else (False,):
-                if edition in releases:
-                    extra = sum(h["resident_bytes"] for h in catalog._heads(vision, mtp))
-                    grid = {label: (catalog.select(cap, edition, vision=vision, mtp=mtp, release=label), None)
-                            for label, cap, (resident, _, _) in releases[edition] if resident + extra <= cap}
-                else:
-                    grid = tier_grid(catalog, edition, vision=vision, mtp=mtp, epsilon=epsilon)
-                for label, (choice, card) in grid.items():
-                    prefix = "" if card and edition == "blackwell" else f"{edition}-"
-                    name = campaign_label(prefix + label + ("-vl" if vision else "") + ("-mtp" if mtp else ""))
-                    require(name not in choices and name not in {"main", "catalog"}, f"tier name collision at {name}")
-                    choices[name] = choice
-                    info = catalog.describe(choice, card_bytes=card)
-                    del info["shards"]
-                    del info["resident_params"]
-                    info["native_revision"] = catalog.native_revision(name, vision, mtp)
-                    if edition in releases:
-                        info["release"] = label
-                        if info["native_revision"]:
-                            ladder = edition + ("-vl" if vision else "") + ("-mtp" if mtp else "")
-                            index.setdefault("release_ladders", {}).setdefault(ladder, []).append(name)
-                    index["tiers"][name] = info
+    index["tiers"], choices, ladders = catalog_tiers(catalog, spec, release_rows)
+    if ladders:
+        index["release_ladders"] = ladders
     if flagship.endswith("-mtp") and (refusal := components["mtp"]["refusal"]):
         raise ValueError(refusal)
     require(flagship in choices, "flagship must name a catalog tier")

@@ -883,6 +883,43 @@ def tier_grid(catalog, edition, *, vision=False, mtp=False, epsilon=None):
                for name, (card, cap) in aliases.items()})
 
 
+def catalog_tiers(catalog, spec, releases):
+    """Derive every tier and native revision from the authenticated frontiers."""
+    from fractions import Fraction
+    from .pact_campaign_io import campaign_label
+
+    components, fixed_formats = catalog.components, catalog.fixed_formats
+    tiers, choices, ladders = {}, {}, {}
+    epsilon = Fraction(str(spec.get("epsilon", "0.0005")))
+    for edition in EDITIONS:
+        mtp_edition_ok = "mtp" in catalog.optional_residency and all(
+            tier_admits(edition, fixed_formats[s], fixed=True) for s in components["mtp"]["shards"] if s in fixed_formats)
+        for vision in (False, True) if components["vision"]["shards"] else (False,):
+            for mtp in (False, True) if mtp_edition_ok else (False,):
+                if edition in releases:
+                    extra = sum(h["resident_bytes"] for h in catalog._heads(vision, mtp))
+                    grid = {label: (catalog.select(cap, edition, vision=vision, mtp=mtp, release=label), None)
+                            for label, (cap, resident, *_) in releases[edition].items() if resident + extra <= cap}
+                else:
+                    grid = tier_grid(catalog, edition, vision=vision, mtp=mtp, epsilon=epsilon)
+                for label, (choice, card) in grid.items():
+                    prefix = "" if card and edition == "blackwell" else f"{edition}-"
+                    name = campaign_label(prefix + label + ("-vl" if vision else "") + ("-mtp" if mtp else ""))
+                    require(name not in choices and name not in {"main", "catalog"}, f"tier name collision at {name}")
+                    choices[name] = choice
+                    info = catalog.describe(choice, card_bytes=card)
+                    del info["shards"]
+                    del info["resident_params"]
+                    info["native_revision"] = catalog.native_revision(name, vision, mtp)
+                    if edition in releases:
+                        info["release"] = label
+                        if info["native_revision"]:
+                            ladder = edition + ("-vl" if vision else "") + ("-mtp" if mtp else "")
+                            ladders.setdefault(ladder, []).append(name)
+                    tiers[name] = info
+    return tiers, choices, ladders
+
+
 def main(argv=None):
     from getopt import GetoptError, gnu_getopt
     from pathlib import Path
