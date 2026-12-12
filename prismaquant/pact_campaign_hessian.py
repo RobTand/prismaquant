@@ -5,6 +5,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from functools import partial
 from importlib.metadata import version
+from itertools import batched
 from math import isfinite
 import os
 from pathlib import Path
@@ -410,7 +411,7 @@ def _fit_chunk(model, fit, chunk, traces, max_rows, guard, *, forwards=None, bat
         rows = slice(batches[sequence].start, batches[sequence].stop)
         return ids[rows].reshape(-1, ids.shape[-1]), weights[rows].reshape(-1, weights.shape[-1])
 
-    stacks = [(module, packed.get(module), partial(routes, module)) for module in traces]
+    stacks = [(module, packed.get(module, {}), partial(routes, module)) for module in traces]
     direct = {}
     for module, groups in packed.items():
         backend, impl = _resolved_expert_backend(module)
@@ -600,13 +601,12 @@ def _replay_layers(model):
     return config, head, layers
 
 
-def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, _width, batch=1, *, routed=None):
+def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, width, batch=1, *, routed=None):
     """Fit Gram rows, ``batch`` sequences per forward: the batch is a campaign property, as in Stage 1."""
     batches = [range(s, min(s + batch, fit.shape[0])) for s in range(0, fit.shape[0], batch)]
     replay = _replay_layers(model)
     if replay is None:
-        chunks = (roster.values(),) if routed is None else ([layer] for layer in roster.values())
-        for chunk in chunks:
+        for chunk in batched(roster.values(), width if routed is None else 1):
             yield _fit_chunk(model, fit, chunk, traces, max_rows, guard, batches=batches, routed=routed)
         return
 

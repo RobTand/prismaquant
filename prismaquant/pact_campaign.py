@@ -379,7 +379,7 @@ def main(argv=None):
                 jobs(spec, base, staged, output)
             elif args.stage == "join-stage1":
                 from .pact_campaign_jobs import join_stage1
-                join_stage1(spec, base, staged)
+                join_stage1(spec, base, staged, final_output=output.resolve())
             elif args.stage == "join-stage2":
                 from .pact_campaign_receipt import assemble_stage2
                 assemble_stage2(spec, base, staged)

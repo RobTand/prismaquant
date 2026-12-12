@@ -408,6 +408,49 @@ def test_http_post_aborts_stalled_discarded_socket_request(tmp_path, mode, stall
             t.join(timeout=5)
 
 
+@pytest.mark.parametrize("phase", ["connect", "handshake"])
+def test_https_cancel_during_setup(monkeypatch, phase):
+    import ssl
+    from prismaquant.on_policy_sampling import RequestCancellation
+
+    cancel = RequestCancellation()
+    post = traces._http_post("https://example.invalid")
+    client, server = socket.socketpair()
+    started = threading.Event()
+    recv = socket.socket.recv
+    def connect(sock, address):
+        if phase == "connect":
+            started.set()
+            recv(sock, 1)
+
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ())])
+    monkeypatch.setattr(socket, "socket", lambda *args: client)
+    monkeypatch.setattr(ssl.SSLSocket, "connect", connect)
+    errors = []
+    def send():
+        try:
+            post.post_cancellable("/completions", {}, cancel)
+        except OSError as exc:
+            errors.append(exc)
+
+    with server, client:
+        server.settimeout(15)
+        worker = threading.Thread(target=send)
+        worker.start()
+        try:
+            if phase == "connect":
+                assert started.wait(15)
+            else:
+                assert server.recv(8192).startswith(b"\x16\x03")  # TLS ClientHello, no server reply.
+            cancel.cancel()
+            assert server.recv(1) == b""
+        finally:
+            server.close()
+            worker.join(15)
+        assert not worker.is_alive() and len(errors) == 1
+        assert not isinstance(errors[0], TimeoutError)
+
+
 def test_generate_pair_concurrent_matches_serial_every_published_file(tmp_path):
     published = ("calibration/ids.safetensors", "calibration/calibration.json", "calibration/manifest.json",
                  "held_out_eval/ids.safetensors", "held_out_eval/calibration.json", "held_out_eval/manifest.json",
@@ -473,6 +516,26 @@ def test_pair_files_are_exactly_pact_inputs(tmp_path):
     assert manifest["ids_file_sha256"] == pins["calibration"]["ids"]["sha256"] and ids.shape[0] == manifest["rows"]
     assert json.loads((out / "calibration" / "calibration.json").read_bytes())["fit_ids_sha256"] == manifest["packed_ids_sha256"]
     assert traces.main(["verify", str(out)]) == 0
+
+
+def test_pair_publication_recovers_from_interrupted_write(tmp_path, monkeypatch):
+    publish = traces._publish
+    def interrupt(root, name, raw):
+        publish(root, name, raw)
+        assert name == "ids.safetensors" and not (tmp_path / "pair").exists()
+        raise OSError("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(traces, "_publish", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            _pair(tmp_path)
+    assert list(tmp_path.iterdir()) == [tmp_path / "model"]
+    out, pins = _pair(tmp_path)
+    monkeypatch.setattr(traces, "generate_trace", lambda *a, **kw: pytest.fail("sampled again"))
+    with pytest.raises(FileExistsError):
+        _pair(tmp_path)
+    assert json.loads((out / "pins.json").read_bytes()) == pins
+    traces.verify_published_traces(out)
 
 
 def test_pair_spans_satisfy_the_pact_span_check(tmp_path):

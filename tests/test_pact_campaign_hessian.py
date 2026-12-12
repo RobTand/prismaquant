@@ -156,10 +156,11 @@ def test_published_fit_reference(tmp_path, monkeypatch, width):
     teacher, fit, calibration = fit_fixture(tmp_path, monkeypatch, "", width)
     out = tmp_path / "out"
     pact_campaign.main(["capture-hessians", str(tmp_path / "spec.json"), str(out)])
-    assert teacher.reservations["before fit Hessian pass"] == [400]
-    assert len(teacher.reservations["before fit Hessian writes"]) == 1
+    passes = [240, 208, 112] if width == 1 else [368, 112]
+    assert teacher.reservations["before fit Hessian pass"] == passes
+    assert len(teacher.reservations["before fit Hessian writes"]) == len(passes)
     assert min(teacher.reservations["before fit Hessian writes"]) >= stage.FINITE_SCRATCH_BYTES
-    assert teacher.calls == len(fit)
+    assert teacher.calls == len(fit) * len(passes)
     receipt = campaign_json((out / "hessians.json").read_bytes())
     pin = campaign_json((out / "hessian_capture.pin.json").read_bytes())
     assert pin == receipt["hessian_reference"]
@@ -532,7 +533,8 @@ def test_native_layer_replay_matches_full_forward(model_type, case, tmp_path, mo
         previous = sys.getprofile()
         try:
             sys.setprofile(count_calls if stock else previous)
-            layers = stage._fit_layers(model, None, fit, roster, {}, 2, guard, 2)
+            # The stateful hook needs all observations from the same forward.
+            layers = stage._fit_layers(model, None, fit, roster, {}, 2, guard, len(roster))
             capture = {key: gram for layer in layers for key, gram in layer.items()}
         finally:
             sys.setprofile(previous)
@@ -1103,7 +1105,7 @@ def test_batched_fit_hessians_with_grouped_experts_match_one_sequence_per_forwar
         moe.ALL_EXPERTS_FUNCTIONS[grouped_experts.IMPLEMENTATION] = grouped_experts._experts_forward
     charged = {}
 
-    def grams(batch):
+    def grams(batch, *, width=2, routed=None, corrupt=None):
         def check(label, reserve_bytes=0, **_):
             charged[batch, label] = max(charged.get((batch, label), 0), reserve_bytes)
         guard = SimpleNamespace(check=check)
@@ -1113,7 +1115,9 @@ def test_batched_fit_hessians_with_grouped_experts_match_one_sequence_per_forwar
                        (layer.mlp.experts, {"down_proj": {e: (f"{i}.{e}",) for e in range(8)}}))]
                   for i, layer in enumerate(model.model.layers)}
         roster["head"] = [({"lm_head": model.lm_head}, None)]
-        return {k: v for chunk in stage._fit_layers(model, None, fit, roster, traces, 2, guard, 2, batch=batch)
+        if corrupt is not None:
+            traces[stacks[1]][corrupt][0, 0, 0] += 1
+        return {k: v for chunk in stage._fit_layers(model, None, fit, roster, traces, 2, guard, width, batch=batch, routed=routed)
                 for k, v in chunk.items()}
 
     one = grams(1)
@@ -1126,6 +1130,15 @@ def test_batched_fit_hessians_with_grouped_experts_match_one_sequence_per_forwar
     # A forward's token workspaces grow with its batch.
     for label in ("before fit Hessian pass", "before fit head Hessian"):
         assert charged[1, label] < charged[2, label] < charged[5, label], label
+    with model.register_forward_hook(lambda *_: None):
+        assert stage._replay_layers(model) is None
+        fallback = grams(1, routed=SimpleNamespace())
+        assert fallback.keys() == one.keys()
+        for key, gram in one.items():
+            assert torch.equal(fallback[key].host_tensors()[0], gram.host_tensors()[0])
+        for index, reason in enumerate(("routes differ", "weights differ")):
+            with pytest.raises(ValueError, match=reason):
+                grams(1, width=1, corrupt=index)
 
 
 def test_mtp_jobs_require_mtp_plan_and_emit_container_rows(tmp_path, monkeypatch):

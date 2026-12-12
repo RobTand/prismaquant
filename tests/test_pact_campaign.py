@@ -7820,10 +7820,18 @@ def test_sparse_stage1_prefix_and_incremental_join(tmp_path, stage1_bundle, monk
     with pytest.raises(ValueError, match="incomplete prior B2 format menu"):
         join_stage1(run.spec | dict(previous=orphan, unit_formats={unit: [f]}, shards=[retry]), tmp_path, tmp_path / "orphan")
     dest = tmp_path / "refined"
-    join_stage1(run.spec | dict(previous=prior, unit_formats={unit: [f]}, shards=[retry]), tmp_path, dest)
+    def refine(previous, output):
+        request = run.spec | dict(previous=previous, unit_formats={unit: [f]}, shards=[retry])
+        path = tmp_path / (output.name + ".json")
+        path.write_bytes(codec.encoded(request))
+        campaign_main(["join-stage1", str(path), str(output)])
+    refine(prior, dest)
     refs = campaign_json((dest / "sensitivity.json").read_bytes())
+    assert Path(refs[0]["path"]).parent == dest / "refinement"
     rows = [read_pin(dest, pin)["per_unit"][unit] for pin in refs]
     assert rows == [{other: exact[unit][other]}, {f: exact[unit][f]}]
+    refine({k: file_pin(dest / (k + ".json")) for k in prior}, tmp_path / "again")
+    assert campaign_json((tmp_path / "again/sensitivity.json").read_bytes()) == refs
     mixed = prior | {"sensitivity": file_pin(dest / "sensitivity.json")}
     with pytest.raises(ValueError, match="prior join indexes differ"):
         join_stage1(run.spec | dict(previous=mixed, unit_formats={unit: [f]}, shards=[retry]), tmp_path, tmp_path / "mixed")
@@ -7876,12 +7884,34 @@ def test_sparse_jobs_encode_requested_physical_roles_and_reuse_joined_wire(
     prior = write(tmp_path, "prior.json", codec.encoded(dict(catalog=catalog) |
                   {k: spec[k] for k in ("plan_inputs", "source_files", "hessian_reference")}))
     encode.reset_mock()
-    wire.wire_shard(spec | shards[0] | dict(prior_catalog=prior), tmp_path, tmp_path / "reused", device="cpu")
+    reads = Mock(wraps=wire.read_pin)
+    monkeypatch.setattr(wire, "read_pin", reads)
+    dest = tmp_path / "reused"
+    wire.wire_shard(spec | dict(shards=shards, prior_catalog=prior), tmp_path, dest, device="cpu")
+    assert [c.args[1] for c in reads.call_args_list].count(prior) == 1
     assert encode.call_count == 0
-    reused = read_pin(tmp_path / "reused", file_pin(tmp_path / "reused/wire-shard.json"))["catalog"]
-    for f, n in ((formats[0], a), (formats[1], b)):
-        assert [r["blob_sha256"] for r in wire_roles(reused[f][n])] == [
-            r["blob_sha256"] for r in wire_roles(catalog[f][n])]
+    for ref, shard in zip(read_pin(dest, file_pin(dest / "bundle.json"))["shards"], shards, strict=True):
+        reused = read_pin(dest, ref)["catalog"]
+        for n, (f,) in shard["unit_formats"].items():
+            assert wire_roles(reused[f][n]) == [dict(r, rel_path=r["file"]) for r in wire_roles(catalog[f][n])]
+
+
+def test_b2_splits_only_rank_local_scales_on_a_shared_input():
+    from prismaquant.pact_campaign_probe import measure_b2
+
+    t1 = FP8 + "_R1024"
+    t2 = t1 + "@e4m3_per_row_unfloored_t2"
+    x = torch.zeros(1, 2048)
+    x[0, 0], x[0, 1], x[0, 1024] = 448., 431., 2**-12
+    w = torch.zeros_like(x)
+    w[0, 1024] = 1
+    widths = {"full": 2048, "split": 1024}
+    renders = {(n, f): w for n in widths for f in (t1, t2)}
+    window = [((n,), x, (w,), torch.ones(1, 1, 1)) for n in widths]
+    scores, _ = measure_b2(torch.zeros(1, 1), widths, renders, [t1, t2], {}, 1, windows=[window],
+                           structures=dict.fromkeys(widths, "dense"), rank_k=widths)
+    assert scores["full", t1] == 2**-25 and scores["split", t1] == 0
+    assert scores["full", t2] == scores["split", t2] > 0
 
 
 def test_early_stop_squares_only_complete_signed_joint_scores(monkeypatch):
@@ -8054,13 +8084,14 @@ def test_nonseed_refinement_and_wire_only_repair(wire_campaign, campaign_checkou
         else:
             assert jobs_out == []
     repair = tmp_path / "replacement"
-    wire.wire_shard(spec | part | dict(unit_formats=roster, prior_catalog=previous["catalog"]), tmp_path, repair, device="cpu")
     merged = tmp_path / "merged"
-    replacement = campaign_json((repair / "wire-shard.json").read_bytes())
     from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
     runtime = load_tessera_serving_runtime_pin()
     producer = dict(platform="aarch64-cuda", image=QWEN4_IMAGE, gpu_arch="sm_121",
                     tessera_commit=runtime.producer_commit, contract_sha256=runtime.contract_sha256)
+    monkeypatch.setattr(wire, "_wire_provenance", lambda *_: producer)
+    wire.wire_shard(spec | part | dict(unit_formats=roster, prior_catalog=previous["catalog"]), tmp_path, repair, device="cpu")
+    replacement = campaign_json((repair / "wire-shard.json").read_bytes())
     def rejoin(label, receipt, destination):
         write(repair, label, codec.encoded(replacement | {"producer": receipt}))
         join_stage1(spec | dict(previous=previous, unit_formats=roster, wire_shards=[file_pin(repair / label)]),
@@ -8073,6 +8104,27 @@ def test_nonseed_refinement_and_wire_only_repair(wire_campaign, campaign_checkou
     for row in wire_roles(table[fmt][unit]):
         path = Path(row["rel_path"])
         assert path.parent == repair and file_sha256hex(path) == row["blob_sha256"]
+        assert row["producer"] == producer and "copied_by" not in row
+
+
+def test_new_alias_upgrades_only_equivalent_ordered_legacy_roles():
+    from prismaquant.pact_campaign_jobs import _join_wire_record
+
+    bare = FP4 + "_R896"
+    alias = bare + "@e2m1_group16_ue4m3_dynamic_t2"
+    old = [dict(identity=dict(dense_slice=dict(row_offset=i), input_global_scale=2.), rel_path=str(i),
+                blob_bytes=8, rank_blob_bytes=[4, 4], blob_sha256="f"*64, source_wire_sha256="f"*64) for i in range(2)]
+    new = [dict(r, identity=dict(dense_slice=r["identity"]["dense_slice"]), rel_path=f"new{i}",
+                weight_wire_key=str(i)*64) for i, r in enumerate(old)]
+    catalog = {bare: {"q": deepcopy(old)}}
+    for field, value in dict(blob_bytes=9, rank_blob_bytes=[3, 5], blob_sha256="a"*64, source_wire_sha256="a"*64,
+                             identity=old[0]["identity"]).items():
+        with pytest.raises(ValueError, match="conflicting Stage 1 wire"):
+            _join_wire_record(catalog, alias, "q", [new[0], new[1] | {field: value}], repair=False)
+        assert catalog == {bare: {"q": old}}
+    _join_wire_record(catalog, alias, "q", new, repair=False)
+    assert catalog[alias]["q"] == new
+    assert catalog[bare]["q"] == [dict(r, weight_wire_key=str(i)*64) for i, r in enumerate(old)]
 
 
 def test_legacy_wire_only_repair_authenticates_sliced_aliases(wire_campaign, tmp_path, monkeypatch):
@@ -8245,7 +8297,8 @@ def test_wire_producer_write_and_read(wire_campaign, tmp_path, monkeypatch, put,
 
     plan, common, blocks, _, _ = wire_campaign
     amd = "registry/amd@sha256:" + "a" * 64
-    env = dict(serving={"image": QWEN4_IMAGE}, capture={"image": GLM_IMAGE}, producers={"x86_64-rocm": amd})
+    env = dict(serving={"image": QWEN4_IMAGE}, capture={"image": GLM_IMAGE},
+               producers={"x86_64-rocm": amd, "aarch64-cuda": QWEN4_IMAGE})
     plan = plan | dict(environment=env, architectures=[QWEN4_ARCH])
     block = blocks[0]
     spec = common | dict(image=amd, environment=env, producer_platform="x86_64-rocm", plan_inputs=put("plan-gpu", plan),
@@ -8282,6 +8335,29 @@ def test_wire_producer_write_and_read(wire_campaign, tmp_path, monkeypatch, put,
     consumer = dict(spec, image=GLM_IMAGE, wire_shard=ref)
     del consumer["producer_platform"]
     assert wire.stage1_wire_catalog(consumer, out, plan) == (out, shard["catalog"])
+    if sparse:
+        from tessera import export
+        roles = wire_roles(shard["catalog"][fmt][unit])
+        for role in roles:
+            role["rel_path"] = str(out / role["file"])
+        prior = put("prior", dict(catalog=shard["catalog"]) |
+                    {k: spec[k] for k in ("plan_inputs", "source_files", "hessian_reference")})
+        copy = spec | dict(prior_catalog=prior, producer_platform="aarch64-cuda", image=QWEN4_IMAGE)
+        monkeypatch.setattr(wire, "_wire_provenance", io.expected_wire_producer)
+        monkeypatch.setattr(export, "encode_linears_planes", lambda *a, **kw: pytest.fail("re-encoded copy"))
+        copied = tmp_path / "copied"
+        wire.wire_shard(copy, tmp_path, copied, device="cpu")
+        copy_ref = file_pin(copied / "wire-shard.json")
+        manifest = read_pin(copied, copy_ref)
+        _, table = wire.stage1_wire_catalog(dict(consumer, wire_shard=copy_ref), copied, plan)
+        for before, after in zip(roles, wire_roles(table[fmt][unit]), strict=True):
+            assert after["producer"] == shard["producer"]
+            assert after["producer_receipt_sha256"] == before["producer_receipt_sha256"]
+            assert after["copied_by"] == manifest["producer"] and after["copied_by"]["platform"] == "aarch64-cuda"
+            assert (copied / after["file"]).read_bytes() == Path(before["rel_path"]).read_bytes()
+        wire_roles(manifest["catalog"][fmt][unit])[0]["producer"] = manifest["producer"]
+        with pytest.raises(ValueError, match="producer receipt"):
+            wire.stage1_wire_catalog(dict(consumer, wire_shard=put("forged", manifest)), tmp_path, plan)
     monkeypatch.setenv("PACT_WIRE_PRODUCER_IMAGE", "alias@" + amd.split("@")[1])
     with pytest.raises(ValueError, match="producer"):
         observed(plan, spec)

@@ -1,6 +1,7 @@
 """Bind campaign wire records to physical roles and modeled schedule options."""
 from collections import defaultdict
 from dataclasses import replace
+from functools import cache
 from itertools import groupby
 from pathlib import Path
 
@@ -44,17 +45,6 @@ def check_anchor_roles(info, choices, catalog, template):
                     f"catalog differs from measured wire role {unit}/{fmt}/{role['role']}")
 
 
-def verified_blob_bytes(record, directory):
-    size = 0
-    def count(chunk):
-        nonlocal size
-        size += len(chunk)
-    digest = file_sha256hex(directory / record["rel_path"], consume=count)
-    require(digest == record["blob_sha256"] and size == record["blob_bytes"],
-            "producer blob size or digest differs from catalog")
-    return size
-
-
 def require_producer_catalog(receipt, ref):
     bound = receipt.evidence.get("producer_catalog")
     require(bound and bound.sha256 == ref["sha256"], "TP producer catalog differs from Stage 2 evidence")
@@ -62,6 +52,19 @@ def require_producer_catalog(receipt, ref):
 
 def wire_cells(module, info, block, specs, catalog, costs, wire, blobs, *, directory=Path("."), degree=1, anchor_ranks=None):
     """Read each catalog cell once. Anchor container lengths check the framing basis."""
+    @cache
+    def verify(path, size, digest):
+        total = 0
+        def count(chunk):
+            nonlocal total
+            total += len(chunk)
+        try:
+            actual = file_sha256hex(directory / path, consume=count)
+        except FileNotFoundError:
+            return False
+        require(actual == digest and total == size, "producer blob size or digest differs from catalog")
+        return True
+
     members = block.members
     groups = [list(rows) for _, rows in groupby(info["roles"], key=lambda r: r["tensor"])]
     names = tuple(tuple(r["role"] for r in roles) for roles in groups)
@@ -77,12 +80,12 @@ def wire_cells(module, info, block, specs, catalog, costs, wire, blobs, *, direc
     for tag, fmt in block.candidate_formats:
         records = []
         for unit, group in zip(members, groups, strict=True):
-            parts = catalog_roles(catalog, fmt, unit)
+            parts = catalog_roles(catalog, fmt, unit, verify=verify)
             cost = costs[unit][fmt]
             require(len(parts) == len(group) and list(cost["shape"]) == [sum(r["rows"] for r in group), group[0]["cols"]]
                     and cost["wire_sha256"] == role_digest([r["source_wire_sha256"] for r in parts]),
                     f"catalog or B2 differs for {unit}/{fmt}")
-            blobs[unit, fmt] = sum(verified_blob_bytes(r, directory) for r in parts)
+            blobs[unit, fmt] = sum(r["blob_bytes"] for r in parts)
             records.extend(parts)
         size = sum(headers) + sum(blobs[m, fmt] for m in members)
         if (module, fmt) in wire:

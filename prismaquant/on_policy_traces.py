@@ -17,13 +17,14 @@ gold scoring. A spec without ``fit_trace``/``gate_trace`` is untouched.
 from __future__ import annotations
 
 import argparse
-from contextlib import closing
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, replace
 from itertools import count
 import json
 import math
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 
 from . import on_policy_prompts
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, is_sha256hex, text_sha256hex
@@ -150,21 +151,23 @@ def write_trace(trace: Trace, root: Path):
 
 
 def generate_pair(model, sampler, config, out: Path, *, backend, eval_target_tokens=32768):
-    """Sample both splits, refuse unless they are disjoint, then write them and the joint ``source_token_spans``."""
-    traces = {
-        "calibration": generate_trace(model, sampler, "calibration", config, backend=backend),
-        "held_out_eval": generate_trace(model, sampler, "held_out_eval",
-                                        replace(config, target_tokens=eval_target_tokens),
-                                        backend=backend)}
-    verify_disjoint(traces["calibration"].manifest, traces["held_out_eval"].manifest,
-                    calibration_ids=traces["calibration"].ids, held_out_ids=traces["held_out_eval"].ids)
-    out.mkdir(parents=True, exist_ok=True)
-    pins = {split: write_trace(trace, out / split) for split, trace in traces.items()}
-    contract = {SPAN_SPLITS[s]: pins[s].pop("spans") for s in SPLITS}
-    pins["source_token_spans"] = _publish(out, "source_token_spans.json", codec.encoded(contract))
-    _publish(out, "pins.json", codec.encoded(pins))
-    verify_published_traces(out)
-    return pins
+    """Publish both verified splits with one directory rename."""
+    if out.exists() or out.is_symlink():
+        raise FileExistsError(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=out.parent, prefix=f".{out.name}-") as tmp:
+        stage = Path(tmp) / "pair"
+        pins, contract = {}, {}
+        for split in SPLITS:
+            draw = config if split == "calibration" else replace(config, target_tokens=eval_target_tokens)
+            trace = generate_trace(model, sampler, split, draw, backend=backend)
+            pins[split] = write_trace(trace, stage / split)
+            contract[SPAN_SPLITS[split]] = pins[split].pop("spans")
+        pins["source_token_spans"] = _publish(stage, "source_token_spans.json", codec.encoded(contract))
+        _publish(stage, "pins.json", codec.encoded(pins))
+        verify_published_traces(stage)
+        stage.rename(out)
+        return pins
 
 
 def _gate_set(label, gate, *, expected_gate_sha256, expected_windows, source_model_sha256):
@@ -257,42 +260,51 @@ def _http_post(base_url):
     port = parsed.port
     use_https = parsed.scheme == "https"
 
-    class _AbortableMixin:
-        def __init__(self, *args, cancel=None, abort_hooks=None, **kwargs):
-            self._cancel = cancel
-            self._abort_hooks = abort_hooks
-            super().__init__(*args, **kwargs)
+    conn_cls = http.client.HTTPSConnection if use_https else http.client.HTTPConnection
 
-        def connect(self):
-            if self._cancel is not None and self._cancel.cancelled:
-                raise RequestCancelled("on-policy HTTP request cancelled")
-            super().connect()
-            if self._cancel is not None:
-                sock = self.sock
+    @contextmanager
+    def connected(cancel):
+        from time import monotonic
 
-                def _abort():
-                    try:
-                        sock.shutdown(socket.SHUT_RDWR)
-                    except (OSError, ValueError):
-                        pass
-                    try:
+        deadline = monotonic() + 30
+        def remaining():
+            if deadline <= (now := monotonic()):
+                raise TimeoutError("on-policy connection deadline expired")
+            return deadline - now
+
+        failure = OSError("no addresses for on-policy server")
+        with closing(conn_cls(host, port)) as conn:
+            for family, kind, proto, _, address in socket.getaddrinfo(host, conn.port, type=socket.SOCK_STREAM):
+                with ExitStack() as scope:
+                    sock = scope.enter_context(socket.socket(family, kind, proto))
+                    if use_https:
+                        sock = scope.enter_context(conn._context.wrap_socket(
+                            sock, server_hostname=host, do_handshake_on_connect=False))
+
+                    def abort(sock=sock):
+                        with suppress(OSError, ValueError):
+                            sock.shutdown(socket.SHUT_RDWR)
                         sock.close()
-                    except (OSError, ValueError):
-                        pass
 
-                if self._abort_hooks is not None:
-                    self._abort_hooks.append(_abort)
-                self._cancel.register(_abort)
-                if self._cancel.cancelled:
-                    raise RequestCancelled("on-policy HTTP request cancelled")
-
-    class _AbortableHTTPConnection(_AbortableMixin, http.client.HTTPConnection):
-        pass
-
-    class _AbortableHTTPSConnection(_AbortableMixin, http.client.HTTPSConnection):
-        pass
-
-    conn_cls = _AbortableHTTPSConnection if use_https else _AbortableHTTPConnection
+                    if cancel is not None:
+                        cancel.register(abort)
+                        scope.callback(cancel.unregister, abort)
+                        if cancel.cancelled:
+                            raise RequestCancelled("on-policy HTTP request cancelled")
+                    sock.settimeout(remaining())
+                    try:
+                        sock.connect(address)
+                    except OSError as exc:
+                        failure = exc
+                        continue
+                    if use_https:
+                        sock.settimeout(remaining())
+                        sock.do_handshake()
+                    sock.settimeout(3600)
+                    conn.sock = sock
+                    yield conn
+                    return
+        raise failure
 
     class _HttpPost:
         def __call__(self, path, payload):
@@ -303,23 +315,13 @@ def _http_post(base_url):
                 raise RequestCancelled("on-policy HTTP request cancelled")
             full_path = base_path + path
             body = json.dumps(payload).encode()
-            abort_hooks = []
-            conn = conn_cls(host, port, timeout=3600, cancel=cancel, abort_hooks=abort_hooks)
-            response = None
-            try:
+            with connected(cancel) as conn:
                 conn.request("POST", full_path, body=body, headers={"Content-Type": "application/json"})
-                response = conn.getresponse()
-                if response.status < 200 or response.status >= 300:
-                    url = f"{parsed.scheme}://{parsed.netloc}{full_path}"
-                    raise urllib.error.HTTPError(url, response.status, response.reason, response.headers, None)
-                return json.loads(response.read())
-            finally:
-                if cancel is not None:
-                    for hook in abort_hooks:
-                        cancel.unregister(hook)
-                if response is not None:
-                    response.close()
-                conn.close()
+                with conn.getresponse() as response:
+                    if not 200 <= response.status < 300:
+                        url = f"{parsed.scheme}://{parsed.netloc}{full_path}"
+                        raise urllib.error.HTTPError(url, response.status, response.reason, response.headers, None)
+                    return json.loads(response.read())
 
     return _HttpPost()
 
