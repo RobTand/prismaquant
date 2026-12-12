@@ -17429,6 +17429,8 @@ pq_py_library(
         ":prismaquant/shipcard",
         ":prismaquant/staged_manifest",
         ":prismaquant/tessera_calibration_cache",
+        "@pq_pip//safetensors",
+        "@pq_pip//scipy",
     ],
 )
 
@@ -17519,12 +17521,7 @@ pq_py_library(
         "tools/pact_host_stage.py",
     ],
     deps = [
-        ":prismaquant/__init__",
         ":prismaquant/campaign_container_spec",
-        ":prismaquant/pact_campaign",
-        ":prismaquant/pact_campaign_reconcile",
-        "@pq_pip//safetensors",
-        "@pq_pip//scipy",
     ],
 )
 

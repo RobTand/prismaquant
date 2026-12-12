@@ -17,23 +17,19 @@ _spec = runpy.run_path(str(CHECKOUT / "prismaquant/campaign_container_spec.py"))
 
 def host_stage_command(stage, operands, *, environ, executable):
     """Return the stage command and its environment, or refuse."""
-    worker = stage == "run" and len(operands) == 5 and operands[0] == "--worker"
-    probe = stage == "--check-worker" and not operands
-    if not (worker or probe or stage == "export-arm" and len(operands) == 2):
-        raise SystemExit(f"usage: python -I -B {Path(__file__).name} export-arm SPEC OUTPUT | run --worker ... | --check-worker")
+    worker = stage == "run" and (operands == ["--check-worker"] or len(operands) == 5 and operands[0] == "--worker")
+    if not (worker or stage == "export-arm" and len(operands) == 2):
+        raise SystemExit(f"usage: python -I -B {Path(__file__).name} export-arm SPEC OUTPUT | run --worker ... | run --check-worker")
     if "PACT_IMAGE_DIGEST" in environ:
         raise SystemExit("a launcher image digest names a container stage, not a host stage")
     # All host imports need the full producer tree used by export-arm.
     tree = _spec["pinned_tessera_mount"](CHECKOUT, "export-arm")["source"]
     env = dict(environ, PYTHONPATH=f"{CHECKOUT}{os.pathsep}{tree}", PYTHONDONTWRITEBYTECODE="1",
                **{_spec["SAFE_PATH_ENV"]: "1"})
-    if worker or probe:
+    if worker:
         if not (Path(tree) / "tessera/__init__.py").is_file():
             raise ValueError("missing pinned Tessera package")
         env["PYTHONNOUSERSITE"] = "1"
-    if probe:
-        return [executable, "-B", "-c", "from prismaquant import pact_campaign, pact_campaign_reconcile\n"
-                "import safetensors.torch, scipy.optimize, sys\nprint(sys.executable)"], env
     return [executable, "-B", "-m", _spec["PACT_MODULE"], stage, *operands], env
 
 

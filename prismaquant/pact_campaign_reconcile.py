@@ -140,15 +140,11 @@ def _recipe(spec, until):
 def _stage_resources(profile, name, placement=None):
     stage = stage_of(name)
     overrides = profile.get("stages", {})
-    values = dict(profile["resources"])
-    if name in {"wire", "stage1", "stage4"}:
-        # Row budgets include the GPU working set. Only placement applies to the join.
-        if "placement" in overrides.get(name, {}):
-            values["placement"] = overrides[name]["placement"]
-    else:
-        values.update(overrides.get(stage, {}))
-        values.update(overrides.get(name, {}))
+    values = profile["resources"] | overrides.get(stage, {}) | overrides.get(name, {})
     if name in {"wire", "stage1", "stage2", "stage4"}:
+        if stage in GPU:
+            # Only placement carries over from a GPU row to its CPU join.
+            values = dict(profile["resources"], placement=values.get("placement", "portable"))
         values.update(overrides.get(f"join-{name}", {}))
         values.update(gpus=0, exclusive=None)
     elif stage in GPU or placement:
@@ -283,7 +279,7 @@ def _prepare(docs, name, parents, row=None):
 def _worker_launcher(profile):
     python = check.absolute_posix_path(profile.get("python", sys.executable), where="execution.python")
     require(Path(python).is_file() and os.access(python, os.X_OK), f"execution.python is not executable: {python}")
-    return python, "-I", "-B", str(Path(__file__).resolve().parents[1] / "tools/pact_host_stage.py")
+    return python, "-I", "-B", str(Path(__file__).resolve().parents[1] / "tools/pact_host_stage.py"), "run"
 
 
 def _graph(docs, out, until, source, planned=None):
@@ -326,7 +322,7 @@ def _graph(docs, out, until, source, planned=None):
         placement = row and row["placement"]["placement"]
         if stage == "export-arm" and policy.get("export", {}).get("device") == "cuda":
             placement = "aarch64"
-        return Node((*launcher, "run", "--worker", stage),
+        return Node((*launcher, "--worker", stage),
                     resource_req=_stage_resources(profile, name, placement),
                     revision=profile.get("revisions", {}).get(name),
                     input_pins=dict(code=codec.sha256(source), python=codec.sha256(launcher[0]), output_root=codec.sha256(str(out))))
@@ -834,6 +830,11 @@ def resolve_campaign(out, node, *, backend=None, ledger=LEDGER, records=RECORDS)
 
 
 def main(argv):
+    if argv == ["run", "--check-worker"]:
+        import safetensors.torch  # noqa: F401
+        import scipy.optimize  # noqa: F401
+        print(sys.executable)
+        return 0
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     start = commands.add_parser("run", help="Start or resume a pinned campaign")

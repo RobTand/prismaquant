@@ -15,11 +15,11 @@ def test_saved_worker_boots_with_flux_environment(tmp_path, campaign_checkout, m
     import shutil
     import subprocess
     import tessera
-    from prismaquant import campaign_container_spec, flux_jobs as flux, pact_campaign_reconcile as controller
+    from prismaquant import campaign_container_spec, flux_jobs as flux, pact_campaign, pact_campaign_reconcile as controller
     from prismaquant.tessera_producer_tree import write_source_manifest
 
     checkout, commit = campaign_checkout
-    root = Path(__file__).resolve().parents[1]
+    root = Path(pact_campaign.__file__).resolve().parents[1]
     launcher = "tools/pact_host_stage.py"
     (checkout / "tools").mkdir()
     shutil.copyfile(root / launcher, checkout / launcher)
@@ -28,6 +28,10 @@ def test_saved_worker_boots_with_flux_environment(tmp_path, campaign_checkout, m
     pins = campaign_container_spec.TESSERA_PINS_ROOT
     producer, = pins.iterdir()
     shutil.copytree(Path(tessera.__file__).parent, producer / "src/tessera", **copy)
+    marker = tmp_path / "imported"
+    package = producer / "src/tessera/__init__.py"
+    with package.open("a") as module:
+        module.write(f"\nfrom pathlib import Path\nPath({str(marker)!r}).write_text(__file__)\n")
     write_source_manifest(producer, producer.name)
     spec = checkout / "prismaquant/campaign_container_spec.py"
     spec.write_text(spec.read_text().replace('Path("/mnt/shared/tessera-pins")', f"Path({str(pins)!r})"))
@@ -60,14 +64,15 @@ def test_saved_worker_boots_with_flux_environment(tmp_path, campaign_checkout, m
 
     result = launch()
     assert result.returncode == 0, result.stderr
+    assert Path(marker.read_text()) == package
     assert argv[:3] == [sys.executable, "-I", "-B"]
     assert json.loads((bound.root / "1/result/roster.json").read_bytes()) == {"proj-0-1": shard}
     assert json.loads((bound.root / "1/completion.json").read_bytes())["request"] == bound.digest
-    probe = subprocess.run([*argv[:4], "--check-worker"], cwd=checkout, capture_output=True, text=True,
+    probe = subprocess.run([*argv[:5], "--check-worker"], cwd=checkout, capture_output=True, text=True,
                            timeout=90, env={"PATH": "/usr/bin:/bin", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"})
     assert probe.returncode == 0 and probe.stdout.strip() == sys.executable, probe.stderr
     assert not list(checkout.rglob("*.pyc")) and not list(producer.rglob("*.pyc"))
-    (producer / "src/tessera/__init__.py").write_text("raise RuntimeError('unchecked import')")
+    package.write_text("raise RuntimeError('unchecked import')")
     refused = launch()
     assert refused.returncode != 0 and "differs from its provisioned manifest" in refused.stderr
     assert "unchecked import" not in refused.stderr
