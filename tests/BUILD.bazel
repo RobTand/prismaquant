@@ -5037,6 +5037,21 @@ pq_py_test(
 )
 
 pq_py_test(
+    name = "test_pact_launch_readiness",
+    path = "tests/test_pact_launch_readiness.py",
+    library = ":test_pact_launch_readiness_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_native_expert_source_binding_audit",
     path = "tests/test_native_expert_source_binding_audit.py",
     library = ":test_native_expert_source_binding_audit_lib",
@@ -14965,6 +14980,39 @@ pq_py_library(
         ":descriptor_observers",
         ":produced_native_fixtures",
         "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
+    name = "test_pact_launch_readiness_lib",
+    srcs = [
+        "test_pact_launch_readiness.py",
+    ],
+    data = [
+        "//:README.md",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/activation_operators",
+        "//:prismaquant/digests",
+        "//:prismaquant/model_profiles/__init__",
+        "//:prismaquant/model_profiles/registry",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/pact_campaign_package",
+        "//:prismaquant/pact_checkpoint_catalog",
+        "//:prismaquant/pact_checkpoint_files",
+        "//:prismaquant/pact_platform_tiers",
+        "//:prismaquant/shipcard",
+        "//:tools/__init__",
+        "//:tools/publish_artifact",
+        "@pq_pip//huggingface_hub",
+        "@pq_pip//pillow",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//tokenizers",
+        "@pq_pip//torch",
+        "@pq_pip//transformers",
     ],
 )
 
