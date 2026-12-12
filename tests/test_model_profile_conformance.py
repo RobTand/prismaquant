@@ -923,9 +923,10 @@ def test_mla_profile_scope(tmp_path, model_type, dense, depth):
     assert profile.name == model_type and profile.pact_scope_declared()
     assert profile.pact_layer_count(config) == 61 and profile.pact_dense_layer_end() == dense
     assert profile.source_passthrough_prefixes() == (("model.layers.61.",) if depth else ())
+    assert profile.packed_expert_module_class_names() == {"DeepseekV3Experts"}
     assert profile.packed_expert_projection_names("gate_up_proj") == ("gate_proj", "up_proj")
     assert profile.packed_expert_role_group(body.removesuffix(".weight")) == "gate_up_proj"
-    assert profile.structure_spec().fused_group_for("mlp.shared_experts.up_proj") == "mlp.shared_experts.gate_up_proj"
+    assert profile.fused_sibling_group("mlp.shared_experts.up_proj") == "mlp.shared_experts.gate_up_proj"
     assert V._check_packed_experts(profile, str(tmp_path)).ok
     assert V._check_source_passthrough(profile, str(tmp_path)).ok
     assert profile.pact_hidden_streams() == 1
@@ -935,7 +936,9 @@ def test_mla_profile_scope(tmp_path, model_type, dense, depth):
     stray = "model.layers.62.self_attn.o_proj.weight"
     assert profile.checkpoint_to_live_name(stray) == stray
     assert profile.mtp_layer_count(config) == depth and not profile.has_mtp()
+    assert profile.is_pinned_name(f"model.layers.{dense}.mlp.gate.weight")
     assert profile.is_pinned_name(f"model.layers.{dense}.mlp.gate.e_score_correction_bias")
+    assert V._check_serving_profile(profile).ok
     with pytest.raises(SystemExit, match="not a declared lane"):
         SPROF.require_lane_supported(profile, "tessera")
     with pytest.raises(ValueError, match="first_k_dense_replace"):

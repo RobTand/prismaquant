@@ -49,6 +49,8 @@ def test_mla_campaign_topology(tmp_path, model_type, dense, experts, units, dept
     draft, report = inspect_checkpoint(tmp_path, metadata_only=True)
     assert report["profile_registered"] and report["profile"] == model_type
     assert report["dimensions"]["layers"] == 61 and draft["pact"]["dense_layer_end"] == dense
+    assert report["layer_indices"]["body"] == {"model.layers": list(range(61))}
+    assert report["layer_indices"]["draft"] == ({"model.layers": [61]} if depth else {})
     assert not report["native_serving_qualified"] and not draft["supported_lanes"]
 
     _plan(tmp_path, names)
