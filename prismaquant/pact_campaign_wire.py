@@ -352,7 +352,11 @@ def _encode_chunk(chunk, read, device, recipes, planes, activation, partitions, 
 def _write_role(output, filename, blob, identity):
     from tessera.cached_unit import make_unit_record
 
-    record = make_unit_record(blob, identity, filename=filename)
+    return _publish_role(output, blob, make_unit_record(blob, identity, filename=filename))
+
+
+def _publish_role(output, blob, record):
+    filename = record["file"]
     publish_wire(output / filename, record["blob_bytes"], record["blob_sha256"],
                  lambda path: write(path.parent, path.name, blob))
     return dict(record, rel_path=filename, source_wire_sha256=record["blob_sha256"])
@@ -498,6 +502,67 @@ def _encode_module(plan, spec, base, output, device, module, members, formats, a
         catalog[formats[f]][members[i]] = parts[0] if len(parts) == 1 else parts
     return catalog
 
+
+
+def wire_embedding(spec, base, output, *, device="cuda"):
+    """Encode the planned input vocabulary once, without activation calibration."""
+    from safetensors import safe_open
+    from tessera.cached_unit import make_unit_record, verify_cached_unit
+    from tessera.embedding_export import plan_embedding
+    from tessera.embedding_layout import EmbeddingLayout
+    from tessera.export import encode_linear
+    from tessera.export_serving import cached_input_identity
+    from tessera.unit_artifact import parse_unit_metadata
+    from tessera.vocab_geometry import embedding_partition
+    from .pact_campaign_io import container_stage
+    from .pact_campaign_offload import export_source
+    from .pact_campaign_plan import format_entry
+    from .tessera_serving_runtime_pin import require_pinned_tessera_runtime
+
+    plan = read_pin(base, spec["plan_inputs"])
+    emb = plan.get("embedding")
+    require(emb, "wire-embedding requires embedding in plan_inputs")
+    require(not {"hessian_reference", "hout_diags"} & spec.keys(), "wire-embedding is weights-only")
+    read_pin(base, spec["topology"])
+    require(plan["topology_sha256"] == spec["topology"]["sha256"], "different embedding wire topology")
+    device = spec.get("device", device)
+    require(device in ("cpu", "cuda"), "device must be cpu or cuda")
+    if device == "cuda":
+        require_spark_host()
+    container = container_stage()
+    digest = os.environ.get("PACT_IMAGE_DIGEST")
+    require(not container or digest and spec["image"].endswith("@" + digest), "launcher image differs from campaign")
+    measured_environment(plan, spec, "serving", launcher=container)
+    require_pinned_tessera_runtime()
+    if plan.get("environment"):
+        qualified_image(plan, spec["image"])
+    source, config, identity, snapshot, cache, _ = export_source(
+        plan, spec, base, body="body_source" in spec, container=container)
+    key, fmt, tp = emb["tensor"], emb["format"], plan["tensor_parallel"]
+    shards = defaultdict(list)
+    for name, filename in identity["tensors"].items():
+        shards[filename].append(name)
+    recipe = plan_embedding(source, shards, config, emb["entry"], tp, weight_name=key)
+    require(recipe.structure == "embedding_gather" and recipe.owner == emb["owner"] and emb["entry"] == format_entry(fmt),
+            "embedding owner or format differs from plan")
+    with safe_open(source / identity["tensors"][key], framework="pt", device="cpu") as handle:
+        weight = handle.get_tensor(key)
+        require(list(weight.shape) == emb["shape"], "embedding shape differs from plan")
+        inputs = cached_input_identity(None, weight, key, None, recipe.grid, recipe.q256)
+        blob = encode_linear(weight.to(device).float(), name=key, grid=recipe.grid, q256=recipe.q256,
+                             verify=True, **vars(recipe.recipe)).blob
+    snapshot.require_unchanged()
+    record = make_unit_record(blob, inputs, filename="embedding.tessera")
+    verify_cached_unit(blob, record, inputs)
+    meta = parse_unit_metadata(blob)
+    sizes = [EmbeddingLayout(meta, *embedding_partition(meta.rows, tp, r)[1:]).resident_bytes() for r in range(tp)]
+    require(sizes == emb["resident_bytes_by_rank"], "embedding resident bytes differ from plan")
+    catalog = {fmt: {emb["owner"]: _publish_role(output, blob, record)}}
+    if cache is not None:
+        write(output, "source_digest_receipt.json", codec.encoded(cache.receipt()))
+    result = write(output, "wire-embedding.json", codec.encoded(dict(inputs=spec, catalog=catalog)))
+    write(output, "wire-embedding.pin.json", codec.encoded(result))
+    return result
 
 
 def wire_mtp(spec, base, output, *, device="cuda"):

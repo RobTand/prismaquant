@@ -5,7 +5,7 @@ from os.path import commonpath
 from pathlib import Path
 import re
 
-from .campaign_container_spec import PACT_CAPTURE_STAGES, PACT_MODULE, PACT_PRODUCER_STAGES, PACT_PROTECTED_TARGETS, PACT_SERVING_STAGES
+from .campaign_container_spec import PACT_CAPTURE_STAGES, PACT_HOST_STAGES, PACT_MODULE, PACT_PRODUCER_STAGES, PACT_PROTECTED_TARGETS, PACT_SERVING_STAGES
 from .campaign_container_spec import mount_paths_overlap, pact_built_extensions_mount, pact_cached_producer_mount, pact_container_environment, pact_tessera_mount
 from .campaign_container_spec import require_unwritable_rust_engines, validate_container, validate_pact_mounts
 from .wire_producer_contract import wire_producer_images
@@ -487,15 +487,18 @@ def jobs(spec, base, output, published, *, shard_row=None, host_python="python3"
     if cached_producer is not None:
         common["cached_producer_commit"] = cached_producer
     rows = []
-    require(common.get("device", "cpu") in ("cpu", "cuda"), "device must be cpu or cuda")
-    if stage == "export-arm" and common.get("device", "cpu") == "cpu":
+    embedding = stage == "wire-embedding"
+    require(not embedding or plan.get("embedding"), "wire-embedding requires embedding in plan_inputs")
+    device = common.get("device", "cuda" if embedding else "cpu")
+    require(device in ("cpu", "cuda"), "device must be cpu or cuda")
+    if stage in PACT_HOST_STAGES and device == "cpu":
         # A host process: tools.pact_host_stage checks the producer tree before anything imports Tessera.
-        for name, arm in spec["arms"].items():
+        for name, arm in ([(None, {})] if embedding else spec["arms"].items()):
             require(not arm.keys() & {"producer_platform", "image", "environment", "plan_inputs", "topology", "device", "cached_producer_commit"}, "arm overrides campaign identity")
-            fields = common | dict(arm=name, **arm)
-            if plan["shared_files"]:
+            fields = common if embedding else common | dict(arm=name, **arm)
+            if plan["shared_files"] and (not embedding or "body_source" in fields):
                 require_body_view(fields, base)
-            label = f"{stage}-{campaign_label(name)}"
+            label = stage if embedding else f"{stage}-{campaign_label(name)}"
             row = job_row(label, write(output, f"{label}.json", codec.encoded(job_pins(fields, base))),
                           placement=X86_PLACEMENT, gpus=0)
             # Isolated startup: no inherited PYTHONPATH or user site before the launcher checks the tree.
@@ -545,13 +548,13 @@ def jobs(spec, base, output, published, *, shard_row=None, host_python="python3"
         def mount(source, target, readonly=True):
             mounts[str(target)] = dict(source=str(source), target=str(target), readonly=readonly)
         traces = trace_pins(payload)
-        if capture or stage in ("wire-shard", "wire-mtp") or (serving and (traces or payload.get("kind") == "teacher")):
+        if capture or stage in ("wire-shard", "wire-mtp") or (embedding and "body_source" not in payload) or (serving and (traces or payload.get("kind") == "teacher")):
             source = Path(plan["model"]).resolve(strict=True)
             mount(source, source)
         if (capture or stage in ("stage2", "stage4")) and plan["shared_files"]:
             replica, = {Path(row["source"]).parent for row in plan["shared_files"]["files"].values()}
             mount(replica, replica)
-        exported = serving or stage == "export-arm"  # A CUDA export reads its body view as mounts, like a serve.
+        exported = serving or stage == "export-arm" or (embedding and "body_source" in payload)
         if exported and plan["shared_files"]:
             view = payload["checkpoint_mounts"]
             target = Path(payload["checkpoint" if serving else "body_source"])
@@ -577,6 +580,11 @@ def jobs(spec, base, output, published, *, shard_row=None, host_python="python3"
         writable = {results}
         if "source_digest_cache" in payload:
             writable.add(Path(payload["source_digest_cache"]))
+        if stage == "export-arm" and "embedding_wire" in payload:
+            directory = Path(payload["embedding_wire"]["path"]).parent
+            require(plan.get("embedding") and not any(path.resolve().is_relative_to(directory) for path in writable)
+                    and directory != root, "embedding wire requires a separate read-only input directory")
+            mount(directory, directory)
         if shards is not None:
             mount(root, root)
             external = {path for path in wires if not path.is_relative_to(root)}
@@ -632,7 +640,7 @@ def jobs(spec, base, output, published, *, shard_row=None, host_python="python3"
             )
         launch_arg = codec.text(launch)
         require_unwritable_rust_engines(launch["container"]["mounts"], Path(checkout["source"]))
-        if shards is not None or tiers or built_mount is not None or stage == "export-arm":
+        if shards is not None or tiers or built_mount is not None or stage in PACT_HOST_STAGES:
             validate_container(launch)
             validate_pact_mounts(launch, stage, launch["container"]["mounts"], Path(checkout["source"]))
             # Linux allows 32 pages per argument, including the terminator. Use 4 KiB pages.
@@ -647,7 +655,7 @@ def jobs(spec, base, output, published, *, shard_row=None, host_python="python3"
             row["cores"] = 5
         row["argv"] = [host_python, "-m", "tools.tessera_campaign_container", "--spec", launch_arg, "--", *row["argv"]]
         rows.append(row)
-    if stage in ("capture-routes", "capture-hessians", "capture-mtp-hessians", "wire-mtp"):
+    if capture_only or stage in ("wire-mtp", "wire-embedding"):
         if stage in ("capture-mtp-hessians", "wire-mtp"):
             require(plan.get("mtp_plan"), f"{stage} requires mtp_plan in plan_inputs")
         add(stage, {}, 1)

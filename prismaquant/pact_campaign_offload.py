@@ -251,6 +251,32 @@ def bind_body(spec, base, plan, source_id):
     return proof
 
 
+def export_source(plan, spec, base, *, body, container):
+    """Keep the authenticated checkpoint under one snapshot until the last weight read."""
+    from tessera.checkpoint_identity import SourceSnapshot, source_identity
+    from tessera.source_digest_cache import SourceDigestCache
+    from .pact_campaign_io import require_body_view
+
+    source = Path(spec["body_source"] if body else plan["model"])
+    if body and not container:
+        require_body_view(spec, base)  # Reject links and FIFOs before the first read.
+    config = source_model_config(plan, source=source)
+    cache = None
+    if "source_digest_cache" in spec:
+        path = Path(spec["source_digest_cache"])
+        path.mkdir(exist_ok=True, parents=True)
+        cache = SourceDigestCache(path, source=source)
+    snapshot = SourceSnapshot(source, SourceDigestCache.fingerprint)
+    loader_inventory(source, snapshot=snapshot, readonly=container)
+    identity = source_identity(source, digest_cache=cache, snapshot=snapshot)
+    if body and not container:
+        require_body_view(spec, base)  # Check the inodes that the snapshot now watches.
+    proof = bind_body(spec, base, plan, identity) if body else None
+    if not body:
+        bind_source(plan, identity, read_pin(base, spec["source_files"]))
+    return source, config, identity, snapshot, cache, proof
+
+
 def body_view(spec, base, output):
     """Hard-link the pinned body mounts into one host directory and prove it against the body proof.
 
@@ -402,19 +428,80 @@ def cached_producer_flags(units, tree):
 
     Tessera hashes the package of that Tessera again, and refuses one that is not the one source seal of the units.
     """
+    return "--cached-producer-package", str(tree / "tessera"), "--cached-producer-source-sha256", _producer_seal(units)
+
+
+def _producer_seal(units):
     seals = {unit["identity"]["encoder_source_sha256"] for unit in units.values()}
     require(len(seals) == 1, "cached units have more than one producer source seal")
-    return "--cached-producer-package", str(tree / "tessera"), "--cached-producer-source-sha256", seals.pop()
+    return seals.pop()
 
 
-def require_mtp_wire_image(plan, spec, wired):
-    """``wire-mtp`` runs on the plan's serving image only, also when export-arm serves its audited upgrade (#6184)."""
+def _cache_manifest(directory, source, units, tree, embedding):
+    from tessera import cached_unit
+
+    def manifest(records):
+        return dict(schema=cached_unit.CACHE_SCHEMA, source=source, units=records)
+
+    if embedding:
+        record = units[embedding]
+        seal = record["identity"]["encoder_source_sha256"]
+        current = cached_unit.encoder_source_sha256()
+        if tree is None:
+            require(_producer_seal(units) == current, "cached producer differs from pinned Tessera")
+        else:
+            body = {name: unit for name, unit in units.items() if name != embedding}
+            historical = _producer_seal(body)
+            if seal != historical:
+                require(seal == current, "unknown embedding producer seal")
+
+                def child(name, records, package, digest):
+                    ref = write(directory, name, codec.encoded(manifest(records)))
+                    return dict(manifest=dict(path=str((directory / name).resolve()), sha256=ref["sha256"]),
+                                producer_package=dict(path=str(package.resolve()), sha256=digest))
+
+                children = [child("body.json", body, tree / "tessera", historical),
+                            child("embedding.json", {embedding: record}, Path(cached_unit.__file__).parent, current)]
+                return dict(schema=cached_unit.COMPOSED_CACHE_SCHEMA, source=source, children=children), ()
+    return manifest(units), cached_producer_flags(units, tree) if tree is not None else ()
+
+
+def require_mtp_wire_image(plan, spec, wired, label="MTP"):
+    """Sidecar wires use the plan image even when export uses an audited upgrade."""
     from .pact_campaign_io import at_plan_serving_image, plan_serving_image
 
     image = plan_serving_image(plan) or spec.get("image")
     require(wired.get("environment") == at_plan_serving_image(plan, spec.get("environment"))
             and isinstance(image, str) and image and wired.get("image") == image,
-            "MTP wires and export-arm differ on environment")
+            f"{label} wires and export-arm differ on environment")
+
+
+def _sidecar_shard(plan, spec, base, key, label, *extra):
+    ref = spec[key]
+    shard = read_pin(base, ref)
+    wired = shard["inputs"]
+    for field in ("plan_inputs", "topology", "source_files", *extra):
+        expected = spec[field].get("sha256") if isinstance(spec.get(field), dict) else None
+        actual = wired[field].get("sha256") if isinstance(wired.get(field), dict) else None
+        require(expected and expected == actual, f"{label} wires and export-arm differ on {field}")
+    require_mtp_wire_image(plan, spec, wired, label)
+    return pin(base, ref).path.resolve().parent, shard
+
+
+def _embedding_catalog(plan, spec, base):
+    emb = plan.get("embedding")
+    require(emb, "unexpected embedding_wire without a planned embedding")
+    root, shard = _sidecar_shard(plan, spec, base, "embedding_wire", "embedding")
+    owner, fmt, catalog = emb["owner"], emb["format"], shard["catalog"]
+    require(catalog.keys() == {fmt} and catalog[fmt].keys() == {owner}, "embedding wire differs from planned owner or format")
+    row = catalog[fmt][owner]
+    require(isinstance(row, dict) and row["identity"]["unit"] == owner and row["identity"]["calibration"] is None
+            and row["identity"]["source"]["shape"] == emb["shape"]
+            and emb["entry"].items() <= row["identity"]["recipe"].items(), "embedding wire identity differs from plan")
+    name = row["rel_path"]
+    require(Path(name).name == name == row["file"] and stat.S_ISREG((root / name).lstat().st_mode),
+            "embedding wire must be a regular file in its shard directory")
+    return root, catalog, {owner: fmt}
 
 
 def _require_hout_exporter(command, env):
@@ -462,11 +549,9 @@ def export_arm(spec, base, output, *, cached_producer=None):
     import subprocess
     import sys
     from tempfile import TemporaryDirectory
-    from tessera.cached_unit import CACHE_SCHEMA
-    from tessera.checkpoint_identity import SourceSnapshot, source_identity
-    from tessera.source_digest_cache import SourceDigestCache
+    from tessera.checkpoint_identity import source_identity
     import tessera
-    from .pact_campaign_io import container_stage, require_body_view
+    from .pact_campaign_io import container_stage
     from .tessera_reuse_authority import AUTHORITY_PATH
     from .pact_campaign_io import measured_environment, require_plan_serving_image, require_spark_host
     from .pact_campaign_plan import output_head_tensor
@@ -478,6 +563,7 @@ def export_arm(spec, base, output, *, cached_producer=None):
     if device == "cuda":
         require_spark_host()  # Only a Spark export holds a GPU.
     plan = read_pin(base,spec["plan_inputs"])
+    embedding = _embedding_catalog(plan, spec, base) if "embedding_wire" in spec else None
     container = container_stage()
     # A container always names its launcher image, even for a plan with no environment pins.
     digest = os.environ.get("PACT_IMAGE_DIGEST")
@@ -505,15 +591,8 @@ def export_arm(spec, base, output, *, cached_producer=None):
     if mtp_plan:
         require("mtp_wires" in spec and "mtp_hessian_reference" in spec,
                 "export-arm with mtp_plan requires pinned mtp_wires and mtp_hessian_reference")
-        mtp_ref = pin(base, spec["mtp_wires"])
-        mtp_shard = read_pin(base, spec["mtp_wires"])
+        mtp_root, mtp_shard = _sidecar_shard(plan, spec, base, "mtp_wires", "MTP", "mtp_hessian_reference")
         mtp_inputs = mtp_shard["inputs"]
-        for key in ("plan_inputs", "topology", "source_files", "mtp_hessian_reference"):
-            expected_sha = spec[key].get("sha256") if isinstance(spec.get(key), dict) else None
-            actual_sha = mtp_inputs[key].get("sha256") if isinstance(mtp_inputs.get(key), dict) else None
-            require(bool(expected_sha) and expected_sha == actual_sha,
-                    f"MTP wires and export-arm differ on {key}")
-        require_mtp_wire_image(plan, spec, mtp_inputs)
         mtp_hessian = pin(base, spec["mtp_hessian_reference"])
         require(file_sha256hex(mtp_hessian.path) == mtp_hessian.sha256, "MTP fit Hessian reference differs from pin")
         mtp_hout = _export_hout(spec, base, mtp_inputs, mtp_hessian, "mtp_hout_diags", require_canonical=True)
@@ -521,30 +600,16 @@ def export_arm(spec, base, output, *, cached_producer=None):
         if mtp_hout is not None:
             require(hout.keys().isdisjoint(mtp_hout), "body and MTP hout_diags overlap")
             hout.update(mtp_hout)
-        mtp_wires_bundle = (mtp_ref.path.resolve().parent, mtp_shard["catalog"])
+        mtp_wires_bundle = (mtp_root, mtp_shard["catalog"])
     else:
         require(not {"mtp_wires", "mtp_hessian_reference", "mtp_hout_diags"}.intersection(spec),
                 "unexpected mtp_wires or mtp_hessian_reference without mtp_plan")
-    source = Path(spec["body_source"] if plan["shared_files"] else plan["model"])
-    host_view = plan["shared_files"] and not container
-    if host_view:
-        require_body_view(spec, base)  # before any read: a FIFO or symlink is refused, not opened
-    source_config = source_model_config(plan, source=source)
     plan_path = output / ("body-plan.json" if plan["shared_files"] else "plan.json")
     checkpoint = output / "checkpoint"
     cache_path = Path(spec["source_digest_cache"])
-    cache_path.mkdir(exist_ok=True, parents=True)
-    source_cache = SourceDigestCache(cache_path,source=source)
-    snapshot = SourceSnapshot(source, SourceDigestCache.fingerprint)
-    loader_inventory(source, snapshot=snapshot, readonly=container)
-    source_id = source_identity(source,digest_cache=source_cache,snapshot=snapshot)
-    if host_view:
-        require_body_view(spec, base)  # and again for the inodes the snapshot now watches
-    if plan["shared_files"]:
-        passthrough = bind_body(spec, base, plan, source_id)["passthrough"]
-    else:
-        bind_source(plan, source_id, read_pin(base, spec["source_files"]))
-        passthrough = passthrough_identity(source, source_id["tensors"], plan["fixed_source_bytes"])
+    source, source_config, source_id, snapshot, source_cache, proof = export_source(
+        plan, spec, base, body=bool(plan["shared_files"]), container=container)
+    passthrough = proof["passthrough"] if proof else passthrough_identity(source, source_id["tensors"], plan["fixed_source_bytes"])
     exporter = [sys.executable, "-B", "-m", "tessera.export_serving"]
     imports = os.pathsep.join(str(Path(m.__file__).resolve().parents[1]) for m in (sys.modules[__package__], tessera))
     env = os.environ | {"TESSERA_GIT": runtime_pin.producer_commit, "PYTHONPATH": imports, "PYTHONDONTWRITEBYTECODE": "1"}
@@ -556,11 +621,14 @@ def export_arm(spec, base, output, *, cached_producer=None):
         if mtp_wires_bundle is not None:
             mtp_assignments = {name: fmt for mod, fmt in mtp_plan["formats"].items() for name in mtp_plan["members"][mod]}
             catalogs.append((*mtp_wires_bundle, mtp_assignments))
+        if embedding:
+            catalogs.append(embedding)
         units, staged = _stage_cached_units(directory, catalogs)
         hessian_arg = (_write_hessian_collection(directory, [(hessian.path, hessian.sha256),
                                                              (mtp_hessian.path, mtp_hessian.sha256)])
                        if mtp_hessian is not None else hessian.path)
-        manifest = write(directory,"manifest.json",codec.encoded(dict(schema=CACHE_SCHEMA,source=source_id,units=units)))
+        document, flags = _cache_manifest(directory, source_id, units, cached_producer, embedding and plan["embedding"]["owner"])
+        manifest = write(directory, "manifest.json", codec.encoded(document))
         destination = directory / "part" if head_image else checkpoint
         cmd = [*exporter,str(source),str(destination),"--plan-json",str(plan_path),
                "--device",device,"--cached-units",str(directory/manifest["path"]),"--hessian",str(hessian_arg),
@@ -573,8 +641,7 @@ def export_arm(spec, base, output, *, cached_producer=None):
         if head_image:
             cmd.extend(("--partition", "0/1", "--partition-runtime-image", head_image,
                         "--fit-tp-size", str(plan["tensor_parallel"])))
-        if cached_producer is not None:
-            cmd.extend(cached_producer_flags(units, cached_producer))
+        cmd.extend(flags)
         if ref := table["input_scales"]:
             scales = pin(base,ref)
             require(file_sha256hex(scales.path) == scales.sha256,"export input scales differ")
