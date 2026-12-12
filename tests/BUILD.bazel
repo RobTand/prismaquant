@@ -1196,6 +1196,23 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "test_layer_major_invariants_lib",
+    srcs = [
+        "test_layer_major_invariants.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/hardware_tiers",
+        "//:prismaquant/io_engine",
+        "//:prismaquant/layer_major",
+        "//:prismaquant/pact_campaign_probe",
+        ":full_model_b2",
+        "@pq_pip//pytest",
+        "@pq_pip//torch",
+    ],
+)
+
 pq_py_test(
     name = "test_glm_derivative_reach",
     path = "tests/test_glm_derivative_reach.py",
@@ -11271,6 +11288,23 @@ pq_py_test(
         "//:pqtel/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_layer_major_invariants",
+    path = "tests/test_layer_major_invariants.py",
+    library = ":test_layer_major_invariants_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
