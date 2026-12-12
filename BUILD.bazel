@@ -16919,6 +16919,23 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/plan_view",
+    srcs = [
+        "prismaquant/plan_view.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_operators",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+        ":prismaquant/memory_management",
+        ":prismaquant/model_structure_metadata",
+        ":prismaquant/pact_campaign_roles",
+        "@pq_pip//tessera_quant",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/serving_runtime_patches/glm53_dflash2_drafter/selfcheck_glm53_dflash2_drafter",
     srcs = [
         "prismaquant/serving_runtime_patches/glm53_dflash2_drafter/selfcheck_glm53_dflash2_drafter.py",
