@@ -1249,6 +1249,14 @@ BuildBuddy evidence that the PR author runs. The batch draft's own `gate`
 result remains the merge verdict.
 See [the CI gate contract](ci_gate.md#test-selection-before-queue-admission).
 
+As of: 2026-12-12, the queue requires the two pull request checks of `ci.yml`, PQ #6317. Source: `.mergify.yml`, `.github/workflows/ci.yml`.
+Each draft must pass `boundary allowlists only shrink` and `import surface` in addition to `gate`.
+Before that date, a draft with a failed check of the two could merge, because classic protection requires no status check.
+`ci.yml` runs the two jobs on each `pull_request` event with no branch, path or author filter, so each Mergify draft has them.
+A failed check of the two on an original PR head keeps that PR out of the queue (`-check-failure`).
+A missing check does not: GitHub starts no workflow on a PR that the TL3b App opens.
+`tests/test_gate_workflow.py` holds the conditions and the trigger together.
+
 As of: 2026-12-02, closed-PR gate cancellation, PQ #5559. Source: `.github/workflows/cancel-closed-gate.yml`, `.github/workflows/gate.yml`.
 When a same-repository PR or Mergify draft closes, `cancel-closed-gate.yml`
 cancels its active Merge gate runs (#5559). The Merge gate cleanup step
