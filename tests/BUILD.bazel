@@ -18266,6 +18266,7 @@ pq_py_test(
         "//:experiments/alloc_lead_asd/launch",
         "//:pqtel/__init__",
         "//:prismaquant/__init__",
+        "//:prismaquant/campaign_container_spec",
         "//:prismaquant/cost_currency",
         "//:prismaquant/digests",
         "//:prismaquant/kl_fisher",

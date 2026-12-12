@@ -28,8 +28,8 @@ def host_stage_command(stage, operands, *, environ, executable):
         operands = operands[2:]
     probe = operands[:1] == ["--check-worker"] and operands[1:] in ([], ["host"], ["container"])
     worker = stage == "run" and (probe or len(operands) == 5 and operands[0] == "--worker")
-    if not (worker or stage == "export-arm" and len(operands) == 2):
-        raise SystemExit(f"usage: python -I -B {Path(__file__).name} export-arm SPEC OUTPUT | run --worker ... | run --check-worker")
+    if not (worker or stage in _spec["PACT_HOST_STAGES"] and len(operands) == 2):
+        raise SystemExit(f"usage: python -I -B {Path(__file__).name} (export-arm|wire-embedding) SPEC OUTPUT | run --worker ... | run --check-worker")
     if "PACT_IMAGE_DIGEST" in environ:
         raise SystemExit("a launcher image digest names a container stage, not a host stage")
     # All host imports need the full producer tree used by export-arm.

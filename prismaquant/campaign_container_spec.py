@@ -18,7 +18,8 @@ import runpy
 import stat
 
 
-PACT_PRODUCER_STAGES = frozenset(("capture-hessians", "capture-mtp-hessians", "stage1", "wire-shard", "wire-mtp", "export-arm"))
+PACT_HOST_STAGES = frozenset(("wire-embedding", "export-arm"))
+PACT_PRODUCER_STAGES = PACT_HOST_STAGES | {"capture-hessians", "capture-mtp-hessians", "stage1", "wire-shard", "wire-mtp"}
 PACT_SERVING_STAGES = frozenset(("stage2", "stage4"))
 PACT_CAPTURE_STAGES = frozenset(("capture-routes", "capture-hessians", "capture-mtp-hessians", "stage1"))
 PACT_CONTAINER_STAGES = PACT_CAPTURE_STAGES | PACT_PRODUCER_STAGES | PACT_SERVING_STAGES
