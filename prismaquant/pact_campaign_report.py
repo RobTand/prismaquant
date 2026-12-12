@@ -8,15 +8,15 @@ from pathlib import Path
 
 from .activation_operators import candidate_format
 from .commingling_receipt import ComminglingReceipt, exact_receipt_json
-from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
+from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, file_sha256hex
 from .pact_campaign_io import (
     Wave2CRecords, campaign_case_inputs, campaign_json, campaign_label, campaign_solve_json, catalog_roles, pin, pinned_bytes, read_pin, recorded_wave2c,
     require, role_digest, source_model_accounting, write,
 )
 from .pact_campaign_mixed import require_producer_catalog, frame_key, modeled_frame, wire_cells
-from .pact_campaign_plan import deployed, manifest_format, sidecar_formats
+from .pact_campaign_plan import block_owners, deployed, manifest_format, sidecar_formats
 from .pact_campaign_roles import EDITIONS, OPTIONAL_HEADS, block_format_key, tier_admits, validate_role_formats
-from .pact_platform_tiers import PLATFORM_TIERS, format_family, platform_tier
+from .pact_platform_tiers import PLATFORM_TIERS, allowed_formats_for_tier, format_family, platform_tier
 from .pact_v2_binder import PhysicalSchedule, WorkloadSpec, replay_pareto_v2
 from .pact_v2_cli import replay_proposal_bytes
 from .pact_v2_promotion import frontier_observations, whole_model_bpp
@@ -51,7 +51,8 @@ def _stage3_curve_point(point, frontier, accounting, fixed_wire):
     resident = sum(ranks)
     counts = dict(total_unique_params=accounting["total_unique_params"],
                   unquantizable_unique_params=accounting["unquantizable_unique_params"],
-                  total_disk_bytes=None if fixed is None else wire + fixed, total_resident_bytes=resident)
+                  total_disk_bytes=None if fixed is None else wire + fixed + accounting.get("sidecar_bytes", 0),
+                  total_resident_bytes=resident)
     quantizable = accounting["quantizable_params"]
     planned = accounting["plan_quantizable_params"]
     reason = None
@@ -77,15 +78,26 @@ def _stage3_curve_point(point, frontier, accounting, fixed_wire):
                 **counts, **bpp)
 
 
-def _read_b2(inputs_dir, inputs):
+def _report_inputs(priced):
+    from .pact_campaign_prices import _trace_pair
+
+    inputs, root = priced["inputs"], Path(priced["input_directory"])
+    receipt = exact_receipt_json(pinned_bytes(root, inputs["receipt"]))
+    traces = _trace_pair(receipt["evidence"])
+
+    def stage1(ref):
+        doc = read_pin(root, ref)
+        require(_trace_pair(doc) == traces, "Stage 1 traces differ from Stage 2")
+        return doc
+
     combined = {}
     for component in inputs["sensitivity"]:
-        for unit, row in read_pin(inputs_dir, component)["per_unit"].items():
+        for unit, row in stage1(component)["per_unit"].items():
             prices = combined.setdefault(unit, {})
             require(not prices.keys() & row.keys(), f"duplicate B2 prices for {unit}")
             prices.update(row)
     require(combined, "missing B2 prices")
-    return combined
+    return receipt, combined, stage1(inputs["catalog"])
 
 
 def _realized_wire_formats(prices, schedule, receipt, plan, receipt_dir):
@@ -158,10 +170,9 @@ def _verified_variant_formats(prices, realized):
     requested = prices["inputs"].get("allowed_formats")
     if requested is not None and "adaptive" in (prices["inputs"].get("continuous") or {}):
         requested = [fmt for fmt in requested if fmt in realized]
-    if "platform_tier" in prices:
-        from .pact_platform_tiers import allowed_formats_for_tier
-        tier = prices["platform_tier"]
-        require(prices["inputs"].get("platform_tier", tier) == tier, "price platform tier differs")
+    tier = prices.get("platform_tier")
+    require(prices["inputs"].get("platform_tier", tier) == tier, "price platform tier differs")
+    if tier is not None:
         requested = list(allowed_formats_for_tier(tier, sorted(realized) if requested is None else requested))
     require(allowed == requested, "allowed_formats differ from price inputs")
     if allowed is not None:
@@ -199,7 +210,7 @@ def _adaptive_topology(priced, price_dir, plan, bound, combined):
         if inputs.get("allowed_formats") is not None:
             formats.intersection_update(inputs["allowed_formats"])
         if tier := priced.get("platform_tier"):
-            formats = {f for f in formats if tier_admits(tier, f)}
+            formats = set(allowed_formats_for_tier(tier, formats))
         require(sorted(formats) == doc["realized_formats"][name], f"adaptive capture menu differs at {name}")
         extra = formats - {fmt for _, fmt in block["candidate_formats"]}
         for unit in units:
@@ -209,7 +220,7 @@ def _adaptive_topology(priced, price_dir, plan, bound, combined):
     return topology | {"blocks": blocks}
 
 
-def _stage3_inputs(priced, price_dir, receipt, combined, solve):
+def _stage3_inputs(priced, price_dir, receipt, combined, solve, catalog_doc=None):
     inputs = priced["inputs"]
     root = Path(priced["input_directory"])
     require(all(inputs[k]["sha256"] == solve[k]["sha256"] for k in ("scope", "receipt"))
@@ -222,13 +233,15 @@ def _stage3_inputs(priced, price_dir, receipt, combined, solve):
     plan = read_pin(root, inputs["plan_inputs"]) if "plan_inputs" in inputs else {}
     if "plan_inputs" in inputs:
         require(bound.scope.profile_sha256 == inputs["plan_inputs"]["sha256"], "price plan differs from Stage 2")
+    require(priced.get("platform_tier") == inputs.get("platform_tier", plan.get("platform_tier")),
+            "price platform tier differs from the campaign")
     adaptive = "adaptive" in (inputs.get("continuous") or {})
     topo = _adaptive_topology(priced, price_dir, plan, bound, combined) if adaptive else None
     if adaptive:
-        for menu in schedule.blocks:
-            name = menu[0].operators[0].module
-            require(sorted({f for o in menu for f in o.assignment.values()}) == priced["adaptive_formats"][name],
-                    f"adaptive schedule differs at {name}")
+        menus = {menu[0].operators[0].module: sorted({f for o in menu for f in o.assignment.values()})
+                 for menu in schedule.blocks}
+        require(len(menus) == len(schedule.blocks) and menus == priced["adaptive_formats"],
+                "adaptive schedule differs from the measured menu")
     modeled_blocks = {}
     for menu in schedule.blocks:
         for option in menu:
@@ -247,7 +260,7 @@ def _stage3_inputs(priced, price_dir, receipt, combined, solve):
         manifest = next(ref for key, ref in bound.evidence.items() if key.startswith("manifest/"))
         modules, _ = deployed(plan, topo, read_pin(sources["receipt"].path.parent,
                                                   {"path": manifest.path, "sha256": manifest.sha256}))
-        catalog = read_pin(root, inputs["catalog"])["catalog"]
+        catalog = (catalog_doc if catalog_doc is not None else read_pin(root, inputs["catalog"]))["catalog"]
         degree = bound.scope.tensor_parallel
         if degree > 1:
             require_producer_catalog(bound, inputs["catalog"])
@@ -265,8 +278,14 @@ def _stage3_inputs(priced, price_dir, receipt, combined, solve):
                         and frame.get("resident_by_rank") == list(option.resident_bytes)
                         and frame.get("reference_operators") == [u.operator for u in option.operators],
                         f"modeled price differs from scheduled evidence for {key}")
+    sidecars = sidecar_formats(plan)
+    sizes = [priced["frames"].get(f"{fmt}/{name}", {}).get("container_bytes") for name, fmt in sidecars.items()]
+    require(all(type(n) is int and n > 0 for n in sizes)
+            and sidecars.keys().isdisjoint(priced["fixed_frames"].keys() | priced["members"].keys()),
+            "missing or overlapping sidecar frame bytes")
     accounting = source_model_accounting(plan) | dict(quantizable_params=priced["quantizable_params"],
-                                                      plan_quantizable_params=plan.get("quantizable_params"))
+                                                      plan_quantizable_params=plan.get("quantizable_params"),
+                                                      sidecar_bytes=sum(sizes))
     formats = _realized_wire_formats(priced, schedule, bound, plan, sources["receipt"].path.parent)
     return sources, accounting, schedule, formats, schedule.fixed_families
 
@@ -333,8 +352,14 @@ def _replay_owner_index(receipt, schedule=None):
     return owner_index, sizes
 
 
+def _frame_owners(frame, key, module, owner_index):
+    """Return each census owner and its modeled size, if the schedule replaces that size."""
+    if "reference_operators" in frame:
+        return [((op, module), n) for op, n in zip(frame["reference_operators"], frame["resident_by_rank"], strict=True)]
+    return [(owner, None) for owner in owner_index[0][key, module]]
+
+
 def _replay_accounting(priced, receipt, owner_index, point, digest):
-    owners_by_label, captured = owner_index
     owners = set(map(tuple, priced["stock"]))
     containers, projections = dict(priced["fixed_frames"]), {}
     degree = receipt["scope"]["tensor_parallel"]
@@ -347,13 +372,10 @@ def _replay_accounting(priced, receipt, owner_index, point, digest):
             key = f"{block_format_key({u: point['assignment'][u] for u in members})}/{module}"
         keys.append(key)
         frame = priced["frames"][key]
-        if "reference_operators" in frame:
-            for rank, (anchor, size) in enumerate(zip(frame["reference_operators"], frame["resident_by_rank"], strict=True)):
-                owner = anchor, module
-                owners.add(owner)
-                live[rank] += size - captured[owner]
-        else:
-            owners.update(owners_by_label[key, module])
+        for owner, size in _frame_owners(frame, key, module, owner_index):
+            owners.add(owner)
+            if size is not None:
+                live[receipt["scope"]["operators"][owner[0]]["rank"]] += size - owner_index[1][owner]
         containers[module] = frame["container_bytes"]
         if frame["projections"]:
             projections[module] = frame["projections"]
@@ -405,15 +427,13 @@ def report_campaign(spec, base, output, *, spec_base=None, replay_recipe=None):
         require(recorded_wave2c(replay_recipe) and replay_recipe["report"] ==
                 {k: v for k, v in spec.items() if k not in ("prices", "solved")}, "unknown recorded report producer")
         require(inputs["catalog"] == replay_recipe["price"]["catalog"], "different recorded Wave 2C catalog")
-    receipt = exact_receipt_json(pinned_bytes(inputs_dir, inputs["receipt"]))
-    combined = _read_b2(inputs_dir, inputs)
+    receipt, combined, catalog_doc = _report_inputs(priced)
     solve = solved["inputs"]
     if not history:
-        sources, accounting, physical, realized, _ = _stage3_inputs(priced, price_dir, receipt, combined, solve)
+        sources, accounting, physical, realized, _ = _stage3_inputs(priced, price_dir, receipt, combined, solve, catalog_doc)
         allowed = _verified_variant_formats(priced, realized)
         require(solve["cases"].keys() == solved["cases"].keys(), "solved case roster differs")
     receipt_dir = pin(inputs_dir, inputs["receipt"]).path.parent
-    catalog_doc = read_pin(inputs_dir, inputs["catalog"])
     catalogue = Wave2CRecords(catalog_doc) if history else catalog_doc["catalog"]
 
     def publish(source_dir, record, name):
@@ -591,15 +611,14 @@ def compare_variant_frontiers(variant_reports, base, *, tier_by_variant=None):
         shared = provenance
         inputs = prices["inputs"]
         require(report["inputs"] == inputs, f"{name}: report input references differ")
-        root = Path(prices["input_directory"])
         price_dir = pin(base, refs["prices"]).path.parent
         summary_dir = pin(base, refs["summary"]).path.parent
         require("solved" in report, f"{name}: report requires a pinned solve summary")
         solve = campaign_solve_json(pinned_bytes(summary_dir, report["solved"]), stage="solved")["inputs"]
-        receipt = exact_receipt_json(pinned_bytes(root, inputs["receipt"]))
-        sources, accounting, physical, realized, fixed_families = _stage3_inputs(prices, price_dir, receipt, _read_b2(root, inputs), solve)
+        receipt, combined, catalog_doc = _report_inputs(prices)
+        sources, accounting, physical, realized, fixed_families = _stage3_inputs(
+            prices, price_dir, receipt, combined, solve, catalog_doc)
         owner_index = _replay_owner_index(receipt, physical)
-        pinned_bytes(root, inputs["catalog"])
         track, = report["tracks"].values()
         require(track["cases"].keys() == solve["cases"].keys(), f"{name}: reported case roster differs")
         allowed = _verified_variant_formats(prices, realized)
@@ -689,16 +708,14 @@ def catalog_frontier(base, refs):
             and report["scope_digest"] == priced["scope_digest"] == schedule["scope_digest"]
             and priced["schedule"]["sha256"] == track["schedule"]["sha256"],
             "catalog frontier and prices have different provenance")
-    inputs = priced["inputs"]
-    inputs_root = Path(priced["input_directory"])
-    receipt = exact_receipt_json(pinned_bytes(inputs_root, inputs["receipt"]))
+    receipt, combined, catalog_doc = _report_inputs(priced)
     require(receipt["scope"]["tensor_parallel"] == 1 and receipt["inventory_basis"] == "resident_tensors",
             "catalog requires a single-card resident tensor census")
     if "release_sharing" in refs or "release_sharing" in priced:
         _require_block_local_prices(receipt, priced["members"])
     solve = campaign_solve_json(pinned_bytes(root, report["solved"]), stage="solved")["inputs"]
     sources, _, physical, realized, _ = _stage3_inputs(priced, pin(base, refs["prices"]).path.parent, receipt,
-                                                       _read_b2(inputs_root, inputs), solve)
+                                                       combined, solve, catalog_doc)
     allowed = _verified_variant_formats(priced, realized)
     require(track["allowed_formats"] == allowed, "catalog edition formats differ")
     owner_index = _replay_owner_index(receipt, physical)
@@ -798,7 +815,13 @@ def _campaign_prices(spec, base):
     require(all(shared == provenance and prices["members"] == black["members"]
                 and prices["fixed_frames"] == black["fixed_frames"] and prices["quantizable_params"] == black["quantizable_params"]
                 for prices, _, _, shared in variants.values()), "editions have different Stage 0–2 inputs")
-    topology = read_pin(Path(black["input_directory"]), black["inputs"]["topology"])
+    root = Path(black["input_directory"])
+    topology = read_pin(root, black["inputs"]["topology"])
+    plan = read_pin(root, black["inputs"]["plan_inputs"])
+    for module, fmt in sidecar_formats(plan).items():
+        key = f"{fmt}/{module}"
+        require(all(other["frames"][key] == black["frames"][key] for other, _, _, _ in variants.values()),
+                f"edition sidecar frame evidence differs at {key}")
     roster = {block["module"]: {fmt for _, fmt in block["candidate_formats"]} for block in topology["blocks"]}
     if "adaptive" in (black["inputs"].get("continuous") or {}):
         roster = {name: set(fs) for name, fs in black["adaptive_formats"].items()}
@@ -838,11 +861,6 @@ def _campaign_prices(spec, base):
         require(policy is not None, "release packaging requires a bound policy")
         report = (read_pin(base, sharing) if "release_sharing" in refs
                   else read_pin(pin(base, refs["prices"]).path.parent, sharing))
-        plan = read_pin(root, inputs["plan_inputs"])
-        for module, fmt in sidecar_formats(plan).items():
-            key = f"{fmt}/{module}"
-            require(all(other["frames"][key] == prices["frames"][key] for other, _, _, _ in variants.values()),
-                    f"edition sidecar frame evidence differs at {key}")
         catalog = read_pin(root, inputs["catalog"])["catalog"]
         frontier["release_rows"] = verified_release_rows(policy, report, schedule, catalog, plan,
                                                          members=prices["members"], frames=prices["frames"])
@@ -868,21 +886,35 @@ def _resident_backings(priced, prices_path, shards):
     source = Path(priced["input_directory"])
     receipt = exact_receipt_json(pinned_bytes(source, priced["inputs"]["receipt"]))
     schedule = PhysicalSchedule.read(pin(prices_path.parent, priced["schedule"]))
-    index, _ = _replay_owner_index(receipt, schedule)
-    by_owner = defaultdict(set)
+    index = _replay_owner_index(receipt, schedule)
+    by_owner, modeled = defaultdict(set), defaultdict(set)
+    private = {}
     for (block, fmt), shard in shards.items():
-        for owner in index[f"{fmt}/{block}", block]:
-            by_owner[owner].add(shard)
+        key = f"{fmt}/{block}"
+        for owner, size in _frame_owners(priced["frames"][key], key, block, index):
+            if size is None:
+                by_owner[owner].add(shard)
+            else:
+                modeled[owner].add(shard)
+                private[shard] = size
     fixed = set(map(tuple, priced["stock"]))
     backings = defaultdict(int)
     for row in receipt["resident_inventory"]:
         owners = {(owner["operator"], owner["module"]) for owner in row["owners"]}
+        # A modeled choice inherits only the anchor's shared backings, including any in the fixed floor.
+        shared = set().union(*(modeled[o] for o in owners)) if len(owners) > 1 else set()
+        for shard in shared:
+            private[shard] -= row["byte_count"]
         if owners & fixed:
             backings[()] += row["byte_count"]
         else:
-            selected = tuple(sorted(set().union(*(by_owner[owner] for owner in owners))))
+            selected = tuple(sorted(shared.union(*(by_owner[owner] for owner in owners))))
             if selected:
                 backings[selected] += row["byte_count"]
+    for shard, size in private.items():
+        require(size >= 0, f"modeled resident bytes below shared backings for {shard}")
+        if size:
+            backings[shard,] += size
     return [[list(shards), size] for shards, size in sorted(backings.items())]
 
 
@@ -906,12 +938,82 @@ def _catalog_source(spec, spec_base, priced):
     return plan, config, fixed
 
 
+def _sidecar_shard(parts, expected):
+    """Hash the canonical package shard and its wire tensors from the same export bytes."""
+    header, offset = {"__metadata__": {"format": "pt"}}, 0
+    for name, (record, (_, start, end)) in parts.items():
+        header[name] = dict(dtype=record["dtype"], shape=record["shape"], data_offsets=[offset, offset + end - start])
+        offset += end - start
+    raw = codec.encoded(header)
+    raw += b" " * (-len(raw) % 8)
+    shard, digests = IncrementalSha256(), {}
+    shard.update(len(raw).to_bytes(8, "little") + raw)
+    for name, (_, (path, start, end)) in parts.items():
+        tensor = IncrementalSha256()
+        with open(path, "rb") as source:
+            source.seek(start)
+            while start < end:
+                data = source.read(min(end - start, 4 << 20))
+                require(data, f"short sidecar read at {name}")
+                tensor.update(data)
+                shard.update(data)
+                start += len(data)
+        digests[name] = tensor.hexdigest()
+    require(shard.hexdigest() == expected, "sidecar shard differs from the spec export")
+    return digests
+
+
+def _authenticate_frames(spec, base, catalog, recipe, priced, plan, topology, shards):
+    from .pact_checkpoint_files import (
+        frame_identity, frame_price_identity, operative_frame_scales, require_sidecar_frames, tensor_parts,
+    )
+
+    owners = block_owners(plan, topology, config=recipe["config"])
+    require(codec.encoded(recipe["block_owners"]) == codec.encoded(owners), "frame owners differ from the spec")
+    fixed = {m: topology["fixed_wire_manifest"][m] for m in priced["fixed_frames"]}
+    sidecars = sidecar_formats(plan)
+    pinned = {(block, catalog.fixed_formats[name]): name for name, block in recipe["fixed_blocks"].items()}
+    require(pinned.keys() == (fixed | sidecars).items(), "fixed frame inventory differs from the spec")
+    if sidecars:
+        # The catalog supplies shard hashes. The first bound export supplies the corresponding tensor spans.
+        arm = min(spec["exports"], key=lambda a: a["binding"]["sha256"])
+        binding = read_pin(base, arm["binding"])
+        checkpoint = base / arm["checkpoint"]
+        manifest = read_pin(checkpoint, dict(path="tessera_serving_manifest.json", sha256=binding["manifest_sha256"]))
+        headers = {}
+    for (block, fmt), name in (shards | pinned).items():
+        row = recipe["shards"][name]
+        (native, module), = row["modules"].items()
+        require((native, row.get("runtime_module", native)) == owners[block], f"frame owner differs at {name}")
+        if block in sidecars:
+            require(codec.encoded(module) == codec.encoded(manifest["modules"][native]),
+                    f"sidecar manifest differs from the spec at {name}")
+            parts = tensor_parts(checkpoint, binding["tensors"], row["tensors"], headers)
+            digests = _sidecar_shard(parts, catalog.shards[name]["sha256"])
+            info = module | dict(source_module=native, format=fmt)
+            require_sidecar_frames(priced, {block: info}, digests)
+        else:
+            price = priced["frames"][f"{fmt}/{block}"]
+            actual = frame_identity(module, operative_frame_scales(native, module), modeled="reference_operators" in price)
+            require(module["container_bytes"] == priced["fixed_frames"].get(block, price.get("container_bytes"))
+                    and codec.encoded(actual) == codec.encoded(frame_price_identity(price)),
+                    f"frame differs from the spec price at {block}/{fmt}")
+
+
 def authenticate_catalog_recipe(spec_path, catalog, recipe):
     """Check the recipe against the external campaign inputs."""
     path = Path(spec_path).resolve(strict=True)
     base = path.parent
     spec = campaign_json(path.read_bytes())
-    priced, variants, menus, provenance, _ = _campaign_prices(spec, base)
+    require(catalog.index["flagship"] == campaign_label(spec["flagship"]), "flagship differs from the spec")
+    assets = catalog.table["assets"]
+    require(assets.keys() == spec["assets"].keys() and set(spec.get("required_loader_assets", ())) <= assets.keys(),
+            "loader asset roster differs from the spec")
+    for name, ref in spec["assets"].items():
+        record = assets[name]
+        require(record["sha256"] == ref["sha256"] and record["bytes"] == ref.get("byte_count", record["bytes"]),
+                f"loader asset differs from the spec at {name}")
+    priced, variants, menus, provenance, topology = _campaign_prices(spec, base)
     require(catalog.index["stage0_2"] == provenance, "Stage 0–2 provenance differs from the spec")
     scale, curves = _catalog_curves(priced, variants, menus)
     shards = {(block, catalog.formats[fmt]): catalog.names[shard]
@@ -948,10 +1050,11 @@ def authenticate_catalog_recipe(spec_path, catalog, recipe):
                     expected.append(name)
             require(catalog.index.get("release_ladders", {}).get(ladder, []) == expected,
                     "native release order differs from the release policy")
-    _, config, fixed = _catalog_source(spec, base, priced)
+    plan, config, fixed = _catalog_source(spec, base, priced)
     require(codec.encoded(recipe["fixed_source"]) == codec.encoded(fixed),
             "fixed source inventory differs from the spec")
     require(codec.sha256(config) == recipe["config_sha256"], "source config differs from the spec")
+    _authenticate_frames(spec, base, catalog, recipe, priced, plan, topology, shards)
     require(recipe["optional_residency"] == _optional_residency(spec, base, priced, variants),
             "optional residency differs from the spec")
     prices = pin(base, spec["variants"]["blackwell"]["prices"]).path
