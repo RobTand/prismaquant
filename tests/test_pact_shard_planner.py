@@ -187,9 +187,13 @@ def test_worker_observes_the_runtime_on_every_shard(tmp_path, stage1_bundle, mon
     out = tmp_path / "observed"
     out.mkdir()
     run.stage(run.spec | dict(shards=run.parts), tmp_path, out, device="cpu")
-    refs = read_pin(out, read_pin(out, campaign_json((out / "bundle.pin.json").read_bytes())))["shards"]
+    refs = read_pin(out, campaign_json((out / "bundle.pin.json").read_bytes()))["shards"]
     observed = dict(device_arch="cpu", grouped_backend="eager", dtype_contract="bf16", image_digest=digest)
     assert [read_pin(out, ref)["numeric_class"] for ref in refs] == [observed] * len(run.parts)
+    pins = [dict(ref, path=str(out / ref["path"])) for ref in refs]
+    joined = tmp_path / "joined"
+    join_stage1(run.spec | dict(shards=pins, expected_numeric_class=observed), tmp_path, joined)
+    assert campaign_json((joined / "catalog.json").read_bytes())["stage1_inputs"]["numeric_class"] == observed
     (tmp_path / "wrong").mkdir()
     with pytest.raises(ValueError, match="device_arch"):
         run.stage(run.spec | run.parts[0] | dict(expected_numeric_class=observed | dict(device_arch="sm_121")),
