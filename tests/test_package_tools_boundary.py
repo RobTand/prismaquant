@@ -10,11 +10,13 @@ an installed package. The gate finds three kinds in ``prismaquant/``:
   operand or as an argument of ``Path``, ``os.path.join`` or ``joinpath``.
 
 A docstring and a message are not a reach. A message is the text of a raised
-exception, or an argparse ``help``, ``description`` or ``epilog``. A call
+exception, or the ``help``, ``description`` or ``epilog`` of an argparse call
+(``ArgumentParser``, ``add_argument``, ``add_parser``, ``add_subparsers``,
+``add_argument_group``). In another call such a keyword is data. A call
 inside a message is code, and the gate reads it. ``tools/<path>`` below another
 directory, such as ``/source/tools/x.py``, counts only when a path of the
-repository starts with ``tools/<path>``; if none does, the path is in another
-tree. The start is sufficient, because a piece of an f-string ends where the
+repository starts with ``tools/<path>`` in its normal form (no ``.``, no
+``..``); if none does, the path is in another tree. The start is sufficient, because a piece of an f-string ends where the
 variable part starts.
 
 Each ``import`` is one line of ``tests/boundary_allowlists/package_tools.txt``;
@@ -25,6 +27,7 @@ the package.
 from __future__ import annotations
 
 import ast
+import posixpath
 import re
 from collections import Counter
 
@@ -33,14 +36,27 @@ from tests.boundary_gate import ROOT, assert_equal, code_strings, python_files
 _STRINGS = (("launch", re.compile(r"(?<![\w./-])tools(?:\.[A-Za-z_]\w*)+")),
             ("path", re.compile(r"(?<![\w.-])tools/[\w./-]*")))
 _MESSAGES = ("help", "description", "epilog")
+_PARSER_CALLS = ("ArgumentParser", "add_argument", "add_parser", "add_subparsers", "add_argument_group")
 _PATH_CALLS = ("Path", "PurePath", "PurePosixPath", "join", "joinpath")
+
+
+def _callee(node: ast.Call) -> str | None:
+    return getattr(node.func, "attr", getattr(node.func, "id", None))
+
+
+def _starts_a_path(token: str, repository) -> bool:
+    """Whether a path of ``repository`` starts with ``token`` in its normal form, and ``token`` stays in tools."""
+    start = posixpath.normpath(token)
+    return (start + "/").startswith("tools/") and any(path.startswith(start) for path in repository)
 
 
 def _message_ids(tree: ast.AST) -> set[int]:
     """``id()`` of each constant of a message, through ``+`` and f-strings and no further."""
     pending = [arg for node in ast.walk(tree) if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call)
                for arg in node.exc.args]
-    pending += [node.value for node in ast.walk(tree) if isinstance(node, ast.keyword) and node.arg in _MESSAGES]
+    pending += [keyword.value for node in ast.walk(tree)
+                if isinstance(node, ast.Call) and _callee(node) in _PARSER_CALLS
+                for keyword in node.keywords if keyword.arg in _MESSAGES]
     ids: set[int] = set()
     while pending:
         node = pending.pop()
@@ -69,7 +85,7 @@ def tools_references(source: str, repository=None) -> list[tuple[str, str]]:
              # A sentence period is not part of a path.
              if (token := match[0].rstrip("."))
              and (value[match.start() - 1:match.start()] != "/" or repository is None
-                  or any(path.startswith(token) for path in repository))]
+                  or _starts_a_path(token, repository))]
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             found += [("import", alias.name) for alias in node.names
@@ -81,8 +97,7 @@ def tools_references(source: str, repository=None) -> list[tuple[str, str]]:
         elif (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div)
               and isinstance(node.right, ast.Constant) and node.right.value == "tools"):
             found.append(("path", "tools"))
-        elif (isinstance(node, ast.Call)
-              and getattr(node.func, "attr", getattr(node.func, "id", None)) in _PATH_CALLS
+        elif (isinstance(node, ast.Call) and _callee(node) in _PATH_CALLS
               and any(isinstance(arg, ast.Constant) and arg.value == "tools" for arg in node.args)):
             found.append(("path", "tools"))
     return found
