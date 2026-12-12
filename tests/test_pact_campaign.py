@@ -5122,6 +5122,9 @@ def stage1_bundle(tmp_path, monkeypatch, put, request):
                               packed_expert_projection_names=lambda parent: ("gate", "up"))
     menus = [BF + "_R2560", FP8 + "_R2048@e4m3_per_row_unfloored_t2",
              FP4 + "_R1024@e2m1_group16_ue4m3_dynamic_t2", FP4 + "_R384@e2m1_group16_ue4m3_dynamic_t2"]
+    static = getattr(request, "param", None) == "static"
+    if static:
+        menus[2] = FP4 + "_R1024"
     dense, fixed = "layers.0.dense", "head"
     blocks = [dict(module=dense, layer_index=0, members=[dense], candidate_formats=[[f, f] for f in menus])]
     if getattr(request, "param", None) == "fp8_alias":
@@ -5136,6 +5139,11 @@ def stage1_bundle(tmp_path, monkeypatch, put, request):
         bounds.extend([(name, 0, 2), (name, 2, 4)])
     topo = dict(blocks=blocks, fixed_wire_manifest={fixed: menus[0]})
     topo_ref = put("topology.json", topo)
+    if static:
+        for n, unit in units.items():
+            unit.update(tensor=n+".weight", group="w13" if n.endswith(".gate") else "w2")
+        save_file({n+".input_global_scale": torch.tensor(v) for n, v in
+                   zip(units, (8., 4., 2., 16., 1., 32., 16., 8.), strict=True)}, tmp_path / "scales")
     plan = model_plan | dict(topology_sha256=topo_ref["sha256"], fixed_members={fixed: [fixed]}, stacks=stacks,
                 expert_units=units, source_keys={n: n + ".weight" for n in (dense, fixed)})
     save_file(dict(input_ids=ids), tmp_path / "ids")
@@ -5147,6 +5155,8 @@ def stage1_bundle(tmp_path, monkeypatch, put, request):
                 routing_traces=file_pin(tmp_path / "routes"), calibration=put("calibration.json",
                     dict(fit_ids_sha256=token_ids_int32_sha256(ids), fit_tokens=ids.numel())))
     spec["gate_ids"] = spec["fit_ids"]
+    if static:
+        spec["input_scales"] = file_pin(tmp_path / "scales")
     spec.update(pair)
     spec["route_capture"] = put("route_capture.json", dict(inputs=spec, routing_traces=spec["routing_traces"]))
     parts = []
@@ -5199,6 +5209,27 @@ def assert_layer_major(forwards, reverse_passes):
     rows = [(0, 1, 0), (2, 4, 6)]
     passes = [layer for layer, count in zip((1, 0), reverse_passes) for _ in range(count)]
     assert forwards == [(layer, row) for layer in [0, 1, *passes] for row in rows]
+
+
+@pytest.mark.parametrize("stage1_bundle", ["static"], indirect=True)
+def test_stage1_reduces_static_scales_once_per_stack(tmp_path, monkeypatch, stage1_bundle):
+    from prismaquant import joint_served_activation, pact_campaign_probe, perturbed_x_cache
+
+    reduce = Mock(wraps=source_activation_scales)
+    monkeypatch.setattr(pact_campaign_probe, "source_activation_scales", reduce)
+    monkeypatch.setattr(joint_served_activation, "bind_joint_served_quantizer", lambda *a, **kw: registered_quantizer())
+    monkeypatch.setattr(perturbed_x_cache, "_activation_qdq", lambda x, *a, **kw: x)
+    run, out = stage1_bundle, tmp_path / "scaled"
+    run.stage(run.spec | {"shards": [run.parts[i] for i in (1, 3, 2, 4)]}, tmp_path, out, device="cpu")
+    refs = read_pin(out, read_pin(out, file_pin(out / "bundle.pin.json")))["shards"]
+    actual = {}
+    for ref in refs:
+        cost = read_pin((out / ref["path"]).parent, read_pin(out, ref)["sensitivity"])
+        actual.update({n: menu[FP4 + "_R1024"]["input_global_scale"] for n, menu in cost["per_unit"].items()})
+    assert actual == {f"layers.{layer}.experts.{expert}.{role}": value
+                      for layer, scales in enumerate(((2., 4.), (1., 8.))) for expert in range(2)
+                      for role, value in zip(("gate", "up"), scales)}
+    assert [c.args[1]["module"] for c in reduce.call_args_list] == ["layers.0.experts", "layers.1.experts"]
 
 
 def test_stage1_bundle_matches_single_shards(tmp_path, monkeypatch, stage1_bundle):
