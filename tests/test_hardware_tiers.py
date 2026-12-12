@@ -13,13 +13,13 @@ GB = 10**9
 
 @pytest.mark.parametrize("integrated", [True, False])
 def test_capability_reads_unified_memory_from_the_device(monkeypatch, integrated):
-    monkeypatch.delenv("PRISMAQUANT_UMA_MEMORY_INFO", raising=False)
+    from prismaquant import memory_management as mm
     monkeypatch.setattr(torch.cuda, "get_device_properties",
                         lambda _: SimpleNamespace(total_memory=8 << 30, is_integrated=integrated))
-    assert capability("cuda") == Capability("cuda", integrated, 8 << 30)
-    # The free-memory override does not change what the device is.
+    # T1: no environment setting states the opposite of the device, and the memory guard reads the same fact.
     monkeypatch.setenv("PRISMAQUANT_UMA_MEMORY_INFO", "cuda" if integrated else "host")
     assert capability("cuda") == Capability("cuda", integrated, 8 << 30)
+    assert mm._use_host_available_for_uma(torch.device("cuda")) is mm._use_host_available_for_uma() is integrated
     assert capability("cpu")[:2] == ("cpu", True)
 
 
@@ -53,16 +53,22 @@ def test_planes_fill_the_fastest_admitting_tier_and_keep_disk_headroom(tmp_path,
     disks = {str(fast): (20_000, 100_000), str(slow): (5 * 10**9, 10**10)}
     monkeypatch.setattr(hardware_tiers.shutil, "disk_usage", lambda p: SimpleNamespace(free=disks[p][0], total=disks[p][1]))
     homes = record_scratch_homes(monkeypatch)
-    free = 4096
+    free, host, pins, real_empty = 4096, 8192, [], torch.empty
+    def empty(*size, pin_memory=False, **kwargs):  # this host has no CUDA to pin with
+        pins.append((size, pin_memory))
+        return real_empty(*size, **kwargs)
+    monkeypatch.setattr(torch, "empty", empty)
     tiers = scratch_tiers(Capability("cuda", unified, 0),
                           [dict(path=str(slow), bytes_per_second=1.5 * GB), dict(path=str(fast), bytes_per_second=12.5 * GB)],
-                          fits=lambda cpu_bytes, device_bytes: cpu_bytes <= 8192 and device_bytes <= free)
+                          fits=lambda cpu_bytes, device_bytes: cpu_bytes <= host and device_bytes <= free)
     one, two = [(0, 0)], [(0, 0), (0, 1)]
     with ExitStack() as scope:
         place = planes(tiers, scope, "cpu")
         a = place("a", (1024,), torch.float32, one)  # 4,096 B: device
         free -= a.slots[0, 0].untyped_storage().nbytes()
         b = place("b", (1024,), torch.float32, two)  # 8,192 B: pinned below a discrete device, else the fast disk
+        if not unified:  # the guard's next reading holds the live pinned slab, as it holds a device slab
+            host -= b.slots[0, 0].untyped_storage().nbytes()
         c = place("c", (1024,), torch.float32, two)
         d = place("d", (1024,), torch.float32, one)
         with pytest.raises(RuntimeError, match="no scratch tier admits the e plane"):
@@ -72,9 +78,16 @@ def test_planes_fill_the_fastest_admitting_tier_and_keep_disk_headroom(tmp_path,
         with pytest.raises(KeyError):
             a[0, 0]
         if unified:
-            assert homes == [str(fast), str(slow), str(slow)]
+            assert homes == [str(fast), str(slow), str(slow)] and not any(pinned for _, pinned in pins)
         else:
-            assert isinstance(b, hardware_tiers._Pinned) and homes == [str(fast), str(slow)]
+            # T2: one pinned allocation for the plane at placement, and a write is one copy into it.
+            assert isinstance(b, hardware_tiers._Slab) and homes == [str(fast), str(slow)]
+            assert [size for size, pinned in pins if pinned][0] == ((2, 1024),)
+            pins.clear()
+            b[0, 1] = torch.arange(1024, dtype=torch.float32)
+            assert torch.equal(b[0, 1], torch.arange(1024, dtype=torch.float32)) and not pins
+            with pytest.raises(KeyError):
+                b[0, 0]
         for plane in (a, c, d):
             value = torch.arange(1024, dtype=torch.float32)
             plane[0, 0] = value
@@ -210,3 +223,99 @@ def test_an_unreadable_tier_falls_through_and_a_sibling_fallback_keeps_each_call
         value = torch.arange(1024, dtype=torch.float32) + 0.5
         plane[0, 0] = value
         assert store._direct is None and torch.equal(plane[0, 0], value)
+
+
+def test_two_or_more_tiers_each_declare_a_positive_rate():
+    cap = Capability("cuda", True, 0)
+    for rates in ((None, 3 * GB), (3 * GB, 0), (None, None), (3 * GB, -1)):
+        declared = [dict(path=f"/nvme{i}", **({} if rate is None else dict(bytes_per_second=rate)))
+                    for i, rate in enumerate(rates)]
+        with pytest.raises(ValueError, match="each of several tiers declares a positive bytes_per_second"):
+            scratch_tiers(cap, declared, fits=None)  # T5: an undeclared rate would keep the listed order
+    assert [t.name for t in scratch_tiers(cap, [dict(path="/nvme0")], fits=None)] == ["device", "/nvme0"]
+
+
+def disk_tiers(monkeypatch, *paths, unified=True):
+    monkeypatch.setattr(perturbed_x_cache, "_direct_io_alignment", lambda fd: (512, 512))
+    return scratch_tiers(Capability("cuda", unified, 0), [dict(path=str(path), bytes_per_second=rate * GB)
+                                                          for path, rate in paths], fits=lambda **charge: False)
+
+
+def test_directories_of_equal_bandwidth_stripe_a_plane_slot_by_slot(tmp_path, monkeypatch, capsys):
+    a, b, slow, tmpfs = (tmp_path / name for name in ("a", "b", "slow", "tmpfs"))
+    for path in (a, b, slow, tmpfs):
+        path.mkdir()
+    homes, keys = record_scratch_homes(monkeypatch), [(0, s) for s in range(5)]
+    values = {key: torch.arange(1024, dtype=torch.float32) + key[1] for key in keys}
+    with ExitStack() as scope:
+        plane = planes(disk_tiers(monkeypatch, (slow, 1), (a, 3), (b, 3)), scope, "cpu")("x", (1024,), torch.float32, keys)
+        # T6: slot j is on drive j % 2, so two drives of 3 GB/s serve one plane at 6 GB/s; the slower drive has none.
+        assert isinstance(plane, hardware_tiers._Stripe) and homes == [str(a), str(b)]
+        assert [list(member.store) for member in dict.fromkeys(plane.home.values())] == [keys[0::2], keys[1::2]]
+        for key, value in values.items():
+            plane[key] = value
+        assert all(torch.equal(plane[key], value) for key, value in values.items())
+        out = capsys.readouterr().out
+        assert f"x plane: 12288 bytes on tier {a} (direct I/O)" in out and f"x plane: 8192 bytes on tier {b} (direct I/O)" in out
+        # One slot has one home. A member that refuses leaves the plane whole on the other.
+        one = planes(disk_tiers(monkeypatch, (a, 3), (b, 3)), scope, "cpu")("one", (1024,), torch.float32, keys[:1])
+        mounts = perturbed_x_cache._mountinfo()
+        monkeypatch.setattr(perturbed_x_cache, "_mountinfo", lambda: mounts + f"9998 1 0:98 / {tmpfs} rw - tmpfs tmpfs rw\n")
+        del homes[:]
+        rest = planes(disk_tiers(monkeypatch, (a, 3), (tmpfs, 3), (b, 3)), scope, "cpu")("rest", (1024,), torch.float32, keys)
+        assert isinstance(one, hardware_tiers._Disk) and isinstance(rest, hardware_tiers._Stripe)
+        assert homes == [str(a), str(tmpfs), str(a), str(b)] and f"rest plane skips tier {tmpfs}" in capsys.readouterr().out
+        rest[0, 4] = values[0, 4]
+        assert torch.equal(rest[0, 4], values[0, 4])
+
+
+@pytest.mark.parametrize("unified", [True, False])
+def test_a_disk_plane_moves_its_slots_through_staging_buffers_that_it_keeps(tmp_path, monkeypatch, capsys, unified):
+    made, real = [], perturbed_x_cache._aligned_buffer
+    def aligned(nbytes, block, pinned):  # this host has no CUDA to pin with
+        made.append(pinned)
+        return real(nbytes, block, False)
+    monkeypatch.setattr(perturbed_x_cache, "_aligned_buffer", aligned)
+    keys = [(0, s) for s in range(4)]
+    with ExitStack() as scope:
+        plane = planes(disk_tiers(monkeypatch, (tmp_path, 3), unified=unified), scope, "cpu")("x", (1024,), torch.float32, keys)
+        for key in keys:
+            plane[key] = torch.full((1024,), float(key[1]))
+        for _ in range(3):
+            assert [float(plane[key][7]) for key in keys] == [0.0, 1.0, 2.0, 3.0]
+        # T3: four writes and twelve reads used one buffer on the direct-I/O grid, and none took the bounce buffer.
+        # T2/T14: it is pinned below a discrete device and never on unified memory.
+        assert made == [not unified] and plane.store._bounce is None and plane.store.io_mode == "direct"
+        first = plane[0, 0]
+        second = plane[0, 1]  # a tensor that still lives keeps its buffer: the next read takes another one
+        assert len(made) == 2 and first.data_ptr() != second.data_ptr()
+        plane[0, 2] = torch.full((1024,), 9.0)
+        assert float(first[0]) == 0.0 and float(second[0]) == 1.0 and len(made) == 3
+        view = first[5:]  # the buffer returns when the last tensor on its bytes dies, not when the first name does
+        address = first.data_ptr()
+        del first
+        assert plane[0, 3].data_ptr() != address and float(view[0]) == 0.0
+        del view, second
+        assert address in {stage.data_ptr() for stage in plane.free} and len(plane.free) == 3
+        assert len({plane[key].data_ptr() for key in keys}) == 1 and len(made) == 3
+        with pytest.raises(ValueError, match="changed shape/dtype"):
+            plane[0, 0] = torch.zeros(1)  # copy_ would broadcast it
+        with pytest.raises(ValueError, match="changed shape/dtype"):
+            plane[0, 0] = torch.zeros(1024, dtype=torch.float64)
+    assert f"x plane: 16384 bytes on tier {tmp_path} (direct I/O)" in capsys.readouterr().out
+
+
+def test_concurrent_slots_of_a_disk_plane_each_hold_their_own_buffer(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    keys = [(0, s) for s in range(32)]
+    with ExitStack() as scope, ThreadPoolExecutor(8) as pool:
+        plane = planes(disk_tiers(monkeypatch, (tmp_path, 3)), scope, "cpu")("x", (4096,), torch.float32, keys)
+        def roll(key):
+            for turn in range(20):
+                plane[key] = torch.full((4096,), float(key[1] * 100 + turn))
+                got = plane[key]
+                if not bool((got == key[1] * 100 + turn).all()):
+                    return False
+            return True
+        assert all(pool.map(roll, keys))
+        assert 1 <= len(plane.free) <= 16  # at most a write and a read buffer for each of the eight threads

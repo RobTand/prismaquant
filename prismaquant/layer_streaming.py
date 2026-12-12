@@ -35,7 +35,6 @@ from .fp8_block_decode import (
     FLOAT8_DTYPES,
     check_fp8_scale_grid as _check_fp8_scale_grid,
     dequant_fp8_block_weight as _dequant_fp8_block_weight,
-    multiply_full_blocks,
     weight_block_size,
 )
 from .io_spans import mem_available_bytes
@@ -847,7 +846,8 @@ def _require_fp8_scale(
     )
 
 
-# Tensors per batched MXFP4 decode launch (step 3b below). The decode's
+# Tensors per batched decode launch: block FP8 (step 3, ~3 B per element of
+# the chunk) and MXFP4 (step 3b below). The MXFP4 decode's
 # live set peaks at ~13 B per packed byte of the chunk (1 packed + 4 int32
 # gather index + 8 fp32 element plane, then 1 + 8 + 4 for the bf16
 # downcast), which this bounds while still collapsing DSv4's ~768
@@ -855,7 +855,7 @@ def _require_fp8_scale(
 # visible to `LayerCache.prepare_for_load`, which reserves only the
 # resident layer size — raise this only with the load-time high water in
 # mind.
-_MXFP4_DECODE_CHUNK = 32
+_DECODE_CHUNK = 32
 
 
 def _apply_fp8_dequant_inplace(
@@ -967,24 +967,32 @@ def _apply_source_scale_values(out, fp8_scale_inv_map, device, *, source_authent
     # the same shape along a new outer dim, stack their scales the
     # same way, reshape both into block-tile form, one bf16 multiply,
     # split back.
-    for names in by_shape.values():
-        # Original-owned H2D copies stay queued on this completion stream;
-        # disabled/legacy scopes retain their blocking transfer policy.
-        # Stack weights: (E, out, in) bf16 on the execution device.
-        # Native FP8 source tensors stay compressed until this point so
-        # CPU-side reads and H2D/UMA traffic remain 1 byte/element.
-        w_stack = copies.copy(torch.stack([out[n] for n in names], dim=0),
-                              dtype=torch.bfloat16, non_blocking=copies.enabled)
-        # Stack scales: (E, out_blocks, in_blocks) bf16 on device
-        s_stack = copies.copy(torch.stack(
-            [loaded_scales[n] for n in names], dim=0
-        ), dtype=torch.bfloat16, non_blocking=copies.enabled)
-        dequanted_stack = multiply_full_blocks(w_stack, s_stack, (block_r, block_c))
-        # Split back — zero-copy via unbind.
-        for i, n in enumerate(names):
-            out[n] = dequanted_stack[i].contiguous()
-        dequanted += len(names)
-        del w_stack, s_stack, dequanted_stack
+    # In chunks of _DECODE_CHUNK, each multiplied in place: a whole bucket
+    # held its FP8 originals, a bf16 stack and an out-of-place product
+    # (5 B/element, 37.6 GB for one DeepSeek-V3 gate/up bucket). A chunk
+    # drops its FP8 inputs as it lands, so the bucket peaks near 3 B/element.
+    for (rows, cols), names in by_shape.items():
+        for i0 in range(0, len(names), _DECODE_CHUNK):
+            chunk = names[i0:i0 + _DECODE_CHUNK]
+            # Original-owned H2D copies stay queued on this completion stream;
+            # disabled/legacy scopes retain their blocking transfer policy.
+            # Stack weights: (E, out, in) bf16 on the execution device.
+            # Native FP8 source tensors stay compressed until this point so
+            # CPU-side reads and H2D/UMA traffic remain 1 byte/element.
+            w_stack = copies.copy(torch.stack([out[n] for n in chunk], dim=0),
+                                  dtype=torch.bfloat16, non_blocking=copies.enabled)
+            # Stack scales: (E, out_blocks, in_blocks) bf16 on device
+            s_stack = copies.copy(torch.stack(
+                [loaded_scales[n] for n in chunk], dim=0
+            ), dtype=torch.bfloat16, non_blocking=copies.enabled)
+            # The same bf16 product as ``multiply_full_blocks``, bit for bit.
+            w_stack.view(len(chunk), rows // block_r, block_r, cols // block_c, block_c).mul_(
+                s_stack.view(len(chunk), rows // block_r, 1, cols // block_c, 1))
+            # Split back — zero-copy via unbind.
+            for i, n in enumerate(chunk):
+                out[n] = w_stack[i]
+            dequanted += len(chunk)
+            del w_stack, s_stack
 
     # Step 3b: MXFP4 tensors (DSv4-Flash routed + shared experts).
     # Shape-grouped, so a shared expert's distinct (rows, packed_in) simply
@@ -996,7 +1004,7 @@ def _apply_source_scale_values(out, fp8_scale_inv_map, device, *, source_authent
     # Batched like step 3 — same-shape tensors stack
     # and decode together (DSv4 loads ~768 expert tensors per layer;
     # per-tensor kernel launches are exactly what this function's batched
-    # design exists to avoid) — but in chunks of _MXFP4_DECODE_CHUNK, since
+    # design exists to avoid) — but in chunks of _DECODE_CHUNK, since
     # the byte->pair LUT gather materializes an index plane plus an fp32
     # element plane (~13 B per packed byte, see below) that would dwarf the
     # decoded output if the whole expert stack were gathered at once.
@@ -1020,8 +1028,8 @@ def _apply_source_scale_values(out, fp8_scale_inv_map, device, *, source_authent
             mx_by_shape[tuple(out[name].shape)].append(name)
         for (rows, packed_in), names in mx_by_shape.items():
             logical_in = packed_in * 2
-            for i0 in range(0, len(names), _MXFP4_DECODE_CHUNK):
-                chunk = names[i0:i0 + _MXFP4_DECODE_CHUNK]
+            for i0 in range(0, len(names), _DECODE_CHUNK):
+                chunk = names[i0:i0 + _DECODE_CHUNK]
                 E = len(chunk)
                 wp = copies.copy(torch.stack([out[n] for n in chunk], dim=0),
                                  non_blocking=copies.enabled).view(torch.uint8)
@@ -1694,8 +1702,7 @@ def layer_read_threads() -> int:
             return max(1, int(raw))
         except ValueError:
             pass
-    cpu = os.cpu_count() or 4
-    return max(1, min(8, cpu // 2))
+    return max(1, min(8, len(os.sched_getaffinity(0)) // 2))
 
 
 def _layer_read_pool(threads: int, *, allow_resize: bool = True) -> ThreadPoolExecutor:

@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 
 import torch
@@ -449,3 +450,86 @@ def test_materialized_frozen_weights_restore_after_nested_failure(tmp_path):
             raise ValueError("body failed")
     assert torch.equal(model[0].weight, original)
     assert cache._materialized_frozen_weight_depth == 0
+
+
+# ---- Stage B spill on an RDMA tier (FABLE-2 T7) ------------------------------------------------------------
+
+def _mounted(monkeypatch, path, fstype, options="rw"):
+    from prismaquant import perturbed_x_cache
+    mounts = perturbed_x_cache._mountinfo()
+    monkeypatch.setattr(perturbed_x_cache, "_mountinfo",
+                        lambda: mounts + f"9999 1 0:99 / {path} rw,relatime - {fstype} host:/ram {options}\n")
+
+
+@pytest.mark.parametrize("fstype, options, rdma, accepted", [
+    ("nfs4", "rw,vers=4.2,proto=rdma,nconnect=16", True, True), ("nfs", "rw,proto=rdma", True, True),
+    ("nfs4", "rw,vers=4.2,proto=tcp", True, False), ("zfs", "rw,proto=rdma", True, False),
+    ("ext4", "rw", True, False),  # a tier declared rdma is only an NFS mount over RDMA
+    ("nfs4", "rw,vers=4.2,proto=rdma", False, False), ("zfs", "rw", False, False), ("ext4", "rw", False, True),
+])
+def test_stage_b_spill_root_accepts_nfs_over_rdma_only_for_a_tier_declared_rdma(
+        tmp_path, monkeypatch, fstype, options, rdma, accepted):
+    from prismaquant.perturbed_x_cache import StageBSpillScratch
+    _mounted(monkeypatch, tmp_path, fstype, options)
+    if accepted:
+        assert StageBSpillScratch.require_local_root(tmp_path, rdma=rdma) == tmp_path.resolve()
+    else:
+        with pytest.raises(ValueError, match="local ext4/xfs/btrfs disk, or for a tier declared rdma"):
+            StageBSpillScratch.require_local_root(tmp_path, rdma=rdma)
+
+
+def test_stage_b_spill_root_under_the_shared_mount_needs_rdma(tmp_path, monkeypatch):
+    from prismaquant.perturbed_x_cache import StageBSpillScratch
+    shared = tmp_path / "shared"
+    spill = shared / "ram" / "spill"
+    spill.mkdir(parents=True)
+    monkeypatch.setattr(StageBSpillScratch, "SHARED_ROOT", shared)
+    _mounted(monkeypatch, shared / "ram", "nfs4", "rw,proto=rdma")
+    with pytest.raises(ValueError, match="must not be under /mnt/shared"):
+        StageBSpillScratch.require_local_root(spill)
+    assert StageBSpillScratch.require_local_root(spill, rdma=True) == spill.resolve()
+    _mounted(monkeypatch, shared / "ram", "zfs")  # the ZFS pool stays refused, declared rdma or not
+    with pytest.raises(ValueError, match="found zfs"):
+        StageBSpillScratch.require_local_root(spill, rdma=True)
+
+
+def test_stage_b_spill_takes_rdma_tiers_fastest_first_and_falls_back_to_its_declared_root(tmp_path, monkeypatch, capsys):
+    import prismaquant.joint_replay_spill as spill
+    from prismaquant import perturbed_x_cache as cache
+
+    GB = 10**9
+    slow, fast, nvme, root = (tmp_path / name for name in ("slow-ram", "fast-ram", "nvme", "root"))
+    declared = [dict(path=str(nvme), bytes_per_second=1.5 * GB),
+                dict(path=str(slow), bytes_per_second=6 * GB, rdma=True, max_bytes=1 << 30),
+                dict(path=str(fast), bytes_per_second=12 * GB, rdma=True, max_bytes=1 << 16)]
+    homes = spill.spill_homes(str(root), 1 << 20, {"PRISMAQUANT_SCRATCH_TIERS": json.dumps(declared)})
+    # The local tier is not a home, and an rdma tier never holds more than its declared bytes.
+    assert homes == [(str(fast), 1 << 16, True), (str(slow), 1 << 20, True), (str(root), 1 << 20, False)]
+    assert spill.spill_homes(str(root), 7, {}) == [(str(root), 7, False)]
+
+    for path in (slow, fast, root):
+        path.mkdir()
+    monkeypatch.setenv("PRISMAQUANT_SCRATCH_TIERS", json.dumps(declared))
+    mounts = cache._mountinfo()
+    rdma = "".join(f"99{i} 1 0:9{i} / {path} rw - nfs4 host:/ram rw,proto=rdma\n" for i, path in enumerate((slow, fast)))
+    monkeypatch.setattr(cache, "_mountinfo", lambda: mounts + rdma)
+    def block(fd):  # the fast RAM disk reports no STATX_DIOALIGN; the others report a 4 KiB grid
+        if os.path.samefile(os.readlink(f"/proc/self/fd/{fd}").rsplit("/", 1)[0], fast):
+            raise RuntimeError("Stage B spill root does not support direct I/O (statx reports no STATX_DIOALIGN)")
+        return 4096
+    monkeypatch.setattr(cache, "_direct_io_block", block)
+    geometry = spill.spill_geometry({"a": nn.Linear(8, 8, bias=False)}, [("a",)], pending={"a"}, batch_tokens=[4, 4],
+                                    n_probes=2, element_size=2, experts_per_token=None)
+    def session():
+        with spill.StageBReplaySpill(root=root, max_bytes=1 << 20, geometry=geometry, window_names=[("a",)],
+                                     n_probes=2, dtype=torch.bfloat16, device="cpu", threads=False) as live:
+            return live._scratch.root
+    # The fast tier refuses (no direct I/O), so the next tier in bandwidth order takes the spill.
+    assert session() == slow.resolve()
+    assert f"[stage-b-spill] skips rdma tier {fast}: Stage B spill root does not support direct I/O" in capsys.readouterr().out
+    # No rdma tier accepts: the declared local root serves, and its own refusal is still the spill's error.
+    monkeypatch.setattr(cache, "_mountinfo", lambda: mounts)
+    assert session() == root.resolve()
+    with pytest.raises(ValueError, match="absolute"):
+        spill.StageBReplaySpill(root="relative", max_bytes=1 << 20, geometry=geometry, window_names=[("a",)],
+                                n_probes=2, dtype=torch.bfloat16, device="cpu", threads=False)

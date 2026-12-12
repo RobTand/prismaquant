@@ -780,7 +780,9 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_cache_io",
+        ":prismaquant/contract_checks",
         ":prismaquant/dev_mode",
+        ":prismaquant/hardware_tiers",
         ":prismaquant/io_engine",
         ":prismaquant/joint_aura",
         ":prismaquant/joint_replay_metadata",
@@ -5034,6 +5036,7 @@ pq_py_library(
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/io_buffers",
+        ":prismaquant/io_rs",
         ":prismaquant/safetensors_header",
         "@pq_pip//numpy",
         "@pq_pip//safetensors",
@@ -9217,6 +9220,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/memory_management",
         ":prismaquant/perturbed_x_cache",
         "@pq_pip//torch",
     ],

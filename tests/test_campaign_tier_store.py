@@ -263,8 +263,12 @@ def test_mbind_sends_a_bind_policy_with_the_node_mask_and_moves_pages(monkeypatc
     page = 4096
     assert store.mbind(page * 10 + 5, 100, (0, 3), syscall=syscall, machine="x86_64")
     number, (start, length, mode, mask, maxnode, flags) = seen[0]
-    assert number == 237 and start.value == page * 10 and length.value == 105
-    assert mode == store.MPOL_BIND and flags == store.MPOL_MF_MOVE
+    assert number.value == 237 and start.value == page * 10 and length.value == 105
+    assert mode.value == store.MPOL_BIND and flags.value == store.MPOL_MF_MOVE
+    # A variadic call passes a bare Python integer as a C int: each argument states its width (R12).
+    assert [type(a) for a in (number, start, length, mode, maxnode, flags)] == [
+        ctypes.c_long, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_long, ctypes.c_ulong, ctypes.c_ulong]
+    assert store._libc_syscall().restype is ctypes.c_long
     assert mask[0] == 0b1001 and maxnode.value >= 4
     assert store.mbind(0, 1, (0,), syscall=syscall, machine="riscv64") is False
     assert store.mbind(0, 1, (), syscall=syscall, machine="x86_64") is False
@@ -297,7 +301,8 @@ def test_a_linux_syscall_number_is_never_sent_from_another_platform(monkeypatch)
 def test_page_node_reads_the_node_of_a_touched_page(monkeypatch):
     monkeypatch.setattr(store.sys, "platform", "linux")
     def syscall(number, node, mask, maxnode, address, flags):
-        assert number == 239 and flags == store.MPOL_F_NODE | store.MPOL_F_ADDR and address.value == 4096
+        assert number.value == 239 and address.value == 4096 and type(number) is ctypes.c_long
+        assert flags.value == store.MPOL_F_NODE | store.MPOL_F_ADDR and type(flags) is type(maxnode) is ctypes.c_ulong
         node._obj.value = 3
         return 0
     assert store.page_node(4096, syscall=syscall, machine="x86_64") == 3
@@ -345,19 +350,28 @@ def mapped(address):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="/proc/self/maps")
-def test_the_bound_pages_are_unmapped_when_the_read_tensor_is_dropped(tmp_path, monkeypatch):
+def test_the_bound_pages_serve_every_later_read_and_end_with_the_plane(tmp_path, monkeypatch):
+    import mmap
     from contextlib import ExitStack
     bound = []
     tiers = rdma_plane(tmp_path, monkeypatch, bound)
     with ExitStack() as scope:
-        plane = planes(tiers, scope, "cpu")("a", (256,), torch.float32, [(0, 0)])
+        plane = planes(tiers, scope, "cpu")("a", (256,), torch.float32, [(0, 0), (0, 1)])
         plane[0, 0] = torch.zeros(256)
+        plane[0, 1] = torch.ones(256)
         got = plane[0, 0]
         address = got.data_ptr()
-        assert mapped(address)  # mapped while the tensor lives
         del got
+        for _ in range(8):  # T4: no read maps, zero-fills and binds new pages
+            assert plane[0, 1].data_ptr() == address
+        assert bound == [(address, mmap.PAGESIZE)]  # bound one time, at the write that made it
+        held = plane[0, 1]
+        other = plane[0, 0]  # a read while a tensor lives takes its own pages: the held bytes do not change
+        assert other.data_ptr() != address and len(bound) == 2
+        assert torch.equal(held, torch.ones(256)) and torch.equal(other, torch.zeros(256))
+        del held, other, plane
         gc.collect()
-        assert not mapped(address)  # and gone with it
+        assert not mapped(address)  # the pages end with the plane
 
 
 # ---- bounded double-buffered read-ahead ------------------------------------------------------------------

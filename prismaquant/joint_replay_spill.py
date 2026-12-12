@@ -149,6 +149,24 @@ def stage_b_spill_config(environ=None):
     return root, int(ceiling)
 
 
+def spill_homes(root, max_bytes, environ=None):
+    """``(directory, ceiling, rdma)`` homes of the spill, in the order it tries them.
+
+    Each ``rdma`` tier of ``PRISMAQUANT_SCRATCH_TIERS`` comes first, fastest
+    first, under its declared ``max_bytes``; the declared root is last. A local
+    tier of that list is not a home: the dispatcher charged the bytes of the
+    declared root only.
+    """
+    from .contract_checks import strict_json_loads
+    from .hardware_tiers import declared_tiers
+
+    environ = os.environ if environ is None else environ
+    declared = strict_json_loads(environ.get("PRISMAQUANT_SCRATCH_TIERS", "[]"),
+                                 duplicate=ValueError, constant=ValueError)
+    return [*((tier["path"], min(max_bytes, tier["max_bytes"]), True)
+              for tier in declared_tiers(declared) if tier.get("rdma")), (root, max_bytes, False)]
+
+
 def experts_per_token(model):
     """The declared routed top-k, or ``None`` when the config states none."""
     config = getattr(model, "config", None)
@@ -1051,10 +1069,18 @@ class StageBReplaySpill:
         # The file first: its direct-I/O grid, never finer than
         # ADDRESS_ALIGNMENT so a slot keeps its replay residue, sizes every
         # buffer below.
-        self._scratch = StageBSpillScratch(
-            directory=root, max_bytes=max_bytes, nbytes=geometry.total_bytes,
-            parts=geometry.max_parts, part_padding=ADDRESS_ALIGNMENT,
-            alignment=ADDRESS_ALIGNMENT, max_block=max_block)
+        for directory, ceiling, rdma in spill_homes(root, max_bytes):
+            try:
+                self._scratch = StageBSpillScratch(
+                    directory=directory, max_bytes=ceiling, nbytes=geometry.total_bytes,
+                    parts=geometry.max_parts, part_padding=ADDRESS_ALIGNMENT,
+                    alignment=ADDRESS_ALIGNMENT, max_block=max_block, rdma=rdma)
+                break
+            except (OSError, RuntimeError, ValueError) as error:
+                if not rdma:  # the declared root is the last home: its refusal is the spill's
+                    raise
+                # Such as a mount that is not NFS over RDMA, or one that reports no STATX_DIOALIGN.
+                print(f"[stage-b-spill] skips rdma tier {directory}: {error}", flush=True)
         self._block = block = self._scratch.block
         # A tensor's slot: its residue ahead of it, the grid's tail after it.
         pair = 2 * (geometry.largest_tensor_bytes + ADDRESS_ALIGNMENT + block)

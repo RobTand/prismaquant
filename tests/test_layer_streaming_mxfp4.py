@@ -349,7 +349,7 @@ def test_layer_cache_estimate_matches_real_resident_bytes(tmp_path,
 
 def test_batched_decode_matches_reference_across_chunks(tmp_path, monkeypatch):
     from prismaquant import layer_streaming as LS
-    monkeypatch.setattr(LS, "_MXFP4_DECODE_CHUNK", 2)
+    monkeypatch.setattr(LS, "_DECODE_CHUNK", 2)
     # 5 experts of one shape (splits 2+2+1) — exercises chunk boundaries
     # and the shape-group stacking.
     experts = {eid: _rand_expert(rows=4, packed_in=32, seed=10 + eid)

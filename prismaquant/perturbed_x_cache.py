@@ -371,16 +371,8 @@ class ExactCotangentScratch:
         if not root.is_absolute() or not root.is_dir() or root.is_symlink():
             raise ValueError("cotangent scratch requires an existing absolute local directory")
         resolved = root.resolve(strict=True)
-        matches = [(0, '', '')]
-        for line in _mountinfo().splitlines():
-            left, right = line.split(' - ', 1)
-            fields, (fstype, _source, options) = left.split(), right.split()[:3]
-            mount = Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), fields[4]))
-            if resolved == mount or mount in resolved.parents:
-                matches.append((len(mount.parts), fstype, options))
-        _, fstype, options = max(matches)
-        if (fstype in {'nfs', 'nfs4'} and 'proto=rdma' in options.split(',') if rdma
-                else fstype in {'ext4', 'xfs', 'btrfs', 'zfs'}):
+        fstype, options = _mount(resolved)
+        if _nfs_over_rdma(fstype, options) if rdma else fstype in {'ext4', 'xfs', 'btrfs', 'zfs'}:
             return resolved
         raise ValueError("cotangent scratch requires local disk, or for a tier declared rdma an NFS mount over "
                          "RDMA (other NFS, tmpfs and overlay refused)")
@@ -459,6 +451,11 @@ class ExactCotangentScratch:
             return None
         return memory, offset
 
+    @property
+    def io_mode(self):
+        """``direct`` or ``buffered``: the path the next call takes."""
+        return "buffered" if self._direct is None else "direct"
+
     def _buffered(self, error):
         """Leave ``O_DIRECT`` when the file system refuses an aligned call (``EINVAL``)."""
         import errno
@@ -470,6 +467,8 @@ class ExactCotangentScratch:
                 fd = self._file.fileno()
                 fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) & ~os.O_DIRECT)
                 self._direct = None
+                print("[cotangent-scratch] an aligned call was refused (EINVAL): buffered I/O from here",
+                      file=sys.stderr, flush=True)
 
     def _drop_pages(self, fd=None):
         os.posix_fadvise(self._file.fileno() if fd is None else fd, 0, 0,
@@ -493,7 +492,7 @@ class ExactCotangentScratch:
             self._bounce = mmap.mmap(-1, max(self.max_slot_bytes, mmap.PAGESIZE))
         return memoryview(self._bounce)[:size], True
 
-    def aligned_buffer(self, key):
+    def aligned_buffer(self, key, pinned=False):
         """A CPU tensor of the slot's shape and dtype on the direct-I/O grid.
 
         ``read_into(key, buffer, bounce=False)`` then reads straight into
@@ -504,7 +503,7 @@ class ExactCotangentScratch:
         _offset, size, shape, dtype = self._slots[key]
         direct = self._direct
         block = mmap.PAGESIZE if direct is None else max(int(direct[0]), 1)
-        return _aligned_buffer(size, block, False).view(dtype).view(shape)
+        return _aligned_buffer(size, block, pinned).view(dtype).view(shape)
 
     def seal(self, keys):
         """Make each written slot write-once: a later write to it refuses.
@@ -729,31 +728,28 @@ class StageBSpillScratch:
     SHARED_ROOT = Path('/mnt/shared')
 
     @classmethod
-    def require_local_root(cls, root):
-        """Resolve ``root`` to a local block-filesystem directory, or refuse."""
+    def require_local_root(cls, root, rdma=False):
+        """Resolve ``root`` to a local block-filesystem directory, or refuse.
+
+        With ``rdma`` (a scratch tier declared ``rdma``) the root is an NFS
+        mount over RDMA instead, such as a RAM disk on another host, and it
+        may be under ``/mnt/shared``. ZFS is refused in both cases.
+        """
         root = Path(root)
         if not root.is_absolute():
             raise ValueError("Stage B spill root must be an absolute path")
         for candidate in (root, root.resolve()):
-            if candidate == cls.SHARED_ROOT or cls.SHARED_ROOT in candidate.parents:
+            if not rdma and (candidate == cls.SHARED_ROOT or cls.SHARED_ROOT in candidate.parents):
                 raise ValueError("Stage B spill root must not be under /mnt/shared")
         if not root.is_dir() or root.is_symlink():
             raise ValueError("Stage B spill root must be an existing local directory")
         resolved = root.resolve(strict=True)
-        best = None
-        for line in Path('/proc/self/mountinfo').read_text().splitlines():
-            left, right = line.split(' - ', 1)
-            mount = Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)),
-                                left.split()[4]))
-            if resolved == mount or mount in resolved.parents:
-                # Later mountinfo rows stack over earlier ones at one target.
-                if best is None or len(mount.parts) >= len(best[0].parts):
-                    best = (mount, right.split()[0])
-        if best is None or best[1] not in cls.FILESYSTEMS:
+        fstype, options = _mount(resolved)
+        if not (_nfs_over_rdma(fstype, options) if rdma else fstype in cls.FILESYSTEMS):
             raise ValueError(
-                "Stage B spill root must be on a local ext4/xfs/btrfs disk "
-                f"(found {best[1] if best else 'no mount'}; NFS, ZFS, tmpfs "
-                "and overlay are refused)")
+                "Stage B spill root must be on a local ext4/xfs/btrfs disk, or for "
+                f"a tier declared rdma on an NFS mount over RDMA (found {fstype or 'no mount'}; "
+                "other NFS, ZFS, tmpfs and overlay are refused)")
         return resolved
 
     @staticmethod
@@ -776,7 +772,7 @@ class StageBSpillScratch:
         return capacity + (-capacity % block)
 
     def __init__(self, *, directory, max_bytes, nbytes, parts=0, part_padding=0,
-                 alignment=1, max_block=None):
+                 alignment=1, max_block=None, rdma=False):
         """Reserve ``nbytes`` of payload plus the padding ``parts`` slots may need.
 
         ``block`` is the grid every offset, length and buffer address must
@@ -814,7 +810,7 @@ class StageBSpillScratch:
             raise RuntimeError(
                 f"Stage B spill needs at least {nbytes} bytes for this layer but "
                 f"its ceiling is {max_bytes}")
-        root = self.require_local_root(directory)
+        root = self.require_local_root(directory, rdma)
         self.root = root
         self.allocated = 0
         self._file = tempfile.TemporaryFile(prefix='pq-stage-b-spill-', dir=root)
@@ -930,6 +926,23 @@ def _direct_io_block(fd):
 
 def _mountinfo():
     return Path('/proc/self/mountinfo').read_text()
+
+
+def _mount(resolved):
+    """``(fstype, options)`` of the mount that holds ``resolved``; empty strings when none does."""
+    best = (0, '', '')
+    for line in _mountinfo().splitlines():
+        left, right = line.split(' - ', 1)
+        fstype, _source, options = right.split()[:3]
+        mount = Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), left.split()[4]))
+        # Later mountinfo rows stack over earlier ones at one target.
+        if (resolved == mount or mount in resolved.parents) and len(mount.parts) >= best[0]:
+            best = (len(mount.parts), fstype, options)
+    return best[1:]
+
+
+def _nfs_over_rdma(fstype, options):
+    return fstype in {'nfs', 'nfs4'} and 'proto=rdma' in options.split(',')
 
 
 def _direct_io_alignment(fd):

@@ -4,7 +4,6 @@ from __future__ import annotations
 import math
 import os
 import random
-import stat
 import struct
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -127,15 +126,18 @@ def _stub_cdll(monkeypatch) -> list[str]:
     return seen
 
 
-def test_library_loads_from_a_private_copy_of_the_verified_bytes(tmp_path, monkeypatch):
+def test_library_loads_from_a_sealed_memory_copy_of_the_verified_bytes(tmp_path, monkeypatch):
     seen = _stub_cdll(monkeypatch)
     source = tmp_path / "lib.so"
     source.write_bytes(b"one")
     first = bytes_sha256hex(b"one")
     rs._open_library(str(source), first)
     loaded = Path(seen[0])
-    modes = {stat.S_IMODE(path.stat().st_mode) for path in (loaded, loaded.parent)}
-    assert loaded != source and first in loaded.name and loaded.read_bytes() == b"one" and modes == {0o700}
+    # R1: no file in a temporary directory, which a noexec mount refuses and the same user can change before dlopen.
+    assert loaded.parent == Path("/proc/self/fd") and loaded.read_bytes() == b"one"
+    with pytest.raises(OSError), open(loaded, "r+b", buffering=0) as sealed:
+        sealed.write(b"x")
+    assert loaded.read_bytes() == b"one"
     source.write_bytes(b"two")  # same pathname, new bytes: no reuse of the loaded library
     with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
         rs._open_library(str(source), first)

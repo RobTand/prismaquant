@@ -11600,6 +11600,21 @@ filegroup(
     srcs = glob(["fixtures/tessera_route_trace_1490/measured/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
 )
 
+pq_py_library(
+    name = "test_mapped_weights_lib",
+    srcs = [
+        "test_mapped_weights.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/io_rs",
+        "//:prismaquant/mapped_weights",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
+    ],
+)
+
 pq_py_test(
     name = "test_pq237_streamed_handoff",
     path = "tests/test_pq237_streamed_handoff.py",
@@ -28044,6 +28059,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/hardware_tiers",
+        "//:prismaquant/memory_management",
         "//:prismaquant/perturbed_x_cache",
         "@pq_pip//pytest",
         "@pq_pip//torch",
@@ -34424,6 +34440,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/format_registry",
+        "//:prismaquant/joint_replay_spill",
         "//:prismaquant/model_profiles/__init__",
         "//:prismaquant/model_profiles/qwen3_5",
         "//:prismaquant/perturbed_x_cache",
@@ -36444,6 +36461,16 @@ pq_py_library(
         ":test_tessera_expert_projection_lib",
         "@pq_pip//pytest",
     ],
+)
+
+pq_py_test(
+    name = "test_mapped_weights",
+    path = "tests/test_mapped_weights.py",
+    library = ":test_mapped_weights_lib",
+    deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_test(
@@ -39542,6 +39569,7 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/fp8_block_decode",
         "//:prismaquant/layer_streaming",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
