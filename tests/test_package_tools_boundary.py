@@ -84,6 +84,10 @@ def tools_references(source: str, in_repository=lambda path: True) -> list[tuple
     return found
 
 
+def _repository_has(token: str) -> bool:
+    return (ROOT / token).exists()
+
+
 def test_scanner_sees_every_import_form():
     source = ("import tools.a\nfrom tools import b as c\n"
               "def f():\n    from tools.d import e\n"
@@ -122,12 +126,15 @@ def test_scanner_sees_path_calls_and_only_the_tools_of_this_repository():
     source = 'A = "/opt/fleet/tools/a.sh"\nB = "/source/tools/b.py"\nC = f"{ROOT}/tools/c.py"\nD = "tools/d.py"\n'
     assert sorted(tools_references(source, {"tools/b.py", "tools/c.py"}.__contains__)) == [
         ("path", "tools/b.py"), ("path", "tools/c.py"), ("path", "tools/d.py")]
+    # A piece of an f-string is the start of a path. tools/pact_host_stage.py is in the repository.
+    source = 'A = f"{source}/tools/pact_{stage}.py"\nB = "/mnt/shared/lead/tools/fxe.sh"\n'
+    assert tools_references(source, _repository_has) == [("path", "tools/pact_")]
 
 
 def test_package_references_to_tools_equal_the_frozen_allowlists():
     live = Counter(f"{rel}\t{kind}\t{value}"
                    for rel, source in python_files("prismaquant")
-                   for kind, value in tools_references(source, lambda path: (ROOT / path).exists()))
+                   for kind, value in tools_references(source, _repository_has))
     imports = Counter({key: count for key, count in live.items() if "\timport\t" in key})
     remedy = "move the logic into a package owner and leave tools argv and printing"
     assert_equal(imports, "package_tools.txt", remedy)
