@@ -1,31 +1,49 @@
-"""The package does not import fleet tools (T1: tools keep argv and printing).
+"""The package does not reach fleet tools (T1: tools keep argv and printing).
 
-Every ``prismaquant/`` import of a module under ``tools/``, at any depth, is
-one line of ``tests/boundary_allowlists/package_tools.txt``. A new reach fails;
-the allowlist only shrinks as the remaining owners move into the package.
+The wheel ships ``prismaquant`` only, so each reach into ``tools/`` fails in
+an installed package. The gate finds three kinds in ``prismaquant/``:
+
+- ``import``: an import of a module under ``tools``, at any depth;
+- ``launch``: ``tools.<module>`` in a string or bytes constant outside
+  docstrings, such as a ``python -m`` argument or a help text;
+- ``path``: ``tools/<path>`` in such a constant, or a ``/ "tools"`` operand.
+
+Each ``import`` is one line of ``tests/boundary_allowlists/package_tools.txt``;
+each ``launch`` and ``path`` is one line of ``package_tools_strings.txt``. A
+new reach fails; the allowlists only shrink as the remaining owners move into
+the package.
 """
 from __future__ import annotations
 
 import ast
+import re
 from collections import Counter
 
-from tests.boundary_gate import assert_equal, python_files
+from tests.boundary_gate import assert_equal, code_strings, python_files
+
+_STRINGS = (("launch", re.compile(r"(?<![\w./-])tools\.[A-Za-z_]\w*")),
+            ("path", re.compile(r"(?<![\w.-])tools/[\w./-]*")))
 
 
-def tools_imports(source: str) -> list[str]:
+def tools_references(source: str) -> list[tuple[str, str]]:
+    """``(kind, value)`` for each reach into ``tools``, spelled as written."""
     tree = ast.parse(source)
     # Python can normalize a non-ASCII identifier to "tools".
     if "tools" not in source and source.isascii():
         return []
-    found = []
+    found = [(kind, token) for _, value in code_strings(tree)
+             for kind, pattern in _STRINGS for token in pattern.findall(value)]
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            found += [alias.name for alias in node.names
+            found += [("import", alias.name) for alias in node.names
                       if alias.name.split(".")[0] == "tools"]
         elif (isinstance(node, ast.ImportFrom) and node.level == 0
               and node.module and node.module.split(".")[0] == "tools"):
-            found += ([f"tools.{alias.name}" for alias in node.names]
-                      if node.module == "tools" else [node.module])
+            found += ([("import", f"tools.{alias.name}") for alias in node.names]
+                      if node.module == "tools" else [("import", node.module)])
+        elif (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div)
+              and isinstance(node.right, ast.Constant) and node.right.value == "tools"):
+            found.append(("path", "tools"))
     return found
 
 
@@ -33,13 +51,24 @@ def test_scanner_sees_every_import_form():
     source = ("import tools.a\nfrom tools import b as c\n"
               "def f():\n    from tools.d import e\n"
               "from .tools import x\nfrom toolsmith import y\n")
-    assert sorted(tools_imports(source)) == ["tools.a", "tools.b", "tools.d"]
-    assert tools_imports("import ｔｏｏｌｓ.a\n") == ["tools.a"]
+    assert sorted(tools_references(source)) == [("import", "tools.a"), ("import", "tools.b"), ("import", "tools.d")]
+    assert tools_references("import ｔｏｏｌｓ.a\n") == [("import", "tools.a")]
 
 
-def test_package_imports_of_tools_equal_the_frozen_allowlist():
-    live = Counter(f"{rel}\timport\t{module}"
+def test_scanner_sees_launches_and_paths_in_strings():
+    source = ('"""Docstring: tools.doc and tools/doc.py."""\n'
+              'A = ["python3", "-m", "tools.a"]\nB = f"use {A} or tools.b.main, not functools.c"\n'
+              'C = ROOT / "tools" / "c.json"\nD = b"/source/tools/d.py and x-tools/e.py"\n'
+              'E = payload["tools"]\n')
+    assert sorted(tools_references(source)) == [
+        ("launch", "tools.a"), ("launch", "tools.b"), ("path", "tools"), ("path", "tools/d.py")]
+
+
+def test_package_references_to_tools_equal_the_frozen_allowlists():
+    live = Counter(f"{rel}\t{kind}\t{value}"
                    for rel, source in python_files("prismaquant")
-                   for module in tools_imports(source))
-    assert_equal(live, "package_tools.txt",
-                 "move the logic into a package owner and leave tools argv and printing")
+                   for kind, value in tools_references(source))
+    imports = Counter({key: count for key, count in live.items() if "\timport\t" in key})
+    remedy = "move the logic into a package owner and leave tools argv and printing"
+    assert_equal(imports, "package_tools.txt", remedy)
+    assert_equal(live - imports, "package_tools_strings.txt", remedy)
