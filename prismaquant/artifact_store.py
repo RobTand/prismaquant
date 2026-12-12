@@ -5,18 +5,13 @@ from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 import fcntl
-from operator import attrgetter
 import os
 from pathlib import Path
 from secrets import token_hex
 import stat
-from tempfile import TemporaryDirectory
 
-from .dag_identity import ArtifactKey, DiskUsage, compute_node_key  # noqa: F401
+from .file_identity import file_stat_signature as _signature
 from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, file_digest_sha256hex, is_sha256hex
-
-
-_signature = attrgetter("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
 
 
 @contextmanager
@@ -51,32 +46,6 @@ class SourceFence:
         if (_signature(os.fstat(stream.fileno())) != self.signature
                 or _signature(os.stat(path, dir_fd=directory, follow_symlinks=False)) != self.signature):
             raise ValueError(f"source changed at {path}")
-
-    def verify(self, path):
-        if self.capture(path) != self:
-            raise ValueError(f"source fence differs at {path}")
-
-    def link(self, source, target) -> SourceFence:
-        """Link once. A successful link changes ctime, so return the new fence."""
-        if _signature(os.lstat(source)) != self.signature:
-            raise ValueError(f"source fence differs at {source}")
-        with TemporaryDirectory(dir=Path(target).parent) as private:
-            alias = Path(private) / "wire"
-            os.link(source, alias, follow_symlinks=False)
-            linked = self.capture(alias)
-            if linked.signature[:4] != self.signature[:4] or linked.sha256 != self.sha256:
-                raise ValueError("source changed during link")
-            os.link(alias, target, follow_symlinks=False)
-        try:
-            final = self.capture(target)
-            if (final.signature[:4] != self.signature[:4] or final.sha256 != self.sha256
-                    or _signature(os.lstat(source)) != final.signature):
-                raise ValueError("source changed during link")
-            return final
-        except BaseException:
-            if _signature(os.lstat(target))[:2] == self.signature[:2]:
-                os.unlink(target)
-            raise
 
 
 def _stage_artifact(dest, data, byte_count, sha256):
@@ -141,28 +110,55 @@ def _artifact_directory(root):
     return os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 
 
-def artifact_tree_sha256(root: Path, *, sync=False) -> str:
+def artifact_tree_sha256(root: Path, *, sync=False, seal=False) -> str:
     """Include empty directories. Reject links, special files and changes during a read."""
-    def visit(directory):
+    from .catalog_rs import rs_hash_files_parallel
+
+    def protect(fd):
+        mode = os.fstat(fd).st_mode
+        if mode & 0o222:
+            os.fchmod(fd, stat.S_IMODE(mode) & ~0o222)
+
+    def visit(directory, path):
+        if seal:
+            protect(directory)
         before = _signature(os.fstat(directory))
-        entries = {}
+        entries, files, physical = {}, {}, {}
         for name in sorted(os.listdir(directory)):
-            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            info = os.lstat(name, dir_fd=directory)
             if stat.S_ISDIR(info.st_mode):
                 child = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
                 try:
-                    entries[name] = ("directory", visit(child))
+                    entries[name] = ("directory", visit(child, path / name))
+                    if not os.path.samestat(info, os.lstat(name, dir_fd=directory)):
+                        raise ValueError(f"changed directory: {name}")
                 finally:
                     os.close(child)
-            else:
-                if not stat.S_ISREG(info.st_mode):
-                    raise ValueError(f"not a regular file: {name}")
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"not a regular file: {name}")
+            if sync or (seal and info.st_mode & 0o222):
                 with regular_file(name, directory=directory) as stream:
-                    entries[name] = ("file", SourceFence.from_stream(name, stream, directory=directory).sha256)
+                    if seal and info.st_mode & 0o222:
+                        if info.st_nlink != 1:
+                            raise ValueError(f"writable hard link: {name}")
+                        protect(stream.fileno())
+                        info = os.fstat(stream.fileno())
                     if sync:
                         os.fsync(stream.fileno())
-            if _signature(info) != _signature(os.lstat(name, dir_fd=directory)):
+            files[name] = identity = _signature(info)
+            physical.setdefault(identity, name)
+        hashes = rs_hash_files_parallel([(str(path / name), *sig[:3]) for sig, name in physical.items()]) if files else []
+        if hashes is None:
+            hashes = []
+            for name in physical.values():
+                with regular_file(name, directory=directory) as stream:
+                    hashes.append(SourceFence.from_stream(name, stream, directory=directory).sha256)
+        digests = dict(zip(physical, hashes, strict=True))
+        for name, identity in files.items():
+            if identity != _signature(os.lstat(name, dir_fd=directory)):
                 raise ValueError(f"changed entry: {name}")
+            entries[name] = ("file", digests[identity])
         if before != _signature(os.fstat(directory)):
             raise ValueError("tree changed during verification")
         if sync:
@@ -171,7 +167,7 @@ def artifact_tree_sha256(root: Path, *, sync=False) -> str:
 
     fd = _artifact_directory(root)
     try:
-        digest = visit(fd)
+        digest = visit(fd, root)
         if not os.path.samestat(os.fstat(fd), root.lstat()):
             raise ValueError("output directory changed")
         return digest
@@ -185,13 +181,7 @@ class ArtifactStore:
     def __init__(self, root: Path):
         self.root = Path(root)
 
-    def path(self, key: ArtifactKey) -> Path:
-        return self.root / key.node_key
-
-    def publish(self, key: ArtifactKey, data: bytes | Iterable[bytes], *, byte_count=None, sha256=None) -> dict:
-        return publish_atomic(self.root, data, name=key.node_key, sha256=sha256, byte_count=byte_count)
-
-    def install(self, staged: Path, target: str, expected: str, *, rename_new_at) -> Path:
+    def install(self, staged: Path, target: str, expected: str, *, rename_new_at, seal=False) -> Path:
         """A durable worker digest permits recovery after rename and before acceptance."""
         if (not is_sha256hex(expected) or staged.parent != self.root or target in ("", ".", "..", staged.name)
                 or Path(target).name != target):
@@ -207,7 +197,7 @@ class ArtifactStore:
                 except FileExistsError:
                     pass
             os.fsync(parent)
-            if artifact_tree_sha256(dest) != expected:
+            if artifact_tree_sha256(dest, seal=seal) != expected:
                 raise ValueError("conflicting artifact tree")
             return dest
         finally:

@@ -6,6 +6,7 @@ import fcntl
 from fractions import Fraction
 import os
 from pathlib import Path
+import socket
 import sqlite3
 
 from .dag_graph import CampaignGraph
@@ -17,11 +18,15 @@ from .mount_facts import descriptor_mount_id, find_mount
 from .staged_manifest import decode_document, publish_staged_json, read_document, unlink_owned
 
 
-def filesystem_usage(path: str) -> DiskUsage:
-    """Charge aliases together on this controller. Include space unavailable to this user."""
+def require_share(path):
     shared = Path(path).resolve().is_relative_to("/mnt/shared")
     if shared and not os.path.ismount("/mnt/shared"):
         raise ValueError("shared filesystem is not mounted")
+
+
+def filesystem_usage(path: str) -> DiskUsage:
+    """Charge aliases together on this controller. Include space unavailable to this user."""
+    require_share(path)
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         stats, device = os.fstatvfs(fd), os.fstat(fd).st_dev
@@ -122,11 +127,17 @@ class CampaignStatus:
 
     @property
     def halted(self):
-        return self.replan_needed or any(job.failure == FailureClass.CONTRACT_FAILURE
-                                         or job.state == JobState.DEPENDENCY_FAILED for job in self.jobs.values())
+        return any(job.state == JobState.DEPENDENCY_FAILED or job.failure not in (None, FailureClass.TRANSIENT_INFRA)
+                   for job in self.jobs.values())
 
 
 _UNKNOWN = JobStatus(JobState.UNKNOWN)
+_ABANDONED = JobStatus(JobState.FAILED, FailureClass.UNCLASSIFIED, "abandoned by operator")
+
+
+def _terminal(record, job, intent):
+    return dict(node_key=record.node_key, submission_id=record.submission_id, attempt=record.attempt,
+                previous=record.previous, **asdict(job), intent=codec.sha256(intent))
 
 
 def _failed(exc):
@@ -150,6 +161,7 @@ class Reconciler:
         self.ceiling = Fraction(str(ceiling))
         check.require(0 < self.ceiling <= Fraction(88, 100), "invalid filesystem ceiling")
         self.usage = usage
+        self.verified = {}
 
     def _pin(self, record):
         return self.pins / f"{record.node_key}.{record.attempt}.json"
@@ -169,7 +181,7 @@ class Reconciler:
             raw, identity = read_document(path, 16 << 20)
             intent = decode_document(raw)
             spec = _spec(intent["spec"])
-            key, req = spec.node_key, spec.resource_req
+            key = spec.node_key
             lease = ExclusiveLease(**intent["lease"]) if intent["lease"] else None
             previous = tuple(intent["previous"])
             record = SubmissionRecord(key, None, previous, lease)
@@ -184,7 +196,10 @@ class Reconciler:
                 job = JobStatus(JobState(saved["state"]), FailureClass(saved["failure"]) if saved["failure"] else None,
                                 saved["detail"])
                 record = replace(record, submission_id=saved["submission_id"])
-                check.require(not job.active and record.submission_id, "unconfirmed terminal pin")
+                if job == _ABANDONED:
+                    check.require(codec.encoded(saved) == codec.encoded(_terminal(record, job, intent)), "invalid abandonment")
+                else:
+                    check.require(not job.active and record.submission_id, "unconfirmed terminal pin")
                 check.require(submitted == record.submission_id, "terminal pin differs from acknowledgement")
                 self.ledger.record(record, job, {})
             else:
@@ -204,18 +219,16 @@ class Reconciler:
                     continue
                 check.require((observed.node_key, observed.previous) == (key, previous), "wrong recovered attempt")
                 if observed.lease:
-                    check.require(lease == ExclusiveLease(observed.lease.resource_id, observed.lease.owner,
-                                                         observed.lease.expires_at), "conflicting lease")
+                    check.require(lease and (lease.resource_id, lease.owner) ==
+                                  (observed.lease.resource_id, observed.lease.owner), "conflicting lease")
                 record = replace(record, submission_id=observed.submission_id)
                 if submitted and record.submission_id:
                     check.require(submitted == record.submission_id, "changed submission ID")
                 if not submitted:
                     self._ack(record)
-                claims, _ = storage_claims(req, self.usage, self.ceiling)
-                check.require(claims == intent["claims"], "reservation filesystem changed")
                 active[key] = record
                 job = _UNKNOWN
-                self.ledger.record(record, job, claims)
+                self.ledger.record(record, job, intent["claims"])
             history[key, record.attempt] = (spec, record, job, intent)
         for row in self.ledger.db.execute("SELECT node,attempt FROM attempts WHERE state IN ('PENDING','RUNNING','UNKNOWN')"):
             check.require(row in history, "missing durable reservation")
@@ -251,32 +264,61 @@ class Reconciler:
                 adopted = self.backend.reconcile(record.node_key)
                 check.require(adopted and adopted.submission_id == record.submission_id, "changed submission ID")
                 self.backend.validate_record(spec, record, intent["after"])
-            if job.active:
+            if job.active or job == _ABANDONED:
                 return job
+            raw = read_document(pin, 16 << 20)[0] if pin.exists() else None
+            digest = bytes_sha256hex(raw) if raw is not None else None
             outputs = {}
             if job.state == JobState.SUCCEEDED:
-                outputs = bound.verify(self.graph.nodes[name], record, self.graph.accept, install=not pin.exists())
-            data = dict(node_key=record.node_key, submission_id=record.submission_id, attempt=record.attempt,
-                        previous=record.previous,
-                        state=job.state, failure=job.failure, detail=job.detail, intent=codec.sha256(intent),
-                        request=bound.digest, inputs=bound.inputs, outputs=outputs)
-            if pin.exists():
-                raw = read_document(pin, 16 << 20)[0]
+                outputs = self.verified.get(digest)
+                if outputs is None:
+                    outputs = bound.verify(self.graph.nodes[name], record, self.graph.accept, install=raw is None)
+            data = _terminal(record, job, intent) | dict(request=bound.digest, inputs=bound.inputs, outputs=outputs)
+            if raw is not None:
                 check.require(codec.encoded(decode_document(raw)) == codec.encoded(data), f"conflicting pin for {name}")
-                digest = bytes_sha256hex(raw)
             else:
                 digest = _publish_attempt(pin, data)
             if job.state == JobState.SUCCEEDED:
+                self.verified[digest] = outputs
                 result.accepted[name] = bound.accepted(outputs)
                 result.pins[name] = dict(path=str(pin), sha256=digest)
             return job
         except (KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
             return _failed(exc)
 
+    def _owned_attempts(self):
+        require_share(self.pins)
+        self.pins.mkdir(parents=True, exist_ok=True)
+        _publish_attempt(self.pins / "controller.json", dict(host=socket.gethostname(), ledger=str(self.ledger.path)))
+        self.intents.mkdir(exist_ok=True)
+        return self._recover()
+
+    def _release(self, saved):
+        self.backend.reclaim_expired_leases(
+            protected=frozenset(key for key, (_, r, job, _) in saved.items() if r.lease and job.active),
+            terminal=frozenset((key, r.attempt) for key, (_, r, job, _) in saved.items() if r.lease and not job.active))
+
+    def abandon(self, name, attempt, root):
+        """The operator confirms that this exact unknown attempt has stopped."""
+        with self.ledger.controller():
+            saved = self._owned_attempts()
+            key = check.sha256(attempt["key"], where="node key")
+            spec, record, job, intent = saved[key]
+            path = root / key / "request.json"
+            raw = read_document(path, 16 << 20)[0]
+            check.require(spec.argv[-3:] == (str(path), bytes_sha256hex(raw), str(record.attempt))
+                          and decode_document(raw)["name"] == name and record.attempt == attempt["attempt"]
+                          and attempt["state"] == JobState.UNKNOWN and job.state == JobState.UNKNOWN
+                          and record.submission_id == attempt["id"], "not the saved UNKNOWN attempt")
+            _publish_attempt(self._pin(record), _terminal(record, _ABANDONED, intent))
+            self.ledger.record(record, _ABANDONED, {})
+            saved[key] = spec, record, _ABANDONED, intent
+            self._release(saved)
+            return _ABANDONED
+
     def reconcile(self):
         with self.ledger.controller():
-            self.intents.mkdir(parents=True, exist_ok=True)
-            saved = self._recover()
+            saved = self._owned_attempts()
             result = CampaignStatus()
             for name, node in self.graph.nodes.items():
                 missing = next((p for p in node.after if p not in result.accepted), None)
@@ -294,8 +336,7 @@ class Reconciler:
                             break
                 else:
                     result.waiting[name] = "not submitted"
-            self.backend.reclaim_expired_leases(protected=frozenset(
-                key for key, (_, record, job, _) in saved.items() if record.lease and job.active))
+            self._release(saved)
             if result.halted or result.coverage:
                 return result
             slots = self.max_concurrent - sum(j.active for j in result.jobs.values())

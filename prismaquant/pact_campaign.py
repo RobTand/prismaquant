@@ -11,6 +11,7 @@ import stat
 import sys
 import tempfile
 
+from .contract_checks import ResourceRefusal
 from .pact_campaign_io import (
     SPARK_STAGES, campaign_case_inputs, campaign_label, campaign_json, campaign_solve_json, pin, pinned_bytes, read_pin, require,
     require_spark_host, runtime_command, write,
@@ -339,7 +340,8 @@ def _cached_producer_tree(spec):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    if argv[:1] and argv[0] in ("run", "status"):
+    if argv[:1] and argv[0] in ("run", "status", "resolve"):
+        sys.dont_write_bytecode = True
         from importlib import import_module
         controller = import_module(".pact_campaign_reconcile", __package__)
         if argv[:2] == ["run", "--worker"]:
@@ -456,6 +458,8 @@ def main(argv=None):
                     raise
             finally:
                 os.close(parent_fd)
+    except (ResourceRefusal, MemoryError) as exc:
+        parser.exit(3, f"{parser.prog}: {exc}\n")
     except (KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
         parser.exit(2, f"{parser.prog}: {exc}\n")
 

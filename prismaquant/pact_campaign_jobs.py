@@ -286,7 +286,70 @@ def _wire_mount_roots(wires, blocked):
     return {Path(commonpath(paths)) for paths in branches.values()}
 
 
-def jobs(spec, base, output, published):
+def _shard_groups(spec, base, plan, topology, common):
+    from .pact_campaign_plan import requested_formats
+    stage = spec["stage"]
+    planned = "stage1_planning" in spec
+    layer_width = spec.get("layers_per_shard")
+    bundled = planned or "layers_per_shard" in spec
+    prefix = "wire" if stage == "wire-shard" else "b2"
+    if bundled and not planned:
+        require(type(layer_width) is int and layer_width >= 1, "invalid layers_per_shard")
+    width = spec["experts_per_shard"]
+    require(type(width) is int and width >= 1, "invalid experts_per_shard")
+    shards = []
+    sparse = spec.get("unit_formats", common.get("unit_formats"))
+    wire_formats = spec.get("wire_formats", common.get("wire_formats"))
+    if stage == "wire-shard" and wire_formats is not None:
+        sparse = wire_formats
+    if stage == "stage1" and sparse == {} and wire_formats:
+        return
+    blocks = refinement_blocks(plan, topology, common, base)
+    if sparse is not None:
+        require(isinstance(sparse, dict) and sparse and sparse.keys() <= {u for b in blocks for u in b["members"]},
+                "unknown sparse job members")
+    for b in blocks:
+        members = b["members"]
+        sizes = [len(list(items)) for _, items in groupby(members, lambda n: plan["expert_units"][n]["expert"])
+                 ] if b["module"] in plan["stacks"] else [len(members)]
+        start = 0
+        for offset in range(0, len(sizes), width):
+            end = start + sum(sizes[offset:offset+width])
+            shard = dict(block=b["module"], start=start, end=end)
+            if sparse is not None:
+                subset = {n: sparse[n] for n in members[start:end] if n in sparse}
+                if not subset:
+                    start = end
+                    continue
+                shard["unit_formats"] = requested_formats(b, members[start:end], subset)
+            suffix = shard_suffix(shard)
+            if not bundled or (stage == "wire-shard" and sparse is None and b["module"] in plan["stacks"]):
+                yield f"{prefix}-{suffix}", shard, None
+            else:
+                shards.append((b, shard))
+            start = end
+    if planned:
+        for name, bundle, host in _planned_bundles(spec, base, shards, plan):
+            yield name, dict(shards=bundle), host
+    elif bundled:
+        for name, bundle in _layer_bundles(shards, layer_width, plan, prefix):
+            yield name, dict(shards=bundle), None
+
+
+def shard_rows(spec, base, plan, topology):
+    """Plan the same row names, bounds and placement before any wire files exist."""
+    common = spec["measurement"] | {k: spec[k] for k in ("plan_inputs", "topology", "refinement_domain") if k in spec}
+    platforms = sorted((plan.get("environment") or {}).get("producers", {})) if spec["stage"] == "wire-shard" else []
+    for i, (name, inputs, host) in enumerate(_shard_groups(spec, base, plan, topology, common)):
+        platform = platforms[i % len(platforms)] if platforms else "aarch64-cuda"
+        placement = WIRE_PLACEMENT[platform]
+        if host is not None:
+            placement = placement | dict(placement=f"host:{host}", allowed_hosts=[host],
+                                         flux_submit_args=[f"--requires=host:{host}"])
+        yield dict(name=name, inputs=inputs, platform=platform, placement=placement)
+
+
+def jobs(spec, base, output, published, *, shard_row=None):
     stage = spec["stage"]
     capture_only = stage in ("capture-routes", "capture-hessians", "capture-mtp-hessians")
     capture = stage in PACT_CAPTURE_STAGES
@@ -303,9 +366,6 @@ def jobs(spec, base, output, published):
             and all(isinstance(tier, dict) and Path(str(tier.get("path"))).is_absolute() for tier in tiers),
             "invalid scratch_tiers")
     prefix = "wire" if stage == "wire-shard" else "b2"
-    if bundled and not planned:
-        layer_width = spec["layers_per_shard"]
-        require(type(layer_width) is int and layer_width >= 1, "invalid layers_per_shard")
     if bundled:
         require(not spec["measurement"].keys() & {"block", "start", "end", "wire_shard", "shards"},
                 f"bundled {stage} has single shard fields")
@@ -356,7 +416,7 @@ def jobs(spec, base, output, published):
     environment = plan.get("environment")
     pins = read_pin(base, spec["environment"]) if "environment" in spec else environment
     producers = wire_producer_images(environment, pins)
-    producer_platforms = sorted(producers) if stage == "wire-shard" else []
+    producer_platforms = stage == "wire-shard" and producers
     if environment is not None:
         for lane in (("capture",) if capture_only else ("capture", "serving")):
             require(lane_bound(plan, pins, lane, upgrade=upgrade, contract=contract), "different campaign environment")
@@ -458,7 +518,7 @@ def jobs(spec, base, output, published):
             catalogs[ref["sha256"]] = dirs
         return catalogs[ref["sha256"]]
 
-    def add(name, inputs, ranks, *, host=None):
+    def add(name, inputs, ranks, *, platform="aarch64-cuda", placement=SPARK_PLACEMENT):
         require(not inputs.keys() & {"producer_platform", "image", "environment", "plan_inputs", "topology", "device", "cached_producer_commit"}, "arm overrides campaign identity")
         directories = {published.resolve()}
         fields = common | inputs
@@ -467,11 +527,6 @@ def jobs(spec, base, output, published):
             if expected is not None:
                 require(image.endswith("@" + expected.image_digest), "numeric_class differs from the job image")
                 fields["expected_numeric_class"] = expected.to_dict()
-        platform = producer_platforms[len(rows) % len(producer_platforms)] if producer_platforms else "aarch64-cuda"
-        placement = WIRE_PLACEMENT[platform]
-        if host is not None:
-            placement = placement | dict(placement=f"host:{host}", allowed_hosts=[host],
-                                         flux_submit_args=[f"--requires=host:{host}"])
         if producer_platforms:
             fields.update(producer_platform=platform, image=producers[platform])
         row_image = fields["image"]
@@ -597,59 +652,30 @@ def jobs(spec, base, output, published):
             require(plan.get("mtp_plan"), f"{stage} requires mtp_plan in plan_inputs")
         add(stage, {}, 1)
     elif stage in ("stage1", "wire-shard"):
-        width = spec["experts_per_shard"]
-        require(type(width) is int and width >= 1, "invalid experts_per_shard")
-        shards = []
-        bundled_wires = _bundled_wire_pins(root) if stage == "stage1" else {}
-        from .pact_campaign_plan import requested_formats
-        sparse = spec.get("unit_formats", common.pop("unit_formats", None))
-        wire_formats = spec.get("wire_formats", common.pop("wire_formats", None))
-        if stage == "wire-shard" and wire_formats is not None:
-            sparse = wire_formats
-        if stage == "stage1" and sparse == {} and wire_formats:
-            write(output, "jobs.json", codec.encoded([]))
-            return
-        blocks = refinement_blocks(plan, topology, common, base)
-        if sparse is not None:
-            require(isinstance(sparse, dict) and sparse and sparse.keys() <= {u for b in blocks for u in b["members"]},
-                    "unknown sparse job members")
-        for b in blocks:
-            members = b["members"]
-            sizes = [len(list(items)) for _, items in groupby(members, lambda n: plan["expert_units"][n]["expert"])
-                     ] if b["module"] in plan["stacks"] else [len(members)]
-            start = 0
-            for offset in range(0, len(sizes), width):
-                end = start + sum(sizes[offset:offset+width])
-                shard = dict(block=b["module"], start=start, end=end)
-                if sparse is not None:
-                    subset = {n: sparse[n] for n in members[start:end] if n in sparse}
-                    if not subset:
-                        start = end
-                        continue
-                    shard["unit_formats"] = requested_formats(b, members[start:end], subset)
-                suffix = shard_suffix(shard)
-                if stage == "stage1":
+        common.pop("unit_formats", None)
+        common.pop("wire_formats", None)
+        bundled_wires = _bundled_wire_pins(root) if stage == "stage1" and shard_row is None else {}
+        for row in [shard_row] if shard_row is not None else shard_rows(spec, base, plan, topology):
+            inputs = row["inputs"]
+            if stage == "stage1":
+                for shard in inputs.get("shards", [inputs]):
+                    suffix = shard_suffix(shard)
                     directory = root / f"wire-{suffix}"
-                    if suffix in bundled_wires:
+                    if shard_row is not None:
+                        binding = shard["wire_shard"]
+                    elif suffix in bundled_wires:
                         require(not directory.exists() and not directory.is_symlink(), "ambiguous bundled wire shard")
                         directory, binding = bundled_wires[suffix]
                     else:
                         binding = campaign_json((directory / "wire-shard.pin.json").read_bytes())
                     recording = read_pin(directory, binding)
-                    require(recording["inputs"]["block"] == b["module"] and recording["inputs"]["start"] == start
-                            and recording["inputs"]["end"] == end, "wire shard has different bounds")
+                    require(all(recording["inputs"][k] == shard[k] for k in ("block", "start", "end")),
+                            "wire shard has different bounds")
                     shard["wire_shard"] = dict(binding, path=str(directory / binding["path"]))
-                if not bundled or (stage == "wire-shard" and sparse is None and b["module"] in plan["stacks"]):
-                    add(f"{prefix}-{suffix}", shard, 1)
-                else:
-                    shards.append((b, shard))
-                start = end
-        if planned:
-            for name, bundle, host in _planned_bundles(spec, base, shards, plan):
-                add(name, dict(shards=bundle), 1, host=host)
-        elif bundled:
-            for name, bundle in _layer_bundles(shards, layer_width, plan, prefix):
-                add(name, dict(shards=bundle), 1)
+            add(row["name"], inputs, 1, platform=row["platform"], placement=row["placement"])
+        if not rows and stage == "stage1" and spec.get("unit_formats", spec["measurement"].get("unit_formats")) == {}:
+            write(output, "jobs.json", codec.encoded([]))
+            return
     elif serving or stage == "export-arm":
         if stage == "stage2":
             placements, orders = [], []

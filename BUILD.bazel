@@ -5006,8 +5006,9 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/dag_identity",
+        ":prismaquant/catalog_rs",
         ":prismaquant/digests",
+        ":prismaquant/file_identity",
     ],
 )
 
@@ -8927,6 +8928,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
         ":prismaquant/io_spans",
         "@pq_pip//torch",
     ],
@@ -9414,6 +9416,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/campaign_container_spec",
+        ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/fla_config_pin",
         ":prismaquant/pact_campaign_hessian",
@@ -10358,6 +10361,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/dag_protocol",
         ":prismaquant/digests",
         ":prismaquant/flux_jobs",
@@ -17422,8 +17426,10 @@ pq_py_library(
         ":prismaquant/io_buffers",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_jobs",
+        ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_checkpoint_catalog",
         ":prismaquant/pact_v2_binder",
+        ":prismaquant/shipcard",
         ":prismaquant/staged_manifest",
         ":prismaquant/tessera_calibration_cache",
     ],

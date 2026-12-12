@@ -23,9 +23,9 @@ from .io_buffers import rename_new_at
 from .cost_stage_checkpoint import atomic_write_bytes
 from .dag_graph import CampaignGraph, Node, TARGETS, stage_of
 from .dag_protocol import FailureClass, JobState, ResourceReq, SubmissionRecord, check
-from .dag_reconciler import ControllerLedger, Reconciler, storage_claims
+from .dag_reconciler import ControllerLedger, Reconciler, require_share, storage_claims
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
-from .pact_campaign_io import campaign_json, campaign_label, campaign_solve_json, pin, pinned_bytes, read_pin, require, write
+from .pact_campaign_io import campaign_json, campaign_label, campaign_solve_json, pin, pinned_bytes, read_pin, require, shard_suffix, write
 from .staged_manifest import publish_staged_json, read_document
 
 SCHEMA = "prismaquant.pact_campaign.v1"
@@ -54,11 +54,12 @@ class CampaignStore:
         expected = check.sha256(receipt["tree"], where="output digest")
         output = directory / "result"
         if install and bound.spec.operation not in PRIVATE:
-            ArtifactStore(directory).install(directory / "stage", "result", expected, rename_new_at=rename_new_at)
+            ArtifactStore(directory).install(directory / "stage", "result", expected, rename_new_at=rename_new_at, seal=True)
         else:
-            check.require(artifact_tree_sha256(output) == expected, "output tree changed")
+            check.require(artifact_tree_sha256(output, seal=install) == expected, "output tree changed")
         outputs = dict(accept(bound.spec.operation, bound.request["spec"], output))
         check.require(outputs, "empty stage acceptance")
+        check.require(outputs.keys().isdisjoint({"tree", "@result"}), "reserved output role")
         for role, ref in outputs.items():
             check.string(role, where="output role")
             path = Path(ref["path"])
@@ -127,9 +128,17 @@ def _recipe(spec, until):
     return raw, docs
 
 
-def _stage_resources(profile, stage):
-    values = dict(profile["resources"]) | profile.get("stages", {}).get(stage, {})
-    if stage in GPU:
+def _stage_resources(profile, name, placement=None):
+    stage = stage_of(name)
+    overrides = profile.get("stages", {})
+    values = dict(profile["resources"]) | overrides.get(stage, {}) | overrides.get(name, {})
+    if name in {"wire", "stage1", "stage4"}:
+        values.update(gpus=0, exclusive=None)
+    elif placement:
+        values["placement"] = placement
+        if placement.startswith("host:") and values.get("exclusive") == "gb10":
+            values["exclusive"] = None if placement == "host:celestia" else placement[5:]
+    if stage in GPU and stage != name or stage in {"capture", "capture-routes"}:
         values.setdefault("gpus", 1)
         require(values["gpus"] == 1, f"{stage} requires one device")
     if values.get("gpus") or stage in {"price", "solve", "select"}:
@@ -153,7 +162,7 @@ def _solve_spec(cases, accepted):
     return solve | _stage_pins(accepted["stage2"], "receipt", "scope") | _stage_pins(accepted["price"], "schedule")
 
 
-def _prepare(docs, name, parents):
+def _prepare(docs, name, parents, row=None):
     stage, _, suffix = name.partition("[")
     arm = suffix.removesuffix("]")
     if stage == "plan":
@@ -176,8 +185,22 @@ def _prepare(docs, name, parents):
         return cases["report"] | dict(prices=parents["price"]["prices"], solved=parents["solve"]["summary"])
     if stage == "select":
         return docs["selection"]["select"] | dict(scope=parents["stage2"]["scope"], prices=parents["price"]["prices"],
-            frontier_summary=parents["solve"]["summary"], teacher=parents["stage4"]["teacher"],
-            arms=[v for k, v in parents["stage4"].items() if k.startswith("arm/")])
+            frontier_summary=parents["solve"]["summary"]) | _doc(parents["stage4"]["roster"])
+    if name in ("wire", "stage1"):
+        shards = {}
+        for parent, refs in parents.items():
+            if parent == "plan":
+                continue
+            for role, ref in refs.items():
+                if role.startswith("shard/"):
+                    suffix = role[6:]
+                    require(suffix not in shards, "duplicate shard")
+                    shards[suffix] = ref
+        require(shards, "empty shard roster")
+        return plan | dict(shards=shards if name == "wire" else list(shards.values()))
+    if name == "stage4":
+        teacher, = [v["arm"] for v in parents.values() if "teacher_logits" in v]
+        return dict(teacher=teacher, arms=[v["arm"] for v in parents.values() if "arm" in v and "teacher_logits" not in v])
     if stage == "package":
         return dict(package=docs["package_pin"], selection=parents["select"]["selection"],
                     report=parents["report"]["summary"])
@@ -200,8 +223,14 @@ def _prepare(docs, name, parents):
         return measurement.get("join", {}) | common | plan | dict(
             catalog=parents["stage1"]["catalog"], arms=arms, execution_order=parents[f"measure[{canary}]"]["execution_order"])
     if stage == "stage4":
-        return docs["selection"]["stage4"] | plan | dict(measurement=common | _stage_pins(
-            parents["stage2"], "scope", "receipt") | _stage_pins(parents["price"], "prices"))
+        options = docs["selection"]["stage4"]
+        item = options["arms"][arm]
+        if item["kind"] != "teacher":
+            logits, = [v["teacher_logits"] for v in parents.values() if "teacher_logits" in v]
+            require(item.get("teacher_logits", logits) == logits, "different Stage 4 teacher")
+            item = item | dict(teacher_logits=logits)
+        return options | plan | dict(arms={arm: item}, measurement=options.get("measurement", {}) | common |
+            _stage_pins(parents["stage2"], "scope", "receipt") | _stage_pins(parents["price"], "prices"))
     if stage in ("wire", "stage1", "export-arm"):
         common.update(_stage_pins(parents["capture"], "hessian_reference"))
     if stage in ("export-arm", "measure"):
@@ -224,26 +253,64 @@ def _prepare(docs, name, parents):
                 item["checkpoint_mounts"] = export["checkpoint_mounts"]
         return request
     options = draw.get(stage, {})
-    if stage == "stage1":
-        plan["wires"] = parents["wire"]["roster"]
+    if row:
+        if stage == "stage1":
+            wires = _doc(parents["wire"]["roster"])
+            inputs = row["inputs"]
+            def bind_wire(shard):
+                return shard | dict(wire_shard=wires[shard_suffix(shard)])
+            inputs = dict(shards=[bind_wire(s) for s in inputs["shards"]]) if "shards" in inputs else bind_wire(inputs)
+            row = row | dict(inputs=inputs)
+        plan["row"] = row
     return options | plan | dict(measurement=options.get("measurement", {}) | common)
 
 
-def _graph(docs, out, until, source):
+def _graph(docs, out, until, source, planned=None):
     profile = docs["execution"]
     policy = docs.get("measurement", {})
+    rows, teacher = {}, None
+    if TARGETS.index(until) >= TARGETS.index("wire"):
+        from .pact_campaign_jobs import shard_rows
+        if planned is None:
+            from .pact_campaign_plan import campaign_plan_documents
+            plan, topology = campaign_plan_documents(docs["plan"], Path("/"))
+            plan = campaign_json(codec.encoded(plan))
+        else:
+            plan, topology = (_doc(planned[k]) for k in ("plan_inputs", "topology"))
+        for stage in ("wire", "stage1"):
+            options = docs["draw"][stage]
+            spec = dict(options, stage="wire-shard" if stage == "wire" else stage,
+                        plan_inputs=dict(sha256=codec.sha256(plan)), topology=dict(sha256=plan["topology_sha256"]),
+                        measurement=options.get("measurement", {}))
+            rows[stage] = {}
+            for row in shard_rows(spec, Path("/"), plan, topology):
+                name = f"{stage}[{row['name']}]"
+                require(name not in rows[stage], "duplicate job row")
+                rows[stage][name] = row
+            require(rows[stage], f"empty {stage} roster")
+            if until == stage:
+                break
+    if TARGETS.index(until) >= TARGETS.index("stage4"):
+        arms = docs["selection"]["stage4"]["arms"]
+        teachers = [n for n, arm in arms.items() if arm["kind"] == "teacher"]
+        require(len(teachers) == 1 and len(arms) >= 3, "need teacher, control and candidate")
+        teacher = f"stage4[{teachers[0]}]"
+        rows["stage4"] = {f"stage4[{campaign_label(n)}]": None for n in arms}
+
     def build(name):
         stage = stage_of(name)
+        row = rows.get(stage, {}).get(name)
         return Node(("python3", "-B", "-m", "prismaquant.pact_campaign", "run", "--worker", stage),
-                    resource_req=_stage_resources(profile, stage),
+                    resource_req=_stage_resources(profile, name, row and row["placement"]["placement"]),
+                    revision=profile.get("revisions", {}).get(name),
                     input_pins=dict(code=codec.sha256(source), output_root=codec.sha256(str(out))))
 
     def prepare(name, parents):
-        return _prepare(docs, name, parents)
+        return _prepare(docs, name, parents, rows.get(stage_of(name), {}).get(name))
 
     return CampaignGraph.pact(tuple(policy.get("arms", {})), policy.get("canary"), build, until=until,
                               routed="capture-routes" in docs.get("draw", {}), root=out / "objects",
-                              prepare=prepare, accept=accept, store=CampaignStore)
+                              rows=rows, teacher=teacher, prepare=prepare, accept=accept, store=CampaignStore)
 
 
 def coverage(spec):
@@ -398,14 +465,30 @@ def accept(stage, request, output):
         from .tessera_calibration_cache import open_hessian_reference
         with open_hessian_reference(Path(ref["path"])):
             return dict(hessian_reference=ref)
-    if stage == "wire":
+    if stage in ("wire", "stage1") and "row" in request:
+        row = request["row"]
+        root = output / "work"
+        inputs = row["inputs"]
+        if "shards" in inputs:
+            root /= "wire-bundles" if stage == "wire" else "b2-bundles"
+        dest = root / row["name"]
+        def local_pin(name):
+            return campaign_json((dest / f"{name}.pin.json").read_bytes())
+        if "shards" in inputs:
+            refs = read_pin(dest, local_pin("bundle"))["shards"]
+        else:
+            refs = [local_pin("wire-shard" if stage == "wire" else "shard")]
+        outputs = {}
+        for shard, ref in zip(inputs.get("shards", [inputs]), refs, strict=True):
+            recorded = read_pin(dest, ref)["inputs"]
+            require(all(recorded.get(k) == v for k, v in (shard | _stage_pins(request, "plan_inputs", "topology")).items()),
+                    "shard differs from its plan")
+            outputs[f"shard/{shard_suffix(shard)}"] = dict(ref, path=str(dest / ref["path"]))
+        require(outputs and len(outputs) == len(refs), "missing or repeated shard")
+        return outputs
+    if stage == "wire" or stage == "stage4" and "teacher" in request:
         refs = files(roster="roster.json")
-        roster = _doc(refs["roster"])
-        require(roster, "empty wire roster")
-        for shard in roster:
-            inputs = _doc(shard)["inputs"]
-            require(inputs["plan_inputs"] == request["plan_inputs"] and inputs["topology"] == request["topology"],
-                    "wire plan differs")
+        require(_doc(refs["roster"]) == (request["shards"] if stage == "wire" else request), "different roster")
         return refs
     if stage == "stage1":
         refs = files(catalog="joined/catalog.json", sensitivity="joined/sensitivity.json")
@@ -436,22 +519,24 @@ def accept(stage, request, output):
                     and summary["tracks"][request["track"]]["cases"], "invalid report")
         return refs
     if stage == "stage4":
-        refs = {}
-        for name, arm in request["arms"].items():
-            ref = _file(output / "work" / f"stage4-{name}/arm.json")
-            doc = _doc(ref)
-            require((doc["arm_name"], doc["kind"], doc["verdict"]) == (name, arm["kind"], "pass"),
-                    f"unverified served arm {name}")
-            refs["teacher" if arm["kind"] == "teacher" else f"arm/{name}"] = ref
-        require("teacher" in refs and len(refs) == len(request["arms"]) >= 3, "need teacher, control and candidate")
-        return refs
+        (name, arm), = request["arms"].items()
+        root = output / "work" / f"stage4-{name}"
+        ref = _file(root / "arm.json")
+        doc = _doc(ref)
+        require((doc["arm_name"], doc["kind"], doc["verdict"]) == (name, arm["kind"], "pass"),
+                f"unverified served arm {name}")
+        if arm["kind"] == "teacher":
+            return dict(arm=ref, teacher_logits=dict(doc["teacher_logits"], path=str(root / doc["teacher_logits"]["path"])))
+        require(doc["teacher_logits"] == arm["teacher_logits"], "different teacher logits")
+        return dict(arm=ref)
     if stage == "select":
         refs = files(selection="selection.json", validation="validation.json")
         require(_doc(refs["selection"])["selected"] and _doc(refs["validation"])["results"], "no selection")
         return refs
     if stage == "package":
+        from . import shipcard
         from .pact_checkpoint_catalog import verify_revision_trees
-        verify_revision_trees(output)
+        verify_revision_trees(output, shipcard=shipcard)
         return files(upload_plan="upload-plan.json")
     require(stage == "verify" and campaign_json((output / "verified.json").read_bytes()) == request,
             "invalid verification record")
@@ -466,39 +551,27 @@ def _direct(run_stage, stage, spec, output):
 
 def _measure(run_stage, stage, spec, output):
     """Materialize the existing checked job rows only inside an admitted worker."""
-    from .pact_campaign_io import shard_suffix
     from .pact_campaign_jobs import jobs
 
     work = output / "work"
     rows = output / "jobs"
     operation = {"measure": "stage2", "capture": "capture-hessians", "wire": "wire-shard"}.get(stage, stage)
     request = dict(spec, stage=operation, work_dir=str(work))
-    if stage == "stage1":
-        for wire in _doc(request.pop("wires")):
-            suffix = shard_suffix(_doc(wire)["inputs"])
-            write(work / f"wire-{suffix}", "wire-shard.pin.json", codec.encoded(wire))
+    selected = request.pop("row", None)
     if stage == "export-arm":
         request["measurement"] = dict(spec["measurement"], source_digest_cache=str(output.parent / "cache"))
-    jobs(request, output, rows, rows)
-    roster = []
-    for row in campaign_json((rows / "jobs.json").read_bytes()):
-        require(row["hosts"] == 1 and row.get("tensor_parallel", 1) == 1, "requires a multi-device plan")
-        dest = Path(row["argv"][-1])
-        require(dest.is_relative_to(work) and dest.name == row["name"], "wrong job destination")
-        subprocess.run(row["argv"], check=True)
-        if stage in ("wire", "stage1"):
-            if (dest / "bundle.pin.json").exists():
-                bundle = read_pin(dest, campaign_json((dest / "bundle.pin.json").read_bytes()))
-                refs = bundle["shards"]
-            else:
-                key = "wire-shard" if stage == "wire" else "shard"
-                refs = [campaign_json((dest / f"{key}.pin.json").read_bytes())]
-            roster.extend(_resolve_pins(refs, dest))
-    if stage == "wire":
-        write(output, "roster.json", codec.encoded(roster))
-    elif stage == "stage1":
-        _direct(run_stage, "join-stage1", _stage_pins(spec, "plan_inputs", "topology") | dict(shards=roster), output / "joined")
-    elif stage == "export-arm" and "shared_proof" in request["measurement"]:
+    jobs(request, output, rows, rows, shard_row=selected)
+    planned = campaign_json((rows / "jobs.json").read_bytes())
+    require(len(planned) == 1, "worker requires exactly one job row")
+    row, = planned
+    require(row["hosts"] == 1 and row.get("tensor_parallel", 1) == 1, "requires a multi-device plan")
+    if selected:
+        require(row["name"] == selected["name"] and row["placement"] == selected["placement"]["placement"],
+                "job differs from planned row")
+    dest = Path(row["argv"][-1])
+    require(dest.is_relative_to(work) and dest.name == row["name"], "wrong job destination")
+    subprocess.run(row["argv"], check=True)
+    if stage == "export-arm" and "shared_proof" in request["measurement"]:
         arm, = request["arms"]
         root = work / f"export-arm-{arm}"
         _direct(run_stage, "arm-view", dict(plan_inputs=spec["plan_inputs"], shared_proof=request["measurement"]["shared_proof"],
@@ -506,15 +579,22 @@ def _measure(run_stage, stage, spec, output):
 
 
 def _execute(run_stage, stage, spec, output):
-    if stage in GPU or stage == "export-arm":
+    if stage == "wire" and "shards" in spec:
+        write(output, "roster.json", codec.encoded(spec["shards"]))
+    elif stage == "stage4" and "teacher" in spec:
+        write(output, "roster.json", codec.encoded(spec))
+    elif stage == "stage1" and "shards" in spec:
+        _direct(run_stage, "join-stage1", spec, output / "joined")
+    elif stage in GPU or stage == "export-arm":
         _measure(run_stage, stage, spec, output)
     elif stage == "verify":
+        from . import shipcard
         from .pact_checkpoint_catalog import verify_revision_trees
 
         root = Path(spec["revisions"]["path"])
         require(artifact_tree_sha256(root) == spec["revisions"]["sha256"], "revision tree changed")
         _doc(spec["package"])
-        verify_revision_trees(root, spec=Path(spec["package"]["path"]))
+        verify_revision_trees(root, shipcard=shipcard, spec=Path(spec["package"]["path"]))
         _doc(spec["package"])
         write(output, "verified.json", codec.encoded(spec))
     elif stage == "package":
@@ -549,10 +629,10 @@ def run_worker(run_stage, stage, request_path, digest, attempt):
     except (SystemExit, OSError, RuntimeError, ValueError, KeyError, TypeError, MemoryError,
             subprocess.CalledProcessError) as exc:
         cause = exc.__context__ if isinstance(exc, SystemExit) else exc
-        code = exc.returncode if isinstance(exc, subprocess.CalledProcessError) else 2
-        if code in (137, 143, 255) or code < 0:
+        code = exc.returncode if isinstance(exc, subprocess.CalledProcessError) else exc.code if isinstance(exc, SystemExit) else 2
+        if code in (137, 142, 143, 255) or code < 0:
             return 128 - code if code < 0 else code
-        if isinstance(cause, MemoryError) or getattr(cause, "errno", None) in (errno.ENOMEM, errno.ENOSPC, errno.EDQUOT):
+        if code == 3 or isinstance(cause, MemoryError) or getattr(cause, "errno", None) in (errno.ENOMEM, errno.ENOSPC, errno.EDQUOT):
             failure = FailureClass.RESOURCE_REFUSAL
         elif isinstance(cause, (TimeoutError, ConnectionError)) or code == 75:
             code, failure = 75, FailureClass.TRANSIENT_INFRA
@@ -590,6 +670,8 @@ def campaign_snapshot(plan, result, records):
         code, reason, first = 5, "INSUFFICIENT_COVERAGE", "price"
     elif result.halted:
         code, reason = (3, "RESOURCE_REFUSAL") if result.replan_needed else (2, "CONTRACT_FAILURE")
+        if code == 2 and result.jobs[first].failure == FailureClass.UNCLASSIFIED:
+            reason = "UNCLASSIFIED"
     elif not missing:
         code, reason = 0, "VERIFIED"
     elif any(j.failure == FailureClass.TRANSIENT_INFRA for j in result.jobs.values()):
@@ -635,26 +717,34 @@ def run_campaign(spec, out, *, until="verify", dry_run=False, backend=None, ledg
     limits = dict(max_concurrent=check.integer(profile.get("max_concurrent", 8), where="max_concurrent", minimum=1),
                   max_retries=check.integer(profile.get("max_retries", 2), where="max_retries", minimum=0))
     saved = campaign_status(out) if dry_run and (out / "status.json").exists() else {}
-    source = profile.get("commit", saved.get("source"))
+    from .dag_flux_backend import FluxBackend, flux
+    checkout = Path(__file__).resolve().parents[1]
     if not dry_run and backend is None:
-        from .dag_flux_backend import FluxBackend
-        backend = FluxBackend(Path(__file__).resolve().parents[1], records)
-        require(source in (None, backend._source["commit"]), "different source checkout")
+        backend = FluxBackend(checkout, records)
         source = backend._source["commit"]
-    graph = _graph(docs, out, until, source)
-    nodes = {n: dict(after=node.after, resources=asdict(node.resource_req)) for n, node in graph.nodes.items()}
+    else:
+        source = flux._source_git(checkout, "rev-parse", "--verify", "HEAD^{commit}")
+    require(profile.get("commit", source) == source, "different source checkout")
+    pending_plan = not dry_run and TARGETS.index(until) >= TARGETS.index("wire")
+    graph = _graph(docs, out, "plan" if pending_plan else until, source)
+    def describe(graph):
+        return {n: dict(after=node.after, resources=asdict(node.resource_req)) for n, node in graph.nodes.items()}
+    nodes = describe(graph)
     plan = dict(schema="prismaquant.pact_status.v1", recipe=bytes_sha256hex(raw), target=until, source=source,
                 targets=list(TARGETS[:TARGETS.index(until) + 1]), nodes=nodes, limits=limits)
 
     def gate(name, accepted):
         return coverage(_solve_spec(docs["cases"], accepted)) if name == "price" else {}
 
-    for name in nodes:
-        if stage_of(name) == "measure" and docs["plan"]["tensor_parallel"] > 1:
+    if "measurement" in docs and docs["plan"]["tensor_parallel"] > 1:
+        name = f"measure[{docs['measurement']['canary']}]"
+        if pending_plan or name in nodes:
             return plan | dict(exit_code=3, reason="RESOURCE_REFUSAL", first_unmet=name,
                                requested_ranks=docs["plan"]["tensor_parallel"], available_ranks=1)
     if dry_run:
         return _preview_campaign(graph, plan, saved.get("attempts", {}), gate)
+    require_share(out)
+    require_share(records)
     publish_atomic(out / "revisions", raw, name=plan["recipe"])
 
     with closing(ControllerLedger(ledger)) as db:
@@ -662,6 +752,11 @@ def run_campaign(spec, out, *, until="verify", dry_run=False, backend=None, ledg
         previous = set()
         while True:
             result = controller.reconcile()
+            if pending_plan and "plan" in result.accepted:
+                controller.graph = _graph(docs, out, until, source, result.accepted["plan"])
+                plan["nodes"] = describe(controller.graph)
+                pending_plan = False
+                continue
             snapshot = campaign_snapshot(plan, result, records)
             atomic_write_bytes(out / "status.json", codec.encoded(snapshot))
             if snapshot["exit_code"] != 4:
@@ -674,6 +769,21 @@ def run_campaign(spec, out, *, until="verify", dry_run=False, backend=None, ledg
             time.sleep(1)
 
 
+def resolve_campaign(out, node, *, backend=None, ledger=LEDGER, records=RECORDS):
+    from .dag_flux_backend import FluxBackend
+    out = Path(out).resolve()
+    if backend is None:
+        backend = FluxBackend(Path(__file__).resolve().parents[1], records)
+    with closing(ControllerLedger(ledger)) as db:
+        saved = campaign_status(out)
+        attempt = saved["attempts"][node]
+        job = Reconciler(None, backend, db, records / "pins").abandon(node, attempt, out / "objects")
+        attempt.update(asdict(job))
+        saved.update(reason="ABANDONED", first_unmet=node, exit_code=2, observed_at=time.time())
+        atomic_write_bytes(out / "status.json", codec.encoded(saved))
+    return dict(exit_code=0, reason="ABANDONED", node=node, key=attempt["key"], attempt=attempt["attempt"])
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
@@ -683,9 +793,14 @@ def main(argv):
     start.add_argument("--until", choices=TARGETS, default="verify")
     start.add_argument("--dry-run", action="store_true")
     commands.add_parser("status", help="Read the last saved observation").add_argument("out", type=Path)
+    resolve = commands.add_parser("resolve", help="Confirm that an unknown job and all its processes have stopped")
+    resolve.add_argument("out", type=Path)
+    resolve.add_argument("node")
+    resolve.add_argument("--abandon", action="store_true", required=True, help="Release the lease and byte claim")
     args = vars(parser.parse_args(argv))
+    args.pop("abandon", None)
     try:
-        result = run_campaign(**args) if args.pop("action") == "run" else campaign_status(**args)
+        result = {"run": run_campaign, "resolve": resolve_campaign, "status": campaign_status}[args.pop("action")](**args)
     except (KeyError, TypeError, ValueError, OSError, AttributeError, IndexError) as exc:
         result = dict(exit_code=2, reason="CONTRACT_FAILURE", detail=str(exc))
     except (RuntimeError, sqlite3.Error, subprocess.SubprocessError) as exc:

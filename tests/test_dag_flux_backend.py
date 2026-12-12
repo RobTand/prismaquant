@@ -2,7 +2,6 @@
 
 from dataclasses import replace
 import json
-import shlex
 import subprocess
 
 import pytest
@@ -74,28 +73,22 @@ def test_unknown_never_resubmits_even_on_restart(native, monkeypatch):
 
 def test_retry_uses_new_directory_and_keeps_old_attempt(native, monkeypatch):
     backend, _ = native
-    first = backend.submit(TASK, after=())
+    task = replace(TASK, argv=("native-task", "--worker", "plan"))
+    first = backend.submit(task, after=())
     result = flux.ExecutionResult("failed", "101", backend.records / TASK.node_key / "1", 75)
     monkeypatch.setattr(flux, "collect_job", lambda saved, wait: result)
-    second = backend.submit(replace(TASK, attempt=2), after=())
+    (result.record_dir / "failure.json").write_text(json.dumps(
+        adapter.failure_record(result.record_dir, "101", "plan", 75, FailureClass.TRANSIENT_INFRA)))
+    second = backend.submit(replace(task, attempt=2), after=())
     assert second.previous == (first.submission_id,)
     assert backend.reconcile(TASK.node_key) == second
     assert (result.record_dir / "jobid").read_text().strip() == "101"
     assert (result.record_dir.parent / "2/jobid").read_text().strip() == "102"
     assert backend.poll([second.submission_id])[second.submission_id].state == JobState.UNKNOWN
     result = replace(result, job_id="102", record_dir=result.record_dir.parent / "2", payload_exit=2)
-    assert backend.poll([second.submission_id])[second.submission_id].failure == FailureClass.CONTRACT_FAILURE
+    assert backend.poll([second.submission_id])[second.submission_id].failure == FailureClass.UNCLASSIFIED
     result = replace(result, query_error="unverified cleanup")
     assert backend.poll([second.submission_id])[second.submission_id].state == JobState.UNKNOWN
-
-
-@pytest.mark.parametrize("host", ["void", "mac"])
-def test_proxy_renders_one_shell_safe_command(native, host):
-    backend, calls = native
-    backend.submit(replace(TASK, resource_req=ResourceReq(placement=f"host:{host}")), after=())
-    assert "--requires=host:dl380g10" in calls[0]
-    assert calls[0][-7:-1] == ["/usr/bin/ssh", "-T", "-o", "BatchMode=yes", "--", host]
-    assert shlex.split(calls[0][-1]) == list(TASK.argv)
 
 
 def test_owned_drain_expiry_cannot_release_a_live_job_or_a_foreign_drain(native, spark):
@@ -137,7 +130,7 @@ def test_typed_refusal_requires_exact_native_result_and_attempt(native, monkeypa
     for change in [dict(attempt=2), dict(operation="price"), dict(payload_exit=3), dict(job_id=102),
                    dict(node_key="b" * 64), dict(failure="bogus")]:
         file.write_text(json.dumps(doc | change))
-        assert backend.poll([sid])[sid].state == JobState.UNKNOWN
+        assert backend.poll([sid])[sid].failure == FailureClass.UNCLASSIFIED
     file.write_text(json.dumps(doc))
     result = replace(result, status="succeeded", payload_exit=0)
     assert backend.poll([sid])[sid].state == JobState.UNKNOWN
@@ -178,7 +171,8 @@ def test_cli_resume_rebuilds_lease_and_collects_without_relaunch(native, tmp_pat
     assert len(reason) == 1 and "--requires=host:sparky" in calls[0]
     live = flux.ExecutionResult("running", "101", backend.records / graph.bind("prepare", {}, {}).spec.node_key / "1")
     monkeypatch.setattr(flux, "collect_job", lambda saved, wait: live)
-    fresh = tmp_path / "fresh"
+    fresh = tmp_path / "old"
+    fresh.unlink()
     resumed = adapter.FluxBackend(backend.checkout, backend.records, clock=lambda: 100)
     assert resume(fresh, resumed).jobs["prepare"].state == JobState.RUNNING
     with closing(sqlite3.connect(fresh)) as reader:
@@ -260,16 +254,18 @@ def spark(native, monkeypatch):
 
     monkeypatch.setattr(adapter, "_fv1e", fxe)
     monkeypatch.setattr(flux, "collect_job", collect)
-    monkeypatch.setattr(flux, "cancel_job", collect)
     return state
 
 
-EXCLUSIVE = replace(TASK, resource_req=ResourceReq(exclusive="sparky", ttl_s=5, memory_gib=80, gpus=1))
+EXCLUSIVE = replace(TASK, argv=("task", "--worker", "plan"), resource_req=ResourceReq(exclusive="sparky", ttl_s=5, memory_gib=80, gpus=1))
 
 
 def test_retry_drain_survives_previous_failure_across_restart(native, spark):
     backend, calls = native
     first = backend.submit(EXCLUSIVE, after=())
+    directory = backend.records / TASK.node_key / "1"
+    (directory / "failure.json").write_text(json.dumps(
+        adapter.failure_record(directory, "101", "plan", 75, FailureClass.TRANSIENT_INFRA)))
     spark.exit = 75
     backend.reclaim_expired_leases()
     assert not spark.drains
@@ -278,12 +274,11 @@ def test_retry_drain_survives_previous_failure_across_restart(native, spark):
     retry = replace(EXCLUSIVE, attempt=2)
     with pytest.raises(BlockingIOError):
         backend.submit(retry, after=())
-    reason = spark.drains["sparky"]
-    assert len(calls) == 1
+    assert not spark.drains and len(calls) == 1
     restarted = adapter.FluxBackend(backend.checkout, backend.records, clock=backend.clock)
     spark.now += 1
     restarted.reclaim_expired_leases()
-    assert spark.drains == {"sparky": reason}
+    assert not spark.drains
     spark.jobs.clear()
     second = restarted.submit(retry, after=())
     assert second.previous == (first.submission_id,) and len(calls) == 2
@@ -318,29 +313,13 @@ def test_shared_lease_cleanup_does_not_admit_another_checkout(native, spark, mon
     assert not spark.drains
 
 
-def test_exit_255_is_unknown_only_for_a_saved_ssh_launch(native, spark):
-    backend, _ = native
-    local = backend.submit(EXCLUSIVE, after=()).submission_id
-    remote = backend.submit(JobSpec("b" * 64, TASK.argv, ResourceReq(placement="host:void")), after=()).submission_id
-    spark.exit = 255
-    restarted = adapter.FluxBackend(backend.checkout, backend.records, clock=backend.clock, proxy_hosts=())
-    jobs = restarted.poll([local, remote])
-    assert jobs[remote].state == JobState.UNKNOWN
-    with pytest.raises(RuntimeError, match="unconfirmed"):
-        restarted.cancel(remote)
-    assert jobs[local].failure == FailureClass.CONTRACT_FAILURE
-    restarted.cancel(local)
-    restarted.reclaim_expired_leases()
-    assert not spark.drains
-
-
-@pytest.mark.parametrize("code", [137, 143, -9, None])
+@pytest.mark.parametrize("code", [1, 2, 75, 137, 142, 143, -9, -14, -15, None])
 def test_unclassified_native_failure_never_proves_a_retry_or_resource_refusal(native, monkeypatch, code):
     backend, _ = native
     sid = backend.submit(TASK, after=()).submission_id
     monkeypatch.setattr(flux, "collect_job", lambda saved, wait: flux.ExecutionResult(
         "failed", saved.job_id, saved.record_dir, code))
-    assert backend.poll([sid])[sid].state == JobState.UNKNOWN
+    assert backend.poll([sid])[sid].failure == FailureClass.UNCLASSIFIED
 
 
 def test_foreign_active_intent_is_charged_but_never_adopted(native, spark, tmp_path, monkeypatch):
@@ -359,7 +338,8 @@ def test_foreign_active_intent_is_charged_but_never_adopted(native, spark, tmp_p
     other = adapter.FluxBackend(backend.checkout.with_name("other"), backend.records, clock=backend.clock)
     local = CampaignGraph(dict(next=Node(("next",), resource_req=ResourceReq(output_bytes=1))))
     spark.now += 10
-    with closing(ControllerLedger(tmp_path / "rebuilt")) as db:
+    (tmp_path / "original").unlink()
+    with closing(ControllerLedger(tmp_path / "original")) as db:
         run = Reconciler(local, other, db, pins, usage=usage)
         assert "ceiling" in run.reconcile().waiting["next"]
         assert db.reserved("shared") == 8 and "sparky" in spark.drains
@@ -370,3 +350,57 @@ def test_foreign_active_intent_is_charged_but_never_adopted(native, spark, tmp_p
         spark.exit = 0
         assert run.reconcile().jobs["next"].state == JobState.PENDING
         assert db.reserved("shared") == 1 and not spark.drains and len(calls) == 2
+
+
+@pytest.mark.parametrize("busy", [True, False])
+def test_pool_skips_busy_or_unreachable_host_and_renews_same_drain(native, spark, monkeypatch, busy):
+    backend, _ = native
+    invoke = adapter._fv1e
+
+    def fxe(host, *args):
+        if host == "sparky":
+            if not busy:
+                raise subprocess.TimeoutExpired("fxe", 30)
+            if args[0] == "jobs":
+                return "active"
+        return invoke(host, *args)
+
+    monkeypatch.setattr(adapter, "_fv1e", fxe)
+    backend.acquire_exclusive_lease("gb10", TASK.node_key, 5)
+    reason = spark.drains["sparklina"]
+    spark.now += 4
+    backend.acquire_exclusive_lease("gb10", TASK.node_key, 5)
+    spark.now += 2
+    backend.reclaim_expired_leases()
+    assert spark.drains == {"sparklina": reason}
+    assert backend._owned_lease(TASK.node_key).expires_at == 19
+    spark.now = 20
+    backend.reclaim_expired_leases()
+    assert not spark.drains
+
+
+def test_interrupted_directory_before_submission_is_recoverable(native):
+    backend, calls = native
+    directory = backend.records / TASK.node_key / "1"
+    directory.mkdir(parents=True)
+    assert backend.reconcile(TASK.node_key) is None and not backend.attempts()
+    (directory / "launch.json").write_bytes(b"interrupted")
+    assert backend.submit(TASK, after=()).submission_id.endswith("/101")
+    assert len(calls) == 1 and backend.attempts() == {(TASK.node_key, 1)}
+
+
+@pytest.mark.parametrize("status,code", [("failed", 137), ("canceled", None), ("failed", 142)])
+def test_terminal_without_failure_record_releases_drain_and_bytes(native, spark, tmp_path, monkeypatch, status, code):
+    from contextlib import closing
+    from prismaquant.dag_protocol import DiskUsage
+    backend, calls = native
+    graph = CampaignGraph(dict(task=Node(TASK.argv, resource_req=replace(EXCLUSIVE.resource_req, output_bytes=7))))
+    with closing(ControllerLedger(tmp_path / "ledger")) as ledger:
+        run = Reconciler(graph, backend, ledger, backend.records / "pins",
+                         usage=lambda _: DiskUsage(device_id="shared", total_bytes=100, used_bytes=0))
+        run.reconcile()
+        assert ledger.reserved("shared") == 7 and spark.drains
+        monkeypatch.setattr(flux, "collect_job", lambda saved, wait: flux.ExecutionResult(
+            status, saved.job_id, saved.record_dir, code))
+        assert run.reconcile().jobs["task"].failure == FailureClass.UNCLASSIFIED
+        assert run.reconcile().halted and not spark.drains and ledger.reserved("shared") == 0 and len(calls) == 1

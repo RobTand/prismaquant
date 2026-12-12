@@ -103,7 +103,7 @@ def test_the_device_envelope_refuses_on_its_own_budget(tmp_path, host):
     tree = _cgroup(tmp_path, cap_bytes=21 * GiB, current_bytes=1 * GiB)
     guard = mm.CaptureMemoryGuard("cuda", device_bytes=80 * GiB, **tree)
     host["reserved"] = 81 * GiB
-    with pytest.raises(RuntimeError) as refused:
+    with pytest.raises(mm.ResourceRefusal) as refused:
         guard.check("device side")
     assert "capture device memory refusal" in str(refused.value)
 

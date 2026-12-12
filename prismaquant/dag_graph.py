@@ -21,6 +21,7 @@ class Node:
     resource_req: ResourceReq = ResourceReq()
     input_pins: Mapping[str, str] = field(default_factory=dict)
     receipt: str | None = None
+    revision: str | int | None = None
 
 
 def stage_of(name):
@@ -89,7 +90,7 @@ class BoundJob:
 
 class CampaignGraph:
     @classmethod
-    def pact(cls, arms, canary, build, *, until="verify", routed=False, **kwargs):
+    def pact(cls, arms, canary, build, *, until="verify", routed=False, rows=None, teacher=None, **kwargs):
         check.require(until in TARGETS, "unknown target")
         edges = _pact_edges(arms, canary, routed)
         required = {until}
@@ -97,7 +98,13 @@ class CampaignGraph:
             if name in required:
                 required.update(edges[name])
         check.require(required <= edges.keys(), "missing canary")
-        return cls({n: replace(build(n), after=edges[n]) for n in edges if n in required}, **kwargs)
+        edges = {n: edges[n] for n in edges if n in required}
+        for stage, names in (rows or {}).items():
+            parents = edges[stage]
+            for name in names:
+                edges[name] = (*parents, teacher) if stage == "stage4" and name != teacher else parents
+            edges[stage] = ("plan", *names)
+        return cls({n: replace(build(n), after=parents) for n, parents in edges.items()}, **kwargs)
 
     def __init__(self, nodes, *, root=None, prepare=None, accept=None, store=None):
         check.require(bool(nodes), "empty campaign")
@@ -124,6 +131,9 @@ class CampaignGraph:
         request = None
         if self.prepare:
             request = dict(schema="prismaquant.pact_job.v1", name=name, spec=self.prepare(name, parents))
+            if node.revision is not None:
+                check.require(type(node.revision) in (str, int) and str(node.revision).strip(), "invalid revision")
+                request["revision"] = node.revision
             digest = codec.sha256(request)
         else:
             digest = codec.sha256(dict(name=name, argv=node.argv, receipt=node.receipt))
