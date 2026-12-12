@@ -48,7 +48,7 @@ def test_work_counts_include_the_head_and_each_layer_shards_reverse_extent():
 
 @pytest.mark.parametrize("invalid", [
     dict(total_seqs=0), dict(hosts=True), dict(hosts=0), dict(hosts=5), dict(batch_size=4),
-    dict(weights=[1]), dict(weights=[0, 1]), dict(weights=[-1, 2]), dict(weights=[True, 1]),
+    dict(weights=[1]), dict(weights={1, 2}), dict(weights=[0, 1]), dict(weights=[-1, 2]), dict(weights=[True, 1]),
     dict(weights=[nan, 1]), dict(weights=[1, inf]), dict(probe_seed=False), dict(seq_len=0),
     dict(vocab_size=0), dict(k_probes=0), dict(batch_size=0), dict(trace_digest="unbound"),
     dict(numeric_class={}), dict(numeric_class=NUMERIC | dict(image_digest="latest")),
@@ -80,6 +80,8 @@ def test_head_uses_the_global_row_and_normalizer_for_a_single_local_row():
     scalar = fisher_probe_scalar(logits, seed=101, token_scope="all", distribution="rademacher",
                                  global_row_offset=0, token_count_override=24)
     full, = torch.autograd.grad(scalar, logits)
+    with pytest.raises(ValueError, match="local_row"):
+        plan.probe_draws(plan.shards[1], logits[7:])
     gradient = next(plan.probe_draws(plan.shards[1], logits[7:], local_row=3))
     assert torch.equal(gradient, full[7:]) and not torch.equal(gradient, full[3:4])
 
@@ -194,12 +196,17 @@ def test_reject_incomplete_or_invalid_scores_and_wrong_reference():
     left, right = _partials(plan)
     first, last = right.rows
     invalid = [dict(b2={}), dict(b2={("down", CELL[1]): 1.}), dict(b2={("up", "BF16"): 1.}),
-               dict(b2={CELL: -1.}), dict(b2={CELL: {"b2_lower_bound": 1.}}), dict(fisher_terms=(1.,))]
+               dict(b2={CELL: -1.}), dict(b2={CELL: {"b2_lower_bound": 1.}}),
+               dict(fisher_terms=(1.,)), dict(fisher_terms={1., 2., 3.})]
     for bad in (nan, inf, -inf, True):
         invalid.extend([dict(b2={CELL: bad}), dict(token_sum=bad), dict(fisher_terms=(1., bad, 2.))])
     for change in invalid:
         with pytest.raises(ValueError):
             reduce_sequence_group_scores(plan, [left, replace(right, rows=(first, replace(last, **change)))])
+    for bad_key in ("up", ("up", ""), ("up",), ("up", 1)):
+        malformed = replace(left.rows[0], b2={bad_key: 1.})
+        with pytest.raises(ValueError, match="invalid unit/format keys"):
+            reduce_sequence_group_scores(plan, [replace(left, rows=(malformed, left.rows[1])), right])
     for high in (dict(b2={CELL: 1e308}), dict(token_sum=1e308), dict(fisher_terms=(1e308, 1., 0.))):
         with pytest.raises(ValueError, match="overflow"):
             reduce_sequence_group_scores(plan, [left, replace(right, rows=[replace(r, **high) for r in right.rows])])

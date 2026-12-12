@@ -32,7 +32,7 @@ class SequenceShard:
 def _batch_counts(batches, weights):
     """Use largest remainders. Give each host at least one batch. Break ties by host index."""
     _check.require(1 <= len(weights) <= batches, "need at least one batch per host")
-    _check.require(all(type(w) in (int, float) and isfinite(w) and w > 0 for w in weights),
+    _check.require(all((type(w) is int or type(w) is float and isfinite(w)) and w > 0 for w in weights),
                    "host weights must be finite and positive")
     weights = tuple(map(Fraction, weights))
     remaining, capacity = batches, sum(weights)
@@ -72,7 +72,7 @@ class SequenceGroupPlan:
             _check.string(value, where=key)
         _check.sha256(numeric["image_digest"].removeprefix("sha256:"), where="image_digest")
         object.__setattr__(self, "numeric_class", MappingProxyType(numeric))
-        object.__setattr__(self, "weights", tuple(self.weights))
+        _check.require(type(self.weights) is tuple, "weights must follow host order")
         counts = _batch_counts((self.total_seqs + self.batch_size - 1) // self.batch_size, self.weights)
         binding = codec.sha256(dict(layout=ROW_PROBE_LAYOUT, seed_base=self.probe_seed, k_probes=self.k_probes,
                                     token_scope="all", distribution="rademacher", temperature=1.0,
@@ -101,12 +101,16 @@ class SequenceGroupPlan:
                        and all(type(row) is int for row in shard.seq_indices) and shard == self.shards[i],
                        "sequence shard differs from plan")
 
-    def probe_draws(self, shard: SequenceShard, logits, *, local_row: int = 0):
-        """Map a local batch of whole rows to the Stage 1 global Fisher draw."""
+    def probe_draws(self, shard: SequenceShard, logits, *, local_row: int | None = None):
+        """Give the first local row for a partial batch. Omit it only for a whole shard."""
         self._require_shard(shard)
+        _check.require(logits.ndim == 3 and tuple(logits.shape[1:]) == (self.seq_len, self.vocab_size),
+                       "wrong shard logits shape")
+        if local_row is None:
+            _check.require(logits.shape[0] == len(shard.seq_indices), "partial draw requires local_row")
+            local_row = 0
         _check.integer(local_row, where="local_row", minimum=0, maximum=len(shard.seq_indices) - 1)
-        _check.require(logits.ndim == 3 and tuple(logits.shape[1:]) == (self.seq_len, self.vocab_size)
-                       and 0 < logits.shape[0] <= len(shard.seq_indices) - local_row, "wrong shard logits shape")
+        _check.require(0 < logits.shape[0] <= len(shard.seq_indices) - local_row, "draw outside sequence shard")
         return probe_draws(logits, self.k_probes, self.probe_seed, shard.seq_indices[local_row], self.token_count)
 
     def sweep_work(self, layer_count: int, layer_starts: Sequence[int]):
@@ -142,10 +146,10 @@ def plan_sequence_groups(total_seqs: int, hosts: int, *, seq_len: int, vocab_siz
     """Partition the pinned fit draw in host order. Only the final batch can be short."""
     _check.integer(total_seqs, where="total_seqs", minimum=1)
     _check.integer(hosts, where="hosts", minimum=1, maximum=total_seqs)
-    weights = (1,) * hosts if weights is None else tuple(weights)
-    _check.require(len(weights) == hosts, "need one weight per host")
+    weights = (1,) * hosts if weights is None else weights
+    _check.require(isinstance(weights, Sequence) and len(weights) == hosts, "need one weight per host in host order")
     return SequenceGroupPlan(total_seqs, seq_len, vocab_size, k_probes, probe_seed, trace_digest,
-                             numeric_class, batch_size, weights)
+                             numeric_class, batch_size, tuple(weights))
 
 
 @dataclass(frozen=True)
@@ -192,6 +196,13 @@ def _ordered_rows(plan, partials):
     for shard in plan.shards:
         for index, row in zip(shard.seq_indices, groups[shard.shard_index], strict=True):
             _check.require(type(row.seq_index) is int and row.seq_index == index, "wrong sequence index or order")
+            _check.require(type(row.fisher_terms) is tuple and len(row.fisher_terms) == plan.k_probes,
+                           "wrong Fisher probe order or count")
+            _check.require(all(type(x) in (int, float) and isfinite(x) for x in (row.token_sum, *row.fisher_terms)),
+                           "invalid token or Fisher score")
+            _check.require(isinstance(row.b2, Mapping) and row.b2, "missing unit/format scores")
+            _check.require(all(type(x) in (int, float) and isfinite(x) and x >= 0 for x in row.b2.values()),
+                           "invalid B2 score")
             yield row
 
 
@@ -204,18 +215,14 @@ def _reduce_rows(plan, rows):
     tokens, probes, totals = [], [[] for _ in range(plan.k_probes)], {}
     for row in rows:
         if not totals:
-            _check.require(row.b2 and all(type(k) is tuple and len(k) == 2 and
-                           all(type(s) is str and s.strip() for s in k) for k in row.b2), "invalid unit/format keys")
+            _check.require(all(type(k) is tuple and len(k) == 2 and all(type(s) is str and s.strip() for s in k)
+                               for k in row.b2), "invalid unit/format keys")
             totals = dict.fromkeys(sorted(row.b2), 0.)
         _check.require(row.b2.keys() == totals.keys(), "different unit/format keys")
-        _check.require(len(row.fisher_terms) == plan.k_probes, "wrong Fisher probe count")
-        _check.require(all(type(x) in (int, float) and isfinite(x) for x in (row.token_sum, *row.fisher_terms)),
-                       "invalid token or Fisher score")
         tokens.append(row.token_sum)
         for terms, value in zip(probes, row.fisher_terms, strict=True):
             terms.append(value)
         for key, value in row.b2.items():
-            _check.require(type(value) in (int, float) and isfinite(value) and value >= 0, "invalid B2 score")
             totals[key] += value
     _check.require(all(map(isfinite, totals.values())), "B2 overflow")
     try:
