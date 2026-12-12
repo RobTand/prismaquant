@@ -102,7 +102,7 @@ def _checked_json(raw, digest, schema):
     return doc
 
 
-def verify_revision_trees(output, *, spec=None):
+def verify_revision_trees(output, *, spec=None, shipcard=None):
     """Verify local revisions and authenticate them against the spec path when supplied."""
     from stat import S_ISREG
 
@@ -157,7 +157,7 @@ def verify_revision_trees(output, *, spec=None):
                 f"file identity differs for {path}",
             )
         require(digests[inode] == expected_sha, f"file identity differs for {path}")
-    _verify_catalog_revisions(output, revisions, spec, receipt.get("reuse"))
+    _verify_catalog_revisions(output, revisions, spec, receipt.get("reuse"), shipcard)
     return revisions
 
 
@@ -331,6 +331,11 @@ class CheckpointCatalog:
         self.components = self.table["components"]
         self.fixed_formats = CHECK.mapping(self.table.get("fixed_formats"), where="fixed frame formats")
         self.text_engine_args = tuple(self.index["text_only_engine_args"])
+        if "repo_id" in self.index:
+            import re
+
+            CHECK.string(self.index["repo_id"], where="repo_id", pattern=re.compile(r"rdtand/[A-Za-z0-9][A-Za-z0-9._-]*"))
+            require("common_engine_args" in self.index, "published catalog requires common_engine_args")
         self.common_args = tuple(self.index.get("common_engine_args", ()))
         require(self.text_engine_args in ((), TEXT_ENGINE_ARGS)
                 and self.common_args in ((), HF_ENGINE_ARGS, DISK_ENGINE_ARGS, HF_ENGINE_ARGS + DISK_ENGINE_ARGS),
@@ -630,7 +635,6 @@ class CheckpointCatalog:
     def revision_metadata(self, name, choice):
         """Build the card and exact weight claim before the shipcard binds the revision."""
         from pathlib import Path
-        import re
         from shlex import join
 
         repo = self.index.get("repo_id")
@@ -638,7 +642,6 @@ class CheckpointCatalog:
             return {}
         files, header = {}, ""
         if repo:
-            require(re.fullmatch(r"rdtand/[A-Za-z0-9][A-Za-z0-9._-]*", repo), "expected repo_id rdtand/<repository>")
             template = Path(__file__).resolve().parents[1] / "licenses" / "PRISMAQUANT-WEIGHTS-LICENSE-1.0.md"
             license_text = template.read_text(encoding="utf-8").replace("<repository>", repo.split("/")[1])
             files[LICENSE_FILE] = license_text.encode()
@@ -703,7 +706,30 @@ class CheckpointCatalog:
         return dict(zip(LOADER_FILES, documents, strict=True))
 
 
-def _verify_catalog_revisions(output, revisions, spec, reuse):
+def revision_shipcard(raw, root, shipcard):
+    """Check the same release fields on intake and on frozen-tree replay."""
+    from .pact_checkpoint_files import loader_json
+
+    card = CHECK.mapping(loader_json(raw), where="shipcard")
+    schema = shipcard.SCHEMA if shipcard is not None else "prismaquant.shipcard/1"
+    require(card.get("schema") == schema, "invalid shipcard schema")
+    for key in ("created", "model_dir"):
+        CHECK.string(card.get(key), where=f"shipcard {key}")
+    CHECK.integer(card.get("reserved_file_bytes"), where="shipcard reserved_file_bytes", minimum=1)
+    CHECK.integer(card.get("artifact_bytes"), where="shipcard artifact_bytes", minimum=0)
+    digest = CHECK.sha256(card.get("model_sha"), where="shipcard model_sha")
+    build = CHECK.mapping(card.get("build"), where="shipcard build")
+    require(build.get("research_only") is not True and card.get("forced_unverified") is not True,
+            "research or forced-unverified shipcard cannot be published")
+    slots = CHECK.mapping(card.get("slots"), where="shipcard slots")
+    require(all(record is None or isinstance(record, dict) for record in slots.values()), "invalid shipcard slot")
+    if shipcard is not None:
+        require(digest == shipcard.compute_model_sha(root), "shipcard model_sha differs from checkpoint")
+        require(set(shipcard.required_slots(card, model_dir=root)) <= slots.keys(), "missing required shipcard slot")
+    return card
+
+
+def _verify_catalog_revisions(output, revisions, spec, reuse, shipcard):
     from .pact_checkpoint_reuse import revision_reuse
     from .companion_ple import FILENAME as COMPANION_PLE, verify_published as verify_companion_ple
     from .pact_checkpoint_files import validate_loader_assets, verify_catalog_shards
@@ -785,15 +811,13 @@ def _verify_catalog_revisions(output, revisions, spec, reuse):
         elif name == "main":
             expected[REVISION_README] = actual[REVISION_README]
         if "repo_id" in catalog.index:
-            from .pact_checkpoint_files import loader_json
             from .shipcard_evidence import route_census_evidence_name
 
             require(SHIPCARD in actual, f"missing shipcard in revision {name}")
-            card = loader_json((output / name / SHIPCARD).read_bytes())
-            CHECK.sha256(card.get("model_sha"), where=f"{name} model_sha")
+            card = revision_shipcard((output / name / SHIPCARD).read_bytes(), output / name, shipcard)
             expected[SHIPCARD] = actual[SHIPCARD]
             evidence = None
-            if census := card["slots"].get("route.census"):
+            if (census := card["slots"].get("route.census")) is not None:
                 digest = CHECK.sha256(census.get("census_evidence_sha256"), where="route census")
                 evidence = route_census_evidence_name(digest)
                 require(evidence in actual and actual[evidence]["sha256"] == digest,
@@ -932,8 +956,8 @@ A named shared release can spend its configured B2 allowance to reduce repositor
             fetch = root.joinpath
         catalog = CheckpointCatalog(Path(fetch(INDEX)).read_bytes(), Path(fetch(SENSITIVITY)).read_bytes())
         if hub:
-            require(catalog.index["catalog_revision"] == "catalog" and catalog.index.get("repo_id", repository) == repository,
-                    "Hub catalog repository or revision differs")
+            require(catalog.index.get("repo_id") == repository and catalog.index.get("catalog_revision") == "catalog"
+                    and "common_engine_args" in catalog.index, "Hub catalog repo_id, revision or common_engine_args differ")
         if command == "diff":
             result = catalog.tier_diff(*operands)
         else:

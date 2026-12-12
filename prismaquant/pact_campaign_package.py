@@ -1,6 +1,6 @@
 """Package replayed PACT campaigns into a catalog and native Hugging Face revisions."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import ExitStack
 from fractions import Fraction
 from pathlib import Path
@@ -22,7 +22,7 @@ from .pact_checkpoint_catalog import (
     SENSITIVITY, SENSITIVITY_SCHEMA, SERVING,
     SHIPCARD, UPLOAD_PLAN, WEIGHT_CONTENT, WEIGHT_INDEX, engine_options, launch_args, option_args,
     CheckpointCatalog, available_heads, encode_block_menus, encode_choices, flat_filename, mtp_head_error,
-    require, required_engine_args,
+    require, required_engine_args, revision_shipcard,
     tier_grid, verify_revision_trees,
 )
 from .pact_checkpoint_reuse import revision_reuse
@@ -341,6 +341,20 @@ def _components(fixed_floor, root, recipe, plan, shared, mapped, fixed, mtp_wire
     return shards, components, duplicate
 
 
+def _revision_histogram(recipe, choice, shipcard):
+    from tessera.metadata import module_activation_contract
+
+    statuses, operators = Counter(), Counter()
+    for shard in choice.shards:
+        for name, module in recipe["shards"][shard]["modules"].items():
+            units = len(module["roles"])
+            statuses[module.get("route_status") or "unattested"] += units
+            if module.get("structure") != "embedding_gather":
+                operators[module_activation_contract(module["family"], module, name)] += units
+    return shipcard.route_histogram_claim(dict(units_total=statuses.total(), route_status_counts=statuses,
+                                               activation_contracts=operators))
+
+
 def _publish_revisions(output, catalog_root, catalog, recipe, choices, companion, base, cards, shipcard):
     require(cards.keys() <= choices.keys() and (not cards or "repo_id" in catalog.index),
             "shipcards require a repo_id and published model revisions")
@@ -383,15 +397,18 @@ def _publish_revisions(output, catalog_root, catalog, recipe, choices, companion
             root = output / name
             path = root / SHIPCARD
             if name in cards:
-                write(root, SHIPCARD, pinned_bytes(base, cards[name]))
-                card = shipcard.load_shipcard(path)
+                raw = pinned_bytes(base, cards[name])
+                card = revision_shipcard(raw, root, shipcard)
+                write(root, SHIPCARD, raw)
                 if evidence := shipcard.card_route_census_evidence(card):
                     source = (base / cards[name]["path"]).with_name(evidence)
                     files[evidence] = freeze_file(source, root / evidence, card["slots"]["route.census"]["census_evidence_sha256"])
                 problems = shipcard.verify(card, model_dir=root)
-                require(not problems, f"unverified shipcard in revision {name}: {problems}")
+                require(problems == [], f"unverified shipcard in revision {name}: {problems}")
             else:
-                card = shipcard.build_shipcard(root, lane="tessera", build=dict(revision=name, files_sha256=codec.sha256(files)),
+                build = dict(revision=name, files_sha256=codec.sha256(files),
+                             route_histogram=_revision_histogram(recipe, choices[name], shipcard))
+                card = shipcard.build_shipcard(root, lane="tessera", build=build,
                                                attested_weight_stats=shipcard.weight_stat_attestation(root))
                 card["model_dir"] = name
                 shipcard.write_shipcard(path, card)
@@ -573,4 +590,4 @@ def package_campaign(spec, base, output, *, shipcard=None):
     write(catalog_root, INDEX, codec.encoded(index))
     _publish_revisions(output, catalog_root, catalog, serving, native | {"main": choices[flagship]},
                        companion, base, spec.get("shipcards", {}), shipcard)
-    verify_revision_trees(output)
+    verify_revision_trees(output, shipcard=shipcard)

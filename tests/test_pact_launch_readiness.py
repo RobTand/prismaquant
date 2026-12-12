@@ -360,7 +360,7 @@ def test_pinned_shipcard_intake(package, monkeypatch, damage):
 
     root = package / "main"
     card = shipcard.load_shipcard(root / "shipcard.json")
-    card["build"]["route_histogram"] = HISTOGRAM
+    assert card["build"]["route_histogram"] == HISTOGRAM
     required = shipcard.required_slots(card, model_dir=root)
     monkeypatch.setattr(shipcard, "ship_slot_registry", lambda: dict.fromkeys(required, Measurement))
     slots = card["slots"]

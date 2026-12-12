@@ -573,14 +573,15 @@ class HubFiles:
             elif name in self.cached:
                 return freeze_file(self.cached[name], dest, record["sha256"], record["bytes"])
             else:
-                path = Path(self.api.hf_hub_download(self.repo, name, revision=self.revision, local_dir=scratch))
-                require(path == Path(scratch).resolve() / name and not path.is_symlink(), f"unexpected Hub path for {name}")
+                path = Path(self.api.hf_hub_download(self.repo, name, revision=self.revision, local_dir=str(scratch_root)))
+                require(not path.is_symlink() and path.resolve() == scratch_root / name, f"unexpected Hub path for {name}")
                 path.rename(dest)
                 dest.chmod(0o444)
             require(S_ISREG(dest.lstat().st_mode) and dest.stat().st_size == record["bytes"]
                     and file_sha256hex(dest) == record["sha256"], f"file identity differs for {name}")
 
         with TemporaryDirectory(dir=output) as scratch:
+            scratch_root = Path(scratch).resolve()
             for _ in ordered_io_windows(files, lambda pool, name: pool.submit(transfer, name).result, workers=4):
                 pass
 
