@@ -6,25 +6,40 @@ Tessera, so this standard-library step checks the tree first. It then runs
 the stage with only the checkout and that tree on the import path, and with
 no bytecode writes.
 """
+import json
 import os
 from pathlib import Path
+import platform
 import runpy
+import socket
 import sys
 
 CHECKOUT = Path(__file__).resolve().parents[1]
-HOST_STAGES = ("export-arm",)
 _spec = runpy.run_path(str(CHECKOUT / "prismaquant/campaign_container_spec.py"))
 
 
 def host_stage_command(stage, operands, *, environ, executable):
     """Return the stage command and its environment, or refuse."""
-    if stage not in HOST_STAGES or len(operands) != 2:
-        raise SystemExit(f"usage: python -I -B {Path(__file__).name} {{{','.join(HOST_STAGES)}}} SPEC OUTPUT")
+    if stage == "run" and operands[:1] == ["--python-map"]:
+        host = socket.gethostname().split(".")[0]
+        executable = _spec["worker_python"](json.loads(operands[1]), host, platform.machine())
+        if not Path(executable).is_file() or not os.access(executable, os.X_OK):
+            raise ValueError(f"execution.python is not executable on {host}: {executable}")
+        operands = operands[2:]
+    probe = operands[:1] == ["--check-worker"] and operands[1:] in ([], ["host"], ["container"])
+    worker = stage == "run" and (probe or len(operands) == 5 and operands[0] == "--worker")
+    if not (worker or stage == "export-arm" and len(operands) == 2):
+        raise SystemExit(f"usage: python -I -B {Path(__file__).name} export-arm SPEC OUTPUT | run --worker ... | run --check-worker")
     if "PACT_IMAGE_DIGEST" in environ:
         raise SystemExit("a launcher image digest names a container stage, not a host stage")
-    tree = _spec["pinned_tessera_mount"](CHECKOUT, stage)["source"]
+    # All host imports need the full producer tree used by export-arm.
+    tree = _spec["pinned_tessera_mount"](CHECKOUT, "export-arm")["source"]
     env = dict(environ, PYTHONPATH=f"{CHECKOUT}{os.pathsep}{tree}", PYTHONDONTWRITEBYTECODE="1",
                **{_spec["SAFE_PATH_ENV"]: "1"})
+    if worker:
+        if not (Path(tree) / "tessera/__init__.py").is_file():
+            raise ValueError("missing pinned Tessera package")
+        env["PYTHONNOUSERSITE"] = "1"
     return [executable, "-B", "-m", _spec["PACT_MODULE"], stage, *operands], env
 
 

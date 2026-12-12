@@ -1,0 +1,912 @@
+"""PACT controller and its private, single-attempt worker.
+
+The v1 recipe pins plan, draw, measurement, cases, selection, package and execution
+documents. Only the target's inputs are required. Draw holds common pins and the
+capture, wire and stage1 options. Measurement holds a canary name, placement arms,
+export, measure and join options. Cases is a solve spec with price and report
+options. Execution supplies common resources and per-stage overrides.
+"""
+
+import argparse
+from contextlib import closing
+from dataclasses import asdict
+from functools import lru_cache
+import os
+from pathlib import Path
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+
+from .artifact_store import ArtifactStore, SourceFence, publish_atomic, artifact_tree_sha256
+from .catalog_rs import rs_hash_files_parallel
+from .io_buffers import rename_new_at
+from .cost_stage_checkpoint import atomic_write_bytes
+from .dag_graph import CampaignGraph, Node, TARGETS, stage_of
+from .dag_protocol import FailureClass, JobState, ResourceReq, SubmissionRecord, check
+from .dag_reconciler import ControllerLedger, Reconciler, require_share, storage_claims
+from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
+from .pact_campaign_io import (
+    RESOURCE_EXIT, campaign_json, campaign_label, campaign_solve_json, pin, pinned_bytes, read_pin, require,
+    resource_refusal, shard_suffix, write,
+)
+from .staged_manifest import publish_staged_json, read_document
+
+SCHEMA = "prismaquant.pact_campaign.v1"
+SECTIONS = dict(plan="plan", draw="capture", measurement="canary", cases="price",
+                selection="stage4", package="package", execution="plan")
+RECORDS = Path("/mnt/shared/prismaquant/campaigns")
+LEDGER = Path.home() / ".local/state/prismaquant/controller.sqlite3"
+GPU = {"capture-routes", "capture", "wire", "stage1", "measure", "stage4"}
+JOINS = {"wire", "stage1", "stage2", "stage4"}
+
+
+# These stages write absolute references. Keep their private version paths stable.
+PRIVATE = {"capture-routes", "capture", "wire", "stage1", "export-arm", "stage4"}
+
+
+def _campaign_tree(root, **options):
+    return artifact_tree_sha256(root, hash_files=rs_hash_files_parallel, **options)
+
+
+class CampaignStore:
+    @staticmethod
+    def publish_request(root, request, digest):
+        publish_atomic(root, codec.encoded(request), name="request.json", sha256=digest)
+
+    @staticmethod
+    def verify(bound, record, accept, *, install):
+        directory = bound.root / str(record.attempt)
+        receipt = campaign_json(read_document(directory / "completion.json", 4096)[0])
+        check.require(receipt["request"] == bound.digest and receipt["key"] == bound.spec.node_key
+                      and receipt["attempt"] == record.attempt, "worker result belongs to another request")
+        expected = check.sha256(receipt["tree"], where="output digest")
+        output = directory / "result"
+        if install and bound.spec.operation not in PRIVATE:
+            ArtifactStore(directory).install(directory / "stage", "result", expected,
+                                             rename_new_at=rename_new_at, hash_tree=_campaign_tree)
+        else:
+            check.require(_campaign_tree(output, seal=install) == expected, "output tree changed")
+        outputs = dict(accept(bound.spec.operation, bound.request["spec"], output))
+        check.require(outputs, "empty stage acceptance")
+        check.require(outputs.keys().isdisjoint({"tree", "@result"}), "reserved output role")
+        for role, ref in outputs.items():
+            check.string(role, where="output role")
+            path = Path(ref["path"])
+            check.require(path.is_absolute() and path.is_relative_to(output) and path.resolve() == path
+                          and SourceFence.capture(path).sha256 == ref["sha256"], f"invalid {role} output")
+        return outputs | {"tree": dict(path=str(output), sha256=expected)}
+
+
+def _file(path):
+    return dict(path=str(path), sha256=SourceFence.capture(path).sha256)
+
+
+def _doc(ref):
+    return read_pin(Path("/"), ref)
+
+
+def _resolve_pins(value, base):
+    if isinstance(value, list):
+        return [_resolve_pins(v, base) for v in value]
+    if not isinstance(value, dict):
+        return value
+    if "path" in value and "sha256" in value:
+        path = (base / value["path"]).resolve(strict=True)
+        require(_file(path)["sha256"] == value["sha256"], f"SHA-256 mismatch for {path}")
+        return value | dict(path=str(path))
+    return {k: _resolve_pins(v, base) for k, v in value.items()}
+
+
+def _recipe(spec, until):
+    raw = spec.read_bytes()
+    recipe = campaign_json(raw)
+    require(isinstance(recipe, dict) and recipe["schema"] == SCHEMA and recipe.keys() <= {*SECTIONS, "schema"},
+            "unknown campaign schema or section")
+    docs = {}
+    for name, first in SECTIONS.items():
+        if TARGETS.index(first) > TARGETS.index(until):
+            continue
+        ref = recipe[name]
+        require(isinstance(ref, dict) and ref.keys() == {"path", "sha256"}, f"{name} must be a file pin")
+        data = pinned_bytes(spec.parent, ref)
+        parsed = campaign_solve_json(data) if name == "cases" else campaign_json(data)
+        require(isinstance(parsed, dict) and parsed, f"empty {name} document")
+        section_path = (spec.parent / ref["path"]).resolve(strict=True)
+        base = section_path.parent
+        docs[name] = _resolve_pins(parsed, base)
+        if name == "plan":
+            docs[name]["model"] = str((base / parsed["model"]).resolve())
+            check.integer(parsed["tensor_parallel"], where="tensor_parallel", minimum=1)
+        if name == "package":
+            docs["package_pin"] = dict(ref, path=str(section_path))
+    if "measurement" in docs:
+        policy = docs["measurement"]
+        arm = check.mapping(policy["arms"], where="arms")[policy["canary"]]
+        require(policy.get("observations", {}).keys() <= policy["arms"].keys(), "unknown observation arm")
+        require(arm["layout"] == "uniform" and len(set(arm["pattern"])) == 1, "need a uniform canary")
+        for name, pattern in policy["arms"].items():
+            campaign_label(name)
+            require(pattern["layout"] in ("uniform", "blocked", "alternating") and pattern["pattern"],
+                    f"invalid placement for {name}")
+            check.integer(pattern["run_length"], where="run_length", minimum=1)
+    if "cases" in docs:
+        require(docs["cases"]["cases"], "no requested cases")
+        for name, case in docs["cases"]["cases"].items():
+            campaign_label(name)
+            require(case["objective"] in ("workload_ms", "decode_ms", "prefill_ms"), "unsupported objective")
+    return raw, docs
+
+
+def _stage_resources(profile, name, placement=None):
+    stage = stage_of(name)
+    overrides = profile.get("stages", {})
+    values = profile["resources"] | overrides.get(stage, {}) | overrides.get(name, {})
+    if name in JOINS:
+        if stage in GPU:
+            # Only placement carries over from a GPU row to its CPU join.
+            values = dict(profile["resources"], placement=values.get("placement", "portable"))
+        values.update(overrides.get(f"join-{name}", {}))
+        values.update(gpus=0, exclusive=None)
+    elif stage in GPU or placement:
+        values.setdefault("gpus", 1)
+        require(values["gpus"] == 1, f"{stage} requires one device")
+        if placement:
+            values["placement"] = placement
+        host = values.get("placement", "")
+        if host.startswith("host:") and values.get("exclusive") == "gb10":
+            values["exclusive"] = None if host == "host:celestia" else host[5:]
+    if values.get("gpus") or stage in {"price", "solve", "select"}:
+        values.setdefault("placement", "aarch64")
+    if stage == "measure":
+        values.setdefault("cores", 5)
+        require(values["cores"] == 5, "Stage 2 requires five cores")
+    if stage == "export-arm":
+        values.setdefault("placement", "x86_64")
+    req = ResourceReq(**values)
+    require(req.output_bytes > 0, f"missing byte claim for {stage}")
+    return req
+
+
+def _stage_pins(refs, *roles):
+    return {role: refs[role] for role in roles}
+
+
+def _solve_spec(cases, accepted):
+    solve = {k: v for k, v in cases.items() if k not in ("price", "report")}
+    return solve | _stage_pins(accepted["stage2"], "receipt", "scope") | _stage_pins(accepted["price"], "schedule")
+
+
+def _draw_inputs(draw):
+    return {k: v for k, v in draw.items() if k not in ("capture", "wire", "stage1", "capture-routes")}
+
+
+def _prepare(docs, name, parents, row=None):
+    stage, _, suffix = name.partition("[")
+    arm = suffix.removesuffix("]")
+    if stage == "plan":
+        return docs["plan"]
+    plan = _stage_pins(parents["plan"], "plan_inputs", "topology") if "plan" in parents else {}
+    measurement = docs.get("measurement", {})
+    canary = measurement.get("canary")
+    cases = docs.get("cases", {})
+    if stage in ("uniform", "placements"):
+        patterns = measurement["arms"]
+        if stage == "uniform":
+            return plan | dict(arms={canary: patterns[canary]})
+        return plan | dict(arms=patterns, execution_order=parents["canary"]["execution_order"])
+    if stage == "price":
+        return dict(trial_evidence="trace") | cases["price"] | plan | _stage_pins(parents["stage2"], "scope", "receipt") | dict(
+            catalog=parents["stage1"]["catalog"], sensitivity=_doc(parents["stage1"]["sensitivity"]))
+    if stage == "solve":
+        return _solve_spec(cases, parents)
+    if stage == "report":
+        return cases["report"] | dict(prices=parents["price"]["prices"], solved=parents["solve"]["summary"])
+    if stage == "select":
+        return docs["selection"]["select"] | dict(scope=parents["stage2"]["scope"], prices=parents["price"]["prices"],
+            frontier_summary=parents["solve"]["summary"]) | _doc(parents["stage4"]["roster"])
+    if name in ("wire", "stage1"):
+        shards = {}
+        for parent, refs in parents.items():
+            if parent == "plan":
+                continue
+            for role, ref in refs.items():
+                if role.startswith("shard/"):
+                    suffix = role[6:]
+                    require(suffix not in shards, "duplicate shard")
+                    shards[suffix] = ref
+        require(shards, "empty shard roster")
+        return plan | dict(shards=shards if name == "wire" else list(shards.values()))
+    if name == "stage4":
+        teacher, = [v["arm"] for v in parents.values() if "teacher_logits" in v]
+        return dict(teacher=teacher, arms=[v["arm"] for v in parents.values() if "arm" in v and "teacher_logits" not in v])
+    if stage == "package":
+        return dict(package=docs["package_pin"], selection=parents["select"]["selection"],
+                    report=parents["report"]["summary"])
+    if stage == "verify":
+        return dict(package=docs["package_pin"], revisions=parents["package"]["tree"])
+
+    draw = docs["draw"]
+    common = _draw_inputs(draw)
+    if "capture-routes" in parents:
+        common.update(_stage_pins(parents["capture-routes"], "route_capture", "routing_traces"))
+    if stage in ("canary", "stage2"):
+        roster = [canary] if stage == "canary" else list(measurement["arms"])
+        ranks = range(_doc(plan["plan_inputs"])["tensor_parallel"])
+        arms = {}
+        for label in roster:
+            measured = parents[f"measure[{label}]"]
+            arms[label] = _stage_pins(parents[f"export-arm[{label}]"], "manifest", "export_binding") | dict(
+                purpose=stage, census=[measured[f"census/{r}"] for r in ranks],
+                trials=[measured[f"trials/{r}"] for r in ranks])
+        return measurement.get("join", {}) | common | plan | dict(
+            catalog=parents["stage1"]["catalog"], arms=arms, execution_order=parents[f"measure[{canary}]"]["execution_order"])
+    if stage == "stage4":
+        options = docs["selection"]["stage4"]
+        item = options["arms"][arm]
+        if item["kind"] != "teacher":
+            logits, = [v["teacher_logits"] for v in parents.values() if "teacher_logits" in v]
+            require(item.get("teacher_logits", logits) == logits, "different Stage 4 teacher")
+            item = item | dict(teacher_logits=logits)
+        return options | plan | dict(arms={arm: item}, measurement=options.get("measurement", {}) | common |
+            _stage_pins(parents["stage2"], "scope", "receipt") | _stage_pins(parents["price"], "prices"))
+    if stage in ("wire", "stage1", "export-arm"):
+        common.update(_stage_pins(parents["capture"], "hessian_reference"))
+    if stage in ("export-arm", "measure"):
+        placements = parents["uniform" if arm == canary else "placements"]["placements"]
+        item = _doc(placements)[arm]
+        assignment = dict(item["assignment"], path=str(Path(placements["path"]).parent / item["assignment"]["path"]))
+        if stage == "export-arm":
+            common.update(catalog=parents["stage1"]["catalog"])
+            item = {}
+        else:
+            export = parents[f"export-arm[{arm}]"]
+            item.update(checkpoint=str(Path(export["manifest"]["path"]).parent),
+                        manifest_sha256=export["manifest"]["sha256"], export_binding=export["export_binding"])
+        config = measurement.get("export" if stage == "export-arm" else "measure", {})
+        request = plan | dict(measurement=config | common, arms={arm: item | dict(assignment=assignment)})
+        if stage == "measure":
+            request["observation"] = measurement.get("observations", {}).get(arm)
+            if "checkpoint_mounts" in export:
+                item = request["arms"][arm]
+                item["checkpoint_mounts"] = export["checkpoint_mounts"]
+        return request
+    options = draw.get(stage, {})
+    if row:
+        plan["row"] = row
+    return options | plan | dict(measurement=options.get("measurement", {}) | common)
+
+
+def _worker_launcher(profile):
+    from .dag_flux_backend import WORKER_ARCH
+
+    paths = profile.get("python", sys.executable)
+    launcher = ("-I", "-B", str(Path(__file__).resolve().parents[1] / "tools/pact_host_stage.py"), "run")
+    if isinstance(paths, str):
+        return check.absolute_posix_path(paths, where="execution.python"), *launcher
+    paths = check.mapping(paths, where="execution.python")
+    require(paths and paths.keys() <= {*WORKER_ARCH, *WORKER_ARCH.values(), "default"},
+            "execution.python needs a nonempty map of hosts, architectures or default")
+    for name, path in paths.items():
+        check.absolute_posix_path(path, where=f"execution.python.{name}")
+    return "/usr/bin/python3", *launcher, "--python-map", codec.text(paths)
+
+
+@lru_cache(maxsize=1)
+def _worker_checks(checkout, commit, producer_manifest):
+    """Keep successful host checks for one immutable checkout and pinned tree in this process."""
+    return {}
+
+
+def _preflight(graph, docs, backend, verified):
+    from .campaign_container_spec import worker_python
+    from .dag_flux_backend import WORKER_ARCH, worker_hosts
+
+    paths = docs["execution"].get("python", sys.executable)
+    gpu_export = docs.get("measurement", {}).get("export", {}).get("device") == "cuda"
+    compute = {}
+    for name, node in graph.nodes.items():
+        stage = stage_of(name)
+        container = (stage in GPU and name not in JOINS) or (stage == "export-arm" and gpu_export)
+        for host in worker_hosts(node.resource_req):
+            compute[host] = compute.get(host, False) or not container
+    launcher = graph.nodes["plan"].argv[:-2]
+    for host, host_compute in compute.items():
+        python = worker_python(paths, host, WORKER_ARCH[host])
+        scope = "host" if host_compute else "container"
+        if verified.get((host, python)) in ("host", scope):
+            continue
+        try:
+            observed = backend.check_worker(host, (*launcher, "--check-worker", scope))
+        except OSError as exc:
+            raise ValueError(f"worker import failed on {host} for {python}: {exc}") from exc
+        require(observed == f"{host} {python}", f"worker import failed on {host} for {python}: {observed!r}")
+        verified[host, python] = scope
+
+
+def _graph(docs, out, until, source):
+    profile = docs["execution"]
+    launcher = _worker_launcher(profile)
+    revisions = check.mapping(profile.get("revisions", {}), where="execution.revisions")
+    policy = docs.get("measurement", {})
+    rows, teacher, plan_digest = {}, None, None
+    if TARGETS.index(until) >= TARGETS.index("wire"):
+        from .pact_campaign_jobs import shard_rows
+        from .pact_campaign_plan import campaign_plan_documents
+        plan, topology = campaign_plan_documents(docs["plan"], Path("/"))
+        plan = campaign_json(codec.encoded(plan))
+        plan_digest = codec.sha256(plan)
+        for stage in ("wire", "stage1"):
+            options = docs["draw"][stage]
+            spec = dict(options, stage="wire-shard" if stage == "wire" else stage,
+                        plan_inputs=dict(sha256=plan_digest), topology=dict(sha256=plan["topology_sha256"]),
+                        measurement=options.get("measurement", {}) | _draw_inputs(docs["draw"]))
+            rows[stage] = {}
+            for row in shard_rows(spec, Path("/"), plan, topology):
+                name = f"{stage}[{row['name']}]"
+                require(name not in rows[stage], "duplicate job row")
+                rows[stage][name] = row
+            require(rows[stage], f"empty {stage} roster")
+            if until == stage:
+                break
+    if TARGETS.index(until) >= TARGETS.index("stage4"):
+        arms = docs["selection"]["stage4"]["arms"]
+        teachers = [n for n, arm in arms.items() if arm["kind"] == "teacher"]
+        require(len(teachers) == 1 and {arm["kind"] for arm in arms.values()} == {"teacher", "uniform", "pact"},
+                "need teacher, control and candidate")
+        teacher = f"stage4[{teachers[0]}]"
+        rows["stage4"] = {f"stage4[{campaign_label(n)}]": None for n in arms}
+
+    def build(name):
+        stage = stage_of(name)
+        row = rows.get(stage, {}).get(name)
+        placement = row and row["placement"]["placement"]
+        if stage == "export-arm" and policy.get("export", {}).get("device") == "cuda":
+            placement = "aarch64"
+        return Node((*launcher, "--worker", stage),
+                    resource_req=_stage_resources(profile, name, placement),
+                    revision=revisions.get(name),
+                    input_pins=dict(code=codec.sha256(source), output_root=codec.sha256(str(out))))
+
+    @lru_cache(maxsize=1)
+    def wire_roster(path, digest):
+        return _doc(dict(path=path, sha256=digest))
+
+    def prepare(name, parents):
+        stage = stage_of(name)
+        row = rows.get(stage, {}).get(name)
+        if row and stage == "stage1":
+            ref = parents["wire"]["roster"]
+            wires = wire_roster(ref["path"], ref["sha256"])
+            inputs = row["inputs"]
+            def bind_wire(shard):
+                return shard | dict(wire_shard=wires[shard_suffix(shard)])
+            inputs = dict(shards=[bind_wire(s) for s in inputs["shards"]]) if "shards" in inputs else bind_wire(inputs)
+            row = row | dict(inputs=inputs)
+        return _prepare(docs, name, parents, row)
+
+    def accept_planned(stage, request, output):
+        refs = accept(stage, request, output)
+        if stage == "plan" and plan_digest:
+            require(refs["plan_inputs"]["sha256"] == plan_digest, "worker plan differs from preflight")
+        return refs
+
+    graph = CampaignGraph.pact(tuple(policy.get("arms", {})), policy.get("canary"), build, until=until,
+                               routed="capture-routes" in docs.get("draw", {}), root=out / "objects",
+                               rows=rows, teacher=teacher, prepare=prepare, accept=accept_planned, store=CampaignStore)
+    unknown = revisions.keys() - graph.nodes.keys()
+    require(not unknown, f"unknown execution.revisions nodes: {sorted(unknown)}")
+    return graph
+
+
+def coverage(spec):
+    """Use the solver's own binding for every requested objective before submitting solve."""
+    from .commingling_receipt import load_commingling_penalties
+    from .pact_v2_binder import CoverageError, PhysicalSchedule, WorkloadCaps, WorkloadSpec, _bind_problem
+
+    ref = pin(Path("/"), spec["receipt"])
+    receipt = load_commingling_penalties(ref.path, expected_sha256=ref.sha256, expected_scope=_doc(spec["scope"]),
+                                         evidence_root=ref.path.parent)
+    schedule = PhysicalSchedule.read(pin(Path("/"), spec["schedule"]))
+    failures = {}
+    for name, case in spec["cases"].items():
+        try:
+            _bind_problem(receipt, schedule, WorkloadSpec(**case["workload"]), WorkloadCaps(**case["caps"]),
+                          objective=case["objective"], require_positive_times=any(case.get(k) is not None
+                          for k in ("balanced_selection", "max_loss_rel")) or case["caps"].get("max_loss_rel") is not None)
+        except CoverageError as exc:
+            failures[name] = dict(objective=case["objective"], errors=str(exc).removeprefix("coverage_error: ").split(" | "))
+    return failures
+
+
+def _check_join(stage, request, output):
+    from .commingling_receipt import load_commingling_penalties
+    from .pact_campaign_jobs import execution_order
+
+    arms = request["arms"]
+    protocol = campaign_json((output / "protocol.json").read_bytes())
+    require(protocol["arms"] == arms and all(row["purpose"] == stage for row in arms.values()),
+            "wrong join purpose or roster")
+    scope = campaign_json((output / "scope.json").read_bytes())
+    ref = campaign_json((output / "receipt.pin.json").read_bytes())
+    require(ref["path"] == "commingling_penalties.json", "invalid Stage 2 receipt")
+    receipt = load_commingling_penalties(output / ref["path"], expected_sha256=ref["sha256"],
+                                         expected_scope=scope, evidence_root=output)
+    plan = _doc(request["plan_inputs"])
+    degree = plan["tensor_parallel"]
+    require(receipt.scope.profile_sha256 == request["plan_inputs"]["sha256"]
+            and receipt.scope.tensor_parallel == degree and receipt.inventory_basis == "resident_tensors"
+            and receipt.scope.protocol_sha256 == _file(output / "protocol.json")["sha256"]
+            == receipt.evidence["protocol"].sha256, "different Stage 2 scope or protocol")
+    order = execution_order(request, Path("/"), {b["module"] for b in _doc(request["topology"])["blocks"]})
+    phase = next(iter(receipt.scope.phases))
+    for arm, row in arms.items():
+        require(len(row["census"]) == len(row["trials"]) == degree, "incomplete rank roster")
+        manifest = _doc(row["manifest"])
+        require(receipt.evidence[f"manifest/{arm}"].sha256 == row["manifest"]["sha256"], "manifest differs")
+        for rank in range(degree):
+            for kind in ("census", "trials"):
+                suffix = f"/rank-{rank}" if degree > 1 else ""
+                require(receipt.evidence[f"{kind}/{arm}{suffix}"].sha256 == row[kind][rank]["sha256"],
+                        f"different {kind} for {arm} rank {rank}")
+            census, trials = (_doc(row[k][rank]) for k in ("census", "trials"))
+            require(census["rank"] == rank and census["arm"] == arm and trials["rows"]
+                    and trials["census_sha256"] == row["census"][rank]["sha256"]
+                    and all(draw["order"] == order for draw in trials["rows"]), "wrong measured order or rank")
+            stock = f"rank{rank}/stock" if rank else "stock"
+            owners = [(k, m) for k, op in census["operators"].items() for m in op["modules"]]
+            owners.extend((stock, m) for m in census["fixed_modules"])
+            live = receipt.resident_bytes_by_rank(phase=phase, selected=owners)
+            require(live[rank] == census["resident_cuda_bytes"]
+                    and sum(census["wire_container_bytes"].values()) == manifest["totals"]["on_disk_bytes"],
+                    f"wire or resident bytes differ for {arm} rank {rank}")
+            if embedding := plan.get("embedding"):
+                modules = {embedding["runtime_module"], embedding["runtime_module"] + ".gather"}
+                selected = [(stock, m) for m in census["fixed_modules"] if m in modules]
+                require(receipt.resident_bytes_by_rank(phase=phase, selected=selected)[rank]
+                        == embedding["resident_bytes_by_rank"][rank], "embedding resident bytes differ")
+            if stage == "canary":
+                require(len(arms) == 1 and census["placement"]["layout"] == "uniform", "invalid bootstrap arm")
+    refs = dict(receipt=_file(output / ref["path"]), scope=_file(output / "scope.json"))
+    if stage == "canary":
+        proof = _file(output / "execution_order.json")
+        require(_doc(proof) == _order_proof(arms), "canary order differs from measured ranks")
+        local_order = execution_order(request | dict(execution_order=proof), output, set(order))
+        require(local_order == order, "canary evidence differs from measured order")
+        refs["execution_order"] = proof
+    return refs
+
+
+def _order_proof(arms):
+    """Downstream containers mount the join directory, including its evidence copies."""
+    (arm, row), = arms.items()
+    ranks = []
+    for rank, (census, trials) in enumerate(zip(row["census"], row["trials"], strict=True)):
+        suffix = f"/rank-{rank}" if len(row["census"]) > 1 else ""
+        ranks.append({kind: dict(path=f"{kind}/{arm}{suffix}.data", sha256=ref["sha256"])
+                      for kind, ref in (("census", census), ("trials", trials))})
+    return dict(manifest_sha256=row["manifest"]["sha256"], ranks=ranks)
+
+
+def accept(stage, request, output):
+    """Return only checked, named stage outputs. The controller seals the whole tree separately."""
+    def files(**names):
+        return {role: _file(output / path) for role, path in names.items()}
+
+    if stage == "plan":
+        refs = files(plan_inputs="plan_inputs.json", topology="topology.json")
+        plan = _doc(refs["plan_inputs"])
+        require(plan["topology_sha256"] == refs["topology"]["sha256"] and _doc(refs["topology"])["blocks"]
+                and plan["tensor_parallel"] == request["tensor_parallel"] and plan["model"] == request["model"]
+                and plan["config_sha256"] == _file(Path(plan["model"]) / "config.json")["sha256"],
+                "plan differs from request or topology")
+        return refs
+    if stage in ("canary", "stage2"):
+        return _check_join(stage, request, output)
+    if stage in ("uniform", "placements"):
+        refs = files(placements="placements.json")
+        arms = _doc(refs["placements"])
+        require(arms.keys() == request["arms"].keys(), "incomplete placements")
+        for name, arm in arms.items():
+            require(arm["placement"]["layout"] == request["arms"][name]["layout"]
+                    and arm["placement"].get("execution_order") == request.get("execution_order")
+                    and arm["assignment"]["path"] == f"{name}.json" and read_pin(output, arm["assignment"]),
+                    f"invalid placement for {name}")
+        return refs
+    if stage in ("export-arm", "measure"):
+        arm, = request["arms"]
+        if stage == "export-arm":
+            root = output / "work" / f"export-arm-{arm}"
+            refs = dict(manifest=_file(root / "checkpoint/tessera_serving_manifest.json"),
+                        export_binding=_file(root / "export_binding.json"))
+            binding = _doc(refs["export_binding"])
+            require(binding["manifest_sha256"] == refs["manifest"]["sha256"]
+                    and binding["plan_inputs_sha256"] == request["plan_inputs"]["sha256"]
+                    and binding["source_files_sha256"] == request["measurement"]["source_files"]["sha256"],
+                    "wrong export binding")
+            if (output / "view").exists():
+                refs["checkpoint_mounts"] = _file(output / "view/mounts.json")
+            return refs
+        root = output / "work" / f"stage2-{arm}"
+        refs = {}
+        for r in range(_doc(request["plan_inputs"])["tensor_parallel"]):
+            for kind in ("census", "trials"):
+                refs[f"{kind}/{r}"] = _file(root / f"{kind}-rank-{r}.json")
+            census, trials = (_doc(refs[f"{kind}/{r}"]) for kind in ("census", "trials"))
+            require(census["arm"] == arm and census["rank"] == r and trials["rows"]
+                    and census["placement"] == request["arms"][arm]["placement"]
+                    and census["checkpoint_manifest_sha256"] == request["arms"][arm]["manifest_sha256"]
+                    and trials["census_sha256"] == refs[f"census/{r}"]["sha256"], "wrong Stage 2 rank")
+        if request["arms"][arm]["placement"]["layout"] == "uniform":
+            refs["execution_order"] = _file(root / "execution_order.json")
+        return refs
+    if stage == "capture-routes":
+        root = output / "work/capture-routes"
+        ref = _file(root / "routes.json")
+        return dict(route_capture=ref, routing_traces=_resolve_pins(_doc(ref)["routing_traces"], root))
+    if stage == "capture":
+        root = output / "work/capture-hessians"
+        ref = _resolve_pins(campaign_json((root / "hessian_capture.pin.json").read_bytes()), root)
+        require(ref["path"] == str(root / "hessian_capture.references.json"), "wrong Hessian reference")
+        from .tessera_calibration_cache import open_hessian_reference
+        with open_hessian_reference(Path(ref["path"])):
+            return dict(hessian_reference=ref)
+    if stage in ("wire", "stage1") and "row" in request:
+        row = request["row"]
+        root = output / "work"
+        inputs = row["inputs"]
+        if "shards" in inputs:
+            root /= "wire-bundles" if stage == "wire" else "b2-bundles"
+        dest = root / row["name"]
+        def local_pin(name):
+            return campaign_json((dest / f"{name}.pin.json").read_bytes())
+        if "shards" in inputs:
+            refs = read_pin(dest, local_pin("bundle"))["shards"]
+        else:
+            refs = [local_pin("wire-shard" if stage == "wire" else "shard")]
+        outputs = {}
+        for shard, ref in zip(inputs.get("shards", [inputs]), refs, strict=True):
+            recorded = read_pin(dest, ref)["inputs"]
+            require(all(recorded.get(k) == v for k, v in (shard | _stage_pins(request, "plan_inputs", "topology")).items()),
+                    "shard differs from its plan")
+            outputs[f"shard/{shard_suffix(shard)}"] = dict(ref, path=str(dest / ref["path"]))
+        require(outputs and len(outputs) == len(refs), "missing or repeated shard")
+        return outputs
+    if stage == "wire" or stage == "stage4" and "teacher" in request:
+        refs = files(roster="roster.json")
+        require(_doc(refs["roster"]) == (request["shards"] if stage == "wire" else request), "different roster")
+        return refs
+    if stage == "stage1":
+        refs = files(catalog="joined/catalog.json", sensitivity="joined/sensitivity.json")
+        require(_doc(refs["catalog"])["plan_inputs"] == request["plan_inputs"], "different Stage 1 plan")
+        require(_resolve_pins(_doc(refs["sensitivity"]), output / "joined"), "empty Stage 1 measurements")
+        return refs
+    if stage == "price":
+        refs = files(prices="prices.json", schedule="schedule.json")
+        priced = _doc(refs["prices"])
+        require(priced["inputs"] == request and priced["schedule"]["path"] == "schedule.json"
+                and priced["schedule"]["sha256"] == refs["schedule"]["sha256"], "different price inputs or schedule")
+        return refs
+    if stage in ("solve", "report"):
+        refs = files(summary="stage3_frontier_summary.json")
+        summary = campaign_solve_json(pinned_bytes(output, refs["summary"]), stage="solved")
+        if stage == "solve":
+            require(summary["schema"] == "prismaquant.pact_campaign.frontier.v1" and summary["inputs"] == request
+                    and summary["cases"].keys() == request["cases"].keys(), "different solve request")
+            for name, case in summary["cases"].items():
+                _resolve_pins(case, output)
+                frontier = read_pin(output, case["frontier"])
+                require(frontier["complete"], "incomplete frontier")
+                require({p["point_id"] for p in frontier["points"]} == case["points"].keys(), "wrong point roster")
+        else:
+            require(summary["schema"] == request["summary_schema"]
+                    and summary["prices_sha256"] == request["prices"]["sha256"]
+                    and summary["solved"]["sha256"] == request["solved"]["sha256"]
+                    and summary["tracks"][request["track"]]["cases"], "invalid report")
+        return refs
+    if stage == "stage4":
+        (name, arm), = request["arms"].items()
+        root = output / "work" / f"stage4-{name}"
+        ref = _file(root / "arm.json")
+        doc = _doc(ref)
+        require((doc["arm_name"], doc["kind"], doc["verdict"]) == (name, arm["kind"], "pass"),
+                f"unverified served arm {name}")
+        if arm["kind"] == "teacher":
+            return dict(arm=ref, teacher_logits=dict(doc["teacher_logits"], path=str(root / doc["teacher_logits"]["path"])))
+        require(doc["teacher_logits"] == arm["teacher_logits"], "different teacher logits")
+        return dict(arm=ref)
+    if stage == "select":
+        refs = files(selection="selection.json", validation="validation.json")
+        require(_doc(refs["selection"])["selected"] and _doc(refs["validation"])["results"], "no selection")
+        return refs
+    if stage == "package":
+        from . import shipcard
+        from .pact_checkpoint_catalog import verify_revision_trees
+        verify_revision_trees(output, shipcard=shipcard)
+        return files(upload_plan="upload-plan.json")
+    require(stage == "verify" and campaign_json((output / "verified.json").read_bytes()) == request,
+            "invalid verification record")
+    return files(verified="verified.json")
+
+
+def _direct(run_stage, stage, spec, output):
+    path = output.parent / f"{output.name}.json"
+    write(path.parent, path.name, codec.encoded(spec))
+    run_stage([stage, str(path), str(output)])
+
+
+def _measure(run_stage, stage, spec, output):
+    """Materialize the existing checked job rows only inside an admitted worker."""
+    from .pact_campaign_jobs import jobs
+
+    work = output / "work"
+    rows = output / "jobs"
+    operation = {"measure": "stage2", "capture": "capture-hessians", "wire": "wire-shard"}.get(stage, stage)
+    request = dict(spec, stage=operation, work_dir=str(work))
+    selected = request.pop("row", None)
+    if stage == "export-arm":
+        request["measurement"] = dict(spec["measurement"], source_digest_cache=str(output.parent / "cache"))
+    jobs(request, output, rows, rows, shard_row=selected, host_python=sys.executable)
+    planned = campaign_json((rows / "jobs.json").read_bytes())
+    require(len(planned) == 1, "worker requires exactly one job row")
+    row, = planned
+    require(row["hosts"] == 1 and row.get("tensor_parallel", 1) == 1, "requires a multi-device plan")
+    if selected:
+        require(row["name"] == selected["name"] and row["placement"] == selected["placement"]["placement"],
+                "job differs from planned row")
+    dest = Path(row["argv"][-1])
+    require(dest.is_relative_to(work) and dest.name == row["name"], "wrong job destination")
+    subprocess.run(row["argv"], check=True)
+    if stage == "export-arm" and "shared_proof" in request["measurement"]:
+        arm, = request["arms"]
+        root = work / f"export-arm-{arm}"
+        _direct(run_stage, "arm-view", dict(plan_inputs=spec["plan_inputs"], shared_proof=request["measurement"]["shared_proof"],
+                body=str(root / "checkpoint"), export_binding=_file(root / "export_binding.json")), output / "view")
+
+
+def _execute(run_stage, stage, spec, output):
+    if stage == "wire" and "shards" in spec:
+        write(output, "roster.json", codec.encoded(spec["shards"]))
+    elif stage == "stage4" and "teacher" in spec:
+        write(output, "roster.json", codec.encoded(spec))
+    elif stage == "stage1" and "shards" in spec:
+        _direct(run_stage, "join-stage1", spec, output / "joined")
+    elif stage in GPU or stage == "export-arm":
+        _measure(run_stage, stage, spec, output)
+    elif stage == "verify":
+        from . import shipcard
+        from .pact_checkpoint_catalog import verify_revision_trees
+
+        root = Path(spec["revisions"]["path"])
+        require(_campaign_tree(root) == spec["revisions"]["sha256"], "revision tree changed")
+        _doc(spec["package"])
+        verify_revision_trees(root, shipcard=shipcard, spec=Path(spec["package"]["path"]))
+        _doc(spec["package"])
+        write(output, "verified.json", codec.encoded(spec))
+    elif stage == "package":
+        package = _doc(spec["package"])
+        require(any(v["summary"]["sha256"] == spec["report"]["sha256"] for v in package["variants"].values()),
+                "package does not include this report")
+        run_stage(["package", spec["package"]["path"], str(output)])
+    else:
+        operation = {"uniform": "placements", "canary": "join-stage2", "stage2": "join-stage2"}.get(stage, stage)
+        _direct(run_stage, operation, spec, output)
+        if stage == "canary":
+            write(output, "execution_order.json", codec.encoded(_order_proof(spec["arms"])))
+
+
+def run_worker(run_stage, stage, request_path, digest, attempt):
+    """Run a single authenticated request. The native job ID comes from Flux."""
+    from .dag_flux_backend import failure_record
+
+    path = Path(request_path)
+    directory = path.parent / attempt
+    native = Path(os.environ["OUT"])
+    try:
+        require(native.parts[-2:] == directory.parts[-2:], "foreign attempt directory")
+        request = _doc(dict(path=str(path), sha256=digest))
+        require(request["schema"] == "prismaquant.pact_job.v1" and stage_of(request["name"]) == stage, "wrong request")
+        directory.mkdir()
+        output = directory / ("result" if stage in PRIVATE else "stage")
+        _execute(run_stage, stage, request["spec"], output)
+        publish_staged_json(directory / "completion.json", dict(key=path.parent.name, request=digest,
+                            attempt=int(attempt), tree=_campaign_tree(output, sync=True)))
+        return 0
+    except (SystemExit, ImportError, OSError, RuntimeError, ValueError, KeyError, TypeError, MemoryError,
+            subprocess.CalledProcessError) as exc:
+        cause = exc.__context__ if isinstance(exc, SystemExit) else exc
+        code = exc.returncode if isinstance(exc, subprocess.CalledProcessError) else 2
+        if isinstance(exc, SystemExit) and exc.code == RESOURCE_EXIT:
+            code = RESOURCE_EXIT
+        if code in (137, 142, 143, 255) or code < 0:
+            return 128 - code if code < 0 else code
+        if code == RESOURCE_EXIT or resource_refusal(cause):
+            code, failure = RESOURCE_EXIT, FailureClass.RESOURCE_REFUSAL
+        elif isinstance(cause, (TimeoutError, ConnectionError)) or code == 75:
+            code, failure = 75, FailureClass.TRANSIENT_INFRA
+        else:
+            failure = FailureClass.CONTRACT_FAILURE
+        print(f"{stage} {failure}: {cause}", file=sys.stderr)
+        publish_staged_json(native / "failure.json", failure_record(native, os.environ["FLUX_JOB_ID"], stage, code, failure))
+        return code
+
+
+def campaign_status(out):
+    """Read the last observation without opening SQLite or querying the scheduler."""
+    saved = campaign_json(read_document(Path(out).resolve() / "status.json", 16 << 20)[0])
+    require(saved["schema"] == "prismaquant.pact_status.v1" and saved["target"] in TARGETS
+            and saved["exit_code"] in (0, 2, 3, 4, 5), "unknown status")
+    if saved["exit_code"] == 0:
+        require(saved["target"] in saved["nodes"] and saved["nodes"].keys() == saved["attempts"].keys()
+                and all(a["state"] == JobState.SUCCEEDED and a["pin"] for a in saved["attempts"].values()),
+                "incomplete status")
+    return saved
+
+
+def campaign_snapshot(plan, result, records):
+    attempts = {}
+    for name, record in result.records.items():
+        root = records / record.node_key / str(record.attempt)
+        attempts[name] = dict(**asdict(result.jobs[name]), key=record.node_key, attempt=record.attempt,
+                              id=record.submission_id, pin=result.pins.get(name),
+                              logs=[str(root / stream) for stream in ("stdout", "stderr")])
+    missing = [n for n in plan["nodes"] if n not in result.accepted]
+    first = next((n for n, v in result.jobs.items() if v.failure or v.state == JobState.DEPENDENCY_FAILED),
+                 next(iter(missing), None))
+    code, reason = 4, "UNRESOLVED"
+    if result.coverage:
+        code, reason, first = 5, "INSUFFICIENT_COVERAGE", "price"
+    elif result.halted:
+        code, reason = (3, "RESOURCE_REFUSAL") if result.replan_needed else (2, "CONTRACT_FAILURE")
+        if code == 2 and result.jobs[first].failure == FailureClass.UNCLASSIFIED:
+            reason = "UNCLASSIFIED"
+    elif not missing:
+        code, reason = 0, "VERIFIED"
+    elif any(j.failure == FailureClass.TRANSIENT_INFRA for j in result.jobs.values()):
+        reason = "RETRIES_EXHAUSTED"
+    elif any("byte ceiling" in w for w in result.waiting.values()) and not any(j.active for j in result.jobs.values()):
+        code, reason = 3, "RESOURCE_REFUSAL"
+    return plan | dict(observed_at=time.time(), attempts=attempts, missing=missing, first_unmet=first,
+                       waiting=result.waiting, coverage=result.coverage, reason=reason, exit_code=code)
+
+
+def _preview_campaign(graph, plan, saved, gate):
+    bound, accepted, missing = {}, {}, []
+    for name, node in graph.nodes.items():
+        if all(p in accepted for p in node.after):
+            job = bound[name] = graph.bind(name, bound, accepted)
+            attempt = saved.get(name, {})
+            if attempt.get("key") == job.spec.node_key and attempt.get("pin"):
+                receipt = _doc(attempt["pin"])
+                record = SubmissionRecord(attempt["key"], attempt["id"], tuple(receipt["previous"]))
+                outputs = job.verify(node, record, graph.accept, install=False)
+                require(receipt["state"] == JobState.SUCCEEDED and receipt["node_key"] == record.node_key
+                        and receipt["submission_id"] == record.submission_id and receipt["attempt"] == record.attempt
+                        and receipt["inputs"] == job.inputs and receipt["request"] == job.digest
+                        and receipt["outputs"] == outputs, f"invalid saved result for {name}")
+                accepted[name] = job.accepted(outputs)
+                if failures := gate(name, accepted):
+                    return plan | dict(exit_code=5, reason="INSUFFICIENT_COVERAGE", first_unmet=name, coverage=failures)
+                continue
+        missing.append(name)
+        claims, capacity = storage_claims(node.resource_req)
+        for fs, size in claims.items():
+            if size > capacity[fs]:
+                return plan | dict(exit_code=3, reason="RESOURCE_REFUSAL", first_unmet=name, device=fs,
+                                   requested=size, available=capacity[fs])
+    return plan | dict(exit_code=0, reason="PREVIEW", missing=missing, first_unmet=next(iter(missing), None),
+                       deferred={n: [p for p in graph.parents[n] if p not in accepted] for n in missing if n not in bound})
+
+
+def run_campaign(spec, out, *, until="verify", dry_run=False, backend=None, ledger=LEDGER, records=RECORDS):
+    spec, out = Path(spec).resolve(), Path(out).resolve()
+    raw, docs = _recipe(spec, until)
+    profile = docs["execution"]
+    limits = dict(max_concurrent=check.integer(profile.get("max_concurrent", 8), where="max_concurrent", minimum=1),
+                  max_retries=check.integer(profile.get("max_retries", 2), where="max_retries", minimum=0))
+    saved = campaign_status(out) if dry_run and (out / "status.json").exists() else {}
+    from .dag_flux_backend import FluxBackend, flux
+    checkout = Path(__file__).resolve().parents[1]
+    native = not dry_run and backend is None
+    if native:
+        backend = FluxBackend(checkout, records)
+        source = backend._source["commit"]
+    else:
+        source = flux._source_git(checkout, "rev-parse", "--verify", "HEAD^{commit}")
+    require(profile.get("commit", source) == source, "different source checkout")
+    graph = _graph(docs, out, until, source)
+    nodes = {n: dict(after=node.after, resources=asdict(node.resource_req)) for n, node in graph.nodes.items()}
+    plan = dict(schema="prismaquant.pact_status.v1", recipe=bytes_sha256hex(raw), target=until, source=source,
+                targets=list(TARGETS[:TARGETS.index(until) + 1]), nodes=nodes, limits=limits)
+
+    def gate(name, accepted):
+        return coverage(_solve_spec(docs["cases"], accepted)) if name == "price" else {}
+
+    if "measurement" in docs and docs["plan"]["tensor_parallel"] > 1:
+        name = f"measure[{docs['measurement']['canary']}]"
+        if name in nodes:
+            return plan | dict(exit_code=3, reason="RESOURCE_REFUSAL", first_unmet=name,
+                               requested_ranks=docs["plan"]["tensor_parallel"], available_ranks=1)
+    if dry_run:
+        return _preview_campaign(graph, plan, saved.get("attempts", {}), gate)
+    require_share(out)
+    require_share(records)
+    if hasattr(backend, "check_worker"):
+        verified = {}
+        if native:
+            from .campaign_container_spec import TESSERA_PINS_ROOT
+            from .tessera_producer_tree import MANIFEST
+            from .tessera_serving_pin_core import load_tessera_serving_runtime_pin
+            manifest = TESSERA_PINS_ROOT / load_tessera_serving_runtime_pin().producer_commit / MANIFEST
+            verified = _worker_checks(checkout, source, _file(manifest)["sha256"])
+        _preflight(graph, docs, backend, verified)
+    publish_atomic(out / "revisions", raw, name=plan["recipe"])
+
+    with closing(ControllerLedger(ledger)) as db:
+        controller = Reconciler(graph, backend, db, records / "pins", gate=gate, **limits)
+        previous = set()
+        while True:
+            result = controller.reconcile()
+            snapshot = campaign_snapshot(plan, result, records)
+            atomic_write_bytes(out / "status.json", codec.encoded(snapshot))
+            if snapshot["exit_code"] != 4:
+                return snapshot
+            unknown = {n for n, j in result.jobs.items() if j.state == JobState.UNKNOWN}
+            if not any(j.state in (JobState.PENDING, JobState.RUNNING) for j in result.jobs.values()):
+                if not result.waiting_for_lease and unknown <= previous:
+                    return snapshot
+            previous = unknown
+            time.sleep(1)
+
+
+def resolve_campaign(out, node, *, backend=None, ledger=LEDGER, records=RECORDS):
+    from .dag_flux_backend import FluxBackend
+    out = Path(out).resolve()
+    if backend is None:
+        backend = FluxBackend(Path(__file__).resolve().parents[1], records)
+    with closing(ControllerLedger(ledger)) as db:
+        saved = campaign_status(out)
+        attempt = saved["attempts"][node]
+        job = Reconciler(None, backend, db, records / "pins").abandon(node, attempt, out / "objects")
+        attempt.update(asdict(job))
+        saved.update(reason="ABANDONED", first_unmet=node, exit_code=2, observed_at=time.time())
+        atomic_write_bytes(out / "status.json", codec.encoded(saved))
+    return dict(exit_code=0, reason="ABANDONED", node=node, key=attempt["key"], attempt=attempt["attempt"])
+
+
+def main(argv):
+    if argv[:2] == ["run", "--check-worker"] and argv[2:] in ([], ["host"], ["container"]):
+        import tessera  # noqa: F401
+        from . import pact_campaign_jobs  # noqa: F401
+        if argv[2:] != ["container"]:
+            import torch  # noqa: F401
+            import safetensors.torch  # noqa: F401
+            import scipy.optimize  # noqa: F401
+        if argv[2:]:
+            print(socket.gethostname().split(".")[0], sys.executable)
+        else:
+            print(sys.executable)
+        return 0
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    start = commands.add_parser("run", help="Start or resume a pinned campaign")
+    start.add_argument("spec", type=Path)
+    start.add_argument("out", type=Path)
+    start.add_argument("--until", choices=TARGETS, default="verify")
+    start.add_argument("--dry-run", action="store_true")
+    commands.add_parser("status", help="Read the last saved observation").add_argument("out", type=Path)
+    resolve = commands.add_parser("resolve", help="Confirm that an unknown job and all its processes have stopped")
+    resolve.add_argument("out", type=Path)
+    resolve.add_argument("node")
+    resolve.add_argument("--abandon", action="store_true", required=True, help="Release the lease and byte claim")
+    args = vars(parser.parse_args(argv))
+    args.pop("abandon", None)
+    try:
+        result = {"run": run_campaign, "resolve": resolve_campaign, "status": campaign_status}[args.pop("action")](**args)
+    except (KeyError, TypeError, ValueError, OSError, AttributeError, IndexError) as exc:
+        result = dict(exit_code=2, reason="CONTRACT_FAILURE", detail=str(exc))
+    except (RuntimeError, sqlite3.Error, subprocess.SubprocessError) as exc:
+        result = dict(exit_code=4, reason="UNRESOLVED", detail=str(exc))
+    print(codec.text(result))
+    return result["exit_code"]

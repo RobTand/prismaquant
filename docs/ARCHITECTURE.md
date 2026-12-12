@@ -26133,6 +26133,45 @@ The last three releases used one assignment. The remote test log includes the ex
 Run `bazel test --config=remote --nocache_test_results --test_arg=-s //tests:test_pact_release_sharing`.
 [Blackwell CPU replay](https://app.buildbuddy.io/invocation/6bf477b0-0e96-42a7-b190-09f2c7d87ae9)
 
+**PACT campaign controller (#6304).** Use a clean, detached checkout.
+Run `python3 -B -m prismaquant.pact_campaign run SPEC OUT` to start or resume.
+Use `--until TARGET` to select a dependency closure. The default target is `verify`.
+Use `--dry-run` to preview the rows and claims at the checkout commit without publication.
+Use `status OUT` to read the last observation without Flux or SQLite.
+
+`pact_campaign_reconcile.py` binds the recipe to the graph in `dag_graph.py`.
+Set `execution.python` to one absolute executable path or a map of absolute paths.
+For example, use `{"x86_64":"/x/bin/python","aarch64":"/arm/bin/python","sparky":"/spark/bin/python"}`.
+The launcher selects the short host name first, then the architecture, then `default`.
+An omitted setting uses the controller interpreter path. A map must cover each eligible host.
+The isolated launcher (`-I -B`) verifies the pinned Tessera tree before it sets `PYTHONPATH` to the checkout and that tree.
+Before the first intent, the controller plans the rows and checks each eligible host once in the scrubbed Flux environment.
+Each check uses one CPU core and no GPU or lease. It imports the worker and Tessera.
+Hosts that can compute or join also check Torch, safetensors and SciPy. Containers use the image Python.
+The controller refuses a worker plan that differs from the plan used for these checks.
+`pact_campaign_jobs.py` plans one Flux job per wire shard, Stage 1 bundle or Stage 4 arm.
+Each row has its own placement, walltime, retry history and output tree.
+Set CPU placement and claims in `execution.stages` under `join-wire`, `join-stage1`, `join-stage2` or `join-stage4`.
+The joins of GPU rows inherit common resources and the stage placement. They request no GPU or exclusive lease.
+Stage 4 measures the teacher before the control and candidate arms.
+The joins require all rows. Stage 1 refuses a mix of observed and absent numeric classes.
+
+`dag_identity.py` and `dag_protocol.py` define node keys and job states.
+`dag_reconciler.py` locks one local SQLite ledger for all campaigns in the records directory.
+The owner pin `records/pins/controller.json` binds the controller host and ledger path.
+The controller recovers byte claims and leases from shared intents before admission.
+`dag_flux_backend.py` checks native Flux results and owns the exclusive drains.
+`artifact_store.py` seals accepted trees read-only. Each controller verifies each accepted pin once per process.
+
+Only a confirmed infrastructure failure permits an automatic retry.
+A verified terminal failure without a matching classification releases the claim and lease as `UNCLASSIFIED`.
+An `UNKNOWN` attempt keeps both. Confirm that the job and all its processes have stopped.
+Then use `resolve OUT NODE --abandon` to record a terminal failure and release the resources.
+To retry, change `execution.revisions[NODE]` and update the execution document pin.
+Use an exact node name in the selected graph. For example, `stage1` names the join only.
+This changes the key for that node and its descendants. Resource and Python path changes keep the key.
+The intent and Flux submission retain the exact original command.
+
 **PACT v2 campaigns (#5774).** Run
 `python -m prismaquant.pact_campaign replay configs/pact/lfm-wave2c-replay.json OUT`
 to rebuild Wave 2C from its B2 tables, Stage 2 receipts and Stage 4 served records.

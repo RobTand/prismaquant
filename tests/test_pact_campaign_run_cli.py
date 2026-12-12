@@ -1,0 +1,535 @@
+"""One CPU worker. These campaign fixtures use less than 32 MiB of data."""
+
+from hashlib import sha256
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from prismaquant import pact_campaign, dag_flux_backend
+
+
+@pytest.fixture(autouse=True)
+def checkout(monkeypatch):
+    monkeypatch.setattr(dag_flux_backend.flux, "_source_git", lambda *_: "1" * 40)
+
+
+def recipe(root, **execution):
+    def pinned(name, doc):
+        data = json.dumps(doc).encode()
+        (root / name).write_bytes(data)
+        return dict(path=name, sha256=sha256(data).hexdigest())
+
+    (root / "model").mkdir()
+    (root / "model/config.json").write_bytes(b"{}")
+    sections = dict(plan=dict(model="model", tensor_parallel=1),
+                    draw=dict(fit_ids=pinned("ids", [1, 2]), wire=dict(experts_per_shard=1), stage1=dict(experts_per_shard=1)),
+                    measurement=dict(canary="uniform", arms=dict(
+                        uniform=dict(layout="uniform", pattern=[0], run_length=1))),
+                    cases=dict(cases=dict(mixed=dict(objective="workload_ms"))),
+                    selection=dict(stage4=dict(arms={k: dict(kind=k) for k in ("teacher", "uniform", "pact")})), package=dict(flagship="mixed"),
+                    execution=dict(resources=dict(output_bytes=1, filesystem=str(root)), **execution))
+    spec = root / "recipe.json"
+    spec.write_text(json.dumps(dict(schema="prismaquant.pact_campaign.v1", **{
+        name: pinned(name, doc) for name, doc in sections.items()})))
+    return str(spec), str(root / "out")
+
+
+def test_dry_run_closes_dependencies_without_side_effects(tmp_path, monkeypatch, capsys):
+    from prismaquant import pact_campaign_plan
+    args = recipe(tmp_path)
+    topology = dict(blocks=[dict(module=x, members=[x]) for x in ("a", "b")])
+    plan_inputs = dict(fixed_members={}, stacks={}, topology_sha256="a" * 64)
+    monkeypatch.setattr(pact_campaign_plan, "campaign_plan_documents", lambda *_: (plan_inputs, topology))
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    monkeypatch.setattr(dag_flux_backend, "FluxBackend", lambda *a: pytest.fail("opened backend"))
+    assert pact_campaign.main(["run", *args, "--dry-run"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["target"] == "verify" and plan["deferred"]
+    nodes = plan["nodes"]
+    assert set(nodes["wire"]["after"]) == {"plan", "wire[wire-a-0-1]", "wire[wire-b-0-1]"}
+    assert set(nodes["stage1"]["after"]) == {"plan", "stage1[b2-a-0-1]", "stage1[b2-b-0-1]"}
+    assert set(nodes["stage4"]["after"]) == {"plan", "stage4[teacher]", "stage4[uniform]", "stage4[pact]"}
+    assert all("stage4[teacher]" in nodes[name]["after"] for name in ("stage4[uniform]", "stage4[pact]"))
+    assert nodes["stage4[teacher]"]["resources"]["gpus"] == 1 and nodes["stage4"]["resources"]["gpus"] == 0
+    assert pact_campaign.main(["run", *args, "--until", "report", "--dry-run"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["targets"] == ["plan", "capture", "wire", "stage1", "canary", "stage2", "price", "solve", "report"]
+    assert plan["missing"][0] == "plan"
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
+    (tmp_path / "ids").write_bytes(b"wrong")
+    assert pact_campaign.main(["run", *args, "--dry-run"]) == 2
+    assert "SHA-256" in capsys.readouterr().out
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("name", ["wire", "stage1", "stage2", "stage4"])
+def test_cpu_join_has_its_own_placement_and_claims(name):
+    from prismaquant.pact_campaign_reconcile import _stage_resources
+
+    profile = dict(resources=dict(output_bytes=4096, memory_gib=2), stages={
+        name: dict(placement="host:sparky", memory_gib=80, output_bytes=10**9, exclusive="gb10", gpus=1)})
+    if name != "stage2":
+        row = _stage_resources(profile, f"{name}[row]")
+        assert (row.gpus, row.memory_gib, row.output_bytes) == (1, 80, 10**9)
+        join = _stage_resources(profile, name)
+        assert (join.placement, join.memory_gib, join.output_bytes) == ("host:sparky", 2, 4096)
+    profile["stages"][f"join-{name}"] = dict(placement="host:dl380g10", output_bytes=8192, memory_gib=3)
+    join = _stage_resources(profile, name)
+    assert (join.placement, join.memory_gib, join.output_bytes) == ("host:dl380g10", 3, 8192)
+    assert join.gpus == 0 and join.exclusive is None
+
+
+def configure(spec, **settings):
+    path = Path(spec)
+    config = path.parent / "execution"
+    config.write_text(json.dumps(json.loads(config.read_bytes()) | settings))
+    doc = json.loads(path.read_bytes())
+    doc["execution"]["sha256"] = sha256(config.read_bytes()).hexdigest()
+    path.write_text(json.dumps(doc))
+
+
+@pytest.mark.parametrize("python", ["python3", "non-executable", "/bin/true", {}, {"default": "python3"},
+                                   {"sparky": "/bin/../python"}, {"sparkly": "/venv/python"}, {"default": None}])
+def test_bad_worker_python_fails_before_first_intent(tmp_path, python):
+    from prismaquant import pact_campaign_reconcile as controller
+
+    spec, out = recipe(tmp_path)
+    if python == "non-executable":
+        python = spec
+    configure(spec, python=python)
+    records = tmp_path / "records"
+
+    def probe(host, argv):
+        return controller.subprocess.run(argv, text=True, capture_output=True, timeout=60,
+                                         env=dag_flux_backend.flux._environment(records, {})).stdout.strip()
+
+    with pytest.raises(ValueError, match="execution.python|worker import failed"):
+        controller.run_campaign(spec, out, until="plan", ledger=tmp_path / "ledger", records=records,
+                                backend=SimpleNamespace(check_worker=probe))
+    assert not records.exists() and not Path(out).exists()
+
+
+@pytest.mark.parametrize("broken", ["sparky", "sparklina"])
+@pytest.mark.parametrize("portable", [True, False])
+def test_every_worker_is_checked_before_plan(tmp_path, monkeypatch, broken, portable):
+    from prismaquant import pact_campaign_plan, pact_campaign_reconcile as controller
+
+    stages = {} if portable else dict(plan=dict(placement="x86_64"), capture=dict(exclusive="gb10"),
+                                     wire=dict(placement="host:dl380g10"))
+    paths = dict(x86_64="/x/python", aarch64="/arm/python", sparky="/spark/python")
+    spec, out = recipe(tmp_path, stages=stages, python=paths)
+    monkeypatch.setattr(pact_campaign_plan, "campaign_plan_documents", lambda *_: (
+        dict(fixed_members={}, stacks={}, topology_sha256="a" * 64), dict(blocks=[dict(module="a", members=["a"])])))
+    records, seen = tmp_path / "records", {}
+
+    def probe(host, argv):
+        assert host not in seen
+        assert argv[5] == "--python-map" and json.loads(argv[6]) == paths
+        seen[host] = argv[-2:]
+        assert not (records / "pins/intents").exists()
+        if host == broken:
+            raise FileNotFoundError("missing python")
+        return f"{host} " + {"dl380g10": "/x/python", "sparky": "/spark/python"}[host]
+
+    with pytest.raises(ValueError, match=broken):
+        controller.run_campaign(spec, out, until="wire", backend=SimpleNamespace(check_worker=probe),
+                                records=records, ledger=tmp_path / "ledger")
+    assert seen["dl380g10"] == ("--check-worker", "host")
+    assert seen[broken] == ("--check-worker", "host" if portable else "container")
+    assert not Path(out).exists() and not records.exists()
+
+
+def test_reject_unknown_revision_before_publication(tmp_path):
+    from prismaquant import pact_campaign_reconcile as controller
+
+    spec, out = recipe(tmp_path, revisions=dict(stag1=2))
+    with pytest.raises(ValueError, match="execution.revisions.*stag1"):
+        controller.run_campaign(spec, out, until="plan", backend=SimpleNamespace(),
+                                records=tmp_path / "records", ledger=tmp_path / "ledger")
+    assert not Path(out).exists()
+
+
+def test_python_changes_only_the_launch_command(tmp_path):
+    from prismaquant import pact_campaign_reconcile as controller
+
+    spec, out = recipe(tmp_path)
+    _, docs = controller._recipe(Path(spec), "capture")
+
+    def bind(python):
+        docs["execution"]["python"] = python
+        graph = controller._graph(docs, Path(out), "capture", "commit")
+        plan = graph.bind("plan", {}, {})
+        refs = plan.accepted(dict(plan_inputs=dict(sha256="1" * 64), topology=dict(sha256="2" * 64)))
+        child = graph.bind("capture", dict(plan=plan), dict(plan=refs))
+        return [(job.spec.node_key, job.attempt(1).argv) for job in (plan, child)]
+
+    alias = tmp_path / "python"
+    alias.symlink_to(sys.executable)
+    first = bind(sys.executable)
+    for python in (str(alias), dict(x86_64="/x/python", aarch64="/arm/python")):
+        changed = bind(python)
+        for (key, argv), (other, launch) in zip(first, changed, strict=True):
+            assert key == other and len(bytes.fromhex(key)) == 32
+            assert argv != launch and argv[-5:] == launch[-5:]
+
+
+def test_worker_checks_host_dependencies_only_for_host_stages(monkeypatch):
+    from prismaquant import pact_campaign_reconcile as controller
+
+    monkeypatch.setitem(sys.modules, "scipy.optimize", None)
+    assert controller.main(["run", "--check-worker", "container"]) == 0
+    with pytest.raises(ImportError, match="scipy.optimize"):
+        controller.main(["run", "--check-worker", "host"])
+
+
+def test_saved_status_and_replay_need_no_live_job_or_local_ledger(tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from prismaquant import pact_campaign_reconcile as controller
+    from prismaquant.dag_protocol import JobState, JobStatus
+    from prismaquant.dag_protocol import SubmissionRecord
+
+    spec, out = recipe(tmp_path)
+    db = tmp_path / "ledger"
+    backend = SimpleNamespace(jobs={}, records={}, reconcile=lambda key: backend.records.get(key),
+                              poll=lambda ids: backend.jobs, reclaim_expired_leases=lambda **kw: None)
+    records = tmp_path / "domain"
+
+    def make_plan(spec, base, output):
+        (output / "topology.json").write_bytes(b'{"blocks":["A"]}')
+        (output / "plan_inputs.json").write_text(json.dumps(dict(
+            model=spec["model"], tensor_parallel=1, config_sha256=sha256(b"{}").hexdigest(),
+            topology_sha256=sha256(b'{"blocks":["A"]}').hexdigest())))
+
+    def submit(job, *, after):
+        assert not after and not backend.jobs
+        record = SubmissionRecord(job.node_key, "plan-id")
+        backend.records[job.node_key] = record
+        monkeypatch.setenv("OUT", str(records / job.node_key / str(job.attempt)))
+        assert pact_campaign.main(list(job.argv[4:])) == 0
+        backend.jobs[record.submission_id] = JobStatus(JobState.SUCCEEDED)
+        return record
+
+    monkeypatch.setitem(vars(pact_campaign), "build_campaign_plan", make_plan)
+    backend.submit = submit
+    monkeypatch.setattr(controller, "time", SimpleNamespace(time=lambda: 33, sleep=lambda _: None))
+    kwargs = dict(backend=backend, ledger=db, records=records, until="plan")
+    first = controller.run_campaign(spec, out, **kwargs)
+    assert first["exit_code"] == 0 and first["first_unmet"] is None
+    attempt = first["attempts"]["plan"]
+    assert attempt["logs"] == [str(records / attempt["key"] / "1" / stream) for stream in ("stdout", "stderr")]
+    db.unlink()
+    backend.records.clear()
+    monkeypatch.setattr(backend, "poll", lambda ids: pytest.fail("queried prior attempt"))
+    assert pact_campaign.main(["status", out]) == 0
+    assert json.loads(capsys.readouterr().out)["observed_at"] == 33 and not db.exists()
+    assert controller.run_campaign(spec, out, dry_run=True, until="plan")["missing"] == []
+    assert not db.exists()
+    assert controller.run_campaign(spec, out, **kwargs)["exit_code"] == 0
+    assert len(backend.jobs) == 1
+    intent = records / "pins/intents" / f"{attempt['key']}.1.json"
+    original = intent.read_bytes()
+    assert json.loads(original)["spec"]["argv"][0] == sys.executable
+    configure(spec, python={"default": "/another/python"})
+    assert controller.run_campaign(spec, out, **kwargs)["exit_code"] == 0
+    assert intent.read_bytes() == original and len(backend.jobs) == 1
+    changed = json.loads(original)
+    changed["spec"]["argv"][0] = "/another/python"
+    intent.write_text(json.dumps(changed))
+    with pytest.raises(ValueError, match="conflicting terminal pin"):
+        controller.run_campaign(spec, out, **kwargs)
+    intent.write_bytes(original)
+    root = Path(out) / "objects" / attempt["key"] / "1/result"
+    with monkeypatch.context() as patch:
+        patch.setattr(dag_flux_backend.flux, "_source_git", lambda *_: "2" * 40)
+        assert controller.run_campaign(spec, out, dry_run=True, until="plan")["missing"] == ["plan"]
+    assert all(not p.stat().st_mode & 0o222 for p in [root, *root.iterdir()])
+    root.chmod(0o700)
+    (root / "topology.json").unlink()
+    assert pact_campaign.main(["run", spec, out, "--dry-run", "--until", "plan"]) == 2
+    assert "output tree changed" in capsys.readouterr().out
+    changed = controller.run_campaign(spec, out, **kwargs)
+    assert changed["exit_code"] == 2 and changed["first_unmet"] == "plan"
+    assert len(backend.jobs) == 1
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_actual_per_case_binding_refuses_prefill_without_changing_decode(tmp_path, held):
+    from dataclasses import asdict
+    from prismaquant import pact_campaign_reconcile as controller
+    from prismaquant.dag_reconciler import CampaignStatus
+    from tests.pact_v2_fixtures import BLEND, P, build_menu_case, pin, price
+
+    menu = build_menu_case(tmp_path)
+    if held:
+        next(row for row in menu.wire["checkpoint_rows"] if row["phase"] == P)["price"] = price(0, hold=True)
+    else:
+        edges = menu.wire["boundary_rows"]
+        edges.remove(next(row for row in edges if row["phase"] == P))
+    data = menu.inputs()
+    decode = dict(workload=asdict(data["workload"]), objective="decode_ms", caps=asdict(data["caps"]))
+    mix = dict(decode, objective="workload_ms", workload=asdict(BLEND))
+    spec = dict(scope=asdict(pin(tmp_path, "scope", data["expected_scope"])),
+                receipt=asdict(data["receipt"]), schedule=asdict(data["schedule"]), cases=dict(decode=decode, mix=mix))
+    missing = controller.coverage(spec)
+    assert missing.keys() == {"mix"} and missing["mix"]["objective"] == "workload_ms"
+    why, = missing["mix"]["errors"]
+    assert (f"{P} active_set" in why and "hold" in why) if held else (f"{P} edge" in why and "missing" in why)
+    result = controller.campaign_snapshot(dict(nodes=["solve"]), CampaignStatus(coverage=missing), tmp_path)
+    assert result["exit_code"] == 5 and result["reason"] == "INSUFFICIENT_COVERAGE"
+    assert controller.coverage(dict(spec, cases=dict(decode=decode))) == {}
+
+
+def test_canary_cannot_substitute_for_full_receipt_even_with_the_same_roster(tmp_path):
+    from prismaquant.pact_campaign_reconcile import accept
+
+    arms = {"base": {"purpose": "canary"}}
+    (tmp_path / "protocol.json").write_text(json.dumps(dict(arms=arms)))
+    with pytest.raises(ValueError, match="purpose"):
+        accept("stage2", dict(arms=arms), tmp_path)
+
+
+def test_replay_retains_exact_decimal_and_never_enters_controller(tmp_path, monkeypatch):
+    spec = tmp_path / "replay.json"
+    decimal = "0.10000000000000000000001"
+    spec.write_text('{"solve":{"cases":{"test":{"balanced_selection":{"p":' + decimal + '}}}}}')
+    monkeypatch.setattr(pact_campaign, "require_spark_host", lambda: None)
+    monkeypatch.setattr(pact_campaign, "replay_campaign", lambda spec, base, output:
+                        (output / "exact").write_text(spec["solve"]["cases"]["test"]["balanced_selection"]["p"]))
+    out = tmp_path / "historical"
+    pact_campaign.main(["replay", str(spec), str(out)])
+    assert (out / "exact").read_text() == decimal
+
+
+def test_tree_recovery_and_contested_install_never_replace_winner(tmp_path):
+    from prismaquant.artifact_store import ArtifactStore, artifact_tree_sha256
+    from prismaquant.io_buffers import rename_new_at
+    store = ArtifactStore(tmp_path)
+    stage = tmp_path / "stage"
+    (stage / "inner").mkdir(parents=True)
+    (stage / "inner/pin").write_bytes(b"first")
+    expected = artifact_tree_sha256(stage)
+    winner = store.install(stage, "result", expected, rename_new_at=rename_new_at)
+    assert store.install(stage, "result", expected, rename_new_at=rename_new_at) == winner
+    (stage / "inner").mkdir(parents=True)
+    (stage / "inner/pin").write_bytes(b"other")
+    with pytest.raises(ValueError, match="conflicting"):
+        store.install(stage, "result", artifact_tree_sha256(stage), rename_new_at=rename_new_at)
+    assert (winner / "inner/pin").read_bytes() == b"first"
+    assert (stage / "inner/pin").read_bytes() == b"other"
+    (winner / "inner").chmod(0o700)
+    (winner / "inner/pin").unlink()
+    winner.chmod(0o700)
+    with pytest.raises(ValueError, match="conflicting"):
+        store.install(tmp_path / "gone", "result", expected, rename_new_at=rename_new_at)
+    (stage / "loop").symlink_to(stage)
+    with pytest.raises(ValueError, match="regular"):
+        artifact_tree_sha256(stage)
+
+
+@pytest.mark.parametrize("degree", [1, 2])
+def test_canary_proof_uses_only_joined_evidence(tmp_path, degree):
+    from pathlib import Path
+    from prismaquant import pact_campaign_reconcile as controller
+
+    output = tmp_path / "result"
+    row = dict(manifest={"sha256": "e" * 64}, census=[], trials=[])
+    expected = {}
+    for rank in range(degree):
+        for kind in ("census", "trials"):
+            raw = f"{kind}-{rank}".encode()
+            row[kind].append(dict(path=f"/unmounted/measure/{kind}-{rank}.json", sha256=sha256(raw).hexdigest()))
+            name = f"base/rank-{rank}.data" if degree == 2 else "base.data"
+            expected[output / kind / name] = raw
+
+    def join(argv):
+        assert argv[0] == "join-stage2" and Path(argv[2]) == output
+        for dest, raw in expected.items():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(raw)
+
+    controller._execute(join, "canary", dict(arms={"base": row}), output)
+    proof = json.loads((output / "execution_order.json").read_bytes())
+    assert proof["manifest_sha256"] == "e" * 64 and len(proof["ranks"]) == degree
+    for rank, refs in enumerate(proof["ranks"]):
+        for kind in ("census", "trials"):
+            ref = refs[kind]
+            assert not Path(ref["path"]).is_absolute()
+            path = (output / ref["path"]).resolve(strict=True)
+            assert path.is_relative_to(output) and path.read_bytes() == f"{kind}-{rank}".encode()
+            assert sha256(path.read_bytes()).hexdigest() == ref["sha256"]
+
+
+def test_relative_package_pin_resolves_once(tmp_path):
+    from pathlib import Path
+    from prismaquant import pact_campaign_reconcile as controller
+
+    spec = Path(recipe(tmp_path)[0])
+    document = json.loads(spec.read_bytes())
+    package = tmp_path / "specs/package.json"
+    package.parent.mkdir()
+    (tmp_path / "package").rename(package)
+    document["package"]["path"] = "specs/package.json"
+    spec.write_text(json.dumps(document))
+    _, docs = controller._recipe(spec, "verify")
+    assert docs["package_pin"] == dict(path=str(package), sha256=sha256(package.read_bytes()).hexdigest())
+
+
+@pytest.mark.parametrize("failure", ["lost-ack", "broker-restart", "missing-record"])
+def test_operator_resolves_only_unknown_attempt_and_can_revise(tmp_path, monkeypatch, capsys, failure):
+    from types import SimpleNamespace
+    from prismaquant import pact_campaign_reconcile as controller
+    from prismaquant.dag_protocol import JobState, JobStatus, SubmissionRecord
+    from prismaquant.dag_reconciler import ControllerLedger
+    from contextlib import closing
+
+    spec, out = recipe(tmp_path)
+    records, ledger = tmp_path / "records", tmp_path / "db"
+    state = JobState.UNKNOWN
+    submitted, released = {}, set()
+
+    def submit(job, *, after):
+        assert not after and job.node_key not in submitted
+        record = SubmissionRecord(job.node_key, None if failure == "lost-ack" else "saved-id")
+        submitted[job.node_key] = record
+        return record
+
+    backend = SimpleNamespace(submit=submit, reconcile=submitted.get,
+        poll=lambda ids: {sid: JobStatus(state) for sid in ids},
+        reclaim_expired_leases=lambda **kw: released.update(kw["terminal"]),
+        acquire_exclusive_lease=lambda host, owner, ttl: SimpleNamespace(resource_id="sparky", owner=owner, expires_at=123))
+    monkeypatch.setattr(controller, "time", SimpleNamespace(time=lambda: 33, sleep=lambda _: None))
+    opts = dict(backend=backend, records=records, ledger=ledger)
+    configure(spec, resources=dict(output_bytes=1, filesystem=str(tmp_path), exclusive="gb10"))
+    saved = controller.run_campaign(spec, out, until="plan", **opts)
+    key, = submitted
+    assert saved["exit_code"] == 4 and saved["attempts"]["plan"]["state"] == "UNKNOWN"
+    with closing(ControllerLedger(ledger)) as db:
+        assert db.db.execute("SELECT bytes FROM claims").fetchall() == [(1,)]
+    if failure != "lost-ack":
+        state = JobState.RUNNING
+        with pytest.raises(ValueError, match="UNKNOWN"):
+            controller.resolve_campaign(out, "plan", **opts)
+        state = JobState.UNKNOWN
+    if failure == "missing-record":
+        backend.reconcile = lambda key: None
+        backend.poll = lambda ids: pytest.fail("polled an ID without a native record")
+    resolve = controller.resolve_campaign
+    monkeypatch.setattr(controller, "resolve_campaign", lambda **args: resolve(**args, **opts))
+    with pytest.raises(SystemExit):
+        pact_campaign.main(["resolve", out, "plan"])
+    assert not released
+    assert pact_campaign.main(["resolve", out, "plan", "--abandon"]) == 0
+    assert json.loads(capsys.readouterr().out)["reason"] == "ABANDONED"
+    assert released == {(key, 1)}
+    pin = json.loads((records / "pins" / f"{key}.1.json").read_bytes())
+    assert pin["submission_id"] == saved["attempts"]["plan"]["id"]
+    with closing(ControllerLedger(ledger)) as db:
+        assert db.db.execute("SELECT * FROM claims").fetchall() == []
+    assert controller.run_campaign(spec, out, until="plan", **opts)["reason"] == "UNCLASSIFIED"
+    assert len(submitted) == 1
+    backend.reconcile = submitted.get
+    backend.poll = lambda ids: {sid: JobStatus(state) for sid in ids}
+    configure(spec, revisions=dict(plan=2))
+    new = controller.run_campaign(spec, out, until="plan", **opts)["attempts"]["plan"]["key"]
+    assert new != key and len(submitted) == 2
+    assert json.loads((Path(out) / "objects" / new / "request.json").read_bytes())["revision"] == 2
+
+
+def test_worker_refuses_two_jobs_before_launch(tmp_path, monkeypatch):
+    from prismaquant import pact_campaign_jobs, pact_campaign_reconcile as controller
+
+    def jobs(spec, base, output, published, **kwargs):
+        output.mkdir(parents=True)
+        (output / "jobs.json").write_text('[{},{}]')
+
+    monkeypatch.setattr(pact_campaign_jobs, "jobs", jobs)
+    monkeypatch.setattr(controller.subprocess, "run", lambda *_a, **_k: pytest.fail("started a container"))
+    with pytest.raises(ValueError, match="exactly one"):
+        controller._measure(None, "stage4", {}, tmp_path)
+
+
+def test_guard_exit_reaches_worker_and_status(tmp_path, monkeypatch):
+    import subprocess
+    from prismaquant import pact_campaign_reconcile as controller
+    import errno
+
+    def refuse(*args):
+        raise OSError(errno.ENOMEM, "device budget")
+
+    spec, out = recipe(tmp_path)
+    monkeypatch.setitem(vars(pact_campaign), "build_campaign_plan", refuse)
+    with pytest.raises(SystemExit) as refused:
+        pact_campaign.main(["plan", spec, out])
+    assert refused.value.code == 3
+    key = "a" * 64
+    native = tmp_path / "records" / key / "1"
+    native.mkdir(parents=True)
+    monkeypatch.setenv("OUT", str(native))
+    monkeypatch.setenv("FLUX_JOB_ID", "101")
+    request = tmp_path / key / "request.json"
+    request.parent.mkdir()
+    request.write_text(json.dumps(dict(schema="prismaquant.pact_job.v1", name="wire[shard]", spec={})))
+
+    def launch(*args):
+        raise subprocess.CalledProcessError(refused.value.code, ["launcher"])
+
+    monkeypatch.setattr(controller, "_measure", launch)
+    assert controller.run_worker(None, "wire", request, sha256(request.read_bytes()).hexdigest(), "1") == 3
+    failure = json.loads((native / "failure.json").read_bytes())
+    assert (failure["failure"], failure["operation"], failure["payload_exit"]) == ("RESOURCE_REFUSAL", "wire", 3)
+
+
+@pytest.mark.parametrize("role", ["tree", "@result"])
+def test_private_result_fence_and_reserved_roles(tmp_path, role):
+    from types import SimpleNamespace
+    from prismaquant.pact_campaign_reconcile import CampaignStore, artifact_tree_sha256
+
+    directory = tmp_path / "1"
+    result = directory / "result"
+    result.mkdir(parents=True)
+    (result / "file").write_bytes(b"payload")
+    bound = SimpleNamespace(root=tmp_path, spec=SimpleNamespace(operation="capture", node_key="a" * 64),
+                            digest="b" * 64, request={"spec": {}})
+    (directory / "completion.json").write_text(json.dumps(dict(
+        request=bound.digest, key=bound.spec.node_key, attempt=1, tree=artifact_tree_sha256(result))))
+    try:
+        with pytest.raises(ValueError, match="reserved output role"):
+            CampaignStore.verify(bound, SimpleNamespace(attempt=1), lambda *_: {role: {}}, install=True)
+        assert all(not p.stat().st_mode & 0o222 for p in (result, result / "file"))
+    finally:
+        result.chmod(0o700)
+
+
+def test_stage4_binds_teacher_logits_and_joins_only_accepted_arms(tmp_path):
+    from prismaquant import pact_campaign_reconcile as controller
+
+    arms = dict(base=dict(kind="teacher"), control=dict(kind="uniform"), candidate=dict(kind="pact"))
+    docs = dict(draw={}, selection=dict(stage4=dict(arms=arms), select={}))
+    parents = dict(plan=dict(plan_inputs={}, topology={}), price=dict(prices={}), stage2=dict(scope={}, receipt={}))
+    accepted = {}
+    for name, arm in arms.items():
+        node = f"stage4[{name}]"
+        request = controller._prepare(docs, node, parents | ({"stage4[base]": accepted["stage4[base]"]} if accepted else {}))
+        assert list(request["arms"]) == [name]
+        output = tmp_path / node
+        path = output / "work" / f"stage4-{name}"
+        if name == "base":
+            logits = controller.write(path, "teacher_logits.json", b'{"windows":[1,2]}')
+        else:
+            logits = request["arms"][name]["teacher_logits"]
+            assert controller._doc(logits) == {"windows": [1, 2]}
+        controller.write(path, "arm.json", json.dumps(dict(
+            arm_name=name, **arm, verdict="pass", teacher_logits=logits)).encode())
+        accepted[node] = controller.accept("stage4", request, output)
+    request = controller._prepare(docs, "stage4", accepted)
+    out = tmp_path / "joined"
+    controller._execute(None, "stage4", request, out)
+    parents["stage4"] = controller.accept("stage4", request, out)
+    selection = controller._prepare(docs, "select", parents | dict(solve=dict(summary={})))
+    assert controller._doc(selection["teacher"])["arm_name"] == "base"
+    assert [controller._doc(ref)["arm_name"] for ref in selection["arms"]] == ["control", "candidate"]

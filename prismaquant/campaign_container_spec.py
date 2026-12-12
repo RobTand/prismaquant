@@ -56,6 +56,13 @@ _PLATFORM_TOKEN_RE = re.compile(r"[a-z0-9_]+")
 REQUIRED_BANK_PACKAGES = frozenset(("python", "torch", "cuda"))
 
 
+def worker_python(paths, host, arch):
+    path = paths if isinstance(paths, str) else paths.get(host, paths.get(arch, paths.get("default")))
+    if not isinstance(path, str) or not Path(path).is_absolute():
+        raise ValueError(f"execution.python has no absolute path for {host} ({arch})")
+    return path
+
+
 def pact_tessera_mount(stage, producer_commit, contract_sha256):
     if not isinstance(producer_commit, str) or not re.fullmatch("[0-9a-f]{40}", producer_commit):
         raise ValueError("the Tessera producer commit must be a full Git SHA")
