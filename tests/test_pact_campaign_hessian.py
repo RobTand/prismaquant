@@ -801,8 +801,8 @@ def test_fit_writer_checks_completed_future_before_next_layer(tmp_path, monkeypa
 
     monkeypatch.setattr(stage, "ENGINE", SimpleNamespace(width=2, submit=submit))
     monkeypatch.setattr(stage, "release_activation_cache_file_pages", release)
-    run = partial(stage._write_fit_layers, tmp_path, layers(), dict(a="a", b="b"),
-                  SimpleNamespace(check=check), SimpleNamespace(require_unchanged=lambda: None), cuda=False)
+    writes = stage._FitWrites(tmp_path, dict(a="a", b="b"), SimpleNamespace(check=check), 4 << 20)
+    run = partial(writes.write_layers, layers(), SimpleNamespace(require_unchanged=lambda: None), cuda=False)
     if fail:
         with pytest.raises(OSError, match="writer stopped"):
             run()
@@ -1577,7 +1577,7 @@ def test_requested_routed_hessians_require_streaming_producer(monkeypatch, tmp_p
     import sys
     monkeypatch.setitem(sys.modules, "tessera.moe_hessian_streaming", None)
     with pytest.raises(ValueError, match="requires Tessera moe_hessian_streaming"):
-        stage._RoutedFit({"moe_hessian_eps": 0}, tmp_path, {}, {})
+        stage._RoutedFit({"moe_hessian_eps": 0}, None, {})
 
 
 def test_output_fisher_matches_sampled_softmax_and_sums_shared_tap_rows():
