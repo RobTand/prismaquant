@@ -31,7 +31,7 @@ class TinyPackedStack(torch.nn.Module):
             mask = top_k_index[:, 0] == expert
             if mask.any():
                 gate, up = torch.nn.functional.linear(hidden_states[mask], self.gate_up_proj[expert]).chunk(2, -1)
-                result[mask] = torch.nn.functional.linear(gate + up, self.down_proj[expert]) * top_k_weights[mask]
+                result[mask] = torch.nn.functional.linear(2 * gate + up / 2, self.down_proj[expert]) * top_k_weights[mask]
         return result
 
 
@@ -340,6 +340,32 @@ def test_fit_writer_limits_bytes_before_host_staging(tmp_path, monkeypatch):
     assert not held
     with stage.cache.open_hessian_reference(out / "hessian_capture.references.json") as owner:
         assert torch.equal(owner["lm_head"], torch.tensor([[1215., 567.], [567., 486.]]))
+
+
+@pytest.mark.parametrize("change", ["none", "mutate", "replace"])
+def test_dense_fit_shares_only_the_same_stream(change):
+    names = ("gate_proj", "up_proj", "q_proj", "k_proj", "v_proj", "down_proj")
+    with torch.random.fork_rng():
+        torch.manual_seed(6258)
+        dense = {n: torch.nn.Linear(2, 2) for n in names}
+
+    def model(input_ids, use_cache):
+        x = input_ids.float()
+        for n in names:
+            if n == "up_proj" and input_ids[0, 0] == 3:
+                if change == "mutate":
+                    x.neg_()
+                if change == "replace":
+                    x = -x
+            dense[n](x)
+
+    # Opposite signs give the same Gram. The common prefix also agrees.
+    fit = torch.tensor([[1, 2], [3, 4]])
+    grams = stage._fit_chunk(model, fit, [[(dense, None)]], {}, 1, SimpleNamespace(check=lambda *a, **kw: None))
+    assert ("q_proj", "k_proj", "v_proj") in grams and ("down_proj",) in grams
+    assert (("gate_proj", "up_proj") in grams) == (change == "none")
+    assert {name for group in grams for name in group} == set(names)
+    assert all(torch.equal(g.hessian, torch.tensor([[10., 14.], [14., 20.]])) for g in grams.values())
 
 
 def test_shared_fit_payload_writes_one_gram(tmp_path, monkeypatch):
@@ -801,7 +827,7 @@ def test_fit_writer_checks_completed_future_before_next_layer(tmp_path, monkeypa
 
     monkeypatch.setattr(stage, "ENGINE", SimpleNamespace(width=2, submit=submit))
     monkeypatch.setattr(stage, "release_activation_cache_file_pages", release)
-    writes = stage._FitWrites(tmp_path, dict(a="a", b="b"), SimpleNamespace(check=check), 4 << 20)
+    writes = stage._FitWrites(tmp_path, dict(a="a", b="b"), SimpleNamespace(check=check), (5 << 20) + 16384)
     run = partial(writes.write_layers, layers(), SimpleNamespace(require_unchanged=lambda: None), cuda=False)
     if fail:
         with pytest.raises(OSError, match="writer stopped"):
@@ -1739,6 +1765,8 @@ def test_capture_hout_diags_and_open_exact_wire_source(tmp_path, monkeypatch):
     weights = read_tensors(out, diag)
     assert weights.keys() == capture["units"].keys()
     assert all(v.shape == (2,) and (v > 0).all() for v in weights.values())
+    expert = "model.language_model.layers.0.mlp.experts.0."
+    assert torch.equal(weights[expert + "gate_proj"], 16 * weights[expert + "up_proj"])
     spec.update({k: dict(receipt[k], path=str(out / receipt[k]["path"])) for k in ("hout_diags", "hessian_reference")})
     plan = read_pin(tmp_path, spec["plan_inputs"])
     producer = export.ActivationSource
