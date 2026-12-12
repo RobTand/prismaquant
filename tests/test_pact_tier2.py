@@ -839,8 +839,13 @@ def test_acquisition_counts_aliases_and_consumes_only_sound_partial_bounds():
     assert batch["normalized_gain"] == 1.
     assert batch["marginal_seconds"] == 9. and batch["missing_wires"] == [("unit", wire)]
     assert batch["missing_evals"] == [("unit", wire), ("unit", alias)]
+    timings = dict(teacher_seconds=5, dense={wire: dict(encode_seconds=2, score_seconds=3), alias: dict(score_seconds=4)})
+    def measured():
+        return propose(observations, block, [dict(resident_bytes=1)], inventory, timings=timings)["next_batches"][0]
+    assert measured()["marginal_seconds"] == 15
     inventory.add(("unit", wire))
     assert plan()["next_batches"][0]["marginal_seconds"] == 7.
+    assert measured()["marginal_seconds"] == 13
     partial = dict(status="early_stopped_lower_bound", cost_source="early_stopped_lower_bound",
                    b2_lower_bound=5., completed_windows=1, total_windows=2)
     observations["unit"].update({wire: partial, alias: partial})
@@ -967,6 +972,16 @@ def test_shared_table_incumbent_replays_six_bytes_and_keeps_unseeded_challenger(
     assert open_gap["acquisition"]["releases"][0]["dual_lower"] == 0.
     assert open_gap["acquisition"]["releases"][0]["incumbent"] == 1.
     assert ("b", high) in open_gap["next_batches"][0]["missing_evals"]
+    request.update(timings=dict(dense={high: dict(score_seconds=3)}, load_seconds=1, teacher_seconds=6),
+                   release_sharing=dict(budgets=request["budgets"], alpha=.25))
+    shared = run()["acquisition"]
+    batch, = shared["next_batches"]
+    assert shared["sharing_pending"] and batch["early_stop_bounds"]["b"][high] == 1.25
+    assert batch["marginal_seconds"] == 10
+    request["adaptive"]["release_sharing"] = request["release_sharing"]
+    request["release_sharing"] = None
+    assert run()["acquisition"] == shared
+    del request["adaptive"]["release_sharing"]
     costs["b"][high] = held
     release, = run()["acquisition"]["releases"]
     assert release["certified"] and release["assignment"] == {"a":high, "b":high}
@@ -1089,3 +1104,156 @@ def test_grouped_routed_acquisition_at_tight_caps(tmp_path, count, extra, case, 
                      choices=[dict(assignment=dict.fromkeys(units,f), resident_bytes=24*n) for f,n in sizes.items()])
         tied = propose(costs, {"m":block}, [dict(resident_bytes=200)], set(product(units,sizes)))
         assert tied["missing_censuses"] == [mixed]
+
+
+def test_step1a_masked_arm_d_joint_price_and_discrete_soundness():
+    from prismaquant.pact_frontier_acquisition import propose
+
+    # Hide b's score and both mixed censuses. The unpriced (bytes, B2) floors
+    # are (1, 10) and (10, 1). The visible seed lies on the same support line.
+    lo, hi, seed, hidden = (f"{BF}_R{q}" for q in (512, 768, 1024, 640))
+    costs = {"a": {lo: {"b2": 10}, hi: {"b2": 1}, seed: {"b2": 7}}, "b": {seed: {"b2": 0}}}
+    wires = {(n, f) for n, menu in costs.items() for f in menu}
+    block = dict(layer=0, choices=[dict(assignment={"a": seed, "b": seed}, resident_bytes=4)],
+                 relaxed_formats=[{"a": [lo, hi], "b": [hidden]}], member_byte_floors={"a": {lo: 1, hi: 10}})
+    caps = range(4, 11)
+    for work in (0, 1000):
+        result = propose(costs, {"m": block}, [dict(resident_bytes=c) for c in caps], wires, max_dp_work=work)
+        for cap, row in zip(caps, result["releases"], strict=True):
+            assert row["dual_lower"] == 11 - cap
+            for masked in (0, 1, 20):
+                optimum = min(v for b, v in [(4, 7), (1, 10+masked), (10, 1+masked)] if b <= cap)
+                assert row["dual_lower"] <= row["lower"] <= optimum <= row["incumbent"]
+    tight = propose(costs, {"m": block}, [dict(resident_bytes=4)], wires, max_dp_work=0)
+    assert tight["certified"] and not tight["next_batches"]
+
+
+def test_step1a_cell_cutoff_accounts_for_siblings_bytes_and_all_caps():
+    from prismaquant.pact_frontier_acquisition import propose
+
+    lo, hi = (f"{BF}_R{q}" for q in (512, 768))
+    costs = {"a": {lo: {"b2": 7}}, "b": {lo: {"b2": 3}, hi: {"b2": 5}},
+             "c": {lo: {"b2": 8}, hi: {"b2": 0}}}
+    wires = {(n, f) for n, menu in costs.items() for f in menu}
+    blocks = {"pair": dict(layer=0, choices=[dict(assignment=dict.fromkeys("ab", f), resident_bytes=b)
+                                            for f, b in ((lo, 1), (hi, 2))]),
+              "other": dict(layer=1, choices=[dict(assignment={"c": f}, resident_bytes=b)
+                                              for f, b in ((lo, 1), (hi, 3))])}
+    def cutoff(*caps):
+        report = propose(costs, blocks, [dict(resident_bytes=c) for c in caps], wires, max_dp_work=0)
+        return report["next_batches"][0]["early_stop_bounds"]["a"][hi]
+    # At cap 4 the other block can save 8 B2 for 2 bytes. Forcing hi spends one byte.
+    assert cutoff(4) == 1
+    assert cutoff(4, 5) == 5
+    costs["a"][hi] = dict(status="early_stopped_lower_bound", cost_source="early_stopped_lower_bound",
+                          completed_windows=1, total_windows=2, b2_lower_bound=5)
+    tied = propose(costs, blocks, [dict(resident_bytes=5)], wires)
+    assert [r["assignment"] for r in tied["forced_exclusions"]] == [{"c": lo}]
+
+
+def test_step1a_sharing_guard_keeps_the_whole_allowance_and_reopens_prefixes():
+    from prismaquant.pact_frontier_acquisition import propose
+
+    seed, other = (f"{BF}_R{q}" for q in (512, 640))
+    block = dict(layer=0, choices=[dict(assignment={"u": f}, resident_bytes=i)
+                                   for i, f in enumerate((seed, other), 1)])
+    budgets = [dict(resident_bytes=i) for i in (1, 2)]
+    costs = {"u": {seed: {"b2": 200}}}
+    def plan(prefix, **policy):
+        costs["u"][other] = dict(status="early_stopped_lower_bound", cost_source="early_stopped_lower_bound",
+                                 completed_windows=1, total_windows=2, b2_lower_bound=prefix)
+        return propose(costs, {"b": block}, budgets, {("u", seed)}, release_sharing=policy)
+    for value in (199.5, 200.5, 201):
+        # The independent stop could certify 200 against 199.5. A second allowance would compound.
+        result = plan(value, alpha=[0, .005], budgets=budgets)
+        assert not result["certified"] and not result["forced_exclusions"]
+        batch, = result["next_batches"]
+        assert batch["early_stop_bounds"]["u"][other] == 201
+    result = plan(201.01, alpha=[0, .005], budgets=budgets)
+    assert result["certified"] and not result["next_batches"]
+    assert result["forced_exclusions"][0]["releases"][-1]["elimination_limit"] == 201
+    # Neither a weighted solve nor a restricted release has the unrestricted B2 cap.
+    for policy in [dict(budgets=budgets, gamma=1), dict(budgets=[dict(resident_bytes=3, formats={"b": [other]})])]:
+        result = plan(300, **policy)
+        assert not result["forced_exclusions"] and not result["next_batches"][0]["early_stop_bounds"]
+
+
+def test_step1a_measured_marginal_cost_groups_layers_and_shares_teacher():
+    from prismaquant.pact_frontier_acquisition import propose
+
+    fmt, other, seed = (f"{BF}_R{q}" for q in (512, 640, 768))
+    costs = {u: {seed: {"b2": 2}} for u in "abc"}
+    inventory = {(u, seed) for u in costs} | {("b", other)}
+    blocks = {u: dict(layer=layer, structure=kind, choices=[dict(assignment={u: v}, resident_bytes=1) for v in (seed, f)])
+              for u, layer, kind, f in (("a", 0, "dense", fmt), ("b", 0, "dense", other), ("c", 1, "head", fmt))}
+    timings = dict(teacher_seconds=7, load_seconds={"0": 4, "1": 3},
+                   dense={fmt: dict(encode_seconds=2, score_seconds=1), other: dict(encode_seconds=5, score_seconds=2)},
+                   head={fmt: dict(encode_seconds=20, score_seconds=12)})
+    def run(width):
+        return propose(costs, blocks, [dict(resident_bytes=3)], inventory, layers_per_shard=width,
+                       timings=timings)["next_batches"]
+    first, last = run(1)
+    assert first["missing_evals"] == [("a", fmt), ("b", other)] and first["missing_wires"] == [("a", fmt)]
+    assert first["marginal_seconds"] == 16 and last["marginal_seconds"] == 42
+    assert run(2)[0]["marginal_seconds"] == 51
+    del timings["load_seconds"]["1"]
+    assert run(2)[0]["marginal_seconds"] == 49
+    blocks["c"]["layer"] = -1
+    assert [batch["marginal_seconds"] for batch in run(1)] == [16, 40]
+    for invalid in (None, -1, float("nan"), float("inf"), True):
+        timings["load_seconds"]["-1"] = invalid
+        with pytest.raises(ValueError, match="invalid marginal seconds"):
+            run(1)
+    del timings["load_seconds"]["-1"]
+    timings["dense"][fmt]["encode_seconds"] = 100
+    assert run(1)[0]["missing_evals"] == [("c", fmt)]
+    timings["dense"][fmt]["encode_seconds"] = -1
+    with pytest.raises(ValueError, match="invalid marginal seconds"):
+        run(1)
+
+
+def test_step1a_routed_support_and_every_forced_price_match_enumeration():
+    from fractions import Fraction
+    from prismaquant.pact_campaign_roles import format_lane
+    from prismaquant.pact_frontier_acquisition import _mixed_choices
+
+    # The lower q256 happens to use more private bytes. At price 1 all single-class profiles tie.
+    a, b, c = rates = [f"{BF}_R{q}" for q in (512, 640, 768)]
+    groups = [("g", "u"), ("d",), ("G", "U"), ("D",)]
+    domain = dict.fromkeys("gudGUD", rates)
+    sizes, losses = {a: 10, b: 1, c: 4}, {a: 1, b: 10, c: 7}
+    block = dict(layer=0, structure="routed_moe", max_classes=2, profile_groups=groups,
+                 member_byte_floors=dict.fromkeys(domain, sizes), class_opening_bytes={format_lane(a)[:2]: 3})
+    def cell(n, f):
+        return Fraction(losses[f]), Fraction(losses[f]+1), False
+    priced, alternatives = set(), []
+    for g, d, h, e in product(rates, repeat=4):
+        assignment = dict(g=g, u=g, d=d, G=h, U=h, D=e)
+        if (g, d, h, e) in ((b, b, b, b), (b, a, b, b), (a, a, a, a)):
+            priced.add(tuple(sorted(assignment.items())))
+        else:
+            size = sum(sizes[f] for f in assignment.values()) + (3 if (g, d) != (h, e) else 0)
+            alternatives.append((size, sum(losses[f] for f in assignment.values()), assignment))
+    support, = (r["unpriced"] for r in _mixed_choices(block, domain, cell, priced, [100]) if r.get("relaxation"))
+    for price in map(Fraction, (0, "2/3", 1, "4/3", 2)):
+        forced = dict.fromkeys(product(domain, rates), float("inf"))
+        winner = support(price, "lower", forced)
+        points = [(loss + price*size, size, loss, row) for size, loss, row in alternatives]
+        _, size, loss = min(p[:3] for p in points)
+        assert winner == (size, loss)
+        assert support(price, "statistical") == (size, loss+6)
+        for (unit, fmt), actual in forced.items():
+            assert actual == min(v for v, _, _, row in points if row[unit] == fmt)
+
+
+def test_step1a_cutoff_uses_an_unrequested_mixed_completion():
+    from prismaquant.pact_frontier_acquisition import propose
+
+    lo, mid, hi = [f"{BF}_R{q}" for q in (512, 640, 768)]
+    costs = {"a": {lo: {"b2": 8}, mid: {"b2": 0}}, "b": {lo: {"b2": 2}, mid: {"b2": 3}, hi: {"b2": 9}}}
+    wires = {(u, f) for u in costs for f in costs[u]}
+    # Request a/hi via the explicit hi row. Its best sibling is b/lo, absent from the request.
+    choices = [dict(assignment=dict.fromkeys("ab", f), resident_bytes=1) for f in (lo, hi)]
+    block = dict(layer=0, choices=choices, relaxed_formats=[{"a": [lo, mid, hi], "b": [lo, mid, hi]}])
+    plan = propose(costs, {"pair": block}, [dict(resident_bytes=1)], wires)
+    assert plan["next_batches"][0]["early_stop_bounds"]["a"][hi] == 8

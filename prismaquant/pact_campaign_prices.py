@@ -208,6 +208,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                                 f"{unit}: served table differs from producer wire")
     templates, blobs, catalog_frames = {}, {}, {}
     continuous = spec.get("continuous")
+    sharing = spec.get("release_sharing", (continuous or {}).get("release_sharing"))
     continuous_templates, reference_keys = {}, set()
     if continuous is not None:
         from .pact_continuous_campaign import reference_lanes
@@ -475,7 +476,8 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             isolated[key] = Fraction(round(value * receipt.ticks_per_ms), receipt.ticks_per_ms)
     priced = build_physical_schedule(topology, receipt, losses, wire,
         {k: str(v) for k, v in isolated.items()}, byte_scope="tsrfuse1_quantizable_container_bytes",
-        expected_scope_digest=receipt.scope_digest, mixed_specs=specs, role_blob_bytes=blobs)
+        expected_scope_digest=receipt.scope_digest, mixed_specs=specs, role_blob_bytes=blobs,
+        preserve_sharing_keys=sharing is not None)
     accounting = dict(source_model_accounting(inputs), fixed_source_bytes=inputs.get("fixed_source_bytes")) if inputs else {}
     affine_rows = []
     if affine_records:
@@ -497,8 +499,10 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             subset_priced_schedule(priced.schedule, allowed, fixed_formats=pinned.values())
         allowed = list(allowed_formats_for_tier(tier, universe if allowed is None else allowed))
         accounting["platform_tier"] = tier
+    selected_schedule = priced.schedule
     if allowed is not None:
-        raw_schedule = codec.encoded(subset_priced_schedule(priced.schedule, allowed, fixed_formats=pinned.values()))
+        selected_schedule = subset_priced_schedule(priced.schedule, allowed, fixed_formats=pinned.values())
+        raw_schedule = codec.encoded(selected_schedule)
         accounting["allowed_formats"] = allowed
     censuses = {}
     for i in specs:
@@ -543,7 +547,6 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         if any(len(members[name]) > 1 for name in continuous["reference_formats"]):
             require(contract["fused_module"]["fields"]["q256"] == "per_member",
                     "runtime requires shared rates within a fused block")
-        selected_schedule = priced.schedule if allowed is None else subset_priced_schedule(priced.schedule, allowed, fixed_formats=pinned.values())
         coverage = {}
         for name, fmt in reference_keys:
             op = receipt.scope.operators[f"{fmt}/{name}"]
@@ -568,12 +571,14 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             adaptive = continuous["adaptive"] | {"fit_identity": draw}
             if planned:
                 adaptive["candidate_formats"] = {n: [f for _, f in b.candidate_formats] for n, b in planned_blocks.items()}
-            continuous = continuous | {"adaptive": adaptive}
+            continuous = continuous | {"adaptive": adaptive, "release_sharing": sharing}
         report = continuous_proposals(continuous, continuous_templates, members, costs, receipt, selected_schedule,
                                       catalog, affine_rows, serving_rates=coverage,
                                       blob_directory=pin(base, spec["catalog"]).path.parent)
         if "adaptive" in continuous:
             from .pact_campaign_plan import refinement_domain
+            if report["acquisition"]["sharing_pending"]:
+                accounting["release_sharing_pending"] = True
             previous = refinement_domain(spec, base, topo_doc, plan=inputs, serving_image=image)
             realized = {}
             for rows in selected_schedule["blocks"]:
@@ -588,13 +593,12 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             report.update(realized_formats=realized, plan_inputs_sha256=plan_ref["sha256"], topology_sha256=inputs["topology_sha256"],
                           serving_image=image, contract_sha256=receipt.scope.contract_sha256)
         accounting["continuous_proposals"] = write(output, "continuous_proposals.json", codec.encoded(report))
-    sharing = spec.get("release_sharing", (continuous or {}).get("release_sharing"))
     if sharing is not None:
         from .pact_release_schedule import require_block_local_backings, share_releases
         require_block_local_backings(({o.module for o in r.owners} for r in receipt.resident_inventory), members)
-        selected = priced.schedule if allowed is None else subset_priced_schedule(priced.schedule, allowed, fixed_formats=pinned.values())
-        report = share_releases(sharing, selected, catalog, inputs, members=members, frames=proofs)
-        accounting["release_sharing"] = write(output, "release_sharing.json", codec.encoded(report))
+        if not accounting.get("release_sharing_pending"):
+            report = share_releases(sharing, selected_schedule, catalog, inputs, members=members, frames=proofs)
+            accounting["release_sharing"] = write(output, "release_sharing.json", codec.encoded(report))
     schedule = write(output, "schedule.json", raw_schedule)
     write(output, "prices.json", codec.encoded(dict(schedule=schedule, scope_digest=receipt.scope_digest,
         inputs=spec, input_directory=str(base), fixed_frames=fixed_frames, shared_bf16_bytes=shared, quantizable_params=sum(prod(s) for s in geometry.values()), uniform_endpoints=endpoints,
