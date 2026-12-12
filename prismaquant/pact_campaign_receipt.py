@@ -627,6 +627,14 @@ def _whole_tuple_observations(censuses, synchronous, operators, ticks_per_ms):
     return rows
 
 
+def _affine_record(cell, anchors, request):
+    from .pact_stage2_affine import AffineLatency
+
+    tolerance = {k: request[k] for k in ("abs_tol_ms", "rel_tol", "ci_scale")}
+    AffineLatency.fit(cell, anchors.values(), **tolerance)
+    return dict(cell=cell, anchors=anchors, tolerance=tolerance)
+
+
 def assemble_stage2(spec, base, output):
     evidence = {}
     affine = [(request, {}) for request in spec.get("affine_latency", ())]
@@ -907,7 +915,6 @@ def assemble_stage2(spec, base, output):
     require(parsed.tensor_parallel == 1 or not (mixed_specs or mixed_capture or spec.get("fused_models") or spec.get("routed_class_fit"))
             or "catalog" in spec, "mixed TP prices require the producer catalog")
     if affine:
-        from .pact_stage2_affine import AffineLatency
         verified = []
         for request, observations in affine:
             from .pact_cpu_placement import require_single_l3
@@ -925,9 +932,7 @@ def assemble_stage2(spec, base, output):
                         require_single_l3(rank_placement)
                     anchors[arm] = anchor
             cell = dict(cell, scope_sha256=parsed.digest())
-            tolerance = {k:request[k] for k in ("abs_tol_ms", "rel_tol", "ci_scale")}
-            AffineLatency.fit(cell, anchors.values(), **tolerance)
-            verified.append(dict(cell=cell, anchors=anchors, tolerance=tolerance))
+            verified.append(_affine_record(cell, anchors, request))
         evidence["affine_latency"] = write(output, "affine_latency.json", codec.encoded(verified))
     raw_models = spec.get("fused_models", [])
     require(isinstance(raw_models, list), "fused_models must be a list")
