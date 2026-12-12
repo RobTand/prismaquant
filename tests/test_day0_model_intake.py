@@ -1,4 +1,5 @@
 """The day-zero tool reads source metadata and never promotes its draft."""
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -10,6 +11,7 @@ from unittest.mock import patch
 import pytest
 
 from test_footprint import _write_safetensors
+from prismaquant import day0_model_intake as intake
 from prismaquant.model_profiles.structure import ModelStructureSpec
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,8 +51,173 @@ def cli(*args, capsys=None):
     if capsys is None:
         return subprocess.run([sys.executable, str(ROOT / "tools/day0_model_intake.py"), *argv],
                               cwd=ROOT, text=True, capture_output=True, timeout=60)
-    from prismaquant.day0_model_intake import main
-    return subprocess.CompletedProcess(argv, main(argv), *capsys.readouterr())
+    return subprocess.CompletedProcess(argv, intake.main(argv), *capsys.readouterr())
+
+
+def _index(root, keys, total=None):
+    path = root / "model.safetensors.index.json"
+    path.write_text(json.dumps({"metadata": {} if total is None else {"total_size": total}, "weight_map": keys}))
+    return path
+
+
+def _fp8_source(root, total):
+    config, _ = checkpoint(root, unknown=True)
+    config.update(torch_dtype="bfloat16", quantization_config={"quant_method": "fp8", "weight_block_size": [4, 4]})
+    (root / "config.json").write_text(json.dumps(config))
+    shards = [root / "model.safetensors", root / "second.safetensors"]
+    owners = {}
+    for i, path in enumerate(shards):
+        name = f"model.layers.{i}.mlp.up_proj.weight"
+        rows = {name: ("F8_E4M3", [4, 4]), name + "_scale_inv": ("F32", [1, 1])}
+        if not i:
+            rows.update({"model.norm.weight": ("BF16", [4]), "model.layers.0.gate.bias": ("F32", [2])})
+        _write_safetensors(path, rows)
+        owners.update(dict.fromkeys(rows, path.name))
+    index = _index(root, owners, total)
+    pins = {"index_sha256": hashlib.sha256(index.read_bytes()).hexdigest(),
+            "shard_sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in shards}}
+    return index, shards, pins
+
+
+def test_fp8_size_convention_requires_exact_index_and_shards(tmp_path, capsys):
+    root, out = tmp_path / "source", tmp_path / "out"
+    index, shards, pins = _fp8_source(root, 80)
+    manifest = tmp_path / "pins.json"
+    manifest.write_text(json.dumps(pins))
+    args = ["--checkpoint", root, "--output", out]
+    refused = cli(*args, capsys=capsys)
+    assert refused.returncode == 1 and "total_size" in refused.stderr and not out.exists()
+    run = cli(*args, "--bf16-size-manifest", manifest, capsys=capsys)
+    assert run.returncode == 0, run.stderr
+    source = json.loads((out / "intake.json").read_text())["source"]
+    assert source["declared_total_size"] == source["logical_bytes"] == 80
+    assert source["physical_payload_bytes"] == 56
+    assert source["physical_file_bytes"] == sum(p.stat().st_size for p in shards)
+    assert source["size_basis"] == "bf16_all_elements"
+    assert source["index_sha256"] == pins["index_sha256"]
+    assert source["shard_sha256"] == pins["shard_sha256"]
+    assert json.loads(index.read_bytes())["metadata"]["total_size"] == 80
+
+
+@pytest.mark.parametrize("change,error", [
+    ("stale_index", "index_sha256"), ("missing_pin", "shard_sha256"),
+    ("corrupt", "SHA-256"), ("wrong_total", "total_size"), ("truncated", "data span"),
+])
+def test_fp8_size_exception_cannot_hide_corruption(tmp_path, change, error):
+    root = tmp_path / "source"
+    index, shards, pins = _fp8_source(root, 79 if change == "wrong_total" else 80)
+    last = shards[-1]
+    if change == "stale_index":
+        index.write_bytes(index.read_bytes() + b" ")
+    elif change == "missing_pin":
+        del pins["shard_sha256"][last.name]
+    elif change == "corrupt":
+        last.write_bytes(last.read_bytes()[:-1] + b"\x01")
+    elif change == "truncated":
+        last.write_bytes(last.read_bytes()[:-1])
+        pins["shard_sha256"][last.name] = hashlib.sha256(last.read_bytes()).hexdigest()
+    manifest = tmp_path / "pins.json"
+    manifest.write_text(json.dumps(pins))
+    with pytest.raises(ValueError, match=error):
+        intake.inspect_checkpoint(root, bf16_size_manifest=manifest)
+
+
+def test_fp8_physical_size_and_partial_index(tmp_path):
+    root = tmp_path / "source"
+    _, shards, _ = _fp8_source(root, 56)
+    _, report = intake.inspect_checkpoint(root)
+    assert report["source"]["physical_payload_bytes"] == report["source"]["declared_total_size"] == 56
+    assert report["source"]["logical_bytes"] == 80
+    shards[-1].unlink()
+    _, report = intake.inspect_checkpoint(root, metadata_only=True)
+    source = report["source"]
+    assert source["headers_read"] == 1 and source["declared_total_size"] == 56
+    assert source["physical_payload_bytes"] is source["physical_file_bytes"] is source["logical_bytes"] is None
+    assert source["size_basis"] == "unverified"
+
+
+def test_declared_nextn_and_modalities_do_not_extend_the_decoder(tmp_path):
+    config = {"model_type": "deepseek_v3", "architectures": ["DeepseekV3ForCausalLM"],
+              "num_hidden_layers": 61, "num_nextn_predict_layers": 1, "hidden_size": 4, "vocab_size": 8}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    keys = {f"model.layers.{i}.mlp.up_proj.weight": "a.safetensors" for i in range(62)}
+    keys["model.layers.61.shared_head.head.weight"] = "b.safetensors"
+    _index(tmp_path, keys, 1369062772000)
+    draft, report = intake.inspect_checkpoint(tmp_path, metadata_only=True)
+    assert draft["shard_regexes"]["body_layer_prefix"] == "model.layers"
+    assert report["layer_indices"]["body"] == {"model.layers": list(range(61))}
+    assert report["layer_indices"]["draft"] == {"model.layers": [61]}
+    assert report["source"]["headers_read"] == 0 and report["source"]["logical_bytes"] is None
+    assert not draft["supported_lanes"] and not report["native_serving_qualified"]
+    config["num_nextn_predict_layers"] = 0
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="num_hidden_layers"):
+        intake.inspect_checkpoint(tmp_path, metadata_only=True)
+
+
+def test_unknown_multimodal_prefixes_do_not_mask_decoder_gaps(tmp_path):
+    config = {"model_type": "future_vlm", "architectures": ["FutureForConditionalGeneration"],
+              "text_config": {"num_hidden_layers": 3, "hidden_size": 4, "vocab_size": 8}}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    body = "model.language_model.layers"
+    keys = {f"{body}.{i}.weight": "a.safetensors" for i in range(3)}
+    for prefix in ("vision_model.encoder.layers", "model.audio_tower.layers", "mtp.layers"):
+        keys[f"{prefix}.2.weight"] = "b.safetensors"
+    _index(tmp_path, keys)
+    draft, report = intake.inspect_checkpoint(tmp_path, metadata_only=True)
+    assert draft["shard_regexes"]["body_layer_prefix"] == body
+    assert report["layer_indices"] == {"body": {body: [0, 1, 2]}, "draft": {"mtp.layers": [2]},
+                                       "vision": {"vision_model.encoder.layers": [2]},
+                                       "audio": {"model.audio_tower.layers": [2]}}
+    _index(tmp_path, {**keys, "visionary.layers.0.weight": "b.safetensors"})
+    with pytest.raises(ValueError, match="prefixes"):
+        intake.inspect_checkpoint(tmp_path, metadata_only=True)
+    keys[f"{body}.3.weight"] = keys.pop(f"{body}.2.weight")
+    _index(tmp_path, keys)
+    with pytest.raises(ValueError, match="num_hidden_layers"):
+        intake.inspect_checkpoint(tmp_path, metadata_only=True)
+
+
+@pytest.mark.parametrize("count", [1, 32])
+def test_one_header_read_and_linear_shard_ownership(tmp_path, monkeypatch, count):
+    root = tmp_path / "source"
+    checkpoint(root, unknown=True)
+    owners, opens, comparisons = {}, [], []
+    for n in range(count):
+        path = root / (f"{n}.safetensors" if n else "model.safetensors")
+        rows = {f"model.layers.{i}.part{n}.weight": ("BF16", [4, 4]) for i in range(2)}
+        owners.update(dict.fromkeys(rows, path.name))
+        _write_safetensors(path, rows)
+    if count > 1:
+        _index(root, owners, 2048)
+    original_open, loads = Path.open, json.loads
+
+    class Owner(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            comparisons.append(self)
+            return super().__eq__(other)
+
+    def track_owners(*args, **kwargs):
+        doc = loads(*args, **kwargs)
+        if isinstance(doc, dict) and "weight_map" in doc:
+            doc["weight_map"] = {k: Owner(v) for k, v in doc["weight_map"].items()}
+        return doc
+
+    def track_open(path, *args, **kwargs):
+        if path.parent == root and path.name != "config.json":
+            opens.append(path.name)
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", track_open)
+    monkeypatch.setattr(json, "loads", track_owners)
+    _, report = intake.inspect_checkpoint(root)
+    assert report["source"]["tensors"] == 2 * count
+    assert report["source"]["physical_payload_bytes"] == 64 * count
+    assert sorted(opens) == sorted(set(owners.values()) | ({"model.safetensors.index.json"} if count > 1 else set()))
+    if count > 1:
+        assert 0 < len(comparisons) <= 8 * len(owners)
 
 
 @pytest.mark.parametrize("wrapper,indexed,profile", [(False, False, "qwen3"), (True, True, "qwen3_5")])

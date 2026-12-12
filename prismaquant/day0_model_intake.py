@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from decimal import Decimal
 import json
+from math import prod
 import os
 from pathlib import Path
 import re
@@ -12,13 +14,13 @@ import sys
 
 from .cost_stage_checkpoint import atomic_write_bytes
 from .digests import INSERTION_ASCII_INDENT2_LAX, indent2_json_file_bytes
-from .export_structure import _read_index, _read_metadata, _regular_stat, verify_export_structure
+from .export_structure import _read_metadata, _scan_structure
 from .model_profiles.default import DefaultProfile
 from .model_profiles.registry import detect_profile
 from .model_profiles.structure import ModelStructureSpec, SCHEMA
 from .name_projection import DECLARED_OUT_OF_GRAPH, NameProjection, is_packed_expert_qname, strip_weight_leaf
-from .shipcard import _strict_json_object, safetensors_header_spans
-from .source_read_plan import read_safetensors_header, roster_layers_prefix
+from .shipcard import _strict_json_object
+from .source_read_plan import _LAYER_NAME
 
 
 def _config(root: Path) -> tuple[dict, dict, dict]:
@@ -43,57 +45,109 @@ def _config(root: Path) -> tuple[dict, dict, dict]:
     return config, text, dimensions
 
 
-def _source(root: Path, *, metadata_only: bool) -> tuple[dict, dict, dict]:
-    """Use the existing partial-index and physical-header owners."""
-    index = root / "model.safetensors.index.json"
-    if index.exists():
-        document, _ = _read_index(index)
-        weight_map = dict(sorted(document["weight_map"].items()))
-        available = []
-        for name in sorted(set(weight_map.values())):
-            path = root / name
-            if os.path.lexists(path):
-                _regular_stat(path)
-                available.append(name)
-            elif not metadata_only:
-                raise ValueError(f"source index references missing shard {name}")
-    elif (root / "model.safetensors").exists():
-        verify_export_structure(root)
-        header, _, _ = read_safetensors_header(str(root / "model.safetensors"))
-        weight_map = {name: "model.safetensors" for name in header if name != "__metadata__"}
-        document = {"weight_map": weight_map}
-        available = ["model.safetensors"]
-    elif metadata_only:
-        return {}, {}, {"scope": "config_only", "shards": 0, "tensors": 0, "headers_read": 0}
-    else:
-        raise ValueError("checkpoint lacks model.safetensors or its source index")
-    if any(not name.endswith(".safetensors") for name in weight_map.values()):
-        raise ValueError("source weight_map must name safetensors shards")
-    complete = set(available) == set(weight_map.values())
-    if complete:
-        metadata = document.get("metadata", {})
-        size_basis = "data" if isinstance(metadata, dict) and "total_size" in metadata else None
-        verify_export_structure(root, index_size_basis=size_basis)
+def _source(root: Path, *, metadata_only: bool, bf16_size_manifest: Path | None = None) -> tuple[dict, dict, dict]:
+    pins = None
+    if bf16_size_manifest is not None:
+        raw, _, _ = _read_metadata(bf16_size_manifest, shard=False)
+        pins = _strict_json_object(raw, where=str(bf16_size_manifest))
+        if set(pins) != {"index_sha256", "shard_sha256"}:
+            raise ValueError("size manifest requires index_sha256 and shard_sha256")
     tensors = {}
-    for shard in available:
-        raw, base, observed = _read_metadata(root / shard, shard=True)
-        safetensors_header_spans(raw, data_bytes=observed["bytes"] - base, where=str(root / shard))
-        header = _strict_json_object(raw, where=str(root / shard))
-        rows = {name: row for name, row in header.items() if name != "__metadata__"}
-        expected = {name for name, owner in weight_map.items() if owner == shard}
-        if set(rows) != expected:
-            raise ValueError(f"source index/header tensor roster differs in {shard}")
-        tensors.update(rows)
-    return document, tensors, {
-        "scope": "headers_and_index_only" if complete else "index_only",
-        "shards": len(set(weight_map.values())), "tensors": len(weight_map), "headers_read": len(available),
-    }
+    document, source = _scan_structure(root, allow_partial=metadata_only, rows=tensors, pins=pins)
+    metadata = document.get("metadata", {})
+    if not isinstance(metadata, dict):
+        raise ValueError("index metadata must be an object")
+    total = metadata.get("total_size")
+    if "total_size" in metadata:
+        if type(total) not in (int, Decimal) or not 0 <= total < 2**64 or int(total) != total:
+            raise ValueError(f"invalid index metadata.total_size={total!r}")
+        total = int(total)
+    physical = source["physical_payload_bytes"]
+    logical = physical
+    scope = "headers_and_index_only"
+    basis = "data" if total is not None else "absent"
+    if physical is None:
+        scope = "index_only" if document else "config_only"
+        basis = "unverified"
+    else:
+        dtypes = {row["dtype"] for row in tensors.values()}
+        fp8 = {dtype for dtype in dtypes if dtype.startswith(("F8_E4M3", "F8_E5M2"))}
+        if fp8:
+            # This convention counts two bytes for every element, including F32 scales and biases.
+            logical = None
+            if dtypes <= fp8 | {"BF16", "F32"}:
+                logical = 2 * sum(prod(row["shape"]) for row in tensors.values())
+        if pins is not None:
+            if not fp8 or total is None or total != logical:
+                raise ValueError(f"index metadata.total_size={total!r} differs from FP8 logical BF16 size {logical}")
+            scope, basis = "verified_shards", "bf16_all_elements"
+            source["shard_sha256"] = pins["shard_sha256"]
+        elif total is not None and total != physical:
+            raise ValueError(f"index metadata.total_size={total}, expected {physical} payload bytes "
+                             f"(logical bytes: {logical}, index_sha256: {source['index_sha256']})")
+    source.update(scope=scope, declared_total_size=total, logical_bytes=logical, size_basis=basis)
+    return document, tensors, source
 
 
-def inspect_checkpoint(root: Path, *, metadata_only: bool = False) -> tuple[dict, dict]:
-    """Return a grammar-valid draft and a report without loading tensor data."""
+_SIDECAR_LAYER = re.compile(r"^((?:[^.]+\.)*?(?:layers|blocks|mtp)\.)[0-9]+(?:\.|$)")
+
+
+def _layer_indices(config, text, profile, weight_map, live_names):
+    """Separate sidecars before checking the single decoder prefix and its coverage."""
+    sections = {kind: {} for kind in ("body", "draft", "vision", "audio")}
+    count = text["num_hidden_layers"]
+    nextn = text.get("num_nextn_predict_layers", config.get("num_nextn_predict_layers", 0))
+    if type(nextn) is not int or nextn < 0:
+        raise ValueError("config.num_nextn_predict_layers must be a nonnegative integer")
+    body = None if isinstance(profile, DefaultProfile) else profile.source_tensor_name(profile.body_layer_prefix() + ".")
+    visual = tuple(root + "." for root in profile.visual_root_prefixes())
+    for name in weight_map:
+        root = name.removeprefix("model.").partition(".")[0]
+        if root == "mtp":
+            kind = "draft"
+        elif name.startswith(visual) or root in {
+            "vision", "visual", "vision_tower", "vision_model", "vision_encoder", "embed_vision"
+        }:
+            kind = "vision"
+        elif root in {"audio", "audio_tower", "audio_model", "audio_encoder", "embed_audio"}:
+            kind = "audio"
+        elif body is not None and not name.startswith(body):
+            continue
+        else:
+            kind = "body"
+        match = _LAYER_NAME.match(name) if kind == "body" else _SIDECAR_LAYER.match(name)
+        if not match:
+            if kind == "body" and (".layers." in name or name.startswith("layers.")):
+                raise ValueError(f"invalid decoder layer index in {name!r}")
+            continue
+        prefix = match[1]
+        index = int(name[len(prefix):].partition(".")[0])
+        if kind == "body" and name not in live_names and not count <= index < count + nextn:
+            continue
+        sections[kind].setdefault(prefix.rstrip("."), set()).add(index)
+    if weight_map:
+        prefixes = sections["body"]
+        if len(prefixes) != 1:
+            raise ValueError(f"expected one decoder layers prefix, found prefixes {sorted(prefixes)}")
+        prefix, layers = next(iter(prefixes.items()))
+        draft = {i for i in layers if count <= i < count + nextn}
+        if draft:
+            sections["draft"][prefix] = draft
+            layers -= draft
+        if len(layers) != count or sorted(layers) != list(range(count)):
+            raise ValueError(f"config.num_hidden_layers={count} differs from source layers {sorted(layers)}")
+    return {kind: {prefix: sorted(ids) for prefix, ids in group.items()} for kind, group in sections.items()}
+
+
+def inspect_checkpoint(root: Path, *, metadata_only: bool = False, bf16_size_manifest: Path | None = None,
+                       require_bf16: bool = False) -> tuple[dict, dict]:
+    """Return a draft and a source report. Only an explicit size manifest requests payload hashes."""
     config, text, dimensions = _config(root)
-    document, tensors, source = _source(root, metadata_only=metadata_only)
+    document, tensors, source = _source(root, metadata_only=metadata_only, bf16_size_manifest=bf16_size_manifest)
+    if require_bf16:
+        for name, row in tensors.items():
+            if len(row["shape"]) >= 2 and row["dtype"] != "BF16":
+                raise ValueError(f"the BF16 check requires BF16 source weights: {name} is {row['dtype']}")
     profile = detect_profile(str(root), config=config)
     if document:
         profile._declare_checkpoint_index(document)
@@ -105,10 +159,9 @@ def inspect_checkpoint(root: Path, *, metadata_only: bool = False) -> tuple[dict
     if not document:
         unsupported.append({"kind": "source_metadata_unavailable", "reason": "the repository has no safetensors index"})
     weight_map = document.get("weight_map", {})
-    projection = NameProjection(profile, checkpoint_keys=tuple(weight_map))
+    projection = NameProjection(profile)
     live_sources = {}
     groups = Counter()
-    body_names = []
     for name in weight_map:
         mapped = projection.checkpoint_to_live(name)
         if mapped.outcome == DECLARED_OUT_OF_GRAPH:
@@ -118,12 +171,6 @@ def inspect_checkpoint(root: Path, *, metadata_only: bool = False) -> tuple[dict
         if live in live_sources and live_sources[live] != name:
             raise ValueError(f"source names collide at live tensor {live}: {live_sources[live]} and {name}")
         live_sources[live] = name
-        # MTP and visual namespaces are separate profile contracts.
-        if registered:
-            if name.startswith(profile.source_tensor_name(profile.body_layer_prefix() + ".")):
-                body_names.append(name)
-        elif ".layers." in name:
-            body_names.append(name)
         unit = strip_weight_leaf(live)
         recipe = profile.live_to_recipe_name(unit)
         group = projection.serving_group(recipe)
@@ -137,12 +184,7 @@ def inspect_checkpoint(root: Path, *, metadata_only: bool = False) -> tuple[dict
                 unsupported.append({"kind": "unclassified_parameter", "tensor": name, "shape": shape})
             if is_packed_expert_qname(recipe) and profile.packed_expert_role_group(recipe) is None:
                 unsupported.append({"kind": "undeclared_expert_projection", "tensor": name, "shape": shape})
-    prefix = None
-    if weight_map:
-        prefix = roster_layers_prefix(body_names)
-        layers = {int(name[len(prefix):].split(".", 1)[0]) for name in body_names}
-        if layers != set(range(dimensions["layers"])):
-            raise ValueError(f"config.num_hidden_layers={dimensions['layers']} differs from source layers {sorted(layers)}")
+    layer_indices = _layer_indices(config, text, profile, weight_map, set(live_sources.values()))
     for accessor in (profile.embedding_name, profile.lm_head_name):
         key = profile.source_tensor_name(accessor() + ".weight")
         row = tensors.get(key)
@@ -160,13 +202,14 @@ def inspect_checkpoint(root: Path, *, metadata_only: bool = False) -> tuple[dict
     draft["supported_lanes"] = []
     draft.pop("preferred_lane", None)
     draft.pop("default_serving_profile", None)
-    if prefix is not None:
-        draft["shard_regexes"] = {**draft.get("shard_regexes", {}), "body_layer_prefix": prefix.rstrip(".")}
+    if weight_map:
+        draft["shard_regexes"] = {**draft.get("shard_regexes", {}), "body_layer_prefix": next(iter(layer_indices["body"]))}
     ModelStructureSpec.from_dict(draft)
     report = {
         "schema": "prismaquant.day0_intake.v1", "status": "draft_only", "checkpoint": str(root),
         "model_type": config["model_type"], "architectures": config["architectures"],
         "profile": profile.name, "profile_registered": registered, "native_serving_qualified": False,
+        "layer_indices": layer_indices,
         "dimensions": dimensions, "source": source, "profile_groups": dict(sorted(groups.items())),
         "unsupported_module_kinds": unsupported, "runtime_checks_executed": [],
         "runtime_checks_not_executed": ["BF16 tensor-parallel degree two load and generation", "native serving qualification"],
@@ -217,6 +260,9 @@ def main(argv=None) -> int:
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--checkpoint", type=Path)
     source.add_argument("--model-id")
+    parser.add_argument("--bf16-size-manifest", type=Path,
+                        help="Verify a local FP8 index total at two bytes per element. Supply trusted JSON with "
+                             "index_sha256 and shard_sha256 (file name to SHA-256). Reads all shard bytes.")
     parser.add_argument("--revision", help="Full model repository commit, not a branch or tag")
     parser.add_argument("--download-dir", type=Path, help="Hugging Face local_dir; no separate artifact cache")
     parser.add_argument("--hub-endpoint", help="Optional Hugging Face Hub endpoint")
@@ -238,6 +284,8 @@ def main(argv=None) -> int:
         parser.error("--download-dir is required with --model-id")
     if args.checkpoint and (args.revision or args.download_dir or args.hub_endpoint):
         parser.error("local checkpoint inputs cannot include remote download inputs")
+    if args.bf16_size_manifest and not args.checkpoint:
+        parser.error("--bf16-size-manifest requires a local checkpoint")
     runtime = args.bf16_tp2 or args.bf16_tp2_preflight
     if runtime and not args.runtime_image:
         parser.error("--runtime-image is required for the BF16 degree-two check")
@@ -253,7 +301,9 @@ def main(argv=None) -> int:
         parser.error("runtime length and memory utilization must be positive and within their ranges")
     try:
         root = _download(args, full=False) if args.model_id else args.checkpoint.resolve(strict=True)
-        draft, report = inspect_checkpoint(root, metadata_only=bool(args.model_id))
+        draft, report = inspect_checkpoint(root, metadata_only=bool(args.model_id),
+                                           bf16_size_manifest=args.bf16_size_manifest,
+                                           require_bf16=args.bf16_tp2 and not args.model_id)
         if runtime:
             config, text, _ = _config(root)
             if config.get("quantization_config") or text.get("quantization_config"):
@@ -261,14 +311,9 @@ def main(argv=None) -> int:
             limit = text.get("max_position_embeddings")
             if type(limit) is int and args.max_model_len > limit:
                 raise ValueError("max-model-len exceeds config.max_position_embeddings")
-        if args.bf16_tp2:
-            if args.model_id:
-                root = _download(args, full=True)
-                draft, report = inspect_checkpoint(root)
-            document, tensors, _ = _source(root, metadata_only=False)
-            for name, row in tensors.items():
-                if len(row["shape"]) >= 2 and row["dtype"] != "BF16":
-                    raise ValueError(f"the BF16 check requires BF16 source weights: {name} is {row['dtype']}")
+        if args.bf16_tp2 and args.model_id:
+            root = _download(args, full=True)
+            draft, report = inspect_checkpoint(root, require_bf16=True)
         if args.tokenizer_subdir and (args.bf16_tp2 or not args.model_id):
             tokenizer = root / args.tokenizer_subdir
             if not tokenizer.is_dir() or tokenizer.is_symlink():
