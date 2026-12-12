@@ -87,6 +87,18 @@ def test_a_later_verified_slice_reads_and_checks_only_its_blocks(shard, index):
         assert seen[-1] == ("a", digest(values["a"]), 32)
 
 
+def test_an_empty_verified_slice_charges_no_bytes(tmp_path):
+    """#6312 item 4: ``[1:, 4:]`` of a ``(1, 4)`` tensor starts past the tensor's end, and the verifier got -16 bytes."""
+    path, row = tmp_path / "row.safetensors", torch.arange(4, dtype=torch.float32).reshape(1, 4)
+    save_file({"r": row}, path)
+    seen = []
+    with open(path, "rb") as held, DescriptorShardReader(held.fileno(), "pt", verify_bytes=lambda *got: seen.append(got)) as reader:
+        rows = reader.get_slice("r")
+        assert torch.equal(rows[0:1], row) and torch.equal(rows[:, 1:3], row[:, 1:3])  # two walks keep the block digests
+        del seen[:]
+        assert rows[1:, 4:].shape == (0, 0) and seen == [("r", digest(row), 0)]
+
+
 def test_a_block_that_changed_after_the_verified_walk_is_refused_and_not_delivered(shard):
     path, values, fetched = shard
     seen = []

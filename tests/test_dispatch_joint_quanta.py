@@ -1179,6 +1179,28 @@ def test_stage_b_spill_is_validated_and_sealed_in_outer_request(
     assert stage_b_spill_environment(actual, sealed) == env
 
 
+def test_stage_b_scratch_tiers_are_sealed_in_outer_request(tmp_path, campaign):
+    """#6312 item 2: the row holds the tier list of a declared spill, and an rdma tier needs its own bind."""
+    import dispatch_joint_quanta as dispatch
+    root, ram = '/home/rob/pb-scratch/glm-stageb-spill', '/mnt/ram/glm-stageb-spill'
+    tiers = json.dumps([dict(path=ram, bytes_per_second=11e9, rdma=True, max_bytes=1 << 30)])
+    env = {'PRISMAQUANT_STAGE_B_SPILL_ROOT': root, 'PRISMAQUANT_STAGE_B_SPILL_MAX_BYTES': str(200 << 30),
+           'PRISMAQUANT_SCRATCH_TIERS': tiers}
+    mounts = [{'source': place, 'target': place} for place in (root, ram)]
+    record = _bind(_record(campaign, 1, slice_dir=tmp_path), _receipt(campaign),
+                   tmp_path / 'adjoint-slices')
+    path = tmp_path / 'record.json'; path.write_text(json.dumps(record))
+    args = dict(record_path=path, output_root=tmp_path / 'out')
+    dispatch.SPEC_PATH.write_text(json.dumps(
+        {'container': {'image': 'sha256:' + '0' * 64, 'mounts': mounts}, 'env': env}))
+    sealed = quantum_argv(record, timeout_s=3600, **args)["env"]
+    assert all(sealed.get(name) == value for name, value in env.items())
+    dispatch.SPEC_PATH.write_text(json.dumps(
+        {'container': {'image': 'sha256:' + '0' * 64, 'mounts': mounts[:1]}, 'env': env}))
+    with pytest.raises(dispatch.DispatchRefused, match='Stage B rdma tier requires an explicit writable identity bind'):
+        quantum_argv(record, timeout_s=3600, **args)
+
+
 _COTANGENT = ('PRISMAQUANT_STAGE_B_COTANGENT_ROOT', 'PRISMAQUANT_STAGE_B_COTANGENT_MAX_BYTES')
 _SPILL = ('PRISMAQUANT_STAGE_B_SPILL_ROOT', 'PRISMAQUANT_STAGE_B_SPILL_MAX_BYTES')
 _CACHE_2798 = ('PRISMAQUANT_CONTAINER_CACHE_ROOT', 'PRISMAQUANT_CONTAINER_CACHE_MAX_BYTES')
