@@ -104,6 +104,16 @@ def test_head_only_fixed_only_and_wire_only_repairs():
     assert empty.shards == bundles == () and empty.makespan_s == 0
 
 
+def test_short_decoder_can_fit_a_joint_sweep_when_the_head_alone_cannot():
+    # Two decoder inputs fit. The separate head reservation of three does not.
+    memory = dict(boundary_slot_bytes=1, prelude_bytes=0, head=LayerCostProfile(0, 2, 3))
+    hosts = [HostEnvelope("small", 2)]
+    with pytest.raises(ValueError, match="layer 2"):
+        plan_shards([LAYER] * 2, hosts, score_layers=[2], **memory)
+    joint, = plan_shards([LAYER] * 2, hosts, **memory).shards
+    assert (joint.first, joint.last, joint.peak_bytes) == (0, 2, 2)
+
+
 def test_pinned_planning_assigns_the_host_to_each_job(campaign_checkout, put, tmp_path):
     work, out = tmp_path / "work", tmp_path / "jobs"
     (tmp_path / "model").mkdir()
@@ -282,6 +292,10 @@ def test_legacy_and_typed_draws_and_refinement(draw, tmp_path):
              for name in ("catalog", "sensitivity")}
     refine = dict(previous=prior, unit_formats={"up": ["BF16"], "down": ["BF16"]})
     assert join("same", **refine)["stage1_draw_sha256"] == typed["stage1_draw_sha256"]
+    typed["stage1_inputs"]["numeric_class"] = NUMERIC | dict(device_arch="gfx1201")
+    altered = write(tmp_path, "altered", codec.encoded(typed))
+    with pytest.raises(ValueError, match="numeric_class"):
+        join("swapped", **(refine | dict(previous=prior | dict(catalog=altered))))
     receipts[0]["inputs"]["numeric_class"] = receipts[0]["numeric_class"] = receipts[1]["numeric_class"] = (
         NUMERIC | dict(device_arch="gfx1201"))
     with pytest.raises(ValueError, match="prior Stage 1 numeric_class"):
