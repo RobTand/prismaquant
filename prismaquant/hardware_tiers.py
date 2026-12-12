@@ -29,20 +29,6 @@ class Tier(NamedTuple):
     numa_bind: Callable[[int, int], object] | None = None  # places the host buffers an rdma tier's reads fill
 
 
-def declared_tiers(declared):
-    """The declared scratch directories, checked, fastest first.
-
-    Two or more tiers each declare a positive ``bytes_per_second``: an undeclared rate would keep the listed
-    order, whatever the hardware.
-    """
-    for d in declared:
-        if set(d) - {"path", "bytes_per_second", "max_bytes", "rdma", "hca"} or (d.get("rdma") and "max_bytes" not in d):
-            raise ValueError(f"invalid scratch tier {d}: an rdma tier declares max_bytes")
-        if len(declared) > 1 and not d.get("bytes_per_second", 0) > 0:
-            raise ValueError(f"invalid scratch tier {d}: each of several tiers declares a positive bytes_per_second")
-    return sorted(declared, key=lambda tier: -tier.get("bytes_per_second", 0))
-
-
 def scratch_tiers(cap, declared, *, fits, beside=(0, 0), headroom=0.10, binder=None):
     """Memory first, then each declared directory, fastest first.
 
@@ -72,7 +58,8 @@ def scratch_tiers(cap, declared, *, fits, beside=(0, 0), headroom=0.10, binder=N
         except LookupError as error:  # a declared HCA this host lacks: the tier is unavailable here, the next one serves
             print(f"[scratch] skips rdma tier {d['path']}: {error}", flush=True)
             return False, None
-    placed = [(d, *bound(d)) for d in declared_tiers(declared)]
+    from .perturbed_x_cache import declared_scratch_tiers
+    placed = [(d, *bound(d)) for d in declared_scratch_tiers(declared)]
     return memory + [Tier(d["path"], d.get("bytes_per_second", 0), admits_disk(d["path"], d.get("max_bytes", math.inf)),
                           d.get("rdma", False), hook) for d, available, hook in placed if available]
 

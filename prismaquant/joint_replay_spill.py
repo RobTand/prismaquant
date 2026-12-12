@@ -158,13 +158,13 @@ def spill_homes(root, max_bytes, environ=None):
     declared root only.
     """
     from .contract_checks import strict_json_loads
-    from .hardware_tiers import declared_tiers
+    from .perturbed_x_cache import declared_scratch_tiers
 
     environ = os.environ if environ is None else environ
     declared = strict_json_loads(environ.get("PRISMAQUANT_SCRATCH_TIERS", "[]"),
                                  duplicate=ValueError, constant=ValueError)
     return [*((tier["path"], min(max_bytes, tier["max_bytes"]), True)
-              for tier in declared_tiers(declared) if tier.get("rdma")), (root, max_bytes, False)]
+              for tier in declared_scratch_tiers(declared) if tier.get("rdma")), (root, max_bytes, False)]
 
 
 def experts_per_token(model):

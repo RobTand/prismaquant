@@ -73,9 +73,10 @@ def test_a_later_verified_slice_reads_and_checks_only_its_blocks(shard, index):
     seen = []
     with open(path, "rb") as held, DescriptorShardReader(held.fileno(), "pt", verify_bytes=lambda *row: seen.append(row)) as reader:
         rows = reader.get_slice("w")
-        assert torch.equal(rows[0:1], values["w"][0:1])
-        # The first verified slice walks the whole tensor: only that binds its bytes to the pinned digest.
-        assert sum(fetched) == 2560 and seen == [("w", digest(values["w"]), 2560)]
+        assert torch.equal(rows[0:1], values["w"][0:1]) and torch.equal(rows[39:40], values["w"][39:40])
+        # A verified slice walks the whole tensor: only that binds its bytes to the pinned digest. The first walk
+        # hashes one time, as before; the second also keeps the digest of each block.
+        assert sum(fetched) == 2 * 2560 and seen == [("w", digest(values["w"]), 2560)] * 2
         del fetched[:], seen[:]
         assert torch.equal(rows[index], values["w"][index])
         flat = torch.arange(640).reshape(40, 16)[index].flatten()
@@ -97,7 +98,7 @@ def test_a_block_that_changed_after_the_verified_walk_is_refused_and_not_deliver
 
     with open(path, "r+b") as held, DescriptorShardReader(held.fileno(), "pt", verify_bytes=verify) as reader:
         rows = reader.get_slice("w")
-        assert torch.equal(rows[0:1], values["w"][0:1])
+        assert torch.equal(rows[0:1], values["w"][0:1]) and torch.equal(rows[1:2], values["w"][1:2])
         start = reader.tensor_span("w")[0]
         held.seek(start + 20 * BLOCK + 3)
         held.write(b"\xff")
@@ -107,12 +108,16 @@ def test_a_block_that_changed_after_the_verified_walk_is_refused_and_not_deliver
         with pytest.raises(RuntimeError, match="content changed during consumption"):
             rows[19:22]  # block 20 no longer continues the verified SHA-256 state
         assert len(seen) == 1 and seen[0][1] != digest(values["w"]) and seen[0][2] == 2 * BLOCK
+        # A whole-tensor walk of the changed file has another digest, so a new reader refuses it at its first slice.
+        with DescriptorShardReader(held.fileno(), "pt", verify_bytes=verify) as fresh:
+            with pytest.raises(RuntimeError, match="content changed during consumption"):
+                fresh.get_slice("w")[0:1]
         # A verifier that only records does not turn the refusal into a delivery.
         with DescriptorShardReader(held.fileno(), "pt", verify_bytes=lambda *row: None) as lax:
             held.seek(start + 20 * BLOCK + 3)
             held.write(b"\x00")
             held.flush()
-            assert torch.equal(lax.get_slice("w")[0:1], values["w"][0:1])
+            assert torch.equal(lax.get_slice("w")[0:1], values["w"][0:1]) and torch.equal(lax.get_slice("w")[1:2], values["w"][1:2])
             held.seek(start + 20 * BLOCK + 3)
             held.write(b"\xff")
             held.flush()
@@ -127,3 +132,19 @@ def test_an_unverified_indexed_slice_reads_only_the_span_of_its_rows(shard):
         assert sum(fetched) == 3 * BLOCK  # rows 10 to 12, not all 40
         del fetched[:]
         assert torch.equal(reader.get_slice("w")[7:9], values["w"][7:9]) and fetched == [2 * BLOCK]  # contiguous: one read
+
+
+def test_the_engine_hashes_the_bytes_that_it_delivers(shard):
+    """The real pq-io-rs pass: its digest is of the bytes in the buffer, so a changed shard never verifies."""
+    if io_rs.library() is None:
+        pytest.skip("pq-io-rs is not configured; the engine pass is not exercised")
+    path, values, fetched = shard
+    seen = []
+    with open(path, "r+b") as held, DescriptorShardReader(held.fileno(), "pt", verify_bytes=lambda *row: seen.append(row)) as reader:
+        assert torch.equal(reader.get_tensor("w"), values["w"])
+        assert seen == [("w", digest(values["w"]), 2560)] and fetched == []
+        held.seek(reader.tensor_span("w")[0] + 1000)
+        held.write(b"\xff")
+        held.flush()
+        changed = reader.get_tensor("w")
+        assert seen[1] == ("w", digest(changed), 2560) and seen[1][1] != seen[0][1] and not torch.equal(changed, values["w"])

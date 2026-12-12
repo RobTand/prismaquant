@@ -1409,6 +1409,7 @@ pq_py_library(
         "//:prismaquant/autoscale",
         "//:prismaquant/capture_layer_chain",
         "//:prismaquant/file_identity",
+        "//:prismaquant/mapped_weights",
         "//:prismaquant/model_runtime",
         "//:prismaquant/mount_facts",
         "//:prismaquant/streamed_boundary_artifacts",
@@ -18502,6 +18503,7 @@ pq_py_test(
         "//:pqtel/__init__",
         "//:prismaquant/__init__",
         "//:prismaquant/capture_layer_chain",
+        "//:prismaquant/io_rs",
         "//:prismaquant/layer_major",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
@@ -34440,7 +34442,6 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/format_registry",
-        "//:prismaquant/joint_replay_spill",
         "//:prismaquant/model_profiles/__init__",
         "//:prismaquant/model_profiles/qwen3_5",
         "//:prismaquant/perturbed_x_cache",

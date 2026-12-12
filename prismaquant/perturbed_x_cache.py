@@ -810,7 +810,7 @@ class StageBSpillScratch:
             raise RuntimeError(
                 f"Stage B spill needs at least {nbytes} bytes for this layer but "
                 f"its ceiling is {max_bytes}")
-        root = self.require_local_root(directory, rdma)
+        root = self.require_local_root(directory, rdma=True) if rdma else self.require_local_root(directory)
         self.root = root
         self.allocated = 0
         self._file = tempfile.TemporaryFile(prefix='pq-stage-b-spill-', dir=root)
@@ -943,6 +943,20 @@ def _mount(resolved):
 
 def _nfs_over_rdma(fstype, options):
     return fstype in {'nfs', 'nfs4'} and 'proto=rdma' in options.split(',')
+
+
+def declared_scratch_tiers(declared):
+    """The declared scratch directories, checked, fastest first.
+
+    Two or more tiers each declare a positive ``bytes_per_second``: an undeclared rate would keep the listed
+    order, whatever the hardware.
+    """
+    for d in declared:
+        if set(d) - {"path", "bytes_per_second", "max_bytes", "rdma", "hca"} or (d.get("rdma") and "max_bytes" not in d):
+            raise ValueError(f"invalid scratch tier {d}: an rdma tier declares max_bytes")
+        if len(declared) > 1 and not d.get("bytes_per_second", 0) > 0:
+            raise ValueError(f"invalid scratch tier {d}: each of several tiers declares a positive bytes_per_second")
+    return sorted(declared, key=lambda tier: -tier.get("bytes_per_second", 0))
 
 
 def _direct_io_alignment(fd):

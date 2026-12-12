@@ -782,7 +782,6 @@ pq_py_library(
         ":prismaquant/activation_cache_io",
         ":prismaquant/contract_checks",
         ":prismaquant/dev_mode",
-        ":prismaquant/hardware_tiers",
         ":prismaquant/io_engine",
         ":prismaquant/joint_aura",
         ":prismaquant/joint_replay_metadata",

@@ -4,7 +4,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from copy import copy
 from inspect import signature
-import hashlib
 import os
 
 import torch
@@ -273,7 +272,8 @@ class DescriptorShardReader:
             raise ValueError("safetensors payload length differs from its header")
         self._fd, self._size, self._device = fd, size, device
         self._mapping = None
-        # name -> (the running SHA-256 after each block of a verified slice walk, the tensor's digest)
+        # name -> (the SHA-256 of each block, the tensor's SHA-256) from verified slice walks of that tensor.
+        # The first walk leaves no block digests: a tensor that is sliced one time is hashed one time.
         self._walks = {}
 
     def __enter__(self):
@@ -411,25 +411,36 @@ class DescriptorShardReader:
 
         scratch = memoryview(bytearray(min(end - start, (SOURCE_SLICE_BLOCK_BYTES // width) * width)))
         step, verify = len(scratch) or 1, self._verify_bytes
-        states, digest = self._walks.get(name, ([], None))
-        lo, hi = 0, end - start
-        if verify is None or digest is not None:
-            # Only the blocks of the selection: nothing to hash, or a verified walk left the states that check them.
-            lo, hi = near // step * step, min(hi, -(-far // step) * step)
-        running = None if verify is None else states[lo // step - 1].copy() if lo else hashlib.sha256()
-        for offset in range(lo, hi, step):
-            chunk = scratch[:end - start - offset]
-            self._fill_tensor_bytes(chunk, start + offset)
-            if running is not None:
-                running.update(chunk)
-                if digest is None:
-                    states.append(running.copy())
-                elif running.digest() != states[offset // step].digest():
-                    # Not the digest of the verified walk: the verifier refuses these bytes, and no caller gets them.
-                    verify(name, running.hexdigest(), offset + len(chunk) - lo)
+        blocks, digest = self._walks.get(name, (None, None))
+
+        def walk(lo, hi):
+            for offset in range(lo, hi, step):
+                chunk = scratch[:end - start - offset]
+                self._fill_tensor_bytes(chunk, start + offset)
+                yield offset, chunk
+
+        if verify is None or blocks is not None:
+            # Only the blocks of the selection: nothing to hash, or each block must equal the verified walk's block.
+            lo, hi = near // step * step, min(end - start, -(-far // step) * step)
+            for offset, chunk in walk(lo, hi):
+                if blocks is not None and (found := bytes_sha256hex(chunk)) != blocks[offset // step]:
+                    # Not the bytes of the verified walk: the verifier refuses them, and no caller gets them.
+                    verify(name, found, offset + len(chunk) - lo)
                     raise RuntimeError(f"source tensor {name} changed after its verified read")
-            copy_chunk(chunk, offset)
-        if verify is not None:
-            verify(name, digest or running.hexdigest(), hi - lo)
-            self._walks[name] = states, digest or running.hexdigest()
+                copy_chunk(chunk, offset)
+            if blocks is not None:
+                verify(name, digest, hi - lo)
+        else:
+            blocks = None if digest is None else []
+
+            def hashed():
+                for offset, chunk in walk(0, end - start):
+                    if blocks is not None:
+                        blocks.append(bytes_sha256hex(chunk))
+                    copy_chunk(chunk, offset)
+                    yield chunk
+
+            digest = chunks_sha256hex(hashed())
+            verify(name, digest, end - start)
+            self._walks[name] = blocks, digest
         return raw, selected.shape
