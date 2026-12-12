@@ -6101,7 +6101,8 @@ def embedding_inputs(tmp_path, monkeypatch, put):
     cfg = put("model/config.json", config)
     weights = torch.arange(64 * 256, dtype=torch.float32).sin().reshape(64, 256).bfloat16()
     source = tmp_path / "model"
-    save_file({key: weights.flip(0), head + ".weight": weights, MTP + ".weight": torch.eye(256).bfloat16()},
+    # The Qwen4ExpMTP census fixes the output projection at 2048 rows.
+    save_file({key: weights.flip(0), head + ".weight": weights, MTP + ".weight": torch.eye(128).repeat(16, 1).bfloat16()},
               source / "model.safetensors")
     embedding = _plan_embedding(dict(embedding_format=fmt), config, {key: dict(dtype="BF16", shape=[64, 256])}, [], 1)
     block = dict(module=head, members=[head], candidate_formats=[[fmt, fmt]])
@@ -6203,7 +6204,8 @@ def embedding_arm(root, spec, monkeypatch):
         calibration=write(root, "cal", codec.encoded(dict(text_sha256="a"*64, fit_ids_sha256=token_ids_int32_sha256(fit), fit_tokens=3))))
     calibration = campaign_fit_draw(plan, inputs, root)[1]
     for unit, key in ((head, "hessian_reference"), (MTP, "mtp_hessian_reference")):
-        ref = wire_reference(root / unit, model, {unit: weights[unit + ".weight"]}, calibration, {unit: torch.eye(256)})
+        weight = weights[unit + ".weight"]
+        ref = wire_reference(root / unit, model, {unit: weight}, calibration, {unit: torch.eye(weight.shape[1])})
         inputs[key] = file_pin(ref)
     wires = root / "wires"
     block, = read_pin(root, spec["topology"])["blocks"]
