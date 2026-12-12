@@ -3632,6 +3632,32 @@ pq_py_test(
 )
 
 pq_py_library(
+    name = "test_pact_campaign_report_integrity_lib",
+    srcs = [
+        "test_pact_campaign_report_integrity.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/commingling_receipt",
+        "//:prismaquant/digests",
+        "//:prismaquant/pact_campaign",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/pact_campaign_package",
+        "//:prismaquant/pact_campaign_report",
+        "//:prismaquant/pact_campaign_roles",
+        "//:prismaquant/pact_checkpoint_catalog",
+        "//:prismaquant/pact_checkpoint_files",
+        "//:prismaquant/pact_v2_binder",
+        ":pact_v2_fixtures",
+        "@pq_pip//numpy",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//tokenizers",
+    ],
+)
+
+pq_py_library(
     name = "test_full_engine_resource_report_rs_lib",
     srcs = [
         "test_full_engine_resource_report_rs.py",
@@ -20196,6 +20222,27 @@ pq_py_test(
     path = "tests/test_layer0_additive_field_gate_audit.py",
     library = ":test_layer0_additive_field_gate_audit_lib",
     deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_pact_campaign_report_integrity",
+    path = "tests/test_pact_campaign_report_integrity.py",
+    library = ":test_pact_campaign_report_integrity_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_measure",
+        "//:tools/pact_runtime_prices",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
+        "//:tools/pq_profile_child",
+        "//:tools/tessera_campaign_container",
+        "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
     timeout = "moderate",
