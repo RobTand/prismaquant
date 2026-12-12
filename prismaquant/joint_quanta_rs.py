@@ -26,8 +26,8 @@ Python reference runs, raising its own refusals. In ``rust`` a decline raises. A
 code or a malformed reply raises in both modes: a configured engine never falls back
 in silence.
 
-Imports only the standard library and ``digests`` (itself stdlib-only): a leaf of the
-import graph.
+Imports only the standard library and ``rust_engines``, which finds the library and holds
+the loader (``load_sealed_cdylib``).
 """
 from __future__ import annotations
 

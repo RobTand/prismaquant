@@ -494,6 +494,9 @@ def test_a_stage_b_launch_gets_the_rdma_tier_bind_and_the_tier_list():
     for launch in (spill_only, spill_only | {runner.SCRATCH_TIERS_ENV: "[]"}):  # not the list that the spec holds
         with pytest.raises(RuntimeError, match="disagrees with the sealed launch"):
             runner.local_scratch_environment(data, launch)
+    del data["env"][runner.SCRATCH_TIERS_ENV]  # the launch alone can hold the list, as it can hold the spill root
+    assert runner.local_scratch_environment(data, sealed) == sealed
+    data["env"][runner.SCRATCH_TIERS_ENV] = sealed[runner.SCRATCH_TIERS_ENV]
     # Without a declared spill the list is not this rule's: a PACT stage checks its own tiers.
     del data["env"][runner.STAGE_B_SPILL_ENV[0]], data["env"][runner.STAGE_B_SPILL_ENV[1]]
     assert runner.local_scratch_request_environment(data) == {}

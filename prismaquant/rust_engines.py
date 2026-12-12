@@ -2,6 +2,8 @@
 
 Only callers with a Python implementation use optional_engine. A configured
 or mounted engine must pass the same checks in every installation.
+load_sealed_cdylib is the one loader of the ctypes bridges, and seal_engine
+makes the sealed copy that a bridge executes as a program.
 """
 from __future__ import annotations
 
@@ -488,7 +490,7 @@ def _settle(state: list, lib: list, ok: list) -> None:
 
 
 def load_sealed_cdylib(crate: str, path: str, pin: str, *, prefix: str, abi: int, signatures: Mapping[str, list],
-                       error: type = RustEnvError, wording: Mapping[str, str] = LOAD_WORDING) -> ctypes.CDLL:
+                       error: type, wording: Mapping[str, str] = LOAD_WORDING) -> ctypes.CDLL:
     """Load the library at ``path`` from a sealed in-memory copy of the bytes that hash to ``pin``.
 
     ``path`` is walked through directory descriptors without following a symlink, and the leaf must be a
@@ -496,7 +498,8 @@ def load_sealed_cdylib(crate: str, path: str, pin: str, *, prefix: str, abi: int
     ``/proc/self/fd/<memfd>``, so neither a swapped file nor a noexec directory matters. The library must
     report ``abi`` from ``<prefix>abi_version``; each ``<prefix><name>`` of ``signatures`` then returns
     ``int32`` and takes its argument types. Each refusal is ``error(wording[kind])``. The caller holds its own
-    lock and cache: the registry below is not locked.
+    lock and cache. ``_SEALED`` only reports which memfds are reserved (``sealed_cdylib_fds``): a memfd stays
+    open because nothing closes it, not because it is listed.
 
     The memfd stays open for as long as the mapping lives. glibc names a loaded object by its path; closing
     the memfd while the object is mapped would let a later load reuse the number and be handed this object
