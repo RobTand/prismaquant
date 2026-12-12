@@ -54,6 +54,45 @@ def test_fp8_teacher_matches_wire(tmp_path, monkeypatch, kind):
     roles = wire.wire_roles(catalog[FMT][name])
     expected = teacher.split([64, 96]) if kind == "fused" else [teacher]
     assert [r["identity"]["source"] for r in roles] == [tensor_identity(w) for w in expected]
+    for role in roles:
+        assert role["native_fp8"] == dict(weight=tensor_identity(codes), weight_scale_inv=tensor_identity(scales),
+                                          block=[128, 128], cast_order="bf16(weight) * bf16(weight_scale_inv)")
     teacher[-1, -1] += 1
     with pytest.raises(ValueError, match="wire differs from native source"):
         wire.scored_wires({name: teacher}, [FMT], tmp_path, catalog, {name: key}, {})
+
+
+@pytest.mark.parametrize("scale, error", [
+    (None, "missing checkpoint tensor .*weight_scale_inv"),
+    ([[1.0, 2.0]], "weight_scale_inv.*expected"),
+    ([[1.0], [float("nan")]], "weight_scale_inv.*finite"),
+    ([[float("inf")], [1.0]], "weight_scale_inv.*finite"),
+])
+def test_invalid_scale_refuses_before_publication(tmp_path, monkeypatch, scale, error):
+    codes = torch.ones(160, 32).to(torch.float8_e4m3fn)
+    with pytest.raises(ValueError, match=error):
+        encode(tmp_path, monkeypatch, "expert", codes, None if scale is None else torch.tensor(scale))
+    assert not list(tmp_path.glob("*.tessera"))
+
+
+def test_physical_sources_with_equal_bf16_values_keep_distinct_keys(tmp_path, monkeypatch):
+    codes = torch.randn(32, 32, generator=torch.Generator().manual_seed(6259)).to(torch.float8_e4m3fn)
+
+    def record(weight, scale=None, block=(128, 128)):
+        catalog, name, *_ = encode(tmp_path, monkeypatch, "dense", weight, scale, block)
+        return catalog[FMT][name]
+
+    original = record(codes.bfloat16())
+    assert "native_fp8" not in original
+    assert original["identity"]["source"] == tensor_identity(codes.bfloat16())
+    for dtype in (torch.float16, torch.float32):
+        plain = record(codes.to(dtype))
+        assert "native_fp8" not in plain
+        assert plain["identity"]["source"] == tensor_identity(codes.to(dtype))
+    keys = {original["weight_wire_key"]}
+    for scale, block in [(1.0, 128), (1.001, 128), (1.0, 32)]:
+        native = record(codes, torch.tensor([[scale]]), (block, block))
+        assert native["identity"] == original["identity"]
+        assert native["blob_sha256"] == original["blob_sha256"]
+        assert native["weight_wire_key"] not in keys
+        keys.add(native["weight_wire_key"])
