@@ -81,6 +81,9 @@ def test_binding_cap_prefers_resident_then_format_even_at_zero_gap():
 
     a, b, c = (option(f, "A", 1, [f], 0, (2, n)) for f, n in (("a", 3), ("b", 3), ("c", 4)))
     assert _exact_reference([[c, b, a]], (2, 4), [c], [1, 0]) == [a]
+    # The first block decides a tie between (x, z) and (z, x) at the same total bytes.
+    z = option("z", "A", 1, ["z"], 3, (1,))
+    assert _exact_reference([[z, x], [x, z]], (5,), [z, x], [1]) == [x, z]
 
 
 def test_highs_receives_zero_absolute_and_relative_gaps(monkeypatch):
@@ -190,7 +193,7 @@ def test_independent_reference_keeps_legal_on_cap_option_and_refuses_unproven_re
     with pytest.raises(ValueError, match="hard B2 cap"):
         verified_release_rows(policy, forged, schedule, catalog, plan, **args)
 
-    # HiGHS has a feasible loss-150 incumbent and a loss-100 bound at timeout.
+    # Exact replay repairs a loss-150 incumbent on success. A timeout still refuses it.
     from numpy import array
     from scipy.optimize import OptimizeResult
     monkeypatch.setattr(pact_release_master, "milp", lambda *a, **kw: OptimizeResult(
