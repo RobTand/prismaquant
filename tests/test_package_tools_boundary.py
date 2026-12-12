@@ -53,11 +53,11 @@ def _message_ids(tree: ast.AST) -> set[int]:
     return ids
 
 
-def tools_references(source: str, in_repository=lambda path: True) -> list[tuple[str, str]]:
+def tools_references(source: str, repository=None) -> list[tuple[str, str]]:
     """``(kind, value)`` for each reach into ``tools``, spelled as written.
 
-    ``in_repository`` tells if a path of the repository starts with ``tools/<path>``, for a path below
-    another directory.
+    ``repository`` holds the paths of the repository below ``tools``. It decides a ``tools/<path>`` below
+    another directory. With ``None``, each such path counts.
     """
     tree = ast.parse(source)
     # Python can normalize a non-ASCII identifier to "tools".
@@ -68,7 +68,8 @@ def tools_references(source: str, in_repository=lambda path: True) -> list[tuple
              for kind, pattern in _STRINGS for match in pattern.finditer(value)
              # A sentence period is not part of a path.
              if (token := match[0].rstrip("."))
-             and (value[match.start() - 1:match.start()] != "/" or in_repository(token))]
+             and (value[match.start() - 1:match.start()] != "/" or repository is None
+                  or any(path.startswith(token) for path in repository))]
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             found += [("import", alias.name) for alias in node.names
@@ -87,8 +88,8 @@ def tools_references(source: str, in_repository=lambda path: True) -> list[tuple
     return found
 
 
-def _repository_has(token: str) -> bool:
-    return any(path.relative_to(ROOT).as_posix().startswith(token) for path in (ROOT / "tools").rglob("*"))
+def _repository() -> list[str]:
+    return [path.relative_to(ROOT).as_posix() for path in (ROOT / "tools").rglob("*")]
 
 
 def test_scanner_sees_every_import_form():
@@ -127,17 +128,18 @@ def test_scanner_sees_path_calls_and_only_the_tools_of_this_repository():
     assert tools_references(source) == [("path", "tools")] * 3
     # tools/<path> below another directory is this repository's only when a path of the repository starts so.
     source = 'A = "/opt/fleet/tools/a.sh"\nB = "/source/tools/b.py"\nC = f"{ROOT}/tools/c.py"\nD = "tools/d.py"\n'
-    assert sorted(tools_references(source, {"tools/b.py", "tools/c.py"}.__contains__)) == [
+    assert sorted(tools_references(source, ["tools/b.py", "tools/c.py"])) == [
         ("path", "tools/b.py"), ("path", "tools/c.py"), ("path", "tools/d.py")]
     # A piece of an f-string is the start of a path. tools/pact_host_stage.py is in the repository.
     source = 'A = f"{source}/tools/pact_{stage}.py"\nB = "/mnt/shared/lead/tools/fxe.sh"\n'
-    assert tools_references(source, _repository_has) == [("path", "tools/pact_")]
+    assert tools_references(source, _repository()) == [("path", "tools/pact_")]
 
 
 def test_package_references_to_tools_equal_the_frozen_allowlists():
+    repository = _repository()
     live = Counter(f"{rel}\t{kind}\t{value}"
                    for rel, source in python_files("prismaquant")
-                   for kind, value in tools_references(source, _repository_has))
+                   for kind, value in tools_references(source, repository))
     imports = Counter({key: count for key, count in live.items() if "\timport\t" in key})
     remedy = "move the logic into a package owner and leave tools argv and printing"
     assert_equal(imports, "package_tools.txt", remedy)
