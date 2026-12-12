@@ -46,7 +46,8 @@ def _callee(node: ast.Call) -> str | None:
 
 def _starts_a_path(token: str, repository) -> bool:
     """Whether a path of ``repository`` starts with ``token`` in its normal form, and ``token`` stays in tools."""
-    start = posixpath.normpath(token)
+    # normpath removes the last "/", and without it tools/c/ is the start of tools/ci/x.py.
+    start = posixpath.normpath(token) + "/" * token.endswith("/")
     return (start + "/").startswith("tools/") and any(path.startswith(start) for path in repository)
 
 
