@@ -2622,66 +2622,64 @@ def test_serving_refuses_writable_shared_shard(tmp_path):
         bind_shared_view(shared, tmp_path, shared["weight_map"])
 
 
-def test_teacher_logits_consume_authenticated_snapshot(tmp_path, monkeypatch):
+def test_teacher_window_reads_the_open_file_and_refuses_invalid_inputs(tmp_path):
     import numpy as np
     hidden = torch.tensor([[3., 1.], [4., 2.], [0., 1.]])
-    path = tmp_path/"gold.npy"
+    path, other = tmp_path/"gold.npy", tmp_path/"other.npy"
     original = hidden[:-1].double().log_softmax(-1).numpy()
     np.save(path, original)
+    np.save(other, original[:, ::-1])
     pin = file_pin(path)
-    load = np.load
-    def read(*args, **kwargs):
-        assert Path(args[0]).parent.parent == tmp_path
-        np.save(path, original[:, ::-1])
-        return load(*args, **kwargs)
-    monkeypatch.setattr(np, "load", read)
-    probe = SimpleNamespace(rank=0, hidden=hidden, score_logits=lambda x: (x, {}))
-    result = score_window(probe, [0,1,0], tmp_path/"arm.npy", pin)
-    assert result["kl"] == pytest.approx(0., abs=1e-14)
+    def replace(batch):
+        if other.exists():
+            other.replace(path)
+        return batch, {}
+    def run(ref):
+        probe = SimpleNamespace(rank=0, hidden=hidden, score_logits=replace)
+        return score_window(probe, [0, 1, 0], tmp_path/"arm.npy", ref)
+    assert run(pin)["kl"] == 0. and not other.exists()
+    with pytest.raises(ValueError, match="teacher window digest"):
+        run(pin)
+    other.symlink_to(path)
+    with pytest.raises(OSError):
+        run(dict(file_pin(path), path=other))
+    other.unlink()
+    with pytest.raises(ValueError, match="regular file"):
+        run(dict(pin, path=os.devnull))
+    with pytest.raises(ValueError, match="byte count"):
+        run(dict(pin, byte_count=1))
+    with pytest.raises(ValueError, match="dtype"):
+        run(dict(pin, dtype="bfloat16"))
+    path.write_bytes(path.read_bytes()[:-1])
+    with pytest.raises(ValueError, match="byte count"):
+        run(file_pin(path))
 
 
 @pytest.mark.parametrize("served", [False, True], ids=["teacher", "served"])
 @pytest.mark.parametrize("interrupted", [False, True], ids=["complete", "interrupted"])
-def test_score_window_closes_mapping_before_snapshot_cleanup(tmp_path, monkeypatch, served, interrupted):
+def test_score_window_closes_one_stream(tmp_path, monkeypatch, served, interrupted):
     import numpy as np
     from prismaquant import pact_campaign_gold as gold
 
     logits = torch.tensor([[2., 1.]], dtype=torch.float64).expand(18, -1)
     destination = tmp_path / "window.npy"
     teacher = None
-    maps, snapshots, chunks = [], [], []
+    streams, chunks = [], []
     if served:
         source = tmp_path / "teacher.npy"
         np.save(source, logits[:-1].log_softmax(-1).numpy())
         teacher = file_pin(source)
-        snapshot = gold.pinned_snapshot
-
-        @contextmanager
-        def check_before_unlink(*args):
-            with snapshot(*args) as path:
-                snapshots.append(path)
-                try:
-                    yield path
-                finally:
-                    assert path.is_file() and maps[0].closed
-
-        monkeypatch.setattr(gold, "pinned_snapshot", check_before_unlink)
-
-    owner, method = (np, "load") if served else (np.lib.format, "open_memmap")
-    open_mapping = getattr(owner, method)
-
-    def track_mapping(*args, **kwargs):
-        mapped = open_mapping(*args, **kwargs)
-        maps.append(mapped._mmap)
-        return mapped
-
-    monkeypatch.setattr(owner, method, track_mapping)
+    open_window = gold._open_window
+    def track(*args):
+        stream = open_window(*args)
+        streams.append(stream)
+        return stream
+    monkeypatch.setattr(gold, "_open_window", track)
 
     def score(batch):
-        if served:
-            assert snapshots[0].is_file()
-        if served or chunks:
-            assert not maps[0].closed
+        assert not streams[0].closed
+        if served and chunks:
+            assert streams[0].tell() == source.stat().st_size - (17-sum(chunks))*16
         chunks.append(len(batch))
         if interrupted and len(chunks) == 3:
             raise RuntimeError("scoring interrupted")
@@ -2697,10 +2695,9 @@ def test_score_window_closes_mapping_before_snapshot_cleanup(tmp_path, monkeypat
         if served:
             assert result["kl"] == pytest.approx(0., abs=1e-14)
         else:
-            np.testing.assert_allclose(np.load(destination), logits[:-1].log_softmax(-1).numpy())
+            np.testing.assert_array_equal(np.load(destination), logits[:-1].log_softmax(-1).numpy())
     assert chunks == [16, 1, 1]
-    assert len(maps) == 1 and maps[0].closed
-    assert all(not path.parent.exists() for path in snapshots)
+    assert len(streams) == 1 and streams[0].closed
 
 
 def test_local_census_geometry_includes_each_rank_role():
@@ -3870,6 +3867,9 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
                    contract_sha256=scope["contract_sha256"])
     if stamped:
         runtime.update(code)
+    teacher_index = put("teacher_logits", dict(scope_digest=digest, gate_ids_sha256=gate["sha256"],
+        model_sha256=scope["checkpoint_sha256"], stored_dtype="float64", shape=[2, 17, 3], vocab_size=3,
+        windows=[dict(shape=[17, 3], dtype="float64", byte_count=536)] * 2))
     metrics = dict(eval_window_count=2, teacher_logits_sha256="a"*64, gate_ids_sha256=gate["sha256"])
     common = dict(verdict="pass", runtime=runtime, stage2_scope_digest=digest)
     teacher = put("teacher", common | dict(kind="teacher", model_sha256=scope["checkpoint_sha256"],
@@ -3940,8 +3940,7 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
         gold_spec = dict(kind="uniform", image=QWEN4_PLAN_IMAGE if scenario == "price_image" else image, prices=prices,
                          gate_ids=gate, receipt=receipt_ref,
                          source_files=put("source_files", {"model.safetensors": scope["checkpoint_sha256"]}),
-                         teacher_logits=put("teacher_logits", dict(scope_digest=digest, gate_ids_sha256=gate["sha256"],
-                             model_sha256=scope["checkpoint_sha256"], windows=[{}, {}])))
+                         teacher_logits=teacher_index)
         gold_output = tmp_path / "gold-output"
         with pytest.raises(ValueError, match=refusal):
             served_arm(gold_spec, tmp_path, gold_output, plan_doc,
@@ -4018,8 +4017,7 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
             "frames": {operator: frame | {"operative_scales": {"dense": 3.0}}}})
         gold = dict(image=image, prices=wrong_prices, gate_ids=gate, receipt=receipt_ref,
                     source_files=put("source_files", {"model.safetensors": scope["checkpoint_sha256"]}),
-                    teacher_logits=put("teacher_logits", dict(scope_digest=digest, gate_ids_sha256=gate["sha256"],
-                        model_sha256=scope["checkpoint_sha256"], windows=[{}, {}])), frontier=frontier)
+                    teacher_logits=teacher_index, frontier=frontier)
         for kind, arm in zip(("uniform", "pact"), spec["arms"], strict=True):
             with pytest.raises(ValueError, match="served roles or activation scales differ"):
                 served_arm(gold | {"kind": kind}, tmp_path, output, plan_doc, modules, assignment, runtime,
@@ -4056,8 +4054,7 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
         gold = dict(kind="uniform", image=image, prices=prices, gate_ids=gate, receipt=receipt_ref,
                     checkpoint=checkpoint("served-sidecars", side.frames),
                     source_files=put("source_files", {"model.safetensors": scope["checkpoint_sha256"]}),
-                    teacher_logits=put("teacher_logits", dict(scope_digest=digest, gate_ids_sha256=gate["sha256"],
-                        model_sha256=scope["checkpoint_sha256"], windows=[{}, {}])))
+                    teacher_logits=teacher_index)
 
         def serve(**changed):
             served_arm(gold | changed, tmp_path, output, plan_doc, modules, assignment, runtime, None, workload,
