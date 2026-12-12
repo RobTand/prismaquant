@@ -5705,6 +5705,20 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/sequence_group_sharding",
+    srcs = [
+        "prismaquant/sequence_group_sharding.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+        ":prismaquant/kl_fisher",
+        ":prismaquant/layer_major",
+    ],
+)
+
+pq_py_library(
     name = "experiments/pb905_checkpoint_export",
     srcs = [
         "experiments/pb905_checkpoint_export.py",
