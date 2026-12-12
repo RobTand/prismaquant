@@ -272,6 +272,39 @@ class FluxJobsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'application intent'):
             jobs.validate_launch(submission, **{**intent, 'resources': jobs.FluxResources(2, 3, 0, 60, 'gb10')})
 
+    def test_a_row_passes_its_stage_b_spill_settings_in_checked_form_only(self):
+        # #6312: the preflight of a native row refused a declared Stage B spill, as it refuses each application setting.
+        from tools import tessera_campaign_container as adapter
+        names = (*adapter.STAGE_B_SPILL_ENV, adapter.SCRATCH_TIERS_ENV)
+        tiers = json.dumps([{'path': '/scratch/nvme', 'bytes_per_second': 1.5e9, 'max_bytes': 1 << 30}])
+        declared = dict(zip(names, ('/scratch/spill', '4096', tiers)))
+        mount = {'source': '/scratch/spill', 'target': '/scratch/spill', 'readonly': False}
+        # The settings of a row are the ones that the launcher reads from its sealed spec.
+        spill = adapter.local_scratch_request_environment({'container': {'mounts': [mount]}, 'env': declared})
+        self.assertEqual(spill, declared)
+        submission, run = self.submit_fixture(environment=spill)
+        self.assertLessEqual({f'--env={name}={value}' for name, value in spill.items()}, set(run.call_args.args[0]))
+        jobs.validate_launch(submission, argv=['/bin/echo', 'known'], source=self.source, resources=self.resources,
+                             environment=spill)
+        self.assertEqual((*jobs._SPILL_ENV, jobs._SCRATCH_TIERS_ENV), names)
+        root, ceiling, listed = names
+        self.assertEqual(jobs._environment(self.record, {root: '/scratch/spill', ceiling: '4096'})[root], '/scratch/spill')
+        malformed = [{root: '/scratch/spill'}, {ceiling: '4096'}, {listed: tiers}, {ceiling: '4096', listed: tiers},
+                     *({**spill, root: bad} for bad in ('scratch/spill', '/', '//scratch/spill', '/scratch/../etc',
+                                                        '/scratch/spill/', '/scratch/$HOME', '/scratch/{{tmpdir}}',
+                                                        '/scratch/spill\n', '', None)),
+                     *({**spill, ceiling: bad} for bad in ('0', '-1', '4096 ', '4e3', '٤٠٩٦', '', 4096)),
+                     *({**spill, listed: bad} for bad in (
+                         'tiers', '{}', '[1]', '[{}]', '[{"path": "nvme"}]', '[{"path": "/a", "path": "/b"}]',
+                         '[{"path": "/scratch/$HOME"}]', '[{"path": "/a", "max_bytes": NaN}]', ''))]
+        for setting in malformed:
+            with self.subTest(setting=setting), self.assertRaisesRegex(ValueError, 'malformed Stage B spill'):
+                jobs._environment(self.record, setting)
+        # Each other application setting stays refused, beside a spill in good form also.
+        for name in ('PRISMAQUANT_STAGE_B_COTANGENT_ROOT', 'PRISMAQUANT_STAGE_B_SPILL_ROOTS', 'API_TOKEN'):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'unsupported environment setting'):
+                jobs._environment(self.record, {**spill, name: '/scratch/other'})
+
     def test_instance_replacement_refuses_cancellation_of_reused_id(self):
         submission, _ = self.submit_fixture()
         with patch.object(jobs, '_flux_run', return_value=self.completed('new-generation\n')) as run:

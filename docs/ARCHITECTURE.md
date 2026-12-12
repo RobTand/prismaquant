@@ -1044,6 +1044,11 @@ The current CPU-only baseline and its resource/environment gates are unchanged.
 Strict data manifests/residency, produced-output authentication, pilots,
 GPU/container/device admission, unqualified application environments, priorities
 and unenforced progress-stall requirements explicitly refuse before any launch.
+One application environment is qualified (#6312): the Stage B spill declaration of a row, which is
+`PRISMAQUANT_STAGE_B_SPILL_ROOT` with `PRISMAQUANT_STAGE_B_SPILL_MAX_BYTES`, and `PRISMAQUANT_SCRATCH_TIERS`
+beside the two. `flux_jobs` checks only the form: a canonical absolute root, a positive decimal ceiling, and a
+strict JSON list of tiers with canonical absolute paths. It refuses `$` and `{{`, which Flux expands in a
+value, and each control character. The campaign launcher checks the binds of the declaration.
 A hard walltime does not replace a stall watchdog. Production campaign/export
 and ladder runs therefore remain held; numerical runtime pins and class
 placement attestations are preserved without claiming new qualification.
