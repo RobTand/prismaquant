@@ -79,6 +79,8 @@ def main(argv=None, *, backend: JobBackend | None = None) -> int:
         graph = campaign_graph(**strict_json_loads(args.manifest.read_bytes(), duplicate=ValueError, constant=ValueError))
         targets = graph.select(**filters)
         check.require(targets, "no selected nodes")
+        check.require(args.max_concurrent >= 1 and args.max_retries >= 0 and 0 < args.ceiling <= 1,
+                      "invalid concurrency, retry budget or byte ceiling")
         if args.action == "plan" or args.dry_run:
             print(*graph.plan(**filters), sep="\n")
             return 0
@@ -88,7 +90,7 @@ def main(argv=None, *, backend: JobBackend | None = None) -> int:
         with closing(ControllerLedger(args.ledger)) as ledger:
             controller = Reconciler(graph, backend, ledger, args.records / "pins", ceiling=args.ceiling,
                                     max_concurrent=args.max_concurrent, max_retries=args.max_retries)
-            previous = {}
+            previous, uncertain = {}, set()
             while True:
                 result = controller.status() if args.action == "status" else controller.reconcile(**filters)
                 for name in targets:
@@ -110,8 +112,14 @@ def main(argv=None, *, backend: JobBackend | None = None) -> int:
                                    for j in result.jobs.values()))
                 if all(n in result.jobs and result.jobs[n].state == JobState.SUCCEEDED for n in targets):
                     return 0
-                if not any(j.state in (JobState.PENDING, JobState.RUNNING) for j in result.jobs.values()):
-                    return 1
+                unknown = {n for n, job in result.jobs.items() if job.state == JobState.UNKNOWN}
+                running = any(j.state in (JobState.PENDING, JobState.RUNNING) for j in result.jobs.values())
+                if not running:
+                    if unknown and unknown <= uncertain:
+                        return 1
+                    if not unknown and not result.waiting_for_lease:
+                        return 1
+                uncertain = unknown
                 time.sleep(1)
     except (KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
         parser.error(str(exc))

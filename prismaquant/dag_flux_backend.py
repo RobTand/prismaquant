@@ -178,6 +178,8 @@ class FluxBackend:
             path = self.leases / f"{host}.json"
             lease = held or ExclusiveLease(host, owner, self.clock() + ttl_s)
             if not held:
+                if path.exists() or _fv1e(host, "resource", "drain", "-no", "{reason}"):
+                    continue
                 try:
                     publish_staged_json(path, asdict(lease))
                 except FileExistsError:

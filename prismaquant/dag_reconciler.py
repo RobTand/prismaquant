@@ -96,6 +96,7 @@ class CampaignStatus:
     records: dict[str, SubmissionRecord] = field(default_factory=dict)
     jobs: dict[str, JobStatus] = field(default_factory=dict)
     waiting: dict[str, str] = field(default_factory=dict)
+    waiting_for_lease: bool = False
 
     @property
     def replan_needed(self):
@@ -135,6 +136,7 @@ class Reconciler:
 
     def _outcome(self, name, record, job, publish):
         path = self._pin(record)
+
         def read_pin():
             return check.mapping(decode_document(read_document(path, 1 << 20)[0]), where="terminal pin")
 
@@ -226,6 +228,7 @@ class Reconciler:
                         lease = self.backend.acquire_exclusive_lease(req.exclusive, spec.node_key, req.ttl_s)
                     except BlockingIOError:
                         result.waiting[name] = "exclusive resource busy"
+                        result.waiting_for_lease = True
                         continue
                     check.require(lease.owner == spec.node_key, "foreign lease")
                 history = (*prior.previous, prior.submission_id) if prior else ()

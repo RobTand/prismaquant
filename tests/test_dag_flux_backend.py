@@ -211,3 +211,46 @@ def test_cli_resume_rebuilds_lease_and_collects_without_relaunch(native, tmp_pat
     live = replace(live, status="succeeded", payload_exit=0)
     assert main(["reconcile", *common, str(fresh)], backend=resumed) == 0
     assert not reason and len(calls) == 1
+
+
+def test_cli_waits_for_empty_host_then_recovers_lost_ack_in_one_call(native, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from prismaquant import pact_campaign_reconcile as cli
+
+    backend, calls = native
+    backend.clock = lambda: 50
+    manifest = tmp_path / "pool.json"
+    manifest.write_text(json.dumps(dict(schema=SCHEMA, nodes=dict(
+        prepare=dict(argv=["task"], resource_req=dict(exclusive="gb10"))))))
+    drains = {"sparky": "foreign"}
+    ticks = []
+
+    def fxe(host, *args):
+        if args[:3] == ("resource", "drain", "0"):
+            assert host == "sparklina"
+            drains[host] = args[-1]
+        if args == ("resource", "undrain", "0"):
+            del drains[host]
+        if args[0] == "jobs":
+            return "" if ticks else "still draining"
+        return drains.get(host, "")
+
+    def advance(_):
+        ticks.append(len(calls))
+        assert len(ticks) <= 2
+
+    submit = backend.submit
+
+    def lose_ack(spec, *, after):
+        submit(spec, after=after)
+        raise TimeoutError
+
+    monkeypatch.setattr(adapter, "_fv1e", fxe)
+    monkeypatch.setattr(backend, "submit", lose_ack)
+    monkeypatch.setattr(cli, "time", SimpleNamespace(sleep=advance))
+    monkeypatch.setattr(flux, "collect_job", lambda saved, wait: flux.ExecutionResult(
+        "succeeded", saved.job_id, saved.record_dir, payload_exit=0))
+    assert main(["reconcile", str(manifest), "--ledger", str(tmp_path / "ledger"),
+                 "--records", str(backend.records)], backend=backend) == 0
+    assert ticks == [0, 1] and drains == {"sparky": "foreign"}
+    assert len(calls) == 1 and "--requires=host:sparklina" in calls[0]
