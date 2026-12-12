@@ -88,16 +88,15 @@ def decode_render(row, *, device, reader=None, shape=None):
         from .g3_exl3 import decode_wire
         decoded = decode_wire(raw, render["in_features"], render["out_features"], device=device)
     elif render["kind"] == "tessera":
+        if reader is None:
+            from tessera import unit_artifact as reader
         if shape is not None:
-            from tessera.unit_artifact import parse_unit_metadata
-            geometry = parse_unit_metadata(raw).manifest.geometry
+            artifact = reader if hasattr(reader, "parse_unit_metadata") else sys.modules[
+                reader.identity["namespace"] + ".unit_artifact"]
+            geometry = artifact.parse_unit_metadata(raw).manifest.geometry
             if (geometry.rows, geometry.columns) != tuple(shape):
                 raise ValueError("G3 Tessera wire geometry differs")
-        if reader is None:
-            from tessera.unit_artifact import read_unit_artifact
-        else:
-            read_unit_artifact = reader.read_unit_artifact
-        decoded = read_unit_artifact(raw, device=device)
+        decoded = reader.read_unit_artifact(raw, device=device)
     else:
         raise ValueError("unsupported G3 rendered wire kind")
     return decoded.to(torch.bfloat16)

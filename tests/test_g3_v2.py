@@ -126,6 +126,29 @@ def test_changed_input_tokens_do_not_pair_with_the_old_teacher(configuration):
         preflight_g3(configuration)
 
 
+def test_tessera_geometry_and_decode_use_only_the_declared_reader(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from prismaquant.g3_v2 import decode_render
+
+    path = tmp_path / "wire"
+    path.write_bytes(bytes([1, 2, 7, 8]))
+    row = {"render": {"kind": "tessera", "wire": bind(path)}}
+    namespace = "isolated_g3_reader"
+    def parse(raw):
+        geometry = SimpleNamespace(rows=raw[0], columns=raw[1])
+        return SimpleNamespace(manifest=SimpleNamespace(geometry=geometry))
+
+    monkeypatch.setitem(sys.modules, "tessera.unit_artifact", None)
+    monkeypatch.setitem(sys.modules, namespace + ".unit_artifact", SimpleNamespace(parse_unit_metadata=parse))
+    reader = SimpleNamespace(identity={"namespace": namespace},
+        read_unit_artifact=lambda raw, device: torch.tensor(list(raw[2:]), device=device).reshape(*raw[:2]))
+    with pytest.raises(ValueError, match="geometry"):
+        decode_render(row, device="cpu", reader=reader, shape=(2, 1))
+    actual = decode_render(row, device="cpu", reader=reader, shape=(1, 2))
+    assert actual.dtype == torch.bfloat16 and actual.tolist() == [[7., 8.]]
+
+
 def test_g3_exl3_render_decodes_bound_wire_to_bfloat16(tmp_path):
     from prismaquant.g3_v2 import _install_weights, _production_cache, decode_render
 
