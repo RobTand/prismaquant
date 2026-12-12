@@ -76,6 +76,9 @@ Stage 5: Served Frontier & Gate  ──► held-out full-vocab vLLM KL, PPL, tai
 
 ### Platform & Memory Tiering
 
+PACT platform tiers define format menus. The pinned Tessera `runtime_contract.json` lists the attested serving platforms for each operator.
+Use `--platform` with a device ID to check the selected operators. An edition alone makes no device check.
+
 - **PACT platform tiers ([`pact_platform_tiers.py`](prismaquant/pact_platform_tiers.py)):**
   - `blackwell` (`sm_100`, `sm_120`, `sm_121` GB10): `W4A4 + W8A8 + W16A16`
   - `fp8` (`sm_89`, `sm_90`, RDNA4 `gfx1201`, CDNA3 `gfx942`, Apple M5): `W8A8 + W16A16`
@@ -105,6 +108,23 @@ Adding a new architecture requires a `model_profiles/` registration (structure s
 ## Quick Start
 
 Requires **Python >= 3.12**. Optional extras: `pip install -e '.[serve]'` (vLLM), `'.[task-suite]'` (`lm-eval`), `'.[test]'`.
+
+### Serve a published checkpoint
+
+Accept the model license on the Hub. Use the image and exact Tessera install command on the model card.
+Replace `rdtand/MODEL` with the repository ID. This example selects a vision checkpoint for a 128 GB DGX Spark.
+
+```sh
+pip install -e .
+hf auth login
+REPO=rdtand/MODEL
+python -m prismaquant.pact_checkpoint_catalog --hub "$REPO" select \
+  --platform sm_121 --card 128 --mode balanced --vision
+```
+
+Run the printed `serve_command` in the specified image. If `native_revision` is null or absent, repeat the selection with
+`--output ./checkpoint --acknowledge-engine-args`. Use the local command it prints.
+`--budget` and `--vram-budget` specify resident weight space in decimal GB. Exclude the KV cache and workspace.
 
 **1. `compressed-tensors` pipeline (vLLM-native):**
 

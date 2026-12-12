@@ -16,6 +16,23 @@ from .digests import DIRECT_ASCII_STRICT
 from .staged_manifest import decode_document, publish_staged_json, read_document, unlink_owned
 
 _SPARKS = ("sparky", "sparklina")
+WORKER_ARCH = {"dl380g10": "x86_64", "celestia": "x86_64", **dict.fromkeys(_SPARKS, "aarch64")}
+_RUNTIME = {"XDG_RUNTIME_DIR": "/run/user/1000"}
+
+
+def worker_hosts(req):
+    placement = req.placement
+    if placement == "portable":
+        hosts = tuple(flux._HOSTS)
+    elif placement.startswith("host:") and placement[5:] in WORKER_ARCH:
+        hosts = (placement[5:],)
+    else:
+        arch = "aarch64" if placement in {"gb10", "unified-memory"} else placement
+        hosts = tuple(host for host in flux._HOSTS if WORKER_ARCH[host] == arch)
+    if req.exclusive:
+        hosts = tuple(h for h in hosts if h in _SPARKS and req.exclusive in ("gb10", h))
+    check.require(hosts, f"no worker for placement {placement} and lease {req.exclusive}")
+    return hosts
 
 
 @dataclass(frozen=True)
@@ -75,6 +92,17 @@ class FluxBackend:
     def _source(self):
         return flux._source_identity(self.checkout)
 
+    def check_worker(self, host, argv):
+        self.records.mkdir(parents=True, exist_ok=True)
+        directory = Path(tempfile.mkdtemp(prefix="preflight-", dir=self.records)) / host
+        saved = flux.submit_job(argv, checkout=self.checkout, record_dir=directory, environment=_RUNTIME,
+                                resources=flux.FluxResources(1, 2, 0, 120, f"host:{host}"))
+        result = flux.collect_job(saved, wait=True)
+        check.require(_campaign_verdict(result, saved, argv).state == JobState.SUCCEEDED,
+                      f"worker import failed on {host}: {result.query_error or result.status}, "
+                      f"exit {result.payload_exit}, see {directory}/stderr")
+        return read_document(directory / "stdout", 4096)[0].decode().strip()
+
     def _saved(self, sid):
         key, attempt, native = sid.split("/")
         check.sha256(key, where="submission key")
@@ -128,9 +156,7 @@ class FluxBackend:
         req = spec.resource_req
         argv, placement = spec.argv, req.placement
         if req.exclusive:
-            check.require(host_override in _SPARKS and req.exclusive in ("gb10", host_override)
-                          and placement in {"portable", "aarch64", "unified-memory", "gb10", f"host:{host_override}"},
-                          "lease does not cover placement")
+            check.require(host_override in worker_hosts(req), "lease does not cover placement")
             placement = f"host:{host_override}"
         elif req.memory_gib > 36:
             check.require(placement in {"x86_64", "host:dl380g10", "host:celestia"},
@@ -139,7 +165,7 @@ class FluxBackend:
         shares = req.gpus if placement == "host:celestia" else 4 * req.gpus
         resources = flux.FluxResources(req.cores, req.memory_gib, shares, req.walltime_s, placement)
         return dict(argv=argv, resources=resources, afterok=tuple(dep.job_id for dep in dependencies),
-                    environment={"XDG_RUNTIME_DIR": "/run/user/1000"})
+                    environment=_RUNTIME)
 
     def validate_record(self, spec, record, after):
         saved = self._saved(record.submission_id)

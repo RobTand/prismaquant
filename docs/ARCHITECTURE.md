@@ -26140,10 +26140,15 @@ Use `--dry-run` to preview the rows and claims at the checkout commit without pu
 Use `status OUT` to read the last observation without Flux or SQLite.
 
 `pact_campaign_reconcile.py` binds the recipe to the graph in `dag_graph.py`.
-Set `execution.python` to an absolute Python executable available at the same path on each eligible host.
-It defaults to the controller interpreter. The controller checks imports in the Flux environment before the first intent.
-Each worker starts with `-I -B`. The host launcher verifies the pinned Tessera producer tree before it sets
-`PYTHONPATH` to the checkout and that tree. Host stages use this interpreter. Container commands use the image Python.
+Set `execution.python` to one absolute executable path or a map of absolute paths.
+For example, use `{"x86_64":"/x/bin/python","aarch64":"/arm/bin/python","sparky":"/spark/bin/python"}`.
+The launcher selects the short host name first, then the architecture, then `default`.
+An omitted setting uses the controller interpreter path. A map must cover each eligible host.
+The isolated launcher (`-I -B`) verifies the pinned Tessera tree before it sets `PYTHONPATH` to the checkout and that tree.
+Before the first intent, the controller plans the rows and checks each eligible host once in the scrubbed Flux environment.
+Each check uses one CPU core and no GPU or lease. It imports the worker and Tessera.
+Hosts that can compute or join also check Torch, safetensors and SciPy. Containers use the image Python.
+The controller refuses a worker plan that differs from the plan used for these checks.
 `pact_campaign_jobs.py` plans one Flux job per wire shard, Stage 1 bundle or Stage 4 arm.
 Each row has its own placement, walltime, retry history and output tree.
 Set CPU placement and claims in `execution.stages` under `join-wire`, `join-stage1`, `join-stage2` or `join-stage4`.
@@ -26163,7 +26168,9 @@ A verified terminal failure without a matching classification releases the claim
 An `UNKNOWN` attempt keeps both. Confirm that the job and all its processes have stopped.
 Then use `resolve OUT NODE --abandon` to record a terminal failure and release the resources.
 To retry, change `execution.revisions[NODE]` and update the execution document pin.
-This changes the key for that node and its descendants. Resource changes alone keep the key.
+Use an exact node name in the selected graph. For example, `stage1` names the join only.
+This changes the key for that node and its descendants. Resource and Python path changes keep the key.
+The intent and Flux submission retain the exact original command.
 
 **PACT v2 campaigns (#5774).** Run
 `python -m prismaquant.pact_campaign replay configs/pact/lfm-wave2c-replay.json OUT`
@@ -26596,9 +26603,22 @@ selected shards, loader metadata and assets. Revision trees use regular files.
 Hard links share the frozen bytes within the package. Aliases for the same
 checkpoint also share the three generated loader files. The upload plan records
 the exact files, sizes, and SHA-256 digests for each revision.
-Run `python -m prismaquant.pact_checkpoint_catalog OUT verify` before upload.
-Use `verify --spec SPEC` with the original package spec to authenticate the
-source config, frontier block inventory, fixed tensors, resident backings and optional residency receipts.
+For a Hub package, set `repo_id` and supply the upstream Hub ID in `base_model`.
+The index keeps the priced `serving_image`. If its registry is private, set
+`public_serving_image` to a public mirror with the same manifest SHA-256.
+The model card prints the mirror. The packager rejects private addresses and local registry names.
+Local packages can omit `repo_id`.
+
+Run `python -m prismaquant.pact_campaign package SPEC OUT` to create the first package.
+Run the serve gates on each model revision, including `main`. In the spec,
+map each revision name in `shipcards` to the filled card's `path` and `sha256`.
+Keep the route census evidence beside the card. Package again into a new directory.
+The new `upload-plan.json` binds the filled cards and evidence.
+Run `python -m prismaquant.pact_checkpoint_catalog OUT verify --spec SPEC` on that package.
+The command checks model identities and reports unfilled slots. Publication requires all slots to pass.
+The spec authenticates the source config, frontier block inventory, fixed tensors,
+resident backings and optional residency receipts. Verification rebuilds the exact tiers
+from the card windows or named `release_rows` and checks every field, including the bounds.
 Keep the spec and its pinned inputs outside the publication.
 Without the spec, verification checks consistency within the publication.
 The verifier checks the published revision roster against the catalog.
@@ -26616,18 +26636,27 @@ The packager and verifier run the pinned Tessera scheme validator for every fram
 They compare the scheme's geometry and rates with the manifest roles.
 Each routed group must declare the size of its largest wire blob as its stride.
 It checks that all required files are present in the upload plan and revision trees.
-Upload each revision as a complete tree.
+Run `python tools/publish_artifact.py --package OUT --spec SPEC --dry-run` for an offline check.
+The publisher freezes each file in the `prismaquant.pact_checkpoint_catalog.upload.v1` plan.
+It scans each shared inode once and verifies every model shipcard and license before any Hub write.
+For an authorized upload to an existing repository, remove `--dry-run`.
+The publisher creates missing branches and replaces complete trees against their exact remote parents.
+It publishes native tiers first, then `main`, then the cardless `catalog` branch.
+Only package mode accepts that cardless tree. The selector pins the `catalog` commit
+for a Hub pull and reports `catalog_commit`. Repeat the same selection and output path
+after an interruption. `HubFiles` verifies saved files by SHA-256 before reuse.
 
-Serve a tier with `vllm serve REPO --revision NATIVE_REVISION` on its admitted runtime.
+Use `python -m prismaquant.pact_checkpoint_catalog --hub REPO select --card 128 --platform sm_121 --vision`.
+Use the complete `serve_command` on an admitted runtime. It includes the revision and measured engine options.
+Qwen4 needs `--tokenizer-mode hf`. CUDA catalogs with PLE use `--engram-config '{"disk_offload":true}'`.
 Use the tier record's `native_revision` for a Hugging Face pull with only
 `--revision`. A null value means that this pull has no native revision.
 Qwen4's multimodal loader needs `--language-model-only` for a text-only
 checkpoint. The model config cannot enforce this argument.
-On Apple Silicon, use `CheckpointCatalog.select(budget, edition="a16", vision=False)`
-to select the Qwen4 text-only tier. The CLI accepts `--platform apple-silicon`
-and `--platform m4` for this selection. The A16 menu can include the BF16
-rungs R2560, R3072 and R3584. Call `materialize(..., acknowledge_engine_args=True)`
-to prepare the text-only checkpoint directly from the catalog.
+Tessera has no Apple Silicon serve runtime yet. `python -m tessera.metal_pull` is transport only.
+For offline selection, `--platform apple-silicon` and `m1` through `m4` use A16.
+`m5` uses FP8. The selector returns `serve_command: null` for these targets.
+The A16 menu can include the BF16 rungs R2560, R3072 and R3584.
 An MTP checkpoint needs `--speculative-config` with the specified MTP config.
 The catalog requires a passthrough `lm_head.weight` or tied embeddings for MTP.
 Selection, materialization and publication refuse MTP with a Tessera wire output head.
@@ -26635,7 +26664,11 @@ The catalog retains the isolated MTP shard when the draft loader refuses it.
 
 Run `python -m prismaquant.pact_checkpoint_catalog OUT select --vram-budget 20
 --edition blackwell --kv-reserve 1 --no-vision` to price a text-only checkpoint.
-Use `--platform sm_90` to select the FP8 tier by hardware target.
+`--budget` and `--vram-budget` cap resident weights in decimal GB. They exclude KV cache and workspace.
+`--kv-reserve` subtracts from this cap. Use `--card GB` for total card capacity.
+`--mode kv|balanced|max` selects the low, midpoint or high weight limit. The default is `balanced`.
+Use a device ID with `--platform` to check operator support. `--edition` reports the attested
+platforms in the pinned contract and makes no device check. FP8 excludes FP4 even on a device with an attested FP4 operator.
 `--platform` accepts tier IDs and hardware aliases in any letter case.
 Use one of `--platform` and `--edition`.
 Use `--vision` and `--mtp` to include those weights. Add `--output CHECKPOINT`
@@ -26653,7 +26686,7 @@ and verification read and check the serving recipe bytes.
 
 | Catalog path | Schema | Fields |
 |---|---|---|
-| `manifests/index.json` | `prismaquant.pact_checkpoint_catalog.index.v2` | `catalog_revision`, `sensitivity_sha256`, `serving_sha256`, `priced_frames_sha256`, `fixed_source_sha256`, `stage0_2` input digests, `text_only_engine_args`, `flagship` tier name, and `tiers`. Each tier records its edition, options, native revision or null, required engine arguments, budget, resident and disk bytes, KV headroom, loss, and three bpp values. |
+| `manifests/index.json` | `prismaquant.pact_checkpoint_catalog.index.v2` | `catalog_revision`, `sensitivity_sha256`, `serving_sha256`, `priced_frames_sha256`, `fixed_source_sha256`, `stage0_2` input digests, `text_only_engine_args`, `common_engine_args`, `engine_options`, `flagship`, optional `flagship_engine_args`, `release_ladders` and `tiers`. Hub packages add `repo_id`, `base_model`, `serving_image` and an optional `public_serving_image`. Each tier records its edition, options, native revision or null, required engine arguments, budget, resident and disk bytes, KV headroom, loss, and three bpp values. |
 | `sensitivity.json` | `prismaquant.pact_checkpoint_catalog.sensitivity.v2` | `blocks` maps each block ID to rows of `[choice_index, shard_index, wire_bytes, resident_bytes, loss_ticks]`. The indexes refer to the `formats` array of choice IDs and the sorted `shards` keys. `mixed_formats` maps each mixed choice ID to its lexically first role format. The selector uses this value to check tier admission. The verifier derives the choice ID and format from the roles in the pinned serving recipe. `shards` and `assets` map filenames to `{bytes, sha256}`. `fixed_formats` maps each fixed Tessera shard to its format. `components` gives each component's shards, resident bytes, parameter count, and optional residency receipt or MTP refusal. The file gives `loss_scale`, `choice_width`, `quantizable_params`, `total_unique_params`, and `frontiers`. |
 | `manifests/serving.json` | `prismaquant.pact_checkpoint_catalog.serving.v1` | Common `config`, `quantization` and `manifest` templates. `shards` maps filenames to `{tensors, payload_bytes, passthrough_bytes, modules, groups}`. `block_owners` binds each block to its producer and runtime names. `fixed_blocks` maps fixed frame shards to block IDs. `fixed_source` gives the Stage 0 tensor byte counts and host PLE weight map. Each mixed shard also gives `role_units`, the map from its manifest tensor names to canonical logical units. |
 
@@ -27048,8 +27081,19 @@ Each recompute checks the native route IDs and weights against its fit row.
 `hardware_tiers.planes` puts the cotangent plane first, then the layer inputs, on the fastest tier that admits them:
 device memory, then pinned host RAM below a discrete device only, then each directory that the host declares in
 `PRISMAQUANT_SCRATCH_TIERS` (a JSON list) in decreasing `bytes_per_second` (default: the job temporary directory).
-A device-tier plane is one allocation made at placement, so its slots never share allocator segments with the recompute
-transients and the guard's reading holds all of its bytes from the start. A slot that was not written refuses a read.
+Two or more tiers each declare a positive `bytes_per_second`. Directories of equal rate stripe a plane, slot `j` on
+member `j % k`, so each drive serves its own queue; a member that refuses leaves the stripe to the others.
+A memory-tier plane is one allocation made at placement (pinned for the host tier), so its slots never share allocator
+segments with the recompute transients and the guard's reading holds all of its bytes from the start. A slot that was
+not written refuses a read. A directory plane moves its slots through staging buffers that it makes at placement
+(`planes(stages=)`, 3 by default): on the store's direct-I/O grid, pinned below a discrete device only, and for an
+`rdma` tier whole pages bound to the HCA's NUMA nodes one time. The host guard admits the staging bytes before the
+plane exists, and each pinned request (a pinned plane or a pinned buffer) is charged the power of two that it holds.
+A read returns a tensor over one buffer, and the buffer serves the next call when no tensor shares its bytes; with
+each kept buffer in use, a call takes a pageable buffer for that call only. A scratch root is checked against the
+mount table entry that has the mount ID of the open directory, never against a path match, which an older hidden
+mount also gives. Each placement logs `direct` or `buffered` I/O. `memory_management.capability` is the one home of
+the unified-memory fact; no environment setting overrides the device.
 A memory tier admits a plane only beside the reverse sweep's whole device and host demand (`scratch_tiers(beside=)`):
 the guard's host floor counts both sides, and on unified memory one pool serves them. Placement logs the guard reading
 and that demand, and each placement logs its tier and bytes. Each layer unload, and the head's reverse step, logs the

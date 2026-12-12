@@ -138,7 +138,9 @@ def resolve_hca(hcas, declared=None):
 
 
 def _libc_syscall():
-    return ctypes.CDLL(None, use_errno=True).syscall
+    syscall = ctypes.CDLL(None, use_errno=True).syscall
+    syscall.restype = ctypes.c_long  # a variadic call takes its argument widths from the wrappers at each site
+    return syscall
 
 
 def _numbers(machine):
@@ -171,8 +173,8 @@ def mbind(address, nbytes, nodes, *, syscall=None, machine=None):
     mask, maxnode = _mask(nodes)
     page = os.sysconf("SC_PAGE_SIZE")
     start = address - address % page
-    if syscall(numbers["mbind"], ctypes.c_void_p(start), ctypes.c_ulong(address + nbytes - start), MPOL_BIND,
-               mask, ctypes.c_ulong(maxnode), MPOL_MF_MOVE) != 0:
+    if syscall(ctypes.c_long(numbers["mbind"]), ctypes.c_void_p(start), ctypes.c_ulong(address + nbytes - start),
+               ctypes.c_long(MPOL_BIND), mask, ctypes.c_ulong(maxnode), ctypes.c_ulong(MPOL_MF_MOVE)) != 0:
         raise OSError(ctypes.get_errno(), "mbind failed")
     return True
 
@@ -184,8 +186,8 @@ def page_node(address, *, syscall=None, machine=None):
         return None
     syscall = syscall or _libc_syscall()
     node = ctypes.c_int(-1)
-    if syscall(numbers["get_mempolicy"], ctypes.byref(node), None, ctypes.c_ulong(0), ctypes.c_void_p(address),
-               MPOL_F_NODE | MPOL_F_ADDR) != 0:
+    if syscall(ctypes.c_long(numbers["get_mempolicy"]), ctypes.byref(node), None, ctypes.c_ulong(0),
+               ctypes.c_void_p(address), ctypes.c_ulong(MPOL_F_NODE | MPOL_F_ADDR)) != 0:
         raise OSError(ctypes.get_errno(), "get_mempolicy failed")
     return node.value
 

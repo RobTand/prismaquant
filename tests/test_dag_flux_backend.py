@@ -37,6 +37,30 @@ def native(tmp_path, monkeypatch):
     return adapter.FluxBackend(checkout, tmp_path / "records"), calls
 
 
+@pytest.mark.parametrize("status,code", [("succeeded", 0), ("failed", 1), ("unknown", None)])
+def test_worker_preflight_checks_native_result_without_a_lease(native, monkeypatch, status, code):
+    backend, calls = native
+    monkeypatch.setattr(adapter, "_fv1e", lambda *_: pytest.fail("touched a drain"))
+
+    def collect(job, *, wait):
+        assert wait
+        (job.record_dir / "stdout").write_text("sparky /arm/python\n")
+        (job.record_dir / "stderr").write_text("worker error" if code else "")
+        return flux.ExecutionResult(status, job.job_id, job.record_dir, code)
+
+    monkeypatch.setattr(flux, "collect_job", collect)
+    argv = ("/arm/python", "-I", "-B", "launcher", "run", "--check-worker", "host")
+    if status == "succeeded":
+        assert backend.check_worker("sparky", argv) == "sparky /arm/python"
+    else:
+        with pytest.raises(ValueError, match="sparky"):
+            backend.check_worker("sparky", argv)
+    args, = calls
+    assert args[1] == "--env=-*" and "--requires=host:sparky" in args and "--env=OMP_NUM_THREADS=1" in args
+    assert "--resources-shape=slot/[core=1;memory=2]" in args and tuple(args[-len(argv):]) == argv
+    assert not backend.attempts() and not backend.leases.exists()
+
+
 def test_idempotent_native_submission_afterok_and_recovery_file(native):
     backend, calls = native
     first = backend.submit(TASK, after=())

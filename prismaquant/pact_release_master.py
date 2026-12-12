@@ -40,7 +40,7 @@ def _mip(eq, resources, limits, objective, owners, verify):
         result = milp(objective, integrality=np.ones(len(objective)), bounds=Bounds(0, 1),
                       constraints=LinearConstraint(matrix, lo, hi),
                       # A tolerance of 1e-6 accepts 1,000 excess bytes in GB units.
-                      options={"threads": 1, "mip_rel_gap": 0., "time_limit": remaining,
+                      options={"threads": 1, "mip_rel_gap": 0., "mip_abs_gap": 0., "time_limit": remaining,
                                "mip_feasibility_tolerance": 1e-10})
         if result.x is None:
             raise _RecoveryFailure(f"no feasible restricted integer master: {result.message}")
@@ -66,10 +66,8 @@ def _exact_reference(menus, cap, picks, prices):
         return row.loss + sum(p*b for p, b in zip(prices, row.resident))
     costs = [[charge(r) for r in menu] for menu in menus]
     minima = list(map(min, costs))
-    # Each improvement spends strictly less than this gap on reduced costs and unused capacity.
+    # The incumbent and every tie spend exactly this gap on reduced costs and unused capacity.
     gap = sum(r.loss for r in picks) + sum(p*b for p, b in zip(prices, cap)) - sum(minima)
-    if not gap:
-        return picks
     free = list(cap)
     active = []
     for i, (menu, values, base) in enumerate(zip(menus, costs, minima)):
@@ -79,27 +77,29 @@ def _exact_reference(menus, cap, picks, prices):
             free = [b-n for b, n in zip(free, picks[i].resident)]
         else:
             active.append((i, choices))
-    states = {tuple(free): (0, None)}
-    for i, choices in active:
+    # Prepend formats in block order. At equal room the least (cost, suffix) wins.
+    states = {tuple(free): (0, ())}
+    for _, choices in reversed(active):
         if len(states)*len(choices) > 8_000_000:
             raise ValueError("independent B2 optimum is unproven at the exact search limit")
         expanded = {}
         for room, (spent, path) in states.items():
             for cost, row in choices:
                 total = spent + cost
-                if total >= gap:
+                if total > gap:
                     continue
                 left = tuple(b-n for b, n in zip(room, row.resident))
-                if min(left) >= 0 and (left not in expanded or total < expanded[left][0]):
-                    expanded[left] = total, (i, row, path)
+                candidate = total, (row.fmt, path)
+                if min(left) >= 0 and (left not in expanded or candidate < expanded[left]):
+                    expanded[left] = candidate
         states = expanded
-    for left, (spent, path) in states.items():
-        total = spent + sum(p*b for p, b in zip(prices, left))
-        if total < gap:
-            gap = total
-            while path:
-                i, row, path = path
-                picks[i] = row
+    # The feasible incumbent is included, or a better suffix displaced it at identical room.
+    _, _, path = min((spent + sum(p*b for p, b in zip(prices, left)),
+                      tuple(b-n for b, n in zip(cap, left)), path)
+                     for left, (spent, path) in states.items())
+    for i, choices in active:
+        fmt, path = path
+        picks[i] = next(row for _, row in choices if row.fmt == fmt)
     return picks
 
 
@@ -149,7 +149,7 @@ class ReleaseMaster:
                 limits, matrix = np.array(cap) / self.scale, csr_matrix(resource / self.scale)
                 objective = [1e5 * float(r.loss) for r in options]
                 p, result = _mip(eq, matrix, limits, objective, owners, misses)
-                if result.status != 0 or result.mip_gap != 0:
+                if result.status != 0:
                     raise ValueError("independent B2 optimum is unproven on the original resident domain")
                 lp = linprog(objective, matrix, limits, eq, np.ones(len(menus)), options={"threads": 1})
                 if not lp.success:

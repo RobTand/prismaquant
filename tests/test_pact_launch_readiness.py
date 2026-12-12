@@ -116,7 +116,9 @@ def package(tmp_path):
                  optional_residency_sha256=codec.sha256(residency), serving_sha256=codec.sha256(recipe),
                  sensitivity_sha256=codec.sha256(table), priced_frames_sha256=codec.sha256(frames),
                  fixed_source_sha256=codec.sha256(fixed), resident_backings_sha256=codec.sha256(backings),
-                 serving_image="test@sha256:" + "a"*64, weight_content_schema=shipcard.WEIGHT_CONTENT_MANIFEST_SCHEMA)
+                 serving_image="192.168.1.107:5000/image@sha256:" + "a"*64, base_model="org/base",
+                 public_serving_image="ghcr.io/org/image@sha256:" + "a"*64,
+                 weight_content_schema=shipcard.WEIGHT_CONTENT_MANIFEST_SCHEMA)
     catalog = CheckpointCatalog(codec.encoded(index), codec.encoded(table))
     for name, vision in (("blackwell-min", False), ("blackwell-min-vl", True)):
         choice = catalog.select(30 * 10**9, "blackwell", vision=vision)
@@ -155,6 +157,10 @@ def test_each_model_revision_passes_publisher_structure_before_evidence(package)
             "TESSERA_SERVE_MODE=resident", "vllm", "serve", REPO, "--revision", name,
             "--dtype", "bfloat16", "--tensor-parallel-size", "1", "--enforce-eager", *HF, *DISK]
         assert json.loads((root / MANIFEST).read_bytes())["required_engine_args"] == HF + DISK
+        assert "ghcr.io/org/image@" in readme and "192.168" not in readme
+        for value in ("base_model:", "library_name: vllm", "pipeline_tag:", "tags:", "nvcc", "ninja",
+                      "C++", "curl", "/v1/chat/completions", 'pip install "tessera-quant[serve]'):
+            assert value in readme
         assert "UMA" in readme and "4 B" in readme
     (package / "main" / "extra").touch()
     with pytest.raises(ValueError, match="file roster differs in revision main"):
@@ -194,7 +200,7 @@ def test_selection_identifies_the_failing_operator_and_module(package):
     catalog = CheckpointCatalog(codec.encoded(index), codec.encoded(table))
     with pytest.raises(ValueError, match=rf"self_attn.o_proj: sm_89 .*{FP8_T2} .*sm_121.*No verified revision"):
         catalog.select(30 * 10**9, "sm_89", vision=True)
-    with pytest.raises(ValueError, match="gfx1201: Engram disk offload requires CUDA"):
+    with pytest.raises(ValueError, match="gfx1201: Engram disk offload requires CUDA.*priced for CUDA"):
         catalog.select(30 * 10**9, "gfx1201")
 
 
@@ -347,18 +353,13 @@ def test_published_index_requires_a_canonical_repository(package):
         CheckpointCatalog(codec.encoded(catalog.index | dict(repo_id="other/model")), codec.encoded(catalog.table))
 
 
-@pytest.mark.parametrize("damage", [
-    None, "schema", "created", "model_dir", "reserved_file_bytes", "model_sha", "research_only",
-    "forced_unverified", "missing slot", "unfilled", "tampered slot", "bad digest",
-])
-def test_pinned_shipcard_intake(package, monkeypatch, damage):
+def _filled_card(root, monkeypatch):
     # Substitute only the device measurements. Real verification checks each slot and its artifact identity.
     class Measurement:
         @staticmethod
         def replay(record, **kwargs):
             return [] if record["passed"] else ["failed measurement"]
 
-    root = package / "main"
     card = shipcard.load_shipcard(root / "shipcard.json")
     assert card["build"]["route_histogram"] == HISTOGRAM
     required = shipcard.required_slots(card, model_dir=root)
@@ -369,6 +370,16 @@ def test_pinned_shipcard_intake(package, monkeypatch, damage):
     evidence = b'{"fixture":"offline"}'
     digest = bytes_sha256hex(evidence)
     slots["route.census"]["census_evidence_sha256"] = digest
+    return card, digest, evidence
+
+
+@pytest.mark.parametrize("damage", [
+    None, "schema", "created", "model_dir", "reserved_file_bytes", "model_sha", "research_only",
+    "forced_unverified", "missing slot", "unfilled", "tampered slot", "bad digest",
+])
+def test_pinned_shipcard_intake(package, monkeypatch, damage):
+    card, digest, evidence = _filled_card(package / "main", monkeypatch)
+    slots = card["slots"]
     write(package.parent, shipcard.route_census_evidence_name(digest), evidence)
     if damage == "research_only":
         card["build"]["research_only"] = True
@@ -423,3 +434,185 @@ def test_frozen_tree_rejects_repinned_card_damage(package, damage):
     receipt.write_bytes(codec.encoded(plan))
     with pytest.raises(ValueError, match="shipcard"):
         verify_revision_trees(package, **({"shipcard": shipcard} if damage == "model_sha" else {}))
+
+
+def test_selector_checks_pin_before_reading_a_catalog(tmp_path, monkeypatch, capsys):
+    from prismaquant import pact_checkpoint_catalog as selector
+    from prismaquant.tessera_serving_pin_core import load_tessera_serving_runtime_pin
+
+    def missing():
+        raise ModuleNotFoundError("tessera")
+
+    for contract in (missing, lambda: (b"wrong", {})):
+        monkeypatch.setattr(selector, "platform_contract", contract)
+        with pytest.raises(SystemExit, match="2"):
+            main([str(tmp_path), "select", "--budget", "24", "--edition", "fp8"])
+        error = capsys.readouterr().err
+        assert "Traceback" not in error and load_tessera_serving_runtime_pin().commit in error and "pip install" in error
+
+
+@pytest.mark.parametrize("mode,cap", [("kv", 17), ("balanced", 19.25), ("max", 21.5)])
+def test_card_windows_and_native_selection(package, capsys, mode, cap):
+    main([str(package), "select", "--card", "24", "--mode", mode, "--vision", "--edition", "blackwell"])
+    result = json.loads(capsys.readouterr().out)
+    assert result["budget_bytes"] == cap * 10**9
+    assert result["kv_headroom_bytes"] == 24 * 10**9 - result["resident_bytes"]
+    assert result["device_check"] == "none" and "sm_121" in result["attested_platforms"]
+    assert result["tier"] == result["native_revision"] == "blackwell-min-vl"
+    assert shlex.split(result["serve_command"])[1:6] == ["vllm", "serve", REPO, "--revision", result["tier"]]
+
+
+def test_apple_transport_and_cli_refusals(package, capsys):
+    args = [str(package), "select", "--budget", "24", "--platform", "M5"]
+    dest = package.parent / "apple"
+    for extra in ([], ["--output", str(dest), "--acknowledge-engine-args"]):
+        main(args + extra)
+        result = json.loads(capsys.readouterr().out)
+        assert result["serve_command"] is None and "metal_pull" in result["message"]
+        assert "vllm serve" not in str(result)
+    with pytest.raises(SystemExit, match="2"):
+        main([*args, "--output", str(package.parent / "other")])
+    error = capsys.readouterr().err
+    assert "--acknowledge-engine-args" in error and shlex.join(DISK) in error
+    with pytest.raises(SystemExit, match="2"):
+        main([str(package), "diff", "bad-name", "main"])
+    assert "unknown name" in capsys.readouterr().err
+
+
+def test_verify_counts_missing_evidence_and_excludes_only_snapshot_directories(package, capsys):
+    stale = package / ".prismaquant-publish-snapshot-stale"
+    stale.mkdir()
+    main([str(package), "verify"])
+    missing = sum(len(shipcard.unfilled_slots(shipcard.load_shipcard(p), model_dir=p.parent))
+                  for p in package.glob("*/shipcard.json"))
+    assert missing > 0 and f"{missing} unfilled" in capsys.readouterr().out
+    stale.rmdir()
+    stale.touch()
+    with pytest.raises(ValueError, match="revision roster"):
+        verify_revision_trees(package)
+
+
+def test_package_refuses_unfilled_cards_and_standalone_catalog(package, capsys):
+    assert publish_artifact.main(["--package", str(package), "--dry-run"]) == 1
+    assert "UNFILLED" in capsys.readouterr().err
+    assert publish_artifact.main(["--package", str(package), "--force-unverified", "--dry-run"]) == 2
+    assert publish_artifact.main([str(package / "catalog"), "--revision", "catalog", "--repo-id", REPO, "--dry-run"]) == 2
+    assert "canonical shipcard" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("host", [
+    "localhost", "LOCALHOST:5000", "dev.local", "test.LAN.", "127.0.0.1", "169.254.1.1", "10.0.1.2",
+    "192.168.1.107:5000", "172.31.2.1", "[::1]:5000", "[fe80::1]", "[fd00::1]", "[::ffff:10.0.0.1]",
+])
+def test_refuse_nonpublic_card_image(host):
+    from prismaquant.pact_checkpoint_catalog import _card_image
+
+    suffix = "/org/image@sha256:" + "b"*64
+    with pytest.raises(ValueError, match="public_serving_image"):
+        _card_image(dict(serving_image="ghcr.io" + suffix, public_serving_image=host + suffix))
+
+
+@pytest.mark.parametrize("damage", [None, "main", "catalog", "conflict"])
+def test_package_publishes_frozen_tiers_main_then_catalog(package, monkeypatch, capsys, damage):
+    from dataclasses import replace
+    from tests.publish_hub_fixtures import _FakeHubState, _install_fake_hub
+    import os
+
+    order = ("blackwell-min-vl", "main", "catalog")
+    state = _FakeHubState(remote={}, revisions=order, conflict=damage == "conflict")
+    _install_fake_hub(monkeypatch, state)
+    receipt = package / "upload-plan.json"
+    plan = json.loads(receipt.read_bytes())
+    for name in order[:-1]:
+        if name == damage:
+            continue
+        root = package / name
+        card, digest, evidence = _filled_card(root, monkeypatch)
+        for key, raw in (("shipcard.json", codec.encoded(card)), (shipcard.route_census_evidence_name(digest), evidence)):
+            (root / key).write_bytes(raw)
+            plan["revisions"][name][key] = dict(bytes=len(raw), sha256=bytes_sha256hex(raw))
+    if damage == "catalog":
+        plan["revisions"]["catalog"][SERVING]["sha256"] = "0"*64
+    receipt.write_bytes(codec.encoded(plan))
+    args = ["--package", str(package)]
+    if damage in ("main", "catalog"):
+        assert publish_artifact.main(args) == 1
+        assert ("UNFILLED" if damage == "main" else "upload plan") in capsys.readouterr().err
+        assert not state.events and not state.branches
+        return
+    shard = package / "catalog/body.safetensors"
+    scan, scans = publish_artifact._scan_file, []
+
+    def track(fd, size):
+        data = scan(fd, size)
+        if os.path.samestat(shard.stat(), os.fstat(fd)):
+            scans.append(fd)
+            return replace(data, content=None)  # Exercise held descriptors with a small frame.
+        return data
+
+    freeze, entries = publish_artifact._freeze_artifact, []
+
+    def capture(*args, **kwargs):
+        snapshot = freeze(*args, **kwargs)
+        entries.extend(e for e in snapshot.entries if e.relative_path == shard.name)
+        return snapshot
+
+    monkeypatch.setattr(publish_artifact, "_scan_file", track)
+    monkeypatch.setattr(publish_artifact, "_freeze_artifact", capture)
+    assert publish_artifact.main(args + ["--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert " -> ".join(order) in out and "create missing branches" in out
+    assert not state.events and not state.branches and len(scans) == 1
+    assert len(entries) == 3 and sum(e.owns_fd for e in entries) == 1 and all(e.fd is None for e in entries)
+    assert not list(package.glob(".prismaquant-publish-snapshot-*"))
+    expected = {key: (package / "catalog" / key).read_bytes() for key in plan["revisions"]["catalog"]}
+    state.mutate_after_freeze = lambda: (package / "catalog" / SERVING).unlink()
+    assert publish_artifact.main(args) == int(damage == "conflict")
+    if damage:
+        assert state.branches == [order[0]] and len(state.create_calls) == 1
+    else:
+        assert state.branches == [order[0], "catalog"]
+        assert tuple(call["revision"] for call in state.create_calls) == order
+        assert state.remote == expected and "shipcard.json" not in state.remote
+        assert state.uploaded_lfs[shard.name] == expected[shard.name]
+
+
+def test_resume_pull_verifies_completed_files_and_drops_corruption(package, monkeypatch, capsys):
+    from types import SimpleNamespace
+    import huggingface_hub as hub
+
+    root, dest = package / "catalog", package.parent / "pull"
+    calls = []
+
+    class Offline:
+        def model_info(self, *args, **kwargs):
+            return SimpleNamespace(sha="c"*40, siblings=[
+                SimpleNamespace(rfilename=p.relative_to(root).as_posix(), size=p.stat().st_size)
+                for p in root.rglob("*") if p.is_file()])
+
+        def hf_hub_download(self, repo, name, *, revision, local_dir=None):
+            if local_dir is None:
+                return str(root / name)
+            calls.append(name)
+            if name == "ngram-00001.safetensors" and calls.count(name) == 1:
+                raise OSError("offline")
+            target = Path(local_dir) / name
+            target.write_bytes((root / name).read_bytes())
+            return target
+
+    monkeypatch.setattr(hub, "HfApi", Offline)
+    monkeypatch.setattr(hub, "try_to_load_from_cache", lambda *a, **kw: None)
+    args = ["--hub", REPO, "select", "--budget", "30", "--edition", "blackwell", "--output", str(dest),
+            "--acknowledge-engine-args"]
+    with pytest.raises(SystemExit, match="2"):
+        main(args)
+    assert not dest.exists() and "offline" in capsys.readouterr().err
+    partial, = dest.parent.glob(".pull.prismaquant-pull-*")
+    bad = partial / "tokenizer.json"
+    size = bad.stat().st_size
+    bad.unlink()
+    bad.write_bytes(b"x"*size)
+    main(args)
+    assert calls.count("tokenizer.json") == 2 and calls.count("chat_template.jinja") == 1
+    assert (dest / "tokenizer.json").read_bytes() == (root / "tokenizer.json").read_bytes()
+    assert not partial.exists()

@@ -216,6 +216,10 @@ def test_same_signature_payload_bytes_are_refused_before_decode(
         return count
 
     monkeypatch.setattr(os, 'preadv', corrupt_buffer)
+    # The corruption enters at os.preadv, so this read takes the Python pass and not the pq-io-rs single pass.
+    from types import SimpleNamespace
+    from prismaquant import mapped_weights
+    monkeypatch.setattr(mapped_weights, 'io_rs', SimpleNamespace(library=lambda: None))
     with pytest.raises(RuntimeError, match='content changed during consumption'):
         with owner.safe_open(safe_open, shard, framework='pt') as reader:
             with pytest.raises(RuntimeError, match='content changed during consumption'):

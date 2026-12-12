@@ -1,7 +1,7 @@
 """Check frozen PACT checkpoint tensors and native loader assets."""
 
 from collections import defaultdict
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from ctypes import c_float
 import os
 from math import isfinite
@@ -561,24 +561,63 @@ class HubFiles:
         self.report(name, size, size)
         return self.cached.get(name) or self.api.hf_hub_download(self.repo, name, revision=self.revision)
 
-    def stage(self, files, output):
+    @contextmanager
+    def resume(self, files, choice, output, stage):
+        from fcntl import LOCK_EX, LOCK_NB, flock
+        from .io_engine import ordered_io_windows
+
+        key = codec.sha256([self.repo, self.revision, choice])
+        root = output.parent / f".{output.name}.prismaquant-pull-{key}"
+        root.mkdir(mode=0o700, exist_ok=True)
+        fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            flock(fd, LOCK_EX | LOCK_NB)
+            info = fstat(fd)
+            require(os.path.samestat(root.lstat(), info) and info.st_uid == os.getuid() and not info.st_mode & 0o077,
+                    "invalid Hub resume directory")
+            existing = set(os.listdir(fd))
+            require(existing <= files.keys(), "unexpected file in Hub resume directory")
+
+            def reuse(name):
+                source = root / name
+                info = source.lstat()
+                require(S_ISREG(info.st_mode), f"invalid Hub resume file {name}")
+                if info.st_size != files[name]["bytes"] or file_sha256hex(source) != files[name]["sha256"]:
+                    source.unlink()
+                    return False
+                (stage / name).hardlink_to(source)
+                return True
+
+            for name, valid in ordered_io_windows(existing, lambda pool, n: pool.submit(reuse, n).result, workers=4):
+                if valid:
+                    del files[name]
+            yield root
+            for name in existing | files.keys():
+                os.unlink(name, dir_fd=fd)
+            root.rmdir()
+        finally:
+            os.close(fd)
+
+    def stage(self, files, output, resume):
         from pathlib import Path
         from tempfile import TemporaryDirectory
         from .io_engine import ordered_io_windows
 
         def transfer(name):
             record, dest = files[name], output / name
-            if name in self.links:
-                dest.hardlink_to(self.cached[name])
-            elif name in self.cached:
-                return freeze_file(self.cached[name], dest, record["sha256"], record["bytes"])
+            if name in self.cached and name not in self.links:
+                freeze_file(self.cached[name], dest, record["sha256"], record["bytes"])
             else:
-                path = Path(self.api.hf_hub_download(self.repo, name, revision=self.revision, local_dir=str(scratch_root)))
-                require(not path.is_symlink() and path.resolve() == scratch_root / name, f"unexpected Hub path for {name}")
-                path.rename(dest)
-                dest.chmod(0o444)
-            require(S_ISREG(dest.lstat().st_mode) and dest.stat().st_size == record["bytes"]
-                    and file_sha256hex(dest) == record["sha256"], f"file identity differs for {name}")
+                if name in self.links:
+                    dest.hardlink_to(self.cached[name])
+                else:
+                    path = Path(self.api.hf_hub_download(self.repo, name, revision=self.revision, local_dir=str(scratch_root)))
+                    require(not path.is_symlink() and path.resolve() == scratch_root / name, f"unexpected Hub path for {name}")
+                    path.rename(dest)
+                    dest.chmod(0o444)
+                require(S_ISREG(dest.lstat().st_mode) and dest.stat().st_size == record["bytes"]
+                        and file_sha256hex(dest) == record["sha256"], f"file identity differs for {name}")
+            (resume / name).hardlink_to(dest)
 
         with TemporaryDirectory(dir=output) as scratch:
             scratch_root = Path(scratch).resolve()
