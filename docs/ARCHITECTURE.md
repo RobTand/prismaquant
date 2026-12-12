@@ -1254,7 +1254,7 @@ Each draft must pass `boundary allowlists only shrink` and `import surface` in a
 Before that date, a draft with a failed check of the two could merge, because classic protection requires no status check.
 `ci.yml` runs the two jobs on each `pull_request` event with no branch, path or author filter, so each Mergify draft has them.
 A failed check of the two on an original PR head keeps that PR out of the queue (`-check-failure`).
-A missing check does not: GitHub starts no workflow on a PR that the TL3b App opens.
+A missing check does not. PQ #6317 read 8 heads of TL3b App PRs, the newest from 2026-12-02; none had a workflow run, and the cause is not known.
 `tests/test_gate_workflow.py` holds the conditions and the trigger together.
 
 As of: 2026-12-02, closed-PR gate cancellation, PQ #5559. Source: `.github/workflows/cancel-closed-gate.yml`, `.github/workflows/gate.yml`.

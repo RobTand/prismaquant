@@ -106,8 +106,8 @@ def test_merge_queue_requires_the_two_pull_request_checks():
     names = [ci['jobs'][job]['name'] for job in ('allowlists', 'imports')]
     # The draft's checks are the merge verdict.
     assert queue['merge_conditions'] == ['check-success = gate'] + [f'check-success = {name}' for name in names]
-    # A failed check keeps the original PR out of the queue. A PR that the TL3b App opens has no workflow run,
-    # so a necessary success there would keep each such PR out.
+    # A failed check keeps the original PR out of the queue. The 8 heads of TL3b App PRs that #6317 read
+    # had no workflow run, so a necessary success there can keep such a PR out.
     assert all(f'-check-failure = {name}' in queue['queue_conditions'] for name in names)
     assert not any(str(condition).startswith('check-success = ') and condition != 'check-success = prequeue'
                    for condition in queue['queue_conditions'])

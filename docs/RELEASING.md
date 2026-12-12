@@ -93,7 +93,7 @@ nothing in this pipeline needs one.
 
   The script loads no CB table. That check went with the retired codebook lane
   (archived 2026-09-25, #1304). The packaged-Gridbook-helper check was removed
-  2026-09-02 with that lane (`archive/gridbook_lane_2026-09-02/`).
+  2026-09-02 with the Gridbook lane (`archive/gridbook_lane_2026-09-02/`).
 - **The tag commit is on `main`.** The workflow fetches full history and refuses
   a tag cut from an unmerged release branch.
 

@@ -34,8 +34,8 @@ queue_rules:
       - -draft
       - label = queue
       - check-success = prequeue
-      # A failed ci.yml check keeps the PR out. A missing one does not: GitHub starts no workflow
-      # on a PR that the TL3b App opens, and the draft below is the merge verdict.
+      # A failed ci.yml check keeps the PR out. A missing one does not: the 8 heads of TL3b App PRs
+      # that PQ #6317 read had no workflow run (cause not known). The draft below is the merge verdict.
       - -check-failure = boundary allowlists only shrink
       - -check-failure = import surface
       # A PR names its issue; Mergify cannot check that the issue exists or is open.

@@ -12,8 +12,10 @@ an installed package. The gate finds three kinds in ``prismaquant/``:
 A docstring and a message are not a reach. A message is the text of a raised
 exception, or an argparse ``help``, ``description`` or ``epilog``. A call
 inside a message is code, and the gate reads it. ``tools/<path>`` below another
-directory, such as ``/source/tools/x.py``, counts only when the repository has
-``tools/<path>``; if not, the path is in another tree.
+directory, such as ``/source/tools/x.py``, counts only when a path of the
+repository starts with ``tools/<path>``; if none does, the path is in another
+tree. The start is sufficient, because a piece of an f-string ends where the
+variable part starts.
 
 Each ``import`` is one line of ``tests/boundary_allowlists/package_tools.txt``;
 each ``launch`` and ``path`` is one line of ``package_tools_strings.txt``. A
@@ -54,7 +56,8 @@ def _message_ids(tree: ast.AST) -> set[int]:
 def tools_references(source: str, in_repository=lambda path: True) -> list[tuple[str, str]]:
     """``(kind, value)`` for each reach into ``tools``, spelled as written.
 
-    ``in_repository`` tells if the repository has ``tools/<path>``, for a path below another directory.
+    ``in_repository`` tells if a path of the repository starts with ``tools/<path>``, for a path below
+    another directory.
     """
     tree = ast.parse(source)
     # Python can normalize a non-ASCII identifier to "tools".
@@ -85,7 +88,7 @@ def tools_references(source: str, in_repository=lambda path: True) -> list[tuple
 
 
 def _repository_has(token: str) -> bool:
-    return (ROOT / token).exists()
+    return any(path.relative_to(ROOT).as_posix().startswith(token) for path in (ROOT / "tools").rglob("*"))
 
 
 def test_scanner_sees_every_import_form():
@@ -122,7 +125,7 @@ def test_scanner_sees_path_calls_and_only_the_tools_of_this_repository():
     source = ('A = Path(ROOT, "tools", "a.py")\nB = os.path.join(ROOT, "tools", "b.py")\n'
               'C = ROOT.joinpath("tools")\nD = prompt.get("tools", [])\n')
     assert tools_references(source) == [("path", "tools")] * 3
-    # tools/<path> below another directory is this repository's only when the repository has that path.
+    # tools/<path> below another directory is this repository's only when a path of the repository starts so.
     source = 'A = "/opt/fleet/tools/a.sh"\nB = "/source/tools/b.py"\nC = f"{ROOT}/tools/c.py"\nD = "tools/d.py"\n'
     assert sorted(tools_references(source, {"tools/b.py", "tools/c.py"}.__contains__)) == [
         ("path", "tools/b.py"), ("path", "tools/c.py"), ("path", "tools/d.py")]

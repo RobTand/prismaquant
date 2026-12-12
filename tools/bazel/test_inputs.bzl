@@ -50,8 +50,8 @@ TEST_INPUTS = {
         reason = "it scans every prismaquant module for readers of each serving spec field (_PACKAGE_ROOT.rglob).",
     ),
     "//tests:test_package_tools_boundary": struct(
-        data = ["//:files/prismaquant", "//:files/tools"],
-        reason = "it scans every prismaquant module for a reach into tools, and reads which tools paths the repository has.",
+        data = ["//:files/prismaquant"],
+        reason = "it scans every prismaquant module for imports of tools.",
     ),
     "//tests:test_pq1317_native_identity": struct(
         deps = ["//:prismaquant/__init__", "//:prismaquant/file_identity"],

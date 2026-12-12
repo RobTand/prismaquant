@@ -32,8 +32,9 @@ The draft requires three checks: `gate`, `boundary allowlists only shrink` and
 `import surface`. The last two are jobs of `.github/workflows/ci.yml`, which runs
 on each pull request and thus on each draft. If one of the two has failed on
 your PR head, Mergify keeps the PR out of the queue. A PR head with no run of
-the two jobs can enter the queue: GitHub starts no workflow on a PR that the
-TL3b App opens. Mergify would also apply any classic required
+the two jobs can enter the queue. PQ #6317 read 8 heads of TL3b App PRs, the
+newest from 2026-12-02, and none had a workflow run; the cause is not known.
+Mergify would also apply any classic required
 check to the batch draft, so keep required status checks out of classic protection.
 
 ## Queue and dequeue
