@@ -1,0 +1,33 @@
+# Shrink-only allowlist for tests/test_package_tools_boundary.py (kinds launch and path).
+# One line per occurrence: path<TAB>kind<TAB>value. Delete lines; never add.
+# CI refuses a pull request that adds a line here.
+prismaquant/boundary_control.py	path	tools/measure_boundary_control.py
+prismaquant/boundary_control.py	path	tools/prismaquant_source_bootstrap.py
+prismaquant/boundary_control.py	path	tools/serve_fingerprint.py
+prismaquant/calibration_data.py	path	tools/build_diverse_calibration.py
+prismaquant/dag_flux_backend.py	path	tools/fxe.sh
+prismaquant/day0_model_intake.py	path	tools/vllm_prompt_smoke.py
+prismaquant/day0_model_intake.py	path	tools/vllm_prompt_smoke.py
+prismaquant/day0_model_intake.py	path	tools/vllm_prompt_smoke.py
+prismaquant/glm_capture_compatibility.py	launch	tools.tessera_campaign_container
+prismaquant/joint_dispatch_pilot.py	launch	tools.tessera_campaign_container
+prismaquant/joint_replay_spill.py	path	tools/dispatch_joint_quanta.py
+prismaquant/pact_campaign.py	launch	tools.pact_runtime_measure
+prismaquant/pact_campaign.py	launch	tools.pact_runtime_prices
+prismaquant/pact_campaign_jobs.py	launch	tools.tessera_campaign_container
+prismaquant/pact_campaign_jobs.py	path	tools/pact_host_stage.py
+prismaquant/pact_campaign_offload.py	launch	tools.pact_runtime_rank_frames
+prismaquant/pact_campaign_plan.py	launch	tools.pact_runtime_rank_frames
+prismaquant/pact_campaign_probe.py	launch	tools.pact_runtime_scales
+prismaquant/pact_campaign_reconcile.py	path	tools/pact_host_stage.py
+prismaquant/pact_campaign_wire.py	launch	tools.pact_runtime_rank_frames
+prismaquant/rust_engines.py	path	tools/build_rust_engines.py
+prismaquant/ship_gates.py	launch	tools.measure_vllm_full_kl
+prismaquant/ship_gates.py	launch	tools.measure_vllm_wikitext_ppl
+prismaquant/tessera_campaign_rows.py	launch	tools.tessera_campaign_container
+prismaquant/tessera_campaign_rows.py	path	tools
+prismaquant/tessera_export_lane.py	path	tools/tessera_construction_census.py
+prismaquant/tessera_runtime_contract.py	path	tools/serve_fingerprint.py
+prismaquant/tessera_shipcard.py	launch	tools.serve_fingerprint
+prismaquant/tessera_shipcard.py	launch	tools.serve_fingerprint
+prismaquant/validate_quantized_model.py	launch	tools.serve_fingerprint
