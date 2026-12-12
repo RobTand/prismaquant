@@ -754,6 +754,21 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_test(
+    name = "test_pact_masked_replay",
+    path = "tests/test_pact_masked_replay.py",
+    library = ":test_pact_masked_replay_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_duplication_coverage_lib",
     srcs = [
@@ -30407,6 +30422,18 @@ pq_py_test(
 )
 
 pq_py_library(
+    name = "test_pact_masked_replay_lib",
+    srcs = [
+        "test_pact_masked_replay.py",
+    ],
+    deps = [
+        "//:tools/__init__",
+        "//:tools/pact_masked_replay",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
     name = "test_json_profile_route_2651_quantum_status_lib",
     srcs = [
         "test_json_profile_route_2651_quantum_status.py",
@@ -38566,6 +38593,7 @@ pq_py_test(
         "//:tools/nvfp4_served_qdq_bench",
         "//:tools/operating_point",
         "//:tools/pact_host_stage",
+        "//:tools/pact_masked_replay",
         "//:tools/pact_runtime_live",
         "//:tools/pact_runtime_measure",
         "//:tools/pact_runtime_prices",

@@ -13572,6 +13572,28 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "tools/pact_masked_replay",
+    srcs = [
+        "tools/pact_masked_replay.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_operators",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+        ":prismaquant/exact_mckp",
+        ":prismaquant/pact_campaign_roles",
+        ":prismaquant/pact_checkpoint_reuse",
+        ":prismaquant/pact_continuous_surface",
+        ":prismaquant/pact_frontier_acquisition",
+        ":prismaquant/pact_release_master",
+        ":prismaquant/pact_release_schedule",
+        ":prismaquant/pact_release_sharing",
+        "@pq_pip//scipy",
+    ],
+)
+
+pq_py_library(
     name = "tools/day0_model_intake",
     srcs = [
         "tools/day0_model_intake.py",
