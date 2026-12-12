@@ -352,7 +352,7 @@ def _expert_scheme(roles, rates, scheme, tensors, module):
 
 def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_scale=False, fixed_head=False,
                    fixed_body=False, pure_text=False, text_mtp=False, mtp_residency=False, fixed_format=FORMATS[2], mixed=None,
-                   body=BODY, planned=None, fixed_text=None, body_formats=None,
+                   body=BODY, planned=None, fixed_text=None, body_formats=None, config_fields=None,
                    embed_format=None, embed_resident_delta=0, mtp_wire_format=None, embed_price_digest=None, optimum=False, shared_lut=False):
     def put(name, value):
         return write(root, name, codec.encoded(value))
@@ -380,13 +380,16 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
                                          fixed_wire_manifest=dict.fromkeys(fixed_members, fixed_format)))
     save_torch_file({PLE: torch.tensor([7, 8], dtype=torch.bfloat16)}, ple)
     architecture = "Qwen3ForCausalLM" if pure_text else "Qwen4MoeForConditionalGeneration"
-    head_config = (dict(num_nextn_predict_layers=1, tie_word_embeddings=False) if text_mtp else {}) if pure_text else dict(
+    head_config = dict(tie_word_embeddings=tied) if pure_text else dict(
         vision_config=dict(model_type="clip_vision_model"),
         text_config=dict(tie_word_embeddings=tied, mtp_num_hidden_layers=1,
                          mtp_use_dedicated_embeddings=not (passthrough or tied or mtp_residency),
                          mtp=dict(num_hidden_layers=1, layer_types=["full_attention"])))
+    if pure_text and text_mtp:
+        head_config["num_nextn_predict_layers"] = 1
     source_config = dict(model_type="qwen3" if pure_text else "llava", architectures=[architecture],
                          language_model_only=False, **head_config)
+    source_config.update(config_fields or {})
     profile = profile_from_config(source_config)
     runtime = {module: profile.to_vllm_internal_name(module) for module in members | fixed_members}
     if head in runtime:
@@ -903,6 +906,31 @@ def test_indexed_mtp_source_needs_every_mtp_shard(tmp_path, damage):
         mtp_source_identities(*args)
 
 
+@pytest.mark.parametrize("case,limit", [
+    ("sparse", 2), ("head", 256), ("padded", None), ("passthrough", 2), ("placeholder", None),
+])
+def test_package_binds_actual_text_ids_to_usable_rows(tmp_path, monkeypatch, capsys, case, limit):
+    fixed = {FIXED: np.zeros((512, 2), dtype=np.float16)} if case in ("head", "padded", "passthrough") else {}
+    fields = {"image_token_id": 2} if case == "placeholder" else {}
+    spec = _make_campaign(tmp_path, monkeypatch, fixed_text=fixed, config_fields=fields, passthrough=case == "passthrough")
+    name = "tokenizer.json"
+    tokenizer = Tokenizer.from_file(str(tmp_path / name))
+    if case in ("sparse", "head"):
+        tokenizer = Tokenizer(WordLevel({"[UNK]": 0, "late": 256 if case == "head" else 7}, unk_token="[UNK]"))
+    elif case == "placeholder":
+        tokenizer.add_special_tokens(["<image>"])
+    else:
+        tokenizer.add_tokens(["late"])
+    spec["assets"][name] = _replace(tmp_path, name, campaign_json(tokenizer.to_str()))
+    if limit is None:
+        assert (_package(tmp_path, spec) / "main" / name).is_file()
+    else:
+        with pytest.raises(SystemExit, match="2"):
+            _package(tmp_path, spec)
+        assert f"exceeds {limit} usable vocabulary rows" in capsys.readouterr().err
+        assert not (tmp_path / "hf").exists()
+
+
 @pytest.mark.parametrize("case, error", [
     ("zero-flag", "zero engine arguments"), ("mtp", MTP_HEAD_ERROR.split(".")[0]),
     ("mtp-flagship", "zero engine arguments"), ("fp8-as-blackwell", "Blackwell format menu differs"),
@@ -1337,19 +1365,34 @@ def test_verify_refuses_repinned_invalid_loader_inputs(packaged, damage, error):
         raw = codec.encoded(doc)
     path.unlink()
     path.write_bytes(raw)
-    upload = _json(root / UPLOAD_PLAN)
-    files = upload["revisions"]["catalog"]
-    files[damage] = dict(bytes=len(raw), sha256=bytes_sha256hex(raw))
-    sensitivity, index = (_json(catalog / key) for key in (SENSITIVITY, INDEX))
-    sensitivity["shards" if damage.endswith(".safetensors") else "assets"][damage] = files[damage]
-    for key, doc in ((SENSITIVITY, sensitivity), (INDEX, index)):
-        (catalog / key).unlink()
-        ref = _replace(catalog, key, doc)
-        files[key] = dict(bytes=ref["byte_count"], sha256=ref["sha256"])
-        if key == SENSITIVITY:
-            index["sensitivity_sha256"] = ref["sha256"]
-    _replace(root, UPLOAD_PLAN, upload)
+    _repin_catalog_recipe(root, _json(catalog / SERVING), damage)
     with pytest.raises(ValueError, match=error):
+        verify_revision_trees(root)
+
+
+@pytest.mark.parametrize("case", ["added", "special", "ordinary", "eos", "config"])
+def test_verify_refuses_repinned_text_ids(packaged, case):
+    root = packaged()
+    catalog = root / "catalog"
+    recipe = _json(catalog / SERVING)
+    path = catalog / "tokenizer.json"
+    tokenizer = Tokenizer.from_file(str(path))
+    if case == "config":
+        recipe["config"]["text_config"]["vocab_size"] = 1
+    elif case == "eos":
+        recipe["config"]["eos_token_id"] = [1, 2]
+    elif case == "special":
+        tokenizer.add_special_tokens(["<image>"])
+    else:
+        tokenizer.add_tokens(["late"])
+        if case == "ordinary":
+            recipe["config"]["image_token_id"] = 2
+    recipe["config_sha256"] = codec.sha256(recipe["config"])
+    path.unlink()
+    tokenizer.save(str(path))
+    _repin_catalog_recipe(root, recipe, path.name)
+    limit = 1 if case == "config" else 2
+    with pytest.raises(ValueError, match=f"text token ID {limit} exceeds {limit} usable vocabulary rows"):
         verify_revision_trees(root)
 
 
@@ -1619,8 +1662,8 @@ def _repin_catalog_recipe(root, recipe, shard=None):
     upload, sensitivity, index = _json(root / UPLOAD_PLAN), _json(catalog / SENSITIVITY), _json(catalog / INDEX)
     files = upload["revisions"]["catalog"]
     if shard is not None:
-        files[shard] = sensitivity["shards"][shard] = dict(bytes=(catalog / shard).stat().st_size,
-                                                            sha256=file_sha256hex(catalog / shard))
+        table = sensitivity["assets" if shard in sensitivity["assets"] else "shards"]
+        files[shard] = table[shard] = dict(bytes=(catalog / shard).stat().st_size, sha256=file_sha256hex(catalog / shard))
     for name, doc, key in ((SERVING, recipe, "serving_sha256"), (SENSITIVITY, sensitivity, "sensitivity_sha256"),
                            (INDEX, index, None)):
         (catalog / name).unlink()

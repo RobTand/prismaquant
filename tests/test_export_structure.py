@@ -35,6 +35,20 @@ def _artifact(root, *, size=5):
     return a, b
 
 
+@pytest.mark.parametrize("dtype,count,size,valid", [
+    ("F4", 1, 1, False), ("F4", 2, 1, True),
+    ("F6_E2M3", 3, 3, False), ("F6_E3M2", 4, 3, True),
+])
+def test_subbyte_spans_must_fill_whole_bytes(tmp_path, dtype, count, size, valid):
+    raw = json.dumps({"x": dict(dtype=dtype, shape=[count], data_offsets=[0, size])}).encode()
+    (tmp_path / "model.safetensors").write_bytes(struct.pack("<Q", len(raw)) + raw + bytes(size))
+    if valid:
+        assert verify_export_structure(tmp_path)["tensor_data_bytes"] == size
+    else:
+        with pytest.raises(ValueError, match="requires .* bits"):
+            verify_export_structure(tmp_path)
+
+
 def test_indexed_data_size(tmp_path):
     a, b = _artifact(tmp_path)
     result = verify_export_structure(tmp_path, expect_shards=2, index_size_basis="data")

@@ -59,8 +59,11 @@ def unchanged_source(tmp_path_factory):
     return source
 
 
-def _exporter(tmp_path, monkeypatch):
+def _exporter(tmp_path, monkeypatch, expert=None):
     """Use the real source reads, cache and emission with a small skeleton."""
+
+    class Experts(nn.Module):
+        pass
 
     class Skeleton:
         @staticmethod
@@ -68,6 +71,9 @@ def _exporter(tmp_path, monkeypatch):
             model = nn.Module()
             model.model = nn.Module()
             layer = nn.Module()
+            if expert is not None:
+                layer.experts = Experts()
+                layer.experts.down_proj = nn.Parameter(torch.empty_like(expert, device="meta"))
             layer.proj = nn.Linear(2, 2, bias=False, device="meta")
             layer.register_buffer(
                 "expert_bias",
@@ -80,7 +86,10 @@ def _exporter(tmp_path, monkeypatch):
         requires_multimodal_skeleton=lambda: False,
         concat_merge_groups=lambda: (),
         live_to_recipe_name=lambda name: name,
-        packed_expert_param_names=lambda: (),
+        packed_expert_param_names=lambda: ("down_proj",),
+        on_disk_expert_qname=lambda name: name,
+        split_packed_experts_for_format=lambda fmt: fmt != "BF16",
+        packed_expert_projection_names=lambda name: (name,),
     )
     from transformers import AutoConfig
 
@@ -97,7 +106,7 @@ def _exporter(tmp_path, monkeypatch):
 
     source = tmp_path / "source"
 
-    def run(cache: Path | None, *, replay_log: list | None = None):
+    def run(cache: Path | None, *, replay_log: list | None = None, assignment=None):
         emitted: dict = {}
 
         def sink(tensors):
@@ -114,7 +123,7 @@ def _exporter(tmp_path, monkeypatch):
             if replay_log is not None:
                 patched.setattr(torch, "load", spy)
             export.materialize_tensors_streaming(
-                str(source), {}, profile=profile, bf16_passthrough=set(),
+                str(source), assignment or {}, profile=profile, bf16_passthrough=set(),
                 device=torch.device("cpu"), tensor_sink=sink,
                 export_cache_dir=None if cache is None else str(cache))
         return emitted
@@ -153,6 +162,67 @@ def test_changed_source_parameter_refuses_replay(warm_export):
 
     assert replays == [], f"replayed a payload from the previous source: {replays}"
     assert torch.equal(emitted["model.layers.0.proj.weight"], _WEIGHT_B)
+
+
+def test_late_range_publish_cannot_replace_another_checkpoint(warm_export):
+    run, source, cache, _ = warm_export
+    path = cache / "layer_000.pt"
+    late = path.rename(cache / "late.tmp")
+    _write_source(source, weight=_WEIGHT_B, bias=_BIAS_B)
+    run(cache)
+    late.replace(path)
+    emitted = run(cache)
+    assert torch.equal(emitted["model.layers.0.proj.weight"], _WEIGHT_B)
+    assert torch.equal(emitted["model.layers.0.expert_bias"], _BIAS_B)
+
+
+@pytest.mark.parametrize("change", [{"layer": 1}, {"layer": False}, {"fingerprint_sha256": None}])
+def test_record_needs_its_own_layer_and_fingerprint(warm_export, change):
+    run, _, cache, _ = warm_export
+    path = cache / "layer_000.pt"
+    record = torch.load(path, weights_only=False)
+    record["tensors"]["model.layers.0.proj.weight"].zero_()
+    torch.save(record | change, path)
+    assert torch.equal(run(cache)["model.layers.0.proj.weight"], _WEIGHT_A)
+
+
+def test_packed_expert_render_modes_and_passthrough(tmp_path, monkeypatch):
+    name = "model.layers.0.experts.down_proj"
+    expert = torch.ones((2, 32, 32), dtype=torch.bfloat16)
+    run, source = _exporter(tmp_path, monkeypatch, expert)
+    source.mkdir()
+    save_file({name: expert, "model.layers.0.proj.weight": _WEIGHT_A, "model.layers.0.expert_bias": _BIAS_A},
+              str(source / "model.safetensors"))
+    with monkeypatch.context() as patch:
+        original = torch.Tensor.float
+        def no_promotion(tensor):
+            assert tensor.shape != expert.shape
+            return original(tensor)
+        patch.setattr(torch.Tensor, "float", no_promotion)
+        intact = run(None, assignment={name: "BF16"})[name]
+        assert intact.dtype == torch.bfloat16 and torch.equal(intact, expert)
+
+    cache = tmp_path / "resume"
+    fmt = "MXFP8_E4M3"
+    weights = {(name, fmt): -expert}
+    production = SimpleNamespace(weights=weights, levers=export.NativeRenderLevers.resolve({"gptq": True}).record(),
+                                 get=lambda key, fmt, **kw: weights.get((key, fmt)))
+    monkeypatch.setattr(export, "_PRODUCTION_WEIGHT_CACHE", production)
+    monkeypatch.setattr(export, "_PRODUCTION_CACHE_FINGERPRINT", export._production_cache_fingerprint(production, weights))
+    monkeypatch.setattr(export, "_INLINE_EXPERT_GPTQ", False)
+    monkeypatch.setattr(export, "_ALLOW_PACKED_EXPERT_RTN", True)
+    key = "model.layers.0.experts.0.down_proj.weight"
+    rtn = run(cache, assignment={name: fmt})[key]
+    monkeypatch.setattr(export, "_ALLOW_PACKED_EXPERT_RTN", False)
+    cached = run(cache, assignment={name: fmt})[key]
+    assert (rtn.float() > 0).all() and (cached.float() < 0).all()
+    monkeypatch.setattr(export, "_INLINE_EXPERT_GPTQ", True)
+    replays = []
+    run(cache, assignment={name: fmt}, replay_log=replays)
+    assert not replays
+    assert json.loads((cache / "manifest.json").read_text())["packed_experts"]["mode"] == "production_cache"
+    monkeypatch.setattr(export, "_PRODUCTION_WEIGHT_CACHE", None)
+    assert export._render_lever_provenance()["packed_experts"]["mode"] == "inline_gptq"
 
 
 def test_changed_persistent_buffer_refuses_replay(warm_export):
@@ -354,7 +424,7 @@ def test_a_symlink_snapshot_is_the_same_source_as_the_plain_directory(tmp_path):
 
 def test_assignment_hash_is_a_real_digest(unchanged_source):
     empty = _fingerprint(unchanged_source)["assignment_hash"]
-    assert isinstance(empty, str) and len(empty) == 16
+    assert isinstance(empty, str) and len(empty) == 64
     int(empty, 16)  # raises unless it is really a hex digest
 
     other = _fingerprint(
