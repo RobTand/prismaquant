@@ -59,6 +59,7 @@ def test_verify_refuses_resealed_physical_frames(tmp_path, monkeypatch, change):
         return bytes_sha256hex(data)
 
     def republish(output, root, catalog, recipe, *args):
+        recipe = fixture._json(root / SERVING)
         prefix = "embed-tokens-" if change == "embedding" else "lm-head-tessera_e2m1"
         name, = [s for s in catalog.shards if s.startswith(prefix)]
         row = recipe["shards"][name]
@@ -151,6 +152,9 @@ def test_adaptive_replay_keeps_fixed_formats_and_the_full_acquisition_domain():
     inputs = dict(continuous=dict(adaptive={}), allowed_formats=[pending, fixed, measured], platform_tier="a16")
     prices = dict(inputs=inputs, allowed_formats=[fixed, measured], adaptive_formats={"m": [measured]})
     realized = {measured, fixed}
+    assert report._verified_variant_formats(prices | dict(inputs=dict(continuous=inputs["continuous"],
+                                                                      allowed_formats=inputs["allowed_formats"])),
+                                            realized) == [fixed, measured]
     assert report._verified_variant_formats(prices | dict(platform_tier="a16"), realized) == [fixed, measured]
     assert inputs["allowed_formats"] == [pending, fixed, measured]
     with pytest.raises(ValueError, match="tier"):
