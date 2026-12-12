@@ -51,6 +51,7 @@ EXPECTED_ORDER = [
     "Qwen4ExpProfile",
     "Glm5NextProfile",
 ]
+SPEC_ONLY = ["deepseek_v3", "kimi_k2"]
 
 # Every (model_type, architectures) pair the registered profiles must agree
 # about. Drawn from the domains the Python `matches()` bodies actually test:
@@ -86,6 +87,9 @@ CONFIGS: list[tuple[str, list[str]]] = [
     ("minimax-m2", ["MiniMax-M2ForCausalLM"]),
     ("deepseek_v4", ["DeepseekV4ForCausalLM"]),
     ("deepseek-v4", ["DeepSeek-V4ForCausalLM"]),
+    ("deepseek_v3", ["DeepseekV3ForCausalLM"]),
+    ("kimi_k2", ["DeepseekV3ForCausalLM"]),
+    ("", ["DeepseekV3ForCausalLM"]),
     ("hy_v3", ["HYV3ForCausalLM"]),
     ("", ["HYV3MTPForCausalLM"]),
     ("laguna", ["LagunaForCausalLM"]),
@@ -174,19 +178,14 @@ def test_spec_resolution_matches_python_resolution():
     """Whole-registry equivalence: resolving each config through the spec
     verdicts in priority order picks the same profile the live registry does.
     Per-profile agreement does not imply this on its own — ordering does."""
-    spec_by_name = {spec.id: spec for spec in iter_structure_specs()}
-    ordered = sorted(
-        PROFILE_CLASSES,
-        key=lambda c: (int(c.priority), PROFILE_CLASSES.index(c)),
-    )
+    ordered = sorted(iter_structure_specs(), key=lambda spec: spec.priority)
     for model_type, archs in CONFIGS:
         live = _registry.profile_from_config(
             {"model_type": model_type, "architectures": archs})
         spec_pick = None
-        for cls in ordered:
-            spec = spec_by_name.get(cls().name)
-            if spec is not None and SpecMatchProfile(spec).claims(model_type, archs):
-                spec_pick = cls().name
+        for spec in ordered:
+            if SpecMatchProfile(spec).claims(model_type, archs):
+                spec_pick = spec.id
                 break
         expected = None if type(live).__name__ == "DefaultProfile" else live.name
         assert spec_pick == expected, (
@@ -208,7 +207,8 @@ def test_priority_order_equals_registered_order():
     assert by_priority == list(range(len(PROFILE_CLASSES))), (
         "priority order diverges from _REGISTERED order: "
         f"{[(c.__name__, c.priority) for c in PROFILE_CLASSES]}")
-    assert [c.__name__ for c in _registry.detection_order()] == EXPECTED_ORDER
+    assert [c.__name__ if isinstance(c, type) else c.name
+            for c in _registry.detection_order()] == EXPECTED_ORDER + SPEC_ONLY
 
 
 def test_every_profile_declares_its_own_priority():
@@ -310,11 +310,9 @@ def test_spec_only_profile_is_built_for_an_unclaimed_spec(tmp_path, monkeypatch)
 
 
 def test_python_profile_wins_over_a_same_named_spec():
-    """Every shipped spec is claimed by a Python profile today, so no
-    SpecMatchProfile may appear in the live detection order. This is what
-    makes landing the reader a no-op for shipped models."""
-    assert not [c for c in _registry.detection_order()
-                if isinstance(c, SpecMatchProfile)]
+    """Only specs without a Python profile enter the order as instances."""
+    assert [c.name for c in _registry.detection_order()
+            if isinstance(c, SpecMatchProfile)] == SPEC_ONLY
 
 
 def test_laguna_checkpoint_routes_expert_bias_to_gate():
