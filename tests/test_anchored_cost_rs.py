@@ -1,6 +1,7 @@
 """Rust anchored-cost engine (#5647); the kernel tests run the engine that ``locate_engine`` finds."""
 from __future__ import annotations
 
+import errno
 import math
 import os
 import random
@@ -156,6 +157,19 @@ def test_library_path_must_be_an_explicit_regular_file(tmp_path, monkeypatch, ki
     with pytest.raises(RuntimeError, match="explicit path|plain file|regular file"):
         rs._open_library(path, bytes_sha256hex(b"x"))
     assert seen == []
+
+
+def test_a_library_that_does_not_load_gives_its_memfd_back(tmp_path, monkeypatch):
+    # #6312 item 3: the loader refused these bytes, and their sealed memfd stayed open for the life of the process.
+    source, made, memfd = tmp_path / "lib.so", [], rust_engines._memfd
+    source.write_bytes(b"not a library")
+    monkeypatch.setattr(rust_engines, "_memfd", lambda *flags: made.append(memfd(*flags)) or made[-1])
+    with pytest.raises(RuntimeError, match="cannot load pq-anchored-cost-rs"):
+        rs._open_library(str(source), bytes_sha256hex(b"not a library"))
+    (sealed,) = (fd for fd in made if fd >= 0)  # a kernel that refuses MFD_EXEC gives a negative number first
+    with pytest.raises(OSError) as closed:
+        os.fstat(sealed)
+    assert closed.value.errno == errno.EBADF and sealed not in rust_engines.sealed_cdylib_fds()
 
 
 def test_mismatched_buffer_lengths_refuse_before_any_pointer_exists():

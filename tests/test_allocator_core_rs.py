@@ -184,14 +184,14 @@ def test_concurrent_first_calls_load_the_library_once(clean_env):
 
     lock, entered, loads, results = SignalLock(), threading.Event(), [], []
 
-    def load(path, pin):
+    def load(crate, path, pin, **binding):
         loads.append(path)
         entered.set()
         assert lock.contended.wait(timeout=30)
         return object()
 
     clean_env.setattr(rs, "_load_lock", lock, raising=False)
-    clean_env.setattr(rs, "_alloc_core_open_library", load)
+    clean_env.setattr(rs, "load_sealed_cdylib", load)
     clean_env.setenv(rs.LIB_ENV, "/concurrent/lib.so")
     clean_env.setenv(rs.SHA_ENV, "1" * 64)
     first = threading.Thread(target=lambda: results.append(rs.allocator_core_engine()))
@@ -202,27 +202,6 @@ def test_concurrent_first_calls_load_the_library_once(clean_env):
     first.join(timeout=60)
     second.join(timeout=60)
     assert len(loads) == 1 and len(results) == 2 and results[0] is results[1]
-
-
-def test_an_interrupted_load_closes_its_memfd(clean_env, tmp_path):
-    lib = tmp_path / "interrupt.so"
-    lib.write_bytes(b"\x7fELF interrupted")
-    fds, memfd, cdll = [], rs._alloc_core_memfd, rs.ctypes.CDLL
-
-    def interrupted(name, *args, **kwargs):
-        if name is None:  # libc, for the memfd_create fallback
-            return cdll(name, *args, **kwargs)
-        raise KeyboardInterrupt
-
-    clean_env.setattr(rs, "_alloc_core_memfd", lambda: fds.append(memfd()) or fds[-1])
-    clean_env.setattr(rs.ctypes, "CDLL", interrupted)
-    clean_env.setenv(rs.LIB_ENV, str(lib))
-    clean_env.setenv(rs.SHA_ENV, hashlib.sha256(lib.read_bytes()).hexdigest())
-    with pytest.raises(KeyboardInterrupt):
-        rs.allocator_core_engine()
-    with pytest.raises(OSError) as closed:
-        os.fstat(fds[0])
-    assert closed.value.errno == errno.EBADF
 
 
 def test_a_numpy_scalar_operand_warns_once(clean_env):
@@ -293,7 +272,7 @@ def test_an_interrupt_after_the_leaf_open_closes_the_leaf(clean_env, tmp_path):
     clean_env.setattr(rs.os, "open", opening)
     clean_env.setattr(rs.os, "close", closing)
     with pytest.raises(KeyboardInterrupt):
-        rs._open_nofollow(str(tmp_path / "leaf.so"))
+        rust_engines._read_cdylib(str(tmp_path / "leaf.so"), None)
     with pytest.raises(OSError) as closed:
         os.fstat(seen["leaf"])
     assert closed.value.errno == errno.EBADF
@@ -302,21 +281,22 @@ def test_an_interrupt_after_the_leaf_open_closes_the_leaf(clean_env, tmp_path):
 def test_an_interrupted_memfd_write_leaks_no_descriptor(clean_env, tmp_path):
     lib = tmp_path / "write.so"
     lib.write_bytes(b"\x7fELF write")
-    fds, memfd, dup, fdopen = [], rs._alloc_core_memfd, os.dup, os.fdopen
+    fds, memfd, dup, fdopen = [], rust_engines._memfd, os.dup, os.fdopen
 
     def writing(fd, mode="r", *args, **kwargs):
         if "w" in mode:
             raise KeyboardInterrupt
         return fdopen(fd, mode, *args, **kwargs)
 
-    clean_env.setattr(rs, "_alloc_core_memfd", lambda: fds.append(memfd()) or fds[-1])
+    clean_env.setattr(rust_engines, "_memfd", lambda *flags: fds.append(memfd(*flags)) or fds[-1])
     clean_env.setattr(rs.os, "dup", lambda fd: fds.append(dup(fd)) or fds[-1])
     clean_env.setattr(rs.os, "fdopen", writing)
     clean_env.setenv(rs.LIB_ENV, str(lib))
     clean_env.setenv(rs.SHA_ENV, hashlib.sha256(lib.read_bytes()).hexdigest())
     with pytest.raises(KeyboardInterrupt):
         rs.allocator_core_engine()
-    for fd in fds:
+    assert max(fds) >= 0  # a kernel that refuses MFD_EXEC gives a negative number first
+    for fd in (fd for fd in fds if fd >= 0):
         with pytest.raises(OSError) as closed:
             os.fstat(fd)
         assert closed.value.errno == errno.EBADF

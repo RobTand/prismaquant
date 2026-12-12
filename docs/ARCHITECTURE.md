@@ -2751,13 +2751,15 @@ input is looked at (including before a census or an empty draw returns): an unkn
 mode, one variable without the other, a relative, empty, padded, NUL-holding or
 unnormalized path (`//`, `.`, `..`, a trailing `/`) and a malformed pin raise. In
 both modes the first call that names a `(path, pin)` pair
-loads the library under a lock: the path is walked through directory descriptors opened
+loads the library under a lock with `rust_engines.load_sealed_cdylib`, the one loader of the five `ctypes`
+bridges (`io_rs`, `allocator_core_rs`, `catalog_rs`, `anchored_cost_rs`, `joint_quanta_rs`; each bridge keeps its own
+configuration checks, cache and refusal texts): the path is walked through directory descriptors opened
 with `O_DIRECTORY|O_NOFOLLOW`, the leaf must be a regular file, its bytes are hashed
 once against the pin, written into a sealed `memfd` and loaded from
 `/proc/self/fd/<memfd>`. A symlink on the path, a non-regular file, a digest mismatch, a
 library that will not load or another ABI raises there, and a load that fails after
 `dlopen` is closed again. The `memfd`'s fate is one two-element list, `[close on exit,
-reserved]`, whose slot joins `_JQ_SEALED` before the `memfd` exists; one C-level close
+reserved]`, whose slot joins `rust_engines._SEALED` before the `memfd` exists; one C-level close
 callback reads it lazily. A single `list.reverse()` just before `dlopen` makes the slot
 read as reserved, so recording needs no callback and no `contextlib` frame: an interrupt
 at any later point, inside `dlopen` or inside `ExitStack.__exit__` included, leaves the

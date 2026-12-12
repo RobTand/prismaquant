@@ -4,25 +4,15 @@ from __future__ import annotations
 from array import array
 from collections.abc import Sequence
 import ctypes
-import fcntl
-import os
-import stat
 import threading
 
-from .allocator_core_rs import (
-    AllocatorCoreError,
-    _alloc_core_memfd,
-    _check_path as _check_abs_path,
-    _open_nofollow,
-)
-from .digests import bytes_sha256hex, is_sha256hex
-from .rust_engines import optional_engine
+from .allocator_core_rs import AllocatorCoreError, _check_path as _check_abs_path
+from .digests import is_sha256hex
+from .rust_engines import load_sealed_cdylib, optional_engine
 
 LIB_ENV = "PQ_CATALOG_RS"
 SHA_ENV = "PQ_CATALOG_RS_SHA256"
 ABI_VERSION = 2
-
-_F_ADD_SEALS, _SEALS = 1033, 0x1 | 0x2 | 0x4 | 0x8
 
 _P, _S, _U8, _U32 = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint8, ctypes.c_uint32
 _SIGNATURES = {
@@ -47,7 +37,7 @@ _ERR_UNUSED_BITS = 11
 _ERR_IO = 12
 _ERR_IDENTITY_MISMATCH = 13
 
-_loaded: dict[tuple[str, str], ctypes.CDLL | CatalogRsError] = {}
+_loaded: dict[tuple[str, str], ctypes.CDLL] = {}
 _load_lock = threading.Lock()
 
 
@@ -71,58 +61,6 @@ class NonFiniteJsonError(ValueError):
         self.constant = constant
 
 
-def _catalog_verified_bytes(path: str, pin: str) -> bytes:
-    try:
-        fd = _open_nofollow(path)
-    except OSError as exc:
-        raise CatalogRsError(f"cannot open {LIB_ENV} {path!r}: {exc}") from exc
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise CatalogRsError(f"{LIB_ENV} {path!r} is not a regular file")
-        with os.fdopen(fd, "rb", closefd=False) as source:
-            data = source.read()
-    finally:
-        os.close(fd)
-    if bytes_sha256hex(data) != pin:
-        raise CatalogRsError(f"pq-catalog-rs SHA-256 mismatch for {path}")
-    return data
-
-
-def _catalog_open_library(path: str, pin: str) -> ctypes.CDLL | CatalogRsError:
-    data = _catalog_verified_bytes(path, pin)
-    fd = _alloc_core_memfd()
-    try:
-        with os.fdopen(fd, "wb", closefd=False) as sink:
-            sink.write(data)
-        fcntl.fcntl(fd, _F_ADD_SEALS, _SEALS)
-        lib = ctypes.CDLL(f"/proc/self/fd/{fd}")
-    except BaseException as exc:
-        os.close(fd)
-        if isinstance(exc, OSError):
-            raise CatalogRsError(f"cannot load pq-catalog-rs {path!r}: {exc}") from exc
-        raise
-    def _close_rejected() -> None:
-        try:
-            dlclose = ctypes.CDLL(None).dlclose
-            dlclose.argtypes, dlclose.restype = [ctypes.c_void_p], ctypes.c_int
-            dlclose(lib._handle)
-        finally:
-            os.close(fd)
-
-    try:
-        lib.pqcat_abi_version.restype = ctypes.c_uint32
-        if lib.pqcat_abi_version() != ABI_VERSION:
-            _close_rejected()
-            return CatalogRsError("pq-catalog-rs ABI version differs")
-        for name, argtypes in _SIGNATURES.items():
-            fn = getattr(lib, f"pqcat_{name}")
-            fn.restype, fn.argtypes = ctypes.c_int32, argtypes
-    except AttributeError as exc:
-        _close_rejected()
-        return CatalogRsError(f"pq-catalog-rs lacks a symbol: {exc}")
-    return lib
-
-
 def catalog_rs_engine() -> ctypes.CDLL | None:
     engine = optional_engine("pq-catalog-rs")
     if engine is None:
@@ -136,11 +74,9 @@ def catalog_rs_engine() -> ctypes.CDLL | None:
         raise CatalogRsError(f"{LIB_ENV} must be a normalized absolute path, not {path!r}") from exc
     with _load_lock:
         if (path, pin) not in _loaded:
-            _loaded[path, pin] = _catalog_open_library(path, pin)
-        lib = _loaded[path, pin]
-    if isinstance(lib, CatalogRsError):
-        raise lib
-    return lib
+            _loaded[path, pin] = load_sealed_cdylib("pq-catalog-rs", path, pin, prefix="pqcat_", abi=ABI_VERSION,
+                                                    signatures=_SIGNATURES, error=CatalogRsError)
+        return _loaded[path, pin]
 
 
 def _exact_bytes(data: bytes | bytearray | memoryview) -> bytes:

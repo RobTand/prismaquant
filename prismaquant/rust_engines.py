@@ -5,17 +5,23 @@ or mounted engine must pass the same checks in every installation.
 """
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Iterable, Mapping
+from contextlib import ExitStack
+import ctypes
 import fcntl
+from itertools import compress
 import json
+from operator import itemgetter
 import os
 from pathlib import Path
 import platform
 import posixpath
 import re
 import stat
+import sys
 
-from .digests import chunks_sha256hex, file_digest_sha256hex, is_sha256hex
+from .digests import bytes_sha256hex, chunks_sha256hex, file_digest_sha256hex, is_sha256hex
 
 MANIFEST_SCHEMA = "prismaquant.rust_bins_manifest.v1"
 MANIFESTS_INDEX_SCHEMA = "prismaquant.rust_bins_manifests.v1"
@@ -353,32 +359,192 @@ def optional_engine(crate: str, environ: Mapping[str, str] | None = None) -> tup
     return None
 
 
-def _engine_memfd(name: str, flags: int) -> int:
-    if hasattr(os, "memfd_create"):
-        return os.memfd_create(name, flags)
-    import ctypes  # a Python built without the wrapper: call libc, whose signature we state
+_MFD, _MFD_EXEC = 1 | 2, 0x10  # MFD_CLOEXEC | MFD_ALLOW_SEALING; MFD_EXEC, which a kernel before 6.3 refuses
+_F_ADD_SEALS, _SEALS = 1033, 1 | 2 | 4 | 8  # absent from fcntl: F_ADD_SEALS; F_SEAL_SEAL | SHRINK | GROW | WRITE
+_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+MAX_CDYLIB_BYTES = 256 << 20
+#: The refusals of :func:`load_sealed_cdylib`, for a bridge that words none of its own. ``{env}`` is the
+#: crate's path variable.
+LOAD_WORDING = {
+    "open": "cannot open {env} {path!r}: {detail}",
+    "regular": "{env} {path!r} is not a regular file",
+    "large": "{env} {path!r} is larger than {limit} bytes",
+    "digest": "{crate} SHA-256 mismatch for {path}",
+    "load": "cannot load {crate} {path!r}: {detail}",
+    "abi": "{crate} ABI version differs",
+    "symbol": "{crate} lacks a symbol: {detail}",
+}
+_SEALED: list = []  # one ``(memfd list, state)`` slot per library load; ``state[1]`` set means the memfd is reserved
 
-    libc = ctypes.CDLL(None, use_errno=True)
-    libc.memfd_create.argtypes = [ctypes.c_char_p, ctypes.c_uint]
-    libc.memfd_create.restype = ctypes.c_int
-    fd = libc.memfd_create(name.encode(), flags)
-    if fd < 0:
-        raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
-    return fd
+
+def _memfd(name: str, flags: int) -> int:
+    """``memfd_create``: a descriptor, or a negative number with ``errno`` set. The caller owns it at once."""
+    if hasattr(os, "memfd_create"):
+        try:
+            return os.memfd_create(name, flags)
+        except OSError as exc:
+            ctypes.set_errno(exc.errno)
+            return -1
+    libc = ctypes.CDLL(None, use_errno=True)  # a Python built without the wrapper: call libc, whose signature we state
+    libc.memfd_create.argtypes, libc.memfd_create.restype = [ctypes.c_char_p, ctypes.c_uint], ctypes.c_int
+    return libc.memfd_create(name.encode(), flags)
 
 
 def seal_engine(data: bytes, name: str) -> int:
     """A read-only descriptor of a sealed in-memory copy of ``data``, so the executed bytes cannot change."""
-    flags = 1 | 2  # MFD_CLOEXEC | MFD_ALLOW_SEALING (some builds of os lack the names)
-    try:
-        writable = _engine_memfd(name, flags | 0x10)  # MFD_EXEC, known to kernels since 6.3
-    except OSError:
-        writable = _engine_memfd(name, flags)
+    writable = _memfd(name, _MFD | _MFD_EXEC)
+    if writable < 0:
+        writable = _memfd(name, _MFD)
+    if writable < 0:
+        raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
     try:
         with os.fdopen(writable, "wb", closefd=False) as out:
             out.write(data)
-        fcntl.fcntl(writable, 1033, 1 | 2 | 4 | 8)  # F_ADD_SEALS: SEAL | SHRINK | GROW | WRITE
+        fcntl.fcntl(writable, _F_ADD_SEALS, _SEALS)
         # exec refuses a file that any descriptor holds open for writing, so run from a read-only reopen.
         return os.open(f"/proc/self/fd/{writable}", os.O_RDONLY | os.O_CLOEXEC)
     finally:
         os.close(writable)
+
+
+def _open_owned(stack: ExitStack, opener, *args, **kwargs) -> int:
+    """Run ``opener`` (an ``open``-like call) with its result owned by ``stack`` from the same statement.
+
+    The close callback is registered before the call and reads ``held`` when it runs, so no Python line sits
+    between the syscall and ownership; a negative result (a failed libc call) is skipped.
+    """
+    held: list = []
+    stack.callback(deque, map(os.close, filter((0).__le__, held)), 0)
+    held.append(opener(*args, **kwargs))
+    return held[0]
+
+
+def _read_cdylib(path: str, refusal) -> bytes:
+    """The bytes of the regular file at ``path``, reached without following a symlink.
+
+    The stack is closed by two nested ``finally`` blocks, not a ``with``: CPython runs a line event before
+    ``__exit__``, and an interrupt there would skip every close. ``close`` is idempotent, so the outer block
+    covers an interrupt that lands in the inner one.
+    """
+    names = path.split("/")[1:]
+    stack = ExitStack()
+    try:
+        try:
+            descriptor = _open_owned(stack, os.open, "/", _DIRECTORY)
+            for name in names[:-1]:
+                descriptor = _open_owned(stack, os.open, name, _DIRECTORY, dir_fd=descriptor)
+            # O_NONBLOCK keeps a FIFO from hanging the open.
+            descriptor = _open_owned(stack, os.open, names[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                                     | os.O_CLOEXEC, dir_fd=descriptor)
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise refusal("regular")
+            chunks, size = [], 0
+            while chunk := os.read(descriptor, 1 << 20):
+                chunks.append(chunk)
+                size += len(chunk)
+                if size > MAX_CDYLIB_BYTES:
+                    raise refusal("large")
+        finally:
+            stack.close()
+    finally:
+        stack.close()
+    return b"".join(chunks)
+
+
+def _dlclose(lib: ctypes.CDLL) -> int:
+    """``dlclose`` of the handle: 0 when the object was released."""
+    libc = ctypes.CDLL(None)
+    libc.dlclose.argtypes, libc.dlclose.restype = [ctypes.c_void_p], ctypes.c_int
+    return libc.dlclose(lib._handle)
+
+
+def _bind_cdylib(lib: ctypes.CDLL, prefix: str, abi: int, signatures: Mapping[str, list], refusal) -> None:
+    try:
+        version = getattr(lib, f"{prefix}abi_version")
+        version.restype = ctypes.c_uint32
+        if (reported := version()) != abi:
+            raise refusal("abi", reported)
+        for name, argtypes in signatures.items():
+            function = getattr(lib, prefix + name)
+            function.restype, function.argtypes = ctypes.c_int32, argtypes
+    except AttributeError as exc:
+        raise refusal("symbol", exc) from exc
+
+
+def sealed_cdylib_fds() -> tuple:
+    """The memfds reserved for libraries that are, or may be, mapped: they stay open for the process."""
+    return tuple(fd for memfd, state in _SEALED if state[1] for fd in memfd)
+
+
+def _settle(state: list, lib: list, ok: list) -> None:
+    """The first exit step of a load: take ownership of the memfd back, once nothing is mapped.
+
+    Not a ``try``/``except``: a trace-raised interrupt on the first line of a nested ``try`` can skip every
+    enclosing handler, so the region holds no nested ``try`` and this runs as a stack callback. Skipped, or
+    interrupted, it leaves ``state`` as it is, which is the safe direction.
+    """
+    ok or state[1] and (not lib and isinstance(sys.exc_info()[1], OSError) and state.reverse()
+                        or lib and _dlclose(lib[0]) == 0 and state.reverse())
+
+
+def load_sealed_cdylib(crate: str, path: str, pin: str, *, prefix: str, abi: int, signatures: Mapping[str, list],
+                       error: type = RustEnvError, wording: Mapping[str, str] = LOAD_WORDING) -> ctypes.CDLL:
+    """Load the library at ``path`` from a sealed in-memory copy of the bytes that hash to ``pin``.
+
+    ``path`` is walked through directory descriptors without following a symlink, and the leaf must be a
+    regular file. The bytes are hashed once, written into a sealed ``memfd`` and loaded from
+    ``/proc/self/fd/<memfd>``, so neither a swapped file nor a noexec directory matters. The library must
+    report ``abi`` from ``<prefix>abi_version``; each ``<prefix><name>`` of ``signatures`` then returns
+    ``int32`` and takes its argument types. Each refusal is ``error(wording[kind])``. The caller holds its own
+    lock and cache: the registry below is not locked.
+
+    The memfd stays open for as long as the mapping lives. glibc names a loaded object by its path; closing
+    the memfd while the object is mapped would let a later load reuse the number and be handed this object
+    instead of its own. The memfd's fate is one list, ``state = [close on exit, reserved]``, and its slot
+    ``(memfd, state)`` joins ``_SEALED`` before the memfd exists. A close callback registered then reads it
+    lazily. ``state.reverse()`` is a single C call that runs just before ``dlopen``: from that instant the slot
+    reads as reserved, with no callback and no ``contextlib`` frame needed to record it, so an interrupt at any
+    later point, inside ``CDLL`` after the object is mapped or inside ``ExitStack.__exit__`` included, leaves
+    the memfd open and reserved. ``_settle`` reverses it again, in the same statement, only once ``dlclose``
+    has returned 0 or ``dlopen`` itself failed with an ``OSError``; then the memfd is closed and the slot reads
+    as released. The worst an interrupt can do is leave an unmapped memfd open; it can never leave a mapped
+    object without its memfd. Released slots are pruned by the next load.
+    """
+    def refusal(kind: str, detail: object = "") -> Exception:
+        return error(wording[kind].format(env=KNOWN_CRATES[crate][0], crate=crate, path=path, detail=detail,
+                                          abi=abi, limit=MAX_CDYLIB_BYTES))
+
+    if not path.startswith("/") or posixpath.normpath(path) != path:  # the walk takes each part as one name
+        raise refusal("open", "not a normalized absolute path")
+    try:
+        blob = _read_cdylib(path, refusal)
+    except OSError as exc:
+        raise refusal("open", exc) from exc
+    if (digest := bytes_sha256hex(blob)) != pin:
+        raise refusal("digest", digest)
+    try:
+        _SEALED[:] = compress(_SEALED, map(itemgetter(1), map(itemgetter(1), _SEALED)))  # keep reserved
+        memfd, lib, ok, state, outer = [], [], [], [1, 0], ExitStack()
+        _SEALED.append((memfd, state))
+        try:
+            try:
+                outer.callback(deque, map(os.close, filter((0).__le__, compress(memfd, state))), 0)
+                outer.callback(_settle, state, lib, ok)
+                memfd.append(_memfd(crate, _MFD | _MFD_EXEC))
+                memfd[0] < 0 and memfd.__setitem__(0, _memfd(crate, _MFD))
+                if memfd[0] < 0:
+                    raise OSError(ctypes.get_errno(), "memfd_create failed")
+                with os.fdopen(memfd[0], "wb", closefd=False) as handle:
+                    handle.write(blob)
+                fcntl.fcntl(memfd[0], _F_ADD_SEALS, _SEALS)
+                state.reverse()
+                lib.append(ctypes.CDLL(f"/proc/self/fd/{memfd[0]}"))
+                _bind_cdylib(lib[0], prefix, abi, signatures, refusal)
+                ok.append(1)
+            finally:
+                outer.close()
+        finally:
+            outer.close()
+    except (OSError, AttributeError) as exc:
+        raise refusal("load", exc) from exc
+    return lib[0]
