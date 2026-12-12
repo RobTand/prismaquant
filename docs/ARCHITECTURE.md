@@ -24776,7 +24776,7 @@ centered log-shape fit (with `rank_and_solve`) and the weight-MSE residual diagn
 `math.fsum` and calls the C library's `log10`, so every result matches the Python reference bit for bit.
 Receipts, hashing, plugin calls, validation and pricing stay in Python. Set `PQ_ANCHORED_COST_RS_LIB` (an explicit
 path to a regular file, never a link) and its `PQ_ANCHORED_COST_RS_SHA256` to select Rust
-(`PQ_ANCHORED_COST_ENGINE`, when set, must be `rust`; #6074 removed `python` and the old spelling `auto`). Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build or the published fleet build, and a missing engine refuses. The loader hashes the bytes it read and `dlopen`s a private `0o700` copy of exactly those bytes under `TMPDIR`.
+(`PQ_ANCHORED_COST_ENGINE`, when set, must be `rust`; #6074 removed `python` and the old spelling `auto`). Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build or the published fleet build, and a missing engine refuses. The loader (`rust_engines.load_sealed_cdylib`) takes a normalized absolute path with no link in any part, hashes the bytes it read and `dlopen`s a sealed in-memory copy of exactly those bytes.
 The kernel reads raw buffers, so only exact built-in inputs reach it: `CandidateSpec` itself (not a subclass), `str`
 labels that are not blank, and plain `float` values. A validated spec already holds `float` features (an `int` is
 normalized to `float` first), and observation values go through `float()` before the check, so plain `int` inputs

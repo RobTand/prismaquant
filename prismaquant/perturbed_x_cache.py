@@ -373,8 +373,9 @@ class ExactCotangentScratch:
         if not root.is_absolute() or not root.is_dir() or root.is_symlink():
             raise ValueError("cotangent scratch requires an existing absolute local directory")
         resolved = root.resolve(strict=True)
-        fstype, options = _mount(resolved)
+        fstype, options, mount_id = _mount(resolved)
         if _nfs_over_rdma(fstype, options) if rdma else fstype in {'ext4', 'xfs', 'btrfs', 'zfs'}:
+            _ACCEPTED_ROOT.mount = resolved, mount_id
             return resolved
         raise ValueError("cotangent scratch requires local disk, or for a tier declared rdma an NFS mount over "
                          "RDMA (other NFS, tmpfs and overlay refused)")
@@ -751,12 +752,13 @@ class StageBSpillScratch:
         if not root.is_dir() or root.is_symlink():
             raise ValueError("Stage B spill root must be an existing local directory")
         resolved = root.resolve(strict=True)
-        fstype, options = _mount(resolved)
+        fstype, options, mount_id = _mount(resolved)
         if not (_nfs_over_rdma(fstype, options) if rdma else fstype in cls.FILESYSTEMS):
             raise ValueError(
                 "Stage B spill root must be on a local ext4/xfs/btrfs disk, or for "
                 f"a tier declared rdma on an NFS mount over RDMA (found {fstype or 'no mount'}; "
                 "other NFS, ZFS, tmpfs and overlay are refused)")
+        _ACCEPTED_ROOT.mount = resolved, mount_id
         return resolved
 
     @staticmethod
@@ -931,7 +933,7 @@ def _direct_io_block(fd):
 
 
 def _mount(resolved):
-    """``(fstype, options)`` of the mount that the open directory ``resolved`` is on.
+    """``(fstype, options, mount ID)`` of the mount that the open directory ``resolved`` is on.
 
     The mount table entry is the one with the descriptor's mount ID. A path
     name is not enough: it also matches an older mount that a later mount
@@ -939,20 +941,22 @@ def _mount(resolved):
     no mount ID, or no single entry that has it and holds the path, the
     answer is empty and the caller refuses.
     """
+    mount_id = None
     try:
         fd = os.open(resolved, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            _ROOT_MOUNT_IDS[resolved] = mount_id = descriptor_mount_id(fd)
+            mount_id = descriptor_mount_id(fd)
             facts = find_mount(resolved, table=MOUNTINFO, mount_id=mount_id, read_mount_id=descriptor_mount_id)
         finally:
             os.close(fd)
     except (OSError, ValueError):
         facts = None
-    return ('', {}) if facts is None else (facts.filesystem, facts.options)
+    return ('', {}, None) if facts is None else (facts.filesystem, facts.options, mount_id)
 
 
-#: The mount ID that each scratch root had when :func:`_mount` matched it to its mount table entry.
-_ROOT_MOUNT_IDS = {}
+#: ``.mount``: the ``(root, mount ID)`` of the scratch root that this thread accepted last. Each thread has its own,
+#: so the check of one thread cannot answer for the file of another.
+_ACCEPTED_ROOT = threading.local()
 
 
 def _scratch_file(prefix, root):
@@ -960,12 +964,15 @@ def _scratch_file(prefix, root):
 
     The check closes the directory before the file exists. A mount or a link that changes in between puts the
     file on another file system, and the file's own mount ID shows it. A refused file is closed with nothing
-    allocated, and it has no name to remove.
+    allocated, and it has no name to remove. The accepted root is used one time. A root that the checks above
+    did not accept in this thread has no mount ID to hold the file to: only a test that replaces a check
+    makes one.
     """
     import tempfile
+    accepted, _ACCEPTED_ROOT.mount = getattr(_ACCEPTED_ROOT, "mount", None), None
     file = tempfile.TemporaryFile(prefix=prefix, dir=root)
     try:
-        if root in _ROOT_MOUNT_IDS and descriptor_mount_id(file.fileno()) != _ROOT_MOUNT_IDS[root]:
+        if accepted is not None and accepted[0] == root and descriptor_mount_id(file.fileno()) != accepted[1]:
             raise ValueError(f"scratch root {root} is not on the mount that its check read; a file there is refused")
     except BaseException:
         file.close()
