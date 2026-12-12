@@ -164,11 +164,12 @@ def _bind_resource_caps(plan, caps, cap_ticks):
                 None if caps.placement is None else tuple(caps.placement), cap_ticks)
 
 
-def _active_labels(receipt, workload):
+def _active_labels(receipt, workload, objective):
+    decode = True if workload.decode_only else {"decode_ms": True, "prefill_ms": False}.get(objective)
     labels = []
     for m, _ in workload.active:
         matches = [name for name, phase in receipt.scope.phases.items() if phase.M == m
-                   and (not workload.decode_only or phase.single_token_decode and name.lower() != "prefill")]
+                   and (decode is None or phase.single_token_decode == decode)]
         coverage.require(len(matches) == 1, f"M={m} requires exactly one attested phase, found {matches}")
         labels.extend(matches)
     return tuple(labels)
@@ -476,10 +477,10 @@ class _Binding:
     block_components: Mapping[Assignment, dict]
 
 
-def _bind_problem(receipt, schedule, workload, caps, *, require_positive_times=False):
+def _bind_problem(receipt, schedule, workload, caps, *, objective="workload_ms", require_positive_times=False):
     coverage.require(receipt.scope_digest == schedule.scope_digest, "schedule scope digest differs from receipt")
     coverage.string(schedule.byte_scope, where="byte_scope")
-    labels = _active_labels(receipt, workload)
+    labels = _active_labels(receipt, workload, objective)
     weights = tuple(w for _, w in workload.active)
     inventory = _Inventory(receipt)
     whole_ticks = defaultdict(list)
@@ -640,8 +641,8 @@ def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile
     weights = spec.active
     if objective != "workload_ms" and (len(weights) != 1 or weights[0][1] != 1):
         raise ValueError(f"{objective} requires one phase with unit weight")
-    if objective == "decode_ms":
-        spec = replace(spec, decode_only=True)
+    if objective == "prefill_ms" and spec.decode_only:
+        raise ValueError("prefill_ms requires a workload that permits prefill")
     binding = None
     try:
         if format_check is not None:
@@ -650,7 +651,7 @@ def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile
                     format_check(fmt)
                 except ValueError as exc:
                     raise CoverageError(f"{fmt}: {exc}") from exc
-        binding = _bind_problem(prices, bound, spec, caps, require_positive_times=bool(selection))
+        binding = _bind_problem(prices, bound, spec, caps, objective=objective, require_positive_times=bool(selection))
         result = solve_pact_v2(binding.problem, goal=goal, limits=limits, backend=backend)
     except CoverageError as exc:
         result = SolveResult("coverage_error", False, (), 0, 0, bound.tuple_extensions, 0, str(exc), 0, 0)

@@ -130,6 +130,16 @@ def test_single_point_frontier_is_its_own_pick():
     assert {pick["point_id"] for pick in record["picks"].values()} == {"only"}
 
 
+@pytest.mark.parametrize("fast", [[], [_pt("fast", 0.5, 2, half=0.01)]])
+def test_tied_accuracy_uses_the_endpoint_assignment_order(fast):
+    a, b = (dict(_pt(pid, 1, 1, half=0.01), assignment_sha256=digit * 64)
+            for pid, digit in (("a", "f"), ("b", "0")))
+    record = validate_pact_selection(_select([a, b, *fast]))
+    assert record["picks"]["high_accuracy"]["point_id"] == "b"
+    assert [row["point_id"] for row in record["roster"]] == (["fast", "b"] if fast else ["b"])
+    assert _select([b, a, *fast]) == record
+
+
 # ------------------------------------------------- derived min_separation
 
 

@@ -4,10 +4,50 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from heapq import merge
 from operator import add
 from typing import Any, Literal, Protocol
+
+
+@dataclass(frozen=True, slots=True)
+class SharingKeys:
+    """Supply the physical openings and legal transitions for one complete assignment.
+
+    Give each role's family and rate in producer order. Use the original layout rank
+    for total order or None for family order. Include all restrictions in eligible.
+    Each physical key must have one nonnegative opening price across releases.
+    """
+
+    rates: tuple[tuple[str, int], ...]
+    wire_rank: int | None
+    eligible: frozenset
+    keys: frozenset
+
+    def __post_init__(self):
+        if (not isinstance(self.rates, tuple) or not self.rates
+                or any(not family or type(q) is not int or q < 0 for family, q in self.rates)
+                or self.wire_rank is not None and (type(self.wire_rank) is not int or self.wire_rank < 0)
+                or not isinstance(self.eligible, frozenset) or not isinstance(self.keys, frozenset) or not self.keys):
+            raise ValueError("invalid sharing keys")
+
+    def _covers(self, other):
+        return self.keys <= other.keys and self.eligible >= other.eligible
+
+
+_Assignment = tuple[tuple[str, str], ...]
+_Sharing = bool | Callable[[_Assignment], SharingKeys]
+_sharing_scope: ContextVar[_Sharing] = ContextVar("fused_tuple_sharing", default=False)
+
+
+def _sharing_mode(mode):
+    if mode is False:
+        mode = _sharing_scope.get()
+    if type(mode) is not bool and not callable(mode):
+        raise ValueError("preserve_sharing_keys requires a boolean or a sharing key function")
+    return mode
 
 
 class _WholeOperatorBinding(Protocol):
@@ -33,6 +73,16 @@ class RoleAlternative:
     continuation_key: tuple[Any, ...]
     lane_predicate_state: Any
     expanded_assignment: tuple[tuple[str, str], ...] = ()
+
+    @staticmethod
+    @contextmanager
+    def sharing_scope(mode: _Sharing):
+        """Apply the builder's policy to all lanes of one mixed spec."""
+        token = _sharing_scope.set(mode)
+        try:
+            yield
+        finally:
+            _sharing_scope.reset(token)
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,7 +118,6 @@ class FusedPruneResult:
 
 
 _Vector = tuple[int, ...]  # loss, wire bytes, rank bytes, phase ticks
-_Assignment = tuple[tuple[str, str], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,8 +126,11 @@ class _Choice:
     assignment: _Assignment
     continuation: tuple
     state: Any
+    sharing: SharingKeys | None = None
 
     def order(self):
+        if self.sharing is not None:
+            return self.vector, len(self.sharing.keys), -len(self.sharing.eligible), self.assignment
         return self.vector, self.assignment
 
 
@@ -98,29 +150,34 @@ class _DominanceBudget:
     limit: int
     checks: int = 0
 
-    def dominates(self, prior, vector):
+    def dominates(self, prior, choice):
         if self.checks == self.limit:
             raise _SearchLimit({"dominance_checks": self.checks, "max_dominance_checks": self.limit})
         self.checks += 1
-        return all(a <= b for a, b in zip(prior.vector, vector))
+        return (all(a <= b for a, b in zip(prior.vector, choice.vector))
+                and (choice.sharing is None or prior.sharing._covers(choice.sharing)))
 
 
-def _tuple_skyline(ordered: Iterable[_Choice], budget: _DominanceBudget) -> list[_Choice]:
-    """A dominator precedes its competitor in (vector, assignment) order."""
+def _tuple_skyline(ordered: Iterable[_Choice], budget: _DominanceBudget, *, by_assignment=False) -> list[_Choice]:
+    """On equal vectors, fewer keys and more eligible releases sort first."""
     buckets = defaultdict(list)
     minima = {}
     kept = []
     for choice in ordered:
         key = choice.continuation, choice.state
+        if by_assignment:
+            key += (choice.assignment,)
+        elif choice.sharing is not None:
+            key += (choice.sharing.rates, choice.sharing.wire_rank)
         bucket = buckets[key]
         vector = choice.vector
         if bucket:
-            if bucket[-1].vector == vector:
+            if bucket[-1].vector == vector and bucket[-1].sharing == choice.sharing:
                 continue
             lower = minima[key]
             # A new minimum proves survival without scanning a large tradeoff curve.
             if all(a >= b for a, b in zip(vector, lower)) and any(
-                budget.dominates(prior, vector) for prior in bucket
+                budget.dominates(prior, choice) for prior in bucket
             ):
                 continue
             minima[key] = tuple(map(min, lower, vector))
@@ -129,6 +186,14 @@ def _tuple_skyline(ordered: Iterable[_Choice], budget: _DominanceBudget) -> list
         bucket.append(choice)
         kept.append(choice)
     return kept
+
+
+def _sharing_keys(mode, assignment):
+    if callable(mode):
+        profile = mode(assignment)
+        if not isinstance(profile, SharingKeys) or len(profile.rates) != len(assignment):
+            raise ValueError(f"invalid sharing keys for {assignment}")
+        return profile
 
 
 def _require_axes(values, count, label, *, signed=False):
@@ -171,10 +236,16 @@ def compose_enumerated_domain(
     group_name: str, members: Mapping[str, Iterable[RoleAlternative]],
     bindings: Iterable[MeasuredTuplePrice], *, phases: tuple[str, ...],
     max_dominance_checks: int = _DEFAULT_WORK_LIMIT,
+    preserve_sharing_keys: _Sharing = False,
 ) -> FusedPruneResult:
-    """Join each admitted binding to its legal members. Use its whole-operator prices."""
+    """Join each admitted binding to its legal members. Use its whole-operator prices.
+
+    True protects distinct assignments. A function can certify replacements
+    with SharingKeys for each complete assignment.
+    """
     attempts, survivors = 0, ()
     try:
+        sharing = _sharing_mode(preserve_sharing_keys)
         index = _member_index(members, phases)
         _require_axes((max_dominance_checks,), 1, "max_dominance_checks")
         survivors = tuple(map(len, index.values()))
@@ -200,10 +271,11 @@ def compose_enumerated_domain(
             vector = (sum(a.loss for a in alternatives), price.wire_bytes,
                       *price.resident_bytes, *price.phase_ticks)
             choices.append(_Choice(vector, assignment, tuple(a.continuation_key for a in alternatives),
-                                   price.binding.operator_route))
+                                   price.binding.operator_route, _sharing_keys(sharing, assignment)))
         if not attempts:
             return FusedPruneResult("coverage_error", group_name, (), 0, survivors, {"reason": "no_bindings"})
-        skyline = _tuple_skyline(sorted(choices, key=_Choice.order), _DominanceBudget(max_dominance_checks))
+        skyline = _tuple_skyline(sorted(choices, key=_Choice.order), _DominanceBudget(max_dominance_checks),
+                                 by_assignment=sharing is True)
         return _complete_group(group_name, skyline, len(phases), attempts, survivors, "measured_whole_tuple", skipped)
     except _SearchLimit as exc:
         return exc.result(group_name, attempts, survivors)
@@ -218,6 +290,7 @@ def compose_factorized_domain(
     remaining_key: Callable[[tuple, tuple, tuple[str, ...]], tuple | None] | None = None,
     complete_vector: Callable[[_Assignment, _Vector], _Vector] | None = None,
     max_extensions: int = _DEFAULT_WORK_LIMIT, max_dominance_checks: int = _DEFAULT_WORK_LIMIT,
+    preserve_sharing_keys: _Sharing = False,
 ) -> FusedPruneResult:
     """Fold one admitted lane receipt in its declared role order.
 
@@ -229,12 +302,15 @@ def compose_factorized_domain(
     It may discard resolved constraints or return None for an illegal join. By
     default every chosen role's continuation key remains relevant downstream.
     complete_vector prices a final expanded assignment before the final dominance comparison.
+    preserve_sharing_keys protects distinct prefixes. A sharing key function
+    sees only complete expanded assignments, after all lane checks and pricing.
     max_extensions bounds the sum of prefix products. max_dominance_checks
     bounds pairwise scans across all role and prefix frontiers in this group.
     Set phases to None to compare only quality and bytes without a timing claim.
     """
     attempts, survivors = 0, ()
     try:
+        sharing = _sharing_mode(preserve_sharing_keys)
         quality_only = phases is None
         phases = () if quality_only else phases
         index = _member_index(members, phases, quality_only=quality_only)
@@ -256,7 +332,8 @@ def compose_factorized_domain(
                 vector = (alt.loss, alt.wire_bytes, *alt.resident_bytes, *alt.latency_deltas)
                 choices.append(_Choice(vector, alt.expanded_assignment or ((role, alt.fmt),), alt.continuation_key,
                                        alt.lane_predicate_state))
-            frontiers[role] = _tuple_skyline(sorted(choices, key=_Choice.order), budget)
+            choices.sort(key=_Choice.order)
+            frontiers[role] = _tuple_skyline(choices, budget) if sharing is False else choices
         survivors = tuple(map(len, frontiers.values()))
         partials = [_Choice((0,) * (2 + ranks) + base_ticks, (), (), initial_state)]
 
@@ -278,8 +355,8 @@ def compose_factorized_domain(
                     key = ()
                 if not remaining and phases and min(vector[-len(phases):]) < 0:
                     raise ValueError(f"{lane}: negative complete phase time")
-                yield _Choice(vector, assignment,
-                              key, state if remaining else lane)
+                yield _Choice(vector, assignment, key, state if remaining else lane,
+                              None if remaining else _sharing_keys(sharing, assignment))
 
         roles = tuple(frontiers)
         for depth, (role, options) in enumerate(frontiers.items(), 1):
@@ -288,9 +365,11 @@ def compose_factorized_domain(
                 raise _SearchLimit({"max_extensions": max_extensions})
             remaining = roles[depth:]
             streams = (extensions(prefix, options, remaining) for prefix in partials)
-            if not remaining and complete_vector is not None:
+            if not remaining and (complete_vector is not None or callable(sharing)):
                 streams = (sorted(stream, key=_Choice.order) for stream in streams)
-            partials = _tuple_skyline(merge(*streams, key=_Choice.order), budget)
+            ordered = merge(*streams, key=_Choice.order)
+            partials = (list(ordered) if remaining and sharing is not False else
+                        _tuple_skyline(ordered, budget, by_assignment=sharing is True))
             if not partials:
                 break
         result = _complete_group(group_name, partials, len(phases), attempts, survivors,

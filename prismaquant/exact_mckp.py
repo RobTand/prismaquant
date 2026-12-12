@@ -99,7 +99,6 @@ feasible assignment.
 """
 from __future__ import annotations
 
-from bisect import bisect_right
 from fractions import Fraction
 from numbers import Integral
 from typing import Hashable, Mapping, Sequence
@@ -148,13 +147,8 @@ def _lower_hull_steps(options: Sequence[tuple[int, int]]) -> tuple[tuple[int, in
     options that cost no less than one with fewer bytes, leaves the LP value
     unchanged at every room.
     """
-    by_bytes: dict[int, int] = {}
-    for b, c in options:
-        if b not in by_bytes or c < by_bytes[b]:
-            by_bytes[b] = c
     chain: list[tuple[int, int]] = []
-    for b in sorted(by_bytes):
-        c = by_bytes[b]
+    for b, c in sorted(options):
         if chain and c >= chain[-1][1]:
             continue  # more bytes, no cheaper: never on the LP path
         while len(chain) >= 2:
@@ -171,28 +165,37 @@ def _lower_hull_steps(options: Sequence[tuple[int, int]]) -> tuple[tuple[int, in
 
 
 class _SuffixBound:
-    """The LP relaxation of units ``k..n-1`` at any remaining byte room.
+    """Two Fenwick trees sum active hull steps in decreasing savings per byte."""
 
-    ``room`` below ``min_bytes`` is infeasible. Otherwise the relaxation takes
-    every unit's base, then the merged hull steps in decreasing saving per
-    byte while they fit, then a fraction of the next one.
-    """
+    def __init__(self, hulls):
+        self.units: list[tuple[int, int, list[int]]] = []
+        self.steps: list[tuple[int, int, int]] = []
+        self.min_bytes = self.base_cost = 0
+        for k, ((size, cost), steps) in enumerate(hulls):
+            self.min_bytes += size
+            self.base_cost += cost
+            self.units.append((size, cost, []))
+            self.steps.extend((db, dc, k) for db, dc in steps)
+        self.steps.sort(key=lambda s: Fraction(s[1], s[0]))
+        self.bytes = [0] * (len(self.steps) + 1)
+        self.cost = [0] * len(self.bytes)
+        for i, (db, dc, k) in enumerate(self.steps, 1):
+            self.units[k][2].append(i)
+            self._add(i, db, dc)
 
-    __slots__ = ("min_bytes", "base_cost", "cum_bytes", "cum_cost", "steps")
+    def _add(self, i, db, dc):
+        while i < len(self.bytes):
+            self.bytes[i] += db
+            self.cost[i] += dc
+            i += i & -i
 
-    def __init__(self, min_bytes: int, base_cost: int, steps: list[tuple[int, int]], *,
-                 presorted: bool = False):
-        self.min_bytes = min_bytes
-        self.base_cost = base_cost
-        # Decreasing saving per byte: -dc/db, compared exactly. A caller that
-        # already holds the steps in that order passes presorted=True.
-        self.steps = (list(steps) if presorted else
-                      sorted(steps, key=lambda s: Fraction(-s[1], s[0]), reverse=True))
-        self.cum_bytes = [0]
-        self.cum_cost = [0]
-        for db, dc in self.steps:
-            self.cum_bytes.append(self.cum_bytes[-1] + db)
-            self.cum_cost.append(self.cum_cost[-1] + dc)
+    def remove(self, k):
+        size, cost, positions = self.units[k]
+        self.min_bytes -= size
+        self.base_cost -= cost
+        for i in positions:
+            db, dc, _ = self.steps[i - 1]
+            self._add(i, -db, -dc)
 
     def evaluate(self, room: int) -> tuple[int, int, int, int] | None:
         """``(whole, db, extra, dc)`` for the LP value at ``room``, or None if infeasible.
@@ -204,12 +207,20 @@ class _SuffixBound:
         slack = room - self.min_bytes
         if slack < 0:
             return None
-        p = bisect_right(self.cum_bytes, slack) - 1
-        whole = self.base_cost + self.cum_cost[p]
+        # Take the longest prefix that fits, including any removed steps.
+        p, whole = 0, self.base_cost
+        bit = 1 << len(self.steps).bit_length()
+        while bit > 1:
+            bit >>= 1
+            i = p + bit
+            if i < len(self.bytes) and self.bytes[i] <= slack:
+                slack -= self.bytes[i]
+                whole += self.cost[i]
+                p = i
         if p == len(self.steps):
             return whole, 0, 0, 0
-        db, dc = self.steps[p]
-        return whole, db, slack - self.cum_bytes[p], dc
+        db, dc, _ = self.steps[p]
+        return whole, db, slack, dc
 
 
 def solve_exact_mckp(
@@ -268,31 +279,15 @@ def solve_exact_mckp(
         menus.append(sorted(menu, key=lambda o: o[0]))
 
     n = len(names)
-    hulls = [_lower_hull_steps([(b, c) for _f, c, b in menu]) for menu in menus]
-    # Every hull step, sorted ONCE by decreasing saving per byte. A unit's own
-    # steps already save strictly less each, so the stable sort keeps them in
-    # hull order; each suffix's sorted list is this one filtered by unit.
-    ranked = sorted(((Fraction(-dc, db), k, db, dc)
-                     for k, (_base, unit_steps) in enumerate(hulls) for db, dc in unit_steps),
-                    key=lambda step: step[0], reverse=True)
-    bounds: list[_SuffixBound] = [None] * (n + 1)  # type: ignore[list-item]
-    bounds[n] = _SuffixBound(0, 0, [], presorted=True)
-    min_bytes, base_cost = 0, 0
-    for k in range(n - 1, -1, -1):
-        (b0, c0), _unit_steps = hulls[k]
-        min_bytes += b0
-        base_cost += c0
-        bounds[k] = _SuffixBound(min_bytes, base_cost,
-                                 [(db, dc) for _key, unit, db, dc in ranked if unit >= k],
-                                 presorted=True)
-    diag["min_total_bytes"] = bounds[0].min_bytes
-    root = bounds[0].evaluate(max_bytes)
-    if root is None:
+    diag["min_total_bytes"] = sum(min(b for _, _, b in menu) for menu in menus)
+    if diag["min_total_bytes"] > max_bytes:
         diag.update(complete=True, feasible=False)
         return None
-    # The incumbent: a feasible assignment's exact cost, improved every fold.
+    rest = _SuffixBound(_lower_hull_steps([(b, c) for _, c, b in menu]) for menu in menus)
+    root = rest.evaluate(max_bytes)
+    assert root is not None
     incumbent = root[0]
-    priced = [{fmt: (cost, size) for fmt, cost, size in menu} for menu in menus]
+    priced = [{fmt: (cost, size) for fmt, cost, size in menu} for menu in menus] if incumbent_hints else []
     for hint in incumbent_hints:
         if set(hint) != set(names):
             raise ValueError("an incumbent hint must assign exactly the solver's units")
@@ -320,11 +315,10 @@ def solve_exact_mckp(
                 f"transitions, over max_transitions={max_transitions}; exact search refused "
                 "without returning a partial allocation")
         diag["transitions"] += pairs
-        rest = bounds[k + 1]
+        rest.remove(k)
         # Pass 1: extend, drop the infeasible, and read the incumbent each
         # extension's LP-rounded completion offers.
         extended = []
-        gen = 0
         for parent, (b_prefix, c_prefix) in enumerate(frontier):
             for j, (_fmt, cost, size) in enumerate(menu):
                 b = b_prefix + size
@@ -335,8 +329,7 @@ def solve_exact_mckp(
                 c = c_prefix + cost
                 if c + lp[0] < incumbent:
                     incumbent = c + lp[0]
-                extended.append((b, c, gen, parent, j, lp))
-                gen += 1
+                extended.append((b, c, len(extended), parent, j, lp))
         # Pass 2: drop what the LP bound proves cannot reach the incumbent.
         # c + whole + extra*dc/db > incumbent, cross-multiplied by db > 0.
         kept = []
