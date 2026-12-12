@@ -57,6 +57,10 @@ def test_five_cap_integer_replay():
         assert Fraction(r["b2_exact"]) <= Fraction(201, 200)*Fraction(r["reference_b2_exact"])
     weighted = master.solve(gamma=0)
     assert [r["b2_exact"] for r in weighted["releases"]] == [r["b2_exact"] for r in ref["releases"]]
+    pinned = master.solve(pin_flagship=True)
+    assert pinned["releases"][-1] == ref["releases"][-1]
+    assert pinned["pricing_lower_bound"] <= pinned["repo_bytes"] < ref["repo_bytes"]
+    print("pinned savings in frame bytes", ref["repo_bytes"] - pinned["repo_bytes"], pinned["status"])
     print("five_cap", json.dumps({k: joint[k] for k in ("repo_bytes", "pricing_lower_bound", "status", "integer_status",
                                                          "adjacent_new_wire_bytes")}),
           "independent", ref["repo_bytes"],
@@ -181,7 +185,8 @@ def test_integer_feasibility_outside_fractional_lp(extra_block, incumbent):
         members["side"] = ["side"]
         schedule["blocks"].append([row | dict(operators=[dict(module="side")], assignment={"side": fmt}, loss=0)])
         expected["side"] = (fmt, fmt)
-    policy = dict(support_cap=1, budgets=[dict(resident_bytes=2, formats={"b": menu}) for menu in menus])
+    # This feasibility case needs both releases to move to their second choice.
+    policy = dict(pin_flagship=False, support_cap=1, budgets=[dict(resident_bytes=2, formats={"b": menu}) for menu in menus])
     if incumbent:
         policy["incumbent"] = expected
     result = share_releases(policy, schedule, catalog, plan, members=members, frames={})
@@ -234,3 +239,30 @@ def test_large_release_recovery_and_disjoint_role_paths(monkeypatch):
     monkeypatch.setattr(block, "price", priced)
     master = ReleaseMaster({"b": block}, {k:1 for r in menu for k in r.keys}, [2]*8, [0]*8)
     assert master.solve()["repo_bytes"] == 3
+
+
+def test_step1a_pin_flagship_rejects_equal_loss_substitution():
+    from prismaquant.pact_release_schedule import share_releases, verified_release_rows
+
+    schedule, catalog, plan, members = _one_block_schedule(
+        [1, 2], [[201], [200]], [(512, 2), (640, 3)])
+    policy = dict(budgets=[dict(resident_bytes=b) for b in (1, 2)], pin_flagship=True)
+    args = dict(members=members, frames={})
+    report = share_releases(policy, schedule, catalog, plan, **args)
+    assert report["releases"][-1]["formats"] == report["independent"]["releases"][-1]["formats"]
+    assert report["repo_bytes"] == 5
+    assert verified_release_rows(policy, report, schedule, catalog, plan, **args)[-1][3] == "200"
+    low = next(iter(catalog))
+    default = share_releases(dict(budgets=policy["budgets"], incumbent={"b": [low, low]}, indifference=1),
+                             schedule, catalog, plan, **args)
+    assert default["pin_flagship"] and default["releases"] == report["releases"]
+    with pytest.raises(ValueError, match="pin_flagship"):
+        share_releases(policy | dict(pin_flagship=1), schedule, catalog, plan, **args)
+    schedule["blocks"][0][0]["loss"] = 200
+    schedule["blocks"][0][0]["wire_bytes"] = 4
+    single = dict(budgets=policy["budgets"][1:], pin_flagship=False)
+    other = share_releases(single, schedule, catalog, plan, **args)
+    assert other["repo_bytes"] == 3
+    pinned = single | dict(pin_flagship=True)
+    with pytest.raises(ValueError, match="flagship"):
+        verified_release_rows(pinned, other | dict(policy=pinned, pin_flagship=True), schedule, catalog, plan, **args)
