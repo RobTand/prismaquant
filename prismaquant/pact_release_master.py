@@ -1,5 +1,6 @@
 """Price block paths against all release caps and replay the recovered integer assignments."""
 from collections import defaultdict
+from copy import copy
 from fractions import Fraction
 from math import inf, isfinite, nextafter
 from time import monotonic
@@ -38,7 +39,9 @@ def _mip(eq, resources, limits, objective, owners, verify):
     while (remaining := deadline - monotonic()) > 0:
         result = milp(objective, integrality=np.ones(len(objective)), bounds=Bounds(0, 1),
                       constraints=LinearConstraint(matrix, lo, hi),
-                      options={"threads": 1, "mip_rel_gap": 0., "time_limit": remaining})
+                      # A tolerance of 1e-6 accepts 1,000 excess bytes in GB units.
+                      options={"threads": 1, "mip_rel_gap": 0., "time_limit": remaining,
+                               "mip_feasibility_tolerance": 1e-10})
         if result.x is None:
             raise _RecoveryFailure(f"no feasible restricted integer master: {result.message}")
         selected = np.flatnonzero(result.x[:len(owners)] > .5)
@@ -55,6 +58,49 @@ def _mip(eq, resources, limits, objective, owners, verify):
 
 def _one_per_block(owners, n):
     return coo_matrix((np.ones(len(owners)), (owners, np.arange(len(owners)))), shape=(n, len(owners))).tocsr()
+
+
+def _exact_reference(menus, cap, picks, prices):
+    """Check every possible improvement with rational reduced costs. Any nonnegative prices suffice."""
+    def charge(row):
+        return row.loss + sum(p*b for p, b in zip(prices, row.resident))
+    costs = [[charge(r) for r in menu] for menu in menus]
+    minima = list(map(min, costs))
+    # Each improvement spends strictly less than this gap on reduced costs and unused capacity.
+    gap = sum(r.loss for r in picks) + sum(p*b for p, b in zip(prices, cap)) - sum(minima)
+    if not gap:
+        return picks
+    free = list(cap)
+    active = []
+    for i, (menu, values, base) in enumerate(zip(menus, costs, minima)):
+        choices = [(value-base, row) for value, row in zip(values, menu) if value-base <= gap]
+        if len(choices) == 1:
+            picks[i] = choices[0][1]
+            free = [b-n for b, n in zip(free, picks[i].resident)]
+        else:
+            active.append((i, choices))
+    states = {tuple(free): (0, None)}
+    for i, choices in active:
+        if len(states)*len(choices) > 8_000_000:
+            raise ValueError("independent B2 optimum is unproven at the exact search limit")
+        expanded = {}
+        for room, (spent, path) in states.items():
+            for cost, row in choices:
+                total = spent + cost
+                if total >= gap:
+                    continue
+                left = tuple(b-n for b, n in zip(room, row.resident))
+                if min(left) >= 0 and (left not in expanded or total < expanded[left][0]):
+                    expanded[left] = total, (i, row, path)
+        states = expanded
+    for left, (spent, path) in states.items():
+        total = spent + sum(p*b for p, b in zip(prices, left))
+        if total < gap:
+            gap = total
+            while path:
+                i, row, path = path
+                picks[i] = row
+    return picks
 
 
 class ReleaseMaster:
@@ -93,21 +139,26 @@ class ReleaseMaster:
         for m, cap in enumerate(self.remaining):
             menus = [block.menus[m] for block in self.blocks.values()]
             picks = [min(menu, key=lambda r: (r.loss, r.resident, r.fmt)) for menu in menus]
-            gap = 0.
             if any(sum(row.resident[k] for row in picks) > limit for k, limit in enumerate(cap)):
                 options = [row for menu in menus for row in menu]
                 owners = np.repeat(np.arange(len(menus)), list(map(len, menus)))
                 resource = np.array([row.resident for row in options]).T
                 def misses(p):
                     return any(sum(options[j].resident[k] for j in p) > limit for k, limit in enumerate(cap))
-                p, result = _mip(_one_per_block(owners, len(menus)), csr_matrix(resource / self.scale),
-                                 np.array(cap) / self.scale, [1e5 * float(r.loss) for r in options], owners, misses)
+                eq = _one_per_block(owners, len(menus))
+                limits, matrix = np.array(cap) / self.scale, csr_matrix(resource / self.scale)
+                objective = [1e5 * float(r.loss) for r in options]
+                p, result = _mip(eq, matrix, limits, objective, owners, misses)
                 if result.status != 0 or result.mip_gap != 0:
                     raise ValueError("independent B2 optimum is unproven on the original resident domain")
-                picks, gap = [options[j] for j in p], result.mip_gap
+                lp = linprog(objective, matrix, limits, eq, np.ones(len(menus)), options={"threads": 1})
+                if not lp.success:
+                    raise ValueError("independent B2 optimum is unproven without resource prices")
+                prices = [Fraction(max(0., -float(v))) / (100000*self.scale) for v in lp.ineqlin.marginals]
+                picks = _exact_reference(menus, cap, [options[j] for j in p], prices)
             for path, row in zip(refs.values(), picks, strict=True):
                 path.append(row.fmt)
-            gaps.append(gap)
+            gaps.append(0.)
         return refs, gaps
 
     def _totals(self, paths, *, independent=False):
@@ -158,27 +209,59 @@ class ReleaseMaster:
                   for _, block in blocks]
         free = [tuple(v - sum(block[m][k] for block in floors) for k, v in enumerate(limit))
                 for m, limit in enumerate(limits)]
-        choices = {}
-        def search(i, free):
-            if i == len(blocks):
-                return True
-            name, block = blocks[i]
-            available = [tuple(a + b for a, b in zip(room, floor)) for room, floor in zip(free, floors[i])]
+        if any(min(room) < 0 for room in free):
+            return None
+        choices, active = {}, []
+        for (name, block), floor in zip(blocks, floors):
+            if all(len(menu) == 1 for menu in block.menus):
+                path = tuple(menu[0].fmt for menu in block.menus)
+                if not block.feasible(path):
+                    return None
+                choices[name] = path  # The floors already deduct every mandatory resource.
+            else:
+                active.append((name, block, floor))
+
+        def paths(i, free):
+            name, block, floor = active[i]
+            available = [tuple(a+b for a,b in zip(room, low)) for room, low in zip(free, floor)]
             menus = [[r for r in menu if all(a <= b for a, b in zip(use(r), room))]
                      for menu, room in zip(block.menus, available)]
             if not all(menus):
-                return False
+                return
             for rows in block.feasible_paths(menus):
                 choices[name] = tuple(r.fmt for r in rows)
-                remaining = [tuple(b - a for b, a in zip(room, use(r))) for room, r in zip(available, rows)]
-                if search(i + 1, remaining):
-                    return True
-            return False
-        return choices if search(0, free) else None
+                yield [tuple(b-a for b,a in zip(room, use(r))) for room, r in zip(available, rows)]
 
-    def solve(self, *, alpha=.005, gamma=None, incumbent=None, indifference=None, setup_tolerance=0):
-        """Minimize payload at per-release B2 caps, or normalized B2 plus gamma per decimal GB."""
+        stack = [iter((free,))]
+        deadline = monotonic() + 70
+        while stack:
+            if monotonic() > deadline:
+                raise _RecoveryFailure("integer release feasibility search limit")
+            room = next(stack[-1], None)
+            if room is None:
+                stack.pop()
+            elif len(stack) > len(active):
+                return choices
+            else:
+                stack.append(paths(len(stack)-1, room))
+        return None
+
+    def solve(self, *, alpha=.005, gamma=None, incumbent=None, indifference=None, setup_tolerance=0, pin_flagship=False):
+        """Minimize payload at B2 caps or normalized B2 plus gamma per GB.
+
+        The low-level solver supports unpinned replay. Stage 3 pins the last release by default.
+        """
+        if type(pin_flagship) is not bool:
+            raise ValueError("pin_flagship must be a boolean")
         refs, ref_gaps = self.independent()
+        master = self
+        if pin_flagship:
+            master = copy(self)
+            master.blocks = {n: block.pin_flagship(refs[n][-1]) for n, block in self.blocks.items()}
+        report = master._solve(refs, ref_gaps, alpha, gamma, incumbent, indifference, setup_tolerance)
+        return report | dict(pin_flagship=pin_flagship)
+
+    def _solve(self, refs, ref_gaps, alpha, gamma, incumbent, indifference, setup_tolerance):
         ref = self._totals(refs, independent=True)[1]
         independent = self.replay(refs, ref, independent=True)
         capped = gamma is None
@@ -220,9 +303,11 @@ class ReleaseMaster:
             for f in sorted(set.intersection(*(set(menu) for menu in block.options))):
                 add(name, (f,) * self.count)
             add(name, refs[name])
-            _, seed = block.price([{f: 0 for f in menu} for menu in block.options], {k: 0 for layout in block.layouts for k in layout},
-                                  self.encoded)
-            add(name, seed)
+            if not pool[name]:
+                seed = next(block.feasible_paths(block.menus), None)
+                if seed is None:
+                    raise ValueError("no feasible release path")
+                add(name, (row.fmt for row in seed))
 
         nested = all(self.blocks[n].feasible(path) for n, path in refs.items())
         old = None

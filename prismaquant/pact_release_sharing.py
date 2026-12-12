@@ -1,4 +1,5 @@
 """Exact fixed-price paths on a finite menu of measured release choices."""
+from copy import copy
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import cached_property
@@ -140,6 +141,9 @@ class ReleaseBlock:
         if self.single and not self._monotone([ranks[key] for key in order]):
             raise ValueError("wire rank order reverses q256 within a family")
         self.layouts = [key if self.single else key[0] for key in order]
+        self.bundled = (self.order == "total" and self.support_cap is None
+                        and len({k for layout in self.layouts for k in layout}) == sum(map(len, self.layouts))
+                        and self._monotone(ranks[key] for key in order))
         self.rank = {key: c for c, key in enumerate(order)}
         self.families = [ranks[key][0][0] for key in order]
         self.equal_rate_keys = len(set(ranks.values())) < len(order)
@@ -161,6 +165,14 @@ class ReleaseBlock:
     @cached_property
     def options(self):
         return [{r.fmt: r for r in menu} for menu in self.menus]
+
+    def pin_flagship(self, fmt):
+        """Fix the final evaluation without changing wire ranks or shared openings."""
+        row = self.options[-1][fmt]
+        block = copy(self)
+        block.menus = (*self.menus[:-1], (row,))
+        block.options = [*self.options[:-1], {fmt: row}]
+        return block
 
     def feasible(self, path):
         rows = [menu[f] for menu, f in zip(self.options, path, strict=True)]
@@ -200,7 +212,7 @@ class ReleaseBlock:
             raise ValueError("invalid release prices")
         count = len(costs)
         cap = self.support_cap or count
-        if not self.single or self.order == "family" and (cap < count or self.equal_rate_keys):
+        if not (self.single or self.bundled) or self.order == "family" and (cap < count or self.equal_rate_keys):
             # Enumerate the small class/layout menu. Charge each physical object on its first use.
             # The independent per-release relaxation bounds every completion of a partial path.
             suffix = [0] * (count + 1)
@@ -232,13 +244,13 @@ class ReleaseBlock:
             if best is not None and isfinite(best[0]):
                 return best[0], best[2]
         else:
-            fees = [openings[k] for k, in self.layouts]
-            ties = [int(k not in encoded) for k, in self.layouts]
+            fees = [sum(openings[k] for k in layout) for layout in self.layouts]
+            ties = [sum(k not in encoded for k in layout) for layout in self.layouts]
             h, evals = [], []
             for menu, prices in zip(self.menus, costs, strict=True):
                 cells = [(inf, "")] * len(fees)
                 for row in menu:
-                    c = self.rank[row.keys]
+                    c = self.rank[self._layout(row)]
                     cells[c] = min(cells[c], (prices[row.fmt], row.fmt))
                 h.append([v for v, _ in cells])
                 evals.append([fmt for _, fmt in cells])

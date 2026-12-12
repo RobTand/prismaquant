@@ -1,0 +1,425 @@
+"""Check PACT launch instructions against frozen model bytes and an offline Hub."""
+
+import json
+from pathlib import Path
+import shlex
+from shutil import copytree
+
+import pytest
+import torch
+from safetensors.torch import save
+from tessera.fused_frame import pack_fused
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+
+from prismaquant import shipcard
+
+from prismaquant.activation_operators import FP8_T2, NVFP4_T2
+from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
+from prismaquant.model_profiles import profile_from_config
+from prismaquant.pact_campaign_io import write
+from prismaquant.pact_campaign_package import _publish_revisions
+from prismaquant.pact_checkpoint_catalog import (
+    EDITIONS, INDEX, INDEX_SCHEMA, MANIFEST, SCHEMA, SENSITIVITY, SENSITIVITY_SCHEMA, SERVING,
+    CheckpointCatalog, launch_args, main, option_args, verify_revision_trees,
+)
+from prismaquant.pact_checkpoint_files import frame_module_identity
+from prismaquant.pact_platform_tiers import tier_admits_format
+from prismaquant.shipcard import compute_model_sha, read_weight_content_manifest
+from tools import publish_artifact
+
+FORMATS = ("TESSERA_E2M1_K2_R896", "TESSERA_E4M3_K1_R1024", "TESSERA_BF16_K1_R1024")
+REPO = "rdtand/qwen-launch"
+DISK = ["--engram-config", '{"disk_offload":true}']
+HF = ["--tokenizer-mode", "hf"]
+HISTOGRAM = dict(schema=shipcard.ROUTE_HISTOGRAM_SCHEMA, units_total=1,
+                 route_status_counts={"unattested": 1}, activation_contracts={"bf16_unquantized": 1})
+
+
+def _open(package):
+    root = package / "catalog"
+    return CheckpointCatalog((root / INDEX).read_bytes(), (root / SENSITIVITY).read_bytes())
+
+
+@pytest.fixture
+def package(tmp_path):
+    """One dense frame, tied embeddings and two optional heads. No solver or network."""
+    output = tmp_path / "package"
+    root = output / "catalog"
+    config = dict(model_type="llava", architectures=["Qwen4MoeForConditionalGeneration"],
+                  vision_config=dict(model_type="clip_vision_model"),
+                  text_config=dict(tie_word_embeddings=True, mtp_num_hidden_layers=1))
+    module = "model.language_model.layers.0.self_attn.o_proj"
+    runtime = profile_from_config(config).to_vllm_internal_name(module)
+    ple = "model.language_model.layers.0.ple.ngram_embedding.shard_0.weight"
+    shards, rows, components, identities, residency = {}, {}, {}, {}, {}
+
+    def put(name, data):
+        ref = write(root, name, data)
+        (root / name).chmod(0o444)
+        return dict(bytes=len(data), sha256=ref["sha256"])
+
+    for key, name in (("base", "model.language_model.embed_tokens.weight"), ("ple", ple),
+                      ("vision", "model.visual.proj.weight"), ("mtp", "mtp.proj.weight")):
+        filename = ("ngram" if key == "ple" else key) + "-00001.safetensors"
+        tensor = torch.zeros((16, 2) if key == "base" else (2,), dtype=torch.bfloat16)
+        shards[filename] = put(filename, save({name: tensor}))
+        size = tensor.nbytes
+        identities[name] = ["BF16", list(tensor.shape), bytes_sha256hex(bytes(size))]
+        rows[filename] = dict(tensors=[name], modules={}, groups={}, payload_bytes=size, passthrough_bytes=size)
+        component = components[key] = dict(shards=[filename], params=tensor.numel(), resident_bytes=0 if key == "ple" else size)
+        if key in ("vision", "mtp"):
+            component["resident_receipt_sha256"] = codec.sha256(key)
+            residency[key] = dict(bytes=size, sha256=codec.sha256(key))
+    components["mtp"]["refusal"] = None
+    components["base"]["params"] += 256**2
+    fixed = dict(tensors=identities, bytes={k: r["payload_bytes"] for r in rows.values() for k in r["tensors"]},
+                 ple_weight_map={ple: "ngram-00001.safetensors"})
+    wire = pack_fused([("o_proj", 256, b"wire")])
+    size = len(wire)
+    filename, tensor = "body.safetensors", module + ".wire_bytes"
+    shards[filename] = put(filename, save({tensor: torch.tensor(list(wire), dtype=torch.uint8)}))
+    roles = [dict(tensor=module + ".weight", role="o_proj", rows=256, cols=256, q256=1024,
+                  cached_blob_sha256=bytes_sha256hex(b"wire"))]
+    frame = dict(family="TESSERA_BF16", structure="dense", q256=1024, roles=roles, wire_bytes=size,
+                 container_bytes=size, resident_bytes_resident_mode=size)
+    scheme = dict(family="TESSERA_BF16", structure="dense", grid="BF16", body="WINDOW", plane="CHANNEL",
+                  q256=1024, rows=256, columns=256, roles=[["o_proj", 256]], wire_bytes=size)
+    group = dict(format="TESSERA", targets=[module], scheme=scheme)
+    rows[filename] = dict(tensors=[tensor], payload_bytes=size, passthrough_bytes=0, runtime_module=runtime,
+                          modules={module: frame}, groups={module: group})
+    frames = {filename: dict(frame_module_identity(module, runtime), roles_sha256=codec.sha256(roles), operative_scales=None)}
+    backings = [[[], 64], [[filename], size]]
+    tokenizer = Tokenizer(WordLevel({"[UNK]": 0, "Hello": 1}, unk_token="[UNK]"))
+    assets = {name: put(name, data) for name, data in {
+        "tokenizer.json": tokenizer.to_str().encode(),
+        "tokenizer_config.json": b'{"tokenizer_class":"TokenizersBackend"}',
+        "chat_template.jinja": b"{{ messages[0].content }}",
+        "preprocessor_config.json": b'{"image_processor_type":"CLIPImageProcessorPil"}',
+        "processor_config.json": b'{"processor_class":"LlavaProcessor"}',
+    }.items()}
+    table = dict(schema=SENSITIVITY_SCHEMA, shards=shards, components=components, assets=assets,
+                 blocks={module: [[0, sorted(shards).index(filename), size, size, 0]]}, formats=[FORMATS[2]],
+                 mixed_formats={}, fixed_formats={}, choice_width=1, loss_scale=1, quantizable_params=256**2,
+                 total_unique_params=256**2 + 38, frontiers={e: [[64 + size, 0, "AA=="]] for e in EDITIONS})
+    spec = dict(repo_id=REPO, assets={"tokenizer.json": dict(path="tokenizer-compat/tokenizer.json")})
+    common = launch_args(spec, config, components["ple"], "cuda")
+    recipe = dict(schema=f"{SCHEMA}.serving.v1", config=config, config_sha256=codec.sha256(config),
+                  common_engine_args=common, optional_residency=residency, shards=rows, fixed_source=fixed,
+                  block_owners={module: [module, runtime]}, fixed_blocks={}, resident_backings=backings,
+                  quantization=dict(format="mixed-precision"), manifest=dict(git={}, source={}, serving_gate={},
+                  requires_lanes=[], pricing_backend="cuda", routed_moe=dict(modules=[]), fp4_attested={}, per_rank=False))
+    put(SERVING, codec.encoded(recipe))
+    put(SENSITIVITY, codec.encoded(table))
+    index = dict(schema=INDEX_SCHEMA, flagship="blackwell-min-vl", catalog_revision="catalog", repo_id=REPO,
+                 text_only_engine_args=["--language-model-only"], common_engine_args=common, tiers={},
+                 optional_residency_sha256=codec.sha256(residency), serving_sha256=codec.sha256(recipe),
+                 sensitivity_sha256=codec.sha256(table), priced_frames_sha256=codec.sha256(frames),
+                 fixed_source_sha256=codec.sha256(fixed), resident_backings_sha256=codec.sha256(backings),
+                 serving_image="test@sha256:" + "a"*64, weight_content_schema=shipcard.WEIGHT_CONTENT_MANIFEST_SCHEMA)
+    catalog = CheckpointCatalog(codec.encoded(index), codec.encoded(table))
+    for name, vision in (("blackwell-min", False), ("blackwell-min-vl", True)):
+        choice = catalog.select(30 * 10**9, "blackwell", vision=vision)
+        index["tiers"][name] = dict(catalog.describe(choice), native_revision=catalog.native_revision(name, vision, False))
+    put(INDEX, codec.encoded(index))
+    _publish_revisions(output, root, _open(output), recipe, {"main": choice, "blackwell-min-vl": choice},
+                       (), tmp_path, {}, shipcard)
+    return output
+
+
+def test_each_model_revision_passes_publisher_structure_before_evidence(package):
+    from PIL import Image
+    from transformers import AutoProcessor
+
+    plan = verify_revision_trees(package)
+    assert "shipcard.json" not in plan["catalog"]
+    processor = AutoProcessor.from_pretrained(package / "main", local_files_only=True, trust_remote_code=False)
+    assert processor.tokenizer.encode("Hello") == [1]
+    pixels = processor.image_processor(images=Image.new("RGB", (2, 2)))["pixel_values"]
+    assert pixels[0].shape == (3, 224, 224)
+    for name in plan.keys() - {"catalog"}:
+        root = package / name
+        assert publish_artifact._publication_license_problem(root, REPO) is None
+        assert publish_artifact._canonical_shipcard_problem(root, root / "shipcard.json") is None
+        card, missing = publish_artifact.check_shipcard(root, root / "shipcard.json")
+        assert card and card["model_sha"] == compute_model_sha(root) and missing
+        assert all(problem.endswith(": UNFILLED") for problem in missing), missing
+        assert card["build"]["route_histogram"] == HISTOGRAM
+        assert read_weight_content_manifest(root)["files"] == {
+            k: v for k, v in plan[name].items() if k.endswith(".safetensors")}
+        readme = (root / "README.md").read_text()
+        for tool in ("PrismaQuant", "Tessera"):
+            assert f"Made with {tool} by Robert Tand - https://github.com/RobTand/{tool.lower()}" in readme
+        launch = next(line for line in readme.splitlines() if line.startswith("TESSERA_SERVE_MODE="))
+        assert shlex.split(launch) == [
+            "TESSERA_SERVE_MODE=resident", "vllm", "serve", REPO, "--revision", name,
+            "--dtype", "bfloat16", "--tensor-parallel-size", "1", "--enforce-eager", *HF, *DISK]
+        assert json.loads((root / MANIFEST).read_bytes())["required_engine_args"] == HF + DISK
+        assert "UMA" in readme and "4 B" in readme
+    (package / "main" / "extra").touch()
+    with pytest.raises(ValueError, match="file roster differs in revision main"):
+        verify_revision_trees(package)
+
+
+def test_flagship_and_local_choices_keep_distinct_flags_and_ple_costs(package):
+    catalog = _open(package)
+    assert catalog.index["tiers"]["blackwell-min-vl"]["required_engine_args"] == HF + DISK
+    assert catalog.index["tiers"]["blackwell-min"]["native_revision"] is None
+    choice = catalog.select(30 * 10**9, "gb10", mtp=True)
+    info = catalog.describe(choice)
+    assert info["ple_storage_bytes"] == (package / "catalog/ngram-00001.safetensors").stat().st_size
+    assert info["ple_host_bytes"] == 4
+    assert info["resident_bytes"] == choice.resident_bytes
+    dest = package.parent / "local"
+    catalog.materialize(choice, (package / "catalog").joinpath, dest, acknowledge_engine_args=True)
+    assert json.loads((dest / MANIFEST).read_bytes())["required_engine_args"] == HF + DISK + [
+        "--language-model-only", "--speculative-config", '{"method":"mtp","num_speculative_tokens":1}']
+
+
+@pytest.mark.parametrize("target,fmt,operator", [
+    ("sm_89", FORMATS[1], FP8_T2), ("sm_120", FORMATS[0], NVFP4_T2),
+    ("sm_120", FORMATS[1], FP8_T2), ("sm_100", FORMATS[0], NVFP4_T2),
+])
+def test_device_admission_keeps_the_activation_operator(target, fmt, operator):
+    assert not tier_admits_format(target, fmt + "@" + operator)
+    assert tier_admits_format("sm_121", fmt + "@" + operator)
+    assert tier_admits_format("gfx1201", FORMATS[1] + "@" + FP8_T2)
+    assert not tier_admits_format("gfx1201", FORMATS[0] + "@" + NVFP4_T2)
+
+
+def test_selection_identifies_the_failing_operator_and_module(package):
+    catalog = _open(package)
+    table = catalog.table | {"formats": [FORMATS[1] + "@" + FP8_T2]}
+    index = catalog.index | {"sensitivity_sha256": codec.sha256(table)}
+    catalog = CheckpointCatalog(codec.encoded(index), codec.encoded(table))
+    with pytest.raises(ValueError, match=rf"self_attn.o_proj: sm_89 .*{FP8_T2} .*sm_121.*No verified revision"):
+        catalog.select(30 * 10**9, "sm_89", vision=True)
+    with pytest.raises(ValueError, match="gfx1201: Engram disk offload requires CUDA"):
+        catalog.select(30 * 10**9, "gfx1201")
+
+
+def test_hub_refuses_a_moving_reference_before_reading_the_index(monkeypatch, capsys):
+    from types import SimpleNamespace
+    import huggingface_hub as hub
+
+    class Moving:
+        def model_info(self, *args, **kwargs):
+            return SimpleNamespace(sha="catalog")
+
+    monkeypatch.setattr(hub, "HfApi", Moving)
+    with pytest.raises(SystemExit, match="2"):
+        main(["--hub", REPO, "select", "--budget", "30", "--platform", "sm_121"])
+    assert "immutable commit" in capsys.readouterr().err
+
+
+def test_cli_distinguishes_sources(capsys):
+    main(["--help"])
+    text = capsys.readouterr().out
+    assert "LOCAL_PACKAGE_ROOT" in text and "--hub REPO_ID" in text
+
+
+@pytest.mark.parametrize("relative", ["./checkpoint", "alias/output with spaces"])
+def test_hub_pins_one_commit_and_announces_only_selected_bytes(package, monkeypatch, capsys, relative):
+    from io import StringIO
+    from types import SimpleNamespace
+    import huggingface_hub as hub
+
+    monkeypatch.chdir(package.parent)
+    Path("alias").symlink_to(package.parent, target_is_directory=True)
+    root, dest = package / "catalog", Path(relative)
+    commit = "b" * 40
+    cached = "ngram-00001.safetensors"
+    calls = []
+    log = StringIO()
+    monkeypatch.setattr("sys.stderr", log)
+
+    def cached_path(repo, name, *, revision):
+        assert (repo, revision) == (REPO, commit)
+        return str(root / name) if name == cached else None
+
+    class Offline:
+        def model_info(self, repo, *, revision, files_metadata):
+            assert (repo, revision, files_metadata) == (REPO, "catalog", True)
+            return SimpleNamespace(sha=commit, siblings=[
+                SimpleNamespace(rfilename=p.relative_to(root).as_posix(), size=p.stat().st_size)
+                for p in root.rglob("*") if p.is_file()])
+
+        def hf_hub_download(self, repo, name, *, revision, local_dir=None):
+            assert (repo, revision) == (REPO, commit)
+            calls.append(name)
+            if local_dir is None:
+                assert name in (INDEX, SENSITIVITY, SERVING)
+                return str(root / name)
+            assert '"phase":"checkpoint"' in log.getvalue()
+            path = Path(local_dir) / name
+            path.write_bytes((root / name).read_bytes())
+            return str(path)
+
+    monkeypatch.setattr(hub, "HfApi", Offline)
+    monkeypatch.setattr(hub, "try_to_load_from_cache", cached_path)
+    args = ["--hub", REPO, "select", "--budget", "30", "--platform"]
+    with pytest.raises(SystemExit, match="2"):
+        main([*args, "sm_89", "--output", str(dest), "--acknowledge-engine-args"])
+    assert calls == [INDEX, SENSITIVITY] and not dest.exists()
+    assert "sm_89" in log.getvalue() and "No verified revision" in log.getvalue()
+    calls.clear()
+    capsys.readouterr()
+    main([*args, "sm_121", "--output", relative, "--acknowledge-engine-args"])
+    output = json.loads(capsys.readouterr().out)
+    assert output["catalog_commit"] == commit and calls[:3] == [INDEX, SENSITIVITY, SERVING]
+    assert "UMA" in output["ple_guidance"]
+    assert shlex.split(output["serve_command"])[3] == str(dest.resolve())
+    selected = set(output["shards"]) | _open(package).table["assets"].keys()
+    assert set(calls[3:]) == selected - {cached}
+    assert (dest / cached).samefile(root / cached)
+    assert all((dest / name).read_bytes() == (root / name).read_bytes() for name in selected)
+    assert not (dest / ".cache").exists()
+    assert output["download_bytes"] == sum((root / name).stat().st_size for name in selected - {cached})
+    new_bytes = sum(p.stat().st_size for p in dest.iterdir() if p.name != cached)
+    assert output["additional_disk_bytes"] == new_bytes
+    assert json.loads(log.getvalue().splitlines()[-1]) == dict(
+        phase="checkpoint", download_bytes=output["download_bytes"],
+        additional_disk_bytes=new_bytes)
+    corrupt = dest.parent / cached
+    corrupt.write_bytes(b"x" * (root / cached).stat().st_size)
+    monkeypatch.setattr(hub, "try_to_load_from_cache",
+                        lambda repo, name, **kw: str(corrupt) if name == cached else None)
+    with pytest.raises(SystemExit, match="2"):
+        main([*args, "sm_121", "--output", str(dest.parent / "bad"), "--acknowledge-engine-args"])
+    assert "file identity differs" in log.getvalue() and not (dest.parent / "bad").exists()
+
+
+def test_text_only_flagship_requires_exact_declared_arguments(package):
+    catalog = _open(package)
+    name = "blackwell-min"
+    index = catalog.index
+    index.update(flagship=name, flagship_engine_args=HF + DISK + ["--language-model-only"])
+    index["tiers"][name]["native_revision"] = name
+    text = CheckpointCatalog(codec.encoded(index), codec.encoded(catalog.table))
+    choice = text.select(30 * 10**9, "blackwell")
+    assert "vision-00001.safetensors" not in choice.shards
+    assert list(choice.required_engine_args) == index["flagship_engine_args"]
+    index["flagship_engine_args"] = ["--trust-remote-code"]
+    with pytest.raises(ValueError, match="flagship engine arguments differ"):
+        CheckpointCatalog(codec.encoded(index), codec.encoded(catalog.table))
+
+
+def test_launch_requirements_follow_the_assets_and_measured_options():
+    spec = dict(assets={"tokenizer.json": dict(path="tokenizer-compat/tokenizer.json")})
+    ple = dict(shards=["ngram.safetensors"])
+    with pytest.raises(ValueError, match="tokenizer-mode hf"):
+        launch_args(spec | dict(tokenizer_mode="auto"), {}, ple, "cuda")
+    with pytest.raises(ValueError, match="requires CUDA"):
+        launch_args(spec | dict(engram_disk_offload=True), {}, ple, "hip")
+    with pytest.raises(ValueError, match="requires Engram disk offload"):
+        launch_args(spec | dict(engram_disk_offload=False, repo_id=REPO), {}, ple, "cuda")
+    assert list(launch_args(dict(assets={}), dict(model_type="qwen4_moe"), ple, "cuda")) == HF + DISK
+    assert option_args(dict(max_model_len=8192, moe_backend="triton")) == (
+        "--max-model-len", "8192", "--moe-backend", "triton")
+
+
+@pytest.mark.parametrize("field", ["repo_id", "common_engine_args"])
+def test_hub_requires_published_launch_metadata(package, monkeypatch, capsys, field):
+    root = package / "catalog"
+    index = _open(package).index
+    del index[field]
+    if field == "common_engine_args":
+        for tier in index["tiers"].values():
+            tier["required_engine_args"] = tier["required_engine_args"][4:]
+
+    class Offline:
+        revision = "c" * 40
+
+        def __call__(self, name):
+            return changed if name == INDEX else root / name
+
+    changed = package.parent / "index.json"
+    changed.write_bytes(codec.encoded(index))
+    monkeypatch.setattr("prismaquant.pact_checkpoint_files.HubFiles", lambda repo, report: Offline())
+    with pytest.raises(SystemExit, match="2"):
+        main(["--hub", REPO, "diff", "blackwell-min", "blackwell-min-vl"])
+    assert field in capsys.readouterr().err
+
+
+def test_published_index_requires_a_canonical_repository(package):
+    catalog = _open(package)
+    with pytest.raises(ValueError, match="repo_id"):
+        CheckpointCatalog(codec.encoded(catalog.index | dict(repo_id="other/model")), codec.encoded(catalog.table))
+
+
+@pytest.mark.parametrize("damage", [
+    None, "schema", "created", "model_dir", "reserved_file_bytes", "model_sha", "research_only",
+    "forced_unverified", "missing slot", "unfilled", "tampered slot", "bad digest",
+])
+def test_pinned_shipcard_intake(package, monkeypatch, damage):
+    # Substitute only the device measurements. Real verification checks each slot and its artifact identity.
+    class Measurement:
+        @staticmethod
+        def replay(record, **kwargs):
+            return [] if record["passed"] else ["failed measurement"]
+
+    root = package / "main"
+    card = shipcard.load_shipcard(root / "shipcard.json")
+    assert card["build"]["route_histogram"] == HISTOGRAM
+    required = shipcard.required_slots(card, model_dir=root)
+    monkeypatch.setattr(shipcard, "ship_slot_registry", lambda: dict.fromkeys(required, Measurement))
+    slots = card["slots"]
+    for key in required:
+        slots[key] = dict(slot=key, model_sha=card["model_sha"], passed=True)
+    evidence = b'{"fixture":"offline"}'
+    digest = bytes_sha256hex(evidence)
+    slots["route.census"]["census_evidence_sha256"] = digest
+    write(package.parent, shipcard.route_census_evidence_name(digest), evidence)
+    if damage == "research_only":
+        card["build"]["research_only"] = True
+    elif damage == "missing slot":
+        del slots["native_export.eager"]
+    elif damage == "unfilled":
+        slots["native_export.eager"] = None
+    elif damage == "tampered slot":
+        slots["native_export.eager"]["model_sha"] = "0" * 64
+    elif damage and damage != "bad digest":
+        card[damage] = {"reserved_file_bytes": True, "model_sha": "0" * 64, "forced_unverified": True}.get(damage, " ")
+    pin = write(package.parent, "pinned.json", codec.encoded(card))
+    if damage == "bad digest":
+        pin["sha256"] = "0" * 64
+    output = package.parent / "second"
+    source = copytree(package / "catalog", output / "catalog")
+    catalog = _open(output)
+    recipe = json.loads((source / SERVING).read_bytes())
+    choice = catalog.select(30 * 10**9, "blackwell", vision=True)
+    choices = {"main": choice, "blackwell-min-vl": choice}
+
+    def publish():
+        _publish_revisions(output, source, catalog, recipe, choices, (), package.parent, {"main": pin}, shipcard)
+
+    if damage:
+        with pytest.raises(ValueError, match="shipcard|SHA-256 mismatch"):
+            publish()
+        assert not (output / "upload-plan.json").exists()
+    else:
+        publish()
+        plan = verify_revision_trees(output, shipcard=shipcard)
+        assert plan["main"]["shipcard.json"]["sha256"] == pin["sha256"]
+        assert plan["main"][shipcard.route_census_evidence_name(digest)]["sha256"] == digest
+        assert publish_artifact.check_shipcard(output / "main", output / "main/shipcard.json") == (card, [])
+
+
+@pytest.mark.parametrize("damage", ["schema", "model_sha", "research_only", "slots", "route.census"])
+def test_frozen_tree_rejects_repinned_card_damage(package, damage):
+    path = package / "main/shipcard.json"
+    card = shipcard.load_shipcard(path)
+    if damage == "research_only":
+        card["build"]["research_only"] = True
+    elif damage == "route.census":
+        card["slots"][damage] = "invalid"
+    else:
+        card[damage] = "0" * 64
+    raw = codec.encoded(card)
+    path.write_bytes(raw)
+    receipt = package / "upload-plan.json"
+    plan = json.loads(receipt.read_bytes())
+    plan["revisions"]["main"]["shipcard.json"] = dict(bytes=len(raw), sha256=bytes_sha256hex(raw))
+    receipt.write_bytes(codec.encoded(plan))
+    with pytest.raises(ValueError, match="shipcard"):
+        verify_revision_trees(package, **({"shipcard": shipcard} if damage == "model_sha" else {}))

@@ -27,11 +27,18 @@ def policy(root, seconds=20, slow=None, file_seconds=None):
     target.write_text(json.dumps({'seconds': seconds, 'slow': slow or {}, 'file_seconds': file_seconds or {}}))
 
 
-def budget_run(tmp_path, xml, *, base=None, pytest_code=0):
+def write_collection(report, nodes=('test_cost',)):
+    path = 'tests/test_sample.py'
+    report.with_suffix('.collection.json').write_text(json.dumps({
+        'seen': [path], 'selected': [path + '::' + node for node in nodes], 'collection_failed': False}))
+
+
+def budget_run(tmp_path, xml, *, base=None, pytest_code=0, nodes=('test_cost',)):
     plan = {'selected': [{'path': 'tests/test_sample.py'}], 'deselect': [], 'base_sha': base}
     def execute(command, **kwargs):
         report = Path(next(arg.split('=', 1)[1] for arg in command if arg.startswith('--junitxml=')))
         report.write_text(xml)
+        write_collection(report, nodes)
         return SimpleNamespace(returncode=pytest_code)
     code = runner.run_plan(plan, root=tmp_path, output=tmp_path / 'result.json',
                            junit=tmp_path / 'junit.xml', execute=execute, affinity={1})
@@ -81,7 +88,7 @@ def test_warning_uses_the_precise_slow_exception(tmp_path, seconds, expected):
     nodeid = 'tests/test_sample.py::TestCosts::test_cost[a.b]'
     policy(tmp_path, slow={nodeid: 42})
     code, result = budget_run(tmp_path, case(seconds, classname='tests.test_sample.TestCosts',
-                                          name='test_cost[a.b]'))
+                                          name='test_cost[a.b]'), nodes=['TestCosts::test_cost[a.b]'])
     assert code == expected
     rows = result['budget_warnings']
     assert rows == [{'nodeid': nodeid, 'seconds': float(seconds), 'budget_seconds': 42}]
@@ -150,7 +157,7 @@ def test_known_test_failure_is_never_retried_even_if_junit_is_missing(tmp_path):
 def test_class_and_parameter_id_use_the_precise_exception(tmp_path):
     policy(tmp_path, slow={'tests/test_sample.py::TestCosts::test_cost[a.b]': 42})
     code, result = budget_run(tmp_path, case('41', classname='tests.test_sample.TestCosts',
-                                          name='test_cost[a.b]'))
+                                          name='test_cost[a.b]'), nodes=['TestCosts::test_cost[a.b]'])
     assert code == 0 and result['budget']['status'] == 'pass'
 
 
@@ -178,7 +185,8 @@ def test_warning_write_failure_preserves_definite_failure(tmp_path, monkeypatch,
     def unavailable(*args):
         raise OSError('injected warning artifact write failure')
     monkeypatch.setattr(runner, '_write_budget_warnings', unavailable)
-    code, result = budget_run(tmp_path, xml, pytest_code=pytest_code)
+    code, result = budget_run(tmp_path, xml, pytest_code=pytest_code,
+                              nodes=['test_cost', 'test_overrun'] if overrun else ['test_cost'])
     assert code == expected_code and result['verdict'] == expected_verdict
     assert result['budget']['status'] == 'unavailable'
     assert result['budget']['reason'] == 'injected warning artifact write failure'
@@ -239,7 +247,7 @@ def test_shared_fixture_file_cost_is_independent_of_the_first_test(tmp_path, fir
     xml = case(str(first)).replace('</testsuite>',
         '<testcase file="tests/test_sample.py" classname="tests.test_sample" '
         f'name="test_other" time="{second}"/></testsuite>')
-    code, result = budget_run(tmp_path, xml)
+    code, result = budget_run(tmp_path, xml, nodes=['test_cost', 'test_other'])
     assert code == expected
     assert result['budget_warnings'] == ([
         {'nodeid': 'tests/test_sample.py', 'seconds': 91, 'budget_seconds': 60}]
@@ -297,6 +305,7 @@ def test_budget_warning_never_starts_a_second_execution(tmp_path, monkeypatch, f
             xml = xml.replace('/></testsuite>',
                 f'><{failure} message="assertion or pytest TIMEOUT"/></testcase></testsuite>')
         report.write_text(xml)
+        write_collection(report)
         return SimpleNamespace(returncode=1 if failure else 0)
     code = runner.run_plan({'selected': [{'path': 'tests/test_sample.py'}], 'deselect': []},
         root=tmp_path, output=tmp_path / 'result.json', junit=tmp_path / 'junit.xml',
@@ -446,6 +455,7 @@ def test_budget_warning_uses_the_reviewed_migration_limit_without_rerunning(tmp_
         calls.append(command)
         report = Path(next(arg.split('=', 1)[1] for arg in command if arg.startswith('--junitxml=')))
         report.write_text(case(str(seconds)))
+        write_collection(report)
         return SimpleNamespace(returncode=0)
 
     code = runner.run_plan({'selected': [{'path': 'tests/test_sample.py'}],

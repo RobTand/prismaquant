@@ -2,7 +2,42 @@
 
 import pytest
 
-from prismaquant.pact_campaign_receipt import _matches_prime, paired_observation, slowest_rank_trials
+from prismaquant.pact_campaign_receipt import _affine_record, _matches_prime, paired_observation, slowest_rank_trials
+
+
+def affine_record(mid, widths, *, scale=1):
+    cell = dict(family="TESSERA_BF16_K1", structure="dense", activation_contract="bf16_unquantized",
+                module="q", phase="decode", launch=["symbol", "decoder"], scope_sha256="a"*64)
+    anchors = {str(q): dict(q256=q, ms=ms, ci95_halfwidth_ms=h, trials_sha256=[f"{q:064x}"])
+               for q, ms, h in zip((512, 768, 1024), (1, mid, 3), widths, strict=True)}
+    return _affine_record(cell, anchors, dict(abs_tol_ms=.05, rel_tol=0, ci_scale=scale))
+
+
+@pytest.mark.parametrize("width", [.01, .3])
+def test_noise_cannot_hide_a_nonlinear_midpoint(width):
+    with pytest.raises(ValueError, match="R768 held-out"):
+        affine_record(2.2, (0, width, 0))
+
+
+def test_affine_bound_includes_both_endpoints_and_the_observed_error():
+    affine_record(2, (.06, .04, 0))
+    for widths in ((.06, .04, .06), (.11, 0, 0), (0, 0, .11), (0, .051, 0)):
+        with pytest.raises(ValueError, match="R768 held-out"):
+            affine_record(2, widths)
+    with pytest.raises(ValueError, match="R768 held-out"):
+        affine_record(2.02, (0, .04, 0))
+    with pytest.raises(ValueError, match="R768 held-out"):
+        affine_record(2, (0, .06, 0), scale=0)
+    with pytest.raises(ValueError, match="R768 held-out"):
+        affine_record(2, (0, .03, 0), scale=2)
+
+
+def test_affine_receipt_distinguishes_ols_from_the_endpoint_chord():
+    clean = affine_record(2, (.01, .01, .01))
+    assert clean["max_fitted_residual_ms"] == clean["max_held_out_residual_ms"] == 0
+    record = affine_record(2.03, (.01, .01, .01))
+    assert record["max_held_out_residual_ms"] == pytest.approx(.03)
+    assert record["max_fitted_residual_ms"] == pytest.approx(.02)
 
 
 @pytest.mark.parametrize("compiled", [False, True])

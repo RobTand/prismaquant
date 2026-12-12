@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import partial
+from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -76,6 +77,8 @@ class PactV2Sweep:
 
     @classmethod
     def from_args(cls, args):
+        if find_spec("tessera") is None:
+            raise ValueError("PACT solve and replay require Tessera. Run 'pip install tessera-quant'.")
         from .pact_v2_binder import BalancedSelectionPolicy, PinnedFile, WorkloadCaps
 
         pins = {key: PinnedFile(getattr(args, key), getattr(args, key + "_sha256")) for key in _FILE_FLAGS}
@@ -173,7 +176,8 @@ def build_parser(*, replay: bool = False) -> argparse.ArgumentParser:
         parser.add_argument(f"--pact-{name}", dest=dest, type=Path, required=True, metavar="PATH")
         parser.add_argument(f"--pact-{name}-sha256", dest=dest + "_sha256", type=sha256_pin, required=True, metavar="SHA256")
     parser.add_argument("--pact-objective", choices=("decode_ms", "prefill_ms", "workload_ms"), required=True)
-    parser.add_argument("--pact-backend", choices=("python", "rust"), default=None if replay else "rust")
+    parser.add_argument("--pact-backend", choices=("python", "rust"), default=None if replay else "rust",
+                        help="Use python to solve without pact-solve-rs. Replay defaults to the recorded backend.")
     parser.add_argument("--pact-goal", choices=("optimum", "frontier"), default="optimum")
     parser.add_argument("--pact-latency-cap-ms", type=_nonnegative_fraction, required=True)
     parser.add_argument("--pact-max-loss-rel", type=_nonnegative_fraction,

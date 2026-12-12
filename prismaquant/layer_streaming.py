@@ -31,6 +31,13 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 
+from .fp8_block_decode import (
+    FLOAT8_DTYPES,
+    check_fp8_scale_grid as _check_fp8_scale_grid,
+    dequant_fp8_block_weight as _dequant_fp8_block_weight,
+    multiply_full_blocks,
+    weight_block_size,
+)
 from .io_spans import mem_available_bytes
 from .mxfp4_widen import E2M1_VALUES
 from .recipe_names import recipe_owner_name
@@ -559,34 +566,7 @@ def _declared_weight_block_size(model_path: str, *,
             f"tensors but its config.json could not be read ({exc!r}); "
             f"cannot derive the fp8 dequant block size"
         ) from exc
-    qc = cfg.get("quantization_config") or {}
-    if not qc.get("weight_block_size"):
-        # Multimodal umbrellas may nest the quantization config.
-        nested = (cfg.get("text_config") or {}).get("quantization_config") or {}
-        if nested.get("weight_block_size"):
-            qc = nested
-    wbs = qc.get("weight_block_size")
-    if not wbs:
-        raise RuntimeError(
-            f"checkpoint at {model_path!r} pairs fp8 weights with scale "
-            f"tensors but config.json quantization_config.weight_block_size "
-            f"is {'null/empty' if 'weight_block_size' in qc else 'absent'}; "
-            f"refusing to assume a 128x128 dequant grid. Block-scaled fp8 "
-            f"checkpoints must declare weight_block_size; per-tensor-scale "
-            f"fp8 checkpoints are not supported by the block-dequant "
-            f"streaming path."
-        )
-    try:
-        pair = tuple(int(v) for v in wbs)
-    except (TypeError, ValueError):
-        pair = ()
-    if len(pair) != 2 or pair[0] <= 0 or pair[1] <= 0:
-        raise RuntimeError(
-            f"checkpoint at {model_path!r} declares an unsupported "
-            f"quantization_config.weight_block_size={wbs!r}; expected two "
-            f"positive ints [out_block, in_block]."
-        )
-    return (pair[0], pair[1])
+    return weight_block_size(cfg, model_path)
 
 
 def _fp8_dequant_block(
@@ -773,32 +753,6 @@ def _check_declared_mxfp4_scale_fmt(model_path: str, *,
         )
 
 
-def _check_fp8_scale_grid(
-    name: str,
-    weight_shape: tuple[int, ...],
-    scale_shape: tuple[int, ...],
-    block: tuple[int, int],
-) -> None:
-    """Hard shape assertion for a block-scale grid vs its weight.
-
-    A transposed `(in_blocks, out_blocks)` grid is numel-compatible with
-    the expected `(out_blocks, in_blocks)` reshape, so without this check
-    it reshapes silently and mis-scales every block."""
-    out_dim, in_dim = int(weight_shape[0]), int(weight_shape[1])
-    block_r, block_c = block
-    expected = (-(-out_dim // block_r), -(-in_dim // block_c))
-    if tuple(scale_shape) != expected:
-        raise ValueError(
-            f"fp8 weight_scale_inv for {name!r} has shape "
-            f"{tuple(scale_shape)}; expected (out_blocks, in_blocks)="
-            f"{expected} for weight {tuple(weight_shape)} at block "
-            f"{tuple(block)}. A transposed (in_blocks, out_blocks) grid is "
-            f"numel-compatible and would reshape silently, mis-scaling "
-            f"every block — check the checkpoint's scale layout and its "
-            f"declared quantization_config.weight_block_size."
-        )
-
-
 # 1-byte scale planes step 3b may reinterpret as E8M0 exponents
 # (`view(torch.uint8)` + `exp2(byte - 127)`). An allow-list, not a width
 # check: float8_e4m3fn is also 1 byte, so a width check would let an e4m3
@@ -850,75 +804,11 @@ def _check_mxfp4_packed_grid(
         )
 
 
-def _dequant_fp8_block_weight(
-    weight: torch.Tensor,
-    scale_inv: torch.Tensor,
-    block: tuple[int, int] = (128, 128),
-    name: str = "<weight>",
-) -> torch.Tensor:
-    """Apply the (ceil(out/block_r), ceil(in/block_c)) block scale to a 2D
-    fp8-sourced weight and return bf16. Used by the fp8-aware streaming
-    loader for native-FP8 checkpoints (MiniMax-M2/M2.7, DeepSeek-V3).
-
-    `weight` is the fp8-sourced tensor as returned by the streaming
-    loader — typically already cast to bf16 (each fp8 code maps
-    losslessly to bf16). `scale_inv` is the fp32 `weight_scale_inv`
-    block tensor; we cast it to bf16 here, since the fp8 code's 3-bit
-    mantissa (≈12.5% precision) dominates the overall error budget —
-    bf16's ~0.4% scale precision is well below that.
-
-    Implementation: reshape to 4-D block tiles `(out_blocks, block_r,
-    in_blocks, block_c)` and multiply by a broadcasted scale of shape
-    `(out_blocks, 1, in_blocks, 1)`. Avoids materializing the full
-    (out_dim, in_dim) expanded-scale intermediate — on MiniMax-M2.7's
-    772 fp8 weights per layer this cuts allocation pressure ~25× vs a
-    `repeat_interleave(128)`-pair expansion, and keeps everything in
-    bf16 so no fp32 intermediate is ever allocated.
-    """
-    out_dim, in_dim = weight.shape
-    block_r, block_c = block
-    _check_fp8_scale_grid(
-        name, tuple(weight.shape), tuple(scale_inv.shape), block)
-    target_dtype = torch.bfloat16
-    target_device = (scale_inv.device if scale_inv.device.type != "cpu"
-                     else weight.device)
-    if out_dim % block_r != 0 or in_dim % block_c != 0:
-        # A block wider than the logical axis has one scale on that axis.
-        # Repeat only its used prefix; padded declared blocks must not turn
-        # a small logical weight into an unbounded temporary allocation.
-        scale = scale_inv.to(device=target_device, dtype=target_dtype)
-        expanded = scale.repeat_interleave(min(block_r, out_dim), dim=0)[:out_dim]
-        expanded = expanded.repeat_interleave(min(block_c, in_dim), dim=1)[:, :in_dim]
-        return (weight.to(device=target_device, dtype=target_dtype)
-                * expanded)
-    out_blocks = out_dim // block_r
-    in_blocks = in_dim // block_c
-    scale_bf16 = scale_inv.to(device=target_device, dtype=target_dtype)
-    scale_view = scale_bf16.reshape(out_blocks, 1, in_blocks, 1)
-    w_bf16 = weight.to(device=target_device, dtype=target_dtype)
-    w4 = w_bf16.reshape(out_blocks, block_r, in_blocks, block_c)
-    return (w4 * scale_view).reshape(out_dim, in_dim)
-
-
 def _is_fp8_scaled_tensor(
     model_name: str,
     fp8_scale_inv_map: dict[str, tuple[str, str]] | None,
 ) -> bool:
     return fp8_scale_inv_map is not None and model_name in fp8_scale_inv_map
-
-
-_FLOAT8_DTYPES = frozenset(
-    dt for dt in (
-        getattr(torch, name, None)
-        for name in (
-            "float8_e4m3fn",
-            "float8_e4m3fnuz",
-            "float8_e5m2",
-            "float8_e5m2fnuz",
-            "float8_e8m0fnu",
-        )
-    ) if dt is not None
-)
 
 
 def _allow_unscaled_fp8() -> bool:
@@ -938,7 +828,7 @@ def _require_fp8_scale(
     historical fp8-range bug that silently poisoned probe/cost passes on
     native-FP8 checkpoints. An unmapped fp8 tensor means the scale-map
     scan missed it, so raise instead of guessing."""
-    if t.dtype not in _FLOAT8_DTYPES:
+    if t.dtype not in FLOAT8_DTYPES:
         return
     if _is_fp8_scaled_tensor(model_name, fp8_scale_inv_map):
         return
@@ -1077,10 +967,7 @@ def _apply_source_scale_values(out, fp8_scale_inv_map, device, *, source_authent
     # the same shape along a new outer dim, stack their scales the
     # same way, reshape both into block-tile form, one bf16 multiply,
     # split back.
-    for (out_dim, in_dim), names in by_shape.items():
-        out_blocks = out_dim // block_r
-        in_blocks = in_dim // block_c
-        E = len(names)
+    for names in by_shape.values():
         # Original-owned H2D copies stay queued on this completion stream;
         # disabled/legacy scopes retain their blocking transfer policy.
         # Stack weights: (E, out, in) bf16 on the execution device.
@@ -1092,17 +979,12 @@ def _apply_source_scale_values(out, fp8_scale_inv_map, device, *, source_authent
         s_stack = copies.copy(torch.stack(
             [loaded_scales[n] for n in names], dim=0
         ), dtype=torch.bfloat16, non_blocking=copies.enabled)
-        # Reshape to block-tile form:
-        #   w: (E, out_blocks, block_r, in_blocks, block_c)
-        #   s: (E, out_blocks, 1, in_blocks, 1)
-        w4 = w_stack.reshape(E, out_blocks, block_r, in_blocks, block_c)
-        s4 = s_stack.reshape(E, out_blocks, 1, in_blocks, 1)
-        dequanted_stack = (w4 * s4).reshape(E, out_dim, in_dim)
+        dequanted_stack = multiply_full_blocks(w_stack, s_stack, (block_r, block_c))
         # Split back — zero-copy via unbind.
         for i, n in enumerate(names):
             out[n] = dequanted_stack[i].contiguous()
-        dequanted += E
-        del w_stack, s_stack, w4, s4, dequanted_stack
+        dequanted += len(names)
+        del w_stack, s_stack, dequanted_stack
 
     # Step 3b: MXFP4 tensors (DSv4-Flash routed + shared experts).
     # Shape-grouped, so a shared expert's distinct (rows, packed_in) simply

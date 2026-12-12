@@ -37,7 +37,7 @@ from prismaquant.pact_campaign_select import select, verify_workload_dispatch
 from prismaquant.tessera_runtime_contract import installed_runtime_snapshot
 from tests.pact_v2_fixtures import BF16_LAUNCH, QKVZ, QKVZ_UNITS, QWEN4_ARCH, QWEN4_CODE, QWEN4_IMAGE
 from tests.pact_v2_fixtures import BF, FP4, FP8, op_row, receipt_fixture
-from tools.pact_runtime_live import LiveProbe
+from tools.pact_runtime_live import LiveProbe, TraceIndex
 
 
 def _on_policy_stage_fixture(tmp_path):
@@ -3029,6 +3029,29 @@ def test_campaign_solve_allowed_on_dl380(tmp_path, monkeypatch, capsys):
     assert not (tmp_path/"out").exists()
 
 
+def test_trace_index_finds_all_prefix_ends_with_linear_key_work():
+    visits = Counter()
+    class Name(int):
+        def __hash__(self):
+            visits["hash"] += 1
+            return int.__hash__(self)
+
+        def __eq__(self, other):
+            visits["compare"] += 1
+            return int.__eq__(self, other)
+
+    names = list(map(Name, reversed(range(300))))
+    trace = TraceIndex(iter(names))
+    assert trace.prefix(None) == names
+    for end, name in enumerate(names, 1):
+        assert trace.prefix(int(name)) == names[:end]
+    assert visits.total() <= 3 * len(names)
+    with pytest.raises(ValueError, match="missing"):
+        trace.prefix(301)
+    with pytest.raises(ValueError, match="duplicate"):
+        TraceIndex(["a", "b", "a"])
+
+
 @pytest.mark.parametrize("with_head", [False, True])
 def test_whole_forward_and_prefix_close_at_the_last_measured_owner(with_head):
     from tools.pact_runtime_live import PrefixComplete
@@ -3070,7 +3093,10 @@ def test_whole_forward_and_prefix_close_at_the_last_measured_owner(with_head):
     assert run("whole")["whole"] == 5 and len(events) == 2
     assert run("joined")["joined"] == {terminal: 5} and len(events) == (5 if with_head else 6)
     prefix = run("left", "body")
-    assert prefix["order"] == ["body"] and prefix["whole"] == prefix["elapsed"]["body"] == 2
+    assert prefix == dict(rank=0, order=["body"], whole=2, elapsed={"body": 2}, joined={}, records={})
+    probe.variable = {terminal}
+    assert run("capture")["order"] == [terminal]
+    assert run("left", "body") == dict(rank=0, order=[], whole=2, elapsed={}, joined={}, records={})
 
 
 def test_qwen_text_positions_check_each_channel_and_request():

@@ -940,3 +940,38 @@ def test_dense_bracket_residency_matches_exporter(family, contract, rungs, decod
         odd = SimpleNamespace(**{**vars(op), "activation_contract": "fp8_per_token_dynamic", "role_rows": (513,)})
         with pytest.raises(ValueError, match="LANE_FUSED"):
             _dense_window_bytes(odd, rungs[:1])
+
+
+def test_routed_exact_capture_binds_the_measured_owner_and_two_tables(tmp_path):
+    receipt, ref, (use,), losses, blobs, size = routed_case(tmp_path, BF, 1, False)
+    frames, times = routed_catalog_and_times(receipt, (use,), blobs)
+    raw = ref.read_json()
+    raw.pop("schema")
+    raw["checkpoint_rows"] = []
+    other = b"x"*32768
+    (tmp_path / "other").write_bytes(other)
+    for name in raw["evidence"]:
+        if name.startswith("served_table.") and name.endswith(".1024"):
+            raw["evidence"][name] = dict(path="other", byte_count=len(other), sha256=bytes_sha256hex(other))
+    bound, _ = seal(tmp_path, raw)
+    args = dict(granularity="per_projection", wire_bytes=frames, isolated_phase_ms=times)
+    def options(capture):
+        return compose_routed_moe_mixed_options(capture, (use,), losses, blobs, **args).options
+    total = size([(768,1024)]) + 32768
+    assert any(row.assignment[use.members[-1]].endswith("_R1024") and row.resident_bytes == (total,)
+               for row in options(bound))
+    raw["evidence"] = {k:v for k,v in raw["evidence"].items() if not k.startswith("served_table.")}
+    assert not options(seal(tmp_path, raw)[0])
+    key = "mixed/" + use.module
+    raw["scope"]["operators"][key] = dict(raw["scope"]["operators"][use.operator], reference_rungs=[768,768,1024])
+    raw["resident_inventory"].append(backing(key, use.module, "stack", total))
+    pin_measured_tuples(tmp_path, raw, [(D,[key],98)])
+    receipt, _ = seal(tmp_path, raw)
+    times[D,key] = 98
+    row, = options(receipt)
+    assert row.operators == (replace(use, operator=key),) and row.time_source == "measured_whole_tuple"
+    assert row.resident_bytes == (total,) and row.phase_ms == {D:"98"}
+    from prismaquant.pact_v2_mixed_domain import compose_spec_menus
+    menu, = compose_spec_menus(RoutedMixedSpec("per_projection"), replace(receipt, fused_models=()),
+                               use.module, use.members, receipt.scope.operators[key].alias, losses, frames, blobs, times)
+    assert menu.options == (row,)

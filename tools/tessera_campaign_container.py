@@ -15,6 +15,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import time
 
 import runpy
 
@@ -885,13 +886,16 @@ def _save_record(path: Path, record: dict) -> None:
     os.replace(temporary, path)
 
 
-def _cleanup_container(record: dict, stop_seconds: int = 2) -> None:
-    """Reap only the captured CID, keeping every error even when removal fails.
-
-    ``stop_seconds`` is G01's 2 on a normal exit. An interruption passes 1: the native
-    job gives its payload about five seconds after SIGTERM before SIGKILL, and a
-    killed launcher cannot remove its scratch, so cleanup has to finish inside that grace.
-    """
+def _cleanup_container(record: dict, stop_seconds: int = 2, attached=None) -> None:
+    """Reserve time for forced removal, verification and publication before Flux kills the job."""
+    deadline = time.monotonic() + 4
+    errors = record["cleanup_errors"]
+    try:
+        if attached is not None and attached.poll() is None:
+            attached.kill()
+            attached.wait(timeout=0.4)
+    except (OSError, subprocess.SubprocessError) as exc:
+        errors.append(f"attach: {exc}")
     path = Path(record["cidfile"])
     record["removed"] = False
     try:
@@ -905,16 +909,24 @@ def _cleanup_container(record: dict, stop_seconds: int = 2) -> None:
         if record.get("cid") not in (None, cid):
             raise ValueError("owned cidfile replaced")
         record["cid"] = cid
-        for args in (["stop", "--time", str(stop_seconds), cid], ["rm", "--force", cid]):
-            done = subprocess.run([PODMAN, *args], capture_output=True, text=True, timeout=15)
-            if done.returncode:
-                record["cleanup_errors"].append(args[0] + ": " + done.stderr.strip())
-        gone = subprocess.run([PODMAN, "container", "exists", cid], capture_output=True, timeout=15)
-        record["removed"] = gone.returncode == 1
-        if gone.returncode not in (0, 1):
-            raise ValueError("container absence query failed")
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        record["cleanup_errors"].append(str(exc))
+    except (OSError, ValueError) as exc:
+        errors.append(str(exc))
+        return
+    for args, reserve in ((["stop", "--time", str(stop_seconds)], 1.5),
+                          (["rm", "--force"], 0.5), (["container", "exists"], 0)):
+        try:
+            remaining = deadline - time.monotonic() - reserve
+            if remaining <= 0:
+                raise TimeoutError("cleanup deadline reached")
+            done = subprocess.run([PODMAN, *args, cid], capture_output=True, text=True, timeout=remaining)
+            if args[0] == "container":
+                record["removed"] = done.returncode == 1
+                if not record["removed"]:
+                    errors.append(f"container absence unconfirmed (exit {done.returncode})")
+            elif done.returncode:
+                errors.append(args[0] + ": " + done.stderr.strip())
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            errors.append(f"{args[0]}: {exc}")
 
 
 def run_owned_container(spec: dict, command: list[str], *, cwd: str, image_id: str,
@@ -1003,13 +1015,8 @@ def run_owned_container(spec: dict, command: list[str], *, cwd: str, image_id: s
         for sig in handlers:
             signal.signal(sig, signal.SIG_IGN)
         try:
-            if attached is not None and attached.poll() is None:
-                # The container is reaped by CID below; waiting for the attach
-                # client to wind down would spend the native kill grace.
-                attached.kill()
-                attached.wait(timeout=2)
             if record["cid"] is not None or cidfile.exists():
-                _cleanup_container(record, 1 if record["interrupted_signal"] else 2)
+                _cleanup_container(record, 1 if record["interrupted_signal"] else 2, attached)
             elif _container_never_created(create_started, record, cidfile):
                 record["removed"] = True  # nothing was ever created
             else:

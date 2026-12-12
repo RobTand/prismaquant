@@ -5269,16 +5269,25 @@ pq_py_library(
     srcs = [
         "prismaquant/pact_checkpoint_catalog.py",
     ],
+    data = [
+        "LICENSE",
+        "licenses/PRISMAQUANT-WEIGHTS-LICENSE-1.0.md",
+        "prismaquant/pact_checkpoint_catalog.py",
+    ],
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/catalog_rs",
         ":prismaquant/companion_ple",
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
+        ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_report",
         ":prismaquant/pact_campaign_roles",
         ":prismaquant/pact_checkpoint_files",
         ":prismaquant/pact_checkpoint_reuse",
+        ":prismaquant/pact_platform_tiers",
+        ":prismaquant/shipcard_evidence",
+        ":prismaquant/tessera_serving_runtime_pin",
     ],
 )
 
@@ -5370,11 +5379,13 @@ pq_py_library(
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/io_buffers",
+        ":prismaquant/io_engine",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
         ":prismaquant/pact_campaign_roles",
         ":prismaquant/source_read_plan",
         ":prismaquant/staged_manifest",
+        "@pq_pip//huggingface_hub",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
         "@pq_pip//tokenizers",
@@ -7506,6 +7517,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/checkpoint_read_scope",
+        ":prismaquant/fp8_block_decode",
         ":prismaquant/io_spans",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/base",
@@ -9417,6 +9429,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_wire",
         ":prismaquant/pact_v2_binder",
         ":prismaquant/pact_v2_cli",
+        ":prismaquant/shipcard",
         ":prismaquant/tessera_calibration_cache",
     ],
 )
@@ -10673,6 +10686,16 @@ pq_py_library(
         ":prismaquant/tessera_serving_runtime_pin",
         ":prismaquant/tessera_serving_scope",
         "@pq_pip//tessera_quant",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/fp8_block_decode",
+    srcs = [
+        "prismaquant/fp8_block_decode.py",
+    ],
+    deps = [
+        "@pq_pip//torch",
     ],
 )
 
@@ -16231,6 +16254,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_operators",
+        ":prismaquant/tessera_contract_resource",
     ],
 )
 
@@ -16451,6 +16475,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_operators",
         ":prismaquant/digests",
+        ":prismaquant/fp8_block_decode",
         ":prismaquant/io_engine",
         ":prismaquant/pact_campaign_fisher",
         ":prismaquant/pact_campaign_io",
@@ -18593,6 +18618,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_campaign_receipt",
         ":prismaquant/pact_campaign_roles",
+        ":prismaquant/pact_checkpoint_files",
         ":prismaquant/pact_platform_tiers",
         ":prismaquant/pact_release_schedule",
         ":prismaquant/pact_v2_binder",

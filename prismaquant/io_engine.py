@@ -42,7 +42,7 @@ states a depth or a worker count:
   until the consumer calls ``ReadStream.release`` (or takes the next group):
   the consumer holds the values until then, and on unified memory a stream
   that counted them free at the take would read past the row's memory.
-* **Reclaim.** An entry read ahead is reclaimable until the consumer takes it.
+* **Reclaim.** An entry read ahead is reclaimable until the consumer demands it.
   ``ReadStream.reclaim`` drops the farthest-ahead ones first, and a budget
   that can refuse (the capture guard) calls it before it would refuse, so a
   read-ahead never fails a check the row would otherwise pass. A dropped entry
@@ -508,6 +508,7 @@ class ReadStream:
         self._cond = threading.Condition()
         self._cancel = threading.Event()
         self._closed = False
+        self._scheduler_error = None
         self._consumer_waiting = False
         self._took_at = None
         self._took_bytes = 0
@@ -616,19 +617,26 @@ class ReadStream:
             per_window = -(-self.counters["evicted_bytes"] // windows)
             return min(per_window, self.counters["peak_held_bytes"])
 
-    def demand(self, group) -> tuple[int, int]:
-        """Mark ``group`` as the consumer's next; return what is still unread.
+    def _check_open(self):
+        if self._scheduler_error is not None:
+            raise self._scheduler_error
+        if self._closed:
+            raise RuntimeError("io stream is closed")
 
-        A demanded group is never reclaimed and is read whatever the budget's
-        headroom says: the consumer charges its remaining bytes to its own
-        admission check first. Returns ``(held bytes, serialized bytes)`` of
-        the group's entries not yet read, which is what that check charges.
-        Reading starts at :meth:`take`.
+    def demand(self, group) -> tuple[int, int]:
+        """Protect the next group and settle reads for the consumer's memory check.
+
+        Return unread (held bytes, serialized bytes). Only take resumes reads
+        and admits this group against the consumer's reservation.
         """
         with self._cond:
+            self._check_open()
             if self._taken >= len(self._groups) or self._groups[self._taken] != group:
                 raise RuntimeError(f"io stream group {group!r} is not the next in order")
             self._demanded.add(group)
+            while self._active:
+                self._cond.wait()
+                self._check_open()
             unread = [self._entries[i] for i in self._members[group]
                       if self._state[i] not in (_DONE, _DELIVERED)]
             return (sum(entry.held_bytes for entry in unread),
@@ -643,8 +651,6 @@ class ReadStream:
         staging: it allocates nothing, and the reads it would start wait for
         the pause to end.
         """
-        from contextlib import contextmanager
-
         @contextmanager
         def pause():
             with self._cond:
@@ -668,8 +674,7 @@ class ReadStream:
         failed entry, in order, raises :class:`EntryError`.
         """
         with self._cond:
-            if self._closed:
-                raise RuntimeError("io stream is closed")
+            self._check_open()
             if self._taken >= len(self._groups) or self._groups[self._taken] != group:
                 raise RuntimeError(f"io stream group {group!r} is not the next in order")
             now = time.monotonic()
@@ -693,11 +698,13 @@ class ReadStream:
             try:
                 self._pump()
                 indices = self._members[group]
-                while (not all(self._state[i] in (_DONE, _FAILED) for i in indices)
-                       or self._releasing[group]):
+                while self._releasing[group] or (
+                        self._scheduler_error is None
+                        and not all(self._state[i] in (_DONE, _FAILED) for i in indices)):
                     self._cond.wait()
                     if self._closed:
                         raise RuntimeError("io stream closed while its consumer waited")
+                self._check_open()
             finally:
                 self._consumer_waiting = False
             waited = time.monotonic() - started
@@ -738,6 +745,7 @@ class ReadStream:
                 self._held -= self._entries[i].held_bytes
                 self._held_actual -= self._actual[i]
                 delivered.append(Delivered(self._entries[i], value, observed, derived))
+            self._demanded.remove(group)
             self._taken += 1
             self._took_at = self._returned_at = time.monotonic()
             self._took_bytes = nbytes
@@ -888,7 +896,9 @@ class ReadStream:
         return need <= self._budget.headroom_bytes(held) - self._inflight_charge
 
     def _pump(self) -> None:
-        if self._closed or self._paused:
+        if self._closed or self._paused or self._scheduler_error is not None:
+            return
+        if self._demanded and not self._consumer_waiting:
             return
         workers = self._workers()
         while self._cursor < len(self._entries) and self._state[self._cursor] != _PENDING:
@@ -898,16 +908,16 @@ class ReadStream:
                 continue
             entry = self._entries[index]
             group = entry.group
-            demanded = group in self._demanded
+            taking = self._consumer_waiting and group in self._demanded
             gstate = self._group_state[group]
-            if gstate == "deferred" and not demanded:
+            if gstate == "deferred" and not taking:
                 return
             if gstate in ("closed", "drained", "deferred"):
-                if self._gating or (not demanded and not self._fits(entry)):
+                if self._gating or (not taking and not self._fits(entry)):
                     return
+                self._engine.submit(self._gate, group)
                 self._gating = True
                 self._group_state[group] = "gating"
-                self._engine.submit(self._gate, group)
                 return
             if gstate == "gating":
                 return
@@ -916,11 +926,12 @@ class ReadStream:
             raw = entry.raw_bytes
             if raw and self._inflight_raw and self._inflight_raw + raw > self._budget.buffer_bytes:
                 return
-            if not demanded and not self._fits(entry):
+            if not taking and not self._fits(entry):
                 return
-            self._state[index] = _READING
             if self._active == 0:
                 self._read_wall_from = time.monotonic()
+            self._engine.submit(self._read, index)
+            self._state[index] = _READING
             self._active += 1
             self.counters["peak_workers"] = max(self.counters["peak_workers"], self._active)
             if not self._consumer_waiting:
@@ -932,7 +943,6 @@ class ReadStream:
             self._inflight_raw += raw
             self._inflight_charge += raw + entry.held_bytes
             self._outstanding[group] += 1
-            self._engine.submit(self._read, index)
 
     # -- worker side ------------------------------------------------------
 
@@ -950,7 +960,7 @@ class ReadStream:
             ready = False
         except BaseException as exc:  # noqa: BLE001 -- surfaced at the consumer
             error = exc.with_traceback(None) if isinstance(exc, TerminalReadError) else exc
-        with self._cond:
+        with self._worker_completion(group):
             self._gating = False
             self._live[group].extend(live)
             if error is not None:
@@ -971,11 +981,6 @@ class ReadStream:
             else:
                 self._leases[group] = leases
                 self._group_state[group] = "open"
-            release = self._drained(group) if error is not None else None
-            self._pump()
-            self._cond.notify_all()
-        if release:
-            self._unpin_quietly(group)
 
     def _read(self, index) -> None:
         entry = self._entries[index]
@@ -1009,8 +1014,8 @@ class ReadStream:
         except BaseException as exc:  # noqa: BLE001 -- surfaced at the consumer
             error = exc.with_traceback(None) if isinstance(exc, TerminalReadError) else exc
         value = observed = derived = None
-        with self._cond:
-            group = entry.group
+        group = entry.group
+        with self._worker_completion(group):
             self._active -= 1
             if self._active == 0 and self._read_wall_from is not None:
                 self.counters["read_wall_s"] += time.monotonic() - self._read_wall_from
@@ -1047,37 +1052,48 @@ class ReadStream:
                 self._cursor = min(self._cursor, index)
                 self.counters["ahead_failures"] += 1
                 self._group_state[group] = "deferred"
-            release = self._drained(group)
-            self._pump()
-            self._cond.notify_all()
-        if release:
-            self._unpin_quietly(group)
 
-    def _drained(self, group) -> bool:
-        """Whether ``group``'s pin can go: no read of it is in flight or due."""
+    @contextmanager
+    def _worker_completion(self, group):
+        """Publish the result or the first scheduling failure and release finished pins."""
+        live = None
+        try:
+            with self._cond:
+                yield
+                try:
+                    self._pump()
+                except BaseException as exc:
+                    self._scheduler_error = exc.with_traceback(None)
+                    self._cancel.set()
+                live = self._drained(group)
+                self._cond.notify_all()
+        finally:
+            if live:
+                self._unpin_quietly(group, live)
+
+    def _drained(self, group):
+        """Detach the pins when no read of this group is in flight or due."""
         if self._outstanding[group]:
-            return False
+            return
         if self._group_state[group] not in ("open", "deferred", "drained"):
-            return False
-        if (self._group_state[group] == "open"
+            return
+        if (self._group_state[group] == "open" and not self._cancel.is_set()
                 and any(self._state[i] == _PENDING for i in self._members[group])):
-            return False
+            return
         if self._group_state[group] == "open":
             self._group_state[group] = "drained"
         self._leases[group] = None
-        if not self._live[group]:
-            return False
-        self._releasing[group] += 1
-        return True
+        live, self._live[group] = self._live[group], []
+        if live:
+            self._releasing[group] += 1
+        return live
 
-    def _unpin_quietly(self, group) -> None:
-        """Release ``group``'s pins outside the lock; :meth:`_drained` said so."""
-        with self._cond:
-            live, self._live[group] = self._live[group], []
+    def _unpin_quietly(self, group, live) -> None:
+        """Release the detached pins outside the lock."""
         failure = None
         try:
             unpin(live)
-        except Exception as exc:  # noqa: BLE001 -- a stuck pin fails the take
+        except BaseException as exc:  # noqa: BLE001 -- a stuck pin fails the take
             failure = exc
         with self._cond:
             self._releasing[group] -= 1

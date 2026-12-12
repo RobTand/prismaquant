@@ -64,12 +64,8 @@ pub fn header_spans(header: &J, data_bytes: u64) -> R<Vec<(u128, u128, String)>>
         if !(start <= end && end <= data_bytes as u128) {
             return decline("invalid data span");
         }
-        let elements = dims.iter().try_fold(1u128, |acc, d| acc.checked_mul(*d));
-        let expected = elements
-            .and_then(|n| n.checked_mul(bits))
-            .and_then(|b| b.checked_add(7))
-            .map(|b| b / 8);
-        if expected != Some(end - start) {
+        let expected_bits = dims.into_iter().try_fold(bits, u128::checked_mul);
+        if expected_bits.is_none() || expected_bits != (end - start).checked_mul(8) {
             return decline("tensor span size differs from dtype and shape");
         }
         spans.push((start, end, name.clone()));
@@ -86,6 +82,23 @@ pub fn header_spans(header: &J, data_bytes: u64) -> R<Vec<(u128, u128, String)>>
         return decline("tensor spans do not cover the data area");
     }
     Ok(spans)
+}
+
+#[test]
+fn subbyte_spans_must_fill_whole_bytes() {
+    for (dtype, elements, bytes, valid) in [
+        ("F4", 1, 1, false),
+        ("F4", 2, 1, true),
+        ("F6_E2M3", 3, 3, false),
+        ("F6_E3M2", 4, 3, true),
+        ("F4", 1u128 << 126, 0, false),
+    ] {
+        let header = format!(
+            r#"{{"x":{{"dtype":"{dtype}","shape":[{elements}],"data_offsets":[0,{bytes}]}}}}"#
+        );
+        let parsed = json::parse(header.as_bytes(), true, 0).unwrap();
+        assert_eq!(header_spans(&parsed, bytes).is_ok(), valid, "{header}");
+    }
 }
 
 /// `shipcard._read_exact_fd`: same chunking, so `read_calls` is the same count.

@@ -1,10 +1,4 @@
-"""ctypes bridge to the ``pq-catalog-rs`` cdylib (stdlib only).
-
-Loaded on demand when ``PQ_CATALOG_RS`` is set, verified against
-``PQ_CATALOG_RS_SHA256`` and mapped from a sealed ``memfd``. When
-``PQ_CATALOG_RS`` is unset, every helper returns ``None`` so callers fall back
-transparently to the Python reference implementation.
-"""
+"""Catalog helpers use a pinned library when available and return None on a portable install."""
 from __future__ import annotations
 
 from array import array
@@ -22,7 +16,7 @@ from .allocator_core_rs import (
     _open_nofollow,
 )
 from .digests import bytes_sha256hex, is_sha256hex
-from .rust_engines import locate_engine
+from .rust_engines import optional_engine
 
 LIB_ENV = "PQ_CATALOG_RS"
 SHA_ENV = "PQ_CATALOG_RS_SHA256"
@@ -129,9 +123,11 @@ def _catalog_open_library(path: str, pin: str) -> ctypes.CDLL | CatalogRsError:
     return lib
 
 
-def catalog_rs_engine() -> ctypes.CDLL:
-    """Return the verified pq-catalog-rs CDLL."""
-    path, pin = locate_engine("pq-catalog-rs")
+def catalog_rs_engine() -> ctypes.CDLL | None:
+    engine = optional_engine("pq-catalog-rs")
+    if engine is None:
+        return None
+    path, pin = engine
     if not is_sha256hex(pin):
         raise CatalogRsError(f"{LIB_ENV} requires its lowercase SHA-256 in {SHA_ENV}")
     try:

@@ -43,6 +43,7 @@ def test_status_follows_complete_uncached_gate_evidence(tmp_path, monkeypatch):
             self.cancelled.append(invocation)
             if self.case == 'interrupt':
                 raise bbrun.RemoteError('cancel failed')
+            return {'children_verified': True, 'outcomes': {invocation: 'terminal'}}
 
         def start(self, mode, command, cloud):
             self.commands.append((mode, command, cloud))
@@ -61,11 +62,15 @@ def test_status_follows_complete_uncached_gate_evidence(tmp_path, monkeypatch):
             if name == 'hosted':
                 return 0, {'schema': 'prismaquant.gate_result.v1', 'mode': 'full',
                            'base_sha': base, 'head_sha': head, 'files': [hosted],
+                           'collection': {'collection_failed': False},
+                           'execution_coverage': {'selected': [hosted + '::test_ok'], 'executed': [hosted + '::test_ok']},
                            'verdict': 'fail' if self.case == 'hosted' else 'pass', 'pytest_exit_code': 0}
             labels = [first, second] if name == 'shard-1' else []
             evidence = {'head': head, 'invocation': invocation, 'returncode': 0,
                         'executed_by_label': dict.fromkeys(labels, 1), 'cached_labels': [],
-                        'statuses': dict.fromkeys(labels, 'PASSED')}
+                        'statuses': dict.fromkeys(labels, 'PASSED'),
+                        'expected_by_label': dict.fromkeys(labels, [1, 1]),
+                        'fresh_passes': dict.fromkeys(labels, [[1, 1, 1]])}
             if name == 'shard-1':
                 if self.case == 'cached':
                     evidence['cached_labels'].append(second)
@@ -119,6 +124,9 @@ def test_status_follows_complete_uncached_gate_evidence(tmp_path, monkeypatch):
             except KeyboardInterrupt:
                 # A failed cancellation must not replace the interrupt.
                 assert (sorted(executor.cancelled), statuses) == (['2', '3', '4'], [])
+                receipt = json.loads((output / 'receipt.json').read_text())
+                assert receipt['unresolved'] == ['2', '3', '4']
+                assert receipt['cleanup']['2']['outcomes'] == {'2': 'unconfirmed'}
                 continue
             raise AssertionError('the interrupt did not reach the caller')
         assert prequeue.prequeue(base, head, output, executor, post) == (case != 'pass')
@@ -210,12 +218,14 @@ def test_cached_bazel_result_fails_prequeue():
 
     base, head, label = 'b' * 40, 'a' * 40, '//tests:test_a'
 
-    def receipt(second_cached):
+    def receipt(second_cached=False, *, runs=1, shards=2, change=lambda rows: None):
         def result(shard, cached):
-            return {'id': {'testResult': {'label': label, 'shard': shard}},
+            return {'id': {'testResult': {'label': label, 'run': 1, 'shard': shard, 'attempt': 1}},
                     'testResult': {'status': 'PASSED', 'executionInfo': {'cachedRemotely': cached}}}
-        events = [{'id': {'started': {}}, 'started': {'uuid': 'invocation'}}, result(0, False), result(1, second_cached),
-                  {'id': {'testSummary': {'label': label}}, 'testSummary': {'overallStatus': 'PASSED'}}]
+        events = [{'id': {'started': {}}, 'started': {'uuid': 'invocation'}}, result(1, False), result(2, second_cached),
+                  {'id': {'testSummary': {'label': label}},
+                   'testSummary': {'overallStatus': 'PASSED', 'runCount': runs, 'shardCount': shards}}]
+        change(events)
         run = bazel_gate.bep_run('\n'.join(map(json.dumps, events)), returncode=0)
         return {**run, 'head': head}
 
@@ -224,6 +234,14 @@ def test_cached_bazel_result_fails_prequeue():
     cached = receipt(True)
     assert (cached['cached_labels'], cached['executed_by_label']) == ([label], {label: 1})
     assert not prequeue.prequeue_result_passed(cached, 'test', [label], base, head)
+    for invalid in (receipt(shards=3), receipt(runs=2), receipt(change=lambda rows: rows.insert(1, rows[1])),
+                    receipt(change=lambda rows: rows[2]['id']['testResult'].update(shard=1)),
+                    receipt(change=lambda rows: rows[2]['id']['testResult'].update(attempt=2)),
+                    receipt(change=lambda rows: rows[1]['testResult'].update(status='NO_STATUS')),
+                    receipt(change=lambda rows: rows[1]['testResult'].update(status='UNKNOWN'))):
+        assert not prequeue.prequeue_result_passed(invalid, 'test', [label], base, head)
+    two_runs = receipt(runs=2, shards=0, change=lambda rows: rows[2]['id']['testResult'].update(run=2, shard=1))
+    assert prequeue.prequeue_result_passed(two_runs, 'test', [label], base, head)
 
 
 def test_finish_survives_a_transient_disconnect_and_keeps_its_source_checks(tmp_path, monkeypatch):
@@ -293,3 +311,50 @@ def test_concurrent_shards_share_their_pool_task_budget():
         assert bbrun.build_run_request(args)['commit_sha'] == head
     assert sum(count for cloud, count in jobs if cloud) <= bazel_gate.CLOUD_TASK_BUDGET
     assert sum(count for cloud, count in jobs if not cloud) <= bazel_gate.AMD64_TASK_BUDGET
+
+
+def test_interrupted_prequeue_tracks_owned_children_and_unconfirmed_runner(tmp_path, monkeypatch):
+    import json
+    from tools.ci import bbrun, prequeue
+
+    parent, child, foreign = [f'00000000-0000-0000-0000-{n:012}' for n in range(1, 4)]
+    head = 'a' * 40
+    cancelled = []
+
+    class Client:
+        def call(self, method, body, **kwargs):
+            if method == 'CancelExecutions':
+                cancelled.append(body['invocation_id'])
+                if during_cancel:
+                    raise KeyboardInterrupt
+                return {}
+            target = body['selector']['invocation_id']
+            return {'invocation': [{'id': {'invocationId': target}, 'repoUrl': prequeue.URL,
+                                    'commitSha': 'b' * 40 if target == foreign else head,
+                                    'invocationStatus': 'PARTIAL_INVOCATION_STATUS',
+                                    'childInvocations': [{'invocationId': child}, {'invocationId': foreign}]}]}
+
+    remote = prequeue.Remote(head, 'topic', tmp_path)
+    remote.client = Client()
+    monkeypatch.setattr(remote, 'start', lambda *_: parent)
+
+    def interrupt(*args):
+        if during_cancel:
+            raise bbrun.RemoteError('runner unavailable')
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(remote, 'finish', interrupt)
+    monkeypatch.setattr(bbrun, 'cancel', lambda client, args: cancelled.append(args.invocation_id) or 2)
+    for during_cancel in (False, True):
+        cancelled.clear()
+        try:
+            prequeue.prequeue('b' * 40, head, tmp_path, remote, None)
+        except KeyboardInterrupt:
+            receipt = json.loads((tmp_path / 'receipt.json').read_text())
+            assert receipt['state'] == 'failure' and cancelled == [child, parent]
+            assert receipt['unresolved'] == [parent, child, foreign]
+            assert receipt['cleanup'][parent]['interrupted'] is during_cancel
+            assert receipt['cleanup'][parent]['outcomes'] == {
+                child: 'unconfirmed', parent: 'unconfirmed', foreign: 'refused'}
+        else:
+            raise AssertionError('lost interrupt')

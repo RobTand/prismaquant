@@ -1735,13 +1735,11 @@ def safetensors_header_spans(
         start, end = offsets
         if not 0 <= start <= end <= data_bytes:
             raise ValueError(f"{where}: invalid data span for {tensor_name!r}")
-        expected_bytes = (
-            int(math.prod(shape)) * _SAFETENSORS_DTYPE_BITS[str(dtype)] + 7
-        ) // 8
-        if end - start != expected_bytes:
+        expected_bits = math.prod(shape) * _SAFETENSORS_DTYPE_BITS[dtype]
+        if (end - start) * 8 != expected_bits:
             raise ValueError(
                 f"{where}: tensor {tensor_name!r} span is {end - start}B but "
-                f"{dtype}{tuple(shape)} requires {expected_bytes}B"
+                f"{dtype}{tuple(shape)} requires {expected_bits} bits"
             )
         spans.append((start, end, tensor_name))
     spans.sort()

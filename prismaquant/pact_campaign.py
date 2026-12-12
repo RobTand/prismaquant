@@ -414,8 +414,9 @@ def main(argv=None):
                 comparison = _stage_attr("compare_variant_frontiers")(spec["variants"], base, tier_by_variant=spec.get("tier_by_variant"))
                 write(staged, "variant_frontier_comparison.json", codec.encoded(comparison))
             elif args.stage == "package":
+                from . import shipcard
                 from .pact_campaign_package import package_campaign
-                package_campaign(spec, base, staged)
+                package_campaign(spec, base, staged, shipcard=shipcard)
             elif args.stage == "price":
                 price(spec, base, staged)
             elif args.stage == "export-arm":

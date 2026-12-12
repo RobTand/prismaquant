@@ -152,3 +152,47 @@ def test_a_cidfile_replaced_by_a_symlink_is_not_followed(monkeypatch, tmp_path):
     runner._cleanup_container(record)
     assert record["removed"] is False and any("symlink" in e for e in record["cleanup_errors"])
     assert calls(tmp_path) == []
+
+
+@pytest.mark.parametrize("absent", [False, True])
+def test_attach_and_stop_timeouts_leave_time_to_remove_and_verify(monkeypatch, tmp_path, absent):
+    install(monkeypatch, runner, tmp_path)
+    cache, bank = tmp_path / "cache", tmp_path / "bank"
+    cache.mkdir()
+    bank.mkdir()
+    monkeypatch.setattr(runner, "_prepare_pact_kernel_cache", lambda *_: cache)
+    monkeypatch.setattr(runner, "_prepare_pact_built_bank", lambda *_: bank)
+    now, attempts = [0], []
+    monkeypatch.setattr(runner, "time", type("Clock", (), {"monotonic": lambda: now[0]}))
+    run, spawn = runner.subprocess.run, runner.subprocess.Popen
+
+    class Attach:
+        def wait(self, timeout=None):
+            if timeout is None:
+                signal.raise_signal(signal.SIGTERM)
+            now[0] += timeout
+            raise runner.subprocess.TimeoutExpired("attach", timeout)
+
+        def poll(self):
+            return None
+
+        def kill(self):
+            pass
+
+    def invoke(argv, **kwargs):
+        if argv[1] not in ("stop", "rm", "container"):
+            return run(argv, **kwargs)
+        attempts.append((argv[1], argv[-1]))
+        now[0] += kwargs["timeout"]
+        if argv[1] == "container" and absent:
+            return runner.subprocess.CompletedProcess(argv, 1)
+        raise runner.subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+    monkeypatch.setattr(runner.subprocess, "Popen", lambda argv, **kw: Attach() if argv[1] == "start" else spawn(argv, **kw))
+    monkeypatch.setattr(runner.subprocess, "run", invoke)
+    code, directory = launch(tmp_path)
+    record = record_of(directory)
+    assert attempts == [("stop", CID), ("rm", CID), ("container", CID)]
+    assert code == 128 + signal.SIGTERM and record["cid"] == CID
+    assert record["removed"] is absent and cache.exists() == bank.exists() == (not absent)
+    assert [error.split(":")[0] for error in record["cleanup_errors"]][:3] == ["attach", "stop", "rm"]

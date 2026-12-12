@@ -8,7 +8,6 @@ import sys
 import numpy as np
 import pytest
 
-from experiments.sparse_rate_models import robust_fit
 from prismaquant.anchored_shape import (
     AnchoredShapeError, EndpointCurvatureModel, LogShapeObservation,
     fit_endpoint_curvature,
@@ -119,7 +118,7 @@ def _pilot_panel(n_units=6):
     return observations, coordinates
 
 
-def test_fitter_matches_the_study_standardize_ridge_huber_arithmetic():
+def test_fitter_solves_the_raw_residual_ridge_huber_problem():
     observations, coordinates = _pilot_panel()
     fitted = fit_endpoint_curvature(observations, coordinates, mode="log2", degree=1)
     by_unit = {}
@@ -134,11 +133,24 @@ def test_fitter_matches_the_study_standardize_ridge_huber_arithmetic():
             log_left = math.log2(left)
             slope = math.log2(right) - log_left
             features.append((log_left, slope, t))
-            responses.append((math.log2(value) - (log_left + t * slope)) / (t * (1 - t)))
-    mean, scale, coefficients = robust_fit(np.asarray(features), np.asarray(responses), 1)
+            responses.append(math.log2(value) - (log_left + t * slope))
+    x, y = np.asarray(features), np.asarray(responses)
+    mean, scale = x.mean(axis=0), x.std(axis=0)
+    # Solve the augmented system directly. The intercept has no ridge penalty.
+    design = np.array([t*(1-t)*np.array(_basis(z, 1)) for t, z in zip(x[:, 2], (x-mean)/scale)])
+    penalty = np.eye(4)[1:] * math.sqrt(len(y)*1e-5)
+    weights = np.ones(len(y))
+    for _ in range(5):
+        matrix = np.vstack((design*weights[:, None], penalty))
+        coefficients = np.linalg.lstsq(matrix, np.r_[y*weights, 0., 0., 0.], rcond=None)[0]
+        residual = y - design @ coefficients
+        cutoff = 1.5*np.median(abs(residual-np.median(residual)))
+        if not cutoff:
+            break
+        weights = np.sqrt(cutoff/np.maximum(cutoff, abs(residual)))
     assert fitted.means == pytest.approx(tuple(mean), rel=0, abs=0)
     assert fitted.scales == pytest.approx(tuple(scale), rel=0, abs=0)
-    assert fitted.coefficients == pytest.approx(tuple(coefficients), rel=0, abs=0)
+    assert fitted.coefficients == pytest.approx(tuple(coefficients), rel=0, abs=1e-13)
     held = by_unit["u05"]
     assert fitted.bind(held["lo"], held["hi"]).predict(960) == pytest.approx(held["b"], rel=3e-4)
 
