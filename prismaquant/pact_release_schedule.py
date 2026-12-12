@@ -128,6 +128,7 @@ def _payload_replay(releases, inventory, fixed):
 
 
 def share_releases(policy, schedule, catalog, plan, *, members, frames):
+    """Pin the last release to its independent winner unless the policy explicitly opts out."""
     master, inventory, fixed = _release_problem(policy, schedule, catalog, plan, members=members, frames=frames)
     report = master.solve(pin_flagship=policy.get("pin_flagship", True),
                           **{k: policy[k] for k in ("gamma", "alpha", "incumbent", "indifference", "setup_tolerance") if k in policy})
@@ -150,8 +151,10 @@ def verified_release_rows(policy, report, schedule, catalog, plan, *, members, f
     paths = {n: [r["formats"][n] for r in report["releases"]] for n in members}
     checked = master.replay(paths, losses, alpha=policy.get("alpha", .005) if policy.get("gamma") is None else None)
     pin = policy.get("pin_flagship", True)
+    flagship = {n: path[-1] for n, path in refs.items()}
     if (type(pin) is not bool or report.get("pin_flagship") is not pin
-            or pin and any(path[-1] != refs[n][-1] for n, path in paths.items())):
+            or pin and (checked["releases"][-1]["formats"] != flagship
+                        or report["independent"]["releases"][-1]["formats"] != flagship)):
         raise ValueError("flagship differs from the independent assignment or pin policy")
     checked.update(_payload_replay(checked["releases"], inventory, master.fixed_payload))
     if any(report[k] != v for k, v in checked.items()):

@@ -839,8 +839,13 @@ def test_acquisition_counts_aliases_and_consumes_only_sound_partial_bounds():
     assert batch["normalized_gain"] == 1.
     assert batch["marginal_seconds"] == 9. and batch["missing_wires"] == [("unit", wire)]
     assert batch["missing_evals"] == [("unit", wire), ("unit", alias)]
+    timings = dict(teacher_seconds=5, dense={wire: dict(encode_seconds=2, score_seconds=3), alias: dict(score_seconds=4)})
+    def measured():
+        return propose(observations, block, [dict(resident_bytes=1)], inventory, timings=timings)["next_batches"][0]
+    assert measured()["marginal_seconds"] == 15
     inventory.add(("unit", wire))
     assert plan()["next_batches"][0]["marginal_seconds"] == 7.
+    assert measured()["marginal_seconds"] == 13
     partial = dict(status="early_stopped_lower_bound", cost_source="early_stopped_lower_bound",
                    b2_lower_bound=5., completed_windows=1, total_windows=2)
     observations["unit"].update({wire: partial, alias: partial})
@@ -1173,20 +1178,26 @@ def test_step1a_sharing_guard_keeps_the_whole_allowance_and_reopens_prefixes():
 def test_step1a_measured_marginal_cost_groups_layers_and_shares_teacher():
     from prismaquant.pact_frontier_acquisition import propose
 
-    fmt, other = (f"{BF}_R{q}" for q in (512, 640))
-    costs = {u: {} for u in "abc"}
-    blocks = {u: dict(layer=layer, structure=kind, choices=[dict(assignment={u: f}, resident_bytes=1)])
+    fmt, other, seed = (f"{BF}_R{q}" for q in (512, 640, 768))
+    costs = {u: {seed: {"b2": 2}} for u in "abc"}
+    inventory = {(u, seed) for u in costs} | {("b", other)}
+    blocks = {u: dict(layer=layer, structure=kind, choices=[dict(assignment={u: v}, resident_bytes=1) for v in (seed, f)])
               for u, layer, kind, f in (("a", 0, "dense", fmt), ("b", 0, "dense", other), ("c", 1, "head", fmt))}
     timings = dict(teacher_seconds=7, load_seconds={"0": 4, "1": 3},
                    dense={fmt: dict(encode_seconds=2, score_seconds=1), other: dict(encode_seconds=5, score_seconds=2)},
                    head={fmt: dict(encode_seconds=20, score_seconds=12)})
     def run(width):
-        return propose(costs, blocks, [dict(resident_bytes=3)], {("b", other)}, layers_per_shard=width,
+        return propose(costs, blocks, [dict(resident_bytes=3)], inventory, layers_per_shard=width,
                        timings=timings)["next_batches"]
     first, last = run(1)
     assert first["missing_evals"] == [("a", fmt), ("b", other)] and first["missing_wires"] == [("a", fmt)]
     assert first["marginal_seconds"] == 16 and last["marginal_seconds"] == 42
     assert run(2)[0]["marginal_seconds"] == 51
+    timings["dense"][fmt]["encode_seconds"] = 100
+    assert run(1)[0]["missing_evals"] == [("c", fmt)]
+    timings["dense"][fmt]["encode_seconds"] = -1
+    with pytest.raises(ValueError, match="invalid marginal seconds"):
+        run(1)
 
 
 def test_step1a_routed_support_and_every_forced_price_match_enumeration():

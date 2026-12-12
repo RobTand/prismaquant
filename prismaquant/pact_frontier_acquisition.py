@@ -42,22 +42,22 @@ class _Option:
     relaxation: bool
     shared: tuple
     latency: Fraction | None
-    unpriced: Callable | None
+    unpriced: Callable | None = None
+
+    def point(self, price, field):
+        return self.unpriced(price, field) if self.unpriced else (self.bytes_min, getattr(self, field))
 
 
-def _point(row, price, field):
-    if row.unpriced:
-        return row.unpriced(price, field)
-    return row.bytes_min, getattr(row, field)
+def _best_point(points, price):
+    """Use the cheapest byte endpoint at infinity and the smaller slope at a tie."""
+    return min(points, key=None if price is None else lambda p: (p[1] + price*p[0], p[0]))
 
 
 def _dual(menus, cap, field):
     """Intersect supporting lines of the exact lower envelope at the cap."""
     def at(price):
-        selected = [min((_point(r, price, field) for r in rows),
-                        key=None if price is None else lambda p: (p[1]+price*p[0], p[0]))
-                    for rows in menus.values()]
-        return tuple(map(sum, zip(*selected)))
+        selected = [_best_point((r.point(price, field) for r in rows), price) for rows in menus.values()]
+        return sum(size for size, _ in selected), sum(loss for _, loss in selected)
     small, large = at(None), at(0)
     price = Fraction(0)
     if small[0] > cap:
@@ -221,25 +221,29 @@ def _mixed_choices(block, domain, cell, priced, caps):
     if floor > caps[-1]:
         return
 
+    points = {}
     def support(price, field, forced=None):
         """Price the independent product and its one-class exception at the same slope."""
+        if forced is None and (price, field) in points:
+            return points[price, field]
         def loss(n, f):
             return cell(n, f)[int(field == "statistical")]
         def cost(n, f):
             return loss(n, f) + price * size(n, f)
-        points = []
+        candidates = []
+        primary, tie = (size, loss) if price is None else (cost, size)
         for partition, extra in products:
-            menus = _group_menus(domain, partition, size, loss) if price is None else _group_menus(
-                domain, partition, cost, size)
+            menus = _group_menus(domain, partition, primary, tie)
             winner, value = _best_profile(partition, menus, priced)
             if winner is None:
                 continue
-            points.append((extra + sum(size(*k) for k in winner.items()), sum(loss(*k) for k in winner.items())))
+            candidates.append((extra + sum(size(*k) for k in winner.items()), sum(loss(*k) for k in winner.items())))
             if forced is not None:
                 for k, v in _forced_prices(partition, menus, priced, winner, value):
                     if k in forced:
                         forced[k] = min(forced[k], v + price * extra)
-        return min(points, key=None if price is None else lambda p: (p[1]+price*p[0], p[0]))
+        points[price, field] = _best_point(candidates, price)
+        return points[price, field]
 
     def classes(assignment):
         return len({(assignment[g[0]], assignment[d[0]]) for g,d in pairs})
@@ -304,17 +308,19 @@ def _sharing_allowances(policy, budgets, blocks):
     if policy is None:
         return {}
     ladder = policy.get("budgets", budgets)
-    alpha = policy.get("alpha", .005)
+    weighted = policy.get("gamma") is not None
+    alpha = 0 if weighted else policy.get("alpha", .005)
     values = alpha if isinstance(alpha, (list, tuple)) else [alpha] * len(ladder)
-    restricted = any(limit > policy.get("max_classes", 4) for b in blocks.values()
-                     for limit in b.get("class_limits", {}).values())
+    max_classes = policy.get("max_classes", 4)
+    restricted = any(max(b.get("class_limits", {}).values(), default=b.get("max_classes", 4)) > max_classes
+                     for b in blocks.values() if b.get("structure") == "routed_moe")
     allowances = {}
     for budget, value in zip(ladder, values, strict=True):
         cap, = budget["resident_by_rank"] if "resident_by_rank" in budget else (budget["resident_bytes"],)
         allowance = Fraction(str(value))
         if allowance < 0:
             raise ValueError("invalid per-release allowance")
-        if restricted or budget.get("formats") or policy.get("gamma") is not None:
+        if restricted or budget.get("formats") or weighted:
             allowances[cap] = None
         elif allowances.get(cap, 0) is not None:
             allowances[cap] = max(allowances.get(cap, 0), allowance)
@@ -329,6 +335,9 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
 
     Each choice binds its assignment to an optimistic byte charge and an optional
     verified resident census. A relaxation can challenge an incumbent but cannot win it.
+    Timings use the masked replay's structure and format keys. Charge each layer load once
+    and one teacher sweep per scoring shard. Explicit unit costs override the timing table.
+    A missing encode, score or load time retains the unit cost.
     """
     if (not legal_blocks or not budgets or type(fixed_bytes) is not int or fixed_bytes < 0 or
             not all(isfinite(v) and v >= 0 for v in (tol, abs_tol))
@@ -397,7 +406,7 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
         if not roster or structures.keys() & roster:
             raise ValueError("invalid acquisition block ownership")
         structures.update(dict.fromkeys(roster, block.get("structure", "dense")))
-        priced = {tuple(sorted(c["assignment"].items())) for c in choices}
+        explicit = {tuple(sorted(c["assignment"].items())) for c in choices}
         for domain in relaxations:
             # Independent member choices include every fused or K-class schedule.
             if domain.keys() != roster or not all(domain.values()):
@@ -406,7 +415,7 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
                 for fmt in formats:
                     family, operator, q = format_lane(fmt)
                     rates[n, family, operator].append(q)
-            choices.extend(_mixed_choices(block, domain, cell, priced, caps))
+            choices.extend(_mixed_choices(block, domain, cell, explicit, caps))
         for choice in choices:
             assignment = choice["assignment"]
             if assignment.keys() != roster:
@@ -514,12 +523,12 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
                 bound = max(bound, discrete)
         done = certified(bound)
         def priced(row):
-            size, loss = _point(row, price, "lower")
+            size, loss = row.point(price, "lower")
             return loss + price * size
         minima = {n: min(map(priced, rows)) for n, rows in (remaining if possible else menus).items()}
         base = sum(minima.values()) - price*cap
-        shared = latency is None and budget["resident_bytes"] in sharing
-        allowance = sharing[budget["resident_bytes"]] if shared else 0
+        sharing_active = latency is None and budget["resident_bytes"] in sharing
+        allowance = sharing[budget["resident_bytes"]] if sharing_active else 0
         limit = upper * (1 + allowance) if upper is not None and allowance is not None else None
         can_stop &= limit is not None
         pending = False
@@ -541,10 +550,10 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
                             lower=_outward(fixed_lower, -inf), incumbent=_outward(upper, inf), elimination_limit=_outward(limit, inf)))
                     continue
                 # Sharing must resolve every remaining contender before it spends its allowance.
-                pending |= shared and not r.complete
-                if r.relaxation or (done and not shared) or dual is None:
+                pending |= sharing_active and not r.complete
+                if r.relaxation or (done and not sharing_active) or dual is None:
                     continue
-                if upper is None and r.bytes_min == seed_size and not r.relaxation:
+                if upper is None and r.bytes_min == seed_size:
                     seeds_needed.add((name, i))
                 gain = max(0, a-r.lower-price*r.bytes_min) if a is not None else 0
                 gains[name, i][m] = float(gain / max(upper or 1, Fraction(1, 10**30))) * weights[m]/sum(weights)

@@ -247,7 +247,10 @@ class ReleaseMaster:
         return None
 
     def solve(self, *, alpha=.005, gamma=None, incumbent=None, indifference=None, setup_tolerance=0, pin_flagship=False):
-        """Minimize payload at per-release B2 caps, or normalized B2 plus gamma per decimal GB."""
+        """Minimize payload at B2 caps or normalized B2 plus gamma per GB.
+
+        The low-level solver supports unpinned replay. Stage 3 pins the last release by default.
+        """
         if type(pin_flagship) is not bool:
             raise ValueError("pin_flagship must be a boolean")
         refs, ref_gaps = self.independent()
