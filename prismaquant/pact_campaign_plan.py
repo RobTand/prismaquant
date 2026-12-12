@@ -452,6 +452,12 @@ def _plan_mtp_modules(spec, config, profile, structure, surface, header, degree,
 
 
 def build_campaign_plan(spec, base, output):
+    plan, topology = campaign_plan_documents(spec, base)
+    write(output, "topology.json", codec.encoded(topology))
+    write(output, "plan_inputs.json", codec.encoded(plan))
+
+
+def campaign_plan_documents(spec, base):
     from .model_profiles import detect_profile
 
     degree = spec["tensor_parallel"]
@@ -528,6 +534,16 @@ def build_campaign_plan(spec, base, output):
                     and any(declared[name] in head_aliases for name in common),
                     "conflicting output head declarations in candidate_formats and fixed_wire_manifest")
     header = read_artifact_header(model)
+    draft = set()
+    prefix = structure.mtp_source_prefix
+    if prefix and prefix.startswith(profile.body_layer_prefix() + "."):
+        require(_mtp_layer_count(config) == 1, "expected one appended MTP layer")
+        draft = {key for key in header if key.startswith(prefix)}
+        require(draft & dense.keys(), f"missing appended MTP layer at {prefix}")
+        # Tessera selects routed weights by stack. Keep the whole draft stack at source.
+        for experts in (packed, routed):
+            for key in experts.keys() & draft:
+                del experts[key]
     sizes = {k: row["data_offsets"][1] - row["data_offsets"][0] for k, row in header.items()}
     fixed = {}
     for pattern in fixed_patterns:
@@ -560,7 +576,7 @@ def build_campaign_plan(spec, base, output):
         # Unselected routers stay BF16 in the producer even without a plan entry.
         if surface.MOE_ROUTER.fullmatch(tensor):
             continue
-        if tensor in fixed or (pinned_head if is_head else profile.is_pinned_name(recipe)):
+        if tensor in draft or tensor in fixed or (pinned_head if is_head else profile.is_pinned_name(recipe)):
             passthrough[tensor] = "PASSTHROUGH"
             continue
         producer = name
@@ -703,6 +719,11 @@ def build_campaign_plan(spec, base, output):
     parameters = checkpoint_parameter_counts(
         header, registered_params=registered_params, registered_buffers=registered_buffers,
         tied=tied, quantized_sources=quantized_sources, head_aliases=head_aliases)
+    optional_params = {"vision": 0, "mtp": 0}
+    for key, n in parameters.items():
+        component = "mtp" if key in draft else optional_component(key)
+        if component:
+            optional_params[component] += n
     unique_params = sum(parameters.values())
     quantizable_params = sum(sum(weights.values()) for name, weights in groups.items() if name not in manifest)
     require(unique_params >= quantizable_params, "quantizable parameters exceed the checkpoint inventory")
@@ -727,8 +748,7 @@ def build_campaign_plan(spec, base, output):
                       fixed_members=fixed_members, source_keys=source_keys, output_head_tensor=head_tensor,
                       **plan_extra),
                  topology_doc, config=config)
-    roster = write(output, "topology.json", codec.encoded(topology_doc))
-    write(output, "plan_inputs.json", codec.encoded(dict(profile=profile.name, pact=asdict(structure.pact), topology_sha256=roster["sha256"],
+    return dict(profile=profile.name, pact=asdict(structure.pact), topology_sha256=codec.sha256(topology_doc),
         config_sha256=bytes_sha256hex(config_bytes), index_sha256=file_sha256hex(source_index) if source_index.exists() else None,
         producer_modules=producer_modules, output_head_tensor=head_tensor,
         runtime_modules=runtime_modules, **plan_extra,
@@ -739,8 +759,7 @@ def build_campaign_plan(spec, base, output):
         shared_files=shared, format_entries=entries, fixed_members=fixed_members, fixed_entries=fixed_entries, passthrough=passthrough, fixed_source_bytes=fixed_source,
         source_keys=source_keys, expert_units=expert_units, stacks=layouts, quantizable_params=quantizable_params,
         total_unique_params=unique_params, unquantizable_unique_params=unique_params - quantizable_params,
-        optional_params={name: sum(n for k, n in parameters.items() if optional_component(k) == name)
-                         for name in ("vision", "mtp")})))
+        optional_params=optional_params), topology_doc
 
 
 def _checked_export_entry(entry, fmt, location):

@@ -13,6 +13,21 @@ class PrefixComplete(Exception):
     """Stop after the measured left operator of one physical boundary."""
 
 
+class TraceIndex:
+    """Locate prefix ends in one captured order, including the last measured operator."""
+
+    def __init__(self, names):
+        self.order = list(names)
+        self.ends = {name: end for end, name in enumerate(self.order, 1)}
+        require(len(self.ends) == len(self.order), "duplicate operator in captured order")
+
+    def prefix(self, stop_after):
+        if stop_after is None:
+            return self.order
+        require(stop_after in self.ends, "operator missing from captured order")
+        return self.order[:self.ends[stop_after]]
+
+
 class LiveProbe:
     embedding = None
 
@@ -183,13 +198,14 @@ class LiveProbe:
             start, end = self.graph_events[0]
             return dict(rank=self.rank, whole=start.elapsed_time(end), graph_replays=1)
         require(not self.graph_events, "unexpected CUDA graph replay during eager probe step")
-        expected = list(self.live)
+        expected = self.live
         if self.stop_after is not None:
-            captured = list(self.inputs)
-            expected = captured[:captured.index(self.stop_after)+1]
+            expected = self.trace_index.prefix(self.stop_after)
             require(list(self.handles) == expected, "cut prefix differs from the captured order")
         require(self.hidden is not None, "missing measured forward")
         self.check_dispatches(expected, gathers=int(self.embedding is not None))
+        if mode == "capture":
+            self.trace_index = TraceIndex(self.inputs)
         order = [k for k in self.handles if k in self.variable]
         timed = [k for k in order if self.handles[k] is not None]
         isolated = {k: self.handles[k][0].elapsed_time(self.handles[k][1]) for k in timed}

@@ -1,6 +1,7 @@
 """Shared memory controls for cache-heavy quantization passes."""
 from __future__ import annotations
 
+import errno
 import gc
 import os
 import sys
@@ -167,6 +168,11 @@ def reserve_allocation(resource_check, label, *, cpu_bytes=0, device_bytes=0):
         return resource_check(label, reserve_bytes=cpu_bytes,
                               reserve_device_bytes=device_bytes)
     return resource_check(label, reserve_bytes=cpu_bytes + device_bytes)
+
+
+class ResourceRefusal(RuntimeError):
+    """The requested allocation exceeds a measured memory budget."""
+    errno = errno.ENOMEM
 
 
 class GPUMemoryBudgetExceeded(RuntimeError):
@@ -400,7 +406,7 @@ class CaptureMemoryGuard:
         self.margin_bytes = self.MARGIN_BYTES
         self.host_floor_bytes = host_floor_bytes
         if self.cap_bytes <= self.margin_bytes:
-            raise RuntimeError('capture budget cannot hold its physical safety margin')
+            raise ResourceRefusal('capture budget cannot hold its physical safety margin')
         self.failure = None
         self.peak_bytes = 0
         self.peak_cpu_bytes = 0
@@ -576,7 +582,7 @@ class CaptureMemoryGuard:
             self.min_available_bytes = (available if self.min_available_bytes is None
                                        else min(self.min_available_bytes, available))
             if over_budget and self.aggregate_envelope:
-                raise RuntimeError(
+                raise ResourceRefusal(
                     f'capture aggregate memory refusal: the cgroup has '
                     f'{committed} bytes committed ({current} charged), '
                     f'{reserved} bytes are reserved on '
@@ -585,19 +591,19 @@ class CaptureMemoryGuard:
                     f'envelope ({cap}-byte cgroup cap) less a '
                     f'{self.margin_bytes}-byte margin')
             if over_budget:
-                raise RuntimeError(
+                raise ResourceRefusal(
                     f'capture CPU memory refusal: the cgroup has '
                     f'{committed} bytes committed ({current} charged) and '
                     f'{reserve_bytes} more is '
                     f'requested against a {cap}-byte cap less a '
                     f'{self.margin_bytes}-byte margin')
             if over_device:
-                raise RuntimeError(
+                raise ResourceRefusal(
                     f'capture device memory refusal: {reserved} bytes are '
                     f'reserved on {self.device} and {reserve_device_bytes} more '
                     f'is requested against a {self.device_bytes}-byte envelope')
             if deficits['host'] > 0:
-                raise RuntimeError(f'capture physical memory refusal: {self.last}')
+                raise ResourceRefusal(f'capture physical memory refusal: {self.last}')
         except Exception as error:
             self.failure = str(error)
             raise
@@ -931,7 +937,7 @@ def _dynamic_gpu_memory_budget_bytes(
     )
     budget = total_bytes - device_reserve
 
-    host_info = _host_memory_info()
+    host_info = _host_memory_info() if _use_host_available_for_uma(device) else None
     if host_info is not None:
         host_available, host_total = host_info
         host_reserve = max(
@@ -943,10 +949,6 @@ def _dynamic_gpu_memory_budget_bytes(
         )
         host_deficit = max(0, host_reserve - host_available)
         if host_deficit:
-            # On UMA systems, CUDA allocations and host memory share the same
-            # physical pool. Lower the CUDA cache budget by the observed host
-            # deficit so registered caches are evicted before swap pressure
-            # turns into a system OOM.
             budget = min(budget, used_bytes - host_deficit)
 
     return max(int(budget), 0)

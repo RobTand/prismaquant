@@ -26133,6 +26133,38 @@ The last three releases used one assignment. The remote test log includes the ex
 Run `bazel test --config=remote --nocache_test_results --test_arg=-s //tests:test_pact_release_sharing`.
 [Blackwell CPU replay](https://app.buildbuddy.io/invocation/6bf477b0-0e96-42a7-b190-09f2c7d87ae9)
 
+**PACT campaign controller (#6304).** Use a clean, detached checkout.
+Run `python3 -B -m prismaquant.pact_campaign run SPEC OUT` to start or resume.
+Use `--until TARGET` to select a dependency closure. The default target is `verify`.
+Use `--dry-run` to preview the rows and claims at the checkout commit without publication.
+Use `status OUT` to read the last observation without Flux or SQLite.
+
+`pact_campaign_reconcile.py` binds the recipe to the graph in `dag_graph.py`.
+Set `execution.python` to an absolute Python executable available at the same path on each eligible host.
+It defaults to the controller interpreter. The controller checks imports in the Flux environment before the first intent.
+Each worker starts with `-I -B`. The host launcher verifies the pinned Tessera producer tree before it sets
+`PYTHONPATH` to the checkout and that tree. Host stages use this interpreter. Container commands use the image Python.
+`pact_campaign_jobs.py` plans one Flux job per wire shard, Stage 1 bundle or Stage 4 arm.
+Each row has its own placement, walltime, retry history and output tree.
+Set CPU placement and claims in `execution.stages` under `join-wire`, `join-stage1`, `join-stage2` or `join-stage4`.
+The joins of GPU rows inherit common resources and the stage placement. They request no GPU or exclusive lease.
+Stage 4 measures the teacher before the control and candidate arms.
+The joins require all rows. Stage 1 refuses a mix of observed and absent numeric classes.
+
+`dag_identity.py` and `dag_protocol.py` define node keys and job states.
+`dag_reconciler.py` locks one local SQLite ledger for all campaigns in the records directory.
+The owner pin `records/pins/controller.json` binds the controller host and ledger path.
+The controller recovers byte claims and leases from shared intents before admission.
+`dag_flux_backend.py` checks native Flux results and owns the exclusive drains.
+`artifact_store.py` seals accepted trees read-only. Each controller verifies each accepted pin once per process.
+
+Only a confirmed infrastructure failure permits an automatic retry.
+A verified terminal failure without a matching classification releases the claim and lease as `UNCLASSIFIED`.
+An `UNKNOWN` attempt keeps both. Confirm that the job and all its processes have stopped.
+Then use `resolve OUT NODE --abandon` to record a terminal failure and release the resources.
+To retry, change `execution.revisions[NODE]` and update the execution document pin.
+This changes the key for that node and its descendants. Resource changes alone keep the key.
+
 **PACT v2 campaigns (#5774).** Run
 `python -m prismaquant.pact_campaign replay configs/pact/lfm-wave2c-replay.json OUT`
 to rebuild Wave 2C from its B2 tables, Stage 2 receipts and Stage 4 served records.
@@ -26960,8 +26992,8 @@ no other read is speculative. A prefetch only overlaps a read, so it never ends 
 commits nothing (`reservation_probe`) has no room for it beside the installed layer, the log says so and that layer
 loads at its own install, after the current one is released. (GB10 2026-12-08: the prefetch admission of one Qwen4
 layer charges 20.4 GB above the host floor, and with the 68.7 GB cotangent plane on the device it ran 0-2 GB above
-that need.) The guard admits the head and two layers, never the whole body, so the teacher does not
-have to fit in memory. The source is read twice, once per sweep; the last forward layer prefetches itself again for the
+that need.) The guard keeps the head and admits two layers when possible, or one without prefetch if only one fits.
+The source is read twice, once per sweep; the last forward layer can prefetch itself again for the
 reverse sweep. Capture-routes and capture-hessians keep the resident teacher.
 `native_teacher` also gives each Qwen4 QSA indexer its key selection without the per-query loop of the image's
 transformers build (`model_profiles.qwen4_exp.select_visible_keys`) when no query sees more keys than the token budget:
@@ -26989,8 +27021,8 @@ spec) runs eager, one sequence per call. The fit Hessians replay the registered 
 each forward's token workspaces for its batch, and bind a non-eager-B1 backend and batch into the calibration
 identity (`experts_implementation`, `sequence_batch`); `wire_shard` reads a capture without them as eager B1, so a
 Hessian serves only a plan of its own backend and batch. The kernel addresses experts and rows with int64 offsets.
-Before a layer is installed, the early recompute admission, each fixed-wire decode and the device and pinned scratch
-tiers also charge the teacher's layer window: two layers and their largest decode transients, on the device and the host.
+The recompute and fixed-wire checks can reduce the window to one layer before the first install.
+These checks and scratch placement charge the admitted layers and the largest device and host decode transients.
 The device tier also charges the head recompute, which the reverse sweep runs whether the head is priced or not.
 A job with fixed wires only walks every layer, so the initialization audit always covers the whole source. At the end,
 the audit must be complete and no source file may have changed since the teacher opened.

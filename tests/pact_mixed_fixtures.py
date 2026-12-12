@@ -132,6 +132,15 @@ def routed_case(root, family, experts, multiclass, *, lfm=False):
     def size(profiles):
         return routed_size(family, profiles)
     raw["resident_inventory"] = [backing(f"{q}/{module}",module,"stack",size([(q,q)]*experts)) for q in qs]
+    if contract != FP8_T2:
+        from hashlib import sha256
+        table = bytes((1 << 14) * (2 if family == BF else 1))
+        path = root / "served-table"
+        path.write_bytes(table)
+        for q in qs:
+            for i in range(len(roles)):
+                label = f"served_table.0.{module}.{family}.{contract or 'bf16_unquantized'}.{i}.{q}"
+                raw["evidence"][label] = dict(path=path.name, byte_count=len(table), sha256=sha256(table).hexdigest())
     receipt, ref = seal(root, raw)
     op = receipt.scope.operators[uses[0].operator]
     losses = {r: {op.candidate(q): (i%7+1 if q == 768 else 0) for q in qs} for i,r in enumerate(roles)}

@@ -12,8 +12,8 @@ import sys
 import tempfile
 
 from .pact_campaign_io import (
-    SPARK_STAGES, campaign_case_inputs, campaign_label, campaign_json, campaign_solve_json, pin, pinned_bytes, read_pin, require,
-    require_spark_host, runtime_command, write,
+    RESOURCE_EXIT, SPARK_STAGES, campaign_case_inputs, campaign_label, campaign_json, campaign_solve_json, pin, pinned_bytes, read_pin, require,
+    require_spark_host, resource_refusal, runtime_command, write,
 )
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 
@@ -339,7 +339,8 @@ def _cached_producer_tree(spec):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    if argv[:1] and argv[0] in ("run", "status"):
+    if argv[:1] and argv[0] in ("run", "status", "resolve"):
+        sys.dont_write_bytecode = True
         from importlib import import_module
         controller = import_module(".pact_campaign_reconcile", __package__)
         if argv[:2] == ["run", "--worker"]:
@@ -414,8 +415,9 @@ def main(argv=None):
                 comparison = _stage_attr("compare_variant_frontiers")(spec["variants"], base, tier_by_variant=spec.get("tier_by_variant"))
                 write(staged, "variant_frontier_comparison.json", codec.encoded(comparison))
             elif args.stage == "package":
+                from . import shipcard
                 from .pact_campaign_package import package_campaign
-                package_campaign(spec, base, staged)
+                package_campaign(spec, base, staged, shipcard=shipcard)
             elif args.stage == "price":
                 price(spec, base, staged)
             elif args.stage == "export-arm":
@@ -455,8 +457,8 @@ def main(argv=None):
                     raise
             finally:
                 os.close(parent_fd)
-    except (KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
-        parser.exit(2, f"{parser.prog}: {exc}\n")
+    except (KeyError, TypeError, ValueError, OSError, RuntimeError, MemoryError) as exc:
+        parser.exit(RESOURCE_EXIT if resource_refusal(exc) else 2, f"{parser.prog}: {exc}\n")
 
 
 if __name__ == "__main__":

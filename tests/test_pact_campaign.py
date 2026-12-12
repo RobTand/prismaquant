@@ -32,12 +32,13 @@ from prismaquant.pact_campaign_offload import arm_view, bind_export, body_source
 from prismaquant.pact_campaign_plan import build_campaign_plan, export_plan, shared_files
 from prismaquant.pact_campaign_prices import assemble_prices, cost_table
 from prismaquant.pact_campaign_probe import source_activation_scales
+from tests.pact_campaign_checkout import campaign_checkout, put  # noqa: F401
 from tests.full_model_b2 import full_model_windows, measure_full_model
 from prismaquant.pact_campaign_select import select, verify_workload_dispatch
 from prismaquant.tessera_runtime_contract import installed_runtime_snapshot
 from tests.pact_v2_fixtures import BF16_LAUNCH, QKVZ, QKVZ_UNITS, QWEN4_ARCH, QWEN4_CODE, QWEN4_IMAGE
 from tests.pact_v2_fixtures import BF, FP4, FP8, op_row, receipt_fixture
-from tools.pact_runtime_live import LiveProbe
+from tools.pact_runtime_live import LiveProbe, TraceIndex
 
 
 def _on_policy_stage_fixture(tmp_path):
@@ -644,42 +645,6 @@ def test_frozen_independent_projection_b2_and_missing_cotangent():
     disconnect = True
     with pytest.raises(ValueError, match="no gradient"):
         measure_full_model(model, fit, {"ple": model.ple}, None, None, renders, (fmt,), {}, 2, 5774)
-
-
-@pytest.fixture
-def campaign_checkout(tmp_path, monkeypatch):
-    from prismaquant import campaign_container_spec, pact_campaign_jobs
-    from prismaquant.tessera_contract_resource import contract_resource_path
-    from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, tessera_serving_runtime_pin_path
-    from prismaquant.tessera_producer_tree import write_source_manifest
-    from tools.tessera_campaign_container import _spec_contract
-
-    checkout = tmp_path/"checkout"
-    checkout.mkdir()
-    pin = load_tessera_serving_runtime_pin()
-    pins = tmp_path / "pins"
-    monkeypatch.setattr(campaign_container_spec, "TESSERA_PINS_ROOT", pins)
-    monkeypatch.setitem(_spec_contract["pact_tessera_mount"].__globals__, "TESSERA_PINS_ROOT", pins)
-    write(pins/pin.producer_commit/"src/tessera/serving", "runtime_contract.json", contract_resource_path().read_bytes())
-    write(pins/pin.producer_commit/"src/tessera", "export.py", b"def encode():\n    return 1\n")
-    write_source_manifest(pins/pin.producer_commit, pin.producer_commit)
-    pin_path = tessera_serving_runtime_pin_path()
-    write(checkout/"prismaquant/tessera_runtime", pin_path.name, pin_path.read_bytes())
-    write(checkout/"prismaquant", DEFAULT_MANIFESTS_PATH.name, DEFAULT_MANIFESTS_PATH.read_bytes())
-    def git(*args):
-        return subprocess.check_output(["git", "-C", str(checkout), *args], text=True).strip()
-    git("init", "-q")
-    git("add", "prismaquant")
-    git("-c", "user.name=fixture", "-c", "user.email=test@example.invalid",
-        "commit", "-qm", "campaign checkout")
-    git("checkout", "--detach", "-q")
-    monkeypatch.setattr(pact_campaign_jobs, "__file__", str(checkout/"prismaquant"/"pact_campaign_jobs.py"))
-    return checkout, git("rev-parse", "HEAD")
-
-
-@pytest.fixture
-def put(tmp_path):
-    return lambda name, value: write(tmp_path, name, codec.encoded(value))
 
 
 def file_pin(path, *, base=None):
@@ -3029,6 +2994,29 @@ def test_campaign_solve_allowed_on_dl380(tmp_path, monkeypatch, capsys):
     assert not (tmp_path/"out").exists()
 
 
+def test_trace_index_finds_all_prefix_ends_with_linear_key_work():
+    visits = Counter()
+    class Name(int):
+        def __hash__(self):
+            visits["hash"] += 1
+            return int.__hash__(self)
+
+        def __eq__(self, other):
+            visits["compare"] += 1
+            return int.__eq__(self, other)
+
+    names = list(map(Name, reversed(range(300))))
+    trace = TraceIndex(iter(names))
+    assert trace.prefix(None) == names
+    for end, name in enumerate(names, 1):
+        assert trace.prefix(int(name)) == names[:end]
+    assert visits.total() <= 3 * len(names)
+    with pytest.raises(ValueError, match="missing"):
+        trace.prefix(301)
+    with pytest.raises(ValueError, match="duplicate"):
+        TraceIndex(["a", "b", "a"])
+
+
 @pytest.mark.parametrize("with_head", [False, True])
 def test_whole_forward_and_prefix_close_at_the_last_measured_owner(with_head):
     from tools.pact_runtime_live import PrefixComplete
@@ -3070,7 +3058,10 @@ def test_whole_forward_and_prefix_close_at_the_last_measured_owner(with_head):
     assert run("whole")["whole"] == 5 and len(events) == 2
     assert run("joined")["joined"] == {terminal: 5} and len(events) == (5 if with_head else 6)
     prefix = run("left", "body")
-    assert prefix["order"] == ["body"] and prefix["whole"] == prefix["elapsed"]["body"] == 2
+    assert prefix == dict(rank=0, order=["body"], whole=2, elapsed={"body": 2}, joined={}, records={})
+    probe.variable = {terminal}
+    assert run("capture")["order"] == [terminal]
+    assert run("left", "body") == dict(rank=0, order=[], whole=2, elapsed={}, joined={}, records={})
 
 
 def test_qwen_text_positions_check_each_channel_and_request():

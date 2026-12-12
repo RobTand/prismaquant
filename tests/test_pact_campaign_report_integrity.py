@@ -1,0 +1,250 @@
+"""Replay small CPU campaigns with one worker, one thread and a 4 GiB memory budget."""
+from dataclasses import asdict
+from struct import pack
+
+import numpy as np
+import pytest
+from safetensors.numpy import save_file
+from tessera.fused_frame import pack_fused
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+
+from prismaquant import pact_campaign, pact_campaign_package as package, pact_campaign_report as report
+from prismaquant.commingling_receipt import ComminglingScope
+from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
+from prismaquant.pact_campaign_io import campaign_json, read_pin, write
+from prismaquant.pact_campaign_roles import block_format_key
+from prismaquant.pact_checkpoint_catalog import INDEX, SENSITIVITY, SERVING, verify_revision_trees
+from prismaquant.pact_checkpoint_files import tensor_parts, verify_catalog_shards
+from prismaquant.pact_v2_binder import BlockOption, OperatorUse
+from tests.pact_v2_fixtures import BF, D, FP4, P, QWEN4_IMAGE, census_row, one_block, op_row, price, receipt_fixture
+
+HEAD, EMB, NORM = "lm_head", "model.embed_tokens", "model.norm.weight"
+LOW, HIGH = FP4 + "_R896", BF + "_R1024"
+
+
+def _campaign(root, monkeypatch, *, mtp=False):
+    def put(name, doc):
+        return write(root, name, codec.encoded(doc))
+
+    monkeypatch.setattr(pact_campaign, "require_spark_host", lambda: None)
+    monkeypatch.setattr("prismaquant.pact_campaign_roles._selective_embedding_owners", lambda: {"Qwen3ForCausalLM": EMB})
+    config = dict(model_type="qwen3", architectures=["Qwen3ForCausalLM"], tie_word_embeddings=False)
+    conf = put("source/config.json", config)
+    fixed, model = {NORM: np.ones(4, np.float16)}, "model.safetensors"
+    save_file(fixed, root / "source" / model)
+    source = put("source.json", {model: file_sha256hex(root / "source" / model)})
+    block = dict(module=HEAD, members=[HEAD], candidate_formats=[[LOW, LOW], [HIGH, HIGH]])
+    topology = put("topology.json", dict(blocks=[block], fixed_wire_manifest={}))
+    embedding = dict(tensor=EMB + ".weight", owner=EMB, runtime_module=EMB, format=LOW, resident_bytes_by_rank=[1000],
+                     entry=dict(grid="E2M1x2", q256=896), shape=[512, 256])
+    plan = put("plan.json", dict(model=str(root / "source"), config_sha256=conf["sha256"], index_sha256=None,
+        topology_sha256=topology["sha256"], tensor_parallel=1, engine_options=dict(language_model_only=True),
+        architectures=config["architectures"], shared_files={}, fixed_members={}, stacks={}, expert_units={},
+        producer_modules={HEAD: HEAD}, runtime_modules={HEAD: HEAD}, source_keys={HEAD: HEAD + ".weight"},
+        output_head_tensor=HEAD + ".weight", embedding=embedding, fixed_source_bytes={NORM: 8},
+        quantizable_params=65536, total_unique_params=196612, unquantizable_unique_params=131076,
+        mtp_plan=dict(formats={"mtp.proj": HIGH}) if mtp else None))
+    receipt = receipt_fixture(root)
+    scope, stock = receipt["scope"], [NORM, EMB + ".gather"]
+    scope.update(profile_sha256=plan["sha256"], tessera_e4m3_decode_once="0")
+    scope["operators"]["stock"] = op_row("stock", NORM, stock, [1024, 1024]) | dict(modules=stock)
+    records = [census_row(0, m, n, [("stock", m, "weight")]) for m, n in zip(stock, [8, 1000])]
+    frames = {HIGH + "/mtp.proj": dict(container_bytes=53)} if mtp else {}
+    arms, wires, b2, options = [], {}, {}, []
+    for i, fmt in enumerate((LOW, HIGH)):
+        dest = root / fmt
+        modules, groups, tensors = {}, {}, fixed.copy()
+        for name, role, rows, blob in [(HEAD, "weight", 256, b"ab" + b"c" * i), (EMB, "embed_tokens", 512, bytes(16))]:
+            emb = name == EMB
+            wire = pack_fused([(role, rows, blob)])
+            tensors[name + ".wire_bytes"] = np.frombuffer(wire, np.uint8)
+            family, grid, q = ("TESSERA_BF16", "BF16", 1024) if i and not emb else ("TESSERA_NVFP4", "E2M1x2", 896)
+            digest = bytes_sha256hex(blob)
+            roles = [dict(tensor=name + ".weight", role=role, rows=rows, cols=256, q256=q,
+                          **(dict(blob_bytes=len(blob)) if emb else dict(cached_blob_sha256=digest)))]
+            fields = dict(family=family, structure="embedding_gather" if emb else "dense", grid=grid, q256=q,
+                          rows=rows, wire_bytes=len(wire))
+            scheme = dict(**fields, columns=256, body="WINDOW", plane="LUT" if q == 896 else "CHANNEL", roles=[[role, rows]])
+            groups[name] = dict(format="TESSERA", targets=[name], scheme=scheme)
+            modules[name] = dict(**fields, roles=roles, cols=256, container_bytes=len(wire), resident_bytes_resident_mode=1000)
+            frame = dict(container_bytes=len(wire), roles_sha256=codec.sha256(roles), operative_scales=None)
+            frames[(LOW if emb else fmt) + "/" + name] = frame
+            if emb:
+                modules[name].update(resident_bytes_by_rank=[1000])
+                frame.update(wire_digests={name + ".wire_bytes": bytes_sha256hex(wire)})
+                continue
+            frame.update(projections={})
+            if not i:
+                modules[name].update(input_global_scale=0.5)
+                tensors[name + ".trellis_input_global_scale"] = np.array([0.5], np.float32)
+                frame.update(operative_scales=dict(dense=0.5))
+            wires[fmt] = {HEAD: dict(blob_sha256=digest, source_wire_sha256=digest, blob_bytes=len(blob))}
+            b2[fmt] = dict(b2=1 - i, wire_sha256=digest)
+            key = fmt + "/" + HEAD
+            scope["operators"][key] = op_row((FP4, BF)[i], HEAD, [HEAD], [q])
+            records.append(census_row(0, key, 100 + i, [(key, HEAD, "weight")]))
+            options.append(BlockOption({HEAD: fmt}, 1 - i, len(wire), {D: 1, P: 1},
+                                       (OperatorUse(key, HEAD, (HEAD,)),), (100 + i,), (0,), (0,)))
+        quant = dict(quant_method="tessera", format="mixed-precision", config_groups=groups, ignore=[])
+        cfg = put(fmt + "/config.json", config | dict(quantization_config=quant))
+        save_file(tensors, dest / model)
+        gate = dict(allow_unserveable=False, allow_unrouted=False, unserveable_overrides=[], unrouted=[], research_selected_decoder_only=[])
+        manifest = put(fmt + "/" + package.MANIFEST, dict(modules=modules, source="fixture", git="a" * 40, serving_gate=gate,
+            requires_lanes=[], target_platform="sm_100", vllm_fp4_predicate=dict(attested={}), totals={},
+            routed_moe=dict(reason="dense", modules=[], packed_source_tensors=0, unpacked_source_tensors=0)))
+        arms.append(dict(checkpoint=fmt, binding=put(fmt + "/binding", dict(config_sha256=cfg["sha256"],
+            plan_inputs_sha256=plan["sha256"], source_files_sha256=source["sha256"], manifest_sha256=manifest["sha256"],
+            tensors=dict.fromkeys(tensors, model), files={model: file_sha256hex(dest / model)}, body_index_sha256=None))))
+    receipt.update(inventory_basis="resident_tensors", resident_inventory=[dict(r, evidence="resident_tensors") for r in records],
+                   checkpoint_rows=[dict(phase=p, active_set=[f], price=price(0)) for p in (D, P) for f in (BF, FP4)])
+    scope_id = ComminglingScope.parse(scope).digest()
+    receipt["evidence"]["resident_tensors"] = put("census", dict(scope_sha256=scope_id,
+        modules={k: op["modules"] for k, op in scope["operators"].items()},
+        backings=[{k: v for k, v in r.items() if k != "evidence"} for r in records]))
+    pins = {k: write(root, k, k.encode()) for k in ("fit_trace", "gate_trace")}
+    receipt["evidence"].update(pins, gate_ids=write(root, "text", b"text"))
+    traces = {k + "_sha256": ref["sha256"] for k, ref in pins.items()}
+    inputs = dict(scope=put("scope", scope), receipt=put("receipt", receipt), topology=topology, plan_inputs=plan,
+                  image=QWEN4_IMAGE, sensitivity=[put("b2", dict(per_unit={HEAD: b2}, **traces))],
+                  catalog=put("wires", dict(catalog=wires, source_files=source, plan_inputs=plan, **traces)))
+    case = dict(workload=dict(unit="step", denominator=1, phases=[[1, 1]], decode_only=True), objective="workload_ms",
+                caps=dict(wire=None, resident=None, placement=None, latency_ms=None))
+    variants = {}
+    for edition in ("blackwell", "a16"):
+        dest = root / edition
+        schedule = one_block(root, receipt, options[1], fixed_resident=(1008,),
+                             blocks=(tuple(options) if edition == "blackwell" else (options[1],),)).schedule
+        ref = put(str(dest / "schedule"), asdict(schedule))
+        prices = put(edition + "/prices", dict(inputs=inputs, input_directory=str(root), scope_digest=scope_id,
+            schedule=ref, members={HEAD: [HEAD]}, quantizable_params=65536, fixed_frames={}, frames=frames,
+            stock=[["stock", m] for m in stock], shared_bf16_bytes=0, uniform_endpoints={}, cell_launch_agreement={}, decode_once="0"))
+        pact_campaign.solve_campaign(dict(scope=inputs["scope"], receipt=inputs["receipt"], schedule=ref,
+                                          cases={"full": case}, goal="frontier", limits={}), root, dest)
+        summary = "stage3_frontier_summary.json"
+        report.report_campaign(dict(prices=prices, solved=report.file_ref(dest / summary), track=edition, summary_schema="fixture"),
+                               root, dest / "report")
+        variants[edition] = dict(prices=prices, summary=report.file_ref(dest / "report" / summary), case="full")
+    assets = {"tokenizer.json": Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]")).to_str().encode(),
+              "tokenizer_config.json": b'{"tokenizer_class":"TokenizersBackend"}', "processor_config.json": b'{}',
+              "chat_template.jinja": b"{{ messages[0].content }}"}
+    return dict(variants=variants | dict(fp8=variants["a16"]), exports=arms, flagship="blackwell-min",
+                assets={k: write(root, k, v) for k, v in assets.items()}, optional_resident_bytes=dict(vision=None, mtp=None))
+
+
+@pytest.mark.parametrize("change", ["flagship", "tokenizer.json", "chat_template.jinja", "processor_config.json",
+                                    "extra", "size", "scale", "role", "embedding"])
+def test_original_spec_refuses_a_different_publication(tmp_path, monkeypatch, change):
+    spec, publish = _campaign(tmp_path, monkeypatch), package._publish_revisions
+
+    def replace(path, data):
+        path.chmod(0o644)
+        path.write_bytes(data)
+        return bytes_sha256hex(data)
+
+    def republish(output, root, catalog, recipe, *args):
+        recipe = campaign_json((root / SERVING).read_bytes())
+        prefix = "embed-tokens-" if change == "embedding" else "lm-head-tessera_e2m1"
+        name, = [s for s in catalog.shards if s.startswith(prefix)]
+        (owner, module), = recipe["shards"][name]["modules"].items()
+        tensor = owner + (".trellis_input_global_scale" if change == "scale" else ".wire_bytes")
+        _, (_, begin, end) = tensor_parts(root, {tensor: name}, [tensor], {})[tensor]
+        data = bytearray((root / name).read_bytes())
+        if change == "scale":
+            module["input_global_scale"] = 2.0
+            data[begin:end] = pack("<f", 2.)
+        else:
+            data[end - 1] ^= 1
+            if change == "role":
+                module["roles"][0]["cached_blob_sha256"] = bytes_sha256hex(data[end - 2:end])
+        catalog.shards[name]["sha256"] = replace(root / name, bytes(data))
+        catalog.index.update(priced_frames_sha256=verify_catalog_shards(root, recipe, catalog),
+                             sensitivity_sha256=replace(root / SENSITIVITY, codec.encoded(catalog.table)),
+                             serving_sha256=replace(root / SERVING, codec.encoded(recipe)))
+        replace(root / INDEX, codec.encoded(catalog.index))
+        publish(output, root, catalog, recipe, *args)
+
+    original, root, expected = tmp_path / "original", tmp_path / "hf", "asset"
+    original.write_bytes(codec.encoded(spec))
+    if change in ("scale", "role", "embedding"):
+        expected = "sidecar" if change == "embedding" else "frame"
+        monkeypatch.setattr(package, "_publish_revisions", republish)
+    elif change == "flagship":
+        spec["flagship"], expected = "blackwell-max", "flagship"
+    elif change == "extra":
+        spec["assets"]["extra.txt"] = write(tmp_path, "extra.txt", b"added")
+    elif change == "size":
+        other = campaign_json(original.read_bytes())
+        other["assets"]["tokenizer.json"]["byte_count"] += 1
+        original.write_bytes(codec.encoded(other))
+    else:
+        spec["assets"][change] = write(tmp_path, "replacement", (tmp_path / change).read_bytes() + b" ")
+    write(tmp_path, "hf.json", codec.encoded(spec))
+    pact_campaign.main(["package", str(tmp_path / "hf.json"), str(root)])
+    verify_revision_trees(root, spec=tmp_path / "hf.json" if expected in ("asset", "flagship") else None)
+    with pytest.raises(ValueError, match=expected):
+        verify_revision_trees(root, spec=original)
+
+
+def test_disk_rate_counts_each_planned_frame_once(tmp_path, monkeypatch):
+    refs = _campaign(tmp_path, monkeypatch, mtp=True)["variants"]
+    summary = read_pin(tmp_path, refs["blackwell"]["summary"])["tracks"]["blackwell"]
+    replay = report.compare_variant_frontiers(refs, tmp_path)["variants"]["blackwell"]
+    head = len(pack_fused([("weight", 256, b"ab")]))
+    disk = head + len(pack_fused([("embed_tokens", 512, bytes(16))])) + 53 + 8
+    for track in (summary, replay):
+        row = track["cases"]["full"]["pareto_curve"][0]
+        assert row["wire_bytes"] == head and row["payload_bpp"] == 8 * head / 65536
+        assert row["total_disk_bytes"] == disk and row["whole_model_disk_bpp"] == 8 * disk / 196612
+        assert row["whole_model_resident_bpp"] == 8 * 1108 / 196612
+
+
+@pytest.mark.parametrize("changed", ["b2", "wires"])
+def test_replay_preserves_both_sampling_manifests_with_a_separate_text_gate(tmp_path, monkeypatch, changed):
+    refs = _campaign(tmp_path, monkeypatch)["variants"]["blackwell"]
+    prices = read_pin(tmp_path, refs["prices"])
+    altered = campaign_json((tmp_path / changed).read_bytes()) | {"gate_trace_sha256": bytes_sha256hex(b"text")}
+    ref = write(tmp_path, "changed", codec.encoded(altered))
+    prices["inputs"].update(dict(sensitivity=[ref]) if changed == "b2" else dict(catalog=ref))
+    with pytest.raises(ValueError, match="trace"):
+        report.report_campaign(dict(prices=write(tmp_path, "other", codec.encoded(prices)),
+                                    solved=report.file_ref(tmp_path / "blackwell/stage3_frontier_summary.json"),
+                                    track="blackwell", summary_schema="fixture"), tmp_path, tmp_path / "other-report")
+
+
+def test_adaptive_replay_keeps_fixed_formats_and_the_full_acquisition_domain():
+    measured, fixed, pending = (BF + f"_R{q}" for q in (512, 768, 1024))
+    inputs = dict(continuous=dict(adaptive={}), allowed_formats=[pending, fixed, measured])
+    prices = dict(inputs=inputs, allowed_formats=[fixed, measured], adaptive_formats={"m": [measured]})
+    realized = {measured, fixed}
+    assert report._verified_variant_formats(prices, realized) == [fixed, measured]
+    inputs.update(platform_tier="a16")
+    assert report._verified_variant_formats(prices | dict(platform_tier="a16"), realized) == [fixed, measured]
+    assert inputs["allowed_formats"] == [pending, fixed, measured]
+    with pytest.raises(ValueError, match="tier"):
+        report._verified_variant_formats(prices, realized)
+
+
+@pytest.mark.parametrize("private", [80, 120])
+def test_mixed_shard_owns_its_private_bytes_and_shares_the_lut(tmp_path, private):
+    anchor, other = HIGH + "/m", HIGH + "/n"
+    assignment = {"gate": HIGH, "up": BF + "_R1088"}
+    tag = block_format_key(assignment)
+    receipt = receipt_fixture(tmp_path)
+    receipt["scope"]["operators"] = {anchor: op_row(BF, "m", list(assignment), [1024, 1024]),
+                                     other: op_row(BF, "n", ["n"], [1024])}
+    receipt["resident_inventory"] = [
+        census_row(0, "floor", 10, [("stock", "fixed", "weight")]),
+        census_row(0, "weights", 100, [(anchor, "m", "words")]),
+        census_row(0, "lut", 7, [(anchor, "m", "lut"), (other, "n", "lut")]),
+        census_row(0, "second", 40, [(other, "n", "words")])]
+    option = BlockOption(assignment, 0, 1, {D: 1}, (OperatorUse(anchor, "m", tuple(assignment)),),
+                         (private + 7,), (0,), (0,), time_source="lane_additive_fused_v1")
+    prices = dict(input_directory=str(tmp_path), inputs=dict(receipt=write(tmp_path, "receipt", codec.encoded(receipt))),
+                  stock=[["stock", "fixed"]], schedule=write(tmp_path, "schedule", codec.encoded(asdict(one_block(tmp_path, receipt, option).schedule))),
+                  frames={tag + "/m": dict(reference_operators=[anchor], resident_by_rank=[private + 7]),
+                          anchor: {}, other: {}})
+    rows = report._resident_backings(prices, tmp_path / "prices", {("m", tag): "mixed", ("m", HIGH): "base",
+                                                                   ("n", HIGH): "second"})
+    for selected, expected in [({"base"}, 117), ({"mixed"}, private + 17), ({"mixed", "second"}, private + 57)]:
+        assert sum(size for shards, size in rows if not shards or selected.intersection(shards)) == expected

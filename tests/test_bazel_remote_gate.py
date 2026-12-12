@@ -533,6 +533,21 @@ def test_concurrency_above_one_is_bounded_and_exclusive_to_pr_gates(
     assert client.events == []
 
 
+def test_second_acknowledgement_write_failure_cancels_both_families(monkeypatch):
+    client = BoundedFallbackClient()
+
+    def record(invocation):
+        if invocation == 'parent-1':
+            raise OSError('receipt full')
+
+    monkeypatch.setattr(remote, 'record_run', record)
+    with pytest.raises(OSError, match='receipt full'):
+        remote.submit_shards(client, fallback_requests(), HEAD, concurrency=2)
+    assert client.events == [('submit', 0), ('submit', 1), ('cancel-child', 0), ('cancel', 0),
+                             ('cancel-child', 1), ('cancel', 1)]
+    assert not client.active
+
+
 def test_fallback_parallel_failure_cancels_every_admitted_shard_and_stops():
     client = BoundedFallbackClient(fail_first=True)
     with pytest.raises(remote.RemoteError):
@@ -764,7 +779,8 @@ class PlannedGateClient(ManifestClient):
             return cancelled(body)
         if (method == 'GetInvocation' and body.get('include_child_invocations')
                 and body['selector']['invocation_id'] == 'plan-parent'):
-            return {'invocation': [{'childInvocations': [{'invocationId': 'plan-bazel-child'}]}]}
+            return {'invocation': [{'id': {'invocationId': 'plan-parent'},
+                                    'childInvocations': [{'invocationId': 'plan-bazel-child'}]}]}
         if (method == 'Run'
                 and body['steps'][0]['run'].startswith('python3 tools/ci/bazel_selection.py plan ')):
             self.plan_calls.append(method)

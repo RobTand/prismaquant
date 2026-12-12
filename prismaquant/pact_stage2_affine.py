@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass
-from math import fsum, isfinite, sqrt
+from math import fsum, hypot, isfinite, sqrt
 from statistics import mean, stdev
 
 from scipy.stats import t as student_t
@@ -102,6 +102,8 @@ def replay_affine_prices(records, receipt, evidence, synchronous, qualified_grid
     for record in records:
         cell = record["cell"]
         model = AffineLatency.fit(cell, record["anchors"].values(), **record["tolerance"])
+        if any(k in record and record[k] != v for k, v in model.residuals().items()):
+            raise ValueError("affine residual differs from sealed paired trials")
         grid = sorted(qualified_grids[codec.sha256(cell)])
         if not all(a["q256"] in grid for a in model.anchors):
             raise ValueError("a latency anchor is outside its qualified launch or rank geometry")
@@ -117,6 +119,10 @@ class AffineLatency:
     intercept: float
     slope: float
     max_residual_ms: float
+    max_held_out_residual_ms: float
+
+    def residuals(self):
+        return dict(max_fitted_residual_ms=self.max_residual_ms, max_held_out_residual_ms=self.max_held_out_residual_ms)
 
     @classmethod
     def fit(cls, cell, observations, *, abs_tol_ms, rel_tol, ci_scale):
@@ -140,16 +146,19 @@ class AffineLatency:
                 raise ValueError("invalid or reused latency anchor evidence")
             sources.update(pins)
         lo, hi = anchors[0], anchors[-1]
-        slope = (hi["ms"]-lo["ms"])/(hi["q256"]-lo["q256"])
-        if slope < 0:
+        if hi["ms"] < lo["ms"]:
             raise ValueError("negative endpoint latency slope")
-        residuals = []
+        held_out = 0.
         for a in anchors[1:-1]:
-            pred = lo["ms"] + slope*(a["q256"]-lo["q256"])
+            t = (a["q256"] - lo["q256"]) / (hi["q256"] - lo["q256"])
+            pred = lo["ms"] + t * (hi["ms"] - lo["ms"])
             residual = abs(pred-a["ms"])
-            if residual > max(abs_tol_ms, rel_tol*a["ms"], ci_scale*a["ci95_halfwidth_ms"]):
-                raise ValueError(f"R{a['q256']} held-out latency residual {residual} ms exceeds tolerance")
-            residuals.append(residual)
+            # A/B draws pair only within an arm. Combine independent t half-widths at their full scale or higher.
+            margin = max(1, ci_scale) * hypot((1-t) * lo["ci95_halfwidth_ms"], a["ci95_halfwidth_ms"],
+                                              t * hi["ci95_halfwidth_ms"])
+            if residual + margin > max(abs_tol_ms, rel_tol * a["ms"]):
+                raise ValueError(f"R{a['q256']} held-out latency residual {residual} ms plus {margin} ms exceeds tolerance")
+            held_out = max(held_out, residual)
         # Fit OLS only after every interior anchor passes the independent endpoint fit.
         count = len(anchors)
         x = fsum(a["q256"] for a in anchors)/count
@@ -158,7 +167,8 @@ class AffineLatency:
         intercept = y-slope*x
         if slope < 0 or intercept+slope*lo["q256"] <= 0:
             raise ValueError("affine fit has negative slope or nonpositive latency")
-        return cls(deepcopy(cell), tuple(deepcopy(anchors)), intercept, slope, max(residuals))
+        fitted = max(abs(a["ms"] - (intercept + slope * a["q256"])) for a in anchors)
+        return cls(deepcopy(cell), tuple(deepcopy(anchors)), intercept, slope, fitted, held_out)
 
     def price(self, q):
         domain = continuous_domain(self.cell["family"], self.cell["structure"], self.cell["activation_contract"])
@@ -170,4 +180,4 @@ class AffineLatency:
                     latency_source="measured" if measured else "affine_verified",
                     cell=self.cell, q256=q, anchor_sha256=codec.sha256(self.anchors),
                     trials_sha256=[p for a in self.anchors for p in a["trials_sha256"]],
-                    max_held_out_residual_ms=self.max_residual_ms)
+                    **self.residuals())

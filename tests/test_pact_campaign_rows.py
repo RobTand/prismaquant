@@ -1,0 +1,143 @@
+"""Check the DAG against the launcher's actual job documents."""
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+from prismaquant.digests import DIRECT_ASCII_STRICT as codec
+from prismaquant.pact_campaign_io import read_pin, write
+from tests.pact_campaign_checkout import campaign_checkout, put  # noqa: F401
+from tests.pact_v2_fixtures import QWEN4_ARCH, QWEN4_IMAGE
+
+
+def test_saved_worker_boots_with_flux_environment(tmp_path, campaign_checkout, monkeypatch):
+    """One CPU, 1 GiB. Run the real wire join with only the Flux environment."""
+    import shutil
+    import subprocess
+    import tessera
+    from prismaquant import campaign_container_spec, flux_jobs as flux, pact_campaign, pact_campaign_reconcile as controller
+    from prismaquant.tessera_producer_tree import write_source_manifest
+
+    checkout, commit = campaign_checkout
+    root = Path(pact_campaign.__file__).resolve().parents[1]
+    launcher = "tools/pact_host_stage.py"
+    (checkout / "tools").mkdir()
+    shutil.copyfile(root / launcher, checkout / launcher)
+    copy = dict(dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(root / "prismaquant", checkout / "prismaquant", **copy)
+    pins = campaign_container_spec.TESSERA_PINS_ROOT
+    producer, = pins.iterdir()
+    shutil.copytree(Path(tessera.__file__).parent, producer / "src/tessera", **copy)
+    marker = tmp_path / "imported"
+    package = producer / "src/tessera/__init__.py"
+    with package.open("a") as module:
+        module.write(f"\nfrom pathlib import Path\nPath({str(marker)!r}).write_text(__file__)\n")
+    write_source_manifest(producer, producer.name)
+    spec = checkout / "prismaquant/campaign_container_spec.py"
+    spec.write_text(spec.read_text().replace('Path("/mnt/shared/tessera-pins")', f"Path({str(pins)!r})"))
+    monkeypatch.setattr(controller, "__file__", str(checkout / "prismaquant/pact_campaign_reconcile.py"))
+
+    def pinned(name, doc):
+        return dict(write(tmp_path, name, codec.encoded(doc)), path=str(tmp_path / name))
+
+    topology = pinned("topology", dict(blocks=[dict(module="proj", members=["proj"])]))
+    plan = pinned("plan", dict(stacks={}, fixed_members={}, topology_sha256=topology["sha256"]))
+    refs = dict(plan_inputs=plan, topology=topology)
+    docs = dict(execution=dict(python=sys.executable, resources=dict(output_bytes=4096)),
+                draw=dict(wire=dict(experts_per_shard=1)))
+    graph = controller._graph(docs, tmp_path, "wire", commit, refs)
+    shard = pinned("shard", dict(block="proj"))
+    parents = {"plan": refs, "wire[wire-proj-0-1]": {"shard/proj-0-1": shard}}
+    bound = graph.bind("wire", {p: SimpleNamespace(spec=SimpleNamespace(node_key=codec.sha256(p))) for p in parents}, parents)
+    job = bound.attempt(1, write=True)
+    native = tmp_path / "records" / job.node_key / "1"
+    monkeypatch.setattr(flux, "_SHARED_ROOT", tmp_path)
+    monkeypatch.setattr(flux, "_source_identity", lambda path: dict(checkout=str(path), commit=commit))
+    monkeypatch.setattr(flux, "_profile_identity", lambda _: dict(uri="local:///test"))
+    monkeypatch.setattr(flux, "_flux_run", lambda args, **kw: subprocess.CompletedProcess(args, 0, "101", ""))
+    flux.submit_job(job.argv, checkout=checkout, resources=flux.FluxResources(1, 1, 0, 60), record_dir=native)
+    argv = json.loads((native / "launch.json").read_bytes())["argv"]
+
+    def launch():
+        return subprocess.run(argv, cwd=checkout, capture_output=True, text=True, timeout=90,
+                              env={"PATH": "/usr/bin:/bin", "OUT": str(native), "FLUX_JOB_ID": "101"})
+
+    result = launch()
+    assert result.returncode == 0, result.stderr
+    assert Path(marker.read_text()) == package
+    assert argv[:3] == [sys.executable, "-I", "-B"]
+    assert json.loads((bound.root / "1/result/roster.json").read_bytes()) == {"proj-0-1": shard}
+    assert json.loads((bound.root / "1/completion.json").read_bytes())["request"] == bound.digest
+    probe = subprocess.run([*argv[:5], "--check-worker"], cwd=checkout, capture_output=True, text=True,
+                           timeout=90, env={"PATH": "/usr/bin:/bin", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"})
+    assert probe.returncode == 0 and probe.stdout.strip() == sys.executable, probe.stderr
+    assert not list(checkout.rglob("*.pyc")) and not list(producer.rglob("*.pyc"))
+    package.write_text("raise RuntimeError('unchecked import')")
+    refused = launch()
+    assert refused.returncode != 0 and "differs from its provisioned manifest" in refused.stderr
+    assert "unchecked import" not in refused.stderr
+
+
+def test_dag_rows_preserve_platform_and_planned_bundle_host(tmp_path, campaign_checkout, put, monkeypatch):
+    """One CPU, under 8 MiB of row data. Use the production planner and launcher arguments."""
+    from prismaquant import pact_campaign_reconcile as controller
+
+    def pinned(name, value):
+        ref = put(name, value)
+        return dict(ref, path=str(tmp_path / name))
+
+    model = tmp_path / "model"
+    model.mkdir()
+    blocks = [dict(module=f"layers.{i}.dense", members=[f"proj{i}"], layer_index=i) for i in range(2)]
+    topo = pinned("topology", dict(blocks=blocks))
+    images = {"aarch64-cuda": QWEN4_IMAGE, "x86_64-rocm": "registry/amd@sha256:" + "b" * 64}
+    env = dict(capture=dict(image=QWEN4_IMAGE), serving=dict(image=QWEN4_IMAGE), producers=images)
+    plan = pinned("plan", dict(model=str(model), topology_sha256=topo["sha256"], stacks={}, fixed_members={},
+                               environment=env, architectures=[QWEN4_ARCH], shared_files={}, tensor_parallel=1))
+    profile = pinned("profile", dict(plan_inputs_sha256=plan["sha256"], boundary_slot_bytes=1,
+        layers=[dict(forward_s=1, reverse_s=2, score_s=3)] * 2,
+        hosts=[dict(name=host, device_bytes=128_000_000_000) for host in ("sparklina", "sparky")]))
+    draw = dict(wire=dict(experts_per_shard=1), stage1=dict(experts_per_shard=1, stage1_planning=profile))
+    docs = dict(plan={}, draw=draw, execution=dict(resources=dict(output_bytes=10),
+        stages={"wire[wire-layers.1.dense-0-1]": dict(walltime_s=912)}))
+    planned = dict(plan_inputs=plan, topology=topo)
+    graph = controller._graph(docs, tmp_path, "stage1", "commit", planned)
+    launched = {}
+
+    def launch(argv, check):
+        assert check and argv[:3] == [sys.executable, "-m", "tools.tessera_campaign_container"]
+        assert argv[6:9] == ["python3", "-m", "prismaquant.pact_campaign"]
+        dest = Path(argv[-1])
+        assert dest.name not in launched
+        payload = json.loads(Path(argv[-2]).read_bytes())
+        launched[dest.name] = json.loads(argv[4]), payload
+        if argv[-3] == "wire-shard":
+            ref = write(dest, "wire-shard.json", codec.encoded(dict(inputs=payload)))
+            write(dest, "wire-shard.pin.json", codec.encoded(ref))
+        else:
+            shard, = payload["shards"]
+            wire = read_pin(dest, shard["wire_shard"])
+            assert wire["inputs"]["block"] == shard["block"]
+
+    monkeypatch.setattr(controller, "subprocess", SimpleNamespace(run=launch))
+    accepted = dict(plan=planned, capture=dict(hessian_reference=pinned("hessian", {})))
+    for name, node in graph.nodes.items():
+        stage = name.partition("[")[0]
+        if name in accepted or name == "stage1":
+            continue
+        request = graph.prepare(name, {p: accepted[p] for p in node.after})
+        output = tmp_path / name / "result"
+        controller._execute(None, stage, request, output)
+        if stage == "wire":
+            accepted[name] = controller.accept(stage, request, output)
+        if name != "wire":
+            generated, = json.loads((output / "jobs/jobs.json").read_bytes())
+            assert generated["placement"] == node.resource_req.placement
+    assert set(launched) == {"wire-layers.0.dense-0-1", "wire-layers.1.dense-0-1", "b2-chunk-0-l0-0", "b2-chunk-1-l1-1"}
+    for i, platform in enumerate(("aarch64-cuda", "x86_64-rocm")):
+        launch, payload = launched[f"wire-layers.{i}.dense-0-1"]
+        assert launch["producer_platform"] == payload["producer_platform"] == platform
+        assert launch["container"]["image"] == images[platform]
+    assert graph.nodes["wire[wire-layers.1.dense-0-1]"].resource_req.walltime_s == 912
+    assert graph.nodes["stage1[b2-chunk-0-l0-0]"].resource_req.placement == "host:sparklina"
+    assert graph.nodes["stage1[b2-chunk-1-l1-1]"].resource_req.placement == "host:sparky"

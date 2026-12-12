@@ -1,7 +1,6 @@
 """ctypes bridge to the ``pq-allocator-core-rs`` cdylib (stdlib and ``digests`` only; #5660).
 
-The library is the engine that :func:`prismaquant.rust_engines.locate_engine` finds; with none it
-refuses. ``PQ_ALLOCATOR_CORE_ENGINE``, when set, must be ``rust`` (#6074). The library
+An explicit ``PQ_ALLOCATOR_CORE_ENGINE`` requires ``rust`` (#6074). The library
 is a trusted binary: ``PQ_ALLOCATOR_CORE_RS_SHA256`` pins its bytes, and the bytes
 that were hashed are the bytes that run (copied once into a sealed memfd, then
 loaded from that descriptor). The configuration is checked on every call, before
@@ -22,7 +21,7 @@ import stat
 import threading
 
 from .digests import bytes_sha256hex, is_sha256hex
-from .rust_engines import locate_engine
+from .rust_engines import optional_engine
 
 ENGINE_ENV, LIB_ENV, SHA_ENV = "PQ_ALLOCATOR_CORE_ENGINE", "PQ_ALLOCATOR_CORE_RS_LIB", "PQ_ALLOCATOR_CORE_RS_SHA256"
 ABI_VERSION = 2
@@ -126,11 +125,13 @@ def _alloc_core_open_library(path: str, pin: str) -> ctypes.CDLL | AllocatorCore
     return lib
 
 
-def allocator_core_engine() -> ctypes.CDLL:
-    """The verified library."""
+def allocator_core_engine() -> ctypes.CDLL | None:
     if (mode := os.environ.get(ENGINE_ENV, "rust")) != "rust":
         raise AllocatorCoreError(f"{ENGINE_ENV} must be rust, not {mode!r}")
-    path, pin = locate_engine("pq-allocator-core-rs")
+    engine = optional_engine("pq-allocator-core-rs")
+    if engine is None:
+        return None
+    path, pin = engine
     if not is_sha256hex(pin):
         raise AllocatorCoreError(f"{LIB_ENV} requires its lowercase SHA-256 in {SHA_ENV}")
     _check_path(path)

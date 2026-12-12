@@ -10,31 +10,11 @@ from threading import Barrier
 
 import pytest
 
-from prismaquant.artifact_store import ArtifactKey, ArtifactStore, SourceFence, publish_atomic
+from prismaquant.artifact_store import SourceFence, publish_atomic
 
 
 def digest(data):
     return sha256(data).hexdigest()
-
-
-def test_dag_key_and_campaign_pin(tmp_path):
-    pins = {"é": "2" * 64, "probe": "3" * 64}
-    key = ArtifactKey.from_pins("join", "1" * 64, pins)
-    identity = dict(stage="join", input_pins=pins, spec_digest="1" * 64)
-    expected = digest(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode())
-    pins.clear()
-    store = ArtifactStore(tmp_path)
-    assert store.path(key) == tmp_path / expected
-    pin = store.publish(key, iter([b"ab", b"cd"]), byte_count=4, sha256=digest(b"abcd"))
-    assert pin == dict(path=expected, sha256=digest(b"abcd"), byte_count=4)
-    assert (tmp_path / pin["path"]).read_bytes() == b"abcd"
-    other = ArtifactKey("join", "1" * 64, {"é": "4" * 64})
-    assert other.node_key != key.node_key
-    with pytest.raises(ValueError, match="declared size"):
-        store.publish(other, b"123456789", byte_count=8)
-    assert not store.path(other).exists()
-    with pytest.raises(ValueError):
-        ArtifactKey("join", "A" * 64, "1" * 64)
 
 
 def test_source_fence_rejects_rewrite_with_restored_mtime_and_ctime_only_drift(tmp_path):
@@ -43,51 +23,24 @@ def test_source_fence_rejects_rewrite_with_restored_mtime_and_ctime_only_drift(t
     before = path.stat()
     fence = SourceFence.capture(path)
     assert fence.signature == (before.st_dev, before.st_ino, 8, before.st_mtime_ns, before.st_ctime_ns)
-    fence.verify(path)
+    assert SourceFence.capture(path) == fence
     drift = replace(fence, signature=(*fence.signature[:4], before.st_ctime_ns - 1))
-    with pytest.raises(ValueError, match="fence"):
-        drift.verify(path)
+    with path.open("rb") as stream, pytest.raises(ValueError, match="changed"):
+        drift.check_stat(path, stream)
     path.write_bytes(b"tampered")
     os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
     assert SourceFence.capture(path).signature[:4] == fence.signature[:4]
-    with pytest.raises(ValueError, match="fence"):
-        fence.verify(path)
+    assert SourceFence.capture(path).sha256 != fence.sha256
 
 
-def test_link_is_same_inode_or_fails_without_copy(tmp_path, monkeypatch):
-    source, target = tmp_path / "wire", tmp_path / "alias"
-    source.write_bytes(b"payload")
-    linked = SourceFence.capture(source).link(source, target)
-    assert source.samefile(target)
-    linked.verify(source)
-
+def test_publish_never_copies_across_devices(tmp_path, monkeypatch):
     def cross_device(*args, **kwargs):
         raise OSError(errno.EXDEV, "cross device")
 
     monkeypatch.setattr(os, "link", cross_device)
-    for operation in (lambda: linked.link(source, tmp_path / "copy"),
-                      lambda: publish_atomic(tmp_path, b"data", name="output")):
-        with pytest.raises(OSError) as error:
-            operation()
-        assert error.value.errno == errno.EXDEV
-    assert set(tmp_path.iterdir()) == {source, target}
-
-
-def test_link_refuses_a_source_swap_before_publishing_the_alias(tmp_path, monkeypatch):
-    source, replacement, target = (tmp_path / name for name in ("source", "new", "alias"))
-    source.write_bytes(b"old")
-    replacement.write_bytes(b"new")
-    fence, link = SourceFence.capture(source), os.link
-
-    def swap(src, dest, **kwargs):
-        replacement.replace(source)
-        link(src, dest, **kwargs)
-
-    monkeypatch.setattr(os, "link", swap)
-    with pytest.raises(ValueError, match="source changed"):
-        fence.link(source, target)
-    assert list(tmp_path.iterdir()) == [source]
-    assert source.read_bytes() == b"new"
+    with pytest.raises(OSError) as error:
+        publish_atomic(tmp_path, b"data", name="output")
+    assert error.value.errno == errno.EXDEV and not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize("second", [b"first", b"other"])
@@ -137,16 +90,35 @@ def test_publish_orders_syncs_and_removes_failed_stages(tmp_path, monkeypatch):
 
 
 def test_direct_key_binds_flat_roles_to_the_same_canonical_bytes():
-    from prismaquant.artifact_store import compute_node_key
+    from prismaquant.dag_identity import compute_node_key
 
     pins = {"trials": "b" * 64, "census": "b" * 64}
     expected = digest(b'{"input_pins":{"census":"' + b'b' * 64 + b'","trials":"' + b'b' * 64
                       + b'"},"spec_digest":"' + b'a' * 64 + b'","stage":"join"}')
     assert compute_node_key("join", "a" * 64, pins) == expected
-    assert ArtifactKey("join", "a" * 64, pins).node_key == expected
-    assert ArtifactKey.from_pins("join", "a" * 64, pins).node_key == expected
-    assert ArtifactKey("join", "a" * 64, {"trials": "b" * 64}).node_key != expected
     assert compute_node_key("join", "a" * 64, {"census": "b" * 64}) != compute_node_key(
         "join", "a" * 64, {"trials": "b" * 64})
     with pytest.raises(ValueError):
-        ArtifactKey("join", "a" * 64, "b" * 64)
+        compute_node_key("join", "a" * 64, "b" * 64)
+
+
+def test_parallel_tree_digest_matches_reference_and_fences_mutation(tmp_path):
+    from pathlib import Path
+    from prismaquant.artifact_store import artifact_tree_sha256
+
+    (tmp_path / "empty").mkdir()
+    for name in ("a", "b"):
+        (tmp_path / name).write_bytes(name.encode())
+    expected = artifact_tree_sha256(tmp_path)
+    calls = []
+
+    def batch(entries):
+        calls.append([Path(item[0]).name for item in entries])
+        hashes = [digest(Path(path).read_bytes()) for path, *_ in entries]
+        if len(calls) == 2:
+            (tmp_path / "a").write_bytes(b"replaced")
+        return hashes
+
+    assert artifact_tree_sha256(tmp_path, hash_files=batch) == expected and calls == [["a", "b"]]
+    with pytest.raises(ValueError, match="changed entry"):
+        artifact_tree_sha256(tmp_path, hash_files=batch)

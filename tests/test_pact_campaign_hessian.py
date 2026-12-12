@@ -4,6 +4,8 @@ from functools import partial
 from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
+import errno
+import fcntl
 import os
 
 from safetensors import safe_open
@@ -30,7 +32,7 @@ class TinyPackedStack(torch.nn.Module):
             mask = top_k_index[:, 0] == expert
             if mask.any():
                 gate, up = torch.nn.functional.linear(hidden_states[mask], self.gate_up_proj[expert]).chunk(2, -1)
-                result[mask] = torch.nn.functional.linear(gate + up, self.down_proj[expert]) * top_k_weights[mask]
+                result[mask] = torch.nn.functional.linear(2 * gate + up / 2, self.down_proj[expert]) * top_k_weights[mask]
         return result
 
 
@@ -266,6 +268,259 @@ def test_refused_fit_leaves_no_output(tmp_path, monkeypatch, capsys, case, reaso
         assert trace == ["publish", "parent fsync", "rollback", "parent fsync"]
     if case in ("corrupt", "disk"):
         assert teacher.calls == 0
+
+
+@pytest.mark.parametrize("mtp", [False, True])
+@pytest.mark.parametrize("case,reason", [
+    ("disk", "insufficient disk"), ("wide", "1849688064"), ("queue", "hessian_write_budget_bytes"),
+])
+def test_fit_admission_precedes_teacher(tmp_path, monkeypatch, mtp, case, reason):
+    fit_fixture(tmp_path, monkeypatch, "", 2)
+    spec = campaign_json((tmp_path / "spec.json").read_bytes())
+    plan = read_pin(tmp_path, spec["plan_inputs"])
+    for name, unit in plan["expert_units"].items():
+        if not name.endswith("down_proj"):
+            unit["cols"] = 7168
+    if mtp:
+        plan["mtp_plan"] = dict(expert_units=plan["expert_units"], stacks=plan["stacks"],
+                                members={b["module"]: b["members"] for b in read_pin(tmp_path, spec["topology"])["blocks"]},
+                                source_keys=plan["source_keys"])
+    spec["plan_inputs"] = write(tmp_path, "wide.json", codec.encoded(plan))
+    if case == "wide":
+        spec["moe_hessian_eps"] = 0.25
+    if case == "queue":
+        spec["hessian_write_budget_bytes"] = 1 << 20
+    monkeypatch.setattr(stage, "disk_usage", lambda _: SimpleNamespace(free=0 if case == "disk" else 1 << 40))
+    monkeypatch.setattr(stage, "native_teacher", lambda *a, **kw: pytest.fail("loaded the teacher before admission"))
+    capture = stage.capture_mtp_hessians if mtp else stage.capture_hessians
+    with pytest.raises(ValueError, match=reason):
+        capture(spec, tmp_path, tmp_path, final_output=tmp_path, device="cpu")
+
+
+@pytest.mark.parametrize("slots", [1, 2])
+def test_fit_writer_limits_bytes_before_host_staging(tmp_path, monkeypatch, slots):
+    fit_fixture(tmp_path, monkeypatch, "", 2)
+    spec = campaign_json((tmp_path / "spec.json").read_bytes())
+    spec["hessian_write_budget_bytes"] = slots * ((1 << 20) + (32 << 10))
+    held = []
+    peak = 0
+    host = stage._FitGram.host_tensors
+
+    def stage_one(gram):
+        nonlocal peak
+        held.append(gram.cols)
+        peak = max(peak, len(held))
+        return host(gram)
+
+    class Deferred(Future):
+        def result(self):
+            if not self.done():
+                self.set_result(self.finish())
+                held.pop()
+            return super().result()
+
+    def submit(fn, *args):
+        job = Deferred()
+        job.finish = partial(fn, *args)
+        return job
+
+    monkeypatch.setattr(stage._FitGram, "host_tensors", stage_one)
+    monkeypatch.setattr(stage, "ENGINE", SimpleNamespace(width=5, submit=submit))
+    out = tmp_path / "out"
+    out.mkdir()
+    stage.capture_hessians(spec, tmp_path, out, final_output=out)
+    assert not held and peak == slots
+    with stage.cache.open_hessian_reference(out / "hessian_capture.references.json") as owner:
+        assert torch.equal(owner["lm_head"], torch.tensor([[1215., 567.], [567., 486.]]))
+
+
+@pytest.mark.parametrize("change", ["none", "mutate", "replace"])
+def test_dense_fit_shares_only_the_same_stream(change):
+    names = ("gate_proj", "up_proj", "q_proj", "k_proj", "v_proj", "down_proj")
+    with torch.random.fork_rng():
+        torch.manual_seed(6258)
+        dense = {n: torch.nn.Linear(2, 2) for n in names}
+
+    model = torch.nn.ModuleDict(dense)
+    def forward(input_ids, use_cache):
+        x = input_ids.float()
+        for n in names:
+            if n == "up_proj" and input_ids[0, 0] == 3:
+                if change == "mutate":
+                    x.neg_()
+                if change == "replace":
+                    x = -x
+            model[n](x)
+
+    model.forward = forward
+    # Opposite signs give the same Gram. The common prefix also agrees.
+    fit = torch.tensor([[1, 2], [3, 4]])
+    grams = stage._fit_chunk(model, fit, [[(dense, None)]], {}, 1, SimpleNamespace(check=lambda *a, **kw: None))
+    assert ("q_proj", "k_proj", "v_proj") in grams and ("down_proj",) in grams
+    assert (("gate_proj", "up_proj") in grams) == (change == "none")
+    assert {name for group in grams for name in group} == set(names)
+    assert all(torch.equal(g.hessian, torch.tensor([[10., 14.], [14., 20.]])) for g in grams.values())
+
+
+@pytest.fixture
+def clone_files(monkeypatch):
+    ioctl = fcntl.ioctl
+    calls = []
+    def clone(dst, op, src, *args):
+        if op != 0x40049409:
+            return ioctl(dst, op, src, *args)
+        try:
+            ioctl(dst, op, src)
+            calls.append("native")
+        except OSError as error:
+            if error.errno not in (errno.EOPNOTSUPP, errno.ENOTTY, errno.EINVAL):
+                raise
+            size = os.fstat(src).st_size
+            assert os.pwrite(dst, os.pread(src, size, 0), 0) == size
+            calls.append("emulated")
+        return 0
+    monkeypatch.setattr(fcntl, "ioctl", clone)
+    return calls
+
+
+def unsupported_clone(*args):
+    raise OSError(errno.EOPNOTSUPP, "unsupported")
+
+
+@pytest.mark.parametrize("process_global", [True, False], ids=["global", "native"])
+@pytest.mark.parametrize("queued", [True, False], ids=["queue", "direct"])
+def test_overlapping_fit_writes_keep_alignment(tmp_path, monkeypatch, clone_files, process_global, queued):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Event
+    from unittest.mock import patch
+    from torch.utils import serialization
+
+    # Torch 2.11 uses a shared setting. Newer Torch builds use context-local overrides.
+    if process_global:
+        save = SimpleNamespace(storage_alignment=64, compute_crc32=True)
+        monkeypatch.setattr(serialization, "config", SimpleNamespace(
+            save=save, load=serialization.config.load,
+            patch=lambda key, value: patch.object(save, key.removeprefix("save."), value)))
+    save = serialization.config.save
+    first_gate, first_done, gates = Event(), Event(), Barrier(4, timeout=60)
+    original = stage.write_activation_cache_entry
+    shared = {}
+
+    def write_pair(directory, name, *args, **kwargs):
+        path = original(directory, name, *args, **kwargs)
+        if name.endswith(".gate_proj"):
+            if name == "0.gate_proj":
+                first_gate.set()
+            gates.wait()
+            if name != "0.gate_proj":
+                assert first_done.wait(60)
+        else:
+            shared[name] = kwargs["serialized_digest"].shared_bytes
+        return path
+
+    def submit(fn, *args):
+        job = pool.submit(fn, *args)
+        if not jobs:
+            job.add_done_callback(lambda _: first_done.set())
+            assert first_gate.wait(60)
+        jobs.append(job)
+        return job
+
+    # Four writers, below 8 MiB in total. Worker zero exits between the other gate and up writes.
+    jobs, grams, keys = [], {}, {}
+    for i in range(4):
+        pair = (f"{i}.gate_proj", f"{i}.up_proj")
+        keys.update(zip(pair, pair))
+        grams[pair] = stage._FitGram(64)
+        grams[pair].accumulate(torch.full((1, 64), float(i + 1)), 1)
+    monkeypatch.setattr(stage, "write_activation_cache_entry", write_pair)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        monkeypatch.setattr(stage, "ENGINE", SimpleNamespace(width=5, submit=submit))
+        if queued:
+            writes = stage._FitWrites(tmp_path, keys, SimpleNamespace(check=lambda *a, **k: None), 8 << 20, keys)
+            entries, *_ = writes.write_layers((g for g in [grams]), SimpleNamespace(require_unchanged=lambda: None), cuda=False)
+        else:
+            for pair, gram in grams.items():
+                submit(stage._write_fit_groups, tmp_path, [(pair, 1, gram.host_tensors())], True)
+            entries = {name: entry for job in jobs for name, entry, *_ in job.result()}
+    assert save.storage_alignment == 64
+    assert entries.keys() == keys.keys()
+    assert shared.keys() == {f"{i}.up_proj" for i in range(4)}
+    assert all(size >= 64 * 64 * 4 for size in shared.values())
+    for name, entry in entries.items():
+        path = tmp_path / entry["path"]
+        assert file_sha256hex(path) == entry["sha256"]
+        payload = torch.load(path, weights_only=True, mmap=True)
+        assert payload["name"] == name and torch.all(payload["hessian"] == (int(name[0]) + 1)**2)
+
+
+def test_fit_disk_admission_requires_clone_support_for_shared_space(tmp_path, monkeypatch, clone_files):
+    # Two 64 MiB Grams. Space covers one Gram, the largest temporary file and metadata.
+    units = {f"expert.0.{role}_proj": dict(tensor=f"expert.0.{role}_proj.weight", rows=1, cols=4096,
+             source_tensor="expert.gate_up_proj", source_slice=dict(transpose=False), expert=0, group="w13")
+             for role in ("gate", "up")}
+    monkeypatch.setattr(stage, "read_artifact_header", lambda _: {"expert.gate_up_proj": dict(shape=[1, 2, 4096])})
+    monkeypatch.setattr(stage, "disk_usage", lambda _: SimpleNamespace(free=200 << 20))
+    admit = partial(stage._fit_preflight, tmp_path, dict(expert_units=units), [list(units)], {}, tmp_path)
+    keys, _, _, required = admit()
+    assert clone_files
+    monkeypatch.setattr(fcntl, "ioctl", unsupported_clone)
+    with pytest.raises(ValueError, match="insufficient disk"):
+        admit()
+    writes = stage._FitWrites(tmp_path, keys, SimpleNamespace(check=lambda *a, **k: None),
+                              2 << 20, required)
+    gram = stage._FitGram(64)
+    gram.accumulate(torch.ones(1, 64), 1)
+    with pytest.raises(ValueError, match="required Hessian clone unavailable"):
+        writes.write_layers((layer for layer in [{tuple(units): gram}]),
+                            SimpleNamespace(require_unchanged=lambda: None), cuda=False)
+    assert not (tmp_path / "inputs" / stage.activation_cache_filename("expert.0.up_proj")).exists()
+
+
+@pytest.mark.parametrize("can_clone", [True, False])
+def test_shared_fit_payload_writes_one_gram(tmp_path, monkeypatch, clone_files, can_clone):
+    # One CPU worker, less than 32 MiB. Use the 7168:2048 width ratio at one eighth scale.
+    gate, up, down = ("expert.0." + role + "_proj" for role in ("gate", "up", "down"))
+    x, z = torch.arange(896.).reshape(1, -1), torch.arange(256.).reshape(1, -1)
+    groups = [((gate, up), 1, (x.T @ x, x, 895.)), ((down,), 1, (z.T @ z, z, 255.))]
+    opened = Path.open
+    written = 0
+
+    def meter(path, *args, **kwargs):
+        handle = opened(path, *args, **kwargs)
+        if path.name.endswith(".pt.tmp"):
+            write_bytes = handle.write
+            def counted(data):
+                nonlocal written
+                written += len(data)
+                return write_bytes(data)
+            handle.write = counted
+        return handle
+
+    def io_bytes():
+        return next(int(line.split()[1]) for line in Path("/proc/self/io").read_text().splitlines()
+                    if line.startswith("write_bytes:"))
+
+    monkeypatch.setattr(Path, "open", meter)
+    if not can_clone:
+        monkeypatch.setattr(fcntl, "ioctl", unsupported_clone)
+    before = io_bytes()
+    entries = {k: entry for k, entry, *_ in stage._write_fit_groups(tmp_path, groups)}
+    process_writes = io_bytes() - before
+    assert len({e["sha256"] for e in entries.values()}) == 3
+    for key, rows in ((gate, x), (up, x), (down, z)):
+        path = tmp_path / entries[key]["path"]
+        assert file_sha256hex(path) == entries[key]["sha256"]
+        payload = torch.load(path, weights_only=True)
+        assert payload["name"] == key and torch.equal(payload["hessian"], rows.T @ rows)
+    logical = sum((tmp_path / entry["path"]).stat().st_size for entry in entries.values())
+    print(f"Hessian serializer wrote {written} of {logical} bytes with {clone_files} FICLONE. "
+          f"The process wrote {process_writes} bytes.")
+    if can_clone:
+        assert len(clone_files) == 1
+        assert 0.51 < written / logical < 0.53
+    else:
+        assert written == logical
 
 
 @pytest.fixture
@@ -687,8 +942,8 @@ def test_fit_writer_checks_completed_future_before_next_layer(tmp_path, monkeypa
 
     monkeypatch.setattr(stage, "ENGINE", SimpleNamespace(width=2, submit=submit))
     monkeypatch.setattr(stage, "release_activation_cache_file_pages", release)
-    run = partial(stage._write_fit_layers, tmp_path, layers(), dict(a="a", b="b"),
-                  SimpleNamespace(check=check), SimpleNamespace(require_unchanged=lambda: None), cuda=False)
+    writes = stage._FitWrites(tmp_path, dict(a="a", b="b"), SimpleNamespace(check=check), (5 << 20) + 16384)
+    run = partial(writes.write_layers, layers(), SimpleNamespace(require_unchanged=lambda: None), cuda=False)
     if fail:
         with pytest.raises(OSError, match="writer stopped"):
             run()
@@ -1207,6 +1462,32 @@ def test_dense_partitions_and_qwen4_mtp_mask_contract(monkeypatch):
     assert len(mask_calls) == 1 and mask_calls[0][4] is False and torch.equal(mask_calls[0][3], pos)
 
 
+def test_mtp_fit_limits_layers_and_samples_fisher_once(monkeypatch):
+    wrapper = torch.nn.Module()
+    draft = wrapper.mtp = torch.nn.Module()
+    with torch.random.fork_rng():
+        torch.manual_seed(6258)
+        draft.layers = torch.nn.ModuleList([torch.nn.Linear(1, 1, bias=False) for _ in range(3)])
+        model = SimpleNamespace(lm_head=torch.nn.Linear(1, 2))
+    for layer in draft.layers:
+        layer.weight = torch.nn.Parameter(torch.tensor([[2.]]), requires_grad=False)
+    def forward(x, h, pos):
+        for layer in draft.layers:
+            x = layer(x)
+        return x
+    draft.forward = forward
+    body = SimpleNamespace(embed_tokens=lambda ids: ids.float().unsqueeze(-1))
+    monkeypatch.setattr(stage, "_collect_mtp_body_hidden", lambda *args: (body, [torch.zeros(1, 3, 1)], None))
+    profile = SimpleNamespace(mtp_body_hidden=lambda h, head: h)
+    dense = {f"mtp.layers.{i}.proj": layer for i, layer in enumerate(draft.layers)}
+    fisher = stage.OutputFisher()
+    passes = list(stage._fit_mtp_layer(model, profile, wrapper, torch.tensor([[0, 1, 2]]),
+                                      dense, {}, {}, 1, SimpleNamespace(check=lambda *a, **k: None), fisher=fisher))
+    assert [len(p) for p in passes] == [2, 1]
+    assert [gram.hessian.item() for p in passes for gram in p.values()] == [5., 20., 80.]
+    assert fisher.tokens == 2 and fisher.sums.keys() == dense.keys()
+
+
 class _TinyMtpExperts(torch.nn.Module):
     def __init__(self, d=64):
         from transformers.integrations import moe
@@ -1240,7 +1521,7 @@ class _TinyMtpModule(torch.nn.Module):
         return self.layers[0].mlp.experts(flat, idx, torch.ones_like(idx, dtype=flat.dtype))
 
 
-def test_capture_mtp_hessians_collection_wire_mtp_and_export_arm(tmp_path, monkeypatch):
+def test_capture_mtp_hessians_collection_wire_mtp_and_export_arm(tmp_path, monkeypatch, clone_files):
     from tessera.export import ActivationSource
     from prismaquant import grouped_experts, pact_campaign_offload as offload, pact_campaign_wire as wire_mod
     from prismaquant.tessera_calibration_cache import open_hessian_reference
@@ -1340,6 +1621,12 @@ def test_capture_mtp_hessians_collection_wire_mtp_and_export_arm(tmp_path, monke
         expected_x = (body.embed_tokens(fit[:, 1:]) + body.embed_tokens(fit[:, :-1])).reshape(-1, d).float()
         torch.testing.assert_close(owner["mtp.layers.0.self_attn.o_proj"], expected_x.T @ expected_x, rtol=1e-5, atol=1e-6)
         assert sum(owner.counts[f"mtp.layers.0.mlp.experts.{e}.gate_proj"] for e in (0, 1)) == 4
+        assert len(clone_files) == 2
+        for e in (0, 1):
+            expert = f"mtp.layers.0.mlp.experts.{e}."
+            gate = owner[expert + "gate_proj"]
+            assert torch.equal(gate.view(torch.int32), owner[expert + "up_proj"].view(torch.int32))
+            assert not torch.equal(gate, owner[expert + "down_proj"])
 
     # The same draft graph supplies output Fisher weights at its four shifted positions.
     weighted = tmp_path / "mtp-fisher"
@@ -1414,6 +1701,15 @@ def test_capture_mtp_hessians_collection_wire_mtp_and_export_arm(tmp_path, monke
         offload.export_arm(exp_base | dict(mtp_wires=mtp_wire_pin, mtp_hessian_reference=mtp_h_pin, device="cuda"), tmp_path, exp_ok)
     assert seen["device"] == "cuda" and seen["hessian"].endswith(".collection.references.json") and seen["files"] and set(seen["manifest"]["units"]) == {"mtp.layers.0.self_attn.o_proj", *exp_units}
     assert {"model.language_model.layers.0", "mtp.layers.0.self_attn.o_proj"} <= seen["coll_units"]
+    entries = campaign_json((mtp_out / "capture_manifest.json").read_bytes())["entries"]
+    for role in ("gate_proj", "up_proj"):
+        key = "mtp.layers.0.mlp.experts.0." + role
+        path = mtp_out / entries[key]["path"]
+        raw = bytearray(path.read_bytes())
+        raw[torch._C.PyTorchFileReader(str(path)).get_record_offset("data/0") + 8192] ^= 1
+        path.write_bytes(raw)
+        with open_hessian_reference(mtp_ref_path) as owner, pytest.raises(stage.GrammarError, match="checksum mismatch"):
+            owner[key]
 
 
 def test_routed_input_hessians_replay_and_publish(tmp_path, monkeypatch):
@@ -1421,7 +1717,7 @@ def test_routed_input_hessians_replay_and_publish(tmp_path, monkeypatch):
     from dataclasses import make_dataclass
     from prismaquant.pact_campaign_io import require_fit_calibration
 
-    _, fit, _ = fit_fixture(tmp_path, monkeypatch, "", 1)
+    teacher, fit, _ = fit_fixture(tmp_path, monkeypatch, "", 2)
     # CI with the previous producer still exercises the replay and sink contracts.
     try:
         from tessera import moe_hessian_streaming
@@ -1456,13 +1752,14 @@ def test_routed_input_hessians_replay_and_publish(tmp_path, monkeypatch):
     assert calibration["moe_hessian_eps"] == 0.5
     with pytest.raises(ValueError, match="routed Hessian"):
         require_fit_calibration({}, calibration, calibration | {"moe_hessian_eps": 1})
+    assert teacher.calls == 2 * len(fit)  # The two layers fit one pass. The head needs a second pass.
 
 
 def test_requested_routed_hessians_require_streaming_producer(monkeypatch, tmp_path):
     import sys
     monkeypatch.setitem(sys.modules, "tessera.moe_hessian_streaming", None)
     with pytest.raises(ValueError, match="requires Tessera moe_hessian_streaming"):
-        stage._RoutedFit({"moe_hessian_eps": 0}, tmp_path, {}, {})
+        stage._RoutedFit({"moe_hessian_eps": 0}, None, {})
 
 
 def test_output_fisher_matches_sampled_softmax_and_sums_shared_tap_rows():
@@ -1624,6 +1921,8 @@ def test_capture_hout_diags_and_open_exact_wire_source(tmp_path, monkeypatch):
     weights = read_tensors(out, diag)
     assert weights.keys() == capture["units"].keys()
     assert all(v.shape == (2,) and (v > 0).all() for v in weights.values())
+    expert = "model.language_model.layers.0.mlp.experts.0."
+    assert torch.equal(weights[expert + "gate_proj"], 16 * weights[expert + "up_proj"])
     spec.update({k: dict(receipt[k], path=str(out / receipt[k]["path"])) for k in ("hout_diags", "hessian_reference")})
     plan = read_pin(tmp_path, spec["plan_inputs"])
     producer = export.ActivationSource

@@ -1,11 +1,11 @@
 """Translate campaign jobs into saved native launches and owned Spark drains."""
 
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from functools import cached_property
 from pathlib import Path
-import shlex
 import subprocess
+import tempfile
 import time
 
 from . import flux_jobs as flux
@@ -41,41 +41,33 @@ def _campaign_verdict(result, saved, argv):
             or result.job_id != saved.job_id):
         return unknown
     code = result.payload_exit
-    if result.status == "failed" and code == 255 and argv[0] == "/usr/bin/ssh":
-        return unknown
     if result.status == "running":
         return JobStatus(JobState.RUNNING)
-    path = saved.record_dir / "failure.json"
-    try:
-        failure = None
-        if path.exists() or path.is_symlink():
-            doc = decode_document(read_document(path, 4096)[0])
-            failure = FailureClass(doc["failure"])
-            launch = shlex.split(argv[-1]) if argv[0] == "/usr/bin/ssh" else argv
-            operation = launch[launch.index("--worker") + 1]
-            expected = failure_record(path.parent, saved.job_id, operation, code, failure)
-            if (result.status != "failed" or not code
-                    or DIRECT_ASCII_STRICT.encoded(doc) != DIRECT_ASCII_STRICT.encoded(expected)):
-                return unknown
-    except (OSError, KeyError, TypeError, IndexError, ValueError):
-        return unknown
-    if result.status == "failed":
-        if failure is None:
-            if code in (None, 0, 137, 143, -9, -15):
-                return unknown
-            failure = FailureClass.TRANSIENT_INFRA if code == 75 else FailureClass.CONTRACT_FAILURE
-        return JobStatus(JobState.FAILED, failure, f"exit {code}")
     if result.status == "canceled":
-        return JobStatus(JobState.FAILED, FailureClass.CONTRACT_FAILURE, "canceled")
+        return JobStatus(JobState.FAILED, FailureClass.UNCLASSIFIED, "canceled")
     if result.status == "dependency-failed":
         return JobStatus(JobState.DEPENDENCY_FAILED)
-    return JobStatus(JobState.SUCCEEDED) if result.status == "succeeded" and code == 0 else unknown
+    path = saved.record_dir / "failure.json"
+    if result.status != "failed":
+        if result.status == "succeeded" and code == 0 and not (path.exists() or path.is_symlink()):
+            return JobStatus(JobState.SUCCEEDED)
+        return unknown
+    if code and code not in (137, 142, 143, -9, -14, -15):
+        try:
+            doc = decode_document(read_document(path, 4096)[0])
+            failure = FailureClass(doc["failure"])
+            operation = argv[argv.index("--worker") + 1]
+            expected = failure_record(path.parent, saved.job_id, operation, code, failure)
+            if DIRECT_ASCII_STRICT.encoded(doc) == DIRECT_ASCII_STRICT.encoded(expected):
+                return JobStatus(JobState.FAILED, failure, f"exit {code}")
+        except (OSError, KeyError, TypeError, IndexError, ValueError):
+            pass
+    return JobStatus(JobState.FAILED, FailureClass.UNCLASSIFIED, f"exit {code}")
 
 
 class FluxBackend:
-    def __init__(self, checkout: Path, records: Path, *, proxy_hosts=("void", "mac"), clock=time.time):
+    def __init__(self, checkout: Path, records: Path, *, clock=time.time):
         self.checkout, self.records = Path(checkout).resolve(), Path(records).resolve()
-        self.proxy_hosts = frozenset(proxy_hosts)
         self.clock = clock
         self.leases = self.records / "leases"
 
@@ -94,7 +86,13 @@ class FluxBackend:
     def attempts(self):
         """Account for records outside the selected campaign, even after ledger loss."""
         return {(root.name, int(attempt.name)) for root in self.records.iterdir() if len(root.name) == 64
-                for attempt in root.iterdir()}
+                for attempt in root.iterdir() if not self._unsubmitted(attempt)}
+
+    @staticmethod
+    def _unsubmitted(path):
+        # Flux publishes submission.json before its first call to the broker.
+        return not (path / "submission.json").exists() and all(
+            item.name in {"launch.json", "launch.json.tmp", "submission.json.tmp"} for item in path.iterdir())
 
     def reconcile(self, node_key: str) -> SubmissionRecord | None:
         return self._load_record(node_key, check_source=True)
@@ -113,8 +111,11 @@ class FluxBackend:
         lease = self._owned_lease(node_key)
         ids = []
         for i in range(1, len(entries) + 1):
+            directory = root / str(i)
+            if i == len(entries) and self._unsubmitted(directory):
+                break
             try:
-                saved = flux.load_submission(root / str(i))
+                saved = flux.load_submission(directory)
             except (flux.SubmissionUnknown, FileNotFoundError):
                 check.require(i == len(entries), "retry after an unknown attempt")
                 return SubmissionRecord(node_key, None, tuple(ids), lease)
@@ -126,11 +127,6 @@ class FluxBackend:
     def _settings(self, spec, dependencies, host_override):
         req = spec.resource_req
         argv, placement = spec.argv, req.placement
-        host = placement.removeprefix("host:")
-        if placement.startswith("host:") and host in self.proxy_hosts:
-            check.require(not req.exclusive and not req.gpus, "proxy jobs require CPU resources")
-            argv = ("/usr/bin/ssh", "-T", "-o", "BatchMode=yes", "--", host, shlex.join(argv))
-            placement = "host:dl380g10"
         if req.exclusive:
             check.require(host_override in _SPARKS and req.exclusive in ("gb10", host_override)
                           and placement in {"portable", "aarch64", "unified-memory", "gb10", f"host:{host_override}"},
@@ -173,8 +169,12 @@ class FluxBackend:
             flux.validate_dependency(saved)
         lease = self.acquire_exclusive_lease(req.exclusive, key, req.ttl_s) if req.exclusive else None
         settings = self._settings(spec, dependencies, lease and lease.resource_id)
+        directory = self.records / key / str(spec.attempt)
+        if directory.exists() and self._unsubmitted(directory):
+            # The owner holds the controller lock. Keep the interrupted launch for diagnosis.
+            directory.rename(Path(tempfile.mkdtemp(dir=self.records, prefix="incomplete-")) / directory.name)
         try:
-            saved = flux.submit_job(checkout=self.checkout, record_dir=self.records / key / str(spec.attempt), **settings)
+            saved = flux.submit_job(checkout=self.checkout, record_dir=directory, **settings)
         except (FileExistsError, flux.SubmissionUnknown):
             winner = self.reconcile(key)
             if not winner or winner.attempt != spec.attempt:
@@ -184,23 +184,16 @@ class FluxBackend:
             return winner
         return SubmissionRecord(key, SubmissionId(f"{key}/{spec.attempt}/{saved.job_id}"), history, lease)
 
-    def _job_status(self, sid, *, cancel=False):
+    def _job_status(self, sid):
         saved = self._saved(sid)
-        result = flux.cancel_job(saved) if cancel else flux.collect_job(saved, wait=False)
+        result = flux.collect_job(saved, wait=False)
         return _campaign_verdict(result, saved, flux._saved_launch(saved)["argv"])
 
     def poll(self, ids: Sequence[SubmissionId]) -> dict[SubmissionId, JobStatus]:
         return {sid: self._job_status(sid) for sid in ids}
 
-    def cancel(self, id: SubmissionId) -> None:
-        if self._job_status(id, cancel=True).active:
-            raise RuntimeError("cancellation unconfirmed")
-
-    def status_lines(self, ids: Sequence[SubmissionId]) -> list[str]:
-        return [f"{sid} {job.state} {job.detail}".rstrip() for sid, job in self.poll(ids).items()]
-
     def _reason(self, lease):
-        return "pq-" + DIRECT_ASCII_STRICT.sha256([str(self.records), asdict(lease)])
+        return "pq-" + DIRECT_ASCII_STRICT.sha256([str(self.records), lease.resource_id, lease.owner, lease.prior_attempts])
 
     def _lease_files(self):
         for path in self.leases.glob("*.json"):
@@ -227,39 +220,50 @@ class FluxBackend:
         for host in hosts:
             check.require(host in _SPARKS, "unknown exclusive resource")
             path = self.leases / f"{host}.json"
-            if held:
-                lease = held
-            else:
-                if path.exists() or _fv1e(host, "resource", "drain", "-no", "{reason}"):
-                    continue
-                prior = self.reconcile(owner)
-                lease = _DrainLease(host, owner, self.clock() + ttl_s, prior.attempt if prior else 0)
-                try:
-                    publish_staged_json(path, asdict(lease))
-                except FileExistsError:
-                    continue
-            reason = self._reason(lease)
-            current = _fv1e(host, "resource", "drain", "-no", "{reason}")
-            if not current:
-                _fv1e(host, "resource", "drain", "0", reason)
+            try:
+                if held:
+                    lease = replace(held, expires_at=max(held.expires_at, self.clock() + ttl_s))
+                    if held != lease:
+                        flux._publish_flux_json(path, asdict(lease))
+                else:
+                    if (path.exists() or _fv1e(host, "resource", "drain", "-no", "{reason}")
+                            or _fv1e(host, "jobs", "--filter=running", "-no", "{id}")):
+                        continue
+                    prior = self.reconcile(owner)
+                    lease = _DrainLease(host, owner, self.clock() + ttl_s, prior.attempt if prior else 0)
+                    try:
+                        publish_staged_json(path, asdict(lease))
+                    except FileExistsError:
+                        continue
+                reason = self._reason(lease)
                 current = _fv1e(host, "resource", "drain", "-no", "{reason}")
-            if current == reason and not _fv1e(host, "jobs", "--filter=running", "-no", "{id}"):
-                return lease
+                if not current:
+                    _fv1e(host, "resource", "drain", "0", reason)
+                    current = _fv1e(host, "resource", "drain", "-no", "{reason}")
+                if current == reason and not _fv1e(host, "jobs", "--filter=running", "-no", "{id}"):
+                    return lease
+            except subprocess.SubprocessError:
+                if not path.exists():
+                    continue
             break
         raise BlockingIOError("exclusive lease unavailable")
 
-    def reclaim_expired_leases(self, *, protected=frozenset()) -> None:
+    def reclaim_expired_leases(self, *, protected=frozenset(), terminal=frozenset()) -> None:
         for path, lease, identity in self._lease_files():
             if lease.owner in protected:
                 continue
             host = lease.resource_id
-            record = self._load_record(lease.owner, check_source=False)
-            if record and record.attempt > lease.prior_attempts:
-                sid = record.submission_id
-                if sid is None or self.poll([sid])[sid].active:
+            if (lease.owner, lease.prior_attempts + 1) not in terminal:
+                record = self._load_record(lease.owner, check_source=False)
+                if record and record.attempt > lease.prior_attempts:
+                    sid = record.submission_id
+                    if sid is None or self.poll([sid])[sid].active:
+                        continue
+                elif lease.expires_at > self.clock():
                     continue
-            elif lease.expires_at > self.clock():
+            try:
+                if _fv1e(host, "resource", "drain", "-no", "{reason}") == self._reason(lease):
+                    _fv1e(host, "resource", "undrain", "0")
+            except subprocess.SubprocessError:
                 continue
-            if _fv1e(host, "resource", "drain", "-no", "{reason}") == self._reason(lease):
-                _fv1e(host, "resource", "undrain", "0")
             unlink_owned(path, identity)

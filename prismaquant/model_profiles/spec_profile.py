@@ -1,30 +1,4 @@
-"""`SpecMatchProfile` — a `ModelProfile` whose *detection* is also declarative.
-
-Until now `matches()` was the one abstract method no JSON could express
-(`base.py:57-61`), which is why "tier A — pure JSON" never happened: every
-architecture needed at least a Python class to claim its own config. The
-`match` block already existed in all nine spec files and `structure.py` already
-parsed it; nothing read it, and one transcription (`qwen3_5_dense.json`) had
-silently drifted out of agreement with its Python because dead config decays.
-
-This module is the missing reader. A `SpecMatchProfile` binds one
-`ModelStructureSpec` and answers `claims()` from `spec.match`; everything else
-comes from the ordinary tier-2 spec path in `ModelProfile` (naming rules, fused
-groups, packed experts, pinned names, lanes, …). It deliberately declares **no**
-vLLM architecture class: tier-1 auto-derivation is a Python-profile facility,
-so a spec-only architecture must declare its `fused_groups` and naming rules
-outright. Behaviour that materialises modules or touches the forward pass (MTP
-construction, streaming adapters, cross-layer state) stays Python — JSON is the
-wrong medium for those, and `SpecMatchProfile` does not pretend otherwise.
-
-`registry._resolve` builds one per spec file that no registered Python profile
-claims, ordered by the spec's `priority`. While a Python profile of the same
-name exists it wins outright, so this class is currently exercised by the
-equivalence gate in `tests/test_spec_match_profile.py` rather than in
-production — which is the point of the mitigation: the spec verdict must be
-proven identical to the Python verdict for a full release before any
-`matches()` body is deleted, one architecture at a time.
-"""
+"""Use the JSON match, naming and fusion rules when no Python profile owns the spec."""
 from __future__ import annotations
 
 from collections.abc import Iterable
@@ -67,6 +41,29 @@ class SpecMatchProfile(ModelProfile):
     ) -> bool:
         """Evaluate this spec's `match` block against an HF config."""
         return self._spec.match.claims(model_type, architectures)
+
+    def _declare_config_document(self, config: dict | None) -> None:
+        super()._declare_config_document(config)
+        if not config or not self._spec.pact.declared:
+            return
+        text = config.get("text_config", config)
+        dense = text.get("first_k_dense_replace")
+        if dense is not None and (type(dense) is not int or dense != self.pact_dense_layer_end()):
+            raise ValueError(f"{self.name}: first_k_dense_replace differs from the PACT scope")
+        if "num_hidden_layers" not in text:
+            return
+        prefix = self._spec.mtp_source_prefix
+        depth = text.get("num_nextn_predict_layers", 0)
+        if type(depth) is not int or depth != (1 if prefix else 0):
+            raise ValueError(f"{self.name}: num_hidden_layers and num_nextn_predict_layers conflict with the draft scope")
+        if prefix and (prefix != f"{self.body_layer_prefix()}.{self.pact_layer_count(config)}."
+                       or prefix not in self.source_passthrough_prefixes()):
+            raise ValueError(f"{self.name}: num_hidden_layers conflicts with draft prefix {prefix}")
+
+    def checkpoint_to_live_name(self, ckpt_key: str, *, multimodal: bool = False) -> str | None:
+        if self._spec.mtp_source_prefix and ckpt_key.startswith(self._spec.mtp_source_prefix):
+            return None
+        return super().checkpoint_to_live_name(ckpt_key, multimodal=multimodal)
 
     @property
     def spec(self) -> ModelStructureSpec:

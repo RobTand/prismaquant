@@ -346,7 +346,7 @@ def test_packed_expert_role_group_covers_every_spec_leaf_name():
     split silently cannot key."""
     from prismaquant.model_profiles import registry as prof_registry
 
-    profiles = {p().name: p() for p in prof_registry._REGISTERED}
+    profiles = {p.name: p for p in map(prof_registry._new_instance, prof_registry.detection_order())}
     profiles["default"] = DefaultProfile()
     expected = {
         "gate_proj": "gate_up_proj", "up_proj": "gate_up_proj",

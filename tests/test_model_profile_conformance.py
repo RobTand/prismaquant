@@ -889,6 +889,67 @@ def _write_index(tmp_path, keys):
     return str(tmp_path)
 
 
+_V3_ARCH = "DeepseekV3ForCausalLM"
+
+
+@pytest.mark.parametrize("model_type,arch,expected", [
+    ("deepseek_v3", _V3_ARCH, "deepseek_v3"),
+    ("kimi_k2", _V3_ARCH, "kimi_k2"),
+    ("deepseek_v4", "DeepseekV4ForCausalLM", "deepseek_v4"),
+    ("deepseek_v4", _V3_ARCH, "deepseek_v4"),
+    ("", _V3_ARCH, "default"),
+    ("deepseek_v3_other", _V3_ARCH, "default"),
+    ("kimi_k2_other", _V3_ARCH, "default"),
+])
+def test_shared_architecture_requires_exact_model_type(model_type, arch, expected):
+    config = dict(model_type=model_type, architectures=[arch])
+    profile = _registry.profile_from_config(config)
+    assert profile.name == expected
+    for name in ("deepseek_v3", "kimi_k2"):
+        candidate = _registry.profile_from_config({"model_type": name})
+        assert V._check_matches(candidate, config).ok == (expected == name)
+
+
+@pytest.mark.parametrize("model_type,dense,depth", [("deepseek_v3", 3, 1), ("kimi_k2", 1, 0)])
+def test_mla_profile_scope(tmp_path, model_type, dense, depth):
+    config = dict(model_type=model_type, architectures=[_V3_ARCH], num_hidden_layers=61,
+                  num_nextn_predict_layers=depth, first_k_dense_replace=dense, hidden_size=7168, vocab_size=128)
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    profile = _registry.detect_profile(str(tmp_path))
+    draft = "model.layers.61.shared_head.head.weight"
+    body = "model.layers.60.mlp.experts.0.up_proj.weight"
+    _write_index(tmp_path, [f"model.layers.{i}.self_attn.o_proj.weight" for i in range(61)]
+                 + [body, body + "_scale_inv"] + ([draft] if depth else []))
+    assert profile.name == model_type and profile.pact_scope_declared()
+    assert profile.pact_layer_count(config) == 61 and profile.pact_dense_layer_end() == dense
+    assert profile.source_passthrough_prefixes() == (("model.layers.61.",) if depth else ())
+    assert profile.packed_expert_module_class_names() == {"DeepseekV3Experts"}
+    assert profile.packed_expert_projection_names("gate_up_proj") == ("gate_proj", "up_proj")
+    assert profile.packed_expert_role_group(body.removesuffix(".weight")) == "gate_up_proj"
+    assert profile.fused_sibling_group("mlp.shared_experts.up_proj") == "mlp.shared_experts.gate_up_proj"
+    assert V._check_packed_experts(profile, str(tmp_path)).ok
+    assert V._check_source_passthrough(profile, str(tmp_path)).ok
+    assert profile.pact_hidden_streams() == 1
+    assert profile.checkpoint_to_live_name(body) == body
+    assert profile.checkpoint_to_live_name(body + "_scale_inv") is None
+    assert profile.checkpoint_to_live_name(draft) == (None if depth else draft)
+    stray = "model.layers.62.self_attn.o_proj.weight"
+    assert profile.checkpoint_to_live_name(stray) == stray
+    assert profile.mtp_layer_count(config) == depth and not profile.has_mtp()
+    assert profile.is_pinned_name(f"model.layers.{dense}.mlp.gate.weight")
+    assert profile.is_pinned_name(f"model.layers.{dense}.mlp.gate.e_score_correction_bias")
+    assert V._check_serving_profile(profile).ok
+    with pytest.raises(SystemExit, match="not a declared lane"):
+        SPROF.require_lane_supported(profile, "tessera")
+    with pytest.raises(ValueError, match="first_k_dense_replace"):
+        _registry.profile_from_config(dict(config, first_k_dense_replace=0))
+    with pytest.raises(ValueError, match="num_nextn_predict_layers"):
+        _registry.profile_from_config(dict(config, num_nextn_predict_layers=1 - depth))
+    if depth:
+        with pytest.raises(ValueError, match="num_hidden_layers"):
+            _registry.profile_from_config(dict(config, num_hidden_layers=62))
+
+
 def _write_single_file(tmp_path, shapes: dict[str, list[int]]):
     """Write a safetensors file that is header-only (no tensor payload); the
     validator reads the header and nothing else."""

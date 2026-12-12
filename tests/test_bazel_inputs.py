@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tomllib
 
 import pytest
 
@@ -38,21 +39,41 @@ def test_every_generated_input_has_a_check_and_one_fix():
     assert any('tools/bazel/build_files.py --check' in command for command in commands)
 
 
-def test_requirements_follow_what_the_hosted_gate_installs():
+@pytest.fixture(scope="module")
+def locked_packages():
+    # The Bazel test has the lock and no uv executable. The static check runs uv itself.
+    packages = tomllib.loads((ROOT / "uv.lock").read_text())["package"]
+    return {(pkg["name"], pkg["version"]): [f"--hash={row['hash']}" for row in
+            [pkg.get("sdist"), *pkg.get("wheels", [])] if row and 'hash' in row]
+            for pkg in packages if "version" in pkg}
+
+
+def locked_export(export, locked_packages):
+    return '\n'.join(requirements.hashed_requirement(f'{name}=={version}', locked_packages[name, version])
+                     for name, version in requirements.pins(export).items() if name != 'tessera-quant')
+
+
+def test_requirements_follow_what_the_hosted_gate_installs(locked_packages):
     for platform in requirements.PLATFORMS:
         export = (ROOT / requirements.EXPORT.format(platform)).read_text()
-        assert requirements.problems(ROOT, platform, export) == []
+        frozen = locked_export(export, locked_packages)
+        assert requirements.problems(ROOT, platform, export, frozen) == []
+        blocks = {row[0].split('==')[0]: row for row in requirements.export_blocks(export)}
+        for old in (*blocks['accelerate'][:2], requirements.TESSERA_ARCHIVE[1]):
+            changed = export.replace(old, old[:-1] + ('1' if old[-1] == '0' else '0'), 1)
+            assert any('frozen export' in error for error in requirements.problems(ROOT, platform, changed, frozen))
 
 
-def test_a_changed_constraint_or_tessera_pin_is_drift(tmp_path):
+def test_a_changed_constraint_or_tessera_pin_is_drift(tmp_path, locked_packages):
     for name in requirements.SOURCES:
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_bytes((ROOT / name).read_bytes())
     export = (ROOT / requirements.EXPORT.format('linux_x86_64')).read_text()
-    assert requirements.problems(tmp_path, 'linux_x86_64', export) == []
+    frozen = locked_export(export, locked_packages)
+    assert requirements.problems(tmp_path, 'linux_x86_64', export, frozen) == []
     constraints = tmp_path / '.github/ci-constraints.txt'
     constraints.write_text(constraints.read_text().replace('pytest==9.1.1', 'pytest==9.2.0'))
-    found = requirements.problems(tmp_path, 'linux_x86_64', export)
+    found = requirements.problems(tmp_path, 'linux_x86_64', export, frozen)
     assert any('was not generated from the current' in problem for problem in found)
     assert any('pins pytest==9.2.0' in problem for problem in found)
 

@@ -12,7 +12,7 @@ its markers for each Linux architecture. It generates:
   distribution that provides it, so tools/bazel/build_files.py gives every
   library the @pq_pip packages it really imports.
 
---check verifies source hashes, package constraints, and the Tessera pin without network access.
+--check compares both complete exports with the frozen lock and the separate Tessera archive pin offline.
 """
 import argparse
 import json
@@ -21,8 +21,6 @@ import re
 import subprocess
 import sys
 import tempfile
-import tomllib
-import urllib.request
 
 from packaging.markers import default_environment
 from packaging.requirements import Requirement
@@ -41,6 +39,9 @@ FIX = 'python3 tools/bazel/requirements.py'
 PYTHON = '3.12'
 TORCH_INDEX = 'https://download.pytorch.org/whl/cpu'
 TESSERA = 'https://github.com/RobTand/tessera/archive/{}.tar.gz'
+# This archive is installed separately with --no-deps and has no uv.lock entry.
+TESSERA_ARCHIVE = ('23b4a4c144900089d5bf3017d411fefa1ebc7887',
+                   '64078e2414b60ca036c4328afe575adfd9d8ec0157e78792a2f4c74961c2b249')
 PIN = re.compile(r'^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*(?:==\s*([^\s;\\]+)|@\s*(\S+))', re.MULTILINE)
 
 
@@ -93,7 +94,18 @@ def hashed_requirement(requirement, hashes):
     return continuation.join([str(requirement)] + ['    ' + digest for digest in hashes])
 
 
-def problems(root, platform, export):
+def normalized_blocks(text):
+    """Keep each pin with its hashes. Preserve duplicate blocks and unexpected options."""
+    blocks = []
+    for line in text.replace('\\\n', ' ').splitlines():
+        if line.strip() and not line.lstrip().startswith('#'):
+            words = line.split()
+            start = next((i for i, word in enumerate(words) if word.startswith('--hash=')), len(words))
+            blocks.append((words[:start], sorted(words[start:])))
+    return sorted(blocks)
+
+
+def problems(root, platform, export, frozen=None):
     """Why one export no longer matches the sources; empty when it does."""
     found = []
     name = EXPORT.format(platform)
@@ -108,37 +120,34 @@ def problems(root, platform, export):
         found.append(f'{name} has tessera-quant {exported.get("tessera-quant")}, not {tessera}')
     if not str(exported.get('torch', '')).endswith('+cpu'):
         found.append(f'{name} has torch {exported.get("torch")}, not a +cpu build')
+    if _literal_pin(root) != TESSERA_ARCHIVE[0]:
+        found.append(f'{name} needs the archive digest for the current Tessera commit')
+    expected = compile_for(platform, frozen if frozen is not None else frozen_export(root))
+    if normalized_blocks(export) != normalized_blocks(expected):
+        found.append(f'{name} requirements or hashes differ from the frozen export')
     return found
 
 
-def compile_for(root, platform, temporary):
+def frozen_export(root):
+    return subprocess.run(['uv', 'export', '--offline', '--frozen', '--extra', 'test',
+                           '--no-default-groups', '--no-emit-project', '--format', 'requirements.txt'],
+                          cwd=root, stdout=subprocess.PIPE, text=True, check=True).stdout
+
+
+def compile_for(platform, frozen):
     """Filter the frozen universal export for one Linux execution platform."""
-    result = subprocess.run(['uv', 'export', '--frozen', '--extra', 'test',
-                             '--no-default-groups', '--no-emit-project', '--format', 'requirements.txt'],
-                            cwd=root, capture_output=True, text=True, check=True)
     environment = dict(default_environment(), os_name='posix', sys_platform='linux',
                        platform_system='Linux', platform_machine=platform.removeprefix('linux_'),
                        python_version=PYTHON, python_full_version=PYTHON + '.0')
     blocks = []
-    for block in export_blocks(result.stdout):
+    for block in export_blocks(frozen):
         requirement = Requirement(block[0])
         if requirement.marker and not requirement.marker.evaluate(environment):
             continue
         requirement.marker = None
-        hashes = block[1:]
-        blocks.append(hashed_requirement(requirement, hashes))
-    # Hosted Tessera is deliberately installed separately with --no-deps.
-    # Preserve that exact immutable archive, outside the project's uv lock.
-    tessera = TESSERA.format(_literal_pin(root))
-    old = (root / EXPORT.format(platform)).read_text()
-    existing = next((block for block in export_blocks(old)
-                     if normal(Requirement(block[0]).name) == 'tessera-quant'
-                     and Requirement(block[0]).url == tessera), None)
-    if existing is None:
-        with urllib.request.urlopen(tessera, timeout=120) as response:
-            digest = bytes_sha256hex(response.read())
-        existing = ['tessera-quant @ ' + tessera, '--hash=sha256:' + digest]
-    blocks.append(hashed_requirement(Requirement(existing[0]), existing[1:]))
+        blocks.append(hashed_requirement(requirement, block[1:]))
+    commit, digest = TESSERA_ARCHIVE
+    blocks.append(hashed_requirement('tessera-quant @ ' + TESSERA.format(commit), ['--hash=sha256:' + digest]))
     return '\n\n'.join(sorted(blocks)) + '\n'
 
 
@@ -169,17 +178,20 @@ def main(argv=None):
     parser.add_argument('--check', action='store_true')
     parser.add_argument('--root', type=Path, default=ROOT)
     args = parser.parse_args(argv)
+    frozen = frozen_export(args.root)
     if args.check:
         found = []
         for platform in PLATFORMS:
-            found += problems(args.root, platform, (args.root / EXPORT.format(platform)).read_text())
+            found += problems(args.root, platform, (args.root / EXPORT.format(platform)).read_text(), frozen)
         if found:
             sys.exit('Bazel requirements drifted:\n' + '\n'.join(found) + f'\nFix: {FIX}')
         return 0
+    if _literal_pin(args.root) != TESSERA_ARCHIVE[0]:
+        sys.exit('Update TESSERA_ARCHIVE for the current Tessera commit before generation.')
     with tempfile.TemporaryDirectory() as temporary:
         exports = {}
         for platform in PLATFORMS:
-            exports[platform] = header(args.root, platform) + compile_for(args.root, platform, temporary)
+            exports[platform] = header(args.root, platform) + compile_for(platform, frozen)
             (args.root / EXPORT.format(platform)).write_text(exports[platform])
         modules = top_level_modules(exports['linux_x86_64'], temporary)
     (args.root / MODULES).write_text(json.dumps(modules, indent=1) + '\n')

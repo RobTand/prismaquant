@@ -166,7 +166,8 @@ def planes(tiers, scope, device):
                     continue
                 scope.callback(store.close)
                 plane = _Disk(store, tier.numa_bind, shape, dtype)
-            placed[i] += total
+            if tier.name != "device":  # The next guard reading already includes the live slab.
+                placed[i] += total
             print(f"[scratch] {name} plane: {total} bytes on tier {tier.name}", flush=True)
             return plane
         raise RuntimeError(f"no scratch tier admits the {name} plane ({total} bytes)")
