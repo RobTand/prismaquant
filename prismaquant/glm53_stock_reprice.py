@@ -900,17 +900,16 @@ def run_campaign_from_artifacts(
             )
     probe_meta = probe_census.get("meta") or {}
     calibration = arm_identity.get("calibration") or {}
-    if not isinstance(calibration, Mapping) or (
-        calibration.get("probe_calib_hash") != probe_meta.get("calib_hash")
-    ):
-        raise Glm53StockError(
-            "harvest calibration is not bound to this probe census's "
-            f"calib_hash ({probe_meta.get('calib_hash')!r})"
-        )
     aura_payload = harvest.get("aura_payload")
     if not isinstance(aura_payload, Mapping):
         raise Glm53StockError("harvest carries no AURA payload")
     provenance = aura_payload.get("provenance") or {}
+    digest = probe_meta.get("calib_hash")
+    if (not isinstance(digest, str) or not digest.strip()
+            or not isinstance(calibration, Mapping) or not isinstance(provenance, Mapping)
+            or not (digest == calibration.get("probe_calib_hash")
+                    == calibration.get("calib_hash") == provenance.get("calib_hash"))):
+        raise Glm53StockError("harvest arm, AURA and probe census need one nonempty calib_hash")
     if int(provenance.get("dw_rtn_fallback_rows", -1)) != 0:
         raise Glm53StockError(
             "harvest AURA payload carries RTN-fallback rows; every anchor "

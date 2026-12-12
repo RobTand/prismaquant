@@ -195,15 +195,6 @@ def test_campaign_refuses_missing_empirical_unit(campaign_inputs):
         run_campaign_from_artifacts(**campaign_inputs)
 
 
-def test_campaign_refuses_foreign_calibration(campaign_inputs):
-    harvest = campaign_inputs["harvest"]
-    arm = dict(harvest["arm_identity"])
-    arm["calibration"] = dict(arm["calibration"], probe_calib_hash="0" * 32)
-    harvest["arm_identity"] = arm
-    with pytest.raises(Glm53StockError, match="calib"):
-        run_campaign_from_artifacts(**campaign_inputs)
-
-
 def test_arm_identity_refuses_calibration_mismatch():
     with pytest.raises(Glm53StockError, match="differs from the probe"):
         build_arm_identity(
@@ -481,3 +472,19 @@ def test_stock_classifier_refuses_drift_from_serving_profile(monkeypatch):
     monkeypatch.setattr(reprice, "QUANTIZABLE_RE", re.compile("deliberately-different-rule"))
     with pytest.raises(Glm53StockError, match="copy has drifted from the gate"):
         reprice._assert_rule_matches_profile()
+
+
+@pytest.mark.parametrize("field", ["probe_calib_hash", "calib_hash", "aura", "empty"])
+def test_campaign_refuses_foreign_calibration(campaign_inputs, field):
+    harvest = campaign_inputs["harvest"]
+    arm = harvest["arm_identity"]["calibration"]
+    aura = harvest["aura_payload"]["provenance"]
+    if field == "empty":
+        campaign_inputs["probe_census"]["meta"]["calib_hash"] = ""
+        arm["probe_calib_hash"] = arm["calib_hash"] = aura["calib_hash"] = ""
+    elif field == "aura":
+        aura["calib_hash"] = "0" * 32
+    else:
+        arm[field] = "0" * 32
+    with pytest.raises(Glm53StockError, match="calib"):
+        run_campaign_from_artifacts(**campaign_inputs)

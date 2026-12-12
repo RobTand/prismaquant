@@ -136,3 +136,64 @@ def test_text_chunks_keep_partial_tail_and_optional_bos(tmp_path):
     tokenizer.bos_token_id = None
     chunks = _load_chunks(tokenizer, path, seqlen=2, max_tokens=5)
     assert [chunk.tolist() for chunk in chunks] == [[[1, 2]], [[3, 4]], [[5]]]
+
+
+@pytest.mark.parametrize("emulate,fail,expected", [
+    (False, False, 1 / 4096), (True, True, 1 / 4096), (True, False, 0),
+])
+def test_scaled_fp8_input(emulate, fail, expected):
+    from dataclasses import replace
+    from prismaquant.emu_forward_kl import _WeightSwapper, fr
+
+    layer = torch.nn.Linear(2, 1, bias=False, device="meta").to_empty(device="cpu")
+    layer.weight.data.copy_(torch.tensor([[0., 1.]]))
+    spec = fr.get_format("FP8_E4M3")
+    if fail:
+        spec = replace(spec, activation_quantize_dequantize=lambda x: 1 / 0)
+    x = torch.tensor([[448., 1 / 4096]])
+    target = ("proj", layer, spec, None, torch.tensor([1., 2.]))
+    with _WeightSwapper(layer, [target], act_emulation=emulate) as swap:
+        assert layer(x).item() == expected
+        assert swap.operations["proj"] == ({"rescale+FP8_E4M3"} if emulate and not fail else {"rescale"})
+        assert swap.fallback_counts == ({("proj", "FP8_E4M3"): 1} if fail else {})
+    assert layer(x).item() == 1 / 4096
+
+
+def test_render_and_loaded_checkpoint_identities():
+    from types import SimpleNamespace
+    from prismaquant.emu_forward_kl import _WeightSwapper, _checkpoint_sha256, fr
+
+    layer = torch.nn.Linear(2, 1, bias=False, device="meta").to_empty(device="cpu")
+    layer.config = SimpleNamespace(to_json_string=lambda **kw: "{}")
+    layer.weight.data.fill_(1)
+    before = _checkpoint_sha256(layer)
+    layer.weight.data[0, 0] = 2
+    assert before != _checkpoint_sha256(layer)
+
+    def swap(fmt="FP8_E4M3", cw=None, scale=None, name="p"):
+        target = (name, layer, fr.get_format(fmt), cw, scale)
+        return _WeightSwapper(layer, [target], act_emulation=True)
+
+    v = torch.ones(2)
+    assert len({s.render_sha256 for s in (
+        swap(), swap(name="q"), swap("FP8_E5M2"), swap(cw=v), swap(cw=v.double()),
+        swap(cw=v[None]), swap(cw=v + 1), swap(scale=v), swap(scale=v + 1))}) == 9
+    with pytest.raises(ValueError, match="served activation scale"):
+        swap("NVFP4")
+    with pytest.raises(ValueError, match="production render"):
+        swap("TESSERA_E4M3_K1_R1024@e4m3_per_row_unfloored_t2")
+
+
+def test_tessera_two_terms_round_before_bf16_linear():
+    from types import SimpleNamespace
+    from prismaquant.emu_forward_kl import _WeightSwapper, fr
+
+    spec = fr.get_format("TESSERA_E4M3_K1_R1024@e4m3_per_row_unfloored_t2")
+    layer = torch.nn.Linear(3, 3, bias=False, dtype=torch.bfloat16, device="meta").to_empty(device="cpu")
+    layer.weight.data.zero_()
+    cache = SimpleNamespace(get_resident=lambda *_: torch.eye(3, dtype=torch.bfloat16))
+    x = torch.tensor([[448., 1.0625, 2**-24]], dtype=torch.bfloat16)
+    with _WeightSwapper(layer, [("p", layer, spec, None, None)], act_emulation=True, production_cache=cache) as swap:
+        assert layer(input=x).tolist() == [[448., 1.0625, 0.]]
+        assert swap.operations["p"] == {"e4m3_per_row_unfloored_t2"}
+    assert layer(x).count_nonzero() == 0

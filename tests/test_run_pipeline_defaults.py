@@ -251,7 +251,10 @@ def test_large_or_moe_validated_frontier_has_pre_gpu_inplace_gate():
 
 def test_selected_cache_keeps_resident_expert_gate_before_recache():
     script = _run_pipeline_script()
-    block = script.split('if [[ ! -f "$PROD_CACHE_RECACHED" ]]; then')[-1]
+    block = script.split("ensure_raw_cache() {", 1)[1]
+    assert script.count('--output "$PROD_CACHE_RAW"') == 1
+    assert block.index("ensure_raw_cache production-cache-raw") < block.index("recache_selected production-cache-recached")
+    assert block.index("ensure_raw_cache frontier-cache") < block.index("recache_selected frontier-recache")
     build, recache = block.split("python3 -m prismaquant.production_recache", 1)
     assert "--streaming" not in build
     assert '--expert-gate-dataset "$EXPERT_GATE_DATASET"' in build

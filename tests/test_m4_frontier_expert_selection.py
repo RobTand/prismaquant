@@ -25,7 +25,7 @@ import torch.nn as nn
 
 from prismaquant import format_registry as fr
 from prismaquant.build_production_cache import (
-    render_format_menu_packed_experts,
+    render_format_menu_packed_experts, render_levers,
 )
 from prismaquant.perturbed_x_cache import (
     _ModulePlan,
@@ -598,3 +598,35 @@ def test_pre_hook_call_site_uses_module_input_member(tmp_path, monkeypatch):
     expert_calls = [n for n in seen if n and "experts" in n]
     assert expert_calls, "pre-hook never reached the experts module clip"
     assert all(n == "mlp.experts.gate_up_proj" for n in expert_calls), seen
+
+
+def test_render_options_bind_effective_gate_and_disable_precedence(monkeypatch):
+    monkeypatch.setenv("PRISMAQUANT_RENDER_GATE_MIN_GAIN", "0.1")
+    options = render_levers("gptq,joint_scale_opt", "gptq")
+    assert options["render_gate_min_gain"] == 0.1
+    assert not options["gptq"] and not options["joint_scale_opt"]
+
+
+def test_gate_draw_matches_assignment_menu_and_lazy_fill(monkeypatch):
+    from prismaquant.validate_assignments_kl import _expert_gate_options, calibration_data, calibration_data_hash
+
+    model, fit, gate = _model(), _calib(), _calib(12)
+    menu = _empty_cache({"gptq": True})
+    coverage = render_format_menu_packed_experts(menu, model, fit, ["NVFP4"], profile=None,
+                                                gate_calib_ids=gate, gate_token_budget=80)
+    local = _empty_cache(menu.levers)
+    render_format_menu_packed_experts(local, model, fit, ["NVFP4"], profile=None)
+    assert any(not torch.equal(local.weights[k], menu.weights[k]) for k in menu.weights)
+    menu.metadata["expert_gate"] = dict(dataset="gate", samples=2, seqlen=64, seed=42,
+                                        token_budget=80, calib_hash=calibration_data_hash(gate))
+    monkeypatch.setattr(calibration_data, "load_calibration", lambda *a, **kw: gate)
+    for options in (dict(gate_calib_ids=gate, gate_token_budget=80), _expert_gate_options(menu, None, "gate")):
+        cache = _empty_cache(menu.levers)
+        fill_packed_expert_cache_entries(cache, model, fit, render_assignment=ASSIGNMENT,
+                                         levers=menu.levers, profile=None, **options)
+        for name in EXPERT_NAMES:
+            assert coverage[name]["gate_mode"] == "cross-domain"
+            assert torch.equal(cache.weights[name, "NVFP4"], menu.weights[name, "NVFP4"])
+    gate[0, 0] += 1
+    with pytest.raises(ValueError, match="gate tokens"):
+        _expert_gate_options(menu, None, "gate")

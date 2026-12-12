@@ -1,12 +1,7 @@
-"""Whole-model emulated forward KL-vs-BF16 (NVFP4-CB Phase-0 gold metric).
+"""Measure offline forward KL against the loaded BF16 model.
 
-There is no NVFP4-CB kernel in Phase 0, so nothing can be served. The strongest
-available gate is a *weight-level bit-faithful* emulation: load the model bf16
-resident, swap each target Linear's weight for its format's emulation
-reconstruction (registry ``quantize_dequantize``; GGUF/IQ via
-``gguf_quantize_dequantize``; weighted formats take ``col_weights``), optionally
-emulate the served W4A4 activation bucket with a forward-pre-hook, and compute
-full-vocab KL against the un-swapped bf16 model on held-out text.
+Render each selected Linear with the registry or its resident production
+weight. Apply the inverse smooth scale before optional activation rounding.
 
 Two model copies won't co-reside for 4B on a 128 GB unified-memory box, so this
 runs **two passes over one resident model**: pass 1 buffers bf16 teacher
@@ -73,61 +68,92 @@ _sha256 = bytes_sha256hex
 # Weight / activation emulation
 # ---------------------------------------------------------------------------
 
-# Families whose served path quantizes activations (W4A4 / W8A8 style).
-# GGUF/IQ serve weight-only (dequant to fp16), so they get NO activation
-# emulation — this asymmetry is deliberate: each format is measured with its
-# served activation behaviour.
-_ACT_EMULATION_FAMILIES = {"nv", "mx"}
+def _tensor_stamp(tensor):
+    if tensor is None:
+        return None
+    data = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
+    return str(tensor.dtype), list(tensor.shape), _sha256(memoryview(data.numpy()))
 
 
-# Historical name, kept for this module's own call sites.
-_render_weight = weighted_quantize_dequantize
+def _checkpoint_sha256(model):
+    return DIRECT_ASCII_SPACED_LAX.sha256({
+        "config": model.config.to_json_string(use_diff=False),
+        "state": {k: _tensor_stamp(t) for k, t in model.state_dict().items()},
+    })
 
 
 def _wants_act_emulation(spec: fr.FormatSpec) -> bool:
-    # "Does serving quantize the input activations?" has exactly one
-    # definition (FormatSpec.act_quant_changes_input); never re-derive it from
-    # act_bits here, or an A16 rung declared as act_bits=16 would be emulated
-    # as a W-and-A format while the allocator prices it as passthrough.
-    return (spec.act_quant_changes_input
-            and spec.family in _ACT_EMULATION_FAMILIES)
+    return spec.family != "gguf" and spec.act_quant_changes_input
 
 
 class _WeightSwapper:
     """Context manager: swap target Linear weights + hook activations, restore."""
 
-    def __init__(self, model, targets, *, act_emulation: bool):
-        # targets: list of (qname, module, spec, col_weights, smooth_scale)
-        self._targets = targets
-        self._act_emulation = act_emulation
-        self._orig: list[tuple[object, torch.Tensor]] = []
-        self._handles: list = []
-        # (qname, format_name) -> number of forwards where activation
-        # emulation failed and the raw input was used instead. NEVER silent:
-        # measure_emulated_kl raises on any nonzero count unless the caller
-        # explicitly allowed the weight-only fallback.
-        self.fallback_counts: dict[tuple[str, str], int] = {}
+    def __init__(self, model, targets, *, act_emulation: bool, production_cache=None):
+        self._targets = []
+        self._orig = []
+        self._handles = []
+        self.fallback_counts = {}
+        self.operations = {}
+        render = {}
+        for name, mod, spec, cw, smooth in targets:
+            quantize = act_emulation and _wants_act_emulation(spec)
+            if quantize and spec.static_activation_contract is not None:
+                raise ValueError(f"{name}: {spec.name} requires a calibrated served activation scale")
+            weight = None
+            if spec.requires_production_render:
+                if production_cache is None or smooth is not None or cw is not None:
+                    raise ValueError(f"{name}: {spec.name} requires a resident production render")
+                weight = production_cache.get_resident(name, spec.name)
+                if weight.shape != mod.weight.shape:
+                    raise ValueError(f"{name}: production render shape differs")
+            render[name] = (spec.name, _tensor_stamp(smooth), _tensor_stamp(cw), _tensor_stamp(weight))
+            self.operations[name] = set()
+            self._targets.append((name, mod, spec, cw, smooth, weight, quantize))
+        self.render_sha256 = DIRECT_ASCII_SPACED_LAX.sha256(render)
 
     def __enter__(self):
-        for qname, mod, spec, cw, smooth in self._targets:
-            w = mod.weight.data
-            # SmoothQuant fold: quantize W' = W·diag(s) (s over the input dim);
-            # the inverse activation scale x→x/s is applied in the act hook so
-            # the effective compute (x/s)@(W diag(s))^T = x@W^T is preserved and
-            # only the *rounded* weight/activation buckets shift. col_weights
-            # (E[x'^2]=E[x^2]/s^2) are recomputed in lockstep by the caller.
-            w_in = w if smooth is None else w * smooth.to(w.device, w.dtype)
-            w_hat = _render_weight(
-                spec, w_in, cw
-            ).to(dtype=w.dtype, device=w.device)
-            self._orig.append((mod, w))  # keep original tensor (still resident)
-            mod.weight.data = w_hat
-            if self._act_emulation and _wants_act_emulation(spec):
-                self._handles.append(
-                    mod.register_forward_pre_hook(
-                        _make_act_hook(spec, qname, self.fallback_counts,
-                                       smooth_scale=smooth)))
+        try:
+            for name, mod, spec, cw, smooth, weight, quantize in self._targets:
+                w = mod.weight.data
+                if smooth is not None:
+                    smooth = smooth.to(w)
+                if weight is None:
+                    weight = weighted_quantize_dequantize(spec, w if smooth is None else w * smooth, cw)
+                self._orig.append((mod, w))
+                mod.weight.data = weight.to(w)
+                if smooth is not None or quantize:
+                    self._handles.append(mod.register_forward_pre_hook(
+                        self._input_hook(name, spec, smooth, quantize), with_kwargs=True))
+                else:
+                    self.operations[name].add("weight_only")
+        except BaseException:
+            self.__exit__()
+            raise
         return self
+
+    def _input_hook(self, name, spec, smooth, quantize):
+        def hook(module, args, kwargs):
+            x = args[0] if args else kwargs["input"]
+            operation = "weight_only"
+            if smooth is not None:
+                x = x / smooth.to(x)
+                operation = "rescale"
+            if quantize:
+                try:
+                    x = spec.activation_quantize_dequantize(x).to(x)
+                except Exception:
+                    key = (name, spec.name)
+                    self.fallback_counts[key] = self.fallback_counts.get(key, 0) + 1
+                else:
+                    operation = spec.activation_contract or spec.name
+                    if smooth is not None:
+                        operation = "rescale+" + operation
+            self.operations[name].add(operation)
+            if args:
+                return (x, *args[1:]), kwargs
+            return args, dict(kwargs, input=x)
+        return hook
 
     def __exit__(self, *exc):
         for h in self._handles:
@@ -137,35 +163,6 @@ class _WeightSwapper:
         self._handles.clear()
         self._orig.clear()
         return False
-
-
-def _make_act_hook(
-    spec: fr.FormatSpec,
-    qname: str,
-    fallback_counts: dict[tuple[str, str], int],
-    smooth_scale: torch.Tensor | None = None,
-):
-    aqdq = spec.activation_quantize_dequantize
-    key = (qname, spec.name)
-
-    def _hook(module, args):
-        if not args:
-            return args
-        x = args[0]
-        if smooth_scale is not None:
-            x = x / smooth_scale.to(x.device, x.dtype)
-        try:
-            x_hat = aqdq(x)
-        except Exception:
-            # Activation qdq may require a shape multiple (e.g. last dim
-            # % 16). A silent weight-only fallback would be a measurement
-            # confound (plausible-but-wrong KL), so record it here and let
-            # measure_emulated_kl fail fast unless explicitly allowed.
-            fallback_counts[key] = fallback_counts.get(key, 0) + 1
-            return args
-        return (x_hat,) + tuple(args[1:])
-
-    return _hook
 
 
 def _collect_targets(model, format_map: Mapping[str, dict]):
@@ -200,7 +197,7 @@ def _collect_targets(model, format_map: Mapping[str, dict]):
         # exporter copies verbatim, i.e. reporting a KL the artifact does not
         # have.
         skip_weight = spec.name in PASSTHROUGH_SOURCE_REQUIREMENTS
-        if skip_weight and not _wants_act_emulation(spec):
+        if skip_weight and smooth is None and not _wants_act_emulation(spec):
             continue
         targets.append((qname, mod, spec, cw, smooth))
     return targets, matched
@@ -306,6 +303,7 @@ def measure_emulated_kl(
     allow_act_fallback: bool = False,
     allow_missing_targets: bool = False,
     cache_dir: str | None = None,
+    production_cache=None,
 ) -> dict:
     """Whole-model emulated forward KL-vs-BF16.
 
@@ -314,6 +312,7 @@ def measure_emulated_kl(
       format_map: ``{qname: {"format": str, "col_weights": Tensor|None}}``.
         A plain ``{qname: format_str}`` is also accepted.
       dataset_path: raw-text file (held-out WikiText).
+      production_cache: resident production weights for lane-owned formats.
       allow_act_fallback: a failed activation emulation silently degrades an
         arm to weight-only — a measurement confound. By default any fallback
         RAISES; pass True to tolerate it, in which case
@@ -323,8 +322,8 @@ def measure_emulated_kl(
         pass True to tolerate, in which case ``n_targets_missing`` and
         ``missing_targets`` are reported in the result.
     Returns ``{kl_all, kl_confident, top1_agreement, n_positions, ...,
-    confident_prob_cut, provenance{git_commit, assignment_sha256,
-    dataset_sha256}}``. ``confident_prob_cut`` stamps the teacher top-1
+    confident_prob_cut, provenance{git_commit, assignment_sha256, checkpoint_sha256,
+    render_sha256, activation_operations, dataset_sha256}}``. ``confident_prob_cut`` stamps the teacher top-1
     probability cut the confident lane was computed under. Raises ValueError
     when the confident lane is empty (no teacher top-1 strictly exceeded the
     cut): an empty lane has no mean, and emitting 0.0 over nothing would
@@ -343,6 +342,7 @@ def measure_emulated_kl(
     model = AutoModelForCausalLM.from_pretrained(
         model_path, torch_dtype=torch.bfloat16, trust_remote_code=True,
         **({"cache_dir": cache_dir} if cache_dir else {}))
+    checkpoint_sha256 = _checkpoint_sha256(model)
     model.to(dev).eval()
 
     chunks = _load_chunks(tok, dataset_path, seqlen=seqlen, max_tokens=max_tokens)
@@ -359,6 +359,7 @@ def measure_emulated_kl(
             + (" …" if len(missing) > 20 else "")
             + ". Pass allow_missing_targets=True to tolerate.")
 
+    swapper = _WeightSwapper(model, targets, act_emulation=act_emulation, production_cache=production_cache)
     with torch.no_grad():
         # Pass 1 — bf16 teacher log-probs, buffered fp32 on CPU.
         teacher_lp = []
@@ -368,7 +369,6 @@ def measure_emulated_kl(
 
         # Pass 2 — swap weights + emulate activations, KL against the buffer.
         acc = _KLAccumulator()
-        swapper = _WeightSwapper(model, targets, act_emulation=act_emulation)
         with swapper:
             for ids, t_lp in zip(chunks, teacher_lp):
                 s_lp = torch.log_softmax(
@@ -382,7 +382,7 @@ def measure_emulated_kl(
     if fallbacks and not allow_act_fallback:
         raise RuntimeError(
             "emu_forward_kl: activation emulation failed and fell back to "
-            "the raw input on "
+            "the unquantized input on "
             f"{len(fallbacks)} layer(s) — the arm would be measured "
             "weight-only (measurement confound): "
             + ", ".join(list(fallbacks)[:20])
@@ -406,6 +406,9 @@ def measure_emulated_kl(
     result["provenance"] = {
         "git_commit": _git_commit(),
         "assignment_sha256": DIRECT_ASCII_SPACED_LAX.sha256(assignment),
+        "checkpoint_sha256": checkpoint_sha256,
+        "render_sha256": swapper.render_sha256,
+        "activation_operations": {q: sorted(ops) for q, ops in swapper.operations.items()},
         "dataset_sha256": _sha256(tok_bytes),
         "seqlen": int(seqlen),
         "max_tokens": int(max_tokens),

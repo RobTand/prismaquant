@@ -48,7 +48,7 @@ def _admission(artifact: Path, stage: str = "probe"):
 
 
 def _document(**settings):
-    return pipeline.stage_settings_document({"ACT_ROW_SELECTION": "rule", "OUTPUT_HEAD_FORMATS": "", **settings})
+    return pipeline.stage_settings_document({"ACTIVATION_ROWS_LIMIT": "512", "ACT_ROW_SELECTION": "rule", "OUTPUT_HEAD_FORMATS": "", **settings})
 
 
 def _full_settings():
@@ -84,8 +84,9 @@ def test_run_pipeline_supplies_every_declared_setting(pipeline_script):
     render_block = pipeline_script.split("RENDER_ENV_SETTINGS=(", 1)[1].split("\n)", 1)[0]
     supplied |= set(re.findall(r'"([A-Z0-9_]+)=', render_block))
     # Late-computed values passed as overrides at their call sites.
-    supplied |= set(re.findall(r'require_stage_settings [^\n]*\\?\n?\s*"([A-Z0-9_]+)=',
-                               pipeline_script))
+    for line in pipeline_script.replace("\\\n", " ").splitlines():
+        if line.strip().startswith("require_stage_settings "):
+            supplied.update(re.findall(r'"([A-Z0-9_]+)=', line))
     declared = {
         source
         for keys in pipeline.STAGE_SETTINGS_KEYS.values()
@@ -165,7 +166,13 @@ def test_aura_streaming_and_checkpoint_directory_are_reuse_identity(
     assert changed_key in "\n".join(messages)
 
 
-def test_cb_imatrix_source_is_reuse_identity_for_harvest_and_render(tmp_path):
+@pytest.fixture
+def settings_only(monkeypatch):
+    """Isolate the settings projection. The shell tests use real cache files."""
+    monkeypatch.setattr(pipeline, "_cache_binding", lambda *args: {})
+
+
+def test_cb_imatrix_source_is_reuse_identity_for_harvest_and_render(tmp_path, settings_only):
     base = _full_settings()
     base["CB_IMATRIX_SOURCE"] = "activation-cache"
 
@@ -173,6 +180,8 @@ def test_cb_imatrix_source_is_reuse_identity_for_harvest_and_render(tmp_path):
         artifact = tmp_path / f"{stage}.pkl"
         pipeline.check_stage_settings(artifact, stage, _document(**base))
         artifact.write_bytes(b"artifact")
+        if stage != "cb-col-weights":
+            assert pipeline.check_stage_settings(artifact, stage, _document(**base), publish=True)[0] == 0
 
         changed = dict(base, CB_IMATRIX_SOURCE="probe")
         code, messages = pipeline.check_stage_settings(
@@ -376,7 +385,7 @@ def test_legacy_flat_manifest_still_guards_its_stage(tmp_path):
     artifact.write_bytes(b"x")
     (tmp_path / "probe.pkl.settings.json").write_text(json.dumps({
         "MODEL_PATH": "m", "DATASET": "d", "NSAMPLES": "8", "SEQLEN": "512",
-        "ACT_ROW_SELECTION": "rule",
+        "ACT_ROW_SELECTION": "rule", "ACTIVATION_ROWS_LIMIT": "512",
         "OUTPUT_HEAD_FORMATS": "",
     }))
     same = _document(MODEL_PATH="m", DATASET="d", NSAMPLES="8", SEQLEN="512")
@@ -387,38 +396,41 @@ def test_legacy_flat_manifest_still_guards_its_stage(tmp_path):
 
 
 def test_two_stages_can_own_one_path(tmp_path):
-    """Two cache stages keep independent settings on one fixture path."""
+    """Two cost stages keep independent settings on one fixture path."""
     settings = _full_settings()
     doc = _document(**settings)
     artifact = tmp_path / "cache.pkl"
-    assert pipeline.check_stage_settings(artifact, "production-cache-raw", doc)[0] == 0
+    assert pipeline.check_stage_settings(artifact, "base-cost", doc)[0] == 0
     artifact.write_bytes(b"x")
-    code, messages = pipeline.check_stage_settings(artifact, "frontier-cache", doc)
+    code, messages = pipeline.check_stage_settings(artifact, "aura-cost", doc)
     assert code == 0 and any("predates this stage's" in m for m in messages)
     stored = json.loads((tmp_path / "cache.pkl.settings.json").read_text())
-    assert set(stored["stages"]) == {"production-cache-raw", "frontier-cache"}
+    assert set(stored["stages"]) == {"base-cost", "aura-cost"}
     # The stage that recorded a projection still holds one; the second stage
     # holds the admission that its artifact's identity is unknown, NOT a copy
     # of the first stage's projection or of today's request.
-    assert _admission(artifact, "production-cache-raw") is None
-    assert _admission(artifact, "frontier-cache") is not None
+    assert _admission(artifact, "base-cost") is None
+    assert _admission(artifact, "aura-cost") is not None
     # …and both keep guarding independently: the verified one still compares
     # (a drift refuses), the unverified one stays unverified across retries.
-    assert pipeline.check_stage_settings(artifact, "production-cache-raw", doc)[0] == 0
-    code, messages = pipeline.check_stage_settings(artifact, "frontier-cache", doc)
+    assert pipeline.check_stage_settings(artifact, "base-cost", doc)[0] == 0
+    code, messages = pipeline.check_stage_settings(artifact, "aura-cost", doc)
     assert code == 0 and any("still UNVERIFIED" in m for m in messages)
     assert pipeline.check_stage_settings(
-        artifact, "production-cache-raw",
+        artifact, "base-cost",
         _document(**dict(settings, NSAMPLES="999")))[0] == 2
 
 
 @pytest.mark.parametrize("stage", ["frontier-cache", "production-cache-raw", "frontier-recache",
                                    "production-cache-recached"])
-def test_render_cache_guards_bind_pin_lifts(tmp_path, stage):
+def test_render_cache_guards_bind_pin_lifts(tmp_path, stage, settings_only):
     artifact = tmp_path / "cache.pkl"
     settings = dict(_full_settings(), ALLOW_PINNED="conv.in_proj")
     assert pipeline.check_stage_settings(artifact, stage, _document(**settings))[0] == 0
+    assert _entry(artifact, stage) is None
     artifact.write_bytes(b"cache contents")
+    assert pipeline.check_stage_settings(artifact, stage, _document(**settings))[0] == 2
+    assert pipeline.check_stage_settings(artifact, stage, _document(**settings), publish=True)[0] == 0
     settings["ALLOW_PINNED"] = " conv.in_proj,conv.in_proj "
     assert pipeline.check_stage_settings(artifact, stage, _document(**settings))[0] == 0
     settings["ALLOW_PINNED"] = "conv.out_proj"
@@ -434,34 +446,16 @@ def test_unsupplied_declared_key_is_a_hard_stop(tmp_path):
     assert "no value was supplied" in messages[0]
 
 
-def test_late_override_resolves_a_missing_key(tmp_path):
-    doc = _document(MODEL_PATH="m", DATASET="d", NSAMPLES="8", SEQLEN="512",
-                    FORMATS="NVFP4", TARGET_BITS="4.75",
-                    OUTPUT_HEAD_FORMATS="", ALLOW_PINNED="",
-                    PRISMAQUANT_NVFP4_SCALE_RULE="", PRISMAQUANT_GPTQ_DAMP_SWEEP="0",
-                    PRISMAQUANT_GPTQ_DAMP="", PRISMAQUANT_ACT_CLIP_QUANTILE="0.999",
-                    PRODUCTION_CACHE_LEVERS="gptq", PRODUCTION_CACHE_DISABLE_LEVERS="",
-                    CB_SCALE_CODING="", CB_CODEBOOK_SOURCE="",
-                    CB_CODEBOOK_SOURCE_SCOPE="", CB_CODEBOOK_BUNDLE="",
-                    CB_ROUTED_MOE_BOOK_SELECTION="",
-                    CB_ROUTED_MOE_BOOK_SELECTION_SHA256="",
-                    CB_SCALE_SWEEP="1", CB_SCALE_SWEEP_SCOPE="",
-                    CB_ACTIVATION_SCOPE="nvfp4",
-                    CB_IMATRIX_SOURCE="activation-cache",
-                    PRISMAQUANT_CB_LDLQ="0",
-                    PRISMAQUANT_CB_MINCHAIN="0",
-                    PRISMAQUANT_CB_MINCHAIN_ANCHORS="",
-                    PRISMAQUANT_CB_MINCHAIN_HOLDBACKS="",
-                    PRISMAQUANT_CB_MINCHAIN_AUDIT_SEED="42",
-                    PRISMAQUANT_CB_MINCHAIN_BACKSTOP="0.25",
-                    PRISMAQUANT_CB_MINCHAIN_AUDIT_MEDIAN="0.05",
-                    PRISMAQUANT_CB_MINCHAIN_AUDIT_P95="0.15",
-                    PRISMAQUANT_CB_ENCODE_TIER="balanced")
+def test_late_override_resolves_a_missing_key(tmp_path, settings_only):
+    settings = _full_settings()
+    del settings["ASSIGNMENT_DIGEST"]
+    doc = _document(**settings)
     artifact = tmp_path / "recached.pkl"
+    artifact.write_bytes(b"recached")
     assert doc["unresolved"]["production-cache-recached"] == ["ASSIGNMENT_DIGEST"]
     code, _ = pipeline.check_stage_settings(
         artifact, "production-cache-recached", doc,
-        overrides={"ASSIGNMENT_DIGEST": "deadbeef"})
+        overrides={"ASSIGNMENT_DIGEST": "deadbeef"}, publish=True)
     assert code == 0
     stored = json.loads((tmp_path / "recached.pkl.settings.json").read_text())
     assert stored["stages"]["production-cache-recached"]["ASSIGNMENT_DIGEST"] == "deadbeef"
@@ -558,3 +552,24 @@ def test_a_wrong_but_implemented_owner_is_refused_by_stage_validation():
     naming = [e for e in errors
               if resource in e and "must use one of" in e and wrong[0] in e]
     assert len(naming) == swapped, (naming, errors)
+
+
+@pytest.mark.parametrize("stage", ["probe", "base-cost", "aura-cost", "frontier-cache",
+                                   "production-cache-raw", "production-cache-recached", "frontier-recache"])
+def test_resume_refuses_changed_rows_and_render_inputs(tmp_path, stage, settings_only):
+    artifact = tmp_path / "measure.pkl"
+    settings = _full_settings()
+    fields = ["ACTIVATION_ROWS_LIMIT"]
+    if stage not in {"probe", "base-cost"}:
+        fields += ["PRODUCTION_CACHE_MAX_ACT_ROWS", "PRISMAQUANT_RENDER_GATE_MIN_GAIN", "RENDER_LEVERS_SHA256"]
+    if stage in pipeline._CACHE_STAGES:
+        fields.append("EXPERT_GATE_DIGEST")
+        artifact.write_bytes(b"index")
+    if "recache" in stage:
+        fields.append("RAW_INDEX_SHA256")
+    assert pipeline.check_stage_settings(artifact, stage, _document(**settings), publish=True)[0] == 0
+    artifact.touch()
+    for field in fields:
+        changed = _document(**dict(settings, **{field: "changed"}))
+        code, messages = pipeline.check_stage_settings(artifact, stage, changed)
+        assert code == 2 and field in str(messages)

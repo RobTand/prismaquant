@@ -188,7 +188,7 @@ export FLA_CONFIG_DIR="${FLA_CONFIG_DIR:-$PIPELINE_SCRIPT_DIR/fla_configs/gb10}"
 # moe_expert_gptq_vs_rtn — beat same-corpus/in-sample gating). Must be DISJOINT
 # from DATASET. Ignored for dense models (no packed experts). Set empty to
 # reproduce the historical same-corpus in-sample gate.
-: "${EXPERT_GATE_DATASET:=${PRISMAQUANT_CALIBRATION_DIR%/}/xdom-gate-v1.jsonl}"
+: "${EXPERT_GATE_DATASET=${PRISMAQUANT_CALIBRATION_DIR%/}/xdom-gate-v1.jsonl}"
 : "${DEVICE:=cuda}"
 : "${EXPORT_DEVICE:=cuda}"   # CUDA ~10× faster than CPU on NVFP4 packing
 # Published artifacts are packaged in ~1 GiB safetensors shards (Robert,
@@ -972,11 +972,26 @@ esac
 # arriving with no guard, and what stops ten stages from each holding a
 # different opinion of what their artifact depends on.
 #
-# Contract: mismatch = exit 2 naming the stale file. A MISSING manifest (or a
-# stage that never recorded one) only WARNs, so pre-guard artifacts are never
-# invalidated.
-# -----------------------------------------------------------------------
+# Hash the options that the production renderer will use.
+RENDER_LEVERS_SHA256="$(python3 - "$PRODUCTION_CACHE_LEVERS" "$PRODUCTION_CACHE_DISABLE_LEVERS" <<'PYRENDER'
+import sys
+from prismaquant.build_production_cache import render_levers
+from prismaquant.digests import DIRECT_UTF8_STRICT
+print(DIRECT_UTF8_STRICT.sha256(render_levers(*sys.argv[1:])))
+PYRENDER
+)"
+EXPERT_GATE_DIGEST=""
+if [[ -n "$EXPERT_GATE_DATASET" && ( -f "$EXPERT_GATE_DATASET" || "$EXPERT_GATE_DATASET" != /* ) ]]; then
+  EXPERT_GATE_DIGEST="$(python3 -m prismaquant.pipeline --calibration-hash \
+    "$MODEL_PATH" "$EXPERT_GATE_DATASET" "$NSAMPLES" "$SEQLEN" 42)"
+fi
 RENDER_ENV_SETTINGS=(
+  "PRODUCTION_CACHE_MAX_ACT_ROWS=$PRODUCTION_CACHE_MAX_ACT_ROWS"
+  "PRISMAQUANT_RENDER_GATE_MIN_GAIN=${PRISMAQUANT_RENDER_GATE_MIN_GAIN:-0}"
+  "RENDER_LEVERS_SHA256=$RENDER_LEVERS_SHA256"
+  "EXPERT_GATE_DATASET=$EXPERT_GATE_DATASET"
+  "EXPERT_GATE_DIGEST=$EXPERT_GATE_DIGEST"
+  "PRODUCTION_RECACHE_MICROBATCH=$PRODUCTION_RECACHE_MICROBATCH"
   "PRISMAQUANT_NVFP4_SCALE_RULE=${PRISMAQUANT_NVFP4_SCALE_RULE:-}"
   # Manifest default must match the code default (gptq_damp_sweep_enabled:
   # OFF since 2026-06-12) so recorded provenance matches the render math.
@@ -1151,8 +1166,19 @@ require_stage_settings() {
   local overrides=()
   local kv
   for kv in "$@"; do
-    overrides+=(--setting "$kv")
+    if [[ "$kv" == --publish-stage-settings ]]; then
+      overrides+=("$kv")
+    else
+      overrides+=(--setting "$kv")
+    fi
   done
+  case "$stage" in
+    production-cache-*|frontier-cache|frontier-recache)
+      overrides+=(--measurement-cache-dir "$PROD_CACHE_DIR" --assignment-path "$WORK_DIR/artifacts/layer_config.json")
+      if [[ "$artifact" == "$PROD_CACHE_RAW" ]]; then
+        overrides+=(--expected-index-sha256 "$RAW_INDEX_SHA256")
+      fi ;;
+  esac
   python3 -m prismaquant.pipeline --check-stage-settings \
     --stage-settings "$STAGE_SETTINGS_PATH" \
     --artifact "$artifact" --stage "$stage" \
@@ -1528,6 +1554,54 @@ python3 -m prismaquant.allocator \
 # -----------------------------------------------------------------------
 # 4. Production cache + native compressed-tensors export
 # -----------------------------------------------------------------------
+verify_raw_cache() {
+  local stage="$1"; shift
+  RAW_INDEX_SHA256=$(sha256sum "$PROD_CACHE_RAW" | cut -d' ' -f1)
+  require_stage_settings "$PROD_CACHE_RAW" "$stage" "CACHE_FORMATS=$CACHE_FORMATS" \
+    "ASSIGNMENT_DIGEST=${LC_DIGEST:-}" "$@"
+}
+
+ensure_raw_cache() {
+  local stage="$1" scope="$2" log=production_cache
+  if [[ "$stage" == frontier-cache ]]; then log=production_cache_frontier; fi
+  local publish=()
+  if [[ ! -f "$PROD_CACHE_RAW" ]]; then
+    python3 -m prismaquant.build_production_cache \
+      --model "$MODEL_PATH" --output "$PROD_CACHE_RAW" --formats "$CACHE_FORMATS" \
+      --activation-cache-dir "${WORK_DIR}/act" "${PRODUCTION_CACHE_PIN_ARGS[@]}" \
+      --dataset "$DATASET" --n-calib-samples "$NSAMPLES" --calib-seqlen "$SEQLEN" \
+      --dtype bf16 --max-act-rows "$PRODUCTION_CACHE_MAX_ACT_ROWS" \
+      --enable "$PRODUCTION_CACHE_LEVERS" --disable "$PRODUCTION_CACHE_DISABLE_LEVERS" \
+      --cache-dir "$PROD_CACHE_DIR" --render-scope "$scope" --render-packed-experts \
+      --render-layer-config "${WORK_DIR}/artifacts/layer_config.json" \
+      ${EXPERT_GATE_DATASET:+--expert-gate-dataset "$EXPERT_GATE_DATASET"} \
+      2>&1 | tee "${WORK_DIR}/logs/$log.log"
+    publish=(--publish-stage-settings)
+  fi
+  verify_raw_cache "$stage" "${publish[@]}"
+}
+
+recache_selected() {
+  local stage="$1" assignment_digest="$2"
+  local publish=()
+  if [[ ! -f "$PROD_CACHE_RECACHED" ]]; then
+    python3 -m prismaquant.production_recache \
+      --model "$MODEL_PATH" --layer-config "${WORK_DIR}/artifacts/layer_config.json" \
+      --production-weight-cache "$PROD_CACHE_RAW" --output "$PROD_CACHE_RECACHED" \
+      --raw-index-sha256 "$RAW_INDEX_SHA256" --render-levers-sha256 "$RENDER_LEVERS_SHA256" \
+      --max-act-rows "$PRODUCTION_CACHE_MAX_ACT_ROWS" --cache-dir-override "$PROD_CACHE_DIR" \
+      --dataset "$DATASET" --n-calib-samples "$NSAMPLES" --calib-seqlen "$SEQLEN" \
+      --dtype bf16 --device "$DEVICE" --production-cache-lru-gb "$PRODUCTION_CACHE_LRU_GB" \
+      --production-cache-prefetch "$PRODUCTION_CACHE_PREFETCH" \
+      --production-cache-prefetch-workers "$PRODUCTION_CACHE_PREFETCH_WORKERS" \
+      --microbatch-size "$PRODUCTION_RECACHE_MICROBATCH" \
+      2>&1 | tee "${WORK_DIR}/logs/production_recache.log"
+    publish=(--publish-stage-settings)
+  fi
+  require_stage_settings "$PROD_CACHE_RECACHED" "$stage" \
+    "RAW_INDEX_SHA256=$RAW_INDEX_SHA256" "ASSIGNMENT_DIGEST=$assignment_digest" "${publish[@]}"
+}
+
 PRODUCTION_CACHE_PATH=""
 if [[ "$SELECTION_MODE" == "validated-surrogate" ]] && [[ "$PRODUCTION_CACHE" == "0" || "$PRODUCTION_CACHE" == "false" || "$PRODUCTION_CACHE" == "False" ]]; then
   echo "[pipeline] ERROR: SELECTION_MODE=validated-surrogate requires PRODUCTION_CACHE=1 so KL validates production-rendered weights." >&2
@@ -1567,31 +1641,7 @@ PY
     fi
     PROD_CACHE_DIR="${PROD_CACHE_DIR}_frontier"
     PROD_CACHE_RAW="${WORK_DIR}/artifacts/production_weight_cache_frontier_raw.pkl"
-    require_stage_settings "$PROD_CACHE_RAW" frontier-cache \
-      "CACHE_FORMATS=$CACHE_FORMATS"
-    if [[ ! -f "$PROD_CACHE_RAW" ]]; then
-      echo "[pipeline] [4/4] building format-menu production cache for validated frontier ..."
-      python3 -m prismaquant.build_production_cache \
-        --model "$MODEL_PATH" \
-        --output "$PROD_CACHE_RAW" \
-        --formats "$CACHE_FORMATS" \
-        --activation-cache-dir "${WORK_DIR}/act" \
-        "${PRODUCTION_CACHE_PIN_ARGS[@]}" \
-        --dataset "$DATASET" \
-        --n-calib-samples "$NSAMPLES" \
-        --calib-seqlen "$SEQLEN" \
-        --dtype bf16 \
-        --max-act-rows "$PRODUCTION_CACHE_MAX_ACT_ROWS" \
-        --enable "$PRODUCTION_CACHE_LEVERS" \
-        --disable "$PRODUCTION_CACHE_DISABLE_LEVERS" \
-        --cache-dir "$PROD_CACHE_DIR" \
-        --render-scope format-menu \
-        --render-layer-config "${WORK_DIR}/artifacts/layer_config.json" \
-        --render-packed-experts \
-        2>&1 | tee "${WORK_DIR}/logs/production_cache_frontier.log"
-    else
-      echo "[pipeline] [4/4] frontier production cache exists, skipping"
-    fi
+    ensure_raw_cache frontier-cache format-menu
 
     VALIDATED_ASSIGNMENT_ARGS=()
     while IFS=$'\t' read -r label path; do
@@ -1634,6 +1684,7 @@ PY
       --source-prefetch-max-gb "$VALIDATED_SOURCE_PREFETCH_MAX_GB"
       --source-prefetch-headroom-gb "$VALIDATED_SOURCE_PREFETCH_HEADROOM_GB"
       --source-prefetch-workers "$VALIDATED_SOURCE_PREFETCH_WORKERS"
+      --expert-gate-dataset "$EXPERT_GATE_DATASET"
       --production-weight-cache "$PROD_CACHE_RAW"
       --production-cache-dir-override "$PROD_CACHE_DIR"
       --production-cache-lru-gb "$PRODUCTION_CACHE_LRU_GB"
@@ -1748,36 +1799,11 @@ PY
     fi
 
     if [[ "$PRODUCTION_RECACHE" != "0" && "$PRODUCTION_RECACHE" != "false" && "$PRODUCTION_RECACHE" != "False" ]]; then
-      SELECTED_DIGEST="$(python3 - "${WORK_DIR}/artifacts/layer_config.json" <<'PY'
-import hashlib
-import pathlib
-import sys
-print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest()[:12])
-PY
-)"
+      SELECTED_DIGEST=$(sha256sum "$WORK_DIR/artifacts/layer_config.json" | cut -d' ' -f1)
       PROD_CACHE_RECACHED="${WORK_DIR}/artifacts/production_weight_cache_frontier_${SELECTED_DIGEST}_recached.pkl"
-      require_stage_settings "$PROD_CACHE_RECACHED" frontier-recache
-      if [[ ! -f "$PROD_CACHE_RECACHED" ]]; then
-        echo "[pipeline] [4/4] re-fitting activation scales for selected measured-${VALIDATED_FRONTIER_PICK} assignment ..."
-        python3 -m prismaquant.production_recache \
-          --model "$MODEL_PATH" \
-          --layer-config "${WORK_DIR}/artifacts/layer_config.json" \
-          --production-weight-cache "$PROD_CACHE_RAW" \
-          --output "$PROD_CACHE_RECACHED" \
-          --cache-dir-override "$PROD_CACHE_DIR" \
-          --dataset "$DATASET" \
-          --n-calib-samples "$NSAMPLES" \
-          --calib-seqlen "$SEQLEN" \
-          --dtype bf16 \
-          --device "$DEVICE" \
-          --production-cache-lru-gb "$PRODUCTION_CACHE_LRU_GB" \
-          --production-cache-prefetch "$PRODUCTION_CACHE_PREFETCH" \
-          --production-cache-prefetch-workers "$PRODUCTION_CACHE_PREFETCH_WORKERS" \
-          --microbatch-size "$PRODUCTION_RECACHE_MICROBATCH" \
-          2>&1 | tee "${WORK_DIR}/logs/production_recache.log"
-      else
-        echo "[pipeline] [4/4] selected-assignment recached production cache exists, skipping"
-      fi
+      # Lazy fills may have extended the raw index since the initial build.
+      verify_raw_cache frontier-cache
+      recache_selected frontier-recache "$SELECTED_DIGEST"
       RECACHED_VALIDATION="${WORK_DIR}/artifacts/validated_frontier_recached_kl.json"
       SELECTED_ASSIGNMENT="${WORK_DIR}/artifacts/layer_config_validated_assignment.json"
       python3 -m prismaquant.validate_assignments_kl \
@@ -1824,81 +1850,14 @@ PY
     :
   elif [[ -z "$CACHE_FORMATS" ]]; then
     echo "[pipeline] production cache requested but no non-BF16 formats are in FORMATS; skipping cache"
-  elif [[ "$PRODUCTION_RECACHE" != "0" && "$PRODUCTION_RECACHE" != "false" && "$PRODUCTION_RECACHE" != "False" ]]; then
-    LC_DIGEST=$(sha256sum "${WORK_DIR}/artifacts/layer_config.json" | cut -c1-16)
-    require_stage_settings "$PROD_CACHE_RECACHED" production-cache-recached \
-      "ASSIGNMENT_DIGEST=$LC_DIGEST"
-    if [[ ! -f "$PROD_CACHE_RECACHED" ]]; then
-      if [[ ! -f "$PROD_CACHE_RAW" ]]; then
-        echo "[pipeline] [4/4] building resident production cache ..."
-        python3 -m prismaquant.build_production_cache \
-          --model "$MODEL_PATH" \
-          --output "$PROD_CACHE_RAW" \
-          --formats "$CACHE_FORMATS" \
-          --activation-cache-dir "${WORK_DIR}/act" \
-          "${PRODUCTION_CACHE_PIN_ARGS[@]}" \
-          --dataset "$DATASET" \
-          --n-calib-samples "$NSAMPLES" \
-          --calib-seqlen "$SEQLEN" \
-          --dtype bf16 \
-          --max-act-rows "$PRODUCTION_CACHE_MAX_ACT_ROWS" \
-          --enable "$PRODUCTION_CACHE_LEVERS" \
-          --disable "$PRODUCTION_CACHE_DISABLE_LEVERS" \
-          --cache-dir "$PROD_CACHE_DIR" \
-          --render-scope "$PRODUCTION_CACHE_RENDER_SCOPE" \
-          --render-layer-config "${WORK_DIR}/artifacts/layer_config.json" \
-          ${EXPERT_GATE_DATASET:+--expert-gate-dataset "$EXPERT_GATE_DATASET"} \
-          2>&1 | tee "${WORK_DIR}/logs/production_cache.log"
-      fi
-      echo "[pipeline] [4/4] re-fitting production activation scales ..."
-      python3 -m prismaquant.production_recache \
-        --model "$MODEL_PATH" \
-        --layer-config "${WORK_DIR}/artifacts/layer_config.json" \
-        --production-weight-cache "$PROD_CACHE_RAW" \
-        --output "$PROD_CACHE_RECACHED" \
-        --cache-dir-override "$PROD_CACHE_DIR" \
-        --dataset "$DATASET" \
-        --n-calib-samples "$NSAMPLES" \
-        --calib-seqlen "$SEQLEN" \
-        --dtype bf16 \
-        --device "$DEVICE" \
-        --production-cache-lru-gb "$PRODUCTION_CACHE_LRU_GB" \
-        --production-cache-prefetch "$PRODUCTION_CACHE_PREFETCH" \
-        --production-cache-prefetch-workers "$PRODUCTION_CACHE_PREFETCH_WORKERS" \
-        --microbatch-size "$PRODUCTION_RECACHE_MICROBATCH" \
-        2>&1 | tee "${WORK_DIR}/logs/production_recache.log"
-    else
-      echo "[pipeline] [4/4] recached production cache exists, skipping"
-    fi
-    PRODUCTION_CACHE_PATH="$PROD_CACHE_RECACHED"
   else
-    RAW_LC_DIGEST=$(sha256sum "${WORK_DIR}/artifacts/layer_config.json" | cut -c1-16)
-    require_stage_settings "$PROD_CACHE_RAW" production-cache-raw \
-      "CACHE_FORMATS=$CACHE_FORMATS" "ASSIGNMENT_DIGEST=$RAW_LC_DIGEST"
-    if [[ ! -f "$PROD_CACHE_RAW" ]]; then
-      echo "[pipeline] [4/4] building production cache ..."
-      python3 -m prismaquant.build_production_cache \
-        --model "$MODEL_PATH" \
-        --output "$PROD_CACHE_RAW" \
-        --formats "$CACHE_FORMATS" \
-        --activation-cache-dir "${WORK_DIR}/act" \
-        "${PRODUCTION_CACHE_PIN_ARGS[@]}" \
-        --dataset "$DATASET" \
-        --n-calib-samples "$NSAMPLES" \
-        --calib-seqlen "$SEQLEN" \
-        --dtype bf16 \
-        --max-act-rows "$PRODUCTION_CACHE_MAX_ACT_ROWS" \
-        --enable "$PRODUCTION_CACHE_LEVERS" \
-        --disable "$PRODUCTION_CACHE_DISABLE_LEVERS" \
-        --cache-dir "$PROD_CACHE_DIR" \
-        --render-scope "$PRODUCTION_CACHE_RENDER_SCOPE" \
-        --render-layer-config "${WORK_DIR}/artifacts/layer_config.json" \
-        ${EXPERT_GATE_DATASET:+--expert-gate-dataset "$EXPERT_GATE_DATASET"} \
-        2>&1 | tee "${WORK_DIR}/logs/production_cache.log"
-    else
-      echo "[pipeline] [4/4] production cache exists, skipping"
-    fi
+    LC_DIGEST=$(sha256sum "$WORK_DIR/artifacts/layer_config.json" | cut -d' ' -f1)
+    ensure_raw_cache production-cache-raw "$PRODUCTION_CACHE_RENDER_SCOPE"
     PRODUCTION_CACHE_PATH="$PROD_CACHE_RAW"
+    if [[ "$PRODUCTION_RECACHE" != "0" && "$PRODUCTION_RECACHE" != "false" && "$PRODUCTION_RECACHE" != "False" ]]; then
+      recache_selected production-cache-recached "$LC_DIGEST"
+      PRODUCTION_CACHE_PATH="$PROD_CACHE_RECACHED"
+    fi
   fi
 fi
 
@@ -1970,6 +1929,7 @@ if [[ "$COST_MODE" == "aura" && "$AURA_ADDITIVITY_GATE" != "0" \
         --calib-seqlen "$AURA_COST_SEQLEN" \
         --calib-seed "$AURA_COST_CALIB_SEED" \
         --measurement-purpose additivity \
+        ${EXPERT_GATE_DATASET:+--expert-gate-dataset "$EXPERT_GATE_DATASET"} \
         --allow-pinned "$ALLOW_PINNED" \
         --kl-scope full_sequence \
         --assignment-materialization inplace \
