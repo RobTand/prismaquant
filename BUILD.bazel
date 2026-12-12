@@ -9760,6 +9760,7 @@ pq_py_library(
         ":prismaquant/pact_continuous_surface",
         ":prismaquant/pact_frontier_acquisition",
         ":prismaquant/pact_platform_tiers",
+        ":prismaquant/pact_shard_planner",
         ":prismaquant/pact_wire_catalog",
         ":prismaquant/rust_engines",
         ":prismaquant/tessera_serving_runtime_pin",
@@ -11045,6 +11046,13 @@ pq_py_library(
         "@pq_pip//safetensors",
         "@pq_pip//torch",
         "@pq_pip//transformers",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/pact_shard_planner",
+    srcs = [
+        "prismaquant/pact_shard_planner.py",
     ],
 )
 

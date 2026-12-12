@@ -16,6 +16,7 @@ from .pact_campaign_plan import assignment_menus, candidate_format, output_head_
 from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, WIRE_PLACEMENT, X86_PLACEMENT, catalog_roles, lane_bound, placement_feasible, placement_layout, require_plan_serving_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, recorded_trace_digests, trace_digests, trace_pins, write
 from .pact_campaign_io import expected_wire_producer, require_wire_producer_receipt, sensitivity_shards_digest
+from .pact_shard_planner import plan_shards
 from .pact_wire_catalog import check_wire_origins, physical_role, physical_wire_copies
 
 
@@ -174,7 +175,7 @@ def job_pins(value, base, *, directories=None):
     return value
 
 
-def _layer_bundles(shards, width, plan, prefix):
+def _layer_parts(shards, plan):
     layers, head = defaultdict(list), []
     for block, shard in shards:
         name = block["module"]
@@ -186,14 +187,32 @@ def _layer_bundles(shards, width, plan, prefix):
             require((tensor := output_head_tensor(plan)) and plan["source_keys"].get(name) == tensor,
                     f"missing layer index for {name}")
             head.append(shard)
+    return layers, head
+
+
+def _bundle(layers, span, prefix, chunk):
+    return f"{prefix}-chunk-{chunk}-l{span[0]}-{span[-1]}", [shard for layer in span for shard in layers[layer]]
+
+
+def _layer_bundles(shards, width, plan, prefix):
+    layers, head = _layer_parts(shards, plan)
     if head:
         last_layer = max(layers, default=-1)
         if prefix == "wire":
             last_layer = max(last_layer, max((s["layer"] for s in plan["stacks"].values() if "layer" in s), default=-1))
         layers[last_layer + 1] = head
     for chunk, (_, indices) in enumerate(groupby(sorted(layers), key=lambda layer: layer // width)):
-        span = list(indices)
-        yield f"{prefix}-chunk-{chunk}-l{span[0]}-{span[-1]}", [shard for layer in span for shard in layers[layer]]
+        yield _bundle(layers, list(indices), prefix, chunk)
+
+
+def plan_stage1_bundles(shards, plan, layers, hosts, **memory):
+    """Return the schedule and jobs-style bundles in matching order. Include head scoring in the last profile."""
+    parts, head = _layer_parts(shards, plan)
+    require(parts.keys() == set(range(len(layers))), "Stage 1 layer profiles differ from the bundle roster")
+    schedule = plan_shards(layers, hosts, **memory)
+    parts[len(layers) - 1].extend(head)
+    return schedule, tuple(_bundle(parts, range(s.first, s.last + 1), "b2", i)
+                           for i, s in enumerate(schedule.shards))
 
 
 def _bundled_wire_pins(root):
@@ -622,6 +641,17 @@ def _join_wire_record(catalog, fmt, unit, record, *, repair):
     catalog.setdefault(fmt, {})[unit] = record
 
 
+def _numeric_class(*records):
+    declarations = [record["numeric_class"] for record in records if "numeric_class" in record]
+    if not declarations:
+        return None
+    value = declarations[0]
+    require(isinstance(value, dict) and value.keys() == {"device_arch", "dtype_contract", "grouped_backend", "image_digest"}
+            and all(isinstance(v, str) and v.strip() for v in value.values()), "invalid Stage 1 numeric_class")
+    require(all(other == value for other in declarations), "conflicting Stage 1 numeric_class")
+    return value
+
+
 def join_stage1(spec, base, output, *, final_output=None):
     topology = read_pin(base, spec["topology"])
     plan = read_pin(base, spec["plan_inputs"])
@@ -647,20 +677,35 @@ def join_stage1(spec, base, output, *, final_output=None):
     prior = read_pin(base, previous["catalog"]) if previous else {}
     catalog = prior.get("catalog", {})
     fixed = {n for members in plan["fixed_members"].values() for n in members}
-    refs = spec.get("shards", [])
-    require(refs or wire_refs, "empty Stage 1 join")
-    draw_inputs = (read_pin(base, refs[0])["inputs"] if refs else prior.get("stage1_inputs", spec))
+    shard_refs = spec.get("shards", [])
+    require(shard_refs or wire_refs, "empty Stage 1 join")
+    first = read_pin(base, shard_refs[0]) if shard_refs else prior
+    draw_inputs = first["inputs"] if shard_refs else prior.get("stage1_inputs", spec)
+    prior_class = _numeric_class(prior, prior.get("stage1_inputs", {}))
+    numeric_class = _numeric_class(first, draw_inputs) if shard_refs else prior_class
+    pinned = _numeric_class(spec, plan)
+    require(pinned is None or pinned == numeric_class, "Stage 1 numeric_class differs from the campaign")
+    require(not previous or prior_class == numeric_class, "prior Stage 1 numeric_class differs")
+    if numeric_class and "image" in draw_inputs:
+        require(isinstance(draw_inputs["image"], str), "invalid Stage 1 numeric_class draw image")
+        digest = draw_inputs["image"].rpartition("@")[2]
+        require(numeric_class["image_digest"] in (digest, digest.removeprefix("sha256:")),
+                "Stage 1 numeric_class differs from the draw image")
     keys = ("plan_inputs", "calibration", "fit_ids", "route_capture", "routing_traces", "fit_trace", "gate_trace",
             "hout_diags", "moe_hessian_eps", "hessian_reference", "input_scales", "source_files", "k_probes",
             "seed_base", "image", "environment")
     def pin_identity(value):
         return value["sha256"] if isinstance(value, dict) and "path" in value and "sha256" in value else value
-    def draw_identity(inputs):
-        return codec.sha256([pin_identity(inputs.get(k)) for k in keys])
+    def draw_identity(inputs, receipt):
+        require(_numeric_class(receipt, inputs) == numeric_class, "shards used different Stage 1 numeric_class")
+        identity = [pin_identity(inputs.get(k)) for k in keys]
+        if numeric_class is not None:
+            identity.append(numeric_class)
+        return codec.sha256(identity)
     binding = trace_digests(draw_inputs)
     require(all(pin_identity(spec[k]) == pin_identity(draw_inputs.get(k)) for k in keys if k in spec),
             "join inputs differ from Stage 1 draw")
-    draw = draw_identity(draw_inputs)
+    draw = draw_identity(draw_inputs, first)
     requested = trace_digests(spec)
     require(not requested or binding == requested, "Stage 1 trace pair differs from join spec")
     require(draw_inputs["plan_inputs"]["sha256"] == spec["plan_inputs"]["sha256"], "different Stage 1 plan")
@@ -718,7 +763,7 @@ def join_stage1(spec, base, output, *, final_output=None):
         require(prior.get("stage1_draw_sha256", draw) == draw, "shards used different calibration or source")
         legacy_cells = set()
         def authenticate_cache(shard, root):
-            require(draw_identity(shard["inputs"]) == draw, "legacy shards used different calibration or source")
+            require(draw_identity(shard["inputs"], shard) == draw, "legacy shards used different calibration or source")
             for f, group in read_pin(root, shard["cache"])["catalog"].items():
                 for n, record in group.items():
                     for role in wire_roles(record):
@@ -747,8 +792,9 @@ def join_stage1(spec, base, output, *, final_output=None):
     seen = set()
     verified = set()
     with DigestVerifyPool() as verifier:
-        for ref, repair in [(r, False) for r in spec.get("shards", [])] + [(r, True) for r in wire_refs]:
-            shard = read_pin(base, ref)
+        for index, ref in enumerate([*shard_refs, *wire_refs]):
+            repair = index >= len(shard_refs)
+            shard = first if index == 0 and not repair else read_pin(base, ref)
             root = pin(base, ref).path.resolve().parent
             inputs = shard["inputs"]
             require(inputs["topology"]["sha256"] == spec["topology"]["sha256"], "different Stage 1 topology")
@@ -762,7 +808,7 @@ def join_stage1(spec, base, output, *, final_output=None):
                 table = shard["catalog"]
                 shard = inputs
             else:
-                require(draw_identity(inputs) == draw, "shards used different calibration or source")
+                require(draw_identity(inputs, shard) == draw, "shards used different calibration or source")
                 table = read_pin(root, shard["cache"])["catalog"]
             block, = [b for b in blocks if b["module"] == shard["block"]]
             start, end = shard["start"], shard["end"]
@@ -811,6 +857,8 @@ def join_stage1(spec, base, output, *, final_output=None):
     inputs = draw_inputs
     metadata = {k: inputs[k] for k in ("source_files", "hessian_reference", "plan_inputs", "hout_diags") if k in inputs}
     metadata.update(input_scales=inputs.get("input_scales"), stage1_inputs={k: inputs[k] for k in keys if k in inputs}, **binding)
+    if numeric_class is not None:
+        metadata["stage1_inputs"]["numeric_class"] = numeric_class
     if sparse is not None:
         metadata["join_mode"] = "refinement"
     if "proposal" in spec:
