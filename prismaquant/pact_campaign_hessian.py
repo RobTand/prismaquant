@@ -67,6 +67,7 @@ def _fit_disk(output, required, keys, units):
     free = disk_usage(output).free
     if free >= required:
         return set()
+    full = required
     shared = set()
     # Leave both partial end blocks and all activation rows in the disk reservation.
     edges = 2 * max(os.statvfs(output).f_bsize, 1 << 20)
@@ -85,7 +86,7 @@ def _fit_disk(output, required, keys, units):
             src.flush()
             if _clone_file(dst, src):
                 return shared
-    raise ValueError(f"insufficient disk space for fit Hessians: need {required} bytes with shared Grams")
+    raise ValueError(f"insufficient disk space for fit Hessians: need {full} bytes or {required} with shared Grams")
 
 
 def _fit_preflight(source, plan, groups, spec, output):
@@ -880,9 +881,10 @@ def _write_bytes(cols, rows):
 class _SharedEntryDigest(SerializedEntryDigest):
     """Keep Torch's per-unit archive and hash. Reuse identical extents in its sibling."""
 
-    def __init__(self, ceiling, original, chunks):
+    def __init__(self, ceiling, original, chunks, required):
         super().__init__(max_bytes=ceiling)
         self.original, self.chunks = original, chunks
+        self.required = required
         self.shared_bytes = 0
 
     def sink(self, handle):
@@ -891,16 +893,17 @@ class _SharedEntryDigest(SerializedEntryDigest):
             with path.open("rb") as source:
                 require(file_stat_signature(os.fstat(source.fileno())) == signature, "Hessian changed before clone")
                 if not _clone_file(handle, source):
+                    require(not self.required, "required Hessian clone unavailable")
                     return super().sink(handle)
                 require(file_stat_signature(os.fstat(source.fileno())) == signature, "Hessian changed during clone")
 
         def write(data):
             if len(data) >= 4096:
-                offset = handle.tell()
+                extent = handle.tell(), len(data)
                 digest = bytes_sha256digest(data)
                 if not self.original:
-                    self.chunks[offset] = digest
-                elif self.chunks.get(offset) == digest:
+                    self.chunks[extent] = digest
+                elif self.chunks.get(extent) == digest:
                     handle.seek(len(data), os.SEEK_CUR)
                     self.shared_bytes += len(data)
                     return len(data)
@@ -932,7 +935,8 @@ def _write_fit_groups(output, groups, require_clone=False):
         # Keep the tensor offsets stable when the embedded unit names have different lengths.
         with config.patch("save.storage_alignment", 1024) if shared else nullcontext():
             for key in keys:
-                digest = _SharedEntryDigest(ceiling, original, chunks) if shared else SerializedEntryDigest(max_bytes=ceiling)
+                digest = (_SharedEntryDigest(ceiling, original, chunks, require_clone) if shared
+                          else SerializedEntryDigest(max_bytes=ceiling))
                 path = write_activation_cache_entry(output / "inputs", key, inputs, source=cache.SOURCE,
                     durable=True, serialized_digest=digest, hessian=hessian, count=count, max_abs=maximum)
                 stat = path.stat()
