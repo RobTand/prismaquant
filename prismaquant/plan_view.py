@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from itertools import groupby
 import json
 from math import prod
@@ -16,6 +16,10 @@ from .activation_operators import candidate_format, grid_family
 from .contract_checks import Contract
 from .digests import DIRECT_ASCII_STRICT as codec
 from .model_structure_metadata import read_structure_document
+from .pact_planning_contracts import (
+    CampaignNumericScope as CampaignNumericScope, NumericClass as NumericClass,
+    check_numeric_class_compat as check_numeric_class_compat,
+)
 from .pact_campaign_roles import PROJECTIONS, embedding_owner, is_embedding_weight
 
 _check = Contract()
@@ -25,36 +29,6 @@ _Kind = Literal["body", "lm_head", "embed_tokens", "mtp", "passthrough"]
 _role_formats: Callable[[_Doc, dict[str, str]], tuple[dict[str, str], str]] = roles.module_role_formats
 _check_owners: Callable[[dict[str, tuple[str, str]]], None] = roles.require_distinct_block_owners
 _component: Callable[[str], str | None] = roles.optional_component
-
-
-@dataclass(frozen=True, slots=True)
-class NumericClass:
-    device_arch: str
-    dtype_contract: str
-    grouped_backend: str
-    image_digest: str
-
-    def __post_init__(self) -> None:
-        for name, value in self.to_dict().items():
-            _check.string(value, where=name)
-
-    def to_dict(self) -> dict[str, str]:
-        return {f.name: getattr(self, f.name) for f in fields(self)}
-
-    @classmethod
-    def from_dict(cls, value: Mapping[str, object]) -> NumericClass:
-        keys = frozenset(f.name for f in fields(cls))
-        doc = _check.exact_mapping(value, keys=keys, where="numeric_class")
-        return cls(**{key: _check.string(doc[key], where=key) for key in keys})
-
-
-def check_numeric_class_compat(expected: NumericClass, observed: NumericClass) -> None:
-    if not isinstance(expected, NumericClass) or not isinstance(observed, NumericClass):
-        raise ValueError("expected and observed must both be NumericClass")
-    for name, value in expected.to_dict().items():
-        actual = getattr(observed, name)
-        if value != actual:
-            raise ValueError(f"numeric_class.{name} mismatch, expected {value!r}, observed {actual!r}")
 
 
 @dataclass(frozen=True, slots=True)

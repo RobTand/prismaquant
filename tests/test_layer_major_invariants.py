@@ -40,6 +40,17 @@ def draw():
     return torch.tensor([[1, 2], [3, 4], [5, 6]])
 
 
+def test_head_only_reserves_three_slots_even_on_a_short_decoder():
+    with ExitStack() as scope:
+        tiers = [hardware_tiers.Tier("device", 1, lambda _: True)]
+        place = hardware_tiers.planes(tiers, scope, "cpu")
+        with layer_major.LayerMajor(Teacher(), draw(), 2, 1, 42, place) as sweep:
+            assert layer_major.layer_major_slot_count(2, 2) == 3
+            assert set(sweep.hidden.slots) == {(i, s) for i in range(3) for s in range(3)}
+            sweep.forward()
+            assert list(sweep.reverse()) == [2]
+
+
 def bits(window):
     return {name: tuple(t.contiguous().view(torch.uint8).numpy().tobytes() for t in (x, g))
             for (name,), x, _, g in window}

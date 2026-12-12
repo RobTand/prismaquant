@@ -11,12 +11,11 @@ from types import MappingProxyType
 
 from .contract_checks import Contract
 from .digests import DIRECT_ASCII_STRICT as codec
-from .kl_fisher import ROW_PROBE_LAYOUT
-from .layer_major import probe_draws
+from .pact_planning_contracts import NumericClass, layer_major_slot_count
 
 
 _check = Contract()
-_NUMERIC_KEYS = frozenset(("device_arch", "dtype_contract", "grouped_backend", "image_digest"))
+_DRAW_LAYOUT = "prismaquant.kl_fisher.global_row.v1"
 
 
 @dataclass(frozen=True)
@@ -67,14 +66,11 @@ class SequenceGroupPlan:
             _check.integer(getattr(self, name), where=name, minimum=1)
         _check.integer(self.probe_seed, where="probe_seed", minimum=0)
         _check.sha256(self.trace_digest, where="trace_digest")
-        numeric = dict(_check.exact_mapping(self.numeric_class, keys=_NUMERIC_KEYS, where="numeric_class"))
-        for key, value in numeric.items():
-            _check.string(value, where=key)
-        _check.sha256(numeric["image_digest"].removeprefix("sha256:"), where="image_digest")
+        numeric = NumericClass.from_dict(self.numeric_class).to_dict()
         object.__setattr__(self, "numeric_class", MappingProxyType(numeric))
         _check.require(type(self.weights) is tuple, "weights must follow host order")
         counts = _batch_counts((self.total_seqs + self.batch_size - 1) // self.batch_size, self.weights)
-        binding = codec.sha256(dict(layout=ROW_PROBE_LAYOUT, seed_base=self.probe_seed, k_probes=self.k_probes,
+        binding = codec.sha256(dict(layout=_DRAW_LAYOUT, seed_base=self.probe_seed, k_probes=self.k_probes,
                                     token_scope="all", distribution="rademacher", temperature=1.0,
                                     shape=[self.total_seqs, self.seq_len, self.vocab_size], batch_size=self.batch_size,
                                     trace_digest=self.trace_digest, numeric_class=numeric))
@@ -103,6 +99,10 @@ class SequenceGroupPlan:
 
     def probe_draws(self, shard: SequenceShard, logits, *, local_row: int | None = None):
         """Give the first local row for a partial batch. Omit it only for a whole shard."""
+        from .kl_fisher import ROW_PROBE_LAYOUT
+        from .layer_major import probe_draws
+
+        _check.require(ROW_PROBE_LAYOUT == _DRAW_LAYOUT, "worker probe layout differs from the planned draw")
         self._require_shard(shard)
         _check.require(logits.ndim == 3 and tuple(logits.shape[1:]) == (self.seq_len, self.vocab_size),
                        "wrong shard logits shape")
@@ -124,8 +124,7 @@ class SequenceGroupPlan:
         for start in layer_starts:
             _check.integer(start, where="first layer", minimum=0, maximum=layer_count)
         first = min(layer_starts)
-        # LayerMajor keeps inputs 1..L. At most two slots roll below the first scored layer.
-        slots = min(layer_count, layer_count - first + 3)
+        slots = layer_major_slot_count(layer_count, first)
         sizes = tuple(len(shard.seq_indices) for shard in self.shards)
         reverse = layer_count - first + 1
         layer_forward = layer_count * len(layer_starts)
@@ -188,7 +187,7 @@ def _ordered_rows(plan, partials):
         plan._require_shard(part.shard)
         index = part.shard.shard_index
         _check.require(index not in groups, "duplicate sequence shard")
-        _check.require(part.numeric_class == plan.numeric_class, "numeric_class mismatch")
+        _check.require(NumericClass.from_dict(part.numeric_class).to_dict() == plan.numeric_class, "numeric_class mismatch")
         _check.require(part.trace_digest == plan.trace_digest, "trace_digest mismatch")
         _check.require(type(part.probe_seed) is int and part.probe_seed == plan.probe_seed, "probe_seed mismatch")
         groups[index] = part.rows

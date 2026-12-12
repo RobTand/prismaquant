@@ -5580,6 +5580,17 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_planning_contracts",
+    srcs = [
+        "prismaquant/pact_planning_contracts.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/rust_engines",
     srcs = [
         "prismaquant/rust_engines.py",
@@ -5754,6 +5765,7 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/kl_fisher",
         ":prismaquant/layer_major",
+        ":prismaquant/pact_planning_contracts",
     ],
 )
 
@@ -9824,6 +9836,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_roles",
         ":prismaquant/pact_continuous_surface",
         ":prismaquant/pact_frontier_acquisition",
+        ":prismaquant/pact_planning_contracts",
         ":prismaquant/pact_platform_tiers",
         ":prismaquant/pact_shard_planner",
         ":prismaquant/pact_wire_catalog",
@@ -11132,6 +11145,10 @@ pq_py_library(
     name = "prismaquant/pact_shard_planner",
     srcs = [
         "prismaquant/pact_shard_planner.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/pact_planning_contracts",
     ],
 )
 
@@ -16931,6 +16948,7 @@ pq_py_library(
         ":prismaquant/memory_management",
         ":prismaquant/model_structure_metadata",
         ":prismaquant/pact_campaign_roles",
+        ":prismaquant/pact_planning_contracts",
         "@pq_pip//tessera_quant",
     ],
 )
@@ -18770,12 +18788,14 @@ pq_py_library(
         ":prismaquant/pact_campaign_offload",
         ":prismaquant/pact_campaign_wire",
         ":prismaquant/pact_campaign_workspace",
+        ":prismaquant/pact_planning_contracts",
         ":prismaquant/perturbed_x_cache",
         ":prismaquant/row_embedding",
         ":prismaquant/sensitivity_probe",
         ":prismaquant/streaming_model",
         ":prismaquant/tensor_digests",
         ":prismaquant/tessera_calibration_cache",
+        ":prismaquant/wire_producer_contract",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
@@ -19448,6 +19468,7 @@ pq_py_library(
         ":prismaquant/io_engine",
         ":prismaquant/kl_fisher",
         ":prismaquant/layer_streaming",
+        ":prismaquant/pact_planning_contracts",
         "@pq_pip//torch",
     ],
 )

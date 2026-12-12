@@ -12,6 +12,8 @@ from functools import partial, wraps
 from unittest.mock import patch
 from weakref import WeakValueDictionary
 
+from .pact_planning_contracts import layer_major_slot_count
+
 
 class _Stop(Exception):
     pass
@@ -325,7 +327,12 @@ class LayerMajor:
         self.io, self.holds, self._active = _Overlap(fit.device, batch), None, WeakValueDictionary()
         # The hot cotangent plane takes the fastest tier first. One slot per sequence serves every layer (``windows``).
         self.grads = place("cotangent", (probes, *shape), dtype, [(0, s) for s in rows])
+        capacity = layer_major_slot_count(self.count, self.first)
         slots = sorted({self._slot(layer) for layer in range(1, self.count + 1)})
+        if len(slots) != min(self.count, capacity):
+            raise ValueError("LayerMajor boundary slots differ from the plan")
+        if self.first == self.count:
+            slots = range(capacity)
         self.hidden = place("boundary", shape, dtype, [(i, s) for i in slots for s in rows])
 
     def __enter__(self):

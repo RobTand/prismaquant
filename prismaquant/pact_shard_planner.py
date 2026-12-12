@@ -1,8 +1,10 @@
-"""Plan contiguous Stage 1 scores. Each shard runs its own sweep through the head."""
+"""Partition an ordered Stage 1 roster over a full decoder traversal."""
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import cache
 from math import isfinite
+
+from .pact_planning_contracts import layer_major_slot_count as layer_major_slot_count
 
 
 @dataclass(frozen=True)
@@ -25,7 +27,7 @@ class HostEnvelope:
 
 @dataclass(frozen=True)
 class LayerCostProfile:
-    """One decoder layer in forward order. Workspace is additional live device memory."""
+    """Traversal and score costs for one position. Fixed positions use score costs for decode."""
 
     forward_s: float
     reverse_s: float
@@ -54,19 +56,32 @@ def plan_shards(
     layers: Sequence[LayerCostProfile], hosts: Sequence[HostEnvelope], *,
     boundary_slot_bytes: int, prelude_bytes: int = 160 * 1024 * 1024,
     write_behind_bytes: int = 0, beside_bytes: int = 0, head_peak_bytes: int = 0,
-    allocator_margin_bytes: int = 0,
+    allocator_margin_bytes: int = 0, head: LayerCostProfile | None = None,
+    score_layers: Sequence[int] | None = None, fixed_layers: Sequence[int] = (),
 ) -> ShardPlan:
     """Use one shard per available host when possible. Minimize the longest host time.
 
-    Include the resident cotangent and teacher in beside_bytes and fixed head time in startup_s.
+    Supply all decoder profiles. An optional head has position L. Each sweep pays its traversal
+    time. Without a head profile, include head time in startup_s as before. Include the teacher
+    and resident cotangent in beside_bytes. Score only the requested positions (default all).
+    Fixed-only positions decode before scratch placement. They need no reverse sweep.
     All hosts run in parallel. Each host runs its assigned shards in series.
     """
-    count = len(layers)
-    if not count or not hosts:
+    if not layers or not hosts:
         raise ValueError("Stage 1 needs layers and hosts")
-    fixed = (prelude_bytes, write_behind_bytes, beside_bytes, head_peak_bytes, allocator_margin_bytes)
-    sizes = [*fixed, boundary_slot_bytes, *(layer.score_workspace_bytes for layer in layers)]
-    times = [t for layer in layers for t in (layer.forward_s, layer.reverse_s, layer.score_s)]
+    profiles = layers if head is None else (*layers, head)
+    if score_layers is None:
+        score_layers = [i for i in range(len(profiles)) if i not in fixed_layers]
+    positions = [*score_layers, *fixed_layers]
+    if (any(type(i) is not int or not 0 <= i < len(profiles) for i in positions)
+            or len(set(positions)) != len(positions)):
+        raise ValueError("invalid Stage 1 layer roster")
+    positions.sort()
+    count = len(positions)
+    fixed = set(fixed_layers)
+    sizes = [prelude_bytes, write_behind_bytes, beside_bytes, head_peak_bytes, allocator_margin_bytes,
+             boundary_slot_bytes, *(layer.score_workspace_bytes for layer in profiles)]
+    times = [t for layer in profiles for t in (layer.forward_s, layer.reverse_s, layer.score_s)]
     for host in hosts:
         if (not isinstance(host.name, str) or not host.name.strip() or type(host.uma) is not bool
                 or type(host.speed) not in (float, int) or not isfinite(host.speed) or host.speed <= 0):
@@ -80,31 +95,39 @@ def plan_shards(
     if any(type(t) not in (float, int) or not isfinite(t) or t < 0 for t in times):
         raise ValueError("invalid Stage 1 time")
 
-    # Every shard runs the full forward pass. Only scoring stops at last.
-    sweep = sum(layer.forward_s for layer in layers)
-    fixed_bytes = sum(fixed)
-    options = [[] for _ in layers]
-    minimum = [0] * (count + 1)
+    # Traversal includes gaps. Partition only the requested positions.
+    sweep = sum(layer.forward_s for layer in profiles)
+    sweeps = [0.] * len(profiles)
+    for i in reversed(range(len(profiles))):
+        sweep += profiles[i].reverse_s
+        sweeps[i] = sweep
+    resident = beside_bytes + allocator_margin_bytes
+    options = [[] for _ in positions]
+    minimum = [count + 1] * count + [0]
     for first in reversed(range(count)):
-        sweep += layers[first].reverse_s
-        # LayerMajor._slot stores inputs 1..count, including the head. From zero-based
-        # first onward it keeps count-first+1 inputs, plus at most two earlier rolling slots.
-        slots = min(count, count - first + 3)
-        boundary = slots * boundary_slot_bytes
-        workspace = 0
-        work = sweep
-        for last in range(first, count):
-            work += layers[last].score_s
-            workspace = max(workspace, layers[last].score_workspace_bytes)
-            device = fixed_bytes + workspace
-            choices = tuple(i for i, h in enumerate(hosts) if h.admits(device, boundary))
+        slots = boundary = device = decode = 0
+        work = 0.
+        for pos in positions[first:]:
+            layer = profiles[pos]
+            if pos in fixed:
+                decode = max(decode, resident + layer.score_workspace_bytes)
+            else:
+                if not slots:
+                    work += sweeps[pos]
+                    slots = layer_major_slot_count(len(layers), pos)
+                    boundary = slots * boundary_slot_bytes
+                device = max(device, resident + prelude_bytes + write_behind_bytes
+                             + max(head_peak_bytes, layer.score_workspace_bytes))
+            work += layer.score_s
+            choices = tuple(i for i, h in enumerate(hosts) if h.admits(device, boundary) and h.admits(decode, 0))
             if not choices:
                 break
-            options[first].append((work, slots, boundary, device + boundary, choices))
-        if not options[first]:
-            raise ValueError(f"no host can fit Stage 1 layer {first}")
-        # Removing leading layers can only release memory. The longest fit gives the minimum count.
-        minimum[first] = 1 + minimum[first + len(options[first])]
+            options[first].append((work, slots, boundary, max(decode, device + boundary), choices))
+        # On a one- or two-layer decoder the head alone needs more slots than a joint sweep.
+        if options[first]:
+            minimum[first] = 1 + min(minimum[first + 1:first + 1 + len(options[first])])
+    if minimum[0] > count:
+        raise ValueError(f"no host can fit Stage 1 layer {positions[options.index([])]}")
 
     @cache
     def partition(first: int, left: int, repeats: int, loads: tuple[float | None, ...]) -> ShardPlan | None:
@@ -135,7 +158,7 @@ def plan_shards(
                     updated = loads[:i] + (total if reuse else None,) + loads[i + 1:]
                     tail = partition(stop, left - 1, repeats - reuse, updated)
                     if tail and (best is None or max(total, tail.makespan_s) < best.makespan_s):
-                        shard = ShardSlice(h.name, first, stop - 1, cost, slots, boundary, peak)
+                        shard = ShardSlice(h.name, positions[first], positions[stop - 1], cost, slots, boundary, peak)
                         best = ShardPlan((shard, *tail.shards), max(total, tail.makespan_s))
         return best
 
