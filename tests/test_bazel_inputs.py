@@ -58,8 +58,9 @@ def test_requirements_follow_what_the_hosted_gate_installs(locked_packages):
         export = (ROOT / requirements.EXPORT.format(platform)).read_text()
         frozen = locked_export(export, locked_packages)
         assert requirements.problems(ROOT, platform, export, frozen) == []
-        for old in ('accelerate==1.15.0', '5654f8c5eaa0d4fa', '64078e2414b60ca0'):
-            changed = export.replace(old, old[:-1] + '1')
+        blocks = {row[0].split('==')[0]: row for row in requirements.export_blocks(export)}
+        for old in (*blocks['accelerate'][:2], requirements.TESSERA_ARCHIVE[1]):
+            changed = export.replace(old, old[:-1] + ('1' if old[-1] == '0' else '0'), 1)
             assert any('frozen export' in error for error in requirements.problems(ROOT, platform, changed, frozen))
 
 

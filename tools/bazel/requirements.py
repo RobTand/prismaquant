@@ -99,8 +99,9 @@ def normalized_blocks(text):
     blocks = []
     for line in text.replace('\\\n', ' ').splitlines():
         if line.strip() and not line.lstrip().startswith('#'):
-            pin, *hashes = line.split('--hash=')
-            blocks.append((pin.strip(), sorted(value.strip() for value in hashes)))
+            words = line.split()
+            start = next((i for i, word in enumerate(words) if word.startswith('--hash=')), len(words))
+            blocks.append((words[:start], sorted(words[start:])))
     return sorted(blocks)
 
 
