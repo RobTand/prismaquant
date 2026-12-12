@@ -345,6 +345,58 @@ class FluxJobsTests(unittest.TestCase):
         self.assertTrue((self.record / 'R.json').exists())
         self.assertTrue((self.record / 'eventlog.json').exists())
 
+    def test_real_reader_rejects_incomplete_or_conflicting_success(self):
+        submission, _ = self.submit_fixture()
+        client = self.root / 'flux'
+        client.write_text("""#!/bin/sh
+cd "${0%/*}" || exit 1
+case "$1:$2" in
+    getattr:broker.starttime) echo 123.5 ;;
+    job:wait-event) exit 0 ;;
+    job:eventlog) cat events ;;
+    job:status) cat status ;;
+    job:info) cat allocation ;;
+    *) exit 99 ;;
+esac
+""")
+        client.chmod(0o700)
+        self.enterContext(patch.object(jobs, '_client_environment', return_value={'PATH': f'{self.root}:/usr/bin:/bin'}))
+        receipt = {'job_id': submission.job_id, 'path': '/scratch'}
+        (self.record / 'scratch.json').write_text(json.dumps(receipt))
+        (self.record / 'cleanup.json').write_text(json.dumps(dict(receipt, removed=True, process_group_empty=True)))
+        (self.root / 'allocation').write_text('{"version":1,"execution":{"R_lite":[{"rank":"0"}]}}')
+
+        def collect(*statuses, missing=(), reported=0):
+            events = [{'name': name} for name in ('alloc', 'start') if name not in missing]
+            events += [{'name': 'finish', 'context': {'status': value}} for value in statuses]
+            (self.root / 'events').write_text('\n'.join(map(json.dumps, [*events, {'name': 'clean'}])))
+            (self.root / 'status').write_text(json.dumps({'id': jobs.job_id_number(submission.job_id),
+                'exception_occurred': False, 'result': 1, 'waitstatus': reported}))
+            outcome = jobs.collect_job(submission)
+            self.assertEqual((self.root / 'events').read_bytes(), (self.record / 'eventlog.json').read_bytes())
+            return outcome
+
+        self.assertEqual(collect(0).status, 'succeeded')
+        for result in (collect(7 << 8, 0), collect(0, 0), collect(2**80), collect(0, reported=256),
+                       collect(0, missing={'start'}), collect(0, missing={'alloc'})):
+            self.assertEqual(result.status, 'unknown')
+            self.assertIn('eventlog:', result.query_error)
+        (self.root / 'allocation').unlink()
+        (self.record / 'cleanup.json').unlink()
+        self.assertEqual(collect(0, missing={'alloc', 'start'}).status, 'unknown')
+        self.assertNotEqual((self.record / 'R.returncode').read_text().strip(), '0')
+        failed = self.collect_fixture(finish=7 << 8, result=2, submission=submission)
+        self.assertEqual(failed.status, 'failed')
+        observed = jobs.collect_job(submission)
+        self.assertEqual((observed.status, observed.payload_exit), ('failed', 7))
+        self.assertIn('eventlog:', observed.query_error)
+
+    def test_failure_or_cancel_before_allocation_needs_no_scratch(self):
+        for native, status in ((2, 'failed'), (4, 'canceled')):
+            self.record = self.root / status
+            result = self.collect_fixture(finish=None, allocated=False, result=native)
+            self.assertEqual((result.status, result.payload_exit, result.query_error), (status, None, None))
+
     def test_payload_failure_is_separate_from_query_failure(self):
         result = self.collect_fixture(finish=7 << 8, result=2, status_rc=7)
         self.assertEqual((result.status, result.payload_exit, result.query_error), ('failed', 7, None))

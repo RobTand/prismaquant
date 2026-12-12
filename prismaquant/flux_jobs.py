@@ -851,12 +851,16 @@ def collect_job(submission: FluxSubmission, *, wait: bool = True) -> ExecutionRe
                 events = []
         names = {event['name'] for event in events}
         finishes = [event for event in events if event['name'] == 'finish']
-        if finishes:
+        waitstatus = None
+        if len(finishes) > 1:
+            errors.append('eventlog: multiple finish events')
+        elif finishes:
             try:
-                value = finishes[-1]['context']['status']
-                if type(value) is not int or value < 0:
+                value = finishes[0]['context']['status']
+                if type(value) is not int or not 0 <= value <= 0xffff:
                     raise ValueError('invalid waitstatus')
                 payload_exit = os.waitstatus_to_exitcode(value)
+                waitstatus = value
             except (KeyError, ValueError, TypeError):
                 errors.append('eventlog: invalid payload waitstatus')
         allocated = 'alloc' in names
@@ -864,9 +868,7 @@ def collect_job(submission: FluxSubmission, *, wait: bool = True) -> ExecutionRe
                        preserve=previous is not None)
         if allocated and raw_r is not None:
             try:
-                allocation = _native_document(raw_r.stdout)
-                if allocation['version'] != 1 or not allocation['execution']['R_lite']:
-                    raise ValueError('missing allocation')
+                _instance_ranks(_native_document(raw_r.stdout))
             except (ValueError, KeyError, TypeError):
                 errors.append('R: invalid allocation JSON')
         if 'clean' in names:
@@ -882,17 +884,21 @@ def collect_job(submission: FluxSubmission, *, wait: bool = True) -> ExecutionRe
                     raise ValueError('missing native result')
                 if native['result'] != 1 and raw_status.returncode == 0:
                     raise ValueError('native result/query exit disagreement')
-                if native.get('waitstatus') is not None and finishes and native['waitstatus'] != finishes[-1]['context']['status']:
-                    raise ValueError('status/eventlog mismatch')
+                reported = native.get('waitstatus')
+                if reported is not None and finishes and (type(reported) is not int or reported != waitstatus):
+                    errors.append('eventlog: waitstatus conflicts with native status')
                 exceptions = [e.get('context', {}) for e in events if e['name'] == 'exception']
                 if any(e.get('type') == 'dependency' for e in exceptions):
                     status = 'dependency-failed'
                 elif native['result'] == 4:
                     status = 'canceled'
-                elif (native['result'] == 1 and payload_exit == 0 and raw_status.returncode == 0
+                elif (native['result'] == 1 and waitstatus == 0 and raw_status.returncode == 0
                       and native['exception_occurred'] is False
                       and not any(e.get('severity') == 0 for e in exceptions)):
-                    status = 'succeeded'
+                    if {'alloc', 'start'} <= names:
+                        status = 'succeeded'
+                    else:
+                        errors.append('eventlog: success requires alloc and start')
                 elif (native['result'] in (2, 8) or
                       (native['exception_occurred'] and raw_status.returncode != 0)):
                     status = 'failed'
