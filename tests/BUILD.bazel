@@ -43393,6 +43393,9 @@ pq_py_library(
     srcs = [
         "test_portable_engines.py",
     ],
+    data = [
+        "//:rust/Cargo.toml",
+    ],
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/allocator_core_rs",

@@ -274,7 +274,8 @@ def _manifest_docs() -> Iterable[tuple[str, object]]:
     if _absent(DEFAULT_MANIFESTS_PATH):
         return
     index = json.loads(DEFAULT_MANIFESTS_PATH.read_text(encoding="utf-8"), object_pairs_hook=_manifest_object_pairs)
-    if not isinstance(index, dict) or index.get("schema") != MANIFESTS_INDEX_SCHEMA or not isinstance(index.get("architectures"), dict):
+    if (not isinstance(index, dict) or index.get("schema") != MANIFESTS_INDEX_SCHEMA
+            or not isinstance(index.get("architectures"), dict)):
         raise RustEnvError(f"invalid rust manifest index in {DEFAULT_MANIFESTS_PATH}")
     arch = platform.machine()
     if arch in index["architectures"]:
@@ -318,8 +319,8 @@ def locate_engine(crate: str, environ: Mapping[str, str] | None = None) -> tuple
 
 def optional_engine(crate: str, environ: Mapping[str, str] | None = None) -> tuple[str, str | None] | None:
     """Return None only outside a checkout, without an override or a fleet mount."""
-    path_env, sha_env, mode = KNOWN_CRATES[crate]
-    sha_env = sha_env or PIN_EXPORTS.get(crate)
+    path_env, pin, mode = KNOWN_CRATES[crate]
+    sha_env = pin or PIN_EXPORTS.get(crate)
     environ = os.environ if environ is None else environ
     if path_env in environ:
         return environ[path_env], environ.get(sha_env) if sha_env is not None else None
@@ -327,7 +328,8 @@ def optional_engine(crate: str, environ: Mapping[str, str] | None = None) -> tup
         raise RustEnvError(f"{sha_env} is set without {path_env}")
     if crate in _engines:
         return _engines[crate]
-    required = not _absent(CRATES_ROOT) or (mode is not None and mode[0] in environ)
+    required = (pin is None or (mode is not None and mode[0] in environ)
+                or not _absent(CRATES_ROOT) or not _absent(CRATES_ROOT.parent / "Cargo.toml"))
     for source, doc in _manifest_docs():
         crates = doc.get("crates") if isinstance(doc, dict) else None
         entry = crates.get(crate) if isinstance(crates, dict) else None
@@ -338,9 +340,10 @@ def optional_engine(crate: str, environ: Mapping[str, str] | None = None) -> tup
         elif isinstance(entry, dict):
             directory = Path(_validate_normalized_abs_path(entry.get("path"), crate)).parent
             if _absent(directory):
-                if not required and KNOWN_CRATES[crate][1]:
-                    _load_rust_env_doc(doc, source=source, crates=[crate], verify_files=False, verify_sha256=False)
                 required = required or not _absent(Path(_fleet_root(crates, platform.machine())))
+                if not required:
+                    # Check the published pin and environment contract even without a mount.
+                    _load_rust_env_doc(doc, source=source, crates=[crate], verify_files=False, verify_sha256=False)
                 continue
         env = _load_rust_env_doc(doc, source=source, crates=[crate])
         _engines[crate] = env[path_env], entry["sha256"]

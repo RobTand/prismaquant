@@ -29,23 +29,26 @@ def wheel(monkeypatch, tmp_path):
     path = tmp_path / "published.json"
     path.write_text(json.dumps(index))
     monkeypatch.setattr(rust_engines, "DEFAULT_MANIFESTS_PATH", path)
+    return path
 
 
 def test_select_without_catalog_engine():
-    fmt = "TESSERA_BF16_K1_R1024"
+    low, high = "TESSERA_BF16_K1_R1024", "TESSERA_BF16_K1_R2048"
     file = dict(bytes=4, sha256="a" * 64)
     empty = dict(shards=[], resident_bytes=0, params=0)
     table = codec.encoded(dict(
-        schema=SENSITIVITY_SCHEMA, formats=[fmt], mixed_formats={}, fixed_formats={}, choice_width=1,
-        shards={"block": file}, assets={"tokenizer_config.json": file, "tokenizer.json": file},
-        blocks={"0": [[0, 0, 4, 8, 3]]}, loss_scale=1, quantizable_params=1, total_unique_params=1,
+        schema=SENSITIVITY_SCHEMA, formats=[low, high], mixed_formats={}, fixed_formats={}, choice_width=1,
+        shards={"a": file, "b": file}, assets={"tokenizer_config.json": file, "tokenizer.json": file},
+        blocks={"0": [[0, 0, 4, 4, 5], [1, 1, 4, 8, 3]]}, loss_scale=1, quantizable_params=1, total_unique_params=1,
         components=dict(base=empty | dict(params=1), ple=empty, vision=empty, mtp=empty | dict(refusal=None)),
-        frontiers={edition: [[8, 3, "AA=="]] for edition in ("a16", "fp8", "blackwell")}))
+        frontiers={edition: [[4, 5, "AA=="], [8, 3, "AQ=="]] for edition in ("a16", "fp8", "blackwell")}))
     index = codec.encoded(dict(schema=INDEX_SCHEMA, sensitivity_sha256=hashlib.sha256(table).hexdigest(),
                                serving_sha256="b" * 64, optional_residency_sha256=codec.sha256({}),
                                text_only_engine_args=[], tiers={}))
-    choice = CheckpointCatalog(index, table).select(8, "a16")
-    assert choice.formats == (fmt,) and choice.shards == ("block",)
+    catalog = CheckpointCatalog(index, table)
+    assert catalog.select(7, "a16").formats == (low,)
+    choice = catalog.select(8, "a16")
+    assert choice.formats == (high,) and choice.shards == ("b",)
     assert encode_choices([1, 0, 1], 1) == "BQ=="
 
 
@@ -64,14 +67,28 @@ def test_solve_without_allocator_engine():
     assert solve_allocation({"x": {"n_params": 8}}, {"x": [low, high]}, 8) == ({"x": "FP8"}, {"x": high})
 
 
-@pytest.mark.parametrize("resolve,env,error", [
-    (catalog_rs.catalog_rs_engine, catalog_rs.LIB_ENV, catalog_rs.CatalogRsError),
-    (io_rs.library, io_rs.LIB_ENV, io_rs.IoRsError),
-    (allocator_core_rs.allocator_core_engine, allocator_core_rs.LIB_ENV, allocator_core_rs.AllocatorCoreError),
+@pytest.mark.parametrize("bridge,resolve,error", [
+    (catalog_rs, catalog_rs.catalog_rs_engine, catalog_rs.CatalogRsError),
+    (io_rs, io_rs.library, io_rs.IoRsError),
+    (allocator_core_rs, allocator_core_rs.allocator_core_engine, allocator_core_rs.AllocatorCoreError),
 ])
-def test_explicit_path_still_requires_a_pin(monkeypatch, resolve, env, error):
-    monkeypatch.setenv(env, "")
+def test_invalid_override_never_selects_python(monkeypatch, tmp_path, bridge, resolve, error):
+    path = tmp_path / "broken.so"
+    monkeypatch.setenv(bridge.LIB_ENV, "")
     with pytest.raises(error, match="SHA-256"):
+        resolve()
+    monkeypatch.delenv(bridge.LIB_ENV)
+    monkeypatch.setenv(bridge.SHA_ENV, "0" * 64)
+    with pytest.raises(rust_engines.RustEnvError, match="set without"):
+        resolve()
+    monkeypatch.setenv(bridge.LIB_ENV, str(path))
+    with pytest.raises(error, match="cannot open"):
+        resolve()
+    path.write_bytes(b"invalid")
+    with pytest.raises(error, match="SHA-256 mismatch"):
+        resolve()
+    monkeypatch.setenv(bridge.SHA_ENV, hashlib.sha256(b"invalid").hexdigest())
+    with pytest.raises(error, match="cannot load"):
         resolve()
 
 
@@ -84,6 +101,21 @@ def test_required_engine_has_installed_instructions(monkeypatch):
         io_rs.hash_files([], workers=1)
     with pytest.raises(rust_engines.RustEnvError, match="set PACT_SOLVE_RS and PACT_SOLVE_RS_SHA256"):
         rust_engines.locate_engine("pact-solve-rs")
+
+
+def test_partial_checkout_still_requires_rust(tmp_path):
+    (tmp_path / "rust").mkdir()
+    (tmp_path / "rust" / "Cargo.toml").touch()
+    with pytest.raises(rust_engines.RustEnvError, match="no pq-io-rs engine"):
+        io_rs.library()
+
+
+def test_invalid_pin_is_fatal_even_without_a_mount(wheel):
+    index = json.loads(wheel.read_bytes())
+    index["architectures"][platform.machine()]["crates"]["pq-io-rs"]["sha256"] = "bad"
+    wheel.write_text(json.dumps(index))
+    with pytest.raises(rust_engines.RustEnvError, match="invalid lowercase sha256"):
+        io_rs.library()
 
 
 def test_broken_fleet_library_is_fatal(tmp_path):
