@@ -665,10 +665,14 @@ def _stage1(spec, base, output, device, lifetime):
         from .nvfp4_activation_contract import NVFP4_SERVED_ACTIVATION_CONTRACT as contract
 
         scales = read_tensors(base, spec["input_scales"])
+        by_block = {}
         for sub_spec, block, members, _ in rosters:
-            if static.get(block["module"]):
-                values = source_activation_scales(plan, block, scales, device, campaign=sub_spec)
-                input_globals.update({name: values[name] for name in members})
+            module = block["module"]
+            if static.get(module):
+                if module not in by_block:
+                    by_block[module] = source_activation_scales(plan, block, scales, device, campaign=sub_spec)
+                input_globals.update((name, by_block[module][name]) for name in members)
+        del by_block, scales
         maxima = {n: contract.input_global_scale_from_max_abs(1.0) / scale for n, scale in input_globals.items()}
     else:
         maxima = {}

@@ -6826,6 +6826,7 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/digests",
         "//:prismaquant/pact_campaign_roles",
+        "//:prismaquant/pact_continuous_surface",
         "//:prismaquant/pact_release_master",
         "//:prismaquant/pact_release_schedule",
         "//:prismaquant/pact_release_sharing",
