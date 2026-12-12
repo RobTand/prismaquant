@@ -61,6 +61,36 @@ def changed_document(request_document):
     return copy.deepcopy(request_document)
 
 
+def test_joint_activations_share_encodes_but_keep_separate_rate_axes(joint_payload, request_document, tmp_path):
+    payload = copy.deepcopy(joint_payload)
+    name, shape = selection(payload)
+    t2 = "e4m3_per_row_unfloored_t2"
+    fmt = FORMATS[0] + "@" + t2
+    row = payload["costs"][name][FORMATS[0]]
+    operator = copy.deepcopy(row["joint_operator_identity"])
+    operator["format"] = fmt
+    operator["activation"]["activation_contract"] = t2
+    payload["costs"][name][fmt] = make_joint_aura_entry(operator_identity=operator,
+        probe_identity=row["probe_identity"], signed_components=row["signed_components_per_probe"])
+    run = payload["provenance"]["joint_aura_identity"]
+    run["cached_rendered_weights"][name][fmt] = operator["rendered_weight"]
+    run["activation_contracts"][name][fmt] = operator["activation"]
+    payload["provenance"]["joint_aura_identity_sha256"] = joint_identity_sha256(run)
+    actual = joint_acquisition_from_cost_data(payload, {name: shape}, [FAMILY], max_new_points=2)
+    reports = {r["activation_contract"]: r for r in actual["reports"]}
+    first, second = reports["fp8_per_token_dynamic"], reports[t2]
+    assert first["measured_q256"] == [256, 2048] and second["measured_q256"] == [256]
+    assert set(first["joint_measurement_records"]) == set(FORMATS)
+    assert set(second["joint_measurement_records"]) == {fmt}
+    shared, other = first["proposed_q256"]
+    assert second["proposed_q256"] == [2048]
+    second["proposed_q256"].append(shared)
+    second["proposal_reasons"][str(shared)] = first["proposal_reasons"][str(shared)]
+    doc = request_document | actual | {"total_requested_quality_measurements": 4}
+    binding, _ = bound_document(tmp_path, doc, payload)
+    assert load_joint_campaign_acquisition(binding)["requests"] == {name: {FAMILY: [shared, other, 2048]}}
+
+
 def test_authenticated_actual_rows_return_only_requested_units_and_bound_identities(
         joint_payload, request_document, tmp_path):
     binding, document = bound_document(tmp_path, request_document, joint_payload)

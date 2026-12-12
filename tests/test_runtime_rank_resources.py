@@ -502,17 +502,20 @@ def test_scalar_tail_keeps_the_existing_one_rank_workspace_charge():
     assert (candidates, resources, {key: resource.as_dict() for key, resource in resources.items()}) == before
 
 
-def test_one_workspace_identity_at_two_sizes_refuses_inside_the_fold():
+@pytest.mark.parametrize("unit", ["a", "b"])
+def test_workspace_size_conflicts_refuse_before_search_even_across_alternatives(unit):
     from prismaquant.allocator_solver import Candidate, solve_runtime_frontier
 
     first = Candidate("FIRST", 4.0, 1000, 1.0)
     second = Candidate("SECOND", 4.0, 1000, 1.0)
     resources = {
         ("a", "FIRST"): _workspace_row(1.0, [10, 10], [("5" * 64, 900), ("5" * 64, 900)]),
-        ("b", "SECOND"): _workspace_row(1.0, [10, 10], [("5" * 64, 800), ("5" * 64, 800)])}
-    with pytest.raises(ValueError, match="one frozen allocation cannot be two"):
-        solve_runtime_frontier({"a": [first], "b": [second]}, resources,
-                               max_memory_bytes=10 ** 6, max_prefill_ms=10.0)
+        (unit, "SECOND"): _workspace_row(1.0, [10, 10], [("5" * 64, 900), ("5" * 64, 800)])}
+    candidates = {"a": [first]}
+    candidates.setdefault(unit, []).append(second)
+    with pytest.raises(ValueError, match="rank 1.*one frozen allocation cannot be two"):
+        solve_runtime_frontier(candidates, resources, max_memory_bytes=10 ** 6, max_prefill_ms=10.0,
+                               max_transitions=1)
 
 
 def test_a_duck_typed_recomputation_is_refused_by_name():
