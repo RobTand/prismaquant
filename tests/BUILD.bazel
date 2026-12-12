@@ -18107,6 +18107,20 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_library(
+    name = "test_plan_view_lib",
+    srcs = [
+        "test_plan_view.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/plan_view",
+        "@pq_pip//pytest",
+    ],
+)
+
 pq_py_test(
     name = "test_tessera_menu",
     path = "tests/test_tessera_menu.py",
@@ -32466,6 +32480,21 @@ pq_py_test(
         "//:prismaquant/vendored/__init__",
         "//:prismaquant/vendored/transformers_deepseek_v4/__init__",
         "//:prismaquant/vendored/transformers_qwen3/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_plan_view",
+    path = "tests/test_plan_view.py",
+    library = ":test_plan_view_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
