@@ -9,13 +9,17 @@ from dataclasses import dataclass
 from fractions import Fraction
 from functools import partial
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .cost_stage_checkpoint import atomic_write_bytes, publish_new_bytes
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, is_sha256hex
 from .layer_config import LAYER_CONFIG_META_KEY, PACT_V2_ASSIGNMENT_SCHEMA
 from .pact_exact_v2 import Limits, exact_column
-from .pact_v2_binder import SCHEMA, BalancedSelectionPolicy, PinnedFile, WorkloadCaps, replay_pareto_v2, solve_and_publish_v2
 
+if TYPE_CHECKING:
+    from .pact_v2_binder import BalancedSelectionPolicy, PinnedFile, WorkloadCaps
+
+SCHEMA = "prismaquant.pact_frontier.v2"
 _FILE_FLAGS = {"receipt": "commingling-receipt", "schedule": "physical-schedule",
                "expected_scope": "expected-scope", "workload": "workload"}
 
@@ -72,6 +76,8 @@ class PactV2Sweep:
 
     @classmethod
     def from_args(cls, args):
+        from .pact_v2_binder import BalancedSelectionPolicy, PinnedFile, WorkloadCaps
+
         pins = {key: PinnedFile(getattr(args, key), getattr(args, key + "_sha256")) for key in _FILE_FLAGS}
         caps = WorkloadCaps(args.pact_wire_cap_bytes, args.pact_resident_cap_bytes,
                             args.pact_placement_cap_bytes, args.pact_latency_cap_ms)
@@ -113,6 +119,8 @@ def replay_proposal_bytes(document, point, frontier_sha256):
 
 def run_pareto_v2(sweep: PactV2Sweep, *, assignments_dir: Path) -> dict:
     """Publish a sidecar for each point of a complete search."""
+    from .pact_v2_binder import solve_and_publish_v2
+
     document = solve_and_publish_v2(**sweep.solve_inputs())
     if document["status"] == "complete":
         for point in document["points"]:
@@ -125,6 +133,8 @@ def run_pareto_v2(sweep: PactV2Sweep, *, assignments_dir: Path) -> dict:
 
 def replay_pareto_v2_frontier(sweep: PactV2Sweep, frontier: Path, output: Path, *, point_id: str | None = None,
                               assignment_sha256: str | None = None, frontier_sha256: str | None = None) -> None:
+    from .pact_v2_binder import replay_pareto_v2
+
     if output.exists() or output.is_symlink():
         raise ValueError(f"replay refuses to overwrite {output}")
     raw = frontier.read_bytes()
@@ -146,7 +156,7 @@ def replay_pareto_v2_frontier(sweep: PactV2Sweep, frontier: Path, output: Path, 
         raise ValueError(f"replay refuses to overwrite {output}")
 
 
-def build_parser(*, replay: bool) -> argparse.ArgumentParser:
+def build_parser(*, replay: bool = False) -> argparse.ArgumentParser:
     prog = "python -m prismaquant.pact_v2_cli"
     if replay:
         parser = argparse.ArgumentParser(prog=prog + " replay", description="Repeat the solve and write one research layer config.")
