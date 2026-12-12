@@ -931,7 +931,7 @@ def _dynamic_gpu_memory_budget_bytes(
     )
     budget = total_bytes - device_reserve
 
-    host_info = _host_memory_info()
+    host_info = _host_memory_info() if _use_host_available_for_uma(device) else None
     if host_info is not None:
         host_available, host_total = host_info
         host_reserve = max(
@@ -943,10 +943,6 @@ def _dynamic_gpu_memory_budget_bytes(
         )
         host_deficit = max(0, host_reserve - host_available)
         if host_deficit:
-            # On UMA systems, CUDA allocations and host memory share the same
-            # physical pool. Lower the CUDA cache budget by the observed host
-            # deficit so registered caches are evicted before swap pressure
-            # turns into a system OOM.
             budget = min(budget, used_bytes - host_deficit)
 
     return max(int(budget), 0)

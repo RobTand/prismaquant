@@ -53,13 +53,15 @@ def test_planes_fill_the_fastest_admitting_tier_and_keep_disk_headroom(tmp_path,
     disks = {str(fast): (20_000, 100_000), str(slow): (5 * 10**9, 10**10)}
     monkeypatch.setattr(hardware_tiers.shutil, "disk_usage", lambda p: SimpleNamespace(free=disks[p][0], total=disks[p][1]))
     homes = record_scratch_homes(monkeypatch)
+    free = 4096
     tiers = scratch_tiers(Capability("cuda", unified, 0),
                           [dict(path=str(slow), bytes_per_second=1.5 * GB), dict(path=str(fast), bytes_per_second=12.5 * GB)],
-                          fits=lambda cpu_bytes, device_bytes: cpu_bytes <= 8192 and device_bytes <= 4096)
+                          fits=lambda cpu_bytes, device_bytes: cpu_bytes <= 8192 and device_bytes <= free)
     one, two = [(0, 0)], [(0, 0), (0, 1)]
     with ExitStack() as scope:
         place = planes(tiers, scope, "cpu")
         a = place("a", (1024,), torch.float32, one)  # 4,096 B: device
+        free -= a.slots[0, 0].untyped_storage().nbytes()
         b = place("b", (1024,), torch.float32, two)  # 8,192 B: pinned below a discrete device, else the fast disk
         c = place("c", (1024,), torch.float32, two)
         d = place("d", (1024,), torch.float32, one)
@@ -77,6 +79,21 @@ def test_planes_fill_the_fastest_admitting_tier_and_keep_disk_headroom(tmp_path,
             value = torch.arange(1024, dtype=torch.float32)
             plane[0, 0] = value
             assert torch.equal(plane[0, 0], value)
+
+
+def test_live_device_planes_are_charged_once():
+    live = []
+    def fits(cpu_bytes, device_bytes):
+        return device_bytes + sum(slab.slots[0, 0].untyped_storage().nbytes() for slab in live) <= 10
+    tiers = scratch_tiers(Capability("cuda", True, 10), [], fits=fits)
+    with ExitStack() as scope:
+        place = planes(tiers, scope, "cpu")
+        for size in (3, 6):
+            slab = place("plane", (size,), torch.uint8, [(0, 0)])
+            assert slab.slots[0, 0].numel() == size
+            live.append(slab)
+        with pytest.raises(RuntimeError, match="no scratch tier"):
+            place("overflow", (2,), torch.uint8, [(0, 0)])
 
 
 @pytest.mark.parametrize("host, home", [(0, "device"), (4000, "disk")])
