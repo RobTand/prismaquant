@@ -226,7 +226,10 @@ class Reconciler:
                     check.require(submitted == record.submission_id, "changed submission ID")
                 if not submitted:
                     self._ack(record)
-                active[key] = record
+                if record.submission_id:
+                    active[key] = record
+                elif submitted:
+                    record = replace(record, submission_id=submitted)
                 job = _UNKNOWN
                 self.ledger.record(record, job, intent["claims"])
             history[key, record.attempt] = (spec, record, job, intent)
@@ -234,7 +237,7 @@ class Reconciler:
             check.require(row in history, "missing durable reservation")
         if hasattr(self.backend, "attempts"):
             check.require(self.backend.attempts() <= history.keys(), "native attempt without durable intent")
-        ids = [r.submission_id for r in active.values() if r.submission_id]
+        ids = [r.submission_id for r in active.values()]
         check.require(len(ids) == len(set(ids)), "duplicate submission ID")
         polled = self.backend.poll(ids) if ids else {}
         latest = {}
@@ -246,7 +249,7 @@ class Reconciler:
                               and record.previous == (*old.previous, old.submission_id), "invalid retry history")
             else:
                 check.require(attempt == 1, "incomplete retry history")
-            if job.active:
+            if job.active and key in active:
                 job = polled.get(record.submission_id, _UNKNOWN)
                 self.ledger.record(record, job, intent["claims"])
             latest[key] = (spec, record, job, intent)
@@ -262,6 +265,8 @@ class Reconciler:
                           and spec.after_keys == expected.after_keys, "saved request differs")
             if not pin.exists() and record.submission_id and hasattr(self.backend, "validate_record"):
                 adopted = self.backend.reconcile(record.node_key)
+                if job.state == JobState.UNKNOWN and (not adopted or not adopted.submission_id):
+                    return job
                 check.require(adopted and adopted.submission_id == record.submission_id, "changed submission ID")
                 self.backend.validate_record(spec, record, intent["after"])
             if job.active or job == _ABANDONED:
@@ -289,7 +294,12 @@ class Reconciler:
     def _owned_attempts(self):
         require_share(self.pins)
         self.pins.mkdir(parents=True, exist_ok=True)
-        _publish_attempt(self.pins / "controller.json", dict(host=socket.gethostname(), ledger=str(self.ledger.path)))
+        path = self.pins / "controller.json"
+        owner = dict(host=socket.gethostname(), ledger=str(self.ledger.path))
+        if path.exists():
+            check.require(_read_attempt(path) == owner, f"different controller owns {path}")
+        else:
+            _publish_attempt(path, owner)
         self.intents.mkdir(exist_ok=True)
         return self._recover()
 

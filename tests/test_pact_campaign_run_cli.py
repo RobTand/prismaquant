@@ -245,8 +245,8 @@ def test_relative_package_pin_resolves_once(tmp_path):
     assert docs["package_pin"] == dict(path=str(package), sha256=sha256(package.read_bytes()).hexdigest())
 
 
-@pytest.mark.parametrize("lost_ack", [True, False])
-def test_operator_resolves_only_unknown_attempt_and_can_revise(tmp_path, monkeypatch, capsys, lost_ack):
+@pytest.mark.parametrize("failure", ["lost-ack", "broker-restart", "missing-record"])
+def test_operator_resolves_only_unknown_attempt_and_can_revise(tmp_path, monkeypatch, capsys, failure):
     from types import SimpleNamespace
     from prismaquant import pact_campaign_reconcile as controller
     from prismaquant.dag_protocol import JobState, JobStatus, SubmissionRecord
@@ -260,7 +260,7 @@ def test_operator_resolves_only_unknown_attempt_and_can_revise(tmp_path, monkeyp
 
     def submit(job, *, after):
         assert not after and job.node_key not in submitted
-        record = SubmissionRecord(job.node_key, None if lost_ack else "saved-id")
+        record = SubmissionRecord(job.node_key, None if failure == "lost-ack" else "saved-id")
         submitted[job.node_key] = record
         return record
 
@@ -287,11 +287,14 @@ def test_operator_resolves_only_unknown_attempt_and_can_revise(tmp_path, monkeyp
     assert saved["exit_code"] == 4 and saved["attempts"]["plan"]["state"] == "UNKNOWN"
     with closing(ControllerLedger(ledger)) as db:
         assert db.db.execute("SELECT bytes FROM claims").fetchall() == [(1,)]
-    if not lost_ack:
+    if failure != "lost-ack":
         state = JobState.RUNNING
         with pytest.raises(ValueError, match="UNKNOWN"):
             controller.resolve_campaign(out, "plan", **opts)
         state = JobState.UNKNOWN
+    if failure == "missing-record":
+        backend.reconcile = lambda key: None
+        backend.poll = lambda ids: pytest.fail("polled an ID without a native record")
     resolve = controller.resolve_campaign
     monkeypatch.setattr(controller, "resolve_campaign", lambda **args: resolve(**args, **opts))
     with pytest.raises(SystemExit):
@@ -300,10 +303,14 @@ def test_operator_resolves_only_unknown_attempt_and_can_revise(tmp_path, monkeyp
     assert pact_campaign.main(["resolve", out, "plan", "--abandon"]) == 0
     assert json.loads(capsys.readouterr().out)["reason"] == "ABANDONED"
     assert released == {(key, 1)}
+    pin = json.loads((records / "pins" / f"{key}.1.json").read_bytes())
+    assert pin["submission_id"] == saved["attempts"]["plan"]["id"]
     with closing(ControllerLedger(ledger)) as db:
         assert db.db.execute("SELECT * FROM claims").fetchall() == []
     assert controller.run_campaign(spec, out, until="plan", **opts)["reason"] == "UNCLASSIFIED"
     assert len(submitted) == 1
+    backend.reconcile = submitted.get
+    backend.poll = lambda ids: {sid: JobStatus(state) for sid in ids}
     configure(revisions=dict(plan=2))
     new = controller.run_campaign(spec, out, until="plan", **opts)["attempts"]["plan"]["key"]
     assert new != key and len(submitted) == 2
@@ -373,3 +380,33 @@ def test_private_result_fence_and_reserved_roles(tmp_path, role):
         assert all(not p.stat().st_mode & 0o222 for p in (result, result / "file"))
     finally:
         result.chmod(0o700)
+
+
+def test_stage4_binds_teacher_logits_and_joins_only_accepted_arms(tmp_path):
+    from prismaquant import pact_campaign_reconcile as controller
+
+    arms = dict(base=dict(kind="teacher"), control=dict(kind="uniform"), candidate=dict(kind="pact"))
+    docs = dict(draw={}, selection=dict(stage4=dict(arms=arms), select={}))
+    parents = dict(plan=dict(plan_inputs={}, topology={}), price=dict(prices={}), stage2=dict(scope={}, receipt={}))
+    accepted = {}
+    for name, arm in arms.items():
+        node = f"stage4[{name}]"
+        request = controller._prepare(docs, node, parents | ({"stage4[base]": accepted["stage4[base]"]} if accepted else {}))
+        assert list(request["arms"]) == [name]
+        output = tmp_path / node
+        path = output / "work" / f"stage4-{name}"
+        if name == "base":
+            logits = controller.write(path, "teacher_logits.json", b'{"windows":[1,2]}')
+        else:
+            logits = request["arms"][name]["teacher_logits"]
+            assert controller._doc(logits) == {"windows": [1, 2]}
+        controller.write(path, "arm.json", json.dumps(dict(
+            arm_name=name, **arm, verdict="pass", teacher_logits=logits)).encode())
+        accepted[node] = controller.accept("stage4", request, output)
+    request = controller._prepare(docs, "stage4", accepted)
+    out = tmp_path / "joined"
+    controller._execute(None, "stage4", request, out)
+    parents["stage4"] = controller.accept("stage4", request, out)
+    selection = controller._prepare(docs, "select", parents | dict(solve=dict(summary={})))
+    assert controller._doc(selection["teacher"])["arm_name"] == "base"
+    assert [controller._doc(ref)["arm_name"] for ref in selection["arms"]] == ["control", "candidate"]

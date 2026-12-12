@@ -20,6 +20,7 @@ deeper device residency would have hidden.
 """
 from __future__ import annotations
 
+import errno
 import importlib.metadata
 import json
 import threading
@@ -105,6 +106,7 @@ def test_the_device_envelope_refuses_on_its_own_budget(tmp_path, host):
     host["reserved"] = 81 * GiB
     with pytest.raises(mm.ResourceRefusal) as refused:
         guard.check("device side")
+    assert refused.value.errno == errno.ENOMEM
     assert "capture device memory refusal" in str(refused.value)
 
 

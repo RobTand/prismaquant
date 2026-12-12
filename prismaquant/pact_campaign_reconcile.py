@@ -10,6 +10,7 @@ options. Execution supplies common resources and per-stage overrides.
 import argparse
 from contextlib import closing
 from dataclasses import asdict
+from functools import lru_cache
 import os
 from pathlib import Path
 import sqlite3
@@ -61,7 +62,8 @@ class CampaignStore:
         expected = check.sha256(receipt["tree"], where="output digest")
         output = directory / "result"
         if install and bound.spec.operation not in PRIVATE:
-            ArtifactStore(directory).install(directory / "stage", "result", expected, rename_new_at=rename_new_at, hash_tree=_campaign_tree)
+            ArtifactStore(directory).install(directory / "stage", "result", expected,
+                                             rename_new_at=rename_new_at, hash_tree=_campaign_tree)
         else:
             check.require(_campaign_tree(output, seal=install) == expected, "output tree changed")
         outputs = dict(accept(bound.spec.operation, bound.request["spec"], output))
@@ -140,14 +142,15 @@ def _stage_resources(profile, name, placement=None):
     overrides = profile.get("stages", {})
     values = dict(profile["resources"]) | overrides.get(stage, {}) | overrides.get(name, {})
     if name in {"wire", "stage1", "stage4"}:
-        values.update(gpus=0, exclusive=None)
-    elif placement:
-        values["placement"] = placement
-        if placement.startswith("host:") and values.get("exclusive") == "gb10":
-            values["exclusive"] = None if placement == "host:celestia" else placement[5:]
-    if stage in GPU and stage != name or stage in {"capture", "capture-routes"}:
+        values.update(gpus=0, exclusive=None, placement="x86_64" if values.get("memory_gib", 1) > 36 else "portable")
+    elif stage in GPU or placement:
         values.setdefault("gpus", 1)
         require(values["gpus"] == 1, f"{stage} requires one device")
+        if placement:
+            values["placement"] = placement
+        host = values.get("placement", "")
+        if host.startswith("host:") and values.get("exclusive") == "gb10":
+            values["exclusive"] = None if host == "host:celestia" else host[5:]
     if values.get("gpus") or stage in {"price", "solve", "select"}:
         values.setdefault("placement", "aarch64")
     if stage == "measure":
@@ -167,6 +170,10 @@ def _stage_pins(refs, *roles):
 def _solve_spec(cases, accepted):
     solve = {k: v for k, v in cases.items() if k not in ("price", "report")}
     return solve | _stage_pins(accepted["stage2"], "receipt", "scope") | _stage_pins(accepted["price"], "schedule")
+
+
+def _draw_inputs(draw):
+    return {k: v for k, v in draw.items() if k not in ("capture", "wire", "stage1", "capture-routes")}
 
 
 def _prepare(docs, name, parents, row=None):
@@ -215,7 +222,7 @@ def _prepare(docs, name, parents, row=None):
         return dict(package=docs["package_pin"], revisions=parents["package"]["tree"])
 
     draw = docs["draw"]
-    common = {k: v for k, v in draw.items() if k not in ("capture", "wire", "stage1", "capture-routes")}
+    common = _draw_inputs(draw)
     if "capture-routes" in parents:
         common.update(_stage_pins(parents["capture-routes"], "route_capture", "routing_traces"))
     if stage in ("canary", "stage2"):
@@ -261,13 +268,6 @@ def _prepare(docs, name, parents, row=None):
         return request
     options = draw.get(stage, {})
     if row:
-        if stage == "stage1":
-            wires = _doc(parents["wire"]["roster"])
-            inputs = row["inputs"]
-            def bind_wire(shard):
-                return shard | dict(wire_shard=wires[shard_suffix(shard)])
-            inputs = dict(shards=[bind_wire(s) for s in inputs["shards"]]) if "shards" in inputs else bind_wire(inputs)
-            row = row | dict(inputs=inputs)
         plan["row"] = row
     return options | plan | dict(measurement=options.get("measurement", {}) | common)
 
@@ -288,7 +288,7 @@ def _graph(docs, out, until, source, planned=None):
             options = docs["draw"][stage]
             spec = dict(options, stage="wire-shard" if stage == "wire" else stage,
                         plan_inputs=dict(sha256=codec.sha256(plan)), topology=dict(sha256=plan["topology_sha256"]),
-                        measurement=options.get("measurement", {}))
+                        measurement=options.get("measurement", {}) | _draw_inputs(docs["draw"]))
             rows[stage] = {}
             for row in shard_rows(spec, Path("/"), plan, topology):
                 name = f"{stage}[{row['name']}]"
@@ -300,20 +300,38 @@ def _graph(docs, out, until, source, planned=None):
     if TARGETS.index(until) >= TARGETS.index("stage4"):
         arms = docs["selection"]["stage4"]["arms"]
         teachers = [n for n, arm in arms.items() if arm["kind"] == "teacher"]
-        require(len(teachers) == 1 and len(arms) >= 3, "need teacher, control and candidate")
+        require(len(teachers) == 1 and {arm["kind"] for arm in arms.values()} == {"teacher", "uniform", "pact"},
+                "need teacher, control and candidate")
         teacher = f"stage4[{teachers[0]}]"
         rows["stage4"] = {f"stage4[{campaign_label(n)}]": None for n in arms}
 
     def build(name):
         stage = stage_of(name)
         row = rows.get(stage, {}).get(name)
+        placement = row and row["placement"]["placement"]
+        if stage == "export-arm" and policy.get("export", {}).get("device") == "cuda":
+            placement = "aarch64"
         return Node(("python3", "-B", "-m", "prismaquant.pact_campaign", "run", "--worker", stage),
-                    resource_req=_stage_resources(profile, name, row and row["placement"]["placement"]),
+                    resource_req=_stage_resources(profile, name, placement),
                     revision=profile.get("revisions", {}).get(name),
                     input_pins=dict(code=codec.sha256(source), output_root=codec.sha256(str(out))))
 
+    @lru_cache(maxsize=1)
+    def wire_roster(path, digest):
+        return _doc(dict(path=path, sha256=digest))
+
     def prepare(name, parents):
-        return _prepare(docs, name, parents, rows.get(stage_of(name), {}).get(name))
+        stage = stage_of(name)
+        row = rows.get(stage, {}).get(name)
+        if row and stage == "stage1":
+            ref = parents["wire"]["roster"]
+            wires = wire_roster(ref["path"], ref["sha256"])
+            inputs = row["inputs"]
+            def bind_wire(shard):
+                return shard | dict(wire_shard=wires[shard_suffix(shard)])
+            inputs = dict(shards=[bind_wire(s) for s in inputs["shards"]]) if "shards" in inputs else bind_wire(inputs)
+            row = row | dict(inputs=inputs)
+        return _prepare(docs, name, parents, row)
 
     return CampaignGraph.pact(tuple(policy.get("arms", {})), policy.get("canary"), build, until=until,
                               routed="capture-routes" in docs.get("draw", {}), root=out / "objects",
@@ -636,11 +654,13 @@ def run_worker(run_stage, stage, request_path, digest, attempt):
     except (SystemExit, OSError, RuntimeError, ValueError, KeyError, TypeError, MemoryError,
             subprocess.CalledProcessError) as exc:
         cause = exc.__context__ if isinstance(exc, SystemExit) else exc
-        code = exc.returncode if isinstance(exc, subprocess.CalledProcessError) else exc.code if isinstance(exc, SystemExit) else 2
+        code = exc.returncode if isinstance(exc, subprocess.CalledProcessError) else 2
+        if isinstance(exc, SystemExit) and exc.code == RESOURCE_EXIT:
+            code = RESOURCE_EXIT
         if code in (137, 142, 143, 255) or code < 0:
             return 128 - code if code < 0 else code
         if code == RESOURCE_EXIT or resource_refusal(cause):
-            failure = FailureClass.RESOURCE_REFUSAL
+            code, failure = RESOURCE_EXIT, FailureClass.RESOURCE_REFUSAL
         elif isinstance(cause, (TimeoutError, ConnectionError)) or code == 75:
             code, failure = 75, FailureClass.TRANSIENT_INFRA
         else:

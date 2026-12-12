@@ -91,7 +91,8 @@ class FluxBackend:
     @staticmethod
     def _unsubmitted(path):
         # Flux publishes submission.json before its first call to the broker.
-        return all(item.name in {"launch.json", "launch.json.tmp", "submission.json.tmp"} for item in path.iterdir())
+        return not (path / "submission.json").exists() and all(
+            item.name in {"launch.json", "launch.json.tmp", "submission.json.tmp"} for item in path.iterdir())
 
     def reconcile(self, node_key: str) -> SubmissionRecord | None:
         return self._load_record(node_key, check_source=True)
