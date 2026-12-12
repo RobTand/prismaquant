@@ -978,7 +978,10 @@ def test_shared_table_incumbent_replays_six_bytes_and_keeps_unseeded_challenger(
     batch, = shared["next_batches"]
     assert shared["sharing_pending"] and batch["early_stop_bounds"]["b"][high] == 1.25
     assert batch["marginal_seconds"] == 10
-    del request["release_sharing"]
+    request["adaptive"]["release_sharing"] = request["release_sharing"]
+    request["release_sharing"] = None
+    assert run()["acquisition"] == shared
+    del request["adaptive"]["release_sharing"]
     costs["b"][high] = held
     release, = run()["acquisition"]["releases"]
     assert release["certified"] and release["assignment"] == {"a":high, "b":high}
@@ -1193,6 +1196,15 @@ def test_step1a_measured_marginal_cost_groups_layers_and_shares_teacher():
     assert first["missing_evals"] == [("a", fmt), ("b", other)] and first["missing_wires"] == [("a", fmt)]
     assert first["marginal_seconds"] == 16 and last["marginal_seconds"] == 42
     assert run(2)[0]["marginal_seconds"] == 51
+    del timings["load_seconds"]["1"]
+    assert run(2)[0]["marginal_seconds"] == 49
+    blocks["c"]["layer"] = -1
+    assert [batch["marginal_seconds"] for batch in run(1)] == [16, 40]
+    for invalid in (None, -1, float("nan"), float("inf"), True):
+        timings["load_seconds"]["-1"] = invalid
+        with pytest.raises(ValueError, match="invalid marginal seconds"):
+            run(1)
+    del timings["load_seconds"]["-1"]
     timings["dense"][fmt]["encode_seconds"] = 100
     assert run(1)[0]["missing_evals"] == [("c", fmt)]
     timings["dense"][fmt]["encode_seconds"] = -1
