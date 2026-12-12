@@ -5,23 +5,20 @@ its Python reference, which raises the native error; Rust never words an error.
 The library is the engine that :func:`prismaquant.rust_engines.locate_engine` finds; with none it
 refuses. ``PQ_ANCHORED_COST_ENGINE``, when set, must be ``rust`` (#6074).
 The library is a trusted binary: ``PQ_ANCHORED_COST_RS_SHA256`` pins its digest. The loader opens an
-explicit regular file without following a link, hashes the bytes it read, and ``dlopen``s a private
-``0o700`` copy of exactly those bytes (under ``TMPDIR``), so neither a swapped file nor a library already
-loaded under the same name can stand in for the pinned one.
+explicit regular file without following a link, hashes the bytes it read, and ``dlopen``s a sealed
+in-memory copy of exactly those bytes, so neither a swapped file nor a library already loaded under the
+same name can stand in for the pinned one, and no directory needs to allow execution.
 """
 from __future__ import annotations
 
 from array import array
-import atexit
 import ctypes
 import os
 import re
-import shutil
 import stat
-import tempfile
 
 from .digests import bytes_sha256hex
-from .rust_engines import locate_engine
+from .rust_engines import locate_engine, seal_engine
 
 ENGINE_ENV, LIB_ENV, SHA_ENV = "PQ_ANCHORED_COST_ENGINE", "PQ_ANCHORED_COST_RS_LIB", "PQ_ANCHORED_COST_RS_SHA256"
 ABI_VERSION = 1
@@ -31,7 +28,7 @@ _P, _S = ctypes.c_void_p, ctypes.c_size_t
 
 
 def _verified_copy(path: str, sha: str) -> str:
-    """Path of a private copy of ``path``'s bytes, after those bytes matched ``sha``."""
+    """Path of a sealed in-memory copy of ``path``'s bytes, after those bytes matched ``sha``."""
     if os.sep not in path:
         raise RuntimeError(f"{LIB_ENV} must be an explicit path, not a bare file name: {path!r}")
     try:
@@ -45,12 +42,8 @@ def _verified_copy(path: str, sha: str) -> str:
     digest = bytes_sha256hex(data)
     if digest != sha:
         raise RuntimeError(f"pq-anchored-cost-rs SHA-256 mismatch: {digest}")
-    private = tempfile.mkdtemp(prefix="pqac-")  # 0o700, a new name per load
-    atexit.register(shutil.rmtree, private, ignore_errors=True)
-    copy = os.path.join(private, f"libpq_anchored_cost_rs-{digest}.so")
-    with os.fdopen(os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700), "wb") as out:
-        out.write(data)
-    return copy
+    # The descriptor stays open for the life of the process: the loader caches the library by this name.
+    return f"/proc/self/fd/{seal_engine(data, 'pq-anchored-cost-rs')}"
 
 
 def _open_library(path: str, sha: str) -> ctypes.CDLL:

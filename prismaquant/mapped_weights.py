@@ -11,6 +11,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from .contract_checks import strict_json_loads
 from .digests import SOURCE_SLICE_BLOCK_BYTES, bytes_sha256hex, chunks_sha256hex
+from . import io_rs
 from .io_buffers import MemoryViewReader, private_file_view
 from . import safetensors_header
 
@@ -271,6 +272,9 @@ class DescriptorShardReader:
             raise ValueError("safetensors payload length differs from its header")
         self._fd, self._size, self._device = fd, size, device
         self._mapping = None
+        # name -> (the SHA-256 of each block, the tensor's SHA-256) from verified slice walks of that tensor.
+        # The first walk leaves no block digests: a tensor that is sliced one time is hashed one time.
+        self._walks = {}
 
     def __enter__(self):
         return self
@@ -337,10 +341,15 @@ class DescriptorShardReader:
 
     def _read_owned(self, name, index, start, end, dtype, shape):
         if index is Ellipsis:
-            raw = bytearray(end - start)
-            self._fill_tensor_bytes(memoryview(raw), start)
+            raw, digest = bytearray(end - start), None
+            if self._verify_bytes is not None and raw and io_rs.library() is not None:
+                digest = io_rs.read_hash_into_buffer(self._fd, start, raw, False)  # one pass, with no GIL
+                if digest is None:
+                    raise OSError("source shard ended before the tensor's bytes")
+            else:
+                self._fill_tensor_bytes(memoryview(raw), start)
             if self._verify_bytes is not None:
-                self._verify_bytes(name, bytes_sha256hex(raw), len(raw))
+                self._verify_bytes(name, digest or bytes_sha256hex(raw), len(raw))
         else:
             raw, shape = self._read_owned_slice(name, index, start, end, dtype.itemsize, shape)
         return (torch.frombuffer(raw, dtype=torch.uint8).view(dtype).reshape(shape)
@@ -361,6 +370,7 @@ class DescriptorShardReader:
             if self._verify_bytes is None:
                 self._fill_tensor_bytes(memoryview(raw), start + begin)
                 return raw, selected.shape
+            near, far = begin, begin + len(raw)
 
             def copy_chunk(chunk, offset):
                 first = max(begin, offset)
@@ -381,7 +391,7 @@ class DescriptorShardReader:
             else:
                 positions = _indexed_slice_offsets(*capture.captured, selected.shape)
             if positions is None:
-                raw = bytearray()
+                raw, near, far = bytearray(), 0, 0
 
                 def copy_chunk(_chunk, _offset):
                     pass
@@ -389,6 +399,7 @@ class DescriptorShardReader:
                 positions = positions.ravel()
                 order = positions.argsort()
                 positions = positions[order]
+                near, far = int(positions[0]) * width, (int(positions[-1]) + 1) * width
                 raw = bytearray(len(positions) * width)
                 output = np.frombuffer(raw, dtype=np.uint8).reshape(-1, width)
 
@@ -399,17 +410,37 @@ class DescriptorShardReader:
                     output[order[lo:hi]] = block[positions[lo:hi] - begin]
 
         scratch = memoryview(bytearray(min(end - start, (SOURCE_SLICE_BLOCK_BYTES // width) * width)))
+        step, verify = len(scratch) or 1, self._verify_bytes
+        blocks, digest = self._walks.get(name, (None, None))
 
-        def selected_blocks():
-            for offset in range(0, end - start, len(scratch) or 1):
+        def walk(lo, hi):
+            for offset in range(lo, hi, step):
                 chunk = scratch[:end - start - offset]
                 self._fill_tensor_bytes(chunk, start + offset)
-                copy_chunk(chunk, offset)
-                yield chunk
+                yield offset, chunk
 
-        if self._verify_bytes is not None:
-            self._verify_bytes(name, chunks_sha256hex(selected_blocks()), end - start)
+        if verify is None or blocks is not None:
+            # Only the blocks of the selection: nothing to hash, or each block must equal the verified walk's block.
+            lo, hi = near // step * step, min(end - start, -(-far // step) * step)
+            for offset, chunk in walk(lo, hi):
+                if blocks is not None and (found := bytes_sha256hex(chunk)) != blocks[offset // step]:
+                    # Not the bytes of the verified walk: the verifier refuses them, and no caller gets them.
+                    verify(name, found, offset + len(chunk) - lo)
+                    raise RuntimeError(f"source tensor {name} changed after its verified read")
+                copy_chunk(chunk, offset)
+            if blocks is not None:
+                verify(name, digest, hi - lo)
         else:
-            for _ in selected_blocks():
-                pass
+            blocks = None if digest is None else []
+
+            def hashed():
+                for offset, chunk in walk(0, end - start):
+                    if blocks is not None:
+                        blocks.append(bytes_sha256hex(chunk))
+                    copy_chunk(chunk, offset)
+                    yield chunk
+
+            digest = chunks_sha256hex(hashed())
+            verify(name, digest, end - start)
+            self._walks[name] = blocks, digest
         return raw, selected.shape

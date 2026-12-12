@@ -27042,8 +27042,19 @@ Each recompute checks the native route IDs and weights against its fit row.
 `hardware_tiers.planes` puts the cotangent plane first, then the layer inputs, on the fastest tier that admits them:
 device memory, then pinned host RAM below a discrete device only, then each directory that the host declares in
 `PRISMAQUANT_SCRATCH_TIERS` (a JSON list) in decreasing `bytes_per_second` (default: the job temporary directory).
-A device-tier plane is one allocation made at placement, so its slots never share allocator segments with the recompute
-transients and the guard's reading holds all of its bytes from the start. A slot that was not written refuses a read.
+Two or more tiers each declare a positive `bytes_per_second`. Directories of equal rate stripe a plane, slot `j` on
+member `j % k`, so each drive serves its own queue; a member that refuses leaves the stripe to the others.
+A memory-tier plane is one allocation made at placement (pinned for the host tier), so its slots never share allocator
+segments with the recompute transients and the guard's reading holds all of its bytes from the start. A slot that was
+not written refuses a read. A directory plane moves its slots through staging buffers that it makes at placement
+(`planes(stages=)`, 3 by default): on the store's direct-I/O grid, pinned below a discrete device only, and for an
+`rdma` tier whole pages bound to the HCA's NUMA nodes one time. The host guard admits the staging bytes before the
+plane exists, and each pinned request (a pinned plane or a pinned buffer) is charged the power of two that it holds.
+A read returns a tensor over one buffer, and the buffer serves the next call when no tensor shares its bytes; with
+each kept buffer in use, a call takes a pageable buffer for that call only. A scratch root is checked against the
+mount table entry that has the mount ID of the open directory, never against a path match, which an older hidden
+mount also gives. Each placement logs `direct` or `buffered` I/O. `memory_management.capability` is the one home of
+the unified-memory fact; no environment setting overrides the device.
 A memory tier admits a plane only beside the reverse sweep's whole device and host demand (`scratch_tiers(beside=)`):
 the guard's host floor counts both sides, and on unified memory one pool serves them. Placement logs the guard reading
 and that demand, and each placement logs its tier and bytes. Each layer unload, and the head's reverse step, logs the

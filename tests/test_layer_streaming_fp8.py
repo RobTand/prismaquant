@@ -256,3 +256,68 @@ def test_dequant_copy_policy_preserves_disabled_and_original_arithmetic(
     assert len(calls) == (1 if path_kind == 'fallback-fp8' else 2)
     assert retained and out['weight'].dtype == torch.bfloat16
     assert torch.equal(out['weight'], expected)
+
+
+# ---------------------------------------------------------------------------
+# d) the batched block decode runs in chunks, in place (FABLE-2 S4, T12)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("count", [1, 5, 6, 7])
+def test_chunked_in_place_block_decode_is_bit_exact_and_bounds_each_launch(tmp_path, monkeypatch, count):
+    """The old path stacked a whole shape bucket and multiplied it out of place: 5 B per element at its peak."""
+    from prismaquant import layer_streaming as LS
+    from prismaquant.fp8_block_decode import multiply_full_blocks
+
+    monkeypatch.setattr(LS, "_DECODE_CHUNK", 3)
+    generator = torch.Generator().manual_seed(count)
+    block, shapes = (4, 8), {"wide": (8, 32), "tall": (16, 8)}
+    weights, scales = {}, {}
+    for kind, (rows, cols) in shapes.items():
+        for i in range(count):
+            # Every finite FP8 code and both zeros, at scales that round in bf16.
+            codes = torch.randint(0, 256, (rows, cols), generator=generator, dtype=torch.uint8)
+            weights[f"{kind}{i}"] = codes.view(torch.float8_e4m3fn)
+            scales[f"{kind}{i}"] = torch.rand(rows // block[0], cols // block[1], generator=generator) * 3 + 1e-3
+    shard = tmp_path / "scale.safetensors"
+    save_file(scales, str(shard))
+    mapping = Fp8ScaleInvMap({name: (str(shard), name) for name in weights}, block=block)
+    # The reference is the old path: one bf16 stack of a whole bucket, one out-of-place product.
+    expected = {}
+    for kind in shapes:
+        names = [name for name in weights if name.startswith(kind)]
+        product = multiply_full_blocks(torch.stack([weights[n] for n in names]).to(torch.bfloat16),
+                                       torch.stack([scales[n] for n in names]).to(torch.bfloat16), block)
+        expected.update(zip(names, product))
+    stacked, originals = [], dict(weights)
+
+    class Copies:
+        enabled = False
+
+        def retain(self, tensor):
+            pass
+
+        def copy(self, tensor, **kwargs):
+            stacked.append(tensor.shape[0])
+            return tensor.to(device=CPU, **kwargs)
+
+    out = dict(weights)
+    assert _apply_source_scale_values(out, mapping, CPU, source_authentication=None, copies=Copies()) == 2 * count
+    for name, value in expected.items():
+        assert out[name].dtype == torch.bfloat16 and out[name].shape == value.shape
+        # Bit for bit, with NaN payloads and signed zeros: compare the stored words.
+        assert torch.equal(out[name].view(torch.int16), value.view(torch.int16)), name
+        assert torch.equal(originals[name].view(torch.uint8), weights[name].view(torch.uint8))  # inputs untouched
+    chunks = -(-count // 3)
+    assert len(stacked) == 2 * 2 * chunks and max(stacked) == min(count, 3)  # a weight and a scale stack per chunk
+
+
+def test_layer_read_threads_follow_the_cpu_affinity_not_the_host_core_count(monkeypatch):
+    import os
+    from prismaquant import layer_streaming as LS
+
+    monkeypatch.delenv("PRISMAQUANT_LAYER_READ_THREADS", raising=False)
+    monkeypatch.setattr(os, "cpu_count", lambda: 128)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(6)))  # a job that owns 6 of 128 cores
+    assert LS.layer_read_threads() == 3
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0})
+    assert LS.layer_read_threads() == 1
