@@ -29296,6 +29296,24 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_test(
+    name = "test_pact_shard_planner",
+    path = "tests/test_pact_shard_planner.py",
+    library = ":test_pact_shard_planner_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pq_profile_child",
+        "//:tools/tessera_campaign_container",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_joint_forward_resume_lib",
     srcs = [
@@ -39035,6 +39053,24 @@ pq_py_library(
         "//:prismaquant/model_profiles/structure/__init__",
         "//:prismaquant/output_head",
         "//:prismaquant/pipeline",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "test_pact_shard_planner_lib",
+    srcs = [
+        "test_pact_shard_planner.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/layer_major",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/pact_campaign_jobs",
+        "//:prismaquant/pact_shard_planner",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
