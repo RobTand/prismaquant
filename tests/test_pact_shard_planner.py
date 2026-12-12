@@ -42,6 +42,20 @@ def test_boundary_counts_match_the_worker_including_the_head():
         assert shard.boundary_slots == len({LayerMajor._slot(worker, i) for i in range(1, 41)})
 
 
+def test_explicit_head_and_sparse_roster_checks():
+    from prismaquant.pact_shard_planner import layer_major_slot_count
+
+    for first in (0, 20, 21, 39, 40):
+        actual = {LayerMajor._slot(SimpleNamespace(first=first), j) for j in range(1, 41)}
+        assert layer_major_slot_count(40, first) == len(actual)
+    for bad in (True, -1, 41, 1.5):
+        with pytest.raises(ValueError):
+            layer_major_slot_count(40, bad)
+    for bad_roster in ([1, 1], [False], [-1], [3]):
+        with pytest.raises(ValueError, match="roster"):
+            plan_shards([LAYER] * 3, SPARKS, score_layers=bad_roster, boundary_slot_bytes=1)
+
+
 @pytest.mark.parametrize("limit", [110_058_520_576, 110 * GIB])
 def test_qwen4_v86_separates_the_head_under_the_capture_limit(limit):
     # Model the recorded refusal with 1 GiB slots and synthetic layer times and workspace.
@@ -49,11 +63,16 @@ def test_qwen4_v86_separates_the_head_under_the_capture_limit(limit):
     layers[21] = replace(LAYER, score_workspace_bytes=20 * GIB)
     hosts = [HostEnvelope(h.name, limit) for h in SPARKS]
     head = LayerCostProfile(0, 2, 3, 126_739_490_368 - 82 * GIB)
-    parts = [(dict(module=f"model.layers.{i}.proj"), i) for i in range(40)] + [(dict(module="lm_head"), 40)]
+    # v86 topology has 122 blocks at 0..20, 109 at 21..39 and an indexed head.
+    widths = [6, 7, 6, 5] + [6, 6, 6, 5] * 9
+    parts = [(dict(module=f"model.layers.{i}.proj{n}", layer_index=i), (i, n))
+             for i, width in enumerate(widths) for n in range(width)]
+    parts.append((dict(module="lm_head", layer_index=40), (40, 0)))
     schedule, bundles = plan_stage1_bundles(parts, dict(source_keys={"lm_head": "lm_head.weight"}), layers, hosts,
                                             head=head, beside_bytes=60 * GIB, prelude_bytes=0, boundary_slot_bytes=GIB)
-    assert bundles == (("b2-chunk-0-l0-20", list(range(21))), ("b2-chunk-1-l21-39", list(range(21, 40))),
-                       ("b2-chunk-2-l40-40", [40]))
+    assert [(name, len(rows)) for name, rows in bundles] == [
+        ("b2-chunk-0-l0-20", 122), ("b2-chunk-1-l21-39", 109), ("b2-chunk-2-l40-40", 1)]
+    assert [row for _, rows in bundles for row in rows] == [row for _, row in parts]
     front, back, tail = schedule.shards
     assert front.host != back.host == tail.host
     assert [(s.first, s.last, s.boundary_slots, s.cost_s) for s in schedule.shards] == [
@@ -98,15 +117,21 @@ def test_pinned_planning_assigns_the_host_to_each_job(campaign_checkout, put, tm
         write(root, "wire-shard.pin.json", codec.encoded(ref))
     profile = dict(plan_inputs_sha256=plan["sha256"], layers=[asdict(LAYER)] * 5, boundary_slot_bytes=1,
                    hosts=list(map(asdict, reversed(SPARKS))))
+    scope = dict(capture=NUMERIC, serving=NUMERIC | dict(image_digest="b" * 64))
     spec = dict(stage="stage1", image="capture@" + NUMERIC["image_digest"], plan_inputs=plan, topology=topology,
+                numeric_scope=scope,
                 measurement={}, work_dir=str(work), experts_per_shard=1, stage1_planning=put("profile", profile))
     jobs(spec, tmp_path, out, out)
     rows = campaign_json((out / "jobs.json").read_bytes())
     assert [(row["name"], row["placement"], row["allowed_hosts"]) for row in rows] == [
         ("b2-chunk-0-l0-0", "host:sparklina", ["sparklina"]), ("b2-chunk-1-l4-4", "host:sparky", ["sparky"])]
     assert [read_pin(out, row["spec"])["shards"][0]["block"] for row in rows] == [b["module"] for b in blocks]
+    assert all(read_pin(out, row["spec"])["expected_numeric_class"] == NUMERIC for row in rows)
     with pytest.raises(ValueError, match="plan"):
         jobs(spec | dict(stage1_planning=put("wrong", dict(profile, plan_inputs_sha256="0" * 64))), tmp_path, out, out)
+    with pytest.raises(ValueError, match="host"):
+        jobs(spec | dict(stage1_planning=put("foreign", dict(profile, hosts=[dict(name="other", device_bytes=1)]))),
+             tmp_path, out, out)
 
 
 def test_memory_forces_three_sweeps_and_counts_serial_work():
