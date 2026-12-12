@@ -133,23 +133,34 @@ def _g3_panel_inputs(config, protocol):
     return inputs, names, actual
 
 
-def _g3_teacher(config, names, actual):
-    teacher = _g3_json(config["teacher"], "G3 emitted teacher")
+def _paired_logits(config, binding, label, names, actual):
+    receipt = _g3_json(binding, f"G3 {label}")
     for name in ("panel", "tokenizer"):
-        if teacher.get(name, {}).get("sha256") != config[name]["sha256"]:
-            raise ValueError(f"teacher {name} pairing differs from the current inputs")
-    if teacher["windows"] != names or teacher["prefix"]["ids"] != actual:
-        raise ValueError("teacher/panel prefix and window pairing differs")
-    if [row["window_id"] for row in teacher["arrays"]] != names:
-        raise ValueError("teacher array order differs from paired windows")
-    return teacher
+        if receipt.get(name, {}).get("sha256") != config[name]["sha256"]:
+            raise ValueError(f"{label} {name} pairing differs from the current inputs")
+    ids = receipt.get("prefix", {}).get("ids")
+    if receipt.get("windows") != names or ids != actual or any(type(i) is not int for i in ids):
+        raise ValueError(f"{label}/panel prefix and window pairing differs")
+    if [row["window_id"] for row in receipt["arrays"]] != names:
+        raise ValueError(f"{label} array order differs from paired windows")
+    return receipt
 
 
 def g3_inputs(config):
     protocol = _g3_protocol(config)
     inputs, names, actual = _g3_panel_inputs(config, protocol)
-    teacher = _g3_teacher(config, names, actual)
-    return protocol, teacher, inputs, names
+    teacher = _paired_logits(config, config["teacher"], "teacher", names, actual)
+    candidate = config["candidate"]
+    retained = None
+    if candidate["backend"] == "retained_logits":
+        retained = _paired_logits(config, candidate["receipt"], "candidate", names, actual)
+        scored = retained.get("scored_slice")
+        if scored != _g3_fidelity(protocol)["scored_slice"] or any(type(i) is not int for i in scored):
+            raise ValueError("G3 candidate scored token range differs")
+        for row, tokens in zip(retained["arrays"], inputs, strict=True):
+            if row.get("input_tokens_sha256") != bytes_sha256hex(memoryview(tokens[0].numpy()).cast("B")):
+                raise ValueError("G3 candidate input tokens differ from the paired window")
+    return protocol, teacher, inputs, names, retained
 
 
 def _g3_fidelity(protocol):
@@ -167,7 +178,8 @@ def verify_g3_result(result, config):
     import torch
     from .g3_numerics import g3_summary
     from .stage_inputs import read_bound
-    protocol, teacher, inputs, names = g3_inputs(config)
+    recorded = result["identity"]["candidate_inputs"]
+    protocol, teacher, inputs, names, _ = g3_inputs(dict(config, candidate=recorded))
     artifacts = result["artifacts"]
     if len(artifacts) != 2:
         raise ValueError("G3 result requires owned KL and agreement arrays")

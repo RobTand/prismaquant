@@ -114,8 +114,8 @@ def g3_comparison_case(tmp_path_factory):
         teacher_path = root / f"{label}-teacher.json"
         teacher_path.write_bytes(Path(teacher_link["path"]).read_bytes())
         config["teacher"] = artifact(teacher_path)
-        rows = [row if i % 2 == parity else teacher["arrays"][i] for i, row in enumerate(perturbed)]
-        config["candidate"]["receipt"] = bind_record(f"{label}-candidate", {"windows": names, "arrays": rows})
+        rows = [row if i % 2 == parity else dict(row, **teacher["arrays"][i]) for i, row in enumerate(perturbed)]
+        config["candidate"]["receipt"] = bind_record(f"{label}-candidate", dict(candidate, windows=names, panel=config["panel"], arrays=rows))
         config_path = bind_record(f"{label}-config", config)["path"]
         path = root / f"{label}-result.json"
         assert main(["--config", config_path, "--output", str(path)]) == 0

@@ -135,7 +135,10 @@ def owned_g3_bytes(tmp_path_factory):
     panel = bind_json("panel", {"schema": "prismaquant.g3_panel/1", "windows": windows})
     teacher = bind_json("teacher", {"windows": names, "prefix": {"ids": [2]}, "arrays": teachers,
         "panel": panel, "tokenizer": tokenizer, "source_model_identity": {"model": "cpu-contract"}})
-    candidate = bind_json("candidate", {"windows": names, "arrays": candidates})
+    for row in candidates:
+        row["input_tokens_sha256"] = hashlib.sha256(np.array([2, 0, 1, 2, 3, 4], dtype=np.int64)).hexdigest()
+    candidate = bind_json("candidate", {"windows": names, "arrays": candidates,
+        "prefix": {"ids": [2]}, "panel": panel, "tokenizer": tokenizer, "scored_slice": [1, 5]})
     config = {"schema": "prismaquant.g3_v2/1", "protocol": protocol, "tokenizer": tokenizer,
         "panel": panel, "teacher": teacher, "candidate": {"backend": "retained_logits", "receipt": candidate},
         "device": "cpu", "criteria": [{"metric": "mean_kl", "op": "le", "threshold": 1.0}]}

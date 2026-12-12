@@ -45,7 +45,10 @@ def make_retained_configuration(tmp_path):
     panel = put(tmp_path/"panel.json", {"schema": "prismaquant.g3_panel/1", "windows": windows})
     teacher = put(tmp_path/"teacher.json", {"windows": ["w0", "w1"], "prefix": {"ids": [2]},
         "arrays": teachers, "panel": panel, "tokenizer": tokenizer, "source_model_identity": {"model": "cpu-contract"}})
-    candidate = put(tmp_path/"candidate.json", {"windows": ["w0", "w1"], "arrays": candidates})
+    for row in candidates:
+        row["input_tokens_sha256"] = hashlib.sha256(np.array([2, 0, 1, 2, 3, 4], dtype=np.int64)).hexdigest()
+    candidate = put(tmp_path/"candidate.json", {"windows": ["w0", "w1"], "arrays": candidates,
+        "prefix": {"ids": [2]}, "panel": panel, "tokenizer": tokenizer, "scored_slice": [1, 5]})
     return {"schema": "prismaquant.g3_v2/1", "protocol": protocol, "tokenizer": tokenizer,
         "panel": panel, "teacher": teacher, "candidate": {"backend": "retained_logits", "receipt": candidate},
         "device": "cpu", "criteria": []}
@@ -124,7 +127,7 @@ def test_changed_input_tokens_do_not_pair_with_the_old_teacher(configuration):
 
 
 def test_g3_exl3_render_decodes_bound_wire_to_bfloat16(tmp_path):
-    from prismaquant.g3_v2 import decode_render
+    from prismaquant.g3_v2 import _install_weights, _production_cache, decode_render
 
     path = tmp_path / "wire.bin"
     scales = np.ones(128, dtype=np.float16).tobytes()
@@ -135,6 +138,72 @@ def test_g3_exl3_render_decodes_bound_wire_to_bfloat16(tmp_path):
     actual = decode_render(row, device="cpu")
     assert actual.dtype == torch.bfloat16
     assert torch.equal(actual, expected)
+    views = {name: torch.zeros_like(expected) for name in ("a", "b")}
+    rows = [dict(row, qname=name, format="EXL3", source_sha256=hashlib.sha256(bytes(expected.nbytes)).hexdigest(),
+                 rendered_sha256=hashlib.sha256(expected.view(torch.uint8).numpy()).hexdigest()) for name in views]
+    cache = _production_cache({})
+    _install_weights({"max_resident_bytes": 1536 * 1024}, cache, rows, views)
+    assert not cache.weights and all(torch.equal(view, expected) for view in views.values())
     row["render"]["kind"] = "unsupported"
     with pytest.raises(ValueError, match="unsupported G3 rendered wire kind"):
         decode_render(row, device="cpu")
+
+
+@pytest.mark.parametrize("field", ["panel", "tokenizer", "prefix", "scored_slice", "input_tokens_sha256", "legacy"])
+def test_refuse_unpaired_candidate(configuration, field):
+    path = Path(configuration["candidate"]["receipt"]["path"])
+    receipt = json.loads(path.read_text())
+    if field == "legacy":
+        receipt = {k: receipt[k] for k in ("arrays", "windows")}
+    elif field == "input_tokens_sha256":
+        receipt["arrays"][0][field] = "0" * 64
+    else:
+        receipt[field] = {"prefix": {"ids": [0]}, "scored_slice": [0, 4]}.get(field, {"sha256": "0" * 64})
+    configuration["candidate"]["receipt"] = put(path, receipt)
+    with pytest.raises(ValueError, match="candidate"):
+        preflight_g3(configuration)
+
+
+def test_activation_plan_uses_exact_layer_and_named_scale_group(tmp_path):
+    from types import SimpleNamespace
+    from prismaquant.g3_v2 import _activation_plan
+
+    names = [f"model.layers.1.experts.{i}.gate_proj" for i in range(4)]
+    header = json.dumps({n + ".input_global_scale": {
+        "dtype": "F32", "shape": [], "data_offsets": [4*i, 4*i+4]} for i, n in enumerate(names)}).encode()
+    path = tmp_path / "scales"
+    path.write_bytes(len(header).to_bytes(8, "little") + header + np.array([8, 2, 4, 1], "<f").tobytes())
+    receipt = put(tmp_path / "scales.json", {"schema": "prismaquant.selected_priced_scales.v1",
+        "input_scales": bind(path), "activation_scale_grouping_declaration": {"groups": {
+            "a": {"members": names[:2]}, "b": {"members": names[2:]}}}})
+    runner = SimpleNamespace(layer_index_for_qname=lambda name: int(name.split(".")[2]))
+    projected = {n: SimpleNamespace(expert_id=i, projection_name="gate_proj") for i, n in enumerate(names)}
+    specs = [dict(qname=n, kind="routed", role="gate_proj", expert=i, family="T4",
+                  contract="e2m1_group16_ue4m3_static", scale=dict(
+                      source=n+".input_global_scale", group="a", members=names[:2]))
+             for i, n in enumerate(names[:2])]
+
+    def plan(items):
+        return _activation_plan(dict(static_scales=receipt, activation_specs=items), runner, projected)
+
+    assert [(s.scale.raw, s.scale.effective) for s in plan(specs)[1]] == [(8, 2), (2, 2)]
+    for layer in ("1", True, 1.0, 2):
+        with pytest.raises(ValueError, match="layer"):
+            plan([dict(specs[0], layer=layer)])
+    for change in (dict(group="b"), dict(members=names[2:]), dict(group="b", members=names[2:]),
+                   dict(source=specs[1]["scale"]["source"])):
+        with pytest.raises(ValueError, match="scale"):
+            plan([dict(specs[0], scale=dict(specs[0]["scale"], **change))])
+
+
+def test_wire_budget_precedes_first_decode_and_counts_existing_storage():
+    from prismaquant.g3_v2 import _install_weights, _production_cache
+
+    cache = _production_cache({})
+    storage = torch.zeros(256 * 1024)
+    cache.weights["other", "BF16"] = storage[:1]
+    views = {"a": torch.zeros(128, 128, dtype=torch.bfloat16), "b": torch.zeros(256, 128, dtype=torch.bfloat16)}
+    rows = [dict(qname=n, format="EXL3", source_sha256=hashlib.sha256(bytes(v.nbytes)).hexdigest(),
+                 render=dict(kind="exl3", in_features=128, out_features=v.size(0))) for n, v in views.items()]
+    with pytest.raises(ValueError, match="b: .*budget"):
+        _install_weights({"max_resident_bytes": 3 * 1024**2}, cache, rows, views)

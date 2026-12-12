@@ -43,20 +43,24 @@ def retained_inputs(tmp_path_factory):
                          "file_sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
         teachers[-1]["array_sha256"] = hashlib.sha256(logits.tobytes()).hexdigest()
     panel = put(root / "panel.json", {"schema": "prismaquant.g3_panel/1", "windows": windows})
-    candidate = put(root / "candidate.json", {"windows": ["w0", "w1"], "arrays": candidates})
     for path in root.iterdir():
         path.chmod(0o444)
-    return artifact(tokenizer_path), panel, candidate, teachers
+    return artifact(tokenizer_path), panel, candidates, teachers
 
 
 def make_unigram_configuration(root, retained_inputs, *, prefix):
-    tokenizer, panel, candidate, teachers = deepcopy(retained_inputs)
+    tokenizer, panel, candidates, teachers = deepcopy(retained_inputs)
     prefix_ids = [2] if prefix else []
     protocol = put(root / "protocol.json", {
         "schema": "prismaquant.g3_protocol/2", "name": "cpu-contract",
         "context_length": 5, "window_count": 2, "vocab_size": 7,
         "prefix_tokens": ["[prefix]"] if prefix else [], "prefix_ids": prefix_ids,
         "tensor_parallel_size": 1, "tile_rows": 2})
+    for row in candidates:
+        row["input_tokens_sha256"] = hashlib.sha256(np.array(prefix_ids + list(range(5)), dtype=np.int64)).hexdigest()
+    candidate = put(root / "candidate.json", {"windows": ["w0", "w1"], "arrays": candidates,
+        "prefix": {"ids": prefix_ids}, "panel": panel, "tokenizer": tokenizer,
+        "scored_slice": [len(prefix_ids), len(prefix_ids) + 4]})
     teacher = put(root / "teacher.json", {
         "windows": ["w0", "w1"], "prefix": {"ids": prefix_ids}, "arrays": teachers,
         "panel": panel, "tokenizer": tokenizer, "source_model_identity": {"model": "cpu-contract"}})

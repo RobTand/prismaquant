@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import nullcontext
+from functools import cache
 import io
 import json
 from pathlib import Path
@@ -41,7 +42,7 @@ def _array(row, shape, *, verify):
 
 def prepare_g3(config, *, verify=False, check_device=True):
     """Read the declared population, actual prefix IDs and paired teacher."""
-    protocol, teacher, inputs, names = g3_inputs(config)
+    protocol, teacher, inputs, names, retained = g3_inputs(config)
     length, vocab = protocol["context_length"], protocol["vocab_size"]
     for row in teacher["arrays"]:
         _array(row, (length-1, vocab), verify=verify)
@@ -51,14 +52,10 @@ def prepare_g3(config, *, verify=False, check_device=True):
     if check_device and device.type == "cuda" and not torch.cuda.is_available():
         raise ValueError("G3 requested CUDA without a visible device")
     candidate = config["candidate"]
-    if candidate["backend"] == "retained_logits":
-        retained = _g3_json(candidate["receipt"], "G3 candidate receipt")
-        if retained["windows"] != names or [row["window_id"] for row in retained["arrays"]] != names:
-            raise ValueError("candidate array order differs from paired windows")
+    if retained is not None:
         for row in retained["arrays"]:
             _array(row, (length-1, vocab), verify=False)
     elif candidate["backend"] == "streamed":
-        retained = None
         from .stage_inputs import source_prefetch
         source_prefetch(candidate)
         _g3_positive(candidate["max_resident_bytes"], "max_resident_bytes")
@@ -83,7 +80,7 @@ def preflight_g3(config):
             "limitations": ["Preflight reads configuration and array shapes. It does not measure quality."]}
 
 
-def decode_render(row, *, device, reader=None):
+def decode_render(row, *, device, reader=None, shape=None):
     """Decode actual wire bytes through the accepted or public reader."""
     render = row["render"]
     raw = read_binding(render["wire"], "G3 rendered wire")
@@ -91,6 +88,11 @@ def decode_render(row, *, device, reader=None):
         from .g3_exl3 import decode_wire
         decoded = decode_wire(raw, render["in_features"], render["out_features"], device=device)
     elif render["kind"] == "tessera":
+        if shape is not None:
+            from tessera.unit_artifact import parse_unit_metadata
+            geometry = parse_unit_metadata(raw).manifest.geometry
+            if (geometry.rows, geometry.columns) != tuple(shape):
+                raise ValueError("G3 Tessera wire geometry differs")
         if reader is None:
             from tessera.unit_artifact import read_unit_artifact
         else:
@@ -101,36 +103,130 @@ def decode_render(row, *, device, reader=None):
     return decoded.to(torch.bfloat16)
 
 
-def static_scale(candidate, item):
-    """Read actual selected calibration scales. Preserve the accepted reduction."""
-    from safetensors.torch import load
-    from .g3_activation import StaticScale
-    receipt = _g3_json(candidate["static_scales"], "G3 selected scale receipt")
-    if receipt.get("schema") != "prismaquant.selected_priced_scales.v1":
-        raise ValueError("G3 static scales need the selected calibration receipt")
-    scales = load(read_binding(receipt["input_scales"], "G3 actual calibration scale tensors"))
-    declaration = item["scale"]
-    source, group = declaration["source"], declaration["group"]
-    members = tuple(declaration.get("members", []))
-    raw = scales[source].float()
-    if raw.numel() != 1:
-        raise ValueError("G3 input global scale must be scalar")
-    effective = raw
-    if item["kind"] == "routed":
+def _activation_plan(candidate, runner, projected):
+    from .g3_activation import StaticScale, UnitSpec
+
+    @cache
+    def scale_table():
+        from safetensors.torch import load
+        receipt = _g3_json(candidate["static_scales"], "G3 selected scale receipt")
+        if receipt.get("schema") != "prismaquant.selected_priced_scales.v1":
+            raise ValueError("G3 static scales need the selected calibration receipt")
         groups = (receipt.get("activation_scale_grouping_declaration") or {}).get("groups", {})
-        if not members or not any(set(record["members"]) == set(members) for record in groups.values()):
-            raise ValueError("G3 routed static scale cohort differs from the calibration owner")
-        actual = torch.stack([scales[name+".input_global_scale"].float().reshape(()) for name in members])
-        effective = torch.reciprocal(torch.reciprocal(actual).max())
-    return StaticScale(float(raw), float(effective), source, group, members)
+        return load(read_binding(receipt["input_scales"], "G3 actual calibration scale tensors")), groups
+
+    @cache
+    def scalar(name):
+        tensor = scale_table()[0].get(name + ".input_global_scale")
+        if tensor is None or tensor.numel() != 1 or not 0 < float(tensor) < float("inf"):
+            raise ValueError(f"{name}: invalid G3 input global scale")
+        return tensor.float().reshape(())
+
+    @cache
+    def reduction(group):
+        members = scale_table()[1].get(group, {}).get("members", [])
+        if not members or len(set(members)) != len(members):
+            raise ValueError("G3 routed scale group missing or duplicate")
+        values = torch.stack([scalar(name) for name in members])
+        return frozenset(members), float(values.reciprocal().max().reciprocal())
+
+    plan = {}
+    for item in candidate.get("activation_specs", []):
+        item = dict(item)
+        name = item["qname"]
+        layer = runner.layer_index_for_qname(name)
+        declared = item.pop("layer", layer)
+        if type(declared) is not int or declared != layer:
+            raise ValueError(f"{name}: G3 activation layer differs")
+        if item["kind"] == "routed":
+            member = projected.get(name)
+            if member is None or (member.expert_id, member.projection_name) != (item["expert"], item["role"]):
+                raise ValueError(f"{name}: G3 routed projection differs")
+        if (scale := item.get("scale")) is not None:
+            source, group = scale["source"], scale["group"]
+            if source != name + ".input_global_scale":
+                raise ValueError(f"{name}: G3 scale source differs")
+            members = tuple(scale.get("members", []))
+            raw = effective = float(scalar(name))
+            if item["kind"] == "routed":
+                cohort, effective = reduction(group)
+                if name not in cohort or len(members) != len(cohort) or set(members) != cohort:
+                    raise ValueError(f"{name}: G3 routed scale group differs")
+            item["scale"] = StaticScale(raw, effective, source, group, members)
+        plan.setdefault(layer, []).append(UnitSpec(**item))
+    return plan
+
+
+def _production_cache(candidate):
+    from .production_weight_cache import ProductionWeightCache
+
+    cache = (pickle.loads(read_binding(candidate["production_cache"], "G3 production cache"))
+             if candidate.get("production_cache") else ProductionWeightCache(weights={}, levers={}))
+    if not isinstance(cache, ProductionWeightCache):
+        raise ValueError("G3 requires the public ProductionWeightCache")
+    if candidate.get("cache_dir"):
+        cache.relocate(candidate["cache_dir"])
+    return cache
+
+
+def _install_weights(candidate, cache, rows, views):
+    from .production_weight_cache import _cb_cache_tensor_identity
+    from .tessera_reader import load_declared_reader
+
+    budget = candidate["max_resident_bytes"]
+    cached, wires = {}, []
+    baseline = sum(cache._window_resident_storages().values())
+    for row in rows:
+        name = row["qname"]
+        view = views[name]
+        if view.is_meta or _cb_cache_tensor_identity(view)["content_sha256"] != row["source_sha256"]:
+            raise ValueError(f"{name}: installed source bytes differ")
+        if row["format"] == "SOURCE":
+            continue
+        key = cache.resolve_key(name, row["format"])
+        if (render := row.get("render")) is None:
+            if key is None or key in cached:
+                raise ValueError(f"{name}: missing or aliased G3 cache key")
+            cached[key] = row
+            continue
+        if key is not None:
+            raise ValueError("G3 assignment names both cache and wire render")
+        if render["kind"] == "exl3" and (render["out_features"], render["in_features"]) != tuple(view.shape):
+            raise ValueError(f"{name}: G3 EXL3 wire geometry differs")
+        # One wire at a time. Reserve eight 64-bit planes for unpacking,
+        # shifts, intermediate codes and reconstruction, plus the BF16 result.
+        if baseline + view.numel() * (8 * 8 + 2) > budget:
+            raise ValueError(f"{name}: G3 decode exceeds its resident budget")
+        wires.append(row)
+
+    def install(row, rendered):
+        view = views[row["qname"]]
+        rendered = rendered.to(torch.bfloat16)
+        if rendered.shape != view.shape or not torch.isfinite(rendered).all():
+            raise ValueError(f"{row['qname']}: rendered geometry or values differ")
+        if _cb_cache_tensor_identity(rendered)["content_sha256"] != row["rendered_sha256"]:
+            raise ValueError(f"{row['qname']}: decoded rendered bytes differ")
+        view.copy_(rendered)
+
+    limits = dict(max_resident_bytes=budget, max_workers=1)
+    windows = cache.plan_resident_windows(list(cached), **limits)
+    for window in windows:
+        with cache.resident_window(window, **limits):
+            for key in window:
+                install(cached[key], cache.get_resident(*key))
+    reader = (load_declared_reader(candidate.get("reader"))
+              if any(row["render"]["kind"] == "tessera" for row in wires) else None)
+    for row in wires:
+        view = views[row["qname"]]
+        install(row, decode_render(row, device=view.device, reader=reader, shape=view.shape))
+
 
 def _stream(config, protocol, inputs, consume):
     from .cost_streaming import build_streamed_causal_lm
     from .model_profiles import detect_profile
-    from .production_weight_cache import ProductionWeightCache, _cb_cache_tensor_identity
     from .routed_experts import profile_declared_packed_expert_projections, refresh_packed_expert_projections
     from .stage_inputs import source_prefetch
-    from .g3_activation import UnitSpec, StaticScale, inject_layer
+    from .g3_activation import inject_layer
     from .dev_mode import seal_check
     from .joint_aura import source_execution_identity
 
@@ -147,19 +243,9 @@ def _stream(config, protocol, inputs, consume):
         rows_by_layer = {}
         for row in candidate["assignments"]:
             rows_by_layer.setdefault(runner.layer_index_for_qname(row["qname"]), []).append(row)
-        cache = (pickle.loads(read_binding(candidate["production_cache"], "G3 production cache"))
-                 if candidate.get("production_cache") else ProductionWeightCache(weights={}, levers={}))
-        if not isinstance(cache, ProductionWeightCache):
-            raise ValueError("G3 requires the public ProductionWeightCache")
-        if candidate.get("cache_dir"):
-            cache.relocate(candidate["cache_dir"])
-        specs_by_layer = {}
-        for item in candidate.get("activation_specs", []):
-            item = dict(item)
-            layer = item.pop("layer")
-            if item.get("scale") is not None:
-                item["scale"] = static_scale(candidate, item)
-            specs_by_layer.setdefault(layer, []).append(UnitSpec(**item))
+        cache = _production_cache(candidate)
+        specs_by_layer = _activation_plan(candidate, runner, projected)
+        installed = set()
         execution = source_execution_identity(runner.model)
         if config.get("recorded_source_execution") is not None:
             seal_check("G3 source execution", config["recorded_source_execution"], execution,
@@ -171,50 +257,25 @@ def _stream(config, protocol, inputs, consume):
                 [projected[row["qname"]] for row in rows if row["qname"] in projected], profile)}
             views = {row["qname"]: live[row["qname"]] if row["qname"] in live else modules[row["qname"]].weight.data
                      for row in rows}
-            keys = [(row["qname"], row["format"]) for row in rows if row["format"] != "SOURCE"]
-            created = []
-            for row in rows:
-                key = (row["qname"], row["format"])
-                if row["format"] != "SOURCE" and row.get("render") is not None:
-                    if cache.resolve_key(*key) is not None:
-                        raise ValueError("G3 assignment names both cache and wire render")
-                    if views[row["qname"]].numel()*2 > candidate["max_resident_bytes"]:
-                        raise ValueError("G3 decoded weight exceeds its resident budget")
-                    from .tessera_reader import load_declared_reader
-                    reader = load_declared_reader(candidate.get("reader")) if row["render"]["kind"] == "tessera" else None
-                    cache.weights[key] = decode_render(row, device=views[row["qname"]].device, reader=reader)
-                    created.append(key)
-            window = cache.resident_window(keys, max_resident_bytes=candidate["max_resident_bytes"], max_workers=1) if keys else nullcontext()
-            with window:
-                jobs = []
-                for row in rows:
-                    view = views[row["qname"]]
-                    if view.is_meta or _cb_cache_tensor_identity(view)["content_sha256"] != row["source_sha256"]:
-                        raise ValueError(f"{row['qname']}: installed source bytes differ")
-                    if row["format"] != "SOURCE":
-                        rendered = cache.get_resident(row["qname"], row["format"]).to(device=view.device, dtype=torch.bfloat16)
-                        if rendered.shape != view.shape or not torch.isfinite(rendered).all():
-                            raise ValueError(f"{row['qname']}: rendered geometry or values differ")
-                        if _cb_cache_tensor_identity(rendered)["content_sha256"] != row["rendered_sha256"]:
-                            raise ValueError(f"{row['qname']}: decoded rendered bytes differ")
-                        jobs.append((view, rendered))
-                for view, rendered in jobs:
-                    view.copy_(rendered)
-                packed = {projected[spec.qname].module for spec in specs_by_layer.get(layer, [])
-                          if spec.kind == "routed" and spec.qname in projected}
-                if len(packed) > 1:
-                    raise ValueError("G3 activation plan has more than one packed module in a layer")
-                hooks = inject_layer(runner.layers[layer], specs_by_layer[layer], tp=protocol["tensor_parallel_size"],
-                    unit_views=views, unit_modules=modules, packed_module=next(iter(packed), None),
-                    allow_empty=True) if layer in specs_by_layer else nullcontext()
-                with hooks:
-                    for tokens in inputs:
-                        forward_batch(tokens)
-            for key in created:
-                cache.weights.pop(key)
+            _install_weights(candidate, cache, rows, views)
+            specs = specs_by_layer.get(layer, [])
+            packed = {projected[s.qname].module for s in specs if s.kind == "routed"}
+            if len(packed) > 1:
+                raise ValueError("G3 activation plan has more than one packed module in a layer")
+            hooks = inject_layer(runner.layers[layer], specs, tp=protocol["tensor_parallel_size"],
+                unit_views=views, unit_modules=modules, packed_module=next(iter(packed), None),
+                allow_empty=True) if specs else nullcontext()
+            with hooks as telemetry:
+                if telemetry is not None:
+                    installed.update(telemetry["activation_names"])
+                for tokens in inputs:
+                    forward_batch(tokens)
             visited.append(layer)
         with torch.inference_mode():
             runner.visit_layer_batches(inputs, visitor, output_consumer=consume)
+        expected = {s.qname for specs in specs_by_layer.values() for s in specs if s.family != "BF16"}
+        if installed != expected:
+            raise ValueError("G3 traversal omitted declared activations")
         if visited != list(range(runner.num_layers)):
             raise ValueError("G3 traversal omitted or reordered layers")
         return {"profile": type(profile).__name__, "source_execution": execution, "layers": visited,
@@ -301,6 +362,10 @@ def _compare_g3(paths):
         raise ValueError("The teacher must contain 25 distinct window IDs.")
     means = []
     for result in results:
+        identity = result["identity"]
+        candidate = identity["candidate_inputs"]
+        if candidate["backend"] == "retained_logits":
+            g3_inputs(dict(identity, candidate=candidate))
         population = result["population"]
         count, rows = population["windows"], population["per_window"]
         if (type(count) is not int or count != len(names) or population["window_ids"] != names

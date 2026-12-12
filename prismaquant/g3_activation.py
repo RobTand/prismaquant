@@ -44,7 +44,7 @@ class StaticScale:
         for value in (self.raw, self.effective):
             if isinstance(value, bool) or not math.isfinite(float(value)) or value <= 0:
                 raise ValueError("Static activation scale must be finite and positive")
-        if not self.source or not self.group:
+        if not self.source or not isinstance(self.group, str) or not self.group.strip():
             raise ValueError("Static activation scale requires its source entry and group")
 
 
@@ -278,7 +278,7 @@ def inject_layer(layer_module, unit_specs, decoded_weights=None, *, kinds=KINDS,
             raise RuntimeError("Layer already has a perturbation lease")
         _LEASES[layer_module] = thread
     handles, saved, forwards = [], [], []
-    telemetry = {"selected_units": len(selected), "weight_units": 0,
+    telemetry = {"selected_units": len(selected), "weight_units": 0, "activation_names": [],
                  "source_passthrough_units": len(source_specs), "explicit_null_replay": not selected,
                  "missing_weight_render": bool(weight and not selected),
                  "weight_gain_status": "not measured by injection API" if selected else "unavailable: no selected rendered weight",
@@ -326,6 +326,7 @@ def inject_layer(layer_module, unit_specs, decoded_weights=None, *, kinds=KINDS,
                     continue
                 module = unit_modules[spec.qname]
                 handles.append(module.register_forward_pre_hook(pre_hook(spec), with_kwargs=True))
+                telemetry["activation_names"].append(spec.qname)
             if any(s.kind == "routed" for s in active.values()):
                 if packed_module is None:
                     raise ValueError("routed activation requires its profile-selected packed module")
@@ -345,6 +346,7 @@ def inject_layer(layer_module, unit_specs, decoded_weights=None, *, kinds=KINDS,
                     return result
                 forwards.append((experts, had_instance_forward, previous))
                 experts.forward = forward
+                telemetry["activation_names"].extend(s.qname for s in active.values() if s.kind == "routed")
         yield telemetry
     finally:
         for handle in reversed(handles):
