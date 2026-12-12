@@ -2909,6 +2909,9 @@ def test_release_package_replays_named_assignments_and_hashes(tmp_path, monkeypa
         modules = _json(root / name / MANIFEST)["modules"]
         assert modules[BODY]["roles"][0]["q256"] == format_lane(fmt)[2]
     print("package_reuse", codec.encoded(ladder).decode())
+    index = _open(root).index
+    index["tiers"]["blackwell-extra"] = dict(index["tiers"][small], native_revision="blackwell-extra")
+    _refuse_rebuilt_tiers(root, index)
     forged = report | {"repo_bytes": 0}
     refs["release_sharing"] = write(tmp_path, "edited.json", codec.encoded(forged))
     with pytest.raises(SystemExit) as refused:
@@ -3006,13 +3009,8 @@ def test_release_payload_carries_scoped_embedding_and_mtp_wires_once(tmp_path, m
 
 @pytest.mark.parametrize("damage", ["remap", "extra", "omitted", "budget"])
 def test_spec_replays_the_grid_before_accepting_rebuilt_trees(packaged, damage):
-    from prismaquant.pact_campaign_package import _publish_revisions
-
     root = packaged(pure_text=True)
-    forged = root.parent / "rebuilt"
-    source = forged / "catalog"
-    shutil.copytree(root / "catalog", source)
-    index = _json(source / INDEX)
+    index = _open(root).index
     tiers = index["tiers"]
     assert index["flagship"] == "blackwell-min"
     if damage == "remap":
@@ -3023,12 +3021,22 @@ def test_spec_replays_the_grid_before_accepting_rebuilt_trees(packaged, damage):
         del tiers["blackwell-max"]
     else:
         tiers["blackwell-min"]["budget_bytes"] += 1
+    _refuse_rebuilt_tiers(root, index)
+
+
+def _refuse_rebuilt_tiers(root, index):
+    from prismaquant.pact_campaign_package import _publish_revisions
+
+    forged = root.parent / "rebuilt"
+    source = forged / "catalog"
+    shutil.copytree(root / "catalog", source)
     (source / INDEX).unlink()
     _replace(source, INDEX, index)
     catalog = _open(forged)
-    choices = {n: catalog.select(t["resident_bytes"], t["edition"]) for n, t in tiers.items() if t["native_revision"]}
+    choices = {n: catalog.select(t["resident_bytes"], t["edition"], release=t.get("release"))
+               for n, t in index["tiers"].items() if t["native_revision"]}
     _publish_revisions(forged, source, catalog, _json(source / SERVING),
-                       choices | {"main": choices["blackwell-min"]}, (), root.parent, {}, None)
+                       choices | {"main": choices[index["flagship"]]}, (), root.parent, {}, None)
     verify_revision_trees(forged)
     with pytest.raises(ValueError, match="tiers differ from the spec"):
         verify_revision_trees(forged, spec=root.parent / "hf.json")

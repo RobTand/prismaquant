@@ -495,6 +495,7 @@ def test_verify_counts_missing_evidence_and_excludes_only_snapshot_directories(p
 def test_package_refuses_unfilled_cards_and_standalone_catalog(package, capsys):
     assert publish_artifact.main(["--package", str(package), "--dry-run"]) == 1
     assert "UNFILLED" in capsys.readouterr().err
+    assert publish_artifact.main(["--package", str(package), "--force-unverified", "--dry-run"]) == 2
     assert publish_artifact.main([str(package / "catalog"), "--revision", "catalog", "--repo-id", REPO, "--dry-run"]) == 2
     assert "canonical shipcard" in capsys.readouterr().err
 
@@ -513,6 +514,7 @@ def test_refuse_nonpublic_card_image(host):
 
 @pytest.mark.parametrize("damage", [None, "main", "catalog", "conflict"])
 def test_package_publishes_frozen_tiers_main_then_catalog(package, monkeypatch, capsys, damage):
+    from dataclasses import replace
     from tests.publish_hub_fixtures import _FakeHubState, _install_fake_hub
     import os
 
@@ -542,15 +544,26 @@ def test_package_publishes_frozen_tiers_main_then_catalog(package, monkeypatch, 
     scan, scans = publish_artifact._scan_file, []
 
     def track(fd, size):
+        data = scan(fd, size)
         if os.path.samestat(shard.stat(), os.fstat(fd)):
             scans.append(fd)
-        return scan(fd, size)
+            return replace(data, content=None)  # Exercise held descriptors with a small frame.
+        return data
+
+    freeze, entries = publish_artifact._freeze_artifact, []
+
+    def capture(*args, **kwargs):
+        snapshot = freeze(*args, **kwargs)
+        entries.extend(e for e in snapshot.entries if e.relative_path == shard.name)
+        return snapshot
 
     monkeypatch.setattr(publish_artifact, "_scan_file", track)
+    monkeypatch.setattr(publish_artifact, "_freeze_artifact", capture)
     assert publish_artifact.main(args + ["--dry-run"]) == 0
     out = capsys.readouterr().out
     assert " -> ".join(order) in out and "create missing branches" in out
     assert not state.events and not state.branches and len(scans) == 1
+    assert len(entries) == 3 and sum(e.owns_fd for e in entries) == 1 and all(e.fd is None for e in entries)
     assert not list(package.glob(".prismaquant-publish-snapshot-*"))
     expected = {key: (package / "catalog" / key).read_bytes() for key in plan["revisions"]["catalog"]}
     state.mutate_after_freeze = lambda: (package / "catalog" / SERVING).unlink()
@@ -561,6 +574,7 @@ def test_package_publishes_frozen_tiers_main_then_catalog(package, monkeypatch, 
         assert state.branches == [order[0], "catalog"]
         assert tuple(call["revision"] for call in state.create_calls) == order
         assert state.remote == expected and "shipcard.json" not in state.remote
+        assert state.uploaded_lfs[shard.name] == expected[shard.name]
 
 
 def test_resume_pull_verifies_completed_files_and_drops_corruption(package, monkeypatch, capsys):

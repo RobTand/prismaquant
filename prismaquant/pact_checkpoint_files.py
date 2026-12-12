@@ -572,7 +572,9 @@ class HubFiles:
         fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             flock(fd, LOCK_EX | LOCK_NB)
-            require(os.path.samefile(root, fd) and fstat(fd).st_uid == os.getuid(), "invalid Hub resume directory")
+            info = fstat(fd)
+            require(os.path.samestat(root.lstat(), info) and info.st_uid == os.getuid() and not info.st_mode & 0o077,
+                    "invalid Hub resume directory")
             existing = set(os.listdir(fd))
             require(existing <= files.keys(), "unexpected file in Hub resume directory")
 
@@ -590,8 +592,8 @@ class HubFiles:
                 if valid:
                     del files[name]
             yield root
-            for path in root.iterdir():
-                path.unlink()
+            for name in existing | files.keys():
+                os.unlink(name, dir_fd=fd)
             root.rmdir()
         finally:
             os.close(fd)
@@ -603,16 +605,16 @@ class HubFiles:
 
         def transfer(name):
             record, dest = files[name], output / name
-            if name in self.links:
-                dest.hardlink_to(self.cached[name])
-            elif name in self.cached:
+            if name in self.cached and name not in self.links:
                 freeze_file(self.cached[name], dest, record["sha256"], record["bytes"])
             else:
-                path = Path(self.api.hf_hub_download(self.repo, name, revision=self.revision, local_dir=str(scratch_root)))
-                require(not path.is_symlink() and path.resolve() == scratch_root / name, f"unexpected Hub path for {name}")
-                path.rename(dest)
-                dest.chmod(0o444)
-            if name in self.links or name not in self.cached:
+                if name in self.links:
+                    dest.hardlink_to(self.cached[name])
+                else:
+                    path = Path(self.api.hf_hub_download(self.repo, name, revision=self.revision, local_dir=str(scratch_root)))
+                    require(not path.is_symlink() and path.resolve() == scratch_root / name, f"unexpected Hub path for {name}")
+                    path.rename(dest)
+                    dest.chmod(0o444)
                 require(S_ISREG(dest.lstat().st_mode) and dest.stat().st_size == record["bytes"]
                         and file_sha256hex(dest) == record["sha256"], f"file identity differs for {name}")
             (resume / name).hardlink_to(dest)

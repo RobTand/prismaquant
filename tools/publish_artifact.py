@@ -472,7 +472,7 @@ class _FrozenEntry:
         if self.fd is not None and self.owns_fd:
             with contextlib.suppress(OSError):
                 os.close(self.fd)
-            self.fd = None
+        self.fd = None
 
 
 class _VerifiedBlockReader(io.BufferedIOBase):
@@ -1436,7 +1436,7 @@ def _publish_package(args, output, stack):
         digest = None if root.name == "catalog" else files[SHIPCARD_FILENAME]["sha256"]
         snapshot = snapshots[root.name] = stack.enter_context(
             _freeze_artifact(root, expected_shipcard_sha256=digest, shared=shared))
-        return {e.relative_path: dict(bytes=e.size, sha256=e.sha256) for e in snapshot.entries}
+        return snapshot.root, {e.relative_path: dict(bytes=e.size, sha256=e.sha256) for e in snapshot.entries}
 
     revisions = pact.verify_revision_trees(output, spec=args.spec, shipcard=shipcard, freeze_revision=freeze)
     index = next(e for e in snapshots["catalog"].entries if e.relative_path == pact.INDEX)
@@ -1457,8 +1457,9 @@ def _publish_package(args, output, stack):
         print(f"[publish] --dry-run would create missing branches: {', '.join([*tiers, 'catalog'])}")
         return 0
     bindings = _load_hub_bindings()
-    for args.revision in order:
-        if status := _publish_snapshot(args, snapshots[args.revision], bindings):
+    for name in order:
+        args.revision = name
+        if status := _publish_snapshot(args, snapshots[name], bindings):
             return status
     return 0
 
@@ -1508,7 +1509,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = ap.parse_args(argv)
 
-    artifact_dir = Path(args.package or args.artifact_dir)
+    artifact_dir = Path(args.package if args.package is not None else args.artifact_dir)
     if not artifact_dir.is_dir():
         print(
             f"[publish] ERROR: {artifact_dir} is not a directory",

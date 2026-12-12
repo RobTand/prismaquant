@@ -123,9 +123,10 @@ def verify_revision_trees(output, *, spec=None, shipcard=None, freeze_revision=N
     digests = {}
     unique_inodes = {}
     verified_paths = []
+    roots = {}
     for name, files in revisions.items():
         require(flat_filename(name), "invalid revision name")
-        root = output / name
+        root = roots[name] = output / name
         require(root.is_dir() and not root.is_symlink(), f"invalid revision tree at {name}")
         paths = {}
         for path in root.rglob("*"):
@@ -134,7 +135,8 @@ def verify_revision_trees(output, *, spec=None, shipcard=None, freeze_revision=N
                 paths[path.relative_to(root).as_posix()] = path
         require(paths.keys() == files.keys(), f"file roster differs in revision {name}")
         if freeze_revision is not None:
-            require(freeze_revision(root, files) == files, f"frozen files differ from upload plan in revision {name}")
+            roots[name], observed = freeze_revision(root, files)
+            require(observed == files, f"frozen files differ from upload plan in revision {name}")
             continue
         for filename, path in paths.items():
             stat = path.stat()
@@ -163,7 +165,7 @@ def verify_revision_trees(output, *, spec=None, shipcard=None, freeze_revision=N
                 f"file identity differs for {path}",
             )
         require(digests[inode] == expected_sha, f"file identity differs for {path}")
-    _verify_catalog_revisions(output, revisions, spec, receipt.get("reuse"), shipcard)
+    _verify_catalog_revisions(output, roots, revisions, spec, receipt.get("reuse"), shipcard)
     return revisions
 
 
@@ -800,12 +802,12 @@ def revision_shipcard(raw, root, shipcard):
     return card
 
 
-def _verify_catalog_revisions(output, revisions, spec, reuse, shipcard):
+def _verify_catalog_revisions(output, roots, revisions, spec, reuse, shipcard):
     from .pact_checkpoint_reuse import revision_reuse
     from .companion_ple import FILENAME as COMPANION_PLE, verify_published as verify_companion_ple
     from .pact_checkpoint_files import validate_loader_assets, verify_catalog_shards
 
-    root = output / "catalog"
+    root = roots["catalog"]
     catalog = CheckpointCatalog((root / INDEX).read_bytes(), (root / SENSITIVITY).read_bytes())
     recipe = catalog._serving_recipe((root / SERVING).read_bytes())
     assets = catalog.table["assets"]
@@ -890,7 +892,7 @@ def _verify_catalog_revisions(output, revisions, spec, reuse, shipcard):
             from .shipcard_evidence import route_census_evidence_name
 
             require(SHIPCARD in actual, f"missing shipcard in revision {name}")
-            card = revision_shipcard((output / name / SHIPCARD).read_bytes(), output / name, shipcard)
+            card = revision_shipcard((roots[name] / SHIPCARD).read_bytes(), output / name, shipcard)
             expected[SHIPCARD] = actual[SHIPCARD]
             evidence = None
             if (census := card["slots"].get("route.census")) is not None:
@@ -1112,15 +1114,16 @@ A named shared release can spend its configured B2 allowance to reduce repositor
                                     mtp=flags.get("mtp", False), release=flags.get("release"), kv_reserve_bytes=gb_bytes(flags.get("kv-reserve", "0")))
             result = catalog.describe(choice, card_bytes=card)
             result["shards"] = {name: catalog.shards[name] for name in choice.shards}
-            if device_platform(tier) is None:
+            offline = device_platform(tier) is None
+            if offline:
                 result.update(device_check="none", attested_platforms=sorted(set().union(*supported.values())))
-            apple = device_platform(tier) is None and tier.strip().lower() not in EDITIONS
+            apple = offline and tier.strip().lower() not in EDITIONS
             if name := catalog.matching_tier(choice, flags.get("release")):
                 revision = catalog.index["tiers"][name]["native_revision"]
                 result.update(tier=name, native_revision=revision)
                 if not apple and revision and (repo := catalog.index.get("repo_id")):
                     result["serve_command"] = serve_command(repo, choice.required_engine_args, revision)
-            if result["ple_host_bytes"]:
+            if result["ple_host_bytes"] and not apple:
                 result["ple_guidance"] = ("CPU offload uses host RAM. On UMA, CPU and GPU share RAM. "
                                           """CUDA disk offload: --engram-config '{"disk_offload":true}'""")
             if "output" in flags:
