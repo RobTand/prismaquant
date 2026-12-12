@@ -229,3 +229,37 @@ def test_ledger_refuses_unknown_and_network_mounts(tmp_path, monkeypatch):
 def test_invalid_byte_requests(size):
     with pytest.raises(ValueError, match="output_bytes"):
         ResourceReq(output_bytes=size)
+
+
+def test_uncertain_submission_keeps_space_and_slot_until_acknowledged(backend, ledger, tmp_path):
+    graph = CampaignGraph(dict(a=Node(("task",), resource_req=ResourceReq(output_bytes=50)), b=ONE))
+    run = dag.Reconciler(graph, backend, ledger, tmp_path, max_concurrent=1, usage=lambda _: ("fs", 0, 100))
+    key = graph.specs["a"].node_key
+    backend.records[key] = SubmissionRecord(key, None)
+    assert run.reconcile().jobs == {"a": JobStatus(JobState.UNKNOWN)}
+    assert ledger.reserved("fs") == 50 and not backend.jobs
+    backend.records[key] = SubmissionRecord(key, SubmissionId("late"))
+    backend.jobs["late"] = DONE
+    assert run.reconcile().jobs["b"].state == JobState.PENDING
+    assert ledger.reserved("fs") == 0
+
+
+def test_changed_published_receipt_cannot_unlock_consumer(backend, ledger, tmp_path):
+    receipt = tmp_path / "evidence"
+    graph = CampaignGraph(dict(a=replace(ONE, receipt=str(receipt)), b=replace(ONE, after=("a",))))
+    run = dag.Reconciler(graph, backend, ledger, tmp_path)
+    run.reconcile()
+    receipt.write_text("original")
+    backend.jobs["job-0"] = DONE
+    assert run.reconcile(only_node=["a"]).jobs["a"] == DONE
+    receipt.write_text("modified")
+    assert run.reconcile().halted
+    assert backend.records.keys() == {graph.specs["a"].node_key}
+
+
+@pytest.mark.parametrize("space", [("", 0, 100), ("disk", -1, 100), ("disk", 1, 0), ("disk", 1, 2**63)])
+def test_unverified_capacity_never_reaches_submit(backend, ledger, tmp_path, space):
+    graph = CampaignGraph(dict(a=Node(("task",), resource_req=ResourceReq(output_bytes=1))))
+    with pytest.raises(ValueError):
+        dag.Reconciler(graph, backend, ledger, tmp_path, usage=lambda _: space).reconcile()
+    assert not backend.jobs

@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 import fcntl
 from fractions import Fraction
 import os
@@ -11,7 +11,7 @@ import sqlite3
 
 from .dag_graph import CampaignGraph
 from .dag_protocol import (
-    ExclusiveLease, FailureClass, JobBackend, JobState, JobStatus, SubmissionRecord, check,
+    FailureClass, JobBackend, JobState, JobStatus, SubmissionRecord, check,
 )
 from .mount_facts import descriptor_mount_id, find_mount
 from .staged_manifest import decode_document, publish_staged_json, read_document
@@ -19,9 +19,15 @@ from .staged_manifest import decode_document, publish_staged_json, read_document
 
 def filesystem_usage(path: str) -> tuple[str, int, int]:
     """Charge aliases of one filesystem together, including space unavailable to this user."""
-    stats = os.statvfs(path)
+    if path == "/mnt/shared" and not os.path.ismount(path):
+        raise ValueError("shared filesystem is not mounted")
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        stats, device = os.fstatvfs(fd), os.fstat(fd).st_dev
+    finally:
+        os.close(fd)
     total = stats.f_blocks * stats.f_frsize
-    return str(os.stat(path).st_dev), total - stats.f_bavail * stats.f_frsize, total
+    return str(device), total - stats.f_bavail * stats.f_frsize, total
 
 
 class ControllerLedger:
@@ -33,7 +39,7 @@ class ControllerLedger:
             raise ValueError("controller ledger requires a known local filesystem, never NFS")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(self.path, isolation_level=None)
-        self.db.execute("PRAGMA journal_mode=DELETE")
+        check.require(self.db.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",), "unsafe journal mode")
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.execute("""CREATE TABLE IF NOT EXISTS attempts(
             node TEXT, attempt INTEGER, id TEXT, state TEXT, failure TEXT,
@@ -49,7 +55,18 @@ class ControllerLedger:
             fcntl.flock(lock, fcntl.LOCK_EX)
             yield
 
-    def restore(self, key, record):
+    def rebuild(self, graph, result, space):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            for name, spec in graph.specs.items():
+                record = result.records.get(name)
+                self._restore_history(spec.node_key, record)
+                if record:
+                    job, req = result.jobs[name], spec.resource_req
+                    fs = space(req)[0] if job.active else None
+                    self.record(record, job, fs, req.output_bytes if job.active else 0)
+
+    def _restore_history(self, key, record):
         previous = record.previous if record else ()
         ids = (*previous, record.submission_id) if record else ()
         for attempt, saved in self.db.execute("SELECT attempt,id FROM attempts WHERE node=?", (key,)):
@@ -58,10 +75,11 @@ class ControllerLedger:
         # Only an intent that never reached the backend may disappear.
         self.db.execute("DELETE FROM attempts WHERE node=? AND attempt>?", (key, len(ids)))
         for i, sid in enumerate(previous, 1):
-            self.db.execute("INSERT OR IGNORE INTO attempts VALUES (?,?,?,?,?,NULL,0,NULL,NULL)",
+            self.db.execute("INSERT OR REPLACE INTO attempts VALUES (?,?,?,?,?,NULL,0,NULL,NULL)",
                             (key, i, sid, JobState.FAILED, FailureClass.INFRA_FAULT))
 
-    def record(self, record: SubmissionRecord, status: JobStatus, fs=None, size=0, lease: ExclusiveLease | None = None):
+    def record(self, record: SubmissionRecord, status: JobStatus, fs=None, size=0):
+        lease = record.lease
         self.db.execute("""INSERT INTO attempts VALUES (?,?,?,?,?,?,?,?,?)
             ON CONFLICT(node,attempt) DO UPDATE SET id=excluded.id,state=excluded.state,
             failure=excluded.failure,fs=excluded.fs,reserved=excluded.reserved,
@@ -117,10 +135,14 @@ class Reconciler:
 
     def _outcome(self, name, record, job, publish):
         path = self._pin(record)
+        def read_pin():
+            return check.mapping(decode_document(read_document(path, 1 << 20)[0]), where="terminal pin")
+
+        data = None
         if job is None:
-            data = decode_document(read_document(path, 1 << 20)[0])
+            data = read_pin()
             job = JobStatus(JobState(data["state"]), FailureClass(data["failure"]) if data["failure"] else None)
-            check.require(not job.active, "nonterminal job pin")
+            check.require(not job.active and record.submission_id is not None, "unconfirmed job pin")
         elif job.active:
             return job
         receipt = None
@@ -135,8 +157,8 @@ class Reconciler:
             try:
                 publish_staged_json(path, expected)
             except FileExistsError:
-                pass
-        if path.exists() and decode_document(read_document(path, 1 << 20)[0]) != expected:
+                data = read_pin()
+        if data is not None and data != expected:
             return JobStatus(JobState.FAILED, FailureClass.CONTRACT_FAILURE, f"conflicting pin for {name}")
         return job
 
@@ -151,16 +173,21 @@ class Reconciler:
                 continue
             check.require(record.node_key == spec.node_key, "backend returned the wrong node")
             result.records[name] = record
-            if self._pin(record).exists():
-                result.jobs[name] = self._outcome(name, record, None, False)
-            elif record.submission_id is None:
-                result.jobs[name] = _UNKNOWN
-            else:
+            if record.submission_id is not None and not self._pin(record).exists():
                 pending[name] = record.submission_id
-        check.require(len(set(pending.values())) == len(pending), "duplicate submission ID")
+        ids = [r.submission_id for r in result.records.values() if r.submission_id is not None]
+        check.require(len(set(ids)) == len(ids), "duplicate submission ID")
         polled = self.backend.poll(tuple(pending.values())) if pending else {}
-        for name, sid in pending.items():
-            result.jobs[name] = self._outcome(name, result.records[name], polled.get(sid, _UNKNOWN), publish)
+        for name, record in result.records.items():
+            if any(result.jobs.get(p, _UNKNOWN).state != JobState.SUCCEEDED for p in self.graph.parents[name]):
+                raise ValueError(f"{name} has a submission without verified prerequisites")
+            if record.submission_id is None:
+                check.require(not self._pin(record).exists(), "pin without acknowledgement")
+                result.jobs[name] = _UNKNOWN
+            elif name in pending:
+                result.jobs[name] = self._outcome(name, record, polled.get(pending[name], _UNKNOWN), publish)
+            else:
+                result.jobs[name] = self._outcome(name, record, None, False)
         return result
 
     def status(self) -> CampaignStatus:
@@ -171,14 +198,7 @@ class Reconciler:
         with self.ledger.controller():
             self.pins.mkdir(parents=True, exist_ok=True)
             result = self._observe(publish=True)
-            for name, spec in self.graph.specs.items():
-                record = result.records.get(name)
-                self.ledger.restore(spec.node_key, record)
-                if record:
-                    job = result.jobs[name]
-                    req = spec.resource_req
-                    fs = self._space(req)[0] if job.active else None
-                    self.ledger.record(record, job, fs, req.output_bytes if job.active else 0)
+            self.ledger.rebuild(self.graph, result, self._space)
             self.backend.reclaim_expired_leases()
             if result.halted:
                 return result
@@ -209,8 +229,8 @@ class Reconciler:
                         continue
                     check.require(lease.owner == spec.node_key, "foreign lease")
                 history = (*prior.previous, prior.submission_id) if prior else ()
-                intent = SubmissionRecord(spec.node_key, None, history)
-                self.ledger.record(intent, _UNKNOWN, fs, req.output_bytes, lease)
+                intent = SubmissionRecord(spec.node_key, None, history, lease)
+                self.ledger.record(intent, _UNKNOWN, fs, req.output_bytes)
                 try:
                     record = self.backend.submit(replace(spec, attempt=intent.attempt),
                                                  after=tuple(result.records[p].submission_id for p in parents))

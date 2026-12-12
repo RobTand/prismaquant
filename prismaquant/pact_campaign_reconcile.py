@@ -3,14 +3,15 @@
 Use `python3 -m prismaquant.pact_campaign_reconcile plan campaign.json`.
 Change `plan` to `reconcile` to run or resume. Use `status` to inspect jobs.
 
-Example manifest for a custom job:
+This manifest defines one custom job.
 {"schema":"prismaquant.campaign_dag.v1","nodes":{"prepare":{"argv":["/bin/true"]}}}
 
 For PACT, supply arms, canary and stages instead of nodes. Each stage declares
 argv, optional resource_req, input_pins and a receipt path. Use {arm} and {name}
-in argv and receipt. A node name overrides a stage template. Use the generated
+in argv and receipt. A node name overrides fields in its stage template. Use the generated
 container argv for measurement jobs. Set each join receipt to its protocol.json.
 Declare output_bytes for each export-arm. Filters never remove a prerequisite.
+Use the same local ledger and shared record directory for all controller runs.
 """
 
 import argparse
@@ -29,24 +30,27 @@ def campaign_graph(*, schema, nodes=None, arms=None, canary=None, stages=None, i
     used = set()
 
     def build(name):
-        label = name if name in templates else stage_of(name)
-        used.add(label)
-        row = dict(templates[label])
+        row, resources = {}, {}
+        for label in dict.fromkeys((stage_of(name), name) if nodes is None else (name,)):
+            if label in templates:
+                used.add(label)
+                row.update(templates[label])
+                resources.update(row.pop("resource_req", {}))
         arm = name.partition("[")[2].removesuffix("]")
 
         def expand(arg):
             return arg.replace("{arm}", arm).replace("{name}", name)
 
-        argv = row.pop("argv")
-        check.require(isinstance(argv, list) and all(isinstance(arg, str) for arg in argv), "invalid argv")
+        argv, after = row.pop("argv", None), row.pop("after", [])
+        check.require(isinstance(argv, list) and all(isinstance(arg, str) for arg in argv), f"{name} needs argv")
+        check.require(isinstance(after, list), f"{name} needs an array for after")
         if "receipt" in row:
-            row["receipt"] = expand(row["receipt"])
-        return Node(tuple(map(expand, argv)), tuple(row.pop("after", ())),
-                    ResourceReq(**row.pop("resource_req", {})), **row)
+            row["receipt"] = expand(check.string(row["receipt"], where="receipt"))
+        return Node(tuple(map(expand, argv)), tuple(after), ResourceReq(**resources), **row)
 
     if nodes is not None:
-        check.require(arms is canary is stages is None, "choose nodes or PACT stages")
-        templates = nodes
+        check.require(arms is None and canary is None and stages is None, "choose nodes or PACT stages")
+        templates = check.mapping(nodes, where="nodes")
         return CampaignGraph({name: build(name) for name in nodes}, input_pins=input_pins)
     templates = stages
     check.require(isinstance(arms, list) and isinstance(stages, dict), "supply nodes or PACT arms and stages")
@@ -91,7 +95,10 @@ def main(argv=None, *, backend: JobBackend | None = None) -> int:
                     job = result.jobs.get(name)
                     line = result.waiting.get(name, "")
                     if job:
-                        line = f"{job.state} attempt={result.records[name].attempt} {job.failure or ''} {job.detail}".strip()
+                        record = result.records[name]
+                        line = f"{job.state} attempt={record.attempt} {job.failure or ''} {job.detail}".strip()
+                        if args.action == "status":
+                            line += f" id={record.submission_id or 'unconfirmed'}"
                     if previous.get(name) != line:
                         print(name, line, flush=True)
                         previous[name] = line

@@ -27,7 +27,7 @@ class FailureClass(StrEnum):
     INFRA_FAULT = "INFRA_FAULT"
 
 
-def compute_node_key(stage: str, spec_digest: str, input_pins: Mapping[str, str]) -> str:
+def compute_node_key(stage: str, spec_digest: str, input_pins: Mapping[str, object]) -> str:
     return DIRECT_ASCII_STRICT.sha256(dict(stage=stage, spec_digest=spec_digest, input_pins=dict(input_pins)))
 
 
@@ -44,8 +44,10 @@ class ResourceReq:
     ttl_s: int = 600
 
     def __post_init__(self):
-        for name in ("cores", "memory_gib", "walltime_s", "ttl_s", "gpus", "output_bytes"):
-            check.integer(getattr(self, name), where=name, minimum=int(name not in ("gpus", "output_bytes")))
+        for name in ("cores", "memory_gib", "walltime_s", "ttl_s"):
+            check.integer(getattr(self, name), where=name, minimum=1)
+        check.integer(self.gpus, where="gpus", minimum=0)
+        check.integer(self.output_bytes, where="output_bytes", minimum=0)
         check.absolute_posix_path(self.filesystem, where="filesystem")
         check.string(self.placement, where="placement")
         if self.exclusive is not None:
@@ -65,6 +67,15 @@ class JobSpec:
         check.integer(self.attempt, where="attempt", minimum=1)
         check.require(isinstance(self.argv, tuple) and self.argv and self.argv[0]
                       and all(isinstance(s, str) and "\0" not in s for s in self.argv), "invalid argv")
+        for parent in self.after_keys:
+            check.sha256(parent, where="parent key")
+
+
+@dataclass(frozen=True)
+class ExclusiveLease:
+    resource_id: str
+    owner: str
+    expires_at: float
 
 
 @dataclass(frozen=True)
@@ -74,6 +85,13 @@ class SubmissionRecord:
     node_key: str
     submission_id: SubmissionId | None
     previous: tuple[SubmissionId, ...] = ()
+    lease: ExclusiveLease | None = None
+
+    def __post_init__(self):
+        check.sha256(self.node_key, where="node key")
+        ids = self.previous if self.submission_id is None else (*self.previous, self.submission_id)
+        check.require(len(ids) == len(set(ids)) and all(isinstance(i, str) and i for i in ids), "invalid submission IDs")
+        check.require(self.lease is None or self.lease.owner == self.node_key, "foreign lease")
 
     @property
     def attempt(self) -> int:
@@ -94,13 +112,6 @@ class JobStatus:
     @property
     def active(self) -> bool:
         return self.state in (JobState.PENDING, JobState.RUNNING, JobState.UNKNOWN)
-
-
-@dataclass(frozen=True)
-class ExclusiveLease:
-    resource_id: str
-    owner: str
-    expires_at: float
 
 
 class JobBackend(Protocol):

@@ -63,13 +63,16 @@ class CampaignGraph:
             check.require(len(set(parents)) == len(parents) and set(parents) <= nodes.keys(),
                           f"{name} has duplicate or missing dependencies")
         order = tuple(TopologicalSorter(edges).static_order())
-        self.joins = {}
+        joins = {}
         if {"join-canary", "join-stage2-all"} & nodes.keys():
-            arms = tuple(n[7:-1] for n in nodes if n.startswith("stage2["))
-            canary, = [n[7:-1] for n in edges.get("join-canary", ()) if n.startswith("stage2[")]
-            for name, parents in _pact_edges(arms, canary).items():
+            arms = {n: n.removeprefix("stage2[").removesuffix("]") for n in nodes if n.startswith("stage2[")}
+            candidates = [arms[n] for n in edges.get("join-canary", ()) if n in arms]
+            check.require(len(candidates) == 1, "join-canary requires exactly one Stage 2 arm")
+            canary = candidates[0]
+            for name, parents in _pact_edges(tuple(arms.values()), canary).items():
                 check.require(name in edges and set(parents) <= set(edges[name]), f"missing PACT edge for {name}")
-            self.joins = {"join-canary": {canary}, "join-stage2-all": set(arms)}
+            joins = {"join-canary": frozenset([canary]), "join-stage2-all": frozenset(arms.values())}
+        self.joins = MappingProxyType(joins)
         specs, receipts = {}, {}
         for name in order:
             node = nodes[name]
@@ -81,7 +84,8 @@ class CampaignGraph:
                 path = Path(check.absolute_posix_path(node.receipt, where="receipt"))
                 check.require(path not in receipts.values(), "nodes cannot share a receipt")
                 receipts[name] = path
-            pins = dict(input_pins or {})
+            pins = dict(check.mapping(input_pins, where="input_pins")) if input_pins is not None else {}
+            check.mapping(node.input_pins, where=f"{name} pins")
             check.require(not pins.keys() & node.input_pins.keys(), "duplicate input pin")
             pins.update(node.input_pins)
             for label, digest in pins.items():
@@ -102,7 +106,13 @@ class CampaignGraph:
         return tuple(n for n in self.specs if (not stages or stage_of(n) in stages) and (not names or n in names))
 
     def plan(self, **filters) -> list[str]:
-        return [f"{n} <- {', '.join(self.parents[n]) or '-'}  {self.specs[n].node_key}" for n in self.select(**filters)]
+        lines = []
+        for name in self.select(**filters):
+            spec = self.specs[name]
+            req = spec.resource_req
+            size = f" {req.output_bytes} B on {req.filesystem}" if req.output_bytes else ""
+            lines.append(f"{name} <- {', '.join(self.parents[name]) or '-'}  {spec.node_key}{size}")
+        return lines
 
     def receipt_digest(self, name: str) -> str | None:
         if name not in self.receipts:

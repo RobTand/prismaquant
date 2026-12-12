@@ -164,3 +164,50 @@ def test_cli_pact_templates_and_explicit_overrides(tmp_path):
     assert graph.specs["stage2[base]"].argv == ("stage2", "base")
     assert graph.specs["stage2[full]"].argv == ("special",)
     assert graph.receipts["join-canary"] != graph.receipts["join-stage2-all"]
+
+
+def test_reused_key_with_changed_command_or_checkout_is_refused(native, monkeypatch):
+    backend, calls = native
+    backend.submit(TASK, after=())
+    with pytest.raises(ValueError, match="execution differs"):
+        backend.submit(replace(TASK, argv=("unexpected",)), after=())
+    monkeypatch.setattr(flux, "_source_identity", lambda root: {"checkout": "different"})
+    with pytest.raises(ValueError, match="saved source"):
+        adapter.FluxBackend(backend.checkout, backend.records).reconcile(TASK.node_key)
+    assert len(calls) == 1
+
+
+def test_cli_resume_rebuilds_lease_and_collects_without_relaunch(native, tmp_path, monkeypatch, capsys):
+    from contextlib import closing
+    import sqlite3
+
+    backend, calls = native
+    backend.clock = lambda: 40
+    reason = []
+
+    def fxe(host, *args):
+        if args[:3] == ("resource", "drain", "0"):
+            reason.append(args[-1])
+        if args == ("resource", "undrain", "0"):
+            reason.clear()
+        return reason[0] if reason and args[-1] == "{reason}" else ""
+
+    monkeypatch.setattr(adapter, "_fv1e", fxe)
+    manifest = tmp_path / "job.json"
+    manifest.write_text(json.dumps(dict(schema=SCHEMA, nodes=dict(
+        prepare=dict(argv=["task"], resource_req=dict(exclusive="gb10", ttl_s=20))))))
+    common = [str(manifest), "--records", str(backend.records), "--ledger"]
+    assert main(["reconcile", "--once", *common, str(tmp_path / "old")], backend=backend) == 0
+    assert len(reason) == 1 and "--requires=host:sparky" in calls[0]
+    live = flux.ExecutionResult("running", "101", backend.records)
+    monkeypatch.setattr(flux, "collect_job", lambda saved, wait: live)
+    fresh = tmp_path / "fresh"
+    resumed = adapter.FluxBackend(backend.checkout, backend.records, clock=lambda: 100)
+    assert main(["reconcile", "--once", *common, str(fresh)], backend=resumed) == 0
+    with closing(sqlite3.connect(fresh)) as reader:
+        assert reader.execute("SELECT resource,expires,state FROM attempts").fetchall() == [("sparky", 60, "RUNNING")]
+    assert main(["status", *common, str(fresh)], backend=resumed) == 0
+    assert "RUNNING attempt=1 id=" in capsys.readouterr().out
+    live = replace(live, status="succeeded", payload_exit=0)
+    assert main(["reconcile", *common, str(fresh)], backend=resumed) == 0
+    assert not reason and len(calls) == 1

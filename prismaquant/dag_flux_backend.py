@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import asdict
+from functools import cached_property
 from pathlib import Path
 import shlex
 import subprocess
@@ -12,7 +13,7 @@ from .dag_protocol import (
     ExclusiveLease, FailureClass, JobSpec, JobState, JobStatus, SubmissionId, SubmissionRecord, check,
 )
 from .digests import DIRECT_ASCII_STRICT
-from .staged_manifest import decode_document, publish_staged_json, read_document
+from .staged_manifest import decode_document, publish_staged_json, read_document, unlink_owned
 
 _SPARKS = ("sparky", "sparklina")
 
@@ -51,6 +52,10 @@ class FluxBackend:
         self.clock = clock
         self.leases = self.records / "leases"
 
+    @cached_property
+    def _source(self):
+        return flux._source_identity(self.checkout)
+
     def _saved(self, sid):
         key, attempt, native = sid.split("/")
         check.sha256(key, where="submission key")
@@ -66,20 +71,50 @@ class FluxBackend:
         except FileNotFoundError:
             return None
         check.require(entries == {str(i + 1) for i in range(len(entries))}, "incomplete submission history")
+        lease = self._owned_lease(node_key)
         ids = []
         for i in range(1, len(entries) + 1):
             try:
                 saved = flux.load_submission(root / str(i))
             except (flux.SubmissionUnknown, FileNotFoundError):
                 check.require(i == len(entries), "retry after an unknown attempt")
-                return SubmissionRecord(node_key, None, tuple(ids))
+                return SubmissionRecord(node_key, None, tuple(ids), lease)
+            check.require(flux._saved_launch(saved)["source"] == self._source, "saved source differs from checkout")
             ids.append(SubmissionId(f"{node_key}/{i}/{saved.job_id}"))
-        return SubmissionRecord(node_key, ids[-1], tuple(ids[:-1])) if ids else None
+        return SubmissionRecord(node_key, ids[-1], tuple(ids[:-1]), lease) if ids else None
+
+    def _settings(self, spec, dependencies, host_override):
+        req = spec.resource_req
+        argv, placement = spec.argv, req.placement
+        host = placement.removeprefix("host:")
+        if placement.startswith("host:") and host in self.proxy_hosts:
+            check.require(not req.exclusive and not req.gpus, "proxy jobs require CPU resources")
+            argv = ("/usr/bin/ssh", "-T", "-o", "BatchMode=yes", "--", host, shlex.join(argv))
+            placement = "host:dl380g10"
+        if req.exclusive:
+            check.require(host_override in _SPARKS and req.exclusive in ("gb10", host_override)
+                          and placement in {"portable", "aarch64", "unified-memory", "gb10", f"host:{host_override}"},
+                          "lease does not cover placement")
+            placement = f"host:{host_override}"
+        elif req.memory_gib > 36:
+            check.require(placement in {"x86_64", "host:dl380g10", "host:celestia"},
+                          "large Spark jobs need an exclusive host or gb10 lease")
+        if req.gpus and placement != "host:celestia":
+            check.require(req.gpus == 4, "timed Spark jobs require four GPU shares")
+        resources = flux.FluxResources(req.cores, req.memory_gib, req.gpus, req.walltime_s, placement)
+        return dict(argv=argv, resources=resources, afterok=tuple(dep.job_id for dep in dependencies),
+                    environment={"XDG_RUNTIME_DIR": "/run/user/1000"})
 
     def submit(self, spec: JobSpec, *, after: Sequence[SubmissionId]) -> SubmissionRecord:
         key, req = spec.node_key, spec.resource_req
+        check.require(tuple(sid.split("/")[0] for sid in after) == spec.after_keys, "wrong dependencies")
+        dependencies = [self._saved(sid) for sid in after]
         prior = self.reconcile(key)
         if prior and prior.attempt == spec.attempt:
+            if prior.submission_id is not None:
+                saved = self._saved(prior.submission_id)
+                host = flux._saved_launch(saved)["resources"]["placement"].removeprefix("host:")
+                flux.validate_launch(saved, source=self._source, **self._settings(spec, dependencies, host))
             return prior
         history = ()
         if prior:
@@ -88,35 +123,20 @@ class FluxBackend:
                           "only a confirmed infrastructure fault permits retry")
             history = (*prior.previous, sid)
         check.require(spec.attempt == len(history) + 1, "attempt sequence mismatch")
-        check.require(tuple(sid.split("/")[0] for sid in after) == spec.after_keys, "wrong dependencies")
-        dependencies = [self._saved(sid) for sid in after]
         for saved in dependencies:
             flux.validate_dependency(saved)
-        argv, placement = spec.argv, req.placement
-        host = placement.removeprefix("host:")
-        if placement == f"host:{host}" and host in self.proxy_hosts:
-            check.require(not req.exclusive and not req.gpus, "proxy jobs require CPU resources")
-            argv = ("/usr/bin/ssh", "-T", "-o", "BatchMode=yes", "--", host, shlex.join(argv))
-            placement = "host:dl380g10"
-        if req.exclusive:
-            lease = self.acquire_exclusive_lease(req.exclusive, key, req.ttl_s)
-            check.require(placement in {"portable", "aarch64", "unified-memory", "gb10", f"host:{lease.resource_id}"},
-                          "lease does not cover placement")
-            placement = f"host:{lease.resource_id}"
-        elif req.memory_gib > 36:
-            check.require(placement in {"x86_64", "host:dl380g10", "host:celestia"},
-                          "large Spark jobs need an exclusive host or gb10 lease")
-        if req.gpus and placement != "host:celestia":
-            check.require(req.gpus == 4, "timed Spark jobs require four GPU shares")
-        resources = flux.FluxResources(req.cores, req.memory_gib, req.gpus, req.walltime_s, placement)
+        lease = self.acquire_exclusive_lease(req.exclusive, key, req.ttl_s) if req.exclusive else None
+        settings = self._settings(spec, dependencies, lease and lease.resource_id)
         try:
-            saved = flux.submit_job(argv, checkout=self.checkout, resources=resources,
-                                    record_dir=self.records / key / str(spec.attempt),
-                                    afterok=tuple(dep.job_id for dep in dependencies),
-                                    environment={"XDG_RUNTIME_DIR": "/run/user/1000"})
+            saved = flux.submit_job(checkout=self.checkout, record_dir=self.records / key / str(spec.attempt), **settings)
         except (FileExistsError, flux.SubmissionUnknown):
-            return self.reconcile(key) or SubmissionRecord(key, None, history)
-        return SubmissionRecord(key, SubmissionId(f"{key}/{spec.attempt}/{saved.job_id}"), history)
+            winner = self.reconcile(key)
+            if not winner or winner.attempt != spec.attempt:
+                raise
+            if winner.submission_id is not None:
+                flux.validate_launch(self._saved(winner.submission_id), source=self._source, **settings)
+            return winner
+        return SubmissionRecord(key, SubmissionId(f"{key}/{spec.attempt}/{saved.job_id}"), history, lease)
 
     def poll(self, ids: Sequence[SubmissionId]) -> dict[SubmissionId, JobStatus]:
         return {sid: _campaign_verdict(flux.collect_job(self._saved(sid), wait=False)) for sid in ids}
@@ -132,20 +152,35 @@ class FluxBackend:
     def _reason(self, lease):
         return "pq-" + DIRECT_ASCII_STRICT.sha256([str(self.records), asdict(lease)])
 
+    def _lease_files(self):
+        for path in self.leases.glob("*.json"):
+            raw, identity = read_document(path, 4096)
+            lease = ExclusiveLease(**decode_document(raw))
+            check.require(lease.resource_id in _SPARKS and path.stem == lease.resource_id, "invalid lease host")
+            yield path, lease, identity
+
+    def _owned_lease(self, owner):
+        matches = [lease for _, lease, _ in self._lease_files() if lease.owner == owner]
+        check.require(len(matches) <= 1, "conflicting exclusive leases")
+        return matches[0] if matches else None
+
     def acquire_exclusive_lease(self, host_or_pool: str, owner: str, ttl_s: int) -> ExclusiveLease:
         check.sha256(owner, where="lease owner")
         check.integer(ttl_s, where="lease TTL", minimum=1)
         hosts = _SPARKS if host_or_pool == "gb10" else (host_or_pool,)
         self.leases.mkdir(parents=True, exist_ok=True)
+        held = self._owned_lease(owner)
+        if held:
+            check.require(held.resource_id in hosts, "owner already holds a different host")
+            hosts = (held.resource_id,)
         for host in hosts:
             check.require(host in _SPARKS, "unknown exclusive resource")
             path = self.leases / f"{host}.json"
-            lease = ExclusiveLease(host, owner, self.clock() + ttl_s)
-            try:
-                publish_staged_json(path, asdict(lease))
-            except FileExistsError:
-                lease = ExclusiveLease(**decode_document(read_document(path, 4096)[0]))
-                if lease.owner != owner:
+            lease = held or ExclusiveLease(host, owner, self.clock() + ttl_s)
+            if not held:
+                try:
+                    publish_staged_json(path, asdict(lease))
+                except FileExistsError:
                     continue
             reason = self._reason(lease)
             current = _fv1e(host, "resource", "drain", "-no", "{reason}")
@@ -158,10 +193,8 @@ class FluxBackend:
         raise BlockingIOError("exclusive lease unavailable")
 
     def reclaim_expired_leases(self) -> None:
-        for path in self.leases.glob("*.json"):
-            lease = ExclusiveLease(**decode_document(read_document(path, 4096)[0]))
+        for path, lease, identity in self._lease_files():
             host = lease.resource_id
-            check.require(host in _SPARKS and path.stem == host, "invalid lease host")
             record = self.reconcile(lease.owner)
             if record:
                 sid = record.submission_id
@@ -171,4 +204,4 @@ class FluxBackend:
                 continue
             if _fv1e(host, "resource", "drain", "-no", "{reason}") == self._reason(lease):
                 _fv1e(host, "resource", "undrain", "0")
-            path.unlink()
+            unlink_owned(path, identity)
