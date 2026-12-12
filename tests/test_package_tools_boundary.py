@@ -159,6 +159,9 @@ def test_scanner_sees_path_calls_and_only_the_tools_of_this_repository():
     # The same on the tools tree of the repository, which has tools/pact_host_stage.py.
     source = 'A = f"{root}/tools/./pact_{stage}.py"\nB = "/mnt/shared/tools/fxe.sh"\n'
     assert tools_references(source, _repository()) == [("path", "tools/./pact_")]
+    # A directory keeps its "/" in the normal form: tools/c/ is not the start of tools/ci/x.py.
+    source = 'A = f"/opt/vendor/tools/c/{x}"\nB = f"{root}/tools/ci/{x}"\nC = f"{root}/tools/{x}"\n'
+    assert sorted(tools_references(source, ["tools/ci/x.py"])) == [("path", "tools/"), ("path", "tools/ci/")]
 
 
 def test_package_references_to_tools_equal_the_frozen_allowlists():
