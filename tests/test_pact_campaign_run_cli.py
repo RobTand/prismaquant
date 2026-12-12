@@ -163,11 +163,23 @@ def test_python_changes_only_the_launch_command(tmp_path):
         child = graph.bind("capture", dict(plan=plan), dict(plan=refs))
         return [(job.spec.node_key, job.attempt(1).argv) for job in (plan, child)]
 
+    alias = tmp_path / "python"
+    alias.symlink_to(sys.executable)
     first = bind(sys.executable)
-    for changed in (bind("/other/python"), bind(dict(x86_64="/x/python", aarch64="/arm/python"))):
+    for python in (str(alias), dict(x86_64="/x/python", aarch64="/arm/python")):
+        changed = bind(python)
         for (key, argv), (other, launch) in zip(first, changed, strict=True):
             assert key == other and len(bytes.fromhex(key)) == 32
             assert argv != launch and argv[-5:] == launch[-5:]
+
+
+def test_worker_checks_host_dependencies_only_for_host_stages(monkeypatch):
+    from prismaquant import pact_campaign_reconcile as controller
+
+    monkeypatch.setitem(sys.modules, "scipy.optimize", None)
+    assert controller.main(["run", "--check-worker", "container"]) == 0
+    with pytest.raises(ImportError, match="scipy.optimize"):
+        controller.main(["run", "--check-worker", "host"])
 
 
 def test_saved_status_and_replay_need_no_live_job_or_local_ledger(tmp_path, monkeypatch, capsys):
@@ -383,18 +395,7 @@ def test_operator_resolves_only_unknown_attempt_and_can_revise(tmp_path, monkeyp
         acquire_exclusive_lease=lambda host, owner, ttl: SimpleNamespace(resource_id="sparky", owner=owner, expires_at=123))
     monkeypatch.setattr(controller, "time", SimpleNamespace(time=lambda: 33, sleep=lambda _: None))
     opts = dict(backend=backend, records=records, ledger=ledger)
-    path = Path(spec)
-    document = json.loads(path.read_bytes())
-    execution = json.loads((tmp_path / "execution").read_bytes())
-    execution["resources"]["exclusive"] = "gb10"
-
-    def configure(**settings):
-        data = json.dumps(execution | settings).encode()
-        (tmp_path / "execution").write_bytes(data)
-        document["execution"]["sha256"] = sha256(data).hexdigest()
-        path.write_text(json.dumps(document))
-
-    configure()
+    configure(spec, resources=dict(output_bytes=1, filesystem=str(tmp_path), exclusive="gb10"))
     saved = controller.run_campaign(spec, out, until="plan", **opts)
     key, = submitted
     assert saved["exit_code"] == 4 and saved["attempts"]["plan"]["state"] == "UNKNOWN"
@@ -424,7 +425,7 @@ def test_operator_resolves_only_unknown_attempt_and_can_revise(tmp_path, monkeyp
     assert len(submitted) == 1
     backend.reconcile = submitted.get
     backend.poll = lambda ids: {sid: JobStatus(state) for sid in ids}
-    configure(revisions=dict(plan=2))
+    configure(spec, revisions=dict(plan=2))
     new = controller.run_campaign(spec, out, until="plan", **opts)["attempts"]["plan"]["key"]
     assert new != key and len(submitted) == 2
     assert json.loads((Path(out) / "objects" / new / "request.json").read_bytes())["revision"] == 2
