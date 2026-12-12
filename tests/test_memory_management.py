@@ -246,39 +246,29 @@ def test_only_unified_memory_charges_host_deficit_to_cuda(monkeypatch, integrate
     for side in ("GPU", "HOST"):
         for unit in ("FRACTION", "GB"):
             monkeypatch.delenv(f"PRISMAQUANT_{side}_MEM_RESERVE_{unit}", raising=False)
-    monkeypatch.delenv("PRISMAQUANT_UMA_MEMORY_INFO", raising=False)
-    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: SimpleNamespace(is_integrated=integrated))
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda _: SimpleNamespace(is_integrated=integrated, total_memory=24 << 30))
     monkeypatch.setattr(mm, "cuda_memory_info", lambda _: (16 << 30, 24 << 30))
     monkeypatch.setattr(mm, "_host_memory_info", lambda: (2 << 30, 64 << 30))
     assert mm._dynamic_gpu_memory_budget_bytes(torch.device("cuda")) == budget << 30
 
 
-def test_cuda_memory_info_uses_host_available_for_integrated_uma(monkeypatch):
-    monkeypatch.delenv("PRISMAQUANT_UMA_MEMORY_INFO", raising=False)
+@pytest.mark.parametrize("props, switch, free", [
+    (dict(is_integrated=1), "cuda", 60), (dict(is_integrated=1), None, 60), (dict(), None, 60),
+    # FABLE-2 T1: the removed switch made a discrete 24 GB card with 2 GB free report the host's free bytes.
+    (dict(is_integrated=False), "host", 2), (dict(is_integrated=False), "1", 2), (dict(is_integrated=False), None, 2),
+])
+def test_cuda_memory_info_takes_host_available_from_the_device_report_only(monkeypatch, props, switch, free):
+    if switch:
+        monkeypatch.setenv("PRISMAQUANT_UMA_MEMORY_INFO", switch)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (2, 100))
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda device=None: SimpleNamespace(is_integrated=1),
-    )
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda device=None: SimpleNamespace(total_memory=100, **props))
     monkeypatch.setattr(mm, "_host_memory_info", lambda: (60, 128))
 
-    assert mm.cuda_memory_info(torch.device("cuda:0")) == (60, 100)
-
-
-def test_cuda_memory_info_can_disable_uma_host_available(monkeypatch):
-    monkeypatch.setenv("PRISMAQUANT_UMA_MEMORY_INFO", "cuda")
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (2, 100))
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda device=None: SimpleNamespace(is_integrated=1),
-    )
-    monkeypatch.setattr(mm, "_host_memory_info", lambda: (60, 128))
-
-    assert mm.cuda_memory_info(torch.device("cuda:0")) == (2, 100)
+    assert mm.cuda_memory_info(torch.device("cuda:0")) == (free, 100)
+    assert mm.cuda_memory_info() == (free, 100)
 
 
 def test_graph_memory_audit_reports_registered_graphs(monkeypatch, capsys):
@@ -318,7 +308,8 @@ def test_memory_budget_evicts_when_low(monkeypatch):
 
     evictor = _Evictor()
     monkeypatch.setenv("PRISMAQUANT_MAX_GPU_MEM_GB", "1")
-    monkeypatch.setenv("PRISMAQUANT_UMA_MEMORY_INFO", "0")
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda _: SimpleNamespace(is_integrated=False, total_memory=2 * gib))
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *args: next(mem_info))
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)

@@ -82,6 +82,7 @@ from .joint_aura import (
 )
 from .io_engine import TerminalReadError
 from .joint_replay_metadata import PackedLastUses, PackedReadPlan, UInt64Rows
+from .memory_management import pinned_allocation_bytes
 from .joint_replay_regime import OPERATOR_GEMM, PER_INVOCATION, normalize_replay_regime
 from .routed_experts import PackedExpertProjection, ProfileRoutedExpertClassifier
 
@@ -147,6 +148,24 @@ def stage_b_spill_config(environ=None):
             "Stage B spill requires both PRISMAQUANT_STAGE_B_SPILL_ROOT and a "
             "positive PRISMAQUANT_STAGE_B_SPILL_MAX_BYTES")
     return root, int(ceiling)
+
+
+def spill_homes(root, max_bytes, environ=None):
+    """``(directory, ceiling, rdma)`` homes of the spill, in the order it tries them.
+
+    Each ``rdma`` tier of ``PRISMAQUANT_SCRATCH_TIERS`` comes first, fastest
+    first, under its declared ``max_bytes``; the declared root is last. A local
+    tier of that list is not a home: the dispatcher charged the bytes of the
+    declared root only.
+    """
+    from .contract_checks import strict_json_loads
+    from .perturbed_x_cache import declared_scratch_tiers
+
+    environ = os.environ if environ is None else environ
+    declared = strict_json_loads(environ.get("PRISMAQUANT_SCRATCH_TIERS", "[]"),
+                                 duplicate=ValueError, constant=ValueError)
+    return [*((tier["path"], min(max_bytes, tier["max_bytes"]), True)
+              for tier in declared_scratch_tiers(declared) if tier.get("rdma")), (root, max_bytes, False)]
 
 
 def experts_per_token(model):
@@ -709,12 +728,11 @@ def _host_buffer_bytes(nbytes, block, pinned):
     """Host bytes one ``_aligned_buffer(nbytes, block, pinned)`` holds: its charge.
 
     The buffer asks for ``nbytes`` plus one grid block, to align its start,
-    and torch's pinned allocator rounds every request up to a power of two
-    (``torch.cuda.host_memory_stats``), so a pinned buffer holds its request
-    rounded up (PQ #1348).
+    and a pinned buffer holds its request rounded up
+    (``memory_management.pinned_allocation_bytes``).
     """
     request = nbytes + block
-    return 1 << (request - 1).bit_length() if pinned else request
+    return pinned_allocation_bytes(request) if pinned else request
 
 
 #: The input digest's modulus, the Mersenne prime 2^31 - 1.
@@ -1051,10 +1069,18 @@ class StageBReplaySpill:
         # The file first: its direct-I/O grid, never finer than
         # ADDRESS_ALIGNMENT so a slot keeps its replay residue, sizes every
         # buffer below.
-        self._scratch = StageBSpillScratch(
-            directory=root, max_bytes=max_bytes, nbytes=geometry.total_bytes,
-            parts=geometry.max_parts, part_padding=ADDRESS_ALIGNMENT,
-            alignment=ADDRESS_ALIGNMENT, max_block=max_block)
+        for directory, ceiling, rdma in spill_homes(root, max_bytes):
+            try:
+                self._scratch = StageBSpillScratch(
+                    directory=directory, max_bytes=ceiling, nbytes=geometry.total_bytes,
+                    parts=geometry.max_parts, part_padding=ADDRESS_ALIGNMENT,
+                    alignment=ADDRESS_ALIGNMENT, max_block=max_block, rdma=rdma)
+                break
+            except (OSError, RuntimeError, ValueError) as error:
+                if not rdma:  # the declared root is the last home: its refusal is the spill's
+                    raise
+                # Such as a mount that is not NFS over RDMA, or one that reports no STATX_DIOALIGN.
+                print(f"[stage-b-spill] skips rdma tier {directory}: {error}", flush=True)
         self._block = block = self._scratch.block
         # A tensor's slot: its residue ahead of it, the grid's tail after it.
         pair = 2 * (geometry.largest_tensor_bytes + ADDRESS_ALIGNMENT + block)
