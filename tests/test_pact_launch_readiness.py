@@ -124,8 +124,15 @@ def package(tmp_path):
 
 
 def test_each_model_revision_passes_publisher_structure_before_evidence(package):
+    from PIL import Image
+    from transformers import AutoProcessor
+
     plan = verify_revision_trees(package)
     assert "shipcard.json" not in plan["catalog"]
+    processor = AutoProcessor.from_pretrained(package / "main", local_files_only=True, trust_remote_code=False)
+    assert processor.tokenizer.encode("Hello") == [1]
+    pixels = processor.image_processor(images=Image.new("RGB", (2, 2)))["pixel_values"]
+    assert pixels[0].shape == (3, 224, 224)
     for name in plan.keys() - {"catalog"}:
         root = package / name
         assert publish_artifact._publication_license_problem(root, REPO) is None
@@ -143,6 +150,9 @@ def test_each_model_revision_passes_publisher_structure_before_evidence(package)
             "--dtype", "bfloat16", "--tensor-parallel-size", "1", "--enforce-eager", *HF, *DISK]
         assert json.loads((root / MANIFEST).read_bytes())["required_engine_args"] == HF + DISK
         assert "UMA" in readme and "4 B" in readme
+    (package / "main" / "extra").touch()
+    with pytest.raises(ValueError, match="file roster differs in revision main"):
+        verify_revision_trees(package)
 
 
 def test_flagship_and_local_choices_keep_distinct_flags_and_ple_costs(package):

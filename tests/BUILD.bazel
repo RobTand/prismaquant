@@ -14950,11 +14950,13 @@ pq_py_library(
         "//:tools/__init__",
         "//:tools/publish_artifact",
         "@pq_pip//huggingface_hub",
+        "@pq_pip//pillow",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
         "@pq_pip//tokenizers",
         "@pq_pip//torch",
+        "@pq_pip//transformers",
     ],
 )
 
