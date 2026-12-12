@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 from shutil import disk_usage
 import sys
+from tempfile import TemporaryFile
 from types import CodeType, SimpleNamespace
 from unittest.mock import patch
 from weakref import ref
@@ -43,11 +44,48 @@ from .streaming_initialization import _prefix_layer_index
 from .staged_tier_policy import policy_is_active
 
 FINITE_SCRATCH_BYTES = 1 << 20
+MOE_HESSIAN_BUDGET = 1 << 30
 LAYER_REPLAY_MODELS = frozenset({
     "lfm2", "lfm2_moe", "llama", "qwen3", "qwen3_moe", "qwen3_5", "qwen3_5_moe",
     "qwen3_5_text", "qwen3_5_moe_text", "qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text",
 })
 QWEN4_EXPERT_CLASSES = {"Qwen4MoeTextExperts", "Qwen4ExpTextExperts"}
+
+
+def _clone_file(destination, source):
+    try:
+        fcntl.ioctl(destination.fileno(), 0x40049409, source.fileno())  # FICLONE
+        return True
+    except OSError as error:
+        if error.errno not in (errno.EOPNOTSUPP, errno.ENOTTY, errno.EXDEV, errno.EINVAL, errno.ENOSYS):
+            raise
+        return False
+
+
+def _fit_disk(output, required, keys, units):
+    """Only count a saving when the plan proves a packed pair and the destination supports clones."""
+    free = disk_usage(output).free
+    if free >= required:
+        return set()
+    shared = set()
+    # Leave both partial end blocks and all activation rows in the disk reservation.
+    edges = 2 * max(os.statvfs(output).f_bsize, 1 << 20)
+    for name, key in keys.items():
+        if name.endswith(".up_proj") and name in units:
+            up = units[name]
+            gate = name.removesuffix(".up_proj") + ".gate_proj"
+            if (gate in keys and gate in units and up.get("source_tensor", "").endswith(".gate_up_proj")
+                    and all(up[field] == units[gate].get(field) for field in ("source_tensor", "expert", "cols"))
+                    and 4 * up["cols"]**2 > edges):
+                shared.add(key)
+                required -= 4 * up["cols"]**2 - edges
+    if free >= required:
+        with TemporaryFile(dir=output) as src, TemporaryFile(dir=output) as dst:
+            src.write(bytes(4096))
+            src.flush()
+            if _clone_file(dst, src):
+                return shared
+    raise ValueError(f"insufficient disk space for fit Hessians: need {required} bytes with shared Grams")
 
 
 def _fit_preflight(source, plan, groups, spec, output):
@@ -79,7 +117,7 @@ def _fit_preflight(source, plan, groups, spec, output):
     if "moe_hessian_eps" in spec:
         # Tessera keeps four FP64 planes and one FP32 result for the smallest chunk.
         minimum = 36 * routed**2
-        budget = spec.get("moe_hessian_budget_bytes", 1 << 30)
+        budget = spec.get("moe_hessian_budget_bytes", MOE_HESSIAN_BUDGET)
         require(type(budget) is int and budget > 0 and budget >= minimum,
                 f"moe_hessian_budget_bytes at width {routed} needs {minimum} bytes")
     rows = spec.get("max_act_rows", 1)
@@ -90,8 +128,7 @@ def _fit_preflight(source, plan, groups, spec, output):
     required = sum(sizes) + max(sizes) + (64 << 20)
     if _fisher_requested(spec):
         required += sum(8 * n for n, _ in shapes.values())
-    require(disk_usage(output).free >= required, f"insufficient disk space for fit Hessians: need {required} bytes")
-    return keys, shapes, limit
+    return keys, shapes, limit, _fit_disk(output, required, keys, plan["expert_units"])
 
 
 def _capture_roster(plan, blocks, profile, modules, keys, shapes):
@@ -390,7 +427,7 @@ class _RoutedFit:
             raise ValueError("moe_hessian_eps requires Tessera moe_hessian_streaming") from error
         self.stream = stream_layer
         self.eps = spec["moe_hessian_eps"]
-        self.budget = spec.get("moe_hessian_budget_bytes", 1 << 30)
+        self.budget = spec.get("moe_hessian_budget_bytes", MOE_HESSIAN_BUDGET)
         self.writes, self.names = writes, module_names
         self.receipts = {}
 
@@ -407,6 +444,9 @@ class _RoutedFit:
                         f"invalid routed expert slots at {name}")
                 yield x, mass.new_zeros((len(x), experts)).scatter_add_(1, index.long(), mass)
         # The gate/up input population contains every layer token, including zero-weight observations.
+        count = sum(len(x) for x, _, _ in observations)
+        charge = _write_bytes(width, min(max_rows, count))
+        self.writes.reserve([charge] * experts)
         prefix = []
         room = max_rows
         for x, _, _ in observations:
@@ -414,10 +454,8 @@ class _RoutedFit:
                 prefix.append(x[:room].float().cpu())
                 room -= len(prefix[-1])
         inputs = torch.cat(prefix)
+        del prefix
         maximum = float(torch.stack([x.abs().amax() for x, _, _ in observations]).max())
-        count = sum(len(x) for x, _, _ in observations)
-        charge = _write_bytes(width, len(inputs))
-        self.writes.reserve([charge] * experts)
         def sink(expert, hessian):
             self.writes.submit(groups[expert], count, charge, lambda: (hessian.cpu(), inputs, maximum))
         receipt = self.stream(replay, width=width, experts=experts, sink=sink, eps=self.eps,
@@ -845,17 +883,14 @@ class _SharedEntryDigest(SerializedEntryDigest):
     def __init__(self, ceiling, original, chunks):
         super().__init__(max_bytes=ceiling)
         self.original, self.chunks = original, chunks
+        self.shared_bytes = 0
 
     def sink(self, handle):
         if self.original:
             path, signature = self.original
             with path.open("rb") as source:
                 require(file_stat_signature(os.fstat(source.fileno())) == signature, "Hessian changed before clone")
-                try:
-                    fcntl.ioctl(handle.fileno(), 0x40049409, source.fileno())  # FICLONE
-                except OSError as error:
-                    if error.errno not in (errno.EOPNOTSUPP, errno.ENOTTY, errno.EXDEV, errno.EINVAL, errno.ENOSYS):
-                        raise
+                if not _clone_file(handle, source):
                     return super().sink(handle)
                 require(file_stat_signature(os.fstat(source.fileno())) == signature, "Hessian changed during clone")
 
@@ -867,6 +902,7 @@ class _SharedEntryDigest(SerializedEntryDigest):
                     self.chunks[offset] = digest
                 elif self.chunks.get(offset) == digest:
                     handle.seek(len(data), os.SEEK_CUR)
+                    self.shared_bytes += len(data)
                     return len(data)
             return handle.write(data)
 
@@ -878,7 +914,7 @@ class _SharedEntryDigest(SerializedEntryDigest):
         return super().sink(SimpleNamespace(write=write, flush=flush))
 
 
-def _write_fit_groups(output, groups):
+def _write_fit_groups(output, groups, require_clone=False):
     from torch.utils.serialization import config
 
     records = []
@@ -900,19 +936,24 @@ def _write_fit_groups(output, groups):
                 path = write_activation_cache_entry(output / "inputs", key, inputs, source=cache.SOURCE,
                     durable=True, serialized_digest=digest, hessian=hessian, count=count, max_abs=maximum)
                 stat = path.stat()
+                require((stat.st_dev, stat.st_ino) == digest.file_identity and stat.st_size == digest.bytes,
+                        f"Hessian entry changed for {key}")
                 if original is None:
                     original = path, file_stat_signature(stat)
                 release_activation_cache_file_pages(path, expected_stat=stat, durable=False)
                 entry = dict(path=str(path.relative_to(output)), sha256=digest.hexdigest())
                 records.append((key, entry, count, maximum, identity, digest.bytes))
+            require(not require_clone or (shared and digest.shared_bytes >= hessian.nbytes),
+                    f"required shared Hessian write failed for {keys}")
     return records
 
 
 class _FitWrites:
     """Limit the host tensors and serializer workspace before each transfer."""
 
-    def __init__(self, output, keys, guard, budget):
+    def __init__(self, output, keys, guard, budget, required_clones=()):
         self.output, self.keys, self.guard, self.budget = output, keys, guard, budget
+        self.required_clones = required_clones
         self.workers = max(1, min(4, ENGINE.width - 1))
         self.pending = {}
         self.entries, self.counts, self.maxima, self.identities = {}, {}, {}, {}
@@ -936,8 +977,9 @@ class _FitWrites:
         require(charge <= self.budget, f"hessian_write_budget_bytes needs {charge} bytes")
         while len(self.pending) >= self.workers or sum(self.pending.values()) + charge > self.budget:
             self.collect(next(iter(self.pending)))
-        group = (tuple(self.keys[n] for n in names), count, stage())
-        self.pending[ENGINE.submit(_write_fit_groups, self.output, [group])] = charge
+        keys = tuple(self.keys[n] for n in names)
+        required = any(key in self.required_clones for key in keys)
+        self.pending[ENGINE.submit(_write_fit_groups, self.output, [(keys, count, stage())], required)] = charge
 
     def write_layers(self, layers, lease, *, cuda):
         try:
@@ -1028,7 +1070,7 @@ def capture_hessians(spec, base, output, *, final_output, device="cuda"):
         for item in (path, path.parent / "row-binding.json", path.parent / "ngram.index.json"):
             lease.watch(item)
     blocks = producer_blocks(plan, topology)
-    keys, shapes, limit = _fit_preflight(source, plan, (b["members"] for b in blocks), spec, output)
+    keys, shapes, limit, required_clones = _fit_preflight(source, plan, (b["members"] for b in blocks), spec, output)
     expected = read_pin(base, spec["source_files"])
     producer = dict(files=expected, config_sha256=plan["config_sha256"],
                     auxiliary_sha256={INDEX: plan["index_sha256"]} if plan["index_sha256"] is not None else {})
@@ -1044,7 +1086,7 @@ def capture_hessians(spec, base, output, *, final_output, device="cuda"):
         modules = {profile.live_to_recipe_name(k): v for k, v in model.named_modules()}
         layers = _capture_roster(plan, blocks, profile, modules, keys, shapes)
         traces = _fit_route_tensors(plan, spec, base, output, fit, modules)
-        writes = _FitWrites(output, keys, guard, limit)
+        writes = _FitWrites(output, keys, guard, limit, required_clones)
         routed = (_RoutedFit(spec, writes, {modules[n]: n for n in plan["stacks"]})
                   if "moe_hessian_eps" in spec else None)
         passes = _fit_layers(model, profile, fit, layers, traces, max_rows, guard, width,
@@ -1341,7 +1383,7 @@ def capture_mtp_hessians(spec, base, output, *, final_output, device="cuda"):
         for item in (path, path.parent / "row-binding.json", path.parent / "ngram.index.json"):
             lease.watch(item)
     mtp_plan = plan["mtp_plan"]
-    keys, shapes, limit = _fit_preflight(source, mtp_plan, mtp_plan["members"].values(), spec, output)
+    keys, shapes, limit, required_clones = _fit_preflight(source, mtp_plan, mtp_plan["members"].values(), spec, output)
     expected = read_pin(base, spec["source_files"])
     producer = dict(files=expected, config_sha256=plan["config_sha256"],
                     auxiliary_sha256={INDEX: plan["index_sha256"]} if plan["index_sha256"] is not None else {})
@@ -1380,7 +1422,7 @@ def capture_mtp_hessians(spec, base, output, *, final_output, device="cuda"):
         modules = {profile.live_to_recipe_name(k): v for k, v in model.named_modules()}
         traces = _fit_route_tensors(plan, spec, base, output, fit, modules)
         fisher = OutputFisher() if _fisher_requested(spec) else None
-        writes = _FitWrites(output, keys, guard, limit)
+        writes = _FitWrites(output, keys, guard, limit, required_clones)
         routed = (_RoutedFit(spec, writes, {mtp_modules[n]: n for n in plan["mtp_plan"]["stacks"]})
                   if "moe_hessian_eps" in spec else None)
         passes = _fit_mtp_layer(model, profile, mtp_wrapper, fit, dense, packed, traces, max_rows, guard,
