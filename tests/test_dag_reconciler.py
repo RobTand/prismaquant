@@ -1,0 +1,404 @@
+"""Small controller fixtures. One worker, one CPU, under 128 MiB of fixture data."""
+
+from contextlib import closing
+from dataclasses import replace
+from graphlib import CycleError
+import json
+import sqlite3
+from types import SimpleNamespace
+
+import pytest
+
+from prismaquant import dag_reconciler as dag
+from prismaquant.dag_graph import CampaignGraph, Node
+from prismaquant.dag_protocol import (
+    ExclusiveLease, FailureClass, JobState, JobStatus, ResourceReq, SubmissionId, SubmissionRecord,
+)
+
+
+class FakeJobBackend:
+    def __init__(self):
+        self.records, self.jobs, self.events = {}, {}, []
+        self.lose_ack = False
+
+    def reconcile(self, node_key):
+        self.events.append(("lookup", node_key))
+        return self.records.get(node_key)
+
+    def submit(self, spec, *, after):
+        key = spec.node_key
+        self.events.append(("submit", key, after))
+        prior = self.records.get(key)
+        history = (*prior.previous, prior.submission_id) if prior else ()
+        assert spec.attempt == len(history) + 1
+        sid = SubmissionId(f"job-{len(self.jobs)}")
+        self.jobs[sid] = JobStatus(JobState.RUNNING)
+        self.records[key] = SubmissionRecord(key, sid, history)
+        if self.lose_ack:
+            self.lose_ack = False
+            raise TimeoutError
+        return self.records[key]
+
+    def poll(self, ids):
+        return {sid: self.jobs[sid] for sid in ids}
+
+    def acquire_exclusive_lease(self, host_or_pool, owner, ttl_s):
+        return ExclusiveLease(host_or_pool, owner, 100 + ttl_s)
+
+    def reclaim_expired_leases(self, *, protected, terminal):
+        self.protected = protected
+
+
+@pytest.fixture
+def backend():
+    return FakeJobBackend()
+
+
+@pytest.fixture
+def ledger(tmp_path):
+    with closing(dag.ControllerLedger(tmp_path / "controller.db")) as db:
+        yield db
+
+
+ONE = Node(("task",))
+DONE = JobStatus(JobState.SUCCEEDED)
+TRANSIENT = JobStatus(JobState.FAILED, FailureClass.TRANSIENT_INFRA)
+
+
+def test_identity_wires_only_dependencies_and_rejects_bad_graphs():
+    nodes = dict(first=ONE, unrelated=ONE, last=replace(ONE, after=("first",)))
+    original = CampaignGraph(nodes)
+    changed = CampaignGraph(nodes | {"first": replace(ONE, input_pins={"plan": "a" * 64})})
+    first = original.bind("first", {}, {})
+    assert first.spec.node_key != changed.bind("first", {}, {}).spec.node_key
+    assert original.bind("unrelated", {}, {}) == changed.bind("unrelated", {}, {})
+    with pytest.raises(KeyError):
+        original.bind("last", {"first": first}, {})
+    with pytest.raises(CycleError):
+        CampaignGraph(nodes | {"first": replace(ONE, after=("last",))})
+    with pytest.raises(ValueError, match="missing"):
+        CampaignGraph({"last": nodes["last"]})
+
+
+def test_lost_ack_durable_before_call_and_restart(tmp_path, backend, monkeypatch):
+    graph = CampaignGraph({"a": ONE, "b": replace(ONE, after=("a",))})
+    key = graph.bind("a", {}, {}).spec.node_key
+    db = tmp_path / "ledger"
+    submit = backend.submit
+
+    def inspect(spec, *, after):
+        with closing(sqlite3.connect(db)) as reader:
+            assert reader.execute("SELECT node,state,id FROM attempts").fetchall() == [(key, "UNKNOWN", None)]
+        return submit(spec, after=after)
+
+    with closing(dag.ControllerLedger(db)) as first, monkeypatch.context() as patch:
+        patch.setattr(backend, "submit", inspect)
+        backend.lose_ack = True
+        status = dag.Reconciler(graph, backend, first, tmp_path).reconcile()
+        assert status.jobs["a"].state == JobState.UNKNOWN
+    with closing(dag.ControllerLedger(db)) as second:
+        run = dag.Reconciler(graph, backend, second, tmp_path)
+        assert run.reconcile().jobs["a"].state == JobState.RUNNING
+        backend.jobs["job-0"] = DONE
+        status = run.reconcile()
+        assert status.records["b"].submission_id == "job-1"
+        assert backend.events[-1] == ("submit", graph.bind("b", status.bound, status.accepted).spec.node_key, ("job-0",))
+        assert [e[0] for e in backend.events if e[1] == key] == ["lookup", "submit", "lookup", "lookup"]
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_competing_publisher_must_match(tmp_path, ledger, backend, monkeypatch, conflict):
+    graph = CampaignGraph({"a": ONE, "b": replace(ONE, after=("a",))})
+    run = dag.Reconciler(graph, backend, ledger, tmp_path)
+    run.reconcile()
+    backend.jobs["job-0"] = DONE
+    publish = dag.publish_staged_json
+
+    def race(path, value):
+        if "state" not in value:
+            return publish(path, value)
+        publish(path, value | {"submission_id": "other"} if conflict else value)
+        return publish(path, value)
+
+    monkeypatch.setattr(dag, "publish_staged_json", race)
+    result = run.reconcile()
+    assert result.halted == conflict
+    assert ("b" in result.records) != conflict
+    assert json.loads(next(tmp_path.glob("*.1.json")).read_bytes())["submission_id"] == ("other" if conflict else "job-0")
+
+
+def test_canary_failure_blocks_fanout_and_report_closes_dependencies(backend, ledger, tmp_path):
+    graph = CampaignGraph.pact(["base", "mixed"], "base", lambda name: Node((name,)), until="report")
+    run = dag.Reconciler(graph, backend, ledger, tmp_path)
+    assert "report" in graph.nodes and "stage4" not in graph.nodes
+    for _ in graph.nodes:
+        status = run.reconcile()
+        if "canary" in status.records:
+            break
+        backend.jobs.update(dict.fromkeys(backend.jobs, DONE))
+    backend.jobs[status.records["canary"].submission_id] = JobStatus(JobState.FAILED, FailureClass.CONTRACT_FAILURE)
+    for _ in range(2):
+        assert run.reconcile().halted
+    assert status.records.keys() == {"plan", "uniform", "capture", "wire", "stage1", "export-arm[base]",
+                                     "measure[base]", "canary"}
+    assert len(backend.records) == len(status.records)
+
+
+def test_one_trial_revision_changes_join_and_all_descendants(tmp_path, backend, ledger):
+    path = tmp_path / "trials.json"
+    nodes = dict(join=replace(ONE, after=("arm",)), price=replace(ONE, after=("join",)),
+                 solve=replace(ONE, after=("price",)), independent=ONE)
+    def observe(revision):
+        path.write_text(revision)
+        arm = replace(ONE, receipt=str(path), input_pins={"observation": revision * 64})
+        graph = CampaignGraph(nodes | {"arm": arm})
+        run = dag.Reconciler(graph, backend, ledger, tmp_path)
+        for _ in range(5):
+            status = run.reconcile()
+            backend.jobs.update(dict.fromkeys(backend.jobs, DONE))
+        assert status.accepted.keys() == graph.nodes.keys()
+        assert status.bound["join"].inputs["arm/receipt"] == status.accepted["arm"]["receipt"]["sha256"]
+        return {name: r.node_key for name, r in status.records.items()}
+    before, after = observe("a"), observe("b")
+    assert {n for n in before if before[n] != after[n]} == {"arm", "join", "price", "solve"}
+
+
+def test_single_arm_bootstrap_is_distinct_from_full_measurement():
+    make = lambda until: CampaignGraph.pact(["base"], "base", lambda name: ONE, until=until)
+    bootstrap, full = make("canary"), make("stage2")
+    assert "placements" not in bootstrap.nodes and "stage2" not in bootstrap.nodes
+    assert "canary" in full.parents["placements"]
+    assert set(full.parents["stage2"]) >= {"placements", "measure[base]", "canary"}
+    assert not {"price", "solve"} & full.nodes.keys()
+
+
+def test_infra_retry_cap_survives_ledger_loss_and_sibling_completes(backend, ledger, tmp_path):
+    graph = CampaignGraph({"a": ONE, "b": ONE, "c": replace(ONE, after=("b",))})
+    run = dag.Reconciler(graph, backend, ledger, tmp_path, max_retries=1)
+    run.reconcile()
+    backend.jobs.update({"job-0": TRANSIENT, "job-1": DONE})
+    assert run.reconcile().records["a"].attempt == 2
+    backend.jobs.update({"job-2": TRANSIENT, "job-3": DONE})
+    ledger.close()
+    ledger.path.unlink()
+    with closing(dag.ControllerLedger(ledger.path)) as fresh:
+        status = dag.Reconciler(graph, backend, fresh, tmp_path, max_retries=1).reconcile()
+        assert not status.halted and status.jobs["c"] == DONE
+        assert fresh.db.execute("SELECT attempt,id,failure FROM attempts WHERE node=? ORDER BY attempt",
+                                (graph.bind("a", {}, {}).spec.node_key,)).fetchall() == [
+                                    (1, "job-0", "TRANSIENT_INFRA"), (2, "job-2", "TRANSIENT_INFRA")]
+        assert len(backend.jobs) == 4
+
+
+@pytest.mark.parametrize("failure", [FailureClass.RESOURCE_REFUSAL, FailureClass.CONTRACT_FAILURE, FailureClass.UNCLASSIFIED])
+def test_stop_before_admitting_any_sibling(failure, backend, ledger, tmp_path):
+    graph = CampaignGraph(dict(a=ONE, b=ONE))
+    run = dag.Reconciler(graph, backend, ledger, tmp_path, max_concurrent=1)
+    run.reconcile()
+    backend.jobs["job-0"] = JobStatus(JobState.FAILED, failure)
+    result = run.reconcile()
+    assert result.halted and result.replan_needed == (failure == FailureClass.RESOURCE_REFUSAL)
+    assert run.reconcile().jobs.keys() == {"a"}
+
+
+def test_reservations_rebuild_before_admission_and_release(backend, ledger, tmp_path):
+    def task(size, path="/mnt/shared"):
+        return Node(("task",), resource_req=ResourceReq(output_bytes=size, filesystem=path))
+
+    graph = CampaignGraph(dict(a=task(8), b=task(1, "/alias"), c=task(8, "/other")))
+    usage = lambda path: dag.DiskUsage(device_id="other" if path == "/other" else "shared", used_bytes=80, total_bytes=100)
+    backend.lose_ack = True
+    result = dag.Reconciler(graph, backend, ledger, tmp_path, usage=usage).reconcile()
+    assert result.jobs.keys() == {"a", "c"} and "ceiling" in result.waiting["b"]
+    ledger.close()
+    ledger.path.unlink()
+    with closing(dag.ControllerLedger(ledger.path)) as fresh:
+        run = dag.Reconciler(graph, backend, fresh, tmp_path, usage=usage)
+        assert run.reconcile().jobs.keys() == {"a", "c"}
+        assert fresh.reserved("shared") == 8
+        backend.jobs["job-0"] = DONE
+        assert run.reconcile().jobs["b"].state == JobState.PENDING
+        assert fresh.reserved("shared") == 1 and fresh.reserved("other") == 8
+
+
+def test_ledger_refuses_unknown_and_network_mounts(tmp_path, monkeypatch):
+    for facts in (None, SimpleNamespace(filesystem="nfs4")):
+        monkeypatch.setattr(dag, "find_mount", lambda *a, **kw: facts)
+        with pytest.raises(ValueError, match="never NFS"):
+            dag.ControllerLedger(tmp_path / "no.db")
+    assert not (tmp_path / "no.db").exists()
+
+
+@pytest.mark.parametrize("size", [-1, True, 2**63])
+def test_invalid_byte_requests(size):
+    with pytest.raises(ValueError, match="output_bytes"):
+        ResourceReq(output_bytes=size)
+
+
+def test_uncertain_submission_keeps_space_and_slot_until_acknowledged(backend, ledger, tmp_path):
+    graph = CampaignGraph(dict(a=Node(("task",), resource_req=ResourceReq(output_bytes=50)), b=ONE))
+    run = dag.Reconciler(graph, backend, ledger, tmp_path, max_concurrent=1, usage=lambda _: dag.DiskUsage(device_id="fs", used_bytes=0, total_bytes=100))
+    key = graph.bind("a", {}, {}).spec.node_key
+    backend.lose_ack = True
+    run.reconcile()
+    backend.records[key] = SubmissionRecord(key, None)
+    backend.jobs.clear()
+    assert run.reconcile().jobs == {"a": JobStatus(JobState.UNKNOWN)}
+    assert ledger.reserved("fs") == 50 and not backend.jobs
+    backend.records[key] = SubmissionRecord(key, SubmissionId("late"))
+    backend.jobs["late"] = DONE
+    assert run.reconcile().jobs["b"].state == JobState.PENDING
+    assert ledger.reserved("fs") == 0
+
+
+def test_changed_published_receipt_cannot_unlock_consumer(backend, ledger, tmp_path):
+    receipt = tmp_path / "evidence"
+    graph = CampaignGraph(dict(a=replace(ONE, receipt=str(receipt)), b=replace(ONE, after=("a",))))
+    run = dag.Reconciler(graph, backend, ledger, tmp_path)
+    run.reconcile()
+    receipt.write_text("original")
+    backend.jobs["job-0"] = DONE
+    first = CampaignGraph({"a": graph.nodes["a"]})
+    assert dag.Reconciler(first, backend, ledger, tmp_path).reconcile().jobs["a"] == DONE
+    receipt.write_text("modified")
+    assert run.reconcile().halted
+    assert backend.records.keys() == {graph.bind("a", {}, {}).spec.node_key}
+
+
+@pytest.mark.parametrize("space", [("", 0, 100), ("disk", -1, 100), ("disk", 1, 0), ("disk", 1, 2**63)])
+def test_unverified_capacity_never_reaches_submit(backend, ledger, tmp_path, space):
+    graph = CampaignGraph(dict(a=Node(("task",), resource_req=ResourceReq(output_bytes=1))))
+    with pytest.raises(ValueError):
+        dag.Reconciler(graph, backend, ledger, tmp_path, usage=lambda _: dag.DiskUsage(
+            device_id=space[0], used_bytes=space[1], total_bytes=space[2])).reconcile()
+    assert not backend.jobs
+
+
+def test_two_campaigns_rebuild_unresolved_charge_before_new_admission(tmp_path, ledger, backend):
+    pins = tmp_path / "domain"
+    usage = lambda _: dag.DiskUsage(device_id="storage", used_bytes=80, total_bytes=100)
+    first = CampaignGraph(dict(first=replace(ONE, resource_req=ResourceReq(output_bytes=8, exclusive="gb10"))))
+    second = CampaignGraph(dict(second=replace(ONE, resource_req=ResourceReq(output_bytes=1))))
+    backend.lose_ack = True
+    dag.Reconciler(first, backend, ledger, pins, usage=usage).reconcile()
+    backend.jobs["job-0"] = JobStatus(JobState.UNKNOWN)
+    ledger.close()
+    ledger.path.unlink()
+    with closing(dag.ControllerLedger(ledger.path)) as fresh:
+        run = dag.Reconciler(second, backend, fresh, pins, usage=usage)
+        assert "ceiling" in run.reconcile().waiting["second"]
+        assert fresh.reserved("storage") == 8
+        assert fresh.db.execute("SELECT resource,state FROM attempts").fetchall() == [("gb10", "UNKNOWN")]
+        backend.jobs["job-0"] = DONE
+        assert run.reconcile().records["second"].submission_id == "job-1"
+        assert fresh.reserved("storage") == 1
+
+
+def test_largest_exact_claim_and_one_more_byte():
+    scale = ((1 << 39) + 1) * 4096
+    usage = dag.DiskUsage(device_id="pool", used_bytes=80 * scale, total_bytes=100 * scale)
+    assert dag.available(usage) == 8 * scale
+    assert dag.available(replace(usage, used_bytes=88 * scale + 1)) == -1
+
+
+def test_alias_vector_and_unknown_lease_survive_missing_native_record(backend, ledger, tmp_path):
+    usage = lambda path: dag.DiskUsage(device_id="pool", used_bytes=80, total_bytes=100)
+    req = ResourceReq(output_bytes=5, extra_bytes={"/scratch": 3}, exclusive="gb10")
+    graph = CampaignGraph(dict(first=replace(ONE, resource_req=req),
+                               second=replace(ONE, resource_req=ResourceReq(output_bytes=1))))
+    backend.lose_ack = True
+    result = dag.Reconciler(graph, backend, ledger, tmp_path, usage=usage).reconcile()
+    key = result.records["first"].node_key
+    backend.records.clear()
+    ledger.close()
+    ledger.path.unlink()
+    with closing(dag.ControllerLedger(ledger.path)) as db:
+        resumed = dag.Reconciler(graph, backend, db, tmp_path, usage=usage).reconcile()
+        assert resumed.jobs == {"first": JobStatus(JobState.UNKNOWN)}
+        assert resumed.waiting["second"] == "byte ceiling on pool: need 1, available 0"
+        assert db.reserved("pool") == 8 and backend.protected == {key}
+        assert db.db.execute("SELECT resource,expires FROM attempts").fetchall() == [("gb10", 700)]
+    assert len([e for e in backend.events if e[0] == "submit"]) == 1
+
+
+def test_trial_pin_alone_invalidates_full_join_and_all_descendants():
+    from prismaquant.dag_protocol import compute_node_key
+
+    pins = {"trials": "b" * 64, "census": "b" * 64}
+    assert compute_node_key("join", "a" * 64, pins) == "d9a18447996dbd1de36a8dbb3586e2088b97aec943798d541a78c32dc2dc8f44"
+    graph = CampaignGraph.pact(["uniform", "fit"], "uniform", lambda _: ONE)
+
+    def keys(digest):
+        bound, accepted = {}, {}
+        for name in graph.nodes:
+            job = bound[name] = graph.bind(name, bound, accepted)
+            refs = {"trials/0": dict(path="/same/fit/trials.json", sha256=digest)} if name == "measure[fit]" else {}
+            accepted[name] = job.accepted(refs)
+        return {n: job.spec.node_key for n, job in bound.items()}
+
+    original, revised = keys("a" * 64), keys("b" * 64)
+    assert {n for n in original if original[n] != revised[n]} == {
+        "stage2", "price", "solve", "report", "stage4", "select", "package", "verify"}
+
+
+def test_25_arm_gate_blocks_solve_then_reuses_eligible_evidence(backend, ledger, tmp_path):
+    arms = [f"arm{i}" for i in range(25)]
+    graph = CampaignGraph.pact(arms, arms[0], lambda _: ONE, until="solve")
+    missing = {"mixed": {"objective": "workload_ms", "errors": ["prefill edge missing"]}}
+    run = dag.Reconciler(graph, backend, ledger, tmp_path, gate=lambda n, _: missing if n == "price" else {})
+    for _ in graph.nodes:
+        status = run.reconcile()
+        if status.coverage:
+            break
+        backend.jobs.update(dict.fromkeys(backend.jobs, DONE))
+    assert status.coverage == missing and "solve" not in status.records
+    assert {f"measure[{name}]" for name in arms} <= status.accepted.keys()
+    assert "stage2" in status.accepted
+    prior = set(backend.records)
+    decode = dag.Reconciler(graph, backend, ledger, tmp_path, gate=lambda *_: {})
+    resumed = decode.reconcile()
+    assert set(backend.records) - prior == {resumed.records["solve"].node_key}
+
+
+def test_owner_blocks_foreign_recovery_before_touching_intents(tmp_path, ledger, backend, monkeypatch):
+    pins = tmp_path / "pins"
+    graph = CampaignGraph(dict(job=ONE))
+    run = dag.Reconciler(graph, backend, ledger, pins)
+    run.reconcile()
+    intent, = (pins / "intents").glob("*.json")
+    before = intent.read_bytes()
+    backend.records.clear()
+    with closing(dag.ControllerLedger(tmp_path / "other")) as other:
+        with pytest.raises(ValueError, match="controller.json"):
+            dag.Reconciler(graph, backend, other, pins).reconcile()
+    monkeypatch.setattr(dag.socket, "gethostname", lambda: "another-controller")
+    with pytest.raises(ValueError, match="controller.json"):
+        run.reconcile()
+    assert intent.read_bytes() == before and len(backend.jobs) == 1
+
+
+def test_shared_mount_checked_before_first_publication(ledger, backend, monkeypatch):
+    run = dag.Reconciler(CampaignGraph(dict(job=ONE)), backend, ledger, dag.Path("/mnt/shared/absent/pins"))
+    monkeypatch.setattr(dag.os.path, "ismount", lambda _: False)
+    monkeypatch.setattr(dag.Path, "mkdir", lambda *_a, **_k: pytest.fail("created a local directory"))
+    with pytest.raises(ValueError, match="not mounted"):
+        run.reconcile()
+
+
+def test_recovery_charges_original_device_and_verifies_each_pin_once(tmp_path, ledger, backend, monkeypatch):
+    from prismaquant.dag_graph import BoundJob
+    receipt = tmp_path / "receipt"
+    graph = CampaignGraph(dict(job=replace(ONE, receipt=str(receipt), resource_req=ResourceReq(output_bytes=4))))
+    run = dag.Reconciler(graph, backend, ledger, tmp_path,
+                         usage=lambda _: dag.DiskUsage(device_id="pool", total_bytes=100, used_bytes=0))
+    run.reconcile()
+    run.usage = lambda _: pytest.fail("recomputed an admitted claim")
+    assert run.reconcile().jobs["job"].active and ledger.reserved("pool") == 4
+    backend.jobs["job-0"] = DONE
+    receipt.write_bytes(b"accepted")
+    accepted = run.reconcile().accepted
+    with monkeypatch.context() as patch:
+        patch.setattr(BoundJob, "verify", lambda *_a, **_k: pytest.fail("read an accepted tree again"))
+        assert run.reconcile().accepted == accepted and ledger.reserved("pool") == 0
+    receipt.write_bytes(b"tampered")
+    assert dag.Reconciler(graph, backend, ledger, tmp_path).reconcile().halted

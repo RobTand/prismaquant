@@ -12,8 +12,8 @@ import sys
 import tempfile
 
 from .pact_campaign_io import (
-    SPARK_STAGES, campaign_case_inputs, campaign_label, campaign_json, campaign_solve_json, pin, pinned_bytes, read_pin, require,
-    require_spark_host, runtime_command, write,
+    RESOURCE_EXIT, SPARK_STAGES, campaign_case_inputs, campaign_label, campaign_json, campaign_solve_json, pin, pinned_bytes, read_pin, require,
+    require_spark_host, resource_refusal, runtime_command, write,
 )
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 
@@ -338,6 +338,14 @@ def _cached_producer_tree(spec):
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] and argv[0] in ("run", "status", "resolve"):
+        sys.dont_write_bytecode = True
+        from importlib import import_module
+        controller = import_module(".pact_campaign_reconcile", __package__)
+        if argv[:2] == ["run", "--worker"]:
+            return controller.run_worker(main, *argv[2:])
+        return controller.main(argv)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("wire-shard", "wire-mtp", "capture-routes", "capture-hessians",
                                           "capture-mtp-hessians", "placements", "jobs",
@@ -449,9 +457,9 @@ def main(argv=None):
                     raise
             finally:
                 os.close(parent_fd)
-    except (KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
-        parser.exit(2, f"{parser.prog}: {exc}\n")
+    except (KeyError, TypeError, ValueError, OSError, RuntimeError, MemoryError) as exc:
+        parser.exit(RESOURCE_EXIT if resource_refusal(exc) else 2, f"{parser.prog}: {exc}\n")
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

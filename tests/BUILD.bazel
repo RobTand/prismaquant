@@ -1209,6 +1209,23 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "test_layer_major_invariants_lib",
+    srcs = [
+        "test_layer_major_invariants.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/hardware_tiers",
+        "//:prismaquant/io_engine",
+        "//:prismaquant/layer_major",
+        "//:prismaquant/pact_campaign_probe",
+        ":full_model_b2",
+        "@pq_pip//pytest",
+        "@pq_pip//torch",
+    ],
+)
+
 pq_py_test(
     name = "test_glm_derivative_reach",
     path = "tests/test_glm_derivative_reach.py",
@@ -2900,6 +2917,19 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "test_artifact_store_lib",
+    srcs = [
+        "test_artifact_store.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/artifact_store",
+        "//:prismaquant/dag_identity",
+        "@pq_pip//pytest",
+    ],
+)
+
 pq_py_test(
     name = "test_checkpoint_artifact_budget",
     path = "tests/test_checkpoint_artifact_budget.py",
@@ -3438,6 +3468,22 @@ pq_py_library(
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "test_dag_flux_backend_lib",
+    srcs = [
+        "test_dag_flux_backend.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/dag_flux_backend",
+        "//:prismaquant/dag_graph",
+        "//:prismaquant/dag_protocol",
+        "//:prismaquant/dag_reconciler",
+        "//:prismaquant/flux_jobs",
+        "@pq_pip//pytest",
     ],
 )
 
@@ -4588,6 +4634,7 @@ pq_py_test(
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
+        "pact_campaign_checkout.py",
         "pact_mixed_fixtures.py",
         "pact_signed_row_fixtures.py",
         "pact_timing_fixtures.py",
@@ -5810,6 +5857,7 @@ pq_py_test(
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
+        "pact_campaign_checkout.py",
         "pact_mixed_fixtures.py",
         "pact_signed_row_fixtures.py",
         "pact_timing_fixtures.py",
@@ -6616,6 +6664,7 @@ pq_py_test(
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
+        "pact_campaign_checkout.py",
         "pact_mixed_fixtures.py",
         "pact_signed_row_fixtures.py",
         "pact_timing_fixtures.py",
@@ -7650,11 +7699,11 @@ pq_py_library(
     ],
     data = [
         "//:configs/pact/qwen4-35b-a3b.json",
-        "//:files/prismaquant/tessera_runtime",
         "//:prismaquant/campaign_container_spec.py",
         "//:prismaquant/digests.py",
         "//:prismaquant/rust_bins_manifests.json",
         "//:prismaquant/tessera_producer_tree.py",
+        "//:prismaquant/tessera_runtime/tessera_serving_runtime_pin.json",
         "//:prismaquant/wire_producer_contract.py",
         "//:tools/pact_host_stage.py",
         "test_pact_campaign.py",
@@ -7700,6 +7749,7 @@ pq_py_library(
         "//:prismaquant/pact_checkpoint_files",
         "//:prismaquant/pact_continuous_surface",
         "//:prismaquant/pact_frontier_acquisition",
+        "//:prismaquant/pact_shard_planner",
         "//:prismaquant/pact_v2_binder",
         "//:prismaquant/pact_v2_cli",
         "//:prismaquant/pact_v2_promotion",
@@ -7735,6 +7785,7 @@ pq_py_library(
         ":container_admission",
         ":frontier_receipt_fixtures",
         ":full_model_b2",
+        ":pact_campaign_checkout",
         ":pact_v2_fixtures",
         ":priced_model_screen",
         "@pq_pip//numpy",
@@ -8090,6 +8141,7 @@ pq_py_test(
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
+        "pact_campaign_checkout.py",
         "pact_mixed_fixtures.py",
         "pact_signed_row_fixtures.py",
         "pact_timing_fixtures.py",
@@ -9015,6 +9067,7 @@ pq_py_test(
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
+        "pact_campaign_checkout.py",
         "pact_mixed_fixtures.py",
         "pact_signed_row_fixtures.py",
         "pact_timing_fixtures.py",
@@ -9382,6 +9435,7 @@ pq_py_test(
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
+        "pact_campaign_checkout.py",
         "pact_mixed_fixtures.py",
         "pact_signed_row_fixtures.py",
         "pact_timing_fixtures.py",
@@ -10866,6 +10920,22 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "test_sequence_group_sharding_lib",
+    srcs = [
+        "test_sequence_group_sharding.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/format_registry",
+        "//:prismaquant/kl_fisher",
+        "//:prismaquant/pact_campaign_probe",
+        "//:prismaquant/sequence_group_sharding",
+        "@pq_pip//pytest",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "test_nvfp4_fused_kernel_lib",
     srcs = [
         "test_nvfp4_fused_kernel.py",
@@ -11340,6 +11410,23 @@ pq_py_test(
 )
 
 pq_py_test(
+    name = "test_layer_major_invariants",
+    path = "tests/test_layer_major_invariants.py",
+    library = ":test_layer_major_invariants_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_row_startup_1654",
     path = "tests/test_row_startup_1654.py",
     library = ":test_row_startup_1654_lib",
@@ -11657,6 +11744,16 @@ pq_py_test(
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_artifact_store",
+    path = "tests/test_artifact_store.py",
+    library = ":test_artifact_store_lib",
+    deps = [
         ":conftest",
     ],
     timeout = "moderate",
@@ -13240,6 +13337,34 @@ pq_py_library(
     deps = [
         "@pq_pip//pytest",
         "@pq_pip//pyyaml",
+    ],
+)
+
+pq_py_library(
+    name = "test_pact_campaign_rows_lib",
+    srcs = [
+        "test_pact_campaign_rows.py",
+    ],
+    data = [
+        "//:prismaquant/campaign_container_spec.py",
+        "//:prismaquant/pact_campaign_reconcile.py",
+        "//:tools/pact_host_stage.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/campaign_container_spec",
+        "//:prismaquant/digests",
+        "//:prismaquant/flux_jobs",
+        "//:prismaquant/pact_campaign",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/pact_campaign_plan",
+        "//:prismaquant/pact_campaign_reconcile",
+        "//:prismaquant/tessera_producer_tree",
+        "//:tools/pact_host_stage",
+        ":pact_campaign_checkout",
+        ":pact_v2_fixtures",
+        "@pq_pip//pytest",
+        "@pq_pip//tessera_quant",
     ],
 )
 
@@ -16845,6 +16970,30 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "pact_campaign_checkout",
+    srcs = [
+        "pact_campaign_checkout.py",
+    ],
+    data = [
+        "//:files/prismaquant/tessera_runtime",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/campaign_container_spec",
+        "//:prismaquant/digests",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/pact_campaign_jobs",
+        "//:prismaquant/rust_engines",
+        "//:prismaquant/tessera_contract_resource",
+        "//:prismaquant/tessera_producer_tree",
+        "//:prismaquant/tessera_serving_runtime_pin",
+        "//:tools/__init__",
+        "//:tools/tessera_campaign_container",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
     name = "test_no_accepted_and_ignored_kwargs_lib",
     srcs = [
         "test_no_accepted_and_ignored_kwargs.py",
@@ -17639,6 +17788,20 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "test_dag_reconciler_lib",
+    srcs = [
+        "test_dag_reconciler.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/dag_graph",
+        "//:prismaquant/dag_protocol",
+        "//:prismaquant/dag_reconciler",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
     name = "test_calibration_digest_routing_1795_lib",
     srcs = [
         "test_calibration_digest_routing_1795.py",
@@ -18082,6 +18245,16 @@ pq_py_library(
 )
 
 pq_py_test(
+    name = "test_dag_reconciler",
+    path = "tests/test_dag_reconciler.py",
+    library = ":test_dag_reconciler_lib",
+    deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_pact_campaign",
     path = "tests/test_pact_campaign.py",
     library = ":test_pact_campaign_lib",
@@ -18096,7 +18269,6 @@ pq_py_test(
         "//:prismaquant/lane_eligibility",
         "//:prismaquant/pact_campaign",
         "//:prismaquant/pact_campaign_io",
-        "//:prismaquant/pact_campaign_jobs",
         "//:prismaquant/pact_campaign_offload",
         "//:prismaquant/pact_campaign_roles",
         "//:prismaquant/rust_engines",
@@ -18254,6 +18426,20 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_plan_view_lib",
+    srcs = [
+        "test_plan_view.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/plan_view",
+        "@pq_pip//pytest",
+    ],
 )
 
 pq_py_test(
@@ -18703,6 +18889,7 @@ pq_py_test(
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
+        "pact_campaign_checkout.py",
         "pact_mixed_fixtures.py",
         "pact_signed_row_fixtures.py",
         "pact_timing_fixtures.py",
@@ -20664,6 +20851,7 @@ pq_py_test(
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
+        "pact_campaign_checkout.py",
         "pact_mixed_fixtures.py",
         "pact_signed_row_fixtures.py",
         "pact_timing_fixtures.py",
@@ -21334,6 +21522,7 @@ pq_py_test(
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
+        "pact_campaign_checkout.py",
         "pact_mixed_fixtures.py",
         "pact_signed_row_fixtures.py",
         "pact_timing_fixtures.py",
@@ -24840,6 +25029,23 @@ pq_py_library(
 )
 
 pq_py_test(
+    name = "test_sequence_group_sharding",
+    path = "tests/test_sequence_group_sharding.py",
+    library = ":test_sequence_group_sharding_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_native_moe_glm_geometry",
     path = "tests/test_native_moe_glm_geometry.py",
     library = ":test_native_moe_glm_geometry_lib",
@@ -25351,6 +25557,7 @@ pq_py_test(
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
+        "pact_campaign_checkout.py",
         "pact_mixed_fixtures.py",
         "pact_signed_row_fixtures.py",
         "pact_timing_fixtures.py",
@@ -26294,6 +26501,7 @@ pq_py_test(
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
+        "pact_campaign_checkout.py",
         "pact_mixed_fixtures.py",
         "pact_signed_row_fixtures.py",
         "pact_timing_fixtures.py",
@@ -27332,6 +27540,7 @@ pq_py_test(
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
+        "pact_campaign_checkout.py",
         "pact_mixed_fixtures.py",
         "pact_signed_row_fixtures.py",
         "pact_timing_fixtures.py",
@@ -28820,6 +29029,7 @@ pq_py_test(
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
+        "pact_campaign_checkout.py",
         "pact_mixed_fixtures.py",
         "pact_signed_row_fixtures.py",
         "pact_timing_fixtures.py",
@@ -28905,6 +29115,7 @@ pq_py_test(
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
+        "pact_campaign_checkout.py",
         "pact_mixed_fixtures.py",
         "pact_signed_row_fixtures.py",
         "pact_timing_fixtures.py",
@@ -29339,6 +29550,30 @@ pq_py_test(
 )
 
 pq_py_test(
+    name = "test_pact_campaign_rows",
+    path = "tests/test_pact_campaign_rows.py",
+    library = ":test_pact_campaign_rows_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:experiments/alloc_lead_asd/launch",
+        "//:pqtel/__init__",
+        "//:prismaquant/__init__",
+        "//:prismaquant/pact_campaign",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_measure",
+        "//:tools/pact_runtime_prices",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
+        "//:tools/pq_profile_child",
+        "//:tools/tessera_campaign_container",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_joint_aura_streamed",
     path = "tests/test_joint_aura_streamed.py",
     library = ":test_joint_aura_streamed_lib",
@@ -29503,6 +29738,24 @@ pq_py_test(
         "//:pqtel/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/pq_profile_child",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_pact_shard_planner",
+    path = "tests/test_pact_shard_planner.py",
+    library = ":test_pact_shard_planner_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pq_profile_child",
+        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -29824,6 +30077,16 @@ pq_py_library(
         "//:tools/build_stagea_forward_recovery_package",
         "@pq_pip//pytest",
     ],
+)
+
+pq_py_test(
+    name = "test_dag_flux_backend",
+    path = "tests/test_dag_flux_backend.py",
+    library = ":test_dag_flux_backend_lib",
+    deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_test(
@@ -30447,6 +30710,7 @@ pq_py_test(
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
+        "pact_campaign_checkout.py",
         "pact_mixed_fixtures.py",
         "pact_signed_row_fixtures.py",
         "pact_timing_fixtures.py",
@@ -32756,6 +33020,21 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_test(
+    name = "test_plan_view",
+    path = "tests/test_plan_view.py",
+    library = ":test_plan_view_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_mtp_reselect_expected_snapshot_audit_lib",
     srcs = [
@@ -33752,6 +34031,7 @@ pq_py_test(
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
+        "pact_campaign_checkout.py",
         "pact_mixed_fixtures.py",
         "pact_signed_row_fixtures.py",
         "pact_timing_fixtures.py",
@@ -34372,6 +34652,7 @@ pq_py_test(
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
+        "pact_campaign_checkout.py",
         "pact_mixed_fixtures.py",
         "pact_signed_row_fixtures.py",
         "pact_timing_fixtures.py",
@@ -34412,6 +34693,28 @@ pq_py_library(
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
+)
+
+pq_py_test(
+    name = "test_pact_campaign_run_cli",
+    path = "tests/test_pact_campaign_run_cli.py",
+    library = ":test_pact_campaign_run_cli_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_host_stage",
+        "//:tools/pact_runtime_measure",
+        "//:tools/pact_runtime_prices",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
+        "//:tools/pq_profile_child",
+        "//:tools/tessera_campaign_container",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_test(
@@ -35473,6 +35776,7 @@ pq_py_test(
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
+        "pact_campaign_checkout.py",
         "pact_mixed_fixtures.py",
         "pact_signed_row_fixtures.py",
         "pact_timing_fixtures.py",
@@ -35996,6 +36300,16 @@ pq_py_library(
         ":test_stageb_one_pass_spill_lib",
         "@pq_pip//pytest",
     ],
+)
+
+pq_py_test(
+    name = "test_sharded_catalog",
+    path = "tests/test_sharded_catalog.py",
+    library = ":test_sharded_catalog_lib",
+    deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_test(
@@ -37820,6 +38134,20 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "test_sharded_catalog_lib",
+    srcs = [
+        "test_sharded_catalog.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/artifact_store",
+        "//:prismaquant/pact_wire_catalog",
+        "//:prismaquant/sharded_catalog",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
     name = "test_gold_comparison_population_audit_lib",
     srcs = [
         "test_gold_comparison_population_audit.py",
@@ -39303,6 +39631,24 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "test_pact_shard_planner_lib",
+    srcs = [
+        "test_pact_shard_planner.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/layer_major",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/pact_campaign_jobs",
+        "//:prismaquant/pact_shard_planner",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
+    ],
+)
+
 pq_py_test(
     name = "test_container_qname_owner_1303",
     path = "tests/test_container_qname_owner_1303.py",
@@ -40471,6 +40817,7 @@ pq_py_test(
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
+        "pact_campaign_checkout.py",
         "pact_mixed_fixtures.py",
         "pact_signed_row_fixtures.py",
         "pact_timing_fixtures.py",
@@ -42417,6 +42764,7 @@ pq_py_test(
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
+        "pact_campaign_checkout.py",
         "pact_mixed_fixtures.py",
         "pact_signed_row_fixtures.py",
         "pact_timing_fixtures.py",
@@ -44991,6 +45339,27 @@ pq_py_library(
         "//:tools/__init__",
         "//:tools/kl_ab",
         "//:tools/serve_fingerprint",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
+    name = "test_pact_campaign_run_cli_lib",
+    srcs = [
+        "test_pact_campaign_run_cli.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/artifact_store",
+        "//:prismaquant/dag_flux_backend",
+        "//:prismaquant/dag_protocol",
+        "//:prismaquant/dag_reconciler",
+        "//:prismaquant/io_buffers",
+        "//:prismaquant/pact_campaign",
+        "//:prismaquant/pact_campaign_jobs",
+        "//:prismaquant/pact_campaign_plan",
+        "//:prismaquant/pact_campaign_reconcile",
+        ":pact_v2_fixtures",
         "@pq_pip//pytest",
     ],
 )

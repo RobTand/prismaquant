@@ -3,6 +3,7 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import errno
 import os
 import re
 import socket
@@ -19,6 +20,13 @@ from .pact_wire_catalog import Wave2CRecords, catalog_record, catalog_roles, rol
 from .pact_exact_v2 import Limits
 from .pact_v2_binder import BalancedSelectionPolicy, PinnedFile, WorkloadCaps, WorkloadSpec
 from .tessera_runtime_contract import evidence_admitted_cells, qualified_image
+
+
+RESOURCE_EXIT = 3
+
+
+def resource_refusal(error):
+    return isinstance(error, MemoryError) or getattr(error, "errno", None) in (errno.ENOMEM, errno.ENOSPC, errno.EDQUOT)
 
 
 # Residency mapping and GPU/serving stages require a Spark (#5489); CPU-only solve and export-arm run on x86_64 too.
