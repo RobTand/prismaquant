@@ -284,7 +284,7 @@ def bep_run(text, *, returncode):
                 evidence = event.get('testResult', {})
                 # A test that ran and failed is named even when a stopped run left it no summary.
                 label, status = result['label'], evidence.get('status', 'NO_STATUS')
-                if status != 'PASSED' and statuses.get(label, 'PASSED') == 'PASSED':
+                if status not in ('PASSED', 'NO_STATUS') and statuses.get(label, 'PASSED') == 'PASSED':
                     statuses[label] = status
                 if evidence.get('cachedLocally') or evidence.get('executionInfo', {}).get('cachedRemotely'):
                     cached.add(label)
@@ -292,8 +292,11 @@ def bep_run(text, *, returncode):
                     run, shard, attempt = result.get('run'), result.get('shard', 0), result.get('attempt')
                     if status != 'NO_STATUS':
                         executed.add((label, run, shard, attempt))
+                    # Output-only events are not passes. They cannot supply prequeue evidence.
                     if status == 'PASSED':
                         fresh.setdefault(label, []).append([run, shard, attempt])
+                    else:
+                        expected[label] = None
     except (ValueError, TypeError, AttributeError, KeyError):
         raise GateError('Bazel build events are malformed or incomplete') from None
     counts = dict(Counter(row[0] for row in executed))
@@ -318,7 +321,7 @@ def complete_fresh_run(receipt, selected):
                 or any(len(row) != 3 or any(type(n) is not int for n in row) for row in rows)):
             return False
         for index, (run, shard, attempt) in enumerate(sorted(rows)):
-            if (run, shard, attempt) != (index // shards + 1, index % shards, 1):
+            if (run, shard, attempt) != (index // shards + 1, index % shards + 1, 1):
                 return False
     return True
 

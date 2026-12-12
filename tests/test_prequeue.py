@@ -67,7 +67,7 @@ def test_status_follows_complete_uncached_gate_evidence(tmp_path, monkeypatch):
                         'executed_by_label': dict.fromkeys(labels, 1), 'cached_labels': [],
                         'statuses': dict.fromkeys(labels, 'PASSED'),
                         'expected_by_label': dict.fromkeys(labels, [1, 1]),
-                        'fresh_passes': dict.fromkeys(labels, [[1, 0, 1]])}
+                        'fresh_passes': dict.fromkeys(labels, [[1, 1, 1]])}
             if name == 'shard-1':
                 if self.case == 'cached':
                     evidence['cached_labels'].append(second)
@@ -216,7 +216,7 @@ def test_cached_bazel_result_fails_prequeue():
         def result(shard, cached):
             return {'id': {'testResult': {'label': label, 'run': 1, 'shard': shard, 'attempt': 1}},
                     'testResult': {'status': 'PASSED', 'executionInfo': {'cachedRemotely': cached}}}
-        events = [{'id': {'started': {}}, 'started': {'uuid': 'invocation'}}, result(0, False), result(1, second_cached),
+        events = [{'id': {'started': {}}, 'started': {'uuid': 'invocation'}}, result(1, False), result(2, second_cached),
                   {'id': {'testSummary': {'label': label}},
                    'testSummary': {'overallStatus': 'PASSED', 'runCount': runs, 'shardCount': shards}}]
         change(events)
@@ -229,12 +229,12 @@ def test_cached_bazel_result_fails_prequeue():
     assert (cached['cached_labels'], cached['executed_by_label']) == ([label], {label: 1})
     assert not prequeue.prequeue_result_passed(cached, 'test', [label], base, head)
     for invalid in (receipt(shards=3), receipt(runs=2), receipt(change=lambda rows: rows.insert(1, rows[1])),
-                    receipt(change=lambda rows: rows[2]['id']['testResult'].update(shard=0)),
+                    receipt(change=lambda rows: rows[2]['id']['testResult'].update(shard=1)),
                     receipt(change=lambda rows: rows[2]['id']['testResult'].update(attempt=2)),
                     receipt(change=lambda rows: rows[1]['testResult'].update(status='NO_STATUS')),
                     receipt(change=lambda rows: rows[1]['testResult'].update(status='UNKNOWN'))):
         assert not prequeue.prequeue_result_passed(invalid, 'test', [label], base, head)
-    two_runs = receipt(runs=2, shards=0, change=lambda rows: rows[2]['id']['testResult'].update(run=2, shard=0))
+    two_runs = receipt(runs=2, shards=0, change=lambda rows: rows[2]['id']['testResult'].update(run=2, shard=1))
     assert prequeue.prequeue_result_passed(two_runs, 'test', [label], base, head)
 
 
