@@ -18430,6 +18430,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_campaign_receipt",
         ":prismaquant/pact_campaign_roles",
+        ":prismaquant/pact_checkpoint_files",
         ":prismaquant/pact_platform_tiers",
         ":prismaquant/pact_release_schedule",
         ":prismaquant/pact_v2_binder",
