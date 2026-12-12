@@ -325,9 +325,8 @@ def detection_order() -> tuple:
 
 
 def _claims(candidate, model_type: str, archs: list[str]) -> bool:
-    if isinstance(candidate, type):
-        return bool(candidate.matches(model_type, archs))
-    return bool(candidate.claims(model_type, archs))
+    """Use the bound spec predicate for detection and validation."""
+    return bool(getattr(candidate, "claims", candidate.matches)(model_type, archs))
 
 
 def _new_instance(candidate) -> ModelProfile:

@@ -137,10 +137,12 @@ def _get_profile(profile_arg: str | None, model_path: str):
 
 
 def _check_matches(profile, cfg: dict) -> CheckResult:
+    from .registry import _claims
+
     model_type = cfg.get("model_type") or ""
     archs = list(cfg.get("architectures") or [])
     try:
-        ok = bool(profile.__class__.matches(model_type, archs))
+        ok = _claims(profile, model_type, archs)
     except Exception as e:
         return CheckResult("matches() returns True for this model",
                            False, f"threw {type(e).__name__}: {e}")
