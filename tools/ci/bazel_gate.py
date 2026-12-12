@@ -272,7 +272,7 @@ def cancellation_record(client, invocation, *, children=False, source=None):
 def cancel_tree(client, invocation, cancel, *, source=None):
     """Cancel each known child once before its runner. Track discovery failures separately."""
     outcomes = {}
-    discovered = False
+    discovered = interrupted = False
     try:
         record = cancellation_record(client, invocation, children=True, source=source)
         children = record.get('childInvocations', record.get('child_invocations', []))
@@ -285,17 +285,21 @@ def cancel_tree(client, invocation, cancel, *, source=None):
                 raise GateError('invalid child identity')
             outcomes[target] = 'unconfirmed'
         discovered = True
+    except KeyboardInterrupt:
+        interrupted = True
     except (Exception, SystemExit):
         pass
     outcomes[invocation] = 'unconfirmed'
     for target in outcomes:
         try:
             outcomes[target] = cancel(target)
+        except KeyboardInterrupt:
+            interrupted = True
         except (GateError, SystemExit):
             outcomes[target] = 'refused'
         except Exception:
             pass
-    return {'children_verified': discovered, 'outcomes': outcomes}
+    return {'children_verified': discovered, 'outcomes': outcomes, 'interrupted': interrupted}
 
 
 def bep_run(text, *, returncode):

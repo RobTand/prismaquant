@@ -226,6 +226,8 @@ def prequeue(base, head, output, remote, post):
             try:
                 result = remote.cancel(invocation)
                 cleanup[invocation] = result
+                if result.get('interrupted'):
+                    cleanup_interrupt = KeyboardInterrupt()
                 for target, outcome in result['outcomes'].items():
                     if outcome != 'terminal':
                         live.add(target)

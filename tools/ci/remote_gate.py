@@ -202,12 +202,16 @@ def cancel_runs(client, invocation_ids):
         client.call('CancelExecutions', {'invocation_id': target}, timeout=60)
         return 'requested'
 
+    interrupted = False
     for invocation in invocation_ids:
         result = cancel_tree(client, invocation, cancel)
+        interrupted |= result['interrupted']
         requested = result['children_verified'] and all(v == 'requested' for v in result['outcomes'].values())
         with contextlib.suppress(OSError, ValueError):
             print(('Remote Bazel cancellation requested: ' if requested else 'Remote Bazel run not cancelled: ')
                   + invocation, flush=True)
+    if interrupted and sys.exc_info()[0] is None:
+        raise KeyboardInterrupt
 
 
 def run_manifest(client, args, manifest_uri, raw_manifest, *, inline_evidence=None,

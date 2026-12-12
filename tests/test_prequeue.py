@@ -325,6 +325,8 @@ def test_interrupted_prequeue_tracks_owned_children_and_unconfirmed_runner(tmp_p
         def call(self, method, body, **kwargs):
             if method == 'CancelExecutions':
                 cancelled.append(body['invocation_id'])
+                if during_cancel:
+                    raise KeyboardInterrupt
                 return {}
             target = body['selector']['invocation_id']
             return {'invocation': [{'id': {'invocationId': target}, 'repoUrl': prequeue.URL,
@@ -337,17 +339,22 @@ def test_interrupted_prequeue_tracks_owned_children_and_unconfirmed_runner(tmp_p
     monkeypatch.setattr(remote, 'start', lambda *_: parent)
 
     def interrupt(*args):
+        if during_cancel:
+            raise bbrun.RemoteError('runner unavailable')
         raise KeyboardInterrupt
 
     monkeypatch.setattr(remote, 'finish', interrupt)
     monkeypatch.setattr(bbrun, 'cancel', lambda client, args: cancelled.append(args.invocation_id) or 2)
-    try:
-        prequeue.prequeue('b' * 40, head, tmp_path, remote, None)
-    except KeyboardInterrupt:
-        receipt = json.loads((tmp_path / 'receipt.json').read_text())
-        assert receipt['state'] == 'failure' and cancelled == [child, parent]
-        assert receipt['unresolved'] == [parent, child, foreign]
-        assert receipt['cleanup'][parent]['outcomes'] == {
-            child: 'unconfirmed', parent: 'unconfirmed', foreign: 'refused'}
-    else:
-        raise AssertionError('lost interrupt')
+    for during_cancel in (False, True):
+        cancelled.clear()
+        try:
+            prequeue.prequeue('b' * 40, head, tmp_path, remote, None)
+        except KeyboardInterrupt:
+            receipt = json.loads((tmp_path / 'receipt.json').read_text())
+            assert receipt['state'] == 'failure' and cancelled == [child, parent]
+            assert receipt['unresolved'] == [parent, child, foreign]
+            assert receipt['cleanup'][parent]['interrupted'] is during_cancel
+            assert receipt['cleanup'][parent]['outcomes'] == {
+                child: 'unconfirmed', parent: 'unconfirmed', foreign: 'refused'}
+        else:
+            raise AssertionError('lost interrupt')
