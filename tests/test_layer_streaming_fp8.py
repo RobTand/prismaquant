@@ -317,9 +317,10 @@ def test_layer_read_threads_follow_the_cpu_affinity_not_the_host_core_count(monk
 
     monkeypatch.delenv("PRISMAQUANT_LAYER_READ_THREADS", raising=False)
     monkeypatch.setattr(os, "cpu_count", lambda: 128)
-    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(6)))  # a job that owns 6 of 128 cores
+    # #6312: macOS has no affinity call to replace, so each patch makes the name.
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(6)), raising=False)  # 6 of 128 cores
     assert LS.layer_read_threads() == 3
-    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0})
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0}, raising=False)
     assert LS.layer_read_threads() == 1
     # #6312 item 5: a platform with no affinity call (macOS) takes the host core count, and 1 when that is unknown.
     monkeypatch.delattr(os, "sched_getaffinity")
