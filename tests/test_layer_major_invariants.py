@@ -192,7 +192,7 @@ def test_failed_wave_discards_disk_planes_and_replays_from_pins(tmp_path, monkey
     model, fit = Teacher(), draw()
     with layer_major.LayerMajor(model, fit, 0, 3, 6163, lambda *_: {}) as sweep:
         expected = score(sweep)
-    tiers = [hardware_tiers.Tier(str(tmp_path), 1, lambda _: True)]
+    tiers = [hardware_tiers.Tier(str(tmp_path), 1, lambda _: True, host_fits=lambda _: True)]
     installed, jobs, files = set(), [], []
     submit = ENGINE.submit
 
