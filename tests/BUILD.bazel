@@ -24979,6 +24979,7 @@ pq_py_library(
         "test_gate_workflow.py",
     ],
     data = [
+        "//:.mergify.yml",
         "//:files/.github/workflows",
         "//:tools/ci/static_checks.sh",
         "bazel_scan_runtime.py",
