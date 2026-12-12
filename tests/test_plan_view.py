@@ -124,7 +124,7 @@ def test_sidecar_format_and_plan_members_must_agree() -> None:
 
 def test_custom_topology_and_header_before_export() -> None:
     body, table = "decoder.0.projection", "decoder.0.ngram.weight"
-    topology = dict(blocks=[dict(module=body, members=[body], layer_index=0)], fixed_wire_manifest={})
+    topology: Doc = dict(blocks=[dict(module=body, members=[body], layer_index=0)], fixed_wire_manifest={})
     plan = dict(tensor_parallel=1, source_keys={body: body + ".weight"}, producer_modules={body: body},
                 runtime_modules={body: "projection"}, topology_sha256=codec.sha256(topology), fixed_members={},
                 stacks={}, expert_units={}, passthrough={table: "PASSTHROUGH"}, fixed_source_bytes={table: 2 * GIB},
@@ -180,6 +180,17 @@ def test_combined_tp_ep_uses_prices_in_physical_rank_order() -> None:
         PlanView(plan, manifest=manifest)
 
 
+def test_pinned_fixed_residency_includes_gather_and_excludes_draft_copy() -> None:
+    plan, manifest = campaign()
+    topology = dict(blocks=[dict(module=QKV, members=[Q, K, V]), dict(module=MOE, members=list(plan["expert_units"]))],
+                    fixed_wire_manifest={HEAD: FMT}, fixed_resident=[1088])
+    plan["topology_sha256"] = codec.sha256(topology)
+    items = dict(mtp_draft_embed_head_duplicate_bytes=400, embedding_gather_bytes=1024)
+    manifest["totals"] = dict(per_rank=dict(tp_size=1, ranks=[dict(rank=0, items=items)]))
+    view = PlanView(plan, manifest=manifest, topology=topology)
+    assert view.rank_local_storage()[0].resident_bytes == 16336
+
+
 @pytest.mark.parametrize("bad", [0, -1, True, 1.0, None])
 def test_invalid_degrees(bad: Any) -> None:
     view = PlanView(campaign()[0])
@@ -210,7 +221,7 @@ def test_qwen4_35b_and_deepseek_671b_reverse(hidden: int, width: int, layer_byte
     plan = dict(tensor_parallel=1, producer_modules={}, source_keys={}, runtime_modules={MOE: MOE},
                 stacks={MOE: dict(source=MOE, layer=1, experts=256)}, expert_units=routed(256, hidden, width),
                 fixed_members={}, fixed_source_bytes={"lm_head.weight": 2 * GIB})
-    view = PlanView(plan, reverse_workspace={1: GIB})
+    view = PlanView(plan, reverse_workspace={1: GIB, 2: GIB})
     report = check_single_layer_vram_fit(view, device_bytes=128 * GIB, uma=True)
     assert (report.worst_layer, report.layer_bytes, report.reserve_bytes) == (1, layer_bytes, 18 * GIB)
     assert report.required_bytes == layer_bytes + 3 * GIB

@@ -163,11 +163,12 @@ def _rank_prices(module: str, prices: Sequence[int] | None, info: _Doc | None,
     if module == embedding.get("owner"):
         from tessera.vocab_geometry import embedding_partition
 
+        partition: Callable[[int, int, int], tuple[int, int, int]] = embedding_partition
         expected = tuple(embedding["resident_bytes_by_rank"])
         if len(expected) != tp or (prices is not None and tuple(prices) != expected):
             raise ValueError("embedding rank bytes differ from plan")
         for rank, size in enumerate(expected):
-            _, start, stop = embedding_partition(embedding["shape"][0], tp, rank)
+            _, start, stop = partition(embedding["shape"][0], tp, rank)
             if (_check.integer(size, where=module, minimum=0) > 0) != (start < stop):
                 raise ValueError(f"embedding price differs from rank {rank} ownership")
         if info is not None:
@@ -179,6 +180,27 @@ def _rank_prices(module: str, prices: Sequence[int] | None, info: _Doc | None,
     if prices is None and info and "resident_bytes_resident_mode" in info:
         prices = (info["resident_bytes_resident_mode"],)
     return tuple(_check.integer(n, where=f"{module} resident bytes", minimum=1) for n in prices or ())
+
+
+def _stock_bytes(plan: _Doc, topology: _Doc | None, manifest: _Doc | None, replicated: int) -> tuple[int, ...]:
+    """Stage 0 includes the gather in fixed_resident. The draft copy has its own manifest entry."""
+    tp: int = plan["tensor_parallel"]
+    stock = [replicated] * tp
+    if topology and "fixed_resident" in topology:
+        gather = plan.get("embedding", {}).get("resident_bytes_by_rank", [0] * tp)
+        stock = [_check.integer(n, where="fixed_resident", minimum=emb) - emb
+                 for n, emb in zip(topology["fixed_resident"], gather, strict=True)]
+    fit = (manifest or {}).get("totals", {}).get("per_rank")
+    if fit and "mtp_plan" in plan:
+        size = _check.integer(fit["tp_size"], where="manifest tp_size", minimum=1)
+        copies = {_check.integer(r["rank"], where="rank", minimum=0, maximum=size - 1):
+                  _check.integer(r["items"]["mtp_draft_embed_head_duplicate_bytes"], where="MTP copy", minimum=0)
+                  for r in fit["ranks"]}
+        if not len(copies) == size == len(fit["ranks"]) or (size != tp and (size != 1 or any(copies.values()))):
+            raise ValueError("MTP copy prices differ from the plan ranks")
+        for rank, price in copies.items():
+            stock[rank] += price
+    return tuple(stock)
 
 
 def _frames(plan: _Doc, profile: _Doc | None, manifest: _Doc | None, topology: _Doc | None,
@@ -331,6 +353,7 @@ class PlanView:
     tensor_parallel: int
     _frames: tuple[_Frame, ...]
     _fixed: tuple[tuple[str, int], ...]
+    _stock: tuple[int, ...]
     _passthrough: tuple[DeployedUnit, ...]
     _workspace: tuple[tuple[int, int], ...]
 
@@ -361,6 +384,7 @@ class PlanView:
         object.__setattr__(self, "tensor_parallel", tp)
         object.__setattr__(self, "_frames", frames)
         object.__setattr__(self, "_fixed", fixed)
+        object.__setattr__(self, "_stock", _stock_bytes(plan, topology, manifest, sum(n for _, n in fixed)))
         object.__setattr__(self, "_passthrough", passthrough)
         object.__setattr__(self, "_workspace", workspace)
 
@@ -405,9 +429,8 @@ class PlanView:
                 raise ValueError(f"{module} needs {size} exact rank prices")
             for rank, price in enumerate(prices * (1 if frame.experts else ep)):
                 total[rank] += price
-        base = sum(n for _, n in self._fixed)
         replicated = tuple(replicas)
-        return tuple(RankStorage(t, e, replicated, tuple(tp_shards + ep_shards[e]), base + total[e * tp + t])
+        return tuple(RankStorage(t, e, replicated, tuple(tp_shards + ep_shards[e]), self._stock[t] + total[e * tp + t])
                      for e in range(ep) for t in range(tp))
 
 
@@ -453,11 +476,13 @@ def check_single_layer_vram_fit(plan_view: PlanView, *, device_bytes: int, uma: 
                 raise ValueError(f"missing teacher shape for {unit.name}")
             weights[unit.expert] += 2 * prod(unit.shape)
         payload[first.layer] += max(weights.values()) if per_expert_residency else sum(weights.values())
-    persistent = payload.pop(None, 0)
+    persistent = payload[None]
+    layers = {i for i in payload if i is not None}
     workspace = dict(plan_view._workspace)
-    if not payload or not payload.keys() <= workspace.keys():
+    if not layers or not layers <= workspace.keys():
         raise ValueError("missing reverse workspace for decoder layers")
-    if any(f.units[0].kind == "lm_head" for f in plan_view._frames) and max(payload) + 1 not in workspace:
+    head = any(f.units[0].kind == "lm_head" for f in plan_view._frames)
+    if (head or any(n.endswith("lm_head.weight") for n, _ in plan_view._fixed)) and max(layers) + 1 not in workspace:
         raise ValueError("missing reverse workspace for lm_head")
     worst = max(workspace, key=lambda i: payload[i] + workspace[i])
     required = persistent + payload[worst] + workspace[worst]
