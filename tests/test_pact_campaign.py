@@ -1182,7 +1182,6 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
     import sys
     from importlib import metadata
     from safetensors.torch import save
-    from tessera.serving import source_identity
     from prismaquant.pact_campaign_io import runtime_reply
     from prismaquant.tessera_contract_resource import contract_resource_path
     from prismaquant.tessera_serving_runtime_pin import installed_tessera_contract_sha256
@@ -1207,8 +1206,8 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
         marker.symlink_to(tmp_path / "absent")
     elif change not in ("commit fallback", "missing commit"):
         marker.write_text(("0"*40 if change == "commit" else code["tessera_commit"]) + "\n")
-    monkeypatch.setattr(source_identity, "serving_source_sha256",
-                        lambda: "0"*64 if change == "source" else code["serving_source_sha256"])
+    monkeypatch.setitem(sys.modules, "tessera.serving.source_identity", SimpleNamespace(
+        serving_source_sha256=lambda: "0"*64 if change == "source" else code["serving_source_sha256"]))
     monkeypatch.setattr(measure, "require_spark_host", lambda: None)
     monkeypatch.setattr(os, "statvfs", lambda _: SimpleNamespace(f_flag=os.ST_RDONLY))
     monkeypatch.setenv("TESSERA_SERVE_MODE", "streamed" if change == "mode" else "resident")
