@@ -1125,7 +1125,7 @@ def test_step1a_cell_cutoff_accounts_for_siblings_bytes_and_all_caps():
               "other": dict(layer=1, choices=[dict(assignment={"c": f}, resident_bytes=b)
                                               for f, b in ((lo, 1), (hi, 3))])}
     def cutoff(*caps):
-        report = propose(costs, blocks, [dict(resident_bytes=c) for c in caps], wires)
+        report = propose(costs, blocks, [dict(resident_bytes=c) for c in caps], wires, max_dp_work=0)
         return report["next_batches"][0]["early_stop_bounds"]["a"][hi]
     # At cap 4 the other block can save 8 B2 for 2 bytes. Forcing hi spends one byte.
     assert cutoff(4) == 1
