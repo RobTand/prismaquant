@@ -1,6 +1,6 @@
 """Package replayed PACT campaigns into a catalog and native Hugging Face revisions."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import ExitStack
 from fractions import Fraction
 from pathlib import Path
@@ -18,11 +18,11 @@ from .pact_campaign_roles import (
     block_format_key, optional_component, qwen4_mtp_shares_vocab, tier_admits, validate_serving_targets,
 )
 from .pact_checkpoint_catalog import (
-    CONFIG, EDITIONS, HEADS, INDEX, INDEX_SCHEMA, LOADER_FILES, MANIFEST, REVISION_README, SCHEMA,
+    CONFIG, EDITIONS, HEADS, INDEX, INDEX_SCHEMA, LICENSE_FILE, LOADER_FILES, MANIFEST, REVISION_README, SCHEMA,
     SENSITIVITY, SENSITIVITY_SCHEMA, SERVING,
-    UPLOAD_PLAN, WEIGHT_INDEX,
+    SHIPCARD, UPLOAD_PLAN, WEIGHT_CONTENT, WEIGHT_INDEX, engine_options, launch_args, option_args,
     CheckpointCatalog, available_heads, encode_block_menus, encode_choices, flat_filename, mtp_head_error,
-    require, required_engine_args,
+    require, required_engine_args, revision_shipcard,
     tier_grid, verify_revision_trees,
 )
 from .pact_checkpoint_reuse import revision_reuse
@@ -341,7 +341,23 @@ def _components(fixed_floor, root, recipe, plan, shared, mapped, fixed, mtp_wire
     return shards, components, duplicate
 
 
-def _publish_revisions(output, catalog_root, catalog, recipe, choices, readme, companion=()):
+def _revision_histogram(recipe, choice, shipcard):
+    from tessera.metadata import module_activation_contract
+
+    statuses, operators = Counter(), Counter()
+    for shard in choice.shards:
+        for name, module in recipe["shards"][shard]["modules"].items():
+            units = len(module["roles"])
+            statuses[module.get("route_status") or "unattested"] += units
+            if module.get("structure") != "embedding_gather":
+                operators[module_activation_contract(module["family"], module, name)] += units
+    return shipcard.route_histogram_claim(dict(units_total=statuses.total(), route_status_counts=statuses,
+                                               activation_contracts=operators))
+
+
+def _publish_revisions(output, catalog_root, catalog, recipe, choices, companion, base, cards, shipcard):
+    require(cards.keys() <= choices.keys() and (not cards or "repo_id" in catalog.index),
+            "shipcards require a repo_id and published model revisions")
     upload, loaders = {}, {}
     shared = catalog.shards | catalog.table["assets"]
     for name in (INDEX, SENSITIVITY, SERVING, *companion):
@@ -366,24 +382,47 @@ def _publish_revisions(output, catalog_root, catalog, recipe, choices, readme, c
             loaders[key] = root, generated
         files = catalog.selected_files(choice)
         if name == "main":
-            readme_ref = write(root, REVISION_README, readme)
             files.update({key: shared[key] for key in (INDEX, SENSITIVITY)})
-            files[readme_ref["path"]] = dict(bytes=readme_ref["byte_count"], sha256=readme_ref["sha256"])
-        for filename in files.keys() - {REVISION_README}:
+        for filename in files:
             path = root / filename
             path.parent.mkdir(exist_ok=True)
             path.hardlink_to(catalog_root / filename)
         upload[name] = files | generated
+        for filename, raw in catalog.revision_metadata(name, choice).items():
+            ref = write(root, filename, raw)
+            upload[name][filename] = dict(bytes=len(raw), sha256=ref["sha256"])
+    if "repo_id" in catalog.index:
+        # Finish all hard links first. Each link changes the shared weight's ctime.
+        for name, files in upload.items():
+            root = output / name
+            path = root / SHIPCARD
+            if name in cards:
+                raw = pinned_bytes(base, cards[name])
+                card = revision_shipcard(raw, root, shipcard)
+                write(root, SHIPCARD, raw)
+                if evidence := shipcard.card_route_census_evidence(card):
+                    source = (base / cards[name]["path"]).with_name(evidence)
+                    files[evidence] = freeze_file(source, root / evidence, card["slots"]["route.census"]["census_evidence_sha256"])
+                problems = shipcard.verify(card, model_dir=root)
+                require(problems == [], f"unverified shipcard in revision {name}: {problems}")
+            else:
+                build = dict(revision=name, files_sha256=codec.sha256(files),
+                             route_histogram=_revision_histogram(recipe, choices[name], shipcard))
+                card = shipcard.build_shipcard(root, lane="tessera", build=build,
+                                               attested_weight_stats=shipcard.weight_stat_attestation(root))
+                card["model_dir"] = name
+                shipcard.write_shipcard(path, card)
+            files[SHIPCARD] = dict(bytes=path.stat().st_size, sha256=file_sha256hex(path))
     upload["catalog"] = shared
     reuse = revision_reuse(upload, recipe["shards"], catalog.index.get("release_ladders", {}))
     write(output, UPLOAD_PLAN, codec.encoded(dict(schema=f"{SCHEMA}.upload.v1", revisions=upload, reuse=reuse)))
-    verify_revision_trees(output)
 
 
-def package_campaign(spec, base, output):
+def package_campaign(spec, base, output, *, shipcard=None):
     """Stage the frontier catalog and exact loader files for each published revision."""
     from .pact_campaign_plan import block_owners, output_head_tensor
 
+    require("repo_id" not in spec or shipcard is not None, "use the campaign package command for Hub publication")
     required_assets = {"tokenizer_config.json", *spec.get("required_loader_assets", [])}
     require(required_assets <= spec["assets"].keys(), "missing required loader assets")
     priced, variants, menus, provenance, topology = _campaign_prices(spec, base)
@@ -458,9 +497,12 @@ def package_campaign(spec, base, output):
     require(plan["quantizable_params"] == priced["quantizable_params"]
             and config["architectures"] == plan["architectures"], "export and price population differ from the plan")
     text_args = required_engine_args(config, False)
+    common_args = launch_args(spec, config, components["ple"], manifest["pricing_backend"])
+    options = engine_options(plan["engine_options"])
     assets = {}
     for name, ref in spec["assets"].items():
-        require(flat_filename(name) and name not in {CONFIG, WEIGHT_INDEX, MANIFEST, SENSITIVITY, REVISION_README, *shards}
+        require(flat_filename(name) and name not in {*LOADER_FILES, SENSITIVITY, REVISION_README, LICENSE_FILE,
+                                                     SHIPCARD, WEIGHT_CONTENT, *shards}
                 and not name.endswith(".safetensors"), "invalid loader asset name")
         source = pin(base, ref)
         assets[name] = freeze_file(source.path, catalog_root / name, source.sha256, ref.get("byte_count"))
@@ -476,6 +518,7 @@ def package_campaign(spec, base, output):
     companion = write_companion_ple(catalog_root, spec.get("companion_ple_mode"), components["ple"])
     backings = _resident_backings(priced, pin(base, spec["variants"]["blackwell"]["prices"]).path, expected)
     serving = dict(schema=f"{SCHEMA}.serving.v1", config=config, quantization=quant, manifest=manifest, shards=recipe,
+                   common_engine_args=common_args + option_args(options),
                    mtp_duplicate_bytes=mtp_duplicate, block_owners=owners,
                    fixed_blocks={shard: block for (block, _), shard in all_fixed.items()},
                    fixed_source=fixed_source, resident_backings=backings,
@@ -495,12 +538,20 @@ def package_campaign(spec, base, output):
             priced_frames[shard]["roles_sha256"] = codec.sha256(recipe[shard]["modules"][native]["roles"])
         if fmt in mixed_formats:
             priced_frames[shard].update(role_formats_sha256=fmt, role_units=recipe[shard]["role_units"])
+    flagship = campaign_label(spec["flagship"])
     index = dict(schema=INDEX_SCHEMA, catalog_revision="catalog", sensitivity_sha256=sref["sha256"],
                  priced_frames_sha256=codec.sha256(priced_frames),
                  fixed_source_sha256=codec.sha256(fixed_source),
                  resident_backings_sha256=codec.sha256(backings),
                  optional_residency_sha256=codec.sha256(residency),
-                 serving_sha256=mref["sha256"], stage0_2=provenance, text_only_engine_args=text_args, tiers={})
+                 serving_sha256=mref["sha256"], stage0_2=provenance, text_only_engine_args=text_args,
+                 common_engine_args=common_args, engine_options=options, flagship=flagship, tiers={})
+    if "repo_id" in spec:
+        require(isinstance(spec["repo_id"], str) and spec["repo_id"], "invalid repo_id")
+        index.update(repo_id=spec["repo_id"], serving_image=priced_serving_image(priced),
+                     weight_content_schema=shipcard.WEIGHT_CONTENT_MANIFEST_SCHEMA)
+    if "flagship_engine_args" in spec:
+        index["flagship_engine_args"] = spec["flagship_engine_args"]
     catalog = CheckpointCatalog(codec.encoded(index), sensitivity)
     choices = {}
     epsilon = Fraction(str(spec.get("epsilon", "0.0005")))
@@ -523,31 +574,20 @@ def package_campaign(spec, base, output):
                     info = catalog.describe(choice, card_bytes=card)
                     del info["shards"]
                     del info["resident_params"]
-                    info["native_revision"] = None if choice.required_engine_args else name
+                    info["native_revision"] = catalog.native_revision(name, vision, mtp)
                     if edition in releases:
                         info["release"] = label
                         if info["native_revision"]:
                             ladder = edition + ("-vl" if vision else "") + ("-mtp" if mtp else "")
                             index.setdefault("release_ladders", {}).setdefault(ladder, []).append(name)
                     index["tiers"][name] = info
-    flagship = campaign_label(spec["flagship"])
     if flagship.endswith("-mtp") and (refusal := components["mtp"]["refusal"]):
         raise ValueError(refusal)
     require(flagship in choices, "flagship must name a catalog tier")
-    require(not choices[flagship].required_engine_args, "flagship must load with zero engine arguments")
-    index["flagship"] = flagship
-    readme = (f"# Tessera checkpoint\n\nThe default revision is `{flagship}`. "
-              "Pass a tier's `native_revision` from `manifests/index.json` to `--revision`. "
-              "Use the catalog selector to materialize tiers with `native_revision: null`. "
-              "Give `--acknowledge-engine-args` when you materialize these tiers. "
-              "Pass their `required_engine_args` to vLLM.\n")
-    if text_args:
-        readme += "\nQwen4 text-only tiers require `--language-model-only`. Tiers with `-vl` include vision weights.\n"
-    if "mtp" in residency:
-        readme += "\nMTP tiers require `--speculative-config` in the serving command.\n"
-    elif refusal := components["mtp"]["refusal"]:
-        readme += f"\n{refusal}\n"
-    write(catalog_root, INDEX, codec.encoded(index))
     catalog = CheckpointCatalog(codec.encoded(index), sensitivity)
-    native = {name: choice for name, choice in choices.items() if not choice.required_engine_args}
-    _publish_revisions(output, catalog_root, catalog, serving, native | {"main": choices[flagship]}, readme.encode(), companion)
+    native = {name: choices[name] for name, tier in index["tiers"].items() if tier["native_revision"]}
+    require(flagship in native, "flagship must load with zero engine arguments beyond declared launch options")
+    write(catalog_root, INDEX, codec.encoded(index))
+    _publish_revisions(output, catalog_root, catalog, serving, native | {"main": choices[flagship]},
+                       companion, base, spec.get("shipcards", {}), shipcard)
+    verify_revision_trees(output, shipcard=shipcard)

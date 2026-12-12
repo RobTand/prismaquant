@@ -10,7 +10,7 @@ from stat import S_ISREG
 from struct import unpack
 
 from .contract_checks import Contract, strict_json_loads
-from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_range_sha256hex
+from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_range_sha256hex, file_sha256hex
 from .pact_campaign_roles import (
     block_format_key, censused_embedding_owner, censused_head_owner, modeled_roles_digest, module_role_formats,
     is_embedding_weight, optional_component, require_distinct_block_owners, routed_rungs, tie_word_embeddings_flags,
@@ -518,6 +518,72 @@ def freeze_file(source, destination, digest, size=None):
                 and fstat(src.fileno()).st_size == count, f"file identity differs for {source.name}")
     destination.chmod(0o444)
     return dict(bytes=count, sha256=digest)
+
+
+class HubFiles:
+    """Pin the catalog branch once. Download uncached weights directly into private staging."""
+
+    def __init__(self, repo, report):
+        import re
+        from huggingface_hub import HfApi
+
+        self.api, self.repo, self.report = HfApi(), repo, report
+        info = self.api.model_info(repo, revision="catalog", files_metadata=True)
+        require(re.fullmatch("[0-9a-f]{40}", info.sha or ""), "Hub catalog needs an immutable commit")
+        self.revision = info.sha
+        self.sizes = {s.rfilename: s.size for s in info.siblings}
+        self.cached = {}
+
+    def estimate(self, files, *, output=None):
+        from huggingface_hub import try_to_load_from_cache
+        from pathlib import Path
+
+        self.cached, self.links = {}, set()
+        download = disk = 0
+        for name, record in files.items():
+            size = record["bytes"]
+            require(type(size) is int and size > 0 and self.sizes.get(name) == size, f"Hub file size differs for {name}")
+            path = try_to_load_from_cache(self.repo, name, revision=self.revision)
+            if isinstance(path, str):
+                source = self.cached[name] = Path(path).resolve(strict=True)
+                stat = source.stat()
+                require(S_ISREG(stat.st_mode) and stat.st_size == size, f"file identity differs for {name}")
+                if output and not stat.st_mode & 0o222 and stat.st_dev == output.stat().st_dev:
+                    self.links.add(name)
+                    continue
+            else:
+                download += size
+            disk += size
+        return download, disk
+
+    def __call__(self, name):
+        size, _ = self.estimate({name: {"bytes": self.sizes[name]}})
+        self.report(name, size, size)
+        return self.cached.get(name) or self.api.hf_hub_download(self.repo, name, revision=self.revision)
+
+    def stage(self, files, output):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from .io_engine import ordered_io_windows
+
+        def transfer(name):
+            record, dest = files[name], output / name
+            if name in self.links:
+                dest.hardlink_to(self.cached[name])
+            elif name in self.cached:
+                return freeze_file(self.cached[name], dest, record["sha256"], record["bytes"])
+            else:
+                path = Path(self.api.hf_hub_download(self.repo, name, revision=self.revision, local_dir=str(scratch_root)))
+                require(not path.is_symlink() and path.resolve() == scratch_root / name, f"unexpected Hub path for {name}")
+                path.rename(dest)
+                dest.chmod(0o444)
+            require(S_ISREG(dest.lstat().st_mode) and dest.stat().st_size == record["bytes"]
+                    and file_sha256hex(dest) == record["sha256"], f"file identity differs for {name}")
+
+        with TemporaryDirectory(dir=output) as scratch:
+            scratch_root = Path(scratch).resolve()
+            for _ in ordered_io_windows(files, lambda pool, name: pool.submit(transfer, name).result, workers=4):
+                pass
 
 
 def checkpoint_documents(catalog, choice, recipe, config, args, draft_layers):
