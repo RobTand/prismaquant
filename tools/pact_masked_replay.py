@@ -3,7 +3,6 @@
 import argparse
 from collections import defaultdict
 from fractions import Fraction
-import json
 from math import fsum, inf, isfinite, lcm, nextafter
 from pathlib import Path
 import re
@@ -12,19 +11,22 @@ from scipy.optimize import milp
 
 from prismaquant.activation_operators import weight_format
 from prismaquant.contract_checks import strict_json_loads
-from prismaquant.digests import bytes_sha256hex
+from prismaquant.digests import DIRECT_ASCII_STRICT, bytes_sha256hex, is_sha256hex
 from prismaquant.exact_mckp import solve_exact_mckp
 from prismaquant.pact_campaign_roles import block_format_key, format_lane
+from prismaquant.pact_checkpoint_reuse import revision_reuse
 from prismaquant.pact_continuous_surface import require_b2_measurement
 from prismaquant.pact_frontier_acquisition import propose
 from prismaquant.pact_release_master import ReleaseMaster
 from prismaquant.pact_release_sharing import ReleaseBlock, ReleaseOption
 
 
-def _domain(schedule):
+def _masked_domain(schedule):
     """Keep prices behind a lookup. Uniform blocks reveal all their members together."""
     legal, sources, widths, owners = {}, {}, {}, set()
     for rows in schedule["blocks"]:
+        if not rows:
+            raise ValueError("empty block")
         name = rows[0]["operators"][0]["module"]
         members = sorted(rows[0]["assignment"])
         if not members or name in legal or owners.intersection(members):
@@ -50,14 +52,16 @@ def _domain(schedule):
             choices.append(dict(assignment=assignment, resident_bytes=size))
             for u, f in assignment.items():
                 widths[u] = (kind, len(members) if uniform else 1)
-                sources[u, f] = row if uniform else schedule["per_unit"][u][f]
+                if uniform:
+                    sources[u, f] = row
 
     def read(u, f):
-        row = sources[u, f]
+        row = sources[u, f] if (u, f) in sources else schedule["per_unit"][u][f]
         require_b2_measurement(row)
-        loss = Fraction(row["b2"] if "b2" in row else row["loss"])
-        if loss < 0:
-            raise ValueError("negative B2")
+        value = row["loss"] if (u, f) in sources else row["b2"]
+        loss = Fraction(value)
+        if isinstance(value, bool) or loss < 0:
+            raise ValueError("invalid B2")
         return loss
 
     return legal, widths, read
@@ -114,9 +118,11 @@ def _options(schedule, legal, read):
         for choice, row in zip(block["choices"], rows, strict=True):
             assignment = choice["assignment"]
             fmt = block_format_key(assignment)
-            rates = tuple((family, q) for family, _, q in map(format_lane, map(assignment.get, sorted(assignment))))
+            rates = tuple(format_lane(assignment[u])[::2] for u in sorted(assignment))
             key = name, block_format_key({u: weight_format(f) for u, f in assignment.items()})
             loss = sum(read(u, f) for u, f in assignment.items())
+            if type(row["wire_bytes"]) is not int or row["wire_bytes"] <= 0:
+                raise ValueError(f"{name}: invalid wire bytes")
             if loss != Fraction(row["loss"]):
                 raise ValueError(f"{name}: B2 differs from member sum")
             option = ReleaseOption(fmt, rates, (key,), tuple(row["resident_bytes"]), loss)
@@ -160,16 +166,29 @@ def _master(menus, caps, fixed, pin):
     return ReleaseMaster(blocks, payload, caps, [fixed] * len(caps))
 
 
-def _sharing(menus, caps, fixed, winners):
+def _sharing(menus, caps, fixed, winners, files):
     results = {}
     for mode, pin in (("unpinned", None), ("pinned", winners[caps[-1]]["formats"])):
-        report = _master(menus, caps, fixed, pin=pin).solve()
+        report = _master(menus, caps, fixed, pin).solve()
         ref = report.pop("independent")
         if any(r["formats"] != winners[c]["formats"] for c, r in zip(caps, ref["releases"], strict=True)):
             raise ValueError("sharing changed the independent reference")
         results["independent"] = ref
         report["saved_bytes"] = ref["unique_frame_bytes"] - report["unique_frame_bytes"]
         results[mode] = report
+    for result in results.values():
+        result["adjacent_new_file_bytes"] = None
+        if files is not None:
+            revisions = {}
+            for cap, r in zip(caps, result["releases"], strict=True):
+                revision = revisions[str(cap)] = {}
+                for n, f in r["formats"].items():
+                    record = files[n][f]
+                    if not is_sha256hex(record["sha256"]) or type(record["bytes"]) is not int or record["bytes"] <= 0:
+                        raise ValueError("invalid packaged file")
+                    revision[n + ".safetensors"] = record
+            reuse = revision_reuse(revisions, {}, {"caps": list(revisions)})["release_ladders"]["caps"]
+            result["adjacent_new_file_bytes"] = reuse["adjacent_new_file_bytes"]
     return results
 
 
@@ -203,12 +222,12 @@ def _work(arms, widths, rounds, timings):
     return work
 
 
-def replay(schedule, caps, *, batch_size=32, max_rounds=64, share_caps=None, timings=None):
+def masked_replay(schedule, caps, *, batch_size=32, max_rounds=64, share_caps=None, timings=None):
     fixed, = schedule["fixed_resident"]
     if (not caps or caps != sorted(set(caps)) or any(type(c) is not int or c < 0 for c in caps)
             or type(fixed) is not int or fixed < 0 or batch_size < 1 or max_rounds < 0):
         raise ValueError("invalid caps or acquisition budget")
-    legal, widths, read = _domain(schedule)
+    legal, widths, read = _masked_domain(schedule)
     floor = fixed + sum(min(c["resident_bytes"] for c in b["choices"]) for b in legal.values())
     feasible = [c for c in caps if c >= floor]
     if not feasible:
@@ -235,20 +254,25 @@ def replay(schedule, caps, *, batch_size=32, max_rounds=64, share_caps=None, tim
                     delta = (x - best) / denom if denom else 0 if x == best else None
                     row[key] = float(delta) if delta is not None else None
                     row[key + "_exact"] = str(delta) if delta is not None else None
+                    if key == "regret" and row["certified"] and (delta is None or delta >= Fraction(1, 200)):
+                        raise ValueError("acquisition certificate contradicts exact regret")
             if d:
                 row["match"] = d["formats"] == c["formats"]
                 row["block_match"] = sum(d["formats"][n] == f for n, f in c["formats"].items()) / len(legal)
                 if seen.keys() == all_cells:
-                    row.update(certified=True, lower=c["b2"])
+                    row.update(certified=True, exact_lower=c["b2_exact"])
     share = feasible if share_caps is None else share_caps
     if share != sorted(set(share)) or not set(share) <= set(feasible):
         raise ValueError("sharing requires increasing feasible caps")
     rounds = len(trace) - 1
+    matches = sum(r.get("match", False) for r in releases)
     return dict(schema="prismaquant.pact_masked_replay.v1", scope=schedule["scope_digest"], floor=floor,
                 blocks=len(legal), choices=sum(map(len, menus.values())), releases=releases, rounds=rounds,
+                exact_matches=matches, feasible_caps=len(feasible), match_rate=matches / len(feasible),
                 batch_size=batch_size, max_rounds=max_rounds, reveals=trace,
                 work=_work(arms, widths, rounds, timings), share_caps=share,
-                sharing=_sharing(menus, share, fixed, winners["C"]) if len(share) > 1 else {})
+                sharing=_sharing(menus, share, fixed, winners["C"], schedule.get("packaged_files"))
+                if len(share) > 1 else {})
 
 
 def markdown(report):
@@ -266,17 +290,21 @@ def markdown(report):
         lines.append("| " + " | ".join([str(r["cap"]), *losses, gain, pct(r.get("regret")),
                      str(r.get("match", "—")), pct(r.get("block_match")), str(r.get("certified", "—"))]) + " |")
     d = report["work"]["D"]
-    lines += ["", f"D avoids {pct(d['wires_avoided'])} of wires and {pct(d['probes_avoided'])} of probes.",
+    lines += ["", f"After {report['rounds']} rounds, D matches C at {report['exact_matches']} "
+              f"of {report['feasible_caps']} feasible caps.",
+              f"D avoids {pct(d['wires_avoided'])} of wires and {pct(d['probes_avoided'])} of probes.",
               f"The unit cost model saves {d['unit_seconds_saved']} s."]
     if "modeled_seconds_saved" in d:
         lines.append(f"The timing model saves {d['modeled_seconds_saved']:.2f} s.")
     if report["sharing"]:
-        lines += ["", "| E | Unique frame B | Saved B | Adjacent new frame B | B2 regret | Status |",
-                  "|---|---:|---:|---|---|---|"]
+        lines += ["", f"Sharing caps in bytes {report['share_caps']}", "",
+                  "| E | Unique frame B | Saved B | Adjacent new frame B | New file B | B2 regret | Status |",
+                  "|---|---:|---:|---|---|---|---|"]
         for mode, arm in report["sharing"].items():
             regret = ", ".join(pct(r["relative_b2_delta"]) for r in arm["releases"])
             lines.append(f"| {mode} | {arm['unique_frame_bytes']} | {arm.get('saved_bytes', 0)} | "
-                         f"{arm['adjacent_new_wire_bytes']} | {regret} | {arm.get('status', 'reference')} |")
+                         f"{arm['adjacent_new_wire_bytes']} | {arm['adjacent_new_file_bytes'] or '—'} | "
+                         f"{regret} | {arm.get('status', 'reference')} |")
     return "\n".join(lines) + "\n"
 
 
@@ -293,10 +321,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     raw = args.schedule.read_bytes()
     timings = strict_json_loads(args.timings.read_bytes(), duplicate=ValueError) if args.timings else None
-    result = replay(strict_json_loads(raw, duplicate=ValueError), args.caps, batch_size=args.batch_size,
-                    max_rounds=args.max_rounds, share_caps=args.share_caps, timings=timings)
+    result = masked_replay(strict_json_loads(raw, duplicate=ValueError), args.caps, batch_size=args.batch_size,
+                           max_rounds=args.max_rounds, share_caps=args.share_caps, timings=timings)
     result.update(schedule_sha256=bytes_sha256hex(raw), timings=timings)
-    args.json.write_text(json.dumps(result, sort_keys=True, allow_nan=False) + "\n")
+    args.json.write_text(DIRECT_ASCII_STRICT.text(result) + "\n")
     args.markdown.write_text(markdown(result))
 
 

@@ -13583,6 +13583,7 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/exact_mckp",
         ":prismaquant/pact_campaign_roles",
+        ":prismaquant/pact_checkpoint_reuse",
         ":prismaquant/pact_continuous_surface",
         ":prismaquant/pact_frontier_acquisition",
         ":prismaquant/pact_release_master",

@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from tools.pact_masked_replay import acquire, main, replay
+from tools.pact_masked_replay import acquire, main, masked_replay
 
 
 LOW, MID, HIGH = (f"TESSERA_BF16_K1_R{q}" for q in (768, 832, 896))
@@ -27,7 +27,7 @@ def test_fit_boundary_regret_and_budget():
     data = schedule(block("a", (LOW, 4, 10), (MID, 3, 7), (HIGH, 6, 4)),
                     block("b", (LOW, 1, 2), (HIGH, 3, 1)))
     caps = [4, 5, 6, 7, 8, 10]
-    limited = replay(data, caps, max_rounds=0, share_caps=[])
+    limited = masked_replay(data, caps, max_rounds=0, share_caps=[])
     below, unlocked, tight, *rest = limited["releases"]
     assert below["C"] is None and not below["unlocked"]
     assert unlocked["unlocked"] and unlocked["B"] is unlocked["D"] is None
@@ -35,7 +35,7 @@ def test_fit_boundary_regret_and_budget():
     assert tight["D"] == tight["B"] and not tight["certified"]
     assert tight["block_match"] == .5 and not tight["match"]
     assert limited["work"]["D"]["probes_avoided"] == .2
-    result = replay(data, caps, batch_size=1, share_caps=[])
+    result = masked_replay(data, caps, batch_size=1, share_caps=[])
     assert result["reveals"][1:] == [[("a", MID)]]
     for row, optimum in zip(result["releases"][1:], [9, 9, 8, 6, 5], strict=True):
         assert row["D"] == row["C"] and row["match"] and row["certified"]
@@ -66,7 +66,7 @@ def test_activation_aliases_share_encodes_and_charge_separate_scores():
     timing = dict(teacher_seconds=5, dense={FP8: dict(encode_seconds=3, score_seconds=1),
                                           ALIAS: dict(score_seconds=4), MID: dict(encode_seconds=7, score_seconds=2),
                                           HIGH: dict(encode_seconds=5, score_seconds=3)})
-    result = replay(data, [2], timings=timing)
+    result = masked_replay(data, [2], timings=timing)
     assert result["releases"][0]["D"]["formats"] == {"x": ALIAS}
     work = result["work"]
     assert work["C"]["wires"] == 3 and work["C"]["probes"] == 4
@@ -75,20 +75,32 @@ def test_activation_aliases_share_encodes_and_charge_separate_scores():
     assert work["D"]["modeled_seconds"] == 21
     timing["dense"][MID]["score_seconds"] = -1
     with pytest.raises(ValueError, match="invalid timing"):
-        replay(data, [2], timings=timing)
+        masked_replay(data, [2], timings=timing)
 
 
 def test_sharing_pins_the_assignment_and_counts_only_new_frames():
     data = schedule(block("x", (LOW, 9, 100), (HIGH, 11, "498/5")))
-    arms = replay(data, [10, 12])["sharing"]
+    data["packaged_files"] = {"x": {LOW: {"sha256": "a"*64, "bytes": 239},
+                                     HIGH: {"sha256": "b"*64, "bytes": 241}}}
+    arms = masked_replay(data, [10, 12])["sharing"]
     ref, free, pin = (arms[k] for k in ("independent", "unpinned", "pinned"))
     assert ref["unique_frame_bytes"] == pin["unique_frame_bytes"] == 40
     assert free["unique_frame_bytes"] == 19 and free["saved_bytes"] == 21
     assert pin["adjacent_new_wire_bytes"] == [21] and free["adjacent_new_wire_bytes"] == [0]
+    assert pin["adjacent_new_file_bytes"] == [241] and free["adjacent_new_file_bytes"] == [0]
     assert pin["releases"][1]["formats"] == ref["releases"][1]["formats"] == {"x": HIGH}
     assert free["releases"][1]["formats"] == {"x": LOW}
     assert free["releases"][1]["relative_b2_delta"] == pytest.approx(1 / 249)
     assert pin["status"] == free["status"] == "certified"
+
+
+def test_zero_oracle_and_exact_ties():
+    data = schedule(block("x", (LOW, 2, 1), (MID, 3, 0), (HIGH, 4, 0)))
+    limited = masked_replay(data, [4, 5], max_rounds=0, share_caps=[])
+    tight, loose = limited["releases"]
+    assert tight["gain"] == 1 and tight["regret"] is None and not tight["certified"]
+    assert loose["regret"] == 0 and not loose["match"] and loose["certified"]
+    assert loose["C"]["formats"] == {"x": MID}
 
 
 def test_unpruned_mixed_choice_uses_measured_member_losses():
@@ -96,14 +108,14 @@ def test_unpruned_mixed_choice_uses_measured_member_losses():
                           ({"x": HIGH, "y": HIGH}, 4, 3)))
     data["per_unit"] = {"x": {LOW: {"b2": 6}, MID: {"b2": 3}, HIGH: {"b2": 2}},
                         "y": {LOW: {"b2": 2}, HIGH: {"b2": 1}}}
-    result = replay(data, [4, 5])
+    result = masked_replay(data, [4, 5])
     assert result["releases"][0]["C"]["b2_exact"] == "5"
     assert result["releases"][0]["D"]["b2_exact"] == "5"
     assert result["work"]["C"]["probes"] == 5
     assert result["sharing"]["pinned"]["unique_frame_bytes"] == 27
     data["per_unit"]["x"][MID]["b2"] = 4
     with pytest.raises(ValueError, match="member sum"):
-        replay(data, [4, 5])
+        masked_replay(data, [4, 5])
 
 
 def test_cli_emits_repeatable_json_and_markdown(tmp_path):
