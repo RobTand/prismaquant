@@ -2,7 +2,7 @@
 from collections import defaultdict
 from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
-from math import inf, isfinite, nextafter, prod
+from math import fsum, inf, isfinite, nextafter, prod
 from functools import cache, lru_cache
 from heapq import heapify, heappop, heappush
 from typing import Callable
@@ -299,9 +299,32 @@ def _mixed_choices(block, domain, cell, priced, caps):
                    unpriced=support)
 
 
+def _sharing_allowances(policy, budgets, blocks):
+    """Protect every sharing cap. A different menu or a weighted objective can invalidate U."""
+    if policy is None:
+        return {}
+    ladder = policy.get("budgets", budgets)
+    alpha = policy.get("alpha", .005)
+    values = alpha if isinstance(alpha, (list, tuple)) else [alpha] * len(ladder)
+    restricted = any(limit > policy.get("max_classes", 4) for b in blocks.values()
+                     for limit in b.get("class_limits", {}).values())
+    allowances = {}
+    for budget, value in zip(ladder, values, strict=True):
+        cap, = budget["resident_by_rank"] if "resident_by_rank" in budget else (budget["resident_bytes"],)
+        allowance = Fraction(str(value))
+        if allowance < 0:
+            raise ValueError("invalid per-release allowance")
+        if restricted or budget.get("formats") or policy.get("gamma") is not None:
+            allowances[cap] = None
+        elif allowances.get(cap, 0) is not None:
+            allowances[cap] = max(allowances.get(cap, 0), allowance)
+    return allowances
+
+
 def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, tol=.005, abs_tol=0.,
             scope=None, pilot=None, features=None, exclusions=(), layers_per_shard=1,
-            load_seconds=1., encode_seconds=1., score_seconds=1., max_dp_work=250000, resident_replay=None):
+            load_seconds=None, encode_seconds=None, score_seconds=None, timings=None, release_sharing=None,
+            max_dp_work=250000, resident_replay=None):
     """Price a complete legal block menu using verified, same-draw Stage 1 rows.
 
     Each choice binds its assignment to an optimistic byte charge and an optional
@@ -312,20 +335,31 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
             or type(layers_per_shard) is not int or layers_per_shard < 1):
         raise ValueError("invalid acquisition policy")
     features = features or {}
+    sharing = _sharing_allowances(release_sharing, budgets, legal_blocks)
+    requested = len(budgets)
+    covered = {b["resident_bytes"] for b in budgets if b.get("isolated_latency_ms") is None}
+    budgets = [*budgets, *(dict(resident_bytes=c) for c in sorted(sharing.keys() - covered))]
     if pilot and not scope:
         raise ValueError("a pilot requires a fit identity")
     estimates = campaign_estimates(observations, legal_blocks, scope or "unscoped", pilot or {})
     for n, f in features.items():
         if not f.get("capture_identity") or not f.get("normalization"):
             raise ValueError(f"{n}: ranking features need capture identity and normalization")
-    def seconds(table, *keys):
-        value = table
+    timings = timings or {}
+    def seconds(value, *keys):
         for k in keys:
             if isinstance(value, dict):
                 value = value[k]
         if type(value) not in (float, int) or not isfinite(value) or value < 0:
             raise ValueError("invalid marginal seconds")
         return value
+
+    def marginal(unit, fmt, field, override):
+        # Replay timings key encodes by physical format and scores by activation format.
+        if override is not None:
+            return seconds(override, unit, fmt)
+        row = timings.get(structures[unit], {}).get(fmt, {})
+        return seconds(row.get(field, 1.))
 
     @cache
     def has_wire(unit, fmt):
@@ -348,7 +382,7 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
         band = estimate.lower if estimate and estimate.calibrated and not exact else 0
         return lower, max(lower, Fraction(band)), exact
     menus, measured, seeds, seed_menu, deferred = {}, {}, set(), defaultdict(list), defaultdict(list)
-    owners = set()
+    structures = {}
     # Reserve mandatory private bytes in the other blocks before choosing a census to request.
     floors = {name: min((r.get("private_bytes", r.get("resident_lower_bytes", r.get("resident_bytes"))) or 0
                          for r in block.get("choices", ())), default=0)
@@ -360,9 +394,9 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
         choices = list(block.get("choices", ()))
         relaxations = block.get("relaxed_formats", ())
         roster = set(choices[0]["assignment"] if choices else next(iter(relaxations), {}))
-        if not roster or owners & roster:
+        if not roster or structures.keys() & roster:
             raise ValueError("invalid acquisition block ownership")
-        owners.update(roster)
+        structures.update(dict.fromkeys(roster, block.get("structure", "dense")))
         priced = {tuple(sorted(c["assignment"].items())) for c in choices}
         for domain in relaxations:
             # Independent member choices include every fused or K-class schedule.
@@ -414,7 +448,8 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
         menus[name], measured[name] = opts, feasible
 
     releases, gains, seeds_needed, forced = [], defaultdict(dict), set(), defaultdict(list)
-    thresholds = {}
+    thresholds, sharing_pending = {}, False
+    can_stop = True
     min_bytes = {name: min(r.bytes_min for r in rows) for name, rows in menus.items()}
     minimum = sum(min_bytes.values())
     min_delay = {name: min(r.latency or 0 for r in rows) for name, rows in menus.items()}
@@ -478,34 +513,46 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
             if discrete is not None:
                 bound = max(bound, discrete)
         done = certified(bound)
-        minima = {n: min(loss + price*size for r in rows for size, loss in [_point(r, price, "lower")]) for n, rows in
-                  (remaining if possible else menus).items()}
+        def priced(row):
+            size, loss = _point(row, price, "lower")
+            return loss + price * size
+        minima = {n: min(map(priced, rows)) for n, rows in (remaining if possible else menus).items()}
         base = sum(minima.values()) - price*cap
+        shared = latency is None and budget["resident_bytes"] in sharing
+        allowance = sharing[budget["resident_bytes"]] if shared else 0
+        limit = upper * (1 + allowance) if upper is not None and allowance is not None else None
+        can_stop &= limit is not None
+        pending = False
         for name, options in menus.items():
-            if upper is not None:
+            if limit is not None:
                 for key, value in _cell_prices(options, price).items():
                     rest = value - cell(*key)[0]
-                    thresholds[key] = max(thresholds.get(key, 0), upper - base + minima[name] - rest)
+                    thresholds[key] = max(thresholds.get(key, 0), limit - base + minima[name] - rest)
             a = min((sum(cell(n, f)[0] for n, f in c.assignments.items())+price*c.resident_bytes
                      for c in known[name]), default=None)
             seed_size = min((r.bytes_min for r in options if not r.relaxation), default=None)
             for i, r in enumerate(options):
-                if (name, i) in excluded or r.relaxation:
+                if (name, i) in excluded:
                     continue
-                fixed_lower = base - minima[name] + r.lower + price*r.bytes_min
-                if upper is not None and fixed_lower > upper:
-                    forced[name, i].append(dict(release=m, reason="forced_choice_lower_bound", lower=_outward(fixed_lower, -inf), incumbent=_outward(upper, inf)))
+                fixed_lower = base - minima[name] + priced(r)
+                if limit is not None and fixed_lower > limit:
+                    if not r.relaxation:
+                        forced[name, i].append(dict(release=m, reason="forced_choice_lower_bound",
+                            lower=_outward(fixed_lower, -inf), incumbent=_outward(upper, inf), elimination_limit=_outward(limit, inf)))
                     continue
-                if done or dual is None:
+                # Sharing must resolve every remaining contender before it spends its allowance.
+                pending |= shared and not r.complete
+                if r.relaxation or (done and not shared) or dual is None:
                     continue
                 if upper is None and r.bytes_min == seed_size and not r.relaxation:
                     seeds_needed.add((name, i))
                 gain = max(0, a-r.lower-price*r.bytes_min) if a is not None else 0
                 gains[name, i][m] = float(gain / max(upper or 1, Fraction(1, 10**30))) * weights[m]/sum(weights)
+        sharing_pending |= pending
         releases.append(dict(budget=budget, resident_bytes=resident, resident_cap_verified=incumbent is not None, assignment=None if incumbent is None else
                              {n: f for c in incumbent.values() for n, f in c.assignments.items()},
                              incumbent=_outward(upper, inf), dual_lower=_outward(dual, -inf), price=float(price),
-                             lower=_outward(bound, -inf), certified=done, relaxation_feasible=dual is not None,
+                             lower=_outward(bound, -inf), certified=done and not pending, relaxation_feasible=dual is not None,
                              relative_gap=(float((upper-bound)/bound) if upper is not None and bound else None),
                              statistical_relative_gap=(float((upper-stat)/stat) if upper is not None and stat else None),
                              statistical_lower=_outward(stat, -inf),
@@ -527,7 +574,7 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
                     dependencies.add(anchor)
 
     candidates = defaultdict(list)
-    if any(row["incumbent"] is None for row in releases):
+    if not can_stop:
         thresholds.clear()
     for name, i in dependencies:
         for key in menus[name][i].missing:
@@ -545,11 +592,9 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
                 resident_requests.append(dict(block=name, assignment=r.assignment, profile=r.profile))
             if not r.missing and not wires:
                 continue
-            # Aliases of one physical profile enter the same request.
-            group = tuple(sorted({weight_format(f) for f in r.assignment.values()}))
-            candidates[layer//layers_per_shard, group].append((name, i, r, wires))
+            candidates[layer//layers_per_shard].append((name, i, r, wires))
     batches = []
-    for (bundle, _), items in candidates.items():
+    for bundle, items in candidates.items():
         by_release = defaultdict(dict)
         evals, wires = set(), set()
         for name, i, r, absent in items:
@@ -559,8 +604,12 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
                 by_release[m][name] = max(by_release[m].get(name, 0.), gain)
         delta = sum(sum(blocks.values()) for blocks in by_release.values())
         layers = {legal_blocks[n]["layer"] for n, _, _, _ in items}
-        load = sum(seconds(load_seconds, str(layer)) for layer in layers) if isinstance(load_seconds, dict) else seconds(load_seconds)
-        duration = load + sum(seconds(encode_seconds, *k) for k in wires) + sum(seconds(score_seconds, *k) for k in evals)
+        loads = load_seconds if load_seconds is not None else timings.get("load_seconds", 1.)
+        load = fsum(seconds(loads, str(layer)) for layer in layers)
+        teacher = seconds(timings.get("teacher_seconds", 0.)) if evals else 0.
+        encode = fsum(marginal(*k, "encode_seconds", encode_seconds) for k in wires)
+        score = fsum(marginal(*k, "score_seconds", score_seconds) for k in evals)
+        duration = load + teacher + encode + score
         if duration <= 0:
             raise ValueError("a nonempty acquisition batch needs positive marginal seconds")
         formats = defaultdict(list)
@@ -603,7 +652,8 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
                         not all(r["certified"] for r in releases)]
     return dict(estimates=dict(intervals), pending_profile_modules=pending_profiles, coverage=(pilot or {}).get("policy", {}).get("coverage", .9),
                 schema="prismaquant.pact_frontier_acquisition.v1", currency="pact_v2_b2", scope=scope,
-                releases=releases, certified=all(r["certified"] for r in releases), features=features,
+                releases=releases[:requested], additional_sharing_caps=releases[requested:], sharing_pending=sharing_pending,
+                certified=all(r["certified"] for r in releases), features=features,
                 seed_unit_formats=dict(seed_menu), deferred_extremes={n: fs for n, fs in deferred.items() if fs},
                 domain_exclusions=[*exclusions, *resources], forced_exclusions=pruned, missing_evals=sorted(missing_evals),
                 missing_wires=sorted(missing_wires), resident_requests=resident_requests, missing_censuses=resident_requests, next_batches=batches)

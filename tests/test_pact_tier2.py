@@ -1133,7 +1133,7 @@ def test_step1a_cell_cutoff_accounts_for_siblings_bytes_and_all_caps():
     costs["a"][hi] = dict(status="early_stopped_lower_bound", cost_source="early_stopped_lower_bound",
                           completed_windows=1, total_windows=2, b2_lower_bound=5)
     tied = propose(costs, blocks, [dict(resident_bytes=5)], wires)
-    assert not tied["forced_exclusions"]
+    assert [r["assignment"] for r in tied["forced_exclusions"]] == [{"c": lo}]
 
 
 def test_step1a_sharing_guard_keeps_the_whole_allowance_and_reopens_prefixes():
