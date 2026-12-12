@@ -1,6 +1,7 @@
 """Exact PACT selection over a bound physical schedule and integer prices."""
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -1094,6 +1095,16 @@ class _PrefixMinimum:
             i += i & -i
 
 
+def _prefix_masks(points):
+    """Index inclusive coordinate prefixes. Bit i always refers to point i."""
+    for column in zip(*points):
+        values, masks = [], [0]
+        for i in sorted(range(len(column)), key=column.__getitem__):
+            values.append(column[i])
+            masks.append(masks[-1] | (1 << i))
+        yield values, masks
+
+
 def _skyline(rows, budget, depth, axes=None):
     """Sweep full canonical order. A common suffix preserves all additive ties."""
     rows.sort(key=lambda r: (r.sums, r.code, r.peaks))
@@ -1149,15 +1160,32 @@ def _skyline(rows, budget, depth, axes=None):
 
         yield from (rows[k] for k in survivors(list(range(len(rows)))))
         return
-    kept = []
-    for row in rows:
-        for other in kept:
+    # Count one indexed query per full 64-row batch, then one check per remaining pair.
+    batches, tail = [], []
+
+    def dominated(point):
+        for batch in batches:
             budget.compare(depth)
-            if (all(other.sums[j] <= row.sums[j] for j in axes)
-                    and all(a <= b for a, b in zip(other.peaks, row.peaks))):
-                break
-        else:
-            kept.append(row)
+            possible = -1
+            for x, (values, masks) in zip(point, batch):
+                possible &= masks[bisect_right(values, x)]
+                if not possible:
+                    break
+            else:
+                return True
+        for other in tail:
+            budget.compare(depth)
+            if all(a <= b for a, b in zip(other, point)):
+                return True
+        return False
+
+    for row in rows:
+        point = tuple(row.sums[j] for j in axes) + row.peaks
+        if not dominated(point):
+            tail.append(point)
+            if len(tail) == 64:
+                batches.append(tuple(_prefix_masks(tail)))
+                tail.clear()
             yield row
 
 

@@ -107,6 +107,72 @@ impl Sweep {
         Ok(left)
     }
 }
+
+// Each bit identifies one retained predecessor. An inclusive prefix on each axis
+// leaves exactly the bits whose rows dominate the query on that axis.
+const WIDTH: usize = u64::BITS as usize;
+struct Batch(Vec<Vec<(usize, u64)>>);
+
+impl Batch {
+    fn new(rows: &[Row], axes: &[usize]) -> Self {
+        let mut columns = Vec::with_capacity(axes.len());
+        for &j in axes {
+            let mut column: Vec<_> = (0..WIDTH).map(|i| (i, 1u64 << i)).collect();
+            column.sort_unstable_by_key(|&(i, _)| rows[i].coord(j));
+            let mut prefix = 0;
+            for (_, bits) in &mut column {
+                prefix |= *bits;
+                *bits = prefix;
+            }
+            columns.push(column);
+        }
+        Self(columns)
+    }
+
+    fn dominates(&self, rows: &[Row], axes: &[usize], row: &Row) -> bool {
+        let mut possible = u64::MAX;
+        for (&j, column) in axes.iter().zip(&self.0) {
+            let end = column.partition_point(|&(i, _)| rows[i].coord(j) <= row.coord(j));
+            if end == 0 {
+                return false;
+            }
+            possible &= column[end - 1].1;
+            if possible == 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn dominated(
+    row: &Row,
+    kept: &[Row],
+    axes: &[usize],
+    batches: &mut Vec<Batch>,
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<bool> {
+    // Charge each indexed query and each unindexed pair to the same global budget.
+    let mut chunks = kept.chunks_exact(WIDTH);
+    for (i, rows) in chunks.by_ref().enumerate() {
+        budget.compare(depth)?;
+        if i == batches.len() {
+            batches.push(Batch::new(rows, axes));
+        }
+        if batches[i].dominates(rows, axes, row) {
+            return Ok(true);
+        }
+    }
+    for old in chunks.remainder() {
+        budget.compare(depth)?;
+        if axes.iter().all(|&j| old.coord(j) <= row.coord(j)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub fn skyline(
     mut rows: Vec<Row>,
     mut axes: Vec<usize>,
@@ -129,6 +195,7 @@ pub fn skyline(
         tree.cdq((0..rows.len()).collect(), budget, depth)?;
     }
     let mut kept: Vec<Row> = Vec::new();
+    let mut batches = Vec::new();
     for (i, row) in rows.into_iter().enumerate() {
         let dominated = match axes.as_slice() {
             [] => !kept.is_empty(),
@@ -142,17 +209,7 @@ pub fn skyline(
                 dominated
             }
             [_, _, _] if common_peaks => sweep.as_ref().unwrap().dropped[i],
-            _ => {
-                let mut found = false;
-                for old in &kept {
-                    budget.compare(depth)?;
-                    if axes.iter().all(|&j| old.coord(j) <= row.coord(j)) {
-                        found = true;
-                        break;
-                    }
-                }
-                found
-            }
+            _ => dominated(&row, &kept, &axes, &mut batches, budget, depth)?,
         };
         if !dominated {
             if let Some(base) = prior {
