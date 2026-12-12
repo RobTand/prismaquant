@@ -60,6 +60,22 @@ def test_acquisition_does_not_read_unrequested_cells():
     assert seen == {("x", LOW): 7, ("x", HIGH): 3}
     assert bounds == {1: dict(lower=7., certified=True)}
 
+    # Both hidden cells fit. Equal gains buy layer 0 first. Layer 1 must stay masked.
+    legal["y"] = dict(layer=1, choices=[dict(assignment={"y": f}, resident_bytes=s)
+                                        for f, s in [(LOW, 1), (MID, 2), (HIGH, 3)]])
+    reads.clear()
+
+    def one_round(unit, fmt):
+        if fmt == MID:
+            assert unit == "x"
+            reads.append((unit, fmt))
+            return Fraction(1)
+        return read(unit, fmt)
+
+    seen, trace, bounds = acquire(legal, one_round, [4], 0, batch_size=1, max_rounds=1)
+    assert trace[1:] == [[("x", MID)]] and reads == trace[0] + trace[1]
+    assert len(seen) == len(reads) == 5 and not bounds[4]["certified"]
+
 
 def test_activation_aliases_share_encodes_and_charge_separate_scores():
     data = schedule(block("x", (FP8, 1, 5), (ALIAS, 1, 3), (MID, 3, 2), (HIGH, 4, 1)))

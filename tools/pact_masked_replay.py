@@ -290,8 +290,8 @@ def markdown(report):
         lines.append("| " + " | ".join([str(r["cap"]), *losses, gain, pct(r.get("regret")),
                      str(r.get("match", "—")), pct(r.get("block_match")), str(r.get("certified", "—"))]) + " |")
     d = report["work"]["D"]
-    lines += ["", f"After {report['rounds']} rounds, D matches C at {report['exact_matches']} "
-              f"of {report['feasible_caps']} feasible caps.",
+    lines += ["", f"D matches C at {report['exact_matches']} of {report['feasible_caps']} feasible caps "
+              f"after {report['rounds']} acquisition round{'s' if report['rounds'] != 1 else ''}.",
               f"D avoids {pct(d['wires_avoided'])} of wires and {pct(d['probes_avoided'])} of probes.",
               f"The unit cost model saves {d['unit_seconds_saved']} s."]
     if "modeled_seconds_saved" in d:
