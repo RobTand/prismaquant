@@ -2116,6 +2116,20 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/dag_reconciler",
+    srcs = [
+        "prismaquant/dag_reconciler.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/dag_graph",
+        ":prismaquant/dag_protocol",
+        ":prismaquant/mount_facts",
+        ":prismaquant/staged_manifest",
+    ],
+)
+
+pq_py_library(
     name = "archive/tiny_bakeoff_2026-05-10/local_reconstruct",
     srcs = [
         "archive/tiny_bakeoff_2026-05-10/local_reconstruct.py",
@@ -5111,6 +5125,20 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/dag_graph",
+    srcs = [
+        "prismaquant/dag_graph.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/dag_protocol",
+        ":prismaquant/digests",
+        ":prismaquant/staged_manifest",
+    ],
+)
+
+pq_py_library(
     name = "docs/experiments/3215-priced-unit-formats/summarize",
     srcs = [
         "docs/experiments/3215-priced-unit-formats/summarize.py",
@@ -6592,6 +6620,18 @@ pq_py_library(
         "tools/ci/bazel_parity.py",
         "tools/ci/gate_durations.json",
         "tools/ci/gate_select.py",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/dag_protocol",
+    srcs = [
+        "prismaquant/dag_protocol.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
     ],
 )
 
@@ -10270,6 +10310,20 @@ pq_py_library(
         ":prismaquant/staged_lease",
         ":prismaquant/staged_tier_policy",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/dag_flux_backend",
+    srcs = [
+        "prismaquant/dag_flux_backend.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/dag_protocol",
+        ":prismaquant/digests",
+        ":prismaquant/flux_jobs",
+        ":prismaquant/staged_manifest",
     ],
 )
 
@@ -17272,6 +17326,21 @@ pq_py_library(
     name = "scripts/cold_expert_miner",
     srcs = [
         "scripts/cold_expert_miner.py",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/pact_campaign_reconcile",
+    srcs = [
+        "prismaquant/pact_campaign_reconcile.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/dag_flux_backend",
+        ":prismaquant/dag_graph",
+        ":prismaquant/dag_protocol",
+        ":prismaquant/dag_reconciler",
     ],
 )
 
