@@ -1,14 +1,7 @@
-"""Where each Rust engine is, and the per-crate contract of its environment variables.
+"""Resolve Rust engines from explicit settings, the checkout, then the fleet.
 
-Every Rust bridge asks :func:`locate_engine` for its engine. The crate's own
-environment variables win (Bazel tests and fleet launchers set them). Otherwise
-the engines built from this checkout (``rust/target/engines.json``) or the
-published fleet build (``rust_bins_manifests.json``, when its root is on this
-host) give it. With none of these the engine is missing, and that is an error:
-no bridge has a Python substitute for a missing engine.
-
-Imports only the Python standard library and ``prismaquant.digests`` (itself
-stdlib-only) so it remains a leaf of the import graph.
+Only callers with a Python implementation use optional_engine. A configured
+or mounted engine must pass the same checks in every installation.
 """
 from __future__ import annotations
 
@@ -242,9 +235,11 @@ def _load_rust_env_doc(
 
 
 #: Written by BUILD_COMMAND: the engines built from this checkout, in MANIFEST_SCHEMA.
-LOCAL_MANIFEST_PATH = Path(__file__).resolve().parents[1] / "rust" / "target" / "engines.json"
-CRATES_ROOT = Path(__file__).resolve().parents[1] / "rust" / "crates"
-BUILD_COMMAND = "python tools/build_rust_engines.py"
+_ROOT = Path(__file__).resolve().parents[1]
+LOCAL_MANIFEST_PATH = _ROOT / "rust" / "target" / "engines.json"
+CRATES_ROOT = _ROOT / "rust" / "crates"
+BUILD_SCRIPT = Path(f"{_ROOT}/tools/build_rust_engines.py")
+BUILD_COMMAND = f"python {BUILD_SCRIPT.relative_to(_ROOT)}"
 _engines: dict[str, tuple[str, str | None]] = {}
 
 
@@ -262,17 +257,28 @@ def crate_source_sha256(crate: str) -> str:
     return chunks_sha256hex(frames())
 
 
+def _absent(path: Path) -> bool:
+    """Only ENOENT means absent. A symlink or an access error must not select Python."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
 def _manifest_docs() -> Iterable[tuple[str, object]]:
     """This checkout's build, then the published fleet build."""
-    if LOCAL_MANIFEST_PATH.is_file():
+    if not _absent(LOCAL_MANIFEST_PATH):
         yield str(LOCAL_MANIFEST_PATH), json.loads(
             LOCAL_MANIFEST_PATH.read_text(encoding="utf-8"), object_pairs_hook=_manifest_object_pairs)
-    try:
-        doc = json.loads(DEFAULT_MANIFESTS_PATH.read_text(encoding="utf-8"),
-                         object_pairs_hook=_manifest_object_pairs)["architectures"][platform.machine()]
-    except (OSError, KeyError):
+    if _absent(DEFAULT_MANIFESTS_PATH):
         return
-    yield f"{DEFAULT_MANIFESTS_PATH}[{platform.machine()}]", doc
+    index = json.loads(DEFAULT_MANIFESTS_PATH.read_text(encoding="utf-8"), object_pairs_hook=_manifest_object_pairs)
+    if not isinstance(index, dict) or index.get("schema") != MANIFESTS_INDEX_SCHEMA or not isinstance(index.get("architectures"), dict):
+        raise RustEnvError(f"invalid rust manifest index in {DEFAULT_MANIFESTS_PATH}")
+    arch = platform.machine()
+    if arch in index["architectures"]:
+        yield f"{DEFAULT_MANIFESTS_PATH}[{arch}]", index["architectures"][arch]
 
 
 def fleet_root(arch: str) -> str:
@@ -281,6 +287,10 @@ def fleet_root(arch: str) -> str:
     crates = (doc.get("architectures") or {}).get(arch, {}).get("crates") if doc.get("schema") == MANIFESTS_INDEX_SCHEMA else None
     if not isinstance(crates, dict) or not crates:
         raise RustEnvError(f"{DEFAULT_MANIFESTS_PATH.name} publishes no {arch} engines")
+    return _fleet_root(crates, arch)
+
+
+def _fleet_root(crates: dict, arch: str) -> str:
     root = posixpath.commonpath([posixpath.dirname(_validate_normalized_abs_path(
         entry.get("path") if isinstance(entry, dict) else None, crate)) for crate, entry in crates.items()])
     if root in ("/", "/mnt", "/mnt/shared"):
@@ -288,42 +298,56 @@ def fleet_root(arch: str) -> str:
     return root
 
 
-def _usable(source: str, entry: object, crate: str) -> bool:
-    """A local entry built from the current sources, or a published one whose directory is on this host."""
-    if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
-        return False
-    if source == str(LOCAL_MANIFEST_PATH):
-        return entry.get("source_sha256") == crate_source_sha256(crate)
-    return Path(entry["path"]).parent.is_dir()
+def _missing_engine(crate: str) -> RustEnvError:
+    path, pin, _ = KNOWN_CRATES[crate]
+    message = f"no {crate} engine: set {path}"
+    if CRATES_ROOT.is_dir() and BUILD_SCRIPT.is_file():
+        message += f", or build the engines with {BUILD_COMMAND}"
+    elif pin:
+        message += f" and {pin} for a trusted build"
+    return RustEnvError(message)
 
 
 def locate_engine(crate: str, environ: Mapping[str, str] | None = None) -> tuple[str, str | None]:
-    """The path and SHA-256 pin of ``crate``'s engine.
+    """Require an engine even in an installation without native libraries."""
+    engine = optional_engine(crate, environ)
+    if engine is None:
+        raise _missing_engine(crate)
+    return engine
 
-    The crate's own environment variables win. Otherwise the first manifest from
-    :func:`_manifest_docs` with a usable entry for the crate gives it, after an
-    ``O_NOFOLLOW`` SHA-256 check; its pin is the manifest's SHA-256, even for a crate
-    whose bridge has no pin variable. A local entry built from older sources is skipped.
-    With neither, the engine is missing, and that is an error: no bridge has a Python
-    substitute for a missing engine.
-    """
-    path_env, sha_env, _ = KNOWN_CRATES[crate]
+
+def optional_engine(crate: str, environ: Mapping[str, str] | None = None) -> tuple[str, str | None] | None:
+    """Return None only outside a checkout, without an override or a fleet mount."""
+    path_env, sha_env, mode = KNOWN_CRATES[crate]
     sha_env = sha_env or PIN_EXPORTS.get(crate)
     environ = os.environ if environ is None else environ
     if path_env in environ:
         return environ[path_env], environ.get(sha_env) if sha_env is not None else None
     if sha_env is not None and sha_env in environ:
         raise RustEnvError(f"{sha_env} is set without {path_env}")
-    if crate not in _engines:
-        for source, doc in _manifest_docs():
-            entry = (doc.get("crates") or {}).get(crate) if isinstance(doc, dict) else None
-            if _usable(source, entry, crate):
-                env = _load_rust_env_doc(doc, source=source, crates=[crate])
-                _engines[crate] = env[path_env], entry["sha256"]
-                break
-        else:
-            raise RustEnvError(f"no {crate} engine: set {path_env}, or build the engines with {BUILD_COMMAND}")
-    return _engines[crate]
+    if crate in _engines:
+        return _engines[crate]
+    required = not _absent(CRATES_ROOT) or (mode is not None and mode[0] in environ)
+    for source, doc in _manifest_docs():
+        crates = doc.get("crates") if isinstance(doc, dict) else None
+        entry = crates.get(crate) if isinstance(crates, dict) else None
+        if source == str(LOCAL_MANIFEST_PATH):
+            required = True
+            if not isinstance(entry, dict) or entry.get("source_sha256") != crate_source_sha256(crate):
+                continue
+        elif isinstance(entry, dict):
+            directory = Path(_validate_normalized_abs_path(entry.get("path"), crate)).parent
+            if _absent(directory):
+                if not required and KNOWN_CRATES[crate][1]:
+                    _load_rust_env_doc(doc, source=source, crates=[crate], verify_files=False, verify_sha256=False)
+                required = required or not _absent(Path(_fleet_root(crates, platform.machine())))
+                continue
+        env = _load_rust_env_doc(doc, source=source, crates=[crate])
+        _engines[crate] = env[path_env], entry["sha256"]
+        return _engines[crate]
+    if required:
+        raise _missing_engine(crate)
+    return None
 
 
 def _engine_memfd(name: str, flags: int) -> int:

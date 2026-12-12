@@ -23,7 +23,8 @@ def wheel(monkeypatch, tmp_path):
     doc = index["architectures"]["x86_64"]
     doc["arch"] = platform.machine()
     for crate, entry in doc["crates"].items():
-        entry["path"] = str(tmp_path / "fleet" / "release" / crate)
+        release = "io" if crate == "pq-io-rs" else "release"
+        entry["path"] = str(tmp_path / "fleet" / release / crate)
     index["architectures"] = {doc["arch"]: doc}
     path = tmp_path / "published.json"
     path.write_text(json.dumps(index))
@@ -79,11 +80,18 @@ def test_required_engine_has_installed_instructions(monkeypatch):
     with pytest.raises(rust_engines.RustEnvError, match="set PQ_ALLOCATOR_CORE_RS_LIB") as error:
         allocator_core_rs.allocator_core_engine()
     assert rust_engines.BUILD_COMMAND not in str(error.value)
+    with pytest.raises(rust_engines.RustEnvError, match="set PQ_IO_RS and PQ_IO_RS_SHA256"):
+        io_rs.hash_files([], workers=1)
+    with pytest.raises(rust_engines.RustEnvError, match="set PACT_SOLVE_RS and PACT_SOLVE_RS_SHA256"):
+        rust_engines.locate_engine("pact-solve-rs")
 
 
 def test_broken_fleet_library_is_fatal(tmp_path):
-    release = tmp_path / "fleet" / "release"
-    release.mkdir(parents=True)
+    release = tmp_path / "fleet" / "io"
+    release.parent.mkdir()
+    with pytest.raises(rust_engines.RustEnvError, match="no pq-io-rs engine"):
+        io_rs.library()
+    release.mkdir()
     with pytest.raises(rust_engines.RustEnvError, match="cannot be opened"):
         io_rs.library()
     (release / "pq-io-rs").write_bytes(b"changed")

@@ -1,10 +1,7 @@
 """ctypes bridge to the ``pq-io-rs`` cdylib (standard library and ``digests`` only).
 
-:func:`prismaquant.rust_engines.locate_engine` finds the library and the SHA-256 of its
-bytes. A file that is not the pinned bytes, and a configuration that is set
-but wrong, raise on every call and never fall back: a silent fallback would
-leave no way to say which engine moved the bytes. The bytes that were hashed are the bytes that run, copied into a sealed
-memfd and loaded from that descriptor, which stays open for the process.
+The loader checks the SHA-256 pin and loads the same bytes from a sealed
+memfd. An invalid library or configuration always raises an error.
 
 The library takes descriptors the caller opened and fenced, and caller
 buffers, and releases the GIL for each call (ctypes does). It never opens a
@@ -33,7 +30,7 @@ import stat
 import threading
 
 from .digests import bytes_sha256hex, is_sha256hex
-from .rust_engines import locate_engine
+from .rust_engines import locate_engine, optional_engine
 
 LIB_ENV, SHA_ENV = "PQ_IO_RS", "PQ_IO_RS_SHA256"
 ABI_VERSION = 1
@@ -123,9 +120,13 @@ def _io_rs_load(path: str, pin: str) -> ctypes.CDLL:
     return lib  # the memfd stays open: the loader caches its name
 
 
-def library() -> ctypes.CDLL:
-    """The verified library that :func:`prismaquant.rust_engines.locate_engine` finds."""
-    path, pin = locate_engine("pq-io-rs")
+def library() -> ctypes.CDLL | None:
+    """Callers with a Python implementation can run without the library."""
+    engine = optional_engine("pq-io-rs")
+    return None if engine is None else _library(*engine)
+
+
+def _library(path: str, pin: str | None) -> ctypes.CDLL:
     if not is_sha256hex(pin):
         raise IoRsError(f"{LIB_ENV} requires its lowercase SHA-256 in {SHA_ENV}")
     if not path.startswith("/") or path.startswith("//") or os.path.normpath(path) != path:
@@ -141,6 +142,10 @@ def library() -> ctypes.CDLL:
     if isinstance(lib, IoRsError):
         raise lib
     return lib
+
+
+def _native_library() -> ctypes.CDLL:
+    return _library(*locate_engine("pq-io-rs"))
 
 
 def _raise(code: int, what: str):
@@ -199,7 +204,7 @@ def read_hash_into(fd: int, offset: int, address: int, length: int, eof: bool) -
     file to end at ``offset + length``.
     """
     out = _digest()
-    code = _check(library().pqio_read_hash(fd, offset, address or None, length, int(eof), out),
+    code = _check(_native_library().pqio_read_hash(fd, offset, address or None, length, int(eof), out),
                   "read_hash", (TRUNCATED, LONGER))
     return None if code else bytes(out).hex()
 
@@ -207,7 +212,7 @@ def read_hash_into(fd: int, offset: int, address: int, length: int, eof: bool) -
 def copy_hash(src: int, dst: int, offset: int, length: int) -> str:
     """Copy ``length`` bytes of ``src`` from ``offset`` to ``dst``'s position; their SHA-256."""
     out = _digest()
-    code = _check(library().pqio_copy_hash(src, dst, offset, length, out), "copy_hash",
+    code = _check(_native_library().pqio_copy_hash(src, dst, offset, length, out), "copy_hash",
                   (TRUNCATED, SHORT_WRITE))
     if code == TRUNCATED:
         raise RuntimeError("source extent truncated while copying")
@@ -221,7 +226,7 @@ def write_concat(dst: int, head: bytes, spans) -> tuple[str, int] | None:
     spans = list(spans)
     fds = (ctypes.c_int32 * len(spans))(*(fd for fd, _, _ in spans))
     out, total = _digest(), ctypes.c_uint64()
-    code = _check(library().pqio_write_concat(
+    code = _check(_native_library().pqio_write_concat(
         dst, head, len(head), len(spans), fds, _u64s([b for _, b, _ in spans]),
         _u64s([e for _, _, e in spans]), out, ctypes.byref(total)), "write_concat", (TRUNCATED,))
     return None if code else (bytes(out).hex(), total.value)
@@ -238,7 +243,7 @@ def hash_files(files, workers: int | None = None) -> list[str | BaseException]:
     out = (ctypes.c_ubyte * (32 * len(files)))()
     codes = (ctypes.c_int32 * len(files))()
     fds = (ctypes.c_int32 * len(files))(*(fd for fd, _ in files))
-    _check(library().pqio_hash_files(len(files), fds, _u64s([n for _, n in files]), workers, out, codes),
+    _check(_native_library().pqio_hash_files(len(files), fds, _u64s([n for _, n in files]), workers, out, codes),
            "hash_files")
     results: list[str | BaseException] = []
     for i, code in enumerate(codes):
@@ -256,7 +261,7 @@ def check_safetensors_header(fd: int, *, max_bytes: int = 100_000_000) -> tuple[
     """``(payload base, tensor count)`` of a header that passes the strict rules; else ``ValueError``."""
     base, tensors = ctypes.c_uint64(), ctypes.c_uint64()
     size = os.fstat(fd).st_size
-    code = _check(library().pqio_check_header(fd, size, max_bytes, ctypes.byref(base), ctypes.byref(tensors)),
+    code = _check(_native_library().pqio_check_header(fd, size, max_bytes, ctypes.byref(base), ctypes.byref(tensors)),
                   "check_header", range(10, 10 + len(_HEADER_FAULTS)))
     if code:
         raise ValueError(f"safetensors header refused: {_HEADER_FAULTS[code - 10]}")
