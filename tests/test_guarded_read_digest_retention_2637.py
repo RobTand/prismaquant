@@ -74,10 +74,12 @@ MANIFEST_SOURCE_BLOBS = {
 # In #2541/#1301 digests.py adds two strict JSON profiles and blake2b_16_hex; all guarded callers are unchanged.
 # In #6302 the scratch roots share one mount lookup, the Stage B spill root accepts a tier declared rdma, and the
 # scratch tier grammar and the store's I/O mode move here. The guarded functions match the base.
+# #6302 R2: a scratch root is matched by the mount ID of its open directory, and the store states the bytes of one
+# aligned buffer. The guarded functions match the base.
 CURRENT_SOURCE_BLOBS = {'prismaquant/activation_cache_io.py': ('6a3372f27ad5113d0aa03891bea609ccdf964a72',
                                         '3eedab034bd837bc1c8ef66393f3a741c0ffc1cb7be73f6b83027adfdc4ed536'),
- 'prismaquant/perturbed_x_cache.py': ('3c76687ee3083a5489786d926c8b1aa98a9c86ba',
-                                      '3a2aeb99df4947519c03f6c2e84107b7b4758e9a6916919a4e4d735ea6f48ed0'),
+ 'prismaquant/perturbed_x_cache.py': ('cfdfa83a6ae7337f45f98053a5b6b81b77a2c367',
+                                      '191615966bc7e37153c2790c5973d691c5efa13688a3e8a57a64ba3516e356b5'),
  'prismaquant/digests.py': ('1cc678ff95323c09bc967235aa707dab6a2c12dc',
                             'c67d2c763a83fe0062b694f532c3325ee2b2961f5edc968ab773b02c71c7ba7e'),
  'prismaquant/tensor_digests.py': ('9f9d37ddda938868f2a71ea33b4ea1b8f1596f09',

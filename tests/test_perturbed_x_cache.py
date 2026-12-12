@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 
 import torch
@@ -453,11 +454,16 @@ def test_materialized_frozen_weights_restore_after_nested_failure(tmp_path):
 
 # ---- Stage B spill on an RDMA tier (FABLE-2 T7) ------------------------------------------------------------
 
-def _mounted(monkeypatch, path, fstype, options="rw"):
+def _mounted(monkeypatch, directory, point, fstype, options="rw", hidden=""):
+    """A mount table where the open ``directory`` is on the mount ``point``; ``hidden`` rows are older mounts."""
     from prismaquant import perturbed_x_cache
-    mounts = perturbed_x_cache._mountinfo()
-    monkeypatch.setattr(perturbed_x_cache, "_mountinfo",
-                        lambda: mounts + f"9999 1 0:99 / {path} rw,relatime - {fstype} host:/ram {options}\n")
+    table = directory / "mountinfo"
+    table.write_text(f"1 0 8:1 / / rw - ext4 /dev/root rw\n{hidden}60 1 0:60 / {point} rw,relatime - {fstype} host:/src {options}\n")
+    # The lookup before the R1 fix read the table as text; the name stays so that this file also runs on that code.
+    monkeypatch.setattr(perturbed_x_cache, "_mountinfo", table.read_text, raising=False)
+    monkeypatch.setattr(perturbed_x_cache, "MOUNTINFO", table, raising=False)
+    monkeypatch.setattr(perturbed_x_cache, "descriptor_mount_id", raising=False,
+                        value=lambda fd: 60 if os.path.samestat(os.fstat(fd), os.stat(directory)) else 1)
 
 
 @pytest.mark.parametrize("fstype, options, rdma, accepted", [
@@ -469,7 +475,7 @@ def _mounted(monkeypatch, path, fstype, options="rw"):
 def test_stage_b_spill_root_accepts_nfs_over_rdma_only_for_a_tier_declared_rdma(
         tmp_path, monkeypatch, fstype, options, rdma, accepted):
     from prismaquant.perturbed_x_cache import StageBSpillScratch
-    _mounted(monkeypatch, tmp_path, fstype, options)
+    _mounted(monkeypatch, tmp_path, tmp_path, fstype, options)
     if accepted:
         assert StageBSpillScratch.require_local_root(tmp_path, rdma=rdma) == tmp_path.resolve()
     else:
@@ -483,10 +489,37 @@ def test_stage_b_spill_root_under_the_shared_mount_needs_rdma(tmp_path, monkeypa
     spill = shared / "ram" / "spill"
     spill.mkdir(parents=True)
     monkeypatch.setattr(StageBSpillScratch, "SHARED_ROOT", shared)
-    _mounted(monkeypatch, shared / "ram", "nfs4", "rw,proto=rdma")
+    _mounted(monkeypatch, spill, shared / "ram", "nfs4", "rw,proto=rdma")
     with pytest.raises(ValueError, match="must not be under /mnt/shared"):
         StageBSpillScratch.require_local_root(spill)
     assert StageBSpillScratch.require_local_root(spill, rdma=True) == spill.resolve()
-    _mounted(monkeypatch, shared / "ram", "zfs")  # the ZFS pool stays refused, declared rdma or not
+    _mounted(monkeypatch, spill, shared / "ram", "zfs")  # the ZFS pool stays refused, declared rdma or not
     with pytest.raises(ValueError, match="found zfs"):
         StageBSpillScratch.require_local_root(spill, rdma=True)
+
+
+def test_a_hidden_rdma_mount_is_not_the_mount_of_a_directory_on_the_mount_over_it(tmp_path, monkeypatch):
+    # Astra R1 P1-2: the longest mount point that holds the path was the older NFS-over-RDMA mount at shared/ram.
+    # A later ext4 mount at shared hides it, and a file made in shared/ram/spill lands on ext4.
+    import errno
+    from prismaquant import perturbed_x_cache
+    from prismaquant.perturbed_x_cache import ExactCotangentScratch, StageBSpillScratch
+    shared = tmp_path / "shared"
+    spill = shared / "ram" / "spill"
+    spill.mkdir(parents=True)
+    _mounted(monkeypatch, spill, shared, "ext4", hidden=f"50 1 0:50 / {shared}/ram rw - nfs4 host:/ram rw,proto=rdma\n")
+    with pytest.raises(ValueError, match="found ext4"):
+        StageBSpillScratch.require_local_root(spill, rdma=True)
+    with pytest.raises(ValueError, match="an NFS mount over RDMA"):
+        ExactCotangentScratch._require_scratch_root(spill, rdma=True)
+    assert StageBSpillScratch.require_local_root(spill) == spill.resolve()  # the directory is on the local mount
+    # No mount table entry with the descriptor's mount ID, or no mount ID from the kernel: refused, never guessed.
+    monkeypatch.setattr(perturbed_x_cache, "descriptor_mount_id", lambda fd: 77)
+    for rdma in (False, True):
+        with pytest.raises(ValueError, match="found no mount"):
+            StageBSpillScratch.require_local_root(spill, rdma=rdma)
+    def no_mount_id(fd):
+        raise OSError(errno.ENOSYS, "statx")
+    monkeypatch.setattr(perturbed_x_cache, "descriptor_mount_id", no_mount_id)
+    with pytest.raises(ValueError, match="found no mount"):
+        StageBSpillScratch.require_local_root(spill)

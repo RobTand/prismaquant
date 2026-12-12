@@ -913,6 +913,15 @@ def capability(device):
     return Capability(device.type, True, os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"))
 
 
+def pinned_allocation_bytes(nbytes: int) -> int:
+    """Host bytes that a pinned request of ``nbytes`` holds.
+
+    Torch's pinned allocator rounds every request up to a power of two
+    (``torch.cuda.host_memory_stats``, PQ #1348).
+    """
+    return 1 << (nbytes - 1).bit_length()
+
+
 def _use_host_available_for_uma(device: torch.device | None = None) -> bool:
     return capability("cuda" if device is None else device).unified
 

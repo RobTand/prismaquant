@@ -394,11 +394,18 @@ def test_stage_b_spill_takes_rdma_tiers_fastest_first_and_falls_back_to_its_decl
     for path in (slow, fast, root):
         path.mkdir()
     monkeypatch.setenv("PRISMAQUANT_SCRATCH_TIERS", json.dumps(declared))
-    mounts = cache._mountinfo()
-    rdma = "".join(f"99{i} 1 0:9{i} / {path} rw - nfs4 host:/ram rw,proto=rdma\n" for i, path in enumerate((slow, fast)))
-    monkeypatch.setattr(cache, "_mountinfo", lambda: mounts + rdma)
+    # Each RAM disk is its own NFS-over-RDMA mount, found by the mount ID of the open directory; all else is ext4.
+    table = tmp_path / "mountinfo"
+    table.write_text("1 0 8:1 / / rw - ext4 /dev/root rw\n" + "".join(
+        f"9{i} 1 0:9{i} / {path} rw - nfs4 host:/ram rw,proto=rdma\n" for i, path in enumerate((slow, fast))))
+    ids = {(os.stat(path).st_dev, os.stat(path).st_ino): 90 + i for i, path in enumerate((slow, fast))}
+    monkeypatch.setattr(cache, "MOUNTINFO", table)
+    monkeypatch.setattr(cache, "descriptor_mount_id", lambda fd: ids.get((os.fstat(fd).st_dev, os.fstat(fd).st_ino), 1))
+    opened, check = [], cache.StageBSpillScratch.require_local_root.__func__
+    monkeypatch.setattr(cache.StageBSpillScratch, "require_local_root", classmethod(
+        lambda cls, directory, rdma=False: opened.append(Path(directory)) or check(cls, directory, rdma)))
     def block(fd):  # the fast RAM disk reports no STATX_DIOALIGN; the others report a 4 KiB grid
-        if os.path.samefile(os.readlink(f"/proc/self/fd/{fd}").rsplit("/", 1)[0], fast):
+        if opened[-1] == fast:
             raise RuntimeError("Stage B spill root does not support direct I/O (statx reports no STATX_DIOALIGN)")
         return 4096
     monkeypatch.setattr(cache, "_direct_io_block", block)
@@ -412,7 +419,7 @@ def test_stage_b_spill_takes_rdma_tiers_fastest_first_and_falls_back_to_its_decl
     assert session() == slow.resolve()
     assert f"[stage-b-spill] skips rdma tier {fast}: Stage B spill root does not support direct I/O" in capsys.readouterr().out
     # No rdma tier accepts: the declared local root serves, and its own refusal is still the spill's error.
-    monkeypatch.setattr(cache, "_mountinfo", lambda: mounts)
+    ids.clear()
     assert session() == root.resolve()
     with pytest.raises(ValueError, match="absolute"):
         spill.StageBReplaySpill(root="relative", max_bytes=1 << 20, geometry=geometry, window_names=[("a",)],

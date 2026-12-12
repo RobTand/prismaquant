@@ -5447,7 +5447,8 @@ def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bu
         from prismaquant import hardware_tiers, perturbed_x_cache
         tiers, scratch = hardware_tiers.scratch_tiers, perturbed_x_cache.ExactCotangentScratch
         monkeypatch.setattr(hardware_tiers, "scratch_tiers",
-                            lambda cap, declared, **kw: tiers(cap, declared, **kw | dict(fits=lambda **charge: False)))
+                            lambda cap, declared, **kw: tiers(cap, declared, **kw | dict(
+                                fits=lambda cpu_bytes, device_bytes: device_bytes <= kw.get("beside", (0, 0))[0])))
         monkeypatch.setattr(perturbed_x_cache, "ExactCotangentScratch",
                             lambda *a, **kw: homes.append(kw["directory"]) or scratch(*a, **kw))
         monkeypatch.setenv("PRISMAQUANT_SCRATCH_TIERS", json.dumps([dict(path=str(tmp_path), bytes_per_second=1)]))

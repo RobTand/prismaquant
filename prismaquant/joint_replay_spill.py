@@ -82,6 +82,7 @@ from .joint_aura import (
 )
 from .io_engine import TerminalReadError
 from .joint_replay_metadata import PackedLastUses, PackedReadPlan, UInt64Rows
+from .memory_management import pinned_allocation_bytes
 from .joint_replay_regime import OPERATOR_GEMM, PER_INVOCATION, normalize_replay_regime
 from .routed_experts import PackedExpertProjection, ProfileRoutedExpertClassifier
 
@@ -727,12 +728,11 @@ def _host_buffer_bytes(nbytes, block, pinned):
     """Host bytes one ``_aligned_buffer(nbytes, block, pinned)`` holds: its charge.
 
     The buffer asks for ``nbytes`` plus one grid block, to align its start,
-    and torch's pinned allocator rounds every request up to a power of two
-    (``torch.cuda.host_memory_stats``), so a pinned buffer holds its request
-    rounded up (PQ #1348).
+    and a pinned buffer holds its request rounded up
+    (``memory_management.pinned_allocation_bytes``).
     """
     request = nbytes + block
-    return 1 << (request - 1).bit_length() if pinned else request
+    return pinned_allocation_bytes(request) if pinned else request
 
 
 #: The input digest's modulus, the Mersenne prime 2^31 - 1.

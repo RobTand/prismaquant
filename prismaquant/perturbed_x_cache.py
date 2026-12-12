@@ -35,6 +35,7 @@ from prismaquant.memory_management import (
     env_int,
     env_truthy as _env_truthy,
     model_device as _model_device,
+    pinned_allocation_bytes,
     register_budget_evictor,
 )
 from .nvfp4_activation_contract import (
@@ -52,6 +53,7 @@ from .activation_cache_io import (
 )
 from .digests import DIRECT_ASCII_STRICT
 from .file_identity import file_stat_signature
+from .mount_facts import MOUNTINFO_PATH as MOUNTINFO, descriptor_mount_id, find_mount
 from .recipe_names import recipe_owner_name
 from .tensor_digests import tensor_hash_update as _tensor_hash_update
 
@@ -492,18 +494,25 @@ class ExactCotangentScratch:
             self._bounce = mmap.mmap(-1, max(self.max_slot_bytes, mmap.PAGESIZE))
         return memoryview(self._bounce)[:size], True
 
+    def _memory_grid(self):
+        import mmap
+
+        direct = self._direct
+        return mmap.PAGESIZE if direct is None else max(int(direct[0]), 1)
+
     def aligned_buffer(self, key, pinned=False):
         """A CPU tensor of the slot's shape and dtype on the direct-I/O grid.
 
         ``read_into(key, buffer, bounce=False)`` then reads straight into
         it. The bytes of a read are the same whichever buffer takes them.
         """
-        import mmap
-
         _offset, size, shape, dtype = self._slots[key]
-        direct = self._direct
-        block = mmap.PAGESIZE if direct is None else max(int(direct[0]), 1)
-        return _aligned_buffer(size, block, pinned).view(dtype).view(shape)
+        return _aligned_buffer(size, self._memory_grid(), pinned).view(dtype).view(shape)
+
+    def aligned_buffer_bytes(self, key, pinned=False):
+        """Host bytes that one ``aligned_buffer(key, pinned)`` holds: its charge."""
+        request = self._slots[key][1] + self._memory_grid()
+        return pinned_allocation_bytes(request) if pinned else request
 
     def seal(self, keys):
         """Make each written slot write-once: a later write to it refuses.
@@ -924,25 +933,29 @@ def _direct_io_block(fd):
     return block
 
 
-def _mountinfo():
-    return Path('/proc/self/mountinfo').read_text()
-
-
 def _mount(resolved):
-    """``(fstype, options)`` of the mount that holds ``resolved``; empty strings when none does."""
-    best = (0, '', '')
-    for line in _mountinfo().splitlines():
-        left, right = line.split(' - ', 1)
-        fstype, _source, options = right.split()[:3]
-        mount = Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), left.split()[4]))
-        # Later mountinfo rows stack over earlier ones at one target.
-        if (resolved == mount or mount in resolved.parents) and len(mount.parts) >= best[0]:
-            best = (len(mount.parts), fstype, options)
-    return best[1:]
+    """``(fstype, options)`` of the mount that the open directory ``resolved`` is on.
+
+    The mount table entry is the one with the descriptor's mount ID. A path
+    name is not enough: it also matches an older mount that a later mount
+    hides, while a file made in the directory lands on the later one. With
+    no mount ID, or no single entry that has it and holds the path, the
+    answer is empty and the caller refuses.
+    """
+    try:
+        fd = os.open(resolved, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            facts = find_mount(resolved, table=MOUNTINFO, mount_id=descriptor_mount_id(fd),
+                               read_mount_id=descriptor_mount_id)
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        facts = None
+    return ('', {}) if facts is None else (facts.filesystem, facts.options)
 
 
 def _nfs_over_rdma(fstype, options):
-    return fstype in {'nfs', 'nfs4'} and 'proto=rdma' in options.split(',')
+    return fstype in {'nfs', 'nfs4'} and options.get('proto') == 'rdma'
 
 
 def declared_scratch_tiers(declared):
