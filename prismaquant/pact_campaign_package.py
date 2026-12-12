@@ -21,8 +21,7 @@ from .pact_checkpoint_catalog import (
     SENSITIVITY, SENSITIVITY_SCHEMA, SERVING,
     SHIPCARD, UPLOAD_PLAN, WEIGHT_CONTENT, WEIGHT_INDEX, engine_options, launch_args, option_args,
     CheckpointCatalog, available_heads, encode_block_menus, encode_choices, flat_filename, mtp_head_error,
-    require, required_engine_args, revision_shipcard,
-    catalog_tiers, verify_revision_trees,
+    catalog_tiers, publication_fields, require, required_engine_args, revision_shipcard, verify_revision_trees,
 )
 from .pact_checkpoint_reuse import revision_reuse
 from .pact_checkpoint_files import (
@@ -426,6 +425,7 @@ def package_campaign(spec, base, output, *, shipcard=None):
     require(required_assets <= spec["assets"].keys(), "missing required loader assets")
     priced, variants, menus, provenance, topology = _campaign_prices(spec, base)
     plan, config, fixed_source = _catalog_source(spec, base, priced)
+    publication = publication_fields(spec, priced, plan, config)
     owners = block_owners(plan, topology, config=config)
     catalog_root = output / "catalog"
     catalog_root.mkdir()
@@ -546,9 +546,7 @@ def package_campaign(spec, base, output, *, shipcard=None):
                  serving_sha256=mref["sha256"], stage0_2=provenance, text_only_engine_args=text_args,
                  common_engine_args=common_args, engine_options=options, flagship=flagship, tiers={})
     if "repo_id" in spec:
-        require(isinstance(spec["repo_id"], str) and spec["repo_id"], "invalid repo_id")
-        index.update(repo_id=spec["repo_id"], serving_image=priced_serving_image(priced),
-                     weight_content_schema=shipcard.WEIGHT_CONTENT_MANIFEST_SCHEMA)
+        index.update(**publication, weight_content_schema=shipcard.WEIGHT_CONTENT_MANIFEST_SCHEMA)
     if "flagship_engine_args" in spec:
         index["flagship_engine_args"] = spec["flagship_engine_args"]
     catalog = CheckpointCatalog(codec.encoded(index), sensitivity)
