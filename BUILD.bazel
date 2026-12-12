@@ -4985,6 +4985,17 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/artifact_store",
+    srcs = [
+        "prismaquant/artifact_store.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/pact_selection",
     srcs = [
         "prismaquant/pact_selection.py",
@@ -17015,6 +17026,19 @@ pq_py_library(
         ":prismaquant/model_profiles/registry",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/sharded_catalog",
+    srcs = [
+        "prismaquant/sharded_catalog.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/artifact_store",
+        ":prismaquant/digests",
+        ":prismaquant/pact_wire_catalog",
     ],
 )
 
