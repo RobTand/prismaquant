@@ -659,13 +659,23 @@ def test_public_menu_preserves_pinned_routed_t2_operator():
     assert {row.format_name for row in menu} == {f"{FP8}_R{q}@{FP8_T2}" for q in (512,768,1024,1280)}
 
 
+def window_encoding(q, code):
+    import torch
+    from tessera.encode import EncodedUnit
+    from tessera.manifest import BodyKind, ScalePlaneKind
+
+    zero = torch.zeros((512,512),dtype=torch.uint8)
+    empty = torch.empty(0,dtype=torch.uint8)
+    return EncodedUnit(rates=(q//256,)*512, anchors=zero, codes=zero, body_bits=zero, completion_bits=zero,
+                       scale_base=empty,scale_refine=empty,release_index=empty.long(),release_code=empty.long(),
+                       sse=0.,body=BodyKind.WINDOW,window_bits=14,window_codes=torch.full((1<<14,),code),
+                       scale_plane=ScalePlaneKind.CHANNEL,scale_rows=torch.ones(512,dtype=torch.float16),completion_limit=0)
+
+
 def test_routed_winner_reprices_distinct_tables_and_requests_absent_wire(tmp_path):
     from dataclasses import replace
     from types import SimpleNamespace
-    import torch
     from tessera.alphabet import E4M3_GRID
-    from tessera.encode import EncodedUnit
-    from tessera.manifest import BodyKind, ScalePlaneKind
     from tessera.unit_artifact import build_unit_artifact
     from prismaquant.commingling_receipt import OperatorScope
     from prismaquant.pact_continuous_campaign import continuous_proposals
@@ -681,15 +691,10 @@ def test_routed_winner_reprices_distinct_tables_and_requests_absent_wire(tmp_pat
     roles = [dict(tensor=u,rows=512,cols=512,role=p) for u,p in zip(units,("w1","w3","w2"))]
     template = dict(member_order=units,source_roles=roles,roles=roles,format=fmt(low),contract=act,experts=1,
                     native_library="e4m3",hidden_size=512,intermediate_size=512)
-    zero = torch.zeros((512,512),dtype=torch.uint8)
-    empty = torch.empty(0,dtype=torch.uint8)
     costs = {u:{} for u in units}
     catalog = {}
     for q,code in ((low,32),(high,40)):
-        encoded = EncodedUnit(rates=(q//256,)*512, anchors=zero, codes=zero, body_bits=zero, completion_bits=zero,
-                              scale_base=empty,scale_refine=empty,release_index=empty.long(),release_code=empty.long(),
-                              sse=0.,body=BodyKind.WINDOW,window_bits=14,window_codes=torch.full((1<<14,),code),
-                              scale_plane=ScalePlaneKind.CHANNEL,scale_rows=torch.ones(512,dtype=torch.float16),completion_limit=0)
+        encoded = window_encoding(q, code)
         catalog[fmt(q)] = {}
         for u in units:
             blob = build_unit_artifact(encoded,u,E4M3_GRID,q,fixture_id=None)[2]
@@ -1033,3 +1038,52 @@ def test_routed_requests_obey_class_and_assignment_byte_limits():
     mixed, = result["missing_censuses"]
     assert mixed["assignment"] == dict.fromkeys(domain,rates[0]) | {"1.w2": rates[1]}
     assert result["releases"][0]["lower"] <= 10
+
+
+@pytest.mark.parametrize("count,limit,upgrades", [(4,2,0), (8,4,1), (8,4,2)])
+def test_grouped_routed_acquisition_at_tight_caps(tmp_path, count, limit, upgrades):
+    from tessera.alphabet import BF16_GRID
+    from tessera.unit_artifact import build_unit_artifact
+    from prismaquant.commingling_receipt import OperatorScope
+    from prismaquant.pact_continuous_campaign import adaptive_proposals
+
+    units = tuple(f"experts.{e}.w{p}" for e in range(count) for p in (1,3,2))
+    act = resolve_activation_contract(BF)
+    storage = RoutedStorage(BF, act, "sm_121", "value", 512, 512, (("a"*64,)*3,)*count)
+    rates = (256,768,1536)
+    lo, mid, high = (f"{BF}_R{q}" for q in rates)
+    ref = f"{lo}/m"
+    info = dict(member_order=units, experts=count, hidden_size=512, intermediate_size=512, native_library="value")
+    ops, rows, backings, catalog, costs = {}, [], [], {}, {u:{} for u in units}
+    for j, q in enumerate(rates):
+        fmt, key = f"{BF}_R{q}", f"{BF}_R{q}/m"
+        ops[key] = OperatorScope(0, ("m",), BF, "routed_moe", act, units, (512,)*len(units), 512, (q,)*len(units), "m", {}, act)
+        size = storage.parts([(q,q)]*count)[0]
+        rows.append(dict(operators=[dict(operator=key,module="m")], assignment=dict.fromkeys(units,fmt), resident_bytes=[size]))
+        backings.append((size, [(key,"m","stack")]))
+        wire = put_wire(tmp_path, fmt, build_unit_artifact(window_encoding(q,32), "w", BF16_GRID, q, fixture_id=None)[2])
+        catalog[fmt] = dict.fromkeys(units, wire)
+        for i, u in enumerate(units):
+            target = min(2, i//6) if u.endswith("w2") else 0
+            costs[u][fmt] = dict(b2=abs(j-target), wire_sha256=wire["blob_sha256"])
+    # Each 512 x 512 down projection adds two bits per weight. The second class adds 8 bytes.
+    cap = backings[0][0] + (upgrades*65536 + 8 if upgrades else 0)
+    request = dict(platform="sm_121", reference_formats={"m":lo}, max_classes=limit, adaptive={}, budgets=[dict(resident_bytes=cap)])
+    result = adaptive_proposals(request, {ref:info}, {"m":units}, costs, acquisition_receipt(ops, backings),
+                                dict(fixed_resident=[0], blocks=[rows]), catalog, {ref:set(rates)}, tmp_path)["acquisition"]
+    if not upgrades:
+        assert result["certified"] and result["releases"][0]["lower"] == 2
+        assert not result["missing_censuses"]
+    else:
+        mixed, = result["missing_censuses"]
+        assert mixed["assignment"] == dict.fromkeys(units,lo) | {f"experts.{e}.w2":mid for e in range(8-upgrades, 8)}
+    if upgrades == 2:
+        # Direct callers can supply only a whole-profile price. All additive costs then tie.
+        from prismaquant.pact_frontier_acquisition import propose
+        sizes = {lo:8, mid:12, high:20}
+        block = dict(layer=0, structure="routed_moe", max_classes=limit, relaxed_formats=[dict.fromkeys(units, list(sizes))],
+                     profile_groups=[group for i in range(0,24,3) for group in (units[i:i+2], units[i+2:i+3])],
+                     profile_bytes=lambda a: sum(sizes[f] for f in a.values()),
+                     choices=[dict(assignment=dict.fromkeys(units,f), resident_bytes=24*n) for f,n in sizes.items()])
+        tied = propose(costs, {"m":block}, [dict(resident_bytes=200)], set(product(units,sizes)))
+        assert tied["missing_censuses"] == [mixed]

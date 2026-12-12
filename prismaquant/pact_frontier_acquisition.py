@@ -99,7 +99,7 @@ def _outward(number, direction):
 
 def _unpriced_profile(domain, groups, cost, priced, accepts=None):
     """Find the cheapest assignment outside the explicit menu, in increasing loss order."""
-    menus = [sorted((sum(cost(n, f) for n in group), f)
+    menus = [sorted((sum(cost(n, f) for n in group), format_lane(f)[2], f)
                     for f in set.intersection(*(set(domain[n]) for n in group))) for group in groups]
     if not all(menus):
         return None, None
@@ -107,7 +107,7 @@ def _unpriced_profile(domain, groups, cost, priced, accepts=None):
     queue, seen = [(sum(menu[0][0] for menu in menus), start)], {start}
     while queue:
         loss, offsets = heappop(queue)
-        assignment = {n: menu[j][1] for group, menu, j in zip(groups, menus, offsets) for n in group}
+        assignment = {n: menu[j][2] for group, menu, j in zip(groups, menus, offsets) for n in group}
         if tuple(sorted(assignment.items())) not in priced and (accepts is None or accepts(assignment)):
             return assignment, loss
         for i, (menu, j) in enumerate(zip(menus, offsets)):
@@ -153,7 +153,7 @@ def _mixed_choices(block, domain, cell, priced, caps):
         search = groups
         if len(pairs) > limit and (limit == 1 or prod(len(domain[g[0]]) for g in groups) > 4096):
             # Couple experts before the search on large stacks. Preserve the independent bound above.
-            order = sorted(pairs, key=lambda p: tuple(cheapest[g[0]] for g in p))
+            order = sorted(pairs, key=lambda p: tuple(format_lane(cheapest[g[0]])[2] for g in p))
             search = [tuple(n for pair in order[i*len(order)//limit:(i+1)*len(order)//limit] for n in pair[j])
                       for i in range(limit) for j in (0,1)]
         exhaustive = prod(len(domain[g[0]]) for g in search) <= 4096
@@ -169,12 +169,14 @@ def _mixed_choices(block, domain, cell, priced, caps):
                     if candidate is None and (search == groups or limit == 1):
                         # Every executable profile left in this domain exceeds the cap.
                         floor = cap + 1
-                elif search == groups:
-                    candidate = smallest
-                else:
+                        continue
+                elif search != groups:
                     candidate, _ = _unpriced_profile(domain, search, loss, priced)
                     if candidate and not fits(candidate):
                         candidate, _ = _unpriced_profile(domain, search, size, priced)
+                # One expert can fit even if its entire group cannot.
+                if not candidate or not fits(candidate):
+                    candidate = smallest
             if candidate and fits(candidate):
                 key = tuple(sorted(candidate.items()))
                 if key not in requested:

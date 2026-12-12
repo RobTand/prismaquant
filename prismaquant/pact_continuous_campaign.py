@@ -149,6 +149,19 @@ def _routed_storage(op, info, platform):
                          info["hidden_size"], info["intermediate_size"], (("0"*64,)*3,)*info["experts"])
 
 
+@lru_cache(maxsize=128)
+def _routed_floors(storage, gates, downs):
+    """Price one shared table and one class. The gate charge includes up."""
+    q13, q2 = (tuple(format_lane(f)[2] for f in menu) for menu in (gates, downs))
+    b13, b2 = storage.marginal_bytes(q13, q2)
+    m13, m2 = min(b13), min(b2)
+    count = len(storage.table_keys)
+    base = storage.parts([(q13[0], q2[0])] * count)[0] + count * (m13 + m2)
+    gate = {f: n - m13 for f, n in zip(gates, b13, strict=True)}
+    down = {f: n - m2 for f, n in zip(downs, b2, strict=True)}
+    return {f: base + n for f, n in gate.items()}, gate, down
+
+
 def _prepare_lane(name, reference, op, info, members, costs, catalog, request, block, serving_rates, ms):
     if (tuple(members) != op.role_order or tuple(info["member_order"]) != op.role_order
             or info["format"] != reference or info["contract"] != op.activation_contract):
@@ -469,6 +482,14 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
             qualified[unit].update(group)
         if not all(domain.values()):
             continue
+        if routed:
+            groups = block["profile_groups"]
+            (gate, _), (down,) = groups[:2]
+            first, rest, w2 = _routed_floors(storage, tuple(domain[gate]), tuple(domain[down]))
+            floors = block.setdefault("member_byte_floors", {})
+            for (g, _), (d,) in zip(groups[::2], groups[1::2], strict=True):
+                floors.setdefault(g, {}).update(first if g == gate else rest)
+                floors.setdefault(d, {}).update(w2)
         common = sorted(set.intersection(*(set(fs) for fs in domain.values())))
         for fmt in common:
             block["choices"].append(dict(assignment=dict.fromkeys(op.role_order, fmt)))
