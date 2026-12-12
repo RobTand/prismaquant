@@ -555,7 +555,7 @@ class PilotCalibration:
         self.min_samples = min_samples if min_samples is not None else default
         if type(self.min_samples) is not int or self.min_samples < 2:
             raise ValueError("invalid minimum pilot evidence")
-        splits, seen = {}, {}
+        splits, seen, uses = {}, {}, set()
         for row in pilots:
             c, s = row.curve, row.scope
             if (row.split not in {"fit", "gate", "calibrate"} or splits.setdefault(row.layer, row.split) != row.split
@@ -565,17 +565,17 @@ class PilotCalibration:
                     or not isfinite(row.repeat_sd) or row.repeat_sd < 0):
                 raise ValueError("invalid or overlapping pilot evidence")
             key = (row.layer, s.fit_identity, c.unit, s.family, s.activation_contract, row.q)
-            if row.split == "gate":
-                key += (row.decision, row.option)
-            elif row.split == "calibrate" and coverage_mode == "ranking_only" and not row.exact:
+            if row.split == "calibrate" and coverage_mode == "ranking_only" and not row.exact:
                 # Direct empirical panels can compare distinct gap designs at the same rate.
                 key += (_gap(c, row.q)[0],)
-            value = s, c, row.loss, row.repeat_sd, row.resident_bytes
-            if key in seen:
-                if seen[key] != value:
-                    raise ValueError("conflicting pilot measurement")
+            value = s, c, row.loss, row.repeat_sd
+            if seen.setdefault(key, value) != value:
+                raise ValueError("conflicting pilot measurement")
+            if row.split == "gate":
+                key += (row.decision, row.option, row.resident_bytes)
+            if key in uses:
                 continue
-            seen[key] = value
+            uses.add(key)
             self.pilots[s.population()].append(row)
         self.layers = {p: {r.layer for r in rows} for p, rows in self.pilots.items()}
 
@@ -637,6 +637,9 @@ class PilotCalibration:
                 error = abs(center-r.loss) + r.repeat_sd
             elif r.loss <= self.near_zero:
                 error = inf
+            elif self.coverage_mode == "group_split_conformal":
+                # Rank exp(log error) - 1 directly. A log round trip can exclude the observed maximum.
+                error = max(center/r.loss, r.loss/center)*(1+r.repeat_sd/r.loss) - 1
             else:
                 error = abs(log(center)-log(r.loss)) + log1p(r.repeat_sd/r.loss)
             samples.append((r, additive, error))
@@ -674,17 +677,17 @@ class PilotCalibration:
         # One dimensionless maximum per layer covers all roles, gaps and rates together.
         maxima, cells = defaultdict(float), defaultdict(set)
         for r, additive, error in samples:
-            score = log1p(error/self.near_zero) if additive else error
+            score = error/self.near_zero if additive else error
             maxima[r.layer] = max(maxima[r.layer], score)
             cells[r.scope.role, r.q, _gap(r.curve, r.q), additive].add(r.layer)
         groups = len(maxima)
         rank = ceil((groups+1)*self.coverage)
-        if rank > groups or groups < self.min_layers or len(samples) < self.min_samples:
+        if groups < max(rank, self.min_layers, self.min_samples):
             return {}
         score = sorted(maxima.values())[rank-1]
-        if score > log(np.finfo(float).max):
+        if not isfinite(score):
             return {}
-        return {key: (self.near_zero*expm1(score) if key[-1] else score, groups)
+        return {key: (self.near_zero*score if key[-1] else score, groups)
                 for key, layers in cells.items() if len(layers) == groups}
 
     def _ranking_bands(self, samples):
@@ -735,8 +738,13 @@ class PilotCalibration:
                     self._interpolate(bands, scope.role, *geometry, additive))
             if band:
                 scale, count = band
-                lower, upper = ((center-scale, center+scale) if additive else
-                                (center*exp(-scale), center*exp(scale)))
+                if additive:
+                    lower, upper = center-scale, center+scale
+                else:
+                    factor = 1+scale if conformal else exp(scale)
+                    lower, upper = center/factor, center*factor
+                    if conformal:
+                        scale = log1p(scale)
                 return Estimate(center, max(0., nextafter(lower, -inf)), nextafter(upper, inf),
                                 "additive" if additive else "log", scale, count, scope, conformal, False, **provenance)
         return Estimate(center, 0., inf, "uncalibrated", inf, 0, scope, False, shift is None, **provenance)
