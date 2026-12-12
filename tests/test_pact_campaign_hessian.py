@@ -388,7 +388,8 @@ def unsupported_clone(*args):
 
 
 @pytest.mark.parametrize("process_global", [True, False], ids=["global", "native"])
-def test_overlapping_fit_writes_keep_alignment(tmp_path, monkeypatch, clone_files, process_global):
+@pytest.mark.parametrize("queued", [True, False], ids=["queue", "direct"])
+def test_overlapping_fit_writes_keep_alignment(tmp_path, monkeypatch, clone_files, process_global, queued):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier, Event
     from unittest.mock import patch
@@ -435,9 +436,15 @@ def test_overlapping_fit_writes_keep_alignment(tmp_path, monkeypatch, clone_file
     monkeypatch.setattr(stage, "write_activation_cache_entry", write_pair)
     with ThreadPoolExecutor(max_workers=4) as pool:
         monkeypatch.setattr(stage, "ENGINE", SimpleNamespace(width=5, submit=submit))
-        writes = stage._FitWrites(tmp_path, keys, SimpleNamespace(check=lambda *a, **k: None), 8 << 20, keys)
-        entries, *_ = writes.write_layers((g for g in [grams]), SimpleNamespace(require_unchanged=lambda: None), cuda=False)
+        if queued:
+            writes = stage._FitWrites(tmp_path, keys, SimpleNamespace(check=lambda *a, **k: None), 8 << 20, keys)
+            entries, *_ = writes.write_layers((g for g in [grams]), SimpleNamespace(require_unchanged=lambda: None), cuda=False)
+        else:
+            for pair, gram in grams.items():
+                submit(stage._write_fit_groups, tmp_path, [(pair, 1, gram.host_tensors())], True)
+            entries = {name: entry for job in jobs for name, entry, *_ in job.result()}
     assert save.storage_alignment == 64
+    assert entries.keys() == keys.keys()
     assert shared.keys() == {f"{i}.up_proj" for i in range(4)}
     assert all(size >= 64 * 64 * 4 for size in shared.values())
     for name, entry in entries.items():

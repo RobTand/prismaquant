@@ -2,6 +2,7 @@
 from collections import defaultdict
 from concurrent.futures import wait
 from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import Context
 from dataclasses import asdict
 import errno
 import fcntl
@@ -14,6 +15,7 @@ from pathlib import Path
 from shutil import disk_usage
 import sys
 from tempfile import TemporaryFile
+from threading import Lock
 from types import CodeType, SimpleNamespace
 from unittest.mock import patch
 from weakref import ref
@@ -917,9 +919,34 @@ class _SharedEntryDigest(SerializedEntryDigest):
         return super().sink(SimpleNamespace(write=write, flush=flush))
 
 
-def _write_fit_groups(output, groups, require_clone=False):
+_alignment_lock = Lock()
+_alignment_users = 0
+_SHARED_ALIGNMENT = 1024
+
+
+@contextmanager
+def _fit_alignment(*, worker=False):
     from torch.utils.serialization import config
 
+    global _alignment_users, _prior_alignment
+    with _alignment_lock:
+        if not _alignment_users:
+            _prior_alignment = config.save.storage_alignment
+            # Only a process-wide setting persists outside a fresh context.
+            Context().run(setattr, config.save, "storage_alignment", _SHARED_ALIGNMENT)
+        _alignment_users += 1
+    try:
+        local = worker and config.save.storage_alignment != _SHARED_ALIGNMENT
+        with config.patch("save.storage_alignment", _SHARED_ALIGNMENT) if local else nullcontext():
+            yield
+    finally:
+        with _alignment_lock:
+            _alignment_users -= 1
+            if not _alignment_users:
+                Context().run(setattr, config.save, "storage_alignment", _prior_alignment)
+
+
+def _write_fit_groups(output, groups, require_clone=False):
     records = []
     while groups:
         keys, count, (hessian, inputs, maximum) = groups.pop()
@@ -933,7 +960,7 @@ def _write_fit_groups(output, groups, require_clone=False):
         shared = len(keys) > 1 and hessian.nbytes >= 4096
         original, chunks = None, {}
         # Keep the tensor offsets stable when the embedded unit names have different lengths.
-        with config.patch("save.storage_alignment", 1024) if shared else nullcontext():
+        with _fit_alignment(worker=True) if shared else nullcontext():
             for key in keys:
                 digest = (_SharedEntryDigest(ceiling, original, chunks, require_clone) if shared
                           else SerializedEntryDigest(max_bytes=ceiling))
@@ -985,6 +1012,7 @@ class _FitWrites:
         required = any(key in self.required_clones for key in keys)
         self.pending[ENGINE.submit(_write_fit_groups, self.output, [(keys, count, stage())], required)] = charge
 
+    @_fit_alignment()
     def write_layers(self, layers, lease, *, cuda):
         try:
             while True:
