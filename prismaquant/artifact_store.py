@@ -1,9 +1,9 @@
 """Publish immutable campaign outputs. Only the controller owns output reservations."""
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable
 from contextlib import contextmanager
-from dataclasses import InitVar, dataclass, field
+from dataclasses import dataclass
 import fcntl
 from operator import attrgetter
 import os
@@ -12,24 +12,8 @@ from secrets import token_hex
 import stat
 from tempfile import TemporaryDirectory
 
-from .dag_protocol import check, compute_node_key
-from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, file_digest_sha256hex
-from .io_buffers import open_nofollow_directory, rename_new_at
-
-
-@dataclass(frozen=True)
-class ArtifactKey:
-    stage: str
-    spec_digest: str
-    input_pins: InitVar[Mapping[str, str]]
-    node_key: str = field(init=False)
-
-    def __post_init__(self, input_pins):
-        object.__setattr__(self, "node_key", compute_node_key(self.stage, self.spec_digest, input_pins))
-
-    @classmethod
-    def from_pins(cls, stage, spec_digest, input_pins):
-        return cls(stage, spec_digest, input_pins)
+from .dag_identity import ArtifactKey, DiskUsage, compute_node_key  # noqa: F401
+from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, file_digest_sha256hex, is_sha256hex
 
 
 _signature = attrgetter("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
@@ -151,7 +135,13 @@ def publish_atomic(directory: Path, data: bytes | Iterable[bytes], *, name: str 
         os.close(parent)
 
 
-def tree_digest(root: Path, *, sync=False) -> str:
+def _artifact_directory(root):
+    if root.resolve() != root:
+        raise ValueError("artifact path must be canonical")
+    return os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+
+def artifact_tree_sha256(root: Path, *, sync=False) -> str:
     """Include empty directories. Reject links, special files and changes during a read."""
     def visit(directory):
         before = _signature(os.fstat(directory))
@@ -165,21 +155,25 @@ def tree_digest(root: Path, *, sync=False) -> str:
                 finally:
                     os.close(child)
             else:
-                check.require(stat.S_ISREG(info.st_mode), f"not a regular file: {name}")
+                if not (stat.S_ISREG(info.st_mode)):
+                    raise ValueError(f"not a regular file: {name}")
                 with regular_file(name, directory=directory) as stream:
                     entries[name] = ("file", SourceFence.from_stream(name, stream, directory=directory).sha256)
                     if sync:
                         os.fsync(stream.fileno())
-            check.require(_signature(info) == _signature(os.lstat(name, dir_fd=directory)), f"changed entry: {name}")
-        check.require(before == _signature(os.fstat(directory)), "tree changed during verification")
+            if not (_signature(info) == _signature(os.lstat(name, dir_fd=directory))):
+                raise ValueError(f"changed entry: {name}")
+        if not (before == _signature(os.fstat(directory))):
+            raise ValueError("tree changed during verification")
         if sync:
             os.fsync(directory)
         return codec.sha256(entries)
 
-    fd = open_nofollow_directory(root)
+    fd = _artifact_directory(root)
     try:
         digest = visit(fd)
-        check.require(os.path.samestat(os.fstat(fd), root.lstat()), "output directory changed")
+        if not (os.path.samestat(os.fstat(fd), root.lstat())):
+            raise ValueError("output directory changed")
         return digest
     finally:
         os.close(fd)
@@ -197,22 +191,24 @@ class ArtifactStore:
     def publish(self, key: ArtifactKey, data: bytes | Iterable[bytes], *, byte_count=None, sha256=None) -> dict:
         return publish_atomic(self.root, data, name=key.node_key, sha256=sha256, byte_count=byte_count)
 
-    def install(self, staged: Path, target: str, expected: str) -> Path:
+    def install(self, staged: Path, target: str, expected: str, *, rename_new_at) -> Path:
         """A durable worker digest permits recovery after rename and before acceptance."""
-        check.sha256(expected, where="staged tree")
-        check.require(staged.parent == self.root and target not in ("", ".", "..", staged.name)
-                      and Path(target).name == target, "expected sibling directories")
+        if (not is_sha256hex(expected) or staged.parent != self.root or target in ("", ".", "..", staged.name)
+                or Path(target).name != target):
+            raise ValueError("expected sibling directories and a tree digest")
         dest = self.root / target
-        parent = open_nofollow_directory(self.root)
+        parent = _artifact_directory(self.root)
         try:
             if os.path.lexists(staged):
-                check.require(tree_digest(staged, sync=True) == expected, "staged tree differs")
+                if not (artifact_tree_sha256(staged, sync=True) == expected):
+                    raise ValueError("staged tree differs")
                 try:
                     rename_new_at(parent, staged.name, target)
                 except FileExistsError:
                     pass
             os.fsync(parent)
-            check.require(tree_digest(dest) == expected, "conflicting artifact tree")
+            if not (artifact_tree_sha256(dest) == expected):
+                raise ValueError("conflicting artifact tree")
             return dest
         finally:
             os.close(parent)

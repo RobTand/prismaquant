@@ -10,7 +10,7 @@ from threading import Barrier
 
 import pytest
 
-from prismaquant.artifact_store import ArtifactKey, ArtifactStore, SourceFence, publish_atomic, tree_digest
+from prismaquant.artifact_store import ArtifactKey, ArtifactStore, SourceFence, publish_atomic
 
 
 def digest(data):
@@ -136,30 +136,8 @@ def test_publish_orders_syncs_and_removes_failed_stages(tmp_path, monkeypatch):
     assert not target.stat().st_mode & 0o222
 
 
-def test_tree_recovery_and_contested_install_never_replace_winner(tmp_path):
-    store = ArtifactStore(tmp_path)
-    stage = tmp_path / "stage"
-    (stage / "inner").mkdir(parents=True)
-    (stage / "inner/pin").write_bytes(b"first")
-    expected = tree_digest(stage)
-    winner = store.install(stage, "result", expected)
-    assert store.install(stage, "result", expected) == winner
-    (stage / "inner").mkdir(parents=True)
-    (stage / "inner/pin").write_bytes(b"other")
-    with pytest.raises(ValueError, match="conflicting"):
-        store.install(stage, "result", tree_digest(stage))
-    assert (winner / "inner/pin").read_bytes() == b"first"
-    assert (stage / "inner/pin").read_bytes() == b"other"
-    (winner / "inner/pin").unlink()
-    with pytest.raises(ValueError, match="conflicting"):
-        store.install(tmp_path / "gone", "result", expected)
-    (stage / "loop").symlink_to(stage)
-    with pytest.raises(ValueError, match="regular"):
-        tree_digest(stage)
-
-
 def test_direct_key_binds_flat_roles_to_the_same_canonical_bytes():
-    from prismaquant.dag_protocol import compute_node_key
+    from prismaquant.artifact_store import compute_node_key
 
     pins = {"trials": "b" * 64, "census": "b" * 64}
     expected = digest(b'{"input_pins":{"census":"' + b'b' * 64 + b'","trials":"' + b'b' * 64

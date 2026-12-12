@@ -10,23 +10,11 @@ import sqlite3
 
 from .dag_graph import CampaignGraph
 from .dag_protocol import (
-    ExclusiveLease, FailureClass, JobBackend, JobSpec, JobState, JobStatus, ResourceReq, SubmissionRecord, check,
+    DiskUsage, ExclusiveLease, FailureClass, JobBackend, JobSpec, JobState, JobStatus, ResourceReq, SubmissionRecord, check,
 )
 from .digests import DIRECT_ASCII_STRICT as codec
 from .mount_facts import descriptor_mount_id, find_mount
 from .staged_manifest import decode_document, publish_staged_json, read_document, unlink_owned
-
-
-@dataclass(frozen=True, kw_only=True)
-class DiskUsage:
-    device_id: str
-    used_bytes: int
-    total_bytes: int
-
-    def __post_init__(self):
-        check.string(self.device_id, where="filesystem identity")
-        check.integer(self.total_bytes, where="total_bytes", minimum=1)
-        check.integer(self.used_bytes, where="used_bytes", minimum=0, maximum=self.total_bytes)
 
 
 def filesystem_usage(path: str) -> DiskUsage:
@@ -40,7 +28,7 @@ def filesystem_usage(path: str) -> DiskUsage:
     finally:
         os.close(fd)
     total = stats.f_blocks * stats.f_frsize
-    return DiskUsage(device_id=str(device), used_bytes=total - stats.f_bavail * stats.f_frsize, total_bytes=total)
+    return DiskUsage(device_id=str(stats.f_fsid or device), used_bytes=total - stats.f_bavail * stats.f_frsize, total_bytes=total)
 
 
 def available(usage, ceiling=Fraction(88, 100)):
@@ -48,15 +36,28 @@ def available(usage, ceiling=Fraction(88, 100)):
     return int(usage.total_bytes * ceiling) - usage.used_bytes
 
 
-def _read(path):
+def storage_claims(req, usage=filesystem_usage, ceiling=Fraction(88, 100)):
+    claims, capacity = {}, {}
+    for path, size in ((req.filesystem, req.output_bytes), *req.extra_bytes.items()):
+        if not size:
+            continue
+        observed = usage(path)
+        free = available(observed, ceiling)
+        fs = observed.device_id
+        claims[fs] = check.integer(claims.get(fs, 0) + size, where="pool bytes", minimum=1)
+        capacity[fs] = min(free, capacity.get(fs, free))
+    return claims, capacity
+
+
+def _read_attempt(path):
     return decode_document(read_document(path, 16 << 20)[0])
 
 
-def _publish(path, value):
+def _publish_attempt(path, value):
     try:
         publish_staged_json(path, value)
     except FileExistsError:
-        check.require(codec.encoded(_read(path)) == codec.encoded(value), f"conflicting pin at {path}")
+        check.require(codec.encoded(_read_attempt(path)) == codec.encoded(value), f"conflicting pin at {path}")
 
 
 class ControllerLedger:
@@ -72,7 +73,9 @@ class ControllerLedger:
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.execute("""CREATE TABLE IF NOT EXISTS attempts(
             node TEXT, attempt INTEGER, id TEXT, state TEXT, failure TEXT,
-            fs TEXT, reserved INTEGER, resource TEXT, expires REAL, PRIMARY KEY(node, attempt))""")
+            resource TEXT, expires REAL, PRIMARY KEY(node, attempt))""")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS claims(
+            node TEXT, attempt INTEGER, fs TEXT, bytes INTEGER, PRIMARY KEY(node, attempt, fs))""")
 
     def close(self):
         self.db.close()
@@ -83,15 +86,21 @@ class ControllerLedger:
             fcntl.flock(lock, fcntl.LOCK_EX)
             yield
 
-    def record(self, record, status, fs=None, size=0):
+    def record(self, record, status, claims):
+        key = (record.node_key, record.attempt)
         lease = record.lease
-        self.db.execute("INSERT OR REPLACE INTO attempts VALUES (?,?,?,?,?,?,?,?,?)",
-                        (record.node_key, record.attempt, record.submission_id, status.state, status.failure,
-                         fs if status.active else None, size if status.active else 0,
-                         lease and lease.resource_id, lease and lease.expires_at))
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute("""INSERT OR REPLACE INTO attempts(node,attempt,id,state,failure,resource,expires)
+                               VALUES (?,?,?,?,?,?,?)""", (*key, record.submission_id, status.state, status.failure,
+                                lease and lease.resource_id, lease and lease.expires_at))
+            self.db.execute("DELETE FROM claims WHERE node=? AND attempt=?", key)
+            if status.active:
+                self.db.executemany("INSERT INTO claims VALUES (?,?,?,?)",
+                                    ((*key, fs, size) for fs, size in claims.items()))
 
     def reserved(self, fs):
-        return sum(row[0] for row in self.db.execute("SELECT reserved FROM attempts WHERE fs=?", (fs,)))
+        return sum(row[0] for row in self.db.execute("SELECT bytes FROM claims WHERE fs=?", (fs,)))
 
 
 @dataclass
@@ -139,15 +148,15 @@ class Reconciler:
         check.require(0 < self.ceiling <= Fraction(88, 100), "invalid filesystem ceiling")
         self.usage = usage
 
-    def _space(self, req):
-        if not req.output_bytes:
-            return None, 0
-        usage = self.usage(req.filesystem)
-        free = available(usage, self.ceiling)
-        return usage.device_id, free - self.ledger.reserved(usage.device_id)
-
     def _pin(self, record):
         return self.pins / f"{record.node_key}.{record.attempt}.json"
+
+    def _ack(self, record):
+        path = (self.intents / self._pin(record).name).with_suffix(".ack")
+        if record.submission_id:
+            _publish_attempt(path, {"id": record.submission_id})
+        else:
+            _publish_attempt(path.with_suffix(".unknown"), {"attempt": record.attempt})
 
     def _recover(self):
         """Restore every active claim, including attempts outside the selected graph."""
@@ -162,17 +171,22 @@ class Reconciler:
             record = SubmissionRecord(key, None, previous, lease)
             pin = self._pin(record)
             check.require(pin.name == path.name and spec.attempt == record.attempt, "wrong durable attempt")
+            ack = path.with_suffix(".ack")
+            submitted = _read_attempt(ack)["id"] if ack.exists() else None
             if pin.exists():
-                saved = _read(pin)
+                saved = _read_attempt(pin)
                 check.require(saved["node_key"] == key and saved["attempt"] == spec.attempt
                               and saved["intent"] == codec.sha256(intent), "conflicting terminal pin")
                 job = JobStatus(JobState(saved["state"]), FailureClass(saved["failure"]) if saved["failure"] else None,
                                 saved["detail"])
                 record = replace(record, submission_id=saved["submission_id"])
                 check.require(not job.active and record.submission_id, "unconfirmed terminal pin")
-                self.ledger.record(record, job)
+                check.require(submitted == record.submission_id, "terminal pin differs from acknowledgement")
+                self.ledger.record(record, job, {})
             else:
                 observed = self.backend.reconcile(key)
+                if (observed is None or observed.attempt < spec.attempt) and (submitted or path.with_suffix(".unknown").exists()):
+                    observed = record
                 if observed is None or observed.attempt < spec.attempt:
                     # The backend certifies absence. Never drop a saved acknowledgement.
                     known = self.ledger.db.execute("SELECT id FROM attempts WHERE node=? AND attempt=?",
@@ -181,6 +195,7 @@ class Reconciler:
                     check.require(((*observed.previous, observed.submission_id) if observed else ()) == previous,
                                   "lost submission history")
                     unlink_owned(path, identity)
+                    self.ledger.db.execute("DELETE FROM claims WHERE node=? AND attempt=?", (key, spec.attempt))
                     self.ledger.db.execute("DELETE FROM attempts WHERE node=? AND attempt=?", (key, spec.attempt))
                     continue
                 check.require((observed.node_key, observed.previous) == (key, previous), "wrong recovered attempt")
@@ -188,16 +203,22 @@ class Reconciler:
                     check.require(lease == ExclusiveLease(observed.lease.resource_id, observed.lease.owner,
                                                          observed.lease.expires_at), "conflicting lease")
                 record = replace(record, submission_id=observed.submission_id)
+                if submitted and record.submission_id:
+                    check.require(submitted == record.submission_id, "changed submission ID")
                 if record.submission_id and hasattr(self.backend, "validate_record"):
                     self.backend.validate_record(spec, record, intent["after"])
-                fs, _ = self._space(req)
-                check.require(fs == intent["fs"], "reservation filesystem changed")
+                if not submitted:
+                    self._ack(record)
+                claims, _ = storage_claims(req, self.usage, self.ceiling)
+                check.require(claims == intent["claims"], "reservation filesystem changed")
                 active[key] = record
                 job = _UNKNOWN
-                self.ledger.record(record, job, fs, req.output_bytes)
+                self.ledger.record(record, job, claims)
             history[key, record.attempt] = (spec, record, job, intent)
         for row in self.ledger.db.execute("SELECT node,attempt FROM attempts WHERE state IN ('PENDING','RUNNING','UNKNOWN')"):
             check.require(row in history, "missing durable reservation")
+        if hasattr(self.backend, "attempts"):
+            check.require(self.backend.attempts() <= history.keys(), "native attempt without durable intent")
         ids = [r.submission_id for r in active.values() if r.submission_id]
         check.require(len(ids) == len(set(ids)), "duplicate submission ID")
         polled = self.backend.poll(ids) if ids else {}
@@ -212,7 +233,7 @@ class Reconciler:
                 check.require(attempt == 1, "incomplete retry history")
             if job.active:
                 job = polled.get(record.submission_id, _UNKNOWN)
-                self.ledger.record(record, job, intent["fs"], spec.resource_req.output_bytes)
+                self.ledger.record(record, job, intent["claims"])
             latest[key] = (spec, record, job, intent)
         return latest
 
@@ -233,9 +254,9 @@ class Reconciler:
                         state=job.state, failure=job.failure, detail=job.detail, intent=codec.sha256(intent),
                         request=bound.digest, inputs=bound.inputs, outputs=outputs)
             if pin.exists():
-                check.require(codec.encoded(_read(pin)) == codec.encoded(data), f"conflicting pin for {name}")
+                check.require(codec.encoded(_read_attempt(pin)) == codec.encoded(data), f"conflicting pin for {name}")
             else:
-                _publish(pin, data)
+                _publish_attempt(pin, data)
             if job.state == JobState.SUCCEEDED:
                 # Bind provenance even if an intermediate step reproduces identical bytes.
                 result.accepted[name] = outputs | {"@result": dict(path=str(pin), sha256=codec.sha256(
@@ -278,9 +299,15 @@ class Reconciler:
                     result.waiting[name] = "concurrency limit"
                     continue
                 key, req = bound.spec.node_key, bound.spec.resource_req
-                fs, free = self._space(req)
-                if req.output_bytes > free:
-                    result.waiting[name] = f"byte ceiling on {req.filesystem}: need {req.output_bytes}, available {free}"
+                claims, capacity = storage_claims(req, self.usage, self.ceiling)
+                for fs, size in claims.items():
+                    free = capacity[fs] - self.ledger.reserved(fs)
+                    if size > free:
+                        result.waiting[name] = f"byte ceiling on {fs}: need {size}, available {free}"
+                        break
+                else:
+                    free = None
+                if free is not None:
                     continue
                 history = (*prior.previous, prior.submission_id) if prior else ()
                 if not prior:
@@ -297,16 +324,17 @@ class Reconciler:
                 intent = SubmissionRecord(key, None, history, lease)
                 spec = bound.attempt(intent.attempt, write=True)
                 after = tuple(result.records[p].submission_id for p in self.graph.parents[name])
-                _publish(self.intents / self._pin(intent).name, dict(spec=asdict(spec), previous=history,
-                         lease=asdict(lease) if lease else None, fs=fs, after=after))
-                self.ledger.record(intent, _UNKNOWN, fs, req.output_bytes)
+                _publish_attempt(self.intents / self._pin(intent).name, dict(spec=asdict(spec), previous=history,
+                         lease=asdict(lease) if lease else None, claims=claims, after=after))
+                self.ledger.record(intent, _UNKNOWN, claims)
                 try:
                     record = self.backend.submit(spec, after=after)
                 except (TimeoutError, ConnectionError):
                     record = intent
                 check.require((record.node_key, record.previous) == (key, history), "wrong submission")
                 job = JobStatus(JobState.PENDING) if record.submission_id else _UNKNOWN
-                self.ledger.record(replace(record, lease=lease), job, fs, req.output_bytes)
+                self._ack(record)
+                self.ledger.record(replace(record, lease=lease), job, claims)
                 result.records[name], result.jobs[name] = record, job
                 result.waiting.pop(name, None)
                 slots -= 1

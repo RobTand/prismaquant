@@ -124,7 +124,7 @@ def test_owned_drain_expiry_cannot_release_a_live_job_or_a_foreign_drain(native,
 @pytest.mark.parametrize("failure", list(FailureClass))
 def test_typed_refusal_requires_exact_native_result_and_attempt(native, monkeypatch, failure):
     backend, _ = native
-    spec = replace(TASK, argv=("python3", "-B", "-m", "prismaquant.pact_campaign", "run", "--worker", "plan"))
+    spec = replace(TASK, argv=("native-task", "--worker", "plan"))
     sid = backend.submit(spec, after=()).submission_id
     directory = backend.records / TASK.node_key / "1"
     file = directory / "failure.json"

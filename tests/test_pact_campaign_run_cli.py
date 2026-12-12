@@ -53,13 +53,13 @@ def test_saved_status_and_replay_need_no_live_job_or_local_ledger(tmp_path, monk
 
     from prismaquant import pact_campaign_reconcile as controller
     from prismaquant.dag_protocol import JobState, JobStatus
-    from tests.test_dag_reconciler import FakeJobBackend
+    from prismaquant.dag_protocol import SubmissionRecord
 
     spec, out = recipe(tmp_path)
     db = tmp_path / "ledger"
-    backend = FakeJobBackend()
+    backend = SimpleNamespace(jobs={}, records={}, reconcile=lambda key: backend.records.get(key),
+                              poll=lambda ids: backend.jobs, reclaim_expired_leases=lambda: None)
     records = tmp_path / "domain"
-    native = backend.submit
 
     def make_plan(spec, base, output):
         (output / "topology.json").write_bytes(b'{"blocks":["A"]}')
@@ -68,17 +68,19 @@ def test_saved_status_and_replay_need_no_live_job_or_local_ledger(tmp_path, monk
             topology_sha256=sha256(b'{"blocks":["A"]}').hexdigest())))
 
     def submit(job, *, after):
-        record = native(job, after=after)
+        assert not after and not backend.jobs
+        record = SubmissionRecord(job.node_key, "plan-id")
+        backend.records[job.node_key] = record
         monkeypatch.setenv("OUT", str(records / job.node_key / str(job.attempt)))
         assert pact_campaign.main(list(job.argv[4:])) == 0
         backend.jobs[record.submission_id] = JobStatus(JobState.SUCCEEDED)
         return record
 
     monkeypatch.setitem(vars(pact_campaign), "build_campaign_plan", make_plan)
-    monkeypatch.setattr(backend, "submit", submit)
+    backend.submit = submit
     monkeypatch.setattr(controller, "time", SimpleNamespace(time=lambda: 33, sleep=lambda _: None))
     kwargs = dict(backend=backend, ledger=db, records=records, until="plan")
-    first = controller.run(spec, out, **kwargs)
+    first = controller.run_campaign(spec, out, **kwargs)
     assert first["exit_code"] == 0 and first["first_unmet"] is None
     attempt = first["attempts"]["plan"]
     assert attempt["logs"] == [str(records / attempt["key"] / "1" / stream) for stream in ("stdout", "stderr")]
@@ -87,11 +89,11 @@ def test_saved_status_and_replay_need_no_live_job_or_local_ledger(tmp_path, monk
     monkeypatch.setattr(backend, "poll", lambda ids: pytest.fail("queried prior attempt"))
     assert pact_campaign.main(["status", out]) == 0
     assert json.loads(capsys.readouterr().out)["observed_at"] == 33 and not db.exists()
-    assert controller.run(spec, out, **kwargs)["exit_code"] == 0
+    assert controller.run_campaign(spec, out, **kwargs)["exit_code"] == 0
     assert len(backend.jobs) == 1
     root = Path(out) / "objects" / attempt["key"] / "1/result"
     (root / "topology.json").unlink()
-    changed = controller.run(spec, out, **kwargs)
+    changed = controller.run_campaign(spec, out, **kwargs)
     assert changed["exit_code"] == 2 and changed["first_unmet"] == "plan"
     assert len(backend.jobs) == 1
 
@@ -118,7 +120,7 @@ def test_actual_per_case_binding_refuses_prefill_without_changing_decode(tmp_pat
     assert missing.keys() == {"mix"} and missing["mix"]["objective"] == "workload_ms"
     why, = missing["mix"]["errors"]
     assert (f"{P} active_set" in why and "hold" in why) if held else (f"{P} edge" in why and "missing" in why)
-    result = controller._snapshot(dict(nodes=["solve"]), CampaignStatus(coverage=missing), tmp_path)
+    result = controller.campaign_snapshot(dict(nodes=["solve"]), CampaignStatus(coverage=missing), tmp_path)
     assert result["exit_code"] == 5 and result["reason"] == "INSUFFICIENT_COVERAGE"
     assert controller.coverage(dict(spec, cases=dict(decode=decode))) == {}
 
@@ -142,3 +144,27 @@ def test_replay_retains_exact_decimal_and_never_enters_controller(tmp_path, monk
     out = tmp_path / "historical"
     pact_campaign.main(["replay", str(spec), str(out)])
     assert (out / "exact").read_text() == decimal
+
+
+def test_tree_recovery_and_contested_install_never_replace_winner(tmp_path):
+    from prismaquant.artifact_store import ArtifactStore, artifact_tree_sha256
+    from prismaquant.io_buffers import rename_new_at
+    store = ArtifactStore(tmp_path)
+    stage = tmp_path / "stage"
+    (stage / "inner").mkdir(parents=True)
+    (stage / "inner/pin").write_bytes(b"first")
+    expected = artifact_tree_sha256(stage)
+    winner = store.install(stage, "result", expected, rename_new_at=rename_new_at)
+    assert store.install(stage, "result", expected, rename_new_at=rename_new_at) == winner
+    (stage / "inner").mkdir(parents=True)
+    (stage / "inner/pin").write_bytes(b"other")
+    with pytest.raises(ValueError, match="conflicting"):
+        store.install(stage, "result", artifact_tree_sha256(stage), rename_new_at=rename_new_at)
+    assert (winner / "inner/pin").read_bytes() == b"first"
+    assert (stage / "inner/pin").read_bytes() == b"other"
+    (winner / "inner/pin").unlink()
+    with pytest.raises(ValueError, match="conflicting"):
+        store.install(tmp_path / "gone", "result", expected, rename_new_at=rename_new_at)
+    (stage / "loop").symlink_to(stage)
+    with pytest.raises(ValueError, match="regular"):
+        artifact_tree_sha256(stage)

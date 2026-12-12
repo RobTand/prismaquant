@@ -51,8 +51,10 @@ def _campaign_verdict(result, saved, argv):
         if path.exists() or path.is_symlink():
             doc = decode_document(read_document(path, 4096)[0])
             failure = FailureClass(doc["failure"])
-            expected = failure_record(path.parent, saved.job_id, argv[6], code, failure)
-            if (result.status != "failed" or not code or argv[3:6] != ["prismaquant.pact_campaign", "run", "--worker"]
+            launch = shlex.split(argv[-1]) if argv[0] == "/usr/bin/ssh" else argv
+            operation = launch[launch.index("--worker") + 1]
+            expected = failure_record(path.parent, saved.job_id, operation, code, failure)
+            if (result.status != "failed" or not code
                     or DIRECT_ASCII_STRICT.encoded(doc) != DIRECT_ASCII_STRICT.encoded(expected)):
                 return unknown
     except (OSError, KeyError, TypeError, IndexError, ValueError):
@@ -88,6 +90,11 @@ class FluxBackend:
         saved = flux.load_submission(self.records / key / attempt)
         check.require(saved.job_id == native, "changed job ID")
         return saved
+
+    def attempts(self):
+        """Account for records outside the selected campaign, even after ledger loss."""
+        return {(root.name, int(attempt.name)) for root in self.records.iterdir() if len(root.name) == 64
+                for attempt in root.iterdir()}
 
     def reconcile(self, node_key: str) -> SubmissionRecord | None:
         return self._load_record(node_key, check_source=True)
@@ -137,13 +144,15 @@ class FluxBackend:
     def validate_record(self, spec, record, after):
         saved = self._saved(record.submission_id)
         host = flux._saved_launch(saved)["resources"]["placement"].removeprefix("host:")
-        dependencies = [self._saved(sid) for sid in after]
+        # The controller has already accepted these artifacts. Only standalone jobs need native edges.
+        dependencies = [] if spec.operation else [self._saved(sid) for sid in after]
         flux.validate_launch(saved, source=self._source, **self._settings(spec, dependencies, host))
 
     def submit(self, spec: JobSpec, *, after: Sequence[SubmissionId]) -> SubmissionRecord:
         key, req = spec.node_key, spec.resource_req
         check.require(tuple(sid.split("/")[0] for sid in after) == spec.after_keys, "wrong dependencies")
-        dependencies = [self._saved(sid) for sid in after]
+        # The controller has already accepted these artifacts. Only standalone jobs need native edges.
+        dependencies = [] if spec.operation else [self._saved(sid) for sid in after]
         prior = self.reconcile(key)
         if prior and prior.attempt == spec.attempt:
             if prior.submission_id is not None:

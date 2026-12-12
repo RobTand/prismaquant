@@ -1,12 +1,12 @@
 """Campaign jobs. Only the backend can interpret a submission ID."""
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import NewType, Protocol
 
 from .contract_checks import Contract
-from .digests import DIRECT_ASCII_STRICT
+from .dag_identity import ArtifactKey, DiskUsage, compute_node_key  # noqa: F401
 
 check = Contract()
 SubmissionId = NewType("SubmissionId", str)
@@ -27,15 +27,6 @@ class FailureClass(StrEnum):
     TRANSIENT_INFRA = "TRANSIENT_INFRA"
 
 
-def compute_node_key(stage: str, spec_digest: str, input_pins: Mapping[str, str]) -> str:
-    check.string(stage, where="stage")
-    check.sha256(spec_digest, where="spec_digest")
-    for role, digest in check.mapping(input_pins, where="input_pins").items():
-        check.string(role, where="input role")
-        check.sha256(digest, where=role)
-    return DIRECT_ASCII_STRICT.sha256(dict(stage=stage, spec_digest=spec_digest, input_pins=dict(input_pins)))
-
-
 @dataclass(frozen=True)
 class ResourceReq:
     cores: int = 1
@@ -47,6 +38,7 @@ class ResourceReq:
     output_bytes: int = 0
     exclusive: str | None = None
     ttl_s: int = 600
+    extra_bytes: Mapping[str, int] = field(default_factory=dict)
 
     def __post_init__(self):
         for name in ("cores", "memory_gib", "walltime_s", "ttl_s"):
@@ -54,6 +46,9 @@ class ResourceReq:
         check.integer(self.gpus, where="gpus", minimum=0)
         check.integer(self.output_bytes, where="output_bytes", minimum=0)
         check.absolute_posix_path(self.filesystem, where="filesystem")
+        for path, size in check.mapping(self.extra_bytes, where="extra_bytes").items():
+            check.absolute_posix_path(path, where="storage pool")
+            check.integer(size, where="extra_bytes", minimum=0)
         check.string(self.placement, where="placement")
         if self.exclusive is not None:
             check.string(self.exclusive, where="exclusive")

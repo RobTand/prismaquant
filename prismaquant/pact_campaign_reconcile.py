@@ -18,9 +18,10 @@ import subprocess
 import sys
 import time
 
-from .artifact_store import SourceFence, publish_atomic, tree_digest
+from .artifact_store import ArtifactStore, SourceFence, publish_atomic, artifact_tree_sha256
+from .io_buffers import rename_new_at
 from .cost_stage_checkpoint import atomic_write_bytes
-from .dag_graph import CampaignGraph, Node, PRIVATE, TARGETS, stage_of
+from .dag_graph import CampaignGraph, Node, TARGETS, stage_of
 from .dag_protocol import FailureClass, JobState, ResourceReq, check
 from .dag_reconciler import ControllerLedger, Reconciler, available, filesystem_usage
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
@@ -35,6 +36,37 @@ LEDGER = Path.home() / ".local/state/prismaquant/controller.sqlite3"
 GPU = {"capture-routes", "capture", "wire", "stage1", "measure", "stage4"}
 
 
+# These stages write absolute references. Keep their private version paths stable.
+PRIVATE = {"capture-routes", "capture", "wire", "stage1", "export-arm", "stage4"}
+
+
+class CampaignStore:
+    @staticmethod
+    def publish_request(root, request, digest):
+        publish_atomic(root, codec.encoded(request), name="request.json", sha256=digest)
+
+    @staticmethod
+    def verify(bound, record, accept, *, install):
+        directory = bound.root / str(record.attempt)
+        receipt = campaign_json(read_document(directory / "completion.json", 4096)[0])
+        check.require(receipt["request"] == bound.digest and receipt["key"] == bound.spec.node_key
+                      and receipt["attempt"] == record.attempt, "worker result belongs to another request")
+        expected = check.sha256(receipt["tree"], where="output digest")
+        output = directory / "result"
+        if install and bound.spec.operation not in PRIVATE:
+            ArtifactStore(directory).install(directory / "stage", "result", expected, rename_new_at=rename_new_at)
+        else:
+            check.require(artifact_tree_sha256(output) == expected, "output tree changed")
+        outputs = dict(accept(bound.spec.operation, bound.request["spec"], output))
+        check.require(outputs, "empty stage acceptance")
+        for role, ref in outputs.items():
+            check.string(role, where="output role")
+            path = Path(ref["path"])
+            check.require(path.is_absolute() and path.is_relative_to(output) and path.resolve() == path
+                          and SourceFence.capture(path).sha256 == ref["sha256"], f"invalid {role} output")
+        return outputs | {"tree": dict(path=str(output), sha256=expected)}
+
+
 def _file(path):
     return dict(path=str(path), sha256=SourceFence.capture(path).sha256)
 
@@ -43,16 +75,16 @@ def _doc(ref):
     return read_pin(Path("/"), ref)
 
 
-def _resolve(value, base):
+def _resolve_pins(value, base):
     if isinstance(value, list):
-        return [_resolve(v, base) for v in value]
+        return [_resolve_pins(v, base) for v in value]
     if not isinstance(value, dict):
         return value
     if "path" in value and "sha256" in value:
         path = (base / value["path"]).resolve(strict=True)
         require(_file(path)["sha256"] == value["sha256"], f"SHA-256 mismatch for {path}")
         return value | dict(path=str(path))
-    return {k: _resolve(v, base) for k, v in value.items()}
+    return {k: _resolve_pins(v, base) for k, v in value.items()}
 
 
 def _recipe(spec, until):
@@ -69,7 +101,7 @@ def _recipe(spec, until):
         parsed = campaign_solve_json(data) if name == "cases" else campaign_json(data)
         require(isinstance(parsed, dict) and parsed, f"empty {name} document")
         base = (spec.parent / ref["path"]).resolve().parent
-        docs[name] = _resolve(parsed, base)
+        docs[name] = _resolve_pins(parsed, base)
         if name == "plan":
             docs[name]["model"] = str((base / parsed["model"]).resolve())
             check.integer(parsed["tensor_parallel"], where="tensor_parallel", minimum=1)
@@ -92,7 +124,7 @@ def _recipe(spec, until):
     return raw, docs
 
 
-def _resources(profile, stage):
+def _stage_resources(profile, stage):
     values = dict(profile["resources"]) | profile.get("stages", {}).get(stage, {})
     if stage in GPU:
         values.setdefault("gpus", 1)
@@ -109,13 +141,13 @@ def _resources(profile, stage):
     return req
 
 
-def _take(refs, *roles):
+def _stage_pins(refs, *roles):
     return {role: refs[role] for role in roles}
 
 
 def _solve_spec(cases, accepted):
     solve = {k: v for k, v in cases.items() if k not in ("price", "report")}
-    return solve | _take(accepted["stage2"], "receipt", "scope") | _take(accepted["price"], "schedule")
+    return solve | _stage_pins(accepted["stage2"], "receipt", "scope") | _stage_pins(accepted["price"], "schedule")
 
 
 def _prepare(docs, name, parents):
@@ -123,7 +155,7 @@ def _prepare(docs, name, parents):
     arm = suffix.removesuffix("]")
     if stage == "plan":
         return docs["plan"]
-    plan = _take(parents["plan"], "plan_inputs", "topology") if "plan" in parents else {}
+    plan = _stage_pins(parents["plan"], "plan_inputs", "topology") if "plan" in parents else {}
     measurement = docs.get("measurement", {})
     canary = measurement.get("canary")
     cases = docs.get("cases", {})
@@ -133,7 +165,7 @@ def _prepare(docs, name, parents):
             return plan | dict(arms={canary: patterns[canary]})
         return plan | dict(arms=patterns, execution_order=parents["canary"]["execution_order"])
     if stage == "price":
-        return dict(trial_evidence="trace") | cases["price"] | plan | _take(parents["stage2"], "scope", "receipt") | dict(
+        return dict(trial_evidence="trace") | cases["price"] | plan | _stage_pins(parents["stage2"], "scope", "receipt") | dict(
             catalog=parents["stage1"]["catalog"], sensitivity=_doc(parents["stage1"]["sensitivity"]))
     if stage == "solve":
         return _solve_spec(cases, parents)
@@ -152,23 +184,23 @@ def _prepare(docs, name, parents):
     draw = docs["draw"]
     common = {k: v for k, v in draw.items() if k not in ("capture", "wire", "stage1", "capture-routes")}
     if "capture-routes" in parents:
-        common.update(_take(parents["capture-routes"], "route_capture", "routing_traces"))
+        common.update(_stage_pins(parents["capture-routes"], "route_capture", "routing_traces"))
     if stage in ("canary", "stage2"):
         roster = [canary] if stage == "canary" else list(measurement["arms"])
         ranks = range(_doc(plan["plan_inputs"])["tensor_parallel"])
         arms = {}
         for label in roster:
             measured = parents[f"measure[{label}]"]
-            arms[label] = _take(parents[f"export-arm[{label}]"], "manifest", "export_binding") | dict(
+            arms[label] = _stage_pins(parents[f"export-arm[{label}]"], "manifest", "export_binding") | dict(
                 purpose=stage, census=[measured[f"census/{r}"] for r in ranks],
                 trials=[measured[f"trials/{r}"] for r in ranks])
         return measurement.get("join", {}) | common | plan | dict(
             catalog=parents["stage1"]["catalog"], arms=arms, execution_order=parents[f"measure[{canary}]"]["execution_order"])
     if stage == "stage4":
-        return docs["selection"]["stage4"] | plan | dict(measurement=common | _take(
-            parents["stage2"], "scope", "receipt") | _take(parents["price"], "prices"))
+        return docs["selection"]["stage4"] | plan | dict(measurement=common | _stage_pins(
+            parents["stage2"], "scope", "receipt") | _stage_pins(parents["price"], "prices"))
     if stage in ("wire", "stage1", "export-arm"):
-        common.update(_take(parents["capture"], "hessian_reference"))
+        common.update(_stage_pins(parents["capture"], "hessian_reference"))
     if stage in ("export-arm", "measure"):
         placements = parents["uniform" if arm == canary else "placements"]["placements"]
         item = _doc(placements)[arm]
@@ -194,7 +226,8 @@ def _graph(docs, out, until, source):
     policy = docs.get("measurement", {})
     def build(name):
         stage = stage_of(name)
-        return Node(resource_req=_resources(profile, stage),
+        return Node(("python3", "-B", "-m", "prismaquant.pact_campaign", "run", "--worker", stage),
+                    resource_req=_stage_resources(profile, stage),
                     input_pins=dict(code=codec.sha256(source), output_root=codec.sha256(str(out))))
 
     def prepare(name, parents):
@@ -202,7 +235,7 @@ def _graph(docs, out, until, source):
 
     return CampaignGraph.pact(tuple(policy.get("arms", {})), policy.get("canary"), build, until=until,
                               routed="capture-routes" in docs.get("draw", {}), root=out / "objects",
-                              prepare=prepare, accept=accept)
+                              prepare=prepare, accept=accept, store=CampaignStore)
 
 
 def coverage(spec):
@@ -341,10 +374,10 @@ def accept(stage, request, output):
     if stage == "capture-routes":
         root = output / "work/capture-routes"
         ref = _file(root / "routes.json")
-        return dict(route_capture=ref, routing_traces=_resolve(_doc(ref)["routing_traces"], root))
+        return dict(route_capture=ref, routing_traces=_resolve_pins(_doc(ref)["routing_traces"], root))
     if stage == "capture":
         root = output / "work/capture-hessians"
-        ref = _resolve(campaign_json((root / "hessian_capture.pin.json").read_bytes()), root)
+        ref = _resolve_pins(campaign_json((root / "hessian_capture.pin.json").read_bytes()), root)
         require(ref["path"] == str(root / "hessian_capture.references.json"), "wrong Hessian reference")
         from .tessera_calibration_cache import open_hessian_reference
         with open_hessian_reference(Path(ref["path"])):
@@ -361,7 +394,7 @@ def accept(stage, request, output):
     if stage == "stage1":
         refs = files(catalog="joined/catalog.json", sensitivity="joined/sensitivity.json")
         require(_doc(refs["catalog"])["plan_inputs"] == request["plan_inputs"], "different Stage 1 plan")
-        require(_resolve(_doc(refs["sensitivity"]), output / "joined"), "empty Stage 1 measurements")
+        require(_resolve_pins(_doc(refs["sensitivity"]), output / "joined"), "empty Stage 1 measurements")
         return refs
     if stage == "price":
         refs = files(prices="prices.json", schedule="schedule.json")
@@ -376,7 +409,7 @@ def accept(stage, request, output):
             require(summary["schema"] == "prismaquant.pact_campaign.frontier.v1" and summary["inputs"] == request
                     and summary["cases"].keys() == request["cases"].keys(), "different solve request")
             for name, case in summary["cases"].items():
-                _resolve(case, output)
+                _resolve_pins(case, output)
                 frontier = read_pin(output, case["frontier"])
                 require(frontier["complete"], "incomplete frontier")
                 require({p["point_id"] for p in frontier["points"]} == case["points"].keys(), "wrong point roster")
@@ -444,11 +477,11 @@ def _measure(run_stage, stage, spec, output):
             else:
                 key = "wire-shard" if stage == "wire" else "shard"
                 refs = [campaign_json((dest / f"{key}.pin.json").read_bytes())]
-            roster.extend(_resolve(refs, dest))
+            roster.extend(_resolve_pins(refs, dest))
     if stage == "wire":
         write(output, "roster.json", codec.encoded(roster))
     elif stage == "stage1":
-        _direct(run_stage, "join-stage1", _take(spec, "plan_inputs", "topology") | dict(shards=roster), output / "joined")
+        _direct(run_stage, "join-stage1", _stage_pins(spec, "plan_inputs", "topology") | dict(shards=roster), output / "joined")
     elif stage == "export-arm" and "shared_proof" in request["measurement"]:
         arm, = request["arms"]
         root = work / f"export-arm-{arm}"
@@ -463,7 +496,7 @@ def _execute(run_stage, stage, spec, output):
         from .pact_checkpoint_catalog import verify_revision_trees
 
         root = Path(spec["revisions"]["path"])
-        require(tree_digest(root) == spec["revisions"]["sha256"], "revision tree changed")
+        require(artifact_tree_sha256(root) == spec["revisions"]["sha256"], "revision tree changed")
         _doc(spec["package"])
         verify_revision_trees(root, spec=Path(spec["package"]["path"]))
         _doc(spec["package"])
@@ -481,7 +514,7 @@ def _execute(run_stage, stage, spec, output):
             write(output, "execution_order.json", codec.encoded(_order_proof(row)))
 
 
-def worker(run_stage, stage, request_path, digest, attempt):
+def run_worker(run_stage, stage, request_path, digest, attempt):
     """Run a single authenticated request. The native job ID comes from Flux."""
     from .dag_flux_backend import failure_record
 
@@ -496,7 +529,7 @@ def worker(run_stage, stage, request_path, digest, attempt):
         output = directory / ("result" if stage in PRIVATE else "stage")
         _execute(run_stage, stage, request["spec"], output)
         publish_staged_json(directory / "completion.json", dict(key=path.parent.name, request=digest,
-                            attempt=int(attempt), tree=tree_digest(output, sync=True)))
+                            attempt=int(attempt), tree=artifact_tree_sha256(output, sync=True)))
         return 0
     except (SystemExit, OSError, RuntimeError, ValueError, KeyError, TypeError, MemoryError,
             subprocess.CalledProcessError) as exc:
@@ -515,14 +548,14 @@ def worker(run_stage, stage, request_path, digest, attempt):
         return code
 
 
-def status(out):
+def campaign_status(out):
     """Read the last observation without opening SQLite or querying the scheduler."""
     saved = campaign_json(read_document(Path(out).resolve() / "status.json", 16 << 20)[0])
     require(saved["schema"] == "prismaquant.pact_status.v1" and saved["target"] in TARGETS, "unknown status")
     return saved
 
 
-def _snapshot(plan, result, records):
+def campaign_snapshot(plan, result, records):
     attempts = {}
     for name, record in result.records.items():
         root = records / record.node_key / str(record.attempt)
@@ -546,7 +579,7 @@ def _snapshot(plan, result, records):
                        waiting=result.waiting, coverage=result.coverage, reason=reason, exit_code=code)
 
 
-def run(spec, out, *, until="verify", dry_run=False, backend=None, ledger=LEDGER, records=RECORDS):
+def run_campaign(spec, out, *, until="verify", dry_run=False, backend=None, ledger=LEDGER, records=RECORDS):
     spec, out = Path(spec).resolve(), Path(out).resolve()
     raw, docs = _recipe(spec, until)
     profile = docs["execution"]
@@ -572,7 +605,7 @@ def run(spec, out, *, until="verify", dry_run=False, backend=None, ledger=LEDGER
     if dry_run:
         missing = list(nodes)
         if (out / "status.json").exists():
-            saved = status(out)
+            saved = campaign_status(out)
             if saved["recipe"] == plan["recipe"]:
                 missing = [n for n in nodes if saved["attempts"].get(n, {}).get("state") != "SUCCEEDED"]
         return plan | dict(exit_code=0, reason="PREVIEW", missing=missing,
@@ -587,7 +620,7 @@ def run(spec, out, *, until="verify", dry_run=False, backend=None, ledger=LEDGER
         previous = set()
         while True:
             result = controller.reconcile()
-            snapshot = _snapshot(plan, result, records)
+            snapshot = campaign_snapshot(plan, result, records)
             atomic_write_bytes(out / "status.json", codec.encoded(snapshot))
             if snapshot["exit_code"] != 4:
                 return snapshot
@@ -610,7 +643,7 @@ def main(argv):
     commands.add_parser("status", help="Read the last saved observation").add_argument("out", type=Path)
     args = vars(parser.parse_args(argv))
     try:
-        result = run(**args) if args.pop("action") == "run" else status(**args)
+        result = run_campaign(**args) if args.pop("action") == "run" else campaign_status(**args)
     except (KeyError, TypeError, ValueError, OSError) as exc:
         result = dict(exit_code=2, reason="CONTRACT_FAILURE", detail=str(exc))
     except (RuntimeError, sqlite3.Error, subprocess.SubprocessError) as exc:

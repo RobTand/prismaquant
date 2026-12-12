@@ -6,17 +6,12 @@ from graphlib import TopologicalSorter
 from pathlib import Path
 import re
 
-from .artifact_store import ArtifactStore, SourceFence, publish_atomic, tree_digest
 from .dag_protocol import JobSpec, ResourceReq, check, compute_node_key
-from .digests import DIRECT_ASCII_STRICT as codec
-from .staged_manifest import decode_document, read_document
+from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
+from .staged_manifest import read_document
 
 TARGETS = ("plan", "capture", "wire", "stage1", "canary", "stage2", "price", "solve",
            "report", "stage4", "select", "package", "verify")
-# References in these trees contain absolute paths. Install them under private version paths.
-PRIVATE = {"capture-routes", "capture", "wire", "stage1"}
-
-
 @dataclass(frozen=True)
 class Node:
     argv: tuple[str, ...] = ()
@@ -68,38 +63,22 @@ class BoundJob:
     inputs: dict
     request: dict | None
     root: Path | None
+    store: object
 
     def attempt(self, number, *, write=False):
         spec = replace(self.spec, attempt=number)
         if self.root is None:
             return spec
         if write:
-            publish_atomic(self.root, codec.encoded(self.request), name="request.json", sha256=self.digest)
+            self.store.publish_request(self.root, self.request, self.digest)
         return replace(spec, argv=(*spec.argv, str(self.root / "request.json"), self.digest, str(number)))
 
     def verify(self, node, record, accept, *, install):
         if self.root is None:
             if node.receipt is None:
                 return {}
-            return {"receipt": dict(path=node.receipt, sha256=SourceFence.capture(node.receipt).sha256)}
-        directory = self.root / str(record.attempt)
-        receipt = decode_document(read_document(directory / "completion.json", 4096)[0])
-        check.require(receipt["request"] == self.digest and receipt["key"] == self.spec.node_key
-                      and receipt["attempt"] == record.attempt, "worker result belongs to another request")
-        expected = check.sha256(receipt["tree"], where="output digest")
-        output = directory / "result"
-        if install and self.spec.operation not in PRIVATE:
-            ArtifactStore(directory).install(directory / "stage", "result", expected)
-        else:
-            check.require(tree_digest(output) == expected, "output tree changed")
-        outputs = dict(accept(self.spec.operation, self.request["spec"], output))
-        check.require(outputs, "empty stage acceptance")
-        for role, ref in outputs.items():
-            check.string(role, where="output role")
-            path = Path(ref["path"])
-            check.require(path.is_absolute() and path.is_relative_to(output) and path.resolve() == path
-                          and SourceFence.capture(path).sha256 == ref["sha256"], f"invalid {role} output")
-        return outputs | {"tree": dict(path=str(output), sha256=expected)}
+            return {"receipt": dict(path=node.receipt, sha256=bytes_sha256hex(read_document(node.receipt, 16 << 20)[0]))}
+        return self.store.verify(self, record, accept, install=install)
 
 
 class CampaignGraph:
@@ -114,10 +93,10 @@ class CampaignGraph:
         check.require(required <= edges.keys(), "missing canary")
         return cls({n: replace(build(n), after=edges[n]) for n in edges if n in required}, **kwargs)
 
-    def __init__(self, nodes, *, root=None, prepare=None, accept=None):
+    def __init__(self, nodes, *, root=None, prepare=None, accept=None, store=None):
         check.require(bool(nodes), "empty campaign")
-        check.require((root is None) == (prepare is None) == (accept is None), "incomplete stage contract")
-        self.root, self.prepare, self.accept = root, prepare, accept
+        check.require((root is None) == (prepare is None) == (accept is None) == (store is None), "incomplete stage contract")
+        self.root, self.prepare, self.accept, self.store = root, prepare, accept, store
         self.parents = {name: tuple(node.after) for name, node in nodes.items()}
         for name, parents in self.parents.items():
             check.string(name, where="node", pattern=re.compile(r"[\w.-]+(?:\[[\w.-]+\])?"))
@@ -140,10 +119,10 @@ class CampaignGraph:
         if self.prepare:
             request = dict(schema="prismaquant.pact_job.v1", name=name, spec=self.prepare(name, parents))
             digest = codec.sha256(request)
-            argv = ("python3", "-B", "-m", "prismaquant.pact_campaign", "run", "--worker", stage)
+            argv = node.argv
         else:
             argv = node.argv
             digest = codec.sha256(dict(name=name, argv=argv, receipt=node.receipt))
         key = compute_node_key(stage, digest, pins)
         spec = JobSpec(key, argv, node.resource_req, after, operation=stage if request else None)
-        return BoundJob(spec, digest, pins, request, self.root / key if request else None)
+        return BoundJob(spec, digest, pins, request, self.root / key if request else None, self.store)

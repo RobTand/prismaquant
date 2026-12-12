@@ -340,11 +340,11 @@ def _cached_producer_tree(spec):
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] and argv[0] in ("run", "status"):
+        from importlib import import_module
+        controller = import_module(".pact_campaign_reconcile", __package__)
         if argv[:2] == ["run", "--worker"]:
-            from .pact_campaign_reconcile import worker
-            return worker(main, *argv[2:])
-        from .pact_campaign_reconcile import main as campaign_main
-        return campaign_main(argv)
+            return controller.run_worker(main, *argv[2:])
+        return controller.main(argv)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("wire-shard", "wire-mtp", "capture-routes", "capture-hessians",
                                           "capture-mtp-hessians", "placements", "jobs",
