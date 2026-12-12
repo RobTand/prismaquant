@@ -27110,7 +27110,8 @@ plane exists, and each pinned request (a pinned plane or a pinned buffer) is cha
 A read returns a tensor over one buffer, and the buffer serves the next call when no tensor shares its bytes; with
 each kept buffer in use, a call takes a pageable buffer for that call only. A scratch root is checked against the
 mount table entry that has the mount ID of the open directory, never against a path match, which an older hidden
-mount also gives. Each placement logs `direct` or `buffered` I/O. `memory_management.capability` is the one home of
+mount also gives. The check returns that mount ID with the root, and the scratch file is refused unless its own
+mount ID is the same; a root with no mount ID from its check has no file. Each placement logs `direct` or `buffered` I/O. `memory_management.capability` is the one home of
 the unified-memory fact; no environment setting overrides the device.
 A memory tier admits a plane only beside the reverse sweep's whole device and host demand (`scratch_tiers(beside=)`):
 the guard's host floor counts both sides, and on unified memory one pool serves them. Placement logs the guard reading

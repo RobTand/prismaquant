@@ -477,7 +477,7 @@ def test_stage_b_spill_root_accepts_nfs_over_rdma_only_for_a_tier_declared_rdma(
     from prismaquant.perturbed_x_cache import StageBSpillScratch
     _mounted(monkeypatch, tmp_path, tmp_path, fstype, options)
     if accepted:
-        assert StageBSpillScratch.require_local_root(tmp_path, rdma=rdma) == tmp_path.resolve()
+        assert StageBSpillScratch.require_local_root(tmp_path, rdma=rdma) == (tmp_path.resolve(), 60)
     else:
         with pytest.raises(ValueError, match="local ext4/xfs/btrfs disk, or for a tier declared rdma"):
             StageBSpillScratch.require_local_root(tmp_path, rdma=rdma)
@@ -492,7 +492,7 @@ def test_stage_b_spill_root_under_the_shared_mount_needs_rdma(tmp_path, monkeypa
     _mounted(monkeypatch, spill, shared / "ram", "nfs4", "rw,proto=rdma")
     with pytest.raises(ValueError, match="must not be under /mnt/shared"):
         StageBSpillScratch.require_local_root(spill)
-    assert StageBSpillScratch.require_local_root(spill, rdma=True) == spill.resolve()
+    assert StageBSpillScratch.require_local_root(spill, rdma=True) == (spill.resolve(), 60)
     _mounted(monkeypatch, spill, shared / "ram", "zfs")  # the ZFS pool stays refused, declared rdma or not
     with pytest.raises(ValueError, match="found zfs"):
         StageBSpillScratch.require_local_root(spill, rdma=True)
@@ -512,7 +512,7 @@ def test_a_hidden_rdma_mount_is_not_the_mount_of_a_directory_on_the_mount_over_i
         StageBSpillScratch.require_local_root(spill, rdma=True)
     with pytest.raises(ValueError, match="an NFS mount over RDMA"):
         ExactCotangentScratch._require_scratch_root(spill, rdma=True)
-    assert StageBSpillScratch.require_local_root(spill) == spill.resolve()  # the directory is on the local mount
+    assert StageBSpillScratch.require_local_root(spill) == (spill.resolve(), 60)  # the directory is on the local mount
     # No mount table entry with the descriptor's mount ID, or no mount ID from the kernel: refused, never guessed.
     monkeypatch.setattr(perturbed_x_cache, "descriptor_mount_id", lambda fd: 77)
     for rdma in (False, True):
@@ -546,3 +546,15 @@ def test_a_scratch_file_off_the_checked_mount_of_its_root_is_closed_before_it_is
     monkeypatch.setattr(perturbed_x_cache, "descriptor_mount_id", lambda fd: 60)  # the file is on the checked mount
     ExactCotangentScratch(records, directory=tmp_path, max_bytes=16).close()
     assert len(made) == 3
+
+
+def test_a_scratch_root_with_no_mount_id_from_its_check_has_no_file(tmp_path, monkeypatch):
+    # #6312: the mount ID was thread state that the file read. A root that reached the file without it, from a
+    # replaced check or from another thread, got a file that nothing held to a mount.
+    import tempfile
+    from prismaquant.perturbed_x_cache import StageBSpillScratch
+    monkeypatch.setattr(tempfile, "TemporaryFile", lambda **where: pytest.fail("a root with no mount ID got a file"))
+    for unchecked in (tmp_path, (tmp_path, None)):
+        monkeypatch.setattr(StageBSpillScratch, "require_local_root", classmethod(lambda cls, root: unchecked))
+        with pytest.raises((TypeError, ValueError)):
+            StageBSpillScratch(directory=tmp_path, max_bytes=1 << 20, nbytes=4096)

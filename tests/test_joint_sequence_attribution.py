@@ -697,7 +697,8 @@ def spill_rows(tmp_path_factory):
     with pytest.MonkeyPatch.context() as patch:
         # Use the test directory and a fixed I/O grid. Keep the spill file and replay.
         patch.setattr(perturbed_x_cache.StageBSpillScratch, "require_local_root",
-                      staticmethod(lambda path: path))
+                      staticmethod(lambda path: (path, 1)))
+        patch.setattr(perturbed_x_cache, "descriptor_mount_id", lambda fd: 1)
         patch.setattr(perturbed_x_cache, "_direct_io_block", lambda fd: 4096)
         with StageBReplaySpill(root=root, max_bytes=1 << 20, geometry=geometry,
                                window_names=windows, n_probes=2, dtype=dtype,
