@@ -105,6 +105,20 @@ def test_gate_rejects_a_nine_unit_loss_despite_a_ten_unit_gain():
     assert PilotCalibration(rows).estimate(rows[0].curve, 576, SCOPE, 8).center == pytest.approx(22.)
 
 
+@pytest.mark.parametrize("price, anchor, sizes, gain, expected", [
+    (.2, .5, (1, 3), True, 5.5),
+    (.1, .4, (2, 5), False, 22.),
+])
+def test_breakpoint_ties_neither_veto_nor_create_a_gain(price, anchor, sizes, gain, expected):
+    rows = gated_rows([1.] if gain else [])
+    c = curve("tie", anchor, anchor/4)
+    for layer in ((3,) if gain else (2, 3)):
+        rows.extend([Pilot(layer, "gate", SCOPE, c, 512, anchor, sizes[0], "b", "anchor"),
+                     Pilot(layer, "gate", SCOPE, c, 576, .1, sizes[1], "b", "mid")])
+    band = PilotCalibration(rows, prices=[price]).estimate(rows[0].curve, 576, SCOPE, 8)
+    assert band.center == pytest.approx(expected)
+
+
 def test_gate_checks_every_supplied_price():
     rows = gated_rows([10., 10.], extra_bytes=1)
     for prices, expected in [([0.], 5.5), ([0., 1.5], 22.)]:
