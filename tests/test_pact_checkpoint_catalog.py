@@ -352,7 +352,7 @@ def _expert_scheme(roles, rates, scheme, tensors, module):
 
 def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_scale=False, fixed_head=False,
                    fixed_body=False, pure_text=False, text_mtp=False, mtp_residency=False, fixed_format=FORMATS[2], mixed=None,
-                   body=BODY, planned=None, fixed_text=None, body_formats=None,
+                   body=BODY, planned=None, fixed_text=None, body_formats=None, config_fields=None,
                    embed_format=None, embed_resident_delta=0, mtp_wire_format=None, embed_price_digest=None, optimum=False, shared_lut=False):
     def put(name, value):
         return write(root, name, codec.encoded(value))
@@ -380,13 +380,16 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
                                          fixed_wire_manifest=dict.fromkeys(fixed_members, fixed_format)))
     save_torch_file({PLE: torch.tensor([7, 8], dtype=torch.bfloat16)}, ple)
     architecture = "Qwen3ForCausalLM" if pure_text else "Qwen4MoeForConditionalGeneration"
-    head_config = (dict(num_nextn_predict_layers=1, tie_word_embeddings=False) if text_mtp else {}) if pure_text else dict(
+    head_config = dict(tie_word_embeddings=tied) if pure_text else dict(
         vision_config=dict(model_type="clip_vision_model"),
         text_config=dict(tie_word_embeddings=tied, mtp_num_hidden_layers=1,
                          mtp_use_dedicated_embeddings=not (passthrough or tied or mtp_residency),
                          mtp=dict(num_hidden_layers=1, layer_types=["full_attention"])))
+    if pure_text and text_mtp:
+        head_config["num_nextn_predict_layers"] = 1
     source_config = dict(model_type="qwen3" if pure_text else "llava", architectures=[architecture],
                          language_model_only=False, **head_config)
+    source_config.update(config_fields or {})
     profile = profile_from_config(source_config)
     runtime = {module: profile.to_vllm_internal_name(module) for module in members | fixed_members}
     if head in runtime:
@@ -901,6 +904,36 @@ def test_indexed_mtp_source_needs_every_mtp_shard(tmp_path, damage):
              "fifo": "staged input must be a regular file"}.get(damage, "hold every passthrough MTP tensor")
     with pytest.raises(ValueError, match=re.escape(error)):
         mtp_source_identities(*args)
+
+
+@pytest.mark.parametrize("case,limit", [
+    ("sparse", 2), ("added", 2), ("special", 2), ("eos", 2), ("head", 256),
+    ("padded", None), ("placeholder", None), ("ordinary", 2), ("config", 2), ("passthrough", 2),
+])
+def test_package_binds_actual_text_ids_to_usable_rows(tmp_path, monkeypatch, capsys, case, limit):
+    fields = {"image_token_id": 2} if case in ("placeholder", "ordinary") else {}
+    if case == "eos":
+        fields["eos_token_id"] = [1, 2]
+    if case == "config":
+        fields["vocab_size"] = 2
+    fixed = {FIXED: np.zeros((512, 2), dtype=np.float16)} if case in ("head", "padded", "config", "passthrough") else {}
+    spec = _make_campaign(tmp_path, monkeypatch, fixed_text=fixed, config_fields=fields, passthrough=case == "passthrough")
+    name = "tokenizer.json"
+    tokenizer = Tokenizer.from_file(str(tmp_path / name))
+    if case in ("sparse", "head"):
+        tokenizer = Tokenizer(WordLevel({"[UNK]": 0, "late": 256 if case == "head" else 7}, unk_token="[UNK]"))
+    elif case in ("added", "ordinary", "padded", "config", "passthrough"):
+        tokenizer.add_tokens(["late"])
+    elif case in ("special", "placeholder"):
+        tokenizer.add_special_tokens(["<image>"])
+    spec["assets"][name] = _replace(tmp_path, name, campaign_json(tokenizer.to_str()))
+    if limit is None:
+        assert (_package(tmp_path, spec) / "main" / name).is_file()
+    else:
+        with pytest.raises(SystemExit, match="2"):
+            _package(tmp_path, spec)
+        assert f"exceeds {limit} usable vocabulary rows" in capsys.readouterr().err
+        assert not (tmp_path / "hf").exists()
 
 
 @pytest.mark.parametrize("case, error", [

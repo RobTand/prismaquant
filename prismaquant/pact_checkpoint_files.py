@@ -13,7 +13,8 @@ from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_range_sha256hex
 from .pact_campaign_roles import (
     block_format_key, censused_embedding_owner, censused_head_owner, modeled_roles_digest, module_role_formats,
-    optional_component, require_distinct_block_owners, routed_rungs, tier_admits, validate_serving_targets,
+    is_embedding_weight, optional_component, require_distinct_block_owners, routed_rungs, tie_word_embeddings_flags,
+    tier_admits, validate_serving_targets,
 )
 from .source_read_plan import read_safetensors_header, tensor_span
 
@@ -325,6 +326,7 @@ def verify_catalog_shards(root, recipe, catalog):
     ple = fixed_source["ple_weight_map"]
     components = {shard: key for key, row in catalog.components.items() for shard in row["shards"]}
     passthrough, offloaded, identities = {}, {}, {}
+    embeddings, heads = [], []
     frames = {}
     for filename, row in recipe["shards"].items():
         path = str(root / filename)
@@ -348,9 +350,11 @@ def verify_catalog_shards(root, recipe, catalog):
             require(owners[blocks[filename]] == [name, runtime],
                     f"verified frame identities differ from priced frames at {filename}")
             if head:
+                heads.append(roles[0]["rows"])
                 expected = censused_head_owner(tuple(config["architectures"]), roles[0]["tensor"])
                 require(name == expected, f"producer module differs from the construction census at {filename}")
             elif module.get("structure") == "embedding_gather":
+                embeddings.append(roles[0]["rows"])
                 owner, expected = censused_embedding_owner(tuple(config["architectures"]), roles[0]["tensor"])
                 require(name == owner, f"embedding producer module differs from the construction census at {filename}")
             else:
@@ -367,6 +371,11 @@ def verify_catalog_shards(root, recipe, catalog):
             if component == "ple":
                 require(header[name]["dtype"] == "BF16", f"host PLE tensor must be BF16 at {name}")
                 offloaded[name] = filename
+            embedding = is_embedding_weight(name)
+            if embedding or name.removesuffix(".weight") in head_names:
+                shape = header[name]["shape"]
+                require(len(shape) == 2, f"expected a vocabulary matrix at {name}")
+                (embeddings if embedding else heads).append(shape[0])
             begin, end = header[name]["data_offsets"]
             passthrough[name] = end - begin
             identities[name] = [header[name]["dtype"], header[name]["shape"],
@@ -375,43 +384,50 @@ def verify_catalog_shards(root, recipe, catalog):
     require_fixed_source_bytes(fixed_source["bytes"], passthrough)
     require(fixed_source["tensors"].keys() == passthrough.keys(), "fixed source identity roster differs")
     require_fixed_source_identity(fixed_source["tensors"], identities)
+    require(embeddings, "missing input embedding")
+    require(heads or any(tie_word_embeddings_flags(config)), "missing untied output head")
+    _validate_tokenizer(root, catalog.table["assets"], config, min(embeddings + heads))
     return codec.sha256(frames)
 
 
-def validate_loader_assets(root, assets, config):
-    """Load local assets with the same trust setting as the default serving command."""
+def _native_config(config):
     from copy import deepcopy
-
-    import transformers
-    from tokenizers import Tokenizer
-    from transformers import AutoConfig, AutoProcessor, AutoTokenizer
-
-    def native_class(filename, field):
-        require(filename in assets, f"missing required loader asset {filename}")
-        doc = loader_json((root / filename).read_bytes())
-        require(isinstance(doc, dict) and isinstance(doc.get(field), str) and doc[field].strip(),
-                f"invalid {field} in {filename}")
-        require(not doc.get("auto_map"), f"{filename} declares remote code")
-        cls = getattr(transformers, doc[field], None)
-        require(isinstance(cls, type) and cls.__module__.startswith("transformers."),
-                f"unknown native {field} in {filename}: {doc[field]}")
-        return cls
+    from transformers import AutoConfig
 
     require(not config.get("auto_map"), "model config declares remote code")
+    fields = deepcopy(config)
+    return AutoConfig.for_model(fields.pop("model_type", None), **fields)
+
+
+def _native_class(root, assets, filename, field):
+    import transformers
+    require(filename in assets, f"missing required loader asset {filename}")
+    doc = loader_json((root / filename).read_bytes())
+    require(isinstance(doc, dict) and isinstance(doc.get(field), str) and doc[field].strip(),
+            f"invalid {field} in {filename}")
+    require(not doc.get("auto_map"), f"{filename} declares remote code")
+    cls = getattr(transformers, doc[field], None)
+    require(isinstance(cls, type) and cls.__module__.startswith("transformers."),
+            f"unknown native {field} in {filename}: {doc[field]}")
+    return cls
+
+
+def _validate_tokenizer(root, assets, config, rows):
+    """Check every text ID against the smallest verified vocabulary matrix."""
+    from tokenizers import Tokenizer
+    from transformers import AutoTokenizer
+
     require("tokenizer.json" in assets, "missing required loader asset tokenizer.json")
-    tokenizer_class = native_class("tokenizer_config.json", "tokenizer_class")
+    tokenizer_class = _native_class(root, assets, "tokenizer_config.json", "tokenizer_class")
     try:
         raw_tokenizer = Tokenizer.from_file(str(root / "tokenizer.json"))
     except Exception as exc:
         raise ValueError(f"invalid tokenizer.json: {exc}") from exc
     require(raw_tokenizer.get_vocab_size() > 0, "empty tokenizer.json vocabulary")
 
-    options = dict(local_files_only=True, trust_remote_code=False)
     try:
-        fields = deepcopy(config)
-        model_type = fields.pop("model_type", None)
-        native_config = AutoConfig.for_model(model_type, **fields)
-        tokenizer = AutoTokenizer.from_pretrained(root, config=native_config, **options)
+        tokenizer = AutoTokenizer.from_pretrained(root, config=_native_config(config),
+                                                  local_files_only=True, trust_remote_code=False)
     except Exception as exc:
         raise ValueError(f"native config or tokenizer failed to load: {exc}") from exc
     require(isinstance(tokenizer, tokenizer_class), "tokenizer did not load its declared native class")
@@ -420,17 +436,51 @@ def validate_loader_assets(root, assets, config):
     except Exception as exc:
         raise ValueError(f"tokenizer failed to encode Hello: {exc}") from exc
     require(isinstance(tokens, list) and tokens, "tokenizer failed to encode Hello into tokens")
+    text = config.get("text_config", config)
+    vocab = text.get("vocab_size", config.get("vocab_size"))
+    if vocab is not None:
+        require(type(vocab) is int and vocab > 0, "invalid text vocab_size")
+        rows = min(rows, vocab)
+    ids = set(raw_tokenizer.get_vocab().values())
+    ids.update(tokenizer.get_vocab().values())
+    ids.update(tokenizer.get_added_vocab().values())
+    special = set(tokenizer.all_special_ids)
+    special.update(i for i, token in tokenizer.added_tokens_decoder.items() if token.special)
+    ids.update(special)
+    # A processor can replace a declared modality marker before the embedding lookup.
+    for modality, component in (("image", "vision"), ("video", "vision"), ("audio", "audio")):
+        if config.get(f"{component}_config") is not None:
+            for suffix in ("id", "index"):
+                field = f"{modality}_token_{suffix}"
+                placeholder = config.get(field, text.get(field))
+                if type(placeholder) is int and placeholder in special:
+                    ids.discard(placeholder)
+    ids.update(tokens)
+    for key in ("bos", "eos", "pad", "unk", "sep", "cls", "mask", "decoder_start"):
+        field = f"{key}_token_id"
+        for value in (config.get(field), text.get(field), getattr(tokenizer, field, None)):
+            if value is not None:
+                ids.update(value if isinstance(value, list) else [value])
+    require(all(type(i) is int and i >= 0 for i in ids), "invalid text token ID")
+    highest = max(ids)
+    require(highest < rows, f"text token ID {highest} exceeds {rows} usable vocabulary rows")
     _render_chat(tokenizer, [{"role": "user", "content": "Hello"}])
+
+
+def validate_loader_assets(root, assets, config):
+    """Check the processor after the shard pass checks the tokenizer against the weights."""
     if "vision_config" in config:
+        from transformers import AutoProcessor
         from transformers.image_processing_base import ImageProcessingMixin
         from transformers.processing_utils import ProcessorMixin
 
-        native_class("preprocessor_config.json", "image_processor_type")
-        processor_class = native_class("processor_config.json", "processor_class")
-        if model_type in {"qwen4_exp", "qwen4_moe"} or "video_preprocessor_config.json" in assets:
-            native_class("video_preprocessor_config.json", "video_processor_type")
+        _native_class(root, assets, "preprocessor_config.json", "image_processor_type")
+        processor_class = _native_class(root, assets, "processor_config.json", "processor_class")
+        if config.get("model_type") in {"qwen4_exp", "qwen4_moe"} or "video_preprocessor_config.json" in assets:
+            _native_class(root, assets, "video_preprocessor_config.json", "video_processor_type")
         try:
-            processor = AutoProcessor.from_pretrained(root, config=native_config, **options)
+            processor = AutoProcessor.from_pretrained(root, config=_native_config(config),
+                                                      local_files_only=True, trust_remote_code=False)
         except Exception as exc:
             raise ValueError(f"native processor failed to load: {exc}") from exc
         require(isinstance(processor, processor_class), "processor did not load its declared native class")
