@@ -347,7 +347,7 @@ def main(argv=None):
             return controller.run_worker(main, *argv[2:])
         return controller.main(argv)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("wire-shard", "wire-mtp", "capture-routes", "capture-hessians",
+    parser.add_argument("stage", choices=("wire-shard", "wire-mtp", "wire-embedding", "capture-routes", "capture-hessians",
                                           "capture-mtp-hessians", "placements", "jobs",
                                           "join-stage1", "join-stage2", "stage1", "stage2", "stage4", "plan",
                                           "export-plan", "export-arm", "body-source", "body-view", "arm-view", "price", "report",
@@ -365,7 +365,10 @@ def main(argv=None):
         if args.stage == "wire-shard" and "shards" in spec:
             require(not output.parent.is_symlink() and not output.is_symlink(), "bundle output directory must not be a symlink")
         output.parent.mkdir(parents=True, exist_ok=True)
-        from .campaign_container_spec import PACT_CAPTURE_STAGES
+        from .campaign_container_spec import PACT_CAPTURE_STAGES, PACT_HOST_STAGES
+        from .pact_campaign_io import container_stage
+        if args.stage in PACT_HOST_STAGES and not container_stage():
+            _require_pinned_producer(args.stage)
         with _staging_dir(output.parent, f".{output.name}-") as tmp, _stage_scratch(
             tmp,
             vllm_rpc=args.stage in ("stage2", "stage4"),
@@ -400,6 +403,9 @@ def main(argv=None):
             elif args.stage == "wire-mtp":
                 from .pact_campaign_wire import wire_mtp
                 wire_mtp(spec, base, staged)
+            elif args.stage == "wire-embedding":
+                from .pact_campaign_wire import wire_embedding
+                wire_embedding(spec, base, staged)
             elif args.stage == "stage1":
                 from .pact_campaign_probe import stage1
                 stage1(spec, base, staged)
@@ -421,10 +427,7 @@ def main(argv=None):
             elif args.stage == "price":
                 price(spec, base, staged)
             elif args.stage == "export-arm":
-                from .pact_campaign_io import container_stage
                 from .pact_campaign_offload import export_arm
-                if not container_stage():
-                    _require_pinned_producer(args.stage)
                 _stage_attr("export_plan")(spec, base, staged)
                 export_arm(spec, base, staged, cached_producer=_cached_producer_tree(spec))
             elif args.stage == "export-plan":

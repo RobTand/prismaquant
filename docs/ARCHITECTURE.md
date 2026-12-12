@@ -26200,8 +26200,8 @@ By default, `export-arm` jobs set placement to `x86_64`. They run as host proces
 through `python3 -I -B <checkout>/tools/pact_host_stage.py`. That isolated standard-library step checks the
 pinned Tessera producer tree before any process imports Tessera, then runs the stage with only the checkout and that tree on
 `PYTHONPATH` and no bytecode writes.
-A campaign-level `device: cuda` instead emits Spark container rows that mount the body view and pass `--device cuda`
-to Tessera, because the CPU embedding encode exceeds the export time limit (#6161). An arm cannot override `device`.
+Set `measurement.device` to `cuda` for Spark container rows that mount the body view and pass `--device cuda` to Tessera.
+An arm cannot override `device`.
 PrismaQuant #5489 tracks a kernel hazard on dl380g10 in the Rust solver and residency mapping.
 The restricted CLI and Python entry points require a Spark host. Container jobs bind the host hostname file read-only so a private UTS hostname can identify the allocation. Selection with shipcard closure and direct checkpoint weight attestation also require a Spark. Generated jobs invoke the image's `python3` interpreter.
 Generate container rows from a clean, detached checkout with `python3 -B -m prismaquant.pact_campaign jobs`.
@@ -26211,7 +26211,7 @@ Podman uses the complete admitted CPU set. The launcher records the set and the 
 Each row declares the PACT stage and mounts the checkout read-only at `/workspace`.
 The launcher checks the stage command and its two path operands. It checks the checkout against the commit that Flux admitted.
 All capture stages use the capture image with strict FLA caching. `capture-routes` uses `PYTHONPATH=/workspace`.
-`capture-hessians`, `stage1`, and `wire-shard` mount the pinned Tessera producer source read-only at `/tessera-producer`.
+The Hessian captures, `stage1`, `wire-shard`, `wire-mtp`, `wire-embedding` and `export-arm` containers mount the pinned producer source read-only at `/tessera-producer`.
 The launcher checks the full tree against the provisioned manifest and verifies the contract digest. The provisioner uses the same full tree check, including bytecode files.
 It sets `PYTHONPATH=/workspace:/tessera-producer` for these jobs.
 Stage 2 and Stage 4 mount the pinned contract file read-only at `/run/prismaquant/tessera_runtime_contract.json`.
@@ -26237,7 +26237,7 @@ only when `require_plan_serving_image` audits it against the pinned contract:
 - Each cell of the new image names its `tessera_commit` and `serving_source_sha256`. Stage 2 and Stage 4 compare
   the code in the container with those fields.
 
-`wire-shard`, `wire-mtp`, Stage 1 and each capture stage keep the exact comparison with the plan.
+`wire-shard`, `wire-mtp`, `wire-embedding`, Stage 1 and each capture stage keep the exact comparison with the plan.
 A campaign uses one serving image for its later stages. `export_binding.json` records the image of `export-arm`.
 An older binding records none, and the plan image then stands for it. The Tessera manifest of an export with an output
 head records the image in `export_identity.runtime_image`. Stage 2 and Stage 4 require each of these names to be their
@@ -26252,12 +26252,25 @@ The `measurement` of a `jobs` request cannot set `image`, `environment`, `built_
 **Cached producer (PQ #6184).** An `export-arm` request can declare `cached_producer_commit`, the Tessera commit that
 wrote the cached units, when that commit is not the pinned producer. `jobs` and the launcher check the provisioned tree
 of that commit against its manifest, with the check of the pinned producer tree. A container job mounts it read-only at
-`/tessera-cached-producer`, and a host job reads it in place. `export-arm` requires one `encoder_source_sha256` across
-the cached units. It gives that seal and the tree's `tessera` package to `tessera.export_serving`
+`/tessera-cached-producer`, and a host job reads it in place. The body and MTP units must share one `encoder_source_sha256`.
+For a single producer, `export-arm` gives that seal and the tree's `tessera` package to `tessera.export_serving`
 (`--cached-producer-package`, `--cached-producer-source-sha256`). Tessera hashes the package again and refuses a different one.
 The pinned Tessera exports, and the earlier Tessera only verifies its units. No other stage accepts the field.
 The launcher gives its checked commit to the container in `PACT_CACHED_PRODUCER_COMMIT`. The stage requires the job file
 to name that commit, or to name none when the launcher names none.
+
+**Cached input embedding (#6330).** For a plan with `embedding`, run `wire-embedding` once with the plan, topology and source file pins.
+The default job uses one Spark GPU. Set `measurement.device` to `cpu` for the isolated x86 host launcher.
+The stage reads the plan model or the authenticated `body_source` view. It can use `source_digest_cache`.
+It encodes the embedding weights without a Hessian or output Fisher weights.
+It verifies the raw Tessera unit and the resident bytes for each rank before it publishes `wire-embedding.json` and `wire-embedding.pin.json`.
+
+Pass the receipt pin as `measurement.embedding_wire` to reuse the wire in each `export-arm` job.
+The exporter checks the plan, topology, source, plan image, owner, format and wire bytes. Containers mount the receipt directory read-only.
+If the body and MTP use an earlier producer, the embedding can use the current pinned producer.
+Tessera's v3 manifest binds two v1 child manifests by path and SHA-256. Each child names its own producer package and seal.
+This case uses no global producer flags. Without the pin, Tessera encodes the embedding during each export.
+Neither path changes the plan or the Stage 1 catalog.
 
 Both current pricing modes group producer slices by source role and use recipe names for producer modules.
 They check the served activation scales against the manifest and bind static B2 costs to those scales.
