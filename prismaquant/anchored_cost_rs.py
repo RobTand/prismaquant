@@ -15,49 +15,27 @@ from array import array
 import ctypes
 import os
 import re
-import stat
 
-from .digests import bytes_sha256hex
-from .rust_engines import locate_engine, seal_engine
+from .rust_engines import LOAD_WORDING, load_sealed_cdylib, locate_engine
 
 ENGINE_ENV, LIB_ENV, SHA_ENV = "PQ_ANCHORED_COST_ENGINE", "PQ_ANCHORED_COST_RS_LIB", "PQ_ANCHORED_COST_RS_SHA256"
 ABI_VERSION = 1
 calls = {"fit": 0, "dex": 0}  # successful kernel calls: proof the engine ran
 _loaded: dict[tuple[str, str], ctypes.CDLL] = {}
 _P, _S = ctypes.c_void_p, ctypes.c_size_t
-
-
-def _verified_copy(path: str, sha: str) -> str:
-    """Path of a sealed in-memory copy of ``path``'s bytes, after those bytes matched ``sha``."""
-    if os.sep not in path:
-        raise RuntimeError(f"{LIB_ENV} must be an explicit path, not a bare file name: {path!r}")
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-    except OSError as exc:
-        raise RuntimeError(f"cannot open {path!r} as a plain file: {exc}") from exc
-    with os.fdopen(fd, "rb") as handle:
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-            raise RuntimeError(f"{LIB_ENV} is not a regular file: {path!r}")
-        data = handle.read()
-    digest = bytes_sha256hex(data)
-    if digest != sha:
-        raise RuntimeError(f"pq-anchored-cost-rs SHA-256 mismatch: {digest}")
-    # The descriptor stays open for the life of the process: the loader caches the library by this name.
-    return f"/proc/self/fd/{seal_engine(data, 'pq-anchored-cost-rs')}"
+_SIGNATURES = {"fit_shape": [_S, _P, _P, _P, _S, _S, _P, _S, _P, _P, _P], "dex": [_S, *[_P] * 4]}
+_WORDING = LOAD_WORDING | {"open": "cannot open {path!r} as a plain file: {detail}",
+                           "regular": "{env} is not a regular file: {path!r}",
+                           "digest": "{crate} SHA-256 mismatch: {detail}"}
 
 
 def _open_library(path: str, sha: str) -> ctypes.CDLL:
     if not re.fullmatch(r"[0-9a-f]{64}", sha):
         raise RuntimeError(f"{LIB_ENV} requires its SHA-256 in {SHA_ENV}")
-    lib = ctypes.CDLL(_verified_copy(path, sha))
-    lib.pqac_abi_version.restype = ctypes.c_uint32
-    if lib.pqac_abi_version() != ABI_VERSION:
-        raise RuntimeError("pq-anchored-cost-rs ABI version differs")
-    signatures = {"fit_shape": [_S, _P, _P, _P, _S, _S, _P, _S, _P, _P, _P], "dex": [_S, *[_P] * 4]}
-    for name, argtypes in signatures.items():
-        fn = getattr(lib, f"pqac_{name}")
-        fn.restype, fn.argtypes = ctypes.c_int32, argtypes
-    return lib
+    if os.sep not in path:
+        raise RuntimeError(f"{LIB_ENV} must be an explicit path, not a bare file name: {path!r}")
+    return load_sealed_cdylib("pq-anchored-cost-rs", path, sha, prefix="pqac_", abi=ABI_VERSION,
+                              signatures=_SIGNATURES, error=RuntimeError, wording=_WORDING)
 
 
 def engine() -> ctypes.CDLL:

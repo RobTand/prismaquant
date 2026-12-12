@@ -365,7 +365,8 @@ class DescriptorShardReader:
                 result = proxy[index]
         selected = capture.mirrors[id(result)]
         if capture.captured is None and selected.is_contiguous():
-            begin = selected.storage_offset() * width
+            # An empty selection has no bytes, and its offset can be past the tensor's end.
+            begin = selected.storage_offset() * width if selected.numel() else 0
             raw = bytearray(selected.numel() * width)
             if self._verify_bytes is None:
                 self._fill_tensor_bytes(memoryview(raw), start + begin)

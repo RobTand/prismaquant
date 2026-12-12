@@ -307,10 +307,9 @@ def test_the_library_loads_from_a_sealed_memfd_never_a_temp_file(real, monkeypat
 
 def test_a_memfd_is_sealed_against_writes():
     with ExitStack() as stack:
-        creator, arguments = bridge._jq_memfd_creator()
-        descriptor = bridge._jq_open_owned(stack, creator, *arguments)
+        descriptor = rust_engines._open_owned(stack, rust_engines._memfd, "pq-joint-quanta-rs", rust_engines._MFD)
         os.write(descriptor, b"x")
-        fcntl.fcntl(descriptor, bridge._F_ADD_SEALS, bridge._SEALS)
+        fcntl.fcntl(descriptor, rust_engines._F_ADD_SEALS, rust_engines._SEALS)
         with pytest.raises(OSError):
             os.write(descriptor, b"y")
 
@@ -339,8 +338,20 @@ class _FloatList(list):
     pass
 
 
+LOADER_FILES = (bridge.__file__, rust_engines.__file__)  # the bridge's call and the loader that it shares
+
+
+def _created(memfds, make=rust_engines._memfd):
+    """``rust_engines._memfd``, recording each descriptor that it makes."""
+    def create(*arguments):
+        descriptor = make(*arguments)
+        descriptor < 0 or memfds.append(descriptor)  # a kernel that refuses MFD_EXEC returns a negative number
+        return descriptor
+    return create
+
+
 def _audit(events, kept=()):
-    """Every descriptor a run opened was closed exactly once, except those a load reserved in ``_JQ_SEALED``."""
+    """Every descriptor a run opened was closed exactly once, except those a load reserved in ``_SEALED``."""
     held = set()
     for kind, descriptor in events:
         _require(kind == "open" and descriptor not in held or kind == "close" and descriptor in held,
@@ -359,11 +370,10 @@ def test_an_interrupt_at_any_line_neither_leaks_nor_double_closes_a_descriptor(t
     target = tmp_path / "d" / "engine.so"
     target.write_bytes(b"not an ELF")
     path, pin = str(target), hashlib.sha256(b"not an ELF").hexdigest()
-    real_open, real_close = os.open, os.close
-    creator, arguments = bridge._jq_memfd_creator()
+    real_open, real_close, real_memfd = os.open, os.close, rust_engines._memfd
     for stop in range(1, 600):
         events, lines = [], [0]
-        reserved = set(bridge._jq_sealed_fds())
+        reserved = set(rust_engines.sealed_cdylib_fds())
 
         def opened(function):
             def inner(*args, **kwargs):
@@ -382,11 +392,11 @@ def test_an_interrupt_at_any_line_neither_leaks_nor_double_closes_a_descriptor(t
                 if event == "line" and lines[0] == stop:
                     raise KeyboardInterrupt
                 return local
-            return local if frame.f_code.co_filename == bridge.__file__ else None
+            return local if frame.f_code.co_filename in LOADER_FILES else None
 
         interrupted = False
         with mock.patch.object(os, "open", opened(real_open)), mock.patch.object(os, "close", close), \
-                mock.patch.object(bridge, "_jq_memfd_creator", lambda: (opened(creator), arguments)):
+                mock.patch.object(rust_engines, "_memfd", opened(real_memfd)):
             sys.settrace(trace)
             try:
                 bridge._jq_load_library(path, pin)
@@ -398,11 +408,11 @@ def test_an_interrupt_at_any_line_neither_leaks_nor_double_closes_a_descriptor(t
                 sys.settrace(None)
         # An interrupt after the ownership flip may leave an unmapped memfd open and recorded: safe, and
         # the only leak the design allows. Nothing else may stay open.
-        kept = [fd for fd in bridge._jq_sealed_fds() if fd not in reserved]
+        kept = [fd for fd in rust_engines.sealed_cdylib_fds() if fd not in reserved]
         _audit(events, kept)
         for descriptor in kept:
             real_close(descriptor)
-        for memfd, state in bridge._JQ_SEALED:  # release the reservations this run made
+        for memfd, state in rust_engines._SEALED:  # release the reservations this run made
             state[1] = state[1] and not set(memfd) & set(kept)
         if not interrupted:
             _require(not kept, "a finished rollback left its memfd recorded")
@@ -445,14 +455,14 @@ def _is_mapped(descriptor):
 
 
 def test_the_ownership_flip_reserves_the_slot_at_once():
-    """``state.reverse()`` alone makes a registered slot show up in ``_jq_sealed_fds()``, and back again."""
+    """``state.reverse()`` alone makes a registered slot show up in ``sealed_cdylib_fds()``, and back again."""
     memfd, state = [7], [1, 0]
-    with mock.patch.object(bridge, "_JQ_SEALED", [(memfd, state)]):
-        _require(bridge._jq_sealed_fds() == ())
+    with mock.patch.object(rust_engines, "_SEALED", [(memfd, state)]):
+        _require(rust_engines.sealed_cdylib_fds() == ())
         state.reverse()
-        _require(bridge._jq_sealed_fds() == (7,))
+        _require(rust_engines.sealed_cdylib_fds() == (7,))
         state.reverse()
-        _require(bridge._jq_sealed_fds() == ())
+        _require(rust_engines.sealed_cdylib_fds() == ())
 
 
 def test_a_library_never_answers_for_another_and_a_failed_load_gives_its_memfd_back(tmp_path):
@@ -464,35 +474,24 @@ def test_a_library_never_answers_for_another_and_a_failed_load_gives_its_memfd_b
                     bridge._jq_load_library(*load)
             else:
                 _require(bridge._jq_load_library(*load).pq_abi_version() == bridge._ABI_VERSION)
-    sealed, opened, closed = len(bridge._jq_sealed_fds()), [], []
-    creator, arguments = bridge._jq_memfd_creator()
-
-    def recording(*args):
-        opened.append(creator(*args))
-        return opened[-1]
-
-    real_dlclose = bridge._jq_dlclose
+    sealed, opened, closed = len(rust_engines.sealed_cdylib_fds()), [], []
+    real_dlclose = rust_engines._dlclose
 
     def counting(lib):
         closed.append(lib)
         return real_dlclose(lib)
 
-    with mock.patch.object(bridge, "_jq_memfd_creator", lambda: (recording, arguments)), \
-            mock.patch.object(bridge, "_jq_dlclose", counting), mock.patch.object(bridge, "_ABI_VERSION", 99), \
+    with mock.patch.object(rust_engines, "_memfd", _created(opened)), \
+            mock.patch.object(rust_engines, "_dlclose", counting), mock.patch.object(bridge, "_ABI_VERSION", 99), \
             pytest.raises(RuntimeError, match="reports ABI"):
         bridge._jq_load_library(*real)
-    _require(len(bridge._jq_sealed_fds()) == sealed and len(closed) == 1, "a failed load stayed registered")
+    _require(len(rust_engines.sealed_cdylib_fds()) == sealed and len(closed) == 1, "a failed load stayed registered")
     _require(not _is_open(opened[0]) and not _is_mapped(opened[0]))
 
 
 def test_an_interrupt_right_after_dlopen_maps_the_library_keeps_its_memfd_open_and_recorded(tmp_path):
     real, foreign = _real_library(tmp_path), _foreign_library(tmp_path)
-    real_cdll, memfds, before = ctypes.CDLL, [], set(bridge._jq_sealed_fds())
-    creator, arguments = bridge._jq_memfd_creator()
-
-    def recording(*args):
-        memfds.append(creator(*args))
-        return memfds[-1]
+    real_cdll, memfds, before = ctypes.CDLL, [], set(rust_engines.sealed_cdylib_fds())
 
     def maps_then_is_interrupted(name, *args, **kwargs):
         library = real_cdll(name, *args, **kwargs)
@@ -500,24 +499,14 @@ def test_an_interrupt_right_after_dlopen_maps_the_library_keeps_its_memfd_open_a
             raise KeyboardInterrupt
         return library
 
-    with mock.patch.object(bridge, "_jq_memfd_creator", lambda: (recording, arguments)), \
-            mock.patch.object(bridge.ctypes, "CDLL", maps_then_is_interrupted), pytest.raises(KeyboardInterrupt):
+    with mock.patch.object(rust_engines, "_memfd", _created(memfds)), \
+            mock.patch.object(ctypes, "CDLL", maps_then_is_interrupted), pytest.raises(KeyboardInterrupt):
         bridge._jq_load_library(*real)
     _require(_is_open(memfds[0]) and _is_mapped(memfds[0]), "the mapped library lost its memfd")
-    _require(set(bridge._jq_sealed_fds()) - before == set(memfds), "the memfd was not reserved")
+    _require(set(rust_engines.sealed_cdylib_fds()) - before == set(memfds), "the memfd was not reserved")
     with pytest.raises(RuntimeError, match="lacks an expected export"):  # not handed the mapped library
         bridge._jq_load_library(*foreign)
     _require(bridge._jq_load_library(*real).pq_abi_version() == bridge._ABI_VERSION)
-
-
-def _reserved():
-    """How many memfds are reserved: ``_jq_sealed_fds()``, or the registry's size where only that exists."""
-    return len(bridge._jq_sealed_fds()) if hasattr(bridge, "_jq_sealed_fds") else len(bridge._JQ_SEALED)
-
-
-def _is_reserved(descriptor, count):
-    """That very descriptor is reserved; where only the old registry exists, that it grew."""
-    return descriptor in bridge._jq_sealed_fds() if hasattr(bridge, "_jq_sealed_fds") else len(bridge._JQ_SEALED) > count
 
 
 @pytest.mark.parametrize("fails", [True, False], ids=["rolled-back", "kept"])
@@ -528,13 +517,8 @@ def test_a_load_interrupted_at_any_line_never_maps_a_library_without_a_reserved_
     ``dlclose``); otherwise the load succeeds and keeps its mapping.
     """
     real = _real_library(tmp_path)
-    creator, arguments = bridge._jq_memfd_creator()
     for stop in range(1, 3000):
-        memfds, lines, count = [], [0], _reserved()
-
-        def recording(*args):
-            memfds.append(creator(*args))
-            return memfds[-1]
+        memfds, lines = [], [0]
 
         def trace(frame, event, argument):
             def local(frame, event, argument):
@@ -542,12 +526,12 @@ def test_a_load_interrupted_at_any_line_never_maps_a_library_without_a_reserved_
                 if event == "line" and lines[0] == stop:
                     raise KeyboardInterrupt
                 return local
-            own = frame.f_code.co_filename == bridge.__file__
+            own = frame.f_code.co_filename in LOADER_FILES
             return local if own or frame.f_code.co_filename == contextlib.__file__ and memfds else None
 
         interrupted = False
         with mock.patch.object(bridge, "_ABI_VERSION", 99 if fails else bridge._ABI_VERSION), \
-                mock.patch.object(bridge, "_jq_memfd_creator", lambda: (recording, arguments)):
+                mock.patch.object(rust_engines, "_memfd", _created(memfds)):
             sys.settrace(trace)
             try:
                 bridge._jq_load_library(*real)
@@ -558,7 +542,7 @@ def test_a_load_interrupted_at_any_line_never_maps_a_library_without_a_reserved_
             finally:
                 sys.settrace(None)
         for descriptor in memfds:
-            _require(not _is_mapped(descriptor) or _is_open(descriptor) and _is_reserved(descriptor, count),
+            _require(not _is_mapped(descriptor) or _is_open(descriptor) and descriptor in rust_engines.sealed_cdylib_fds(),
                      f"stop {stop}: memfd {descriptor} is mapped but closed or not reserved")
             if not interrupted:
                 _require(_is_open(descriptor) == _is_mapped(descriptor) == (not fails), "a finished load is inconsistent")

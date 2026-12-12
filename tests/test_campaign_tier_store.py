@@ -318,8 +318,10 @@ def rdma_plane(tmp_path, monkeypatch, bound, shape=(256,)):
     table.write_text("1 0 8:1 / / rw - ext4 /dev/root rw\n"
                      f"99 1 0:99 / {ram} rw,relatime - nfs4 host:/ram rw,vers=4.2,proto=rdma,nconnect=16\n")
     monkeypatch.setattr(perturbed_x_cache, "MOUNTINFO", table)
-    monkeypatch.setattr(perturbed_x_cache, "descriptor_mount_id",
-                        lambda fd: 99 if os.path.samestat(os.fstat(fd), os.stat(ram)) else 1)
+    def mount_id(fd):  # the RAM disk's directory and the unnamed file that the store makes in it are on mount 99
+        place = os.readlink(f"/proc/self/fd/{fd}")
+        return 99 if os.path.realpath(ram) in (place, os.path.dirname(place)) else 1
+    monkeypatch.setattr(perturbed_x_cache, "descriptor_mount_id", mount_id)
     tiers = scratch_tiers(Capability("cuda", True, 0),
                           [dict(path=str(ram), bytes_per_second=11 * GB, rdma=True, max_bytes=1 << 20, hca="h")],
                           fits=lambda cpu_bytes, device_bytes: not device_bytes,

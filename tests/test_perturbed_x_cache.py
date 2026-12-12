@@ -523,3 +523,26 @@ def test_a_hidden_rdma_mount_is_not_the_mount_of_a_directory_on_the_mount_over_i
     monkeypatch.setattr(perturbed_x_cache, "descriptor_mount_id", no_mount_id)
     with pytest.raises(ValueError, match="found no mount"):
         StageBSpillScratch.require_local_root(spill)
+
+
+def test_a_scratch_file_off_the_checked_mount_of_its_root_is_closed_before_it_is_allocated(tmp_path, monkeypatch):
+    # #6312 item 7: the check of a root closes its directory. A mount that changes before the file is made puts the
+    # file on another file system. Here the directory is on mount 60 and each other descriptor is on mount 1.
+    import tempfile
+    from prismaquant import perturbed_x_cache
+    from prismaquant.perturbed_x_cache import ExactCotangentScratch, StageBSpillScratch
+    _mounted(monkeypatch, tmp_path, tmp_path, "ext4")
+    made, real = [], tempfile.TemporaryFile
+    monkeypatch.setattr(tempfile, "TemporaryFile", lambda **where: made.append(real(**where)) or made[-1])
+    records = [dict(name="cotangent-0-0", dtype="float32", shape=[4], tensor_bytes=16)]
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "posix_fallocate", lambda *args: pytest.fail("a refused file was allocated"))
+        for store in (lambda: ExactCotangentScratch(records, directory=tmp_path, max_bytes=16),
+                      lambda: StageBSpillScratch(directory=tmp_path, max_bytes=1 << 20, nbytes=4096)):
+            with pytest.raises(ValueError, match="is not on the mount that its check read"):
+                store()
+    assert len(made) == 2 and all(file.closed for file in made)
+    assert [entry.name for entry in tmp_path.iterdir()] == ["mountinfo"]  # a refused file leaves no name
+    monkeypatch.setattr(perturbed_x_cache, "descriptor_mount_id", lambda fd: 60)  # the file is on the checked mount
+    ExactCotangentScratch(records, directory=tmp_path, max_bytes=16).close()
+    assert len(made) == 3

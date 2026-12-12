@@ -24,13 +24,11 @@ from __future__ import annotations
 from collections import Counter
 from itertools import count
 import ctypes
-import fcntl
 import os
-import stat
 import threading
 
-from .digests import bytes_sha256hex, is_sha256hex
-from .rust_engines import locate_engine, optional_engine
+from .digests import is_sha256hex
+from .rust_engines import load_sealed_cdylib, locate_engine, optional_engine
 
 LIB_ENV, SHA_ENV = "PQ_IO_RS", "PQ_IO_RS_SHA256"
 ABI_VERSION = 1
@@ -69,57 +67,6 @@ class IoRsError(RuntimeError):
     """A configuration fault or an internal library error: never a fallback."""
 
 
-def _memfd() -> int:
-    """A sealable close-on-exec memfd; portable CPython builds lack ``os.memfd_create``, libc has it."""
-    if hasattr(os, "memfd_create"):
-        return os.memfd_create("pq-io-rs", 0x3)  # MFD_CLOEXEC | MFD_ALLOW_SEALING
-    create = ctypes.CDLL(None, use_errno=True).memfd_create
-    create.argtypes, create.restype = [ctypes.c_char_p, ctypes.c_uint], ctypes.c_int
-    fd = create(b"pq-io-rs", 0x3)
-    if fd < 0:
-        _raise(ctypes.get_errno(), "memfd_create")
-    return fd
-
-
-def _io_rs_load(path: str, pin: str) -> ctypes.CDLL:
-    """Open ``path`` refusing every symlink, hold its bytes to ``pin``, and load them sealed."""
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
-    at = os.open("/", flags | os.O_DIRECTORY)
-    try:
-        *parents, leaf = path[1:].split("/")
-        for part in parents:
-            at, parent = os.open(part, flags | os.O_DIRECTORY, dir_fd=at), at
-            os.close(parent)
-        fd = os.open(leaf, flags | os.O_NONBLOCK, dir_fd=at)
-    except OSError as exc:
-        raise IoRsError(f"cannot open {LIB_ENV} {path!r}: {exc}") from exc
-    finally:
-        os.close(at)
-    with os.fdopen(fd, "rb") as source:
-        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-            raise IoRsError(f"{LIB_ENV} {path!r} is not a regular file")
-        data = source.read()
-    if bytes_sha256hex(data) != pin:
-        raise IoRsError(f"pq-io-rs SHA-256 mismatch for {path}")
-    sealed = _memfd()
-    view = memoryview(data)
-    while view:
-        view = view[os.write(sealed, view):]
-    fcntl.fcntl(sealed, 1033, 0xF)  # F_ADD_SEALS: SEAL | SHRINK | GROW | WRITE (Linux UAPI)
-    try:
-        lib = ctypes.CDLL(f"/proc/self/fd/{sealed}")
-    except OSError as exc:
-        os.close(sealed)
-        raise IoRsError(f"cannot load pq-io-rs {path!r}: {exc}") from exc
-    lib.pqio_abi_version.restype = ctypes.c_uint32
-    if lib.pqio_abi_version() != ABI_VERSION:
-        raise IoRsError("pq-io-rs ABI version differs")
-    for name, argtypes in _SIGNATURES.items():
-        fn = getattr(lib, f"pqio_{name}")
-        fn.restype, fn.argtypes = ctypes.c_int32, argtypes
-    return lib  # the memfd stays open: the loader caches its name
-
-
 def library() -> ctypes.CDLL | None:
     """Callers with a Python implementation can run without the library."""
     engine = optional_engine("pq-io-rs")
@@ -135,7 +82,8 @@ def _library(path: str, pin: str | None) -> ctypes.CDLL:
     with _lock:
         if key not in _cache:
             try:
-                _cache[key] = _io_rs_load(path, pin)
+                _cache[key] = load_sealed_cdylib("pq-io-rs", path, pin, prefix="pqio_", abi=ABI_VERSION,
+                                                 signatures=_SIGNATURES, error=IoRsError)
             except IoRsError as exc:
                 _cache[key] = exc
         lib = _cache[key]

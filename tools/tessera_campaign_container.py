@@ -194,6 +194,47 @@ LOCAL_SCRATCH_KINDS = (
     (CONTAINER_CACHE_SCRATCH_ENV, container_cache_scratch_environment),
 )
 
+#: The scratch tier list. A Stage B spill tries each ``rdma`` tier of it before its declared root
+#: (``prismaquant.joint_replay_spill.spill_homes``).
+SCRATCH_TIERS_ENV = _spec_contract["SCRATCH_TIERS_ENV"]
+
+
+def stage_b_spill_tiers_environment(spec: dict, environ) -> dict:
+    """Forward the scratch tier list that a declared Stage B spill reads.
+
+    Only the ``rdma`` tiers are homes of the spill. Each one is bound as the spill root is: a canonical root, a
+    positive ``max_bytes`` and a writable identity bind with no mount below it. Each one is also apart from the
+    Tessera pins, this checkout and each other scratch root, holds the source of no read-only mount, and has no
+    symlink in its path. An ``rdma`` tier can be under ``/mnt/shared``, below a read-only bind of it: the
+    process accepts only an NFS mount over RDMA there when it opens the scratch. Without a declared spill the
+    list is not checked here: a PACT stage checks its own (``campaign_container_spec.validate_pact_mounts``).
+    """
+    declared, tiers = spec.get("env", {}), environ.get(SCRATCH_TIERS_ENV)
+    if (not (environ.get(STAGE_B_SPILL_ENV[0]) or declared.get(STAGE_B_SPILL_ENV[0]))
+            or tiers is None and SCRATCH_TIERS_ENV not in declared):
+        return {}
+    if tiers is None or declared.get(SCRATCH_TIERS_ENV, tiers) != tiers:
+        raise RuntimeError("Stage B scratch tiers spec disagrees with the sealed launch")
+    try:
+        homes = [(tier["path"], tier["max_bytes"]) for tier in json.loads(tiers) if tier.get("rdma")]
+    except (ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise RuntimeError("Stage B scratch tiers must be a JSON list of objects, and an rdma tier declares "
+                           "path and max_bytes") from exc
+    apart = [_spec_contract["TESSERA_PINS_ROOT"], Path(__file__).resolve().parents[1],
+             *(Path(environ[names[0]]) for names, _ in LOCAL_SCRATCH_KINDS if canonical_absolute(environ.get(names[0])))]
+    inputs = [place for mount in spec["container"].get("mounts", []) if mount.get("readonly")
+              for place in (Path(mount["source"]), Path(mount["source"]).resolve())]
+    for path, max_bytes in homes:
+        # The rule of a bounded scratch root. A tier has no variable of its own, so the spec env is empty here.
+        sealed = {"root": str(path), "bound": str(max_bytes) if type(max_bytes) is int else ""}
+        _bounded_local_environment({**spec, "env": {}}, sealed, tuple(sealed), "Stage B rdma tier")
+        _refuse_scratch_symlinks(path)
+        if (any(_spec_contract["mount_paths_overlap"](Path(path), place) for place in apart)
+                or any(place.is_relative_to(path) for place in inputs)):
+            raise RuntimeError("Stage B rdma tier overlaps the Tessera pins, the checkout, other scratch or the "
+                               "source of a read-only mount")
+    return {SCRATCH_TIERS_ENV: tiers}
+
 
 def local_scratch_environment(spec: dict, environ) -> dict:
     """Every declared bounded-local scratch kind's root and byte ceiling.
@@ -216,7 +257,7 @@ def local_scratch_environment(spec: dict, environ) -> dict:
         raise RuntimeError(
             "two bounded-local scratch kinds name the same root; each needs "
             "its own root so each ceiling bounds its own bytes")
-    return forwarded
+    return {**forwarded, **stage_b_spill_tiers_environment(spec, environ)}
 
 
 def local_scratch_request_environment(spec: dict) -> dict:
@@ -576,7 +617,7 @@ EXIT_CREATE_FAILED = 92
 #: launching process into the container; a spec's own ``env`` is application data.
 AMBIENT_SETTINGS = ("FLUX_JOB_ID", "OUT", "TMPDIR", *STAGED_ENV,
                     *COTANGENT_SCRATCH_ENV, *STAGE_B_SPILL_ENV,
-                    *CONTAINER_CACHE_SCRATCH_ENV)
+                    *CONTAINER_CACHE_SCRATCH_ENV, SCRATCH_TIERS_ENV)
 _CID = re.compile(r"[0-9a-f]{64}")
 
 

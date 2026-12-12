@@ -44,10 +44,12 @@ def mount_table(monkeypatch, tmp_path, mounts):
              for i, (path, (fstype, options)) in enumerate(mounts.items())]
     table = tmp_path / "mountinfo"
     table.write_text("\n".join(rows) + "\n")
-    ids = {(os.stat(path).st_dev, os.stat(path).st_ino): 100 + i for i, path in enumerate(mounts)}
+    ids = {os.path.realpath(path): 100 + i for i, path in enumerate(mounts)}
     monkeypatch.setattr(perturbed_x_cache, "MOUNTINFO", table)
-    monkeypatch.setattr(perturbed_x_cache, "descriptor_mount_id",
-                        lambda fd: ids.get((os.fstat(fd).st_dev, os.fstat(fd).st_ino), 1))
+    def mount_id(fd):  # of an open directory, or of the unnamed file that a store made in it
+        place = os.readlink(f"/proc/self/fd/{fd}")
+        return ids.get(place, ids.get(os.path.dirname(place), 1))
+    monkeypatch.setattr(perturbed_x_cache, "descriptor_mount_id", mount_id)
 
 
 def no_device(cpu_bytes, device_bytes):
