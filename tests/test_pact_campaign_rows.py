@@ -9,6 +9,67 @@ from tests.pact_campaign_checkout import campaign_checkout, put  # noqa: F401
 from tests.pact_v2_fixtures import QWEN4_ARCH, QWEN4_IMAGE
 
 
+def test_saved_worker_boots_with_flux_environment(tmp_path, campaign_checkout, monkeypatch):
+    """One CPU, 1 GiB. Run the real wire join with only the Flux environment."""
+    import shutil
+    import subprocess
+    import sys
+    import tessera
+    from prismaquant import campaign_container_spec, flux_jobs as flux, pact_campaign_reconcile as controller
+    from prismaquant.tessera_producer_tree import write_source_manifest
+
+    checkout, commit = campaign_checkout
+    root = Path(__file__).resolve().parents[1]
+    launcher = "tools/pact_host_stage.py"
+    (checkout / "tools").mkdir()
+    shutil.copyfile(root / launcher, checkout / launcher)
+    copy = dict(dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(root / "prismaquant", checkout / "prismaquant", **copy)
+    pins = campaign_container_spec.TESSERA_PINS_ROOT
+    producer, = pins.iterdir()
+    shutil.copytree(Path(tessera.__file__).parent, producer / "src/tessera", **copy)
+    write_source_manifest(producer, producer.name)
+    spec = checkout / "prismaquant/campaign_container_spec.py"
+    spec.write_text(spec.read_text().replace('Path("/mnt/shared/tessera-pins")', f"Path({str(pins)!r})"))
+    monkeypatch.setattr(controller, "__file__", str(checkout / "prismaquant/pact_campaign_reconcile.py"))
+
+    def pinned(name, doc):
+        return dict(write(tmp_path, name, codec.encoded(doc)), path=str(tmp_path / name))
+
+    topology = pinned("topology", dict(blocks=[dict(module="proj", members=["proj"])]))
+    plan = pinned("plan", dict(stacks={}, fixed_members={}, topology_sha256=topology["sha256"]))
+    refs = dict(plan_inputs=plan, topology=topology)
+    docs = dict(execution=dict(python=sys.executable, resources=dict(output_bytes=4096)),
+                draw=dict(wire=dict(experts_per_shard=1)))
+    graph = controller._graph(docs, tmp_path, "wire", commit, refs)
+    shard = pinned("shard", dict(block="proj"))
+    parents = {"plan": refs, "wire[wire-proj-0-1]": {"shard/proj-0-1": shard}}
+    bound = graph.bind("wire", {p: SimpleNamespace(spec=SimpleNamespace(node_key=codec.sha256(p))) for p in parents}, parents)
+    job = bound.attempt(1, write=True)
+    native = tmp_path / "records" / job.node_key / "1"
+    monkeypatch.setattr(flux, "_SHARED_ROOT", tmp_path)
+    monkeypatch.setattr(flux, "_source_identity", lambda path: dict(checkout=str(path), commit=commit))
+    monkeypatch.setattr(flux, "_profile_identity", lambda _: dict(uri="local:///test"))
+    monkeypatch.setattr(flux, "_flux_run", lambda args, **kw: subprocess.CompletedProcess(args, 0, "101", ""))
+    flux.submit_job(job.argv, checkout=checkout, resources=flux.FluxResources(1, 1, 0, 60), record_dir=native)
+    argv = json.loads((native / "launch.json").read_bytes())["argv"]
+
+    def launch():
+        return subprocess.run(argv, cwd=checkout, capture_output=True, text=True, timeout=90,
+                              env={"PATH": "/usr/bin:/bin", "OUT": str(native), "FLUX_JOB_ID": "101"})
+
+    result = launch()
+    assert result.returncode == 0, result.stderr
+    assert argv[:3] == [sys.executable, "-I", "-B"]
+    assert json.loads((bound.root / "1/result/roster.json").read_bytes()) == {"proj-0-1": shard}
+    assert json.loads((bound.root / "1/completion.json").read_bytes())["request"] == bound.digest
+    assert not list(checkout.rglob("*.pyc")) and not list(producer.rglob("*.pyc"))
+    (producer / "src/tessera/__init__.py").write_text("raise RuntimeError('unchecked import')")
+    refused = launch()
+    assert refused.returncode != 0 and "differs from its provisioned manifest" in refused.stderr
+    assert "unchecked import" not in refused.stderr
+
+
 def test_dag_rows_preserve_platform_and_planned_bundle_host(tmp_path, campaign_checkout, put, monkeypatch):
     """One CPU, under 8 MiB of row data. Use the production planner and launcher arguments."""
     from prismaquant import pact_campaign_reconcile as controller
