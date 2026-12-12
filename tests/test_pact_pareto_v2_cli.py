@@ -30,6 +30,24 @@ FILE_FLAGS = {"receipt": "commingling-receipt", "schedule": "physical-schedule",
               "expected_scope": "expected-scope", "workload": "workload"}
 
 
+@pytest.mark.parametrize("args,flag", [([], "--assignments-dir"), (["replay"], "--layer-config")])
+def test_help_without_tessera(args, flag):
+    script = """
+import sys
+class NoBinder:
+    def find_spec(self, name, path=None, target=None):
+        if name == "prismaquant.pact_v2_binder" or name.split(".")[0] == "tessera":
+            raise AssertionError(name)
+sys.meta_path.insert(0, NoBinder())
+from prismaquant import pact_v2_cli
+pact_v2_cli.build_parser()
+sys.exit(pact_v2_cli.main())
+"""
+    result = subprocess.run([sys.executable, "-S", "-c", script, *args, "--help"], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "usage:" in result.stdout and flag in result.stdout
+
+
 def cli_inputs(case, *, spec=None, goal="optimum", objective="decode_ms", caps=WIDE, limits=Limits()):
     inputs = case.inputs(workload=pin(case.root, "workload", asdict(spec or decode_workload())),
                          objective=objective, goal=goal, caps=caps, limits=limits, mode="eager")
@@ -54,6 +72,7 @@ def run_cli(case, *, status="complete", **kwargs):
     assert code == (0 if status == "complete" else 2)
     expected = solve_and_publish_v2(**inputs)
     assert path.read_bytes() == DIRECT_ASCII_STRICT.encoded(expected)
+    assert expected["schema"] == pact_v2_cli.SCHEMA == "prismaquant.pact_frontier.v2"
     assert expected["status"] == status
     return expected, path, assignments, argv
 
