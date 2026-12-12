@@ -107,6 +107,72 @@ impl Sweep {
         Ok(left)
     }
 }
+
+// Each bit identifies one retained predecessor. An inclusive prefix on each axis
+// leaves exactly the bits whose rows dominate the query on that axis.
+const WIDTH: usize = u64::BITS as usize;
+struct Batch(Vec<Vec<(usize, u64)>>);
+
+impl Batch {
+    fn new(rows: &[Row], axes: &[usize]) -> Self {
+        let mut columns = Vec::with_capacity(axes.len());
+        for &j in axes {
+            let mut column: Vec<_> = (0..WIDTH).map(|i| (i, 1u64 << i)).collect();
+            column.sort_unstable_by_key(|&(i, _)| rows[i].coord(j));
+            let mut prefix = 0;
+            for (_, bits) in &mut column {
+                prefix |= *bits;
+                *bits = prefix;
+            }
+            columns.push(column);
+        }
+        Self(columns)
+    }
+
+    fn dominates(&self, rows: &[Row], axes: &[usize], row: &Row) -> bool {
+        let mut possible = u64::MAX;
+        for (&j, column) in axes.iter().zip(&self.0) {
+            let end = column.partition_point(|&(i, _)| rows[i].coord(j) <= row.coord(j));
+            if end == 0 {
+                return false;
+            }
+            possible &= column[end - 1].1;
+            if possible == 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn dominated(
+    row: &Row,
+    kept: &[Row],
+    axes: &[usize],
+    batches: &mut Vec<Batch>,
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<bool> {
+    // Charge each indexed query and each unindexed pair to the same global budget.
+    let mut chunks = kept.chunks_exact(WIDTH);
+    for (i, rows) in chunks.by_ref().enumerate() {
+        budget.compare(depth)?;
+        if i == batches.len() {
+            batches.push(Batch::new(rows, axes));
+        }
+        if batches[i].dominates(rows, axes, row) {
+            return Ok(true);
+        }
+    }
+    for old in chunks.remainder() {
+        budget.compare(depth)?;
+        if axes.iter().all(|&j| old.coord(j) <= row.coord(j)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub fn skyline(
     mut rows: Vec<Row>,
     mut axes: Vec<usize>,
@@ -129,6 +195,7 @@ pub fn skyline(
         tree.cdq((0..rows.len()).collect(), budget, depth)?;
     }
     let mut kept: Vec<Row> = Vec::new();
+    let mut batches = Vec::new();
     for (i, row) in rows.into_iter().enumerate() {
         let dominated = match axes.as_slice() {
             [] => !kept.is_empty(),
@@ -142,17 +209,7 @@ pub fn skyline(
                 dominated
             }
             [_, _, _] if common_peaks => sweep.as_ref().unwrap().dropped[i],
-            _ => {
-                let mut found = false;
-                for old in &kept {
-                    budget.compare(depth)?;
-                    if axes.iter().all(|&j| old.coord(j) <= row.coord(j)) {
-                        found = true;
-                        break;
-                    }
-                }
-                found
-            }
+            _ => dominated(&row, &kept, &axes, &mut batches, budget, depth)?,
         };
         if !dominated {
             if let Some(base) = prior {
@@ -167,6 +224,49 @@ pub fn skyline(
 mod tests {
     use super::*;
     use crate::model::Limits;
+
+    #[test]
+    fn large_fallback_matches_all_pairs_in_canonical_order() {
+        let limits = Limits {
+            max_states: 100_000,
+            max_transitions: Z::Small(8_000_000),
+            max_dominance_checks: 8_000_000,
+            use_lagrangian: false,
+        };
+        // Each trade has a different minimum on the last two axes.
+        let mut points: Vec<_> = (0..4001i128)
+            .map(|i| ([i % 41, i % 13, i % 7, i, 4000 - i], i as usize))
+            .collect();
+        points.extend([(points[0].0, 4001), ([42, 13, 7, 1234, 2766], 4002)]);
+        points.sort_unstable();
+        let expected: Vec<_> = points
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (p, code))| {
+                (!points[..i]
+                    .iter()
+                    .any(|(q, _)| (1..5).all(|j| q[j] <= p[j])))
+                .then(|| BigUint::from(*code))
+            })
+            .collect();
+        assert_eq!(expected.len(), 4001);
+        let rows = points
+            .into_iter()
+            .rev()
+            .map(|(p, code)| Row {
+                sums: p[..3].iter().copied().map(Z::Small).collect(),
+                peaks: p[3..].iter().copied().map(Z::Small).collect(),
+                code: code.into(),
+            })
+            .collect();
+        let mut budget = Budget::new(&limits, Z::Small(0));
+        let kept = skyline(rows, vec![1, 2], &mut budget, 0, Some(0)).unwrap();
+        assert_eq!(
+            kept.into_iter().map(|r| r.code).collect::<Vec<_>>(),
+            expected
+        );
+    }
+
     #[test]
     fn inclusive_prefix_keeps_crossing_points_and_first_witness() {
         let limits = Limits {

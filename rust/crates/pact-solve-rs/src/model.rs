@@ -5,7 +5,31 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub type Mask = BigUint;
-pub type Assignment = Vec<(String, String)>;
+
+#[derive(Deserialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
+struct AssignmentTable {
+    members: Vec<Vec<String>>,
+    formats: Vec<String>,
+}
+
+#[derive(Deserialize, Eq, PartialEq, Ord, PartialOrd)]
+#[serde(untagged)]
+enum Assignment {
+    Indexed(Vec<u32>),
+    Expanded(Vec<(String, String)>),
+}
+
+impl Assignment {
+    // Indices have lexical order because the format table must be strictly sorted.
+    fn cmp_span(&self, other: &Self, span: std::ops::Range<usize>) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Indexed(a), Self::Indexed(b)) => a[span.clone()].cmp(&b[span]),
+            (Self::Expanded(a), Self::Expanded(b)) => a[span.clone()].cmp(&b[span]),
+            _ => unreachable!("validated assignments use one schema"),
+        }
+    }
+}
 
 // Serde's derived struct visitor also accepts sequences. The wire names every field.
 macro_rules! named_objects {
@@ -27,7 +51,7 @@ macro_rules! named_objects {
         }
     )+};
 }
-named_objects!(Request, Limits, Caps, Placement, Raw, Edge);
+named_objects!(Request, Limits, Caps, Placement, Raw, Edge, AssignmentTable);
 pub fn bits(mask: &Mask) -> impl Iterator<Item = usize> + '_ {
     mask.iter_u64_digits()
         .enumerate()
@@ -213,6 +237,8 @@ impl Placement {
 #[serde(remote = "Self", deny_unknown_fields)]
 pub struct Request {
     pub schema: String,
+    #[serde(default, deserialize_with = "assignment_table")]
+    assignment_table: Option<AssignmentTable>,
     pub goal: Goal,
     pub limits: Limits,
     pub caps: Caps,
@@ -229,12 +255,33 @@ pub struct Request {
     #[serde(deserialize_with = "Option::deserialize")]
     pub baseline: Option<Vec<usize>>,
 }
+
+fn assignment_table<'de, D: Deserializer<'de>>(d: D) -> Result<Option<AssignmentTable>, D::Error> {
+    Deserialize::deserialize(d).map(Some)
+}
+
 impl Request {
+    fn members(&self, block: usize) -> Vec<&String> {
+        match &self.assignment_table {
+            Some(table) => table.members[block].iter().collect(),
+            None => match &self.blocks[block][0].assignment {
+                Assignment::Expanded(pairs) => pairs.iter().map(|(k, _)| k).collect(),
+                Assignment::Indexed(_) => vec![],
+            },
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.schema == "prismaquant.pact_solve.request.v1",
-            "unknown request schema"
-        );
+        match (&*self.schema, &self.assignment_table) {
+            ("prismaquant.pact_solve.request.v1", None) => (),
+            ("prismaquant.pact_solve.request.v2", Some(table)) => ensure!(
+                table.members.len() == self.blocks.len()
+                    && table.formats.iter().all(|s| !s.is_empty())
+                    && table.formats.windows(2).all(|w| w[0] < w[1]),
+                "invalid assignment table"
+            ),
+            _ => anyhow::bail!("unknown request schema or mismatched assignment table"),
+        }
         let r = self.placement.fixed.len();
         let p = self.weights.len();
         ensure!(
@@ -302,26 +349,30 @@ impl Request {
             "invalid checkpoint"
         );
         let mut members = BTreeSet::new();
-        for menu in &self.blocks {
+        for (i, menu) in self.blocks.iter().enumerate() {
             ensure!(!menu.is_empty(), "empty menu");
-            let names: Vec<_> = menu[0].assignment.iter().map(|(k, _)| k).collect();
+            let names = self.members(i);
             ensure!(
                 !names.is_empty()
                     && names.windows(2).all(|w| w[0] < w[1])
-                    && names.iter().all(|k| members.insert(*k)),
+                    && names.iter().all(|k| !k.is_empty() && members.insert(*k)),
                 "invalid block ownership"
             );
             let mut assigned = BTreeSet::new();
             for o in menu {
+                let valid = match (&self.assignment_table, &o.assignment) {
+                    (Some(table), Assignment::Indexed(ids)) => {
+                        ids.len() == names.len()
+                            && ids.iter().all(|&id| (id as usize) < table.formats.len())
+                    }
+                    (None, Assignment::Expanded(pairs)) => {
+                        pairs.iter().map(|(k, _)| k).eq(names.iter().copied())
+                            && pairs.iter().all(|(_, format)| !format.is_empty())
+                    }
+                    _ => false,
+                };
                 ensure!(
-                    o.assignment
-                        .iter()
-                        .map(|(k, _)| k)
-                        .eq(names.iter().copied())
-                        && o.assignment
-                            .iter()
-                            .all(|(name, format)| !name.is_empty() && !format.is_empty())
-                        && assigned.insert(&o.assignment),
+                    valid && assigned.insert(&o.assignment),
                     "invalid assignment"
                 );
                 ensure!(
@@ -526,8 +577,8 @@ impl<'a> Fold<'a> {
         let local = &seen - (&seen & &shared);
 
         let mut units: Vec<(&str, usize, usize)> = Vec::new();
-        for (block_idx, menu) in req.blocks.iter().enumerate() {
-            for (pos, (name, _)) in menu[0].assignment.iter().enumerate() {
+        for block_idx in 0..req.blocks.len() {
+            for (pos, name) in req.members(block_idx).into_iter().enumerate() {
                 units.push((name.as_str(), block_idx, pos));
             }
         }
@@ -562,17 +613,17 @@ impl<'a> Fold<'a> {
         for &(block, p_start, p_end) in spans.iter().rev() {
             let menu = &req.blocks[block];
             let mut order: Vec<usize> = (0..menu.len()).collect();
-            order.sort_by(|&a, &b| {
-                menu[a].assignment[p_start..p_end].cmp(&menu[b].assignment[p_start..p_end])
-            });
+            let cmp = |&a: &usize, &b: &usize| {
+                menu[a]
+                    .assignment
+                    .cmp_span(&menu[b].assignment, p_start..p_end)
+            };
+            order.sort_by(cmp);
             let mut ranks = vec![0usize; menu.len()];
             let mut radix = 0usize;
-            let mut prev: Option<&[(String, String)]> = None;
-            for opt_idx in order {
-                let slice = &menu[opt_idx].assignment[p_start..p_end];
-                if prev != Some(slice) {
+            for (i, &opt_idx) in order.iter().enumerate() {
+                if i == 0 || !cmp(&order[i - 1], &opt_idx).is_eq() {
                     radix += 1;
-                    prev = Some(slice);
                 }
                 ranks[opt_idx] = radix - 1;
             }
@@ -875,7 +926,7 @@ mod tests {
 
     fn make_raw(assignment: Vec<(String, String)>) -> Raw {
         Raw {
-            assignment,
+            assignment: Assignment::Expanded(assignment),
             amounts: zeros(3),
             phases: zeros(1),
             peaks: zeros(2),
@@ -888,6 +939,7 @@ mod tests {
     fn make_request(blocks: Vec<Vec<Raw>>, fixed_resident: i128) -> Request {
         Request {
             schema: "prismaquant.pact_solve.request.v1".into(),
+            assignment_table: None,
             goal: Goal::Optimum,
             limits: Limits {
                 max_states: 100_000,
@@ -975,9 +1027,12 @@ mod tests {
                     &fold.menus[0][i0].code + &fold.menus[1][i1].code + &fold.menus[2][0].code;
                 assert_eq!(fold.indices(code.clone()), vec![i0, i1, 0]);
                 let mut full = Vec::new();
-                full.extend(req.blocks[0][i0].assignment.iter().cloned());
-                full.extend(req.blocks[1][i1].assignment.iter().cloned());
-                full.extend(req.blocks[2][0].assignment.iter().cloned());
+                for (menu, index) in req.blocks.iter().zip([i0, i1, 0]) {
+                    let Assignment::Expanded(pairs) = &menu[index].assignment else {
+                        unreachable!()
+                    };
+                    full.extend(pairs.iter().cloned());
+                }
                 full.sort();
                 all.push((full, code));
             }
@@ -1038,9 +1093,13 @@ mod tests {
                 .collect();
             blocks.push(moe_menu);
         }
-        let total_units: usize = blocks.iter().map(|m| m[0].assignment.len()).sum();
-        assert_eq!(total_units, 30_840);
         let req = make_request(blocks, 43_750_000_000);
+        assert_eq!(
+            (0..req.blocks.len())
+                .map(|i| req.members(i).len())
+                .sum::<usize>(),
+            30_840
+        );
         req.validate().unwrap();
         let mut budget = Budget::new(&req.limits, ZERO);
         let fold = Fold::new(&req, &mut budget).unwrap();

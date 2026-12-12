@@ -44,6 +44,42 @@ fn response(req: &Value) -> Value {
 }
 
 #[test]
+fn indexed_assignments_preserve_the_lexical_witness_and_reject_ambiguous_tables() {
+    let mut legacy = request();
+    legacy["blocks"][0][0] = legacy["blocks"][0][1].clone();
+    legacy["blocks"][0][0]["assignment"] = json!([["layer", "Z"]]);
+    let mut req = legacy.clone();
+    req["schema"] = json!("prismaquant.pact_solve.request.v2");
+    req["assignment_table"] = json!({"members":[["layer"]], "formats":["B", "Z"]});
+    req["blocks"][0][0]["assignment"] = json!([1]);
+    req["blocks"][0][1]["assignment"] = json!([0]);
+    let expected = response(&legacy);
+    assert_eq!(expected["points"][0]["choices"], json!([1]));
+    assert_eq!(response(&req), expected);
+    for (key, invalid) in [
+        ("/schema", legacy["schema"].clone()),
+        ("/assignment_table", Value::Null),
+        ("/assignment_table", json!([[["layer"]], ["B", "Z"]])),
+        ("/assignment_table/members", json!([])),
+        ("/assignment_table/members", json!([[""]])),
+        ("/assignment_table/formats", json!(["Z", "B"])),
+        ("/assignment_table/formats", json!(["B", "B"])),
+        ("/blocks/0/0/assignment", json!([2])),
+        ("/blocks/0/0/assignment", json!([0])),
+        ("/blocks/0/0/assignment", json!([1, 0])),
+        ("/blocks/0/0/assignment", json!([["layer", "Z"]])),
+    ] {
+        let mut bad = req.clone();
+        *bad.pointer_mut(key).unwrap() = invalid;
+        let out = run(serde_json::to_vec(&bad).unwrap().as_slice());
+        assert_eq!(out.status.code(), Some(2), "accepted {key}");
+        assert!(out.stdout.is_empty());
+        let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(error["code"], "invalid_request");
+    }
+}
+
+#[test]
 fn first_row_has_no_dominance_predecessor() {
     let doc = response(&request());
     assert_eq!(doc["status"], "complete");

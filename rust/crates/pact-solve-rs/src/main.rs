@@ -178,20 +178,23 @@ impl fmt::Display for RequestTooLarge {
     }
 }
 
+// Both request versions share the frame limit and the signed price checks.
+fn read_request(input: impl Read) -> Result<Request> {
+    let mut frame = Vec::new();
+    input.take(MAX_REQUEST_BYTES + 1).read_to_end(&mut frame)?;
+    ensure!(frame.len() as u64 <= MAX_REQUEST_BYTES, RequestTooLarge);
+    let req: Request = serde_json::from_slice(&frame)?;
+    drop(frame);
+    req.validate()?;
+    Ok(req)
+}
+
 fn run() -> Result<()> {
     ensure!(
         std::env::args_os().len() == 1,
         "expected one JSON request on stdin"
     );
-    let mut frame = Vec::new();
-    io::stdin()
-        .lock()
-        .take(MAX_REQUEST_BYTES + 1)
-        .read_to_end(&mut frame)?;
-    ensure!(frame.len() as u64 <= MAX_REQUEST_BYTES, RequestTooLarge);
-    let req: Request = serde_json::from_slice(&frame)?;
-    drop(frame);
-    req.validate()?;
+    let req = read_request(io::stdin().lock())?;
     let mut budget = Budget::new(&req.limits, req.tuple_extensions.clone());
     let (status, first_refusal, points) = match search(&req, &mut budget) {
         Ok(p) => (
