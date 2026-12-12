@@ -1348,6 +1348,70 @@ def _publish_snapshot(
     return 0
 
 
+def _verify_frozen_model(snapshot: _FrozenSnapshot, repo_id: str, forced_override_confirmed: bool = False) -> int:
+    license_problem = _publication_license_problem(snapshot.root, repo_id, snapshot=snapshot)
+    if license_problem is not None:
+        print(f"[publish] ERROR: frozen {license_problem}; nothing was uploaded", file=sys.stderr)
+        return 2
+    frozen_card_path = snapshot.root / SHIPCARD_FILENAME
+    frozen_views = _frozen_file_views(snapshot)
+    try:
+        observed_weight_content = _verify_declared_weight_hashes(
+            snapshot, frozen_files=frozen_views
+        )
+    except FrozenSnapshotError as exc:
+        print(f"[publish] REFUSED: {exc}", file=sys.stderr)
+        return 1
+    frozen_card, frozen_problems = check_shipcard(
+        snapshot.root,
+        frozen_card_path,
+        observed_weight_content=observed_weight_content,
+        frozen_files=frozen_views,
+    )
+    if frozen_card is None:
+        print(
+            "[publish] ERROR: frozen canonical shipcard is malformed; "
+            "nothing was uploaded",
+            file=sys.stderr,
+        )
+        return 2
+    scoped_census = "tessera_serving_scope_sha256" in (frozen_card.get("build") or {})
+    if (scoped_census or card_route_census_evidence(frozen_card)) and any(
+        problem.startswith("route.census:") for problem in frozen_problems
+    ):
+        print("[publish] REFUSED: canonical route census evidence failed frozen replay", file=sys.stderr)
+        return 1
+    if frozen_problems and not forced_override_confirmed:
+        print(
+            "[publish] REFUSED: frozen snapshot failed authoritative "
+            "shipcard replay; nothing was uploaded:",
+            file=sys.stderr,
+        )
+        for problem in frozen_problems:
+            print(f"  - {problem}", file=sys.stderr)
+        return 1
+    if frozen_problems:
+        if frozen_card.get("forced_unverified") is not True:
+            print(
+                "[publish] ERROR: frozen forced publication lacks its "
+                "forced_unverified stamp",
+                file=sys.stderr,
+            )
+            return 2
+        print(
+            "[publish] frozen shipcard remains UNVERIFIED under the "
+            "confirmed, recorded override",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            "[publish] frozen snapshot VERIFIED — "
+            f"files={len(snapshot.entries)} bytes={snapshot.total_bytes} "
+            f"sha256={snapshot.manifest_sha256}"
+        )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description=__doc__,
@@ -1523,72 +1587,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     with snapshot_cm as snapshot:
-        license_problem = _publication_license_problem(snapshot.root, args.repo_id, snapshot=snapshot)
-        if license_problem is not None:
-            print(f"[publish] ERROR: frozen {license_problem}; nothing was uploaded", file=sys.stderr)
-            return 2
-        frozen_card_path = snapshot.root / SHIPCARD_FILENAME
-        frozen_views = _frozen_file_views(snapshot)
-        try:
-            observed_weight_content = _verify_declared_weight_hashes(
-                snapshot, frozen_files=frozen_views
-            )
-        except FrozenSnapshotError as exc:
-            print(f"[publish] REFUSED: {exc}", file=sys.stderr)
-            return 1
-        frozen_card, frozen_problems = check_shipcard(
-            snapshot.root,
-            frozen_card_path,
-            observed_weight_content=observed_weight_content,
-            frozen_files=frozen_views,
-        )
-        if frozen_card is None:
-            print(
-                "[publish] ERROR: frozen canonical shipcard is malformed; "
-                "nothing was uploaded",
-                file=sys.stderr,
-            )
-            return 2
-        scoped_census = "tessera_serving_scope_sha256" in (frozen_card.get("build") or {})
-        if (scoped_census or card_route_census_evidence(frozen_card)) and any(
-            problem.startswith("route.census:") for problem in frozen_problems
-        ):
-            print("[publish] REFUSED: canonical route census evidence failed frozen replay", file=sys.stderr)
-            return 1
-        # The non-forceable strict-snapshot replay and the whole-artifact byte
-        # ceiling applied only to the RTX4090 FP8-CB publication, whose
-        # Gridbook lane retired 2026-09-02 (see
-        # archive/gridbook_lane_2026-09-02/). Every publication now takes the
-        # declared-weight-hash replay that used to be the non-strict branch.
-        if frozen_problems and not forced_override_confirmed:
-            print(
-                "[publish] REFUSED: frozen snapshot failed authoritative "
-                "shipcard replay; nothing was uploaded:",
-                file=sys.stderr,
-            )
-            for problem in frozen_problems:
-                print(f"  - {problem}", file=sys.stderr)
-            return 1
-        if frozen_problems:
-            if frozen_card.get("forced_unverified") is not True:
-                print(
-                    "[publish] ERROR: frozen forced publication lacks its "
-                    "forced_unverified stamp",
-                    file=sys.stderr,
-                )
-                return 2
-            print(
-                "[publish] frozen shipcard remains UNVERIFIED under the "
-                "confirmed, recorded override",
-                file=sys.stderr,
-            )
-        else:
-            print(
-                "[publish] frozen snapshot VERIFIED — "
-                f"files={len(snapshot.entries)} bytes={snapshot.total_bytes} "
-                f"sha256={snapshot.manifest_sha256}"
-            )
-
+        if status := _verify_frozen_model(snapshot, args.repo_id, forced_override_confirmed):
+            return status
         if args.dry_run:
             print(
                 "[publish] --dry-run complete; no Hub request was made and "
