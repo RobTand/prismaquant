@@ -201,30 +201,12 @@ def prepare_expert_partition(curves, storage: RoutedStorage, *, max_classes, wit
             return np.vstack((zero, np.where(denied, 0., values).cumsum(axis=0))), missing
         left, absent13 = prefixes(cost13)
         right, absent2 = prefixes(cost2)
-        if absent13 is None and absent2 is None and len(q13)*len(q2) < experts:
-            cuts = _profile_cuts(left, right, len(overhead))
+        spans = min(max_classes, experts)
+        fees = {k: byte_price*(n-overhead[1]) for k,n in overhead.items()}
+        if not any(fees.values()) and absent13 is None and absent2 is None and len(q13)*len(q2) < experts:
+            cuts = _profile_cuts(left, right, spans)
         else:
-            c13, r13 = _interval_minima(left, absent13)
-            c2, r2 = _interval_minima(right, absent2)
-            costs = c13+c2
-            def segments():
-                dp = np.full(experts+1, np.inf)
-                dp[0] = 0.
-                parents = []
-                for _ in overhead:
-                    paths = dp[:,None]+costs
-                    cut = paths.argmin(axis=0)
-                    dp = paths[cut, np.arange(experts+1)]
-                    parents.append(cut)
-                    if not np.isfinite(dp[-1]):
-                        continue
-                    end, spans = experts, []
-                    for previous in reversed(parents):
-                        start = previous[end]
-                        spans.append((start,end,r13[start,end],r2[start,end]))
-                        end = start
-                    yield spans
-            cuts = segments()
+            cuts = _class_cuts((left, absent13), (right, absent2), spans, fees)
         best = None
         for spans in cuts:
             profiles = np.empty((experts,2),dtype=int)
@@ -250,6 +232,62 @@ def prepare_expert_partition(curves, storage: RoutedStorage, *, max_classes, wit
                     + byte_price * min(overhead.values()))
         return partition, unrestricted
     return partition
+
+
+def _class_cuts(left, right, limit, fees):
+    """Price distinct openings. With at most four spans, only five patterns can reopen a class."""
+    c13, r13 = _interval_minima(*left)
+    c2, r2 = _interval_minima(*right)
+    costs = c13 + c2
+    n = len(costs)-1
+    suffix = [np.full(n+1, np.inf)]
+    suffix[0][n] = 0.
+    parents = []
+    best = np.inf
+    for k in range(1, limit+1):
+        paths = costs + suffix[-1]
+        ends = paths.argmin(axis=1)
+        parents.append(ends)
+        suffix.append(paths[np.arange(n+1), ends])
+        if k in fees and suffix[k][0] + fees[k] < best:
+            best = suffix[k][0] + fees[k]
+            spans, start = [], 0
+            for previous in reversed(parents):
+                end = previous[start]
+                spans.append((start, end, r13[start,end], r2[start,end]))
+                start = end
+            yield spans
+
+    def partitions(start, remaining, spent):
+        if remaining == 1:
+            if costs[start,n] + spent < best:
+                yield ((start,n),)
+            return
+        for end in np.flatnonzero(costs[start] + suffix[remaining-1] + spent < best):
+            for rest in partitions(end, remaining-1, spent+costs[start,end]):
+                yield ((start,end), *rest)
+
+    for pattern in ("ABA", "ABAB", "ABAC", "ABCA", "ABCB"):
+        count, k = len(set(pattern)), len(pattern)
+        if k > limit or count not in fees or suffix[k][0] + fees[count] >= best:
+            continue
+        for spans in partitions(0, k, fees[count]):
+            total, rates = fees[count], {}
+            for label in dict.fromkeys(pattern):
+                group = [span for span, key in zip(spans, pattern) if key == label]
+                pair = []
+                for prefix, missing in (left, right):
+                    values = sum(prefix[b]-prefix[a] for a,b in group)
+                    if missing is not None:
+                        for a,b in group:
+                            values[missing[b] != missing[a]] = np.inf
+                    rate = values.argmin()
+                    total += values[rate]
+                    pair.append(rate)
+                rates[label] = pair
+            if total < best:
+                best = total
+                yield [(a,b,*rates[label]) for (a,b), label in zip(spans, pattern)]
 
 
 def _profile_cuts(left, right, max_classes):
