@@ -67,7 +67,7 @@ from prismaquant.shipcard import (  # noqa: E402
     update_shipcard,
 )
 from prismaquant.digests import DIRECT_ASCII_STRICT, IncrementalSha256, bytes_sha256hex, text_sha256hex  # noqa: E402
-from prismaquant.pact_checkpoint_catalog import INDEX, SNAPSHOT_PREFIX, verify_revision_trees  # noqa: E402
+SNAPSHOT_PREFIX = ".prismaquant-publish-snapshot-"
 REPO_TYPES = ("model", "dataset", "space")
 SNAPSHOT_BLOCK_BYTES = 8 * 1024 * 1024
 SNAPSHOT_INLINE_BYTES = 16 * 1024 * 1024
@@ -1425,8 +1425,11 @@ def _verify_frozen_model(snapshot: _FrozenSnapshot, repo_id: str, forced_overrid
 
 
 def _publish_package(args, output, stack):
+    from pkgutil import resolve_name
     from prismaquant import shipcard
 
+    # Only the package command needs the PACT campaign runtime.
+    pact = resolve_name("prismaquant.pact_checkpoint_catalog")
     snapshots, shared = {}, {}
 
     def freeze(root, files):
@@ -1435,8 +1438,8 @@ def _publish_package(args, output, stack):
             _freeze_artifact(root, expected_shipcard_sha256=digest, shared=shared))
         return {e.relative_path: dict(bytes=e.size, sha256=e.sha256) for e in snapshot.entries}
 
-    revisions = verify_revision_trees(output, spec=args.spec, shipcard=shipcard, freeze_revision=freeze)
-    index = next(e for e in snapshots["catalog"].entries if e.relative_path == INDEX)
+    revisions = pact.verify_revision_trees(output, spec=args.spec, shipcard=shipcard, freeze_revision=freeze)
+    index = next(e for e in snapshots["catalog"].entries if e.relative_path == pact.INDEX)
     catalog = json.loads(_read_frozen_entry_bytes(index))
     if (catalog.get("catalog_revision") != "catalog" or "common_engine_args" not in catalog
             or not catalog.get("repo_id") or args.repo_id not in (None, catalog["repo_id"])):

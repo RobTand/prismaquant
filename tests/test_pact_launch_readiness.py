@@ -513,7 +513,7 @@ def test_refuse_nonpublic_card_image(host):
 
 @pytest.mark.parametrize("damage", [None, "main", "catalog", "conflict"])
 def test_package_publishes_frozen_tiers_main_then_catalog(package, monkeypatch, capsys, damage):
-    from test_publish_artifact import _FakeHubState, _install_fake_hub
+    from tests.publish_hub_fixtures import _FakeHubState, _install_fake_hub
     import os
 
     order = ("blackwell-min-vl", "main", "catalog")

@@ -14,7 +14,6 @@ from .pact_campaign_roles import (
     tier_admits,
 )
 from .pact_platform_tiers import device_platform, format_operator, operator_problem, platform_contract
-from .tessera_serving_pin_core import tessera_install_command
 
 GB = 10**9
 INDEX = "manifests/index.json"
@@ -698,6 +697,8 @@ class CheckpointCatalog:
         from pathlib import Path
         from shlex import join
 
+        from .tessera_serving_pin_core import tessera_install_command
+
         repo = self.index.get("repo_id")
         if not repo and name != "main":
             return {}
@@ -1015,6 +1016,7 @@ def _selection_budget(flags):
 
 def main(argv=None):
     from getopt import GetoptError, gnu_getopt
+    from .tessera_serving_pin_core import tessera_install_command
     from pathlib import Path
     import sys
 
@@ -1071,7 +1073,9 @@ A named shared release can spend its configured B2 allowance to reduce repositor
         raw, supported = platform_contract()
         require_exact_tessera_runtime_pin(load_tessera_serving_runtime_pin(), installed_contract_sha256=bytes_sha256hex(raw))
         if command == "verify":
-            from . import shipcard
+            from pkgutil import resolve_name
+
+            shipcard = resolve_name("prismaquant.shipcard")
 
             require(not hub, "verify requires LOCAL_PACKAGE_ROOT")
             require(len(options) <= 1, "verify accepts one --spec")

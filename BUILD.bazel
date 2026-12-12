@@ -5246,7 +5246,6 @@ pq_py_library(
         ":prismaquant/pact_checkpoint_files",
         ":prismaquant/pact_checkpoint_reuse",
         ":prismaquant/pact_platform_tiers",
-        ":prismaquant/shipcard",
         ":prismaquant/shipcard_evidence",
         ":prismaquant/tessera_serving_pin_core",
         ":prismaquant/tessera_serving_runtime_pin",
@@ -16061,7 +16060,6 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
-        ":prismaquant/pact_checkpoint_catalog",
         ":prismaquant/shipcard",
         ":prismaquant/shipcard_slots",
         "@pq_pip//huggingface_hub",

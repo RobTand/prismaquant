@@ -572,7 +572,7 @@ class HubFiles:
         fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             flock(fd, LOCK_EX | LOCK_NB)
-            require(root.samefile(fd) and os.fstat(fd).st_uid == os.getuid(), "invalid Hub resume directory")
+            require(os.path.samefile(root, fd) and fstat(fd).st_uid == os.getuid(), "invalid Hub resume directory")
             existing = set(os.listdir(fd))
             require(existing <= files.keys(), "unexpected file in Hub resume directory")
 
