@@ -8,7 +8,7 @@ import sys
 import threading
 import weakref
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, NamedTuple
 
 import torch
 from . import io_spans
@@ -892,18 +892,44 @@ def cuda_memory_info(device: torch.device | None = None) -> tuple[int, int] | No
     return int(free_bytes), int(total_bytes)
 
 
-def _use_host_available_for_uma(device: torch.device | None = None) -> bool:
-    mode = os.environ.get("PRISMAQUANT_UMA_MEMORY_INFO", "auto")
-    mode = str(mode).strip().lower()
-    if mode in {"0", "false", "no", "off", "cuda"}:
-        return False
-    if mode in {"1", "true", "yes", "on", "host", "uma"}:
-        return True
-    try:
+class Capability(NamedTuple):
+    kind: str  # "cuda", "mps" or "cpu"
+    unified: bool  # one physical pool serves the device and the host
+    device_bytes: int
+
+    @property
+    def allow_host_ram_spill(self):
+        """Host RAM is a spill tier only below a discrete device; on unified memory a host copy frees nothing."""
+        return not self.unified
+
+
+def capability(device):
+    """The device reports unified memory (``is_integrated``); no environment setting overrides it.
+
+    Only an explicit ``is_integrated == False`` is discrete. A missing or ``None`` report is unified, so the
+    host-spill tier fails closed.
+    """
+    device = torch.device(device)
+    if device.type == "cuda":
         props = torch.cuda.get_device_properties(device)
-    except Exception:
-        return False
-    return bool(getattr(props, "is_integrated", False))
+        # Host spill needs an explicit discrete report; a driver that does not state it is one shared pool.
+        integrated = getattr(props, "is_integrated", None)
+        return Capability("cuda", integrated is None or bool(integrated), int(props.total_memory))
+    # One pool serves a CPU or Apple device; the physical page count reads the same on Linux and macOS.
+    return Capability(device.type, True, os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"))
+
+
+def pinned_allocation_bytes(nbytes: int) -> int:
+    """Host bytes that a pinned request of ``nbytes`` holds.
+
+    Torch's pinned allocator rounds every request up to a power of two
+    (``torch.cuda.host_memory_stats``, PQ #1348).
+    """
+    return 1 << (nbytes - 1).bit_length()
+
+
+def _use_host_available_for_uma(device: torch.device | None = None) -> bool:
+    return capability("cuda" if device is None else device).unified
 
 
 def _host_memory_info() -> tuple[int, int] | None:

@@ -780,11 +780,13 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_cache_io",
+        ":prismaquant/contract_checks",
         ":prismaquant/dev_mode",
         ":prismaquant/io_engine",
         ":prismaquant/joint_aura",
         ":prismaquant/joint_replay_metadata",
         ":prismaquant/joint_replay_regime",
+        ":prismaquant/memory_management",
         ":prismaquant/perturbed_x_cache",
         ":prismaquant/routed_experts",
         "@pq_pip//torch",
@@ -5060,6 +5062,7 @@ pq_py_library(
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/io_buffers",
+        ":prismaquant/io_rs",
         ":prismaquant/safetensors_header",
         "@pq_pip//numpy",
         "@pq_pip//safetensors",
@@ -5286,7 +5289,9 @@ pq_py_library(
         ":prismaquant/pact_checkpoint_reuse",
         ":prismaquant/pact_platform_tiers",
         ":prismaquant/shipcard_evidence",
+        ":prismaquant/tessera_serving_pin_core",
         ":prismaquant/tessera_serving_runtime_pin",
+        "@pq_pip//tessera_quant",
     ],
 )
 
@@ -6140,6 +6145,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_prices",
         ":prismaquant/pact_campaign_probe",
         ":prismaquant/pact_checkpoint_files",
+        ":prismaquant/staged_manifest",
         ":prismaquant/tessera_serving_scope",
         "@pq_pip//numpy",
         "@pq_pip//torch",
@@ -6704,6 +6710,7 @@ pq_py_library(
         ":prismaquant/layer_config",
         ":prismaquant/pact_exact_v2",
         ":prismaquant/pact_v2_binder",
+        ":prismaquant/tessera_serving_pin_core",
     ],
 )
 
@@ -9172,6 +9179,7 @@ pq_py_library(
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
         ":prismaquant/model_runtime",
+        ":prismaquant/mount_facts",
         ":prismaquant/native_render_levers",
         ":prismaquant/nvfp4_activation_contract",
         ":prismaquant/recipe_names",
@@ -9305,6 +9313,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/memory_management",
         ":prismaquant/perturbed_x_cache",
         "@pq_pip//torch",
     ],

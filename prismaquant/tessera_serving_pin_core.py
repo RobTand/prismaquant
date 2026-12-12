@@ -724,6 +724,12 @@ def load_tessera_serving_runtime_pin(
     return _read_pin(Path(path))
 
 
+def tessera_install_command(pin: TesseraServingRuntimePin | None = None) -> str:
+    pin = pin or load_tessera_serving_runtime_pin()
+    source = f"=={pin.version}" if pin.version_is_release else f" @ git+{pin.repository.removesuffix('.git')}@{pin.commit}"
+    return f'pip install "tessera-quant[serve]{source}"'
+
+
 def installed_contract_sha256_for_pin(contract_path_fn=None) -> str:
     """SHA-256 of the ``runtime_contract.json`` the installed Tessera packages."""
     try:
@@ -817,13 +823,7 @@ def require_exact_pin(
             f"  {pin.contract_sha256}\n"
             f"  (Tessera commit {pinned_commit}, "
             f"version {pinned_version}).\n"
-            "Install Tessera at the pinned commit, or move the pin -- which "
-            "is a reviewed change to "
-            "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json AND "
-            "the constants in prismaquant/tessera_serving_pin_core.py "
-            "(re-exported by prismaquant/tessera_serving_runtime_pin.py), "
-            "together. Reading whatever is installed is the floating ref this "
-            "pin exists to refuse."
+            f"Run {tessera_install_command(pin)}"
         )
 
 

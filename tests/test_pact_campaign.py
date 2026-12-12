@@ -1217,6 +1217,7 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
         return
 
     opened, begins = {}, []
+    logits = torch.arange(6, dtype=torch.float32)
 
     class Engine:
         def __init__(self, **options):
@@ -1231,19 +1232,19 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
             if request["action"] == "begin":  # Stage 2 sends the routes of a phase with its capture forward only.
                 begins.append((request["args"]["mode"], request["args"]["routes"]))
             if request["action"] == "logits":
-                import numpy as np
-                np.save(request["args"]["destination"], np.zeros((1, 6), dtype=np.float64))
+                probe = SimpleNamespace(rank=0, hidden=logits.expand(2, -1), score_logits=lambda x: (x, {}))
+                return [runtime_reply(dict(request, rank=0), lambda: score_window(probe, **request["args"]))]
             launches = {"q": dict(shape="M2:N1:K1", contract="bf16_unquantized", policy="TESSERA_BF16:resident",
                                   symbol=BF16_LAUNCH[0], decoder=BF16_LAUNCH[1])} if assignment else {}
             result = {"open": 0, "finish": dict(records=launches, order=list(assignment), joined=0., whole=0.),
-                      "extensions": {"tessera.so": "a"*64}, "inventory": {"rank": 0},
-                      "logits": {"token": 5, "logp": -1., "nll": 1., "vocab_size": 6}}
+                      "extensions": {"tessera.so": "a"*64}, "inventory": {"rank": 0}}
             if request["action"] == "isolate":
                 return [runtime_reply(dict(request, rank=0), lambda: dict.fromkeys(request["args"]["order"], 1.))]
             return [runtime_reply(dict(request, rank=0), lambda: result.get(request["action"], {}))]
 
         def generate(self, *args, **kwargs):
-            return [SimpleNamespace(outputs=[SimpleNamespace(token_ids=[5], logprobs=[{5: SimpleNamespace(logprob=-1.)}])])]
+            sample = SimpleNamespace(logprob=logits.log_softmax(-1)[5].item())
+            return [SimpleNamespace(outputs=[SimpleNamespace(token_ids=[5], logprobs=[{5: sample}])])]
 
     monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(LLM=Engine, SamplingParams=lambda **kw: kw))
     version = metadata.version
@@ -2586,66 +2587,64 @@ def test_serving_refuses_writable_shared_shard(tmp_path):
         bind_shared_view(shared, tmp_path, shared["weight_map"])
 
 
-def test_teacher_logits_consume_authenticated_snapshot(tmp_path, monkeypatch):
+def test_teacher_window_reads_the_open_file_and_refuses_invalid_inputs(tmp_path):
     import numpy as np
     hidden = torch.tensor([[3., 1.], [4., 2.], [0., 1.]])
-    path = tmp_path/"gold.npy"
+    path, other = tmp_path/"gold.npy", tmp_path/"other.npy"
     original = hidden[:-1].double().log_softmax(-1).numpy()
     np.save(path, original)
+    np.save(other, original[:, ::-1])
     pin = file_pin(path)
-    load = np.load
-    def read(*args, **kwargs):
-        assert Path(args[0]).parent.parent == tmp_path
-        np.save(path, original[:, ::-1])
-        return load(*args, **kwargs)
-    monkeypatch.setattr(np, "load", read)
-    probe = SimpleNamespace(rank=0, hidden=hidden, score_logits=lambda x: (x, {}))
-    result = score_window(probe, [0,1,0], tmp_path/"arm.npy", pin)
-    assert result["kl"] == pytest.approx(0., abs=1e-14)
+    def replace(batch):
+        if other.exists():
+            other.replace(path)
+        return batch, {}
+    def run(ref):
+        probe = SimpleNamespace(rank=0, hidden=hidden, score_logits=replace)
+        return score_window(probe, [0, 1, 0], tmp_path/"arm.npy", ref)
+    assert run(pin)["kl"] == 0. and not other.exists()
+    with pytest.raises(ValueError, match="teacher window digest"):
+        run(pin)
+    other.symlink_to(path)
+    with pytest.raises(OSError):
+        run(dict(file_pin(path), path=other))
+    other.unlink()
+    with pytest.raises(ValueError, match="regular file"):
+        run(dict(pin, path=os.devnull))
+    with pytest.raises(ValueError, match="byte count"):
+        run(dict(pin, byte_count=1))
+    with pytest.raises(ValueError, match="dtype"):
+        run(dict(pin, dtype="bfloat16"))
+    path.write_bytes(path.read_bytes()[:-1])
+    with pytest.raises(ValueError, match="byte count"):
+        run(file_pin(path))
 
 
 @pytest.mark.parametrize("served", [False, True], ids=["teacher", "served"])
 @pytest.mark.parametrize("interrupted", [False, True], ids=["complete", "interrupted"])
-def test_score_window_closes_mapping_before_snapshot_cleanup(tmp_path, monkeypatch, served, interrupted):
+def test_score_window_closes_one_stream(tmp_path, monkeypatch, served, interrupted):
     import numpy as np
     from prismaquant import pact_campaign_gold as gold
 
     logits = torch.tensor([[2., 1.]], dtype=torch.float64).expand(18, -1)
     destination = tmp_path / "window.npy"
     teacher = None
-    maps, snapshots, chunks = [], [], []
+    streams, chunks = [], []
     if served:
         source = tmp_path / "teacher.npy"
         np.save(source, logits[:-1].log_softmax(-1).numpy())
         teacher = file_pin(source)
-        snapshot = gold.pinned_snapshot
-
-        @contextmanager
-        def check_before_unlink(*args):
-            with snapshot(*args) as path:
-                snapshots.append(path)
-                try:
-                    yield path
-                finally:
-                    assert path.is_file() and maps[0].closed
-
-        monkeypatch.setattr(gold, "pinned_snapshot", check_before_unlink)
-
-    owner, method = (np, "load") if served else (np.lib.format, "open_memmap")
-    open_mapping = getattr(owner, method)
-
-    def track_mapping(*args, **kwargs):
-        mapped = open_mapping(*args, **kwargs)
-        maps.append(mapped._mmap)
-        return mapped
-
-    monkeypatch.setattr(owner, method, track_mapping)
+    open_window = gold._open_window
+    def track(*args):
+        stream = open_window(*args)
+        streams.append(stream)
+        return stream
+    monkeypatch.setattr(gold, "_open_window", track)
 
     def score(batch):
-        if served:
-            assert snapshots[0].is_file()
-        if served or chunks:
-            assert not maps[0].closed
+        assert not streams[0].closed
+        if served and chunks:
+            assert streams[0].tell() == source.stat().st_size - (17-sum(chunks))*16
         chunks.append(len(batch))
         if interrupted and len(chunks) == 3:
             raise RuntimeError("scoring interrupted")
@@ -2661,10 +2660,9 @@ def test_score_window_closes_mapping_before_snapshot_cleanup(tmp_path, monkeypat
         if served:
             assert result["kl"] == pytest.approx(0., abs=1e-14)
         else:
-            np.testing.assert_allclose(np.load(destination), logits[:-1].log_softmax(-1).numpy())
+            np.testing.assert_array_equal(np.load(destination), logits[:-1].log_softmax(-1).numpy())
     assert chunks == [16, 1, 1]
-    assert len(maps) == 1 and maps[0].closed
-    assert all(not path.parent.exists() for path in snapshots)
+    assert len(streams) == 1 and streams[0].closed
 
 
 def test_local_census_geometry_includes_each_rank_role():
@@ -3834,6 +3832,9 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
                    contract_sha256=scope["contract_sha256"])
     if stamped:
         runtime.update(code)
+    teacher_index = put("teacher_logits", dict(scope_digest=digest, gate_ids_sha256=gate["sha256"],
+        model_sha256=scope["checkpoint_sha256"], stored_dtype="float64", shape=[2, 17, 3], vocab_size=3,
+        windows=[dict(shape=[17, 3], dtype="float64", byte_count=536)] * 2))
     metrics = dict(eval_window_count=2, teacher_logits_sha256="a"*64, gate_ids_sha256=gate["sha256"])
     common = dict(verdict="pass", runtime=runtime, stage2_scope_digest=digest)
     teacher = put("teacher", common | dict(kind="teacher", model_sha256=scope["checkpoint_sha256"],
@@ -3904,8 +3905,7 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
         gold_spec = dict(kind="uniform", image=QWEN4_PLAN_IMAGE if scenario == "price_image" else image, prices=prices,
                          gate_ids=gate, receipt=receipt_ref,
                          source_files=put("source_files", {"model.safetensors": scope["checkpoint_sha256"]}),
-                         teacher_logits=put("teacher_logits", dict(scope_digest=digest, gate_ids_sha256=gate["sha256"],
-                             model_sha256=scope["checkpoint_sha256"], windows=[{}, {}])))
+                         teacher_logits=teacher_index)
         gold_output = tmp_path / "gold-output"
         with pytest.raises(ValueError, match=refusal):
             served_arm(gold_spec, tmp_path, gold_output, plan_doc,
@@ -3982,8 +3982,7 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
             "frames": {operator: frame | {"operative_scales": {"dense": 3.0}}}})
         gold = dict(image=image, prices=wrong_prices, gate_ids=gate, receipt=receipt_ref,
                     source_files=put("source_files", {"model.safetensors": scope["checkpoint_sha256"]}),
-                    teacher_logits=put("teacher_logits", dict(scope_digest=digest, gate_ids_sha256=gate["sha256"],
-                        model_sha256=scope["checkpoint_sha256"], windows=[{}, {}])), frontier=frontier)
+                    teacher_logits=teacher_index, frontier=frontier)
         for kind, arm in zip(("uniform", "pact"), spec["arms"], strict=True):
             with pytest.raises(ValueError, match="served roles or activation scales differ"):
                 served_arm(gold | {"kind": kind}, tmp_path, output, plan_doc, modules, assignment, runtime,
@@ -4020,8 +4019,7 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
         gold = dict(kind="uniform", image=image, prices=prices, gate_ids=gate, receipt=receipt_ref,
                     checkpoint=checkpoint("served-sidecars", side.frames),
                     source_files=put("source_files", {"model.safetensors": scope["checkpoint_sha256"]}),
-                    teacher_logits=put("teacher_logits", dict(scope_digest=digest, gate_ids_sha256=gate["sha256"],
-                        model_sha256=scope["checkpoint_sha256"], windows=[{}, {}])))
+                    teacher_logits=teacher_index)
 
         def serve(**changed):
             served_arm(gold | changed, tmp_path, output, plan_doc, modules, assignment, runtime, None, workload,
@@ -5086,6 +5084,9 @@ def stage1_bundle(tmp_path, monkeypatch, put, request):
                               packed_expert_projection_names=lambda parent: ("gate", "up"))
     menus = [BF + "_R2560", FP8 + "_R2048@e4m3_per_row_unfloored_t2",
              FP4 + "_R1024@e2m1_group16_ue4m3_dynamic_t2", FP4 + "_R384@e2m1_group16_ue4m3_dynamic_t2"]
+    static = getattr(request, "param", None) == "static"
+    if static:
+        menus[2] = FP4 + "_R1024"
     dense, fixed = "layers.0.dense", "head"
     blocks = [dict(module=dense, layer_index=0, members=[dense], candidate_formats=[[f, f] for f in menus])]
     if getattr(request, "param", None) == "fp8_alias":
@@ -5100,6 +5101,11 @@ def stage1_bundle(tmp_path, monkeypatch, put, request):
         bounds.extend([(name, 0, 2), (name, 2, 4)])
     topo = dict(blocks=blocks, fixed_wire_manifest={fixed: menus[0]})
     topo_ref = put("topology.json", topo)
+    if static:
+        for n, unit in units.items():
+            unit.update(tensor=n+".weight", group="w13" if n.endswith(".gate") else "w2")
+        save_file({n+".input_global_scale": torch.tensor(v) for n, v in
+                   zip(units, (8., 4., 2., 16., 1., 32., 16., 8.), strict=True)}, tmp_path / "scales")
     plan = model_plan | dict(topology_sha256=topo_ref["sha256"], fixed_members={fixed: [fixed]}, stacks=stacks,
                 expert_units=units, source_keys={n: n + ".weight" for n in (dense, fixed)})
     save_file(dict(input_ids=ids), tmp_path / "ids")
@@ -5111,6 +5117,8 @@ def stage1_bundle(tmp_path, monkeypatch, put, request):
                 routing_traces=file_pin(tmp_path / "routes"), calibration=put("calibration.json",
                     dict(fit_ids_sha256=token_ids_int32_sha256(ids), fit_tokens=ids.numel())))
     spec["gate_ids"] = spec["fit_ids"]
+    if static:
+        spec["input_scales"] = file_pin(tmp_path / "scales")
     spec.update(pair)
     spec["route_capture"] = put("route_capture.json", dict(inputs=spec, routing_traces=spec["routing_traces"]))
     parts = []
@@ -5220,6 +5228,28 @@ def test_worker_observes_the_runtime_on_every_shard(tmp_path, stage1_bundle, mon
     with pytest.raises(ValueError, match="device_arch"):
         run.stage(run.spec | run.parts[0] | dict(expected_numeric_class=observed | dict(device_arch="sm_121")),
                   tmp_path, tmp_path / "wrong", device="cpu")
+
+
+@pytest.mark.parametrize("stage1_bundle", ["static"], indirect=True)
+def test_stage1_reduces_static_scales_once_per_stack(tmp_path, monkeypatch, stage1_bundle):
+    from prismaquant import joint_served_activation, pact_campaign_probe, perturbed_x_cache
+
+    reduce = Mock(wraps=source_activation_scales)
+    monkeypatch.setattr(pact_campaign_probe, "source_activation_scales", reduce)
+    monkeypatch.setattr(joint_served_activation, "bind_joint_served_quantizer", lambda *a, **kw: registered_quantizer())
+    monkeypatch.setattr(perturbed_x_cache, "_activation_qdq", lambda x, *a, **kw: x)
+    run, out = stage1_bundle, tmp_path / "scaled"
+    out.mkdir()
+    run.stage(run.spec | {"shards": [run.parts[i] for i in (1, 3, 2, 4)]}, tmp_path, out, device="cpu")
+    refs = read_pin(out, read_pin(out, file_pin(out / "bundle.pin.json")))["shards"]
+    actual = {}
+    for ref in refs:
+        cost = read_pin((out / ref["path"]).parent, read_pin(out, ref)["sensitivity"])
+        actual.update({n: menu[FP4 + "_R1024"]["input_global_scale"] for n, menu in cost["per_unit"].items()})
+    assert actual == {f"layers.{layer}.experts.{expert}.{role}": value
+                      for layer, scales in enumerate(((2., 4.), (1., 8.))) for expert in range(2)
+                      for role, value in zip(("gate", "up"), scales)}
+    assert [c.args[1]["module"] for c in reduce.call_args_list] == ["layers.0.experts", "layers.1.experts"]
 
 
 def test_stage1_bundle_matches_single_shards(tmp_path, monkeypatch, stage1_bundle):
@@ -5468,7 +5498,8 @@ def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bu
         from prismaquant import hardware_tiers, perturbed_x_cache
         tiers, scratch = hardware_tiers.scratch_tiers, perturbed_x_cache.ExactCotangentScratch
         monkeypatch.setattr(hardware_tiers, "scratch_tiers",
-                            lambda cap, declared, **kw: tiers(cap, declared, **kw | dict(fits=lambda **charge: False)))
+                            lambda cap, declared, **kw: tiers(cap, declared, **kw | dict(
+                                fits=lambda cpu_bytes, device_bytes: device_bytes <= kw.get("beside", (0, 0))[0])))
         monkeypatch.setattr(perturbed_x_cache, "ExactCotangentScratch",
                             lambda *a, **kw: homes.append(kw["directory"]) or scratch(*a, **kw))
         monkeypatch.setenv("PRISMAQUANT_SCRATCH_TIERS", json.dumps([dict(path=str(tmp_path), bytes_per_second=1)]))

@@ -2909,6 +2909,9 @@ def test_release_package_replays_named_assignments_and_hashes(tmp_path, monkeypa
         modules = _json(root / name / MANIFEST)["modules"]
         assert modules[BODY]["roles"][0]["q256"] == format_lane(fmt)[2]
     print("package_reuse", codec.encoded(ladder).decode())
+    index = _open(root).index
+    index["tiers"]["blackwell-extra"] = dict(index["tiers"][small], native_revision="blackwell-extra")
+    _refuse_rebuilt_tiers(root, index)
     forged = report | {"repo_bytes": 0}
     refs["release_sharing"] = write(tmp_path, "edited.json", codec.encoded(forged))
     with pytest.raises(SystemExit) as refused:
@@ -3002,3 +3005,54 @@ def test_release_payload_carries_scoped_embedding_and_mtp_wires_once(tmp_path, m
     other["summary"] = _replace(tmp_path, other["summary"]["path"], summary)
     with pytest.raises(ValueError, match="edition sidecar frame evidence differs"):
         _campaign_prices(spec, tmp_path)
+
+
+@pytest.mark.parametrize("damage", ["remap", "extra", "omitted", "budget"])
+def test_spec_replays_the_grid_before_accepting_rebuilt_trees(packaged, damage):
+    root = packaged(pure_text=True)
+    index = _open(root).index
+    tiers = index["tiers"]
+    assert index["flagship"] == "blackwell-min"
+    if damage == "remap":
+        tiers["blackwell-min"] = dict(tiers["blackwell-max"], native_revision="blackwell-min")
+    elif damage == "extra":
+        tiers["extra"] = dict(tiers["blackwell-max"], native_revision="extra")
+    elif damage == "omitted":
+        del tiers["blackwell-max"]
+    else:
+        tiers["blackwell-min"]["budget_bytes"] += 1
+    _refuse_rebuilt_tiers(root, index)
+
+
+def _refuse_rebuilt_tiers(root, index):
+    from prismaquant.pact_campaign_package import _publish_revisions
+
+    forged = root.parent / "rebuilt"
+    source = forged / "catalog"
+    shutil.copytree(root / "catalog", source)
+    (source / INDEX).unlink()
+    _replace(source, INDEX, index)
+    catalog = _open(forged)
+    choices = {n: catalog.select(t["resident_bytes"], t["edition"], release=t.get("release"))
+               for n, t in index["tiers"].items() if t["native_revision"]}
+    _publish_revisions(forged, source, catalog, _json(source / SERVING),
+                       choices | {"main": choices[index["flagship"]]}, (), root.parent, {}, None)
+    verify_revision_trees(forged)
+    with pytest.raises(ValueError, match="tiers differ from the spec"):
+        verify_revision_trees(forged, spec=root.parent / "hf.json")
+
+
+def test_public_package_requires_a_public_mirror_of_the_priced_image(tmp_path, monkeypatch, capsys):
+    spec = _make_campaign(tmp_path, monkeypatch, pure_text=True)
+    spec.update(repo_id="rdtand/fixture", base_model="org/base")
+    mirror = "ghcr.io/owner/test@" + QWEN4_IMAGE.split("@")[1]
+    for i, change in enumerate(({}, dict(public_serving_image="ghcr.io/owner/test@sha256:" + "f"*64))):
+        with pytest.raises(SystemExit, match="2"):
+            _package(tmp_path, spec | change, f"bad-{i}")
+        assert "public_serving_image" in capsys.readouterr().err
+    root = _package(tmp_path, spec | dict(public_serving_image=mirror))
+    verify_revision_trees(root, spec=tmp_path / "hf.json")
+    index = _open(root).index
+    assert index["serving_image"] == QWEN4_IMAGE and index["public_serving_image"] == mirror
+    card = (root / "main" / REVISION_README).read_text()
+    assert mirror in card and QWEN4_IMAGE not in card and "org/base" in card

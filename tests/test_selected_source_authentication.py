@@ -878,6 +878,9 @@ def test_a_pinned_proof_checks_bytes_read_from_the_shard(monkeypatch, tmp_path):
         return count
 
     monkeypatch.setattr(os, 'preadv', corrupt_read)
+    # The corruption enters at os.preadv, so this read takes the Python pass and not the pq-io-rs single pass.
+    from prismaquant import mapped_weights
+    monkeypatch.setattr(mapped_weights, 'io_rs', SimpleNamespace(library=lambda: None))
     with pytest.raises(RuntimeError, match='content changed during consumption'):
         campaign.main(_proof_argv(argv, proof, digest))
     assert state['hashed'] == []

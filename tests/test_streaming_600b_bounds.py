@@ -195,9 +195,10 @@ def test_fisher_bounds_each_draw_and_preserves_the_cpu_rng(monkeypatch, vocab):
 
 
 @pytest.mark.parametrize("rank", [0, 1])
-def test_gold_releases_each_chunk_and_preserves_fp64_receipts(tmp_path, monkeypatch, rank):
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_gold_releases_each_chunk_and_preserves_fp64_receipts(tmp_path, monkeypatch, rank, dtype):
     tokens = list(range(18))
-    rows = torch.randn(18, 129280, generator=torch.Generator().manual_seed(6272))
+    rows = torch.randn(18, 129280, generator=torch.Generator().manual_seed(6272), dtype=dtype)
     source, destination = tmp_path / "gold.npy", tmp_path / "reference.npy"
     expected = rows[:-1].double().log_softmax(-1)
     np.save(destination, expected.numpy())
@@ -223,10 +224,23 @@ def test_gold_releases_each_chunk_and_preserves_fp64_receipts(tmp_path, monkeypa
     if rank:
         assert not source.exists()
         return
-    assert file_sha256hex(source) == file_sha256hex(destination)
+    saved = np.load(source, allow_pickle=False)
+    assert saved.nbytes * (2 if dtype == torch.float32 else 4) == expected.nbytes
+    assert torch.equal(torch.from_numpy(saved).view(dtype), rows[:-1])
     assert gold["nll"] == mean((-expected[range(17), tokens[1:]]).tolist())
     rows.mul_(0.75)
     student = rows[:-1].double().log_softmax(-1)
-    arm = run(dict(path=source, sha256=file_sha256hex(source)))
+    legacy = run(dict(path=destination, sha256=file_sha256hex(destination)))
+    pin = dict(path=source, **gold["window"])
+    assert pin["sha256"] == file_sha256hex(source)
+    arm = run(pin)
+    assert arm["kl"].hex() == legacy["kl"].hex()
     assert arm["kl"] == mean((expected.exp() * (expected - student)).sum(-1).tolist())
     assert arm["nll"] == mean((-student[range(17), tokens[1:]]).tolist())
+    with source.open("r+b") as file:
+        file.seek(-1, 2)
+        byte = file.read(1)[0]
+        file.seek(-1, 2)
+        file.write(bytes([byte ^ 1]))
+    with pytest.raises(ValueError, match="teacher window digest"):
+        run(pin)

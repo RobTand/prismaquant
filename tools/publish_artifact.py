@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Publish an exported artifact to the Hub through the blocking ship gate.
 
-Model publication is deliberately stricter than a convenience ``hf upload``:
+Use --package OUT [--spec SPEC] to publish every tier, main and then catalog.
+Only the verified package can publish a catalog without a shipcard.
 
 * the artifact's canonical ``shipcard.json`` must be a readable, regular,
   non-symlink file (this structural rule is not force-overrideable);
@@ -66,10 +67,10 @@ from prismaquant.shipcard import (  # noqa: E402
     update_shipcard,
 )
 from prismaquant.digests import DIRECT_ASCII_STRICT, IncrementalSha256, bytes_sha256hex, text_sha256hex  # noqa: E402
+SNAPSHOT_PREFIX = ".prismaquant-publish-snapshot-"
 REPO_TYPES = ("model", "dataset", "space")
 SNAPSHOT_BLOCK_BYTES = 8 * 1024 * 1024
 SNAPSHOT_INLINE_BYTES = 16 * 1024 * 1024
-SNAPSHOT_PREFIX = ".prismaquant-publish-snapshot-"
 _FULL_COMMIT_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _LICENSE_TEMPLATE = Path(__file__).resolve().parents[1] / "licenses" / "PRISMAQUANT-WEIGHTS-LICENSE-1.0.md"
 _MAX_POLICY_FILE_BYTES = SNAPSHOT_INLINE_BYTES
@@ -465,12 +466,13 @@ class _FrozenEntry:
     block_sha256: tuple[str, ...]
     content: bytes | None
     fd: int | None
+    owns_fd: bool = True
 
     def close(self) -> None:
-        if self.fd is not None:
+        if self.fd is not None and self.owns_fd:
             with contextlib.suppress(OSError):
                 os.close(self.fd)
-            self.fd = None
+        self.fd = None
 
 
 class _VerifiedBlockReader(io.BufferedIOBase):
@@ -688,7 +690,8 @@ def _write_snapshot_bytes(path: Path, content: bytes) -> None:
 def _freeze_artifact(
     artifact_dir: Path,
     *,
-    expected_shipcard_sha256: str,
+    expected_shipcard_sha256: str | None,
+    shared: dict | None = None,
 ) -> _FrozenSnapshot:
     """Freeze one stable, regular-file-only artifact tree without data copying.
 
@@ -709,13 +712,16 @@ def _freeze_artifact(
     except OSError as exc:
         raise FrozenSnapshotError(f"artifact root is unreadable: {exc}") from exc
 
-    card_text = _policy_text(root / SHIPCARD_FILENAME)
-    if text_sha256hex(card_text) != expected_shipcard_sha256:
-        raise FrozenSnapshotError("canonical shipcard changed before snapshot")
-    canonical_card = json.loads(card_text)
-    census_name = card_route_census_evidence(canonical_card)
-    if census_name is not None and "route.census" not in required_slots(canonical_card, model_dir=root):
-        raise FrozenSnapshotError("canonical card names route census evidence outside its required slots")
+    catalog = shared is not None and root.name == "catalog"
+    census_name = None
+    if not catalog:
+        card_text = _policy_text(root / SHIPCARD_FILENAME)
+        if text_sha256hex(card_text) != expected_shipcard_sha256:
+            raise FrozenSnapshotError("canonical shipcard changed before snapshot")
+        canonical_card = json.loads(card_text)
+        census_name = card_route_census_evidence(canonical_card)
+        if census_name is not None and "route.census" not in required_slots(canonical_card, model_dir=root):
+            raise FrozenSnapshotError("canonical card names route census evidence outside its required slots")
     snapshot_root = Path(tempfile.mkdtemp(
         prefix=SNAPSHOT_PREFIX,
         dir=str(root.parent),
@@ -801,26 +807,28 @@ def _freeze_artifact(
                     raise FrozenSnapshotError(
                         f"artifact file changed during freeze: {relative_text}"
                     )
-                scanned = _scan_file(fd, int(opened.st_size))
-                after = os.fstat(fd)
-                if _file_state(after) != _file_state(opened):
+                identity = _file_state(opened)
+                original = shared.get(identity) if shared is not None else None
+                if original is None:
+                    scanned = _scan_file(fd, int(opened.st_size))
+                    entry = _FrozenEntry(
+                        relative_text, int(opened.st_size), scanned.sha256, scanned.sample,
+                        scanned.block_sha256, scanned.content, None if scanned.content is not None else fd,
+                    )
+                else:
+                    entry = dataclasses.replace(original, relative_path=relative_text, owns_fd=False)
+                if _file_state(os.fstat(fd)) != identity:
                     raise FrozenSnapshotError(
                         f"artifact file changed while hashing: {relative_text}"
                     )
-                entry = _FrozenEntry(
-                    relative_path=relative_text,
-                    size=int(opened.st_size),
-                    sha256=scanned.sha256,
-                    sample=scanned.sample,
-                    block_sha256=scanned.block_sha256,
-                    content=scanned.content,
-                    fd=None if scanned.content is not None else fd,
-                )
                 entries.append(entry)
-                if scanned.content is not None:
-                    _write_snapshot_bytes(destination, scanned.content)
+                if shared is not None and original is None:
+                    shared[identity] = entry
+                if entry.content is not None:
+                    _write_snapshot_bytes(destination, entry.content)
                 else:
-                    fd = -1
+                    if entry.owns_fd:
+                        fd = -1
                     os.symlink(f"/proc/self/fd/{entry.fd}", destination)
             finally:
                 if fd >= 0:
@@ -848,9 +856,9 @@ def _freeze_artifact(
         if len(by_path) != len(entries):
             raise FrozenSnapshotError("artifact snapshot contains duplicate paths")
         shipcard_entry = by_path.get(SHIPCARD_FILENAME)
-        if shipcard_entry is None:
+        if not catalog and shipcard_entry is None:
             raise FrozenSnapshotError("canonical shipcard disappeared during freeze")
-        if shipcard_entry.sha256 != expected_shipcard_sha256:
+        if shipcard_entry is not None and shipcard_entry.sha256 != expected_shipcard_sha256:
             raise FrozenSnapshotError(
                 "canonical shipcard changed between preflight and snapshot"
             )
@@ -1130,6 +1138,10 @@ def _publish_snapshot(
 
     api = bindings.api_type()
     try:
+        if args.package and args.revision != "main":
+            if args.private and api.repo_info(repo_id=args.repo_id, repo_type=args.repo_type, revision="main").private is not True:
+                raise RuntimeError("--private requires a private Hub repository")
+            api.create_branch(repo_id=args.repo_id, repo_type=args.repo_type, branch=args.revision, exist_ok=True)
         info = api.repo_info(
             repo_id=args.repo_id,
             repo_type=args.repo_type,
@@ -1348,15 +1360,122 @@ def _publish_snapshot(
     return 0
 
 
+def _verify_frozen_model(snapshot: _FrozenSnapshot, repo_id: str, forced_override_confirmed: bool = False) -> int:
+    license_problem = _publication_license_problem(snapshot.root, repo_id, snapshot=snapshot)
+    if license_problem is not None:
+        print(f"[publish] ERROR: frozen {license_problem}; nothing was uploaded", file=sys.stderr)
+        return 2
+    frozen_card_path = snapshot.root / SHIPCARD_FILENAME
+    frozen_views = _frozen_file_views(snapshot)
+    try:
+        observed_weight_content = _verify_declared_weight_hashes(
+            snapshot, frozen_files=frozen_views
+        )
+    except FrozenSnapshotError as exc:
+        print(f"[publish] REFUSED: {exc}", file=sys.stderr)
+        return 1
+    frozen_card, frozen_problems = check_shipcard(
+        snapshot.root,
+        frozen_card_path,
+        observed_weight_content=observed_weight_content,
+        frozen_files=frozen_views,
+    )
+    if frozen_card is None:
+        print(
+            "[publish] ERROR: frozen canonical shipcard is malformed; "
+            "nothing was uploaded",
+            file=sys.stderr,
+        )
+        return 2
+    scoped_census = "tessera_serving_scope_sha256" in (frozen_card.get("build") or {})
+    if (scoped_census or card_route_census_evidence(frozen_card)) and any(
+        problem.startswith("route.census:") for problem in frozen_problems
+    ):
+        print("[publish] REFUSED: canonical route census evidence failed frozen replay", file=sys.stderr)
+        return 1
+    if frozen_problems and not forced_override_confirmed:
+        print(
+            "[publish] REFUSED: frozen snapshot failed authoritative "
+            "shipcard replay; nothing was uploaded:",
+            file=sys.stderr,
+        )
+        for problem in frozen_problems:
+            print(f"  - {problem}", file=sys.stderr)
+        return 1
+    if frozen_problems:
+        if frozen_card.get("forced_unverified") is not True:
+            print(
+                "[publish] ERROR: frozen forced publication lacks its "
+                "forced_unverified stamp",
+                file=sys.stderr,
+            )
+            return 2
+        print(
+            "[publish] frozen shipcard remains UNVERIFIED under the "
+            "confirmed, recorded override",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            "[publish] frozen snapshot VERIFIED — "
+            f"files={len(snapshot.entries)} bytes={snapshot.total_bytes} "
+            f"sha256={snapshot.manifest_sha256}"
+        )
+    return 0
+
+
+def _publish_package(args, output, stack):
+    from pkgutil import resolve_name
+    from prismaquant import shipcard
+
+    # Only the package command needs the PACT campaign runtime.
+    pact = resolve_name("prismaquant.pact_checkpoint_catalog")
+    snapshots, shared = {}, {}
+
+    def freeze(root, files):
+        digest = None if root.name == "catalog" else files[SHIPCARD_FILENAME]["sha256"]
+        snapshot = snapshots[root.name] = stack.enter_context(
+            _freeze_artifact(root, expected_shipcard_sha256=digest, shared=shared))
+        return snapshot.root, {e.relative_path: dict(bytes=e.size, sha256=e.sha256) for e in snapshot.entries}
+
+    revisions = pact.verify_revision_trees(output, spec=args.spec, shipcard=shipcard, freeze_revision=freeze)
+    index = next(e for e in snapshots["catalog"].entries if e.relative_path == pact.INDEX)
+    catalog = json.loads(_read_frozen_entry_bytes(index))
+    if (catalog.get("catalog_revision") != "catalog" or "common_engine_args" not in catalog
+            or not catalog.get("repo_id") or args.repo_id not in (None, catalog["repo_id"])):
+        raise ValueError("package requires a published catalog with matching repo_id")
+    args.repo_id = catalog["repo_id"]
+    tiers = sorted(revisions.keys() - {"main", "catalog"})
+    for name in [*tiers, "main"]:
+        if status := _verify_frozen_model(snapshots[name], args.repo_id):
+            print(f"[publish] REFUSED: model revision {name}", file=sys.stderr)
+            return status
+
+    order = [*tiers, "main", "catalog"]
+    print(f"[publish] {args.repo_id} publish order: {' -> '.join(order)}")
+    if args.dry_run:
+        print(f"[publish] --dry-run would create missing branches: {', '.join([*tiers, 'catalog'])}")
+        return 0
+    bindings = _load_hub_bindings()
+    for name in order:
+        args.revision = name
+        if status := _publish_snapshot(args, snapshots[name], bindings):
+            return status
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    ap.add_argument("artifact_dir", help="exported/ directory to publish")
-    ap.add_argument("--repo-id", required=True, help="e.g. rdtand/<name>")
+    target = ap.add_mutually_exclusive_group(required=True)
+    target.add_argument("artifact_dir", nargs="?", help="exported/ directory to publish")
+    target.add_argument("--package", metavar="OUT", help="complete PACT package with upload-plan.json")
+    ap.add_argument("--spec", type=Path, help="authenticate the package against the original campaign spec")
+    ap.add_argument("--repo-id", help="rdtand/<name> (defaults to the package repo_id)")
     ap.add_argument("--repo-type", default="model", choices=REPO_TYPES)
-    ap.add_argument("--revision", default="main",
+    ap.add_argument("--revision",
                     help="explicit destination branch (default: main)")
     ap.add_argument("--path-in-repo", default=".")
     ap.add_argument(
@@ -1390,7 +1509,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = ap.parse_args(argv)
 
-    artifact_dir = Path(args.artifact_dir)
+    artifact_dir = Path(args.package if args.package is not None else args.artifact_dir)
     if not artifact_dir.is_dir():
         print(
             f"[publish] ERROR: {artifact_dir} is not a directory",
@@ -1417,6 +1536,21 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
+    if args.package is not None:
+        if (args.repo_type != "model" or args.revision is not None or args.shipcard is not None
+                or args.force_unverified or args.confirm_name is not None or artifact_dir.is_symlink()):
+            print("[publish] ERROR: --package requires the complete verified model package without overrides", file=sys.stderr)
+            return 2
+        try:
+            with contextlib.ExitStack() as stack:
+                return _publish_package(args, artifact_dir, stack)
+        except Exception as exc:
+            print(f"[publish] REFUSED: package publication failed: {exc}", file=sys.stderr)
+            return 1
+    if not args.repo_id or args.spec is not None:
+        ap.error("single-directory publication requires --repo-id and does not take --spec")
+    if args.revision is None:
+        args.revision = "main"
     shipcard_path = _shipcard_path(artifact_dir, args.shipcard)
     canonical_problem = _canonical_shipcard_problem(
         artifact_dir,
@@ -1523,72 +1657,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     with snapshot_cm as snapshot:
-        license_problem = _publication_license_problem(snapshot.root, args.repo_id, snapshot=snapshot)
-        if license_problem is not None:
-            print(f"[publish] ERROR: frozen {license_problem}; nothing was uploaded", file=sys.stderr)
-            return 2
-        frozen_card_path = snapshot.root / SHIPCARD_FILENAME
-        frozen_views = _frozen_file_views(snapshot)
-        try:
-            observed_weight_content = _verify_declared_weight_hashes(
-                snapshot, frozen_files=frozen_views
-            )
-        except FrozenSnapshotError as exc:
-            print(f"[publish] REFUSED: {exc}", file=sys.stderr)
-            return 1
-        frozen_card, frozen_problems = check_shipcard(
-            snapshot.root,
-            frozen_card_path,
-            observed_weight_content=observed_weight_content,
-            frozen_files=frozen_views,
-        )
-        if frozen_card is None:
-            print(
-                "[publish] ERROR: frozen canonical shipcard is malformed; "
-                "nothing was uploaded",
-                file=sys.stderr,
-            )
-            return 2
-        scoped_census = "tessera_serving_scope_sha256" in (frozen_card.get("build") or {})
-        if (scoped_census or card_route_census_evidence(frozen_card)) and any(
-            problem.startswith("route.census:") for problem in frozen_problems
-        ):
-            print("[publish] REFUSED: canonical route census evidence failed frozen replay", file=sys.stderr)
-            return 1
-        # The non-forceable strict-snapshot replay and the whole-artifact byte
-        # ceiling applied only to the RTX4090 FP8-CB publication, whose
-        # Gridbook lane retired 2026-09-02 (see
-        # archive/gridbook_lane_2026-09-02/). Every publication now takes the
-        # declared-weight-hash replay that used to be the non-strict branch.
-        if frozen_problems and not forced_override_confirmed:
-            print(
-                "[publish] REFUSED: frozen snapshot failed authoritative "
-                "shipcard replay; nothing was uploaded:",
-                file=sys.stderr,
-            )
-            for problem in frozen_problems:
-                print(f"  - {problem}", file=sys.stderr)
-            return 1
-        if frozen_problems:
-            if frozen_card.get("forced_unverified") is not True:
-                print(
-                    "[publish] ERROR: frozen forced publication lacks its "
-                    "forced_unverified stamp",
-                    file=sys.stderr,
-                )
-                return 2
-            print(
-                "[publish] frozen shipcard remains UNVERIFIED under the "
-                "confirmed, recorded override",
-                file=sys.stderr,
-            )
-        else:
-            print(
-                "[publish] frozen snapshot VERIFIED — "
-                f"files={len(snapshot.entries)} bytes={snapshot.total_bytes} "
-                f"sha256={snapshot.manifest_sha256}"
-            )
-
+        if status := _verify_frozen_model(snapshot, args.repo_id, forced_override_confirmed):
+            return status
         if args.dry_run:
             print(
                 "[publish] --dry-run complete; no Hub request was made and "

@@ -81,7 +81,7 @@ def test_an_absent_rdma_tier_degrades_to_the_next_tier(tmp_path, capsys):
     gone = str(tmp_path / "missing-rdma")  # a mount that is not there
     tiers = scratch_tiers(Capability("cuda", True, 0),
                           [dict(path=gone, bytes_per_second=11 * GB, rdma=True, max_bytes=GB),
-                           dict(path=str(nvme), bytes_per_second=GB)], fits=lambda **_: False)
+                           dict(path=str(nvme), bytes_per_second=GB)], fits=lambda cpu_bytes, device_bytes: not device_bytes)
     from contextlib import ExitStack
     with ExitStack() as scope:
         plane = planes(tiers, scope, "cpu")("a", (16,), torch.float32, [(0, 0)])
@@ -263,8 +263,12 @@ def test_mbind_sends_a_bind_policy_with_the_node_mask_and_moves_pages(monkeypatc
     page = 4096
     assert store.mbind(page * 10 + 5, 100, (0, 3), syscall=syscall, machine="x86_64")
     number, (start, length, mode, mask, maxnode, flags) = seen[0]
-    assert number == 237 and start.value == page * 10 and length.value == 105
-    assert mode == store.MPOL_BIND and flags == store.MPOL_MF_MOVE
+    assert number.value == 237 and start.value == page * 10 and length.value == 105
+    assert mode.value == store.MPOL_BIND and flags.value == store.MPOL_MF_MOVE
+    # A variadic call passes a bare Python integer as a C int: each argument states its width (R12).
+    assert [type(a) for a in (number, start, length, mode, maxnode, flags)] == [
+        ctypes.c_long, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_long, ctypes.c_ulong, ctypes.c_ulong]
+    assert store._libc_syscall().restype is ctypes.c_long
     assert mask[0] == 0b1001 and maxnode.value >= 4
     assert store.mbind(0, 1, (0,), syscall=syscall, machine="riscv64") is False
     assert store.mbind(0, 1, (), syscall=syscall, machine="x86_64") is False
@@ -297,7 +301,8 @@ def test_a_linux_syscall_number_is_never_sent_from_another_platform(monkeypatch)
 def test_page_node_reads_the_node_of_a_touched_page(monkeypatch):
     monkeypatch.setattr(store.sys, "platform", "linux")
     def syscall(number, node, mask, maxnode, address, flags):
-        assert number == 239 and flags == store.MPOL_F_NODE | store.MPOL_F_ADDR and address.value == 4096
+        assert number.value == 239 and address.value == 4096 and type(number) is ctypes.c_long
+        assert flags.value == store.MPOL_F_NODE | store.MPOL_F_ADDR and type(flags) is type(maxnode) is ctypes.c_ulong
         node._obj.value = 3
         return 0
     assert store.page_node(4096, syscall=syscall, machine="x86_64") == 3
@@ -305,15 +310,20 @@ def test_page_node_reads_the_node_of_a_touched_page(monkeypatch):
 
 
 def rdma_plane(tmp_path, monkeypatch, bound, shape=(256,)):
+    import os
     from prismaquant import perturbed_x_cache
     ram = tmp_path / "ram"
     ram.mkdir()
-    mounts = perturbed_x_cache._mountinfo()
-    monkeypatch.setattr(perturbed_x_cache, "_mountinfo", lambda: mounts + (
-        f"9999 1 0:99 / {ram} rw,relatime - nfs4 host:/ram rw,vers=4.2,proto=rdma,nconnect=16\n"))
+    table = tmp_path / "mountinfo"
+    table.write_text("1 0 8:1 / / rw - ext4 /dev/root rw\n"
+                     f"99 1 0:99 / {ram} rw,relatime - nfs4 host:/ram rw,vers=4.2,proto=rdma,nconnect=16\n")
+    monkeypatch.setattr(perturbed_x_cache, "MOUNTINFO", table)
+    monkeypatch.setattr(perturbed_x_cache, "descriptor_mount_id",
+                        lambda fd: 99 if os.path.samestat(os.fstat(fd), os.stat(ram)) else 1)
     tiers = scratch_tiers(Capability("cuda", True, 0),
                           [dict(path=str(ram), bytes_per_second=11 * GB, rdma=True, max_bytes=1 << 20, hca="h")],
-                          fits=lambda **_: False, binder=lambda tier: (lambda a, n: bound.append((a, n))))
+                          fits=lambda cpu_bytes, device_bytes: not device_bytes,
+                          binder=lambda tier: (lambda a, n: bound.append((a, n))))
     return tiers
 
 
@@ -329,10 +339,11 @@ def test_a_plane_read_fills_whole_pages_that_only_it_owns(tmp_path, monkeypatch)
         plane[0, 1] = value + 1
         first, second = plane[0, 0], plane[0, 1]
     assert torch.equal(first, value) and torch.equal(second, value + 1)
-    (a, n), (b, m) = bound
-    # A 1,024 B slot owns one whole page: mbind never reaches a neighbour's heap bytes on a shared page.
-    assert a % mmap.PAGESIZE == b % mmap.PAGESIZE == 0 and n == m == mmap.PAGESIZE
-    assert (first.data_ptr(), second.data_ptr()) == (a, b) and abs(a - b) >= mmap.PAGESIZE
+    # The plane bound its three staging buffers at placement. A 1,024 B slot owns one whole page: mbind never
+    # reaches a neighbour's heap bytes on a shared page.
+    addresses = {a for a, _ in bound}
+    assert len(bound) == len(addresses) == 3 and all(a % mmap.PAGESIZE == 0 and n == mmap.PAGESIZE for a, n in bound)
+    assert first.data_ptr() != second.data_ptr() and {first.data_ptr(), second.data_ptr()} < addresses
 
 
 def mapped(address):
@@ -345,19 +356,28 @@ def mapped(address):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="/proc/self/maps")
-def test_the_bound_pages_are_unmapped_when_the_read_tensor_is_dropped(tmp_path, monkeypatch):
+def test_the_bound_pages_serve_every_later_read_and_end_with_the_plane(tmp_path, monkeypatch):
+    import mmap
     from contextlib import ExitStack
     bound = []
     tiers = rdma_plane(tmp_path, monkeypatch, bound)
     with ExitStack() as scope:
-        plane = planes(tiers, scope, "cpu")("a", (256,), torch.float32, [(0, 0)])
+        plane = planes(tiers, scope, "cpu")("a", (256,), torch.float32, [(0, 0), (0, 1)])
+        assert [n for _, n in bound] == [mmap.PAGESIZE] * 3  # bound one time, at placement
         plane[0, 0] = torch.zeros(256)
+        plane[0, 1] = torch.ones(256)
         got = plane[0, 0]
         address = got.data_ptr()
-        assert mapped(address)  # mapped while the tensor lives
         del got
+        for _ in range(8):  # T4: no read maps, zero-fills and binds new pages
+            assert plane[0, 1].data_ptr() == address
+        held = plane[0, 1]
+        other = plane[0, 0]  # a read while a tensor lives takes other pages: the held bytes do not change
+        assert other.data_ptr() != address and len(bound) == 3
+        assert torch.equal(held, torch.ones(256)) and torch.equal(other, torch.zeros(256))
+        del held, other, plane
         gc.collect()
-        assert not mapped(address)  # and gone with it
+        assert not mapped(address)  # the pages end with the plane
 
 
 # ---- bounded double-buffered read-ahead ------------------------------------------------------------------
