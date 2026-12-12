@@ -6061,12 +6061,175 @@ def test_cached_producer_flags_need_one_source_seal(tmp_path):
         cached_producer_flags(units, tmp_path)
 
 
+def wire_reference(tmp_path, source, logical, calibration, h):
+    from importlib.metadata import version
+    from prismaquant import tessera_calibration_cache as cache
+
+    counts, maxima = dict.fromkeys(logical, 2), dict.fromkeys(logical, 1.)
+    init = dict(schema="prismaquant.pretrained_initialization.v1", scope="checkpoint_missing_state",
+                status="completed", transformers_version=version("transformers"))
+    census = dict(model=str(source), counts=counts, max_abs=maxima, layer_stride=1,
+                  unit_shapes={n: list(w.shape) for n, w in logical.items()},
+                  anchor_groups={n: [n] for n in logical}, model_load_contract=init, attention_implementation="eager",
+                  capture_runtime=dict(torch=torch.__version__, cuda=torch.version.cuda, transformers=version("transformers")))
+    write(tmp_path, "census", codec.encoded(census))
+    path = tmp_path / "census"
+    capture = cache.capture_identity(path, calibration=calibration, max_act_rows=2,
+                                     model_load_contract=init, attention_implementation="eager")
+    record = cache.publish_capture(tmp_path / "capture", census_path=path, identity=capture,
+        acts={n: torch.ones(2, w.shape[1]) for n, w in logical.items()}, hessians=h, counts=counts, maxima=maxima)
+    policy = dict(schema="tessera.hessian_reference_load.v1", max_metadata_bytes=1 << 20,
+                  max_file_bytes=1 << 20, max_hessian_bytes=1 << 20)
+    ref = tmp_path / "hessian_capture.references.json"
+    descriptor = cache.canonical_hessian_reference_descriptor(hessians=h, counts=counts,
+        provenance=calibration | dict(hessian_role="fit"), canonical_capture=record, census_path=path, load_policy=policy)
+    cache.write_hessian_reference(ref, descriptor)
+    return ref
+
+
+@pytest.fixture
+def embedding_inputs(tmp_path, monkeypatch, put):
+    import tessera
+    from prismaquant.pact_campaign_plan import _plan_embedding, format_entry
+
+    monkeypatch.setattr("prismaquant.pact_campaign_io.CONTAINER_MARKERS", ())
+    monkeypatch.delenv("PACT_IMAGE_DIGEST", raising=False)
+    monkeypatch.setattr("prismaquant.campaign_container_spec.pinned_tessera_mount",
+                        lambda *a: dict(source=str(Path(tessera.__file__).resolve().parents[1])))
+    fmt, head, key = BF + "_R1024", "lm_head", EMB + ".weight"
+    config = dict(architectures=[QWEN4_ARCH], model_type="qwen4_moe", vocab_size=64, hidden_size=256,
+                  num_hidden_layers=1, tie_word_embeddings=False, mtp_num_hidden_layers=1, mtp_use_dedicated_embeddings=False)
+    cfg = put("model/config.json", config)
+    weights = torch.arange(64 * 256, dtype=torch.float32).sin().reshape(64, 256).bfloat16()
+    source = tmp_path / "model"
+    save_file({key: weights.flip(0), head + ".weight": weights, MTP + ".weight": torch.eye(256).bfloat16()},
+              source / "model.safetensors")
+    embedding = _plan_embedding(dict(embedding_format=fmt), config, {key: dict(dtype="BF16", shape=[64, 256])}, [], 1)
+    block = dict(module=head, members=[head], candidate_formats=[[fmt, fmt]])
+    topo = put("topology.json", dict(blocks=[block], fixed_wire_manifest={}))
+    mtp = dict(formats={MTP: fmt}, members={MTP: [MTP]}, source_keys={MTP: MTP + ".weight"}, stacks={},
+               runtime_modules={MTP: MTP}, expert_units={}, entries={MTP + ".weight": format_entry(fmt)})
+    plan = dict(model=str(source), architectures=[QWEN4_ARCH], tensor_parallel=1, config_sha256=cfg["sha256"],
+                index_sha256=None, topology_sha256=topo["sha256"], embedding=embedding, mtp_plan=mtp,
+                source_keys={head: head + ".weight"}, producer_modules={head: head}, runtime_modules={head: "language_model.lm_head"},
+                output_head_tensor=head + ".weight", format_entries={fmt: format_entry(fmt)}, stacks={}, expert_units={},
+                shared_files={}, passthrough={}, fixed_members={}, fixed_entries={}, fixed_source_bytes={})
+    return dict(plan_inputs=put("plan_inputs.json", plan), topology=topo, image=QWEN4_IMAGE, device="cpu",
+                source_files=put("source_files.json", {"model.safetensors": file_sha256hex(source / "model.safetensors")}))
+
+
+@pytest.fixture
+def embedding_wire(tmp_path, put, embedding_inputs):
+    spec = put("encode.json", embedding_inputs)
+    root = tmp_path / "embedding"
+    campaign_main(["wire-embedding", str(tmp_path / spec["path"]), str(root)])
+    pin = campaign_json((root / "wire-embedding.pin.json").read_bytes())
+    assert pin["path"] == "wire-embedding.json"
+    shard = read_pin(root, pin)
+    assert shard["inputs"] == embedding_inputs
+    row = shard["catalog"][BF + "_R1024"][EMB]
+    assert row["identity"]["calibration"] is None and row["identity"]["unit"] == EMB
+    blob, = root.glob("*.tessera")
+    assert row["rel_path"] == row["file"] == blob.name
+    assert row["blob_bytes"] == blob.stat().st_size
+    assert row["blob_sha256"] == row["source_wire_sha256"] == file_sha256hex(blob)
+    return dict(pin, path=str(root / pin["path"]))
+
+
+def embedding_arm(root, spec, monkeypatch):
+    from safetensors.torch import load_file, save
+    from prismaquant import pact_campaign_wire as wire
+    from prismaquant.pact_campaign_io import campaign_fit_draw
+    from prismaquant.tensor_digests import token_ids_int32_sha256
+
+    monkeypatch.setattr(wire, "require_spark_host", lambda: None)
+    monkeypatch.setattr("prismaquant.pact_campaign_io.readonly_files", lambda paths: all(p.is_file() for p in paths))
+    plan, fit = read_pin(root, spec["plan_inputs"]), torch.tensor([[1, 2, 3]])
+    model, fmt, head = Path(plan["model"]), BF + "_R1024", "lm_head"
+    weights = load_file(model / "model.safetensors")
+    inputs = spec | dict(source_digest_cache=str(root / "digests"), input_scales=None,
+        assignment=write(root, "assignment.json", codec.encoded({head: fmt})),
+        fit_ids=write(root, "fit", save(dict(input_ids=fit))),
+        calibration=write(root, "cal", codec.encoded(dict(text_sha256="a"*64, fit_ids_sha256=token_ids_int32_sha256(fit), fit_tokens=3))))
+    calibration = campaign_fit_draw(plan, inputs, root)[1]
+    for unit, key in ((head, "hessian_reference"), (MTP, "mtp_hessian_reference")):
+        ref = wire_reference(root / unit, model, {unit: weights[unit + ".weight"]}, calibration, {unit: torch.eye(256)})
+        inputs[key] = file_pin(ref)
+    wires = root / "wires"
+    with wire._wire_activation(plan, inputs, root) as activation:
+        receipt = wire._encode_wire_shard(plan, inputs, root, wires, "cpu", dict(module=head), [head], [fmt], activation)
+    catalog = read_pin(wires, receipt)["catalog"]
+    row = catalog[fmt][head]
+    row["rel_path"] = str(wires / row["file"])
+    inputs["catalog"] = write(root, "catalog.json", codec.encoded(dict(inputs, catalog=catalog)))
+    mtp = root / "mtp"
+    pin = wire.wire_mtp(inputs, root, mtp, device="cpu")
+    return inputs | dict(mtp_wires=dict(pin, path=str(mtp / pin["path"])))
+
+
+@pytest.mark.parametrize("historical", [False, True])
+def test_embedding_wire_export(tmp_path, monkeypatch, embedding_inputs, embedding_wire, historical):
+    from shutil import copytree
+    from tessera import cached_unit
+    from tessera.source_profiles import ENCODER_SOURCE_V1
+    from prismaquant.pact_campaign_offload import export_arm
+
+    tree = None
+    current = Path(cached_unit.__file__).resolve().parent
+    with monkeypatch.context() as patch:
+        if historical:
+            tree = tmp_path / "older"
+            package = copytree(current, tree / "tessera")
+            (package / "previous.py").write_bytes(b"")
+            old = cached_unit._encoder_source_profiles(package)[ENCODER_SOURCE_V1]
+            patch.setattr(cached_unit, "encoder_source_sha256", lambda: old)
+        spec = embedding_arm(tmp_path, embedding_inputs, patch)
+    if historical:
+        spec["cached_producer_commit"] = "a" * 40
+    fresh, adopted = tmp_path / "fresh", tmp_path / "adopted"
+    export_plan(spec, tmp_path, fresh)
+    export_arm(spec, tmp_path, fresh, cached_producer=tree)
+    run = subprocess.run
+
+    def run_checked(cmd, **kwargs):
+        assert cmd[2:4] == ["-m", "tessera.export_serving"]
+        assert "--cached-producer-package" not in cmd and "--cached-producer-source-sha256" not in cmd
+        cache = Path(cmd[cmd.index("--cached-units") + 1])
+        manifest = campaign_json(cache.read_bytes())
+        if historical:
+            assert manifest["schema"] == cached_unit.COMPOSED_CACHE_SCHEMA
+            body, embedding = manifest["children"]
+            assert body["producer_package"] == dict(path=str(package), sha256=old)
+            assert embedding["producer_package"] == dict(path=str(current), sha256=cached_unit.encoder_source_sha256())
+            assert set(read_pin(cache.parent, body["manifest"])["units"]) == {"lm_head", MTP}
+            assert set(read_pin(cache.parent, embedding["manifest"])["units"]) == {EMB}
+        else:
+            assert manifest["schema"] == cached_unit.CACHE_SCHEMA and set(manifest["units"]) == {"lm_head", MTP, EMB}
+        check = """
+from tessera import embedding_export, export_serving, export
+def refuse(*args, **kwargs):
+    raise AssertionError("re-encoded the embedding")
+embedding_export.encode_embedding = export_serving.encode_embedding = embedding_export.encode_linear = export.encode_linear = refuse
+export_serving.main()
+"""
+        return run([*cmd[:2], "-c", check, *cmd[4:]], **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run_checked)
+    spec["embedding_wire"] = embedding_wire
+    export_plan(spec, tmp_path, adopted)
+    export_arm(spec, tmp_path, adopted, cached_producer=tree)
+    for field in ("plan_inputs", "catalog"):
+        read_pin(tmp_path, spec[field])
+    files = {"config.json", "model.safetensors.index.json", *read_pin(tmp_path, file_pin(fresh / "export_binding.json"))["files"]}
+    for name in files:
+        assert (adopted / "checkpoint" / name).read_bytes() == (fresh / "checkpoint" / name).read_bytes()
+
+
 @pytest.fixture
 def wire_campaign(tmp_path, monkeypatch, put):
-    from importlib.metadata import version
     from safetensors.torch import save
     from tessera.export_serving import partition_members
-    from prismaquant import pact_campaign_wire as wire, tessera_calibration_cache as cache
+    from prismaquant import pact_campaign_wire as wire
     from prismaquant.pact_campaign_io import campaign_fit_draw
     from prismaquant.pact_campaign_plan import format_entry
     from prismaquant.tensor_digests import token_ids_int32_sha256
@@ -6114,28 +6277,11 @@ def wire_campaign(tmp_path, monkeypatch, put):
                 route_capture=put("routes", {}), routing_traces=put("traces", {}),
                 calibration=put("cal", dict(text_sha256="a"*64, fit_ids_sha256=token_ids_int32_sha256(fit), fit_tokens=3)))
     calibration = campaign_fit_draw(plan, spec, tmp_path)[1]
-    counts, maxima = dict.fromkeys(logical, 2), dict.fromkeys(logical, 1.)
-    init = dict(schema="prismaquant.pretrained_initialization.v1", scope="checkpoint_missing_state",
-                status="completed", transformers_version=version("transformers"))
-    census = put("census", dict(model=str(source), counts=counts, max_abs=maxima, layer_stride=1,
-                               unit_shapes={n: list(w.shape) for n, w in logical.items()},
-                               anchor_groups={n: [n] for n in logical}, model_load_contract=init, attention_implementation="eager",
-                               capture_runtime=dict(torch=torch.__version__, cuda=torch.version.cuda, transformers=version("transformers"))))
-    path = tmp_path / census["path"]
     h = {n: torch.eye(w.shape[1]) for n, w in logical.items()}
     for n in (b, *[name for name, unit in units.items() if unit["expert"] == 1]):
         h[n][:16, 16:32].diagonal().fill_(.7)
         h[n][16:32, :16].diagonal().fill_(.7)
-    capture = cache.capture_identity(path, calibration=calibration, max_act_rows=2,
-                                     model_load_contract=init, attention_implementation="eager")
-    record = cache.publish_capture(tmp_path / "capture", census_path=path, identity=capture,
-        acts={n: torch.ones(2, w.shape[1]) for n, w in logical.items()}, hessians=h, counts=counts, maxima=maxima)
-    policy = dict(schema="tessera.hessian_reference_load.v1", max_metadata_bytes=1 << 20,
-                  max_file_bytes=1 << 20, max_hessian_bytes=1 << 20)
-    ref = tmp_path / "hessian_capture.references.json"
-    descriptor = cache.canonical_hessian_reference_descriptor(hessians=h, counts=counts,
-        provenance=calibration | dict(hessian_role="fit"), canonical_capture=record, census_path=path, load_policy=policy)
-    cache.write_hessian_reference(ref, descriptor)
+    ref = wire_reference(tmp_path, source, logical, calibration, h)
     spec["hessian_reference"] = file_pin(ref, base=tmp_path)
     def partitions(config, owner, runtime, rows, *, head_tensor):
         return partition_members(owner, list(rows), rows, [32] * (sum(rows.values()) // 32))
