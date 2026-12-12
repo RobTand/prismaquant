@@ -1,0 +1,166 @@
+"""Exercise native launch and recovery files with no live broker. One CPU, fixtures under 64 MiB."""
+
+from dataclasses import replace
+import json
+import shlex
+import subprocess
+
+import pytest
+
+from prismaquant import dag_flux_backend as adapter, flux_jobs as flux
+from prismaquant.dag_protocol import FailureClass, JobSpec, JobState, ResourceReq
+from prismaquant.pact_campaign_reconcile import campaign_graph, main
+
+
+TASK = JobSpec("a" * 64, ("echo", "two words", "'quoted'", "$(echo x)", ""))
+SCHEMA = "prismaquant.campaign_dag.v1"
+
+
+@pytest.fixture
+def native(tmp_path, monkeypatch):
+    checkout = tmp_path / "source"
+    source = {"checkout": str(checkout), "commit": "c" * 40, "tree": "d" * 40}
+    profile = {"profile": flux._PROFILE, "uri": "local:///test", "broker_starttime": "42"}
+    calls = []
+
+    def broker(args, **kwargs):
+        if args == ["getattr", "broker.starttime"]:
+            return subprocess.CompletedProcess(args, 0, "42", "")
+        assert args[0] == "submit"
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, str(100 + len(calls)), "")
+
+    monkeypatch.setattr(flux, "_SHARED_ROOT", tmp_path)
+    monkeypatch.setattr(flux, "_source_identity", lambda root: source)
+    monkeypatch.setattr(flux, "_profile_identity", lambda resources: profile)
+    monkeypatch.setattr(flux, "_instance_uri", lambda: profile["uri"])
+    monkeypatch.setattr(flux, "_flux_run", broker)
+    return adapter.FluxBackend(checkout, tmp_path / "records"), calls
+
+
+def test_idempotent_native_submission_afterok_and_recovery_file(native):
+    backend, calls = native
+    first = backend.submit(TASK, after=())
+    path = backend.records / TASK.node_key / "1"
+    receipt = path / "submission.json"
+    receipt.write_text(json.dumps(json.loads(receipt.read_bytes()) | {"state": "unknown", "job_id": None}))
+    restarted = adapter.FluxBackend(backend.checkout, backend.records)
+    assert restarted.reconcile(TASK.node_key) == restarted.submit(TASK, after=()) == first
+    child = JobSpec("b" * 64, ("worker",), after_keys=(TASK.node_key,))
+    restarted.submit(child, after=(first.submission_id,))
+    assert len(calls) == 2 and "--dependency=afterok:101" in calls[1]
+    assert json.loads((path / "launch.json").read_bytes())["record_dir"] == str(path)
+    with pytest.raises(ValueError, match="dependencies"):
+        restarted.submit(replace(child, node_key="c" * 64), after=())
+
+
+def test_unknown_never_resubmits_even_on_restart(native, monkeypatch):
+    backend, calls = native
+
+    def disconnect(args, **kwargs):
+        directory = backend.records / TASK.node_key / "1"
+        assert json.loads((directory / "submission.json").read_bytes())["state"] == "unknown"
+        calls.append(args)
+        raise subprocess.TimeoutExpired("submit", 30)
+
+    monkeypatch.setattr(flux, "_flux_run", disconnect)
+    assert backend.submit(TASK, after=()).submission_id is None
+    restarted = adapter.FluxBackend(backend.checkout, backend.records)
+    assert restarted.submit(TASK, after=()).submission_id is None
+    with pytest.raises(ValueError, match="infrastructure"):
+        restarted.submit(replace(TASK, attempt=2), after=())
+    assert len(calls) == 1
+
+
+def test_retry_uses_new_directory_and_keeps_old_attempt(native, monkeypatch):
+    backend, _ = native
+    first = backend.submit(TASK, after=())
+    result = flux.ExecutionResult("failed", "101", backend.records / TASK.node_key / "1", 75)
+    monkeypatch.setattr(flux, "collect_job", lambda saved, wait: result)
+    second = backend.submit(replace(TASK, attempt=2), after=())
+    assert second.previous == (first.submission_id,)
+    assert backend.reconcile(TASK.node_key) == second
+    assert (result.record_dir / "jobid").read_text().strip() == "101"
+    assert (result.record_dir.parent / "2/jobid").read_text().strip() == "102"
+    for code, failure in [(137, FailureClass.RESOURCE_REFUSAL), (2, FailureClass.CONTRACT_FAILURE)]:
+        result = replace(result, payload_exit=code)
+        assert backend.poll([second.submission_id])[second.submission_id].failure == failure
+    result = replace(result, query_error="unverified cleanup")
+    assert backend.poll([second.submission_id])[second.submission_id].state == JobState.UNKNOWN
+
+
+@pytest.mark.parametrize("host", ["void", "mac"])
+def test_proxy_renders_one_shell_safe_command(native, host):
+    backend, calls = native
+    backend.submit(replace(TASK, resource_req=ResourceReq(placement=f"host:{host}")), after=())
+    assert "--requires=host:dl380g10" in calls[0]
+    assert calls[0][-7:-1] == ["/usr/bin/ssh", "-T", "-o", "BatchMode=yes", "--", host]
+    assert shlex.split(calls[0][-1]) == list(TASK.argv)
+
+
+def test_owned_drain_expiry_cannot_release_a_live_job_or_a_foreign_drain(native, monkeypatch):
+    backend, calls = native
+    now, drains = [10], {}
+    backend.clock = lambda: now[0]
+
+    def fxe(host, *args):
+        if args == ("resource", "drain", "-no", "{reason}"):
+            return drains.get(host, "")
+        if args == ("resource", "undrain", "0"):
+            del drains[host]
+        elif args[:3] == ("resource", "drain", "0"):
+            assert host not in drains
+            drains[host] = args[-1]
+        else:
+            assert args == ("jobs", "-no", "{id}")
+        return ""
+
+    monkeypatch.setattr(adapter, "_fv1e", fxe)
+    lease = backend.acquire_exclusive_lease("sparky", TASK.node_key, 5)
+    assert drains["sparky"].startswith("pq-") and lease.expires_at == 15
+    with pytest.raises(BlockingIOError):
+        backend.acquire_exclusive_lease("sparky", "b" * 64, 1)
+    backend.submit(replace(TASK, resource_req=ResourceReq(exclusive="sparky", memory_gib=80, gpus=4)), after=())
+    assert "--requires=host:sparky" in calls[0]
+    now[0] = 100
+    result = flux.ExecutionResult("running", "101", backend.records / TASK.node_key / "1")
+    monkeypatch.setattr(flux, "collect_job", lambda saved, wait: result)
+    backend.reclaim_expired_leases()
+    assert "sparky" in drains
+    result = replace(result, status="succeeded", payload_exit=0)
+    backend.reclaim_expired_leases()
+    assert drains == {}
+    backend.acquire_exclusive_lease("sparky", "b" * 64, 2)
+    drains["sparky"] = "someone-else"
+    backend.acquire_exclusive_lease("sparklina", "c" * 64, 2)
+    now[0] += 3
+    backend.reclaim_expired_leases()
+    assert drains == {"sparky": "someone-else"}
+
+
+def test_cli_plan_and_filtered_dry_run_have_no_side_effects(tmp_path, capsys, monkeypatch):
+    manifest = tmp_path / "campaign.json"
+    manifest.write_text(json.dumps(dict(schema=SCHEMA, nodes=dict(
+        prep=dict(argv=["prepare"]), stage2=dict(argv=["capture"], after=["prep"])))))
+    monkeypatch.setattr(adapter, "FluxBackend", lambda *args: pytest.fail("opened backend"))
+    assert main(["plan", str(manifest)]) == 0
+    assert "prep <- -" in capsys.readouterr().out
+    assert main(["reconcile", str(manifest), "--only-stage", "stage2", "--dry-run",
+                 "--records", str(tmp_path / "records"), "--ledger", str(tmp_path / "db")]) == 0
+    output = capsys.readouterr().out
+    assert "stage2 <- prep" in output and "prep <-" not in output
+    assert list(tmp_path.iterdir()) == [manifest]
+
+
+def test_cli_pact_templates_and_explicit_overrides(tmp_path):
+    stages = {name: dict(argv=[name, "{arm}"]) for name in (
+        "export-arm", "stage2", "join-canary", "live-embedding-residency", "mixed-placements",
+        "join-stage2-all", "price", "solve", "report", "stage4", "select", "package")}
+    for name in ("join-canary", "join-stage2-all"):
+        stages[name]["receipt"] = str(tmp_path / "{name}/protocol.json")
+    stages["export-arm"]["resource_req"] = dict(output_bytes=25)
+    stages["stage2[full]"] = dict(argv=["special"])
+    graph = campaign_graph(schema=SCHEMA, arms=["base", "full"], canary="base", stages=stages)
+    assert graph.specs["stage2[base]"].argv == ("stage2", "base")
+    assert graph.specs["stage2[full]"].argv == ("special",)
+    assert graph.receipts["join-canary"] != graph.receipts["join-stage2-all"]
