@@ -4,6 +4,7 @@ from functools import partial
 from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
+import errno
 import fcntl
 import os
 
@@ -202,18 +203,6 @@ def test_published_fit_reference(tmp_path, monkeypatch, width):
     finally:
         activation.hessians.close()
 
-    gate = "model.language_model.layers.0.mlp.experts.0.gate_proj"
-    up = gate.replace("gate_proj", "up_proj")
-    entries = manifest["entries"]
-    assert entries[gate]["sha256"] != entries[up]["sha256"]
-    key = (gate, up)[width - 1]
-    path = out / entries[key]["path"]
-    raw = bytearray(path.read_bytes())
-    raw[torch._C.PyTorchFileReader(str(path)).get_record_offset("data/0")] ^= 1
-    path.write_bytes(raw)
-    with open_hessian_reference(ref) as owner, pytest.raises(stage.GrammarError, match="checksum mismatch"):
-        owner[key]
-
     from prismaquant import pact_campaign_wire as wire
     monkeypatch.setattr(wire, "require_spark_host", lambda: None)
     spec = receipt["inputs"] | dict(block="lm_head", start=0, end=1, hessian_reference=dict(pin, path=str(ref)))
@@ -372,7 +361,6 @@ def test_dense_fit_shares_only_the_same_stream(change):
 
 @pytest.fixture
 def clone_files(monkeypatch):
-    import errno
     ioctl = fcntl.ioctl
     calls = []
     def clone(dst, op, src, *args):
@@ -392,7 +380,27 @@ def clone_files(monkeypatch):
     return calls
 
 
-def test_shared_fit_payload_writes_one_gram(tmp_path, monkeypatch, clone_files):
+def unsupported_clone(*args):
+    raise OSError(errno.EOPNOTSUPP, "unsupported")
+
+
+def test_fit_disk_admission_requires_clone_support_for_shared_space(tmp_path, monkeypatch, clone_files):
+    # Two 64 MiB Grams. Space covers one Gram, the largest temporary file and metadata.
+    units = {f"expert.0.{role}_proj": dict(tensor=f"expert.0.{role}_proj.weight", rows=1, cols=4096,
+             source_tensor="expert.gate_up_proj", source_slice=dict(transpose=False), expert=0, group="w13")
+             for role in ("gate", "up")}
+    monkeypatch.setattr(stage, "read_artifact_header", lambda _: {"expert.gate_up_proj": dict(shape=[1, 2, 4096])})
+    monkeypatch.setattr(stage, "disk_usage", lambda _: SimpleNamespace(free=200 << 20))
+    admit = partial(stage._fit_preflight, tmp_path, dict(expert_units=units), [list(units)], {}, tmp_path)
+    admit()
+    assert clone_files
+    monkeypatch.setattr(fcntl, "ioctl", unsupported_clone)
+    with pytest.raises(ValueError, match="insufficient disk"):
+        admit()
+
+
+@pytest.mark.parametrize("can_clone", [True, False])
+def test_shared_fit_payload_writes_one_gram(tmp_path, monkeypatch, clone_files, can_clone):
     # One CPU worker, less than 32 MiB. Use the 7168:2048 width ratio at one eighth scale.
     gate, up, down = ("expert.0." + role + "_proj" for role in ("gate", "up", "down"))
     x, z = torch.arange(896.).reshape(1, -1), torch.arange(256.).reshape(1, -1)
@@ -412,6 +420,8 @@ def test_shared_fit_payload_writes_one_gram(tmp_path, monkeypatch, clone_files):
         return handle
 
     monkeypatch.setattr(Path, "open", meter)
+    if not can_clone:
+        monkeypatch.setattr(fcntl, "ioctl", unsupported_clone)
     entries = {k: entry for k, entry, *_ in stage._write_fit_groups(tmp_path, groups)}
     assert len({e["sha256"] for e in entries.values()}) == 3
     for key, rows in ((gate, x), (up, x), (down, z)):
@@ -421,8 +431,11 @@ def test_shared_fit_payload_writes_one_gram(tmp_path, monkeypatch, clone_files):
         assert payload["name"] == key and torch.equal(payload["hessian"], rows.T @ rows)
     logical = sum((tmp_path / entry["path"]).stat().st_size for entry in entries.values())
     print(f"Hessian serializer wrote {written} of {logical} bytes with {clone_files} FICLONE")
-    assert len(clone_files) == 1
-    assert 0.51 < written / logical < 0.53
+    if can_clone:
+        assert len(clone_files) == 1
+        assert 0.51 < written / logical < 0.53
+    else:
+        assert written == logical
 
 
 @pytest.fixture
@@ -1577,6 +1590,15 @@ def test_capture_mtp_hessians_collection_wire_mtp_and_export_arm(tmp_path, monke
         offload.export_arm(exp_base | dict(mtp_wires=mtp_wire_pin, mtp_hessian_reference=mtp_h_pin, device="cuda"), tmp_path, exp_ok)
     assert seen["device"] == "cuda" and seen["hessian"].endswith(".collection.references.json") and seen["files"] and set(seen["manifest"]["units"]) == {"mtp.layers.0.self_attn.o_proj", *exp_units}
     assert {"model.language_model.layers.0", "mtp.layers.0.self_attn.o_proj"} <= seen["coll_units"]
+    entries = campaign_json((mtp_out / "capture_manifest.json").read_bytes())["entries"]
+    for role in ("gate_proj", "up_proj"):
+        key = "mtp.layers.0.mlp.experts.0." + role
+        path = mtp_out / entries[key]["path"]
+        raw = bytearray(path.read_bytes())
+        raw[torch._C.PyTorchFileReader(str(path)).get_record_offset("data/0") + 8192] ^= 1
+        path.write_bytes(raw)
+        with open_hessian_reference(mtp_ref_path) as owner, pytest.raises(stage.GrammarError, match="checksum mismatch"):
+            owner[key]
 
 
 def test_routed_input_hessians_replay_and_publish(tmp_path, monkeypatch):
