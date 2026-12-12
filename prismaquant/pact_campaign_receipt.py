@@ -119,8 +119,8 @@ def _matches_prime(prime, trials):
 
 
 def _phase_trials(trials, phase, reps):
-    rows = [row for row in trials if row["phase"] == phase]
-    require(len(rows) >= 8 and exact_json_equals(reps, len(rows)) and all(row["rep"] == i for i, row in enumerate(rows)),
+    rows = [row for row in trials if row.get("phase") == phase]
+    require(len(rows) >= 8 and exact_json_equals(reps, len(rows)) and all(row.get("rep") == i for i, row in enumerate(rows)),
             f"incomplete paired trials at {phase}")
     return rows
 
@@ -173,8 +173,9 @@ def _read_paired_ab_ms(source, base, *, phase, lane, op, scope, require_pinned_a
     require(isinstance(module, str) and module in op.modules and isinstance(trials_pins, list) and isinstance(census_pins, list)
             and len(trials_pins) == len(census_pins) == degree,
             "routed fit arm measurement requires one trial and census pin per TP rank for an operator module")
-    rank_trials, arm_profiles, pin_refs, arm_run = [], None, [], None
+    rank_series, arm_profiles, pin_refs, arm_run = [], None, [], None
     expected_phase = scope.phases[phase]
+    compiled = scope.graph_mode == "full_replay" and expected_phase.single_token_decode
     for r, (t_pin, c_pin) in enumerate(zip(trials_pins, census_pins, strict=True)):
         census_doc = read_pin(base, c_pin)
         trial_doc = read_pin(base, t_pin)
@@ -270,12 +271,13 @@ def _read_paired_ab_ms(source, base, *, phase, lane, op, scope, require_pinned_a
         rank_profiles = tuple((g, d) for g, _, d in triples)
         require(arm_profiles in (None, rank_profiles), f"routed fit expert rungs differ across TP ranks at {module}")
         arm_profiles = rank_profiles
-        rank_trials.append(_phase_trials(trial_doc.get("rows", ()), phase, meas.get("reps")))
+        series = []
+        for row in _phase_trials(trial_doc.get("rows", ()), phase, meas.get("reps")):
+            require(module in _trial_spans(row, compiled)["isolated"], f"invalid isolated routed fit draw at {phase}/{module}")
+            series.append((float(row["A"]["isolated"][module]), float(row["B"]["isolated"][module])))
+        rank_series.append(series)
         pin_refs.append((t_pin, c_pin))
-    compiled = {phase} if scope.graph_mode == "full_replay" and expected_phase.single_token_decode else ()
-    rows = slowest_rank_trials(rank_trials, compiled_decode_phases=compiled)
-    require(all(module in row["order"] for row in rows), f"invalid isolated routed fit draw at {phase}/{module}")
-    pairs = [(float(row["A"]["isolated"][module]), float(row["B"]["isolated"][module])) for row in rows]
+    pairs = [(max(a for a, _ in draws), max(b for _, b in draws)) for draws in zip(*rank_series, strict=True)]
     return pairs, arm_profiles, tuple(pin_refs)
 
 
@@ -533,34 +535,39 @@ def compiled_decode_phase_names(graph_mode, phase_shapes):
     return frozenset(p for p, s in phase_shapes.items() if s["M"] == s["batch_size"])
 
 
+def _trial_spans(row, compiled):
+    """Validate both sides of one rank trial and return the modules for each event span."""
+    require(row.keys() == {"phase", "rep", "order", "A", "B"} and type(row["rep"]) is int and row["rep"] >= 0,
+            "invalid trial order or repetition")
+    order = row["order"]
+    spans = {"isolated": set(order)}
+    if not compiled:
+        spans.update(joined=set(order[1:]), left=set(order[:-1]), right=set(order[1:]))
+    fields = spans.keys() | ({"whole", "graph_replays"} if compiled else {"whole"})
+    for value in (row["A"], row["B"]):
+        require(isinstance(value, dict) and value.keys() == fields and _duration_ms(value["whole"])
+                and (not compiled or exact_json_equals(value["graph_replays"], 1))
+                and all(isinstance(value[key], dict) and value[key].keys() == modules
+                        and all(map(_duration_ms, value[key].values())) for key, modules in spans.items()),
+                "invalid compiled CUDA graph event draw" if compiled else "invalid CUDA event draw")
+    return spans
+
+
 def slowest_rank_trials(rank_trials, *, compiled_decode_phases=frozenset()):
     """Take the slowest measured rank for each synchronous event span."""
     combined = []
     for ranks in zip(*rank_trials, strict=True):
-        first = ranks[0]
-        require(all(r.keys() == {"phase", "rep", "order", "A", "B"} and type(r["rep"]) is int
-                    and (r["phase"], r["rep"], r["order"]) == (first["phase"], first["rep"], first["order"]) for r in ranks),
-                "different trial order across ranks")
-        draw = dict(first)
-        order = first["order"]
-        compiled_decode = first["phase"] in compiled_decode_phases
-        spans = {"isolated": set(order)}
-        if not compiled_decode:
-            spans.update(joined=set(order[1:]), left=set(order[:-1]), right=set(order[1:]))
-        fields = spans.keys() | ({"whole", "graph_replays"} if compiled_decode else {"whole"})
+        draw = dict(ranks[0])
+        compiled = draw.get("phase") in compiled_decode_phases
+        spans = _trial_spans(draw, compiled)
+        for row in ranks[1:]:
+            _trial_spans(row, compiled)
+            require(all(row[key] == draw[key] for key in ("phase", "rep", "order")), "different trial order across ranks")
         for side in ("A", "B"):
             values = [row[side] for row in ranks]
-            for value in values:
-                require(isinstance(value, dict) and value.keys() == fields
-                        and (not compiled_decode or exact_json_equals(value["graph_replays"], 1))
-                        and _duration_ms(value["whole"])
-                        and all(isinstance(value[key], dict) and value[key].keys() == modules
-                                and all(map(_duration_ms, value[key].values()))
-                                for key, modules in spans.items()),
-                        "invalid compiled CUDA graph event draw" if compiled_decode else "invalid CUDA event draw")
             draw[side] = {key: {m: max(v[key][m] for v in values) for m in values[0][key]} for key in spans}
             draw[side]["whole"] = max(v["whole"] for v in values)
-            if compiled_decode:
+            if compiled:
                 draw[side]["graph_replays"] = 1
         combined.append(draw)
     return combined
