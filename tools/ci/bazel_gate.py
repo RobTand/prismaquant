@@ -251,8 +251,60 @@ def aggregate_shards(population, shards, records, *, require_execution=False,
             'budget_warnings': [warning for result in results for warning in result['budget_warnings']]}
 
 
+def cancellation_record(client, invocation, *, children=False, source=None):
+    """Bind the lookup to one acknowledged invocation before following any child IDs."""
+    request = {'selector': {'invocation_id': invocation}, 'include_child_invocations': children}
+    response = client.call('GetInvocation', request, timeout=15, **({'strict': True} if source else {}))
+    if response.get('nextPageToken') or response.get('next_page_token'):
+        raise GateError('incomplete invocation evidence')
+    record, = response['invocation']
+    identities = {row[key] for row in (record, record.get('id', {}))
+                  for key in ('invocationId', 'invocation_id') if key in row}
+    if identities != {invocation}:
+        raise GateError('wrong invocation identity')
+    if source:
+        for field, alias, value in (('repoUrl', 'repo_url', source[0]), ('commitSha', 'commit_sha', source[1])):
+            if {record[k] for k in (field, alias) if k in record} != {value}:
+                raise GateError('wrong invocation source')
+    return record
+
+
+def cancel_tree(client, invocation, cancel, *, source=None):
+    """Cancel each known child once before its runner. Track discovery failures separately."""
+    outcomes = {}
+    discovered = interrupted = False
+    try:
+        record = cancellation_record(client, invocation, children=True, source=source)
+        children = record.get('childInvocations', record.get('child_invocations', []))
+        if not isinstance(children, list) or ('child_invocations' in record and children != record['child_invocations']):
+            raise GateError('ambiguous child list')
+        for child in children:
+            target = child.get('invocationId', child.get('invocation_id'))
+            if (not isinstance(target, str) or not target or target == invocation
+                    or child.get('invocation_id', target) != target):
+                raise GateError('invalid child identity')
+            outcomes[target] = 'unconfirmed'
+        discovered = True
+    except KeyboardInterrupt:
+        interrupted = True
+    except (Exception, SystemExit):
+        pass
+    outcomes[invocation] = 'unconfirmed'
+    for target in outcomes:
+        try:
+            outcomes[target] = cancel(target)
+        except KeyboardInterrupt:
+            interrupted = True
+        except (GateError, SystemExit):
+            outcomes[target] = 'refused'
+        except Exception:
+            pass
+    return {'children_verified': discovered, 'outcomes': outcomes, 'interrupted': interrupted}
+
+
 def bep_run(text, *, returncode):
     statuses, executed, cached = {}, set(), set()
+    expected, fresh = {}, {}
     invocation = None
     try:
         for line in text.splitlines():
@@ -263,7 +315,18 @@ def bep_run(text, *, returncode):
             summary = identity.get('testSummary')
             if summary:
                 label = summary['label']
-                status = event.get('testSummary', {}).get('overallStatus', 'NO_STATUS')
+                detail = event.get('testSummary', {})
+                status = detail.get('overallStatus', 'NO_STATUS')
+                # Bazel encodes an unsharded test as zero shards and omits zero protobuf fields.
+                runs, shards = detail.get('runCount'), detail.get('shardCount', 0)
+                if (label in expected or type(runs) is not int or runs < 1
+                        or type(shards) is not int or shards < 0
+                        or detail.get('totalNumCached')
+                        or detail.get('totalRunCount', runs * (shards or 1)) != runs * (shards or 1)
+                        or detail.get('attemptCount', 1) not in (1, runs)):
+                    expected[label] = None
+                else:
+                    expected[label] = [runs, shards or 1]
                 # Conflicting terminal records cannot erase an observed failure.
                 if statuses.get(label, 'PASSED') == 'PASSED':
                     statuses[label] = status
@@ -271,20 +334,47 @@ def bep_run(text, *, returncode):
             if result:
                 evidence = event.get('testResult', {})
                 # A test that ran and failed is named even when a stopped run left it no summary.
-                if (evidence.get('status', 'PASSED') not in ('PASSED', 'NO_STATUS')
-                        and statuses.get(result['label'], 'PASSED') == 'PASSED'):
-                    statuses[result['label']] = evidence['status']
+                label, status = result['label'], evidence.get('status', 'NO_STATUS')
+                if status not in ('PASSED', 'NO_STATUS') and statuses.get(label, 'PASSED') == 'PASSED':
+                    statuses[label] = status
                 if evidence.get('cachedLocally') or evidence.get('executionInfo', {}).get('cachedRemotely'):
-                    cached.add(result['label'])
-                elif evidence.get('status'):
-                    executed.add((result['label'], result.get('run', 1),
-                                  result.get('shard', 0), result.get('attempt', 1)))
+                    cached.add(label)
+                else:
+                    run, shard, attempt = result.get('run'), result.get('shard', 0), result.get('attempt')
+                    if status != 'NO_STATUS':
+                        executed.add((label, run, shard, attempt))
+                    # Output-only events are not passes. They cannot supply prequeue evidence.
+                    if status == 'PASSED':
+                        fresh.setdefault(label, []).append([run, shard, attempt])
+                    else:
+                        expected[label] = None
     except (ValueError, TypeError, AttributeError, KeyError):
         raise GateError('Bazel build events are malformed or incomplete') from None
     counts = dict(Counter(row[0] for row in executed))
     return {'statuses': statuses, 'invocation': invocation, 'returncode': returncode,
             'executed_test_actions': len(executed), 'executed_by_label': counts,
-            'cached_labels': sorted(cached)}
+            'cached_labels': sorted(cached), 'expected_by_label': expected, 'fresh_passes': fresh}
+
+
+def complete_fresh_run(receipt, selected):
+    expected, fresh = receipt.get('expected_by_label'), receipt.get('fresh_passes')
+    counts = receipt['executed_by_label']
+    if any(not isinstance(field, dict) or field.keys() != set(selected) for field in (counts, expected, fresh)):
+        return False
+    for label, shape in expected.items():
+        if not isinstance(shape, list) or len(shape) != 2 or any(type(n) is not int or n < 1 for n in shape):
+            return False
+        runs, shards = shape
+        rows = fresh[label]
+        if (type(counts[label]) is not int or counts[label] != runs * shards
+                or not isinstance(rows, list) or len(rows) != counts[label]
+                or any(not isinstance(row, list) or len(row) != 3 or any(type(n) is not int for n in row)
+                       for row in rows)):
+            return False
+        for index, (run, shard, attempt) in enumerate(sorted(rows)):
+            if (run, shard, attempt) != (index // shards + 1, index % shards + 1, 1):
+                return False
+    return True
 
 
 def architecture_result(population, run, *, budget_warnings=(), require_execution=False):

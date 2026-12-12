@@ -163,7 +163,19 @@ def gate_junit_identity(case, files=None):
     return filename, nodeid
 
 
-def _budget_timings(junit, files, config, collected_files=None):
+def _phase_selection(collection, files, exit_code, report=None):
+    selected = collection.get('selected')
+    if (collection.get('collection_failed') is not False or set(collection.get('seen', ())) != set(files)
+            or not isinstance(selected, list) or (exit_code == 5 and selected)):
+        raise ValueError('incomplete pytest collection')
+    if report is not None:
+        ids = (gate_junit_identity(case, files)[1] for case in report.iter('testcase'))
+        if sorted(selected) != sorted(node for node in ids if node is not None):
+            raise ValueError('isolated cgroup phase did not execute its selected nodes')
+    return selected
+
+
+def _budget_timings(junit, files, config, collected_files=None, identities=None):
     observed, seconds, file_seconds = set(), {}, {}
     for case in ET.parse(junit).iter('testcase'):
         filename, nodeid = gate_junit_identity(case, files)
@@ -176,7 +188,8 @@ def _budget_timings(junit, files, config, collected_files=None):
             raise ValueError('JUnit timing missing or invalid for ' + nodeid) from error
         if not math.isfinite(elapsed) or elapsed < 0:
             raise ValueError('JUnit timing must be finite nonnegative seconds: ' + nodeid)
-        observed.add(filename)
+        if identities is not None:
+            identities.append(((filename, nodeid), elapsed))
         if filename in config.get('file_seconds', {}):
             file_seconds[filename] = file_seconds.get(filename, 0) + elapsed
         else:
@@ -277,6 +290,7 @@ def run_plan(plan: dict, *, root: Path, output: Path, junit: Path,
                        if not name.startswith('LD_') and name not in {'BUILDBUDDY_API_KEY', 'MERGIFY_TOKEN'}} | cpu_env
         collection_path = junit.with_suffix('.collection.json')
         collection_path.unlink(missing_ok=True)
+        junit.unlink(missing_ok=True)
         environment['GATE_COLLECTION_REPORT'] = str(collection_path.resolve())
         environment['GATE_ASSIGNED_FILES'] = json.dumps(files)
         environment.pop('GATE_NODE_PARTITION', None)
@@ -293,6 +307,7 @@ def run_plan(plan: dict, *, root: Path, output: Path, junit: Path,
         print('GATE_PYTEST_START', flush=True)
         result = execute(command, cwd=root, env=environment, check=False)
         collection = json.loads(collection_path.read_text()) if collection_path.exists() else {}
+        phases = [(collection, files, result.returncode)]
         own_files = sorted(set(collection.get('own_cgroup_files', [])))
         if set(own_files) - set(files):
             raise RuntimeError('isolated cgroup assignment is outside the shard')
@@ -300,6 +315,7 @@ def run_plan(plan: dict, *, root: Path, output: Path, junit: Path,
             scoped_junit = junit.with_suffix('.cgroup.xml')
             scoped_collection = junit.with_suffix('.cgroup.collection.json')
             scoped_collection.unlink(missing_ok=True)
+            scoped_junit.unlink(missing_ok=True)
             scoped_env = {key: environment[key] for key in ('HOME', 'PATH', 'TMPDIR', 'PYTHONPATH')
                           if key in environment} | cpu_env
             scoped_env.update(GATE_ASSIGNED_FILES=json.dumps(own_files),
@@ -319,25 +335,21 @@ def run_plan(plan: dict, *, root: Path, output: Path, junit: Path,
             if scoped.returncode not in (0, 5):
                 # Preserve any definite test failure from either phase.
                 result = type('Exit', (), {'returncode': 1 if 1 in (result.returncode, scoped.returncode) else 75})()
-            if scoped.returncode == 5:
-                coverage = json.loads(scoped_collection.read_text())
-                if coverage['collection_failed'] or set(coverage['seen']) != set(own_files):
-                    raise RuntimeError('isolated cgroup phase did not collect its complete assignment')
             if scoped_junit.exists():
                 tree = ET.parse(junit)
                 extra = ET.parse(scoped_junit).getroot()
+                phases.append((json.loads(scoped_collection.read_text()) if scoped_collection.exists() else {},
+                               own_files, scoped.returncode, extra))
                 tree.getroot().extend(list(extra) if extra.tag == 'testsuites' else [extra])
                 tree.write(junit, encoding='utf-8', xml_declaration=True)
             elif result.returncode != 1:
                 raise RuntimeError('isolated cgroup phase has no JUnit verdict')
         print('GATE_PYTEST_END', flush=True)
-        collection = json.loads(collection_path.read_text()) if collection_path.exists() else None
-        collected_files = set(collection['seen']) if collection else None
+        collected_files = set(collection.get('seen', []))
         record['collection'] = collection
         pytest_code = result.returncode
         # A module-level skip or complete deselection legitimately has no tests.
-        if (pytest_code == 5 and collection and not collection['collection_failed'] and
-                set(collected_files) == set(files)):
+        if pytest_code == 5 and collection.get('collection_failed') is False and collected_files == set(files):
             pytest_code = 0
         record['pytest_exit_code'] = pytest_code
         record['verdict'] = 'fail' if pytest_code == 1 else None
@@ -355,25 +367,17 @@ def run_plan(plan: dict, *, root: Path, output: Path, junit: Path,
                 raise RuntimeError(f'pytest exited {result.returncode}, without a complete test verdict')
             record['verdict'] = 'pass'
         try:
-            costs = _budget_timings(junit, files, config, collected_files)
+            identities = []
+            costs = _budget_timings(junit, files, config, collected_files, identities)
+            executed = sorted(node for (_, node), _ in identities if node is not None)
+            selected = sorted(node for phase in phases for node in _phase_selection(*phase))
+            record['execution_coverage'] = {'selected': selected, 'executed': executed}
+            if selected != executed or len(set(selected)) != len(selected):
+                raise ValueError('selected nodes did not execute exactly once')
             if partition:
-                if not collection or collection['collection_failed']:
-                    raise ValueError('split-file collection is incomplete')
                 collected = collection.get('split_collected', {})
                 if set(collected) != set(partition['owners']):
                     raise ValueError('split-file collection does not match the partition')
-                identities = [(gate_junit_identity(case, files), float(case.get('time', 0)))
-                              for case in ET.parse(junit).iter('testcase')]
-                all_executed = sorted(node for (path, node), seconds in identities if node is not None)
-                selected = collection['selected'][:]
-                if own_files:
-                    scoped_coverage = json.loads(scoped_collection.read_text())
-                    if scoped_coverage['collection_failed']:
-                        raise ValueError('serial-phase collection is incomplete')
-                    selected.extend(scoped_coverage['selected'])
-                record['execution_coverage'] = {'selected': sorted(selected), 'executed': all_executed}
-                if sorted(selected) != all_executed:
-                    raise ValueError('selected nodes did not execute exactly once')
                 file_limits = {path: limit for path, limit in config.get('file_seconds', {}).items()
                                if path in partition['owners']}
                 record['budget'].update(file_limits=file_limits, file_totals={
@@ -388,7 +392,7 @@ def run_plan(plan: dict, *, root: Path, output: Path, junit: Path,
             record['budget_warnings'] = costs
             if costs:
                 _write_budget_warnings(junit, costs)
-        except (OSError, ValueError, ET.ParseError) as error:
+        except (OSError, ValueError, TypeError, ET.ParseError) as error:
             record['budget'].update(status='unavailable', reason=str(error))
             # A definite test failure remains final even if timing evidence is lost.
             if record['verdict'] != 'fail':
