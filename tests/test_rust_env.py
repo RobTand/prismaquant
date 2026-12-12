@@ -285,6 +285,11 @@ def test_engine_prefers_the_environment_then_the_local_then_the_published_build(
 
 def test_engine_refuses_a_missing_or_tampered_engine(tmp_path, monkeypatch):
     rust_env = _engine_sources(monkeypatch, tmp_path)
+    monkeypatch.setattr(rust_env, "BUILD_SCRIPT", tmp_path / "builder.py")
+    with pytest.raises(RustEnvError, match="no pq-io-rs engine") as error:
+        rust_env.locate_engine("pq-io-rs", {})
+    assert rust_env.BUILD_COMMAND not in str(error.value)
+    rust_env.BUILD_SCRIPT.touch()
     with pytest.raises(RustEnvError, match=re.escape(f"no pq-io-rs engine: set PQ_IO_RS, or build the engines with {rust_env.BUILD_COMMAND}")):
         rust_env.locate_engine("pq-io-rs", {})
     manifest, paths, _ = _write_full_manifest(tmp_path)

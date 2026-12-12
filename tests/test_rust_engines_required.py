@@ -1,4 +1,4 @@
-"""With no engine anywhere, every Rust bridge refuses; none of them answers in Python (#5975)."""
+"""In a source checkout every Rust bridge refuses a missing engine (#5975)."""
 from __future__ import annotations
 
 import re
@@ -32,12 +32,26 @@ def test_every_python_bridge_is_listed():
     assert ENTRY_POINTS.keys() == rust_engines.KNOWN_CRATES.keys() - {"pq-graph-rs"}
 
 
+@pytest.mark.parametrize("crate,bridge,error", [
+    ("pq-catalog-rs", catalog_rs, catalog_rs.CatalogRsError),
+    ("pq-io-rs", io_rs, io_rs.IoRsError),
+    ("pq-allocator-core-rs", allocator_core_rs, allocator_core_rs.AllocatorCoreError),
+])
+def test_incompatible_library_refuses_python_fallback(monkeypatch, crate, bridge, error):
+    monkeypatch.setattr(bridge, "_cache" if bridge is io_rs else "_loaded", {})
+    monkeypatch.setattr(bridge, "ABI_VERSION", -1)
+    with pytest.raises(error, match="ABI version differs"):
+        ENTRY_POINTS[crate]()
+
+
 @pytest.mark.parametrize("crate", sorted(ENTRY_POINTS))
-def test_a_missing_engine_is_refused(monkeypatch, crate):
+def test_a_missing_engine_is_refused(monkeypatch, tmp_path, crate):
     for name in rust_engines.ALLOWED_ENV_KEYS:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(rust_engines, "_manifest_docs", lambda: ())
     monkeypatch.setattr(rust_engines, "_engines", {})
+    monkeypatch.setattr(rust_engines, "BUILD_SCRIPT", tmp_path / "builder.py")
+    rust_engines.BUILD_SCRIPT.touch()
     path_env = rust_engines.KNOWN_CRATES[crate][0]
     with pytest.raises(rust_engines.RustEnvError, match="^" + re.escape(
             f"no {crate} engine: set {path_env}, or build the engines with {rust_engines.BUILD_COMMAND}") + "$"):

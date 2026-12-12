@@ -29595,6 +29595,25 @@ pq_py_library(
 )
 
 pq_py_test(
+    name = "test_portable_engines",
+    path = "tests/test_portable_engines.py",
+    library = ":test_portable_engines_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    data = [
+        "//:files/rust/crates",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_mtp_profile_source_validation_audit",
     path = "tests/test_mtp_profile_source_validation_audit.py",
     library = ":test_mtp_profile_source_validation_audit_lib",
@@ -43445,6 +43464,28 @@ pq_py_library(
         ":test_streamed_cost_checkpoints_lib",
         "@pq_pip//pytest",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "test_portable_engines_lib",
+    srcs = [
+        "test_portable_engines.py",
+    ],
+    data = [
+        "//:rust/Cargo.toml",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/allocator_core_rs",
+        "//:prismaquant/allocator_solver",
+        "//:prismaquant/catalog_rs",
+        "//:prismaquant/digests",
+        "//:prismaquant/io_rs",
+        "//:prismaquant/pact_checkpoint_catalog",
+        "//:prismaquant/pact_checkpoint_files",
+        "//:prismaquant/rust_engines",
+        "@pq_pip//pytest",
     ],
 )
 
