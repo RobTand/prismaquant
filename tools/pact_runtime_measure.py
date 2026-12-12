@@ -22,7 +22,7 @@ from prismaquant.pact_campaign_io import require_spark_host, runtime_result, ser
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
 from prismaquant.pact_campaign_io import measured_environment, campaign_label, pin, read_pin, require, source_model_config, write
 from prismaquant.pact_campaign_roles import validate_serving_targets
-from tools.pact_runtime_live import live_probe_worker
+from tools.pact_runtime_live import TraceIndex, live_probe_worker
 
 
 def launch_agreement(contract, scope, op, phase, fmt, record, image, *, measured=False, m=None, cells=None):
@@ -489,6 +489,7 @@ def _measure_arm(stage, spec, base, output):
             order = captured[0]["order"]
             require(expected_order in (None, tuple(order)) and all(row["order"] == order for row in captured),
                     "execution order differs from bootstrap or across TP ranks")
+            trace_index = TraceIndex(order)
             rng = Random(f"{spec['seed']}/{spec['arm']}/{phase}")
             draws = [defaultdict(list) for _ in ranks]
             compiled_decode = is_compiled_decode_phase(graph_mode, batch_size=len(windows), context_length=length)
@@ -512,6 +513,7 @@ def _measure_arm(stage, spec, base, output):
                         rows, _ = forward(prompts, mode="graph_whole")
                     else:
                         rows, _ = forward(prompts, mode=kind, stop_after=left)
+                        expected = trace_index.prefix(left)
                     for r, row in enumerate(rows):
                         sample = samples[r][side]
                         if kind in ("right", "isolated"):
@@ -524,7 +526,6 @@ def _measure_arm(stage, spec, base, output):
                             sample["whole"] = row["whole"]
                             sample["graph_replays"] = 1
                         else:
-                            expected = order[:order.index(left)+1] if left else order
                             require(row["order"] == expected and all(captured[r]["records"][m] == rec
                                     for m, rec in row["records"].items()), "unstable native trace")
                             if left:
