@@ -47,7 +47,7 @@ def test_wheel_and_sdist_ship_glm_ownership_declaration(tmp_path, monkeypatch):
 
     root = Path(__file__).resolve().parents[1]
     declaration = "prismaquant/lane_specs/glm_fused_ownership/prismaquant.tessera_lane.json"
-    for source in (root / "pyproject.toml", root / "MANIFEST.in", root / "README.md", root / declaration):
+    for source in (root / "pyproject.toml", root / "README.md", root / declaration):
         destination = tmp_path / source.relative_to(root)
         destination.parent.mkdir(parents=True, exist_ok=True)
         copyfile(source, destination)
@@ -55,6 +55,8 @@ def test_wheel_and_sdist_ship_glm_ownership_declaration(tmp_path, monkeypatch):
     with ZipFile(tmp_path / build_wheel(str(tmp_path))) as wheel:
         assert wheel.read(declaration) == (root / declaration).read_bytes()
     build_sdist(str(tmp_path))
+    subprocess.run(["git", "init", "-q", tmp_path], check=True)
+    subprocess.run(["git", "-C", tmp_path, "add", "prismaquant"], check=True)
     subprocess.run([sys.executable, root / ".github/scripts/check_dist.py", tmp_path, tmp_path], check=True)
 
 

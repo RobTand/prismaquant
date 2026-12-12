@@ -16,9 +16,8 @@
 # that setup is done the publish job fails with an OIDC error and nothing is
 # uploaded.
 #
-# Action pins are exact patch tags, not floating major refs: a re-pointable ref
-# is a supply-chain surface, and the publish job holds an OIDC token that can
-# upload under our project name. Same rationale as ci.yml.
+# Action pins are full commit SHAs, as in ci.yml and gate.yml. A tag can move,
+# and the publish job holds an OIDC token that can upload under our project name.
 
 name: Release
 
@@ -40,7 +39,7 @@ jobs:
       repository_url: ${{ steps.meta.outputs.repository_url }}
       project_url: ${{ steps.meta.outputs.project_url }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
 
@@ -52,7 +51,7 @@ jobs:
             exit 1
           }
 
-      - uses: actions/setup-python@v7.0.0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
         with:
           python-version: "3.12"
 
@@ -106,7 +105,7 @@ jobs:
           print(f"{built} -> {'TestPyPI' if pre else 'PyPI'}", file=sys.stderr)
           PY
 
-      - uses: actions/upload-artifact@v7.0.1
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
           name: dist
           path: dist/
@@ -121,13 +120,13 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
-      - uses: actions/setup-python@v7.0.0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
         with:
           python-version: "3.12"
 
-      - uses: actions/download-artifact@v8.0.1
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
         with:
           name: dist
           path: dist
@@ -179,18 +178,18 @@ jobs:
     permissions:
       id-token: write   # OIDC token for Trusted Publishing. Nothing else.
     steps:
-      - uses: actions/download-artifact@v8.0.1
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
         with:
           name: dist
           path: dist
 
-      # Pinned to an exact release rather than the `release/v1` branch PyPA's
-      # docs suggest: a branch ref is re-pointable, and this action holds a
+      # Pinned to a commit rather than the `release/v1` branch PyPA's docs
+      # suggest: a branch or tag ref is re-pointable, and this action holds a
       # token that can upload under our project name. Publishes everything in
       # dist/ plus PEP 740 attestations. `skip-existing` is deliberately NOT
       # set — republishing an existing version is a mistake and PyPI must
       # refuse it loudly.
-      - uses: pypa/gh-action-pypi-publish@v1.14.1
+      - uses: pypa/gh-action-pypi-publish@ba38be9e461d3875417946c167d0b5f3d385a247  # v1.14.1
         with:
           repository-url: ${{ needs.build.outputs.repository_url }}
           print-hash: true
@@ -202,7 +201,7 @@ jobs:
     permissions:
       contents: write   # only this job may write to the repo
     steps:
-      - uses: actions/download-artifact@v8.0.1
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
         with:
           name: dist
           path: dist

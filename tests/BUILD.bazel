@@ -14916,7 +14916,6 @@ pq_py_library(
         "test_tessera_pin_provisioner.py",
     ],
     data = [
-        "//:MANIFEST.in",
         "//:pyproject.toml",
         "//:tools/provision_tessera_pin.py",
         "//:tools/resolve_tessera_dev_pin.py",
@@ -17698,7 +17697,7 @@ pq_py_library(
     ],
     data = [
         "//:.github/scripts/check_dist.py",
-        "//:files/prismaquant/lane_specs",
+        "//:prismaquant/README.md",
         "test_check_dist.py",
     ],
     deps = [
@@ -20375,7 +20374,6 @@ pq_py_library(
     ],
     data = [
         "//:.github/scripts/check_dist.py",
-        "//:MANIFEST.in",
         "//:README.md",
         "//:files/experiments",
         "//:files/prismaquant",
@@ -45437,20 +45435,6 @@ pq_py_test(
     path = "tests/test_check_dist.py",
     library = ":test_check_dist_lib",
     deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:prismaquant/__init__",
-        "//:prismaquant/lane_spec",
-        "//:prismaquant/serve_checkpoint",
-        "//:prismaquant/tessera_export_lane",
-        "//:prismaquant/tessera_glm_ownership",
-        "//:prismaquant/tessera_lane",
-        "//:prismaquant/tessera_plan_writer",
-        "//:prismaquant/validate_assignments_kl",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/measure_vllm_full_kl",
-        "//:tools/measure_vllm_wikitext_ppl",
-        "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
     timeout = "moderate",
