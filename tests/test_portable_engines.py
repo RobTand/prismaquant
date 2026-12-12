@@ -73,7 +73,6 @@ def test_solve_without_allocator_engine():
     (allocator_core_rs, allocator_core_rs.allocator_core_engine, allocator_core_rs.AllocatorCoreError),
 ])
 def test_invalid_override_never_selects_python(monkeypatch, tmp_path, bridge, resolve, error):
-    path = tmp_path / "broken.so"
     monkeypatch.setenv(bridge.LIB_ENV, "")
     with pytest.raises(error, match="SHA-256"):
         resolve()
@@ -81,10 +80,12 @@ def test_invalid_override_never_selects_python(monkeypatch, tmp_path, bridge, re
     monkeypatch.setenv(bridge.SHA_ENV, "0" * 64)
     with pytest.raises(rust_engines.RustEnvError, match="set without"):
         resolve()
-    monkeypatch.setenv(bridge.LIB_ENV, str(path))
+    monkeypatch.setenv(bridge.LIB_ENV, str(tmp_path / "missing.so"))
     with pytest.raises(error, match="cannot open"):
         resolve()
+    path = tmp_path / "broken.so"
     path.write_bytes(b"invalid")
+    monkeypatch.setenv(bridge.LIB_ENV, str(path))
     with pytest.raises(error, match="SHA-256 mismatch"):
         resolve()
     monkeypatch.setenv(bridge.SHA_ENV, hashlib.sha256(b"invalid").hexdigest())
