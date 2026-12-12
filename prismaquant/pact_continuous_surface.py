@@ -396,7 +396,7 @@ def _integer_allocation(names, rows, byte_cap, latency_cap):
     if latency_cap is not None:
         constraints.append(LinearConstraint([c.latency_ms for c in options] + [0.] * len(shared), -np.inf, latency_cap))
     result = milp(loss / (max(loss) or 1), integrality=np.ones(width), bounds=Bounds(0, 1),
-                  constraints=constraints, options={"mip_rel_gap": 0.})
+                  constraints=constraints, options={"mip_rel_gap": 0., "mip_abs_gap": 0.})
     if not result.success:
         raise ValueError(f"no verified allocation: {result.message}")
     picked = [c for c, x in zip(options, result.x[:count], strict=True) if x > .5]
