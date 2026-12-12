@@ -967,6 +967,13 @@ def test_shared_table_incumbent_replays_six_bytes_and_keeps_unseeded_challenger(
     assert open_gap["acquisition"]["releases"][0]["dual_lower"] == 0.
     assert open_gap["acquisition"]["releases"][0]["incumbent"] == 1.
     assert ("b", high) in open_gap["next_batches"][0]["missing_evals"]
+    request.update(timings=dict(dense={high: dict(score_seconds=3)}, load_seconds=1, teacher_seconds=6),
+                   release_sharing=dict(budgets=request["budgets"], alpha=.25))
+    shared = run()["acquisition"]
+    batch, = shared["next_batches"]
+    assert shared["sharing_pending"] and batch["early_stop_bounds"]["b"][high] == 1.25
+    assert batch["marginal_seconds"] == 10
+    del request["release_sharing"]
     costs["b"][high] = held
     release, = run()["acquisition"]["releases"]
     assert release["certified"] and release["assignment"] == {"a":high, "b":high}
@@ -1180,3 +1187,50 @@ def test_step1a_measured_marginal_cost_groups_layers_and_shares_teacher():
     assert first["missing_evals"] == [("a", fmt), ("b", other)] and first["missing_wires"] == [("a", fmt)]
     assert first["marginal_seconds"] == 16 and last["marginal_seconds"] == 42
     assert run(2)[0]["marginal_seconds"] == 51
+
+
+def test_step1a_routed_support_and_every_forced_price_match_enumeration():
+    from fractions import Fraction
+    from prismaquant.pact_campaign_roles import format_lane
+    from prismaquant.pact_frontier_acquisition import _mixed_choices
+
+    # The lower q256 happens to use more private bytes. At price 1 all single-class profiles tie.
+    a, b, c = rates = [f"{BF}_R{q}" for q in (512, 640, 768)]
+    groups = [("g", "u"), ("d",), ("G", "U"), ("D",)]
+    domain = dict.fromkeys("gudGUD", rates)
+    sizes, losses = {a: 10, b: 1, c: 4}, {a: 1, b: 10, c: 7}
+    block = dict(layer=0, structure="routed_moe", max_classes=2, profile_groups=groups,
+                 member_byte_floors=dict.fromkeys(domain, sizes), class_opening_bytes={format_lane(a)[:2]: 3})
+    def cell(n, f):
+        return Fraction(losses[f]), Fraction(losses[f]+1), False
+    priced, alternatives = set(), []
+    for g, d, h, e in product(rates, repeat=4):
+        assignment = dict(g=g, u=g, d=d, G=h, U=h, D=e)
+        if (g, d, h, e) in ((b, b, b, b), (b, a, b, b), (a, a, a, a)):
+            priced.add(tuple(sorted(assignment.items())))
+        else:
+            size = sum(sizes[f] for f in assignment.values()) + (3 if (g, d) != (h, e) else 0)
+            alternatives.append((size, sum(losses[f] for f in assignment.values()), assignment))
+    support, = (r["unpriced"] for r in _mixed_choices(block, domain, cell, priced, [100]) if r.get("relaxation"))
+    for price in map(Fraction, (0, "2/3", 1, "4/3", 2)):
+        forced = dict.fromkeys(product(domain, rates), float("inf"))
+        winner = support(price, "lower", forced)
+        points = [(loss + price*size, size, loss, row) for size, loss, row in alternatives]
+        _, size, loss = min(p[:3] for p in points)
+        assert winner == (size, loss)
+        assert support(price, "statistical") == (size, loss+6)
+        for (unit, fmt), actual in forced.items():
+            assert actual == min(v for v, _, _, row in points if row[unit] == fmt)
+
+
+def test_step1a_cutoff_uses_an_unrequested_mixed_completion():
+    from prismaquant.pact_frontier_acquisition import propose
+
+    lo, mid, hi = [f"{BF}_R{q}" for q in (512, 640, 768)]
+    costs = {"a": {lo: {"b2": 8}, mid: {"b2": 0}}, "b": {lo: {"b2": 2}, mid: {"b2": 3}, hi: {"b2": 9}}}
+    wires = {(u, f) for u in costs for f in costs[u]}
+    # Request a/hi via the explicit hi row. Its best sibling is b/lo, absent from the request.
+    choices = [dict(assignment=dict.fromkeys("ab", f), resident_bytes=1) for f in (lo, hi)]
+    block = dict(layer=0, choices=choices, relaxed_formats=[{"a": [lo, mid, hi], "b": [lo, mid, hi]}])
+    plan = propose(costs, {"pair": block}, [dict(resident_bytes=1)], wires)
+    assert plan["next_batches"][0]["early_stop_bounds"]["a"][hi] == 8

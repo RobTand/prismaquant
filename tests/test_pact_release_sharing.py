@@ -57,6 +57,10 @@ def test_five_cap_integer_replay():
         assert Fraction(r["b2_exact"]) <= Fraction(201, 200)*Fraction(r["reference_b2_exact"])
     weighted = master.solve(gamma=0)
     assert [r["b2_exact"] for r in weighted["releases"]] == [r["b2_exact"] for r in ref["releases"]]
+    pinned = master.solve(pin_flagship=True)
+    assert pinned["releases"][-1] == ref["releases"][-1]
+    assert pinned["pricing_lower_bound"] <= pinned["repo_bytes"] < ref["repo_bytes"]
+    print("pinned savings in frame bytes", ref["repo_bytes"] - pinned["repo_bytes"], pinned["status"])
     print("five_cap", json.dumps({k: joint[k] for k in ("repo_bytes", "pricing_lower_bound", "status", "integer_status",
                                                          "adjacent_new_wire_bytes")}),
           "independent", ref["repo_bytes"],
@@ -248,6 +252,12 @@ def test_step1a_pin_flagship_rejects_equal_loss_substitution():
     assert report["releases"][-1]["formats"] == report["independent"]["releases"][-1]["formats"]
     assert report["repo_bytes"] == 5
     assert verified_release_rows(policy, report, schedule, catalog, plan, **args)[-1][3] == "200"
+    low = next(iter(catalog))
+    default = share_releases(dict(budgets=policy["budgets"], incumbent={"b": [low, low]}, indifference=1),
+                             schedule, catalog, plan, **args)
+    assert default["pin_flagship"] and default["releases"] == report["releases"]
+    with pytest.raises(ValueError, match="pin_flagship"):
+        share_releases(policy | dict(pin_flagship=1), schedule, catalog, plan, **args)
     schedule["blocks"][0][0]["loss"] = 200
     schedule["blocks"][0][0]["wire_bytes"] = 4
     single = dict(budgets=policy["budgets"][1:], pin_flagship=False)
