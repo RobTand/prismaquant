@@ -30,14 +30,25 @@ class OutputFisher:
                     self.sums[name] = part.clone()
         output.requires_grad_(True).register_hook(accumulate)
 
-    @torch.no_grad()
-    def cotangent(self, logits):
-        """The gradient of summed cross entropy for this contiguous run of token rows."""
-        p = logits.detach().flatten(0, -2).float().softmax(-1)
+    def _draw(self, rows):
+        p = rows.float().softmax(-1)
         labels = torch.multinomial(p.cpu(), 1, generator=self.generator).to(p.device)
         p.scatter_add_(1, labels, p.new_full(labels.shape, -1))
         self.tokens += len(labels)
-        return p.reshape(logits.shape)
+        return p
+
+    @torch.no_grad()
+    def cotangent(self, logits, out=None):
+        """Sample complete rows in order. Only one probability chunk crosses to the CPU."""
+        rows = logits.flatten(0, -2)
+        step = _token_chunks(rows.shape[-1])
+        if out is None:
+            if len(rows) <= step:
+                return self._draw(rows).view_as(logits)
+            out = rows.new_empty(rows.shape, dtype=torch.float32)
+        for chunk, dest in zip(rows.split(step), out.split(step), strict=True):
+            dest.copy_(self._draw(chunk))
+        return out.view_as(logits)
 
     def pull_head(self, hidden, head):
         """Pull one token chunk through the native head. Its hook sees the native output dtype."""
@@ -58,10 +69,8 @@ class OutputFisher:
         """Small models without decoder boundaries use their native post-head operations."""
         rows = logits.reshape(sequences, -1, logits.shape[-1])
         gradient = torch.empty_like(rows)
-        step = _token_chunks(rows.shape[-1])
         for row, dest in zip(rows, gradient, strict=True):
-            for chunk, out in zip(row.split(step), dest.split(step), strict=True):
-                out.copy_(self.cotangent(chunk))
+            self.cotangent(row, dest)
         logits.backward(gradient.reshape_as(logits))
 
     def record_routes(self, groups, ids, experts):

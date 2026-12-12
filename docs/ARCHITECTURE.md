@@ -26960,8 +26960,8 @@ no other read is speculative. A prefetch only overlaps a read, so it never ends 
 commits nothing (`reservation_probe`) has no room for it beside the installed layer, the log says so and that layer
 loads at its own install, after the current one is released. (GB10 2026-12-08: the prefetch admission of one Qwen4
 layer charges 20.4 GB above the host floor, and with the 68.7 GB cotangent plane on the device it ran 0-2 GB above
-that need.) The guard admits the head and two layers, never the whole body, so the teacher does not
-have to fit in memory. The source is read twice, once per sweep; the last forward layer prefetches itself again for the
+that need.) The guard keeps the head and admits two layers when possible, or one without prefetch if only one fits.
+The source is read twice, once per sweep; the last forward layer can prefetch itself again for the
 reverse sweep. Capture-routes and capture-hessians keep the resident teacher.
 `native_teacher` also gives each Qwen4 QSA indexer its key selection without the per-query loop of the image's
 transformers build (`model_profiles.qwen4_exp.select_visible_keys`) when no query sees more keys than the token budget:
@@ -26989,8 +26989,8 @@ spec) runs eager, one sequence per call. The fit Hessians replay the registered 
 each forward's token workspaces for its batch, and bind a non-eager-B1 backend and batch into the calibration
 identity (`experts_implementation`, `sequence_batch`); `wire_shard` reads a capture without them as eager B1, so a
 Hessian serves only a plan of its own backend and batch. The kernel addresses experts and rows with int64 offsets.
-Before a layer is installed, the early recompute admission, each fixed-wire decode and the device and pinned scratch
-tiers also charge the teacher's layer window: two layers and their largest decode transients, on the device and the host.
+The recompute and fixed-wire checks can reduce the window to one layer before the first install.
+These checks and scratch placement charge the admitted layers and the largest device and host decode transients.
 The device tier also charges the head recompute, which the reverse sweep runs whether the head is priced or not.
 A job with fixed wires only walks every layer, so the initialization audit always covers the whole source. At the end,
 the audit must be complete and no source file may have changed since the teacher opened.
