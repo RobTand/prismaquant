@@ -22,11 +22,16 @@ from .digests import DIRECT_ASCII_SPACED_LAX, DIRECT_UTF8_LAX, bytes_sha256hex
 _SHARED_ROOT = Path('/mnt/shared')
 _INSTANCE = Path('/mnt/shared/flux-migration/INSTANCE')
 _URI_RESOLVER = '/mnt/shared/flux-migration/flux-uri.sh'
-_PROFILE = 'pq.flux.stock-slot.v3'
+_PROFILE = 'pq.flux.stock-slot.v4'
+_PREVIOUS_PROFILE = 'pq.flux.stock-slot.v3'
+# Authenticate old saved argv without keeping a runnable copy of the old wrapper.
+_PREVIOUS_PAYLOAD = '21cb767a1d9a7798c724061fac23b6100f483b9e1d294f567d81980150e6b8cb'
+_PREVIOUS_CELESTIA = '911d685606ca524fb09014d2a346307ff8b87bf26c2f9dc70cb70666a2376ab7'
 _LEGACY_PROFILE = 'pq.flux.fv1-model.perf-memory.v2'
 _THREADS = ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'TORCH_NUM_THREADS')
 _PROPERTIES = frozenset(('x86_64', 'aarch64', 'gb10', 'unified-memory'))
-_HOSTS = frozenset(('dl380g10', 'sparky', 'sparklina'))
+_HOSTS = {'dl380g10': ('/home/rob/tl-gates/flux-validation', 'xfs'),
+          'sparky': ('/tmp/flux-vanilla', 'ext4'), 'sparklina': ('/tmp/flux-vanilla', 'ext4')}
 _F58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
 Status = Literal['succeeded', 'failed', 'canceled', 'dependency-failed', 'running', 'unknown']
 _FAILURES = frozenset(('failed', 'canceled', 'dependency-failed'))
@@ -168,12 +173,13 @@ def _eligible_ranks(model, resources, uri):
     if len(hosts) != len(ranks) or len(set(hosts)) != len(hosts):
         raise ValueError('live Flux R host/rank mapping is ambiguous')
     placement = resources.placement
-    if placement == 'portable':
-        return {rank for rank, host in zip(ranks, hosts) if host in _HOSTS}
     if placement.startswith('host:'):
         return {rank for rank, host in zip(ranks, hosts) if host == placement[5:]}
+    supported = {rank for rank, host in zip(ranks, hosts) if host in _HOSTS}
+    if placement == 'portable':
+        return supported
     members = model['execution'].get('properties', {}).get(placement)
-    return set() if members is None else _allocation_ids(members) & set(ranks)
+    return set() if members is None else _allocation_ids(members) & supported
 
 
 def _profile_identity(resources=None):
@@ -293,7 +299,7 @@ def _shape(resources):
 
 def _payload(roots):
     return r'''
-import json, os, pathlib, shutil, signal, socket, subprocess, sys
+import ctypes, json, os, pathlib, shutil, signal, socket, subprocess, sys, time
 out = pathlib.Path(os.environ['OUT'])
 expected_commit, memory_gib, command = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
 def git(*args):
@@ -314,16 +320,52 @@ os.environ['FLUX_SCRATCH'] = root
 # Native f58 spellings are equivalent; scientific paths require ASCII.
 os.environ['FLUX_JOB_ID'] = os.environ['FLUX_JOB_ID'].replace('ƒ', 'f', 1)
 scratch = pathlib.Path(root) / os.environ['FLUX_JOB_ID']
-child = None
-received = None
+child = received = deadline = None
 def stop(signum, frame):
-    global received
+    global received, deadline
     received = signum
+    deadline = deadline or time.monotonic() + 4.7
     if child is not None:
         try:
             os.killpg(child.pid, signum)
         except ProcessLookupError:
             pass
+
+def reap_group():
+    if child is None:
+        return True
+    end = deadline or time.monotonic() + 4.7
+    for sig, until in ((signal.SIGTERM, end - 0.6), (signal.SIGKILL, end)):
+        try:
+            os.killpg(child.pid, sig)
+        except ProcessLookupError:
+            pass
+        while True:
+            if child.poll() is not None:
+                try:
+                    while os.waitpid(-child.pid, os.WNOHANG)[0]:
+                        pass
+                except ChildProcessError:
+                    pass
+                try:
+                    os.killpg(child.pid, 0)
+                except ProcessLookupError:
+                    return True
+            if time.monotonic() >= until:
+                break
+            time.sleep(0.02)
+    return False
+
+def publish_scratch():
+    temporary = out / 'scratch.json.tmp'
+    data = json.dumps(observation)
+    try:
+        if temporary.write_text(data) != len(data):
+            raise OSError('short scratch receipt write')
+        temporary.replace(out / 'scratch.json')
+    finally:
+        temporary.unlink(missing_ok=True)
+
 for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGALRM, signal.SIGUSR1):
     signal.signal(sig, stop)
 scratch.mkdir(mode=0o700)
@@ -335,24 +377,31 @@ try:
         'root_source': 'instance' if provided_root is not None else 'host-table',
         'filesystem': actual_fs,
         'wrapper_pid': os.getpid(), 'affinity': sorted(os.sched_getaffinity(0))}
-    (out / 'scratch.json').write_text(json.dumps(observation))
+    publish_scratch()
     if received is None:
+        # Linux PR_SET_CHILD_SUBREAPER makes orphaned workers waitable by this wrapper.
+        if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0):
+            raise OSError('cannot adopt payload workers')
         child = subprocess.Popen(command, start_new_session=True)
         observation['child_pid'] = child.pid
-        (out / 'scratch.json').write_text(json.dumps(observation))
-        if received is not None:
-            stop(received, None)
-        code = child.wait()
-    else:
+        publish_scratch()
+        while received is None:
+            try:
+                code = child.wait(timeout=0.5)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+    if received is not None:
         code = 128 + received
 finally:
-    process_group_empty = child is None
-    if child is not None:
-        try:
-            os.killpg(child.pid, 0)
-        except ProcessLookupError:
-            process_group_empty = True
-    shutil.rmtree(scratch)
+    process_group_empty = False
+    try:
+        process_group_empty = reap_group()
+        container = out / 'container.json'
+        if process_group_empty and (not container.exists() or json.loads(container.read_text())['removed'] is True):
+            shutil.rmtree(scratch)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f'Unresolved scratch cleanup at {scratch}: {exc}', file=sys.stderr)
     (out / 'cleanup.json').write_text(json.dumps({'schema': 'pq.flux.cleanup.v1',
         'job_id': os.environ['FLUX_JOB_ID'], 'path': str(scratch), 'removed': not scratch.exists(),
         'process_group_empty': process_group_empty, 'signal': received}))
@@ -369,21 +418,22 @@ finally:
         except (OSError, ValueError, StopIteration, IndexError) as exc:
             observation['memory_peak_error'] = type(exc).__name__
         try:
-            (out / 'scratch.json').write_text(json.dumps(observation))
+            publish_scratch()
         except OSError:
             pass
+if not process_group_empty or scratch.exists():
+    sys.exit(code or 1)
 sys.exit(128 - code if code < 0 else code)
 '''
 
 
 # Saved launches authenticate the exact Python payload, including this host table.
-_PAYLOAD = _payload("""roots = {'dl380g10': ('/home/rob/tl-gates/flux-validation', 'xfs'),
-         'sparky': ('/tmp/flux-vanilla', 'ext4'), 'sparklina': ('/tmp/flux-vanilla', 'ext4')}""")
+_PAYLOAD = _payload(f"roots = {_HOSTS!r}")
 
 
 def _native_arguments(argv, source, resources, record_dir, dependencies, environment, staged_input,
                       *, profile=_PROFILE):
-    if profile == _PROFILE:
+    if profile in (_PROFILE, _PREVIOUS_PROFILE):
         shape = _shape(resources)
     elif profile == _LEGACY_PROFILE:
         shape = f'node/slot/[core={resources.cores}/perf=1;memory={resources.memory_gib}]'
@@ -397,8 +447,12 @@ def _native_arguments(argv, source, resources, record_dir, dependencies, environ
             f'--resources-shape={shape}', f'--time-limit={resources.walltime_s}s',
             f'--cwd={source["checkout"]}', '--input=/dev/null', f'--output={record_dir}/stdout',
             f'--error={record_dir}/stderr', f'--job-name=pq-{record_dir.name}']
-    if resources.placement != 'portable':
-        args.append(f'--requires={resources.placement}')
+    placement = resources.placement
+    if profile == _PROFILE and not placement.startswith('host:'):
+        hosts = 'host:' + ','.join(_HOSTS)
+        args.append('--requires=' + (hosts if placement == 'portable' else f'{hosts} & {placement}'))
+    elif placement != 'portable':
+        args.append(f'--requires={placement}')
     args.extend(f'--dependency=afterok:{value}' for value in dependencies)
     payload = _PAYLOAD
     if resources.placement == 'host:celestia':
@@ -415,7 +469,7 @@ def submit_job(argv, *, checkout: Path, resources: FluxResources, record_dir: Pa
 
     ``afterok`` contains saved native ID strings. ``host:NAME`` is reserved for
     a caller's justified data-owner/runtime dependency. Only CPU validation is
-    qualified in profile v3. The coordinator supplies ``FLUX_URI`` or uses the
+    qualified in profile v4. The coordinator supplies ``FLUX_URI`` or uses the
     fleet resolver. Unsupported input/output safety settings refuse.
     """
     if isinstance(argv, (str, bytes)):
@@ -571,6 +625,15 @@ def validate_launch(submission: FluxSubmission, *, argv, source, resources,
     expected = _native_arguments(argv, source,
                                  resources, submission.record_dir,
                                  launch['afterok'], env, staged_input, profile=launch['profile']['profile'])
+    profile = launch['profile']['profile']
+    if profile in (_PREVIOUS_PROFILE, _LEGACY_PROFILE):
+        index = expected.index('-c') + 1
+        saved = launch['native_argv'][index]
+        previous = _PREVIOUS_CELESTIA if resources.placement == 'host:celestia' else _PREVIOUS_PAYLOAD
+        if bytes_sha256hex(saved.encode()) == previous:
+            expected[index] = saved
+        elif profile == _PREVIOUS_PROFILE:
+            raise ValueError('saved execution differs from previous Flux wrapper')
     if (launch['argv'] != list(argv) or launch['source'] != source
             or launch['resources'] != asdict(resources)
             or launch['native_argv'] != expected):

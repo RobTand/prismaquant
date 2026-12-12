@@ -118,7 +118,9 @@ class FluxJobsTests(unittest.TestCase):
         self.assertIn('--time-limit=60s', command)
         self.assertIn('--dependency=afterok:123', command)
         self.assertIn('--dependency=afterok:456', command)
-        self.assertFalse(any(a.startswith(('-N', '--nodes', '--requires')) for a in command))
+        self.assertFalse(any(a.startswith(('-N', '--nodes')) for a in command))
+        self.assertEqual([a for a in command if a.startswith('--requires')],
+                         ['--requires=host:dl380g10,sparky,sparklina'])
         exported = [a for a in command if a.startswith('--env=')][1:]
         self.assertEqual(len(exported), 9)
         self.assertFalse(any(a.startswith('--env=LD_LIBRARY_PATH=') for a in exported))
@@ -576,10 +578,10 @@ class FluxJobsTests(unittest.TestCase):
         for placement, online, succeeds in (
                 ('host:dl380g10', '0,4', True), ('x86_64', '0', True),
                 ('portable', '0,4', True), ('portable', '5', False),
-                ('portable', '', False), ('aarch64', '0', False)):
+                ('portable', '', False), ('aarch64', '0', False), ('aarch64', '5', False)):
             self.live_instance()
             model = json.loads(self.live_r)
-            model['execution']['properties'] = {'x86_64': '0', 'aarch64': '1,4'}
+            model['execution']['properties'] = {'x86_64': '0,5', 'aarch64': '1,4-5'}
             self.live_r = json.dumps(model)
             self.online = online
             self.overlay = '0 coordinator: partial\n1 worker1: offline\n4 worker4: offline\n5 worker5: offline\n'
@@ -597,6 +599,9 @@ class FluxJobsTests(unittest.TestCase):
                                      [rank for rank in (0, 1, 4, 5)
                                       if rank not in jobs._allocation_ids(online)])
                     self.assertFalse(health[-1]['eligible'])
+                    if placement == 'x86_64':
+                        launch = json.loads((self.record / 'launch.json').read_text())
+                        self.assertIn('--requires=host:dl380g10,sparky,sparklina & x86_64', launch['native_argv'])
                 else:
                     with self.assertRaises(ValueError):
                         jobs.validate_job(checkout=self.checkout, resources=resources)
@@ -797,8 +802,8 @@ class FluxJobsTests(unittest.TestCase):
             return original_read(path, *args, **kwargs)
         original_write = Path.write_text
         def write(path, data, *args, **kwargs):
-            if write_failure and path == self.record / 'scratch.json' and 'memory_peak_bytes' in data:
-                raise PermissionError('fixture final receipt write refused')
+            if write_failure and 'memory_peak_bytes' in data:
+                return original_write(path, data[:12])
             return original_write(path, data, *args, **kwargs)
         def affinity(pid):
             if early_failure:
@@ -809,11 +814,12 @@ class FluxJobsTests(unittest.TestCase):
                 patch.object(sys, 'argv', ['payload', self.source['commit'], '3', '/bin/true']), \
                 patch.object(jobs.socket, 'gethostname', return_value='dl380g10'), \
                 patch.object(subprocess, 'check_output', side_effect=query), \
-                patch.object(subprocess, 'Popen', return_value=SimpleNamespace(pid=123, wait=lambda: payload_exit)), \
+                patch.object(subprocess, 'Popen', return_value=SimpleNamespace(pid=123, wait=lambda **_: payload_exit, poll=lambda: payload_exit)), \
                 patch.object(os, 'killpg', side_effect=ProcessLookupError()), \
                 patch.object(os, 'sched_getaffinity', side_effect=affinity), \
                 patch.object(Path, 'read_text', read), \
                 patch.object(Path, 'write_text', write), \
+                patch('ctypes.CDLL', return_value=SimpleNamespace(prctl=lambda *_: 0)), patch('os.waitpid', side_effect=ChildProcessError()), \
                 patch('signal.signal'), self.assertRaises(RuntimeError if early_failure else SystemExit) as exit:
             exec(PAYLOAD_CODE, {})
         self.assertFalse((scratch_root / 'f123').exists())
@@ -913,3 +919,34 @@ def test_fixture_root_survives_a_linked_temporary_directory(tmp_path, monkeypatc
     result = unittest.TestResult()
     FluxJobsTests('test_profile_renders_stock_slot_and_memory_and_portability').run(result)
     assert result.wasSuccessful()
+
+
+@pytest.mark.parametrize('write_error', [True, False])
+def test_wrapper_reaps_group_on_receipt_failure_or_orphaned_worker(tmp_path, write_error):
+    # Run the subreaper in a private process. No broker or host filesystem is required.
+    setup = """
+socket.gethostname = lambda: 'dl380g10'
+subprocess.check_output = lambda args, **kw: 'xfs' if args[0].endswith('findmnt') else ('commit' if 'HEAD' in args else '')
+"""
+    if write_error:
+        setup += """
+write = pathlib.Path.write_text
+def fail_once(path, data):
+    if 'child_pid' in data and 'memory_peak_bytes' not in data:
+        raise OSError('receipt full')
+    return write(path, data)
+pathlib.Path.write_text = fail_once
+"""
+    wrapper = jobs._PAYLOAD.replace('out = pathlib', setup + 'out = pathlib')
+    worker = 'import os, signal; os.fork() and os._exit(0); signal.pause()'
+    result = subprocess.run([sys.executable, '-c', wrapper, 'commit', '3', sys.executable, '-c', worker],
+                            env={**os.environ, 'OUT': str(tmp_path), 'FLUX_SCRATCH': str(tmp_path),
+                                 'FLUX_JOB_ID': 'f123'}, capture_output=True, timeout=30)
+    assert result.returncode == int(write_error), result.stderr
+    if write_error:
+        assert b'receipt full' in result.stderr
+    pid = json.loads((tmp_path / 'scratch.json').read_text())['child_pid']
+    with pytest.raises(ProcessLookupError):
+        os.killpg(pid, 0)
+    cleanup = json.loads((tmp_path / 'cleanup.json').read_text())
+    assert cleanup['process_group_empty'] and cleanup['removed'] and not (tmp_path / 'f123').exists()
