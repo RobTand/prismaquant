@@ -64,6 +64,29 @@ def test_scanner_sees_launches_and_paths_in_strings():
         ("launch", "tools.a"), ("launch", "tools.b"), ("path", "tools"), ("path", "tools/d.py")]
 
 
+def test_scanner_spells_a_reach_whole_and_reads_no_message():
+    # A module name keeps each part. A sentence period is not part of a path.
+    assert sorted(tools_references('A = ["-m", "tools.pkg.mod"]\nB = "run tools/b.py."\n')) == [
+        ("launch", "tools.pkg.mod"), ("path", "tools/b.py")]
+    # A message launches nothing: the text of a raised exception and an argparse help, description or epilog.
+    assert tools_references('def f(p):\n    p.add_argument("--x", help="use python -m tools.h", epilog="tools/e.py")\n'
+                            '    raise ValueError("see tools/r.py" + f"; {p} or tools.r2 " "write")\n') == []
+    # A call inside a message is code.
+    source = ('raise SystemExit(run(["python3", "-m", "tools.a"]))\n'
+              'p.add_argument("--x", help=call("tools/b.py"))\nrun("python -m tools.c", shell=True)\n')
+    assert sorted(tools_references(source)) == [("launch", "tools.a"), ("launch", "tools.c"), ("path", "tools/b.py")]
+
+
+def test_scanner_sees_path_calls_and_only_the_tools_of_this_repository():
+    source = ('A = Path(ROOT, "tools", "a.py")\nB = os.path.join(ROOT, "tools", "b.py")\n'
+              'C = ROOT.joinpath("tools")\nD = prompt.get("tools", [])\n')
+    assert tools_references(source) == [("path", "tools")] * 3
+    # tools/<path> below another directory is this repository's only when the repository has that path.
+    source = 'A = "/opt/fleet/tools/a.sh"\nB = "/source/tools/b.py"\nC = f"{ROOT}/tools/c.py"\nD = "tools/d.py"\n'
+    assert sorted(tools_references(source, {"tools/b.py", "tools/c.py"}.__contains__)) == [
+        ("path", "tools/b.py"), ("path", "tools/c.py"), ("path", "tools/d.py")]
+
+
 def test_package_references_to_tools_equal_the_frozen_allowlists():
     live = Counter(f"{rel}\t{kind}\t{value}"
                    for rel, source in python_files("prismaquant")
