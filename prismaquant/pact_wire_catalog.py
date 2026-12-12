@@ -30,6 +30,47 @@ def physical_identity(identity):
     return identity
 
 
+def producer_ref(role, producer):
+    """Bind the original producer receipt to the encoded bytes, independent of the activation alias."""
+    return codec.sha256([producer, role["weight_wire_key"], role["blob_sha256"], role["blob_bytes"]])
+
+
+def check_origin(role, producers):
+    origin = role.get("producer")
+    if (origin not in producers or role.get("producer_receipt_sha256") != producer_ref(role, origin)):
+        raise ValueError("wire role producer receipt differs")
+
+
+def check_wire_origins(plan, shard, expected):
+    """The shard authenticates the current job. A copy also carries the original receipt."""
+    job = shard.get("producer")
+    inputs = shard["inputs"]
+    producers = allowed_producers(plan, inputs, job, expected)
+    for group in shard["catalog"].values():
+        for record in group.values():
+            for role in wire_roles(record):
+                if job is None:
+                    if "producer" in role or "copied_by" in role:
+                        raise ValueError("unauthenticated wire producer")
+                    continue
+                if "producer" not in role and "prior_catalog" not in inputs:
+                    # Older direct encodes have only the authenticated shard receipt.
+                    role.update(producer=job, producer_receipt_sha256=producer_ref(role, job))
+                check_origin(role, producers)
+                if "copied_by" in role:
+                    if role["copied_by"] != job or "prior_catalog" not in inputs:
+                        raise ValueError("wire copy job differs from producer receipt")
+                elif role["producer"] != job:
+                    raise ValueError("wire producer differs from encoding job")
+
+
+def allowed_producers(plan, inputs, job, expected):
+    images = (plan.get("environment") or {}).get("producers")
+    if not images:
+        return (job,) if job else ()
+    return tuple(expected(plan, inputs | dict(producer_platform=p, image=image)) for p, image in images.items())
+
+
 @lru_cache(maxsize=64)
 def _wire_formats(formats):
     by_weight = {}
@@ -38,7 +79,12 @@ def _wire_formats(formats):
     return by_weight
 
 
-def physical_wire_copies(catalog, fmt, unit):
+def physical_role(role):
+    return (role["blob_bytes"], role["blob_sha256"], role["source_wire_sha256"],
+            role.get("rank_blob_bytes"), physical_identity(role.get("identity", {})))
+
+
+def physical_wire_copies(catalog, fmt, unit, *, verify=None):
     """Return the available copies of each ordered role, including separate legacy files."""
     variants = _wire_formats(tuple(catalog)).get(weight_format(fmt), ())
     reframed = isinstance(catalog, Wave2CRecords)
@@ -59,21 +105,25 @@ def physical_wire_copies(catalog, fmt, unit):
                 raise ValueError(f"{unit}: invalid physical wire size or identity for {variant}")
             if alternatives:
                 first = alternatives[0]
-                if (any(role.get(k) != first.get(k) for k in
-                        ("blob_bytes", "blob_sha256", "source_wire_sha256", "weight_wire_key", "rank_blob_bytes"))
-                        or physical_identity(role.get("identity", {})) != physical_identity(first.get("identity", {}))):
+                if (role.get("weight_wire_key") != first.get("weight_wire_key")
+                        or physical_role(role) != physical_role(first)):
                     raise ValueError(f"{unit}: activation variants bind different weight wires for {fmt}")
             alternatives.append(role)
+    if verify is not None:
+        for alternatives in copies:
+            alternatives[:] = [r for r in alternatives if verify(r["rel_path"], r["blob_bytes"], r["blob_sha256"])]
+            if not alternatives:
+                raise FileNotFoundError(f"{unit}: no physical copy for {fmt}")
     return copies
 
 
-def catalog_record(catalog, fmt, unit):
+def catalog_record(catalog, fmt, unit, *, verify=None):
     """Select the evaluation receipt. Wave 2C stored only the bare weight format."""
     key = weight_format(fmt) if isinstance(catalog, Wave2CRecords) and fmt not in catalog else fmt
     record = catalog[key][unit]
-    physical_wire_copies(catalog, fmt, unit)
+    physical_wire_copies(catalog, fmt, unit, verify=verify)
     return record
 
 
-def catalog_roles(catalog, fmt, unit):
-    return wire_roles(catalog_record(catalog, fmt, unit))
+def catalog_roles(catalog, fmt, unit, *, verify=None):
+    return wire_roles(catalog_record(catalog, fmt, unit, verify=verify))

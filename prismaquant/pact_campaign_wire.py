@@ -6,13 +6,13 @@ from itertools import batched, groupby
 from pathlib import Path
 import os
 
-from .activation_operators import grid_activation_contract, requires_input_global_scale, weight_format
+from .activation_operators import ACTIVATION_OPERATORS, grid_activation_contract, requires_input_global_scale, resolve_activation_contract, weight_format
 from .wire_producer_contract import PRODUCER_IMAGE_ENV, TESSERA_PRODUCER_TARGET, probed_wire_gpu_arch, wire_producer_images
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from .io_engine import ENGINE
 from .pact_campaign_io import bind_source, campaign_fit_draw, campaign_json, require_fit_calibration, shard_suffix, require_hessian_source, measured_environment, pin, read_pin, require, write, require_spark_host
 from .pact_campaign_plan import output_head_tensor, refinement_blocks, requested_formats
-from .pact_wire_catalog import physical_identity, physical_wire_copies
+from .pact_wire_catalog import allowed_producers, check_origin, check_wire_origins, physical_identity, physical_wire_copies, producer_ref
 from .pact_campaign_io import WIRE_PLACEMENT, catalog_roles, expected_wire_producer, require_wire_producer_receipt, publish_wire, qualified_image, require_worker_host, role_digest, wire_roles
 
 
@@ -131,6 +131,12 @@ def wire_shard(spec, base, output, *, device="cuda"):
     plan = read_pin(base, spec["plan_inputs"])
     producer = _wire_provenance(plan, spec)
     rosters = campaign_rosters(plan, read_pin(base, spec["topology"]), spec, "wire-shard", base)
+    prior = None
+    if "prior_catalog" in spec:
+        document = read_pin(base, spec["prior_catalog"])
+        for field in ("plan_inputs", "source_files", "hessian_reference", "hout_diags"):
+            require(document.get(field) == spec.get(field), f"prior wire catalog differs on {field}")
+        prior = document["catalog"]
     bundled = "shards" in spec
     require(not bundled or not (output.parent.is_symlink() or output.is_symlink()), "bundle output directory must not be a symlink")
     with _wire_activation(plan, spec, base) as activation:
@@ -140,7 +146,7 @@ def wire_shard(spec, base, output, *, device="cuda"):
             directory = output / shard_suffix(sub) if bundled else output
             require(not bundled or not directory.is_symlink(), "wire shard directory must not be a symlink")
             ref = _encode_wire_shard(plan, sub, base, directory, device, block, members, formats, activation,
-                                     checkpoint=checkpoint, producer=producer)
+                                     checkpoint=checkpoint, producer=producer, prior=prior)
             refs.append(dict(ref, path=str(directory.relative_to(output) / ref["path"])))
         if bundled:
             ref = write(output, "bundle.json", codec.encoded(dict(shards=refs)))
@@ -347,13 +353,14 @@ def _wire_writer(output, results):
         wait([future for future in pending if not future.cancel()])
 
 
-def _encode_wire_shard(plan, spec, base, output, device, block, members, formats, activation, *, checkpoint=None, producer=None):
+def _encode_wire_shard(plan, spec, base, output, device, block, members, formats, activation, *,
+                       checkpoint=None, producer=None, prior=None):
     checkpoint = checkpoint or _wire_checkpoint(plan, spec, base, output)
     if "unit_formats" in spec:
         selected = requested_formats(block, block["members"][spec["start"]:spec["end"]], spec["unit_formats"])
         members, formats = list(selected), list(dict.fromkeys(f for menu in selected.values() for f in menu))
     catalog = _encode_module(plan, spec, base, output, device, block["module"], members, formats, activation, checkpoint,
-                             block_members=block["members"])
+                             block_members=block["members"], prior=prior, producer=producer)
     shard = dict(inputs=spec, catalog=catalog)
     if producer is not None:
         shard["producer"] = producer
@@ -362,7 +369,8 @@ def _encode_wire_shard(plan, spec, base, output, device, block, members, formats
     return result
 
 
-def _encode_module(plan, spec, base, output, device, module, members, formats, activation, checkpoint, *, mtp=False, block_members=()):
+def _encode_module(plan, spec, base, output, device, module, members, formats, activation, checkpoint, *,
+                   mtp=False, block_members=(), prior=None, producer=None):
     from safetensors import safe_open
     from tessera.export_serving import grid_for, packed_expert_weight
     from tessera.wire_recipes import served_recipe
@@ -392,23 +400,29 @@ def _encode_module(plan, spec, base, output, device, module, members, formats, a
     source = Path(plan["model"])
     slots, physical = defaultdict(list), {}
     reuse = None
-    if "prior_catalog" in spec:
+    if prior is not None:
         from shutil import copyfile
-        prior = read_pin(base, spec["prior_catalog"])
-        for field in ("plan_inputs", "source_files", "hessian_reference", "hout_diags"):
-            require(prior.get(field) == spec.get(field), f"prior wire catalog differs on {field}")
+        producers = allowed_producers(plan, spec, producer, expected_wire_producer)
         def reuse(key, i, fmt, j, identity):
-            copies = physical_wire_copies(prior["catalog"], fmt, members[i])
+            copies = physical_wire_copies(prior, fmt, members[i])
             if not copies:
                 return False
             for row in copies[j]:
                 path = Path(row["rel_path"])
                 if (row.get("weight_wire_key") == key and path.is_file()
                         and physical_identity(row["identity"]) == physical_identity(identity)):
+                    if producer is not None:
+                        if "producer" not in row:
+                            continue
+                        check_origin(row, producers)
+                    elif "producer" in row:
+                        continue
                     filename = key + ".tessera"
                     publish_wire(output / filename, row["blob_bytes"], row["blob_sha256"],
                                  lambda dest: copyfile(path, dest), source=path)
                     physical[key] = dict(row, file=filename, rel_path=filename)
+                    if producer is not None:
+                        physical[key]["copied_by"] = producer
                     return True
             return False
     with _wire_writer(output, physical) as submit:
@@ -441,6 +455,10 @@ def _encode_module(plan, spec, base, output, device, module, members, formats, a
         _capture_rank_sizes(plan, module, output, pending)
     records = {slot: dict(physical[key], weight_wire_key=key, identity=identity)
                for key, aliases in slots.items() for slot, _, identity in aliases}
+    if producer is not None:
+        for role in records.values():
+            if "copied_by" not in role:
+                role.update(producer=producer, producer_receipt_sha256=producer_ref(role, producer))
     catalog = defaultdict(dict)
     for (i, f), keys in groupby(sorted(records), key=lambda key: key[:2]):
         parts = [records[key] for key in keys]
@@ -484,6 +502,7 @@ def stage1_wire_catalog(spec, base, plan, *, diags=None):
                 "hessian_reference", "input_scales", "environment", "fit_trace", "gate_trace", "hout_diags", "moe_hessian_eps"):
         require(spec.get(key) == shard["inputs"].get(key), f"wire producer and B2 differ on {key}")
     require_wire_producer_receipt(plan, shard)
+    check_wire_origins(plan, shard, expected_wire_producer)
     if plan["stacks"]:
         for key in ("route_capture", "routing_traces"):
             require(spec[key]["sha256"] == shard["inputs"][key]["sha256"], f"wire producer and B2 differ on {key}")
@@ -512,6 +531,11 @@ def stage1_wire_catalog(spec, base, plan, *, diags=None):
 
 
 STAGE1_TILE_ELEMENTS = 1 << 24
+
+
+def rank_local_activation(spec):
+    operator = resolve_activation_contract(spec.family, spec.activation_contract)
+    return ACTIVATION_OPERATORS[operator]["scale_scope"] == "per_row_rank_local_k"
 
 
 def _decode_role(raw, weight, recipe):

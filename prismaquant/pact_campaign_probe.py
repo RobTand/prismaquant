@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from .digests import DIRECT_ASCII_STRICT as codec
 from .layer_major import LayerMajor, call_batch
-from .pact_campaign_wire import STAGE1_TILE_ELEMENTS
+from .pact_campaign_wire import STAGE1_TILE_ELEMENTS, rank_local_activation
 from .pact_campaign_io import shard_suffix, captured_trace, read_tensors, measured_environment, pin, pinned_snapshot, read_pin, require, require_trace_pair, trace_digests, write
 
 
@@ -119,14 +119,18 @@ def projection_taps(dense, packed, observe, *, capture_packed=None):
         yield
 
 
-def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima, *, deltas=None):
+def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima, *, deltas=None, rank_k=None):
     import torch
     from .perturbed_x_cache import _activation_qdq
 
     dx = {} if deltas is None else deltas
+    if rank_k is not None:
+        require(type(rank_k) is int and rank_k > 0 and x.shape[-1] % rank_k == 0, f"invalid rank K for {name}")
+        dx = dx.setdefault(rank_k, {})
     for key, (spec, _) in contracts.items():
         if key is not None and key not in dx:
-            qx = _activation_qdq(x, spec, maxima if spec.static_activation_contract else {}, name, fp32=True)
+            inputs = x.reshape(-1, rank_k) if rank_k is not None and rank_local_activation(spec) else x
+            qx = _activation_qdq(inputs, spec, maxima if spec.static_activation_contract else {}, name, fp32=True)
             dx[key] = qx.reshape_as(rows).float() - rows
     tile_budget = min(weight.numel(), max(weight.shape[1], STAGE1_TILE_ELEMENTS))
     single = g.ndim == 2
@@ -168,7 +172,8 @@ def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima, *, 
     return {fmt: w_sum[fmt] + a_sum[fmt] if fmt in a_sum else w_sum[fmt] for fmt in w_sum}
 
 
-def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozenset(), *, structures=None, windows, early_stop_bounds=None):
+def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozenset(), *,
+               structures=None, windows, early_stop_bounds=None, rank_k=None):
     """Accumulate half the squared joint W+A+WA projection per sequence and probe over tap ``windows``."""
     import torch
     from .format_registry import get_format
@@ -210,7 +215,8 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
                 if not contracts[name]:
                     continue
                 scores = _projection_scores(name, w, g.squeeze(0), x, rows, renders, contracts[name],
-                                            maxima, deltas=deltas.setdefault(x, {}))
+                                            maxima, deltas=deltas.setdefault(x, {}),
+                                            rank_k=rank_k[name] if rank_k is not None else None)
                 for fmt, z in scores.items():
                     key = name, fmt
                     totals[key] = totals.get(key, 0) + z.double().square().sum() / (2 * probes)
@@ -623,6 +629,7 @@ def _stage1(spec, base, output, device, lifetime):
     structures = {name: "routed_moe" if name in plan["stacks"] else "dense" for name in block_menus}
     member_structures = {m: structures[b["module"]] for _, b, members, _ in rosters if b["module"] not in fixed
                          for m in members}
+    rank_k = {m: plan["rank_shapes"][m][-1] for m in member_structures} if plan.get("tensor_parallel", 1) > 1 else None
     static = {name: {fmt for fmt in menu if static_activation_contract_for(fmt, structure=structures[name])}
               for name, menu in block_menus.items()}
     quantizers = {name: bind_joint_served_quantizer({name: fmts}, context="PACT Stage 1 B2", structure_by_qname=structures)
@@ -819,7 +826,7 @@ def _stage1(spec, base, output, device, lifetime):
                         for member in group_members[i, aliases]:
                             menus[member].extend(aliases)
                     scores, counts = measure_b2(fit, dense_at, renders, menus, maxima, spec["k_probes"], unrouted,
-                                                structures=member_structures, windows=windows,
+                                                structures=member_structures, windows=windows, rank_k=rank_k,
                                                 early_stop_bounds={k: thresholds[k] for k in renders if k in thresholds} if thresholds else None)
                     require(counts_at is None or counts_at == counts, "gradient counts differ across Stage 1 waves")
                     counts_at = counts

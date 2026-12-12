@@ -15,7 +15,8 @@ from .rust_engines import fleet_root
 from .pact_campaign_plan import assignment_menus, candidate_format, output_head_tensor, refinement_blocks, refinement_domain
 from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, WIRE_PLACEMENT, X86_PLACEMENT, catalog_roles, lane_bound, placement_feasible, placement_layout, require_plan_serving_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, recorded_trace_digests, trace_digests, trace_pins, write
-from .pact_campaign_io import require_wire_producer_receipt, sensitivity_shards_digest
+from .pact_campaign_io import expected_wire_producer, require_wire_producer_receipt, sensitivity_shards_digest
+from .pact_wire_catalog import check_wire_origins, physical_role, physical_wire_copies
 
 
 def execution_order(spec, base, roster):
@@ -598,32 +599,30 @@ def jobs(spec, base, output, published):
 
 
 def _join_wire_record(catalog, fmt, unit, record, *, repair):
-    from .pact_wire_catalog import physical_wire_copies
-
-    group = catalog.setdefault(fmt, {})
-    if unit in group:
-        old, new = wire_roles(group[unit]), wire_roles(record)
-        fields = ("blob_sha256", "source_wire_sha256", "blob_bytes", "identity", "rank_blob_bytes")
-        require(len(old) == len(new), "conflicting Stage 1 wire")
-        upgrade = False
-        for prior, replacement in zip(old, new, strict=True):
-            require(all(prior.get(k) == replacement.get(k) for k in fields), "conflicting Stage 1 wire")
-            key = replacement.get("weight_wire_key")
-            if key != prior.get("weight_wire_key"):
-                require(repair and prior.get("weight_wire_key") is None and is_sha256hex(key)
-                        and isinstance(prior.get("identity"), dict) and prior["identity"], "conflicting Stage 1 wire")
-                upgrade = True
-        if upgrade:
-            # The prior catalog verifies all physical copies. Keep each alias's own scale and file.
-            for copies, replacement in zip(physical_wire_copies(catalog, fmt, unit), new, strict=True):
-                if (key := replacement.get("weight_wire_key")) is not None:
-                    for copy in copies:
-                        copy["weight_wire_key"] = key
-    group[unit] = record
-    physical_wire_copies(catalog, fmt, unit)
+    copies = physical_wire_copies(catalog, fmt, unit)
+    previous = catalog.get(fmt, {}).get(unit)
+    incoming = wire_roles(record)
+    if previous is not None:
+        require([r["identity"] for r in wire_roles(previous)] == [r["identity"] for r in incoming],
+                "conflicting Stage 1 wire")
+    upgrades = []
+    if copies:
+        require(len(copies) == len(incoming), "conflicting Stage 1 wire")
+        for alternatives, role in zip(copies, incoming, strict=True):
+            first = alternatives[0]
+            require(physical_role(first) == physical_role(role), "conflicting Stage 1 wire")
+            key = role.get("weight_wire_key")
+            if key != first.get("weight_wire_key"):
+                require((previous is None or repair) and first.get("weight_wire_key") is None
+                        and is_sha256hex(key) and isinstance(first.get("identity"), dict) and first["identity"],
+                        "conflicting Stage 1 wire")
+                upgrades.extend((copy, key) for copy in alternatives)
+    for copy, key in upgrades:
+        copy["weight_wire_key"] = key
+    catalog.setdefault(fmt, {})[unit] = record
 
 
-def join_stage1(spec, base, output):
+def join_stage1(spec, base, output, *, final_output=None):
     topology = read_pin(base, spec["topology"])
     plan = read_pin(base, spec["plan_inputs"])
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "different Stage 1 topology")
@@ -759,6 +758,7 @@ def join_stage1(spec, base, output):
                             for k in keys if k not in ("image", "k_probes", "seed_base")),
                         "replacement wire uses different calibration or source")
                 require_wire_producer_receipt(plan, shard)
+                check_wire_origins(plan, shard, expected_wire_producer)
                 table = shard["catalog"]
                 shard = inputs
             else:
@@ -806,7 +806,7 @@ def join_stage1(spec, base, output):
         if keep != doc["per_unit"]:
             raw = codec.encoded(doc | {"per_unit": keep})
             ref = write(output, f"refinement/{codec.sha256(keep)}-{ref['sha256']}.json", raw)
-            ref = dict(ref, path=str((output / ref["path"]).resolve()))
+            ref["path"] = str((final_output or output.resolve()) / ref["path"])
         sensitivity.append(ref)
     inputs = draw_inputs
     metadata = {k: inputs[k] for k in ("source_files", "hessian_reference", "plan_inputs", "hout_diags") if k in inputs}
