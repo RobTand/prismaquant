@@ -1047,8 +1047,9 @@ and unenforced progress-stall requirements explicitly refuse before any launch.
 One application environment is qualified (#6312): the Stage B spill declaration of a row, which is
 `PRISMAQUANT_STAGE_B_SPILL_ROOT` with `PRISMAQUANT_STAGE_B_SPILL_MAX_BYTES`, and `PRISMAQUANT_SCRATCH_TIERS`
 beside the two. `flux_jobs` checks only the form: a canonical absolute root, a positive decimal ceiling, and a
-strict JSON list of tiers with canonical absolute paths. It refuses `$` and `{{`, which Flux expands in a
-value, and each control character. The campaign launcher checks the binds of the declaration.
+strict JSON list of tiers in the form that their readers accept (the five known keys, a canonical absolute path,
+a finite rate, and a positive integer ceiling that an `rdma` tier must declare). It refuses `$` and `{{`, which
+Flux expands in a value, and each control character. The campaign launcher checks the binds of the declaration.
 The admission of a worker (`verify_current_job`) rebuilds the saved launch with the spill settings of the
 worker's own environment, so a worker with other settings is refused.
 A hard walltime does not replace a stall watchdog. Production campaign/export

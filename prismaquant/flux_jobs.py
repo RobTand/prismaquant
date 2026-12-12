@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -268,11 +269,22 @@ def job_unit_name(job_id):
 #: The Stage B spill declaration of a row: its root with its byte ceiling, and the scratch tier list beside them.
 _SPILL_ENV = ('PRISMAQUANT_STAGE_B_SPILL_ROOT', 'PRISMAQUANT_STAGE_B_SPILL_MAX_BYTES')
 _SCRATCH_TIERS_ENV = 'PRISMAQUANT_SCRATCH_TIERS'
+_TIER_KEYS = frozenset(('path', 'bytes_per_second', 'max_bytes', 'rdma', 'hca'))
 
 
 def _canonical_root(path):
-    return (isinstance(path, str) and path.startswith('/') and not path.startswith('//')
-            and os.path.normpath(path) == path != '/')
+    return (isinstance(path, str) and path.isprintable() and path == path.strip() and path.startswith('/')
+            and not path.startswith('//') and os.path.normpath(path) == path != '/')
+
+
+def _scratch_tier(tier, several):
+    """Whether a declared tier has the form that its readers accept (``declared_scratch_tiers``, the launcher)."""
+    rate, ceiling, hca = tier.get('bytes_per_second', 0), tier.get('max_bytes', 1), tier.get('hca', 'h')
+    return (set(tier) <= _TIER_KEYS and _canonical_root(tier.get('path'))
+            and type(rate) in (int, float) and (0 < rate < math.inf or not several and rate == 0)
+            and type(ceiling) is int and ceiling > 0 and type(tier.get('rdma', False)) is bool
+            and ('max_bytes' in tier or not tier.get('rdma'))
+            and isinstance(hca, str) and hca.isprintable() and hca == hca.strip() != '')
 
 
 def _spill_environment(supplied):
@@ -289,7 +301,7 @@ def _spill_environment(supplied):
             all(value.isprintable() and '$' not in value and '{{' not in value for value in spill.values())
             and _canonical_root(spill[_SPILL_ENV[0]]) and re.fullmatch('[1-9][0-9]*', spill[_SPILL_ENV[1]])
             and isinstance(tiers, list)
-            and all(isinstance(tier, dict) and _canonical_root(tier.get('path')) for tier in tiers))
+            and all(isinstance(tier, dict) and _scratch_tier(tier, len(tiers) > 1) for tier in tiers))
     except (ValueError, TypeError, KeyError, AttributeError):
         ok = False
     if not ok:

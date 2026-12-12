@@ -296,7 +296,18 @@ class FluxJobsTests(unittest.TestCase):
                      *({**spill, ceiling: bad} for bad in ('0', '-1', '4096 ', '4e3', '٤٠٩٦', '', 4096)),
                      *({**spill, listed: bad} for bad in (
                          'tiers', '{}', '[1]', '[{}]', '[{"path": "nvme"}]', '[{"path": "/a", "path": "/b"}]',
-                         '[{"path": "/scratch/$HOME"}]', '[{"path": "/a", "max_bytes": NaN}]', ''))]
+                         '[{"path": "/scratch/$HOME"}]', '[{"path": "/a", "max_bytes": NaN}]', '')),
+                     # R1: each tier has the form that its readers accept, and a path has no edge space.
+                     {**spill, root: '/scratch/spill '},
+                     *({**spill, listed: json.dumps([tier | bad])} for tier in [{'path': '/a'}] for bad in (
+                         {'mount': '/b'}, {'bytes_per_second': True}, {'bytes_per_second': -1}, {'max_bytes': True},
+                         {'max_bytes': 0}, {'max_bytes': 1e9}, {'max_bytes': 1, 'rdma': 1}, {'rdma': True},
+                         {'path': '/a '}, {'path': '/a\nb'}, {'hca': 1}, {'hca': ''})),
+                     {**spill, listed: '[{"path": "/a", "bytes_per_second": 1e999}]'},
+                     {**spill, listed: '[{"path": "/a", "bytes_per_second": 1}, {"path": "/b"}]'}]
+        for good in ('[]', '[{"path": "/a"}]', '[{"path": "/a", "bytes_per_second": 2}, {"path": "/b", '
+                     '"bytes_per_second": 1.5, "max_bytes": 9, "rdma": true, "hca": "mlx5_0"}]'):
+            self.assertEqual(jobs._environment(self.record, {**spill, listed: good})[listed], good)
         for setting in malformed:
             with self.subTest(setting=setting), self.assertRaisesRegex(ValueError, 'malformed Stage B spill'):
                 jobs._environment(self.record, setting)
