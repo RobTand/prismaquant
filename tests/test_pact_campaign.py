@@ -5220,6 +5220,7 @@ def test_stage1_reduces_static_scales_once_per_stack(tmp_path, monkeypatch, stag
     monkeypatch.setattr(joint_served_activation, "bind_joint_served_quantizer", lambda *a, **kw: registered_quantizer())
     monkeypatch.setattr(perturbed_x_cache, "_activation_qdq", lambda x, *a, **kw: x)
     run, out = stage1_bundle, tmp_path / "scaled"
+    out.mkdir()
     run.stage(run.spec | {"shards": [run.parts[i] for i in (1, 3, 2, 4)]}, tmp_path, out, device="cpu")
     refs = read_pin(out, read_pin(out, file_pin(out / "bundle.pin.json")))["shards"]
     actual = {}
