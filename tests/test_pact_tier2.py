@@ -1040,17 +1040,19 @@ def test_routed_requests_obey_class_and_assignment_byte_limits():
     assert result["releases"][0]["lower"] <= 10
 
 
-@pytest.mark.parametrize("count,limit,upgrades", [(4,2,0), (8,4,1), (8,4,2)])
-def test_grouped_routed_acquisition_at_tight_caps(tmp_path, count, limit, upgrades):
+@pytest.mark.parametrize("count,extra,case,winners", [(4,0,"shared",()), (4,0,"distinct",()), (8,65536,"shared",()),
+    (8,65544,"shared",(7,)), (8,65544,"reverse",(0,)), (8,131080,"shared",(6,7))])
+def test_grouped_routed_acquisition_at_tight_caps(tmp_path, count, extra, case, winners):
     from tessera.alphabet import BF16_GRID
     from tessera.unit_artifact import build_unit_artifact
     from prismaquant.commingling_receipt import OperatorScope
     from prismaquant.pact_continuous_campaign import adaptive_proposals
 
     units = tuple(f"experts.{e}.w{p}" for e in range(count) for p in (1,3,2))
-    act = resolve_activation_contract(BF)
-    storage = RoutedStorage(BF, act, "sm_121", "value", 512, 512, (("a"*64,)*3,)*count)
-    rates = (256,768,1536)
+    act, rates, limit = resolve_activation_contract(BF), (256,768,1536), count//2
+    tables = count if case == "distinct" else 1
+    keys = tuple((f"{e % tables:064x}",)*3 for e in range(count))
+    storage = RoutedStorage(BF, act, "sm_121", "value", 512, 512, keys)
     lo, mid, high = (f"{BF}_R{q}" for q in rates)
     ref = f"{lo}/m"
     info = dict(member_order=units, experts=count, hidden_size=512, intermediate_size=512, native_library="value")
@@ -1061,23 +1063,23 @@ def test_grouped_routed_acquisition_at_tight_caps(tmp_path, count, limit, upgrad
         size = storage.parts([(q,q)]*count)[0]
         rows.append(dict(operators=[dict(operator=key,module="m")], assignment=dict.fromkeys(units,fmt), resident_bytes=[size]))
         backings.append((size, [(key,"m","stack")]))
-        wire = put_wire(tmp_path, fmt, build_unit_artifact(window_encoding(q,32), "w", BF16_GRID, q, fixture_id=None)[2])
-        catalog[fmt] = dict.fromkeys(units, wire)
+        wires = [put_wire(tmp_path, f"{fmt}-{e}", build_unit_artifact(
+            window_encoding(q,32+e), "w", BF16_GRID, q, fixture_id=None)[2]) for e in range(tables)]
+        catalog[fmt] = {u:wires[i//3 % tables] for i,u in enumerate(units)}
         for i, u in enumerate(units):
-            target = min(2, i//6) if u.endswith("w2") else 0
-            costs[u][fmt] = dict(b2=abs(j-target), wire_sha256=wire["blob_sha256"])
+            target = max(0,2-i//6) if case == "reverse" else min(2,i//6)
+            costs[u][fmt] = dict(b2=abs(j-target) if u.endswith("w2") else j, wire_sha256=catalog[fmt][u]["blob_sha256"])
     # Each 512 x 512 down projection adds two bits per weight. The second class adds 8 bytes.
-    cap = backings[0][0] + (upgrades*65536 + 8 if upgrades else 0)
+    cap = backings[0][0] + extra
     request = dict(platform="sm_121", reference_formats={"m":lo}, max_classes=limit, adaptive={}, budgets=[dict(resident_bytes=cap)])
     result = adaptive_proposals(request, {ref:info}, {"m":units}, costs, acquisition_receipt(ops, backings),
                                 dict(fixed_resident=[0], blocks=[rows]), catalog, {ref:set(rates)}, tmp_path)["acquisition"]
-    if not upgrades:
-        assert result["certified"] and result["releases"][0]["lower"] == 2
-        assert not result["missing_censuses"]
+    if not winners:
+        assert result["certified"] and not result["missing_censuses"] and result["releases"][0]["lower"] == (2 if count == 4 else 10)
     else:
         mixed, = result["missing_censuses"]
-        assert mixed["assignment"] == dict.fromkeys(units,lo) | {f"experts.{e}.w2":mid for e in range(8-upgrades, 8)}
-    if upgrades == 2:
+        assert mixed["assignment"] == dict.fromkeys(units,lo) | {f"experts.{e}.w2":mid for e in winners}
+    if len(winners) == 2:
         # Direct callers can supply only a whole-profile price. All additive costs then tie.
         from prismaquant.pact_frontier_acquisition import propose
         sizes = {lo:8, mid:12, high:20}

@@ -149,17 +149,41 @@ def _routed_storage(op, info, platform):
                          info["hidden_size"], info["intermediate_size"], (("0"*64,)*3,)*info["experts"])
 
 
+def _table_floor(domain, inventory):
+    """Pairwise disjoint digest sets need separate tables. An absent wire can share any table."""
+    choices = []
+    for unit, menu in domain.items():
+        parts = [inventory.inspect(unit, fmt) for fmt in menu]
+        if all(parts):
+            choices.append({key for ((_, key),) in parts})
+    held, seen = 0, set()
+    for keys in sorted(choices, key=len):
+        if None not in keys and seen.isdisjoint(keys):
+            seen.update(keys)
+            held += 1
+    return max(1, held)
+
+
 @lru_cache(maxsize=128)
-def _routed_floors(storage, gates, downs):
-    """Price one shared table and one class. The gate charge includes up."""
+def _routed_floors(storage, gates, downs, multi):
+    """Isolate the producer's table and second-class costs from the rate differences."""
     q13, q2 = (tuple(format_lane(f)[2] for f in menu) for menu in (gates, downs))
     b13, b2 = storage.marginal_bytes(q13, q2)
     m13, m2 = min(b13), min(b2)
     count = len(storage.table_keys)
-    base = storage.parts([(q13[0], q2[0])] * count)[0] + count * (m13 + m2)
+    profiles = [(q13[0], q2[0])] * count
+    base = storage.parts(profiles)[0]
+    table = opening = 0
+    if storage.uses_tables:
+        split = replace(storage, table_keys=(("0"*64, "0"*64, "1"*64),)*count)
+        table = split.parts(profiles)[0] - base
+    if multi and count > 1 and len(gates)*len(downs) > 1:
+        i, j = divmod(1, len(downs))
+        profiles[0] = q13[i], q2[j]
+        opening = max(0, storage.parts(profiles)[0] - base - b13[i] - b2[j])
     gate = {f: n - m13 for f, n in zip(gates, b13, strict=True)}
     down = {f: n - m2 for f, n in zip(downs, b2, strict=True)}
-    return {f: base + n for f, n in gate.items()}, gate, down
+    return base + count*(m13 + m2), gate, down, table, opening
 
 
 def _prepare_lane(name, reference, op, info, members, costs, catalog, request, block, serving_rates, ms):
@@ -482,14 +506,6 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
             qualified[unit].update(group)
         if not all(domain.values()):
             continue
-        if routed:
-            groups = block["profile_groups"]
-            (gate, _), (down,) = groups[:2]
-            first, rest, w2 = _routed_floors(storage, tuple(domain[gate]), tuple(domain[down]))
-            floors = block.setdefault("member_byte_floors", {})
-            for (g, _), (d,) in zip(groups[::2], groups[1::2], strict=True):
-                floors.setdefault(g, {}).update(first if g == gate else rest)
-                floors.setdefault(d, {}).update(w2)
         common = sorted(set.intersection(*(set(fs) for fs in domain.values())))
         for fmt in common:
             block["choices"].append(dict(assignment=dict.fromkeys(op.role_order, fmt)))
@@ -500,6 +516,23 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
                                                if storage.uses_tables for u in members[n]})
     for name, block in legal.items():
         if "class_limits" in block:
+            groups = block["profile_groups"]
+            (gate, _), (down,) = groups[:2]
+            floors, openings = {}, {}
+            for domain in block["relaxed_formats"]:
+                lane = format_lane(domain[gate][0])[:2]
+                storage = storage_lanes[name, *lane]
+                base, w13, w2, table, openings[lane] = _routed_floors(
+                    storage, tuple(domain[gate]), tuple(domain[down]), block["class_limits"][lane] > 1)
+                if table:
+                    base += (_table_floor(domain, inventory) - 1) * table
+                # Charge fixed bytes once. Each gate also pays for its coupled up projection.
+                first = {f: base + n for f, n in w13.items()}
+                for (g, _), (d,) in zip(groups[::2], groups[1::2], strict=True):
+                    floors.setdefault(g, {}).update(first if g == gate else w13)
+                    floors.setdefault(d, {}).update(w2)
+            block.update(member_byte_floors=floors, class_opening_bytes=openings)
+
             def charge(assignment, name=name):
                 formats = tuple(assignment[u] for u in members[name])
                 storage = storage_lanes[name, *format_lane(formats[0])[:2]]

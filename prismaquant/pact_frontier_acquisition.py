@@ -3,8 +3,8 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
 from math import inf, isfinite, nextafter, prod
-from functools import cache
-from heapq import heappop, heappush
+from functools import cache, lru_cache
+from heapq import heapify, heappop, heappush
 
 from .activation_operators import candidate_format, weight_format
 from .pact_campaign_roles import format_lane
@@ -119,6 +119,27 @@ def _unpriced_profile(domain, groups, cost, priced, accepts=None):
     return None, None
 
 
+def _single_upgrade(domain, groups, size, loss, priced, cap, fits, smallest):
+    """Rank individual moves from the minimum-byte stack before pricing whole assignments."""
+    base, minimum = _unpriced_profile(domain, groups, size, ())
+    moves = []
+    for i, group in enumerate(groups):
+        unit = group[0]
+        old = base[unit]
+        for fmt in set.intersection(*(set(domain[n]) for n in group)):
+            if fmt == old or minimum + sum(size(n, fmt) - size(n, old) for n in group) > cap:
+                continue
+            delta = sum(loss(n, fmt) - loss(n, old) for n in group)
+            moves.append((delta, format_lane(fmt)[2], fmt != smallest[unit], i, fmt))
+    heapify(moves)
+    while moves:
+        _, _, _, i, fmt = heappop(moves)
+        candidate = base | dict.fromkeys(groups[i], fmt)
+        if tuple(sorted(candidate.items())) not in priced and fits(candidate):
+            return candidate
+    return smallest
+
+
 def _mixed_choices(block, domain, cell, priced, caps):
     groups = block.get("profile_groups", [(n,) for n in domain])
     floors = block.get("member_byte_floors", {})
@@ -131,14 +152,22 @@ def _mixed_choices(block, domain, cell, priced, caps):
     lane = format_lane(next(iter(domain.values()))[0])[:2]
     limit = block.get("class_limits", {}).get(lane, block.get("max_classes", 4))
     pairs = list(zip(groups[::2], groups[1::2])) if routed else []
-    def legal(assignment):
-        return len({(assignment[g[0]], assignment[d[0]]) for g,d in pairs}) <= limit
-    @cache
+    opening = block.get("class_opening_bytes", {}).get(lane, 0)
+    if opening:
+        # A single expert class can still have distinct gate/up and down rates.
+        shared = [tuple(n for pair in pairs for n in pair[j]) for j in (0, 1)]
+        _, single = _unpriced_profile(domain, shared, size, priced)
+        floor = min(floor + opening, single if single is not None else inf)
+    if floor > caps[-1]:
+        return
+
+    def classes(assignment):
+        return len({(assignment[g[0]], assignment[d[0]]) for g,d in pairs})
+    @lru_cache(maxsize=16)
     def charge(items):
         assignment = dict(items)
-        if "profile_bytes" in block:
-            return block["profile_bytes"](assignment)
-        return sum(size(n, f) for n, f in items)
+        minimum = sum(size(n, f) for n, f in items) + (opening if classes(assignment) > 1 else 0)
+        return max(minimum, block["profile_bytes"](assignment)) if "profile_bytes" in block else minimum
 
     # A lower bound can combine independent minima. A request must pay for its own profile.
     seen, requested = set(), set()
@@ -161,7 +190,7 @@ def _mixed_choices(block, domain, cell, priced, caps):
             if floor > cap:
                 continue
             def fits(a):
-                return legal(a) and charge(tuple(a.items())) <= cap
+                return classes(a) <= limit and charge(tuple(a.items())) <= cap
             candidate = cheapest
             if not fits(candidate):
                 if exhaustive:
@@ -176,7 +205,8 @@ def _mixed_choices(block, domain, cell, priced, caps):
                         candidate, _ = _unpriced_profile(domain, search, size, priced)
                 # One expert can fit even if its entire group cannot.
                 if not candidate or not fits(candidate):
-                    candidate = smallest
+                    candidate = (_single_upgrade(domain, groups, size, loss, priced, cap, fits, smallest)
+                                 if routed and limit > 1 else smallest)
             if candidate and fits(candidate):
                 key = tuple(sorted(candidate.items()))
                 if key not in requested:
