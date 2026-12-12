@@ -2911,6 +2911,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/artifact_store",
+        "//:prismaquant/dag_protocol",
         "@pq_pip//pytest",
     ],
 )
@@ -34316,6 +34317,27 @@ pq_py_library(
 )
 
 pq_py_test(
+    name = "test_pact_campaign_run_cli",
+    path = "tests/test_pact_campaign_run_cli.py",
+    library = ":test_pact_campaign_run_cli_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_measure",
+        "//:tools/pact_runtime_prices",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
+        "//:tools/pq_profile_child",
+        "//:tools/tessera_campaign_container",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_staged_wait_phase_1166",
     path = "tests/test_staged_wait_phase_1166.py",
     library = ":test_staged_wait_phase_1166_lib",
@@ -44885,6 +44907,19 @@ pq_py_library(
         "//:tools/__init__",
         "//:tools/kl_ab",
         "//:tools/serve_fingerprint",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
+    name = "test_pact_campaign_run_cli_lib",
+    srcs = [
+        "test_pact_campaign_run_cli.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/dag_flux_backend",
+        "//:prismaquant/pact_campaign",
         "@pq_pip//pytest",
     ],
 )

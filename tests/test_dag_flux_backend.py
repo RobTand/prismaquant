@@ -339,3 +339,12 @@ def test_exit_255_is_unknown_only_for_a_saved_ssh_launch(native, spark):
     restarted.cancel(local)
     restarted.reclaim_expired_leases()
     assert not spark.drains
+
+
+@pytest.mark.parametrize("code", [137, 143, -9, None])
+def test_unclassified_native_failure_never_proves_a_retry_or_resource_refusal(native, monkeypatch, code):
+    backend, _ = native
+    sid = backend.submit(TASK, after=()).submission_id
+    monkeypatch.setattr(flux, "collect_job", lambda saved, wait: flux.ExecutionResult(
+        "failed", saved.job_id, saved.record_dir, code))
+    assert backend.poll([sid])[sid].state == JobState.UNKNOWN

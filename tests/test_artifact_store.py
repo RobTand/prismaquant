@@ -173,3 +173,19 @@ def test_invalid_filesystem_or_request_fails_closed(usage, request_bytes):
     with pytest.raises(ValueError):
         with FsByteReservation(stat_provider=lambda _: usage).reserve("output", request_bytes):
             pytest.fail("invalid reservation")
+
+
+def test_direct_key_binds_flat_roles_to_the_same_canonical_bytes():
+    from prismaquant.dag_protocol import compute_node_key
+
+    pins = {"trials": "b" * 64, "census": "b" * 64}
+    expected = digest(b'{"input_pins":{"census":"' + b'b' * 64 + b'","trials":"' + b'b' * 64
+                      + b'"},"spec_digest":"' + b'a' * 64 + b'","stage":"join"}')
+    assert compute_node_key("join", "a" * 64, pins) == expected
+    assert ArtifactKey("join", "a" * 64, pins).node_key == expected
+    assert ArtifactKey.from_pins("join", "a" * 64, pins).node_key == expected
+    assert ArtifactKey("join", "a" * 64, {"trials": "b" * 64}).node_key != expected
+    assert compute_node_key("join", "a" * 64, {"census": "b" * 64}) != compute_node_key(
+        "join", "a" * 64, {"trials": "b" * 64})
+    with pytest.raises(ValueError):
+        ArtifactKey("join", "a" * 64, "b" * 64)

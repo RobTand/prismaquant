@@ -263,3 +263,21 @@ def test_unverified_capacity_never_reaches_submit(backend, ledger, tmp_path, spa
     with pytest.raises(ValueError):
         dag.Reconciler(graph, backend, ledger, tmp_path, usage=lambda _: space).reconcile()
     assert not backend.jobs
+
+
+def test_two_campaigns_rebuild_unresolved_charge_before_new_admission(tmp_path, ledger, backend):
+    pins = tmp_path / "domain"
+    usage = lambda _: dag.DiskUsage(device_id="storage", used_bytes=80, total_bytes=100)
+    first = CampaignGraph(dict(first=replace(ONE, resource_req=ResourceReq(output_bytes=8, exclusive="gb10"))))
+    second = CampaignGraph(dict(second=replace(ONE, resource_req=ResourceReq(output_bytes=1))))
+    backend.lose_ack = True
+    dag.Reconciler(first, backend, ledger, pins, usage=usage).reconcile()
+    backend.jobs["job-0"] = JobStatus(JobState.UNKNOWN)
+    with closing(dag.ControllerLedger(tmp_path / "rebuilt")) as fresh:
+        run = dag.Reconciler(second, backend, fresh, pins, usage=usage)
+        assert "ceiling" in run.reconcile().waiting["second"]
+        assert fresh.reserved("storage") == 8
+        assert fresh.db.execute("SELECT resource,state FROM attempts").fetchall() == [("gb10", "UNKNOWN")]
+        backend.jobs["job-0"] = DONE
+        assert run.reconcile().records["second"].submission_id == "job-1"
+        assert fresh.reserved("storage") == 1
