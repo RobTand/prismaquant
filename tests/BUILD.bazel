@@ -2886,6 +2886,18 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "test_artifact_store_lib",
+    srcs = [
+        "test_artifact_store.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/artifact_store",
+        "@pq_pip//pytest",
+    ],
+)
+
 pq_py_test(
     name = "test_checkpoint_artifact_budget",
     path = "tests/test_checkpoint_artifact_budget.py",
@@ -11563,6 +11575,16 @@ pq_py_test(
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_artifact_store",
+    path = "tests/test_artifact_store.py",
+    library = ":test_artifact_store_lib",
+    deps = [
         ":conftest",
     ],
     timeout = "moderate",
@@ -35714,6 +35736,16 @@ pq_py_library(
 )
 
 pq_py_test(
+    name = "test_sharded_catalog",
+    path = "tests/test_sharded_catalog.py",
+    library = ":test_sharded_catalog_lib",
+    deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_projection_reads_through_residency_map",
     path = "tests/test_projection_reads_through_residency_map.py",
     library = ":test_projection_reads_through_residency_map_lib",
@@ -37520,6 +37552,20 @@ pq_py_library(
         "//:prismaquant/tessera_route_receipt",
         "//:prismaquant/tessera_runtime_contract",
         "//:prismaquant/tessera_shipcard",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
+    name = "test_sharded_catalog_lib",
+    srcs = [
+        "test_sharded_catalog.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/artifact_store",
+        "//:prismaquant/pact_wire_catalog",
+        "//:prismaquant/sharded_catalog",
         "@pq_pip//pytest",
     ],
 )
