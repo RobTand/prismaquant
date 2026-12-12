@@ -2124,6 +2124,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/dag_graph",
         ":prismaquant/dag_protocol",
+        ":prismaquant/digests",
         ":prismaquant/mount_facts",
         ":prismaquant/staged_manifest",
     ],
@@ -5005,7 +5006,9 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/dag_protocol",
         ":prismaquant/digests",
+        ":prismaquant/io_buffers",
     ],
 )
 
@@ -5131,7 +5134,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/contract_checks",
+        ":prismaquant/artifact_store",
         ":prismaquant/dag_protocol",
         ":prismaquant/digests",
         ":prismaquant/staged_manifest",
@@ -9388,6 +9391,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_campaign_probe",
         ":prismaquant/pact_campaign_receipt",
+        ":prismaquant/pact_campaign_reconcile",
         ":prismaquant/pact_campaign_report",
         ":prismaquant/pact_campaign_select",
         ":prismaquant/pact_campaign_wire",
@@ -17351,13 +17355,25 @@ pq_py_library(
     srcs = [
         "prismaquant/pact_campaign_reconcile.py",
     ],
+    data = [
+        "prismaquant/pact_campaign_reconcile.py",
+    ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/contract_checks",
+        ":prismaquant/artifact_store",
+        ":prismaquant/commingling_receipt",
+        ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/dag_flux_backend",
         ":prismaquant/dag_graph",
         ":prismaquant/dag_protocol",
         ":prismaquant/dag_reconciler",
+        ":prismaquant/digests",
+        ":prismaquant/pact_campaign_io",
+        ":prismaquant/pact_campaign_jobs",
+        ":prismaquant/pact_checkpoint_catalog",
+        ":prismaquant/pact_v2_binder",
+        ":prismaquant/staged_manifest",
+        ":prismaquant/tessera_calibration_cache",
     ],
 )
 

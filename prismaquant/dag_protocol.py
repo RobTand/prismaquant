@@ -24,10 +24,15 @@ class JobState(StrEnum):
 class FailureClass(StrEnum):
     CONTRACT_FAILURE = "CONTRACT_FAILURE"
     RESOURCE_REFUSAL = "RESOURCE_REFUSAL"
-    INFRA_FAULT = "INFRA_FAULT"
+    TRANSIENT_INFRA = "TRANSIENT_INFRA"
 
 
-def compute_node_key(stage: str, spec_digest: str, input_pins: Mapping[str, object]) -> str:
+def compute_node_key(stage: str, spec_digest: str, input_pins: Mapping[str, str]) -> str:
+    check.string(stage, where="stage")
+    check.sha256(spec_digest, where="spec_digest")
+    for role, digest in check.mapping(input_pins, where="input_pins").items():
+        check.string(role, where="input role")
+        check.sha256(digest, where=role)
     return DIRECT_ASCII_STRICT.sha256(dict(stage=stage, spec_digest=spec_digest, input_pins=dict(input_pins)))
 
 
@@ -61,8 +66,11 @@ class JobSpec:
     resource_req: ResourceReq = ResourceReq()
     after_keys: tuple[str, ...] = ()
     attempt: int = 1
+    operation: str | None = None
 
     def __post_init__(self):
+        if self.operation is not None:
+            check.string(self.operation, where="operation")
         check.sha256(self.node_key, where="node_key")
         check.integer(self.attempt, where="attempt", minimum=1)
         check.require(isinstance(self.argv, tuple) and self.argv and self.argv[0]

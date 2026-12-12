@@ -29,25 +29,45 @@ def _fv1e(host, *args):
                           check=True, timeout=30).stdout.strip()
 
 
-def _campaign_verdict(result, *, proxy: bool):
-    if result.query_error or result.status == "unknown":
-        return JobStatus(JobState.UNKNOWN, detail=result.query_error or "")
+def failure_record(directory, job_id, operation, code, failure):
+    return dict(schema="prismaquant.pact_failure.v1", node_key=directory.parent.name,
+                attempt=int(directory.name), job_id=flux.job_id_number(job_id), operation=operation,
+                payload_exit=code, failure=failure)
+
+
+def _campaign_verdict(result, saved, argv):
+    unknown = JobStatus(JobState.UNKNOWN, detail=result.query_error or "unconfirmed native result")
+    if (result.query_error or result.status == "unknown" or result.record_dir != saved.record_dir
+            or result.job_id != saved.job_id):
+        return unknown
+    code = result.payload_exit
+    if result.status == "failed" and code == 255 and argv[0] == "/usr/bin/ssh":
+        return unknown
+    if result.status == "running":
+        return JobStatus(JobState.RUNNING)
+    path = saved.record_dir / "failure.json"
+    try:
+        failure = None
+        if path.exists() or path.is_symlink():
+            doc = decode_document(read_document(path, 4096)[0])
+            failure = FailureClass(doc["failure"])
+            expected = failure_record(path.parent, saved.job_id, argv[6], code, failure)
+            if (result.status != "failed" or not code or argv[3:6] != ["prismaquant.pact_campaign", "run", "--worker"]
+                    or DIRECT_ASCII_STRICT.encoded(doc) != DIRECT_ASCII_STRICT.encoded(expected)):
+                return unknown
+    except (OSError, KeyError, TypeError, IndexError, ValueError):
+        return unknown
     if result.status == "failed":
-        # EX_TEMPFAIL explicitly permits replay. An unclassified payload error must stop.
-        code = result.payload_exit
-        if code in (137, 143, -9, -15):
-            failure = FailureClass.RESOURCE_REFUSAL
-        elif code in (75, None):
-            failure = FailureClass.INFRA_FAULT
-        elif code == 255 and proxy:  # A proxy disconnect leaves the remote outcome unknown.
-            return JobStatus(JobState.UNKNOWN, detail="lost connection")
-        else:
-            failure = FailureClass.CONTRACT_FAILURE
+        if failure is None:
+            if code in (None, 0, 137, 143, -9, -15):
+                return unknown
+            failure = FailureClass.TRANSIENT_INFRA if code == 75 else FailureClass.CONTRACT_FAILURE
         return JobStatus(JobState.FAILED, failure, f"exit {code}")
     if result.status == "canceled":
         return JobStatus(JobState.FAILED, FailureClass.CONTRACT_FAILURE, "canceled")
-    return JobStatus({"dependency-failed": JobState.DEPENDENCY_FAILED, "succeeded": JobState.SUCCEEDED,
-                      "running": JobState.RUNNING}[result.status])
+    if result.status == "dependency-failed":
+        return JobStatus(JobState.DEPENDENCY_FAILED)
+    return JobStatus(JobState.SUCCEEDED) if result.status == "succeeded" and code == 0 else unknown
 
 
 class FluxBackend:
@@ -108,11 +128,17 @@ class FluxBackend:
         elif req.memory_gib > 36:
             check.require(placement in {"x86_64", "host:dl380g10", "host:celestia"},
                           "large Spark jobs need an exclusive host or gb10 lease")
-        if req.gpus and placement != "host:celestia":
-            check.require(req.gpus == 4, "timed Spark jobs require four GPU shares")
-        resources = flux.FluxResources(req.cores, req.memory_gib, req.gpus, req.walltime_s, placement)
+        check.require(req.gpus <= 1, "only one physical device per host is supported")
+        shares = req.gpus if placement == "host:celestia" else 4 * req.gpus
+        resources = flux.FluxResources(req.cores, req.memory_gib, shares, req.walltime_s, placement)
         return dict(argv=argv, resources=resources, afterok=tuple(dep.job_id for dep in dependencies),
                     environment={"XDG_RUNTIME_DIR": "/run/user/1000"})
+
+    def validate_record(self, spec, record, after):
+        saved = self._saved(record.submission_id)
+        host = flux._saved_launch(saved)["resources"]["placement"].removeprefix("host:")
+        dependencies = [self._saved(sid) for sid in after]
+        flux.validate_launch(saved, source=self._source, **self._settings(spec, dependencies, host))
 
     def submit(self, spec: JobSpec, *, after: Sequence[SubmissionId]) -> SubmissionRecord:
         key, req = spec.node_key, spec.resource_req
@@ -121,14 +147,12 @@ class FluxBackend:
         prior = self.reconcile(key)
         if prior and prior.attempt == spec.attempt:
             if prior.submission_id is not None:
-                saved = self._saved(prior.submission_id)
-                host = flux._saved_launch(saved)["resources"]["placement"].removeprefix("host:")
-                flux.validate_launch(saved, source=self._source, **self._settings(spec, dependencies, host))
+                self.validate_record(spec, prior, after)
             return prior
         history = ()
         if prior:
             sid = prior.submission_id
-            check.require(sid and self.poll([sid])[sid].failure == FailureClass.INFRA_FAULT,
+            check.require(sid and self.poll([sid])[sid].failure == FailureClass.TRANSIENT_INFRA,
                           "only a confirmed infrastructure fault permits retry")
             history = (*prior.previous, sid)
         check.require(spec.attempt == len(history) + 1, "attempt sequence mismatch")
@@ -150,8 +174,7 @@ class FluxBackend:
     def _job_status(self, sid, *, cancel=False):
         saved = self._saved(sid)
         result = flux.cancel_job(saved) if cancel else flux.collect_job(saved, wait=False)
-        proxy = result.status == "failed" and flux._saved_launch(saved)["argv"][0] == "/usr/bin/ssh"
-        return _campaign_verdict(result, proxy=proxy)
+        return _campaign_verdict(result, saved, flux._saved_launch(saved)["argv"])
 
     def poll(self, ids: Sequence[SubmissionId]) -> dict[SubmissionId, JobStatus]:
         return {sid: self._job_status(sid) for sid in ids}

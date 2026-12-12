@@ -1,49 +1,35 @@
 """Publish immutable campaign outputs. Only the controller owns output reservations."""
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import InitVar, dataclass, field
-import errno
 import fcntl
-from fractions import Fraction
 from operator import attrgetter
 import os
 from pathlib import Path
 from secrets import token_hex
 import stat
 from tempfile import TemporaryDirectory
-from threading import Lock
 
-from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, file_digest_sha256hex, is_sha256hex
+from .dag_protocol import check, compute_node_key
+from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, file_digest_sha256hex
+from .io_buffers import open_nofollow_directory, rename_new_at
 
 
 @dataclass(frozen=True)
 class ArtifactKey:
     stage: str
     spec_digest: str
-    input_pin_digest: str
-    input_pins: InitVar[dict | None] = None
+    input_pins: InitVar[Mapping[str, str]]
     node_key: str = field(init=False)
+
+    def __post_init__(self, input_pins):
+        object.__setattr__(self, "node_key", compute_node_key(self.stage, self.spec_digest, input_pins))
 
     @classmethod
     def from_pins(cls, stage, spec_digest, input_pins):
-        """Bind the full DAG input map, including predecessor keys."""
-        if type(input_pins) is not dict:
-            raise ValueError("expected a DAG input map")
-        return cls(stage, spec_digest, codec.sha256(input_pins), input_pins)
-
-    def __post_init__(self, input_pins):
-        if (not isinstance(self.stage, str) or not self.stage.strip()
-                or not is_sha256hex(self.spec_digest) or not is_sha256hex(self.input_pin_digest)):
-            raise ValueError("invalid artifact identity")
-
-        if input_pins is None:
-            input_pins = self.input_pin_digest
-        elif type(input_pins) is not dict or codec.sha256(input_pins) != self.input_pin_digest:
-            raise ValueError("input pins differ from their digest")
-        identity = dict(stage=self.stage, spec_digest=self.spec_digest, input_pins=input_pins)
-        object.__setattr__(self, "node_key", codec.sha256(identity))
+        return cls(stage, spec_digest, input_pins)
 
 
 _signature = attrgetter("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
@@ -165,62 +151,68 @@ def publish_atomic(directory: Path, data: bytes | Iterable[bytes], *, name: str 
         os.close(parent)
 
 
-def _filesystem_usage(path):
-    directory = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+def tree_digest(root: Path, *, sync=False) -> str:
+    """Include empty directories. Reject links, special files and changes during a read."""
+    def visit(directory):
+        before = _signature(os.fstat(directory))
+        entries = {}
+        for name in sorted(os.listdir(directory)):
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                child = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                try:
+                    entries[name] = ("directory", visit(child))
+                finally:
+                    os.close(child)
+            else:
+                check.require(stat.S_ISREG(info.st_mode), f"not a regular file: {name}")
+                with regular_file(name, directory=directory) as stream:
+                    entries[name] = ("file", SourceFence.from_stream(name, stream, directory=directory).sha256)
+                    if sync:
+                        os.fsync(stream.fileno())
+            check.require(_signature(info) == _signature(os.lstat(name, dir_fd=directory)), f"changed entry: {name}")
+        check.require(before == _signature(os.fstat(directory)), "tree changed during verification")
+        if sync:
+            os.fsync(directory)
+        return codec.sha256(entries)
+
+    fd = open_nofollow_directory(root)
     try:
-        device = os.fstat(directory).st_dev
-        info = os.statvfs(directory)
-        return device, info.f_blocks * info.f_frsize, (info.f_blocks - info.f_bavail) * info.f_frsize
+        digest = visit(fd)
+        check.require(os.path.samestat(os.fstat(fd), root.lstat()), "output directory changed")
+        return digest
     finally:
-        os.close(directory)
-
-
-class FsByteReservation:
-    """Hold one process-wide total per device across controller jobs and path aliases."""
-
-    _reserved: dict[int, int] = {}
-    _lock = Lock()
-
-    def __init__(self, ceiling_fraction=0.88, *, stat_provider=_filesystem_usage):
-        """The provider returns device number, total bytes and unavailable bytes."""
-        self.fraction = Fraction(str(ceiling_fraction))
-        if not 0 < self.fraction <= 1:
-            raise ValueError("invalid filesystem ceiling")
-        self.stat_provider = stat_provider
-
-    @contextmanager
-    def reserve(self, path, requested: int):
-        with self._lock:
-            device, total, used = self.stat_provider(path)
-            if (any(type(n) is not int or not 0 <= n < 1 << 63 for n in (device, total, used, requested))
-                    or not device or not total or used > total):
-                raise ValueError("invalid filesystem or byte count")
-            running = self._reserved.get(device, 0) + requested
-            if used + running > total * self.fraction:
-                raise OSError(errno.ENOSPC, "filesystem reservation exceeds ceiling", str(path))
-            if requested:
-                self._reserved[device] = running
-        try:
-            yield
-        finally:
-            if requested:
-                with self._lock:
-                    self._reserved[device] -= requested
-                    if not self._reserved[device]:
-                        del self._reserved[device]
+        os.close(fd)
 
 
 class ArtifactStore:
-    def __init__(self, root: Path, *, reservations=None):
+    """The controller reserves space before launch. Publication consumes that grant once."""
+
+    def __init__(self, root: Path):
         self.root = Path(root)
-        self.root.mkdir(parents=True, exist_ok=True)
-        self.reservations = reservations or FsByteReservation()
 
     def path(self, key: ArtifactKey) -> Path:
         return self.root / key.node_key
 
     def publish(self, key: ArtifactKey, data: bytes | Iterable[bytes], *, byte_count=None, sha256=None) -> dict:
-        if byte_count is None and isinstance(data, bytes):
-            byte_count = len(data)
-        with self.reservations.reserve(self.root, byte_count):
-            return publish_atomic(self.root, data, name=key.node_key, sha256=sha256, byte_count=byte_count)
+        return publish_atomic(self.root, data, name=key.node_key, sha256=sha256, byte_count=byte_count)
+
+    def install(self, staged: Path, target: str, expected: str) -> Path:
+        """A durable worker digest permits recovery after rename and before acceptance."""
+        check.sha256(expected, where="staged tree")
+        check.require(staged.parent == self.root and target not in ("", ".", "..", staged.name)
+                      and Path(target).name == target, "expected sibling directories")
+        dest = self.root / target
+        parent = open_nofollow_directory(self.root)
+        try:
+            if os.path.lexists(staged):
+                check.require(tree_digest(staged, sync=True) == expected, "staged tree differs")
+                try:
+                    rename_new_at(parent, staged.name, target)
+                except FileExistsError:
+                    pass
+            os.fsync(parent)
+            check.require(tree_digest(dest) == expected, "conflicting artifact tree")
+            return dest
+        finally:
+            os.close(parent)
