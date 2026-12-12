@@ -841,9 +841,9 @@ def _stage1(spec, base, output, device, lifetime):
                                                                            "Stage 1 scratch tier", **charge),
                                   beside=(peak, host), binder=lambda tier: hca_binder(tier.get("hca")))
             # Entered after its planes, so its exit joins all plane I/O before they close. A plane keeps a staging
-            # buffer for each call that the sweep has in flight: one group of reads ahead, one direct read, one write.
+            # buffer for each call that the sweep has in flight (a group of reads ahead, a direct read, a write): 3 or more.
             sweep = scope.enter_context(LayerMajor(model, fit, first, spec["k_probes"], spec["seed_base"],
-                                                   planes(tiers, scope, fit.device, stages=batch + 2),
+                                                   planes(tiers, scope, fit.device, stages=max(3, batch + 2)),
                                                    install=install, release=release, batch=batch))
             progress(f"forward sweep: {sweep.count} layers, {len(fit)} sequences, first scored layer {first}")
             sweep.forward()
