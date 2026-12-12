@@ -101,10 +101,14 @@ def plan_jobs(plan, base, head):
 
 def prequeue_result_passed(receipt, mode, selected, base, head):
     if mode == 'step':
+        coverage = receipt.get('execution_coverage', {})
         return (receipt.get('schema') == 'prismaquant.gate_result.v1'
                 and (receipt['mode'], receipt['base_sha'], receipt['head_sha']) == ('full', base, head)
                 and receipt['verdict'] == 'pass' and type(receipt['pytest_exit_code']) is int and receipt['pytest_exit_code'] == 0
-                and sorted(receipt['files']) == selected)
+                and sorted(receipt['files']) == selected
+                and receipt.get('collection', {}).get('collection_failed') is False
+                and isinstance(coverage.get('selected'), list)
+                and coverage['selected'] == coverage.get('executed'))
     return (receipt['head'] == head and receipt['invocation']
             and type(receipt['returncode']) is int and receipt['returncode'] == 0
             and not receipt['cached_labels']
@@ -132,6 +136,8 @@ class Remote:
             raise bbrun.RemoteError(f'BuildBuddy run {invocation} did not finish')
         code = bbrun.report(self.client, invocation, record, self.output / (name + '.log'),
                            deadline=time.monotonic() + 120, print_log=False)
+        if code == 2 or record.get('invocationStatus') != 'COMPLETE_INVOCATION_STATUS':
+            raise bbrun.RemoteError(f'BuildBuddy run {invocation} has unresolved execution')
         detail = bbrun.status(self.client, invocation, artifacts=True)
         if detail.get('commitSha') != self.head:
             raise bbrun.RemoteError(f'BuildBuddy run {invocation} has the wrong source head')
@@ -143,34 +149,41 @@ class Remote:
         return code, json.loads(raw)
 
     def cancel(self, invocation):
-        bbrun.cancel(self.client, bbrun.parse_args(['cancel', invocation, '--expect-commit', self.head,
-                                                    '--expect-repo', URL]))
+        source = URL, self.head
+
+        def cancel_one(target):
+            args = bbrun.parse_args(['cancel', target, '--expect-commit', self.head, '--expect-repo', URL])
+            if target == invocation:
+                return {0: 'terminal', 1: 'refused', 2: 'unconfirmed'}[bbrun.cancel(self.client, args)]
+            # Bazel children own many actions. The runner's single-execution check cannot apply.
+            def state():
+                record = bazel_gate.cancellation_record(self.client, target, source=source)
+                return bbrun.cancel_field(record, 'invocationStatus', 'invocation_status')
+
+            before = state()
+            if before == 'COMPLETE_INVOCATION_STATUS':
+                return 'terminal'
+            if before not in ('PARTIAL_INVOCATION_STATUS', 'DISCONNECTED_INVOCATION_STATUS'):
+                return 'refused'
+            self.client.call('CancelExecutions', {'invocation_id': target}, timeout=15, strict=True)
+            return 'terminal' if state() == 'COMPLETE_INVOCATION_STATUS' else 'unconfirmed'
+
+        return bazel_gate.cancel_tree(self.client, invocation, cancel_one, source=source)
 
 
 def prequeue(base, head, output, remote, post):
     receipt = {'schema': 'prismaquant.prequeue.v1', 'base': base, 'head': head,
                'state': 'failure', 'runs': {}}
-    runs, live = receipt['runs'], []
+    runs, live = receipt['runs'], {}
 
     def start(mode, command, cloud=False):
-        live.append(remote.start(mode, command, cloud))
-        return live[-1]
-
-    def cancel(*invocations):
-        for invocation in invocations:
-            live.remove(invocation)
-            try:
-                remote.cancel(invocation)
-            except (*ERRORS, SystemExit):  # A failed cancellation never replaces the first error or interrupt.
-                pass
+        invocation = remote.start(mode, command, cloud)
+        live[invocation] = None
+        return invocation
 
     def finish(name, invocation, filename):
-        try:
-            result = remote.finish(name, invocation, filename)
-        except ERRORS:
-            cancel(invocation)
-            raise
-        live.remove(invocation)
+        result = remote.finish(name, invocation, filename)
+        del live[invocation]
         return result
 
     try:
@@ -206,9 +219,27 @@ def prequeue(base, head, output, remote, post):
     except ERRORS as error:
         receipt['error'] = str(error)
     finally:
-        cancel(*live)  # An interrupt leaves no remote run behind.
-    path = output / 'receipt.json'
-    write_prequeue_json(path, receipt)
+        interrupted = sys.exc_info()[0] is not None
+        cleanup = receipt['cleanup'] = {}
+        for invocation in list(live):
+            try:
+                result = remote.cancel(invocation)
+                cleanup[invocation] = result
+                for target, outcome in result['outcomes'].items():
+                    if outcome != 'terminal':
+                        live[target] = None
+                if result['children_verified'] and result['outcomes'][invocation] == 'terminal':
+                    del live[invocation]
+            except (Exception, SystemExit) as error:
+                cleanup[invocation] = {'error': type(error).__name__, 'outcomes': {invocation: 'unconfirmed'}}
+        receipt['unresolved'] = sorted(live)
+        path = output / 'receipt.json'
+        try:
+            write_prequeue_json(path, receipt)
+        except OSError:
+            if not interrupted:
+                raise
+            print(f'Could not save cleanup receipt. Unresolved runs: {sorted(live)}', file=sys.stderr)
     print(f'Prequeue receipt: {path}', flush=True)
     post(base, head, receipt['state'], runs.get('plan', {}).get('invocation'))
     return int(receipt['state'] != 'success')

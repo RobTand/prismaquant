@@ -43,6 +43,7 @@ def test_status_follows_complete_uncached_gate_evidence(tmp_path, monkeypatch):
             self.cancelled.append(invocation)
             if self.case == 'interrupt':
                 raise bbrun.RemoteError('cancel failed')
+            return {'children_verified': True, 'outcomes': {invocation: 'terminal'}}
 
         def start(self, mode, command, cloud):
             self.commands.append((mode, command, cloud))
@@ -61,6 +62,8 @@ def test_status_follows_complete_uncached_gate_evidence(tmp_path, monkeypatch):
             if name == 'hosted':
                 return 0, {'schema': 'prismaquant.gate_result.v1', 'mode': 'full',
                            'base_sha': base, 'head_sha': head, 'files': [hosted],
+                           'collection': {'collection_failed': False},
+                           'execution_coverage': {'selected': [hosted + '::test_ok'], 'executed': [hosted + '::test_ok']},
                            'verdict': 'fail' if self.case == 'hosted' else 'pass', 'pytest_exit_code': 0}
             labels = [first, second] if name == 'shard-1' else []
             evidence = {'head': head, 'invocation': invocation, 'returncode': 0,
@@ -121,6 +124,9 @@ def test_status_follows_complete_uncached_gate_evidence(tmp_path, monkeypatch):
             except KeyboardInterrupt:
                 # A failed cancellation must not replace the interrupt.
                 assert (sorted(executor.cancelled), statuses) == (['2', '3', '4'], [])
+                receipt = json.loads((output / 'receipt.json').read_text())
+                assert receipt['unresolved'] == ['2', '3', '4']
+                assert receipt['cleanup']['2']['outcomes'] == {'2': 'unconfirmed'}
                 continue
             raise AssertionError('the interrupt did not reach the caller')
         assert prequeue.prequeue(base, head, output, executor, post) == (case != 'pass')
@@ -305,3 +311,42 @@ def test_concurrent_shards_share_their_pool_task_budget():
         assert bbrun.build_run_request(args)['commit_sha'] == head
     assert sum(count for cloud, count in jobs if cloud) <= bazel_gate.CLOUD_TASK_BUDGET
     assert sum(count for cloud, count in jobs if not cloud) <= bazel_gate.AMD64_TASK_BUDGET
+
+
+def test_interrupted_prequeue_tracks_owned_children_and_unconfirmed_runner(tmp_path, monkeypatch):
+    import json
+    from tools.ci import bbrun, prequeue
+
+    parent, child, foreign = [f'00000000-0000-0000-0000-{n:012}' for n in range(1, 4)]
+    head = 'a' * 40
+    cancelled = []
+
+    class Client:
+        def call(self, method, body, **kwargs):
+            if method == 'CancelExecutions':
+                cancelled.append(body['invocation_id'])
+                return {}
+            target = body['selector']['invocation_id']
+            return {'invocation': [{'id': {'invocationId': target}, 'repoUrl': prequeue.URL,
+                                    'commitSha': 'b' * 40 if target == foreign else head,
+                                    'invocationStatus': 'PARTIAL_INVOCATION_STATUS',
+                                    'childInvocations': [{'invocationId': child}, {'invocationId': foreign}]}]}
+
+    remote = prequeue.Remote(head, 'topic', tmp_path)
+    remote.client = Client()
+    monkeypatch.setattr(remote, 'start', lambda *_: parent)
+
+    def interrupt(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(remote, 'finish', interrupt)
+    monkeypatch.setattr(bbrun, 'cancel', lambda client, args: cancelled.append(args.invocation_id) or 2)
+    try:
+        prequeue.prequeue('b' * 40, head, tmp_path, remote, None)
+    except KeyboardInterrupt:
+        receipt = json.loads((tmp_path / 'receipt.json').read_text())
+        assert receipt['state'] == 'failure' and cancelled == [child, parent]
+        assert receipt['unresolved'] == [parent, child, foreign]
+        assert receipt['cleanup'][parent]['outcomes'][child] == 'unconfirmed'
+    else:
+        raise AssertionError('lost interrupt')

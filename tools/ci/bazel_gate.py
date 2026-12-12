@@ -251,6 +251,51 @@ def aggregate_shards(population, shards, records, *, require_execution=False,
             'budget_warnings': [warning for result in results for warning in result['budget_warnings']]}
 
 
+def cancellation_record(client, invocation, *, children=False, source=None):
+    """Bind the lookup to one acknowledged invocation before following any child IDs."""
+    request = {'selector': {'invocation_id': invocation}, 'include_child_invocations': children}
+    response = client.call('GetInvocation', request, timeout=15, **({'strict': True} if source else {}))
+    if response.get('nextPageToken') or response.get('next_page_token'):
+        raise GateError('incomplete invocation evidence')
+    record, = response['invocation']
+    identities = {row[key] for row in (record, record.get('id', {}))
+                  for key in ('invocationId', 'invocation_id') if key in row}
+    if identities != {invocation}:
+        raise GateError('wrong invocation identity')
+    if source:
+        for field, alias, value in (('repoUrl', 'repo_url', source[0]), ('commitSha', 'commit_sha', source[1])):
+            if {record[k] for k in (field, alias) if k in record} != {value}:
+                raise GateError('wrong invocation source')
+    return record
+
+
+def cancel_tree(client, invocation, cancel, *, source=None):
+    """Cancel each known child once before its runner. Track discovery failures separately."""
+    outcomes = {}
+    discovered = False
+    try:
+        record = cancellation_record(client, invocation, children=True, source=source)
+        children = record.get('childInvocations', record.get('child_invocations', []))
+        if not isinstance(children, list) or ('child_invocations' in record and children != record['child_invocations']):
+            raise GateError('ambiguous child list')
+        for child in children:
+            target = child.get('invocationId', child.get('invocation_id'))
+            if (not isinstance(target, str) or not target or target == invocation
+                    or child.get('invocation_id', target) != target):
+                raise GateError('invalid child identity')
+            outcomes[target] = 'unconfirmed'
+        discovered = True
+    except (Exception, SystemExit):
+        pass
+    outcomes[invocation] = 'unconfirmed'
+    for target in outcomes:
+        try:
+            outcomes[target] = cancel(target)
+        except (Exception, SystemExit):
+            pass
+    return {'children_verified': discovered, 'outcomes': outcomes}
+
+
 def bep_run(text, *, returncode):
     statuses, executed, cached = {}, set(), set()
     expected, fresh = {}, {}

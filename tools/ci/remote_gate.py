@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from prismaquant.digests import DIRECT_ASCII_SPACED_LAX, bytes_sha256hex
 from tools.ci import bazel_artifacts as artifacts
 from tools.ci.bazel_artifacts import BuildBuddy, REFUSAL_DETAIL, RemoteError
-from tools.ci.bazel_gate import GateError, aggregate_shards, check_partition, partition_digest
+from tools.ci.bazel_gate import GateError, aggregate_shards, cancel_tree, check_partition, partition_digest
 
 IMAGE = ('docker://gcr.io/flame-public/rbe-ubuntu24-04@sha256:'
          '5f0c01e5f6d79e58d7a996330de33aa38ce599bf8431eaf27521e7602daadf50')
@@ -154,44 +154,34 @@ def submit_shards(client, requests, head, *, concurrency=1, clock=time.monotonic
         raise RemoteError('concurrency above one is allowed only for a PR gate')
     fail_fast, results = any(expected['mode'] == 'pr' for _, expected in planned), []
     for start in range(0, len(planned), concurrency):
-        pending, error = [], None
+        pending, red = [], False
         poll_errors, reconcile = {}, {}
         batch = planned[start:start + concurrency]
-        for request, expected in batch:
-            try:
+        try:
+            for request, expected in batch:
                 shard = json.dumps({**expected, 'concurrent_shards': len(batch)}, separators=(',', ':'))
                 environment = {**request['env'], 'PQ_BAZEL_SHARD': shard}
+                deadline = clock() + 58 * 60
                 response = client.call('Run', {**request, 'env': environment})
                 invocation_id = response.get('invocationId', response.get('invocation_id'))
                 if not invocation_id:
                     raise RemoteError('shard submission returned no acknowledgement ID')
+                pending.append((invocation_id, expected, deadline))
                 print('Remote Bazel shard: ' + invocation_id, flush=True)
                 record_run(invocation_id)
-                pending.append((invocation_id, expected, clock() + 58 * 60))
-            except RemoteError as failure:
-                error = failure
-                break
-        red = error is not None
-        try:
-            # Read each admitted run's own evidence as it ends. An error, or in a PR gate the first
-            # shard that does not pass, ends the wait; the finally cancels every shard still pending.
-            while pending and not (error or fail_fast and red):
+            while pending and not (fail_fast and red):
                 for item in list(pending):
                     invocation_id, expected, deadline = item
-                    try:
-                        with _evidence_phase('shard-await', invocation_id):
-                            record = poll_invocation(client, invocation_id, deadline, clock=clock,
-                                                     errors=poll_errors, retries=poll_retries,
-                                                     reconcile=reconcile)
-                        if record is None:
-                            continue
-                        pending.remove(item)
-                        results.append(verify_shard_record(client, record, invocation_id,
-                                                           expected, head))
-                        red = red or results[-1]['verdict'] == 'fail'
-                    except RemoteError as failure:  # a shard still pending gave no record: cancel it too
-                        error, red = error or failure, True
-                    if error or fail_fast and red:
+                    with _evidence_phase('shard-await', invocation_id):
+                        record = poll_invocation(client, invocation_id, deadline, clock=clock,
+                                                 errors=poll_errors, retries=poll_retries,
+                                                 reconcile=reconcile)
+                    if record is None:
+                        continue
+                    pending.remove(item)
+                    results.append(verify_shard_record(client, record, invocation_id, expected, head))
+                    red = red or results[-1]['verdict'] == 'fail'
+                    if fail_fast and red:
                         break
                 else:
                     if pending:
@@ -200,8 +190,6 @@ def submit_shards(client, requests, head, *, concurrency=1, clock=time.monotonic
                                                        in pending if invocation_id in reconcile], clock))
         finally:
             cancel_runs(client, [invocation_id for invocation_id, _, _ in pending])
-        if error:
-            raise error
         if fail_fast and red:
             break
     return results
@@ -210,22 +198,16 @@ def submit_shards(client, requests, head, *, concurrency=1, clock=time.monotonic
 def cancel_runs(client, invocation_ids):
     """Stop own admitted runs and their Bazel children, whose remote actions outlive a killed
     runner. Each cancel stands alone; a failed one names the run and never hides the verdict."""
-    for invocation_id in invocation_ids:
-        targets = [invocation_id]
-        try:
-            record = client.call('GetInvocation', {'selector': {'invocation_id': invocation_id},
-                'include_child_invocations': True}, timeout=30)['invocation'][0]
-            targets[:0] = [row['invocationId'] for row in record.get('childInvocations', [])]
-        except (RemoteError, LookupError, TypeError):
-            pass
-        failed = []
-        for target in targets:
-            try:
-                client.call('CancelExecutions', {'invocation_id': target}, timeout=60)
-            except RemoteError:
-                failed.append(target)
-        print(('Remote Bazel run not cancelled: ' if failed else 'Remote Bazel run cancelled: ')
-              + invocation_id, flush=True)
+    def cancel(target):
+        client.call('CancelExecutions', {'invocation_id': target}, timeout=60)
+        return 'requested'
+
+    for invocation in invocation_ids:
+        result = cancel_tree(client, invocation, cancel)
+        requested = result['children_verified'] and all(v == 'requested' for v in result['outcomes'].values())
+        with contextlib.suppress(OSError, ValueError):
+            print(('Remote Bazel cancellation requested: ' if requested else 'Remote Bazel run not cancelled: ')
+                  + invocation, flush=True)
 
 
 def run_manifest(client, args, manifest_uri, raw_manifest, *, inline_evidence=None,
@@ -316,9 +298,9 @@ def run_gate(client, args, *, clock=time.monotonic, sleep=time.sleep):
     invocation = response.get('invocationId', response.get('invocation_id'))
     if not invocation:
         raise RemoteError('plan submission returned no acknowledgement ID')
-    print('Remote Bazel plan: ' + invocation, flush=True)
     record = None
     try:
+        print('Remote Bazel plan: ' + invocation, flush=True)
         with _evidence_phase('plan-await', invocation, REFUSAL_DETAIL):
             record_run(invocation)
             record = await_invocation(client, invocation, clock() + args.timeout * 60,
