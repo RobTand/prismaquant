@@ -986,13 +986,13 @@ def _apply_source_scale_values(out, fp8_scale_inv_map, device, *, source_authent
                 [loaded_scales[n] for n in chunk], dim=0
             ), dtype=torch.bfloat16, non_blocking=copies.enabled)
             # The same bf16 product as ``multiply_full_blocks``, bit for bit.
-            w_stack.view(len(chunk), rows // block_r, block_r, cols // block_c, block_c).mul_(
-                s_stack.view(len(chunk), rows // block_r, 1, cols // block_c, 1))
+            tiles = w_stack.view(len(chunk), rows // block_r, block_r, cols // block_c, block_c)
+            tiles.mul_(s_stack.view(len(chunk), rows // block_r, 1, cols // block_c, 1))
             # Split back — zero-copy via unbind.
-            for i, n in enumerate(chunk):
-                out[n] = w_stack[i]
+            for n, weight in zip(chunk, tiles.view(len(chunk), rows, cols)):
+                out[n] = weight
             dequanted += len(chunk)
-            del w_stack, s_stack
+            del w_stack, s_stack, tiles
 
     # Step 3b: MXFP4 tensors (DSv4-Flash routed + shared experts).
     # Shape-grouped, so a shared expert's distinct (rows, packed_in) simply
