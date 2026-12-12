@@ -1,5 +1,5 @@
 """Stage 1 uses tiny CPU tensors, one compute thread and the shared I/O engine."""
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from threading import current_thread, local
 from types import SimpleNamespace
 from weakref import ref
@@ -96,14 +96,26 @@ def test_prelude_is_resident_at_placement_and_private_to_each_call(monkeypatch):
         scale = scales[0]
         seen.append((module, scale.clone(), mask.clone()))
         scale.zero_()
-        mask.zero_()
         return out
 
     monkeypatch.setattr(layer_major, "layer_calls", capture)
     monkeypatch.setattr(Layer, "forward", mutate)
     with layer_major.LayerMajor(model, fit, 0, 3, 6163, place, batch=2) as sweep:
         assert sweep.prelude_bytes == 72  # One shared scale and two mask versions, six floats each.
-        assert len(score(sweep, waves=2)) == 6
+        sweep.forward()
+        for i in sweep.reverse():
+            def taps(_, observe, i=i):
+                if i == sweep.count:
+                    return nullcontext()
+
+                def tap(module, args, kwargs, out):
+                    observe(("mask",), kwargs["mask"], (), out)
+                return sweep.layers[i].register_forward_hook(tap, with_kwargs=True)
+
+            for final in (False, True):
+                for window in sweep.windows(i, taps, expected={"mask"} if i < 2 else set(), propagate=final):
+                    for _, mask, _, _ in window:
+                        mask.zero_()  # A scoring consumer must not change the next wave.
         assert len(held) == 4
     assert all(t() is None for group in held for t in group)
     for i, layer in enumerate(model.model.layers):
@@ -182,16 +194,17 @@ def test_failed_wave_discards_disk_planes_and_replays_from_pins(tmp_path, monkey
                                      install=lambda layer, _: installed.add(layer), release=installed.remove)
 
     error = {"score": ValueError, "oom": torch.OutOfMemoryError, "write": OSError}[fault]
-    with pytest.raises(error, match="injected"), ExitStack() as scope, run(scope) as sweep:
-        patches = scope.enter_context(monkeypatch.context())
+    with pytest.raises(error, match="injected"), monkeypatch.context() as patches, ExitStack() as scope, run(scope) as sweep:
         patches.setattr(ENGINE, "submit", track)
         files.extend(plane.store._file for plane in (sweep.hidden, sweep.grads))
         sweep.forward()
         walk = sweep.reverse()
-        taps = lambda _, observe: projection_taps({}, [], observe)
+        def taps(_, observe):
+            return nullcontext()
+
         list(sweep.windows(next(walk), taps, propagate=True))
         layer = next(walk)
-        write = sweep.grads.store.__class__.__setitem__
+        write = type(sweep.grads.store).__setitem__
 
         def fail_last(store, key, value):
             if key == (0, 2):
@@ -201,9 +214,14 @@ def test_failed_wave_discards_disk_planes_and_replays_from_pins(tmp_path, monkey
         wave = sweep.windows(layer, taps, propagate=True)
         next(wave)
         assert installed == {1} and sweep.holds is None
-        if fault != "write":
+        if fault == "score":
             raise error("injected consumer")
-        patches.setattr(type(sweep.grads.store), "__setitem__", fail_last)
+        if fault == "oom":
+            def oom(*args, **kwargs):
+                raise error("injected decoder")
+            patches.setattr(sweep.layers[layer], "forward", oom)
+        else:
+            patches.setattr(type(sweep.grads.store), "__setitem__", fail_last)
         list(wave)
     assert not installed and jobs and all(job.done() for job in jobs)
     assert all(f.closed for f in files) and not list(tmp_path.iterdir())
@@ -212,5 +230,8 @@ def test_failed_wave_discards_disk_planes_and_replays_from_pins(tmp_path, monkey
     assert list(wave) == list(walk) == []
     with pytest.raises(RuntimeError, match="replay"):
         sweep.reverse()
+    with pytest.raises(RuntimeError, match="replay"):
+        sweep.forward()
+    assert not installed
     with ExitStack() as scope, run(scope) as replay:
         assert score(replay) == expected

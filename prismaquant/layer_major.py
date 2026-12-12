@@ -10,7 +10,7 @@ makes. Only the hidden state may cross a layer boundary.
 from contextlib import ExitStack, nullcontext
 from functools import partial, wraps
 from unittest.mock import patch
-from weakref import WeakSet
+from weakref import WeakValueDictionary
 
 
 class _Stop(Exception):
@@ -51,6 +51,7 @@ def layer_calls(model, ids, *, last=None, moved=False):
     """Record one group's prelude. Share only unchanged tensors within this recording."""
     import torch
     from torch.utils._pytree import tree_map_only
+    embedding_only = last == 0
     if last is None:
         last = len(_layers(model)) - 1
     first, calls, snapshots = [], [], {}
@@ -70,7 +71,9 @@ def layer_calls(model, ids, *, last=None, moved=False):
             raise ValueError("the model must call each decoder layer once in order")
         if i == 0:
             first.append(hidden)
-        calls.append(tree_map_only(torch.Tensor, snapshot, _arguments(args, kwargs)))
+        call = _arguments(args, kwargs)
+        # The embedding lookup stops at layer zero and retains no arguments.
+        calls.append(call if embedding_only else tree_map_only(torch.Tensor, snapshot, call))
         if i == last:
             raise _Stop
         # A sign flip, or one for a zero, changes every element even in BF16.
@@ -106,7 +109,8 @@ def verify_boundary(model, ids):
             return type(a) is type(b) and len(a) == len(b) and all(map(same, a, b))
         return a == b
 
-    for (args, kwargs), (moved, moved_kw) in zip(layer_calls(model, ids)[1], layer_calls(model, ids, moved=True)[1], strict=True):
+    calls = layer_calls(model, ids)[1]
+    for (args, kwargs), (moved, moved_kw) in zip(calls, layer_calls(model, ids, moved=True)[1], strict=True):
         if not (kwargs.keys() == moved_kw.keys() and same(args, moved) and all(same(kwargs[k], moved_kw[k]) for k in kwargs)):
             raise ValueError("a decoder layer receives a value that an earlier layer computes")
 
@@ -186,9 +190,15 @@ class _Overlap:
 
     def get(self, plane, key):
         if (prefetch := self.reads.get(id(plane))) and key in prefetch:
-            return prefetch.take(key).to(self.device)
-        self._settle(plane, key)
-        return plane[key].to(self.device)
+            value = prefetch.take(key)
+        else:
+            self._settle(plane, key)
+            value = plane[key]
+        value = value.to(self.device)
+        if self.stream is not None:
+            import torch
+            value.record_stream(torch.cuda.current_stream(self.device))
+        return value
 
     def _join(self):
         from concurrent.futures import wait
@@ -270,14 +280,13 @@ def reverse_fisher_batch(model, ids, layers, taps, place, pull_head):
         io.close()
 
 
-def _owned(steps):
+def _sweep_iterator(steps):
     """Keep suspended walks and waves within the lifetime of their scratch planes."""
     @wraps(steps)
     def start(self, *args, **kwargs):
-        if self.hidden is None:
-            raise RuntimeError("closed sweep requires replay from pinned inputs")
+        self._require_open()
         iterator = steps(self, *args, **kwargs)
-        self._active.add(iterator)
+        self._active[id(iterator)] = iterator
         return iterator
     return start
 
@@ -313,28 +322,35 @@ class LayerMajor:
         self.prelude_bytes = sum(s.nbytes() for s in {t.untyped_storage() for t in tree_iter(self._calls)
                                                        if isinstance(t, torch.Tensor)})
         print(f"[scratch] resident decoder prelude: {self.prelude_bytes} bytes", flush=True)
-        self.io, self.holds, self._active = _Overlap(fit.device, batch), None, WeakSet()
+        self.io, self.holds, self._active = _Overlap(fit.device, batch), None, WeakValueDictionary()
         # The hot cotangent plane takes the fastest tier first. One slot per sequence serves every layer (``windows``).
         self.grads = place("cotangent", (probes, *shape), dtype, [(0, s) for s in rows])
         slots = sorted({self._slot(layer) for layer in range(1, self.count + 1)})
         self.hidden = place("boundary", shape, dtype, [(i, s) for i in slots for s in rows])
 
     def __enter__(self):
+        self._require_open()
         return self
 
     def __exit__(self, kind, error, trace):
         try:
             with ExitStack() as cleanup:
                 cleanup.callback(self.io.close)
-                for iterator in self._active:
+                # Close the suspended scoring wave before releasing the layer that owns its views.
+                for iterator in self._active.values():
                     cleanup.callback(iterator.close)
         except BaseException as failure:
             if error is None:
                 raise
             error.add_note(f"sweep cleanup failed: {failure}")
         finally:
+            self._active.clear()
             self.holds = self.hidden = self.grads = None
             self._calls.clear()
+
+    def _require_open(self):
+        if self.hidden is None:
+            raise RuntimeError("closed sweep requires replay from pinned inputs")
 
     def groups(self, layer):
         rows = range(len(self.fit))
@@ -360,6 +376,7 @@ class LayerMajor:
     def forward(self):
         """Run each layer once over every sequence. Keep inputs from the first scored layer on."""
         import torch
+        self._require_open()
         # The last forward layer prefetches itself again for the reverse sweep.
         turn = self.count - 1 if self.first < self.count else None
         for layer in range(self.count):
@@ -384,7 +401,7 @@ class LayerMajor:
         # Always a copy: a device slot is never the tensor that a pass reads while a later write replaces it.
         return torch.cat([self.io.get(plane, (slot, s)) for s in group], dim)
 
-    @_owned
+    @_sweep_iterator
     def reverse(self):
         """The output head, then each layer from the last down to the first scored one."""
         yield self.count
@@ -395,7 +412,7 @@ class LayerMajor:
             finally:
                 self.release(layer)
 
-    @_owned
+    @_sweep_iterator
     def windows(self, layer, taps, *, expected=frozenset(), propagate):
         """Yield one scoring window per sequence.
 
