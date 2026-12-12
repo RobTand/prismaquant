@@ -15003,6 +15003,7 @@ pq_py_library(
         "//:prismaquant/pact_checkpoint_files",
         "//:prismaquant/pact_platform_tiers",
         "//:prismaquant/shipcard",
+        "//:prismaquant/tessera_serving_pin_core",
         "//:tools/__init__",
         "//:tools/publish_artifact",
         "@pq_pip//huggingface_hub",

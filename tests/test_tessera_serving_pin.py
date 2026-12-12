@@ -283,3 +283,13 @@ def test_library_matchers_overlap_is_symmetric_and_consistent():
     assert pin_module.library_matchers_overlap("b_", "tessera_b_*.so", "a_", "tessera_a_*.so") is False
     assert pin_module.library_matchers_overlap("a_", "tessera_*.so", "b_", "tessera_b_*.so") is True
     assert pin_module.library_matchers_overlap("b_", "tessera_b_*.so", "a_", "tessera_*.so") is True
+
+
+@pytest.mark.parametrize("release", [True, False])
+def test_contract_mismatch_prints_the_exact_install_command(release):
+    raw = _pin_payload() | {"version_is_release": release}
+    pin = parse_tessera_serving_runtime_pin(raw, where="fixture")
+    with pytest.raises(TesseraServingRuntimePinError) as error:
+        require_exact_tessera_runtime_pin(pin, installed_contract_sha256="f"*64)
+    suffix = f"=={pin.version}" if release else f" @ git+https://github.com/RobTand/tessera@{pin.commit}"
+    assert f'pip install "tessera-quant[serve]{suffix}"' in str(error.value)

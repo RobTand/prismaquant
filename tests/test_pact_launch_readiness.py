@@ -116,7 +116,9 @@ def package(tmp_path):
                  optional_residency_sha256=codec.sha256(residency), serving_sha256=codec.sha256(recipe),
                  sensitivity_sha256=codec.sha256(table), priced_frames_sha256=codec.sha256(frames),
                  fixed_source_sha256=codec.sha256(fixed), resident_backings_sha256=codec.sha256(backings),
-                 serving_image="test@sha256:" + "a"*64, weight_content_schema=shipcard.WEIGHT_CONTENT_MANIFEST_SCHEMA)
+                 serving_image="192.168.1.107:5000/image@sha256:" + "a"*64, base_model="org/base",
+                 public_serving_image="ghcr.io/org/image@sha256:" + "a"*64,
+                 weight_content_schema=shipcard.WEIGHT_CONTENT_MANIFEST_SCHEMA)
     catalog = CheckpointCatalog(codec.encoded(index), codec.encoded(table))
     for name, vision in (("blackwell-min", False), ("blackwell-min-vl", True)):
         choice = catalog.select(30 * 10**9, "blackwell", vision=vision)
@@ -155,6 +157,10 @@ def test_each_model_revision_passes_publisher_structure_before_evidence(package)
             "TESSERA_SERVE_MODE=resident", "vllm", "serve", REPO, "--revision", name,
             "--dtype", "bfloat16", "--tensor-parallel-size", "1", "--enforce-eager", *HF, *DISK]
         assert json.loads((root / MANIFEST).read_bytes())["required_engine_args"] == HF + DISK
+        assert "ghcr.io/org/image@" in readme and "192.168" not in readme
+        for value in ("base_model:", "library_name: vllm", "pipeline_tag:", "tags:", "nvcc", "ninja",
+                      "C++", "curl", "/v1/chat/completions", 'pip install "tessera-quant[serve]'):
+            assert value in readme
         assert "UMA" in readme and "4 B" in readme
     (package / "main" / "extra").touch()
     with pytest.raises(ValueError, match="file roster differs in revision main"):
@@ -194,7 +200,7 @@ def test_selection_identifies_the_failing_operator_and_module(package):
     catalog = CheckpointCatalog(codec.encoded(index), codec.encoded(table))
     with pytest.raises(ValueError, match=rf"self_attn.o_proj: sm_89 .*{FP8_T2} .*sm_121.*No verified revision"):
         catalog.select(30 * 10**9, "sm_89", vision=True)
-    with pytest.raises(ValueError, match="gfx1201: Engram disk offload requires CUDA"):
+    with pytest.raises(ValueError, match="gfx1201: Engram disk offload requires CUDA.*priced for CUDA"):
         catalog.select(30 * 10**9, "gfx1201")
 
 
@@ -423,3 +429,66 @@ def test_frozen_tree_rejects_repinned_card_damage(package, damage):
     receipt.write_bytes(codec.encoded(plan))
     with pytest.raises(ValueError, match="shipcard"):
         verify_revision_trees(package, **({"shipcard": shipcard} if damage == "model_sha" else {}))
+
+
+def test_selector_checks_pin_before_reading_a_catalog(tmp_path, monkeypatch, capsys):
+    from prismaquant import pact_checkpoint_catalog as selector
+    from prismaquant.tessera_serving_pin_core import load_tessera_serving_runtime_pin
+
+    def missing():
+        raise ModuleNotFoundError("tessera")
+
+    for contract in (missing, lambda: (b"wrong", {})):
+        monkeypatch.setattr(selector, "platform_contract", contract)
+        with pytest.raises(SystemExit, match="2"):
+            main([str(tmp_path), "select", "--budget", "24", "--edition", "fp8"])
+        error = capsys.readouterr().err
+        assert "Traceback" not in error and load_tessera_serving_runtime_pin().commit in error and "pip install" in error
+
+
+@pytest.mark.parametrize("mode,cap", [("kv", 17), ("balanced", 19.25), ("max", 21.5)])
+def test_card_windows_and_native_selection(package, capsys, mode, cap):
+    main([str(package), "select", "--card", "24", "--mode", mode, "--vision", "--edition", "blackwell"])
+    result = json.loads(capsys.readouterr().out)
+    assert result["budget_bytes"] == cap * 10**9
+    assert result["kv_headroom_bytes"] == 24 * 10**9 - result["resident_bytes"]
+    assert result["device_check"] == "none" and "sm_121" in result["attested_platforms"]
+    assert result["tier"] == result["native_revision"] == "blackwell-min-vl"
+    assert shlex.split(result["serve_command"])[1:6] == ["vllm", "serve", REPO, "--revision", result["tier"]]
+
+
+def test_apple_transport_and_cli_refusals(package, capsys):
+    args = [str(package), "select", "--budget", "24", "--platform", "M5"]
+    dest = package.parent / "apple"
+    for extra in ([], ["--output", str(dest), "--acknowledge-engine-args"]):
+        main(args + extra)
+        result = json.loads(capsys.readouterr().out)
+        assert result["serve_command"] is None and "metal_pull" in result["message"]
+        assert "vllm serve" not in str(result)
+    with pytest.raises(SystemExit, match="2"):
+        main([*args, "--output", str(package.parent / "other")])
+    error = capsys.readouterr().err
+    assert "--acknowledge-engine-args" in error and shlex.join(DISK) in error
+    with pytest.raises(SystemExit, match="2"):
+        main([str(package), "diff", "bad-name", "main"])
+    assert "unknown name" in capsys.readouterr().err
+
+
+def test_verify_counts_missing_evidence_and_excludes_only_snapshot_directories(package, capsys):
+    stale = package / ".prismaquant-publish-snapshot-stale"
+    stale.mkdir()
+    main([str(package), "verify"])
+    missing = sum(len(shipcard.unfilled_slots(shipcard.load_shipcard(p), model_dir=p.parent))
+                  for p in package.glob("*/shipcard.json"))
+    assert missing > 0 and f"{missing} unfilled" in capsys.readouterr().out
+    stale.rmdir()
+    stale.touch()
+    with pytest.raises(ValueError, match="revision roster"):
+        verify_revision_trees(package)
+
+
+def test_package_refuses_unfilled_cards_and_standalone_catalog(package, capsys):
+    assert publish_artifact.main(["--package", str(package), "--dry-run"]) == 1
+    assert "UNFILLED" in capsys.readouterr().err
+    assert publish_artifact.main([str(package / "catalog"), "--revision", "catalog", "--repo-id", REPO, "--dry-run"]) == 2
+    assert "canonical shipcard" in capsys.readouterr().err
