@@ -4,13 +4,7 @@ from dataclasses import dataclass
 from functools import cache
 from math import isfinite
 
-
-def layer_major_slot_count(layer_count: int, first_layer: int) -> int:
-    """Count inputs 1..L. A head-only pass reserves both rolling slots and the head."""
-    if (type(layer_count) is not int or type(first_layer) is not int
-            or layer_count < 1 or not 0 <= first_layer <= layer_count):
-        raise ValueError("invalid LayerMajor layer count or first layer")
-    return 3 if first_layer == layer_count else min(layer_count, layer_count - first_layer + 3)
+from .pact_planning_contracts import layer_major_slot_count as layer_major_slot_count
 
 
 @dataclass(frozen=True)
@@ -77,7 +71,7 @@ def plan_shards(
         raise ValueError("Stage 1 needs layers and hosts")
     profiles = layers if head is None else (*layers, head)
     if score_layers is None:
-        score_layers = range(len(profiles))
+        score_layers = [i for i in range(len(profiles)) if i not in fixed_layers]
     positions = [*score_layers, *fixed_layers]
     if (any(type(i) is not int or not 0 <= i < len(profiles) for i in positions)
             or len(set(positions)) != len(positions)):
@@ -109,7 +103,7 @@ def plan_shards(
         sweeps[i] = sweep
     resident = beside_bytes + allocator_margin_bytes
     options = [[] for _ in positions]
-    minimum = [0] * (count + 1)
+    minimum = [count + 1] * count + [0]
     for first in reversed(range(count)):
         slots = boundary = device = decode = 0
         work = 0.
@@ -129,10 +123,11 @@ def plan_shards(
             if not choices:
                 break
             options[first].append((work, slots, boundary, max(decode, device + boundary), choices))
-        if not options[first]:
-            raise ValueError(f"no host can fit Stage 1 layer {positions[first]}")
-        # Removing leading layers can only release memory. The longest fit gives the minimum count.
-        minimum[first] = 1 + minimum[first + len(options[first])]
+        # On a one- or two-layer decoder the head alone needs more slots than a joint sweep.
+        if options[first]:
+            minimum[first] = 1 + min(minimum[first + 1:first + 1 + len(options[first])])
+    if minimum[0] > count:
+        raise ValueError(f"no host can fit Stage 1 layer {positions[options.index([])]}")
 
     @cache
     def partition(first: int, left: int, repeats: int, loads: tuple[float | None, ...]) -> ShardPlan | None:

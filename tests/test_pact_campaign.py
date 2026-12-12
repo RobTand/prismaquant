@@ -17,7 +17,7 @@ from weakref import ref as weakref
 import pytest
 import torch
 from safetensors.torch import save_file
-from tessera.serving.scheme import require_full_activation_k
+from tessera.activation_operators import require_full_activation_k
 
 from prismaquant.commingling_receipt import ComminglingScope
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, canonical_json_sha256, file_sha256hex
@@ -2233,7 +2233,7 @@ def test_teacher_mount_and_split_tensor_contents(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(("batch", "body_m", "regime"), [(1, 16, "decode"), (2, 32, "batch")])
 def test_live_cell_requires_the_literal_qualified_image(batch, body_m, regime):
-    from tessera.serving.contract import cached_serving_contract
+    from prismaquant.pact_campaign_io import pinned_campaign_contract
     from tools.pact_runtime_measure import require_forward_geometry
     phase = "prefill"
     launch = ("tessera::fused_window_dense", "native_fused_window_dense_bf16")
@@ -2254,7 +2254,7 @@ def test_live_cell_requires_the_literal_qualified_image(batch, body_m, regime):
     op = SimpleNamespace(modules=("gate",), family="TESSERA_BF16_K1", structure="dense",
                          reference_rungs=(1024,), launches={phase:launch}, activation_contract=record["contract"])
     scope = SimpleNamespace(phases={phase:SimpleNamespace(M=body_m, batch_size=batch)}, execution_mode="eager")
-    contract = cached_serving_contract()
+    contract = pinned_campaign_contract(installed_runtime_snapshot().raw)
     image = "localhost/prismaquant/spark-vllm-nccl230@sha256:"
     def observed(digest):
         return launch_agreement(contract, scope, op, phase, "TESSERA_BF16_K1_R1024", record,
@@ -5175,6 +5175,63 @@ def assert_layer_major(forwards, reverse_passes):
     assert forwards == [(layer, row) for layer in [0, 1, *passes] for row in rows]
 
 
+def test_pinned_planning_assigns_the_host_to_each_job(campaign_checkout, put, tmp_path):
+    from dataclasses import asdict
+    from prismaquant.pact_shard_planner import HostEnvelope, LayerCostProfile
+
+    numeric = dict(device_arch="sm_121", dtype_contract="bf16", grouped_backend="eager",
+                   image_digest="sha256:" + "a" * 64)
+    hosts = [HostEnvelope(name, 128_000_000_000) for name in ("sparklina", "sparky")]
+    work, out = tmp_path / "work", tmp_path / "jobs"
+    (tmp_path / "model").mkdir()
+    blocks = [dict(module=f"layers.{i}.dense", members=[f"proj{i}"], layer_index=i) for i in (0, 4)]
+    topology = put("topo", dict(blocks=blocks))
+    plan = put("plan", dict(topology_sha256=topology["sha256"], model=str(tmp_path / "model"), shared_files={},
+                            fixed_members={}, stacks={}))
+    for block in blocks:
+        root = work / f"wire-{block['module']}-0-1"
+        ref = write(root, "wire-shard.json", codec.encoded(dict(inputs=dict(block=block["module"], start=0, end=1))))
+        write(root, "wire-shard.pin.json", codec.encoded(ref))
+    profile = dict(plan_inputs_sha256=plan["sha256"], layers=[asdict(LayerCostProfile(1, 2, 3))] * 5, boundary_slot_bytes=1,
+                   hosts=list(map(asdict, hosts)))
+    scope = dict(capture=numeric, serving=numeric | dict(image_digest="b" * 64))
+    spec = dict(stage="stage1", image="capture@" + numeric["image_digest"], plan_inputs=plan, topology=topology,
+                numeric_scope=scope, measurement={}, work_dir=str(work), experts_per_shard=1, stage1_planning=put("profile", profile))
+    jobs(spec, tmp_path, out, out)
+    rows = campaign_json((out / "jobs.json").read_bytes())
+    assert [(row["name"], row["placement"], row["allowed_hosts"]) for row in rows] == [
+        ("b2-chunk-0-l0-0", "host:sparklina", ["sparklina"]), ("b2-chunk-1-l4-4", "host:sparky", ["sparky"])]
+    assert [read_pin(out, row["spec"])["shards"][0]["block"] for row in rows] == [b["module"] for b in blocks]
+    assert all(read_pin(out, row["spec"])["expected_numeric_class"] == numeric for row in rows)
+    with pytest.raises(ValueError, match="plan"):
+        jobs(spec | dict(stage1_planning=put("wrong", dict(profile, plan_inputs_sha256="0" * 64))), tmp_path, out, out)
+    with pytest.raises(ValueError, match="host"):
+        jobs(spec | dict(stage1_planning=put("foreign", dict(profile, hosts=[dict(name="other", device_bytes=1)]))),
+             tmp_path, out, out)
+
+
+def test_worker_observes_the_runtime_on_every_shard(tmp_path, stage1_bundle, monkeypatch):
+    from prismaquant.pact_campaign_jobs import join_stage1
+
+    run = stage1_bundle
+    digest = run.spec["image"].split("@")[1]
+    monkeypatch.setenv("PACT_IMAGE_DIGEST", digest)
+    out = tmp_path / "observed"
+    out.mkdir()
+    run.stage(run.spec | dict(shards=run.parts), tmp_path, out, device="cpu")
+    refs = read_pin(out, campaign_json((out / "bundle.pin.json").read_bytes()))["shards"]
+    observed = dict(device_arch="cpu", grouped_backend="eager", dtype_contract="bf16", image_digest=digest)
+    assert [read_pin(out, ref)["numeric_class"] for ref in refs] == [observed] * len(run.parts)
+    pins = [dict(ref, path=str(out / ref["path"])) for ref in refs]
+    joined = tmp_path / "joined"
+    join_stage1(run.spec | dict(shards=pins, expected_numeric_class=observed), tmp_path, joined)
+    assert campaign_json((joined / "catalog.json").read_bytes())["stage1_inputs"]["numeric_class"] == observed
+    (tmp_path / "wrong").mkdir()
+    with pytest.raises(ValueError, match="device_arch"):
+        run.stage(run.spec | run.parts[0] | dict(expected_numeric_class=observed | dict(device_arch="sm_121")),
+                  tmp_path, tmp_path / "wrong", device="cpu")
+
+
 def test_stage1_bundle_matches_single_shards(tmp_path, monkeypatch, stage1_bundle):
     from prismaquant.pact_campaign_jobs import join_stage1
 
@@ -7260,8 +7317,7 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
 
 
 def test_pact_serving_built_extension_bank_mounts_and_refusals(tmp_path, campaign_checkout, put, monkeypatch):
-    from tessera.load_built import RECORD_ENV as TESSERA_RECORD_ENV
-    from tessera.serving.ext import LOAD_BUILT_ENV as TESSERA_LOAD_BUILT
+    from tessera.load_built import ENV as TESSERA_LOAD_BUILT, RECORD_ENV as TESSERA_RECORD_ENV
     from prismaquant.campaign_container_spec import (
         NATIVE_LIBRARY_RECORD_ENV, TESSERA_BUILT_SHA256_ENV, TESSERA_LOAD_BUILT_ENV, TESSERA_LOAD_BUILT_TARGET,
         pact_built_extensions_mount, validate_pact_mounts,

@@ -11,8 +11,7 @@ from types import MappingProxyType
 
 from .contract_checks import Contract
 from .digests import DIRECT_ASCII_STRICT as codec
-from .pact_shard_planner import layer_major_slot_count
-from .plan_view import NumericClass
+from .pact_planning_contracts import NumericClass, layer_major_slot_count
 
 
 _check = Contract()

@@ -583,6 +583,35 @@ def stage1_fit_draw(spec, base, device, plan):
     return stored.long().to(device)
 
 
+def _stage1_observation(plan, spec, model, modules, device):
+    import os
+    import torch
+    from .pact_campaign_io import campaign_experts
+    from .pact_planning_contracts import NumericClass, check_numeric_class_compat, expected_numeric_class
+    from .wire_producer_contract import probed_wire_gpu_arch
+
+    expected = expected_numeric_class(plan, spec)
+    image = os.environ.get("PACT_IMAGE_DIGEST")
+    if image is None:
+        require(expected is None, "missing launcher image for Stage 1 numeric_class")
+        return {}
+    arch = device.type
+    if arch == "cuda":
+        require(device.index == 0, "Stage 1 requires the single visible capture device")
+        arch = probed_wire_gpu_arch(torch)
+    backends = {getattr(getattr(modules[name], "config", None), "_experts_implementation", None) or "eager"
+                for name in plan["stacks"]}
+    require(not backends or backends == {campaign_experts(plan)[0]}, "different Stage 1 expert backend")
+    weight = model.get_output_embeddings().weight if hasattr(model, "get_output_embeddings") else next(model.parameters())
+    require(weight.device == device, "Stage 1 teacher and fit draw use different devices")
+    dtypes = {torch.bfloat16: "bf16", torch.float16: "fp16", torch.float32: "fp32", torch.float64: "fp64"}
+    dtype = dtypes.get(weight.dtype, str(weight.dtype).removeprefix("torch."))
+    observed = NumericClass(arch, dtype, next(iter(backends), "eager"), image)
+    if expected is not None:
+        check_numeric_class_compat(expected, observed)
+    return {"numeric_class": observed.to_dict()}
+
+
 def stage1(spec, base, output, *, device="cuda"):
     with ExitStack() as lifetime:
         return _stage1(spec, base, output, device, lifetime)
@@ -677,26 +706,7 @@ def _stage1(spec, base, output, device, lifetime):
     from .layer_streaming import _get_layer_list
     config = getattr(model.config, "text_config", model.config)
     modules = {profile.live_to_recipe_name(k): v for k, v in model.named_modules()}
-    from .plan_view import NumericClass, check_numeric_class_compat, expected_numeric_class
-    from .wire_producer_contract import probed_wire_gpu_arch
-    expected = expected_numeric_class(plan, spec)
-    image = os.environ.get("PACT_IMAGE_DIGEST")
-    require(image is not None or expected is None, "missing launcher image for Stage 1 numeric_class")
-    observation = {}
-    if image is not None:
-        arch = fit.device.type
-        if arch == "cuda":
-            require(fit.device.index == 0, "Stage 1 requires the single visible capture device")
-            arch = probed_wire_gpu_arch(torch)
-        backends = {getattr(getattr(modules[name], "config", None), "_experts_implementation", None) or "eager"
-                    for name in plan["stacks"]}
-        require(not backends or backends == {campaign_experts(plan)[0]}, "different Stage 1 expert backend")
-        weight = model.get_output_embeddings().weight if hasattr(model, "get_output_embeddings") else next(model.parameters())
-        require(weight.device == fit.device and weight.dtype == torch.bfloat16, "Stage 1 requires a resident BF16 teacher")
-        observed = NumericClass(arch, "bf16", next(iter(backends), "eager"), image)
-        if expected is not None:
-            check_numeric_class_compat(expected, observed)
-        observation["numeric_class"] = observed.to_dict()
+    observation = _stage1_observation(plan, spec, model, modules, fit.device)
     # Each projection belongs to the decoder layer that owns its module; the rest are the head's.
     owner = {id(m): i for i, layer in enumerate(_get_layer_list(model)[1]) for m in layer.modules()}
     weights_by_shard, layer_of, dense, stacks = [], [], {}, {}

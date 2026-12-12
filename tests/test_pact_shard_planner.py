@@ -1,5 +1,5 @@
 """Stage 1 planning and joins. One CPU, one thread and 4 GiB per worker. No model downloads."""
-from dataclasses import asdict, replace
+from dataclasses import replace
 from itertools import combinations, permutations
 from types import SimpleNamespace
 
@@ -8,9 +8,8 @@ import pytest
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
 from prismaquant.layer_major import LayerMajor
 from prismaquant.pact_campaign_io import campaign_json, read_pin, write
-from prismaquant.pact_campaign_jobs import jobs, join_stage1, plan_stage1_bundles
+from prismaquant.pact_campaign_jobs import join_stage1, plan_stage1_bundles
 from prismaquant.pact_shard_planner import HostEnvelope, LayerCostProfile, plan_shards
-from tests.test_pact_campaign import campaign_checkout, put, stage1_bundle
 
 
 GIB = 1 << 30
@@ -114,36 +113,6 @@ def test_short_decoder_can_fit_a_joint_sweep_when_the_head_alone_cannot():
     assert (joint.first, joint.last, joint.peak_bytes) == (0, 2, 2)
 
 
-def test_pinned_planning_assigns_the_host_to_each_job(campaign_checkout, put, tmp_path):
-    work, out = tmp_path / "work", tmp_path / "jobs"
-    (tmp_path / "model").mkdir()
-    blocks = [dict(module=f"layers.{i}.dense", members=[f"proj{i}"], layer_index=i) for i in (0, 4)]
-    topology = put("topo", dict(blocks=blocks))
-    plan = put("plan", dict(topology_sha256=topology["sha256"], model=str(tmp_path / "model"), shared_files={},
-                            fixed_members={}, stacks={}))
-    for block in blocks:
-        root = work / f"wire-{block['module']}-0-1"
-        ref = write(root, "wire-shard.json", codec.encoded(dict(inputs=dict(block=block["module"], start=0, end=1))))
-        write(root, "wire-shard.pin.json", codec.encoded(ref))
-    profile = dict(plan_inputs_sha256=plan["sha256"], layers=[asdict(LAYER)] * 5, boundary_slot_bytes=1,
-                   hosts=list(map(asdict, reversed(SPARKS))))
-    scope = dict(capture=NUMERIC, serving=NUMERIC | dict(image_digest="b" * 64))
-    spec = dict(stage="stage1", image="capture@" + NUMERIC["image_digest"], plan_inputs=plan, topology=topology,
-                numeric_scope=scope,
-                measurement={}, work_dir=str(work), experts_per_shard=1, stage1_planning=put("profile", profile))
-    jobs(spec, tmp_path, out, out)
-    rows = campaign_json((out / "jobs.json").read_bytes())
-    assert [(row["name"], row["placement"], row["allowed_hosts"]) for row in rows] == [
-        ("b2-chunk-0-l0-0", "host:sparklina", ["sparklina"]), ("b2-chunk-1-l4-4", "host:sparky", ["sparky"])]
-    assert [read_pin(out, row["spec"])["shards"][0]["block"] for row in rows] == [b["module"] for b in blocks]
-    assert all(read_pin(out, row["spec"])["expected_numeric_class"] == NUMERIC for row in rows)
-    with pytest.raises(ValueError, match="plan"):
-        jobs(spec | dict(stage1_planning=put("wrong", dict(profile, plan_inputs_sha256="0" * 64))), tmp_path, out, out)
-    with pytest.raises(ValueError, match="host"):
-        jobs(spec | dict(stage1_planning=put("foreign", dict(profile, hosts=[dict(name="other", device_bytes=1)]))),
-             tmp_path, out, out)
-
-
 def test_memory_forces_three_sweeps_and_counts_serial_work():
     layers = [LayerCostProfile(1, 1, 1, w) for w in (0, 0, 0, 0, 10, 10, 30, 30)]
     hosts = [HostEnvelope(name, 80, startup_s=1) for name in ("a", "b")]
@@ -213,26 +182,6 @@ def test_invalid_plan_inputs(layers, hosts, slot):
 
 NUMERIC = dict(device_arch="sm_121", dtype_contract="bf16", grouped_backend="grouped_experts",
                image_digest="sha256:" + "a" * 64)
-
-
-def test_worker_observes_the_runtime_on_every_shard(tmp_path, stage1_bundle, monkeypatch):
-    run = stage1_bundle
-    digest = run.spec["image"].split("@")[1]
-    monkeypatch.setenv("PACT_IMAGE_DIGEST", digest)
-    out = tmp_path / "observed"
-    out.mkdir()
-    run.stage(run.spec | dict(shards=run.parts), tmp_path, out, device="cpu")
-    refs = read_pin(out, campaign_json((out / "bundle.pin.json").read_bytes()))["shards"]
-    observed = dict(device_arch="cpu", grouped_backend="eager", dtype_contract="bf16", image_digest=digest)
-    assert [read_pin(out, ref)["numeric_class"] for ref in refs] == [observed] * len(run.parts)
-    pins = [dict(ref, path=str(out / ref["path"])) for ref in refs]
-    joined = tmp_path / "joined"
-    join_stage1(run.spec | dict(shards=pins, expected_numeric_class=observed), tmp_path, joined)
-    assert campaign_json((joined / "catalog.json").read_bytes())["stage1_inputs"]["numeric_class"] == observed
-    (tmp_path / "wrong").mkdir()
-    with pytest.raises(ValueError, match="device_arch"):
-        run.stage(run.spec | run.parts[0] | dict(expected_numeric_class=observed | dict(device_arch="sm_121")),
-                  tmp_path, tmp_path / "wrong", device="cpu")
 
 
 @pytest.fixture

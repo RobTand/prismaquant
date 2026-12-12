@@ -12,7 +12,7 @@ from functools import partial, wraps
 from unittest.mock import patch
 from weakref import WeakValueDictionary
 
-from .pact_shard_planner import layer_major_slot_count
+from .pact_planning_contracts import layer_major_slot_count
 
 
 class _Stop(Exception):

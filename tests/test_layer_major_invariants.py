@@ -41,13 +41,11 @@ def draw():
 
 
 def test_head_only_reserves_three_slots_even_on_a_short_decoder():
-    from prismaquant.pact_shard_planner import layer_major_slot_count
-
     with ExitStack() as scope:
         tiers = [hardware_tiers.Tier("device", 1, lambda _: True)]
         place = hardware_tiers.planes(tiers, scope, "cpu")
         with layer_major.LayerMajor(Teacher(), draw(), 2, 1, 42, place) as sweep:
-            assert layer_major_slot_count(2, 2) == 3
+            assert layer_major.layer_major_slot_count(2, 2) == 3
             assert set(sweep.hidden.slots) == {(i, s) for i in range(3) for s in range(3)}
             sweep.forward()
             assert list(sweep.reverse()) == [2]

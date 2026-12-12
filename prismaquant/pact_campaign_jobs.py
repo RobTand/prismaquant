@@ -17,7 +17,7 @@ from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, WIRE_PLACEMENT, 
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, recorded_trace_digests, trace_digests, trace_pins, write
 from .pact_campaign_io import expected_wire_producer, require_wire_producer_receipt, sensitivity_shards_digest
 from .pact_shard_planner import HostEnvelope, LayerCostProfile, ShardPlan, plan_shards
-from .plan_view import NumericClass, expected_numeric_class
+from .pact_planning_contracts import NumericClass, expected_numeric_class
 from .pact_wire_catalog import check_wire_origins, physical_role, physical_wire_copies
 
 
@@ -182,7 +182,7 @@ def _layer_parts(shards, plan, count=None):
     for block, shard in shards:
         name = block["module"]
         index = block.get("layer_index", plan.get("stacks", {}).get(name, {}).get("layer"))
-        if tensor and plan["source_keys"].get(name) == tensor:
+        if tensor and plan.get("source_keys", {}).get(name) == tensor:
             if count is not None:
                 require(index is None or type(index) is int and index == count, "head differs from the layer roster")
                 index = count
@@ -417,11 +417,6 @@ def jobs(spec, base, output, published):
     require(not (common.keys() | {"producer_platform", "image", "environment", "built_extensions", "cached_producer_commit"}) & spec["measurement"].keys(),
             "measurement overrides campaign or topology pins")
     common.update(spec["measurement"], image=image)
-    if capture or serving:
-        expected = expected_numeric_class(plan, spec, common, lane="capture" if capture else "serving")
-        if expected is not None:
-            require(image.endswith("@" + expected.image_digest), "numeric_class differs from the job image")
-            common["expected_numeric_class"] = expected.to_dict()
     if "refinement_domain" in common:
         require(all(arm.get("refinement_domain", common["refinement_domain"])["sha256"] == common["refinement_domain"]["sha256"]
                     for arm in spec.get("arms", {}).values()), "arm overrides refinement domain")
@@ -467,6 +462,11 @@ def jobs(spec, base, output, published):
         require(not inputs.keys() & {"producer_platform", "image", "environment", "plan_inputs", "topology", "device", "cached_producer_commit"}, "arm overrides campaign identity")
         directories = {published.resolve()}
         fields = common | inputs
+        if capture or serving:
+            expected = expected_numeric_class(plan, spec, common, inputs, lane="capture" if capture else "serving")
+            if expected is not None:
+                require(image.endswith("@" + expected.image_digest), "numeric_class differs from the job image")
+                fields["expected_numeric_class"] = expected.to_dict()
         platform = producer_platforms[len(rows) % len(producer_platforms)] if producer_platforms else "aarch64-cuda"
         placement = WIRE_PLACEMENT[platform]
         if host is not None:
@@ -723,7 +723,10 @@ def join_stage1(spec, base, output, *, final_output=None):
     def observed(receipt):
         return NumericClass.from_dict(receipt["numeric_class"]) if "numeric_class" in receipt else None
     numeric_class = observed(first)
-    require(not previous or observed(prior) == numeric_class, "prior Stage 1 numeric_class differs")
+    if previous:
+        prior_class = observed(prior)
+        require(prior_class == numeric_class and expected_numeric_class(prior.get("stage1_inputs", {})) == prior_class,
+                "prior Stage 1 numeric_class differs")
     historical = numeric_class is None and spec.get("allow_historical_replay") is True
     keys = ("plan_inputs", "calibration", "fit_ids", "route_capture", "routing_traces", "fit_trace", "gate_trace",
             "hout_diags", "moe_hessian_eps", "hessian_reference", "input_scales", "source_files", "k_probes",
