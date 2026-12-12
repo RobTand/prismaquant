@@ -82,17 +82,32 @@ def test_physical_sources_with_equal_bf16_values_keep_distinct_keys(tmp_path, mo
         catalog, name, *_ = encode(tmp_path, monkeypatch, "dense", weight, scale, block)
         return catalog[FMT][name]
 
-    original = record(codes.bfloat16())
+    decoded = codes.bfloat16() * 2
+    original = record(decoded)
     assert "native_fp8" not in original
-    assert original["identity"]["source"] == tensor_identity(codes.bfloat16())
+    assert original["identity"]["source"] == tensor_identity(decoded)
     for dtype in (torch.float16, torch.float32):
-        plain = record(codes.to(dtype))
+        plain = record(decoded.to(dtype))
         assert "native_fp8" not in plain
-        assert plain["identity"]["source"] == tensor_identity(codes.to(dtype))
+        assert plain["identity"]["source"] == tensor_identity(decoded.to(dtype))
+        assert plain["blob_sha256"] == original["blob_sha256"]
     keys = {original["weight_wire_key"]}
-    for scale, block in [(1.0, 128), (1.001, 128), (1.0, 32)]:
+    for scale, block in [(2.0, 128), (2.002, 128), (2.0, 32)]:
         native = record(codes, torch.tensor([[scale]]), (block, block))
         assert native["identity"] == original["identity"]
         assert native["blob_sha256"] == original["blob_sha256"]
         assert native["weight_wire_key"] not in keys
         keys.add(native["weight_wire_key"])
+
+
+def test_full_blocks_with_scales_in_the_weight_shard(tmp_path):
+    key = STACK + ".1.down_proj.weight"
+    tensors = {key: torch.full((128, 256), 1.125).to(torch.float8_e4m3fn),
+               key + "_scale_inv": torch.tensor([[1.0038, 2.]])}
+    save_file(tensors, tmp_path / "model.safetensors")
+    config = dict(quantization_config=dict(weight_block_size=[128, 128]))
+    with wire._wire_sources(tmp_path, (config, dict.fromkeys(tensors, "model.safetensors")), "cpu") as (read, _):
+        weight, _ = read(key)
+    assert weight.dtype == torch.bfloat16
+    assert torch.all(weight[:, :128] == 1.125)
+    assert torch.all(weight[:, 128:] == 2.25)
