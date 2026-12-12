@@ -10,6 +10,7 @@ from statistics import mean, stdev
 from .commingling_receipt import (
     ComminglingScope, RoutedClassAdditiveModel, _window_uniform, expert_role_indices, load_commingling_penalties,
 )
+from .contract_checks import exact_json_equals
 from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
 from .pact_campaign_io import (
     campaign_label, campaign_json, catalog_roles, fit_placements, pin, pinned_bytes, placement_layout, read_pin, recorded_trace_digests, require, role_digest, trace_digests, write,
@@ -63,7 +64,8 @@ def combined_backings(censuses, phases, rank):
         for row in census["backings"]:
             owners = canonical_owners(row)
             size = row["byte_count"]
-            require(owners and not local_owners.intersection(owners), "Duplicate or empty live backing")
+            require(type(size) is int and size > 0 and owners and not local_owners.intersection(owners),
+                    "Duplicate or empty live backing")
             local_owners.update(owners)
             local_rows.append((size, owners))
             merged = set(owners)
@@ -76,7 +78,7 @@ def combined_backings(censuses, phases, rank):
                 by_owner[owner] = (size, merged)
         require({owner[0] for owner in local_owners} == local.keys(),
                 "Resident inventory has a missing operator")
-        require(sum(row["byte_count"] for row in census["backings"]) == census["resident_cuda_bytes"],
+        require(exact_json_equals(sum(row["byte_count"] for row in census["backings"]), census["resident_cuda_bytes"]),
                 "Census total differs from its backings")
         for label, op in local.items():
             require(operators.setdefault(label, op) == op, f"Operator geometry or launch differs for {label}")
@@ -108,10 +110,25 @@ def paired_critical_value(df):
     return hi
 
 
+def _duration_ms(value):
+    return type(value) in (int, float) and isfinite(value) and value > 0
+
+
+def _matches_prime(prime, trials):
+    return type(prime) is int and prime > 0 and exact_json_equals(trials.get("prime_cycles"), prime)
+
+
+def _phase_trials(trials, phase, reps):
+    rows = [row for row in trials if row.get("phase") == phase]
+    require(len(rows) >= 8 and exact_json_equals(reps, len(rows)) and all(row.get("rep") == i for i, row in enumerate(rows)),
+            f"incomplete paired trials at {phase}")
+    return rows
+
+
 def paired_observation(pairs):
     ab, aa = zip(*pairs, strict=True)
     n = len(aa)
-    require(n >= 8 and all(isfinite(x) for x in (*ab,*aa)), "invalid paired trial population")
+    require(n >= 8 and all(type(x) in (int, float) and isfinite(x) for x in (*ab, *aa)), "invalid paired trial population")
     center = mean(ab)
     half = paired_critical_value(n-1) * stdev(ab) / sqrt(n)
     return dict(mean_ms=center,ci95_ms=[center-half,center+half],matched_aa_q95_ms=sorted(map(abs,aa))[ceil(.95*n)-1])
@@ -141,8 +158,7 @@ def _read_paired_ab_ms(source, base, *, phase, lane, op, scope, require_pinned_a
         require(isinstance(raw, list) and len(raw) >= 8, "routed fit requires at least 8 paired A/B samples")
         pairs = []
         for item in raw:
-            require(isinstance(item, (list, tuple)) and len(item) == 2
-                    and all(type(x) in (int, float) and isfinite(x) and x > 0 for x in item),
+            require(isinstance(item, (list, tuple)) and len(item) == 2 and all(map(_duration_ms, item)),
                     "invalid paired A/B sample")
             pairs.append((float(item[0]), float(item[1])))
         return pairs, None, ()
@@ -159,6 +175,7 @@ def _read_paired_ab_ms(source, base, *, phase, lane, op, scope, require_pinned_a
             "routed fit arm measurement requires one trial and census pin per TP rank for an operator module")
     rank_series, arm_profiles, pin_refs, arm_run = [], None, [], None
     expected_phase = scope.phases[phase]
+    compiled = scope.graph_mode == "full_replay" and expected_phase.single_token_decode
     for r, (t_pin, c_pin) in enumerate(zip(trials_pins, census_pins, strict=True)):
         census_doc = read_pin(base, c_pin)
         trial_doc = read_pin(base, t_pin)
@@ -166,12 +183,11 @@ def _read_paired_ab_ms(source, base, *, phase, lane, op, scope, require_pinned_a
         meas = trial_doc.get("measurement", {})
         prime = census_doc.get("isolated_stream_prime_cycles")
         manifest_sha = census_doc.get("checkpoint_manifest_sha256")
-        require(trial_doc.get("census_sha256") == c_pin["sha256"] and census_doc.get("rank") == r
-                and type(prime) is int and prime > 0 and trial_doc.get("prime_cycles") == prime
-                and (expected_prime is None or prime == expected_prime)
+        require(trial_doc.get("census_sha256") == c_pin["sha256"] and exact_json_equals(census_doc.get("rank"), r)
+                and _matches_prime(prime, trial_doc) and (expected_prime is None or exact_json_equals(prime, expected_prime))
                 and is_sha256hex(manifest_sha)
                 and (manifest_pin is None or manifest_sha == manifest_pin["sha256"])
-                and meas == census_doc.get("measurement")
+                and exact_json_equals(meas, census_doc.get("measurement"))
                 and meas.get("split") == "fit"
                 and meas.get("plan_inputs_sha256") == scope.profile_sha256
                 and meas.get("routing_sha256") == scope.routing_trace_sha256,
@@ -192,10 +208,12 @@ def _read_paired_ab_ms(source, base, *, phase, lane, op, scope, require_pinned_a
                 "routed fit census execution order or Stage 2 arm manifest differs")
         # Every rank's file must come from the one run the max below pools (as Stage 2's arm loop requires).
         run = (meas, layout, order, arm_name, manifest_sha)
-        require(arm_run in (None, run), "routed fit ranks come from different runs (measurement, placement, arm or manifest)")
+        require(arm_run is None or exact_json_equals(arm_run, run),
+                "routed fit ranks come from different runs (measurement, placement, arm or manifest)")
         arm_run = run
         ph = meas.get("phases", {}).get(phase)
         require(isinstance(ph, dict) and isinstance(ph.get("windows"), list) and ph["windows"]
+                and all(type(i) is int and i >= 0 for i in ph["windows"])
                 and type(ph.get("context_length")) is int and ph["context_length"] > 0
                 and len(ph["windows"]) == expected_phase.batch_size
                 and ph["context_length"] == expected_phase.context_length
@@ -216,9 +234,9 @@ def _read_paired_ab_ms(source, base, *, phase, lane, op, scope, require_pinned_a
                 (ext[f] == v if isinstance(v, str) else ext[f] in v) for f, v in exp_bin.items()),
                 f"routed fit census native_extensions at rank {r} differ from Stage 2 binaries")
         if expected_runtime is not None:
-            require(rt == expected_runtime, "routed fit census runtime differs from Stage 2 scope")
+            require(exact_json_equals(rt, expected_runtime), "routed fit census runtime differs from Stage 2 scope")
         else:
-            require(rt.get("tp") == degree
+            require(exact_json_equals(rt.get("tp"), degree)
                     and rt.get("contract_sha256") == scope.contract_sha256
                     and rt.get("tessera_commit") == scope.tessera_commit
                     and rt.get("image_digest") == scope.runtime_image_digest
@@ -239,11 +257,11 @@ def _read_paired_ab_ms(source, base, *, phase, lane, op, scope, require_pinned_a
         require(len(matched_ops) == 1, f"routed fit census missing unique operator for {module}")
         op_c = matched_ops[0]
         rungs = op_c.get("reference_rungs")
-        require(op_c.get("rank") == r and op_c.get("structure") == "routed_moe"
+        require(exact_json_equals(op_c.get("rank"), r) and op_c.get("structure") == "routed_moe"
                 and op_c.get("family") == op.family
                 and op_c.get("activation_contract") in (None, op.activation_contract)
-                and op_c.get("columns") == op.columns
-                and tuple(op_c.get("role_rows", ())) == op.role_rows
+                and exact_json_equals(op_c.get("columns"), op.columns)
+                and exact_json_equals(op_c.get("role_rows"), op.role_rows)
                 and tuple(op_c.get("role_order", ())) == op.role_order
                 and isinstance(rungs, list) and len(rungs) == len(op.role_order)
                 and all(type(v) is int and v > 0 for v in rungs),
@@ -253,22 +271,13 @@ def _read_paired_ab_ms(source, base, *, phase, lane, op, scope, require_pinned_a
         rank_profiles = tuple((g, d) for g, _, d in triples)
         require(arm_profiles in (None, rank_profiles), f"routed fit expert rungs differ across TP ranks at {module}")
         arm_profiles = rank_profiles
-        rows = [row for row in trial_doc.get("rows", ()) if row.get("phase") == phase]
-        require(len(rows) >= 8 and meas.get("reps") == len(rows)
-                and [row.get("rep") for row in rows] == list(range(len(rows))),
-                f"incomplete paired routed fit trials at {phase}/{module}")
         series = []
-        for row in rows:
-            a = row.get("A", {}).get("isolated", {}).get(module)
-            b = row.get("B", {}).get("isolated", {}).get(module)
-            require(type(a) in (int, float) and isfinite(a) and a > 0
-                    and type(b) in (int, float) and isfinite(b) and b > 0,
-                    f"invalid isolated routed fit draw at {phase}/{module}")
-            series.append((float(a), float(b)))
+        for row in _phase_trials(trial_doc.get("rows", ()), phase, meas.get("reps")):
+            require(module in _trial_spans(row, compiled)["isolated"], f"invalid isolated routed fit draw at {phase}/{module}")
+            series.append((float(row["A"]["isolated"][module]), float(row["B"]["isolated"][module])))
         rank_series.append(series)
         pin_refs.append((t_pin, c_pin))
-    require(len({len(s) for s in rank_series}) == 1, "routed fit trial counts differ across TP ranks")
-    pairs = [(max(s[i][0] for s in rank_series), max(s[i][1] for s in rank_series)) for i in range(len(rank_series[0]))]
+    pairs = [(max(a for a, _ in draws), max(b for _, b in draws)) for draws in zip(*rank_series, strict=True)]
     return pairs, arm_profiles, tuple(pin_refs)
 
 
@@ -526,41 +535,40 @@ def compiled_decode_phase_names(graph_mode, phase_shapes):
     return frozenset(p for p, s in phase_shapes.items() if s["M"] == s["batch_size"])
 
 
+def _trial_spans(row, compiled):
+    """Validate both sides of one rank trial and return the modules for each event span."""
+    require(row.keys() == {"phase", "rep", "order", "A", "B"} and type(row["rep"]) is int and row["rep"] >= 0,
+            "invalid trial order or repetition")
+    order = row["order"]
+    spans = {"isolated": set(order)}
+    if not compiled:
+        spans.update(joined=set(order[1:]), left=set(order[:-1]), right=set(order[1:]))
+    fields = spans.keys() | ({"whole", "graph_replays"} if compiled else {"whole"})
+    for value in (row["A"], row["B"]):
+        require(isinstance(value, dict) and value.keys() == fields and _duration_ms(value["whole"])
+                and (not compiled or exact_json_equals(value["graph_replays"], 1))
+                and all(isinstance(value[key], dict) and value[key].keys() == modules
+                        and all(map(_duration_ms, value[key].values())) for key, modules in spans.items()),
+                "invalid compiled CUDA graph event draw" if compiled else "invalid CUDA event draw")
+    return spans
+
+
 def slowest_rank_trials(rank_trials, *, compiled_decode_phases=frozenset()):
     """Take the slowest measured rank for each synchronous event span."""
     combined = []
     for ranks in zip(*rank_trials, strict=True):
-        first = ranks[0]
-        require(all((r["phase"], r["rep"], r["order"]) ==
-                    (first["phase"], first["rep"], first["order"]) for r in ranks),
-                "different trial order across ranks")
-        draw = dict(first)
-        compiled_decode = first["phase"] in compiled_decode_phases
+        draw = dict(ranks[0])
+        compiled = draw.get("phase") in compiled_decode_phases
+        spans = _trial_spans(draw, compiled)
+        for row in ranks[1:]:
+            _trial_spans(row, compiled)
+            require(all(row[key] == draw[key] for key in ("phase", "rep", "order")), "different trial order across ranks")
         for side in ("A", "B"):
             values = [row[side] for row in ranks]
-            order = first["order"]
-            if compiled_decode:
-                for value in values:
-                    require(set(value) == {"isolated", "whole", "graph_replays"}
-                            and type(value["graph_replays"]) is int and value["graph_replays"] == 1
-                            and value["isolated"].keys() == set(order)
-                            and all(type(n) in (int, float) and isfinite(n) and n > 0
-                                    for n in [value["whole"], *value["isolated"].values()]),
-                            "invalid compiled CUDA graph event draw")
-                draw[side] = dict(
-                    isolated={m: max(v["isolated"][m] for v in values) for m in values[0]["isolated"]},
-                    whole=max(v["whole"] for v in values),
-                    graph_replays=1,
-                )
-            else:
-                for value in values:
-                    require(value["joined"].keys() == value["right"].keys() == set(order[1:])
-                            and value["left"].keys() == set(order[:-1]) and value["isolated"].keys() == set(order)
-                            and all(isfinite(n) and n > 0 for n in [value["whole"], *value["joined"].values(),
-                                *value["left"].values(), *value["right"].values(), *value["isolated"].values()]), "invalid CUDA event draw")
-                draw[side] = {key: {m: max(v[key][m] for v in values) for m in values[0][key]}
-                              for key in ("joined", "left", "right", "isolated")}
-                draw[side]["whole"] = max(v["whole"] for v in values)
+            draw[side] = {key: {m: max(v[key][m] for v in values) for m in values[0][key]} for key in spans}
+            draw[side]["whole"] = max(v["whole"] for v in values)
+            if compiled:
+                draw[side]["graph_replays"] = 1
         combined.append(draw)
     return combined
 
@@ -668,6 +676,7 @@ def assemble_stage2(spec, base, output):
     window_ids = {s:{token_ids_int32_sha256([row]) for row in ids} for s,ids in populations.items()}
     require(window_ids["fit"].isdisjoint(window_ids["gate"]), "fit and gate token windows overlap")
     coordinates, synchronous = {}, {}
+    require(type(plan["tensor_parallel"]) is int and plan["tensor_parallel"] > 0, "invalid tensor parallel degree")
     ranks = range(plan["tensor_parallel"])
     observed_binaries = {str(r): {} for r in ranks}
     censuses = defaultdict(list)
@@ -713,7 +722,7 @@ def assemble_stage2(spec, base, output):
                 expected = {m:sum(f["bytes"] for f in table.values()) for m,table in producer["rank_frames"][r].items()}
                 require(census["export_binding_sha256"] == records["export_binding"]["sha256"]
                         and census["rank_frames_sha256"] == codec.sha256(producer["rank_frames"][r])
-                        and census["rank_wire_bytes"] == expected, "rank wire differs from producer manifest")
+                        and exact_json_equals(census["rank_wire_bytes"], expected), "rank wire differs from producer manifest")
             inputs = census["measurement"]
             require(inputs.get("route_capture_sha256") == evidence.get("route_capture", {}).get("sha256"),
                     "different route capture in measured census")
@@ -731,13 +740,16 @@ def assemble_stage2(spec, base, output):
                     and inputs["routing_sha256"] == (evidence["routing_traces"]["sha256"] if "routing_traces" in evidence else None),
                     "different arm calibration or topology")
             require(recorded_trace_digests(inputs) == trace_digests(spec), "Stage 2 arm differs on trace pair")
-            require((arm,r,records["manifest"]["sha256"]) == (census["arm"],census["rank"],census["checkpoint_manifest_sha256"])
-                    and runtime in (None,census["runtime"]) and prime in (None,census["isolated_stream_prime_cycles"]), "different arm runtime")
+            require(exact_json_equals((arm, r, records["manifest"]["sha256"]),
+                                      (census["arm"], census["rank"], census["checkpoint_manifest_sha256"]))
+                    and (runtime is None or exact_json_equals(runtime, census["runtime"]))
+                    and prime in (None, census["isolated_stream_prime_cycles"]), "different arm runtime")
             runtime,prime = census["runtime"],census["isolated_stream_prime_cycles"]
             for filename, digest in validate_native_extensions(census.get("native_extensions")).items():
                 observed_binaries[str(r)].setdefault(filename, set()).add(digest)
-            require(runtime["tp"] == len(ranks), "measured world size differs from topology")
-            require(prime > 0 and trials["prime_cycles"] == prime and trials["measurement"] == inputs, "different trial calibration or stream prime")
+            require(exact_json_equals(runtime["tp"], len(ranks)), "measured world size differs from topology")
+            require(_matches_prime(prime, trials) and exact_json_equals(trials["measurement"], inputs),
+                    "different trial calibration or stream prime")
             shapes = {k:dict(M=len(c["windows"])*c["context_length"],batch_size=len(c["windows"]),context_length=c["context_length"])
                       for k,c in inputs["phases"].items()}
             require(coordinates.setdefault(split, inputs["phases"]) == inputs["phases"], "ordered phase coordinates differ")
@@ -779,8 +791,7 @@ def assemble_stage2(spec, base, output):
         assignments[split].add(codec.sha256(identity))
         require(assignments["fit"].isdisjoint(assignments["gate"]), "held-out assignment duplicates fit")
         for phase in phases:
-            rows = [v for v in combined if v["phase"]==phase]
-            require([v["rep"] for v in rows]==list(range(inputs["reps"])) and len(rows)>=8,"incomplete paired trials")
+            rows = _phase_trials(combined, phase, inputs["reps"])
             synchronous.setdefault(arm,{})[phase] = {
                 name:mean(draw[side]["isolated"][name] for draw in rows for side in ("A","B")) for name in rows[0]["order"]}
             for request, observations in affine:
