@@ -185,10 +185,12 @@ def test_worker_observes_the_runtime_on_every_shard(tmp_path, stage1_bundle, mon
     digest = run.spec["image"].split("@")[1]
     monkeypatch.setenv("PACT_IMAGE_DIGEST", digest)
     out = tmp_path / "observed"
+    out.mkdir()
     run.stage(run.spec | dict(shards=run.parts), tmp_path, out, device="cpu")
     refs = read_pin(out, read_pin(out, campaign_json((out / "bundle.pin.json").read_bytes())))["shards"]
     observed = dict(device_arch="cpu", grouped_backend="eager", dtype_contract="bf16", image_digest=digest)
     assert [read_pin(out, ref)["numeric_class"] for ref in refs] == [observed] * len(run.parts)
+    (tmp_path / "wrong").mkdir()
     with pytest.raises(ValueError, match="device_arch"):
         run.stage(run.spec | run.parts[0] | dict(expected_numeric_class=observed | dict(device_arch="sm_121")),
                   tmp_path, tmp_path / "wrong", device="cpu")
@@ -272,14 +274,19 @@ def test_numeric_class_must_agree_with_shards_and_campaign(draw, other):
         join("expected", expected_numeric_class=NUMERIC | other, allow_historical_replay=True)
 
 
-def test_only_pinned_worker_observations_can_bind_the_draw(draw):
-    receipts, join = draw
+def test_historical_draw_needs_explicit_permission_when_a_class_is_expected(draw):
+    _, join = draw
     expected = dict(expected_numeric_class=NUMERIC)
     legacy = join("legacy")
     for value in (False, 1, "true"):
         with pytest.raises(ValueError, match="numeric_class"):
             join(f"absent-{value}", **expected, allow_historical_replay=value)
     assert join("history", **expected, allow_historical_replay=True) == legacy
+
+
+def test_only_pinned_worker_observations_can_bind_the_draw(draw):
+    receipts, join = draw
+    expected = dict(expected_numeric_class=NUMERIC)
     for row in receipts:
         row["inputs"]["numeric_class"] = NUMERIC
     with pytest.raises(ValueError, match="numeric_class"):
