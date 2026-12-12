@@ -83,21 +83,19 @@ def _window_layout(shape, dtype):
     return header.getvalue(), header.tell() + shape[0] * shape[1] * storage.itemsize
 
 
-def _open_window(destination, teacher):
+def _open_window(path, mode):
     from .staged_manifest import open_regular
 
-    if teacher is None:
-        return open(destination, "wb")
-    return os.fdopen(open_regular(Path(teacher["path"]).absolute()), "rb")
+    return open(open_regular(Path(path).absolute()) if mode == "rb" else path, mode)
 
 
 def _check_window(stream, record, shape):
     # A legacy file pin without metadata refers only to FP64 log probabilities.
     header, size = _window_layout(shape, record.get("dtype", "float64"))
     raw = stream.read(len(header))
-    require(raw == header, "invalid teacher window shape or teacher window dtype")
-    require(record.get("shape", shape) == shape and record.get("byte_count", size) ==
-            os.fstat(stream.fileno()).st_size == size, "invalid teacher window shape or byte count")
+    require(raw == header, "teacher window shape or teacher window dtype differs from the NumPy header")
+    require(record.get("shape", shape) == shape and record.get("byte_count", size) == size
+            and os.fstat(stream.fileno()).st_size == size, "invalid teacher window shape or byte count")
     return raw
 
 
@@ -111,7 +109,8 @@ def score_window(probe, tokens, destination, teacher):
     with ExitStack() as scope, torch.inference_mode():
         if not probe.rank:
             digest = IncrementalSha256()
-            stream = scope.enter_context(_open_window(destination, teacher))
+            stream = scope.enter_context(_open_window(destination, "wb") if teacher is None
+                                         else _open_window(teacher["path"], "rb"))
         first = 0
         for size in kl_chunk_rows(len(tokens)):
             start, first = first, first + size
@@ -140,20 +139,20 @@ def score_window(probe, tokens, destination, teacher):
             if teacher is None:
                 require(logits.dtype == storage, "teacher window dtype changed")
                 # Only legacy FP64 windows contain log probabilities.
-                data = (logp if dtype == "float64" else logits).contiguous().cpu().view(torch.uint8).numpy()
-                stream.write(data)
-                digest.update(data.data)
-                del data
-            else:
-                raw = bytearray(logp.numel() * storage.itemsize)
-                require(stream.readinto(raw) == len(raw), "short teacher window")
+                raw = (logp if dtype == "float64" else logits).contiguous().cpu().view(torch.uint8).numpy().data
+                stream.write(raw)
                 digest.update(raw)
-                ref = torch.frombuffer(raw, dtype=storage).view_as(logp).to(logp.device)
+            else:
+                ref = torch.empty(logp.shape, dtype=storage, device="cpu")
+                raw = ref.view(torch.uint8).numpy().data
+                require(stream.readinto(raw) == raw.nbytes, "short teacher window")
+                digest.update(raw)
+                ref = ref.to(logp.device)
                 if dtype != "float64":
                     ref = ref.double().log_softmax(-1)
                 divergence.extend(forward_kl_per_token(logp, ref).tolist())
-                del ref, raw
-            del logits
+                del ref
+            del logits, raw
             targets = torch.tensor(tokens[start+1:first+1], device=logp.device)[:, None]
             losses.extend((-logp.gather(-1, targets)).flatten().tolist())
             del logp
@@ -469,7 +468,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         if teacher:
             window = value["window"]
             shape = [len(tokens) - 1, value["vocab_size"]]
-            with _open_window(None, {"path": path}) as stream:
+            with _open_window(path, "rb") as stream:
                 _check_window(stream, window, shape)
             require(not windows or (windows[0]["shape"], windows[0]["dtype"]) == (shape, window["dtype"]),
                     "invalid teacher window shape or dtype")

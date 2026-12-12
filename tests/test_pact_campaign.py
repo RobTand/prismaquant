@@ -1253,6 +1253,7 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
         return
 
     opened, begins = {}, []
+    logits = torch.arange(6, dtype=torch.float32)
 
     class Engine:
         def __init__(self, **options):
@@ -1267,19 +1268,19 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
             if request["action"] == "begin":  # Stage 2 sends the routes of a phase with its capture forward only.
                 begins.append((request["args"]["mode"], request["args"]["routes"]))
             if request["action"] == "logits":
-                import numpy as np
-                np.save(request["args"]["destination"], np.zeros((1, 6), dtype=np.float64))
+                probe = SimpleNamespace(rank=0, hidden=logits.expand(2, -1), score_logits=lambda x: (x, {}))
+                return [runtime_reply(dict(request, rank=0), lambda: score_window(probe, **request["args"]))]
             launches = {"q": dict(shape="M2:N1:K1", contract="bf16_unquantized", policy="TESSERA_BF16:resident",
                                   symbol=BF16_LAUNCH[0], decoder=BF16_LAUNCH[1])} if assignment else {}
             result = {"open": 0, "finish": dict(records=launches, order=list(assignment), joined=0., whole=0.),
-                      "extensions": {"tessera.so": "a"*64}, "inventory": {"rank": 0},
-                      "logits": {"token": 5, "logp": -1., "nll": 1., "vocab_size": 6}}
+                      "extensions": {"tessera.so": "a"*64}, "inventory": {"rank": 0}}
             if request["action"] == "isolate":
                 return [runtime_reply(dict(request, rank=0), lambda: dict.fromkeys(request["args"]["order"], 1.))]
             return [runtime_reply(dict(request, rank=0), lambda: result.get(request["action"], {}))]
 
         def generate(self, *args, **kwargs):
-            return [SimpleNamespace(outputs=[SimpleNamespace(token_ids=[5], logprobs=[{5: SimpleNamespace(logprob=-1.)}])])]
+            sample = SimpleNamespace(logprob=logits.log_softmax(-1)[5].item())
+            return [SimpleNamespace(outputs=[SimpleNamespace(token_ids=[5], logprobs=[{5: sample}])])]
 
     monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(LLM=Engine, SamplingParams=lambda **kw: kw))
     version = metadata.version

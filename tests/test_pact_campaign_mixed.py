@@ -737,8 +737,21 @@ def exercise_stage4(root, monkeypatch, request, prices_dir, table, scope, point,
             probe = SimpleNamespace(rank=0, hidden=logits.repeat(len(kwargs["tokens"]), 1),
                 score_logits=lambda h: (h, dict(records={head:records[head]}, fallback_dispatches=0)))
             return [gold.score_window(probe, **kwargs)]
-        gold.served_arm(spec, root, out, plan, deployed_modules, actual, runtime, call, forward, labels,
-                        manifest_ref, scope, {}, contract_raw=contract)
+        def serve(arm):
+            gold.served_arm(arm, root, out, plan, deployed_modules, actual, runtime, call, forward, labels,
+                            manifest_ref, scope, {}, contract_raw=contract)
+        if kind == "uniform":
+            invalid = write(root, "gold-teacher/invalid.json", codec.encoded(index | {"schema": "unknown"}))
+            with pytest.raises(ValueError, match="teacher window schema"):
+                serve(spec | {"teacher_logits": invalid})
+            last = root / "gold-teacher" / index["windows"][-1]["path"]
+            original = last.read_bytes()
+            last.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+            with pytest.raises(ValueError, match="teacher window digest"):
+                serve(spec)
+            assert not (out/"arm.json").exists()
+            last.write_bytes(original)
+        serve(spec)
         if kind == "teacher":
             teacher = logits.double().log_softmax(-1)
             index = codec_json(out/"teacher_logits.json")
