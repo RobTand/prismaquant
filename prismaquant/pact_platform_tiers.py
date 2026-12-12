@@ -1,6 +1,7 @@
 """Precision families available to each PACT platform tier."""
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from functools import lru_cache
 import re
 from types import MappingProxyType
 
@@ -29,6 +30,8 @@ _TIERS = (
 PLATFORM_TIERS: Mapping[str, PlatformTier] = MappingProxyType({tier.name: tier for tier in _TIERS})
 TIER_ORDER: tuple[str, ...] = tuple(PLATFORM_TIERS)
 _TARGETS = {name: tier.name for tier in _TIERS for name in (tier.name, *tier.hardware_targets)}
+_DEVICES = {"gb10": "sm_121", "ada": "sm_89", "hopper": "sm_90", "rdna4": "gfx1201",
+            "rdna3": "gfx1100", "rdna3.5": "gfx1151", "cdna3": "gfx942"}
 _FAMILIES = {alias: family for family, aliases in (
     (_BF, ("STOCK", "BF16", "PASSTHROUGH")), (_FP8, ("FP8", "FP8_E4M3", "FP8_DYNAMIC")),
     (_FP4, ("NVFP4", "FP4", "E2M1")), ("INT8", ("TESSERA_INT8_K1", "W8A8_INT8", "DP4A")),
@@ -65,33 +68,67 @@ def tier_admits_family(tier: str, family: str) -> bool:
     return _canonical_family(family) in allowed
 
 
-def format_family(format_name: str) -> str:
-    """Map a fixed frame, family, rate, or group option to its precision family."""
+def format_operator(format_name: str) -> tuple[str, str | None]:
+    """Keep the activation operator with the weight family, including legacy option names."""
     from .activation_operators import FAMILY_ACTIVATIONS, validate_pact_rate
 
     if isinstance(format_name, str):
-        if format_name in _FAMILIES:
-            return _FAMILIES[format_name]
-        if format_name == "stock":
-            return _BF
+        if format_name in _FAMILIES or format_name == "stock":
+            family = _FAMILIES[format_name.upper()]
+            return family, FAMILY_ACTIVATIONS.get(family, (None,))[0]
         match = _OPTION.fullmatch(format_name)
         if match:
             family, rate, marker, suffix = match.groups()
             validate_pact_rate(family, int(rate) if rate is not None else None)
             if marker is None:
-                return _FAMILIES[family]
+                return _FAMILIES[family], FAMILY_ACTIVATIONS.get(family, (None,))[0]
             allowed = _SUFFIXES if marker == "_" else FAMILY_ACTIVATIONS
             if suffix in allowed.get(family, ()):
-                return family
+                return family, FAMILY_ACTIVATIONS[family][int(suffix == "T2")] if marker == "_" else suffix
     raise ValueError(f"unknown format {format_name!r}")
 
 
+def format_family(format_name: str) -> str:
+    return format_operator(format_name)[0]
+
+
+def device_platform(target: str) -> str | None:
+    """Edition names and offline Apple selections make no vLLM device claim."""
+    key = target.strip().lower()
+    if key in PLATFORM_TIERS or key in ("apple-silicon", "m1", "m2", "m3", "m4", "m5"):
+        return None
+    return _DEVICES.get(key, key)
+
+
+@lru_cache(maxsize=1)
+def _platform_table():
+    from .lane_eligibility import load_eligibility_table
+    from .tessera_contract_resource import contract_resource_path
+    from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_exact_tessera_runtime_pin
+
+    table = load_eligibility_table(contract_path=contract_resource_path())
+    require_exact_tessera_runtime_pin(load_tessera_serving_runtime_pin(), installed_contract_sha256=table.contract_sha256)
+    return table
+
+
+def operator_problem(device, fmt):
+    family, operator = format_operator(fmt)
+    table = _platform_table()
+    if table.platform_backs(family, device, activation_contract=operator):
+        return None
+    supported = sorted(p for p in table.platform_entries if table.platform_backs(family, p, activation_contract=operator))
+    return f"{device} lacks verified support for {family} {operator} (requires {', '.join(supported) or 'an unpublished device'})"
+
+
 def tier_admits_format(tier: str, format_name: str) -> bool:
-    return tier_admits_family(tier, format_family(format_name))
+    if not tier_admits_family(tier, format_family(format_name)):
+        return False
+    device = device_platform(tier)
+    return device is None or operator_problem(device, format_name) is None
 
 
 def allowed_formats_for_tier(tier: str, formats: Iterable[str]) -> tuple[str, ...]:
-    tier = resolve_platform_tier(tier)
+    resolve_platform_tier(tier)
     return tuple(dict.fromkeys(fmt for fmt in formats if tier_admits_format(tier, fmt)))
 
 

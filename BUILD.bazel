@@ -5229,16 +5229,24 @@ pq_py_library(
     srcs = [
         "prismaquant/pact_checkpoint_catalog.py",
     ],
+    data = [
+        "LICENSE",
+        "licenses/PRISMAQUANT-WEIGHTS-LICENSE-1.0.md",
+        "prismaquant/pact_checkpoint_catalog.py",
+    ],
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/catalog_rs",
         ":prismaquant/companion_ple",
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
+        ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_report",
         ":prismaquant/pact_campaign_roles",
         ":prismaquant/pact_checkpoint_files",
         ":prismaquant/pact_checkpoint_reuse",
+        ":prismaquant/pact_platform_tiers",
+        ":prismaquant/shipcard",
     ],
 )
 
@@ -5330,11 +5338,13 @@ pq_py_library(
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/io_buffers",
+        ":prismaquant/io_engine",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
         ":prismaquant/pact_campaign_roles",
         ":prismaquant/source_read_plan",
         ":prismaquant/staged_manifest",
+        "@pq_pip//huggingface_hub",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
         "@pq_pip//tokenizers",
@@ -16115,6 +16125,9 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_operators",
+        ":prismaquant/lane_eligibility",
+        ":prismaquant/tessera_contract_resource",
+        ":prismaquant/tessera_serving_runtime_pin",
     ],
 )
 
@@ -19748,6 +19761,7 @@ pq_py_library(
         ":prismaquant/pact_checkpoint_catalog",
         ":prismaquant/pact_checkpoint_files",
         ":prismaquant/pact_checkpoint_reuse",
+        ":prismaquant/shipcard",
         "@pq_pip//tessera_quant",
     ],
 )

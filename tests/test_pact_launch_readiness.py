@@ -80,3 +80,80 @@ def test_cli_distinguishes_sources(capsys):
     main(["--help"])
     text = capsys.readouterr().out
     assert "LOCAL_PACKAGE_ROOT" in text and "--hub REPO_ID" in text
+
+
+def test_hub_pins_one_commit_and_announces_only_selected_bytes(package, monkeypatch, capsys):
+    from io import StringIO
+    from types import SimpleNamespace
+    import huggingface_hub as hub
+
+    root, dest = package / "catalog", package.parent / "output with spaces"
+    commit = "b" * 40
+    cached = "ngram-00001.safetensors"
+    calls = []
+    log = StringIO()
+    monkeypatch.setattr("sys.stderr", log)
+
+    def cached_path(repo, name, *, revision):
+        assert (repo, revision) == (REPO, commit)
+        return str(root / name) if name == cached else None
+
+    class Offline:
+        def model_info(self, repo, *, revision, files_metadata):
+            assert (repo, revision, files_metadata) == (REPO, "catalog", True)
+            return SimpleNamespace(sha=commit, siblings=[
+                SimpleNamespace(rfilename=p.relative_to(root).as_posix(), size=p.stat().st_size)
+                for p in root.rglob("*") if p.is_file()])
+
+        def hf_hub_download(self, repo, name, *, revision, local_dir=None):
+            assert (repo, revision) == (REPO, commit)
+            calls.append(name)
+            if local_dir is None:
+                assert name in (INDEX, SENSITIVITY, SERVING)
+                return str(root / name)
+            assert '"phase":"checkpoint"' in log.getvalue()
+            path = dest.parent / local_dir / name
+            path.write_bytes((root / name).read_bytes())
+            return str(path)
+
+    monkeypatch.setattr(hub, "HfApi", Offline)
+    monkeypatch.setattr(hub, "try_to_load_from_cache", cached_path)
+    args = ["--hub", REPO, "select", "--budget", "30", "--platform"]
+    with pytest.raises(SystemExit, match="2"):
+        main([*args, "sm_89", "--output", str(dest), "--acknowledge-engine-args"])
+    assert calls == [INDEX, SENSITIVITY] and not dest.exists()
+    assert "sm_89" in log.getvalue() and "No verified revision" in log.getvalue()
+    calls.clear()
+    capsys.readouterr()
+    main([*args, "sm_121", "--output", str(dest), "--acknowledge-engine-args"])
+    output = json.loads(capsys.readouterr().out)
+    assert output["catalog_commit"] == commit and calls[:3] == [INDEX, SENSITIVITY, SERVING]
+    assert "UMA" in output["ple_guidance"]
+    assert shlex.split(output["serve_command"])[3] == str(dest)
+    selected = set(output["shards"]) | _open(package).table["assets"].keys()
+    assert set(calls[3:]) == selected - {cached}
+    assert (dest / cached).samefile(root / cached)
+    assert all((dest / name).read_bytes() == (root / name).read_bytes() for name in selected)
+    assert not (dest / ".cache").exists()
+    assert output["download_bytes"] == sum((root / name).stat().st_size for name in selected - {cached})
+    assert json.loads(log.getvalue().splitlines()[-1]) == dict(
+        phase="checkpoint", download_bytes=output["download_bytes"],
+        additional_disk_bytes=sum(p.stat().st_size for p in dest.iterdir()))
+    corrupt = dest.parent / cached
+    corrupt.write_bytes(b"x" * (root / cached).stat().st_size)
+    monkeypatch.setattr(hub, "try_to_load_from_cache",
+                        lambda repo, name, **kw: str(corrupt) if name == cached else None)
+    with pytest.raises(SystemExit, match="2"):
+        main([*args, "sm_121", "--output", str(dest.parent / "bad"), "--acknowledge-engine-args"])
+    assert "file identity differs" in log.getvalue() and not (dest.parent / "bad").exists()
+
+
+def test_text_only_flagship_requires_exact_declared_arguments(tmp_path, monkeypatch, capsys):
+    spec = _make_campaign(tmp_path, monkeypatch, tied=True)
+    spec.update(flagship="blackwell-min", flagship_engine_args=["--language-model-only"])
+    root = _package(tmp_path, spec)
+    assert _json(root / "main" / MANIFEST)["required_engine_args"] == ["--language-model-only"]
+    assert not (root / "main/vision-00001.safetensors").exists()
+    with pytest.raises(SystemExit, match="2"):
+        _package(tmp_path, spec | {"flagship_engine_args": ["--trust-remote-code"]}, "unsafe")
+    assert "flagship engine arguments differ" in capsys.readouterr().err

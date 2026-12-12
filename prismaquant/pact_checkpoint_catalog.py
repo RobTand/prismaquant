@@ -13,6 +13,7 @@ from .pact_campaign_roles import (
     qwen4_mtp_shares_vocab, resolve_platform_tier, tessera_supports_qwen4_mtp_wires, tie_word_embeddings_flags,
     tier_admits,
 )
+from .pact_platform_tiers import device_platform, format_operator, operator_problem
 
 GB = 10**9
 INDEX = "manifests/index.json"
@@ -23,9 +24,15 @@ WEIGHT_INDEX = "model.safetensors.index.json"
 MANIFEST = "tessera_serving_manifest.json"
 LOADER_FILES = (CONFIG, WEIGHT_INDEX, MANIFEST)
 REVISION_README = "README" + ".md"
+LICENSE_FILE = "LICENSE"
+SHIPCARD = "shipcard.json"
+WEIGHT_CONTENT = "weight_content_manifest.json"
 UPLOAD_PLAN = "upload-plan.json"
 MTP_HEAD_ERROR = "The pinned MTP draft loader needs passthrough lm_head.weight or tied embeddings. Tessera wire heads need draft-loader support."
 MTP_ENGINE_ARGS = ("--speculative-config", '{"method":"mtp","num_speculative_tokens":1}')
+HF_ENGINE_ARGS = ("--tokenizer-mode", "hf")
+DISK_ENGINE_ARGS = ("--engram-config", '{"disk_offload":true}')
+TEXT_ENGINE_ARGS = ("--language-model-only",)
 CHECK = Contract()
 require = CHECK.require
 _FILE_CHARACTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.@+-"
@@ -180,10 +187,32 @@ def required_engine_args(config, vision, mtp=False):
         require(available_heads(config)[0], "vision architecture has no vision_config")
         require(vision or architectures and architectures <= QWEN_VL,
                 "text-only loading has no verified engine argument for this vision architecture")
-        return speculative if vision else ("--language-model-only", *speculative)
+        return speculative if vision else TEXT_ENGINE_ARGS + speculative
     require(architectures and all(name.endswith("ForCausalLM") for name in architectures),
             "checkpoint architecture has no verified text-only loader")
     return speculative
+
+
+def launch_args(spec, config, ple, backend):
+    """Resolve loader requirements from the pinned asset paths before flattening them."""
+    from pathlib import Path
+
+    compat = any("tokenizer-compat" in Path(ref["path"]).parts for ref in spec["assets"].values())
+    qwen = config.get("model_type") in ("qwen4_exp", "qwen4_moe")
+    mode = spec.get("tokenizer_mode", "hf" if compat or qwen else "auto")
+    require(mode in ("auto", "hf") and (not compat or mode == "hf"), "compatibility assets require --tokenizer-mode hf")
+    cuda_ple = bool(ple["shards"]) and backend == "cuda"
+    disk = spec.get("engram_disk_offload", cuda_ple and (qwen or "repo_id" in spec))
+    require(type(disk) is bool and (not disk or cuda_ple), "Engram disk offload requires CUDA and PLE shards")
+    return (HF_ENGINE_ARGS if mode == "hf" else ()) + (DISK_ENGINE_ARGS if disk else ())
+
+
+def serve_command(model, args, revision=None):
+    from shlex import join
+
+    target = [model] if revision is None else [model, "--revision", revision]
+    return "TESSERA_SERVE_MODE=resident " + join([
+        "vllm", "serve", *target, "--dtype", "bfloat16", "--tensor-parallel-size", "1", "--enforce-eager", *args])
 
 
 def _has_dedicated_mtp_embedding(tensors):
@@ -273,6 +302,10 @@ class CheckpointCatalog:
         self.components = self.table["components"]
         self.fixed_formats = CHECK.mapping(self.table.get("fixed_formats"), where="fixed frame formats")
         self.text_engine_args = tuple(self.index["text_only_engine_args"])
+        self.common_args = tuple(self.index.get("common_engine_args", ()))
+        require(self.text_engine_args in ((), TEXT_ENGINE_ARGS)
+                and self.common_args in ((), HF_ENGINE_ARGS, DISK_ENGINE_ARGS, HF_ENGINE_ARGS + DISK_ENGINE_ARGS),
+                "invalid catalog engine arguments")
         require(self.components.keys() == {"base", "ple", *HEADS}, "invalid component roster")
         base_shards = set(self.components["base"]["shards"])
         mtp_shards = set(self.components["mtp"]["shards"])
@@ -317,6 +350,8 @@ class CheckpointCatalog:
         require(sum(row["params"] for row in self.components.values()) == self.table["total_unique_params"]
                 and self.components["base"]["params"] >= self.table["quantizable_params"], "model populations differ")
         require(self.components["ple"]["resident_bytes"] == 0, "host PLE has GPU resident bytes")
+        require("--engram-config" not in self.common_args or self.components["ple"]["shards"],
+                "Engram disk offload requires PLE shards")
         format_count, shard_count = len(formats), len(names)
         for menu in self.menus:
             require(0 < len(menu) <= 65536, "invalid block menu")
@@ -357,6 +392,8 @@ class CheckpointCatalog:
             require(rows, f"empty {edition} frontier")
             self.resident[edition] = tuple(row[0] for row in rows)
         for name, tier in self.index["tiers"].items():
+            require(tier["required_engine_args"] == list(self.engine_args(tier["vision"], tier["mtp"])),
+                    f"tier {name} engine arguments differ")
             extra = sum(head["resident_bytes"] for head in self._heads(tier["vision"], tier["mtp"]))
             resident = CHECK.integer(tier["resident_bytes"], where=f"{name} resident bytes", minimum=floor) - extra
             edition = tier["edition"]
@@ -374,7 +411,18 @@ class CheckpointCatalog:
                 "serving recipe config differs from the source config digest")
         require(codec.sha256(recipe["optional_residency"]) == self.index["optional_residency_sha256"],
                 "optional residency differs from the serving recipe")
+        require(self.text_engine_args == required_engine_args(config, False)
+                and tuple(recipe.get("common_engine_args", ())) == self.common_args
+                and ("--engram-config" not in self.common_args or recipe["manifest"]["pricing_backend"] == "cuda"),
+                "serving recipe engine arguments differ")
         return recipe
+
+    def engine_args(self, vision, mtp):
+        return self.common_args + (() if vision else self.text_engine_args) + (MTP_ENGINE_ARGS if mtp else ())
+
+    def native(self, choice):
+        return not choice.mtp and (choice.vision or not self.text_engine_args
+                                   or list(choice.required_engine_args) == self.index.get("flagship_engine_args"))
 
     @property
     def frame_formats(self):
@@ -399,7 +447,8 @@ class CheckpointCatalog:
         minimum loss at their sampled caps. Named shared releases can spend their configured B2 allowance
         to reduce repository storage.
         """
-        edition = resolve_platform_tier(edition)
+        target = edition
+        edition = resolve_platform_tier(target)
         require(type(budget_bytes) is int and type(kv_reserve_bytes) is int
                 and 0 <= kv_reserve_bytes <= budget_bytes, "invalid weight budget or KV reserve")
         heads = self._heads(vision, mtp)
@@ -444,16 +493,44 @@ class CheckpointCatalog:
             require(all(tier_admits(edition, self.fixed_formats[s], fixed=True)
                         for s in self.components["mtp"]["shards"] if s in self.fixed_formats),
                     f"{edition} excludes an MTP wire format")
-        args = (() if vision else self.text_engine_args) + (MTP_ENGINE_ARGS if mtp else ())
-        return CheckpointChoice(edition, tuple(formats), tuple(sorted(shards)), resident + extra, loss,
-                                wire, cap, kv_reserve_bytes, vision, mtp, args)
+        choice = CheckpointChoice(edition, tuple(formats), tuple(sorted(shards)), resident + extra, loss,
+                                  wire, cap, kv_reserve_bytes, vision, mtp, self.engine_args(vision, mtp))
+        device = device_platform(target)
+        if device and (problem := self._device_problem(device, choice)):
+            for name, tier in self.index["tiers"].items():
+                if (tier["native_revision"] == name and tier["resident_bytes"] <= cap
+                        and (tier["vision"], tier["mtp"]) == (vision, mtp)):
+                    other = self.select(tier["resident_bytes"], tier["edition"], vision=vision, mtp=mtp,
+                                        release=tier.get("release"))
+                    if not self._device_problem(device, other):
+                        raise ValueError(f"{problem}. Operator-compatible revision: --revision {name}")
+            raise ValueError(f"{problem}. No verified revision fits this request")
+        return choice
+
+    def _device_problem(self, device, choice):
+        for block, fmt in zip(sorted(self.table["blocks"]), choice.formats, strict=True):
+            if problem := operator_problem(device, self.mixed_formats.get(fmt, fmt)):
+                return f"{block}: {problem}"
+        for shard in choice.shards:
+            if shard in self.fixed_formats and (problem := operator_problem(device, self.fixed_formats[shard])):
+                return f"{shard}: {problem}"
+        if "--engram-config" in choice.required_engine_args and not device.startswith("sm_"):
+            return f"{device}: Engram disk offload requires CUDA"
 
     def describe(self, choice, *, card_bytes=None):
         disk = sum(self.shards[name]["bytes"] for name in choice.shards)
         whole = self.table["total_unique_params"]
         resident_params = self.components["base"]["params"] + sum(
             row["params"] for row in self._heads(choice.vision, choice.mtp))
+        ple = self.components["ple"]
+        host = 2 * ple["params"]
+        operators = {format_operator(self.mixed_formats.get(fmt, fmt))[1] for fmt in choice.formats}
+        operators.update(format_operator(self.fixed_formats[s])[1] for s in choice.shards if s in self.fixed_formats)
         return dict(edition=choice.edition, vision=choice.vision, mtp=choice.mtp, budget_bytes=choice.budget_bytes,
+                    activation_operators=sorted(operators), kv_reserve_bytes=choice.kv_reserve_bytes,
+                    ple_storage_bytes=sum(self.shards[s]["bytes"] for s in ple["shards"]),
+                    ple_host_bytes=host, uma_bytes_with_cpu_offload=choice.resident_bytes + host,
+                    peak_host_bytes=None, peak_gpu_bytes=None,
                     required_engine_args=list(choice.required_engine_args), resident_params=resident_params,
                     resident_bytes=choice.resident_bytes, kv_headroom_bytes=(card_bytes or choice.budget_bytes
                     + choice.kv_reserve_bytes)
@@ -474,26 +551,89 @@ class CheckpointCatalog:
                     byte_delta=sum(self.shards[n]["bytes"] for n in added)
                     - sum(self.shards[n]["bytes"] for n in removed))
 
-    def materialize(self, choice, fetch, output, *, acknowledge_engine_args=False):
+    def materialize(self, choice, fetch, output, *, acknowledge_engine_args=False, report=None):
         """Fetch catalog files with fetch(name), then publish a complete local checkpoint."""
         from pathlib import Path
         from tempfile import TemporaryDirectory
 
-        from .pact_checkpoint_files import freeze_file
+        from .pact_checkpoint_files import HubFiles, freeze_file
 
         require(not choice.required_engine_args or acknowledge_engine_args is True,
                 f"acknowledge required engine arguments: {' '.join(choice.required_engine_args)}")
+        require(not output.exists() and not output.is_symlink(), f"output exists at {output}")
         recipe = self._serving_recipe(Path(fetch(SERVING)).read_bytes())
         with TemporaryDirectory(dir=output.parent, prefix=f".{output.name}-") as tmp:
             stage = Path(tmp)
             self.write_checkpoint(choice, recipe, stage)
-            for name, record in self.selected_files(choice).items():
-                freeze_file(Path(fetch(name)), stage / name, record["sha256"], record["bytes"])
+            files = self.selected_files(choice)
+            hub = isinstance(fetch, HubFiles)
+            download = fetch.download_bytes(files) if hub else 0
+            if report:
+                disk = sum(r["bytes"] for r in files.values()) + sum(p.stat().st_size for p in stage.iterdir())
+                report("checkpoint", download, disk)
+            if hub:
+                fetch.stage(files, stage)
+            else:
+                for name, record in files.items():
+                    freeze_file(Path(fetch(name)), stage / name, record["sha256"], record["bytes"])
             require(not output.exists() and not output.is_symlink(), f"output exists at {output}")
             stage.rename(output)
 
     def selected_files(self, choice):
         return dict(self.table["assets"], **{name: self.shards[name] for name in choice.shards})
+
+    def revision_metadata(self, name, choice):
+        """Build the card and exact weight claim before the shipcard binds the revision."""
+        from pathlib import Path
+        import re
+        from shlex import join
+
+        repo = self.index.get("repo_id")
+        if not repo and name != "main":
+            return {}
+        files, header = {}, ""
+        if repo:
+            from .shipcard import WEIGHT_CONTENT_MANIFEST_SCHEMA
+
+            require(re.fullmatch(r"rdtand/[A-Za-z0-9][A-Za-z0-9._-]*", repo), "expected repo_id rdtand/<repository>")
+            template = Path(__file__).resolve().parents[1] / "licenses" / "PRISMAQUANT-WEIGHTS-LICENSE-1.0.md"
+            license_text = template.read_text(encoding="utf-8").replace("<repository>", repo.split("/")[1])
+            files[LICENSE_FILE] = license_text.encode()
+            files[WEIGHT_CONTENT] = codec.encoded(dict(schema=WEIGHT_CONTENT_MANIFEST_SCHEMA, algorithm="sha256",
+                                                       files={s: self.shards[s] for s in choice.shards}))
+            summary = license_text[license_text.index("> **TL;DR.**"):].split("\n\n", 1)[0]
+            terms = license_text.split("Each release states these values in its model card:\n\n", 1)[1].split("\n\n", 1)[0]
+            header = (f"---\nlicense: other\nlicense_name: prismaquant-weights-license-1.0\n"
+                      f"license_link: https://huggingface.co/{repo}/blob/main/LICENSE\n---\n\n{summary}\n\n{terms}\n\n"
+                      "Accept the license on the Hub. Run `hf auth login` with read access.\n\n")
+        else:
+            header = "Local package. Set `repo_id` to `rdtand/<repository>` in the package spec before publication.\n\n"
+        info = self.describe(choice)
+        text = (f"{header}# Tessera checkpoint\n\nMade with PrismaQuant by Robert Tand - https://github.com/RobTand/prismaquant\n\n"
+                "Made with Tessera by Robert Tand - https://github.com/RobTand/tessera\n\n"
+                f"The default tier is `{self.index['flagship']}`. Install Tessera in the vLLM environment. "
+                "Include `tessera` in any `VLLM_PLUGINS` list. Use one GPU without expert parallelism.\n\n")
+        if repo:
+            text += f"Use the campaign image `{self.index['serving_image']}`.\n\n"
+        text += ("\x60\x60\x60sh\n" + serve_command(repo or "./main", choice.required_engine_args, name if repo else None)
+                 + "\n\x60\x60\x60\n\n"
+                 f"GPU weights use {choice.resident_bytes} B. This excludes KV cache and workspace. "
+                 f"Activation operators: {', '.join(info['activation_operators'])}.\n\n")
+        if info["ple_storage_bytes"]:
+            text += (f"PLE n-gram files use {info['ple_storage_bytes']} B on disk. CPU offload needs "
+                     f"{info['ple_host_bytes']} B of host RAM for BF16 tables. On UMA, this shares GPU memory. "
+                     f"CUDA disk offload uses `{join(DISK_ENGINE_ARGS)}`. Peak RAM and GPU memory are unmeasured.\n\n")
+        text += ("Use `native_revision` from `manifests/index.json` for the Hub revision. For a null revision, "
+                 "materialize from `catalog` with `--acknowledge-engine-args`. "
+                 "Pass the manifest's `required_engine_args` to vLLM.\n")
+        if self.text_engine_args:
+            text += ("\nText-only launch after materialization to `./checkpoint`\n\n\x60\x60\x60sh\n"
+                     + serve_command("./checkpoint", self.engine_args(False, False)) + "\n\x60\x60\x60\n")
+        if "mtp" in self.optional_residency:
+            text += f"\nFor MTP, also pass `{join(MTP_ENGINE_ARGS)}`.\n"
+        elif refusal := self.components["mtp"]["refusal"]:
+            text += f"\n{refusal}\n"
+        return files | {REVISION_README: text.encode()}
 
     def write_checkpoint(self, choice, recipe, output):
         for name, doc in self._checkpoint_documents(choice, recipe).items():
@@ -504,7 +644,7 @@ class CheckpointCatalog:
         from .pact_checkpoint_files import checkpoint_documents
 
         config = component_config(recipe["config"], vision=choice.vision, mtp=choice.mtp)
-        args = required_engine_args(config, choice.vision, choice.mtp)
+        args = self.common_args + required_engine_args(config, choice.vision, choice.mtp)
         counts, _, _ = _mtp_fields(config)
         layers = counts[0][0][counts[0][1]] if counts else 0
         documents = checkpoint_documents(self, choice, recipe, config, args, layers)
@@ -528,11 +668,22 @@ def _verify_catalog_revisions(output, revisions, spec, reuse):
     root = output / "catalog"
     catalog = CheckpointCatalog((root / INDEX).read_bytes(), (root / SENSITIVITY).read_bytes())
     recipe = catalog._serving_recipe((root / SERVING).read_bytes())
+    assets = catalog.table["assets"]
     if spec is not None:
+        from pathlib import Path
+        from .pact_campaign_io import campaign_json
         from .pact_campaign_report import authenticate_catalog_recipe
 
         authenticate_catalog_recipe(spec, catalog, recipe)
-    assets = catalog.table["assets"]
+        source = campaign_json(Path(spec).read_bytes())
+        require({k: v["sha256"] for k, v in source["assets"].items()} == {k: v["sha256"] for k, v in assets.items()},
+                "loader assets differ from the spec")
+        require(all(catalog.index.get(k) == source.get(k) for k in ("repo_id", "flagship", "flagship_engine_args"))
+                and catalog.common_args == launch_args(source, recipe["config"], catalog.components["ple"],
+                                                       recipe["manifest"]["pricing_backend"]),
+                "catalog launch settings differ from the spec")
+        for name, ref in source.get("shipcards", {}).items():
+            require(revisions[name][SHIPCARD]["sha256"] == ref["sha256"], f"shipcard differs from the spec at {name}")
     companion = {name: revisions["catalog"][name] for name in revisions["catalog"].keys() & {COMPANION_PLE}}
     require(revisions["catalog"] == catalog.shards | assets | companion | {
         name: revisions["catalog"][name] for name in (INDEX, SENSITIVITY, SERVING)
@@ -548,6 +699,9 @@ def _verify_catalog_revisions(output, revisions, spec, reuse):
     require(verify_catalog_shards(root, recipe, catalog) ==
             catalog.index["priced_frames_sha256"],
             "verified frame identities differ from priced frames")
+    ple = catalog.components["ple"]
+    require(sum(recipe["shards"][s]["payload_bytes"] for s in ple["shards"]) == 2 * ple["params"],
+            "PLE host bytes differ from the BF16 payload")
     for component, record in catalog.optional_residency.items():
         payload = sum(recipe["shards"][name]["payload_bytes"] for name in catalog.components[component]["shards"])
         require(record["bytes"] >= payload > 0, f"{component} resident receipt is below its passthrough payload")
@@ -574,12 +728,26 @@ def _verify_catalog_revisions(output, revisions, spec, reuse):
     loader_digests = {}
     for name, tier in (published | {"main": tiers[flagship]}).items():
         choice = catalog.select(tier["resident_bytes"], tier["edition"], vision=tier["vision"], mtp=tier["mtp"], release=tier.get("release"))
-        require(not choice.required_engine_args, f"revision {name} requires engine arguments")
+        require(catalog.native(choice), f"revision {name} requires undeclared engine arguments")
         actual = revisions[name]
         expected = catalog.selected_files(choice)
         if name == "main":
             expected.update({key: revisions["catalog"][key] for key in (INDEX, SENSITIVITY)})
+        if "common_engine_args" in catalog.index:
+            for filename, raw in catalog.revision_metadata(name, choice).items():
+                expected[filename] = dict(bytes=len(raw), sha256=bytes_sha256hex(raw))
+        elif name == "main":
             expected[REVISION_README] = actual[REVISION_README]
+        if "repo_id" in catalog.index:
+            from .shipcard import SCHEMA as CARD_SCHEMA, compute_model_sha, load_shipcard, required_slots
+
+            require(SHIPCARD in actual, f"missing shipcard in revision {name}")
+            card = load_shipcard(output / name / SHIPCARD)
+            require(card.get("schema") == CARD_SCHEMA and card.get("model_sha") == compute_model_sha(output / name)
+                    and card.get("artifact_bytes") == sum(catalog.shards[s]["bytes"] for s in choice.shards)
+                    and set(required_slots(card, model_dir=output / name)) <= card["slots"].keys(),
+                    f"shipcard differs in revision {name}")
+            expected[SHIPCARD] = actual[SHIPCARD]
         require(expected == {key: value for key, value in actual.items() if key not in LOADER_FILES},
                 f"shard or asset roster differs in revision {name}")
         identity = (choice.edition, choice.shards, choice.vision, choice.mtp)
@@ -638,24 +806,30 @@ def tier_grid(catalog, edition, *, vision=False, mtp=False, epsilon=None):
 
 def main(argv=None):
     from getopt import GetoptError, gnu_getopt
-    from os.path import join
+    from pathlib import Path
     import sys
 
     argv = sys.argv[1:] if argv is None else argv
     if "-h" in argv or "--help" in argv:
-        print("""Usage: REPOSITORY select --budget GB (--edition a16|fp8|blackwell | --platform TARGET)
+        print("""Usage: (LOCAL_PACKAGE_ROOT | --hub REPO_ID) select --budget GB (--edition a16|fp8|blackwell | --platform TARGET)
        [--release NAME] [--vision | --no-vision] [--mtp | --no-mtp] [--kv-reserve GB]
        [--output CHECKPOINT] [--acknowledge-engine-args]
-       REPOSITORY diff BEFORE AFTER
-       REPOSITORY verify [--spec SPEC]
+       (LOCAL_PACKAGE_ROOT | --hub REPO_ID) diff BEFORE AFTER
+       LOCAL_PACKAGE_ROOT verify [--spec SPEC]
+LOCAL_PACKAGE_ROOT contains catalog/ and main/. Use --hub OWNER/MODEL to pin the catalog commit.
+Use tier keys for diff, release labels for --release and native_revision for vLLM --revision.
+Use --edition to plan by precision. Use --platform with a GPU ID to check its operators.
+Transfer estimates count file bytes. They exclude filesystem overhead and temporary Hub metadata.
 Without --release, select gives the lowest-loss published point that fits the budget.
 Independent optimum cases give the minimum loss at their sampled caps.
 A named shared release can spend its configured B2 allowance to reduce repository storage.""")
         return
     try:
-        require(len(argv) >= 2, "expected REPOSITORY and select, diff, or verify")
+        hub = argv[:1] == ["--hub"]
+        if hub:
+            argv = argv[1:]
+        require(len(argv) >= 2, "expected LOCAL_PACKAGE_ROOT or --hub REPO_ID and select, diff, or verify")
         repository, command, *args = argv
-        root = join(repository, "catalog")
         value_flags = ("budget", "vram-budget", "edition", "platform", "release", "kv-reserve", "output")
         select_options = (*[name + "=" for name in value_flags],
                           "vision", "no-vision", "mtp", "no-mtp", "acknowledge-engine-args")
@@ -664,8 +838,7 @@ A named shared release can spend its configured B2 allowance to reduce repositor
         require(command in ("select", "diff", "verify") and len(operands) == (2 if command == "diff" else 0),
                 "expected select, diff BEFORE AFTER, or verify")
         if command == "verify":
-            from pathlib import Path
-
+            require(not hub, "verify requires LOCAL_PACKAGE_ROOT")
             require(len(options) <= 1, "verify accepts one --spec")
             spec = Path(options[0][1]) if options else None
             print(f"Verified {len(verify_revision_trees(Path(repository), spec=spec))} revision trees")
@@ -683,11 +856,22 @@ A named shared release can spend its configured B2 allowance to reduce repositor
                 require(tier in EDITIONS, f"invalid --edition {tier!r}")
             else:
                 try:
-                    tier = resolve_platform_tier(flags["platform"])
+                    tier = flags["platform"]
+                    resolve_platform_tier(tier)
                 except ValueError as exc:
                     raise ValueError(f"--platform: {exc}") from exc
-        with open(join(root, INDEX), "rb") as index, open(join(root, SENSITIVITY), "rb") as sensitivity:
-            catalog = CheckpointCatalog(index.read(), sensitivity.read())
+        def report(phase, download, disk):
+            print(codec.text(dict(phase=phase, download_bytes=download, additional_disk_bytes=disk)),
+                  file=sys.stderr, flush=True)
+
+        if hub:
+            from .pact_checkpoint_files import HubFiles
+            fetch = HubFiles(repository, report)
+        else:
+            root = Path(repository) / "catalog"
+            require(root.is_dir(), "LOCAL_PACKAGE_ROOT must contain catalog/. Use --hub OWNER/MODEL for a Hub ID")
+            fetch = root.joinpath
+        catalog = CheckpointCatalog(Path(fetch(INDEX)).read_bytes(), Path(fetch(SENSITIVITY)).read_bytes())
         if command == "diff":
             result = catalog.tier_diff(*operands)
         else:
@@ -695,11 +879,20 @@ A named shared release can spend its configured B2 allowance to reduce repositor
                                     mtp=flags.get("mtp", False), release=flags.get("release"), kv_reserve_bytes=gb_bytes(flags.get("kv-reserve", "0")))
             result = catalog.describe(choice)
             result["shards"] = {name: catalog.shards[name] for name in choice.shards}
+            files = catalog.selected_files(choice)
+            result["download_bytes"] = fetch.download_bytes(files) if hub else 0
+            result["additional_disk_bytes"] = sum(r["bytes"] for r in files.values())
+            if result["ple_host_bytes"]:
+                result["ple_guidance"] = ("CPU offload uses host RAM. On UMA, CPU and GPU share RAM. "
+                                          """CUDA disk offload: --engram-config '{"disk_offload":true}'""")
             if "output" in flags:
-                from pathlib import Path
-
-                catalog.materialize(choice, Path(root).joinpath, Path(flags["output"]),
+                dest = Path(flags["output"])
+                catalog.materialize(choice, fetch, dest, report=report,
                                     acknowledge_engine_args=flags.get("acknowledge-engine-args", False))
+                result["additional_disk_bytes"] += sum((dest / f).stat().st_size for f in LOADER_FILES)
+                result["serve_command"] = serve_command(str(dest), choice.required_engine_args)
+        if hub:
+            result["catalog_commit"] = fetch.revision
         print(codec.text(result))
     except (GetoptError, KeyError, TypeError, ValueError, OSError) as exc:
         print(f"{sys.argv[0]}: {exc}", file=sys.stderr)

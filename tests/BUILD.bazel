@@ -14947,6 +14947,7 @@ pq_py_library(
         "//:tools/__init__",
         "//:tools/publish_artifact",
         ":test_pact_checkpoint_catalog_lib",
+        "@pq_pip//huggingface_hub",
         "@pq_pip//pytest",
     ],
 )

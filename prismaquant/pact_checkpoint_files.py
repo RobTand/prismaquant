@@ -10,7 +10,7 @@ from stat import S_ISREG
 from struct import unpack
 
 from .contract_checks import Contract, strict_json_loads
-from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_range_sha256hex
+from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_range_sha256hex, file_sha256hex
 from .pact_campaign_roles import (
     block_format_key, censused_embedding_owner, censused_head_owner, modeled_roles_digest, module_role_formats,
     is_embedding_weight, optional_component, require_distinct_block_owners, routed_rungs, tie_word_embeddings_flags,
@@ -518,6 +518,63 @@ def freeze_file(source, destination, digest, size=None):
                 and fstat(src.fileno()).st_size == count, f"file identity differs for {source.name}")
     destination.chmod(0o444)
     return dict(bytes=count, sha256=digest)
+
+
+class HubFiles:
+    """Pin the catalog branch once. Download uncached weights directly into private staging."""
+
+    def __init__(self, repo, report):
+        import re
+        from huggingface_hub import HfApi
+
+        self.api, self.repo, self.report = HfApi(), repo, report
+        info = self.api.model_info(repo, revision="catalog", files_metadata=True)
+        require(re.fullmatch("[0-9a-f]{40}", info.sha or ""), "Hub catalog needs an immutable commit")
+        self.revision = info.sha
+        self.sizes = {s.rfilename: s.size for s in info.siblings}
+        self.cached = {}
+
+    def download_bytes(self, files):
+        from huggingface_hub import try_to_load_from_cache
+
+        total = 0
+        for name, record in files.items():
+            require(self.sizes.get(name) == record["bytes"], f"Hub file size differs for {name}")
+            path = try_to_load_from_cache(self.repo, name, revision=self.revision)
+            if isinstance(path, str):
+                self.cached[name] = path
+            else:
+                total += record["bytes"]
+        return total
+
+    def __call__(self, name):
+        size = self.download_bytes({name: {"bytes": self.sizes[name]}})
+        self.report(name, size, size)
+        return self.cached.get(name) or self.api.hf_hub_download(self.repo, name, revision=self.revision)
+
+    def stage(self, files, output):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from .io_engine import ordered_io_windows
+
+        def transfer(name):
+            record, dest = files[name], output / name
+            if name in self.cached:
+                source = Path(self.cached[name]).resolve(strict=True)
+                if source.stat().st_mode & 0o222 or source.stat().st_dev != output.stat().st_dev:
+                    return freeze_file(source, dest, record["sha256"], record["bytes"])
+                dest.hardlink_to(source)
+            else:
+                path = Path(self.api.hf_hub_download(self.repo, name, revision=self.revision, local_dir=scratch))
+                require(path == Path(scratch) / name and not path.is_symlink(), f"unexpected Hub path for {name}")
+                path.rename(dest)
+                dest.chmod(0o444)
+            require(S_ISREG(dest.lstat().st_mode) and dest.stat().st_size == record["bytes"]
+                    and file_sha256hex(dest) == record["sha256"], f"file identity differs for {name}")
+
+        with TemporaryDirectory(dir=output) as scratch:
+            for _ in ordered_io_windows(files, lambda pool, name: pool.submit(transfer, name).result, workers=4):
+                pass
 
 
 def checkpoint_documents(catalog, choice, recipe, config, args, draft_layers):
