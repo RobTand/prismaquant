@@ -70,7 +70,7 @@ assert _routed_library(('tessera::routed_window_classes', 'native_routed_window_
 from prismaquant.tessera_runtime_contract import TESSERA_DEV_PIN_COMMIT
 from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
 pin = load_tessera_serving_runtime_pin()
-assert pin.commit == pin.producer_commit == TESSERA_DEV_PIN_COMMIT == '23b4a4c144900089d5bf3017d411fefa1ebc7887'
+assert pin.commit == pin.producer_commit == TESSERA_DEV_PIN_COMMIT == '8c6fa26cd7fe84701ea90897f3bf75d143217799'
 assert not any(name == 'tessera.serving' or name.startswith('tessera.serving.') for name in sys.modules)
 print('PUBLIC-METADATA-OK')
 '''

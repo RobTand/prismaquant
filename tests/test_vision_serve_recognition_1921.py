@@ -218,9 +218,11 @@ def test_visual_same_size_substitution_refuses_at_original_wire_intake(tmp_path,
                               set(assignment), manifest["source"])
     path = Path(cost["provenance"]["wire_dir"]) / records[name]["file"]
     raw = path.read_bytes(); path.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
-    blob, receipt = bundle.read(name)
     with pytest.raises(ValueError, match="blob size/sha256 mismatch"):
-        verify_cached_unit(blob, receipt, receipt["identity"])
+        bundle.read(name)
+    receipt = manifest["units"][name]
+    with pytest.raises(ValueError, match="blob size/sha256 mismatch"):
+        verify_cached_unit(path.read_bytes(), receipt, receipt["identity"])
 
 
 @pytest.mark.parametrize("name", [*VISUALS, "vis_attn_qkv", "merger_fc1",
@@ -272,7 +274,7 @@ def test_installed_pin_exports_real_bf16_source_names_not_visual_lowbit_claims(
     # Supply the reviewed pin for the producer stamp in its fresh subprocess.
     monkeypatch.setenv("TESSERA_GIT", resolve_tessera_dev_pin())
     pin = load_tessera_serving_runtime_pin()
-    assert pin.producer_commit == "23b4a4c144900089d5bf3017d411fefa1ebc7887"
+    assert pin.producer_commit == "8c6fa26cd7fe84701ea90897f3bf75d143217799"
     contract_path = packaged_contract_path()
     assert hashlib.sha256(contract_path.read_bytes()).hexdigest() == pin.contract_sha256
     contract = json.loads(contract_path.read_text())
