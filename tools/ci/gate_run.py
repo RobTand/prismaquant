@@ -163,15 +163,19 @@ def gate_junit_identity(case, files=None):
     return filename, nodeid
 
 
-def _phase_selection(collection, files, exit_code):
+def _phase_selection(collection, files, exit_code, report=None):
     selected = collection.get('selected')
     if (collection.get('collection_failed') is not False or set(collection.get('seen', ())) != set(files)
             or not isinstance(selected, list) or (exit_code == 5 and selected)):
         raise ValueError('incomplete pytest collection')
+    if report is not None:
+        ids = (gate_junit_identity(case, files)[1] for case in report.iter('testcase'))
+        if sorted(selected) != sorted(node for node in ids if node is not None):
+            raise ValueError('isolated cgroup phase did not execute its selected nodes')
     return selected
 
 
-def _budget_timings(junit, files, config, collected_files=None):
+def _budget_timings(junit, files, config, collected_files=None, identities=None):
     observed, seconds, file_seconds = set(), {}, {}
     for case in ET.parse(junit).iter('testcase'):
         filename, nodeid = gate_junit_identity(case, files)
@@ -184,7 +188,8 @@ def _budget_timings(junit, files, config, collected_files=None):
             raise ValueError('JUnit timing missing or invalid for ' + nodeid) from error
         if not math.isfinite(elapsed) or elapsed < 0:
             raise ValueError('JUnit timing must be finite nonnegative seconds: ' + nodeid)
-        observed.add(filename)
+        if identities is not None:
+            identities.append(((filename, nodeid), elapsed))
         if filename in config.get('file_seconds', {}):
             file_seconds[filename] = file_seconds.get(filename, 0) + elapsed
         else:
@@ -330,11 +335,11 @@ def run_plan(plan: dict, *, root: Path, output: Path, junit: Path,
             if scoped.returncode not in (0, 5):
                 # Preserve any definite test failure from either phase.
                 result = type('Exit', (), {'returncode': 1 if 1 in (result.returncode, scoped.returncode) else 75})()
-            phases.append((json.loads(scoped_collection.read_text()) if scoped_collection.exists() else {},
-                           own_files, scoped.returncode))
             if scoped_junit.exists():
                 tree = ET.parse(junit)
                 extra = ET.parse(scoped_junit).getroot()
+                phases.append((json.loads(scoped_collection.read_text()) if scoped_collection.exists() else {},
+                               own_files, scoped.returncode, extra))
                 tree.getroot().extend(list(extra) if extra.tag == 'testsuites' else [extra])
                 tree.write(junit, encoding='utf-8', xml_declaration=True)
             elif result.returncode != 1:
@@ -362,9 +367,8 @@ def run_plan(plan: dict, *, root: Path, output: Path, junit: Path,
                 raise RuntimeError(f'pytest exited {result.returncode}, without a complete test verdict')
             record['verdict'] = 'pass'
         try:
-            costs = _budget_timings(junit, files, config, collected_files)
-            identities = [(gate_junit_identity(case, files), float(case.get('time', 0)))
-                          for case in ET.parse(junit).iter('testcase')]
+            identities = []
+            costs = _budget_timings(junit, files, config, collected_files, identities)
             executed = sorted(node for (_, node), _ in identities if node is not None)
             selected = sorted(node for phase in phases for node in _phase_selection(*phase))
             record['execution_coverage'] = {'selected': selected, 'executed': executed}

@@ -347,6 +347,7 @@ def test_interrupted_prequeue_tracks_owned_children_and_unconfirmed_runner(tmp_p
         receipt = json.loads((tmp_path / 'receipt.json').read_text())
         assert receipt['state'] == 'failure' and cancelled == [child, parent]
         assert receipt['unresolved'] == [parent, child, foreign]
-        assert receipt['cleanup'][parent]['outcomes'][child] == 'unconfirmed'
+        assert receipt['cleanup'][parent]['outcomes'] == {
+            child: 'unconfirmed', parent: 'unconfirmed', foreign: 'refused'}
     else:
         raise AssertionError('lost interrupt')

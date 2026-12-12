@@ -291,7 +291,9 @@ def cancel_tree(client, invocation, cancel, *, source=None):
     for target in outcomes:
         try:
             outcomes[target] = cancel(target)
-        except (Exception, SystemExit):
+        except (GateError, SystemExit):
+            outcomes[target] = 'refused'
+        except Exception:
             pass
     return {'children_verified': discovered, 'outcomes': outcomes}
 
@@ -353,17 +355,17 @@ def bep_run(text, *, returncode):
 def complete_fresh_run(receipt, selected):
     expected, fresh = receipt.get('expected_by_label'), receipt.get('fresh_passes')
     counts = receipt['executed_by_label']
-    if not expected and not fresh and not selected:
-        return counts == {}
-    if not (expected and fresh and expected.keys() == fresh.keys() == counts.keys() == set(selected)):
+    if any(not isinstance(field, dict) or field.keys() != set(selected) for field in (counts, expected, fresh)):
         return False
     for label, shape in expected.items():
-        if not shape or len(shape) != 2 or any(type(n) is not int or n < 1 for n in shape):
+        if not isinstance(shape, list) or len(shape) != 2 or any(type(n) is not int or n < 1 for n in shape):
             return False
         runs, shards = shape
         rows = fresh[label]
-        if (type(counts[label]) is not int or counts[label] != runs * shards or len(rows) != counts[label]
-                or any(len(row) != 3 or any(type(n) is not int for n in row) for row in rows)):
+        if (type(counts[label]) is not int or counts[label] != runs * shards
+                or not isinstance(rows, list) or len(rows) != counts[label]
+                or any(not isinstance(row, list) or len(row) != 3 or any(type(n) is not int for n in row)
+                       for row in rows)):
             return False
         for index, (run, shard, attempt) in enumerate(sorted(rows)):
             if (run, shard, attempt) != (index // shards + 1, index % shards + 1, 1):

@@ -174,16 +174,16 @@ class Remote:
 def prequeue(base, head, output, remote, post):
     receipt = {'schema': 'prismaquant.prequeue.v1', 'base': base, 'head': head,
                'state': 'failure', 'runs': {}}
-    runs, live = receipt['runs'], {}
+    runs, live = receipt['runs'], set()
 
     def start(mode, command, cloud=False):
         invocation = remote.start(mode, command, cloud)
-        live[invocation] = None
+        live.add(invocation)
         return invocation
 
     def finish(name, invocation, filename):
         result = remote.finish(name, invocation, filename)
-        del live[invocation]
+        live.remove(invocation)
         return result
 
     try:
@@ -220,26 +220,31 @@ def prequeue(base, head, output, remote, post):
         receipt['error'] = str(error)
     finally:
         interrupted = sys.exc_info()[0] is not None
+        cleanup_interrupt = None
         cleanup = receipt['cleanup'] = {}
-        for invocation in list(live):
+        for invocation in sorted(live):
             try:
                 result = remote.cancel(invocation)
                 cleanup[invocation] = result
                 for target, outcome in result['outcomes'].items():
                     if outcome != 'terminal':
-                        live[target] = None
+                        live.add(target)
                 if result['children_verified'] and result['outcomes'][invocation] == 'terminal':
-                    del live[invocation]
-            except (Exception, SystemExit) as error:
+                    live.remove(invocation)
+            except (Exception, SystemExit, KeyboardInterrupt) as error:
+                if isinstance(error, KeyboardInterrupt):
+                    cleanup_interrupt = error
                 cleanup[invocation] = {'error': type(error).__name__, 'outcomes': {invocation: 'unconfirmed'}}
         receipt['unresolved'] = sorted(live)
         path = output / 'receipt.json'
         try:
             write_prequeue_json(path, receipt)
         except OSError:
-            if not interrupted:
+            if not interrupted and cleanup_interrupt is None:
                 raise
             print(f'Could not save cleanup receipt. Unresolved runs: {sorted(live)}', file=sys.stderr)
+        if cleanup_interrupt is not None and not interrupted:
+            raise cleanup_interrupt
     print(f'Prequeue receipt: {path}', flush=True)
     post(base, head, receipt['state'], runs.get('plan', {}).get('invocation'))
     return int(receipt['state'] != 'success')

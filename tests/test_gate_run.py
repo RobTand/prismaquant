@@ -490,7 +490,7 @@ def test_unpartitioned_success_needs_exact_collection_and_results(tmp_path, faul
     def execute(command, **kwargs):
         serial = command[0] == 'sudo'
         report = tmp_path / ('junit.cgroup.xml' if serial else 'junit.xml')
-        selected = [path + '::test_one']
+        selected = [path + ('::test_serial' if serial else '::test_one')]
         if fault == 'omitted':
             selected.append(path + '::test_two')
         if fault != 'missing':
@@ -498,6 +498,8 @@ def test_unpartitioned_success_needs_exact_collection_and_results(tmp_path, faul
                 'seen': [path], 'selected': selected, 'collection_failed': fault == 'failed' or serial,
                 'own_cgroup_files': [path] if fault == 'serial' else []}))
         case = '<testcase file="tests/test_one.py" classname="tests.test_one" name="test_one" time="1"/>'
+        if serial:
+            case = case.replace('name="test_one"', 'name="test_serial"')
         report.write_text('<testsuites><testsuite>' + case * (2 if fault == 'duplicate' else 1)
                           + '</testsuite></testsuites>')
         return SimpleNamespace(returncode=0)
