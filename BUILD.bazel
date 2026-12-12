@@ -17407,6 +17407,7 @@ pq_py_library(
     ],
     data = [
         "prismaquant/pact_campaign_reconcile.py",
+        "tools/pact_host_stage.py",
     ],
     deps = [
         ":prismaquant/__init__",
@@ -17518,7 +17519,12 @@ pq_py_library(
         "tools/pact_host_stage.py",
     ],
     deps = [
+        ":prismaquant/__init__",
         ":prismaquant/campaign_container_spec",
+        ":prismaquant/pact_campaign",
+        ":prismaquant/pact_campaign_reconcile",
+        "@pq_pip//safetensors",
+        "@pq_pip//scipy",
     ],
 )
 

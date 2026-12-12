@@ -63,6 +63,42 @@ def test_dry_run_closes_dependencies_without_side_effects(tmp_path, monkeypatch,
     assert not (tmp_path / "out").exists()
 
 
+@pytest.mark.parametrize("name", ["wire", "stage1", "stage2", "stage4"])
+def test_cpu_join_has_its_own_placement_and_claims(name):
+    from prismaquant.pact_campaign_reconcile import _stage_resources
+
+    profile = dict(resources=dict(output_bytes=4096, memory_gib=2), stages={
+        name: dict(placement="host:sparky", memory_gib=80, output_bytes=10**9, exclusive="gb10", gpus=1)})
+    if name != "stage2":
+        row = _stage_resources(profile, f"{name}[row]")
+        assert (row.gpus, row.memory_gib, row.output_bytes) == (1, 80, 10**9)
+        join = _stage_resources(profile, name)
+        assert (join.placement, join.memory_gib, join.output_bytes) == ("host:sparky", 2, 4096)
+    profile["stages"][f"join-{name}"] = dict(placement="host:dl380g10", output_bytes=8192, memory_gib=3)
+    join = _stage_resources(profile, name)
+    assert (join.placement, join.memory_gib, join.output_bytes) == ("host:dl380g10", 3, 8192)
+    assert join.gpus == 0 and join.exclusive is None
+
+
+@pytest.mark.parametrize("python", ["python3", "non-executable", "/bin/true"])
+def test_bad_worker_python_fails_before_first_intent(tmp_path, monkeypatch, python):
+    from prismaquant import pact_campaign_reconcile as controller
+
+    spec, out = recipe(tmp_path)
+    if python == "non-executable":
+        python = spec
+    config = tmp_path / "execution"
+    config.write_text(json.dumps(json.loads(config.read_bytes()) | dict(python=python)))
+    doc = json.loads(Path(spec).read_bytes())
+    doc["execution"]["sha256"] = sha256(config.read_bytes()).hexdigest()
+    Path(spec).write_text(json.dumps(doc))
+    monkeypatch.setattr(dag_flux_backend.flux, "_source_identity", lambda _: {"commit": "1" * 40})
+    records = tmp_path / "records"
+    with pytest.raises(ValueError, match="execution.python|worker import failed"):
+        controller.run_campaign(spec, out, until="plan", ledger=tmp_path / "ledger", records=records)
+    assert not records.exists() and not Path(out).exists()
+
+
 def test_saved_status_and_replay_need_no_live_job_or_local_ledger(tmp_path, monkeypatch, capsys):
     from pathlib import Path
     from types import SimpleNamespace

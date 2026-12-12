@@ -349,7 +349,7 @@ def shard_rows(spec, base, plan, topology):
         yield dict(name=name, inputs=inputs, platform=platform, placement=placement)
 
 
-def jobs(spec, base, output, published, *, shard_row=None):
+def jobs(spec, base, output, published, *, shard_row=None, host_python="python3"):
     stage = spec["stage"]
     capture_only = stage in ("capture-routes", "capture-hessians", "capture-mtp-hessians")
     capture = stage in PACT_CAPTURE_STAGES
@@ -500,7 +500,7 @@ def jobs(spec, base, output, published, *, shard_row=None):
                           placement=X86_PLACEMENT, gpus=0)
             # Isolated startup: no inherited PYTHONPATH or user site before the launcher checks the tree.
             launcher = str(Path(checkout["source"]) / "tools/pact_host_stage.py")
-            rows.append(row | dict(argv=["python3", "-I", "-B", launcher, *row["argv"][3:]]))
+            rows.append(row | dict(argv=[host_python, "-I", "-B", launcher, *row["argv"][3:]]))
         require(rows, "empty measurement job set")
         write(output, "jobs.json", codec.encoded(rows))
         return
@@ -645,7 +645,7 @@ def jobs(spec, base, output, published, *, shard_row=None):
             row["gpus"] = 1
         if stage == "stage2":  # This row uses SPARK_PLACEMENT. Each GB10 L3 serves five performance cores.
             row["cores"] = 5
-        row["argv"] = ["python3", "-m", "tools.tessera_campaign_container", "--spec", launch_arg, "--", *row["argv"]]
+        row["argv"] = [host_python, "-m", "tools.tessera_campaign_container", "--spec", launch_arg, "--", *row["argv"]]
         rows.append(row)
     if stage in ("capture-routes", "capture-hessians", "capture-mtp-hessians", "wire-mtp"):
         if stage in ("capture-mtp-hessians", "wire-mtp"):

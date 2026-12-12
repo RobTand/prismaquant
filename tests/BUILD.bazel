@@ -29507,7 +29507,6 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:prismaquant/pact_campaign",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/pact_runtime_measure",
         "//:tools/pact_runtime_prices",
@@ -34648,6 +34647,7 @@ pq_py_test(
         "//:pqtel/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_host_stage",
         "//:tools/pact_runtime_measure",
         "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",

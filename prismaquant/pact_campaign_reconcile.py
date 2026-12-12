@@ -140,9 +140,17 @@ def _recipe(spec, until):
 def _stage_resources(profile, name, placement=None):
     stage = stage_of(name)
     overrides = profile.get("stages", {})
-    values = dict(profile["resources"]) | overrides.get(stage, {}) | overrides.get(name, {})
+    values = dict(profile["resources"])
     if name in {"wire", "stage1", "stage4"}:
-        values.update(gpus=0, exclusive=None, placement="x86_64" if values.get("memory_gib", 1) > 36 else "portable")
+        # Row budgets include the GPU working set. Only placement applies to the join.
+        if "placement" in overrides.get(name, {}):
+            values["placement"] = overrides[name]["placement"]
+    else:
+        values.update(overrides.get(stage, {}))
+        values.update(overrides.get(name, {}))
+    if name in {"wire", "stage1", "stage2", "stage4"}:
+        values.update(overrides.get(f"join-{name}", {}))
+        values.update(gpus=0, exclusive=None)
     elif stage in GPU or placement:
         values.setdefault("gpus", 1)
         require(values["gpus"] == 1, f"{stage} requires one device")
@@ -272,8 +280,15 @@ def _prepare(docs, name, parents, row=None):
     return options | plan | dict(measurement=options.get("measurement", {}) | common)
 
 
+def _worker_launcher(profile):
+    python = check.absolute_posix_path(profile.get("python", sys.executable), where="execution.python")
+    require(Path(python).is_file() and os.access(python, os.X_OK), f"execution.python is not executable: {python}")
+    return python, "-I", "-B", str(Path(__file__).resolve().parents[1] / "tools/pact_host_stage.py")
+
+
 def _graph(docs, out, until, source, planned=None):
     profile = docs["execution"]
+    launcher = _worker_launcher(profile)
     policy = docs.get("measurement", {})
     rows, teacher = {}, None
     if TARGETS.index(until) >= TARGETS.index("wire"):
@@ -311,10 +326,10 @@ def _graph(docs, out, until, source, planned=None):
         placement = row and row["placement"]["placement"]
         if stage == "export-arm" and policy.get("export", {}).get("device") == "cuda":
             placement = "aarch64"
-        return Node(("python3", "-B", "-m", "prismaquant.pact_campaign", "run", "--worker", stage),
+        return Node((*launcher, "run", "--worker", stage),
                     resource_req=_stage_resources(profile, name, placement),
                     revision=profile.get("revisions", {}).get(name),
-                    input_pins=dict(code=codec.sha256(source), output_root=codec.sha256(str(out))))
+                    input_pins=dict(code=codec.sha256(source), python=codec.sha256(launcher[0]), output_root=codec.sha256(str(out))))
 
     @lru_cache(maxsize=1)
     def wire_roster(path, digest):
@@ -585,7 +600,7 @@ def _measure(run_stage, stage, spec, output):
     selected = request.pop("row", None)
     if stage == "export-arm":
         request["measurement"] = dict(spec["measurement"], source_digest_cache=str(output.parent / "cache"))
-    jobs(request, output, rows, rows, shard_row=selected)
+    jobs(request, output, rows, rows, shard_row=selected, host_python=sys.executable)
     planned = campaign_json((rows / "jobs.json").read_bytes())
     require(len(planned) == 1, "worker requires exactly one job row")
     row, = planned
@@ -651,7 +666,7 @@ def run_worker(run_stage, stage, request_path, digest, attempt):
         publish_staged_json(directory / "completion.json", dict(key=path.parent.name, request=digest,
                             attempt=int(attempt), tree=_campaign_tree(output, sync=True)))
         return 0
-    except (SystemExit, OSError, RuntimeError, ValueError, KeyError, TypeError, MemoryError,
+    except (SystemExit, ImportError, OSError, RuntimeError, ValueError, KeyError, TypeError, MemoryError,
             subprocess.CalledProcessError) as exc:
         cause = exc.__context__ if isinstance(exc, SystemExit) else exc
         code = exc.returncode if isinstance(exc, subprocess.CalledProcessError) else 2
@@ -746,7 +761,8 @@ def run_campaign(spec, out, *, until="verify", dry_run=False, backend=None, ledg
     saved = campaign_status(out) if dry_run and (out / "status.json").exists() else {}
     from .dag_flux_backend import FluxBackend, flux
     checkout = Path(__file__).resolve().parents[1]
-    if not dry_run and backend is None:
+    native = not dry_run and backend is None
+    if native:
         backend = FluxBackend(checkout, records)
         source = backend._source["commit"]
     else:
@@ -770,6 +786,12 @@ def run_campaign(spec, out, *, until="verify", dry_run=False, backend=None, ledg
                                requested_ranks=docs["plan"]["tensor_parallel"], available_ranks=1)
     if dry_run:
         return _preview_campaign(graph, plan, saved.get("attempts", {}), gate)
+    if native:
+        launcher = _worker_launcher(profile)
+        probe = subprocess.run([*launcher, "--check-worker"], cwd=checkout, text=True, capture_output=True,
+                               env=flux._environment(records, {}), timeout=60)
+        require(probe.returncode == 0 and probe.stdout.strip() == launcher[0],
+                f"worker import failed for {launcher[0]}: {probe.stderr.strip()}")
     require_share(out)
     require_share(records)
     publish_atomic(out / "revisions", raw, name=plan["recipe"])

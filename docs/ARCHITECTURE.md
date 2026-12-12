@@ -26140,8 +26140,14 @@ Use `--dry-run` to preview the rows and claims at the checkout commit without pu
 Use `status OUT` to read the last observation without Flux or SQLite.
 
 `pact_campaign_reconcile.py` binds the recipe to the graph in `dag_graph.py`.
+Set `execution.python` to an absolute Python executable available at the same path on each eligible host.
+It defaults to the controller interpreter. The controller checks imports in the Flux environment before the first intent.
+Each worker starts with `-I -B`. The host launcher verifies the pinned Tessera producer tree before it sets
+`PYTHONPATH` to the checkout and that tree. Host stages use this interpreter. Container commands use the image Python.
 `pact_campaign_jobs.py` plans one Flux job per wire shard, Stage 1 bundle or Stage 4 arm.
 Each row has its own placement, walltime, retry history and output tree.
+Set CPU placement and claims in `execution.stages` under `join-wire`, `join-stage1`, `join-stage2` or `join-stage4`.
+The joins of GPU rows inherit common resources and the stage placement. They request no GPU or exclusive lease.
 Stage 4 measures the teacher before the control and candidate arms.
 The joins require all rows. Stage 1 refuses a mix of observed and absent numeric classes.
 

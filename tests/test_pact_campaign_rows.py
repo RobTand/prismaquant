@@ -1,6 +1,7 @@
 """Check the DAG against the launcher's actual job documents."""
 import json
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
@@ -13,7 +14,6 @@ def test_saved_worker_boots_with_flux_environment(tmp_path, campaign_checkout, m
     """One CPU, 1 GiB. Run the real wire join with only the Flux environment."""
     import shutil
     import subprocess
-    import sys
     import tessera
     from prismaquant import campaign_container_spec, flux_jobs as flux, pact_campaign_reconcile as controller
     from prismaquant.tessera_producer_tree import write_source_manifest
@@ -63,6 +63,9 @@ def test_saved_worker_boots_with_flux_environment(tmp_path, campaign_checkout, m
     assert argv[:3] == [sys.executable, "-I", "-B"]
     assert json.loads((bound.root / "1/result/roster.json").read_bytes()) == {"proj-0-1": shard}
     assert json.loads((bound.root / "1/completion.json").read_bytes())["request"] == bound.digest
+    probe = subprocess.run([*argv[:4], "--check-worker"], cwd=checkout, capture_output=True, text=True,
+                           timeout=90, env={"PATH": "/usr/bin:/bin", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"})
+    assert probe.returncode == 0 and probe.stdout.strip() == sys.executable, probe.stderr
     assert not list(checkout.rglob("*.pyc")) and not list(producer.rglob("*.pyc"))
     (producer / "src/tessera/__init__.py").write_text("raise RuntimeError('unchecked import')")
     refused = launch()
@@ -97,7 +100,8 @@ def test_dag_rows_preserve_platform_and_planned_bundle_host(tmp_path, campaign_c
     launched = {}
 
     def launch(argv, check):
-        assert check and argv[2] == "tools.tessera_campaign_container"
+        assert check and argv[:3] == [sys.executable, "-m", "tools.tessera_campaign_container"]
+        assert argv[6:9] == ["python3", "-m", "prismaquant.pact_campaign"]
         dest = Path(argv[-1])
         assert dest.name not in launched
         payload = json.loads(Path(argv[-2]).read_bytes())
