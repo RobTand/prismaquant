@@ -40,6 +40,39 @@ assert pact_campaign_plan.manifest_format(dict(family="TESSERA_BF16", roles=[dic
 """)
 
 
+def test_mixed_price_resolves_each_slice_across_aliases(tmp_path, monkeypatch):
+    from prismaquant import pact_campaign_mixed as mixed
+    from prismaquant.pact_campaign_io import role_digest
+
+    fmt = FP4 + "_R896"
+    alias = fmt + "@" + NVFP4_T2
+    block = BlockTopology(0, "q", "q", ("q",), "input", "q", candidate_formats=(("a", fmt), ("b", alias)))
+    info = dict(roles=[dict(tensor="q.weight", role=r, rows=32, cols=64) for r in ("q", "k")])
+    slices = [write(tmp_path, n, data) for n, data in (("first", b"AA"), ("second", b"BBB"))]
+    rows = [dict(blob_bytes=r["byte_count"], blob_sha256=r["sha256"], source_wire_sha256=r["sha256"],
+                 identity=dict(dense_slice=dict(row_offset=32*i))) for i, r in enumerate(slices)]
+    catalog = {fmt: {"q": [dict(r, rel_path=p, identity=r["identity"] | dict(input_global_scale=2.))
+                           for r, p in zip(rows, ("first", "absent"))]},
+               alias: {"q": [dict(r, rel_path=p) for r, p in zip(rows, ("missing", "second"))]}}
+    cost = dict(shape=[64, 64], wire_sha256=role_digest([r["sha256"] for r in slices]))
+    reads, hash_file = [], mixed.file_sha256hex
+    def read(path, **kwargs):
+        reads.append(path.name)
+        return hash_file(path, **kwargs)
+    monkeypatch.setattr(mixed, "file_sha256hex", read)
+    blobs = {}
+    def price():
+        return mixed.wire_cells("q", info, block, (), catalog, {"q": {fmt: cost, alias: cost}},
+                                {}, blobs, directory=tmp_path)
+    _, cells, _ = price()
+    assert blobs == {("q", fmt): 5, ("q", alias): 5}
+    assert [r["cached_blob_sha256"] for r in cells["q", alias][0]] == [r["sha256"] for r in slices]
+    assert sorted(reads) == ["absent", "first", "missing", "second"]
+    (tmp_path / "second").write_bytes(b"BAD")
+    with pytest.raises(ValueError, match="size or digest"):
+        price()
+
+
 def test_wave2c_prices_reframed_export_bytes_against_original_b2(tmp_path):
     from prismaquant.pact_campaign_io import Wave2CRecords, catalog_roles
     from prismaquant.pact_campaign_mixed import wire_cells
