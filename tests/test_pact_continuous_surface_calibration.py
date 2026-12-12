@@ -49,6 +49,16 @@ def test_conformal_rank_uses_the_worst_cell_across_roles_and_offsets_in_each_lay
     assert model.estimate(curve(), 528, SCOPE, 20).upper == inf
 
 
+def test_nine_layers_suffice_for_an_additive_band_with_repeat_noise():
+    rows = [replace(sample(i, loss=3., level=0.), repeat_sd=1.) for i in range(9)]
+    model = PilotCalibration(rows, coverage_mode=CONFORMAL)
+    band = model.estimate(curve(left=0., right=0.), 576, SCOPE, 9)
+    assert band.calibrated and band.lower == 0. and band.upper == pytest.approx(4.)
+    assert model.estimate(curve(), 576, SCOPE, 9).upper == inf
+    with pytest.raises(ValueError, match="policy"):
+        PilotCalibration(rows, coverage_mode="unknown")
+
+
 def test_hinge_refuses_a_shifted_target_inside_its_own_endpoints():
     rows = [sample(layer, loss=y, q=q, split=split)
             for layer, split in enumerate(("fit", "fit", "gate", "gate", "calibrate", "calibrate"))
@@ -58,6 +68,8 @@ def test_hinge_refuses_a_shifted_target_inside_its_own_endpoints():
     band = model.estimate(curve(lo=640), 704, SCOPE, 6)
     assert (band.extrapolation, band.lower, band.upper) == (True, 0., inf)
     assert (band.min_train_q, band.max_train_q, band.train_layers, band.role_layers) == (544, 608, 2, 2)
+    unknown = model.estimate(curve(), 576, replace(SCOPE, role="down"), 6)
+    assert unknown.extrapolation and unknown.role_layers == 0 and unknown.upper == inf
 
 
 def test_zero_samples_do_not_extend_the_positive_lattice_for_a_role_or_pool():
@@ -97,6 +109,8 @@ def test_gate_checks_every_supplied_price():
     for prices, expected in [([0.], 5.5), ([0., 1.5], 22.)]:
         band = PilotCalibration(rows, prices=prices).estimate(rows[0].curve, 576, SCOPE, 8)
         assert band.center == pytest.approx(expected)
+    with pytest.raises(ValueError, match="policy"):
+        PilotCalibration(rows, prices=iter(()))
 
 
 def test_campaign_uses_supplied_release_prices_and_rejects_conflicting_anchors():
@@ -106,7 +120,8 @@ def test_campaign_uses_supplied_release_prices_and_rejects_conflicting_anchors()
     for layer in range(5):
         unit = f"{layer}.up"
         blocks[unit] = dict(layer=layer, choices=[dict(assignment={unit: f}) for f in formats])
-        observations[unit] = {f: dict(b2=y, shape=[512, 512]) for f, y in zip(formats, (44., 5.5 if layer < 2 else 10., 11.))}
+        values = (44., 5.5 if layer < 2 else 10., 11.)
+        observations[unit] = {f: dict(b2=y, shape=[512, 512]) for f, y in zip(formats, values)}
         if layer == 4:
             del observations[unit][mid]
             break
@@ -120,6 +135,15 @@ def test_campaign_uses_supplied_release_prices_and_rejects_conflicting_anchors()
     alternatives.append(dict(alternatives[0], anchors=[lo, mid, hi]))
     with pytest.raises(ValueError, match="conflict"):
         campaign_estimates(observations, blocks, "draw", pilot)
+
+
+def test_gate_permits_one_measurement_in_distinct_whole_options():
+    rows = gated_rows([1., 1.])
+    for layer in (2, 3):
+        common = sample(layer, "other", split="gate")
+        rows.extend(replace(common, option=option) for option in ("mid", "anchor"))
+    band = PilotCalibration(rows).estimate(rows[0].curve, 576, SCOPE, 8)
+    assert band.center == pytest.approx(5.5)
 
 
 def test_duplicate_fit_rows_do_not_change_role_shrinkage():

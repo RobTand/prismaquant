@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 from bisect import bisect_right
+from collections import defaultdict
 from dataclasses import dataclass
 from functools import lru_cache
-from math import ceil, exp, expm1, fsum, isfinite, log, nextafter
+from math import ceil, exp, expm1, fsum, gcd, inf, isfinite, log, log1p, nextafter
+from statistics import median, pstdev
 
 import numpy as np
 from scipy.optimize import brentq, isotonic_regression
@@ -497,6 +499,12 @@ class Estimate:
     scope: FitScope
     calibrated: bool
     extrapolation: bool
+    coverage_mode: str = "exact"
+    calibration_groups: int = 0
+    min_train_q: int | None = None
+    max_train_q: int | None = None
+    train_layers: int = 0
+    role_layers: int = 0
 
 
 @dataclass(frozen=True)
@@ -525,21 +533,29 @@ def _gap(curve, q):
 
 
 class PilotCalibration:
-    """Fit corrections, compare decisions, and calibrate errors on disjoint layers."""
+    """Fit, gate and calibrate on disjoint layers.
 
-    def __init__(self, pilots, *, prices=(0.,), coverage=.9, min_layers=2, min_samples=None, shrinkage=8., ridge=1., near_zero=1e-12):
-        from collections import defaultdict
+    Use group_split_conformal only for exchangeable layers with a fixed family
+    of target cells per population. Adaptive selections need fresh holdouts.
+    The default ranking_only bands give no coverage guarantee.
+    """
+
+    def __init__(self, pilots, *, prices=(0.,), coverage=.9, coverage_mode="ranking_only",
+                 min_layers=2, min_samples=None, shrinkage=8., ridge=1., near_zero=1e-12):
         self.pilots = defaultdict(list)
         self.models = {}
+        self.coverage_mode = coverage_mode
         self.coverage, self.min_layers, self.near_zero = coverage, min_layers, near_zero
         self.shrinkage, self.ridge, self.prices = shrinkage, ridge, tuple(prices)
         if not (0 < coverage < 1 and min_layers >= 2 and shrinkage >= 0 and ridge > 0 and near_zero > 0
-                and prices and all(isfinite(p) and p >= 0 for p in prices)):
+                and coverage_mode in ("ranking_only", "group_split_conformal")
+                and self.prices and all(isfinite(p) and p >= 0 for p in self.prices)):
             raise ValueError("invalid pilot calibration policy")
-        self.min_samples = min_samples if min_samples is not None else ceil(1/(1-coverage)-1e-12)
+        default = ceil(1/(1-coverage)-1e-12) if coverage_mode == "ranking_only" else 2
+        self.min_samples = min_samples if min_samples is not None else default
         if type(self.min_samples) is not int or self.min_samples < 2:
             raise ValueError("invalid minimum pilot evidence")
-        splits = {}
+        splits, seen = {}, {}
         for row in pilots:
             c, s = row.curve, row.scope
             if (row.split not in {"fit", "gate", "calibrate"} or splits.setdefault(row.layer, row.split) != row.split
@@ -548,14 +564,22 @@ class PilotCalibration:
                     or row.exact and c.prediction(row.q) != row.loss or row.resident_bytes < 0
                     or not isfinite(row.repeat_sd) or row.repeat_sd < 0):
                 raise ValueError("invalid or overlapping pilot evidence")
+            key = (row.layer, s.fit_identity, c.unit, s.family, s.activation_contract, row.q)
+            if row.split == "gate":
+                key += (row.decision, row.option)
+            elif row.split == "calibrate" and coverage_mode == "ranking_only" and not row.exact:
+                # Direct empirical panels can compare distinct gap designs at the same rate.
+                key += (_gap(c, row.q)[0],)
+            value = s, c, row.loss, row.repeat_sd, row.resident_bytes
+            if key in seen:
+                if seen[key] != value:
+                    raise ValueError("conflicting pilot measurement")
+                continue
+            seen[key] = value
             self.pilots[s.population()].append(row)
         self.layers = {p: {r.layer for r in rows} for p, rows in self.pilots.items()}
 
     def _model(self, scope, layer):
-        from collections import defaultdict
-        from math import gcd
-        from functools import reduce
-        from statistics import median, pstdev
         group = self.pilots[scope.population()]
         key = scope.population(), layer if layer in self.layers.get(scope.population(), ()) else None
         if key in self.models:
@@ -563,15 +587,21 @@ class PilotCalibration:
         rows = [r for r in group if r.layer != layer]
         train = [r for r in rows if r.split == "fit" and not r.exact
                  and min(r.loss, r.curve.prediction(r.q)) > self.near_zero]
-        intercept, knee = {}, lambda q: 0.
-        if len({r.layer for r in train}) >= self.min_layers:
+        role_layers = defaultdict(set)
+        for r in train:
+            role_layers[r.scope.role].add(r.layer)
+        rates = [r.q for r in train]
+        support = dict(min_train_q=min(rates, default=None), max_train_q=max(rates, default=None),
+                       train_layers=len({r.layer for r in train}))
+        intercept, knee = {}, None
+        if support["train_layers"] >= self.min_layers:
             z = [log(r.loss) - log(r.curve.prediction(r.q)) for r in train]
             parent = median(z)
             intercept[None] = parent
-            for role in {r.scope.role for r in train}:
+            for role in role_layers:
                 values = [v for r, v in zip(train, z) if r.scope.role == role]
                 intercept[role] = (len(values)*median(values) + self.shrinkage*parent)/(len(values)+self.shrinkage)
-            q = np.array([r.q for r in train])
+            q = np.array(rates)
             knots = np.unique(q)
             if len(knots) >= 3:
                 lo, width = knots[0], knots[-1] - knots[0]
@@ -589,8 +619,34 @@ class PilotCalibration:
                     return float((np.maximum(0., x-cuts) - [1., x] @ linear) @ coef)
 
         def correction(role, q):
-            return intercept.get(role, intercept.get(None, 0.)) + knee(q)
+            if knee and (role not in role_layers or not knots[0] <= q <= knots[-1]):
+                return None
+            return intercept.get(role, intercept.get(None, 0.)) + (knee(q) if knee else 0.)
 
+        adjust = correction if self._passes_gate(rows, correction) else lambda role, q: 0.
+        samples = []
+        for r in rows:
+            if r.split != "calibrate" or r.exact:
+                continue
+            shift = adjust(r.scope.role, r.q)
+            if shift is None:
+                continue
+            center = r.curve.prediction(r.q)*exp(shift)
+            additive = center <= self.near_zero
+            if additive:
+                error = abs(center-r.loss) + r.repeat_sd
+            elif r.loss <= self.near_zero:
+                error = inf
+            else:
+                error = abs(log(center)-log(r.loss)) + log1p(r.repeat_sd/r.loss)
+            samples.append((r, additive, error))
+        support["calibration_groups"] = len({r.layer for r, _, _ in samples})
+        bands = (self._ranking_bands(samples) if self.coverage_mode == "ranking_only"
+                 else self._conformal_bands(samples))
+        self.models[key] = adjust, bands, support, role_layers
+        return self.models[key]
+
+    def _passes_gate(self, rows, correction):
         # A gate choice can contain multiple source members of one executable block.
         decisions = defaultdict(lambda: defaultdict(list))
         for r in rows:
@@ -604,7 +660,7 @@ class PilotCalibration:
             losses = {}
             for opt, group in options.items():
                 base = [r.curve.prediction(r.q) for r in group]
-                losses[opt] = (fsum(base), fsum(v if r.exact else v*exp(correction(r.scope.role, r.q))
+                losses[opt] = (fsum(base), fsum(v if r.exact else v*exp(correction(r.scope.role, r.q) or 0.)
                                                for v, r in zip(base, group)), fsum(r.loss for r in group),
                                sum(r.resident_bytes for r in group))
             for price in self.prices:
@@ -612,36 +668,52 @@ class PilotCalibration:
                     opt = min(losses, key=lambda o: (losses[o][index]+price*losses[o][3], o))
                     return losses[opt][2]+price*losses[opt][3]
                 delta.append(picked(1)-picked(0))
-        enabled = len({layer for layer, _ in decisions}) >= self.min_layers and fsum(delta) < 0
-        adjust = correction if enabled else lambda role, q: 0.
-        samples = defaultdict(list)
-        for r in rows:
-            if r.split == "calibrate" and not r.exact:
-                center = r.curve.prediction(r.q)*exp(adjust(r.scope.role, r.q))
-                gap, offset = _gap(r.curve, r.q)
-                for role in (r.scope.role, None):
-                    samples[role, gap].append((r.layer, offset, center, r.loss, r.repeat_sd))
+        return len({layer for layer, _ in decisions}) >= self.min_layers and min(delta) < 0 and max(delta) <= 0
+
+    def _conformal_bands(self, samples):
+        # One dimensionless maximum per layer covers all roles, gaps and rates together.
+        maxima, cells = defaultdict(float), defaultdict(set)
+        for r, additive, error in samples:
+            score = log1p(error/self.near_zero) if additive else error
+            maxima[r.layer] = max(maxima[r.layer], score)
+            cells[r.scope.role, r.q, _gap(r.curve, r.q), additive].add(r.layer)
+        groups = len(maxima)
+        rank = ceil((groups+1)*self.coverage)
+        if rank > groups or groups < self.min_layers or len(samples) < self.min_samples:
+            return {}
+        score = sorted(maxima.values())[rank-1]
+        if score > log(np.finfo(float).max):
+            return {}
+        return {key: (self.near_zero*expm1(score) if key[-1] else score, groups)
+                for key, layers in cells.items() if len(layers) == groups}
+
+    def _ranking_bands(self, samples):
+        errors = defaultdict(lambda: defaultdict(list))
+        steps = {}
+        for r, additive, error in samples:
+            gap, offset = _gap(r.curve, r.q)
+            for role in (r.scope.role, None):
+                key = role, additive, gap
+                errors[key][r.layer].append(error)
+                steps[key] = gcd(steps.get(key, gap), offset)
         bands = defaultdict(dict)
-        for (role, gap), sample in samples.items():
-            # Retain the tested rate lattice. A coarse pilot cannot qualify step 16.
-            step = reduce(gcd, (v[1] for v in sample), gap)
-            positive_contains_zero = any(center > self.near_zero and loss <= self.near_zero
-                                         for _, _, center, loss, _ in sample)
-            for additive in (True, False):
-                if not additive and positive_contains_zero:
-                    continue
-                errors = defaultdict(list)
-                for l, _, center, loss, sd in sample:
-                    if (center <= self.near_zero) != additive or not additive and loss <= self.near_zero:
-                        continue
-                    err = abs(center-loss)+sd if additive else abs(log(center)-log(loss))+np.log1p(sd/loss)
-                    errors[l].append(err)
-                if len(errors) >= self.min_layers and sum(map(len, errors.values())) >= self.min_samples:
-                    all_errors = [e for group in errors.values() for e in group]
-                    scale = np.quantile(all_errors, self.coverage, method="higher") + pstdev(map(median, errors.values()))
-                    bands[role, additive][gap] = (float(scale), len(all_errors), step)
-        self.models[key] = adjust, bands
-        return adjust, bands
+        for (role, additive, gap), layers in errors.items():
+            values = [v for group in layers.values() for v in group]
+            if len(layers) >= self.min_layers and len(values) >= self.min_samples and inf not in values:
+                scale = np.quantile(values, self.coverage, method="higher") + pstdev(map(median, layers.values()))
+                bands[role, additive][gap] = float(scale), len(values), steps[role, additive, gap]
+        return bands
+
+    @staticmethod
+    def _interpolate(bands, role, gap, offset, additive):
+        for name in (role, None):
+            cells = {g: v for g, v in bands.get((name, additive), {}).items() if not offset % v[2]}
+            below, above = [g for g in cells if g <= gap], [g for g in cells if g >= gap]
+            if below and above:
+                left, right = max(below), min(above)
+                a, b = cells[left], cells[right]
+                scale = float(np.expm1(np.interp(gap, [left, right], np.log1p([a[0], b[0]]))))
+                return scale, a[1]+(b[1] if right != left else 0)
 
     def estimate(self, curve, q, scope, layer):
         if (curve.family, curve.activation_contract, curve.structure) != scope.curve_lane():
@@ -651,35 +723,37 @@ class PilotCalibration:
         center = curve.prediction(min(max(q, rates[0]), rates[-1]))
         if q in rates:
             return Estimate(center, center, center, "exact", 0., 1, scope, True, False)
-        if not outside:
-            adjust, bands = self._model(scope, layer)
-            gap, offset = _gap(curve, q)
-            center *= exp(adjust(scope.role, q))
+        adjust, bands, support, roles = self._model(scope, layer)
+        provenance = dict(support, coverage_mode=self.coverage_mode, role_layers=len(roles.get(scope.role, ())))
+        shift = None if outside else adjust(scope.role, q)
+        if shift is not None:
+            geometry = _gap(curve, q)
+            center *= exp(shift)
             additive = center <= self.near_zero
-            for role in (scope.role, None):
-                cells = {g: v for g, v in bands.get((role, additive), {}).items() if not offset % v[2]}
-                below, above = [g for g in cells if g <= gap], [g for g in cells if g >= gap]
-                if below and above:
-                    left, right = max(below), min(above)
-                    a, b = cells[left], cells[right]
-                    # Interpolate log(1+scale), which includes zero-width empirical bands.
-                    scale = float(np.expm1(np.interp(gap, [left, right], np.log1p([a[0], b[0]]))))
-                    lower, upper = ((max(0., center-scale), center+scale) if additive else
-                                    (center*exp(-scale), center*exp(scale)))
-                    return Estimate(center, max(0., nextafter(lower, -float("inf"))), nextafter(upper, float("inf")), "additive" if additive else "log", scale,
-                                    a[1]+(b[1] if right != left else 0), scope, True, False)
-        return Estimate(center, 0., float("inf"), "uncalibrated", float("inf"), 0, scope, False, outside)
+            conformal = self.coverage_mode == "group_split_conformal"
+            band = (bands.get((scope.role, q, geometry, additive)) if conformal else
+                    self._interpolate(bands, scope.role, *geometry, additive))
+            if band:
+                scale, count = band
+                lower, upper = ((center-scale, center+scale) if additive else
+                                (center*exp(-scale), center*exp(scale)))
+                return Estimate(center, max(0., nextafter(lower, -inf)), nextafter(upper, inf),
+                                "additive" if additive else "log", scale, count, scope, conformal, False, **provenance)
+        return Estimate(center, 0., inf, "uncalibrated", inf, 0, scope, False, shift is None, **provenance)
 
 
 def campaign_estimates(observations, blocks, fit_identity, pilot):
     """Bind pilot alternatives to the campaign's existing sensitivity rows."""
-    from collections import defaultdict
     format_lane = _parse_format_lane
 
     if not fit_identity:
         raise ValueError("pilot estimates need the campaign fit identity")
     recipes = pilot.get("recipes", {})
     policy = pilot.get("policy", {})
+    if "release_prices" in pilot:
+        if "prices" in policy:
+            raise ValueError("conflicting pilot price sources")
+        policy = dict(policy, prices=pilot["release_prices"])
     lanes = defaultdict(set)
     units = {}
     for block in blocks.values():
@@ -700,9 +774,12 @@ def campaign_estimates(observations, blocks, fit_identity, pilot):
         return B2Curve.fit(n, s.family, "routed_moe" if s.structure == "routed_moe" else "dense",
                            s.activation_contract, {f: observations[n][f] for f in anchors})
 
-    pilots = []
+    pilots, definitions = [], {}
     for spec in pilot.get("alternatives", ()):
         n, f, anchors = spec["unit"], spec["format"], spec["anchors"]
+        definition = frozenset(anchors), spec.get("repeat_sd", 0.)
+        if definitions.setdefault((n, f), definition) != definition:
+            raise ValueError("conflicting pilot measurement")
         s = scope(n, f)
         if (f not in lanes[n, s.family, s.activation_contract] or s.recipe == "unknown"
                 or any(scope(n, a) != s for a in anchors)):
@@ -734,5 +811,6 @@ def campaign_estimates(observations, blocks, fit_identity, pilot):
                     prior = observation_lower(observations[n][nearest]) if nearest else 0.
                     rates = [format_lane(a)[2] for a in anchors]
                     outside = not rates or not min(rates) <= q <= max(rates)
-                    estimates[n, f] = Estimate(prior, 0., float("inf"), "uncalibrated", float("inf"), 0, s, False, outside)
+                    estimates[n, f] = Estimate(prior, 0., inf, "uncalibrated", inf, 0, s, False, outside,
+                                               calibration.coverage_mode)
     return estimates
