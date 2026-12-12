@@ -321,13 +321,15 @@ os.environ['FLUX_SCRATCH'] = root
 os.environ['FLUX_JOB_ID'] = os.environ['FLUX_JOB_ID'].replace('ƒ', 'f', 1)
 scratch = pathlib.Path(root) / os.environ['FLUX_JOB_ID']
 child = received = deadline = None
+forwarded = False
 def stop(signum, frame):
-    global received, deadline
+    global received, deadline, forwarded
     received = signum
     deadline = deadline or time.monotonic() + 4.7
-    if child is not None:
+    if child is not None and not forwarded:
         try:
             os.killpg(child.pid, signum)
+            forwarded = True
         except ProcessLookupError:
             pass
 
@@ -335,7 +337,7 @@ def reap_group():
     if child is None:
         return True
     end = deadline or time.monotonic() + 4.7
-    for sig, until in ((signal.SIGTERM, end - 0.6), (signal.SIGKILL, end)):
+    for sig, until in ((0 if forwarded else signal.SIGTERM, end - 0.5), (signal.SIGKILL, end)):
         try:
             os.killpg(child.pid, sig)
         except ProcessLookupError:
@@ -402,9 +404,11 @@ finally:
             shutil.rmtree(scratch)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f'Unresolved scratch cleanup at {scratch}: {exc}', file=sys.stderr)
+    removed = not scratch.exists()
     (out / 'cleanup.json').write_text(json.dumps({'schema': 'pq.flux.cleanup.v1',
-        'job_id': os.environ['FLUX_JOB_ID'], 'path': str(scratch), 'removed': not scratch.exists(),
-        'process_group_empty': process_group_empty, 'signal': received}))
+        'job_id': os.environ['FLUX_JOB_ID'], 'path': str(scratch), 'removed': removed,
+        'process_group': child.pid if child else None, 'process_group_empty': process_group_empty,
+        'signal': received}))
     if observation is not None:
         observation['memory_gib'] = memory_gib
         observation['memory_peak_bytes'] = None
@@ -421,9 +425,7 @@ finally:
             publish_scratch()
         except OSError:
             pass
-if not process_group_empty or scratch.exists():
-    sys.exit(code or 1)
-sys.exit(128 - code if code < 0 else code)
+sys.exit(128 - code if code < 0 else code or int(not (process_group_empty and removed)))
 '''
 
 
@@ -628,6 +630,8 @@ def validate_launch(submission: FluxSubmission, *, argv, source, resources,
     profile = launch['profile']['profile']
     if profile in (_PREVIOUS_PROFILE, _LEGACY_PROFILE):
         index = expected.index('-c') + 1
+        if len(launch['native_argv']) <= index or not isinstance(launch['native_argv'][index], str):
+            raise ValueError('missing saved Flux wrapper')
         saved = launch['native_argv'][index]
         previous = _PREVIOUS_CELESTIA if resources.placement == 'host:celestia' else _PREVIOUS_PAYLOAD
         if bytes_sha256hex(saved.encode()) == previous:

@@ -8,6 +8,7 @@ import re
 import runpy
 from pathlib import Path
 import shutil
+import signal
 from types import SimpleNamespace
 import subprocess
 import sys
@@ -777,8 +778,11 @@ class FluxJobsTests(unittest.TestCase):
     def test_memory_bookkeeping_preserves_early_wrapper_error(self):
         self.run_payload_memory_case(False, early_failure=True)
 
+    def test_unresolved_process_group_keeps_scratch(self):
+        self.run_payload_memory_case(False, stuck=True)
+
     def run_payload_memory_case(self, unreadable, *, write_failure=False,
-                                early_failure=False, payload_exit=0):
+                                early_failure=False, payload_exit=0, stuck=False):
         scratch_root = self.root / 'instance-scratch'
         scratch_root.mkdir()
         self.record.mkdir()
@@ -810,18 +814,31 @@ class FluxJobsTests(unittest.TestCase):
                 raise RuntimeError('fixture affinity unavailable')
             return {0}
         environment = {'OUT': str(self.record), 'FLUX_SCRATCH': str(scratch_root), 'FLUX_JOB_ID': 'ƒ123'}
+        child = SimpleNamespace(pid=123, wait=lambda **_: payload_exit, poll=lambda: payload_exit)
+        clock = [0]
         with patch.dict(os.environ, environment, clear=True), \
                 patch.object(sys, 'argv', ['payload', self.source['commit'], '3', '/bin/true']), \
                 patch.object(jobs.socket, 'gethostname', return_value='dl380g10'), \
                 patch.object(subprocess, 'check_output', side_effect=query), \
-                patch.object(subprocess, 'Popen', return_value=SimpleNamespace(pid=123, wait=lambda **_: payload_exit, poll=lambda: payload_exit)), \
-                patch.object(os, 'killpg', side_effect=ProcessLookupError()), \
+                patch.object(subprocess, 'Popen', return_value=child), \
+                patch.object(os, 'killpg', side_effect=None if stuck else ProcessLookupError()) as kill, \
+                patch('time.monotonic', lambda: clock[0]), \
+                patch('time.sleep', lambda _: clock.__setitem__(0, clock[0] + 1)), \
                 patch.object(os, 'sched_getaffinity', side_effect=affinity), \
                 patch.object(Path, 'read_text', read), \
                 patch.object(Path, 'write_text', write), \
                 patch('ctypes.CDLL', return_value=SimpleNamespace(prctl=lambda *_: 0)), patch('os.waitpid', side_effect=ChildProcessError()), \
                 patch('signal.signal'), self.assertRaises(RuntimeError if early_failure else SystemExit) as exit:
             exec(PAYLOAD_CODE, {})
+        if stuck:
+            cleanup = json.loads((self.record / 'cleanup.json').read_text())
+            self.assertEqual(exit.exception.code, 1)
+            self.assertEqual([c.args for c in kill.call_args_list if c.args[1]],
+                             [(123, signal.SIGTERM), (123, signal.SIGKILL)])
+            self.assertTrue((scratch_root / 'f123').is_dir())
+            self.assertFalse(cleanup['removed'] or cleanup['process_group_empty'])
+            self.assertEqual(cleanup['process_group'], 123)
+            return
         self.assertFalse((scratch_root / 'f123').exists())
         self.assertTrue(json.loads((self.record / 'cleanup.json').read_text())['removed'])
         if early_failure:
