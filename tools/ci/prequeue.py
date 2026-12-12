@@ -109,8 +109,7 @@ def prequeue_result_passed(receipt, mode, selected, base, head):
             and type(receipt['returncode']) is int and receipt['returncode'] == 0
             and not receipt['cached_labels']
             and receipt['statuses'] == dict.fromkeys(selected, 'PASSED')
-            and set(receipt['executed_by_label']) == set(selected)
-            and all(type(count) is int and count > 0 for count in receipt['executed_by_label'].values()))
+            and bazel_gate.complete_fresh_run(receipt, selected))
 
 
 class Remote:

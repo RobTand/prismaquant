@@ -253,6 +253,7 @@ def aggregate_shards(population, shards, records, *, require_execution=False,
 
 def bep_run(text, *, returncode):
     statuses, executed, cached = {}, set(), set()
+    expected, fresh = {}, {}
     invocation = None
     try:
         for line in text.splitlines():
@@ -263,7 +264,18 @@ def bep_run(text, *, returncode):
             summary = identity.get('testSummary')
             if summary:
                 label = summary['label']
-                status = event.get('testSummary', {}).get('overallStatus', 'NO_STATUS')
+                detail = event.get('testSummary', {})
+                status = detail.get('overallStatus', 'NO_STATUS')
+                # Bazel encodes an unsharded test as zero shards and omits zero protobuf fields.
+                runs, shards = detail.get('runCount'), detail.get('shardCount', 0)
+                if (label in expected or type(runs) is not int or runs < 1
+                        or type(shards) is not int or shards < 0
+                        or detail.get('totalNumCached')
+                        or detail.get('totalRunCount', runs * (shards or 1)) != runs * (shards or 1)
+                        or detail.get('attemptCount', 1) not in (1, runs)):
+                    expected[label] = None
+                else:
+                    expected[label] = [runs, shards or 1]
                 # Conflicting terminal records cannot erase an observed failure.
                 if statuses.get(label, 'PASSED') == 'PASSED':
                     statuses[label] = status
@@ -271,20 +283,44 @@ def bep_run(text, *, returncode):
             if result:
                 evidence = event.get('testResult', {})
                 # A test that ran and failed is named even when a stopped run left it no summary.
-                if (evidence.get('status', 'PASSED') not in ('PASSED', 'NO_STATUS')
-                        and statuses.get(result['label'], 'PASSED') == 'PASSED'):
-                    statuses[result['label']] = evidence['status']
+                label, status = result['label'], evidence.get('status', 'NO_STATUS')
+                if status != 'PASSED' and statuses.get(label, 'PASSED') == 'PASSED':
+                    statuses[label] = status
                 if evidence.get('cachedLocally') or evidence.get('executionInfo', {}).get('cachedRemotely'):
-                    cached.add(result['label'])
-                elif evidence.get('status'):
-                    executed.add((result['label'], result.get('run', 1),
-                                  result.get('shard', 0), result.get('attempt', 1)))
+                    cached.add(label)
+                else:
+                    run, shard, attempt = result.get('run'), result.get('shard', 0), result.get('attempt')
+                    if status != 'NO_STATUS':
+                        executed.add((label, run, shard, attempt))
+                    if status == 'PASSED':
+                        fresh.setdefault(label, []).append([run, shard, attempt])
     except (ValueError, TypeError, AttributeError, KeyError):
         raise GateError('Bazel build events are malformed or incomplete') from None
     counts = dict(Counter(row[0] for row in executed))
     return {'statuses': statuses, 'invocation': invocation, 'returncode': returncode,
             'executed_test_actions': len(executed), 'executed_by_label': counts,
-            'cached_labels': sorted(cached)}
+            'cached_labels': sorted(cached), 'expected_by_label': expected, 'fresh_passes': fresh}
+
+
+def complete_fresh_run(receipt, selected):
+    expected, fresh = receipt.get('expected_by_label'), receipt.get('fresh_passes')
+    counts = receipt['executed_by_label']
+    if not expected and not fresh and not selected:
+        return counts == {}
+    if not (expected and fresh and expected.keys() == fresh.keys() == counts.keys() == set(selected)):
+        return False
+    for label, shape in expected.items():
+        if not shape or len(shape) != 2 or any(type(n) is not int or n < 1 for n in shape):
+            return False
+        runs, shards = shape
+        rows = fresh[label]
+        if (type(counts[label]) is not int or counts[label] != runs * shards or len(rows) != counts[label]
+                or any(len(row) != 3 or any(type(n) is not int for n in row) for row in rows)):
+            return False
+        for index, (run, shard, attempt) in enumerate(sorted(rows)):
+            if (run, shard, attempt) != (index // shards + 1, index % shards, 1):
+                return False
+    return True
 
 
 def architecture_result(population, run, *, budget_warnings=(), require_execution=False):

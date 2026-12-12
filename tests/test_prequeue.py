@@ -65,7 +65,9 @@ def test_status_follows_complete_uncached_gate_evidence(tmp_path, monkeypatch):
             labels = [first, second] if name == 'shard-1' else []
             evidence = {'head': head, 'invocation': invocation, 'returncode': 0,
                         'executed_by_label': dict.fromkeys(labels, 1), 'cached_labels': [],
-                        'statuses': dict.fromkeys(labels, 'PASSED')}
+                        'statuses': dict.fromkeys(labels, 'PASSED'),
+                        'expected_by_label': dict.fromkeys(labels, [1, 1]),
+                        'fresh_passes': dict.fromkeys(labels, [[1, 0, 1]])}
             if name == 'shard-1':
                 if self.case == 'cached':
                     evidence['cached_labels'].append(second)
@@ -210,12 +212,14 @@ def test_cached_bazel_result_fails_prequeue():
 
     base, head, label = 'b' * 40, 'a' * 40, '//tests:test_a'
 
-    def receipt(second_cached):
+    def receipt(second_cached=False, *, runs=1, shards=2, change=lambda rows: None):
         def result(shard, cached):
-            return {'id': {'testResult': {'label': label, 'shard': shard}},
+            return {'id': {'testResult': {'label': label, 'run': 1, 'shard': shard, 'attempt': 1}},
                     'testResult': {'status': 'PASSED', 'executionInfo': {'cachedRemotely': cached}}}
         events = [{'id': {'started': {}}, 'started': {'uuid': 'invocation'}}, result(0, False), result(1, second_cached),
-                  {'id': {'testSummary': {'label': label}}, 'testSummary': {'overallStatus': 'PASSED'}}]
+                  {'id': {'testSummary': {'label': label}},
+                   'testSummary': {'overallStatus': 'PASSED', 'runCount': runs, 'shardCount': shards}}]
+        change(events)
         run = bazel_gate.bep_run('\n'.join(map(json.dumps, events)), returncode=0)
         return {**run, 'head': head}
 
@@ -224,6 +228,14 @@ def test_cached_bazel_result_fails_prequeue():
     cached = receipt(True)
     assert (cached['cached_labels'], cached['executed_by_label']) == ([label], {label: 1})
     assert not prequeue.prequeue_result_passed(cached, 'test', [label], base, head)
+    for invalid in (receipt(shards=3), receipt(runs=2), receipt(change=lambda rows: rows.insert(1, rows[1])),
+                    receipt(change=lambda rows: rows[2]['id']['testResult'].update(shard=0)),
+                    receipt(change=lambda rows: rows[2]['id']['testResult'].update(attempt=2)),
+                    receipt(change=lambda rows: rows[1]['testResult'].update(status='NO_STATUS')),
+                    receipt(change=lambda rows: rows[1]['testResult'].update(status='UNKNOWN'))):
+        assert not prequeue.prequeue_result_passed(invalid, 'test', [label], base, head)
+    two_runs = receipt(runs=2, shards=0, change=lambda rows: rows[2]['id']['testResult'].update(run=2, shard=0))
+    assert prequeue.prequeue_result_passed(two_runs, 'test', [label], base, head)
 
 
 def test_finish_survives_a_transient_disconnect_and_keeps_its_source_checks(tmp_path, monkeypatch):

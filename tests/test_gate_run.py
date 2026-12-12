@@ -24,6 +24,8 @@ def fixture_cost_policy(tmp_path):
 
 
 def fixture_junit(tmp_path):
+    (tmp_path / 'junit.collection.json').write_text(json.dumps({
+        'seen': ['tests/test_one.py'], 'selected': ['tests/test_one.py::test_one'], 'collection_failed': False}))
     (tmp_path / 'junit.xml').write_text(
         '<testsuites><testcase file="tests/test_one.py" classname="tests.test_one" '
         'name="test_one" time="0.01"/></testsuites>')
@@ -204,6 +206,8 @@ def test_long_files_start_first_without_changing_assigned_coverage(tmp_path):
     observed = []
     def execute(command, **kwargs):
         observed.extend(json.loads(kwargs['env']['GATE_ASSIGNED_FILES']))
+        Path(kwargs['env']['GATE_COLLECTION_REPORT']).write_text(json.dumps({
+            'seen': files, 'selected': [path + '::test_value' for path in files], 'collection_failed': False}))
         (tmp_path / 'junit.xml').write_text('<testsuites>' + ''.join(
             f'<testcase file="{path}" classname="{path[:-3].replace("/", ".")}" '
             'name="test_value" time="1"/>' for path in files) + '</testsuites>')
@@ -456,8 +460,10 @@ def test_scoped(): Path(__file__).with_name('scoped-ran').touch()
         if command[0] == 'sudo':
             # Exercise the real serial pytest command without requiring sudo in this PB action.
             command = command[command.index('env') + 1:]
+            kwargs['env'] = kwargs['env'].copy()
             while '=' in command[0]:
-                command = command[1:]
+                key, value = command.pop(0).split('=', 1)
+                kwargs['env'][key] = value
         return subprocess.run(command, **kwargs)
     code = runner.run_plan({'selected': [{'path': path}], 'deselect': []}, root=tmp_path,
         output=tmp_path / 'result.json', junit=tmp_path / 'junit.xml', workers=1, affinity={0}, execute=execute)
@@ -475,3 +481,27 @@ def test_budget_reader_refuses_missing_slow_map_without_changes(tmp_path):
             runner._budget_policy(tmp_path, None)
         assert str(failure.value) == 'Test budget requires seconds and a slow map'
         assert budget.read_bytes() == expected
+
+
+@pytest.mark.parametrize('fault', ['missing', 'failed', 'omitted', 'duplicate', 'serial'])
+def test_unpartitioned_success_needs_exact_collection_and_results(tmp_path, fault):
+    path = 'tests/test_one.py'
+
+    def execute(command, **kwargs):
+        serial = command[0] == 'sudo'
+        report = tmp_path / ('junit.cgroup.xml' if serial else 'junit.xml')
+        selected = [path + '::test_one']
+        if fault == 'omitted':
+            selected.append(path + '::test_two')
+        if fault != 'missing':
+            report.with_suffix('.collection.json').write_text(json.dumps({
+                'seen': [path], 'selected': selected, 'collection_failed': fault == 'failed' or serial,
+                'own_cgroup_files': [path] if fault == 'serial' else []}))
+        case = '<testcase file="tests/test_one.py" classname="tests.test_one" name="test_one" time="1"/>'
+        report.write_text('<testsuites><testsuite>' + case * (2 if fault == 'duplicate' else 1)
+                          + '</testsuite></testsuites>')
+        return SimpleNamespace(returncode=0)
+
+    code = runner.run_plan({'selected': [{'path': path}], 'deselect': []},
+        root=tmp_path, output=tmp_path / 'output', junit=tmp_path / 'junit.xml', execute=execute, affinity={1})
+    assert code == 75 and json.loads((tmp_path / 'output').read_text())['verdict'] is None
