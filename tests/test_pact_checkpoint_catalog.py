@@ -2679,7 +2679,7 @@ def test_qwen4_plan_and_export_nested_embedding_and_mtp_layers(tmp_path, monkeyp
     from tessera.alphabet import grid_for_name
     from tessera.embedding_layout import EmbeddingLayout
     from tessera.grammar import bresenham_rate_schedule
-    from tessera.manifest import BodyKind, ScalePlaneKind, body_rate_cap
+    from tessera.manifest import BodyKind, RotationState, ScalePlaneKind, body_rate_cap
     from tessera.wire_recipes import served_recipe
     from prismaquant.pact_campaign_plan import _embedding_resident_bytes, build_campaign_plan, export_plan
     from prismaquant.pact_campaign_roles import tessera_supports_mtp_export
@@ -2691,6 +2691,7 @@ def test_qwen4_plan_and_export_nested_embedding_and_mtp_layers(tmp_path, monkeyp
         rec = served_recipe(grid, q)
         rates = bresenham_rate_schedule(Fraction(q * grid.arity, 256), 256, cap=body_rate_cap(BodyKind.WINDOW, grid))
         meta = SimpleNamespace(rows=512, columns=256, grid=grid, body=BodyKind.WINDOW, rates=rates,
+                               release_positions=0, has_diagonals=False, rotation=RotationState.NONE,
                                manifest=SimpleNamespace(window_bits=rec.window_bits, geometry=SimpleNamespace(half_weights=16),
                                                         scale_plane=SimpleNamespace(kind=rec.scale_plane, table=range(16) if rec.scale_plane == ScalePlaneKind.LUT else ())))
         assert _embedding_resident_bytes(gname, q, 512, 256, 1) == [EmbeddingLayout(meta, 0, 512).resident_bytes()]

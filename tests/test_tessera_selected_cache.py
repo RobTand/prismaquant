@@ -136,9 +136,11 @@ def test_same_size_wire_change_passes_the_bundle_and_refuses_at_export_intake(tm
         {name: FMT for name in names}, metadata, handoff, data,
         schema='tessera.cached_units.v1')
     bundle = CachedUnitBundle(manifest, tmp_path, set(names), source)
-    blob, record = bundle.read(name)
     with pytest.raises(ValueError, match='blob size/sha256 mismatch'):
-        verify_cached_unit(blob, record, record['identity'])
+        bundle.read(name)
+    record = manifest['units'][name]
+    with pytest.raises(ValueError, match='blob size/sha256 mismatch'):
+        verify_cached_unit(path.read_bytes(), record, record['identity'])
 
 
 def test_manifest_builder_reads_no_wire_bytes(tmp_path, monkeypatch):
@@ -426,9 +428,11 @@ def test_handoff_root_copy_that_diverges_from_the_priced_receipt_refuses(tmp_pat
         {name: FMT for name in names}, metadata, handoff, data,
         schema="tessera.cached_units.v1")
     bundle = CachedUnitBundle(manifest, home, set(names), source)
-    blob, record = bundle.read(DENSE)
     with pytest.raises(ValueError, match="blob size/sha256 mismatch"):
-        verify_cached_unit(blob, record, record["identity"])
+        bundle.read(DENSE)
+    record = manifest["units"][DENSE]
+    with pytest.raises(ValueError, match="blob size/sha256 mismatch"):
+        verify_cached_unit(path.read_bytes(), record, record["identity"])
 
 
 def test_handoff_root_copy_of_the_wrong_size_refuses_at_manifest_time(tmp_path):

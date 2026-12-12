@@ -41,9 +41,10 @@ because a digest bound from a working tree records what that tree happened to
 contain, which nobody else can re-derive.
 ## Current v88 pin
 
-The v2 producer and serving pin is `23b4a4c144900089d5bf3017d411fefa1ebc7887`.
-The contract SHA-256 is `dbca0f83ef2f5e0050c6125bb18d69c28596aa70ed41a669ecec895e14faa6f1`.
+The v2 producer and serving pin is `8c6fa26cd7fe84701ea90897f3bf75d143217799`.
+The contract SHA-256 is `dbca0f83ef2f5e0050c6125bb18d69c28596aa70ed41a669ecec895e14faa6f1` (unchanged from `23b4a4c144900089d5bf3017d411fefa1ebc7887`).
 Contract v88 retains the 66 prior cells and adds 16 Qwen4 cells on `sha256:bb9a79c4709c1d2aed234b486b17175bac662764ac40e210b53794b63532259d` (Tessera `980c6d76b353`, adding full-band E4M3 T1 `256..2048` dense/routed and restoring E2M1 T2 routed from `R128`).
+The producer pin move to `8c6fa26cd7fe` pulls in Tessera `#2977` (`hout_diags` partition options fix + whole-dense cache unit binding), `#2905`/`#2959` cached embedding and blob prefetch, and `#3003`/`#3004` export speedups without changing `runtime_contract.json`.
 The Qwen4 model and draft construction rows now name this image.
 
 ## Previous v87 pin
