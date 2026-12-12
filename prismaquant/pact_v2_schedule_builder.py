@@ -318,6 +318,7 @@ def build_physical_schedule(
     topology: ModelTopology, receipt: ComminglingReceipt, b2_losses: Mapping[str, Mapping[str, Number]],
     wire_bytes: Mapping[tuple[str, str], int], isolated_phase_ms: Mapping[tuple[str, str], Number],
     *, mixed_specs: Mapping[int, MixedSpec | Sequence[MixedSpec]] | None = None,
+    preserve_sharing_keys: bool | Callable = False,
     role_blob_bytes: Mapping[tuple[str, str], int] | None = None,
     resident_bytes: Mapping[tuple[str, str], tuple[int, ...]] | None = None,
     candidate_formats: Sequence[tuple[str, str]] | None = None, byte_scope: str, expected_scope_digest: str | None = None,
@@ -332,8 +333,13 @@ def build_physical_schedule(
     All shards bind by rank, module, family and reference rungs. Charge wire once per module.
     With a site, sum its isolated reader times. The binder adds the signed site residual.
     Explicit resident totals include decoded backings. A full census can supply all resident totals.
+    Set preserve_sharing_keys to True for release sharing. This retains each distinct
+    mixed assignment until the catalog and release rules are known. A Python caller
+    with both inputs can supply a function from a sorted assignment to SharingKeys.
     """
     scope, digest = receipt.scope, receipt.scope_digest
+    check.require(type(preserve_sharing_keys) is bool or callable(preserve_sharing_keys),
+                  "preserve_sharing_keys requires a boolean or a sharing key function")
     check.require(expected_scope_digest is None or expected_scope_digest == digest, "scope digest mismatch")
     check.string(byte_scope, where="byte_scope")
     fixed = _rank_bytes(topology.fixed_resident, scope.tensor_parallel, "fixed_resident")
@@ -368,9 +374,10 @@ def build_physical_schedule(
         specs = requested if isinstance(requested, (list, tuple)) else (requested,)
         check.require(specs, "empty mixed specs")
         for spec in specs:
-            from .pact_v2_mixed_domain import compose_spec_menus
-            composed = compose_spec_menus(spec, receipt, block.module, block.members, block.input_alias,
-                                          b2_losses, wire_bytes, role_blob_bytes, isolated_phase_ms)
+            from .pact_v2_mixed_domain import RoleAlternative, compose_spec_menus
+            with RoleAlternative.sharing_scope(preserve_sharing_keys):
+                composed = compose_spec_menus(spec, receipt, block.module, block.members, block.input_alias,
+                                              b2_losses, wire_bytes, role_blob_bytes, isolated_phase_ms)
             for menu in composed:
                 tuple_extensions += menu.tuple_extensions
                 for m, formats in menu.admitted_formats.items():

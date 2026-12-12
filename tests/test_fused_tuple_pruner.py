@@ -8,7 +8,7 @@ from random import Random
 import pytest
 
 from prismaquant.fused_tuple_pruner import (
-    MeasuredTuplePrice, RoleAlternative, compose_enumerated_domain, compose_factorized_domain,
+    MeasuredTuplePrice, RoleAlternative, SharingKeys, compose_enumerated_domain, compose_factorized_domain,
 )
 from prismaquant.measured_runtime_prices import RuntimeBinding
 
@@ -262,3 +262,137 @@ def test_seeded_small_frontier_matches_every_exhaustive_integer_tuple(seed):
                     admits_state=lambda state: state == final_state, remaining_key=remaining_key)
     actual = {((c.loss, c.wire_bytes, *c.resident_bytes, *c.phase_ticks), c.assignment) for c in result.tuples}
     assert result.status == "complete" and actual == expected and len(actual) == len(result.tuples)
+
+
+def test_measured_role_payload_reuses_the_locally_dominated_six_byte_role():
+    x = [alt("x", q, loss, 3*q) for q, loss in ((1, 2), (2, 1))]
+    y = [alt("y", q, loss, q) for q, loss in ((3, 3), (4, 1), (5, 0))]
+    pairs = [(x[0], y[1]), (x[1], y[0]), (x[1], y[2])]
+    prices, roles = [], {}
+    for left, right in pairs:
+        size = left.wire_bytes + right.wire_bytes
+        binding = binding_for({"x": left.fmt, "y": right.fmt})
+        prices.append(MeasuredTuplePrice(binding, size, (size,), (1, 1)))
+        roles[tuple(binding.member_formats.items())] = left, right
+
+    def solve(sharing):
+        result = compose_enumerated_domain("xy", {"x": x, "y": y}, prices, phases=PHASES,
+                                           preserve_sharing_keys=sharing)
+        rows = {c.wire_bytes: c for c in result.tuples}
+        refs = [min(197 + c.loss for c in rows.values() if c.resident_bytes[0] <= cap) for cap in (9, 11)]
+        assert refs == [200, 198]
+        menus = [[c for c in rows.values() if c.resident_bytes[0] <= cap and 200*(197+c.loss) <= 201*ref]
+                 for cap, ref in zip((9, 11), refs)]
+        best = min((sum(a.wire_bytes for a in set(roles[first.assignment] + roles[last.assignment])),
+                    first.wire_bytes, last.wire_bytes) for first, last in product(*menus)
+                   if all(a.q256 <= b.q256 for a, b in zip(roles[first.assignment], roles[last.assignment])))
+        return {size: 197 + c.loss for size, c in rows.items()}, best
+
+    assert solve(False) == ({7: 200, 11: 198}, (18, 7, 11))
+    assert solve(True) == ({7: 200, 9: 201, 11: 198}, (14, 9, 11))
+
+
+def test_sharing_scope_protects_expanded_roles_prefixes_and_repriced_completions():
+    members = {r: [replace(alt(r, q, q, q), expanded_assignment=((r+".gate", str(q)), (r+".up", str(q))))
+                   for q in (1, 2)] for r in ROLES}
+    kwargs = dict(remaining_key=lambda *_: (), complete_vector=lambda assignment, vector: vector)
+    expected = {tuple(sorted((r+suffix, q) for r, q in zip(ROLES, path) for suffix in (".gate", ".up")))
+                for path in product("12", repeat=3)}
+    with RoleAlternative.sharing_scope(True):
+        result = factor(members, max_dominance_checks=0, max_extensions=14, **kwargs)
+        assert {c.assignment for c in result.tuples} == expected
+        refused = factor(members, max_extensions=13, **kwargs)
+        assert refused.status == "search_limit" and not refused.tuples
+    winner, = factor(members, **kwargs).tuples
+    assert winner.loss == 3
+
+
+def test_sharing_ties_require_a_subset_and_interchangeable_transitions():
+    base = SharingKeys((("F", 1),), 1, frozenset({0, 1}), frozenset("x"))
+    profiles = {"z": base, "a": replace(base, keys=frozenset("xy"), eligible=frozenset({0})),
+                "b": replace(base, keys=frozenset("y")), "c": replace(base, eligible=frozenset({2})),
+                "d": replace(base, rates=(("F", 2),)), "e": replace(base, wire_rank=2),
+                "f": replace(base, rates=(("G", 1),))}
+    options = [replace(alt("r", p.rates[0][1], 0, 1), fmt=name) for name, p in profiles.items()]
+    for menu in (options, options[::-1]):
+        result = factor({"r": menu}, preserve_sharing_keys=lambda a: profiles[a[0][1]])
+        assert [c.assignment[0][1] for c in result.tuples] == list("bdefzc")
+    limited = factor({"r": options}, preserve_sharing_keys=lambda a: profiles[a[0][1]], max_dominance_checks=0)
+    assert limited.status == "search_limit" and not limited.tuples
+
+
+def test_fewer_openings_cannot_offset_a_local_cost_or_missing_role_rate():
+    narrow = SharingKeys((("F", 1),), None, frozenset({0}), frozenset("x"))
+    wide = replace(narrow, keys=frozenset("xy"))
+    a = alt("r", 1, 1, 1)
+    b = replace(a, fmt="alias")
+    profiles = {a.fmt: narrow, b.fmt: wide}
+    for costly in (replace(a, loss=2), replace(a, wire_bytes=2), replace(a, resident_bytes=(3, 5)),
+                   replace(a, latency_deltas=(0, 1))):
+        result = factor({"r": [costly, b]}, preserve_sharing_keys=lambda row: profiles[row[0][1]])
+        assert {c.assignment for c in result.tuples} == {(("r", a.fmt),), (("r", b.fmt),)}
+    invalid = factor({"r": [a], "s": [alt("s", 1, 1, 1)]}, preserve_sharing_keys=lambda _: narrow)
+    assert invalid.status == "coverage_error" and not invalid.tuples
+
+
+@pytest.mark.parametrize("order", ["total", "family"])
+@pytest.mark.parametrize("seed", [None, 17, 41, 83, 311])
+def test_four_release_two_block_minimum_unique_bytes(order, seed):
+    """One CPU worker. Keep at most 2,500 paths under 8 MiB and stream their product."""
+    rng = Random(seed or 0)
+    releases = range(4)
+    fees = {"shared": 6}
+    witness = "BDBC" if order == "family" else "BBCC"
+
+    def block(i):
+        # E uses B's rates and an extra physical object. D permits family re-entry.
+        rates = dict(A=(1, 4), B=(2, 3), C=(2, 5), D=(1, 1), E=(2, 3))
+        members = {"x": [], "y": []}
+        prices, profiles, costs = [], {}, {}
+        for name, (x, y) in rates.items():
+            family = "G" if name == "D" else "F"
+            keys = ["shared" if x == 2 else (i, family, "x", x), (i, family, "y", y)]
+            for k, size in zip(keys, (3*x, y)):
+                fees.setdefault(k, size if seed is None else rng.randrange(1, 9))
+            eligible = frozenset(m for m in releases if name == witness[m] or seed is None or rng.randrange(2))
+            if name == "E":
+                keys.append((i, "extra"))
+                fees[i, "extra"] = 1
+                eligible = profiles["B"].eligible
+                loss, size = costs["B"]
+            elif seed is None:
+                loss, size = dict(A=3, B=4, C=1, D=6)[name], 3*x+y
+            else:
+                loss, size = rng.randrange(1, 10), rng.randrange(3) + 3*x+y
+            wire = sum(fees[k] for k in keys)
+            costs[name] = loss, size
+            profiles[name] = SharingKeys(((family, x), (family, y)), None, eligible, frozenset(keys))
+            for r, q in zip(members, (x, y)):
+                members[r].append(replace(alt(r, q, loss if r == "x" else 0, 0), fmt=name))
+            prices.append(MeasuredTuplePrice(binding_for(dict.fromkeys(members, name)), wire, (size,), (1, 1)))
+        if order == "total":
+            for rank, name in enumerate(sorted(rates, key=lambda n: (costs[n][1], n))):
+                profiles[name] = replace(profiles[name], wire_rank=rank)
+        result = compose_enumerated_domain("xy", members, prices, phases=PHASES,
+                                           preserve_sharing_keys=lambda a: profiles[a[0][1]])
+        kept = {c.assignment[0][1] for c in result.tuples}
+        assert kept == set("ABCD" if order == "family" else "ABCDE")
+
+        def paths(names):
+            for path in product(*[[n for n in names if m in profiles[n].eligible] for m in releases]):
+                rows = [profiles[n] for n in path]
+                if order == "total" and any(a.wire_rank > b.wire_rank for a, b in zip(rows, rows[1:])):
+                    continue
+                if any(f == g and q > t for m, a in enumerate(rows) for b in rows[m+1:]
+                       for (f, q), (g, t) in zip(a.rates, b.rates)):
+                    continue
+                yield tuple(costs[n] for n in path), set.union(*(set(r.keys) for r in rows))
+        return costs, list(paths(rates)), list(paths(sorted(kept)))
+
+    left, right = block(0), block(1)
+    caps = [tuple(a+b for a, b in zip(left[0][n], right[0][n])) for n in witness]
+
+    def optimum(index):
+        return min(sum(fees[k] for k in ka | kb) for (a, ka), (b, kb) in product(left[index], right[index])
+                   if all(x+y <= limit for u, v, cap in zip(a, b, caps) for x, y, limit in zip(u, v, cap)))
+    assert optimum(1) == optimum(2)
