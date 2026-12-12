@@ -28,6 +28,7 @@ LICENSE_FILE = "LICENSE"
 SHIPCARD = "shipcard.json"
 WEIGHT_CONTENT = "weight_content_manifest.json"
 UPLOAD_PLAN = "upload-plan.json"
+SNAPSHOT_PREFIX = ".prismaquant-publish-snapshot-"
 MTP_HEAD_ERROR = "The pinned MTP draft loader needs passthrough lm_head.weight or tied embeddings. Tessera wire heads need draft-loader support."
 MTP_ENGINE_ARGS = ("--speculative-config", '{"method":"mtp","num_speculative_tokens":1}')
 HF_ENGINE_ARGS = ("--tokenizer-mode", "hf")
@@ -102,8 +103,8 @@ def _checked_json(raw, digest, schema):
     return doc
 
 
-def verify_revision_trees(output, *, spec=None, shipcard=None):
-    """Verify local revisions and authenticate them against the spec path when supplied."""
+def verify_revision_trees(output, *, spec=None, shipcard=None, freeze_revision=None):
+    """Compare the plan to local files or to the publisher's frozen bytes."""
     from stat import S_ISREG
 
     plan = output / UPLOAD_PLAN
@@ -116,13 +117,16 @@ def verify_revision_trees(output, *, spec=None, shipcard=None):
         if name == "main":
             required.update((REVISION_README, INDEX, SENSITIVITY))
         require(required <= files.keys(), f"missing required files in revision {name}")
-    require({p.name for p in output.iterdir()} == revisions.keys() | {UPLOAD_PLAN}, "revision roster differs")
+    roster = {p.name for p in output.iterdir()
+              if not (p.name.startswith(SNAPSHOT_PREFIX) and not p.is_symlink() and p.is_dir())}
+    require(roster == revisions.keys() | {UPLOAD_PLAN}, "revision roster differs")
     digests = {}
     unique_inodes = {}
     verified_paths = []
+    roots = {}
     for name, files in revisions.items():
         require(flat_filename(name), "invalid revision name")
-        root = output / name
+        root = roots[name] = output / name
         require(root.is_dir() and not root.is_symlink(), f"invalid revision tree at {name}")
         paths = {}
         for path in root.rglob("*"):
@@ -130,6 +134,10 @@ def verify_revision_trees(output, *, spec=None, shipcard=None):
             if not path.is_dir():
                 paths[path.relative_to(root).as_posix()] = path
         require(paths.keys() == files.keys(), f"file roster differs in revision {name}")
+        if freeze_revision is not None:
+            roots[name], observed = freeze_revision(root, files)
+            require(observed == files, f"frozen files differ from upload plan in revision {name}")
+            continue
         for filename, path in paths.items():
             stat = path.stat()
             record = files[filename]
@@ -157,7 +165,7 @@ def verify_revision_trees(output, *, spec=None, shipcard=None):
                 f"file identity differs for {path}",
             )
         require(digests[inode] == expected_sha, f"file identity differs for {path}")
-    _verify_catalog_revisions(output, revisions, spec, receipt.get("reuse"), shipcard)
+    _verify_catalog_revisions(output, roots, revisions, spec, receipt.get("reuse"), shipcard)
     return revisions
 
 
@@ -242,6 +250,46 @@ def serve_command(model, args, revision=None):
     target = [model] if revision is None else [model, "--revision", revision]
     return "TESSERA_SERVE_MODE=resident " + join([
         "vllm", "serve", *target, "--dtype", "bfloat16", "--tensor-parallel-size", "1", "--enforce-eager", *args])
+
+
+def _card_image(index):
+    from ipaddress import ip_address
+    import re
+    from urllib.parse import urlsplit
+
+    priced = CHECK.string(index["serving_image"], where="serving_image")
+    image = CHECK.string(index.get("public_serving_image", priced), where="public_serving_image")
+    ref, _, digest = image.partition("@")
+    require(re.fullmatch(r"sha256:[0-9a-f]{64}", digest) and priced.partition("@")[2] == digest,
+            "public_serving_image must match the priced serving_image digest")
+    parsed = urlsplit("//" + ref)
+    host = (parsed.hostname or "").rstrip(".")
+    require(re.fullmatch(r"(?:[a-zA-Z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]+)?/[a-zA-Z0-9_./:-]+", ref)
+            and parsed.port != 0, "public_serving_image needs a registry and image path")
+    try:
+        address = ip_address(host)
+    except ValueError:
+        public = ("." in host and not host.endswith((".localhost", ".local", ".lan", ".internal"))
+                  and host.split(".")[-1].isalpha() and all(host.split(".")))
+    else:
+        public = address.is_global and not address.is_multicast
+    require(public, "Set public_serving_image to a public registry with the same digest")
+    return image
+
+
+def publication_fields(spec, priced, plan, config):
+    from pathlib import Path
+    from .pact_campaign_io import priced_serving_image
+
+    if "repo_id" not in spec:
+        return {}
+    model = CHECK.string(spec.get("base_model", config.get("_name_or_path") or plan["model"]), where="base_model")
+    fields = dict(repo_id=spec["repo_id"], serving_image=priced_serving_image(priced),
+                  base_model=model if model.count("/") == 1 and not model.startswith("/") else Path(model).name)
+    if "public_serving_image" in spec:
+        fields["public_serving_image"] = spec["public_serving_image"]
+    _card_image(fields)
+    return fields
 
 
 def _has_dedicated_mtp_embedding(tensors):
@@ -541,11 +589,6 @@ class CheckpointCatalog:
         choice = CheckpointChoice(edition, tuple(formats), tuple(sorted(shards)), resident + extra, loss,
                                   wire, cap, kv_reserve_bytes, vision, mtp, self.engine_args(vision, mtp))
         device = device_platform(target)
-        if device:
-            from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_exact_tessera_runtime_pin
-
-            require_exact_tessera_runtime_pin(load_tessera_serving_runtime_pin(),
-                                             installed_contract_sha256=bytes_sha256hex(platform_contract()[0]))
         if device and (problem := self._device_problem(device, choice)):
             for name, tier in self.index["tiers"].items():
                 if (tier["native_revision"] == name and tier["resident_bytes"] <= cap
@@ -558,14 +601,14 @@ class CheckpointCatalog:
         return choice
 
     def _device_problem(self, device, choice):
+        if "--engram-config" in choice.required_engine_args and not device.startswith("sm_"):
+            return f"{device}: Engram disk offload requires CUDA. This catalog is priced for CUDA"
         for block, fmt in zip(sorted(self.table["blocks"]), choice.formats, strict=True):
             if problem := operator_problem(device, self.mixed_formats.get(fmt, fmt)):
                 return f"{block}: {problem}"
         for shard in choice.shards:
             if shard in self.fixed_formats and (problem := operator_problem(device, self.fixed_formats[shard])):
                 return f"{shard}: {problem}"
-        if "--engram-config" in choice.required_engine_args and not device.startswith("sm_"):
-            return f"{device}: Engram disk offload requires CUDA"
 
     def describe(self, choice, *, card_bytes=None):
         disk = sum(self.shards[name]["bytes"] for name in choice.shards)
@@ -602,27 +645,46 @@ class CheckpointCatalog:
                     byte_delta=sum(self.shards[n]["bytes"] for n in added)
                     - sum(self.shards[n]["bytes"] for n in removed))
 
+    def matching_tier(self, choice, release):
+        matches = []
+        for name, row in self.index["tiers"].items():
+            if (row["edition"], row["vision"], row["mtp"], row["resident_bytes"], row["loss_ticks"]) != (
+                    choice.edition, choice.vision, choice.mtp, choice.resident_bytes, choice.loss_ticks):
+                continue
+            if release is not None and row.get("release") != release:
+                continue
+            if "release" in row and self.select(row["budget_bytes"], choice.edition, vision=choice.vision,
+                                                 mtp=choice.mtp, release=row["release"]).shards != choice.shards:
+                continue
+            matches.append((row["native_revision"] is None, row["budget_bytes"] != choice.budget_bytes, name))
+        return min(matches)[-1] if matches else None
+
     def materialize(self, choice, fetch, output, *, acknowledge_engine_args=False, report=None):
         """Fetch catalog files with fetch(name), then publish a complete local checkpoint."""
+        from contextlib import ExitStack
         from pathlib import Path
+        from shlex import join
         from tempfile import TemporaryDirectory
 
         from .pact_checkpoint_files import HubFiles, freeze_file
 
         require(not choice.required_engine_args or acknowledge_engine_args is True,
-                f"acknowledge required engine arguments: {' '.join(choice.required_engine_args)}")
+                f"Use --acknowledge-engine-args to acknowledge required engine arguments: {join(choice.required_engine_args)}")
         require(not output.exists() and not output.is_symlink(), f"output exists at {output}")
         recipe = self._serving_recipe(Path(fetch(SERVING)).read_bytes())
-        with TemporaryDirectory(dir=output.parent, prefix=f".{output.name}-") as tmp:
+        with TemporaryDirectory(dir=output.parent, prefix=f".{output.name}-") as tmp, ExitStack() as stack:
             stage = Path(tmp)
             self.write_checkpoint(choice, recipe, stage)
+            metadata_bytes = sum(p.stat().st_size for p in stage.iterdir())
             files = self.selected_files(choice)
             hub = isinstance(fetch, HubFiles)
+            if hub:
+                resume = stack.enter_context(fetch.resume(files, choice, output, stage))
             download, disk = fetch.estimate(files, output=stage) if hub else (0, sum(r["bytes"] for r in files.values()))
             if report:
-                report("checkpoint", download, disk + sum(p.stat().st_size for p in stage.iterdir()))
+                report("checkpoint", download, disk + metadata_bytes)
             if hub:
-                fetch.stage(files, stage)
+                fetch.stage(files, stage, resume)
             else:
                 for name, record in files.items():
                     freeze_file(Path(fetch(name)), stage / name, record["sha256"], record["bytes"])
@@ -637,6 +699,8 @@ class CheckpointCatalog:
         from pathlib import Path
         from shlex import join
 
+        from .tessera_serving_pin_core import tessera_install_command
+
         repo = self.index.get("repo_id")
         if not repo and name != "main":
             return {}
@@ -649,7 +713,9 @@ class CheckpointCatalog:
                                                        files={s: self.shards[s] for s in choice.shards}))
             summary = license_text[license_text.index("> **TL;DR.**"):].split("\n\n", 1)[0]
             terms = license_text.split("Each release states these values in its model card:\n\n", 1)[1].split("\n\n", 1)[0]
-            header = (f"---\nlicense: other\nlicense_name: prismaquant-weights-license-1.0\n"
+            header = (f"---\nbase_model: {codec.text(self.index['base_model'])}\nlibrary_name: vllm\n"
+                      "pipeline_tag: text-generation\ntags: [prismaquant, tessera, quantized]\n"
+                      "license: other\nlicense_name: prismaquant-weights-license-1.0\n"
                       f"license_link: https://huggingface.co/{repo}/blob/main/LICENSE\n---\n\n{summary}\n\n{terms}\n\n"
                       "Accept the license on the Hub. Run `hf auth login` with read access.\n\n")
         else:
@@ -657,14 +723,21 @@ class CheckpointCatalog:
         info = self.describe(choice)
         text = (f"{header}# Tessera checkpoint\n\nMade with PrismaQuant by Robert Tand - https://github.com/RobTand/prismaquant\n\n"
                 "Made with Tessera by Robert Tand - https://github.com/RobTand/tessera\n\n"
-                f"The default tier is `{self.index['flagship']}`. Install Tessera in the vLLM environment. "
+                f"The default tier is `{self.index['flagship']}`. Install Tessera in the vLLM environment.\n\n"
+                f"```sh\n{tessera_install_command()}\n```\n\n"
+                "The first start can compile CUDA extensions. Install `nvcc`, `ninja` and a C++ compiler. "
                 "Include `tessera` in any `VLLM_PLUGINS` list. Use one GPU without expert parallelism.\n\n")
         if repo:
-            text += f"Use the campaign image `{self.index['serving_image']}`.\n\n"
+            text += f"Use only this serving image for this checkpoint `{_card_image(self.index)}`.\n\n"
         text += ("```sh\n" + serve_command(repo or "./main", choice.required_engine_args, name if repo else None)
                  + "\n```\n\n"
                  f"GPU weights use {choice.resident_bytes} B. This excludes KV cache and workspace. "
                  f"Activation operators: {', '.join(info['activation_operators'])}.\n\n")
+        if repo:
+            request = dict(model=repo, messages=[dict(role="user", content="Hello")], max_tokens=32)
+            text += ("Send a chat request after the server starts.\n\n```sh\n"
+                     "curl http://localhost:8000/v1/chat/completions -H 'Content-Type: application/json' "
+                     f"-d '{codec.text(request)}'\n```\n\n")
         if info["ple_storage_bytes"]:
             text += (f"PLE n-gram files use {info['ple_storage_bytes']} B on disk. CPU offload needs "
                      f"{info['ple_host_bytes']} B of host RAM for BF16 tables. On UMA, this shares GPU memory. "
@@ -729,18 +802,18 @@ def revision_shipcard(raw, root, shipcard):
     return card
 
 
-def _verify_catalog_revisions(output, revisions, spec, reuse, shipcard):
+def _verify_catalog_revisions(output, roots, revisions, spec, reuse, shipcard):
     from .pact_checkpoint_reuse import revision_reuse
     from .companion_ple import FILENAME as COMPANION_PLE, verify_published as verify_companion_ple
     from .pact_checkpoint_files import validate_loader_assets, verify_catalog_shards
 
-    root = output / "catalog"
+    root = roots["catalog"]
     catalog = CheckpointCatalog((root / INDEX).read_bytes(), (root / SENSITIVITY).read_bytes())
     recipe = catalog._serving_recipe((root / SERVING).read_bytes())
     assets = catalog.table["assets"]
     if spec is not None:
         from pathlib import Path
-        from .pact_campaign_io import campaign_json, priced_serving_image, read_pin
+        from .pact_campaign_io import campaign_json, read_pin
         from .pact_campaign_report import authenticate_catalog_recipe
 
         authenticate_catalog_recipe(spec, catalog, recipe)
@@ -749,12 +822,17 @@ def _verify_catalog_revisions(output, revisions, spec, reuse, shipcard):
                 "loader assets differ from the spec")
         priced = read_pin(Path(spec).resolve().parent, source["variants"]["blackwell"]["prices"])
         plan = read_pin(Path(priced["input_directory"]), priced["inputs"]["plan_inputs"])
-        require(all(catalog.index.get(k) == source.get(k) for k in ("repo_id", "flagship", "flagship_engine_args"))
-                and ("repo_id" not in source or catalog.index["serving_image"] == priced_serving_image(priced))
+        publication = publication_fields(source, priced, plan, recipe["config"])
+        require(all(catalog.index.get(k) == source.get(k) for k in ("flagship", "flagship_engine_args"))
+                and {k: catalog.index[k] for k in ("repo_id", "base_model", "serving_image", "public_serving_image")
+                     if k in catalog.index} == publication
                 and catalog.index.get("engine_options", {}) == engine_options(plan["engine_options"])
                 and catalog.common_args == launch_args(source, recipe["config"], catalog.components["ple"],
                                                        recipe["manifest"]["pricing_backend"]) + option_args(catalog.index.get("engine_options", {})),
                 "catalog launch settings differ from the spec")
+        expected, _, ladders = catalog_tiers(catalog, source, catalog.table.get("release_rows", {}))
+        require(codec.encoded(catalog.index["tiers"]) == codec.encoded(expected)
+                and catalog.index.get("release_ladders", {}).keys() == ladders.keys(), "catalog tiers differ from the spec")
         for name, ref in source.get("shipcards", {}).items():
             require(revisions[name][SHIPCARD]["sha256"] == ref["sha256"], f"shipcard differs from the spec at {name}")
     companion = {name: revisions["catalog"][name] for name in revisions["catalog"].keys() & {COMPANION_PLE}}
@@ -814,7 +892,7 @@ def _verify_catalog_revisions(output, revisions, spec, reuse, shipcard):
             from .shipcard_evidence import route_census_evidence_name
 
             require(SHIPCARD in actual, f"missing shipcard in revision {name}")
-            card = revision_shipcard((output / name / SHIPCARD).read_bytes(), output / name, shipcard)
+            card = revision_shipcard((roots[name] / SHIPCARD).read_bytes(), output / name, shipcard)
             expected[SHIPCARD] = actual[SHIPCARD]
             evidence = None
             if (census := card["slots"].get("route.census")) is not None:
@@ -845,6 +923,10 @@ def _budget_label(size):
     return f"{whole}.{f'{remainder:09d}'.rstrip('0') or '0'}gb"
 
 
+def _card_caps(start, stop):
+    return {"kv": start, "balanced": (start + stop) // 2, "max": stop}
+
+
 def tier_grid(catalog, edition, *, vision=False, mtp=False, epsilon=None):
     """Clip card windows and alias the retained checkpoints."""
     from fractions import Fraction
@@ -863,8 +945,7 @@ def tier_grid(catalog, edition, *, vision=False, mtp=False, epsilon=None):
         first_step = start + (clipped_start - start + step - 1) // step * step
         budgets.update(range(first_step, clipped_stop + 1, step))
         budgets.update((clipped_start, clipped_stop))
-        for mode, cap in (("kv", clipped_start), ("balanced", (clipped_start + clipped_stop) // 2),
-                          ("max", clipped_stop)):
+        for mode, cap in _card_caps(clipped_start, clipped_stop).items():
             aliases[f"{card}gb-{mode}"] = card * GB, cap
     kept = []
     for cap in sorted(budgets):
@@ -883,14 +964,68 @@ def tier_grid(catalog, edition, *, vision=False, mtp=False, epsilon=None):
                for name, (card, cap) in aliases.items()})
 
 
+def catalog_tiers(catalog, spec, releases):
+    """Derive every tier and native revision from the authenticated frontiers."""
+    from fractions import Fraction
+    from .pact_campaign_io import campaign_label
+
+    components, fixed_formats = catalog.components, catalog.fixed_formats
+    tiers, choices, ladders = {}, {}, {}
+    epsilon = Fraction(str(spec.get("epsilon", "0.0005")))
+    for edition in EDITIONS:
+        mtp_edition_ok = "mtp" in catalog.optional_residency and all(
+            tier_admits(edition, fixed_formats[s], fixed=True) for s in components["mtp"]["shards"] if s in fixed_formats)
+        for vision in (False, True) if components["vision"]["shards"] else (False,):
+            for mtp in (False, True) if mtp_edition_ok else (False,):
+                if edition in releases:
+                    extra = sum(h["resident_bytes"] for h in catalog._heads(vision, mtp))
+                    grid = {label: (catalog.select(cap, edition, vision=vision, mtp=mtp, release=label), None)
+                            for label, (cap, resident, *_) in releases[edition].items() if resident + extra <= cap}
+                else:
+                    grid = tier_grid(catalog, edition, vision=vision, mtp=mtp, epsilon=epsilon)
+                for label, (choice, card) in grid.items():
+                    prefix = "" if card and edition == "blackwell" else f"{edition}-"
+                    name = campaign_label(prefix + label + ("-vl" if vision else "") + ("-mtp" if mtp else ""))
+                    require(name not in choices and name not in {"main", "catalog"}, f"tier name collision at {name}")
+                    choices[name] = choice
+                    info = catalog.describe(choice, card_bytes=card)
+                    del info["shards"]
+                    del info["resident_params"]
+                    info["native_revision"] = catalog.native_revision(name, vision, mtp)
+                    if edition in releases:
+                        info["release"] = label
+                        if info["native_revision"]:
+                            ladder = edition + ("-vl" if vision else "") + ("-mtp" if mtp else "")
+                            ladders.setdefault(ladder, []).append(name)
+                    tiers[name] = info
+    return tiers, choices, ladders
+
+
+def _selection_budget(flags):
+    require(("budget" in flags) != ("card" in flags), "select requires one of --budget and --card")
+    if "budget" in flags:
+        require("mode" not in flags, "--mode requires --card")
+        return gb_bytes(flags["budget"]), None
+    mode = flags.get("mode", "balanced")
+    require("kv-reserve" not in flags, "--card already reserves space. Use --budget with --kv-reserve")
+    for card, start, stop, _ in CARD_WINDOWS:
+        if flags["card"] == str(card):
+            caps = _card_caps(gb_bytes(start), gb_bytes(stop))
+            require(mode in caps, "--mode must be kv, balanced or max")
+            return caps[mode], card * GB
+    raise ValueError("Supported --card sizes in GB are " + ", ".join(str(row[0]) for row in CARD_WINDOWS))
+
+
 def main(argv=None):
     from getopt import GetoptError, gnu_getopt
+    from .tessera_serving_pin_core import tessera_install_command
     from pathlib import Path
     import sys
 
     argv = sys.argv[1:] if argv is None else argv
     if "-h" in argv or "--help" in argv:
-        print("""Usage: (LOCAL_PACKAGE_ROOT | --hub REPO_ID) select --budget GB (--edition a16|fp8|blackwell | --platform TARGET)
+        print("""Usage: (LOCAL_PACKAGE_ROOT | --hub REPO_ID) select (--edition a16|fp8|blackwell | --platform TARGET)
+       (--budget GB | --vram-budget GB | --card GB [--mode kv|balanced|max])
        [--release NAME] [--vision | --no-vision] [--mtp | --no-mtp] [--kv-reserve GB]
        [--output CHECKPOINT] [--acknowledge-engine-args]
        (LOCAL_PACKAGE_ROOT | --hub REPO_ID) diff BEFORE AFTER
@@ -898,6 +1033,8 @@ def main(argv=None):
 LOCAL_PACKAGE_ROOT contains catalog/ and main/. Use --hub OWNER/MODEL to pin the catalog commit.
 Use tier keys for diff, release labels for --release and native_revision for vLLM --revision.
 Use --edition to plan by precision. Use --platform with a GPU ID to check its operators.
+--budget and --vram-budget limit resident weight bytes only (decimal GB). They exclude KV cache and workspace.
+--kv-reserve subtracts from this limit. --card uses a card window. The default mode is balanced.
 Transfer estimates count file bytes. They exclude filesystem overhead and temporary Hub metadata.
 Without --release, select gives the lowest-loss published point that fits the budget.
 Independent optimum cases give the minimum loss at their sampled caps.
@@ -909,26 +1046,20 @@ A named shared release can spend its configured B2 allowance to reduce repositor
             argv = argv[1:]
         require(len(argv) >= 2, "expected LOCAL_PACKAGE_ROOT or --hub REPO_ID and select, diff, or verify")
         repository, command, *args = argv
-        value_flags = ("budget", "vram-budget", "edition", "platform", "release", "kv-reserve", "output")
+        value_flags = ("budget", "vram-budget", "card", "mode", "edition", "platform", "release", "kv-reserve", "output")
         select_options = (*[name + "=" for name in value_flags],
                           "vision", "no-vision", "mtp", "no-mtp", "acknowledge-engine-args")
         options, operands = gnu_getopt(args, "", select_options if command == "select" else
                                       ("spec=",) if command == "verify" else ())
         require(command in ("select", "diff", "verify") and len(operands) == (2 if command == "diff" else 0),
                 "expected select, diff BEFORE AFTER, or verify")
-        if command == "verify":
-            require(not hub, "verify requires LOCAL_PACKAGE_ROOT")
-            require(len(options) <= 1, "verify accepts one --spec")
-            spec = Path(options[0][1]) if options else None
-            print(f"Verified {len(verify_revision_trees(Path(repository), spec=spec))} revision trees")
-            return
         flags = {}
         for key, value in options:
             flag = key.removeprefix("--")
             flags[flag.removeprefix("no-").removeprefix("vram-")] = (
                 value if flag in value_flags else not flag.startswith("no-"))
         if command == "select":
-            require("budget" in flags, "select requires --budget")
+            budget, card = _selection_budget(flags)
             require(("edition" in flags) != ("platform" in flags), "select requires one of --edition and --platform")
             if "edition" in flags:
                 tier = flags["edition"]
@@ -939,6 +1070,24 @@ A named shared release can spend its configured B2 allowance to reduce repositor
                     resolve_platform_tier(tier)
                 except ValueError as exc:
                     raise ValueError(f"--platform: {exc}") from exc
+        from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_exact_tessera_runtime_pin
+
+        raw, supported = platform_contract()
+        require_exact_tessera_runtime_pin(load_tessera_serving_runtime_pin(), installed_contract_sha256=bytes_sha256hex(raw))
+        if command == "verify":
+            from pkgutil import resolve_name
+
+            shipcard = resolve_name("prismaquant.shipcard")
+
+            require(not hub, "verify requires LOCAL_PACKAGE_ROOT")
+            require(len(options) <= 1, "verify accepts one --spec")
+            root = Path(repository)
+            spec = Path(options[0][1]) if options else None
+            revisions = verify_revision_trees(root, spec=spec, shipcard=shipcard)
+            missing = sum(len(shipcard.unfilled_slots(shipcard.load_shipcard(root / name / SHIPCARD), model_dir=root / name))
+                          for name, files in revisions.items() if SHIPCARD in files)
+            print(f"Verified {len(revisions)} revision trees. {missing} unfilled shipcard slots.")
+            return
         transfer = {}
 
         def report(phase, download, disk):
@@ -961,27 +1110,48 @@ A named shared release can spend its configured B2 allowance to reduce repositor
         if command == "diff":
             result = catalog.tier_diff(*operands)
         else:
-            choice = catalog.select(gb_bytes(flags["budget"]), tier, vision=flags.get("vision", False),
+            choice = catalog.select(budget, tier, vision=flags.get("vision", False),
                                     mtp=flags.get("mtp", False), release=flags.get("release"), kv_reserve_bytes=gb_bytes(flags.get("kv-reserve", "0")))
-            result = catalog.describe(choice)
+            result = catalog.describe(choice, card_bytes=card)
             result["shards"] = {name: catalog.shards[name] for name in choice.shards}
-            if result["ple_host_bytes"]:
+            offline = device_platform(tier) is None
+            if offline:
+                result.update(device_check="none", attested_platforms=sorted(set().union(*supported.values())))
+            apple = offline and tier.strip().lower() not in EDITIONS
+            if name := catalog.matching_tier(choice, flags.get("release")):
+                revision = catalog.index["tiers"][name]["native_revision"]
+                result.update(tier=name, native_revision=revision)
+                if not apple and revision and (repo := catalog.index.get("repo_id")):
+                    result["serve_command"] = serve_command(repo, choice.required_engine_args, revision)
+            if result["ple_host_bytes"] and not apple:
                 result["ple_guidance"] = ("CPU offload uses host RAM. On UMA, CPU and GPU share RAM. "
                                           """CUDA disk offload: --engram-config '{"disk_offload":true}'""")
             if "output" in flags:
                 dest = Path(flags["output"])
                 catalog.materialize(choice, fetch, dest, report=report,
                                     acknowledge_engine_args=flags.get("acknowledge-engine-args", False))
-                result.update(transfer, serve_command=serve_command(str(dest.resolve()), choice.required_engine_args))
+                result.update(transfer)
+                if not apple:
+                    if "serve_command" in result:
+                        result["hub_serve_command"] = result["serve_command"]
+                    result["serve_command"] = serve_command(str(dest.resolve()), choice.required_engine_args)
             else:
                 files = catalog.selected_files(choice)
                 download, disk = fetch.estimate(files) if hub else (0, sum(r["bytes"] for r in files.values()))
                 result.update(download_bytes=download, additional_disk_bytes=disk)
+            if apple:
+                result.update(serve_command=None, message="Tessera has no Apple Silicon serve runtime yet. "
+                              "python -m tessera.metal_pull is transport only.")
         if hub:
             result["catalog_commit"] = fetch.revision
         print(codec.text(result))
-    except (GetoptError, KeyError, TypeError, ValueError, OSError) as exc:
-        print(f"{sys.argv[0]}: {exc}", file=sys.stderr)
+    except (GetoptError, ImportError, KeyError, TypeError, ValueError, OSError) as exc:
+        message = str(exc)
+        if isinstance(exc, ImportError) and (not exc.name or exc.name.split(".")[0] == "tessera"):
+            message = f"Tessera is required. Run {tessera_install_command()}"
+        elif isinstance(exc, KeyError):
+            message = f"unknown name {exc}"
+        print(f"{sys.argv[0]}: {message}", file=sys.stderr)
         raise SystemExit(2) from None
 
 

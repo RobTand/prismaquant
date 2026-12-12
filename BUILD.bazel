@@ -5247,7 +5247,9 @@ pq_py_library(
         ":prismaquant/pact_checkpoint_reuse",
         ":prismaquant/pact_platform_tiers",
         ":prismaquant/shipcard_evidence",
+        ":prismaquant/tessera_serving_pin_core",
         ":prismaquant/tessera_serving_runtime_pin",
+        "@pq_pip//tessera_quant",
     ],
 )
 
@@ -6627,6 +6629,7 @@ pq_py_library(
         ":prismaquant/layer_config",
         ":prismaquant/pact_exact_v2",
         ":prismaquant/pact_v2_binder",
+        ":prismaquant/tessera_serving_pin_core",
     ],
 )
 
