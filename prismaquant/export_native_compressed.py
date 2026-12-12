@@ -1522,13 +1522,28 @@ def _packed_expert_render_hist_label(
     return f"{fmt}+cached" if cached_3d is not None else f"{fmt}+rtn"
 
 
+def _packed_expert_mode() -> str:
+    if _ALLOW_PACKED_EXPERT_RTN:
+        return "rtn"
+    if _PRODUCTION_WEIGHT_CACHE is not None:
+        return "production_cache"
+    return "inline_gptq" if _INLINE_EXPERT_GPTQ else "rtn"
+
+
+def _packed_expert_recipe() -> dict[str, object]:
+    return {
+        "mode": _packed_expert_mode(),
+        "rtn_escape_enabled": _ALLOW_PACKED_EXPERT_RTN,
+        "inline_expert_gptq_enabled": _INLINE_EXPERT_GPTQ,
+    }
+
+
 def _packed_expert_export_provenance() -> dict[str, object]:
     cache = _PRODUCTION_WEIGHT_CACHE
     metadata = dict(getattr(cache, "metadata", {}) or {}) if cache is not None else {}
     coverage = metadata.get("packed_expert_coverage")
     return {
-        "rtn_escape_enabled": bool(_ALLOW_PACKED_EXPERT_RTN),
-        "inline_expert_gptq_enabled": bool(_INLINE_EXPERT_GPTQ),
+        **_packed_expert_recipe(),
         "cache_has_packed_expert_coverage": coverage is not None,
         "cache_packed_expert_coverage": coverage or {},
     }
@@ -1679,9 +1694,7 @@ def _inline_render_packed_expert_module(
     activation snapshot exists for this module (the caller then decides whether
     to hard-fail or fall through to the RTN research path).
     """
-    if not _INLINE_EXPERT_GPTQ:
-        return None
-    if _PRODUCTION_WEIGHT_CACHE is not None or _ALLOW_PACKED_EXPERT_RTN:
+    if _packed_expert_mode() != "inline_gptq":
         return None
     if _CACHED_ACTIVATIONS is None:
         return None
@@ -2458,21 +2471,17 @@ def materialize_tensors_streaming(
         cache_path.mkdir(parents=True, exist_ok=True)
         # The fingerprint is computed ONLY when a cache dir was asked for, so
         # the source hash never touches an export that is not resumable.
-        _admit_export_resume_cache(
-            cache_path,
-            _export_resume_fingerprint(
-                assignment=assignment,
-                model_path=model_path,
-                dtype=dtype,
-                declared_buffer_dtypes=declared_buffer_dtypes,
-                extra_shard_paths=set(weight_shard.values()),
-                digest_cache_path=cache_path / "source_identity_cache.json",
-                source_identity=source_identity,
-            ),
+        fingerprint = _export_resume_fingerprint(
+            assignment=assignment,
+            model_path=model_path,
+            dtype=dtype,
+            declared_buffer_dtypes=declared_buffer_dtypes,
+            extra_shard_paths=set(weight_shard.values()),
+            digest_cache_path=cache_path / "source_identity_cache.json",
+            source_identity=source_identity,
         )
-
-    def _layer_cache_file(L: int) -> Path | None:
-        return None if cache_path is None else cache_path / f"layer_{L:03d}.pt"
+        resume = _admit_export_resume_cache(cache_path, fingerprint)
+        fingerprint_sha256 = DIRECT_ASCII_SPACED_LAX.sha256(fingerprint)
 
     collected = out
     t_layers = time.time()
@@ -2486,9 +2495,9 @@ def materialize_tensors_streaming(
         if layer_qname.endswith("."):
             layer_qname = layer_qname[:-1]
         # Replay tensors and counts before any production-cache prefetch.
-        cf = _layer_cache_file(L)
-        if cf is not None and cf.exists():
-            cached = torch.load(str(cf), weights_only=False, map_location="cpu")
+        cf = cache_path / f"layer_{L:03d}.pt" if cache_path else None
+        cached = _load_export_layer(cf, fingerprint_sha256, L) if cf and resume else None
+        if cached is not None:
             if tensor_sink is not None:
                 tensor_sink(cached["tensors"])
             else:
@@ -2729,28 +2738,18 @@ def materialize_tensors_streaming(
                         f"`.weight_scale_inv` from source and emit the "
                         f"per-expert compressed-tensors pairs.")
                 packed_param_src = getattr(mod, pn).detach()
-                packed_param = packed_param_src.float()
-                E, M, N = packed_param.shape
-                proj_split = _split_packed_expert_tensor(
-                    packed_param,
-                    pn,
-                    profile,
-                )
-
                 is_bf16 = fmt == "BF16" or full in bf16_passthrough
                 disk_qname = profile.on_disk_expert_qname(experts_qname)
-                should_split = profile.split_packed_experts_for_format(fmt)
-
-                iter_experts = [(e, e) for e in range(E)]
-
-                if not should_split:
+                if not profile.split_packed_experts_for_format(fmt):
                     out[f"{disk_qname}.{pn}"], label = _passthrough_tensor(
                         full, packed_param_src, source_dtype_by_name)
                     covered.add(full)
                     hist[("packed_moe", label if is_bf16 else fmt)] += 1
-                    del packed_param, packed_param_src
+                    del packed_param_src
                     continue
 
+                E = packed_param_src.shape[0]
+                proj_split = _split_packed_expert_tensor(packed_param_src.float(), pn, profile)
                 # Inline render (no production cache): render this experts
                 # module's stack on the fly into a transient cache, memoized so
                 # gate_up + down share the one fill_packed_expert_cache_entries
@@ -2770,7 +2769,7 @@ def materialize_tensors_streaming(
                 packed_render_options = _export_render_options(active_cache)
                 per_expert_joint: list[torch.Tensor | None] = [None] * E
                 if fmt == "NVFP4" and len(proj_split) > 1:
-                    for orig_e, _ in iter_experts:
+                    for orig_e in range(E):
                         cands = [
                             _native_render_codec.compute_nvfp4_global_real(
                                 sp[orig_e].float(), group_size=16, levers=packed_render_options)
@@ -2881,8 +2880,8 @@ def materialize_tensors_streaming(
                         cached_split[pi][1]
                         if cached_split is not None else None
                     )
-                    for orig_e, new_e in iter_experts:
-                        base = f"{disk_qname}.{new_e}.{proj_name}"
+                    for orig_e in range(E):
+                        base = f"{disk_qname}.{orig_e}.{proj_name}"
                         if is_bf16:
                             expert_2d = sub_packed[orig_e]
                             out[f"{base}.weight"], label = (
@@ -2920,12 +2919,12 @@ def materialize_tensors_streaming(
                         cached_3d=cached_3d,
                     ),
                 )] += 1
-                del packed_param, packed_param_src, proj_split
+                del packed_param_src, proj_split
                 if cached_3d is not None:
                     del cached_3d, cached_split
                 # The inner-loop locals are function-scoped and survive this
                 # module (and this LAYER) otherwise: `sub_packed` views the
-                # 18G fp32 `packed_param` promotion, `cached_sub` views the
+                # 18G fp32 source promotion, `cached_sub` views the
                 # 18G fp32 `cached_3d` — together they pinned 36G through the
                 # NEXT layer's render peak on GLM-5.3 (mem-dump attribution,
                 # probe runs 1-2; the steady-state OOM of export attempts
@@ -3026,10 +3025,11 @@ def materialize_tensors_streaming(
               f"({done_n}/{stop - start}, {sweep_rate:.1f}s/layer, "
               f"ETA {eta_min:.1f} min){mem_note}", flush=True)
         # Publish the complete layer record before the sink consumes its tensors.
-        cf = _layer_cache_file(L)
         if cf is not None:
             tmp = cf.with_name(cf.name + unique_temp_suffix())
             torch.save({
+                "fingerprint_sha256": fingerprint_sha256,
+                "layer": L,
                 "tensors": out,
                 "hist": hist - hist_before,
                 "do_no_harm": Counter(_native_render_codec.do_no_harm_stats()) - do_no_harm_before,
@@ -3147,25 +3147,17 @@ def _materialize_tensors_inmemory(
             if fmt is None:
                 continue
             packed_param_src = getattr(mod, pn).detach()
-            packed_param = packed_param_src.float()
-            E, M, N = packed_param.shape
-            proj_split = _split_packed_expert_tensor(
-                packed_param,
-                pn,
-                profile,
-            )
-
             is_bf16 = fmt == "BF16" or full_name in bf16_passthrough
             disk_qname = profile.on_disk_expert_qname(qname)
-            should_split = profile.split_packed_experts_for_format(fmt)
-
-            if not should_split:
+            if not profile.split_packed_experts_for_format(fmt):
                 out[f"{disk_qname}.{pn}"], label = _passthrough_tensor(
                     full_name, packed_param_src)
                 covered.add(full_name)
                 hist[("packed_moe", label if is_bf16 else fmt)] += 1
                 continue
 
+            E = packed_param_src.shape[0]
+            proj_split = _split_packed_expert_tensor(packed_param_src.float(), pn, profile)
             # Inline render (no production cache): render this experts module's
             # stack into a transient cache, memoized. Done BEFORE the scale-rule
             # + joint-global pre-pass so the re-derive keys off the inline
@@ -4166,11 +4158,11 @@ def _export_resume_fingerprint(
     from prismaquant.streamed_model_identity import build_source_checkpoint_identity
 
     fp_state = _render_lever_provenance()
-    fp_state["layer_payload"] = "tensors_hist_do_no_harm_source_precision_v3"
+    fp_state["layer_payload"] = "fingerprint_layer_tensors_hist_do_no_harm_v4"
     from .digests import DIRECT_ASCII_LAX
 
     fp_state["input_global_scales_sha256"] = DIRECT_ASCII_LAX.sha256(_INPUT_GLOBAL_SCALES or {})
-    fp_state["assignment_hash"] = DIRECT_ASCII_SPACED_LAX.sha256(assignment)[:16]
+    fp_state["assignment_hash"] = DIRECT_ASCII_SPACED_LAX.sha256(assignment)
     fp_state["source_identity"] = source_identity or build_source_checkpoint_identity(
         model_path,
         extra_shard_paths=extra_shard_paths,
@@ -4184,31 +4176,26 @@ def _export_resume_fingerprint(
     return fp_state
 
 
-# The manifest keys without which replay cannot be authorized. A pre-#340
-# cache carries none of them, and a manifest that lost one is not a weaker
-# match -- it is unreadable, and refused on the same branch.
-_EXPORT_RESUME_REQUIRED_KEYS = (
-    "source_identity",
-    "requested_dtype",
-    "declared_buffer_dtypes",
-    "assignment_hash",
-    "input_global_scales_sha256",
-)
+def _load_export_layer(path: Path, fingerprint: str, layer: int) -> dict | None:
+    """A range writer can replace this file after manifest admission."""
+    try:
+        record = torch.load(str(path), weights_only=False, map_location="cpu")
+    except FileNotFoundError:
+        return None
+    if (record.get("fingerprint_sha256") == fingerprint
+            and type(record.get("layer")) is int and record["layer"] == layer):
+        return record
+    return None
 
 
 def _admit_export_resume_cache(cache_path: Path, fp_state: dict) -> bool:
-    """Decide whether `layer_*.pt` replay is admitted, BEFORE any is read.
-
-    Returns True when the cache may be resumed. On any refusal every
-    `layer_*.pt` is removed and the manifest is rewritten, so the caller's
-    per-layer `cf.exists()` check cannot find a stale payload afterwards.
-    """
+    """Discard incompatible generations before checking individual records."""
     manifest_path = cache_path / "manifest.json"
 
     def _refuse(reason: str) -> bool:
         removed = 0
         for stale in cache_path.glob("layer_*.pt"):
-            stale.unlink()
+            stale.unlink(missing_ok=True)
             removed += 1
         atomic_write_bytes(manifest_path, json.dumps(fp_state, indent=2).encode())
         print(f"[export-stream] resume REFUSED ({reason}); "
@@ -4231,11 +4218,6 @@ def _admit_export_resume_cache(cache_path: Path, fp_state: dict) -> bool:
     except Exception as exc:
         return _refuse(f"cache manifest unreadable: {exc}")
 
-    absent = [k for k in _EXPORT_RESUME_REQUIRED_KEYS if k not in prev]
-    if absent:
-        return _refuse(
-            f"manifest predates the source-identity contract, missing {absent}")
-
     if prev != fp_state:
         diffs = [
             key for key in sorted(set(prev) | set(fp_state))
@@ -4257,6 +4239,7 @@ def _render_lever_provenance() -> dict:
         # past that gate (v1 bound none).
         "fused_nvfp4_global_admission": "render_witness_v2",
         "native_render_levers": _export_render_options().record(),
+        "packed_experts": _packed_expert_recipe(),
         "PRISMAQUANT_BLOCK_OUTPUT_MATCH": "archived_2026-07-30",
         "activation_cache_fingerprint": _ACTIVATION_CACHE_FINGERPRINT,
         "production_cache_fingerprint": _PRODUCTION_CACHE_FINGERPRINT,
