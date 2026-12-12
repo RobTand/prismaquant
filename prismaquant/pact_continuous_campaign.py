@@ -436,7 +436,8 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
     if type(max_classes) is not int or not 1 <= max_classes <= 4:
         raise ValueError("max_classes must be in [1, 4]")
     config = dict(request["adaptive"])
-    config["release_sharing"] = request.get("release_sharing", config.get("release_sharing"))
+    if request.get("release_sharing") is not None:
+        config["release_sharing"] = request["release_sharing"]
     config.setdefault("timings", request.get("timings"))
     fit_identity = config.pop("fit_identity", receipt.scope_digest)
     layers = config.pop("layers", {})
