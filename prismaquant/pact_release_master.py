@@ -223,6 +223,8 @@ class ReleaseMaster:
             available = [tuple(a+b for a,b in zip(room, low)) for room, low in zip(free, floor)]
             menus = [[r for r in menu if all(a <= b for a, b in zip(use(r), room))]
                      for menu, room in zip(block.menus, available)]
+            if not all(menus):
+                return
             for rows in block.feasible_paths(menus):
                 choices[name] = tuple(r.fmt for r in rows)
                 yield [tuple(b-a for b,a in zip(room, use(r))) for room, r in zip(available, rows)]
