@@ -830,6 +830,53 @@ def bind_source(plan, source, expected_files):
             and source["auxiliary_sha256"].get("model.safetensors.index.json") == plan["index_sha256"], "original body source identity differs")
 
 
+def export_environment(plan, spec, *, upgrade=False):
+    """Check the launcher image even for a campaign without an environment pin."""
+    container = container_stage()
+    digest = os.environ.get("PACT_IMAGE_DIGEST")
+    require(not container or digest and spec["image"].endswith("@" + digest), "launcher image differs from campaign")
+    measured_environment(plan, spec, "serving", launcher=container, upgrade=upgrade)
+    return container
+
+
+def bind_body(spec, base, plan, source_id):
+    """Return the body-source proof once ``source_id`` is exactly that body."""
+    proof = read_pin(base, spec["shared_proof"])
+    require(proof["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
+            and proof["source_files"] == spec["source_files"]["sha256"]
+            and source_id["config_sha256"] == plan["config_sha256"]
+            and source_id["auxiliary_sha256"][INDEX] == proof["body_index_sha256"]
+            and (source_id["tensors"], source_id["files"]) == (proof["tensors"], proof["files"]),
+            "export body differs from authenticated source")
+    return proof
+
+
+def export_source(plan, spec, base, *, body, container):
+    """Keep the authenticated checkpoint under one snapshot until the last weight read."""
+    from tessera.checkpoint_identity import SourceSnapshot, source_identity
+    from tessera.source_digest_cache import SourceDigestCache
+
+    source = Path(spec["body_source"] if body else plan["model"])
+    view = body and plan["shared_files"]
+    if view and not container:
+        require_body_view(spec, base)  # Reject links and FIFOs before the first read.
+    config = source_model_config(plan, source=source)
+    cache = None
+    if "source_digest_cache" in spec:
+        path = Path(spec["source_digest_cache"])
+        path.mkdir(exist_ok=True, parents=True)
+        cache = SourceDigestCache(path, source=source)
+    snapshot = SourceSnapshot(source, SourceDigestCache.fingerprint)
+    loader_inventory(source, snapshot=snapshot, readonly=container)
+    identity = source_identity(source, digest_cache=cache, snapshot=snapshot)
+    if view and not container:
+        require_body_view(spec, base)  # Check the inodes that the snapshot now watches.
+    proof = bind_body(spec, base, plan, identity) if view else None
+    if not view:
+        bind_source(plan, identity, read_pin(base, spec["source_files"]))
+    return source, config, identity, snapshot, cache, proof
+
+
 def runtime_reply(request, execute):
     digest = codec.sha256(request)
     return dict(request_sha256=digest, result=execute())

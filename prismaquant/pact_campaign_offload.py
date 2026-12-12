@@ -11,7 +11,7 @@ from .pact_campaign_roles import validate_serving_targets
 from .source_read_plan import read_safetensors_header, read_tensor_header, tensor_span
 from .streamed_model_identity import sha256_files
 
-from .pact_campaign_io import INDEX, loader_inventory, readonly_files
+from .pact_campaign_io import INDEX, bind_body, export_environment, export_source, loader_inventory, readonly_files
 
 
 def verify_shared_source(model, src, shared):
@@ -239,44 +239,6 @@ def body_source(spec, base, output):
     snapshot.require_unchanged()
 
 
-def bind_body(spec, base, plan, source_id):
-    """Return the body-source proof once ``source_id`` is exactly that body."""
-    proof = read_pin(base, spec["shared_proof"])
-    require(proof["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
-            and proof["source_files"] == spec["source_files"]["sha256"]
-            and source_id["config_sha256"] == plan["config_sha256"]
-            and source_id["auxiliary_sha256"][INDEX] == proof["body_index_sha256"]
-            and (source_id["tensors"], source_id["files"]) == (proof["tensors"], proof["files"]),
-            "export body differs from authenticated source")
-    return proof
-
-
-def export_source(plan, spec, base, *, body, container):
-    """Keep the authenticated checkpoint under one snapshot until the last weight read."""
-    from tessera.checkpoint_identity import SourceSnapshot, source_identity
-    from tessera.source_digest_cache import SourceDigestCache
-    from .pact_campaign_io import require_body_view
-
-    source = Path(spec["body_source"] if body else plan["model"])
-    if body and not container:
-        require_body_view(spec, base)  # Reject links and FIFOs before the first read.
-    config = source_model_config(plan, source=source)
-    cache = None
-    if "source_digest_cache" in spec:
-        path = Path(spec["source_digest_cache"])
-        path.mkdir(exist_ok=True, parents=True)
-        cache = SourceDigestCache(path, source=source)
-    snapshot = SourceSnapshot(source, SourceDigestCache.fingerprint)
-    loader_inventory(source, snapshot=snapshot, readonly=container)
-    identity = source_identity(source, digest_cache=cache, snapshot=snapshot)
-    if body and not container:
-        require_body_view(spec, base)  # Check the inodes that the snapshot now watches.
-    proof = bind_body(spec, base, plan, identity) if body else None
-    if not body:
-        bind_source(plan, identity, read_pin(base, spec["source_files"]))
-    return source, config, identity, snapshot, cache, proof
-
-
 def body_view(spec, base, output):
     """Hard-link the pinned body mounts into one host directory and prove it against the body proof.
 
@@ -443,30 +405,32 @@ def _cache_manifest(directory, source, units, tree, embedding):
     def manifest(records):
         return dict(schema=cached_unit.CACHE_SCHEMA, source=source, units=records)
 
-    if embedding:
-        record = units[embedding]
-        seal = record["identity"]["encoder_source_sha256"]
-        current = cached_unit.encoder_source_sha256()
-        if tree is None:
-            require(_producer_seal(units) == current, "cached producer differs from pinned Tessera")
-        else:
-            body = {name: unit for name, unit in units.items() if name != embedding}
-            historical = _producer_seal(body)
-            if seal != historical:
-                require(seal == current, "unknown embedding producer seal")
+    if tree is None:
+        if embedding:
+            require(_producer_seal(units) == cached_unit.encoder_source_sha256(), "cached producer differs from pinned Tessera")
+        return manifest(units), ()
+    if not embedding:
+        return manifest(units), cached_producer_flags(units, tree)
+    body = {name: unit for name, unit in units.items() if name != embedding}
+    historical = _producer_seal(body)
+    record = units[embedding]
+    seal = record["identity"]["encoder_source_sha256"]
+    if seal == historical:
+        return manifest(units), cached_producer_flags(units, tree)
+    require(seal == cached_unit.encoder_source_sha256(), "unknown embedding producer seal")
 
-                def child(name, records, package, digest):
-                    ref = write(directory, name, codec.encoded(manifest(records)))
-                    return dict(manifest=dict(path=str((directory / name).resolve()), sha256=ref["sha256"]),
-                                producer_package=dict(path=str(package.resolve()), sha256=digest))
+    def child(name, records, package, digest):
+        # Each v1 child must name its original package, including the current producer.
+        ref = write(directory, name, codec.encoded(manifest(records)))
+        return dict(manifest=dict(path=str((directory / name).resolve()), sha256=ref["sha256"]),
+                    producer_package=dict(path=str(package.resolve()), sha256=digest))
 
-                children = [child("body.json", body, tree / "tessera", historical),
-                            child("embedding.json", {embedding: record}, Path(cached_unit.__file__).parent, current)]
-                return dict(schema=cached_unit.COMPOSED_CACHE_SCHEMA, source=source, children=children), ()
-    return manifest(units), cached_producer_flags(units, tree) if tree is not None else ()
+    children = [child("body.json", body, tree / "tessera", historical),
+                child("embedding.json", {embedding: record}, Path(cached_unit.__file__).parent, seal)]
+    return dict(schema=cached_unit.COMPOSED_CACHE_SCHEMA, source=source, children=children), ()
 
 
-def require_mtp_wire_image(plan, spec, wired, label="MTP"):
+def require_wire_image(plan, spec, wired, label="MTP"):
     """Sidecar wires use the plan image even when export uses an audited upgrade."""
     from .pact_campaign_io import at_plan_serving_image, plan_serving_image
 
@@ -476,7 +440,7 @@ def require_mtp_wire_image(plan, spec, wired, label="MTP"):
             f"{label} wires and export-arm differ on environment")
 
 
-def _sidecar_shard(plan, spec, base, key, label, *extra):
+def _read_wire_receipt(plan, spec, base, key, label, *extra):
     ref = spec[key]
     shard = read_pin(base, ref)
     wired = shard["inputs"]
@@ -484,14 +448,15 @@ def _sidecar_shard(plan, spec, base, key, label, *extra):
         expected = spec[field].get("sha256") if isinstance(spec.get(field), dict) else None
         actual = wired[field].get("sha256") if isinstance(wired.get(field), dict) else None
         require(expected and expected == actual, f"{label} wires and export-arm differ on {field}")
-    require_mtp_wire_image(plan, spec, wired, label)
+    if key == "mtp_wires" or plan.get("environment") or any({"image", "environment"} & doc.keys() for doc in (spec, wired)):
+        require_wire_image(plan, spec, wired, label)
     return pin(base, ref).path.resolve().parent, shard
 
 
 def _embedding_catalog(plan, spec, base):
     emb = plan.get("embedding")
     require(emb, "unexpected embedding_wire without a planned embedding")
-    root, shard = _sidecar_shard(plan, spec, base, "embedding_wire", "embedding")
+    root, shard = _read_wire_receipt(plan, spec, base, "embedding_wire", "embedding")
     owner, fmt, catalog = emb["owner"], emb["format"], shard["catalog"]
     require(catalog.keys() == {fmt} and catalog[fmt].keys() == {owner}, "embedding wire differs from planned owner or format")
     row = catalog[fmt][owner]
@@ -551,9 +516,8 @@ def export_arm(spec, base, output, *, cached_producer=None):
     from tempfile import TemporaryDirectory
     from tessera.checkpoint_identity import source_identity
     import tessera
-    from .pact_campaign_io import container_stage
     from .tessera_reuse_authority import AUTHORITY_PATH
-    from .pact_campaign_io import measured_environment, require_plan_serving_image, require_spark_host
+    from .pact_campaign_io import require_plan_serving_image, require_spark_host
     from .pact_campaign_plan import output_head_tensor
     from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_pinned_tessera_runtime
 
@@ -564,11 +528,7 @@ def export_arm(spec, base, output, *, cached_producer=None):
         require_spark_host()  # Only a Spark export holds a GPU.
     plan = read_pin(base,spec["plan_inputs"])
     embedding = _embedding_catalog(plan, spec, base) if "embedding_wire" in spec else None
-    container = container_stage()
-    # A container always names its launcher image, even for a plan with no environment pins.
-    digest = os.environ.get("PACT_IMAGE_DIGEST")
-    require(not container or digest and spec["image"].endswith("@" + digest), "launcher image differs from campaign")
-    measured_environment(plan, spec, "serving", launcher=container, upgrade=True)
+    container = export_environment(plan, spec, upgrade=True)
     runtime_pin = load_tessera_serving_runtime_pin()
     require_pinned_tessera_runtime(runtime_pin)
     head = output_head_tensor(plan)
@@ -591,7 +551,7 @@ def export_arm(spec, base, output, *, cached_producer=None):
     if mtp_plan:
         require("mtp_wires" in spec and "mtp_hessian_reference" in spec,
                 "export-arm with mtp_plan requires pinned mtp_wires and mtp_hessian_reference")
-        mtp_root, mtp_shard = _sidecar_shard(plan, spec, base, "mtp_wires", "MTP", "mtp_hessian_reference")
+        mtp_root, mtp_shard = _read_wire_receipt(plan, spec, base, "mtp_wires", "MTP", "mtp_hessian_reference")
         mtp_inputs = mtp_shard["inputs"]
         mtp_hessian = pin(base, spec["mtp_hessian_reference"])
         require(file_sha256hex(mtp_hessian.path) == mtp_hessian.sha256, "MTP fit Hessian reference differs from pin")

@@ -491,22 +491,17 @@ def jobs(spec, base, output, published, *, shard_row=None, host_python="python3"
     require(not embedding or plan.get("embedding"), "wire-embedding requires embedding in plan_inputs")
     device = common.get("device", "cuda" if embedding else "cpu")
     require(device in ("cpu", "cuda"), "device must be cpu or cuda")
-    if stage in PACT_HOST_STAGES and device == "cpu":
-        # A host process: tools.pact_host_stage checks the producer tree before anything imports Tessera.
-        for name, arm in ([(None, {})] if embedding else spec["arms"].items()):
-            require(not arm.keys() & {"producer_platform", "image", "environment", "plan_inputs", "topology", "device", "cached_producer_commit"}, "arm overrides campaign identity")
-            fields = common if embedding else common | dict(arm=name, **arm)
+
+    def host_row(name, fields):
+        if stage in PACT_HOST_STAGES and device == "cpu":
             if plan["shared_files"] and (not embedding or "body_source" in fields):
                 require_body_view(fields, base)
-            label = stage if embedding else f"{stage}-{campaign_label(name)}"
-            row = job_row(label, write(output, f"{label}.json", codec.encoded(job_pins(fields, base))),
+            row = job_row(name, write(output, f"{name}.json", codec.encoded(job_pins(fields, base))),
                           placement=X86_PLACEMENT, gpus=0)
             # Isolated startup: no inherited PYTHONPATH or user site before the launcher checks the tree.
             launcher = str(Path(checkout["source"]) / "tools/pact_host_stage.py")
-            rows.append(row | dict(argv=[host_python, "-I", "-B", launcher, *row["argv"][3:]]))
-        require(rows, "empty measurement job set")
-        write(output, "jobs.json", codec.encoded(rows))
-        return
+            return row | dict(argv=[host_python, "-I", "-B", launcher, *row["argv"][3:]])
+
     catalogs = {}
 
     def catalog_wires(ref):
@@ -525,6 +520,11 @@ def jobs(spec, base, output, published, *, shard_row=None, host_python="python3"
         require(not inputs.keys() & {"producer_platform", "image", "environment", "plan_inputs", "topology", "device", "cached_producer_commit"}, "arm overrides campaign identity")
         directories = {published.resolve()}
         fields = common | inputs
+        if "embedding_wire" in fields:
+            require(stage == "export-arm" and plan.get("embedding"), "embedding_wire requires export-arm with a planned embedding")
+        if host := host_row(name, fields):
+            rows.append(host)
+            return
         if capture or serving:
             expected = expected_numeric_class(plan, spec, common, inputs, lane="capture" if capture else "serving")
             if expected is not None:
@@ -548,14 +548,14 @@ def jobs(spec, base, output, published, *, shard_row=None, host_python="python3"
         def mount(source, target, readonly=True):
             mounts[str(target)] = dict(source=str(source), target=str(target), readonly=readonly)
         traces = trace_pins(payload)
-        if capture or stage in ("wire-shard", "wire-mtp") or (embedding and "body_source" not in payload) or (serving and (traces or payload.get("kind") == "teacher")):
+        if capture or stage in ("wire-shard", "wire-mtp") or (serving and (traces or payload.get("kind") == "teacher")):
             source = Path(plan["model"]).resolve(strict=True)
             mount(source, source)
         if (capture or stage in ("stage2", "stage4")) and plan["shared_files"]:
             replica, = {Path(row["source"]).parent for row in plan["shared_files"]["files"].values()}
             mount(replica, replica)
-        exported = serving or stage == "export-arm" or (embedding and "body_source" in payload)
-        if exported and plan["shared_files"]:
+        exported = serving or stage in PACT_HOST_STAGES
+        if exported and plan["shared_files"] and (not embedding or "body_source" in payload):
             view = payload["checkpoint_mounts"]
             target = Path(payload["checkpoint" if serving else "body_source"])
             require(target.is_absolute(), "checkpoint mount target must be absolute")
@@ -567,7 +567,8 @@ def jobs(spec, base, output, published, *, shard_row=None, host_python="python3"
                 source = (source_dir/entry["source"]).resolve(strict=True)
                 mount(source, target/filename)
         elif exported:
-            target = Path(payload["checkpoint"] if serving else plan["model"]).resolve(strict=True)
+            model = payload.get("body_source", plan["model"]) if embedding else plan["model"]
+            target = Path(payload["checkpoint"] if serving else model).resolve(strict=True)
             mount(target, target)
         if serving and not traces and payload.get("kind") != "teacher":
             config = Path(plan["model"]) / "config.json"
@@ -582,8 +583,8 @@ def jobs(spec, base, output, published, *, shard_row=None, host_python="python3"
             writable.add(Path(payload["source_digest_cache"]))
         if stage == "export-arm" and "embedding_wire" in payload:
             directory = Path(payload["embedding_wire"]["path"]).parent
-            require(plan.get("embedding") and not any(path.resolve().is_relative_to(directory) for path in writable)
-                    and directory != root, "embedding wire requires a separate read-only input directory")
+            require(not any(path.resolve().is_relative_to(directory) for path in writable),
+                    "embedding wire requires a separate read-only input directory")
             mount(directory, directory)
         if shards is not None:
             mount(root, root)

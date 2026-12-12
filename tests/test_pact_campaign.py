@@ -6014,7 +6014,7 @@ def test_ple_export_arm_uses_mounted_source_config(tmp_path, monkeypatch, campai
 
 def test_an_export_serves_on_the_image_of_its_export_arm_only(tmp_path, put):
     from prismaquant.pact_campaign_io import priced_serving_image, require_export_image
-    from prismaquant.pact_campaign_offload import require_mtp_wire_image
+    from prismaquant.pact_campaign_offload import require_wire_image
 
     plan, head = {"environment": {"serving": {"image": QWEN4_PLAN_IMAGE}}}, {"export_identity": {"runtime_image": QWEN4_PLAN_IMAGE}}
     new = {"image": QWEN4_IMAGE}
@@ -6043,13 +6043,13 @@ def test_an_export_serves_on_the_image_of_its_export_arm_only(tmp_path, put):
     # wire-mtp stays on the plan image, so its receipt names that image in the two places.
     old, upgraded = ({"capture": {"image": GLM_IMAGE}, "serving": {"image": image}} for image in (QWEN4_PLAN_IMAGE, QWEN4_IMAGE))
     plan, spec = {"environment": old}, {"image": QWEN4_IMAGE, "environment": upgraded}
-    require_mtp_wire_image(plan, spec, {"image": QWEN4_PLAN_IMAGE, "environment": old})
-    require_mtp_wire_image({}, {"image": QWEN4_PLAN_IMAGE}, {"image": QWEN4_PLAN_IMAGE})
+    require_wire_image(plan, spec, {"image": QWEN4_PLAN_IMAGE, "environment": old})
+    require_wire_image({}, {"image": QWEN4_PLAN_IMAGE}, {"image": QWEN4_PLAN_IMAGE})
     for wired in ({"image": QWEN4_IMAGE, "environment": old}, {"image": QWEN4_PLAN_IMAGE, "environment": upgraded}, {"environment": old}):
         with pytest.raises(ValueError, match="MTP wires and export-arm differ on environment"):
-            require_mtp_wire_image(plan, spec, wired)
+            require_wire_image(plan, spec, wired)
     with pytest.raises(ValueError, match="MTP wires and export-arm differ on environment"):
-        require_mtp_wire_image({}, {}, {})  # no plan pin and no job image: an absent image is not an image
+        require_wire_image({}, {}, {})  # no plan pin and no job image: an absent image is not an image
 
 
 def test_cached_producer_flags_need_one_source_seal(tmp_path):

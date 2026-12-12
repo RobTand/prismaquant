@@ -503,7 +503,6 @@ def _encode_module(plan, spec, base, output, device, module, members, formats, a
     return catalog
 
 
-
 def wire_embedding(spec, base, output, *, device="cuda"):
     """Encode the planned input vocabulary once, without activation calibration."""
     from safetensors import safe_open
@@ -514,8 +513,7 @@ def wire_embedding(spec, base, output, *, device="cuda"):
     from tessera.export_serving import cached_input_identity
     from tessera.unit_artifact import parse_unit_metadata
     from tessera.vocab_geometry import embedding_partition
-    from .pact_campaign_io import container_stage
-    from .pact_campaign_offload import export_source
+    from .pact_campaign_io import export_environment, export_source
     from .pact_campaign_plan import format_entry
     from .tessera_serving_runtime_pin import require_pinned_tessera_runtime
 
@@ -529,28 +527,27 @@ def wire_embedding(spec, base, output, *, device="cuda"):
     require(device in ("cpu", "cuda"), "device must be cpu or cuda")
     if device == "cuda":
         require_spark_host()
-    container = container_stage()
-    digest = os.environ.get("PACT_IMAGE_DIGEST")
-    require(not container or digest and spec["image"].endswith("@" + digest), "launcher image differs from campaign")
-    measured_environment(plan, spec, "serving", launcher=container)
+    container = export_environment(plan, spec)
     require_pinned_tessera_runtime()
     if plan.get("environment"):
         qualified_image(plan, spec["image"])
-    source, config, identity, snapshot, cache, _ = export_source(
+    source, config, identity, snapshot, cache, proof = export_source(
         plan, spec, base, body="body_source" in spec, container=container)
+    if proof:
+        read_pin(base, spec["source_files"])
     key, fmt, tp = emb["tensor"], emb["format"], plan["tensor_parallel"]
     shards = defaultdict(list)
     for name, filename in identity["tensors"].items():
         shards[filename].append(name)
-    recipe = plan_embedding(source, shards, config, emb["entry"], tp, weight_name=key)
-    require(recipe.structure == "embedding_gather" and recipe.owner == emb["owner"] and emb["entry"] == format_entry(fmt),
+    embedding = plan_embedding(source, shards, config, emb["entry"], tp, weight_name=key)
+    require(embedding.structure == "embedding_gather" and embedding.owner == emb["owner"] and emb["entry"] == format_entry(fmt),
             "embedding owner or format differs from plan")
     with safe_open(source / identity["tensors"][key], framework="pt", device="cpu") as handle:
         weight = handle.get_tensor(key)
         require(list(weight.shape) == emb["shape"], "embedding shape differs from plan")
-        inputs = cached_input_identity(None, weight, key, None, recipe.grid, recipe.q256)
-        blob = encode_linear(weight.to(device).float(), name=key, grid=recipe.grid, q256=recipe.q256,
-                             verify=True, **vars(recipe.recipe)).blob
+        inputs = cached_input_identity(None, weight, key, None, embedding.grid, embedding.q256)
+        blob = encode_linear(weight.to(device).float(), name=key, grid=embedding.grid, q256=embedding.q256,
+                             verify=True, **vars(embedding.recipe)).blob
     snapshot.require_unchanged()
     record = make_unit_record(blob, inputs, filename="embedding.tessera")
     verify_cached_unit(blob, record, inputs)

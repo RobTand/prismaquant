@@ -16490,7 +16490,6 @@ pq_py_library(
         ":prismaquant/io_engine",
         ":prismaquant/pact_campaign_fisher",
         ":prismaquant/pact_campaign_io",
-        ":prismaquant/pact_campaign_offload",
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_wire_catalog",
         ":prismaquant/tessera_reuse_authority",
