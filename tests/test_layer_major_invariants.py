@@ -85,6 +85,23 @@ def test_one_slot_matches_wide_groups_and_all_full_model_cotangents():
                 assert score(sweep, waves=2) == expected
 
 
+@pytest.mark.parametrize("batch, stages, kept", [(4, 6, True), (2, 4, True), (1, 3, True), (4, 3, False)])
+def test_a_batched_sweep_stays_in_batch_plus_two_staging_buffers(tmp_path, monkeypatch, batch, stages, kept):
+    # #6312 item 6: a plane on a directory keeps ``stages`` buffers that the host guard admits at placement. With
+    # each one in use, a call takes a pageable buffer that no guard admitted. Stage 1 asks for ``batch + 2``.
+    model, fit, made, make = Teacher(), torch.arange(1, 17).view(8, 2), [], hardware_tiers._Disk._buffer
+    monkeypatch.setattr(hardware_tiers._Disk, "_buffer", lambda plane, pin: made.append(plane) or make(plane, pin))
+    tiers = hardware_tiers.scratch_tiers(hardware_tiers.Capability("cpu", True, 0), [dict(path=str(tmp_path))],
+                                         fits=lambda cpu_bytes, device_bytes: not device_bytes)
+    with ExitStack() as scope:
+        place = hardware_tiers.planes(tiers, scope, "cpu", stages=stages)
+        with layer_major.LayerMajor(model, fit, 0, 3, 6163, place, batch=batch) as sweep:
+            assert isinstance(sweep.grads, hardware_tiers._Disk) and len(sweep.grads.free) == stages
+            placed = len(made)
+            assert placed == 2 * stages and len(score(sweep, waves=2)) == 16
+            assert (len(made) == placed) is kept  # the default three buffers do not hold a batch of four
+
+
 def test_prelude_is_resident_at_placement_and_private_to_each_call(monkeypatch):
     model, fit = Teacher(), draw()
     record, held, seen = layer_major.layer_calls, [], []
