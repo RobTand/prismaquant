@@ -89,21 +89,23 @@ class ShardedCatalogWriter:
 
     def add_shard(self, fmt: str, block: str, records, *, read_role):
         """Stream sorted (unit, record) pairs. read_role returns bytes or a byte iterator."""
-        self._add_shard(fmt, block, records, read_role, False)
+        self._shards[fmt, block] = self._shard_ref(fmt, block, records, read_role, False)
 
-    def _add_shard(self, fmt, block, records, read_role, reframed):
+    def _shard_ref(self, fmt, block, records, read_role, reframed):
         key = _catalog_name(fmt), _catalog_name(block)
         if key in self._shards:
             raise ValueError("duplicate catalog shard")
         index = array("Q")
         pin = publish_atomic(self.directory, _wire_pack(fmt, records, read_role, index, reframed))
-        self._shards[key] = [pin["sha256"], pin["byte_count"], len(index) // 2]
+        return [pin["sha256"], pin["byte_count"], len(index) // 2]
 
     def import_wire_catalog(self, block, catalog, *, read_role):
         """Import one legacy block. Keep alias validation and the original receipt fields."""
+        pending = {}
         for fmt, group in catalog.items():
             rows = ((unit, catalog_record(catalog, fmt, unit)) for unit in sorted(group))
-            self._add_shard(fmt, block, rows, read_role, isinstance(catalog, Wave2CRecords))
+            pending[fmt, block] = self._shard_ref(fmt, block, rows, read_role, isinstance(catalog, Wave2CRecords))
+        self._shards.update(pending)
 
     def finish(self) -> dict:
         """Publish the root last. The returned pin authenticates this exact snapshot."""
@@ -244,6 +246,9 @@ class ShardedCatalogReader:
 
 def stream_join_catalog_shards(readers):
     """Merge authenticated catalogs in (format, block, unit) order. Each key has one owner."""
+    readers = tuple(readers)
+    if not readers or not all(isinstance(reader, ShardedCatalogReader) for reader in readers):
+        raise ValueError("expected pinned catalog readers")
     previous = None
     for row in heapq.merge(*readers, key=attrgetter("key")):
         if previous is not None:

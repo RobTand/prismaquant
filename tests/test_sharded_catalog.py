@@ -76,6 +76,20 @@ def test_only_historical_wave2c_records_can_bind_different_source_bytes(tmp_path
     assert entry.extents[0].read() == b"export"
 
 
+def test_failed_block_import_does_not_commit_earlier_formats(tmp_path):
+    writer = ShardedCatalogWriter(tmp_path)
+    writer.add_shard("A", "base", [("k", role(b"0"))], read_role=lambda _: b"0")
+    before = writer.finish()
+    cells = {"A": {"q": role(b"1")}, "B": {"q": role(b"2")}}
+    with pytest.raises(ValueError, match="SHA-256"):
+        writer.import_wire_catalog("body", cells, read_role=lambda _: b"1")
+    assert writer.finish() == before
+    blobs = {sha256(raw).hexdigest(): raw for raw in (b"1", b"2")}
+    writer.import_wire_catalog("body", cells, read_role=lambda r: blobs[r["blob_sha256"]])
+    rows = ShardedCatalogReader(tmp_path, writer.finish())
+    assert [row.extents[0].read() for row in rows] == [b"0", b"1", b"2"]
+
+
 @pytest.mark.parametrize("duplicate", [b"one", b"two"])
 def test_join_refuses_two_owners_even_with_equal_payload(tmp_path, duplicate):
     readers = [ShardedCatalogReader(tmp_path, catalog(tmp_path, [("A", "block", {"key": value})]))

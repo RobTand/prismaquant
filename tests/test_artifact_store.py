@@ -7,6 +7,7 @@ import json
 import os
 import stat
 from threading import Barrier
+from types import SimpleNamespace
 
 import pytest
 
@@ -73,6 +74,23 @@ def test_link_is_same_inode_or_fails_without_copy(tmp_path, monkeypatch):
     assert set(tmp_path.iterdir()) == {source, target}
 
 
+def test_link_refuses_a_source_swap_before_publishing_the_alias(tmp_path, monkeypatch):
+    source, replacement, target = (tmp_path / name for name in ("source", "new", "alias"))
+    source.write_bytes(b"old")
+    replacement.write_bytes(b"new")
+    fence, link = SourceFence.capture(source), os.link
+
+    def swap(src, dest, **kwargs):
+        replacement.replace(source)
+        link(src, dest, **kwargs)
+
+    monkeypatch.setattr(os, "link", swap)
+    with pytest.raises(ValueError, match="source changed"):
+        fence.link(source, target)
+    assert list(tmp_path.iterdir()) == [source]
+    assert source.read_bytes() == b"new"
+
+
 @pytest.mark.parametrize("second", [b"first", b"other"])
 def test_contested_publish_verifies_winner_and_never_replaces(tmp_path, monkeypatch, second):
     link, ready = os.link, Barrier(2)
@@ -134,6 +152,17 @@ def test_reservations_follow_device_and_release_on_failure():
         with pytest.raises(OSError, match="ceiling"):
             with tracker.reserve("root", 1):
                 pytest.fail("overcommit")
+
+
+def test_statvfs_admits_exact_ceiling_and_refuses_one_more_byte(tmp_path, monkeypatch):
+    blocks = (1 << 39) + 1
+    usage = SimpleNamespace(f_blocks=100 * blocks, f_bavail=20 * blocks, f_frsize=4096)
+    monkeypatch.setattr(os, "statvfs", lambda fd: usage)
+    tracker = FsByteReservation()
+    with tracker.reserve(tmp_path, 8 * blocks * 4096):
+        with pytest.raises(OSError, match="ceiling"):
+            with tracker.reserve(tmp_path, 1):
+                pytest.fail("one byte above ceiling")
 
 
 @pytest.mark.parametrize("usage, request_bytes", [

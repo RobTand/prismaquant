@@ -88,7 +88,8 @@ class SourceFence:
 
     def link(self, source, target) -> SourceFence:
         """Link once. A successful link changes ctime, so return the new fence."""
-        self.verify(source)
+        if _signature(os.lstat(source)) != self.signature:
+            raise ValueError(f"source fence differs at {source}")
         with TemporaryDirectory(dir=Path(target).parent) as private:
             alias = Path(private) / "wire"
             os.link(source, alias, follow_symlinks=False)
