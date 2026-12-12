@@ -9,7 +9,6 @@ import tempfile
 import time
 
 from . import flux_jobs as flux
-from .cost_stage_checkpoint import atomic_write_bytes
 from .dag_protocol import (
     ExclusiveLease, FailureClass, JobSpec, JobState, JobStatus, SubmissionId, SubmissionRecord, check,
 )
@@ -224,7 +223,7 @@ class FluxBackend:
                 if held:
                     lease = replace(held, expires_at=max(held.expires_at, self.clock() + ttl_s))
                     if held != lease:
-                        atomic_write_bytes(path, DIRECT_ASCII_STRICT.encoded(asdict(lease)))
+                        flux._publish_flux_json(path, asdict(lease))
                 else:
                     if (path.exists() or _fv1e(host, "resource", "drain", "-no", "{reason}")
                             or _fv1e(host, "jobs", "--filter=running", "-no", "{id}")):

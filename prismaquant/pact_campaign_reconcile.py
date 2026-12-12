@@ -10,7 +10,6 @@ options. Execution supplies common resources and per-stage overrides.
 import argparse
 from contextlib import closing
 from dataclasses import asdict
-import errno
 import os
 from pathlib import Path
 import sqlite3
@@ -19,13 +18,17 @@ import sys
 import time
 
 from .artifact_store import ArtifactStore, SourceFence, publish_atomic, artifact_tree_sha256
+from .catalog_rs import rs_hash_files_parallel
 from .io_buffers import rename_new_at
 from .cost_stage_checkpoint import atomic_write_bytes
 from .dag_graph import CampaignGraph, Node, TARGETS, stage_of
 from .dag_protocol import FailureClass, JobState, ResourceReq, SubmissionRecord, check
 from .dag_reconciler import ControllerLedger, Reconciler, require_share, storage_claims
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
-from .pact_campaign_io import campaign_json, campaign_label, campaign_solve_json, pin, pinned_bytes, read_pin, require, shard_suffix, write
+from .pact_campaign_io import (
+    RESOURCE_EXIT, campaign_json, campaign_label, campaign_solve_json, pin, pinned_bytes, read_pin, require,
+    resource_refusal, shard_suffix, write,
+)
 from .staged_manifest import publish_staged_json, read_document
 
 SCHEMA = "prismaquant.pact_campaign.v1"
@@ -38,6 +41,10 @@ GPU = {"capture-routes", "capture", "wire", "stage1", "measure", "stage4"}
 
 # These stages write absolute references. Keep their private version paths stable.
 PRIVATE = {"capture-routes", "capture", "wire", "stage1", "export-arm", "stage4"}
+
+
+def _campaign_tree(root, **options):
+    return artifact_tree_sha256(root, hash_files=rs_hash_files_parallel, **options)
 
 
 class CampaignStore:
@@ -54,9 +61,9 @@ class CampaignStore:
         expected = check.sha256(receipt["tree"], where="output digest")
         output = directory / "result"
         if install and bound.spec.operation not in PRIVATE:
-            ArtifactStore(directory).install(directory / "stage", "result", expected, rename_new_at=rename_new_at, seal=True)
+            ArtifactStore(directory).install(directory / "stage", "result", expected, rename_new_at=rename_new_at, hash_tree=_campaign_tree)
         else:
-            check.require(artifact_tree_sha256(output, seal=install) == expected, "output tree changed")
+            check.require(_campaign_tree(output, seal=install) == expected, "output tree changed")
         outputs = dict(accept(bound.spec.operation, bound.request["spec"], output))
         check.require(outputs, "empty stage acceptance")
         check.require(outputs.keys().isdisjoint({"tree", "@result"}), "reserved output role")
@@ -592,7 +599,7 @@ def _execute(run_stage, stage, spec, output):
         from .pact_checkpoint_catalog import verify_revision_trees
 
         root = Path(spec["revisions"]["path"])
-        require(artifact_tree_sha256(root) == spec["revisions"]["sha256"], "revision tree changed")
+        require(_campaign_tree(root) == spec["revisions"]["sha256"], "revision tree changed")
         _doc(spec["package"])
         verify_revision_trees(root, shipcard=shipcard, spec=Path(spec["package"]["path"]))
         _doc(spec["package"])
@@ -624,7 +631,7 @@ def run_worker(run_stage, stage, request_path, digest, attempt):
         output = directory / ("result" if stage in PRIVATE else "stage")
         _execute(run_stage, stage, request["spec"], output)
         publish_staged_json(directory / "completion.json", dict(key=path.parent.name, request=digest,
-                            attempt=int(attempt), tree=artifact_tree_sha256(output, sync=True)))
+                            attempt=int(attempt), tree=_campaign_tree(output, sync=True)))
         return 0
     except (SystemExit, OSError, RuntimeError, ValueError, KeyError, TypeError, MemoryError,
             subprocess.CalledProcessError) as exc:
@@ -632,7 +639,7 @@ def run_worker(run_stage, stage, request_path, digest, attempt):
         code = exc.returncode if isinstance(exc, subprocess.CalledProcessError) else exc.code if isinstance(exc, SystemExit) else 2
         if code in (137, 142, 143, 255) or code < 0:
             return 128 - code if code < 0 else code
-        if code == 3 or isinstance(cause, MemoryError) or getattr(cause, "errno", None) in (errno.ENOMEM, errno.ENOSPC, errno.EDQUOT):
+        if code == RESOURCE_EXIT or resource_refusal(cause):
             failure = FailureClass.RESOURCE_REFUSAL
         elif isinstance(cause, (TimeoutError, ConnectionError)) or code == 75:
             code, failure = 75, FailureClass.TRANSIENT_INFRA

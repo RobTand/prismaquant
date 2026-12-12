@@ -1,6 +1,7 @@
 """Shared memory controls for cache-heavy quantization passes."""
 from __future__ import annotations
 
+import errno
 import gc
 import os
 import sys
@@ -11,7 +12,6 @@ from typing import Iterable
 
 import torch
 from . import io_spans
-from .contract_checks import ResourceRefusal
 
 
 _BUDGET_EVICTORS: "weakref.WeakSet[object]" = weakref.WeakSet()
@@ -168,6 +168,11 @@ def reserve_allocation(resource_check, label, *, cpu_bytes=0, device_bytes=0):
         return resource_check(label, reserve_bytes=cpu_bytes,
                               reserve_device_bytes=device_bytes)
     return resource_check(label, reserve_bytes=cpu_bytes + device_bytes)
+
+
+class ResourceRefusal(RuntimeError):
+    """The requested allocation exceeds a measured memory budget."""
+    errno = errno.ENOMEM
 
 
 class GPUMemoryBudgetExceeded(RuntimeError):

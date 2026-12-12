@@ -5,13 +5,16 @@ from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 import fcntl
+from operator import attrgetter
 import os
 from pathlib import Path
 from secrets import token_hex
 import stat
 
-from .file_identity import file_stat_signature as _signature
 from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, file_digest_sha256hex, is_sha256hex
+
+
+_signature = attrgetter("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
 
 
 @contextmanager
@@ -110,10 +113,8 @@ def _artifact_directory(root):
     return os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 
 
-def artifact_tree_sha256(root: Path, *, sync=False, seal=False) -> str:
+def artifact_tree_sha256(root: Path, *, sync=False, seal=False, hash_files=None) -> str:
     """Include empty directories. Reject links, special files and changes during a read."""
-    from .catalog_rs import rs_hash_files_parallel
-
     def protect(fd):
         mode = os.fstat(fd).st_mode
         if mode & 0o222:
@@ -148,7 +149,9 @@ def artifact_tree_sha256(root: Path, *, sync=False, seal=False) -> str:
                         os.fsync(stream.fileno())
             files[name] = identity = _signature(info)
             physical.setdefault(identity, name)
-        hashes = rs_hash_files_parallel([(str(path / name), *sig[:3]) for sig, name in physical.items()]) if files else []
+        hashes = None
+        if physical and hash_files:
+            hashes = hash_files([(str(path / name), *sig[:3]) for sig, name in physical.items()])
         if hashes is None:
             hashes = []
             for name in physical.values():
@@ -181,7 +184,7 @@ class ArtifactStore:
     def __init__(self, root: Path):
         self.root = Path(root)
 
-    def install(self, staged: Path, target: str, expected: str, *, rename_new_at, seal=False) -> Path:
+    def install(self, staged: Path, target: str, expected: str, *, rename_new_at, hash_tree=artifact_tree_sha256) -> Path:
         """A durable worker digest permits recovery after rename and before acceptance."""
         if (not is_sha256hex(expected) or staged.parent != self.root or target in ("", ".", "..", staged.name)
                 or Path(target).name != target):
@@ -190,14 +193,14 @@ class ArtifactStore:
         parent = _artifact_directory(self.root)
         try:
             if os.path.lexists(staged):
-                if artifact_tree_sha256(staged, sync=True) != expected:
+                if hash_tree(staged, sync=True) != expected:
                     raise ValueError("staged tree differs")
                 try:
                     rename_new_at(parent, staged.name, target)
                 except FileExistsError:
                     pass
             os.fsync(parent)
-            if artifact_tree_sha256(dest, seal=seal) != expected:
+            if hash_tree(dest, seal=True) != expected:
                 raise ValueError("conflicting artifact tree")
             return dest
         finally:

@@ -102,15 +102,13 @@ def test_direct_key_binds_flat_roles_to_the_same_canonical_bytes():
         compute_node_key("join", "a" * 64, "b" * 64)
 
 
-def test_parallel_tree_digest_matches_reference_and_fences_mutation(tmp_path, monkeypatch):
+def test_parallel_tree_digest_matches_reference_and_fences_mutation(tmp_path):
     from pathlib import Path
-    from prismaquant import catalog_rs
     from prismaquant.artifact_store import artifact_tree_sha256
 
     (tmp_path / "empty").mkdir()
     for name in ("a", "b"):
         (tmp_path / name).write_bytes(name.encode())
-    monkeypatch.setattr(catalog_rs, "rs_hash_files_parallel", lambda _: None)
     expected = artifact_tree_sha256(tmp_path)
     calls = []
 
@@ -121,7 +119,6 @@ def test_parallel_tree_digest_matches_reference_and_fences_mutation(tmp_path, mo
             (tmp_path / "a").write_bytes(b"replaced")
         return hashes
 
-    monkeypatch.setattr(catalog_rs, "rs_hash_files_parallel", batch)
-    assert artifact_tree_sha256(tmp_path) == expected and calls == [["a", "b"]]
+    assert artifact_tree_sha256(tmp_path, hash_files=batch) == expected and calls == [["a", "b"]]
     with pytest.raises(ValueError, match="changed entry"):
-        artifact_tree_sha256(tmp_path)
+        artifact_tree_sha256(tmp_path, hash_files=batch)

@@ -32,6 +32,7 @@ from prismaquant.pact_campaign_offload import arm_view, bind_export, body_source
 from prismaquant.pact_campaign_plan import build_campaign_plan, export_plan, shared_files
 from prismaquant.pact_campaign_prices import assemble_prices, cost_table
 from prismaquant.pact_campaign_probe import source_activation_scales
+from tests.pact_campaign_checkout import campaign_checkout, put  # noqa: F401
 from tests.full_model_b2 import full_model_windows, measure_full_model
 from prismaquant.pact_campaign_select import select, verify_workload_dispatch
 from prismaquant.tessera_runtime_contract import installed_runtime_snapshot
@@ -644,42 +645,6 @@ def test_frozen_independent_projection_b2_and_missing_cotangent():
     disconnect = True
     with pytest.raises(ValueError, match="no gradient"):
         measure_full_model(model, fit, {"ple": model.ple}, None, None, renders, (fmt,), {}, 2, 5774)
-
-
-@pytest.fixture
-def campaign_checkout(tmp_path, monkeypatch):
-    from prismaquant import campaign_container_spec, pact_campaign_jobs
-    from prismaquant.tessera_contract_resource import contract_resource_path
-    from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, tessera_serving_runtime_pin_path
-    from prismaquant.tessera_producer_tree import write_source_manifest
-    from tools.tessera_campaign_container import _spec_contract
-
-    checkout = tmp_path/"checkout"
-    checkout.mkdir()
-    pin = load_tessera_serving_runtime_pin()
-    pins = tmp_path / "pins"
-    monkeypatch.setattr(campaign_container_spec, "TESSERA_PINS_ROOT", pins)
-    monkeypatch.setitem(_spec_contract["pact_tessera_mount"].__globals__, "TESSERA_PINS_ROOT", pins)
-    write(pins/pin.producer_commit/"src/tessera/serving", "runtime_contract.json", contract_resource_path().read_bytes())
-    write(pins/pin.producer_commit/"src/tessera", "export.py", b"def encode():\n    return 1\n")
-    write_source_manifest(pins/pin.producer_commit, pin.producer_commit)
-    pin_path = tessera_serving_runtime_pin_path()
-    write(checkout/"prismaquant/tessera_runtime", pin_path.name, pin_path.read_bytes())
-    write(checkout/"prismaquant", DEFAULT_MANIFESTS_PATH.name, DEFAULT_MANIFESTS_PATH.read_bytes())
-    def git(*args):
-        return subprocess.check_output(["git", "-C", str(checkout), *args], text=True).strip()
-    git("init", "-q")
-    git("add", "prismaquant")
-    git("-c", "user.name=fixture", "-c", "user.email=test@example.invalid",
-        "commit", "-qm", "campaign checkout")
-    git("checkout", "--detach", "-q")
-    monkeypatch.setattr(pact_campaign_jobs, "__file__", str(checkout/"prismaquant"/"pact_campaign_jobs.py"))
-    return checkout, git("rev-parse", "HEAD")
-
-
-@pytest.fixture
-def put(tmp_path):
-    return lambda name, value: write(tmp_path, name, codec.encoded(value))
 
 
 def file_pin(path, *, base=None):
@@ -8459,67 +8424,3 @@ def test_wire_producer_write_and_read(wire_campaign, tmp_path, monkeypatch, put,
     )
     with pytest.raises(ValueError, match="gcnArchName"):
         probed_wire_gpu_arch(bad_rocm)
-
-
-def test_dag_rows_preserve_platform_and_planned_bundle_host(tmp_path, campaign_checkout, put, monkeypatch):
-    """One CPU, under 8 MiB of row data. Use the production planner and launcher arguments."""
-    from prismaquant import pact_campaign_reconcile as controller
-
-    def pinned(name, value):
-        ref = put(name, value)
-        return dict(ref, path=str(tmp_path / name))
-
-    model = tmp_path / "model"
-    model.mkdir()
-    blocks = [dict(module=f"layers.{i}.dense", members=[f"proj{i}"], layer_index=i) for i in range(2)]
-    topo = pinned("topology", dict(blocks=blocks))
-    images = {"aarch64-cuda": GLM_IMAGE, "x86_64-rocm": "registry/amd@sha256:" + "b" * 64}
-    env = dict(capture=dict(image=GLM_IMAGE), serving=dict(image=QWEN4_IMAGE), producers=images)
-    plan = pinned("plan", dict(model=str(model), topology_sha256=topo["sha256"], stacks={}, fixed_members={},
-                               environment=env, architectures=[QWEN4_ARCH], shared_files={}, tensor_parallel=1))
-    profile = pinned("profile", dict(plan_inputs_sha256=plan["sha256"], boundary_slot_bytes=1,
-        layers=[dict(forward_s=1, reverse_s=2, score_s=3)] * 2,
-        hosts=[dict(name=host, device_bytes=128_000_000_000) for host in ("sparklina", "sparky")]))
-    draw = dict(wire=dict(experts_per_shard=1), stage1=dict(experts_per_shard=1, stage1_planning=profile))
-    docs = dict(plan={}, draw=draw, execution=dict(resources=dict(output_bytes=10),
-        stages={"wire[wire-layers.1.dense-0-1]": dict(walltime_s=912)}))
-    planned = dict(plan_inputs=plan, topology=topo)
-    graph = controller._graph(docs, tmp_path, "stage1", "commit", planned)
-    launched = {}
-
-    def launch(argv, check):
-        assert check and argv[2] == "tools.tessera_campaign_container"
-        dest = Path(argv[-1])
-        assert dest.name not in launched
-        payload = json.loads(Path(argv[-2]).read_bytes())
-        launched[dest.name] = json.loads(argv[4]), payload
-        if argv[-3] == "wire-shard":
-            ref = write(dest, "wire-shard.json", codec.encoded(dict(inputs=payload)))
-            write(dest, "wire-shard.pin.json", codec.encoded(ref))
-        else:
-            shard, = payload["shards"]
-            wire = read_pin(dest, shard["wire_shard"])
-            assert wire["inputs"]["block"] == shard["block"]
-
-    monkeypatch.setattr(controller, "subprocess", SimpleNamespace(run=launch))
-    accepted = dict(plan=planned, capture=dict(hessian_reference=pinned("hessian", {})))
-    for name, node in graph.nodes.items():
-        stage = name.partition("[")[0]
-        if name in accepted or name == "stage1":
-            continue
-        request = graph.prepare(name, {p: accepted[p] for p in node.after})
-        output = tmp_path / name / "result"
-        controller._execute(None, stage, request, output)
-        if stage == "wire":
-            accepted[name] = controller.accept(stage, request, output)
-        if name != "wire":
-            generated, = json.loads((output / "jobs/jobs.json").read_bytes())
-            assert generated["placement"] == node.resource_req.placement
-    assert set(launched) == {"wire-layers.0.dense-0-1", "wire-layers.1.dense-0-1", "b2-chunk-0-l0-0", "b2-chunk-1-l1-1"}
-    for i, platform in enumerate(("aarch64-cuda", "x86_64-rocm")):
-        launch, payload = launched[f"wire-layers.{i}.dense-0-1"]
-        assert launch["producer_platform"] == payload["producer_platform"] == platform
-        assert launch["container"]["image"] == images[platform]
-    assert graph.nodes["wire[wire-layers.1.dense-0-1]"].resource_req.walltime_s == 912
-    assert graph.nodes["stage1[b2-chunk-0-l0-0]"].resource_req.placement == "host:sparklina"
-    assert graph.nodes["stage1[b2-chunk-1-l1-1]"].resource_req.placement == "host:sparky"

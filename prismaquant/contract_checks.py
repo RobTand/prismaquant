@@ -7,10 +7,6 @@ import re
 from typing import Any, NoReturn
 
 
-class ResourceRefusal(RuntimeError):
-    """A measured resource limit prevents admission."""
-
-
 def _optional_str(value: object) -> str | None:
     return None if value is None else str(value)
 

@@ -187,7 +187,9 @@ def test_tree_recovery_and_contested_install_never_replace_winner(tmp_path):
         store.install(stage, "result", artifact_tree_sha256(stage), rename_new_at=rename_new_at)
     assert (winner / "inner/pin").read_bytes() == b"first"
     assert (stage / "inner/pin").read_bytes() == b"other"
+    (winner / "inner").chmod(0o700)
     (winner / "inner/pin").unlink()
+    winner.chmod(0o700)
     with pytest.raises(ValueError, match="conflicting"):
         store.install(tmp_path / "gone", "result", expected, rename_new_at=rename_new_at)
     (stage / "loop").symlink_to(stage)
@@ -324,10 +326,10 @@ def test_worker_refuses_two_jobs_before_launch(tmp_path, monkeypatch):
 def test_guard_exit_reaches_worker_and_status(tmp_path, monkeypatch):
     import subprocess
     from prismaquant import pact_campaign_reconcile as controller
-    from prismaquant.contract_checks import ResourceRefusal
+    import errno
 
     def refuse(*args):
-        raise ResourceRefusal("device budget")
+        raise OSError(errno.ENOMEM, "device budget")
 
     spec, out = recipe(tmp_path)
     monkeypatch.setitem(vars(pact_campaign), "build_campaign_plan", refuse)

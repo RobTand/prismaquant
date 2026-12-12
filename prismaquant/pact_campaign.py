@@ -11,10 +11,9 @@ import stat
 import sys
 import tempfile
 
-from .contract_checks import ResourceRefusal
 from .pact_campaign_io import (
-    SPARK_STAGES, campaign_case_inputs, campaign_label, campaign_json, campaign_solve_json, pin, pinned_bytes, read_pin, require,
-    require_spark_host, runtime_command, write,
+    RESOURCE_EXIT, SPARK_STAGES, campaign_case_inputs, campaign_label, campaign_json, campaign_solve_json, pin, pinned_bytes, read_pin, require,
+    require_spark_host, resource_refusal, runtime_command, write,
 )
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 
@@ -458,10 +457,8 @@ def main(argv=None):
                     raise
             finally:
                 os.close(parent_fd)
-    except (ResourceRefusal, MemoryError) as exc:
-        parser.exit(3, f"{parser.prog}: {exc}\n")
-    except (KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
-        parser.exit(2, f"{parser.prog}: {exc}\n")
+    except (KeyError, TypeError, ValueError, OSError, RuntimeError, MemoryError) as exc:
+        parser.exit(RESOURCE_EXIT if resource_refusal(exc) else 2, f"{parser.prog}: {exc}\n")
 
 
 if __name__ == "__main__":
