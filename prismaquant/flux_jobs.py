@@ -760,7 +760,8 @@ def verify_current_job(*, job_id, record_dir, source):
     saved, launch = _read_submission(record_dir)
     if job_id_number(saved.job_id) != job_id_number(job_id) or source != launch['source']:
         raise ValueError('current native job/source differs from saved submission')
-    settings = {'XDG_RUNTIME_DIR': '/run/user/1000'} if '--env=XDG_RUNTIME_DIR=/run/user/1000' in launch['native_argv'] else None
+    xdg = {'XDG_RUNTIME_DIR': '/run/user/1000'} if '--env=XDG_RUNTIME_DIR=/run/user/1000' in launch['native_argv'] else {}
+    settings = xdg | _spill_environment(os.environ)  # the worker's own spill settings must be the saved ones
     resources = FluxResources(**launch['resources'])
     validate_launch(saved, argv=launch['argv'], source=source, resources=resources,
                     afterok=launch['afterok'], environment=settings, staged_input=launch.get('staged_input'))

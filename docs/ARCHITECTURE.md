@@ -1049,6 +1049,8 @@ One application environment is qualified (#6312): the Stage B spill declaration 
 beside the two. `flux_jobs` checks only the form: a canonical absolute root, a positive decimal ceiling, and a
 strict JSON list of tiers with canonical absolute paths. It refuses `$` and `{{`, which Flux expands in a
 value, and each control character. The campaign launcher checks the binds of the declaration.
+The admission of a worker (`verify_current_job`) rebuilds the saved launch with the spill settings of the
+worker's own environment, so a worker with other settings is refused.
 A hard walltime does not replace a stall watchdog. Production campaign/export
 and ladder runs therefore remain held; numerical runtime pins and class
 placement attestations are preserved without claiming new qualification.
