@@ -197,63 +197,11 @@ class RuntimeAllocation:
 class _RuntimeState:
     # Serialized bytes, quality, prefill, decode, resident, scratch, activation.
     totals: tuple
-    formats: tuple[str, ...]
+    lexical_rank: int
     parent: _RuntimeState | None = None
     candidate: Candidate | None = None
-    #: Per-rank workspace identities and sizes. Only equal identity sets are
-    #: comparable because a later unit can share an existing workspace.
-    workspace: tuple = ()
-
-
-def _merge_workspace(prior: tuple, added: tuple, *, name: str) -> tuple:
-    """Union one unit's per-rank workspace identity maps into a prefix's.
-
-    The ``vllm.WorkspaceManager`` allocation is process-global runtime state
-    shared by every operator in the process, not per-apply scratch and not an
-    artifact: two priced rows that carry the same frozen workspace identity are
-    viewing the SAME allocation, so it is charged once per rank for that
-    identity rather than once per row. Two rows that disagree about the bytes
-    behind one identity are refused -- one allocation cannot be two
-    allocations -- and distinct identities add.
-    """
-    if not added:
-        return prior
-    if prior and len(prior) != len(added):
-        raise ValueError(
-            f"unit {name!r} prices its workspace for a different world than the prefix it "
-            "is folded into")
-    if not prior:
-        return tuple(tuple(sorted(rank_map)) for rank_map in added)
-    merged = []
-    for rank, (base, extra) in enumerate(zip(prior, added)):
-        rank_map = dict(base)
-        for identity, size in extra:
-            seen = rank_map.get(identity)
-            if seen is not None and seen != size:
-                raise ValueError(
-                    f"two priced rows carry workspace identity {identity} at different sizes on "
-                    f"rank {rank} ({seen} and {size}); one frozen allocation cannot be two "
-                    f"allocations (unit {name!r})")
-            rank_map[identity] = size
-        merged.append(tuple(sorted(rank_map.items())))
-    return tuple(merged)
-
-
-def _workspace_bytes(workspace: tuple, rank: int) -> int:
-    """One rank's own charge for the workspace identities its prefix holds."""
-    return sum(size for _, size in workspace[rank])
-
-
-def _workspace_identities(workspace: tuple) -> tuple:
-    """The identity set a prefix holds, per rank, as a dominance coordinate.
-
-    Two prefixes are comparable only within an identical identity set: a unit
-    folded into one of them later may add an identity the other already holds,
-    so a state that looks larger today can be the smaller one afterwards. The
-    bytes behind an identity are fixed (a disagreement refuses above), so the
-    identity names alone decide which bucket a state belongs to.
-    """
-    return tuple(tuple(identity for identity, _ in rank_map) for rank_map in workspace)
+    # A later unit can reuse a workspace. Compare only equal identity sets.
+    workspace: tuple[tuple[str, ...], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -415,15 +363,10 @@ def solve_runtime_frontier(
     rank sum or a rank maximum, and choosing the reduction is the caller's
     decision rather than the solver's.
 
-    The runtime-global workspace is composed here too, not after the search
-    (``measured_runtime_prices.RANK_WORKSPACE_RULE``): each prefix carries the
-    frozen workspace identity set it has accumulated, one identity at two sizes
-    refuses, and dominance is compared only within an identical identity set,
-    because a unit folded in later can add an identity one prefix already holds.
-    The per-rank budget check includes that rank's workspace bytes, so a fast
-    option whose workspace does not fit is rejected in the fold rather than
-    pruning the slower option that does. It adds a row's activation only when
-    the boundary charges it (``row_activation_charged``), as the scalar check does.
+    Each rank charges each workspace once (RANK_WORKSPACE_RULE). All options
+    must agree on its size before search. Only prefixes with identical workspace
+    sets can dominate each other because a later unit can reuse a workspace.
+    Each rank charges activation under the same boundary as a scalar device.
 
     ``max_states`` bounds each fold frontier (including that tie coordinate);
     ``max_transitions`` bounds the total attempted cross-product pairs before
@@ -471,6 +414,11 @@ def solve_runtime_frontier(
         if getattr(rank_devices, "world_size", None) != ranked_world:
             raise ValueError(
                 "per-rank device bounds cover a different world than the priced rows")
+    workspace_sizes = [{} for _ in range(ranked_world)]
+
+    def workspace_bytes(workspace, rank):
+        return sum(workspace_sizes[rank][key] for key in workspace[rank])
+
     names = sorted(candidates)
     options = {}
     for name in names:
@@ -505,27 +453,22 @@ def solve_runtime_frontier(
             if decode is not None or max_decode_ms is not None:
                 decode = _runtime_float(decode, f"{label} decode_ms")
             if key in ranked_rows:
-                # A scalar budget cannot decide a per-rank row: whichever
-                # reduction the caller had in mind, the boxes in this world do
-                # not share it. Per-rank admission is
-                # `rank_devices`, and it needs a per-rank budget vector and a
-                # per-rank fixed charge that is not pending.
                 if max_device_bytes is not None:
                     raise ValueError(
                         f"{label} prices itself per rank, and a scalar device budget prices "
                         "one device; declare per-rank budgets instead of a rank sum or "
                         "maximum")
-                entry = row
-                resident = tuple(rank.resident_bytes for rank in entry.ranks)
-                scratch = tuple(rank.peak_scratch_bytes for rank in entry.ranks)
-                activation = tuple(rank.activation_bytes for rank in entry.ranks)
-                # The runtime-global workspace is charged per identity per rank
-                # (measured_runtime_prices.RANK_WORKSPACE_RULE), and it is
-                # composed inside the fold rather than after the search: a
-                # candidate whose workspace is larger must not be pruned by a
-                # comparison that never looked at it.
-                workspace = tuple(((rank.workspace_sha256, rank.workspace_resident_bytes),)
-                                  for rank in entry.ranks)
+                resident = tuple(rank.resident_bytes for rank in row.ranks)
+                scratch = tuple(rank.peak_scratch_bytes for rank in row.ranks)
+                activation = tuple(rank.activation_bytes for rank in row.ranks)
+                workspace = tuple(rank.workspace_sha256 for rank in row.ranks)
+                for rank, resource in enumerate(row.ranks):
+                    identity, size = workspace[rank], resource.workspace_resident_bytes
+                    prior_size = workspace_sizes[rank].setdefault(identity, size)
+                    if prior_size != size:
+                        raise ValueError(
+                            f"{label} workspace {identity} has sizes {prior_size} and {size} on rank {rank}, "
+                            "but one frozen allocation cannot be two allocations")
             else:
                 resident = _runtime_int(getattr(row, "resident_bytes", None), f"{label} resident_bytes")
                 scratch = _runtime_int(getattr(row, "peak_scratch_bytes", None), f"{label} peak_scratch_bytes")
@@ -543,23 +486,13 @@ def solve_runtime_frontier(
                                      workspace)))
         options[name] = sorted(unit_options, key=lambda option: option[0].fmt)
 
-    # A ranked row carries three values per rank, and each of them is its own
-    # coordinate: terminology aside, this is the scalar device axis repeated per
-    # rank, because the ranks are separate boxes. Summing them, or keeping one
-    # of them, would let the DP discard the very alternative a rank's own budget
-    # decides -- and a constraint checked after pruning cannot bring it back.
-    rank_coordinates = []
-    for rank in range(ranked_world):
-        base = 4 + 3 * rank
-        rank_coordinates.extend((base, base + 1, base + 2))
+    rank_coordinates = tuple(range(4, 4 + 3 * ranked_world))
     if ranked_world:
-        # Named on the diagnostics so a reader can see which composition rule
-        # the fold applied rather than inferring it from the byte axes.
         from .measured_runtime_prices import RANK_WORKSPACE_RULE
         diag["workspace_rule"] = RANK_WORKSPACE_RULE
     scalar_axes = (0, 1, 2) + ((3,) if max_decode_ms is not None else ())
     device_axes = (4, 5, 6) if max_device_bytes is not None else ()
-    axes = scalar_axes + device_axes + tuple(rank_coordinates)
+    axes = scalar_axes + device_axes + rank_coordinates
     names_by_axis = ("memory_bytes", "predicted_dloss", "prefill_ms", "decode_ms",
                      "resident_bytes", "peak_scratch_bytes", "activation_bytes")
     # The device axis is three scalars of its own; a rank's coordinates are
@@ -570,9 +503,8 @@ def solve_runtime_frontier(
         [names_by_axis[axis] for axis in scalar_axes + device_axes]
         + [f"rank{rank}_{term}" for rank in range(ranked_world)
            for term in ("resident_bytes", "peak_scratch_bytes", "activation_bytes")])
-    initial = (0, 0.0, 0.0, 0.0, 0, 0, 0) if not ranked_world else (
-        (0, 0.0, 0.0, 0.0) + (0,) * (3 * ranked_world))
-    frontier = [_RuntimeState(initial, (), workspace=((),) * ranked_world)]
+    initial = (0, 0.0, 0.0, 0.0) + (0,) * (3 * max(1, ranked_world))
+    frontier = [_RuntimeState(initial, 0, workspace=((),) * ranked_world)]
     if max_device_bytes is not None and fixed_device_bytes > max_device_bytes:
         frontier = []
     rank_charge = None
@@ -608,8 +540,10 @@ def solve_runtime_frontier(
                 f"attempted transitions, over max_transitions={max_transitions}; "
                 "exact search refused without returning a partial allocation")
         diag["transitions"] += pairs
+        # Extend in (parent rank, format) order. The first copy of each
+        # vector wins the tie and its insertion index ranks the new prefix.
         unique = {}
-        for state in frontier:
+        for state in sorted(frontier, key=lambda s: s.lexical_rank):
             a = state.totals
             for c, b in options[name]:
                 totals = _fold(a, b)
@@ -626,36 +560,25 @@ def solve_runtime_frontier(
                                              non_step_transient_peak_bytes=fixed_non_step_peak_bytes,
                                              charge_activation=charge_activation) > max_device_bytes):
                     continue
-                workspace = (_merge_workspace(state.workspace, b[7], name=name)
-                             if ranked_world else ())
+                workspace = state.workspace
+                if b[7]:
+                    workspace = tuple(tuple(sorted(set(base) | {identity}))
+                                      for base, identity in zip(workspace, b[7], strict=True))
                 if rank_charge is not None:
-                    over = [rank for rank in range(ranked_world)
-                            if (totals[4 + 3 * rank] + totals[5 + 3 * rank]
-                                + (totals[6 + 3 * rank] if charge_activation else 0)
-                                + _workspace_bytes(workspace, rank) + rank_charge[rank]
-                                > rank_devices.budgets_per_rank[rank])]
-                    if over:
-                        # Each rank is checked against its own budget here, in
-                        # the search, rather than after a frontier has already
-                        # dropped the alternative that would have fitted.
-                        diag.setdefault("rank_budget_refusals", 0)
-                        diag["rank_budget_refusals"] += 1
+                    if any(totals[4 + 3 * rank] + totals[5 + 3 * rank]
+                           + (totals[6 + 3 * rank] if charge_activation else 0)
+                           + workspace_bytes(workspace, rank) + rank_charge[rank] > rank_devices.budgets_per_rank[rank]
+                           for rank in range(ranked_world)):
+                        diag["rank_budget_refusals"] = diag.get("rank_budget_refusals", 0) + 1
                         continue
                 vector = tuple(totals[axis] for axis in axes)
-                formats = state.formats + (c.fmt,)
-                # The workspace identity set is part of the state key, so two
-                # prefixes that hold different identities both survive to be
-                # compared only within their own bucket below.
-                key = (vector, _workspace_identities(workspace))
-                prior = unique.get(key)
-                if prior is None or formats < prior.formats:
-                    unique[key] = _RuntimeState(totals, formats, state, c, workspace)
-        # Keep lexical rank until the final fold. Then resource order excludes self.
-        ranks = {} if name == names[-1] else {
-            prefix: i for i, prefix in enumerate(sorted(state.formats for state in unique.values()))}
+                key = (vector, workspace)
+                if key not in unique:
+                    unique[key] = _RuntimeState(totals, len(unique), state, c, workspace)
+        # Only the final fold drops the lexical coordinate from dominance.
         groups, entries = {}, []
         for i, ((vector, identities), state) in enumerate(sorted(unique.items())):
-            point = (*vector, ranks[state.formats] if ranks else i)
+            point = (*vector, i if name == names[-1] else state.lexical_rank)
             groups.setdefault(identities, []).append(point)
             entries.append((identities, point, state))
         filters = {identities: _runtime_frontier_filter(points) for identities, points in groups.items()}
@@ -673,7 +596,7 @@ def solve_runtime_frontier(
         diag["frontier_sizes"].append(len(frontier))
 
     frontier.sort(key=lambda state: (state.totals[1],
-        tuple(state.totals[axis] for axis in axes if axis != 1), state.formats))
+        tuple(state.totals[axis] for axis in axes if axis != 1), state.lexical_rank))
     result = []
     for state in frontier:
         chosen = {}
@@ -700,7 +623,7 @@ def solve_runtime_frontier(
                 non_step_transient_peak_bytes=fixed_non_step_peak_bytes,
                 charge_activation=charge_activation),
             rank_workspace_bytes=(None if not ranked else
-                                  tuple(_workspace_bytes(state.workspace, rank)
+                                  tuple(workspace_bytes(state.workspace, rank)
                                         for rank in range(ranked_world)))))
     diag.update(complete=True, feasible=bool(result), frontier_size=len(result))
     return result

@@ -258,6 +258,12 @@ def test_single_phase_objectives_use_the_receipts_m(tmp_path, objective, shortha
         with pytest.raises(CoverageError, match="M=8 requires exactly one attested phase"):
             prefill.plan(shorthand(m))
         scope["phases"][D]["batch_size"] = m
+        decode = one_block(tmp_path, wire, option)
+        refused = decode.run(objective="prefill_ms", workload=prefill_workload(m))
+        assert (refused["status"], refused["points"]) == ("coverage_error", [])
+        assert "M=8 requires exactly one attested phase" in refused["first_refusal"]
+        with pytest.raises(ValueError, match="prefill_ms requires"):
+            decode.run(objective="prefill_ms", workload=decode_workload(m))
     doc = one_block(tmp_path, wire, option).run(**args)
     assert doc["phase_labels"] == [D] and best(doc)["workload_ticks"] == doc["ticks_per_ms"]
     for invalid in (True, False, 0, -1, 1.5):
