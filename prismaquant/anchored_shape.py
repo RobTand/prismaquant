@@ -201,7 +201,7 @@ def fit_endpoint_curvature(
     mode: str = "value",
     degree: int = 1,
 ) -> EndpointCurvatureModel:
-    """Fit the study's standardized ridge/Huber endpoint-curvature polynomial.
+    """Fit chord residuals with a standardized ridge/Huber curvature polynomial.
 
     Every supplied pilot unit must have both endpoint keys and at least one
     measured interior key. This reader neither supplies missing anchors nor
@@ -233,27 +233,20 @@ def fit_endpoint_curvature(
         unit_rows[observation.key] = observation.value
     if not by_unit:
         raise AnchoredShapeError("endpoint curvature observations are empty")
-    low_keys = {key for key, rate in coordinate_map.items() if rate == rate_lo}
-    high_keys = {key for key, rate in coordinate_map.items() if rate == rate_hi}
-    if len(low_keys) != 1 or len(high_keys) != 1:
-        raise AnchoredShapeError("endpoint curvature endpoint keys are ambiguous")
-    low_key, high_key = next(iter(low_keys)), next(iter(high_keys))
+    low_key, *interiors, high_key = sorted(coordinate_map, key=coordinate_map.get)
     feature_rows: list[tuple[float, float, float]] = []
     response_rows: list[float] = []
+    levels: list[float] = []
     try:
         for unit, values in sorted(by_unit.items()):
             if low_key not in values or high_key not in values:
                 raise AnchoredShapeError(f"endpoint curvature unit {unit!r} lacks an endpoint")
-            interiors = [(rate, key) for key, rate in coordinate_map.items()
-                         if rate_lo < rate < rate_hi and key in values]
-            if not interiors:
+            if values.keys().isdisjoint(interiors):
                 raise AnchoredShapeError(f"endpoint curvature unit {unit!r} lacks an interior observation")
         # The study's numerical order is rate-major then row-major.
-        for rate, key in sorted((rate, key) for key, rate in coordinate_map.items()
-                                if rate_lo < rate < rate_hi):
-            t = (rate - rate_lo) / span
-            denominator = t * (1.0 - t)
-            if not 0.0 < t < 1.0 or not math.isfinite(denominator) or denominator <= 0.0:
+        for key in interiors:
+            t = (coordinate_map[key] - rate_lo) / span
+            if not 0.0 < t < 1.0:
                 raise AnchoredShapeError("endpoint curvature interior coordinate is not representable")
             for unit in sorted(by_unit):
                 values = by_unit[unit]
@@ -263,14 +256,14 @@ def fit_endpoint_curvature(
                 log_left = math.log2(left)
                 log_slope = math.log2(right) - log_left
                 if mode == "log2":
-                    response = (math.log2(value) - (log_left + t * log_slope)) / denominator
+                    response = math.log2(value) - (log_left + t * log_slope)
                 else:
-                    chord = (1.0 - t) * left + t * right
-                    response = (value - chord) / left / denominator
+                    response = value - ((1.0 - t) * left + t * right)
                 if not math.isfinite(response):
                     raise AnchoredShapeError("endpoint curvature response is not representable")
                 feature_rows.append((log_left, log_slope, t))
                 response_rows.append(response)
+                levels.append(left if mode == "value" else 1.)
     except AnchoredShapeError:
         raise
     except (OverflowError, ValueError, ZeroDivisionError) as exc:
@@ -292,7 +285,12 @@ def fit_endpoint_curvature(
         columns.extend(z[:, left_index] * z[:, right_index]
                        for left_index in range(z.shape[1])
                        for right_index in range(left_index, z.shape[1]))
-    design = np.column_stack(columns)
+    # A common scale preserves the raw residual weights when the value units change.
+    level = np.asarray(levels)
+    y /= level.max()
+    t = x[:, 2]
+    factor = (level / level.max()) * t * (1 - t)
+    design = np.column_stack(columns) * factor[:, None]
     ridge = np.eye(design.shape[1]) * (len(y) * 1e-5)
     ridge[0, 0] = 0
     weights = np.ones(len(y))

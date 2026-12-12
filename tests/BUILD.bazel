@@ -4934,7 +4934,6 @@ pq_py_library(
         "test_endpoint_curvature.py",
     ],
     deps = [
-        "//:experiments/sparse_rate_models",
         "//:prismaquant/__init__",
         "//:prismaquant/anchored_shape",
         "@pq_pip//numpy",
@@ -28498,6 +28497,21 @@ filegroup(
     srcs = glob(["own_process_samples/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
 )
 
+pq_py_test(
+    name = "test_pact_continuous_surface_calibration",
+    path = "tests/test_pact_continuous_surface_calibration.py",
+    library = ":test_pact_continuous_surface_calibration_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_native_strict_reader_contract_lib",
     srcs = [
@@ -43989,6 +44003,19 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_pact_continuous_surface_calibration_lib",
+    srcs = [
+        "test_pact_continuous_surface_calibration.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/activation_operators",
+        "//:prismaquant/pact_continuous_surface",
+        "@pq_pip//pytest",
+    ],
 )
 
 pq_py_library(
