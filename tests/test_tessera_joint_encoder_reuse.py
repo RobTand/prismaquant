@@ -129,7 +129,9 @@ def encoded_unit():
 
     fmt = "TESSERA_E4M3_K1_R1024"
     weight = torch.randn(64, 64, generator=torch.Generator().manual_seed(237)).bfloat16()
-    render, blob = encode_tessera_unit(weight, fmt, hessian_required=False, verify=False)
+    name = "model.language_model.layers.0.mlp.down_proj"
+    render, blob = encode_tessera_unit(
+        weight, fmt, hessian_required=False, verify=False, unit_id=name + ".weight")
     return fmt, weight, render, blob
 
 

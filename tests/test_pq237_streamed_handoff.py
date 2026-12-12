@@ -200,7 +200,7 @@ def encoded_wire():
 
     weight = torch.randn(32, 32, generator=torch.Generator().manual_seed(183)).bfloat16()
     unit = encode_linear(weight, grid=E4M3_GRID, q256=1024,
-                         name=FORMAT, verify=False)
+                         name=QNAME + ".weight", verify=False)
     rendered = read_unit_artifact(unit.blob, device="cpu").to(weight.dtype)
     return weight, rendered, unit.blob
 
