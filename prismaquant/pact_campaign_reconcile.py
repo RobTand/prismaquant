@@ -101,13 +101,14 @@ def _recipe(spec, until):
         data = pinned_bytes(spec.parent, ref)
         parsed = campaign_solve_json(data) if name == "cases" else campaign_json(data)
         require(isinstance(parsed, dict) and parsed, f"empty {name} document")
-        base = (spec.parent / ref["path"]).resolve().parent
+        section_path = (spec.parent / ref["path"]).resolve(strict=True)
+        base = section_path.parent
         docs[name] = _resolve_pins(parsed, base)
         if name == "plan":
             docs[name]["model"] = str((base / parsed["model"]).resolve())
             check.integer(parsed["tensor_parallel"], where="tensor_parallel", minimum=1)
         if name == "package":
-            docs["package_pin"] = dict(ref, path=str((base / ref["path"]).resolve()))
+            docs["package_pin"] = dict(ref, path=str(section_path))
     if "measurement" in docs:
         policy = docs["measurement"]
         arm = check.mapping(policy["arms"], where="arms")[policy["canary"]]
@@ -316,15 +317,22 @@ def _check_join(stage, request, output):
     refs = dict(receipt=_file(output / ref["path"]), scope=_file(output / "scope.json"))
     if stage == "canary":
         proof = _file(output / "execution_order.json")
-        row, = arms.values()
-        require(_doc(proof) == _order_proof(row), "canary order differs from measured ranks")
+        require(_doc(proof) == _order_proof(arms), "canary order differs from measured ranks")
+        local_order = execution_order(request | dict(execution_order=proof), output, set(order))
+        require(local_order == order, "canary evidence differs from measured order")
         refs["execution_order"] = proof
     return refs
 
 
-def _order_proof(row):
-    return dict(manifest_sha256=row["manifest"]["sha256"],
-                ranks=[dict(census=c, trials=t) for c, t in zip(row["census"], row["trials"], strict=True)])
+def _order_proof(arms):
+    """Downstream containers mount the join directory, including its evidence copies."""
+    (arm, row), = arms.items()
+    ranks = []
+    for rank, (census, trials) in enumerate(zip(row["census"], row["trials"], strict=True)):
+        suffix = f"/rank-{rank}" if len(row["census"]) > 1 else ""
+        ranks.append({kind: dict(path=f"{kind}/{arm}{suffix}.data", sha256=ref["sha256"])
+                      for kind, ref in (("census", census), ("trials", trials))})
+    return dict(manifest_sha256=row["manifest"]["sha256"], ranks=ranks)
 
 
 def accept(stage, request, output):
@@ -518,8 +526,7 @@ def _execute(run_stage, stage, spec, output):
         operation = {"uniform": "placements", "canary": "join-stage2", "stage2": "join-stage2"}.get(stage, stage)
         _direct(run_stage, operation, spec, output)
         if stage == "canary":
-            row, = spec["arms"].values()
-            write(output, "execution_order.json", codec.encoded(_order_proof(row)))
+            write(output, "execution_order.json", codec.encoded(_order_proof(spec["arms"])))
 
 
 def run_worker(run_stage, stage, request_path, digest, attempt):

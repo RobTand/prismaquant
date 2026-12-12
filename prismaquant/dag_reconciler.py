@@ -164,6 +164,7 @@ class Reconciler:
     def _recover(self):
         """Restore every active claim, including attempts outside the selected graph."""
         active, history = {}, {}
+        lookup = getattr(self.backend, "accounting_record", self.backend.reconcile)
         for path in sorted(self.intents.glob("*.json")):
             raw, identity = read_document(path, 16 << 20)
             intent = decode_document(raw)
@@ -187,7 +188,7 @@ class Reconciler:
                 check.require(submitted == record.submission_id, "terminal pin differs from acknowledgement")
                 self.ledger.record(record, job, {})
             else:
-                observed = self.backend.reconcile(key)
+                observed = lookup(key)
                 if (observed is None or observed.attempt < spec.attempt) and (submitted or path.with_suffix(".unknown").exists()):
                     observed = record
                 if observed is None or observed.attempt < spec.attempt:
@@ -208,8 +209,6 @@ class Reconciler:
                 record = replace(record, submission_id=observed.submission_id)
                 if submitted and record.submission_id:
                     check.require(submitted == record.submission_id, "changed submission ID")
-                if record.submission_id and hasattr(self.backend, "validate_record"):
-                    self.backend.validate_record(spec, record, intent["after"])
                 if not submitted:
                     self._ack(record)
                 claims, _ = storage_claims(req, self.usage, self.ceiling)
@@ -248,6 +247,10 @@ class Reconciler:
             expected = bound.attempt(record.attempt)
             check.require(spec.argv == expected.argv and spec.operation == expected.operation
                           and spec.after_keys == expected.after_keys, "saved request differs")
+            if not pin.exists() and record.submission_id and hasattr(self.backend, "validate_record"):
+                adopted = self.backend.reconcile(record.node_key)
+                check.require(adopted and adopted.submission_id == record.submission_id, "changed submission ID")
+                self.backend.validate_record(spec, record, intent["after"])
             if job.active:
                 return job
             outputs = {}

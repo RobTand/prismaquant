@@ -341,3 +341,32 @@ def test_unclassified_native_failure_never_proves_a_retry_or_resource_refusal(na
     monkeypatch.setattr(flux, "collect_job", lambda saved, wait: flux.ExecutionResult(
         "failed", saved.job_id, saved.record_dir, code))
     assert backend.poll([sid])[sid].state == JobState.UNKNOWN
+
+
+def test_foreign_active_intent_is_charged_but_never_adopted(native, spark, tmp_path, monkeypatch):
+    from contextlib import closing
+    from prismaquant.dag_protocol import DiskUsage
+
+    backend, calls = native
+    pins = backend.records / "pins"
+    usage = lambda _: DiskUsage(device_id="shared", used_bytes=80, total_bytes=100)
+    foreign = CampaignGraph(dict(original=Node(("worker",), resource_req=ResourceReq(
+        output_bytes=8, exclusive="sparky", ttl_s=5))))
+    with closing(ControllerLedger(tmp_path / "original")) as db:
+        original = Reconciler(foreign, backend, db, pins, usage=usage).reconcile().records["original"]
+    key = original.node_key
+    monkeypatch.setattr(flux, "_source_identity", lambda root: dict(checkout=str(root), commit="e" * 40, tree="f" * 40))
+    other = adapter.FluxBackend(backend.checkout.with_name("other"), backend.records, clock=backend.clock)
+    local = CampaignGraph(dict(next=Node(("next",), resource_req=ResourceReq(output_bytes=1))))
+    spark.now += 10
+    with closing(ControllerLedger(tmp_path / "rebuilt")) as db:
+        run = Reconciler(local, other, db, pins, usage=usage)
+        assert "ceiling" in run.reconcile().waiting["next"]
+        assert db.reserved("shared") == 8 and "sparky" in spark.drains
+        assert db.db.execute("SELECT node,resource,state FROM attempts").fetchall() == [(key, "sparky", "RUNNING")]
+        refused = Reconciler(foreign, other, db, pins, usage=usage).reconcile().jobs["original"]
+        assert refused.failure == FailureClass.CONTRACT_FAILURE and "saved source" in refused.detail
+        assert len(calls) == 1 and not (pins / f"{key}.1.json").exists()
+        spark.exit = 0
+        assert run.reconcile().jobs["next"].state == JobState.PENDING
+        assert db.reserved("shared") == 1 and not spark.drains and len(calls) == 2

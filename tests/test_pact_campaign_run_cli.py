@@ -172,3 +172,51 @@ def test_tree_recovery_and_contested_install_never_replace_winner(tmp_path):
     (stage / "loop").symlink_to(stage)
     with pytest.raises(ValueError, match="regular"):
         artifact_tree_sha256(stage)
+
+
+@pytest.mark.parametrize("degree", [1, 2])
+def test_canary_proof_uses_only_joined_evidence(tmp_path, degree):
+    from pathlib import Path
+    from prismaquant import pact_campaign_reconcile as controller
+
+    output = tmp_path / "result"
+    row = dict(manifest={"sha256": "e" * 64}, census=[], trials=[])
+    expected = {}
+    for rank in range(degree):
+        for kind in ("census", "trials"):
+            raw = f"{kind}-{rank}".encode()
+            row[kind].append(dict(path=f"/unmounted/measure/{kind}-{rank}.json", sha256=sha256(raw).hexdigest()))
+            name = f"base/rank-{rank}.data" if degree == 2 else "base.data"
+            expected[output / kind / name] = raw
+
+    def join(argv):
+        assert argv[0] == "join-stage2" and Path(argv[2]) == output
+        for dest, raw in expected.items():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(raw)
+
+    controller._execute(join, "canary", dict(arms={"base": row}), output)
+    proof = json.loads((output / "execution_order.json").read_bytes())
+    assert proof["manifest_sha256"] == "e" * 64 and len(proof["ranks"]) == degree
+    for rank, refs in enumerate(proof["ranks"]):
+        for kind in ("census", "trials"):
+            ref = refs[kind]
+            assert not Path(ref["path"]).is_absolute()
+            path = (output / ref["path"]).resolve(strict=True)
+            assert path.is_relative_to(output) and path.read_bytes() == f"{kind}-{rank}".encode()
+            assert sha256(path.read_bytes()).hexdigest() == ref["sha256"]
+
+
+def test_relative_package_pin_resolves_once(tmp_path):
+    from pathlib import Path
+    from prismaquant import pact_campaign_reconcile as controller
+
+    spec = Path(recipe(tmp_path)[0])
+    document = json.loads(spec.read_bytes())
+    package = tmp_path / "specs/package.json"
+    package.parent.mkdir()
+    (tmp_path / "package").rename(package)
+    document["package"]["path"] = "specs/package.json"
+    spec.write_text(json.dumps(document))
+    _, docs = controller._recipe(spec, "verify")
+    assert docs["package_pin"] == dict(path=str(package), sha256=sha256(package.read_bytes()).hexdigest())

@@ -99,6 +99,10 @@ class FluxBackend:
     def reconcile(self, node_key: str) -> SubmissionRecord | None:
         return self._load_record(node_key, check_source=True)
 
+    def accounting_record(self, node_key: str) -> SubmissionRecord | None:
+        """Account for other checkouts without adopting their jobs."""
+        return self._load_record(node_key, check_source=False)
+
     def _load_record(self, node_key: str, *, check_source: bool) -> SubmissionRecord | None:
         root = self.records / check.sha256(node_key, where="node key")
         try:
