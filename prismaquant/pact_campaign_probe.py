@@ -422,6 +422,12 @@ def capture_routes(model, stacks, splits, *, batch=1):
     import torch
     packed = {}
     with ExitStack() as handles, torch.no_grad():
+        # All routes precede the head. Keep the native tail without the unused vocabulary projection.
+        if (head := getattr(model, "lm_head", None)) is not None:
+            def skip_head(*args, **kwargs):
+                x, = args or tuple(kwargs.values())
+                return x[..., :1]
+            handles.enter_context(patch.object(head, "forward", skip_head))
         received = {}
         def tap(layer, _module, args):
             _, ids, weights = args
@@ -561,6 +567,25 @@ def _stage1_sweep_bytes(config, tokens, boundary, batch, recompute):
                                       for layer in range(config.num_hidden_layers)))
 
 
+def _admit_stage1_window(guard, window, recompute, fixed):
+    """Check the source window again with the known work, before any layer read."""
+    from .memory_management import reserve_allocation
+
+    def reserve(check):
+        device, host = window
+        if recompute and not reserve_allocation(check, "Stage 1 layer recompute", cpu_bytes=host,
+                                                device_bytes=recompute + device):
+            return False
+        return all(work._replace(host=work.host + host, decode=work.decode + device).check(check)
+                   for work in fixed)
+
+    if isinstance(window, tuple):
+        reserve(guard.check)
+    else:
+        window.admit(guard.check, guard.reservation_probe, reserve)
+    return tuple(window)
+
+
 def _trace_unrouted(stacks, traces):
     absent = set()
     for _, groups, layer in stacks.values():
@@ -657,7 +682,6 @@ def _stage1(spec, base, output, device, lifetime):
         plan, spec, base, output, lifetime, device=device, resource_check=guard.check,
         resource_probe=guard.reservation_probe)
     progress("teacher head ready")
-    window_device, window_host = window
 
     def install(layer, ahead=None, load=install):
         progress(f"install layer {layer}")
@@ -731,13 +755,7 @@ def _stage1(spec, base, output, device, lifetime):
     first = min((layer_of[i] for i, _ in spaces), default=config.num_hidden_layers)
     recompute = {layer: layer_bytes(layer) for layer in range(first, config.num_hidden_layers + 1)}
     largest = _stage1_sweep_bytes(config, fit.shape[1], boundary, batch, recompute)
-    if spaces:
-        # No layer is installed yet: charge the teacher's layer window with the recompute.
-        reserve_allocation(guard.check, "Stage 1 layer recompute", cpu_bytes=window_host,
-                           device_bytes=largest + window_device)
-    for request in fixed_work.values():
-        # A fixed wire decodes while its layer window is installed.
-        request._replace(host=request.host + window_host, decode=request.decode + window_device).check(guard.check)
+    window_device, window_host = _admit_stage1_window(guard, window, largest if spaces else 0, fixed_work.values())
 
     cells_by_shard = [defaultdict(dict) for _ in rosters]
     identities = [{} for _ in rosters]
