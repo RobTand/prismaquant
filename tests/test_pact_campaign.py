@@ -956,6 +956,8 @@ def test_host_stage_checks_the_provisioned_producer_tree_before_tessera_loads(tm
     argv, env = command("export-arm", ["arm.json", "out"], environ={"PATH": "/bin", "PYTHONPATH": "/other"},
                         executable="/venv/bin/python")
     assert argv == ["/venv/bin/python", "-B", "-m", "prismaquant.pact_campaign", "export-arm", "arm.json", "out"]
+    assert command("wire-embedding", ["wire.json", "out"], environ={"PATH": "/bin"}, executable=argv[0]) == (
+        [*argv[:4], "wire-embedding", "wire.json", "out"], env)
     assert env == {"PATH": "/bin", "PYTHONPATH": f"{tool['CHECKOUT']}{os.pathsep}{tree}",
                    "PYTHONDONTWRITEBYTECODE": "1", "PYTHONSAFEPATH": "1"}
     for stage, environ, refusal in (("stage2", {}, "usage"), ("export-arm", {"PACT_IMAGE_DIGEST": "sha256:" + "0"*64},
@@ -6089,13 +6091,10 @@ def wire_reference(tmp_path, source, logical, calibration, h):
 
 @pytest.fixture
 def embedding_inputs(tmp_path, monkeypatch, put):
-    import tessera
     from prismaquant.pact_campaign_plan import _plan_embedding, format_entry
 
     monkeypatch.setattr("prismaquant.pact_campaign_io.CONTAINER_MARKERS", ())
     monkeypatch.delenv("PACT_IMAGE_DIGEST", raising=False)
-    monkeypatch.setattr("prismaquant.campaign_container_spec.pinned_tessera_mount",
-                        lambda *a: dict(source=str(Path(tessera.__file__).resolve().parents[1])))
     fmt, head, key = BF + "_R1024", "lm_head", EMB + ".weight"
     config = dict(architectures=[QWEN4_ARCH], model_type="qwen4_moe", vocab_size=64, hidden_size=256,
                   num_hidden_layers=1, tie_word_embeddings=False, mtp_num_hidden_layers=1, mtp_use_dedicated_embeddings=False)
@@ -6119,10 +6118,15 @@ def embedding_inputs(tmp_path, monkeypatch, put):
 
 
 @pytest.fixture
-def embedding_wire(tmp_path, put, embedding_inputs):
+def embedding_wire(tmp_path, put, embedding_inputs, monkeypatch):
+    import tessera
+
     spec = put("encode.json", embedding_inputs)
     root = tmp_path / "embedding"
-    campaign_main(["wire-embedding", str(tmp_path / spec["path"]), str(root)])
+    with monkeypatch.context() as patch:
+        patch.setattr("prismaquant.campaign_container_spec.pinned_tessera_mount",
+                      lambda *a: dict(source=str(Path(tessera.__file__).resolve().parents[1])))
+        campaign_main(["wire-embedding", str(tmp_path / spec["path"]), str(root)])
     pin = campaign_json((root / "wire-embedding.pin.json").read_bytes())
     assert pin["path"] == "wire-embedding.json"
     shard = read_pin(root, pin)
@@ -6134,6 +6138,52 @@ def embedding_wire(tmp_path, put, embedding_inputs):
     assert row["blob_bytes"] == blob.stat().st_size
     assert row["blob_sha256"] == row["source_wire_sha256"] == file_sha256hex(blob)
     return dict(pin, path=str(root / pin["path"]))
+
+
+def test_embedding_wire_requires_the_planned_source_and_rank_bytes(tmp_path, embedding_inputs, put):
+    from prismaquant.pact_campaign_wire import wire_embedding
+
+    spec = embedding_inputs
+    plan = read_pin(tmp_path, spec["plan_inputs"])
+    wrong = plan["embedding"] | dict(resident_bytes_by_rank=[1])
+    for change, reason in ((dict(plan_inputs=put("no-emb", plan | dict(embedding=None))), "requires embedding"),
+                           (dict(topology=put("foreign", {})), "topology"),
+                           (dict(source_files=put("changed", {})), "source identity"),
+                           (dict(plan_inputs=put("wrong-size", plan | dict(embedding=wrong))), "resident bytes")):
+        with pytest.raises(ValueError, match=reason):
+            wire_embedding(spec | change, tmp_path, tmp_path / "rejected")
+        assert not (tmp_path / "rejected").exists()
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_embedding_wire_jobs(tmp_path, campaign_checkout, embedding_inputs, embedding_wire, device, put):
+    pins = {key: embedding_inputs[key] for key in ("plan_inputs", "topology", "image")}
+    measurement = dict(device=device, source_files=embedding_inputs["source_files"])
+    for stage in ("wire-embedding", "export-arm"):
+        dest = tmp_path / ("jobs-" + stage)
+        request = dict(pins, stage=stage, work_dir=str(tmp_path / "work"), measurement=measurement)
+        directory = tmp_path / "model"
+        if stage == "export-arm":
+            directory = Path(embedding_wire["path"]).parent
+            catalog = put("joined/catalog.json", dict(catalog={}, input_scales=None))
+            request.update(arms={"sample": {}}, measurement=dict(measurement, catalog=catalog, embedding_wire=embedding_wire))
+        jobs(request, tmp_path, dest, dest)
+        row, = campaign_json((dest / "jobs.json").read_bytes())
+        spec = read_pin(dest, row["spec"])
+        assert spec["device"] == device and row["argv"][-3] == stage
+        if stage == "export-arm":
+            assert spec["embedding_wire"] == embedding_wire
+        else:
+            assert not {"hessian_reference", "hout_diags"} & spec.keys()
+        if device == "cpu":
+            assert (row["gpus"], row["placement"]) == (0, "x86_64")
+            assert row["argv"][1:4] == ["-I", "-B", str(campaign_checkout[0] / "tools/pact_host_stage.py")]
+        else:
+            launch = campaign_json(row["argv"][4].encode())
+            assert row["placement"] == "aarch64" and launch["pact_stage"] == stage
+            mounts = launch["container"]["mounts"]
+            assert dict(source=str(directory), target=str(directory), readonly=True) in mounts
+            assert any(m["target"] == "/tessera-producer" and m["readonly"] for m in mounts)
 
 
 def embedding_arm(root, spec, monkeypatch):
@@ -6156,8 +6206,9 @@ def embedding_arm(root, spec, monkeypatch):
         ref = wire_reference(root / unit, model, {unit: weights[unit + ".weight"]}, calibration, {unit: torch.eye(256)})
         inputs[key] = file_pin(ref)
     wires = root / "wires"
+    block, = read_pin(root, spec["topology"])["blocks"]
     with wire._wire_activation(plan, inputs, root) as activation:
-        receipt = wire._encode_wire_shard(plan, inputs, root, wires, "cpu", dict(module=head), [head], [fmt], activation)
+        receipt = wire._encode_wire_shard(plan, inputs, root, wires, "cpu", block, block["members"], [fmt], activation)
     catalog = read_pin(wires, receipt)["catalog"]
     row = catalog[fmt][head]
     row["rel_path"] = str(wires / row["file"])
@@ -6165,6 +6216,46 @@ def embedding_arm(root, spec, monkeypatch):
     mtp = root / "mtp"
     pin = wire.wire_mtp(inputs, root, mtp, device="cpu")
     return inputs | dict(mtp_wires=dict(pin, path=str(mtp / pin["path"])))
+
+
+def test_embedding_wire_refusals(tmp_path, monkeypatch, put, embedding_inputs, embedding_wire):
+    from prismaquant.pact_campaign_offload import export_arm
+
+    spec = embedding_arm(tmp_path, embedding_inputs, monkeypatch) | dict(embedding_wire=embedding_wire)
+    output = tmp_path / "arm"
+    export_plan(spec, tmp_path, output)
+    root = Path(embedding_wire["path"]).parent
+    shard = read_pin(tmp_path, embedding_wire)
+    row = shard["catalog"][BF + "_R1024"][EMB]
+    blob = root / row["rel_path"]
+    (root / "alias.tessera").symlink_to(blob)
+
+    def refuse(name, reason, **changes):
+        pin = write(root, name, codec.encoded(shard))
+        with pytest.raises(ValueError, match=reason):
+            export_arm(spec | dict(embedding_wire=dict(pin, path=str(root / name))) | changes, tmp_path, output)
+        assert not (output / "export_binding.json").exists()
+
+    plan = read_pin(tmp_path, spec["plan_inputs"])
+    refuse("absent", "without a planned embedding", plan_inputs=put("without", plan | dict(embedding=None)))
+    refuse("wrong-pin", "SHA-256 mismatch", embedding_wire=dict(embedding_wire, sha256="0"*64))
+    for field in ("plan_inputs", "topology", "source_files"):
+        with monkeypatch.context() as patch:
+            patch.setitem(shard["inputs"][field], "sha256", "0"*64)
+            refuse(field, "differ on " + field)
+    for i, path in enumerate(("../embedding/" + blob.name, str(blob), "alias.tessera")):
+        with monkeypatch.context() as patch:
+            patch.setitem(row, "file", path)
+            patch.setitem(row, "rel_path", path)
+            refuse(f"path-{i}", "regular file")
+    for field, value, reason in (("blob_bytes", 1, "size or digest"), ("blob_sha256", "0"*64, "physical wire"),
+                                 ("identity", row["identity"] | dict(unit="lm_head"), "identity"),
+                                 ("identity", row["identity"] | dict(calibration={}), "identity")):
+        with monkeypatch.context() as patch:
+            patch.setitem(row, field, value)
+            refuse(field + codec.sha256(value), reason)
+    blob.write_bytes(bytes(blob.stat().st_size))
+    refuse("changed", "size or digest")
 
 
 @pytest.mark.parametrize("historical", [False, True])
@@ -6186,6 +6277,12 @@ def test_embedding_wire_export(tmp_path, monkeypatch, embedding_inputs, embeddin
         spec = embedding_arm(tmp_path, embedding_inputs, patch)
     if historical:
         spec["cached_producer_commit"] = "a" * 40
+        forged = read_pin(tmp_path, embedding_wire)
+        forged["catalog"][BF + "_R1024"][EMB]["identity"]["encoder_source_sha256"] = "0"*64
+        root = Path(embedding_wire["path"]).parent
+        pin = write(root, "third", codec.encoded(forged))
+        with pytest.raises(ValueError, match="unknown embedding producer"):
+            export_arm(spec | dict(embedding_wire=dict(pin, path=str(root / "third"))), tmp_path, tmp_path, cached_producer=tree)
     fresh, adopted = tmp_path / "fresh", tmp_path / "adopted"
     export_plan(spec, tmp_path, fresh)
     export_arm(spec, tmp_path, fresh, cached_producer=tree)
