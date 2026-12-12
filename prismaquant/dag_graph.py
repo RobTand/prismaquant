@@ -12,6 +12,8 @@ from .staged_manifest import read_document
 
 TARGETS = ("plan", "capture", "wire", "stage1", "canary", "stage2", "price", "solve",
            "report", "stage4", "select", "package", "verify")
+
+
 @dataclass(frozen=True)
 class Node:
     argv: tuple[str, ...] = ()
@@ -64,6 +66,10 @@ class BoundJob:
     request: dict | None
     root: Path | None
     store: object
+
+    def accepted(self, outputs):
+        # Preserve provenance even when two requests produce the same bytes.
+        return outputs | {"@result": dict(sha256=self.spec.node_key)}
 
     def attempt(self, number, *, write=False):
         spec = replace(self.spec, attempt=number)
@@ -119,10 +125,8 @@ class CampaignGraph:
         if self.prepare:
             request = dict(schema="prismaquant.pact_job.v1", name=name, spec=self.prepare(name, parents))
             digest = codec.sha256(request)
-            argv = node.argv
         else:
-            argv = node.argv
-            digest = codec.sha256(dict(name=name, argv=argv, receipt=node.receipt))
+            digest = codec.sha256(dict(name=name, argv=node.argv, receipt=node.receipt))
         key = compute_node_key(stage, digest, pins)
-        spec = JobSpec(key, argv, node.resource_req, after, operation=stage if request else None)
+        spec = JobSpec(key, node.argv, node.resource_req, after, operation=stage if request else None)
         return BoundJob(spec, digest, pins, request, self.root / key if request else None, self.store)

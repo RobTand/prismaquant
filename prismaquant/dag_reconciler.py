@@ -12,7 +12,7 @@ from .dag_graph import CampaignGraph
 from .dag_protocol import (
     DiskUsage, ExclusiveLease, FailureClass, JobBackend, JobSpec, JobState, JobStatus, ResourceReq, SubmissionRecord, check,
 )
-from .digests import DIRECT_ASCII_STRICT as codec
+from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .mount_facts import descriptor_mount_id, find_mount
 from .staged_manifest import decode_document, publish_staged_json, read_document, unlink_owned
 
@@ -55,9 +55,11 @@ def _read_attempt(path):
 
 def _publish_attempt(path, value):
     try:
-        publish_staged_json(path, value)
+        return publish_staged_json(path, value)
     except FileExistsError:
-        check.require(codec.encoded(_read_attempt(path)) == codec.encoded(value), f"conflicting pin at {path}")
+        raw = read_document(path, 16 << 20)[0]
+        check.require(codec.encoded(decode_document(raw)) == codec.encoded(value), f"conflicting pin at {path}")
+        return bytes_sha256hex(raw)
 
 
 class ControllerLedger:
@@ -110,6 +112,7 @@ class CampaignStatus:
     waiting: dict = field(default_factory=dict)
     bound: dict = field(default_factory=dict)
     accepted: dict = field(default_factory=dict)
+    pins: dict = field(default_factory=dict)
     waiting_for_lease: bool = False
     coverage: dict = field(default_factory=dict)
 
@@ -251,16 +254,18 @@ class Reconciler:
             if job.state == JobState.SUCCEEDED:
                 outputs = bound.verify(self.graph.nodes[name], record, self.graph.accept, install=not pin.exists())
             data = dict(node_key=record.node_key, submission_id=record.submission_id, attempt=record.attempt,
+                        previous=record.previous,
                         state=job.state, failure=job.failure, detail=job.detail, intent=codec.sha256(intent),
                         request=bound.digest, inputs=bound.inputs, outputs=outputs)
             if pin.exists():
-                check.require(codec.encoded(_read_attempt(pin)) == codec.encoded(data), f"conflicting pin for {name}")
+                raw = read_document(pin, 16 << 20)[0]
+                check.require(codec.encoded(decode_document(raw)) == codec.encoded(data), f"conflicting pin for {name}")
+                digest = bytes_sha256hex(raw)
             else:
-                _publish_attempt(pin, data)
+                digest = _publish_attempt(pin, data)
             if job.state == JobState.SUCCEEDED:
-                # Bind provenance even if an intermediate step reproduces identical bytes.
-                result.accepted[name] = outputs | {"@result": dict(path=str(pin), sha256=codec.sha256(
-                    dict(request=bound.digest, inputs=bound.inputs, outputs=outputs)))}
+                result.accepted[name] = bound.accepted(outputs)
+                result.pins[name] = dict(path=str(pin), sha256=digest)
             return job
         except (KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
             return _failed(exc)
@@ -286,7 +291,8 @@ class Reconciler:
                             break
                 else:
                     result.waiting[name] = "not submitted"
-            self.backend.reclaim_expired_leases()
+            self.backend.reclaim_expired_leases(protected=frozenset(
+                key for key, (_, record, job, _) in saved.items() if record.lease and job.active))
             if result.halted or result.coverage:
                 return result
             slots = self.max_concurrent - sum(j.active for j in result.jobs.values())

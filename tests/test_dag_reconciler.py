@@ -48,8 +48,8 @@ class FakeJobBackend:
     def acquire_exclusive_lease(self, host_or_pool, owner, ttl_s):
         return ExclusiveLease(host_or_pool, owner, 100 + ttl_s)
 
-    def reclaim_expired_leases(self):
-        pass
+    def reclaim_expired_leases(self, *, protected):
+        self.protected = protected
 
     def status_lines(self, ids):
         return [f"{sid} {self.jobs[sid].state}" for sid in ids]
@@ -299,3 +299,60 @@ def test_largest_exact_claim_and_one_more_byte():
     usage = dag.DiskUsage(device_id="pool", used_bytes=80 * scale, total_bytes=100 * scale)
     assert dag.available(usage) == 8 * scale
     assert dag.available(replace(usage, used_bytes=88 * scale + 1)) == -1
+
+
+def test_alias_vector_and_unknown_lease_survive_missing_native_record(backend, ledger, tmp_path):
+    usage = lambda path: dag.DiskUsage(device_id="pool", used_bytes=80, total_bytes=100)
+    req = ResourceReq(output_bytes=5, extra_bytes={"/scratch": 3}, exclusive="gb10")
+    graph = CampaignGraph(dict(first=replace(ONE, resource_req=req),
+                               second=replace(ONE, resource_req=ResourceReq(output_bytes=1))))
+    backend.lose_ack = True
+    result = dag.Reconciler(graph, backend, ledger, tmp_path, usage=usage).reconcile()
+    key = result.records["first"].node_key
+    backend.records.clear()
+    with closing(dag.ControllerLedger(tmp_path / "fresh")) as db:
+        resumed = dag.Reconciler(graph, backend, db, tmp_path, usage=usage).reconcile()
+        assert resumed.jobs == {"first": JobStatus(JobState.UNKNOWN)}
+        assert resumed.waiting["second"] == "byte ceiling on pool: need 1, available 0"
+        assert db.reserved("pool") == 8 and backend.protected == {key}
+        assert db.db.execute("SELECT resource,expires FROM attempts").fetchall() == [("gb10", 700)]
+    assert len([e for e in backend.events if e[0] == "submit"]) == 1
+
+
+def test_trial_pin_alone_invalidates_full_join_and_all_descendants():
+    from prismaquant.dag_protocol import compute_node_key
+
+    pins = {"trials": "b" * 64, "census": "b" * 64}
+    assert compute_node_key("join", "a" * 64, pins) == "d9a18447996dbd1de36a8dbb3586e2088b97aec943798d541a78c32dc2dc8f44"
+    graph = CampaignGraph.pact(["uniform", "fit"], "uniform", lambda _: ONE)
+
+    def keys(digest):
+        bound, accepted = {}, {}
+        for name in graph.nodes:
+            job = bound[name] = graph.bind(name, bound, accepted)
+            refs = {"trials/0": dict(path="/same/fit/trials.json", sha256=digest)} if name == "measure[fit]" else {}
+            accepted[name] = job.accepted(refs)
+        return {n: job.spec.node_key for n, job in bound.items()}
+
+    original, revised = keys("a" * 64), keys("b" * 64)
+    assert {n for n in original if original[n] != revised[n]} == {
+        "stage2", "price", "solve", "report", "stage4", "select", "package", "verify"}
+
+
+def test_25_arm_gate_blocks_solve_then_reuses_eligible_evidence(backend, ledger, tmp_path):
+    arms = [f"arm{i}" for i in range(25)]
+    graph = CampaignGraph.pact(arms, arms[0], lambda _: ONE, until="solve")
+    missing = {"mixed": {"objective": "workload_ms", "errors": ["prefill edge missing"]}}
+    run = dag.Reconciler(graph, backend, ledger, tmp_path, gate=lambda n, _: missing if n == "price" else {})
+    for _ in graph.nodes:
+        status = run.reconcile()
+        if status.coverage:
+            break
+        backend.jobs.update(dict.fromkeys(backend.jobs, DONE))
+    assert status.coverage == missing and "solve" not in status.records
+    assert {f"measure[{name}]" for name in arms} <= status.accepted.keys()
+    assert "stage2" in status.accepted
+    prior = set(backend.records)
+    decode = dag.Reconciler(graph, backend, ledger, tmp_path, gate=lambda *_: {})
+    resumed = decode.reconcile()
+    assert set(backend.records) - prior == {resumed.records["solve"].node_key}

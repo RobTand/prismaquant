@@ -155,15 +155,15 @@ def artifact_tree_sha256(root: Path, *, sync=False) -> str:
                 finally:
                     os.close(child)
             else:
-                if not (stat.S_ISREG(info.st_mode)):
+                if not stat.S_ISREG(info.st_mode):
                     raise ValueError(f"not a regular file: {name}")
                 with regular_file(name, directory=directory) as stream:
                     entries[name] = ("file", SourceFence.from_stream(name, stream, directory=directory).sha256)
                     if sync:
                         os.fsync(stream.fileno())
-            if not (_signature(info) == _signature(os.lstat(name, dir_fd=directory))):
+            if _signature(info) != _signature(os.lstat(name, dir_fd=directory)):
                 raise ValueError(f"changed entry: {name}")
-        if not (before == _signature(os.fstat(directory))):
+        if before != _signature(os.fstat(directory)):
             raise ValueError("tree changed during verification")
         if sync:
             os.fsync(directory)
@@ -172,7 +172,7 @@ def artifact_tree_sha256(root: Path, *, sync=False) -> str:
     fd = _artifact_directory(root)
     try:
         digest = visit(fd)
-        if not (os.path.samestat(os.fstat(fd), root.lstat())):
+        if not os.path.samestat(os.fstat(fd), root.lstat()):
             raise ValueError("output directory changed")
         return digest
     finally:
@@ -200,14 +200,14 @@ class ArtifactStore:
         parent = _artifact_directory(self.root)
         try:
             if os.path.lexists(staged):
-                if not (artifact_tree_sha256(staged, sync=True) == expected):
+                if artifact_tree_sha256(staged, sync=True) != expected:
                     raise ValueError("staged tree differs")
                 try:
                     rename_new_at(parent, staged.name, target)
                 except FileExistsError:
                     pass
             os.fsync(parent)
-            if not (artifact_tree_sha256(dest) == expected):
+            if artifact_tree_sha256(dest) != expected:
                 raise ValueError("conflicting artifact tree")
             return dest
         finally:

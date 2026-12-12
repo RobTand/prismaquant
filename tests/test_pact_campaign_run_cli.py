@@ -58,7 +58,7 @@ def test_saved_status_and_replay_need_no_live_job_or_local_ledger(tmp_path, monk
     spec, out = recipe(tmp_path)
     db = tmp_path / "ledger"
     backend = SimpleNamespace(jobs={}, records={}, reconcile=lambda key: backend.records.get(key),
-                              poll=lambda ids: backend.jobs, reclaim_expired_leases=lambda: None)
+                              poll=lambda ids: backend.jobs, reclaim_expired_leases=lambda **kw: None)
     records = tmp_path / "domain"
 
     def make_plan(spec, base, output):
@@ -89,10 +89,14 @@ def test_saved_status_and_replay_need_no_live_job_or_local_ledger(tmp_path, monk
     monkeypatch.setattr(backend, "poll", lambda ids: pytest.fail("queried prior attempt"))
     assert pact_campaign.main(["status", out]) == 0
     assert json.loads(capsys.readouterr().out)["observed_at"] == 33 and not db.exists()
+    assert controller.run_campaign(spec, out, dry_run=True, until="plan")["missing"] == []
+    assert not db.exists()
     assert controller.run_campaign(spec, out, **kwargs)["exit_code"] == 0
     assert len(backend.jobs) == 1
     root = Path(out) / "objects" / attempt["key"] / "1/result"
     (root / "topology.json").unlink()
+    assert pact_campaign.main(["run", spec, out, "--dry-run", "--until", "plan"]) == 2
+    assert "output tree changed" in capsys.readouterr().out
     changed = controller.run_campaign(spec, out, **kwargs)
     assert changed["exit_code"] == 2 and changed["first_unmet"] == "plan"
     assert len(backend.jobs) == 1

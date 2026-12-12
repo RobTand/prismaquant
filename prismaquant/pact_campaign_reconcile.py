@@ -22,8 +22,8 @@ from .artifact_store import ArtifactStore, SourceFence, publish_atomic, artifact
 from .io_buffers import rename_new_at
 from .cost_stage_checkpoint import atomic_write_bytes
 from .dag_graph import CampaignGraph, Node, TARGETS, stage_of
-from .dag_protocol import FailureClass, JobState, ResourceReq, check
-from .dag_reconciler import ControllerLedger, Reconciler, available, filesystem_usage
+from .dag_protocol import FailureClass, JobState, ResourceReq, SubmissionRecord, check
+from .dag_reconciler import ControllerLedger, Reconciler, storage_claims
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .pact_campaign_io import campaign_json, campaign_label, campaign_solve_json, pin, pinned_bytes, read_pin, require, write
 from .staged_manifest import publish_staged_json, read_document
@@ -90,13 +90,14 @@ def _resolve_pins(value, base):
 def _recipe(spec, until):
     raw = spec.read_bytes()
     recipe = campaign_json(raw)
-    require(recipe["schema"] == SCHEMA and recipe.keys() <= {*SECTIONS, "schema"}, "unknown campaign schema or section")
+    require(isinstance(recipe, dict) and recipe["schema"] == SCHEMA and recipe.keys() <= {*SECTIONS, "schema"},
+            "unknown campaign schema or section")
     docs = {}
     for name, first in SECTIONS.items():
         if TARGETS.index(first) > TARGETS.index(until):
             continue
         ref = recipe[name]
-        require(ref.keys() == {"path", "sha256"}, f"{name} must be a file pin")
+        require(isinstance(ref, dict) and ref.keys() == {"path", "sha256"}, f"{name} must be a file pin")
         data = pinned_bytes(spec.parent, ref)
         parsed = campaign_solve_json(data) if name == "cases" else campaign_json(data)
         require(isinstance(parsed, dict) and parsed, f"empty {name} document")
@@ -109,7 +110,8 @@ def _recipe(spec, until):
             docs["package_pin"] = dict(ref, path=str((base / ref["path"]).resolve()))
     if "measurement" in docs:
         policy = docs["measurement"]
-        arm = policy["arms"][policy["canary"]]
+        arm = check.mapping(policy["arms"], where="arms")[policy["canary"]]
+        require(policy.get("observations", {}).keys() <= policy["arms"].keys(), "unknown observation arm")
         require(arm["layout"] == "uniform" and len(set(arm["pattern"])) == 1, "need a uniform canary")
         for name, pattern in policy["arms"].items():
             campaign_label(name)
@@ -213,8 +215,13 @@ def _prepare(docs, name, parents):
             item.update(checkpoint=str(Path(export["manifest"]["path"]).parent),
                         manifest_sha256=export["manifest"]["sha256"], export_binding=export["export_binding"])
         config = measurement.get("export" if stage == "export-arm" else "measure", {})
-        return plan | dict(measurement=config | common, arms={arm: item | dict(assignment=assignment)},
-                           observation=measurement.get("observations", {}).get(arm))
+        request = plan | dict(measurement=config | common, arms={arm: item | dict(assignment=assignment)})
+        if stage == "measure":
+            request["observation"] = measurement.get("observations", {}).get(arm)
+            if "checkpoint_mounts" in export:
+                item = request["arms"][arm]
+                item["checkpoint_mounts"] = export["checkpoint_mounts"]
+        return request
     options = draw.get(stage, {})
     if stage == "stage1":
         plan["wires"] = parents["wire"]["roster"]
@@ -251,7 +258,8 @@ def coverage(spec):
     for name, case in spec["cases"].items():
         try:
             _bind_problem(receipt, schedule, WorkloadSpec(**case["workload"]), WorkloadCaps(**case["caps"]),
-                          objective=case["objective"], require_positive_times="balanced_selection" in case)
+                          objective=case["objective"], require_positive_times=any(case.get(k) is not None
+                          for k in ("balanced_selection", "max_loss_rel")) or case["caps"].get("max_loss_rel") is not None)
         except CoverageError as exc:
             failures[name] = dict(objective=case["objective"], errors=str(exc).removeprefix("coverage_error: ").split(" | "))
     return failures
@@ -551,7 +559,12 @@ def run_worker(run_stage, stage, request_path, digest, attempt):
 def campaign_status(out):
     """Read the last observation without opening SQLite or querying the scheduler."""
     saved = campaign_json(read_document(Path(out).resolve() / "status.json", 16 << 20)[0])
-    require(saved["schema"] == "prismaquant.pact_status.v1" and saved["target"] in TARGETS, "unknown status")
+    require(saved["schema"] == "prismaquant.pact_status.v1" and saved["target"] in TARGETS
+            and saved["exit_code"] in (0, 2, 3, 4, 5), "unknown status")
+    if saved["exit_code"] == 0:
+        require(saved["target"] in saved["nodes"] and saved["nodes"].keys() == saved["attempts"].keys()
+                and all(a["state"] == JobState.SUCCEEDED and a["pin"] for a in saved["attempts"].values()),
+                "incomplete status")
     return saved
 
 
@@ -560,7 +573,8 @@ def campaign_snapshot(plan, result, records):
     for name, record in result.records.items():
         root = records / record.node_key / str(record.attempt)
         attempts[name] = dict(**asdict(result.jobs[name]), key=record.node_key, attempt=record.attempt,
-                              id=record.submission_id, logs=[str(root / stream) for stream in ("stdout", "stderr")])
+                              id=record.submission_id, pin=result.pins.get(name),
+                              logs=[str(root / stream) for stream in ("stdout", "stderr")])
     missing = [n for n in plan["nodes"] if n not in result.accepted]
     first = next((n for n, v in result.jobs.items() if v.failure or v.state == JobState.DEPENDENCY_FAILED),
                  next(iter(missing), None))
@@ -579,13 +593,42 @@ def campaign_snapshot(plan, result, records):
                        waiting=result.waiting, coverage=result.coverage, reason=reason, exit_code=code)
 
 
+def _preview_campaign(graph, plan, saved, gate):
+    bound, accepted, missing = {}, {}, []
+    for name, node in graph.nodes.items():
+        if all(p in accepted for p in node.after):
+            job = bound[name] = graph.bind(name, bound, accepted)
+            attempt = saved.get(name, {})
+            if attempt.get("key") == job.spec.node_key and attempt.get("pin"):
+                receipt = _doc(attempt["pin"])
+                record = SubmissionRecord(attempt["key"], attempt["id"], tuple(receipt["previous"]))
+                outputs = job.verify(node, record, graph.accept, install=False)
+                require(receipt["state"] == JobState.SUCCEEDED and receipt["node_key"] == record.node_key
+                        and receipt["submission_id"] == record.submission_id and receipt["attempt"] == record.attempt
+                        and receipt["inputs"] == job.inputs and receipt["request"] == job.digest
+                        and receipt["outputs"] == outputs, f"invalid saved result for {name}")
+                accepted[name] = job.accepted(outputs)
+                if failures := gate(name, accepted):
+                    return plan | dict(exit_code=5, reason="INSUFFICIENT_COVERAGE", first_unmet=name, coverage=failures)
+                continue
+        missing.append(name)
+        claims, capacity = storage_claims(node.resource_req)
+        for fs, size in claims.items():
+            if size > capacity[fs]:
+                return plan | dict(exit_code=3, reason="RESOURCE_REFUSAL", first_unmet=name, device=fs,
+                                   requested=size, available=capacity[fs])
+    return plan | dict(exit_code=0, reason="PREVIEW", missing=missing, first_unmet=next(iter(missing), None),
+                       deferred={n: [p for p in graph.parents[n] if p not in accepted] for n in missing if n not in bound})
+
+
 def run_campaign(spec, out, *, until="verify", dry_run=False, backend=None, ledger=LEDGER, records=RECORDS):
     spec, out = Path(spec).resolve(), Path(out).resolve()
     raw, docs = _recipe(spec, until)
     profile = docs["execution"]
     limits = dict(max_concurrent=check.integer(profile.get("max_concurrent", 8), where="max_concurrent", minimum=1),
                   max_retries=check.integer(profile.get("max_retries", 2), where="max_retries", minimum=0))
-    source = profile.get("commit")
+    saved = campaign_status(out) if dry_run and (out / "status.json").exists() else {}
+    source = profile.get("commit", saved.get("source"))
     if not dry_run and backend is None:
         from .dag_flux_backend import FluxBackend
         backend = FluxBackend(Path(__file__).resolve().parents[1], records)
@@ -593,27 +636,19 @@ def run_campaign(spec, out, *, until="verify", dry_run=False, backend=None, ledg
         source = backend._source["commit"]
     graph = _graph(docs, out, until, source)
     nodes = {n: dict(after=node.after, resources=asdict(node.resource_req)) for n, node in graph.nodes.items()}
-    plan = dict(schema="prismaquant.pact_status.v1", recipe=bytes_sha256hex(raw), target=until,
+    plan = dict(schema="prismaquant.pact_status.v1", recipe=bytes_sha256hex(raw), target=until, source=source,
                 targets=list(TARGETS[:TARGETS.index(until) + 1]), nodes=nodes, limits=limits)
-    for name, node in graph.nodes.items():
-        req = node.resource_req
-        free = available(filesystem_usage(req.filesystem))
-        if req.output_bytes > free or (name == "measure[" + str(docs.get("measurement", {}).get("canary")) + "]"
-                                      and docs["plan"]["tensor_parallel"] > 1):
-            return plan | dict(exit_code=3, reason="RESOURCE_REFUSAL", first_unmet=name,
-                               requested=req.output_bytes, available=free)
-    if dry_run:
-        missing = list(nodes)
-        if (out / "status.json").exists():
-            saved = campaign_status(out)
-            if saved["recipe"] == plan["recipe"]:
-                missing = [n for n in nodes if saved["attempts"].get(n, {}).get("state") != "SUCCEEDED"]
-        return plan | dict(exit_code=0, reason="PREVIEW", missing=missing,
-                           deferred={n: nodes[n]["after"] for n in missing if nodes[n]["after"]})
-    publish_atomic(out / "revisions", raw, name=plan["recipe"])
 
     def gate(name, accepted):
         return coverage(_solve_spec(docs["cases"], accepted)) if name == "price" else {}
+
+    for name in nodes:
+        if stage_of(name) == "measure" and docs["plan"]["tensor_parallel"] > 1:
+            return plan | dict(exit_code=3, reason="RESOURCE_REFUSAL", first_unmet=name,
+                               requested_ranks=docs["plan"]["tensor_parallel"], available_ranks=1)
+    if dry_run:
+        return _preview_campaign(graph, plan, saved.get("attempts", {}), gate)
+    publish_atomic(out / "revisions", raw, name=plan["recipe"])
 
     with closing(ControllerLedger(ledger)) as db:
         controller = Reconciler(graph, backend, db, records / "pins", gate=gate, **limits)
@@ -644,7 +679,7 @@ def main(argv):
     args = vars(parser.parse_args(argv))
     try:
         result = run_campaign(**args) if args.pop("action") == "run" else campaign_status(**args)
-    except (KeyError, TypeError, ValueError, OSError) as exc:
+    except (KeyError, TypeError, ValueError, OSError, AttributeError, IndexError) as exc:
         result = dict(exit_code=2, reason="CONTRACT_FAILURE", detail=str(exc))
     except (RuntimeError, sqlite3.Error, subprocess.SubprocessError) as exc:
         result = dict(exit_code=4, reason="UNRESOLVED", detail=str(exc))

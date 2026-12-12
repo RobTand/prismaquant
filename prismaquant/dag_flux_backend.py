@@ -244,8 +244,10 @@ class FluxBackend:
             break
         raise BlockingIOError("exclusive lease unavailable")
 
-    def reclaim_expired_leases(self) -> None:
+    def reclaim_expired_leases(self, *, protected=frozenset()) -> None:
         for path, lease, identity in self._lease_files():
+            if lease.owner in protected:
+                continue
             host = lease.resource_id
             record = self._load_record(lease.owner, check_source=False)
             if record and record.attempt > lease.prior_attempts:
