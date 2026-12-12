@@ -181,6 +181,31 @@ def test_device_admission_keeps_the_activation_operator(target, fmt, operator):
     assert not tier_admits_format("gfx1201", FORMATS[0] + "@" + NVFP4_T2)
 
 
+def test_selection_identifies_the_failing_operator_and_module(package):
+    catalog = _open(package)
+    table = catalog.table | {"formats": [FORMATS[1] + "@" + FP8_T2]}
+    index = catalog.index | {"sensitivity_sha256": codec.sha256(table)}
+    catalog = CheckpointCatalog(codec.encoded(index), codec.encoded(table))
+    with pytest.raises(ValueError, match=rf"self_attn.o_proj: sm_89 .*{FP8_T2} .*sm_121.*No verified revision"):
+        catalog.select(30 * 10**9, "sm_89", vision=True)
+    with pytest.raises(ValueError, match="gfx1201: Engram disk offload requires CUDA"):
+        catalog.select(30 * 10**9, "gfx1201")
+
+
+def test_hub_refuses_a_moving_reference_before_reading_the_index(monkeypatch, capsys):
+    from types import SimpleNamespace
+    import huggingface_hub as hub
+
+    class Moving:
+        def model_info(self, *args, **kwargs):
+            return SimpleNamespace(sha="catalog")
+
+    monkeypatch.setattr(hub, "HfApi", Moving)
+    with pytest.raises(SystemExit, match="2"):
+        main(["--hub", REPO, "select", "--budget", "30", "--platform", "sm_121"])
+    assert "immutable commit" in capsys.readouterr().err
+
+
 def test_cli_distinguishes_sources(capsys):
     main(["--help"])
     text = capsys.readouterr().out
@@ -266,7 +291,7 @@ def test_text_only_flagship_requires_exact_declared_arguments(package):
     assert "vision-00001.safetensors" not in choice.shards
     assert list(choice.required_engine_args) == index["flagship_engine_args"]
     index["flagship_engine_args"] = ["--trust-remote-code"]
-    with pytest.raises(ValueError, match="native revision differs"):
+    with pytest.raises(ValueError, match="flagship engine arguments differ"):
         CheckpointCatalog(codec.encoded(index), codec.encoded(catalog.table))
 
 
@@ -277,6 +302,8 @@ def test_launch_requirements_follow_the_assets_and_measured_options():
         launch_args(spec | dict(tokenizer_mode="auto"), {}, ple, "cuda")
     with pytest.raises(ValueError, match="requires CUDA"):
         launch_args(spec | dict(engram_disk_offload=True), {}, ple, "hip")
+    with pytest.raises(ValueError, match="requires Engram disk offload"):
+        launch_args(spec | dict(engram_disk_offload=False, repo_id=REPO), {}, ple, "cuda")
     assert list(launch_args(dict(assets={}), dict(model_type="qwen4_moe"), ple, "cuda")) == HF + DISK
     assert option_args(dict(max_model_len=8192, moe_backend="triton")) == (
         "--max-model-len", "8192", "--moe-backend", "triton")

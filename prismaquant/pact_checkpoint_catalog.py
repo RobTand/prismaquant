@@ -193,18 +193,24 @@ def required_engine_args(config, vision, mtp=False):
     return speculative
 
 
+def _launch_requirements(config, ple, backend, published):
+    qwen = config.get("model_type") in ("qwen4_exp", "qwen4_moe")
+    cuda_ple = bool(ple["shards"]) and backend == "cuda"
+    return qwen, cuda_ple, cuda_ple and (qwen or published)
+
+
 def launch_args(spec, config, ple, backend):
     """Resolve loader requirements from the pinned asset paths before flattening them."""
     from pathlib import Path
 
     compat = any("tokenizer-compat" in Path(ref["path"]).parts for ref in spec["assets"].values())
-    qwen = config.get("model_type") in ("qwen4_exp", "qwen4_moe")
+    qwen, cuda_ple, required = _launch_requirements(config, ple, backend, "repo_id" in spec)
     mode = spec.get("tokenizer_mode", "hf" if compat or qwen else "auto")
     require(mode in ("auto", "hf") and (not (compat or qwen) or mode == "hf"),
             "Qwen4 and compatibility assets require --tokenizer-mode hf")
-    cuda_ple = bool(ple["shards"]) and backend == "cuda"
-    disk = spec.get("engram_disk_offload", cuda_ple and (qwen or "repo_id" in spec))
+    disk = spec.get("engram_disk_offload", required)
     require(type(disk) is bool and (not disk or cuda_ple), "Engram disk offload requires CUDA and PLE shards")
+    require(not required or disk, "CUDA PLE launch requires Engram disk offload")
     return (HF_ENGINE_ARGS if mode == "hf" else ()) + (DISK_ENGINE_ARGS if disk else ())
 
 
@@ -216,9 +222,10 @@ def engine_options(plan):
 
 
 def option_args(options):
-    require(options == engine_options(options), "unknown catalog engine option")
+    ordered = engine_options(options)
+    require(options == ordered, "unknown catalog engine option")
     args = []
-    for key, value in engine_options(options).items():
+    for key, value in ordered.items():
         if key in ("moe_backend", "load_format", "safetensors_load_strategy"):
             require(isinstance(value, str) and flat_filename(value), f"invalid {key}")
         elif key == "gpu_memory_utilization":
@@ -417,6 +424,9 @@ class CheckpointCatalog:
         for name, tier in self.index["tiers"].items():
             require(tier["required_engine_args"] == list(self.engine_args(tier["vision"], tier["mtp"])),
                     f"tier {name} engine arguments differ")
+            if name == self.index.get("flagship") and "flagship_engine_args" in self.index:
+                require(self.index["flagship_engine_args"] == tier["required_engine_args"],
+                        "flagship engine arguments differ from its checkpoint")
             require(flat_filename(name) and tier["native_revision"] == self.native_revision(name, tier["vision"], tier["mtp"]),
                     f"native revision differs for {name}")
             extra = sum(head["resident_bytes"] for head in self._heads(tier["vision"], tier["mtp"]))
@@ -436,9 +446,14 @@ class CheckpointCatalog:
                 "serving recipe config differs from the source config digest")
         require(codec.sha256(recipe["optional_residency"]) == self.index["optional_residency_sha256"],
                 "optional residency differs from the serving recipe")
+        if "common_engine_args" in self.index:
+            qwen, cuda_ple, required = _launch_requirements(
+                config, self.components["ple"], recipe["manifest"]["pricing_backend"], "repo_id" in self.index)
+            disk = "--engram-config" in self.common_args
+            require((not qwen or "--tokenizer-mode" in self.common_args)
+                    and (not disk or cuda_ple) and (not required or disk), "missing or incompatible launch flags")
         require(self.text_engine_args == required_engine_args(config, False)
-                and tuple(recipe.get("common_engine_args", ())) == self.common_args
-                and ("--engram-config" not in self.common_args or recipe["manifest"]["pricing_backend"] == "cuda"),
+                and tuple(recipe.get("common_engine_args", ())) == self.common_args,
                 "serving recipe engine arguments differ")
         return recipe
 
@@ -560,7 +575,8 @@ class CheckpointCatalog:
                     activation_operators=sorted(operators), kv_reserve_bytes=choice.kv_reserve_bytes,
                     ple_storage_bytes=sum(self.shards[s]["bytes"] for s in ple["shards"]),
                     ple_host_bytes=host, uma_bytes_with_cpu_offload=choice.resident_bytes + host,
-                    peak_host_bytes=None, peak_gpu_bytes=None,
+                    peak_host_bytes=None, peak_gpu_bytes=None, peak_uma_bytes=None,
+                    engine_options=self.index.get("engine_options", {}),
                     required_engine_args=list(choice.required_engine_args), resident_params=resident_params,
                     resident_bytes=choice.resident_bytes, kv_headroom_bytes=(card_bytes or choice.budget_bytes
                     + choice.kv_reserve_bytes)
@@ -776,13 +792,14 @@ def _verify_catalog_revisions(output, revisions, spec, reuse):
             card = loader_json((output / name / SHIPCARD).read_bytes())
             CHECK.sha256(card.get("model_sha"), where=f"{name} model_sha")
             expected[SHIPCARD] = actual[SHIPCARD]
+            evidence = None
             if census := card["slots"].get("route.census"):
                 digest = CHECK.sha256(census.get("census_evidence_sha256"), where="route census")
                 evidence = route_census_evidence_name(digest)
                 require(evidence in actual and actual[evidence]["sha256"] == digest,
                         f"route census evidence differs in revision {name}")
                 expected[evidence] = actual[evidence]
-            model = {k: v for k, v in actual.items() if k != SHIPCARD and (not census or k != evidence)}
+            model = {k: v for k, v in actual.items() if k not in (SHIPCARD, evidence)}
             require(card["build"]["revision"] == name and card["build"]["files_sha256"] == codec.sha256(model)
                     and card["artifact_bytes"] == sum(catalog.shards[s]["bytes"] for s in choice.shards),
                     f"shipcard differs in revision {name}")
@@ -898,10 +915,12 @@ A named shared release can spend its configured B2 allowance to reduce repositor
                     resolve_platform_tier(tier)
                 except ValueError as exc:
                     raise ValueError(f"--platform: {exc}") from exc
+        transfer = {}
+
         def report(phase, download, disk):
             sizes = dict(download_bytes=download, additional_disk_bytes=disk)
             if phase == "checkpoint":
-                result.update(sizes)
+                transfer.update(sizes)
             print(codec.text(dict(phase=phase, **sizes)), file=sys.stderr, flush=True)
 
         if hub:
@@ -912,6 +931,9 @@ A named shared release can spend its configured B2 allowance to reduce repositor
             require(root.is_dir(), "LOCAL_PACKAGE_ROOT must contain catalog/. Use --hub OWNER/MODEL for a Hub ID")
             fetch = root.joinpath
         catalog = CheckpointCatalog(Path(fetch(INDEX)).read_bytes(), Path(fetch(SENSITIVITY)).read_bytes())
+        if hub:
+            require(catalog.index["catalog_revision"] == "catalog" and catalog.index.get("repo_id", repository) == repository,
+                    "Hub catalog repository or revision differs")
         if command == "diff":
             result = catalog.tier_diff(*operands)
         else:
@@ -926,7 +948,7 @@ A named shared release can spend its configured B2 allowance to reduce repositor
                 dest = Path(flags["output"])
                 catalog.materialize(choice, fetch, dest, report=report,
                                     acknowledge_engine_args=flags.get("acknowledge-engine-args", False))
-                result["serve_command"] = serve_command(str(dest), choice.required_engine_args)
+                result.update(transfer, serve_command=serve_command(str(dest.resolve()), choice.required_engine_args))
             else:
                 files = catalog.selected_files(choice)
                 download, disk = fetch.estimate(files) if hub else (0, sum(r["bytes"] for r in files.values()))

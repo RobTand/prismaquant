@@ -401,10 +401,11 @@ def _publish_revisions(output, catalog_root, catalog, recipe, choices, companion
     write(output, UPLOAD_PLAN, codec.encoded(dict(schema=f"{SCHEMA}.upload.v1", revisions=upload, reuse=reuse)))
 
 
-def package_campaign(spec, base, output, *, shipcard):
+def package_campaign(spec, base, output, *, shipcard=None):
     """Stage the frontier catalog and exact loader files for each published revision."""
     from .pact_campaign_plan import block_owners, output_head_tensor
 
+    require("repo_id" not in spec or shipcard is not None, "use the campaign package command for Hub publication")
     required_assets = {"tokenizer_config.json", *spec.get("required_loader_assets", [])}
     require(required_assets <= spec["assets"].keys(), "missing required loader assets")
     priced, variants, menus, provenance, topology = _campaign_prices(spec, base)
@@ -566,13 +567,10 @@ def package_campaign(spec, base, output, *, shipcard):
     if flagship.endswith("-mtp") and (refusal := components["mtp"]["refusal"]):
         raise ValueError(refusal)
     require(flagship in choices, "flagship must name a catalog tier")
-    if "flagship_engine_args" in spec:
-        require(spec["flagship_engine_args"] == list(choices[flagship].required_engine_args),
-                "flagship engine arguments differ from its checkpoint")
+    catalog = CheckpointCatalog(codec.encoded(index), sensitivity)
     native = {name: choices[name] for name, tier in index["tiers"].items() if tier["native_revision"]}
     require(flagship in native, "flagship must load with zero engine arguments beyond declared launch options")
     write(catalog_root, INDEX, codec.encoded(index))
-    catalog = CheckpointCatalog(codec.encoded(index), sensitivity)
     _publish_revisions(output, catalog_root, catalog, serving, native | {"main": choices[flagship]},
                        companion, base, spec.get("shipcards", {}), shipcard)
     verify_revision_trees(output)
