@@ -450,7 +450,8 @@ def _formula(census, rungs):
         profiles = expert_profiles(op, rungs)
         tables = census.tables(rungs)
         if tables is None:
-            coverage.require(tuple(rungs) == op.reference_rungs or len(set(rungs)) == 1,
+            coverage.require(tuple(rungs) == op.reference_rungs or
+                             (len(set(rungs)) == 1 and rungs[0] in census.anchors),
                              "missing served tables or exact routed census")
             key = census.use.operator if tuple(rungs) == op.reference_rungs else census.anchors[rungs[0]]
             coverage.require(census.rows[key], "missing routed resident backing")
