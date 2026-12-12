@@ -172,6 +172,23 @@ def test_a_library_that_does_not_load_gives_its_memfd_back(tmp_path, monkeypatch
     assert closed.value.errno == errno.EBADF and sealed not in rust_engines.sealed_cdylib_fds()
 
 
+def test_a_load_keeps_the_slot_of_a_load_in_flight_in_another_bridge(tmp_path, monkeypatch):
+    # #6312: each load pruned the slots that were not reserved. Before its flip, the slot of a load in flight is one.
+    seen, memfd = _stub_cdll(monkeypatch), rust_engines._memfd
+    for name in (b"one", b"two"):
+        (tmp_path / name.decode()).write_bytes(name)
+
+    def during_the_first_load(*flags):  # each bridge has its own lock, so a second load can run here
+        monkeypatch.setattr(rust_engines, "_memfd", memfd)
+        rs._open_library(str(tmp_path / "two"), bytes_sha256hex(b"two"))
+        return memfd(*flags)
+
+    monkeypatch.setattr(rust_engines, "_memfd", during_the_first_load)
+    rs._open_library(str(tmp_path / "one"), bytes_sha256hex(b"one"))
+    assert [Path(path).read_bytes() for path in seen] == [b"two", b"one"]
+    assert {int(Path(path).name) for path in seen} <= set(rust_engines.sealed_cdylib_fds())
+
+
 def test_mismatched_buffer_lengths_refuse_before_any_pointer_exists():
     for call in (lambda: rs.fit_shape(None, ["u", "u"], ["k"], [1.0, 2.0], {"k": (0.0,)}, "k"),
                  lambda: rs.dex(None, [1.0], [1.0, 2.0])):

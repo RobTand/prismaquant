@@ -14,7 +14,6 @@ import ctypes
 import fcntl
 from itertools import compress
 import json
-from operator import itemgetter
 import os
 from pathlib import Path
 import platform
@@ -376,7 +375,7 @@ LOAD_WORDING = {
     "abi": "{crate} ABI version differs",
     "symbol": "{crate} lacks a symbol: {detail}",
 }
-_SEALED: list = []  # one ``(memfd list, state)`` slot per library load; ``state[1]`` set means the memfd is reserved
+_SEALED: dict = {}  # ``id(state)`` to the ``(memfd list, state)`` slot of a library load; ``state[1]`` set means the memfd is reserved
 
 
 def _memfd(name: str, flags: int) -> int:
@@ -475,7 +474,7 @@ def _bind_cdylib(lib: ctypes.CDLL, prefix: str, abi: int, signatures: Mapping[st
 
 def sealed_cdylib_fds() -> tuple:
     """The memfds reserved for libraries that are, or may be, mapped: they stay open for the process."""
-    return tuple(fd for memfd, state in _SEALED if state[1] for fd in memfd)
+    return tuple(fd for memfd, state in list(_SEALED.values()) if state[1] for fd in memfd)
 
 
 def _settle(state: list, lib: list, ok: list) -> None:
@@ -511,7 +510,7 @@ def load_sealed_cdylib(crate: str, path: str, pin: str, *, prefix: str, abi: int
     the memfd open and reserved. ``_settle`` reverses it again, in the same statement, only once ``dlclose``
     has returned 0 or ``dlopen`` itself failed with an ``OSError``; then the memfd is closed and the slot reads
     as released. The worst an interrupt can do is leave an unmapped memfd open; it can never leave a mapped
-    object without its memfd. Released slots are pruned by the next load.
+    object without its memfd. A load removes only its own slot, with its memfd: a slot in flight reads as a released one.
     """
     def refusal(kind: str, detail: object = "") -> Exception:
         return error(wording[kind].format(env=KNOWN_CRATES[crate][0], crate=crate, path=path, detail=detail,
@@ -526,11 +525,11 @@ def load_sealed_cdylib(crate: str, path: str, pin: str, *, prefix: str, abi: int
     if (digest := bytes_sha256hex(blob)) != pin:
         raise refusal("digest", digest)
     try:
-        _SEALED[:] = compress(_SEALED, map(itemgetter(1), map(itemgetter(1), _SEALED)))  # keep reserved
         memfd, lib, ok, state, outer = [], [], [], [1, 0], ExitStack()
-        _SEALED.append((memfd, state))
+        _SEALED[id(state)] = memfd, state
         try:
             try:
+                outer.callback(deque, map(_SEALED.pop, compress((id(state),), state), (None,)), 0)
                 outer.callback(deque, map(os.close, filter((0).__le__, compress(memfd, state))), 0)
                 outer.callback(_settle, state, lib, ok)
                 memfd.append(_memfd(crate, _MFD | _MFD_EXEC))
