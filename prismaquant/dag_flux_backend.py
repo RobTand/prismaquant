@@ -1,7 +1,7 @@
 """Translate campaign jobs into saved native launches and owned Spark drains."""
 
 from collections.abc import Sequence
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from functools import cached_property
 from pathlib import Path
 import shlex
@@ -18,13 +18,18 @@ from .staged_manifest import decode_document, publish_staged_json, read_document
 _SPARKS = ("sparky", "sparklina")
 
 
+@dataclass(frozen=True)
+class _DrainLease(ExclusiveLease):
+    prior_attempts: int
+
+
 def _fv1e(host, *args):
     tool = "/mnt/shared/flux-migration/lead-1114/tools/fxe.sh"
     return subprocess.run(["/bin/bash", tool, host, *args], capture_output=True, text=True,
                           check=True, timeout=30).stdout.strip()
 
 
-def _campaign_verdict(result):
+def _campaign_verdict(result, *, proxy: bool):
     if result.query_error or result.status == "unknown":
         return JobStatus(JobState.UNKNOWN, detail=result.query_error or "")
     if result.status == "failed":
@@ -34,7 +39,7 @@ def _campaign_verdict(result):
             failure = FailureClass.RESOURCE_REFUSAL
         elif code in (75, None):
             failure = FailureClass.INFRA_FAULT
-        elif code == 255:  # A proxy disconnect leaves the remote outcome unknown.
+        elif code == 255 and proxy:  # A proxy disconnect leaves the remote outcome unknown.
             return JobStatus(JobState.UNKNOWN, detail="lost connection")
         else:
             failure = FailureClass.CONTRACT_FAILURE
@@ -65,6 +70,9 @@ class FluxBackend:
         return saved
 
     def reconcile(self, node_key: str) -> SubmissionRecord | None:
+        return self._load_record(node_key, check_source=True)
+
+    def _load_record(self, node_key: str, *, check_source: bool) -> SubmissionRecord | None:
         root = self.records / check.sha256(node_key, where="node key")
         try:
             entries = {p.name for p in root.iterdir()}
@@ -79,7 +87,8 @@ class FluxBackend:
             except (flux.SubmissionUnknown, FileNotFoundError):
                 check.require(i == len(entries), "retry after an unknown attempt")
                 return SubmissionRecord(node_key, None, tuple(ids), lease)
-            check.require(flux._saved_launch(saved)["source"] == self._source, "saved source differs from checkout")
+            if check_source:
+                check.require(flux._saved_launch(saved)["source"] == self._source, "saved source differs from checkout")
             ids.append(SubmissionId(f"{node_key}/{i}/{saved.job_id}"))
         return SubmissionRecord(node_key, ids[-1], tuple(ids[:-1]), lease) if ids else None
 
@@ -138,12 +147,17 @@ class FluxBackend:
             return winner
         return SubmissionRecord(key, SubmissionId(f"{key}/{spec.attempt}/{saved.job_id}"), history, lease)
 
+    def _job_status(self, sid, *, cancel=False):
+        saved = self._saved(sid)
+        result = flux.cancel_job(saved) if cancel else flux.collect_job(saved, wait=False)
+        proxy = result.status == "failed" and flux._saved_launch(saved)["argv"][0] == "/usr/bin/ssh"
+        return _campaign_verdict(result, proxy=proxy)
+
     def poll(self, ids: Sequence[SubmissionId]) -> dict[SubmissionId, JobStatus]:
-        return {sid: _campaign_verdict(flux.collect_job(self._saved(sid), wait=False)) for sid in ids}
+        return {sid: self._job_status(sid) for sid in ids}
 
     def cancel(self, id: SubmissionId) -> None:
-        job = _campaign_verdict(flux.cancel_job(self._saved(id)))
-        if job.active:
+        if self._job_status(id, cancel=True).active:
             raise RuntimeError("cancellation unconfirmed")
 
     def status_lines(self, ids: Sequence[SubmissionId]) -> list[str]:
@@ -155,7 +169,8 @@ class FluxBackend:
     def _lease_files(self):
         for path in self.leases.glob("*.json"):
             raw, identity = read_document(path, 4096)
-            lease = ExclusiveLease(**decode_document(raw))
+            lease = _DrainLease(**decode_document(raw))
+            check.integer(lease.prior_attempts, where="prior attempts", minimum=0)
             check.require(lease.resource_id in _SPARKS and path.stem == lease.resource_id, "invalid lease host")
             yield path, lease, identity
 
@@ -176,10 +191,13 @@ class FluxBackend:
         for host in hosts:
             check.require(host in _SPARKS, "unknown exclusive resource")
             path = self.leases / f"{host}.json"
-            lease = held or ExclusiveLease(host, owner, self.clock() + ttl_s)
-            if not held:
+            if held:
+                lease = held
+            else:
                 if path.exists() or _fv1e(host, "resource", "drain", "-no", "{reason}"):
                     continue
+                prior = self.reconcile(owner)
+                lease = _DrainLease(host, owner, self.clock() + ttl_s, prior.attempt if prior else 0)
                 try:
                     publish_staged_json(path, asdict(lease))
                 except FileExistsError:
@@ -189,7 +207,7 @@ class FluxBackend:
             if not current:
                 _fv1e(host, "resource", "drain", "0", reason)
                 current = _fv1e(host, "resource", "drain", "-no", "{reason}")
-            if current == reason and not _fv1e(host, "jobs", "-no", "{id}"):
+            if current == reason and not _fv1e(host, "jobs", "--filter=running", "-no", "{id}"):
                 return lease
             break
         raise BlockingIOError("exclusive lease unavailable")
@@ -197,8 +215,8 @@ class FluxBackend:
     def reclaim_expired_leases(self) -> None:
         for path, lease, identity in self._lease_files():
             host = lease.resource_id
-            record = self.reconcile(lease.owner)
-            if record:
+            record = self._load_record(lease.owner, check_source=False)
+            if record and record.attempt > lease.prior_attempts:
                 sid = record.submission_id
                 if sid is None or self.poll([sid])[sid].active:
                     continue

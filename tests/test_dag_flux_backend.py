@@ -98,42 +98,25 @@ def test_proxy_renders_one_shell_safe_command(native, host):
     assert shlex.split(calls[0][-1]) == list(TASK.argv)
 
 
-def test_owned_drain_expiry_cannot_release_a_live_job_or_a_foreign_drain(native, monkeypatch):
+def test_owned_drain_expiry_cannot_release_a_live_job_or_a_foreign_drain(native, spark):
     backend, calls = native
-    now, drains = [10], {}
-    backend.clock = lambda: now[0]
-
-    def fxe(host, *args):
-        if args == ("resource", "drain", "-no", "{reason}"):
-            return drains.get(host, "")
-        if args == ("resource", "undrain", "0"):
-            del drains[host]
-        elif args[:3] == ("resource", "drain", "0"):
-            assert host not in drains
-            drains[host] = args[-1]
-        else:
-            assert args == ("jobs", "-no", "{id}")
-        return ""
-
-    monkeypatch.setattr(adapter, "_fv1e", fxe)
+    drains = spark.drains
     lease = backend.acquire_exclusive_lease("sparky", TASK.node_key, 5)
     assert drains["sparky"].startswith("pq-") and lease.expires_at == 15
     with pytest.raises(BlockingIOError):
         backend.acquire_exclusive_lease("sparky", "b" * 64, 1)
     backend.submit(replace(TASK, resource_req=ResourceReq(exclusive="sparky", memory_gib=80, gpus=4)), after=())
     assert "--requires=host:sparky" in calls[0]
-    now[0] = 100
-    result = flux.ExecutionResult("running", "101", backend.records / TASK.node_key / "1")
-    monkeypatch.setattr(flux, "collect_job", lambda saved, wait: result)
+    spark.now = 100
     backend.reclaim_expired_leases()
     assert "sparky" in drains
-    result = replace(result, status="succeeded", payload_exit=0)
+    spark.exit = 0
     backend.reclaim_expired_leases()
     assert drains == {}
     backend.acquire_exclusive_lease("sparky", "b" * 64, 2)
     drains["sparky"] = "someone-else"
     backend.acquire_exclusive_lease("sparklina", "c" * 64, 2)
-    now[0] += 3
+    spark.now += 3
     backend.reclaim_expired_leases()
     assert drains == {"sparky": "someone-else"}
 
@@ -273,7 +256,7 @@ def spark(native, monkeypatch):
             assert host not in state.drains
             state.drains[host] = args[-1]
         else:
-            assert args[0] == "jobs"
+            assert args in (("jobs", "-no", "{id}"), ("jobs", "--filter=running", "-no", "{id}"))
             return "\n".join(job for job, phase in state.jobs.items()
                              if "--filter=running" not in args or phase in ("RUN", "CLEANUP"))
         return ""
