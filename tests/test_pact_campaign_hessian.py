@@ -387,6 +387,66 @@ def unsupported_clone(*args):
     raise OSError(errno.EOPNOTSUPP, "unsupported")
 
 
+@pytest.mark.parametrize("process_global", [True, False], ids=["global", "native"])
+def test_overlapping_fit_writes_keep_alignment(tmp_path, monkeypatch, clone_files, process_global):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Event
+    from unittest.mock import patch
+    from torch.utils import serialization
+
+    # Torch 2.11 uses a shared setting. Newer Torch builds use context-local overrides.
+    if process_global:
+        save = SimpleNamespace(storage_alignment=64, compute_crc32=True)
+        monkeypatch.setattr(serialization, "config", SimpleNamespace(
+            save=save, load=serialization.config.load,
+            patch=lambda key, value: patch.object(save, key.removeprefix("save."), value)))
+    save = serialization.config.save
+    first_gate, first_done, gates = Event(), Event(), Barrier(4, timeout=60)
+    original = stage.write_activation_cache_entry
+    shared = {}
+
+    def write_pair(directory, name, *args, **kwargs):
+        path = original(directory, name, *args, **kwargs)
+        if name.endswith(".gate_proj"):
+            if name == "0.gate_proj":
+                first_gate.set()
+            gates.wait()
+            if name != "0.gate_proj":
+                assert first_done.wait(60)
+        else:
+            shared[name] = kwargs["serialized_digest"].shared_bytes
+        return path
+
+    def submit(fn, *args):
+        job = pool.submit(fn, *args)
+        if not jobs:
+            job.add_done_callback(lambda _: first_done.set())
+            assert first_gate.wait(60)
+        jobs.append(job)
+        return job
+
+    # Four writers, below 8 MiB in total. Worker zero exits between the other gate and up writes.
+    jobs, grams, keys = [], {}, {}
+    for i in range(4):
+        pair = (f"{i}.gate_proj", f"{i}.up_proj")
+        keys.update(zip(pair, pair))
+        grams[pair] = stage._FitGram(64)
+        grams[pair].accumulate(torch.full((1, 64), float(i + 1)), 1)
+    monkeypatch.setattr(stage, "write_activation_cache_entry", write_pair)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        monkeypatch.setattr(stage, "ENGINE", SimpleNamespace(width=5, submit=submit))
+        writes = stage._FitWrites(tmp_path, keys, SimpleNamespace(check=lambda *a, **k: None), 8 << 20, keys)
+        entries, *_ = writes.write_layers((g for g in [grams]), SimpleNamespace(require_unchanged=lambda: None), cuda=False)
+    assert save.storage_alignment == 64
+    assert shared.keys() == {f"{i}.up_proj" for i in range(4)}
+    assert all(size >= 64 * 64 * 4 for size in shared.values())
+    for name, entry in entries.items():
+        path = tmp_path / entry["path"]
+        assert file_sha256hex(path) == entry["sha256"]
+        payload = torch.load(path, weights_only=True, mmap=True)
+        assert payload["name"] == name and torch.all(payload["hessian"] == (int(name[0]) + 1)**2)
+
+
 def test_fit_disk_admission_requires_clone_support_for_shared_space(tmp_path, monkeypatch, clone_files):
     # Two 64 MiB Grams. Space covers one Gram, the largest temporary file and metadata.
     units = {f"expert.0.{role}_proj": dict(tensor=f"expert.0.{role}_proj.weight", rows=1, cols=4096,
