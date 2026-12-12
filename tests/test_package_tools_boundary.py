@@ -4,9 +4,16 @@ The wheel ships ``prismaquant`` only, so each reach into ``tools/`` fails in
 an installed package. The gate finds three kinds in ``prismaquant/``:
 
 - ``import``: an import of a module under ``tools``, at any depth;
-- ``launch``: ``tools.<module>`` in a string or bytes constant outside
-  docstrings, such as a ``python -m`` argument or a help text;
-- ``path``: ``tools/<path>`` in such a constant, or a ``/ "tools"`` operand.
+- ``launch``: ``tools.<module>`` in a string or bytes constant, spelled to its
+  last name, such as a ``python -m`` argument;
+- ``path``: ``tools/<path>`` in such a constant, or ``"tools"`` as a ``/``
+  operand or as an argument of ``Path``, ``os.path.join`` or ``joinpath``.
+
+A docstring and a message are not a reach. A message is the text of a raised
+exception, or an argparse ``help``, ``description`` or ``epilog``. A call
+inside a message is code, and the gate reads it. ``tools/<path>`` below another
+directory, such as ``/source/tools/x.py``, counts only when the repository has
+``tools/<path>``; if not, the path is in another tree.
 
 Each ``import`` is one line of ``tests/boundary_allowlists/package_tools.txt``;
 each ``launch`` and ``path`` is one line of ``package_tools_strings.txt``. A
@@ -19,20 +26,46 @@ import ast
 import re
 from collections import Counter
 
-from tests.boundary_gate import assert_equal, code_strings, python_files
+from tests.boundary_gate import ROOT, assert_equal, code_strings, python_files
 
-_STRINGS = (("launch", re.compile(r"(?<![\w./-])tools\.[A-Za-z_]\w*")),
+_STRINGS = (("launch", re.compile(r"(?<![\w./-])tools(?:\.[A-Za-z_]\w*)+")),
             ("path", re.compile(r"(?<![\w.-])tools/[\w./-]*")))
+_MESSAGES = ("help", "description", "epilog")
+_PATH_CALLS = ("Path", "PurePath", "PurePosixPath", "join", "joinpath")
 
 
-def tools_references(source: str) -> list[tuple[str, str]]:
-    """``(kind, value)`` for each reach into ``tools``, spelled as written."""
+def _message_ids(tree: ast.AST) -> set[int]:
+    """``id()`` of each constant of a message, through ``+`` and f-strings and no further."""
+    pending = [arg for node in ast.walk(tree) if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call)
+               for arg in node.exc.args]
+    pending += [node.value for node in ast.walk(tree) if isinstance(node, ast.keyword) and node.arg in _MESSAGES]
+    ids: set[int] = set()
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.Constant):
+            ids.add(id(node))
+        elif isinstance(node, ast.JoinedStr):
+            pending += node.values
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            pending += [node.left, node.right]
+    return ids
+
+
+def tools_references(source: str, in_repository=lambda path: True) -> list[tuple[str, str]]:
+    """``(kind, value)`` for each reach into ``tools``, spelled as written.
+
+    ``in_repository`` tells if the repository has ``tools/<path>``, for a path below another directory.
+    """
     tree = ast.parse(source)
     # Python can normalize a non-ASCII identifier to "tools".
     if "tools" not in source and source.isascii():
         return []
-    found = [(kind, token) for _, value in code_strings(tree)
-             for kind, pattern in _STRINGS for token in pattern.findall(value)]
+    messages = _message_ids(tree)
+    found = [(kind, token) for node, value in code_strings(tree) if id(node) not in messages
+             for kind, pattern in _STRINGS for match in pattern.finditer(value)
+             # A sentence period is not part of a path.
+             if (token := match[0].rstrip("."))
+             and (value[match.start() - 1:match.start()] != "/" or in_repository(token))]
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             found += [("import", alias.name) for alias in node.names
@@ -43,6 +76,10 @@ def tools_references(source: str) -> list[tuple[str, str]]:
                       if node.module == "tools" else [("import", node.module)])
         elif (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div)
               and isinstance(node.right, ast.Constant) and node.right.value == "tools"):
+            found.append(("path", "tools"))
+        elif (isinstance(node, ast.Call)
+              and getattr(node.func, "attr", getattr(node.func, "id", None)) in _PATH_CALLS
+              and any(isinstance(arg, ast.Constant) and arg.value == "tools" for arg in node.args)):
             found.append(("path", "tools"))
     return found
 
@@ -61,7 +98,7 @@ def test_scanner_sees_launches_and_paths_in_strings():
               'C = ROOT / "tools" / "c.json"\nD = b"/source/tools/d.py and x-tools/e.py"\n'
               'E = payload["tools"]\n')
     assert sorted(tools_references(source)) == [
-        ("launch", "tools.a"), ("launch", "tools.b"), ("path", "tools"), ("path", "tools/d.py")]
+        ("launch", "tools.a"), ("launch", "tools.b.main"), ("path", "tools"), ("path", "tools/d.py")]
 
 
 def test_scanner_spells_a_reach_whole_and_reads_no_message():
@@ -90,7 +127,7 @@ def test_scanner_sees_path_calls_and_only_the_tools_of_this_repository():
 def test_package_references_to_tools_equal_the_frozen_allowlists():
     live = Counter(f"{rel}\t{kind}\t{value}"
                    for rel, source in python_files("prismaquant")
-                   for kind, value in tools_references(source))
+                   for kind, value in tools_references(source, lambda path: (ROOT / path).exists()))
     imports = Counter({key: count for key, count in live.items() if "\timport\t" in key})
     remedy = "move the logic into a package owner and leave tools argv and printing"
     assert_equal(imports, "package_tools.txt", remedy)
