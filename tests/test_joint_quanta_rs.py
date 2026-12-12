@@ -412,7 +412,7 @@ def test_an_interrupt_at_any_line_neither_leaks_nor_double_closes_a_descriptor(t
         _audit(events, kept)
         for descriptor in kept:
             real_close(descriptor)
-        for memfd, state in rust_engines._SEALED:  # release the reservations this run made
+        for memfd, state in rust_engines._SEALED.values():  # release the reservations this run made
             state[1] = state[1] and not set(memfd) & set(kept)
         if not interrupted:
             _require(not kept, "a finished rollback left its memfd recorded")
@@ -457,7 +457,7 @@ def _is_mapped(descriptor):
 def test_the_ownership_flip_reserves_the_slot_at_once():
     """``state.reverse()`` alone makes a registered slot show up in ``sealed_cdylib_fds()``, and back again."""
     memfd, state = [7], [1, 0]
-    with mock.patch.object(rust_engines, "_SEALED", [(memfd, state)]):
+    with mock.patch.object(rust_engines, "_SEALED", {0: (memfd, state)}):
         _require(rust_engines.sealed_cdylib_fds() == ())
         state.reverse()
         _require(rust_engines.sealed_cdylib_fds() == (7,))

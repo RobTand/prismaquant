@@ -2778,8 +2778,10 @@ read as reserved, so recording needs no callback and no `contextlib` frame: an i
 at any later point, inside `dlopen` or inside `ExitStack.__exit__` included, leaves the
 `memfd` open and reserved. It is reversed back, in the same statement, only once
 `dlclose` returned 0 or `dlopen` itself failed. An interrupt can at worst leave an
-unmapped `memfd` open; it can never leave a mapped object without its `memfd`. Released
-slots are pruned by the next load. The loaded handle is cached under `(path, pin)` for the life of
+unmapped `memfd` open; it can never leave a mapped object without its `memfd`. A load takes
+only its own slot out of `_SEALED`, on the exit that closes its `memfd`: before its flip, the slot of a load
+in flight in another bridge reads as a released slot does, so no load removes the slot of another (#6312).
+The loaded handle is cached under `(path, pin)` for the life of
 the process (append-only, never closed), so every later call with the same pair reads no
 disk and keeps the call near 0.6 ms; a different path or pin misses the cache and is
 verified in full. The `memfd` of a loaded library also stays open for the life of the
