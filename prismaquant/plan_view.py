@@ -3,24 +3,28 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from itertools import groupby
+import json
 from math import prod
 import re
 from typing import Any, Literal
 
+from . import pact_campaign_roles as roles
 from .activation_operators import candidate_format, grid_family
 from .contract_checks import Contract
 from .digests import DIRECT_ASCII_STRICT as codec
-from .pact_campaign_roles import (
-    PROJECTIONS, embedding_owner, module_role_formats, optional_component, require_distinct_block_owners,
-)
+from .model_structure_metadata import read_structure_document
+from .pact_campaign_roles import PROJECTIONS, embedding_owner
 
 _check = Contract()
 _Doc = Mapping[str, Any]
 _Shape = tuple[int, int]
 _Kind = Literal["body", "lm_head", "embed_tokens", "mtp", "passthrough"]
+_role_formats: Callable[[_Doc, dict[str, str]], tuple[dict[str, str], str]] = roles.module_role_formats
+_check_owners: Callable[[dict[str, tuple[str, str]]], None] = roles.require_distinct_block_owners
+_component: Callable[[str], str | None] = roles.optional_component
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,7 +96,7 @@ class _Frame:
     resident: tuple[int, ...]
 
 
-def _shape(dims: Sequence[int], name: str) -> _Shape:
+def _unit_shape(dims: Sequence[int], name: str) -> _Shape:
     rows, cols = dims
     return (_check.integer(rows, where=f"{name} rows", minimum=1),
             _check.integer(cols, where=f"{name} cols", minimum=1))
@@ -113,22 +117,17 @@ def _body_members(plan: _Doc, profile: _Doc | None, topology: _Doc | None) -> di
             raise ValueError("duplicate topology module")
         return grouped | {m: tuple(names) for m, names in plan["fixed_members"].items()}
 
-    from .model_profiles.structure import ModelStructureSpec, load_structure_spec
-
-    spec = (ModelStructureSpec.from_dict(profile) if profile is not None
-            else load_structure_spec(plan["profile"]) if "profile" in plan else None)
+    if profile is None and "profile" in plan:
+        profile = json.loads(read_structure_document(plan["profile"]) or "{}")
+    fused = {g["target"]: g["members"] for g in (profile or {}).get("fused_groups", ())}
     grouped = {}
     for module in plan["producer_modules"]:
-        members = (module,)
-        if spec and module not in plan["source_keys"]:
-            for group in spec.fused_groups:
-                if module.endswith("." + group.target_suffix):
-                    prefix = module.removesuffix(group.target_suffix)
-                    members = tuple(prefix + suffix for suffix in group.member_suffixes)
-                    break
-        grouped[module] = members
+        suffix = next((s for s in fused if module.endswith("." + s)), None)
+        grouped[module] = tuple(module.removesuffix(suffix) + part for part in fused[suffix]) if suffix else (module,)
     for module, stack in plan["stacks"].items():
         count = _check.integer(stack["experts"], where=module, minimum=1)
+        if count * len(PROJECTIONS) > len(plan["expert_units"]):
+            raise ValueError(f"incomplete routed stack {module}")
         grouped[module] = tuple(f"{module}.{i}.{role}" for i in range(count) for role in PROJECTIONS)
     return grouped
 
@@ -139,57 +138,89 @@ def _manifest_roles(info: _Doc, tensors: dict[str, str]) -> tuple[dict[str, str]
         if tensor not in tensors or tensors[tensor] in shapes:
             raise ValueError(f"unknown or interleaved manifest tensor {tensor}")
         rows = 0
-        columns = set()
+        geometries = set()
         for role in parts:
-            n, k = _shape((role["rows"], role["cols"]), tensor)
+            n, k = _unit_shape((role["rows"], role["cols"]), tensor)
             if role.get("row_offset", 0) != rows or role.get("padding_rows", 0):
                 raise ValueError(f"invalid manifest slice at {tensor}")
-            columns.add(k)
+            geometries.add((k, role.get("source_rows", n)))
             rows += n
-        if len(columns) != 1 or role.get("source_rows", rows) != rows:
+        if geometries != {(k, rows)}:
             raise ValueError(f"incomplete manifest tensor {tensor}")
         shapes[tensors[tensor]] = rows, k
     if tuple(shapes) != tuple(tensors.values()):
         raise ValueError("manifest members differ from the plan")
-    formats, _ = module_role_formats(info, tensors)
+    formats, _ = _role_formats(info, tensors)
     return formats, shapes
+
+
+def _entry_format(entry: _Doc) -> str:
+    return candidate_format(f"{grid_family(entry['grid'])}_R{entry['q256']}", entry.get("activation_contract"))
+
+
+def _rank_prices(module: str, prices: Sequence[int] | None, info: _Doc | None,
+                 embedding: _Doc, tp: int) -> tuple[int, ...]:
+    if module == embedding.get("owner"):
+        from tessera.vocab_geometry import embedding_partition
+
+        expected = tuple(embedding["resident_bytes_by_rank"])
+        if len(expected) != tp or (prices is not None and tuple(prices) != expected):
+            raise ValueError("embedding rank bytes differ from plan")
+        for rank, size in enumerate(expected):
+            _, start, stop = embedding_partition(embedding["shape"][0], tp, rank)
+            if (_check.integer(size, where=module, minimum=0) > 0) != (start < stop):
+                raise ValueError(f"embedding price differs from rank {rank} ownership")
+        if info is not None:
+            whole = _check.integer(info["resident_bytes_resident_mode"], where=module, minimum=1)
+            fitted = tuple(info["resident_bytes_by_rank"])
+            if (tp == 1 and expected != (whole,)) or fitted not in (expected, (whole,)):
+                raise ValueError("embedding manifest differs from plan")
+        return expected
+    if prices is None and info and "resident_bytes_resident_mode" in info:
+        prices = (info["resident_bytes_resident_mode"],)
+    return tuple(_check.integer(n, where=f"{module} resident bytes", minimum=1) for n in prices or ())
 
 
 def _frames(plan: _Doc, profile: _Doc | None, manifest: _Doc | None, topology: _Doc | None,
             header: _Doc, prices: Mapping[str, Sequence[int]]) -> tuple[_Frame, ...]:
+    if ("embedding_format" in plan and "embedding" not in plan) or ("mtp_formats" in plan and "mtp_plan" not in plan):
+        raise ValueError("sidecar selections require the materialized plan_inputs")
     members = _body_members(plan, profile, topology)
     native = dict(plan["producer_modules"])
     native.update({m: s["source"] for m, s in plan["stacks"].items()})
     runtime = dict(plan["runtime_modules"])
-    if not members or members.keys() != runtime.keys() or members.keys() != native.keys():
+    if (not members or members.keys() != runtime.keys() or members.keys() != native.keys()
+            or plan["producer_modules"].keys() & plan["stacks"].keys()):
         raise ValueError("body owners differ from plan")
     sources = dict(plan["source_keys"])
     experts = dict(plan["expert_units"])
     stacks = dict(plan["stacks"])
     head = plan.get("output_head_tensor", sources.get("lm_head"))
-    for m, names in members.items():
-        if head and any(sources.get(n) == head for n in names):
-            native[m] = runtime[m]
+    if head and head not in sources.values() and head not in plan.get("passthrough", {}):
+        raise ValueError("output head is missing from the plan")
     fixed = {}
     for module, names in plan["fixed_members"].items():
         if members.get(module) != tuple(names):
             raise ValueError(f"wrong fixed members for {module}")
-        key = native[module] if module in stacks else sources[names[0]]
-        entry = plan["fixed_entries"][key]
-        fixed[module] = candidate_format(f"{grid_family(entry['grid'])}_R{entry['q256']}", entry.get("activation_contract"))
+        keys = (native[module],) if module in stacks else (sources[n] for n in names)
+        fixed[module], = {_entry_format(plan["fixed_entries"][k]) for k in keys}
+        if topology and topology["fixed_wire_manifest"].get(module) != fixed[module]:
+            raise ValueError(f"wrong topology format for {module}")
 
-    embedding = plan.get("embedding")
-    mtp = plan.get("mtp_plan", {})
+    embedding: _Doc = _check.mapping(plan.get("embedding", {}), where="embedding")
+    mtp: _Doc = _check.mapping(plan.get("mtp_plan", {}), where="mtp_plan")
     if "embedding" in plan:
-        owner = embedding_owner(embedding["tensor"])
-        if owner != embedding["owner"] or owner in members:
+        owner = embedding_owner(_check.string(embedding.get("tensor"), where="embedding tensor"))
+        if owner != embedding.get("owner") or owner in members:
             raise ValueError("invalid embedding owner")
         members[owner] = (owner,)
         sources[owner] = embedding["tensor"]
         native[owner], runtime[owner] = owner, embedding["runtime_module"]
         fixed[owner] = _check.string(embedding["format"], where="embedding format")
+        if _entry_format(embedding["entry"]) != fixed[owner]:
+            raise ValueError("embedding format differs from entry")
     if "mtp_plan" in plan:
-        draft = mtp["formats"]
+        draft = mtp.get("formats", {})
         if (not draft or draft.keys() != mtp["members"].keys() or draft.keys() != mtp["runtime_modules"].keys()
                 or draft.keys() & members.keys()):
             raise ValueError("incomplete or overlapping MTP roster")
@@ -201,7 +232,11 @@ def _frames(plan: _Doc, profile: _Doc | None, manifest: _Doc | None, topology: _
         runtime.update(mtp["runtime_modules"])
         fixed.update({m: _check.string(fmt, where=m) for m, fmt in draft.items()})
 
-    require_distinct_block_owners({m: (native[m], runtime[m]) for m in members})
+    if head:
+        for m, names in members.items():
+            if len(names) == 1 and sources.get(names[0]) == head:
+                native[m] = runtime[m]
+    _check_owners({m: (native[m], runtime[m]) for m in members})
     sources.update({n: row["tensor"] for n, row in experts.items()})
     names_all = [n for names in members.values() for n in names]
     if (set(names_all) != sources.keys() or len(names_all) != len(sources)
@@ -212,6 +247,7 @@ def _frames(plan: _Doc, profile: _Doc | None, manifest: _Doc | None, topology: _
     if not prices.keys() <= members.keys():
         raise ValueError("unknown resident price owner")
 
+    layers = {b["module"]: b["layer_index"] for b in (topology or {}).get("blocks", ()) if "layer_index" in b}
     frames = []
     for m, names in members.items():
         if not names:
@@ -219,22 +255,28 @@ def _frames(plan: _Doc, profile: _Doc | None, manifest: _Doc | None, topology: _
         info = manifest["modules"][native[m]] if manifest is not None else None
         formats: dict[str, str] = {}
         shapes: dict[str, _Shape] = {}
-        if info is not None:
+        if manifest is not None:
+            if not info:
+                raise ValueError(f"missing manifest roles for {m}")
             formats, shapes = _manifest_roles(info, {sources[n]: n for n in names})
         count = _check.integer(stacks[m]["experts"], where=m, minimum=1) if m in stacks else 0
         if count and len(names) != len(PROJECTIONS) * count:
             raise ValueError(f"incomplete routed stack {m}")
+        kind: _Kind = ("mtp" if m in mtp.get("formats", {}) else "embed_tokens" if m == embedding.get("owner")
+                       else "lm_head" if sources[names[0]] == head else "body")
+        layer = layers.get(m, stacks.get(m, {}).get("layer", _layer(m))) if kind == "body" else None
+        if layer is not None:
+            _check.integer(layer, where=m, minimum=0)
         units = []
         for i, name in enumerate(names):
             tensor = sources[name]
-            kind: _Kind = ("mtp" if m in mtp.get("formats", {}) else "embed_tokens" if embedding and m == embedding["owner"]
-                           else "lm_head" if tensor == head else "body")
             expert = None
             shape = shapes.get(name)
             if count:
                 row = experts[name]
                 expert = _check.integer(row["expert"], where=name, minimum=0)
-                if (expert, row["projection"]) != (i // 3, PROJECTIONS[i % 3]):
+                index, projection = divmod(i, len(PROJECTIONS))
+                if (expert, row["projection"]) != (index, PROJECTIONS[projection]):
                     raise ValueError(f"wrong expert ownership at {name}")
                 dims = (row["rows"], row["cols"])
             elif kind == "embed_tokens":
@@ -242,7 +284,7 @@ def _frames(plan: _Doc, profile: _Doc | None, manifest: _Doc | None, topology: _
             else:
                 dims = header.get(tensor, {}).get("shape")
             if dims is not None:
-                declared = _shape(dims, name)
+                declared = _unit_shape(dims, name)
                 if shape and declared != shape:
                     raise ValueError(f"manifest shape differs at {name}")
                 shape = declared
@@ -251,16 +293,8 @@ def _frames(plan: _Doc, profile: _Doc | None, manifest: _Doc | None, topology: _
             if m in fixed and fmt != fixed[m]:
                 raise ValueError(f"wrong fixed format for {m}")
             units.append(DeployedUnit(name, tensor, m, kind, fmt, shape,
-                                      _shape(local, name) if local else None, _layer(m), expert))
-        rates = prices.get(m)
-        if kind == "embed_tokens":
-            rates = embedding["resident_bytes_by_rank"]
-            if info and info.get("resident_bytes_by_rank", rates) != rates:
-                raise ValueError("embedding rank bytes differ from plan")
-        elif rates is None and info and "resident_bytes_resident_mode" in info:
-            rates = (info["resident_bytes_resident_mode"],)
-        resident = tuple(_check.integer(n, where=f"{m} resident bytes", minimum=0 if kind == "embed_tokens" else 1)
-                         for n in rates or ())
+                                      _unit_shape(local, name) if local is not None else None, layer, expert))
+        resident = _rank_prices(m, prices.get(m), info, embedding, plan["tensor_parallel"])
         frames.append(_Frame(runtime[m], tuple(units), count, resident))
     return tuple(frames)
 
@@ -308,15 +342,22 @@ class PlanView:
         tp = _check.integer(plan["tensor_parallel"], where="tensor_parallel", minimum=1)
         frames = _frames(plan, profile, manifest, topology, header or {}, resident_by_rank or {})
         shared = plan.get("shared_files", {}).get("weight_map", {})
-        fixed = tuple((name, _check.integer(size, where=name, minimum=0))
-                      for name, size in plan.get("fixed_source_bytes", {}).items() if name not in shared)
-        passthrough = tuple(DeployedUnit(name.removesuffix(".weight"), name, name.removesuffix(".weight"),
+        source = plan.get("fixed_source_bytes", {})
+        passthroughs = plan.get("passthrough", {})
+        if (not passthroughs.keys() <= source.keys() or not shared.keys() <= source.keys()
+                or not set(passthroughs.values()) <= {"PASSTHROUGH", "BF16"}
+                or any(u.tensor in source for f in frames for u in f.units)):
+            raise ValueError("invalid fixed source ownership")
+        components = {None, "mtp"} if "mtp_plan" in plan else {None}
+        fixed = tuple((name, _check.integer(size, where=name, minimum=0)) for name, size in source.items()
+                      if name not in shared and _component(name) in components)
+        passthrough = tuple(DeployedUnit(name, name, name.removesuffix(".weight"),
                                         "passthrough", fmt, None, None, _layer(name), None)
-                            for name, fmt in plan.get("passthrough", {}).items())
+                            for name, fmt in passthroughs.items())
         workspace = tuple((_check.integer(i, where="layer", minimum=0),
                            _check.integer(n, where="reverse workspace", minimum=1))
                           for i, n in (reverse_workspace or {}).items())
-        object.__setattr__(self, "plan_inputs_sha256", codec.sha256(plan))
+        object.__setattr__(self, "plan_inputs_sha256", codec.sha256_streamed(plan))
         object.__setattr__(self, "tensor_parallel", tp)
         object.__setattr__(self, "_frames", frames)
         object.__setattr__(self, "_fixed", fixed)
@@ -339,7 +380,8 @@ class PlanView:
         if ep > 1 and not any(f.experts for f in self._frames):
             raise ValueError("ep_size requires a routed stack")
         replicas = [name for name, _ in self._fixed]
-        shards: dict[int, list[str]] = defaultdict(list)
+        tp_shards: list[str] = []
+        ep_shards: dict[int, list[str]] = defaultdict(list)
         total: Counter[int] = Counter()
         for frame in self._frames:
             module = frame.units[0].module
@@ -350,9 +392,9 @@ class PlanView:
                 cut = _tp_sharded(u, tp)
                 split |= cut
                 if u.expert is not None and ep > 1:
-                    shards[u.expert // (frame.experts // ep)].append(u.name)
+                    ep_shards[u.expert // (frame.experts // ep)].append(u.name)
                 elif cut:
-                    shards[-1].append(u.name)
+                    tp_shards.append(u.name)
                 else:
                     replicas.append(u.name)
             size = tp * (ep if frame.experts else 1)
@@ -365,7 +407,7 @@ class PlanView:
                 total[rank] += price
         base = sum(n for _, n in self._fixed)
         replicated = tuple(replicas)
-        return tuple(RankStorage(t, e, replicated, tuple(shards[-1] + shards[e]), base + total[e * tp + t])
+        return tuple(RankStorage(t, e, replicated, tuple(tp_shards + ep_shards[e]), base + total[e * tp + t])
                      for e in range(ep) for t in range(tp))
 
 
@@ -397,7 +439,7 @@ def check_single_layer_vram_fit(plan_view: PlanView, *, device_bytes: int, uma: 
     allowance = device_bytes - reserve
     payload: Counter[int | None] = Counter()
     for name, size in plan_view._fixed:
-        if not optional_component(name):
+        if not _component(name):
             payload[_layer(name)] += size
     for frame in plan_view._frames:
         first = frame.units[0]
@@ -415,6 +457,8 @@ def check_single_layer_vram_fit(plan_view: PlanView, *, device_bytes: int, uma: 
     workspace = dict(plan_view._workspace)
     if not payload or not payload.keys() <= workspace.keys():
         raise ValueError("missing reverse workspace for decoder layers")
+    if any(f.units[0].kind == "lm_head" for f in plan_view._frames) and max(payload) + 1 not in workspace:
+        raise ValueError("missing reverse workspace for lm_head")
     worst = max(workspace, key=lambda i: payload[i] + workspace[i])
     required = persistent + payload[worst] + workspace[worst]
     if required > allowance:

@@ -1,5 +1,6 @@
 """CPU metadata only. One worker, 2 GiB, no checkpoint payloads."""
 
+from collections.abc import Callable
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 import sys
@@ -7,13 +8,15 @@ from typing import Any
 
 import pytest
 
+from prismaquant import pact_campaign_io
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
-from prismaquant.pact_campaign_io import read_pin, write
 from prismaquant.plan_view import (
     DispatchedOp, NumericClass, PlanView, check_numeric_class_compat, check_single_layer_vram_fit,
 )
 
 Doc = dict[str, Any]
+write: Callable[[Path, str, bytes], Doc] = pact_campaign_io.write
+read_pin: Callable[[Path, Doc], Doc] = pact_campaign_io.read_pin
 QKV = "model.layers.0.self_attn.qkv_proj"
 Q, K, V = (QKV.replace("qkv", role) for role in "qkv")
 MOE = "model.layers.1.mlp.experts"
@@ -114,6 +117,27 @@ def test_sidecar_format_and_plan_members_must_agree() -> None:
     plan["mtp_plan"]["members"].clear()
     with pytest.raises(ValueError, match="MTP roster"):
         PlanView(plan)
+    del plan["mtp_plan"]
+    with pytest.raises(ValueError, match="sidecar selections"):
+        PlanView(plan | {"mtp_formats": {"dense": FMT}})
+
+
+def test_custom_topology_and_header_before_export() -> None:
+    body, table = "decoder.0.projection", "decoder.0.ngram.weight"
+    topology = dict(blocks=[dict(module=body, members=[body], layer_index=0)], fixed_wire_manifest={})
+    plan = dict(tensor_parallel=1, source_keys={body: body + ".weight"}, producer_modules={body: body},
+                runtime_modules={body: "projection"}, topology_sha256=codec.sha256(topology), fixed_members={},
+                stacks={}, expert_units={}, passthrough={table: "PASSTHROUGH"}, fixed_source_bytes={table: 2 * GIB},
+                shared_files=dict(weight_map={table: "ple.safetensors"}))
+    view = PlanView(plan, topology=topology, header={body + ".weight": dict(shape=[256, 512])},
+                    resident_by_rank={body: [31000]}, reverse_workspace={0: 100})
+    assert [u.kind for u in view.deployed_units()] == ["body", "passthrough"]
+    assert view.dispatched_ops() == (DispatchedOp(body, "projection", (body,)),)
+    assert view.rank_local_storage()[0].resident_bytes == 31000
+    assert check_single_layer_vram_fit(view, device_bytes=GIB, uma=False).required_bytes == 262244
+    topology["blocks"].clear()
+    with pytest.raises(ValueError, match="topology differs"):
+        PlanView(plan, topology=topology)
 
 
 def test_tp2_uses_local_prices_and_pinned_shapes() -> None:
@@ -141,6 +165,19 @@ def test_ep2_owns_whole_experts_and_repeats_dense_frames() -> None:
         assert set(rank.replicated) == {Q, K, V, HEAD, EMB, MTP, NORM}
     with pytest.raises(ValueError, match="not divisible"):
         view.rank_local_storage(ep_size=3)
+
+
+def test_combined_tp_ep_uses_prices_in_physical_rank_order() -> None:
+    plan, manifest = campaign(2)
+    prices = {QKV: [1200, 1200], HEAD: [2400, 2400], MOE: [4100, 4200, 4300, 4400]}
+    view = PlanView(plan, manifest=manifest, resident_by_rank=prices)
+    assert [(r.ep_rank, r.tp_rank, r.resident_bytes) for r in view.rank_local_storage(2, 2)] == [
+        (0, 0, 8876), (0, 1, 8876), (1, 0, 9076), (1, 1, 9076)]
+    with pytest.raises(ValueError, match="tp_size"):
+        view.rank_local_storage()
+    plan["embedding"]["resident_bytes_by_rank"] = [600]
+    with pytest.raises(ValueError, match="embedding rank bytes"):
+        PlanView(plan, manifest=manifest)
 
 
 @pytest.mark.parametrize("bad", [0, -1, True, 1.0, None])
@@ -195,6 +232,9 @@ def test_reverse_checks_the_simultaneous_peak_and_exact_boundary() -> None:
         check_single_layer_vram_fit(view, device_bytes=396671, uma=False, reserve_fraction=0)
     with pytest.raises(ValueError, match="workspace"):
         check_single_layer_vram_fit(PlanView(plan, manifest=manifest), device_bytes=128 * GIB, uma=True)
+    with pytest.raises(ValueError, match="lm_head"):
+        missing = PlanView(plan, manifest=manifest, reverse_workspace={0: 200000, 1: 1})
+        check_single_layer_vram_fit(missing, device_bytes=128 * GIB, uma=True)
 
 
 @pytest.mark.parametrize("bad", [-1, 1, False, float("inf"), float("nan")])
