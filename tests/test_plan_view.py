@@ -140,6 +140,29 @@ def test_custom_topology_and_header_before_export() -> None:
         PlanView(plan, topology=topology)
 
 
+@pytest.mark.parametrize("tp", [1, 2])
+def test_stock_vocabulary_is_deployed_once_without_a_dispatch(tmp_path: Path, tp: int) -> None:
+    head, embed = "lm_head.weight", EMB + ".weight"
+    body = "model.layers.0.mlp.down_proj"
+    plan = dict(tensor_parallel=tp, producer_modules={body: body}, runtime_modules={body: body},
+                source_keys={body: body + ".weight"}, rank_shapes={body: [128, 128 // tp]},
+                stacks={}, expert_units={}, fixed_members={}, fixed_source_bytes={head: 24576, embed: 24576},
+                output_head_tensor=head if tp == 2 else None, passthrough={head: "PASSTHROUGH"} if tp == 2 else {})
+    pinned = read_pin(tmp_path, write(tmp_path, "plan_inputs.json", codec.encoded(plan)))
+    header = {head: dict(shape=[96, 128]), embed: dict(shape=[96, 128]), body + ".weight": dict(shape=[128, 128])}
+    prices = {body: [1024] * tp}
+    view = PlanView(pinned, header=header, resident_by_rank=prices)
+    assert sorted((u.name, u.kind) for u in view.deployed_units()) == sorted(
+        [(body, "body"), (HEAD, "lm_head"), (EMB, "embed_tokens")])
+    assert view.dispatched_ops() == (DispatchedOp(body, body, (body,)),)
+    for rank in view.rank_local_storage(tp):
+        # Each stock tensor has 128 padded rows. There is no second charge for the head entry.
+        assert rank.resident_bytes == (66560 if tp == 1 else 33792)
+        assert set(rank.replicated if tp == 1 else rank.sharded) == {HEAD, EMB, body}
+    with pytest.raises(ValueError, match="stock vocabulary"):
+        PlanView(pinned, resident_by_rank=prices).rank_local_storage(tp)
+
+
 def test_tp2_uses_local_prices_and_pinned_shapes() -> None:
     plan, manifest = campaign(2)
     prices = {QKV: [1200, 1200], HEAD: [2400, 2400]}
@@ -167,6 +190,33 @@ def test_ep2_owns_whole_experts_and_repeats_dense_frames() -> None:
         view.rank_local_storage(ep_size=3)
 
 
+@pytest.mark.parametrize(("profile", "block"), [("lfm2_moe", "feed_forward"), ("minimax_m2", "block_sparse_moe")])
+def test_routed_projection_aliases_follow_producer_order(tmp_path: Path, profile: str, block: str) -> None:
+    # LFM2 layer 10 exports 32 triples with checkpoint names w1, w3, w2.
+    module = f"model.layers.10.{block}.experts"
+    suffix = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}
+    experts = {}
+    for row in routed(32, 2048, 1792).values():
+        name = f"{module}.{row['expert']}.{suffix[row['projection']]}"
+        experts[name] = row | dict(tensor=name + ".weight")
+    members = tuple(f"{module}.{i}.{role}" for i in range(32) for role in ("w1", "w3", "w2"))
+    topology = dict(blocks=[dict(module=module, members=members, layer_index=10)])
+    plan = dict(profile=profile, tensor_parallel=1, producer_modules={}, source_keys={}, fixed_members={},
+                stacks={module: dict(source=module, experts=32, layer=10, source_layout="unpacked_per_expert")},
+                runtime_modules={module: module}, expert_units=experts, topology_sha256=codec.sha256(topology))
+    pinned = read_pin(tmp_path, write(tmp_path, "plan_inputs.json", codec.encoded(plan)))
+    for view in (PlanView(pinned, topology=topology), PlanView(pinned)):
+        assert view.dispatched_ops() == (DispatchedOp(module, module, members),)
+        assert tuple(u.tensor for u in view.deployed_units()) == tuple(n + ".weight" for n in members)
+    for bad in ("unknown", "up_proj"):
+        pinned["expert_units"][members[0]]["projection"] = bad
+        with pytest.raises(ValueError, match="projection"):
+            PlanView(pinned)
+    del pinned["expert_units"][members[0]]
+    with pytest.raises(ValueError, match="incomplete routed stack"):
+        PlanView(pinned)
+
+
 def test_combined_tp_ep_uses_prices_in_physical_rank_order() -> None:
     plan, manifest = campaign(2)
     prices = {QKV: [1200, 1200], HEAD: [2400, 2400], MOE: [4100, 4200, 4300, 4400]}
@@ -189,6 +239,43 @@ def test_pinned_fixed_residency_includes_gather_and_excludes_draft_copy() -> Non
     manifest["totals"] = dict(per_rank=dict(tp_size=1, ranks=[dict(rank=0, items=items)]))
     view = PlanView(plan, manifest=manifest, topology=topology)
     assert view.rank_local_storage()[0].resident_bytes == 16336
+
+
+@pytest.mark.parametrize("draft", [False, True])
+def test_stage_zero_tp1_excludes_optional_weights_and_shared_files(draft: bool) -> None:
+    plan, manifest = campaign()
+    if not draft:
+        del plan["mtp_plan"], manifest["modules"][MTP]
+    shared = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"
+    plan["shared_files"] = dict(weight_map={shared: "ple.safetensors"}, payload_bytes=40960917504)
+    # Aggregate the Qwen4-35B v88 fixed inventory by component.
+    plan["fixed_source_bytes"] = {NORM: 756476440, "model.visual.patch_embed.weight": 893142496,
+                                  "mtp.norm.weight": 45819392, shared: 40960917504}
+    topology = dict(blocks=[dict(module=QKV, members=[Q, K, V]), dict(module=MOE, members=list(plan["expert_units"]))],
+                    fixed_wire_manifest={HEAD: FMT}, fixed_resident=[1695439352])
+    plan["topology_sha256"] = codec.sha256(topology)
+    plain = PlanView(plan, manifest=manifest)
+    bound = PlanView(plan, manifest=manifest, topology=topology)
+    rank, = bound.rank_local_storage()
+    assert rank.resident_bytes == (802311704 if draft else 756491800)
+    assert set(rank.replicated) == set(plain.rank_local_storage()[0].replicated)
+    assert rank.resident_bytes == plain.rank_local_storage()[0].resident_bytes
+    topology["fixed_resident"] = [1695439353]
+    plan["topology_sha256"] = codec.sha256(topology)
+    with pytest.raises(ValueError, match="fixed_resident"):
+        PlanView(plan, manifest=manifest, topology=topology)
+
+
+@pytest.mark.parametrize("base", [0, 800])
+def test_stage_zero_tp2_charges_the_gather_on_top_of_supplied_stock(base: int) -> None:
+    plan, manifest = campaign(2)
+    plan["fixed_source_bytes"] = {}
+    topology = dict(blocks=[dict(module=QKV, members=[Q, K, V]), dict(module=MOE, members=list(plan["expert_units"]))],
+                    fixed_wire_manifest={HEAD: FMT}, fixed_resident=[base, base])
+    plan["topology_sha256"] = codec.sha256(topology)
+    prices = {QKV: [1200, 1200], HEAD: [2400, 2400]}
+    view = PlanView(plan, manifest=manifest, topology=topology, resident_by_rank=prices)
+    assert [r.resident_bytes for r in view.rank_local_storage(2)] == [12904 + base, 12804 + base]
 
 
 @pytest.mark.parametrize("bad", [0, -1, True, 1.0, None])
@@ -241,6 +328,10 @@ def test_reverse_checks_the_simultaneous_peak_and_exact_boundary() -> None:
     assert (fit.worst_layer, fit.layer_bytes, fit.persistent_bytes, fit.required_bytes) == (0, 65600, 131072, 396672)
     with pytest.raises(ValueError, match="layer 0"):
         check_single_layer_vram_fit(view, device_bytes=396671, uma=False, reserve_fraction=0)
+    fit = check_single_layer_vram_fit(view, device_bytes=453340, uma=False)
+    assert (fit.allowance_bytes, fit.reserve_bytes) == (396672, 56668)
+    with pytest.raises(ValueError, match="allowance 396671"):
+        check_single_layer_vram_fit(view, device_bytes=453339, uma=False)
     with pytest.raises(ValueError, match="workspace"):
         check_single_layer_vram_fit(PlanView(plan, manifest=manifest), device_bytes=128 * GIB, uma=True)
     with pytest.raises(ValueError, match="lm_head"):

@@ -16,7 +16,7 @@ from .activation_operators import candidate_format, grid_family
 from .contract_checks import Contract
 from .digests import DIRECT_ASCII_STRICT as codec
 from .model_structure_metadata import read_structure_document
-from .pact_campaign_roles import PROJECTIONS, embedding_owner
+from .pact_campaign_roles import PROJECTIONS, embedding_owner, is_embedding_weight
 
 _check = Contract()
 _Doc = Mapping[str, Any]
@@ -107,6 +107,30 @@ def _layer(name: str) -> int | None:
     return int(match[1]) if match else None
 
 
+def _stock_units(plan: _Doc, header: _Doc) -> tuple[DeployedUnit, ...]:
+    """Stock vocabulary weights need no export entry. Keep their source charge only."""
+    entries = plan.get("passthrough", {})
+    units = []
+    for tensor in plan.get("fixed_source_bytes", {}):
+        module = tensor.removesuffix(".weight")
+        kind: _Kind
+        if is_embedding_weight(tensor):
+            kind = "embed_tokens"
+        elif tensor == plan.get("output_head_tensor") or (
+                module.rsplit(".", 1)[-1] == "lm_head" and not _component(tensor)):
+            kind = "lm_head"
+        elif tensor in entries:
+            kind = "passthrough"
+        else:
+            continue
+        dims = header.get(tensor, {}).get("shape") if kind != "passthrough" else None
+        shape = _unit_shape(dims, tensor) if dims is not None else None
+        name = tensor if kind == "passthrough" else module
+        units.append(DeployedUnit(name, tensor, module, kind, entries.get(tensor, "PASSTHROUGH"),
+                                  shape, None, _layer(tensor), None))
+    return tuple(units)
+
+
 def _body_members(plan: _Doc, profile: _Doc | None, topology: _Doc | None) -> dict[str, tuple[str, ...]]:
     if topology is not None:
         if "topology_sha256" in plan and plan["topology_sha256"] != codec.sha256(topology):
@@ -124,11 +148,24 @@ def _body_members(plan: _Doc, profile: _Doc | None, topology: _Doc | None) -> di
     for module in plan["producer_modules"]:
         suffix = next((s for s in fused if module.endswith("." + s)), None)
         grouped[module] = tuple(module.removesuffix(suffix) + part for part in fused[suffix]) if suffix else (module,)
-    for module, stack in plan["stacks"].items():
-        count = _check.integer(stack["experts"], where=module, minimum=1)
-        if count * len(PROJECTIONS) > len(plan["expert_units"]):
+    counts = {m: _check.integer(stack["experts"], where=m, minimum=1) for m, stack in plan["stacks"].items()}
+    # The projection identifies the slot. The pinned recipe name can end in w1, w3 or w2.
+    routed: dict[str, dict[tuple[int, str], str]] = defaultdict(dict)
+    for name, row in plan["expert_units"].items():
+        owner = name.rpartition(".")[0]
+        while owner and owner not in counts:
+            owner = owner.rpartition(".")[0]
+        if not owner:
+            raise ValueError(f"unknown routed stack for {name}")
+        expert = _check.integer(row["expert"], where=name, minimum=0, maximum=counts[owner] - 1)
+        role = row["projection"]
+        if role not in PROJECTIONS or (expert, role) in routed[owner]:
+            raise ValueError(f"unknown or duplicate expert projection at {name}")
+        routed[owner][expert, role] = name
+    for module, count in counts.items():
+        if len(routed[module]) != count * len(PROJECTIONS):
             raise ValueError(f"incomplete routed stack {module}")
-        grouped[module] = tuple(f"{module}.{i}.{role}" for i in range(count) for role in PROJECTIONS)
+        grouped[module] = tuple(routed[module][i, role] for i in range(count) for role in PROJECTIONS)
     return grouped
 
 
@@ -158,17 +195,21 @@ def _entry_format(entry: _Doc) -> str:
     return candidate_format(f"{grid_family(entry['grid'])}_R{entry['q256']}", entry.get("activation_contract"))
 
 
+def _vocabulary_partition(rows: int, tp: int, rank: int) -> tuple[int, int, int]:
+    from tessera.vocab_geometry import embedding_partition
+
+    partition: Callable[[int, int, int], tuple[int, int, int]] = embedding_partition
+    return partition(rows, tp, rank)
+
+
 def _rank_prices(module: str, prices: Sequence[int] | None, info: _Doc | None,
                  embedding: _Doc, tp: int) -> tuple[int, ...]:
     if module == embedding.get("owner"):
-        from tessera.vocab_geometry import embedding_partition
-
-        partition: Callable[[int, int, int], tuple[int, int, int]] = embedding_partition
         expected = tuple(embedding["resident_bytes_by_rank"])
         if len(expected) != tp or (prices is not None and tuple(prices) != expected):
             raise ValueError("embedding rank bytes differ from plan")
         for rank, size in enumerate(expected):
-            _, start, stop = partition(embedding["shape"][0], tp, rank)
+            _, start, stop = _vocabulary_partition(embedding["shape"][0], tp, rank)
             if (_check.integer(size, where=module, minimum=0) > 0) != (start < stop):
                 raise ValueError(f"embedding price differs from rank {rank} ownership")
         if info is not None:
@@ -182,14 +223,33 @@ def _rank_prices(module: str, prices: Sequence[int] | None, info: _Doc | None,
     return tuple(_check.integer(n, where=f"{module} resident bytes", minimum=1) for n in prices or ())
 
 
-def _stock_bytes(plan: _Doc, topology: _Doc | None, manifest: _Doc | None, replicated: int) -> tuple[int, ...]:
-    """Stage 0 includes the gather in fixed_resident. The draft copy has its own manifest entry."""
+def _stock_bytes(plan: _Doc, topology: _Doc | None, manifest: _Doc | None, fixed: dict[str, int],
+                 units: tuple[DeployedUnit, ...], source_total: int) -> tuple[int, ...] | None:
+    """Stage 0 estimates TP1 from the checkpoint. TP>1 pins the stock prices directly."""
     tp: int = plan["tensor_parallel"]
-    stock = [replicated] * tp
+    stock: list[int] = []
     if topology and "fixed_resident" in topology:
-        gather = plan.get("embedding", {}).get("resident_bytes_by_rank", [0] * tp)
-        stock = [_check.integer(n, where="fixed_resident", minimum=emb) - emb
-                 for n, emb in zip(topology["fixed_resident"], gather, strict=True)]
+        stock = [_check.integer(n, where="fixed_resident", minimum=0) for n in topology["fixed_resident"]]
+        if len(stock) != tp:
+            raise ValueError("fixed_resident differs from the plan ranks")
+        if tp == 1:
+            gather = plan.get("embedding", {}).get("resident_bytes_by_rank", [0])[0]
+            if stock[0] != source_total + gather:
+                raise ValueError("fixed_resident differs from the Stage 0 inventory")
+    if tp == 1 or not stock:
+        total = sum(fixed.values())
+        for unit in units:
+            if unit.kind == "passthrough" or unit.tensor not in fixed:
+                continue
+            if unit.shape is None:
+                return None
+            rows, cols = unit.shape
+            width, _, _ = _vocabulary_partition(rows, tp, 0)
+            size = fixed[unit.tensor]
+            if not size or size % (rows * cols):
+                raise ValueError(f"invalid vocabulary bytes for {unit.tensor}")
+            total += width * (size // rows) - size
+        stock = [total] * tp
     fit = (manifest or {}).get("totals", {}).get("per_rank")
     if fit and "mtp_plan" in plan:
         size = _check.integer(fit["tp_size"], where="manifest tp_size", minimum=1)
@@ -218,7 +278,7 @@ def _frames(plan: _Doc, profile: _Doc | None, manifest: _Doc | None, topology: _
     experts = dict(plan["expert_units"])
     stacks = dict(plan["stacks"])
     head = plan.get("output_head_tensor", sources.get("lm_head"))
-    if head and head not in sources.values() and head not in plan.get("passthrough", {}):
+    if head and head not in sources.values() and head not in plan.get("fixed_source_bytes", {}):
         raise ValueError("output head is missing from the plan")
     fixed = {}
     for module, names in plan["fixed_members"].items():
@@ -344,6 +404,7 @@ class PlanView:
     """Snapshot the pinned plan. All inputs remain caller-owned.
 
     Pass the checkpoint header before export or the Tessera manifest after export.
+    Stock vocabulary needs the header unless the plan supplies TP>1 rank prices.
     For sharded frames supply exact module prices in EP-major, TP-minor order.
     The optional reverse workspace maps decoder indices to graph and scratch bytes.
     Use the next index for the head. Include the prelude and pending writes in each peak.
@@ -353,7 +414,7 @@ class PlanView:
     tensor_parallel: int
     _frames: tuple[_Frame, ...]
     _fixed: tuple[tuple[str, int], ...]
-    _stock: tuple[int, ...]
+    _stock: tuple[int, ...] | None
     _passthrough: tuple[DeployedUnit, ...]
     _workspace: tuple[tuple[int, int], ...]
 
@@ -372,19 +433,19 @@ class PlanView:
                 or any(u.tensor in source for f in frames for u in f.units)):
             raise ValueError("invalid fixed source ownership")
         components = {None, "mtp"} if "mtp_plan" in plan else {None}
-        fixed = tuple((name, _check.integer(size, where=name, minimum=0)) for name, size in source.items()
-                      if name not in shared and _component(name) in components)
-        passthrough = tuple(DeployedUnit(name, name, name.removesuffix(".weight"),
-                                        "passthrough", fmt, None, None, _layer(name), None)
-                            for name, fmt in passthroughs.items())
+        inventory = {name: _check.integer(size, where=name, minimum=0) for name, size in source.items()
+                     if name not in shared}
+        fixed = {name: size for name, size in inventory.items() if _component(name) in components}
+        passthrough = _stock_units(plan, header or {})
         workspace = tuple((_check.integer(i, where="layer", minimum=0),
                            _check.integer(n, where="reverse workspace", minimum=1))
                           for i, n in (reverse_workspace or {}).items())
         object.__setattr__(self, "plan_inputs_sha256", codec.sha256_streamed(plan))
         object.__setattr__(self, "tensor_parallel", tp)
         object.__setattr__(self, "_frames", frames)
-        object.__setattr__(self, "_fixed", fixed)
-        object.__setattr__(self, "_stock", _stock_bytes(plan, topology, manifest, sum(n for _, n in fixed)))
+        object.__setattr__(self, "_fixed", tuple(fixed.items()))
+        stock = _stock_bytes(plan, topology, manifest, fixed, passthrough, sum(inventory.values()))
+        object.__setattr__(self, "_stock", stock)
         object.__setattr__(self, "_passthrough", passthrough)
         object.__setattr__(self, "_workspace", workspace)
 
@@ -403,8 +464,18 @@ class PlanView:
             raise ValueError("tp_size differs from the pinned plan")
         if ep > 1 and not any(f.experts for f in self._frames):
             raise ValueError("ep_size requires a routed stack")
-        replicas = [name for name, _ in self._fixed]
+        stock_bytes = self._stock
+        if stock_bytes is None:
+            raise ValueError("stock vocabulary needs the checkpoint header or TP>1 fixed_resident")
+        stock = {u.tensor: u for u in self._passthrough}
+        replicas = []
         tp_shards: list[str] = []
+        for tensor, _ in self._fixed:
+            unit = stock.get(tensor)
+            if unit and tp > 1 and unit.kind in ("lm_head", "embed_tokens"):
+                tp_shards.append(unit.name)
+            else:
+                replicas.append(unit.name if unit else tensor)
         ep_shards: dict[int, list[str]] = defaultdict(list)
         total: Counter[int] = Counter()
         for frame in self._frames:
@@ -430,7 +501,7 @@ class PlanView:
             for rank, price in enumerate(prices * (1 if frame.experts else ep)):
                 total[rank] += price
         replicated = tuple(replicas)
-        return tuple(RankStorage(t, e, replicated, tuple(tp_shards + ep_shards[e]), self._stock[t] + total[e * tp + t])
+        return tuple(RankStorage(t, e, replicated, tuple(tp_shards + ep_shards[e]), stock_bytes[t] + total[e * tp + t])
                      for e in range(ep) for t in range(tp))
 
 
@@ -454,7 +525,7 @@ def check_single_layer_vram_fit(plan_view: PlanView, *, device_bytes: int, uma: 
     if type(reserve_fraction) not in (int, float) or not 0 <= reserve_fraction < 1:
         raise ValueError("reserve_fraction must be in [0, 1)")
     numerator, denominator = reserve_fraction.as_integer_ratio()
-    reserve = device_bytes * numerator // denominator
+    reserve = (device_bytes * numerator + denominator - 1) // denominator
     if uma:
         from .memory_management import CaptureMemoryGuard, DEFAULT_HOST_FLOOR_BYTES
 
@@ -481,8 +552,9 @@ def check_single_layer_vram_fit(plan_view: PlanView, *, device_bytes: int, uma: 
     workspace = dict(plan_view._workspace)
     if not layers or not layers <= workspace.keys():
         raise ValueError("missing reverse workspace for decoder layers")
-    head = any(f.units[0].kind == "lm_head" for f in plan_view._frames)
-    if (head or any(n.endswith("lm_head.weight") for n, _ in plan_view._fixed)) and max(layers) + 1 not in workspace:
+    head = any(f.units[0].kind == "lm_head" for f in plan_view._frames) or any(
+        u.kind == "lm_head" for u in plan_view._passthrough)
+    if head and max(layers) + 1 not in workspace:
         raise ValueError("missing reverse workspace for lm_head")
     worst = max(workspace, key=lambda i: payload[i] + workspace[i])
     required = persistent + payload[worst] + workspace[worst]
