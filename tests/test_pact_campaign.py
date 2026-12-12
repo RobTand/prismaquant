@@ -5230,6 +5230,28 @@ def test_worker_observes_the_runtime_on_every_shard(tmp_path, stage1_bundle, mon
                   tmp_path, tmp_path / "wrong", device="cpu")
 
 
+@pytest.mark.parametrize("batch, stages", [(2, 4), (0, 3)])  # an empty fit draw gives a batch of zero
+def test_stage1_planes_keep_a_staging_buffer_for_each_call_of_a_batched_sweep(tmp_path, monkeypatch, stage1_bundle,
+                                                                              batch, stages):
+    # #6312 item 6: the planes kept the default three buffers, so a group of reads ahead at a batch above one took
+    # pageable buffers that no guard had admitted.
+    from prismaquant import hardware_tiers, pact_campaign_io
+
+    class Placed(Exception):
+        pass
+
+    def planes(tiers, scope, device, **settings):
+        raise Placed(settings)
+
+    monkeypatch.setattr(pact_campaign_io, "campaign_experts", lambda plan: ("eager", batch))
+    monkeypatch.setattr(hardware_tiers, "planes", planes)
+    run, out = stage1_bundle, tmp_path / "placed"
+    out.mkdir()
+    with pytest.raises(Placed) as placed:
+        run.stage(run.spec | dict(shards=run.parts), tmp_path, out, device="cpu")
+    assert placed.value.args == (dict(stages=stages),)  # the reads ahead, one direct read and one write
+
+
 @pytest.mark.parametrize("stage1_bundle", ["static"], indirect=True)
 def test_stage1_reduces_static_scales_once_per_stack(tmp_path, monkeypatch, stage1_bundle):
     from prismaquant import joint_served_activation, pact_campaign_probe, perturbed_x_cache

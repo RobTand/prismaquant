@@ -1044,6 +1044,14 @@ The current CPU-only baseline and its resource/environment gates are unchanged.
 Strict data manifests/residency, produced-output authentication, pilots,
 GPU/container/device admission, unqualified application environments, priorities
 and unenforced progress-stall requirements explicitly refuse before any launch.
+One application environment is qualified (#6312): the Stage B spill declaration of a row, which is
+`PRISMAQUANT_STAGE_B_SPILL_ROOT` with `PRISMAQUANT_STAGE_B_SPILL_MAX_BYTES`, and `PRISMAQUANT_SCRATCH_TIERS`
+beside the two. `flux_jobs` checks only the form: a canonical absolute root, a positive decimal ceiling, and a
+strict JSON list of tiers in the form that their readers accept (the five known keys, a canonical absolute path,
+a finite rate, and a positive integer ceiling that an `rdma` tier must declare). It refuses `$` and `{{`, which
+Flux expands in a value, and each control character. The campaign launcher checks the binds of the declaration.
+The admission of a worker (`verify_current_job`) rebuilds the saved launch with the spill settings of the
+worker's own environment, so a worker with other settings is refused.
 A hard walltime does not replace a stall watchdog. Production campaign/export
 and ladder runs therefore remain held; numerical runtime pins and class
 placement attestations are preserved without claiming new qualification.
@@ -2773,8 +2781,10 @@ read as reserved, so recording needs no callback and no `contextlib` frame: an i
 at any later point, inside `dlopen` or inside `ExitStack.__exit__` included, leaves the
 `memfd` open and reserved. It is reversed back, in the same statement, only once
 `dlclose` returned 0 or `dlopen` itself failed. An interrupt can at worst leave an
-unmapped `memfd` open; it can never leave a mapped object without its `memfd`. Released
-slots are pruned by the next load. The loaded handle is cached under `(path, pin)` for the life of
+unmapped `memfd` open; it can never leave a mapped object without its `memfd`. A load takes
+only its own slot out of `_SEALED`, on the exit that closes its `memfd`: before its flip, the slot of a load
+in flight in another bridge reads as a released slot does, so no load removes the slot of another (#6312).
+The loaded handle is cached under `(path, pin)` for the life of
 the process (append-only, never closed), so every later call with the same pair reads no
 disk and keeps the call near 0.6 ms; a different path or pin misses the cache and is
 verified in full. The `memfd` of a loaded library also stays open for the life of the
@@ -27096,13 +27106,15 @@ member `j % k`, so each drive serves its own queue; a member that refuses leaves
 A memory-tier plane is one allocation made at placement (pinned for the host tier), so its slots never share allocator
 segments with the recompute transients and the guard's reading holds all of its bytes from the start. A slot that was
 not written refuses a read. A directory plane moves its slots through staging buffers that it makes at placement
-(`planes(stages=)`, 3 by default): on the store's direct-I/O grid, pinned below a discrete device only, and for an
+(`planes(stages=)`, 3 by default; Stage 1 asks for `max(3, batch + 2)`, for one group of reads ahead, one direct read
+and one write): on the store's direct-I/O grid, pinned below a discrete device only, and for an
 `rdma` tier whole pages bound to the HCA's NUMA nodes one time. The host guard admits the staging bytes before the
 plane exists, and each pinned request (a pinned plane or a pinned buffer) is charged the power of two that it holds.
 A read returns a tensor over one buffer, and the buffer serves the next call when no tensor shares its bytes; with
 each kept buffer in use, a call takes a pageable buffer for that call only. A scratch root is checked against the
 mount table entry that has the mount ID of the open directory, never against a path match, which an older hidden
-mount also gives. Each placement logs `direct` or `buffered` I/O. `memory_management.capability` is the one home of
+mount also gives. The check returns that mount ID with the root, and the scratch file is refused unless its own
+mount ID is the same; a root with no mount ID from its check has no file. Each placement logs `direct` or `buffered` I/O. `memory_management.capability` is the one home of
 the unified-memory fact; no environment setting overrides the device.
 A memory tier admits a plane only beside the reverse sweep's whole device and host demand (`scratch_tiers(beside=)`):
 the guard's host floor counts both sides, and on unified memory one pool serves them. Placement logs the guard reading

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -265,18 +266,63 @@ def job_unit_name(job_id):
     return f'shell-f{encoded}:sys.service'
 
 
+#: The Stage B spill declaration of a row: its root with its byte ceiling, and the scratch tier list beside them.
+_SPILL_ENV = ('PRISMAQUANT_STAGE_B_SPILL_ROOT', 'PRISMAQUANT_STAGE_B_SPILL_MAX_BYTES')
+_SCRATCH_TIERS_ENV = 'PRISMAQUANT_SCRATCH_TIERS'
+_TIER_KEYS = frozenset(('path', 'bytes_per_second', 'max_bytes', 'rdma', 'hca'))
+
+
+def _canonical_root(path):
+    return (isinstance(path, str) and path.isprintable() and path == path.strip() and path.startswith('/')
+            and not path.startswith('//') and os.path.normpath(path) == path != '/')
+
+
+def _scratch_tier(tier, several):
+    """Whether a declared tier has the form that its readers accept (``declared_scratch_tiers``, the launcher)."""
+    rate, ceiling, hca = tier.get('bytes_per_second', 0), tier.get('max_bytes', 1), tier.get('hca', 'h')
+    return (set(tier) <= _TIER_KEYS and _canonical_root(tier.get('path'))
+            and type(rate) in (int, float) and (0 < rate < math.inf or not several and rate == 0)
+            and type(ceiling) is int and ceiling > 0 and type(tier.get('rdma', False)) is bool
+            and ('max_bytes' in tier or not tier.get('rdma'))
+            and isinstance(hca, str) and hca.isprintable() and hca == hca.strip() != '')
+
+
+def _spill_environment(supplied):
+    """The Stage B spill settings of a row, checked for form only: the campaign launcher checks their binds.
+
+    A root comes with its ceiling, and the tier list comes with both. Flux expands ``$`` and ``{{`` in a value,
+    so a value with either would not reach the job as it was checked.
+    """
+    from .contract_checks import strict_json_loads
+    spill = {key: supplied[key] for key in (*_SPILL_ENV, _SCRATCH_TIERS_ENV) if key in supplied}
+    try:
+        tiers = strict_json_loads(spill.get(_SCRATCH_TIERS_ENV, '[]'), duplicate=ValueError, constant=ValueError)
+        ok = not spill or (
+            all(value.isprintable() and '$' not in value and '{{' not in value for value in spill.values())
+            and _canonical_root(spill[_SPILL_ENV[0]]) and re.fullmatch('[1-9][0-9]*', spill[_SPILL_ENV[1]])
+            and isinstance(tiers, list)
+            and all(isinstance(tier, dict) and _scratch_tier(tier, len(tiers) > 1) for tier in tiers))
+    except (ValueError, TypeError, KeyError, AttributeError):
+        ok = False
+    if not ok:
+        raise ValueError('malformed Stage B spill environment setting')
+    return spill
+
+
 def _environment(record_dir, supplied):
+    supplied = {} if supplied is None else supplied
+    spill = _spill_environment(supplied)
     environment = {'PATH': '/usr/bin:/bin', 'HOME': '/home/rob',
                    'OUT': str(record_dir), 'FLUX_F58_FORCE_ASCII': '1',
                    'PYTHONDONTWRITEBYTECODE': '1', **dict.fromkeys(_THREADS, '1')}
     # No general application environment passthrough. Add a versioned setting
     # here only when its owning contract has migrated and can be validated.
-    for key, value in ({} if supplied is None else supplied).items():
+    for key, value in supplied.items():
         if key == 'XDG_RUNTIME_DIR' and value == '/run/user/1000':
             environment[key] = value
-        elif key not in environment or value != environment[key]:
+        elif key not in spill and (key not in environment or value != environment[key]):
             raise ValueError('unsupported environment setting; credentials and PB context are forbidden')
-    return environment
+    return environment | spill
 
 
 def validate_job(*, checkout: Path, resources: FluxResources, environment=None, staged_input=None):
@@ -726,7 +772,8 @@ def verify_current_job(*, job_id, record_dir, source):
     saved, launch = _read_submission(record_dir)
     if job_id_number(saved.job_id) != job_id_number(job_id) or source != launch['source']:
         raise ValueError('current native job/source differs from saved submission')
-    settings = {'XDG_RUNTIME_DIR': '/run/user/1000'} if '--env=XDG_RUNTIME_DIR=/run/user/1000' in launch['native_argv'] else None
+    xdg = {'XDG_RUNTIME_DIR': '/run/user/1000'} if '--env=XDG_RUNTIME_DIR=/run/user/1000' in launch['native_argv'] else {}
+    settings = xdg | _spill_environment(os.environ)  # the worker's own spill settings must be the saved ones
     resources = FluxResources(**launch['resources'])
     validate_launch(saved, argv=launch['argv'], source=source, resources=resources,
                     afterok=launch['afterok'], environment=settings, staged_input=launch.get('staged_input'))
