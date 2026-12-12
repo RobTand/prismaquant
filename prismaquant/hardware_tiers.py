@@ -92,6 +92,9 @@ class _Disk:
     owns, bound one time: mbind moves whole pages, so a heap tensor would drag its neighbours' pages along, and
     pinned pages do not move. A read returns a tensor over one buffer; the buffer serves the next call when no
     tensor shares its bytes. Each call in flight holds its own buffer, so the calls in flight bound their number.
+    A caller that copies a read to a device finishes the copy before it drops the tensor, as the blocking copy in
+    ``layer_major._Overlap.get`` does: a ``non_blocking`` copy from a pinned buffer could still be queued when the
+    next read fills that buffer.
     """
     def __init__(self, store, numa_bind, shape, dtype, pin):
         self.store, self.numa_bind, self.shape, self.dtype, self.pin = store, numa_bind, tuple(shape), dtype, pin
