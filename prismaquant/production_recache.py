@@ -30,7 +30,7 @@ from prismaquant.perturbed_x_cache import (
     iter_calibration_forwards,
 )
 from prismaquant.sensitivity_probe import _prismaquant_temp_parent
-from prismaquant.digests import DIRECT_ASCII_LAX, INSERTION_ASCII_INDENT2_LAX
+from prismaquant.digests import DIRECT_ASCII_LAX, DIRECT_UTF8_STRICT, INSERTION_ASCII_INDENT2_LAX
 
 
 def _unify_fused_max_abs(
@@ -487,6 +487,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", required=True)
     parser.add_argument("--layer-config", required=True)
     parser.add_argument("--production-weight-cache", required=True)
+    parser.add_argument("--raw-index-sha256")
+    parser.add_argument("--render-levers-sha256")
+    parser.add_argument("--max-act-rows", type=int)
     parser.add_argument("--output", required=True)
     parser.add_argument("--cache-dir-override", default=None)
     parser.add_argument("--production-cache-lru-gb", type=float, default=64.0)
@@ -535,8 +538,14 @@ def main(argv: list[str] | None = None) -> int:
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
 
-    with open(args.production_weight_cache, "rb") as fh:
-        cache = pickle.load(fh)
+    from prismaquant.streamed_model_identity import read_production_cache_index, require_render_files_unchanged
+
+    cache, raw_digest = read_production_cache_index(
+        args.production_weight_cache, expected_sha256=args.raw_index_sha256)
+    render_digest = DIRECT_UTF8_STRICT.sha256(cache.levers)
+    if ((args.render_levers_sha256 is not None and args.render_levers_sha256 != render_digest)
+            or (args.max_act_rows is not None and args.max_act_rows != (cache.metadata or {}).get("max_act_rows"))):
+        raise ValueError("raw production cache differs from the requested render")
 
     work_root = Path(args.work_root) if args.work_root else output.parent / "recache_work"
     work_root.mkdir(parents=True, exist_ok=True)
@@ -588,6 +597,13 @@ def main(argv: list[str] | None = None) -> int:
         args.model,
         entrypoint="production-recache",
     )
+    cache.bind_recipe_names(profile)
+    _, missing = cache.assignment_keys(assignment, include_packed_experts=True)
+    if missing:
+        raise ValueError(f"raw production cache has no render for {missing[0]}")
+    observed = {}
+    renders = cache.assignment_file_digests(assignment, observed)
+    cache.bind_render_file_reads(observed)
     # Per-expert-on-disk MoE loaded via a text-only modeling class leaves the
     # packed experts zero-initialized (from_pretrained can't pack them); restore
     # from source so the activation max-abs recapture (incl. the down_proj input
@@ -623,8 +639,10 @@ def main(argv: list[str] | None = None) -> int:
             "back to path references before writing",
             flush=True,
         )
-    with open(output, "wb") as fh:
-        pickle.dump(cache, fh, protocol=pickle.HIGHEST_PROTOCOL)
+    require_render_files_unchanged(observed)
+    cache.metadata["activation_recache"].update(
+        raw_index_sha256=raw_digest, render_levers_sha256=render_digest, render_files=renders)
+    atomic_write_bytes(output, pickle.dumps(cache, protocol=pickle.HIGHEST_PROTOCOL))
     print(
         f"[prod-recache] wrote {output} with {len(max_abs)} activation scales",
         flush=True,

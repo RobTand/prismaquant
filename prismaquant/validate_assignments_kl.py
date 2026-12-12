@@ -586,6 +586,21 @@ def _strict_production_cache_enabled() -> bool:
     ) not in ("", "0", "false", "False")
 
 
+def _expert_gate_options(cache, tokenizer, dataset):
+    gate = (cache.metadata or {}).get("expert_gate")
+    if not gate:
+        if dataset:
+            raise ValueError("Lazy expert fill needs the gate draw from the production cache")
+        return {}
+    if dataset is not None and dataset != gate["dataset"]:
+        raise ValueError("Lazy expert gate dataset differs from the production cache")
+    ids = calibration_data.load_calibration(tokenizer, gate["dataset"], gate["samples"],
+                                            gate["seqlen"], calib_seed=gate["seed"])
+    if calibration_data_hash(ids) != gate["calib_hash"]:
+        raise ValueError("Lazy expert gate tokens differ from the production cache")
+    return dict(gate_calib_ids=ids, gate_token_budget=gate["token_budget"])
+
+
 def _expert_lazy_fill_enabled() -> bool:
     """M4: lazily render a frontier point's packed experts (e.g. FP8) into the
     shared cache just before scoring it. The format-menu build renders NVFP4
@@ -1153,6 +1168,7 @@ def _run_kl_validation(argv, resources) -> int:
     parser.add_argument("--calib-seqlen", type=int, default=128)
     parser.add_argument("--calib-split", default="train")
     parser.add_argument("--calib-seed", type=int, default=42)
+    parser.add_argument("--expert-gate-dataset")
     parser.add_argument(
         "--measurement-purpose", choices=("selection", "additivity"), default="selection",
         help="Selection requires a held-out draw. Additivity measures the current "
@@ -1624,14 +1640,7 @@ def _run_kl_validation(argv, resources) -> int:
                 fill_packed_expert_cache_entries,
                 is_uncached_packed_expert_qname,
             )
-            # Render the lazy experts on the BUILD/render split (DISJOINT from
-            # the selection calib KL is measured on), matching the eager NVFP4
-            # render — else the FP8 rung is fit in-sample to the split it is
-            # selected on. NOTE: like the eager NVFP4 render this omits the
-            # cross-domain do-no-harm gate the assignment-mode ship recipe uses;
-            # the frontier compares NVFP4 vs FP8 under the same no-gate recipe,
-            # but ship export must REUSE this cache (not re-render assignment-
-            # mode) or the selection rides on different bytes (principle #8).
+            gate_options = None
             _expert_render_ids = calibration_draw.fit_ids
             if _expert_render_ids is None:
                 _expert_render_ids = calib_repeats[0]
@@ -1668,12 +1677,14 @@ def _run_kl_validation(argv, resources) -> int:
                 # Each call re-captures activations for this point's modules
                 # (not shared across points); fine since FP8-expert points are
                 # rare near the knee.
+                if gate_options is None:
+                    gate_options = _expert_gate_options(production_cache, tokenizer, args.expert_gate_dataset)
                 _cov = fill_packed_expert_cache_entries(
                     production_cache, model, _expert_render_ids,
                     render_assignment=_expert_ra,
                     levers=production_cache.levers, profile=profile,
                     cache_dir=getattr(production_cache, "cache_dir", None),
-                    render_mode="batched",
+                    render_mode="batched", **gate_options,
                 )
                 _lazy_filled_total += len(_cov)
                 if len(_cov) < len(_expert_ra):

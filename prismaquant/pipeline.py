@@ -15,13 +15,15 @@ from contextlib import redirect_stdout
 import json
 import math
 import sys
+import tempfile
 import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from prismaquant.digests import (
-    DIRECT_ASCII_INDENT1_LAX, DIRECT_ASCII_INDENT2_LAX, DIRECT_UTF8_STRICT, bytes_sha256hex, file_digest_sha256hex, file_sha256hex)
+    DIRECT_ASCII_INDENT1_LAX, DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_LAX, DIRECT_UTF8_STRICT,
+    bytes_sha256hex, file_digest_sha256hex, file_sha256hex)
 from prismaquant.layer_config import (
     kl_measurement_scope, require_common_kl_input_binding, row_matches_kl_scope,
     verified_resolved_assignment_payload,
@@ -255,6 +257,8 @@ UNVERIFIED_SETTINGS_KEY = "_unverified_settings"
 # Render-affecting environment, shared by every artifact that stores rendered
 # weights. Mirrors RENDER_ENV_SETTINGS in run-pipeline.sh.
 _RENDER_SETTINGS: tuple[str, ...] = (
+    "ACTIVATION_ROWS_LIMIT", "PRODUCTION_CACHE_MAX_ACT_ROWS",
+    "PRISMAQUANT_RENDER_GATE_MIN_GAIN", "RENDER_LEVERS_SHA256",
     "PRISMAQUANT_NVFP4_SCALE_RULE",
     "PRISMAQUANT_GPTQ_DAMP_SWEEP",
     "PRISMAQUANT_GPTQ_DAMP",
@@ -335,6 +339,11 @@ _AURA_COST_SETTINGS = _key_pairs(
     )
 
 
+_CACHE_STAGES = {"production-cache-raw", "frontier-cache", "frontier-recache", "production-cache-recached"}
+_CACHE_SETTINGS = (*_RENDER_SETTINGS, "EXPERT_GATE_DATASET", "EXPERT_GATE_DIGEST")
+_RECACHE_SETTINGS = ("RAW_INDEX_SHA256", "ASSIGNMENT_DIGEST", "PRODUCTION_RECACHE_MICROBATCH")
+
+
 STAGE_SETTINGS_KEYS: dict[str, tuple[tuple[str, str], ...]] = {
     # --- probe / cost ------------------------------------------------------
     # The Fisher trace is a function of (model, calibration corpus, window
@@ -342,10 +351,12 @@ STAGE_SETTINGS_KEYS: dict[str, tuple[tuple[str, str], ...]] = {
     # ACT_ROW_SELECTION names the rule that picks the act/ rows the probe
     # writes and base-cost reads, so a WORK_DIR with random act/ refuses.
     "probe": _key_pairs(
+        "ACTIVATION_ROWS_LIMIT",
         "MODEL_PATH", "DATASET", "NSAMPLES", "SEQLEN", "ACT_ROW_SELECTION", "OUTPUT_HEAD_FORMATS",
     ),
     # Per-(Linear, format) baseline error. Adds FORMATS.
     "base-cost": _key_pairs(
+        "ACTIVATION_ROWS_LIMIT",
         "MODEL_PATH", "DATASET", "NSAMPLES", "SEQLEN", "ACT_ROW_SELECTION",
         "FORMATS<-COST_FORMATS", "OUTPUT_HEAD_FORMATS",
         *_CB_SERIALIZATION_SETTINGS,
@@ -368,20 +379,21 @@ STAGE_SETTINGS_KEYS: dict[str, tuple[tuple[str, str], ...]] = {
         "MODEL_PATH", "DATASET", "NSAMPLES", "SEQLEN",
         "FORMATS<-CACHE_FORMATS",
         "OUTPUT_HEAD_FORMATS", "ALLOW_PINNED",
-        *_RENDER_SETTINGS,
+        *_CACHE_SETTINGS,
         *_CB_SERIALIZATION_SETTINGS,
     ),
     "frontier-recache": _key_pairs(
+        *_RECACHE_SETTINGS,
         "MODEL_PATH", "DATASET", "NSAMPLES", "SEQLEN",
         "OUTPUT_HEAD_FORMATS", "ALLOW_PINNED",
-        *_RENDER_SETTINGS,
+        *_CACHE_SETTINGS,
         *_CB_SERIALIZATION_SETTINGS,
     ),
     "production-cache-recached": _key_pairs(
         "MODEL_PATH", "DATASET", "NSAMPLES", "SEQLEN", "FORMATS", "TARGET_BITS",
-        "ASSIGNMENT_DIGEST",
+        *_RECACHE_SETTINGS,
         "OUTPUT_HEAD_FORMATS", "ALLOW_PINNED",
-        *_RENDER_SETTINGS,
+        *_CACHE_SETTINGS,
         *_CB_SERIALIZATION_SETTINGS,
     ),
     "production-cache-raw": _key_pairs(
@@ -389,7 +401,7 @@ STAGE_SETTINGS_KEYS: dict[str, tuple[tuple[str, str], ...]] = {
         "FORMATS<-CACHE_FORMATS", "ASSIGNMENT_DIGEST",
         "RENDER_SCOPE<-PRODUCTION_CACHE_RENDER_SCOPE",
         "OUTPUT_HEAD_FORMATS", "ALLOW_PINNED",
-        *_RENDER_SETTINGS,
+        *_CACHE_SETTINGS,
         *_CB_SERIALIZATION_SETTINGS,
     ),
     # --- validated frontier ------------------------------------------------
@@ -402,12 +414,12 @@ STAGE_SETTINGS_KEYS: dict[str, tuple[tuple[str, str], ...]] = {
         "REPEATS<-VALIDATED_FRONTIER_CALIB_REPEATS",
         "SKIP_CALIB<-VALIDATED_FRONTIER_CALIB_SKIP_FIRST",
         "KL_SCOPE<-VALIDATED_FRONTIER_KL_SCOPE",
-        *_RENDER_SETTINGS,
+        *_CACHE_SETTINGS,
         *_CB_SERIALIZATION_SETTINGS,
     ),
     "assignment-kl": _key_pairs(
         "MODEL_PATH", "FORMATS", "ASSIGNMENT_DIGEST", "DRAW_DIGEST", "MEASUREMENT_DIGEST", "MEASUREMENT_CACHE_DIGEST",
-        "OUTPUT_HEAD_FORMATS", "ALLOW_PINNED", "IGNORE", *_RENDER_SETTINGS, *_CB_SERIALIZATION_SETTINGS,
+        "OUTPUT_HEAD_FORMATS", "ALLOW_PINNED", "IGNORE", *_CACHE_SETTINGS, *_CB_SERIALIZATION_SETTINGS,
     ),
     # --- GGUF lane ---------------------------------------------------------
     # llama.cpp's converter reads only the checkpoint.
@@ -913,16 +925,58 @@ def _record_unverified_reuse(
     return None
 
 
+def _cache_binding(path, declared, assignment_path, cache_dir, expected):
+    from .layer_config import load_assignment
+    from .model_profiles import profile_from_config
+    from .output_head import checkpoint_config
+    from .streamed_model_identity import read_production_cache_index
+
+    if not assignment_path or not cache_dir:
+        raise ValueError("cache settings require the assignment path and cache directory")
+    cache, digest = read_production_cache_index(path, expected_sha256=expected)
+    meta = cache.metadata or {}
+    if (DIRECT_UTF8_STRICT.sha256(cache.levers) != declared["RENDER_LEVERS_SHA256"]
+            or meta.get("max_act_rows") != int(declared["PRODUCTION_CACHE_MAX_ACT_ROWS"])):
+        raise ValueError("production cache render options differ from the request")
+    if "expert_gate" in meta:
+        gate = meta["expert_gate"] or {}
+        if gate.get("calib_hash", "") != declared["EXPERT_GATE_DIGEST"]:
+            raise ValueError("production cache expert gate draw differs")
+    # Lazy frontier fills extend this index. Each point binds the current bytes.
+    if "ASSIGNMENT_DIGEST" not in declared:
+        return {}
+    if file_sha256hex(assignment_path) != declared["ASSIGNMENT_DIGEST"]:
+        raise ValueError("cache assignment changed")
+    assignment = load_assignment(assignment_path)
+    cache.bind_recipe_names(profile_from_config(checkpoint_config(declared["MODEL_PATH"])))
+    cache.relocate(cache_dir)
+    _, missing = cache.assignment_keys(assignment, include_packed_experts=True)
+    if missing:
+        raise ValueError(f"cache has no render for {missing[0]}")
+    renders = cache.assignment_file_digests(assignment, {})
+    if "RAW_INDEX_SHA256" in declared:
+        recache = meta.get("activation_recache", {})
+        if (recache.get("raw_index_sha256") != declared["RAW_INDEX_SHA256"]
+                or recache.get("render_levers_sha256") != declared["RENDER_LEVERS_SHA256"]
+                or recache.get("microbatch_size") != int(declared["PRODUCTION_RECACHE_MICROBATCH"])
+                or recache.get("assignment_sha256") != DIRECT_ASCII_LAX.sha256(assignment)
+                or recache.get("render_files") != renders):
+            raise ValueError("recache differs from the raw index, assignment or selected renders")
+    return {"INDEX_SHA256": digest, "RENDER_FILES_SHA256": DIRECT_UTF8_STRICT.sha256(renders)}
+
+
 def check_stage_settings(
     artifact: str | Path,
     stage: str,
     document: Mapping[str, Any],
     *,
     overrides: Mapping[str, str] | None = None,
+    publish: bool = False, assignment_path=None, cache_dir=None, expected_index=None,
 ) -> tuple[int, list[str]]:
     """Guard one skip-if-exists artifact. Returns ``(exit_code, messages)``.
 
-    * artifact absent -> record this stage's projection, exit 0.
+    * Production caches require publication after the index write.
+    * Other absent artifacts record their projection and return 0.
     * artifact present with a matching recorded projection -> exit 0.
     * artifact present, projection differs -> exit 2, naming every diff.
     * artifact present, this stage has no recorded projection -> WARN and reuse
@@ -951,6 +1005,17 @@ def check_stage_settings(
     manifest_path = Path(f"{artifact_path}.settings.json")
     messages: list[str] = []
 
+    if stage in _CACHE_STAGES:
+        if not artifact_path.is_file():
+            return (2, [f"{stage}: missing cache index"]) if publish else (0, [])
+        try:
+            declared.update(_cache_binding(artifact_path, declared, assignment_path, cache_dir, expected_index))
+        except (OSError, ValueError, RuntimeError) as exc:
+            return 2, [f"{stage}: {exc}"]
+        if publish:
+            _record_stage_settings(manifest_path, stage, declared)
+            return 0, []
+
     if artifact_path.exists():
         stored = _load_stage_manifest(manifest_path) if manifest_path.exists() else None
         prev = (stored.get("stages") or {}).get(stage) if stored is not None else None
@@ -958,7 +1023,7 @@ def check_stage_settings(
             legacy = stored.get("legacy")
             if isinstance(legacy, Mapping) and set(legacy) == set(declared):
                 prev = dict(legacy)
-        if stage == "frontier-kl-point" and (
+        if (stage in _CACHE_STAGES or stage == "frontier-kl-point") and (
             prev is None or _unverified_reuse_record(prev) is not None
         ):
             return 2, [
@@ -1065,7 +1130,10 @@ def _record_stage_settings(
     payload["stages"] = stages
     payload["schema"] = STAGE_MANIFEST_SCHEMA
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    manifest_path.write_text(DIRECT_ASCII_INDENT1_LAX.text(payload) + "\n")
+    with tempfile.TemporaryDirectory(dir=manifest_path.parent) as tmp:
+        out = Path(tmp) / manifest_path.name
+        out.write_text(DIRECT_ASCII_INDENT1_LAX.text(payload) + "\n")
+        out.replace(manifest_path)
 
 
 @dataclass(frozen=True)
@@ -2005,6 +2073,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Guard one skip-if-exists artifact against its recorded "
              "settings. Requires --stage-settings/--artifact/--stage.",
     )
+    ap.add_argument("--publish-stage-settings", action="store_true")
+    ap.add_argument("--expected-index-sha256")
     ap.add_argument("--calibration-hash", nargs=5, metavar=("MODEL", "DATASET", "N", "SL", "SEED"))
     ap.add_argument("--assignment-kl")
     ap.add_argument("--assignment-path")
@@ -2097,7 +2167,9 @@ def main(argv: list[str] | None = None) -> int:
             args.artifact,
             args.stage,
             document,
-            overrides=parse_settings(args.setting),
+            overrides=parse_settings(args.setting), publish=args.publish_stage_settings,
+            assignment_path=args.assignment_path, cache_dir=args.measurement_cache_dir,
+            expected_index=args.expected_index_sha256,
         )
         for message in messages:
             print(message, flush=True)

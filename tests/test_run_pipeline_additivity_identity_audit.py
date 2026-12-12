@@ -200,6 +200,59 @@ def measurement_environment(tmp_path, *, real_calibration=False, model=None):
     }, settings
 
 
+def test_resume_checks_raw_before_recache_and_binds_selected_bytes(tmp_path):
+    import pickle
+    from prismaquant import pipeline
+    from prismaquant.digests import DIRECT_ASCII_LAX, DIRECT_UTF8_STRICT, file_sha256hex
+    from prismaquant.layer_config import load_assignment
+
+    subprocess.run(["bash", "-n", SCRIPT], check=True)
+    values, settings = measurement_environment(tmp_path)
+    raw = values["PRODUCTION_RENDER_COST_CACHE_PATH"]
+    output = raw.with_name("recached.pkl")
+    assignment = raw.with_name("layer_config.json")
+    cache = pickle.loads(raw.read_bytes())
+    cache.metadata["max_act_rows"] = 128
+    raw.write_bytes(pickle.dumps(cache))
+    settings.update(ASSIGNMENT_DIGEST=file_sha256hex(assignment), RAW_INDEX_SHA256=file_sha256hex(raw),
+                    PRODUCTION_RECACHE_MICROBATCH="2", PRODUCTION_CACHE_MAX_ACT_ROWS="128",
+                    RENDER_LEVERS_SHA256=DIRECT_UTF8_STRICT.sha256({}))
+
+    def check(path, publish=False):
+        stage = "production-cache-raw" if path == raw else "production-cache-recached"
+        return pipeline.check_stage_settings(path, stage, pipeline.stage_settings_document(settings),
+            assignment_path=assignment, cache_dir=raw.parent, publish=publish)[0]
+
+    assert check(raw) == 2
+    assert check(raw, True) == check(raw) == 0
+    assert check(output, True) == 2
+    values.update(PROD_CACHE_DIR=raw.parent, PROD_CACHE_RAW=raw, CACHE_FORMATS=settings["CACHE_FORMATS"],
+                  LC_DIGEST=settings["ASSIGNMENT_DIGEST"])
+    request = dict(settings, RENDER_LEVERS_SHA256=DIRECT_UTF8_STRICT.sha256({"gptq": False}))
+    values["STAGE_SETTINGS_PATH"].write_text(json.dumps(pipeline.stage_settings_document(request)))
+    block = section("require_stage_settings() {", "# CB / GGUF col-weights") + section(
+        "verify_raw_cache() {", 'PRODUCTION_CACHE_PATH=""')
+    result = run_shell(tmp_path, block + "ensure_raw_cache production-cache-raw assignment\necho recache", values)
+    assert result.returncode == 2 and "render options" in result.stdout, result.stderr
+    assert "recache" not in result.stdout and not Path(f"{output}.settings.json").exists()
+    selected = load_assignment(assignment)
+    cache.metadata["activation_recache"] = dict(
+        raw_index_sha256=file_sha256hex(raw), render_levers_sha256=settings["RENDER_LEVERS_SHA256"],
+        assignment_sha256=DIRECT_ASCII_LAX.sha256(selected), microbatch_size=2,
+        render_files=cache.assignment_file_digests(selected, {}))
+    output.write_bytes(pickle.dumps(cache))
+    assert check(output, True) == check(output) == 0
+    original = raw.read_bytes()
+    raw.write_bytes(original + b"drift")
+    settings["RAW_INDEX_SHA256"] = file_sha256hex(raw)
+    assert check(raw) == check(output, True) == 2
+    raw.write_bytes(original)
+    settings["RAW_INDEX_SHA256"] = file_sha256hex(raw)
+    assert check(raw) == check(output) == 0
+    raw.with_name("render.pt").write_bytes(b"changed")
+    assert check(raw) == check(output) == 2
+
+
 @pytest.mark.parametrize("record_name", ["validated_frontier_kl.json", "aura_additivity_kl.json"])
 def test_bound_assignment_and_draw_reuses_measurement(tmp_path, record_name):
     from prismaquant import pipeline
