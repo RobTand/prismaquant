@@ -102,11 +102,13 @@ def measure_cell(
         structure=structure, profile=profile)
     if before_encode is not None:
         before_encode()
+    resolved_unit_id = qname.removesuffix(".weight") + ".weight" if unit_id is None else unit_id
     started = time.time()
     render, blob = tessera_render.encode_tessera_unit(
         weight, format_name, recipe=prepared.wire,
         activation_kwargs=prepared.activation_kwargs,
-        hessian_required=prepared.hessian_required, verify=False, unit_id=unit_id)
+        hessian_required=prepared.hessian_required, verify=False,
+        unit_id=resolved_unit_id)
     return _score_and_publish(qname=qname, weight=weight, activations=activations,
         format_name=format_name, cache=cache, wire_dir=wire_dir,
         prepared=prepared, render=render, blob=blob, elapsed=time.time() - started,
@@ -467,8 +469,11 @@ def measure_cells(*, qnames, weights, activations, format_name,
     if len(weights) != len(qnames) or len(activations) != len(qnames):
         raise ValueError("anchor batch needs one weight and activation input per unit")
     projections = projected_units or {}
-    unit_ids = [projections[name]["tensor"] if name in projections else format_name
-                for name in qnames]
+    unit_ids = [
+        projections[name]["tensor"] if name in projections
+        else name.removesuffix(".weight") + ".weight"
+        for name in qnames
+    ]
     if len(qnames) == 1:
         name = qnames[0]
         return [measure_cell(qname=name, weight=weights[0], activations=activations[0],

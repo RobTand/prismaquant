@@ -243,9 +243,11 @@ def test_same_size_changed_blob_refuses_at_export_intake_or_under_hash_blobs(tmp
     path.write_bytes(bytes(byte ^ 0xFF for byte in path.read_bytes()))
     manifest = _build(tmp_path, assignment, metadata, cost, roster, shapes)
     bundle = CachedUnitBundle(manifest, path.parent, set(names), manifest["source"])
-    blob, record = bundle.read(name)
     with pytest.raises(ValueError, match="blob size/sha256 mismatch"):
-        verify_cached_unit(blob, record, record["identity"])
+        bundle.read(name)
+    record = manifest["units"][name]
+    with pytest.raises(ValueError, match="blob size/sha256 mismatch"):
+        verify_cached_unit(path.read_bytes(), record, record["identity"])
     with pytest.raises(CensusCacheError,
                        match="dense wire differs from measured receipt|does not match its receipt"):
         _build(tmp_path, assignment, metadata, cost, roster, shapes, hash_blobs=True)

@@ -6211,7 +6211,8 @@ def test_wire_shard_serial_bytes_and_batch_schedule(wire_campaign, tmp_path, mon
         ranks = serial_wire_files(plan, spec, expected, block, formats, weights, reference)
 
     opens, loads, batches, factors, roles = [], [], [], [], []
-    original_open, encode, factor = safetensors.safe_open, export.encode_linears_planes, compensate.block_ldl
+    original_open, encode = safetensors.safe_open, export.encode_linears_planes
+    factor, factor_chol = compensate.block_ldl, compensate._block_ldl
     @contextmanager
     def observe_open(path, **kwargs):
         with original_open(path, **kwargs) as handle:
@@ -6237,12 +6238,16 @@ def test_wire_shard_serial_bytes_and_batch_schedule(wire_campaign, tmp_path, mon
     def ldl(h, width):
         factors.append(width)
         return factor(h, width)
+    def ldl_chol(c, width):
+        factors.append(width)
+        return factor_chol(c, width)
     def rank_sizes(argv, payload):
         roles.extend((row["unit"], row["role"], name) for name, row in payload["entries"].items())
         return runtime_command(argv, payload)
     monkeypatch.setattr(safetensors, "safe_open", observe_open)
     monkeypatch.setattr(export, "encode_linears_planes", batch)
     monkeypatch.setattr(compensate, "block_ldl", ldl)
+    monkeypatch.setattr(compensate, "_block_ldl", ldl_chol)
     monkeypatch.setattr("prismaquant.pact_campaign_io.runtime_command", rank_sizes)
     sut = source()
     unit_reads, plane_calls, live_packed = Counter(), [], []
