@@ -353,18 +353,13 @@ def test_published_index_requires_a_canonical_repository(package):
         CheckpointCatalog(codec.encoded(catalog.index | dict(repo_id="other/model")), codec.encoded(catalog.table))
 
 
-@pytest.mark.parametrize("damage", [
-    None, "schema", "created", "model_dir", "reserved_file_bytes", "model_sha", "research_only",
-    "forced_unverified", "missing slot", "unfilled", "tampered slot", "bad digest",
-])
-def test_pinned_shipcard_intake(package, monkeypatch, damage):
+def _filled_card(root, monkeypatch):
     # Substitute only the device measurements. Real verification checks each slot and its artifact identity.
     class Measurement:
         @staticmethod
         def replay(record, **kwargs):
             return [] if record["passed"] else ["failed measurement"]
 
-    root = package / "main"
     card = shipcard.load_shipcard(root / "shipcard.json")
     assert card["build"]["route_histogram"] == HISTOGRAM
     required = shipcard.required_slots(card, model_dir=root)
@@ -375,6 +370,16 @@ def test_pinned_shipcard_intake(package, monkeypatch, damage):
     evidence = b'{"fixture":"offline"}'
     digest = bytes_sha256hex(evidence)
     slots["route.census"]["census_evidence_sha256"] = digest
+    return card, digest, evidence
+
+
+@pytest.mark.parametrize("damage", [
+    None, "schema", "created", "model_dir", "reserved_file_bytes", "model_sha", "research_only",
+    "forced_unverified", "missing slot", "unfilled", "tampered slot", "bad digest",
+])
+def test_pinned_shipcard_intake(package, monkeypatch, damage):
+    card, digest, evidence = _filled_card(package / "main", monkeypatch)
+    slots = card["slots"]
     write(package.parent, shipcard.route_census_evidence_name(digest), evidence)
     if damage == "research_only":
         card["build"]["research_only"] = True
@@ -492,3 +497,108 @@ def test_package_refuses_unfilled_cards_and_standalone_catalog(package, capsys):
     assert "UNFILLED" in capsys.readouterr().err
     assert publish_artifact.main([str(package / "catalog"), "--revision", "catalog", "--repo-id", REPO, "--dry-run"]) == 2
     assert "canonical shipcard" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("host", [
+    "localhost", "LOCALHOST:5000", "dev.local", "test.LAN.", "127.0.0.1", "169.254.1.1", "10.0.1.2",
+    "192.168.1.107:5000", "172.31.2.1", "[::1]:5000", "[fe80::1]", "[fd00::1]", "[::ffff:10.0.0.1]",
+])
+def test_refuse_nonpublic_card_image(host):
+    from prismaquant.pact_checkpoint_catalog import _card_image
+
+    suffix = "/org/image@sha256:" + "b"*64
+    with pytest.raises(ValueError, match="public_serving_image"):
+        _card_image(dict(serving_image="ghcr.io" + suffix, public_serving_image=host + suffix))
+
+
+@pytest.mark.parametrize("damage", [None, "main", "catalog", "conflict"])
+def test_package_publishes_frozen_tiers_main_then_catalog(package, monkeypatch, capsys, damage):
+    from test_publish_artifact import _FakeHubState, _install_fake_hub
+    import os
+
+    order = ("blackwell-min-vl", "main", "catalog")
+    state = _FakeHubState(remote={}, revisions=order, conflict=damage == "conflict")
+    _install_fake_hub(monkeypatch, state)
+    receipt = package / "upload-plan.json"
+    plan = json.loads(receipt.read_bytes())
+    for name in order[:-1]:
+        if name == damage:
+            continue
+        root = package / name
+        card, digest, evidence = _filled_card(root, monkeypatch)
+        for key, raw in (("shipcard.json", codec.encoded(card)), (shipcard.route_census_evidence_name(digest), evidence)):
+            (root / key).write_bytes(raw)
+            plan["revisions"][name][key] = dict(bytes=len(raw), sha256=bytes_sha256hex(raw))
+    if damage == "catalog":
+        plan["revisions"]["catalog"][SERVING]["sha256"] = "0"*64
+    receipt.write_bytes(codec.encoded(plan))
+    args = ["--package", str(package)]
+    if damage in ("main", "catalog"):
+        assert publish_artifact.main(args) == 1
+        assert ("UNFILLED" if damage == "main" else "upload plan") in capsys.readouterr().err
+        assert not state.events and not state.branches
+        return
+    shard = package / "catalog/body.safetensors"
+    scan, scans = publish_artifact._scan_file, []
+
+    def track(fd, size):
+        if os.path.samestat(shard.stat(), os.fstat(fd)):
+            scans.append(fd)
+        return scan(fd, size)
+
+    monkeypatch.setattr(publish_artifact, "_scan_file", track)
+    assert publish_artifact.main(args + ["--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert " -> ".join(order) in out and "create missing branches" in out
+    assert not state.events and not state.branches and len(scans) == 1
+    assert not list(package.glob(".prismaquant-publish-snapshot-*"))
+    expected = {key: (package / "catalog" / key).read_bytes() for key in plan["revisions"]["catalog"]}
+    state.mutate_after_freeze = lambda: (package / "catalog" / SERVING).unlink()
+    assert publish_artifact.main(args) == int(damage == "conflict")
+    if damage:
+        assert state.branches == [order[0]] and len(state.create_calls) == 1
+    else:
+        assert state.branches == [order[0], "catalog"]
+        assert tuple(call["revision"] for call in state.create_calls) == order
+        assert state.remote == expected and "shipcard.json" not in state.remote
+
+
+def test_resume_pull_verifies_completed_files_and_drops_corruption(package, monkeypatch, capsys):
+    from types import SimpleNamespace
+    import huggingface_hub as hub
+
+    root, dest = package / "catalog", package.parent / "pull"
+    calls = []
+
+    class Offline:
+        def model_info(self, *args, **kwargs):
+            return SimpleNamespace(sha="c"*40, siblings=[
+                SimpleNamespace(rfilename=p.relative_to(root).as_posix(), size=p.stat().st_size)
+                for p in root.rglob("*") if p.is_file()])
+
+        def hf_hub_download(self, repo, name, *, revision, local_dir=None):
+            if local_dir is None:
+                return str(root / name)
+            calls.append(name)
+            if name == "ngram-00001.safetensors" and calls.count(name) == 1:
+                raise OSError("offline")
+            target = Path(local_dir) / name
+            target.write_bytes((root / name).read_bytes())
+            return target
+
+    monkeypatch.setattr(hub, "HfApi", Offline)
+    monkeypatch.setattr(hub, "try_to_load_from_cache", lambda *a, **kw: None)
+    args = ["--hub", REPO, "select", "--budget", "30", "--edition", "blackwell", "--output", str(dest),
+            "--acknowledge-engine-args"]
+    with pytest.raises(SystemExit, match="2"):
+        main(args)
+    assert not dest.exists() and "offline" in capsys.readouterr().err
+    partial, = dest.parent.glob(".pull.prismaquant-pull-*")
+    bad = partial / "tokenizer.json"
+    size = bad.stat().st_size
+    bad.unlink()
+    bad.write_bytes(b"x"*size)
+    main(args)
+    assert calls.count("tokenizer.json") == 2 and calls.count("chat_template.jinja") == 1
+    assert (dest / "tokenizer.json").read_bytes() == (root / "tokenizer.json").read_bytes()
+    assert not partial.exists()

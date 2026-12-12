@@ -266,6 +266,8 @@ class _FakeHubState:
     parent_list_calls: int = 0
     preupload_calls: list[dict] = dataclasses.field(default_factory=list)
     create_calls: list[dict] = dataclasses.field(default_factory=list)
+    revisions: tuple[str, ...] = ("main",)
+    branches: list[str] = dataclasses.field(default_factory=list)
     uploaded_lfs: dict[str, bytes] = dataclasses.field(default_factory=dict)
     gated: object = False
     accept_gate_setting: bool = True
@@ -287,6 +289,10 @@ def _read_all(handle):
 
 def _install_fake_hub(monkeypatch, state: _FakeHubState):
     class FakeApi:
+        def create_branch(self, *, repo_id, repo_type, branch, exist_ok):
+            assert repo_type == "model" and exist_ok
+            state.branches.append(branch)
+
         def repo_info(self, **kwargs):
             state.repo_info_calls += 1
             state.events.append("repo_info")
@@ -339,7 +345,7 @@ def _install_fake_hub(monkeypatch, state: _FakeHubState):
         def create_commit(self, **kwargs):
             state.events.append("commit")
             state.create_calls.append(dict(kwargs))
-            assert kwargs["revision"] == "main"
+            assert kwargs["revision"] == state.revisions[len(state.create_calls) - 1]
             assert kwargs["parent_commit"] == state.parent
             if state.mutate_before_commit is not None:
                 callback = state.mutate_before_commit

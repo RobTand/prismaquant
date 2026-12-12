@@ -104,8 +104,8 @@ def _checked_json(raw, digest, schema):
     return doc
 
 
-def verify_revision_trees(output, *, spec=None, shipcard=None):
-    """Verify local revisions and authenticate them against the spec path when supplied."""
+def verify_revision_trees(output, *, spec=None, shipcard=None, freeze_revision=None):
+    """Compare the plan to local files or to the publisher's frozen bytes."""
     from stat import S_ISREG
 
     plan = output / UPLOAD_PLAN
@@ -134,6 +134,9 @@ def verify_revision_trees(output, *, spec=None, shipcard=None):
             if not path.is_dir():
                 paths[path.relative_to(root).as_posix()] = path
         require(paths.keys() == files.keys(), f"file roster differs in revision {name}")
+        if freeze_revision is not None:
+            require(freeze_revision(root, files) == files, f"frozen files differ from upload plan in revision {name}")
+            continue
         for filename, path in paths.items():
             stat = path.stat()
             record = files[filename]
