@@ -660,6 +660,7 @@ def test_public_menu_preserves_pinned_routed_t2_operator():
 
 
 def test_routed_winner_reprices_distinct_tables_and_requests_absent_wire(tmp_path):
+    from dataclasses import replace
     from types import SimpleNamespace
     import torch
     from tessera.alphabet import E4M3_GRID
@@ -713,6 +714,27 @@ def test_routed_winner_reprices_distinct_tables_and_requests_absent_wire(tmp_pat
     assert fallback["assignment"] == dict.fromkeys(units,fmt(low))
     assert mixed["resident_cap_verified"] and mixed["resident_bytes"] == exact
     assert mixed["assignment"] == dict(zip(units,(fmt(low),fmt(low),fmt(high)))) and not report["missing_wires"]
+    operators = {key:op, "hi":replace(op, reference_rungs=(high,)*3), "mixed":replace(op, reference_rungs=(low,low,high))}
+    high_bytes = storage.parts([(high,high)])[0]
+    captured = acquisition_receipt(operators, [(base, [(key,module,"stack")]), (high_bytes, [("hi",module,"stack")]),
+                                               (exact, [("mixed",module,"stack")])])
+    captured = replace(captured, measured_tuples={("decode", (("mixed",module),)):7})
+    rows = [block[0] | dict(operators=[dict(operator=key,module=module)]),
+            dict(operators=[dict(operator="hi",module=module)], assignment=dict.fromkeys(units,fmt(high)), resident_bytes=[high_bytes]),
+            dict(operators=[dict(operator="mixed",module=module)], assignment=mixed["assignment"],
+                 resident_bytes=[exact], time_source="measured_whole_tuple", phase_ms={"decode":"7"})]
+    def adaptive():
+        return continuous_proposals(request | dict(adaptive={}), {key:template}, {module:units}, costs, captured,
+                                    dict(fixed_resident=[0],blocks=[rows]), catalog, [],
+                                    serving_rates={key:{low,high}},blob_directory=tmp_path)["acquisition"]
+    measured = adaptive()
+    tight, fit = measured["releases"]
+    assert tight["assignment"] == fallback["assignment"] and fit["assignment"] == mixed["assignment"]
+    assert fit["resident_bytes"] == exact and fit["incumbent"] == 2.25
+    assert measured["certified"] and not measured["missing_censuses"]
+    rows[-1]["phase_ms"]["decode"] = "6"
+    with pytest.raises(ValueError, match="measured tuple"):
+        adaptive()
     (tmp_path / catalog[fmt(high)][units[2]]["rel_path"]).unlink()
     pending = propose()
     for row in pending["proposals"]:
@@ -944,6 +966,9 @@ def test_shared_table_incumbent_replays_six_bytes_and_keeps_unseeded_challenger(
     release, = run()["acquisition"]["releases"]
     assert release["certified"] and release["assignment"] == {"a":high, "b":high}
     assert (release["incumbent"], release["resident_bytes"]) == (0., 6)
+    request["budgets"] = [dict(resident_bytes=2)]
+    tight, = run()["acquisition"]["releases"]
+    assert tight["certified"] and tight["incumbent"] == tight["dual_lower"] == tight["lower"] == 2
 
 
 def test_mixed_profile_request_uses_physical_member_floors():
@@ -961,3 +986,50 @@ def test_mixed_profile_request_uses_physical_member_floors():
     assert tight["certified"] and tight["incumbent"] == tight["lower"] == 3.
     assert not open_gap["certified"]
     assert doc["missing_censuses"] == [dict(block="block", assignment={"a":hi, "b":lo}, profile="mixed")]
+
+
+def test_reopen_nonadjacent_profile_at_no_charge():
+    storage = RoutedStorage(BF, resolve_activation_contract(BF), "sm_121", "value", 512, 512, (("a"*64,)*3,)*4)
+    costs = [(4097,2149,101)]*2 + [(4197,2049,101), (4098,2149,1)]
+    curves = {u: curve(u, dict(zip((512,528,544), costs[e] if u.endswith("down_proj") else (1,1,1))),
+                       structure="routed_moe") for i,u in enumerate(experts()) for e in [i//3]}
+    result = partition_experts(curves, storage, max_classes=3, byte_price=1).choice
+    assert [result.assignments[f"a.experts.{e}.down_proj"] for e in range(4)] == [
+        f"{BF}_R{q}" for q in (512,512,528,512)]
+
+
+def test_verified_latency_excludes_challenger_before_bounds():
+    from prismaquant.pact_frontier_acquisition import propose
+    lo, hi = f"{BF}_R512", f"{BF}_R640"
+    choices = [dict(assignment={"u":f}, resident_bytes=1, latency_ms=ms) for f,ms in ((lo,1), (hi,3))]
+    doc = propose({"u":{lo:{"b2":1}, hi:{"b2":0}}}, {"b":dict(layer=0, choices=choices)},
+                  [dict(resident_bytes=2, isolated_latency_ms=2)], {("u",lo), ("u",hi)})
+    release, = doc["releases"]
+    assert release["certified"] and release["lower"] == release["dual_lower"] == 1
+
+
+def test_dense_mixed_census_retains_dominated_anchor():
+    from prismaquant.pact_frontier_acquisition import propose
+    lo, hi = f"{BF}_R512", f"{BF}_R640"
+    domain = dict.fromkeys(("a","b"), [lo,hi])
+    block = dict(layer=0, choices=[dict(assignment=dict.fromkeys(domain,lo), resident_bytes=2),
+                                   dict(assignment=dict.fromkeys(domain,hi))], relaxed_formats=[domain])
+    costs = {"a":{lo:{"b2":8.}, hi:{"b2":2.}}, "b":{lo:{"b2":.01}, hi:{"b2":7.}}}
+    result = propose(costs, {"b":block}, [{"resident_bytes":10}], {(u,f) for u in domain for f in (lo,hi)})
+    assert sorted(tuple(r["assignment"][u] for u in domain) for r in result["missing_censuses"]) == [(hi,lo),(hi,hi)]
+
+
+def test_routed_requests_obey_class_and_assignment_byte_limits():
+    from prismaquant.pact_frontier_acquisition import propose
+    rates = [f"{BF}_R{q}" for q in (512,528,544)]
+    groups = [(f"{i}.w1",f"{i}.w3") if p == 0 else (f"{i}.w2",) for i in range(3) for p in (0,1)]
+    domain = {u:rates for group in groups for u in group}
+    costs = {u:{f:{"b2":10*int(j != (int(u[0]) if u.endswith("w2") else 0))}
+                for j,f in enumerate(rates)} for u in domain}
+    block = dict(layer=0, structure="routed_moe", profile_groups=groups, max_classes=2,
+                 choices=[dict(assignment=dict.fromkeys(domain,f), resident_bytes=9*(i+1)) for i,f in enumerate(rates)],
+                 relaxed_formats=[domain], member_byte_floors=dict.fromkeys(domain, dict(zip(rates, (1,2,3)))))
+    result = propose(costs, {"b":block}, [{"resident_bytes":10}], {(u,f) for u in domain for f in rates})
+    mixed, = result["missing_censuses"]
+    assert mixed["assignment"] == dict.fromkeys(domain,rates[0]) | {"1.w2": rates[1]}
+    assert result["releases"][0]["lower"] <= 10

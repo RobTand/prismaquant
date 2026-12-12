@@ -2,16 +2,17 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from fractions import Fraction
 from functools import lru_cache
 from itertools import groupby
 from math import fsum, isclose
 
-from .activation_operators import requires_input_global_scale
+from .activation_operators import e2m1_multiclass_supported, requires_input_global_scale
 from .commingling_receipt import expert_role_indices
 from .pact_campaign_roles import dense_source_slices, format_lane
 from .pact_continuous_surface import B2Curve, Choice, WireCatalog, plan_ondemand_wire_targets, water_fill
 from .pact_frontier_acquisition import propose
-from .pact_release_schedule import share_releases as share_releases
+from .pact_release_schedule import measured_class_count, share_releases as share_releases
 from .pact_expert_classes import RoutedStorage, prepare_expert_partition
 from .pact_v2_mixed_domain import _dense_window_bytes, _scheme
 
@@ -142,6 +143,12 @@ def reference_lanes(request):
     return references
 
 
+def _routed_storage(op, info, platform):
+    # The common table is a lower bound until we inspect the selected wires.
+    return RoutedStorage(op.family, op.activation_contract, platform, info["native_library"],
+                         info["hidden_size"], info["intermediate_size"], (("0"*64,)*3,)*info["experts"])
+
+
 def _prepare_lane(name, reference, op, info, members, costs, catalog, request, block, serving_rates, ms):
     if (tuple(members) != op.role_order or tuple(info["member_order"]) != op.role_order
             or info["format"] != reference or info["contract"] != op.activation_contract):
@@ -174,10 +181,7 @@ def _prepare_lane(name, reference, op, info, members, costs, catalog, request, b
         raise ValueError(f"{name}: no uniform resident census")
     storage = None
     if op.structure == "routed_moe":
-        # Shared tables give the lower bound used for proposals. Physical winners
-        # are repriced from their own wire bytes before publishing a verified cap.
-        storage = RoutedStorage(op.family, op.activation_contract, request["platform"], info["native_library"],
-                                info["hidden_size"], info["intermediate_size"], (("0"*64,)*3,)*info["experts"])
+        storage = _routed_storage(op, info, request["platform"])
     elif not request["platform"].startswith("sm_"):
         raise ValueError("continuous dense residency requires a captured CUDA lane")
     from .tessera_menu import tessera_shape_legal
@@ -208,6 +212,23 @@ def _latency_prices(rows, module, phase, op, scope_digest):
     if len(matches) > 1:
         raise ValueError(f"{module}: ambiguous verified affine cell")
     return {p["q256"]: p for p in matches[0]["prices"]} if matches else {}
+
+
+def _routed_price(storage, units, formats, wires):
+    """Return the exact producer price or a single-table floor while any wire is absent."""
+    triples = expert_role_indices(tuple(units))
+    rates = [format_lane(fmt)[2] for fmt in formats]
+    profiles = [(rates[g], rates[d]) for g,_,d in triples]
+    exact = True
+    if storage.uses_tables:
+        parts = [wires.inspect(n, f) for n, f in zip(units, formats, strict=True)]
+        exact = all(parts)
+        if exact:
+            digests = [digest for ((_, digest),) in parts]
+            keys = tuple(tuple(digests[i] for i in group) for group in triples)
+            storage = replace(storage, table_keys=keys)
+    size, metadata = storage.parts(profiles)
+    return size, metadata, exact
 
 
 def continuous_proposals(request, templates, members, costs, receipt, schedule, catalog, affine_rows, *,
@@ -263,26 +284,8 @@ def continuous_proposals(request, templates, members, costs, receipt, schedule, 
         name, _, _ = lane
         units = members[name]
         storage = stacks[lane]
-        triples = expert_role_indices(tuple(units))
+        size, metadata, exact = _routed_price(storage, units, formats, wires)
         rates = [format_lane(fmt)[2] for fmt in formats]
-        pairs = [(rates[g], rates[d]) for g, _, d in triples]
-        exact = True
-        if storage.uses_tables:
-            keys = []
-            for indices in triples:
-                group = []
-                for i in indices:
-                    found = wires.inspect(units[i], formats[i])
-                    if found is None:
-                        exact = False
-                        group.append(None)
-                    else:
-                        (part,) = found
-                        group.append(part[1])
-                keys.append(tuple(group))
-            if exact:
-                storage = replace(storage, table_keys=tuple(keys))
-        size, metadata = storage.parts(pairs)
         if exact and len(set(rates)) == 1 and rates[0] in census[lane] and size != census[lane][rates[0]]:
             raise ValueError(f"{name}: verified routed tables differ from Stage 2 resident census")
         return size if exact else None, metadata
@@ -392,6 +395,9 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
     from .pact_continuous_surface import continuous_domain
     from .tessera_menu import tessera_shape_legal
 
+    max_classes = request.get("max_classes", 1)
+    if type(max_classes) is not int or not 1 <= max_classes <= 4:
+        raise ValueError("max_classes must be in [1, 4]")
     config = dict(request["adaptive"])
     fit_identity = config.pop("fit_identity", receipt.scope_digest)
     layers = config.pop("layers", {})
@@ -433,13 +439,13 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
         block = legal.setdefault(name, dict(layer=layer, structure="head" if name.endswith("lm_head") else op.structure,
                                             choices=[], relaxed_formats=[]))
         routed = op.structure == "routed_moe"
-        storage = (RoutedStorage(family, operator, request["platform"], info["native_library"], info["hidden_size"],
-                                 info["intermediate_size"], ()) if routed else None)
         slices = None if routed else dense_source_slices(info)
         if routed:
             block["profile_groups"] = [group for g,u,d in expert_role_indices(op.role_order)
                                        for group in ((op.role_order[g], op.role_order[u]), (op.role_order[d],))]
-            storage_lanes[name, family, operator] = storage
+            storage_lanes[name, family, operator] = storage = _routed_storage(op, info, request["platform"])
+            multi = storage.platform == "sm_121" and (family != "TESSERA_E2M1_K2" or e2m1_multiclass_supported())
+            block.setdefault("class_limits", {})[family, operator] = max_classes if multi else 1
         domain = {}
         for i, unit in enumerate(op.role_order):
             role = expert_projection_name(unit) if routed else None
@@ -463,12 +469,21 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
             qualified[unit].update(group)
         if not all(domain.values()):
             continue
-        for fmt in sorted(set.intersection(*(set(fs) for fs in domain.values()))):
+        common = sorted(set.intersection(*(set(fs) for fs in domain.values())))
+        for fmt in common:
             block["choices"].append(dict(assignment=dict.fromkeys(op.role_order, fmt)))
-        if len(domain) > 1:
-            block["relaxed_formats"].append(domain)
+        if len(domain) > 1 and (routed or common):
+            # Each dense rung needs a uniform anchor that all members can execute.
+            block["relaxed_formats"].append(domain if routed else dict.fromkeys(domain, common))
     inventory = WireCatalog(catalog, directory, {(u, fam) for (n, fam, _), storage in storage_lanes.items()
                                                if storage.uses_tables for u in members[n]})
+    for name, block in legal.items():
+        if "class_limits" in block:
+            def charge(assignment, name=name):
+                formats = tuple(assignment[u] for u in members[name])
+                storage = storage_lanes[name, *format_lane(formats[0])[:2]]
+                return _routed_price(storage, members[name], formats, inventory)[0]
+            block["profile_bytes"] = charge
     for rows in schedule["blocks"]:
         for row in rows:
             name = row["operators"][0]["module"]
@@ -477,6 +492,12 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
             uniform = next((c for c in block["choices"] if c["assignment"] == assignment), None)
             if uniform is None and not any(all(f in d[n] for n, f in assignment.items()) for d in block["relaxed_formats"]):
                 continue
+            family, operator, _ = format_lane(next(iter(assignment.values())))
+            storage = storage_lanes.get((name, family, operator))
+            if storage:
+                formats = tuple(assignment[u] for u in members[name])
+                if measured_class_count(tuple(members[name]), formats) > block["class_limits"][family, operator]:
+                    continue
             if uniform is None:
                 uniform = dict(assignment=assignment, profile="captured")
                 block["choices"].append(uniform)
@@ -491,21 +512,20 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
             private = sum(backings.private[o] for o in owners)
             if size != private + sum(shared_size.values()):
                 raise ValueError("option resident bytes differ from Stage 2 backing owners")
-            family, operator, _ = format_lane(next(iter(assignment.values())))
             ref = references[name, family, operator]
-            storage = storage_lanes.get((name, family, operator))
-            if storage and storage.uses_tables:
-                keys, profiles = [], []
-                for indices in expert_role_indices(tuple(members[name])):
-                    group = [members[name][i] for i in indices]
-                    parts = [inventory.inspect(u, assignment[u]) for u in group]
-                    if any(part is None for part in parts):
-                        break
-                    keys.append(tuple(part[0][1] for part in parts))
-                    profiles.append(tuple(format_lane(assignment[group[i]])[2] for i in (0, 2)))
-                if len(keys) != len(expert_role_indices(tuple(members[name]))):
+            if storage:
+                if len(set(formats)) > 1:
+                    key, module = owners[0]
+                    op = receipt.scope.operators[key]
+                    if (len(owners) != 1 or row["time_source"] != "measured_whole_tuple"
+                            or op.role_order != tuple(members[name]) or tuple(map(op.candidate, op.reference_rungs)) != formats
+                            or any(receipt.whole_tuple_ticks(p, ((key, module),)) != Fraction(row["phase_ms"][p])*receipt.ticks_per_ms
+                                   for p in receipt.scope.phases)):
+                        raise ValueError("routed assignment differs from its measured tuple")
+                actual, _, exact = _routed_price(storage, members[name], formats, inventory)
+                if not exact:
                     continue
-                if replace(storage, table_keys=tuple(keys)).parts(profiles)[0] != size:
+                if actual != size:
                     raise ValueError("verified routed tables differ from Stage 2 resident census")
             if not storage and len(owners) == 1:
                 # Captured private role tensors compose at the member's own rate.
@@ -522,8 +542,7 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
                            resident_lower_bytes=private, shared_backings=extras)
             selected_owners[name, tuple(assignment[u] for u in members[name])] = owners
             if latency_phase := request.get("latency_phase"):
-                from fractions import Fraction
-                uniform["latency_ms"] = float(Fraction(row["phase_ms"][latency_phase]))
+                uniform["latency_ms"] = Fraction(row["phase_ms"][latency_phase])
     def replay(assignment):
         selected = [*fixed_owners]
         for name, units in members.items():

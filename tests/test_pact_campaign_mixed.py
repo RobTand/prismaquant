@@ -326,8 +326,10 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
         return 512*256*(q//256)//8 + 2*256*4 + 256*4 + 4 + 32 + 48*(256//32) + 32768
 
     arms = {}
-    for end, arm in ((0, "lo"), (-1, "hi")):
+    for end, arm in ((0, "mixed"), (0, "lo"), (-1, "hi")):
         assigned = {u: rates[n][end] for n in modules for u in members[n]}
+        if arm == "mixed":
+            assigned.update({u:768 for u in projections if not u.endswith("down_proj")})
         manifest = manifest_at(assigned)
         ref = put("manifest-"+arm, manifest)
         ops, backings, launches = {}, [], {}
@@ -338,16 +340,19 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
         times = {QKVZ: 10 if end == 0 else 13, head: 100 if end == 0 else 110, moe: 101 if end == 0 else 100}
         for name in modules:
             q = rates[name][end]
-            key = fmt(q)+"/"+name
+            rungs = [assigned[u] for u in members[name]]
+            key = planner.assignment_tag([fmt(r) for r in rungs])+"/"+name
             heights = [shapes[u][0] for u in members[name]]
             lane = routed_lane if name == moe else BF16_LAUNCH
             ops[key] = dict(rank=0, modules=[name], family=BF, structure="routed_moe" if name == moe else "dense", activation_contract="bf16_unquantized",
                 quantizer="bf16_unquantized", role_order=members[name], role_rows=heights, columns=256,
-                reference_rungs=[q]*len(heights), alias=name, launches={D: lane})
+                reference_rungs=rungs, alias=name, launches={D: lane})
             launches[name] = dict(symbol=lane[0], decoder=lane[1], policy="TESSERA_BF16:resident",
                 platform="sm_121", shape=f"M{1 if name == head else 2}:N{512 if name == moe else sum(heights)}:K256", contract="bf16_unquantized", state="served", reason=None)
             if name == moe:
-                own(key, name, "stack", routed_bytes([(q,q)]*2))
+                own(key, name, "stack", routed_bytes([(rungs[0],rungs[2])]*2))
+                if arm == "mixed":
+                    times[moe] = 98
             elif name == head:
                 own(key, name, "native", head_bytes(q))
             else:
@@ -1064,7 +1069,7 @@ def test_e2m1_multiclass_routed_pricing_compose_and_rdna_refusal(tmp_path, monke
     assert menu.options
     for opt in menu.options:
         profiles = routed_profiles(FP4, op.role_order, op.columns, [int(opt.assignment[m].split("@")[0].rsplit("_R", 1)[1]) for m in uses[0].members])
-        assert len(set(profiles)) == 2 and opt.resident_bytes == (_routed_formula(op, profiles, 1),)
+        assert len(set(profiles)) == 2 and opt.resident_bytes == (_routed_formula(op, profiles, 1, (("a"*64,)*3,)*4),)
         if profiles.count((768, 768)) == 2 and profiles.count((1024, 1024)) == 2:
             assert opt.resident_bytes == ((t768 + t1024) // 2 + 4 * 4,)
 
@@ -1303,3 +1308,31 @@ def test_unit_structures_refuse_conflicting_operator_structures(order):
 def test_unit_structures_allow_same_structure_owners_and_skip_unpriced_modules():
     ops = {k: SimpleNamespace(modules=["m", "other"], structure="dense") for k in ("bf16", "e4m3", "e2m1")}
     assert unit_structures(ops, {"m": ["u", "v"]}) == {"u": "dense", "v": "dense"}
+
+
+def test_adaptive_replay_intersects_captured_rates_with_the_requested_menu(tmp_path):
+    from prismaquant.pact_campaign_report import _adaptive_topology, _verified_variant_formats
+    def put(name, doc):
+        return write(tmp_path, name, codec.encoded(doc))
+    fmt = lambda q: BF + f"_R{q}"
+    rates = list(map(fmt, (512,640,768,896)))
+    topology = put("topology", dict(blocks=[dict(module="m", members=["u"],
+                                                  candidate_formats=[[f,f] for f in rates[:3:2]])]))
+    plan = dict(topology_sha256=topology["sha256"])
+    inputs = dict(continuous=dict(adaptive={}), allowed_formats=rates, topology=topology,
+                  plan_inputs=put("plan", plan), image="image")
+    doc = dict(schema="prismaquant.pact_continuous_proposals.v1", serving_image="image",
+               scope_sha256="s", contract_sha256="c", plan_inputs_sha256=inputs["plan_inputs"]["sha256"],
+               qualified_formats={"u":rates}, realized_formats={"m":rates[:3]}, **plan)
+    prices = dict(inputs=inputs, input_directory=str(tmp_path), allowed_formats=rates[:3],
+                  continuous_proposals=put("round", doc), adaptive_formats=doc["realized_formats"])
+    ops = {q:SimpleNamespace(modules=["m"], family=BF, reference_rungs=(q,), candidate=fmt) for q in (512,640,768)}
+    bound = SimpleNamespace(scope_digest="s", scope=SimpleNamespace(operators=ops, contract_sha256="c"))
+    costs = {"u":dict.fromkeys(rates, {"b2":1})}
+    def menu():
+        return _adaptive_topology(prices, tmp_path, plan, bound, costs)["blocks"][0]["candidate_formats"]
+    assert menu() == [[f,f] for f in rates[:3]]
+    assert _verified_variant_formats(prices, set(rates[:3])) == rates[:3]
+    prices["continuous_proposals"] = put("bad", doc | dict(qualified_formats={"u":rates[::2]}))
+    with pytest.raises(ValueError, match="unqualified refinement"):
+        menu()

@@ -156,6 +156,8 @@ def _realized_wire_formats(prices, schedule, receipt, plan, receipt_dir):
 def _verified_variant_formats(prices, realized):
     allowed = prices.get("allowed_formats")
     requested = prices["inputs"].get("allowed_formats")
+    if requested is not None and "adaptive" in (prices["inputs"].get("continuous") or {}):
+        requested = [fmt for fmt in requested if fmt in realized]
     if "platform_tier" in prices:
         from .pact_platform_tiers import allowed_formats_for_tier
         tier = prices["platform_tier"]
@@ -167,6 +169,44 @@ def _verified_variant_formats(prices, realized):
                 and len(allowed) == len(realized) and set(allowed) == realized,
                 "allowed_formats differ from realized wire formats")
     return allowed
+
+
+def _adaptive_topology(priced, price_dir, plan, bound, combined):
+    """Rebuild the captured menu from sealed operators and the same Stage 1 draw."""
+    from .pact_campaign_plan import refinement_domain
+    inputs = priced["inputs"]
+    root = Path(priced["input_directory"])
+    topology = read_pin(root, inputs["topology"])
+    doc = read_pin(price_dir, priced["continuous_proposals"])
+    require(doc["schema"] == "prismaquant.pact_continuous_proposals.v1"
+            and doc["scope_sha256"] == bound.scope_digest and doc["contract_sha256"] == bound.scope.contract_sha256
+            and doc["plan_inputs_sha256"] == inputs["plan_inputs"]["sha256"]
+            and doc["topology_sha256"] == plan["topology_sha256"] == inputs["topology"]["sha256"]
+            and doc["serving_image"] == inputs["image"] and doc["realized_formats"] == priced["adaptive_formats"],
+            "adaptive menu differs from the pinned campaign")
+    previous = refinement_domain(inputs, root, topology, plan=plan, serving_image=inputs["image"])
+    captured = defaultdict(set)
+    for op in bound.scope.operators.values():
+        if op.family != "stock" and len(set(op.reference_rungs)) == 1:
+            for module in op.modules:
+                captured[module].add(op.candidate(op.reference_rungs[0]))
+    require(doc["realized_formats"].keys() == {b["module"] for b in topology["blocks"]},
+            "adaptive block roster differs from topology")
+    blocks = []
+    for block in topology["blocks"]:
+        name, units = block["module"], block["members"]
+        formats = {fmt for fmt in captured[name] if all("b2" in combined[u].get(fmt, {}) for u in units)}
+        if inputs.get("allowed_formats") is not None:
+            formats.intersection_update(inputs["allowed_formats"])
+        if tier := priced.get("platform_tier"):
+            formats = {f for f in formats if tier_admits(tier, f)}
+        require(sorted(formats) == doc["realized_formats"][name], f"adaptive capture menu differs at {name}")
+        extra = formats - {fmt for _, fmt in block["candidate_formats"]}
+        for unit in units:
+            require(extra <= set(doc["qualified_formats"][unit]) and (not previous or extra <= set(previous[unit])),
+                    f"unqualified refinement at {unit}")
+        blocks.append(block | {"candidate_formats": [[f, f] for f in sorted(formats)]})
+    return topology | {"blocks": blocks}
 
 
 def _stage3_inputs(priced, price_dir, receipt, combined, solve):
@@ -182,6 +222,13 @@ def _stage3_inputs(priced, price_dir, receipt, combined, solve):
     plan = read_pin(root, inputs["plan_inputs"]) if "plan_inputs" in inputs else {}
     if "plan_inputs" in inputs:
         require(bound.scope.profile_sha256 == inputs["plan_inputs"]["sha256"], "price plan differs from Stage 2")
+    adaptive = "adaptive" in (inputs.get("continuous") or {})
+    topo = _adaptive_topology(priced, price_dir, plan, bound, combined) if adaptive else None
+    if adaptive:
+        for menu in schedule.blocks:
+            name = menu[0].operators[0].module
+            require(sorted({f for o in menu for f in o.assignment.values()}) == priced["adaptive_formats"][name],
+                    f"adaptive schedule differs at {name}")
     modeled_blocks = {}
     for menu in schedule.blocks:
         for option in menu:
@@ -195,7 +242,7 @@ def _stage3_inputs(priced, price_dir, receipt, combined, solve):
                     modeled_blocks.setdefault(module, []).append(option)
     if modeled_blocks:
         from .pact_v2_schedule_builder import ModelTopology
-        topo = read_pin(root, inputs["topology"])
+        topo = topo or read_pin(root, inputs["topology"])
         blocks = {b.module: b for b in ModelTopology.from_json(topo).blocks}
         manifest = next(ref for key, ref in bound.evidence.items() if key.startswith("manifest/"))
         modules, _ = deployed(plan, topo, read_pin(sources["receipt"].path.parent,
@@ -753,6 +800,8 @@ def _campaign_prices(spec, base):
                 for prices, _, _, shared in variants.values()), "editions have different Stage 0–2 inputs")
     topology = read_pin(Path(black["input_directory"]), black["inputs"]["topology"])
     roster = {block["module"]: {fmt for _, fmt in block["candidate_formats"]} for block in topology["blocks"]}
+    if "adaptive" in (black["inputs"].get("continuous") or {}):
+        roster = {name: set(fs) for name, fs in black["adaptive_formats"].items()}
     require(roster.keys() == menus["blackwell"].keys(), "Blackwell block roster differs from topology")
     for module, full in menus["blackwell"].items():
         require({fmt for _, _, _, roles in full.values() for fmt in roles.values()} == roster[module],
