@@ -15,6 +15,7 @@ from shutil import disk_usage
 import sys
 from types import CodeType, SimpleNamespace
 from unittest.mock import patch
+from weakref import ref
 
 import torch
 from torch.nn.modules import module as nn_module
@@ -161,6 +162,46 @@ class _FitGram:
         if self.count == 0:
             return torch.zeros((cols, cols), dtype=torch.float32), torch.empty((0, cols), dtype=torch.float32), 0.0
         return self.hessian.cpu().contiguous(), torch.cat(self.prefix).cpu().contiguous(), float(self.maximum)
+
+
+class _DenseStreams:
+    """Match sibling taps by tensor identity and version at every visit."""
+
+    def __init__(self, dense):
+        families = defaultdict(list)
+        for name in dense:
+            parent, _, role = name.rpartition(".")
+            if role in ("gate_proj", "up_proj", "q_proj", "k_proj", "v_proj"):
+                families[parent, role in ("gate_proj", "up_proj")].append(name)
+        self.siblings = {n: tuple(group) for group in families.values() if len(group) > 1 for n in group}
+        self.inputs, self.different = {}, set()
+
+    def observe(self, name, visit, x):
+        names = self.siblings.get(name)
+        if names and names not in self.different:
+            if x.is_inference():
+                self.different.add(names)
+                return
+            first, version = self.inputs.setdefault((names, visit), (ref(x), x._version))
+            if first() is not x or version != x._version:
+                self.different.add(names)
+
+    def combine(self, grams):
+        for names in dict.fromkeys(self.siblings.values()):
+            if names in self.different:
+                continue
+            first, *others = (grams[(n,)] for n in names)
+            # Some aliases can change storage without advancing the version counter.
+            if all((g.visits, g.count) == (first.visits, first.count)
+                   and torch.equal(g.hessian.view(torch.int32), first.hessian.view(torch.int32))
+                   and torch.equal(g.maximum, first.maximum)
+                   and len(g.prefix) == len(first.prefix)
+                   and all(torch.equal(x.view(torch.int32), y.view(torch.int32))
+                           for x, y in zip(g.prefix, first.prefix)) for g in others):
+                for name in names:
+                    del grams[(name,)]
+                grams[names] = first
+        return grams
 
 
 class _PackedFitRows:
@@ -423,7 +464,10 @@ def _fit_chunk(model, fit, chunk, traces, max_rows, guard, *, forwards=None, bat
     reserve_allocation(guard.check, "before fit Hessian pass", cpu_bytes=prefix_bytes + row_cpu_bytes,
                        device_bytes=hessian_bytes + workspace_bytes + row_device_bytes)
 
+    streams = _DenseStreams(dense)
     def observe(names, x, _weights, _out, **_rows):
+        if len(names) == 1 and names[0] in dense:
+            streams.observe(names[0], grams[names].visits, x)
         grams[names].accumulate(x, max_rows)
 
     def routes(module):
@@ -489,7 +533,7 @@ def _fit_chunk(model, fit, chunk, traces, max_rows, guard, *, forwards=None, bat
                 require(grams[names].count == counts[expert], f"fit row count differs from routes for {names}")
     for module, groups in streamed.items():
         routed.write_layer(module, groups, hidden.pop(module), max_rows)
-    return grams
+    return streams.combine(grams)
 
 
 def _stock_replay_forwards(model):
@@ -1223,6 +1267,7 @@ def _fit_mtp_layer(model, profile, mtp_wrapper, fit, dense, packed, traces, max_
     widths.update((siblings, getattr(experts, parent).shape[-1]) for experts, parents in packed.items()
                   for parent, exps in parents.items() if routed is None or parent != "gate_up_proj" for siblings in exps.values())
     grams = {names: _FitGram(cols) for names, cols in widths.items()}
+    streams = _DenseStreams(dense)
     observations = {m: [] for m in packed if routed and "gate_up_proj" in packed[m]}
     expected_tokens = fit.shape[0] * (fit.shape[1] - 1)
     mtp_params = inspect.signature(mtp_wrapper.mtp.forward).parameters
@@ -1231,6 +1276,7 @@ def _fit_mtp_layer(model, profile, mtp_wrapper, fit, dense, packed, traces, max_
         for name, mod in dense.items():
             def observe_linear(_mod, args, kwargs, _key=(name,)):
                 x = args[0] if args else next(iter(kwargs.values()))
+                streams.observe(_key[0], grams[_key].visits, x)
                 grams[_key].accumulate(x.detach(), max_rows)
             if fisher is not None:
                 scope.enter_context(mod.register_forward_hook(lambda _m, _args, out, n=name: fisher.tap((n,), out)))
@@ -1267,7 +1313,7 @@ def _fit_mtp_layer(model, profile, mtp_wrapper, fit, dense, packed, traces, max_
     require(not missing, f"unexpected MTP dense fit row count for {sorted(missing)[:3]}")
     for module, rows in observations.items():
         routed.write_layer(module, packed[module]["gate_up_proj"], rows, max_rows)
-    yield grams
+    yield streams.combine(grams)
 
 
 def capture_mtp_hessians(spec, base, output, *, final_output, device="cuda"):
