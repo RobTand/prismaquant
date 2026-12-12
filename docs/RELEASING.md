@@ -80,12 +80,20 @@ nothing in this pipeline needs one.
   about to be published under the wrong name.
 - **The wheel works non-editably** (`.github/scripts/check_installed.py`): run
   from a temp directory with no `PYTHONPATH`, so `import prismaquant` cannot
-  fall back to the checkout. The install must resolve from site-packages, every
-  serving profile must load out of the installed JSON, the model-structure spec
-  directory must be present inside the package, IQ and CB tables must load,
-  `run-pipeline.sh` must be there, and the allocator and shipcard CLIs must
-  run. The packaged-Gridbook-helper check was removed 2026-09-02 with that lane
-  (`archive/gridbook_lane_2026-09-02/`).
+  fall back to the checkout. The script checks these items in the install:
+  - `prismaquant` resolves from site-packages or dist-packages;
+  - four serving profiles load out of the installed JSON: `vllm_packed_moe`,
+    `vllm_qwen3_5_packed_moe`, `gguf` and `research`;
+  - the model-structure spec directory inside the package holds at least one
+    JSON spec;
+  - at least three lane specs resolve;
+  - `run-pipeline.sh` is there;
+  - the IQ tables load with exactly the canonical key set;
+  - the shipcard and allocator CLIs run with `--help`.
+
+  The script loads no CB table. That check went with the retired codebook lane
+  (archived 2026-09-25, #1304). The packaged-Gridbook-helper check was removed
+  2026-09-02 with the Gridbook lane (`archive/gridbook_lane_2026-09-02/`).
 - **The tag commit is on `main`.** The workflow fetches full history and refuses
   a tag cut from an unmerged release branch.
 

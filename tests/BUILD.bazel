@@ -9704,6 +9704,10 @@ pq_py_library(
     srcs = [
         "test_package_tools_boundary.py",
     ],
+    data = [
+        "//:files/tools",
+        "//tools/bazel:files",
+    ],
     deps = [
         "//:tools/__init__",
         ":boundary_gate",
@@ -24979,6 +24983,7 @@ pq_py_library(
         "test_gate_workflow.py",
     ],
     data = [
+        "//:.mergify.yml",
         "//:files/.github/workflows",
         "//:tools/ci/static_checks.sh",
         "bazel_scan_runtime.py",

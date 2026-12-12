@@ -1,5 +1,6 @@
 # FIFO queue: up to two drafts check in parallel, each up to 8 PRs on the newest main, in queue-label order.
-# Each draft requires a passing "gate". A failed batch is split until the failing PR is found.
+# Each draft requires a passing "gate" and the two pull request checks of ci.yml (PQ #6317).
+# A failed batch is split until the failing PR is found.
 # Original PRs also require "prequeue": the author's run of the gate's test selection (docs/ci_gate.md).
 # No automatic retries. One priority lane: the label "priority" (below).
 # Add "queue" to queue. Remove it to dequeue. After failure, use "@mergifyio queue".
@@ -33,6 +34,10 @@ queue_rules:
       - -draft
       - label = queue
       - check-success = prequeue
+      # A failed ci.yml check keeps the PR out. A missing one does not: the 8 heads of TL3b App PRs
+      # that PQ #6317 read had no workflow run (cause not known). The draft below is the merge verdict.
+      - -check-failure = boundary allowlists only shrink
+      - -check-failure = import surface
       # A PR names its issue; Mergify cannot check that the issue exists or is open.
       - body ~= (?im)^\s*(closes|fixes|resolves|refs|part of)\s+#[0-9]+
       - or:
@@ -41,6 +46,9 @@ queue_rules:
           - head ~= ^release
     merge_conditions:
       - check-success = gate
+      # ci.yml runs these two jobs on each pull request, and a draft is a pull request.
+      - check-success = boundary allowlists only shrink
+      - check-success = import surface
     merge_method: merge
     batch_size: 8
     max_checks_retries: 0
