@@ -28497,6 +28497,22 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_library(
+    name = "test_pact_campaign_wire_fp8_lib",
+    srcs = [
+        "test_pact_campaign_wire_fp8.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/layer_streaming",
+        "//:prismaquant/pact_campaign_wire",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//torch",
+    ],
+)
+
 pq_py_test(
     name = "test_original_source_identity",
     path = "tests/test_original_source_identity.py",
@@ -30494,6 +30510,22 @@ pq_py_test(
     path = "tests/test_slice_envelope_routing_1699.py",
     library = ":test_slice_envelope_routing_1699_lib",
     deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_pact_campaign_wire_fp8",
+    path = "tests/test_pact_campaign_wire_fp8.py",
+    library = ":test_pact_campaign_wire_fp8_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
     timeout = "moderate",
