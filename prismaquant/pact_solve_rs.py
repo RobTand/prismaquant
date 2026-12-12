@@ -67,7 +67,7 @@ def _compact(request):
                                    for o in menu] for menu in blocks])
 
 
-def _frame(request):
+def _encode_solver_request(request):
     payload = DIRECT_ASCII_STRICT.encoded(request)
     if len(payload) > MAX_REQUEST_BYTES:
         raise ValueError(f"pact-solve-rs {request['schema']} needs {len(payload)} bytes, limit {MAX_REQUEST_BYTES}. "
@@ -92,9 +92,9 @@ def _pact_solve_exchange(request):
         executable, pin = locate_engine("pact-solve-rs")
     if not is_sha256hex(pin or ""):
         raise ValueError("Rust PACT requires a trusted binary SHA-256 in PACT_SOLVE_RS_SHA256")
-    compact = request["schema"] == REQUEST and any(
-        len(menu) > 1 or len(menu[0]["assignment"]) > 1 for menu in request["blocks"])
-    payload = _frame(_compact(request) if compact else request)
+    compact = request["schema"] == REQUEST and sum(
+        len(o["assignment"]) for menu in request["blocks"] for o in menu) > 1
+    payload = _encode_solver_request(_compact(request) if compact else request)
     from .io_buffers import sealed_executable
     with Path(executable).open("rb") as source, sealed_executable("pact-solve-rs", source) as program:
         fd = program.fileno()
@@ -111,7 +111,7 @@ def _pact_solve_exchange(request):
             match _solver_json(child.stderr):
                 case {"schema": "prismaquant.pact_solve.error.v1", "code": "invalid_request", "message": str(message)}:
                     if message.startswith("unknown field `assignment_table`,"):
-                        child = run(_frame(request))
+                        child = run(_encode_solver_request(request))
     if child.returncode:
         raise ValueError(f"pact-solve-rs exited {child.returncode}: {child.stderr.decode(errors='replace')[:2000]}")
     if os.environ.get("PACT_SOLVE_RS_PROFILE"):

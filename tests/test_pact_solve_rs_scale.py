@@ -106,7 +106,7 @@ def test_assignment_bytes_alone_exceed_legacy_limit():
     menu = [option(names, f"F{i:02}") for i in reversed(range(64))]
     bound = problem(menu)
     assert len(DIRECT_ASCII_STRICT.encoded(menu[0].assignment)) * len(menu) > 256 * 1024**2
-    assert len(adapter._frame(adapter._compact(_legacy(bound)))) < 5 * 1024**2
+    assert len(adapter._encode_solver_request(adapter._compact(_legacy(bound)))) < 5 * 1024**2
     winner, = solve(bound, backend="rust").points
     assert winner.assignment == menu[-1].assignment
 
