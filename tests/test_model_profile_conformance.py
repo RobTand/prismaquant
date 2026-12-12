@@ -911,9 +911,7 @@ def test_shared_architecture_requires_exact_model_type(model_type, arch, expecte
 
 
 @pytest.mark.parametrize("model_type,dense,depth", [("deepseek_v3", 3, 1), ("kimi_k2", 1, 0)])
-def test_mla_day0_scope(tmp_path, model_type, dense, depth):
-    from prismaquant.day0_model_intake import inspect_checkpoint
-
+def test_mla_profile_scope(tmp_path, model_type, dense, depth):
     config = dict(model_type=model_type, architectures=[_V3_ARCH], num_hidden_layers=61,
                   num_nextn_predict_layers=depth, first_k_dense_replace=dense, hidden_size=7168, vocab_size=128)
     (tmp_path / "config.json").write_text(json.dumps(config))
@@ -922,15 +920,20 @@ def test_mla_day0_scope(tmp_path, model_type, dense, depth):
     body = "model.layers.60.mlp.experts.0.up_proj.weight"
     _write_index(tmp_path, [f"model.layers.{i}.self_attn.o_proj.weight" for i in range(61)]
                  + [body, body + "_scale_inv"] + ([draft] if depth else []))
-    spec, report = inspect_checkpoint(tmp_path, metadata_only=True)
-    assert report["profile_registered"] and report["profile"] == model_type
-    assert not report["native_serving_qualified"] and not spec["supported_lanes"]
+    assert profile.name == model_type and profile.pact_scope_declared()
+    assert profile.pact_layer_count(config) == 61 and profile.pact_dense_layer_end() == dense
+    assert profile.source_passthrough_prefixes() == (("model.layers.61.",) if depth else ())
+    assert profile.packed_expert_projection_names("gate_up_proj") == ("gate_proj", "up_proj")
+    assert profile.packed_expert_role_group(body.removesuffix(".weight")) == "gate_up_proj"
+    assert profile.structure_spec().fused_group_for("mlp.shared_experts.up_proj") == "mlp.shared_experts.gate_up_proj"
     assert V._check_packed_experts(profile, str(tmp_path)).ok
     assert V._check_source_passthrough(profile, str(tmp_path)).ok
     assert profile.pact_hidden_streams() == 1
     assert profile.checkpoint_to_live_name(body) == body
     assert profile.checkpoint_to_live_name(body + "_scale_inv") is None
     assert profile.checkpoint_to_live_name(draft) == (None if depth else draft)
+    stray = "model.layers.62.self_attn.o_proj.weight"
+    assert profile.checkpoint_to_live_name(stray) == stray
     assert profile.mtp_layer_count(config) == depth and not profile.has_mtp()
     assert profile.is_pinned_name(f"model.layers.{dense}.mlp.gate.e_score_correction_bias")
     with pytest.raises(SystemExit, match="not a declared lane"):
@@ -939,61 +942,9 @@ def test_mla_day0_scope(tmp_path, model_type, dense, depth):
         _registry.profile_from_config(dict(config, first_k_dense_replace=0))
     with pytest.raises(ValueError, match="num_nextn_predict_layers"):
         _registry.profile_from_config(dict(config, num_nextn_predict_layers=1 - depth))
-
-
-@pytest.mark.parametrize("model_type,dense,experts,units,depth", [
-    ("deepseek_v3", 3, 256, 44544, 1), ("kimi_k2", 1, 384, 69120, 0),
-])
-def test_mla_campaign_topology(tmp_path, model_type, dense, experts, units, depth):
-    """One CPU worker reads headers for at most 70,000 weights. The payload is sparse."""
-    from prismaquant.pact_campaign_plan import build_campaign_plan
-
-    config = dict(model_type=model_type, architectures=[_V3_ARCH], num_hidden_layers=61,
-                  num_nextn_predict_layers=depth, first_k_dense_replace=dense,
-                  hidden_size=256, moe_intermediate_size=256, n_routed_experts=experts, n_shared_experts=1)
-    (tmp_path / "config.json").write_text(json.dumps(config))
-    names = []
-    mla = ("q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "kv_b_proj", "o_proj")
-    for layer in range(61 + depth):
-        prefix = f"model.layers.{layer}."
-        names.extend(prefix + f"self_attn.{role}.weight" for role in mla)
-        owners = [""]
-        if layer >= dense:
-            names.append(prefix + "mlp.gate.weight")
-            owners = ["shared_experts.", *(f"experts.{i}." for i in range(experts))]
-        names.extend(prefix + f"mlp.{owner}{role}_proj.weight" for owner in owners for role in ("gate", "up", "down"))
     if depth:
-        names += ["model.layers.61.eh_proj.weight", "model.layers.61.shared_head.head.weight"]
-    size = 256 * 256
-    header = json.dumps({name: dict(dtype="F8_E4M3", shape=[256, 256], data_offsets=[i * size, (i + 1) * size])
-                         for i, name in enumerate(names)}).encode()
-    with (tmp_path / "model.safetensors").open("wb") as shard:
-        shard.write(struct.pack("<Q", len(header)) + header)
-        shard.truncate(shard.tell() + len(names) * size)
-    menu = ["TESSERA_E2M1_K2_R896"]
-    build_campaign_plan(dict(model=".", lane="tessera", tensor_parallel=1,
-                             candidate_formats=dict(dense=menu, routed_moe=menu)), tmp_path, tmp_path)
-    plan = json.loads((tmp_path / "plan_inputs.json").read_bytes())
-    blocks = json.loads((tmp_path / "topology.json").read_bytes())["blocks"]
-    assert plan["profile"] == model_type and plan["pact"]["dense_layer_end"] == dense
-    assert {b["layer_index"] for b in blocks} == set(range(61))
-    assert {k: row["experts"] for k, row in plan["stacks"].items()} == {
-        f"model.layers.{i}.mlp.experts": experts for i in range(dense, 61)}
-    assert len(plan["expert_units"]) == units
-    members = {b["module"]: b["members"] for b in blocks}
-    attn = "model.layers.60.self_attn."
-    assert members[attn + "fused_qkv_a_proj"] == [attn + "q_a_proj", attn + "kv_a_proj_with_mqa"]
-    for role in ("q_b_proj", "kv_b_proj", "o_proj"):
-        assert members[attn + role] == [attn + role]
-    for mlp in ("model.layers.0.mlp.", "model.layers.60.mlp.shared_experts."):
-        assert members[mlp + "gate_up_proj"] == [mlp + "gate_proj", mlp + "up_proj"]
-    assert "model.layers.60.mlp.gate" not in members
-    assert "model.layers.60.mlp.gate.weight" in plan["fixed_source_bytes"]
-    assert "mtp_plan" not in plan
-    assert plan["optional_params"]["mtp"] == (779 * size if depth else 0)
-    if depth:
-        assert plan["passthrough"]["model.layers.61.eh_proj.weight"] == "PASSTHROUGH"
-        assert plan["fixed_source_bytes"]["model.layers.61.mlp.experts.255.down_proj.weight"] == size
+        with pytest.raises(ValueError, match="num_hidden_layers"):
+            _registry.profile_from_config(dict(config, num_hidden_layers=62))
 
 
 def _write_single_file(tmp_path, shapes: dict[str, list[int]]):

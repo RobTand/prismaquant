@@ -533,7 +533,8 @@ def build_campaign_plan(spec, base, output):
     if prefix and prefix.startswith(profile.body_layer_prefix() + "."):
         require(_mtp_layer_count(config) == 1, "expected one appended MTP layer")
         draft = {key for key in header if key.startswith(prefix)}
-        require(draft, f"missing appended MTP layer at {prefix}")
+        require(draft & dense.keys(), f"missing appended MTP layer at {prefix}")
+        # Tessera selects routed weights by stack. Keep the whole draft stack at source.
         for experts in (packed, routed):
             for key in experts.keys() & draft:
                 del experts[key]

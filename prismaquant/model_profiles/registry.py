@@ -36,6 +36,7 @@ from pathlib import Path
 
 from .structure import ModelGraph, ModelStructureSpec, graph_for_profile
 from .base import ModelProfile
+from .spec_profile import SpecMatchProfile
 from .default import DefaultProfile
 from .gemma4 import Gemma4Profile
 from .lfm2_moe import Lfm2MoeProfile
@@ -301,7 +302,6 @@ def detection_order() -> tuple:
     if cached is not None and cached[0] == _REGISTRY_GENERATION:
         return cached[1]
 
-    from .spec_profile import SpecMatchProfile
     from .structure import iter_structure_specs
 
     entries: list[tuple[int, int, int, object]] = []
@@ -326,7 +326,8 @@ def detection_order() -> tuple:
 
 def _claims(candidate, model_type: str, archs: list[str]) -> bool:
     """Use the bound spec predicate for detection and validation."""
-    return bool(getattr(candidate, "claims", candidate.matches)(model_type, archs))
+    matches = candidate.claims if isinstance(candidate, SpecMatchProfile) else candidate.matches
+    return bool(matches(model_type, archs))
 
 
 def _new_instance(candidate) -> ModelProfile:

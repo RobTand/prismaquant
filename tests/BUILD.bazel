@@ -911,6 +911,19 @@ pq_py_test(
 )
 
 pq_py_library(
+    name = "test_deepseek_kimi_campaign_plan_lib",
+    srcs = [
+        "test_deepseek_kimi_campaign_plan.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/day0_model_intake",
+        "//:prismaquant/pact_campaign_plan",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
     name = "test_packed_expert_cross_domain_gate_lib",
     srcs = [
         "test_packed_expert_cross_domain_gate.py",
@@ -15400,7 +15413,6 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
-        "//:prismaquant/day0_model_intake",
         "//:prismaquant/model_profiles/__init__",
         "//:prismaquant/model_profiles/base",
         "//:prismaquant/model_profiles/default",
@@ -15409,7 +15421,6 @@ pq_py_library(
         "//:prismaquant/model_profiles/registry",
         "//:prismaquant/model_profiles/structure/__init__",
         "//:prismaquant/model_profiles/validate",
-        "//:prismaquant/pact_campaign_plan",
         "//:prismaquant/serving_profile_data",
         "//:prismaquant/serving_profiles",
         "@pq_pip//pytest",
@@ -16333,6 +16344,26 @@ pq_py_test(
         ":conftest",
     ],
     shard_count = 3,
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_deepseek_kimi_campaign_plan",
+    path = "tests/test_deepseek_kimi_campaign_plan.py",
+    library = ":test_deepseek_kimi_campaign_plan_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/tessera_fleet/__init__",
+        "//:tools/vllm_prompt_smoke",
+        ":conftest",
+    ],
+    data = [
+        "//:files/prismaquant/model_profiles/specs",
+    ],
     timeout = "moderate",
 )
 
@@ -21233,13 +21264,10 @@ pq_py_test(
         "//:pqtel/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_rank_frames",
         "//:tools/tessera_fleet/__init__",
-        "//:tools/vllm_prompt_smoke",
         ":conftest",
     ],
     data = [
-        "//:files/prismaquant/model_profiles/specs",
         "//:files/prismaquant/serving_profile_specs",
     ],
     timeout = "moderate",
