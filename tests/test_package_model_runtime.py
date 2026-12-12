@@ -55,6 +55,8 @@ def test_wheel_and_sdist_ship_glm_ownership_declaration(tmp_path, monkeypatch):
     with ZipFile(tmp_path / build_wheel(str(tmp_path))) as wheel:
         assert wheel.read(declaration) == (root / declaration).read_bytes()
     build_sdist(str(tmp_path))
+    subprocess.run(["git", "init", "-q", tmp_path], check=True)
+    subprocess.run(["git", "-C", tmp_path, "add", "prismaquant"], check=True)
     subprocess.run([sys.executable, root / ".github/scripts/check_dist.py", tmp_path, tmp_path], check=True)
 
 

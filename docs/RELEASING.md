@@ -70,14 +70,12 @@ nothing in this pipeline needs one.
 ## What the pipeline gates before it publishes
 
 - `twine check --strict` on both artifacts.
-- **Runtime data files are packaged** (`.github/scripts/check_dist.py`).
-  prismaquant is pure Python, so the packaging risk is not compiled sources: it
-  is the model/serving/lane JSON, canonical IQ and CB tensor tables, the
-  immutable Tessera serving pin and its resolver, and `run-pipeline.sh`. (The
-  Gridbook pin and resolver were in this list until 2026-09-02, when that lane
-  was retired — `archive/gridbook_lane_2026-09-02/`.) A package-data regression
-  still imports cleanly and only fails on a user's first real run, so every
-  asset is checked against both wheel and sdist.
+- **Every tracked package file is packaged** (`.github/scripts/check_dist.py`).
+  The expected set is each file that Git tracks below `prismaquant/`, minus the
+  script's named `NOT_SHIPPED` list. A package-data regression still imports
+  cleanly and only fails on a user's first real run, so the wheel and the sdist
+  must each carry the full set. `[tool.setuptools.package-data]` in
+  `pyproject.toml` is the one declaration; there is no `MANIFEST.in`.
 - **The tag matches the built version.** A mismatch means the wrong artifact is
   about to be published under the wrong name.
 - **The wheel works non-editably** (`.github/scripts/check_installed.py`): run
