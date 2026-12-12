@@ -88,23 +88,27 @@ def score_window(probe, tokens, destination, teacher):
             if first == len(tokens):
                 break
             if probe.rank:
+                del logits
                 continue
             logp = logits.double().log_softmax(-1)
+            del logits
             if start == 0:
-                require(all(0 <= t < logits.shape[-1] for t in tokens), "gate_ids token outside vocabulary")
+                require(all(0 <= t < logp.shape[-1] for t in tokens), "gate_ids token outside vocabulary")
             if mapped is None:
                 mapped = np.lib.format.open_memmap(destination, mode="w+", dtype=np.float64,
-                                                   shape=(len(tokens)-1, logits.shape[-1]))
+                                                   shape=(len(tokens)-1, logp.shape[-1]))
                 scope.callback(mapped._mmap.close)
-            require(mapped.shape == (len(tokens)-1, logits.shape[-1]) and mapped.dtype == np.float64,
+            require(mapped.shape == (len(tokens)-1, logp.shape[-1]) and mapped.dtype == np.float64,
                     "teacher and served vocabulary differ")
             targets = torch.tensor(tokens[start+1:first+1],device=logp.device)[:,None]
             losses.extend((-logp.gather(-1,targets)).flatten().tolist())
             if teacher:
                 ref = torch.from_numpy(mapped[start:first].copy()).to(logp.device)
                 divergence.extend(forward_kl_per_token(logp,ref).tolist())
+                del ref
             else:
                 mapped[start:first] = logp.cpu().numpy()
+            del logp
         if mapped is not None:
             vocab_size = mapped.shape[1]
             del mapped
