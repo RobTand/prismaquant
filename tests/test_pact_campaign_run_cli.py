@@ -93,7 +93,7 @@ def configure(spec, **settings):
 
 @pytest.mark.parametrize("python", ["python3", "non-executable", "/bin/true", {}, {"default": "python3"},
                                    {"sparky": "/bin/../python"}, {"sparkly": "/venv/python"}, {"default": None}])
-def test_bad_worker_python_fails_before_first_intent(tmp_path, monkeypatch, python):
+def test_bad_worker_python_fails_before_first_intent(tmp_path, python):
     from prismaquant import pact_campaign_reconcile as controller
 
     spec, out = recipe(tmp_path)
@@ -106,10 +106,9 @@ def test_bad_worker_python_fails_before_first_intent(tmp_path, monkeypatch, pyth
         return controller.subprocess.run(argv, text=True, capture_output=True, timeout=60,
                                          env=dag_flux_backend.flux._environment(records, {})).stdout.strip()
 
-    monkeypatch.setattr(dag_flux_backend.flux, "_source_identity", lambda _: {"commit": "1" * 40})
-    monkeypatch.setattr(dag_flux_backend.FluxBackend, "check_worker", staticmethod(probe), raising=False)
     with pytest.raises(ValueError, match="execution.python|worker import failed"):
-        controller.run_campaign(spec, out, until="plan", ledger=tmp_path / "ledger", records=records)
+        controller.run_campaign(spec, out, until="plan", ledger=tmp_path / "ledger", records=records,
+                                backend=SimpleNamespace(check_worker=probe))
     assert not records.exists() and not Path(out).exists()
 
 
@@ -120,16 +119,20 @@ def test_every_worker_is_checked_before_plan(tmp_path, monkeypatch, broken, port
 
     stages = {} if portable else dict(plan=dict(placement="x86_64"), capture=dict(exclusive="gb10"),
                                      wire=dict(placement="host:dl380g10"))
-    spec, out = recipe(tmp_path, stages=stages)
+    paths = dict(x86_64="/x/python", aarch64="/arm/python", sparky="/spark/python")
+    spec, out = recipe(tmp_path, stages=stages, python=paths)
     monkeypatch.setattr(pact_campaign_plan, "campaign_plan_documents", lambda *_: (
         dict(fixed_members={}, stacks={}, topology_sha256="a" * 64), dict(blocks=[dict(module="a", members=["a"])])))
     records, seen = tmp_path / "records", {}
 
     def probe(host, argv):
         assert host not in seen
+        assert argv[5] == "--python-map" and json.loads(argv[6]) == paths
         seen[host] = argv[-2:]
         assert not (records / "pins/intents").exists()
-        return f"{host} {'/wrong/python' if host == broken else sys.executable}"
+        if host == broken:
+            raise FileNotFoundError("missing python")
+        return f"{host} " + {"dl380g10": "/x/python", "sparky": "/spark/python"}[host]
 
     with pytest.raises(ValueError, match=broken):
         controller.run_campaign(spec, out, until="wire", backend=SimpleNamespace(check_worker=probe),
@@ -234,6 +237,12 @@ def test_saved_status_and_replay_need_no_live_job_or_local_ledger(tmp_path, monk
     configure(spec, python={"default": "/another/python"})
     assert controller.run_campaign(spec, out, **kwargs)["exit_code"] == 0
     assert intent.read_bytes() == original and len(backend.jobs) == 1
+    changed = json.loads(original)
+    changed["spec"]["argv"][0] = "/another/python"
+    intent.write_text(json.dumps(changed))
+    with pytest.raises(ValueError, match="conflicting terminal pin"):
+        controller.run_campaign(spec, out, **kwargs)
+    intent.write_bytes(original)
     root = Path(out) / "objects" / attempt["key"] / "1/result"
     with monkeypatch.context() as patch:
         patch.setattr(dag_flux_backend.flux, "_source_git", lambda *_: "2" * 40)

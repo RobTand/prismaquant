@@ -13,6 +13,14 @@ from tests.pact_campaign_checkout import campaign_checkout, put  # noqa: F401
 from tests.pact_v2_fixtures import QWEN4_ARCH, QWEN4_IMAGE
 
 
+def plan_graph(monkeypatch, docs, root, until, commit, refs):
+    from prismaquant import pact_campaign_plan, pact_campaign_reconcile as controller
+
+    documents = tuple(read_pin(root, refs[k]) for k in ("plan_inputs", "topology"))
+    monkeypatch.setattr(pact_campaign_plan, "campaign_plan_documents", lambda *_: documents)
+    return controller._graph(docs, root, until, commit)
+
+
 def test_saved_worker_boots_with_flux_environment(tmp_path, campaign_checkout, monkeypatch):
     """One CPU, 1 GiB. Run the real wire join with only the Flux environment."""
     import shutil
@@ -43,12 +51,20 @@ def test_saved_worker_boots_with_flux_environment(tmp_path, campaign_checkout, m
     def pinned(name, doc):
         return dict(write(tmp_path, name, codec.encoded(doc)), path=str(tmp_path / name))
 
-    topology = pinned("topology", dict(blocks=[dict(module="proj", members=["proj"])]))
-    plan = pinned("plan", dict(stacks={}, fixed_members={}, topology_sha256=topology["sha256"]))
+    topology = pinned("topology.json", dict(blocks=[dict(module="proj", members=["proj"])]))
+    model = dict(model=str(tmp_path), tensor_parallel=1)
+    preview = dict(model, stacks={}, fixed_members={}, topology_sha256=topology["sha256"],
+                   config_sha256=pinned("config.json", {})["sha256"])
+    plan = pinned("plan_inputs.json", preview)
     refs = dict(plan_inputs=plan, topology=topology)
-    docs = dict(execution=dict(python=sys.executable, resources=dict(output_bytes=4096)),
+    docs = dict(plan={}, execution=dict(python=sys.executable, resources=dict(output_bytes=4096)),
                 draw=dict(wire=dict(experts_per_shard=1)))
-    graph = controller._graph(docs, tmp_path, "wire", commit, refs)
+    graph = plan_graph(monkeypatch, docs, tmp_path, "wire", commit, refs)
+    assert graph.accept("plan", model, tmp_path)["plan_inputs"]["sha256"] == plan["sha256"]
+    (tmp_path / "plan_inputs.json").write_bytes(codec.encoded(dict(preview, stacks={"other": {}})))
+    with pytest.raises(ValueError, match="worker plan differs from preflight"):
+        graph.accept("plan", model, tmp_path)
+    (tmp_path / "plan_inputs.json").write_bytes(codec.encoded(preview))
     shard = pinned("shard", dict(block="proj"))
     parents = {"plan": refs, "wire[wire-proj-0-1]": {"shard/proj-0-1": shard}}
     bound = graph.bind("wire", {p: SimpleNamespace(spec=SimpleNamespace(node_key=codec.sha256(p))) for p in parents}, parents)
@@ -110,7 +126,8 @@ def test_portable_launcher_resolves_on_the_worker(monkeypatch, tmp_path):
 
     assert worker("sparky", "aarch64") == paths["sparky"]
     assert worker("sparklina", "aarch64") == paths["aarch64"]
-    assert worker("dl380g10", "x86_64") == paths.pop("default")
+    assert worker("dl380g10", "x86_64") == paths["default"]
+    del paths["default"]
     with pytest.raises(ValueError, match="dl380g10"):
         worker("dl380g10", "x86_64")
     paths["sparky"] = str(tmp_path / "absent")
@@ -141,7 +158,17 @@ def test_dag_rows_preserve_platform_and_planned_bundle_host(tmp_path, campaign_c
     docs = dict(plan={}, draw=draw, execution=dict(resources=dict(output_bytes=10),
         stages={"wire[wire-layers.1.dense-0-1]": dict(walltime_s=912)}))
     planned = dict(plan_inputs=plan, topology=topo)
-    graph = controller._graph(docs, tmp_path, "stage1", "commit", planned)
+    graph = plan_graph(monkeypatch, docs, tmp_path, "stage1", "commit", planned)
+    checked = []
+
+    def probe(host, argv):
+        checked.append((host, argv[-1]))
+        return f"{host} {sys.executable}"
+
+    backend = SimpleNamespace(check_worker=probe)
+    for digest in ("tree-a", "tree-a", "tree-b"):
+        controller._preflight(graph, docs, backend, controller._worker_checks(tmp_path, "commit", digest))
+    assert checked == [("dl380g10", "host"), ("sparky", "host"), ("sparklina", "host"), ("celestia", "container")] * 2
     launched = {}
 
     def launch(argv, check):

@@ -57,9 +57,7 @@ REQUIRED_BANK_PACKAGES = frozenset(("python", "torch", "cuda"))
 
 
 def worker_python(paths, host, arch):
-    if isinstance(paths, str):
-        return paths
-    path = paths.get(host, paths.get(arch, paths.get("default")))
+    path = paths if isinstance(paths, str) else paths.get(host, paths.get(arch, paths.get("default")))
     if not isinstance(path, str) or not Path(path).is_absolute():
         raise ValueError(f"execution.python has no absolute path for {host} ({arch})")
     return path

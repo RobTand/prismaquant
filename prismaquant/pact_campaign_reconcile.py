@@ -39,6 +39,7 @@ SECTIONS = dict(plan="plan", draw="capture", measurement="canary", cases="price"
 RECORDS = Path("/mnt/shared/prismaquant/campaigns")
 LEDGER = Path.home() / ".local/state/prismaquant/controller.sqlite3"
 GPU = {"capture-routes", "capture", "wire", "stage1", "measure", "stage4"}
+JOINS = {"wire", "stage1", "stage2", "stage4"}
 
 
 # These stages write absolute references. Keep their private version paths stable.
@@ -142,7 +143,7 @@ def _stage_resources(profile, name, placement=None):
     stage = stage_of(name)
     overrides = profile.get("stages", {})
     values = profile["resources"] | overrides.get(stage, {}) | overrides.get(name, {})
-    if name in {"wire", "stage1", "stage2", "stage4"}:
+    if name in JOINS:
         if stage in GPU:
             # Only placement carries over from a GPU row to its CPU join.
             values = dict(profile["resources"], placement=values.get("placement", "portable"))
@@ -278,43 +279,53 @@ def _prepare(docs, name, parents, row=None):
 
 
 def _worker_launcher(profile):
-    from .flux_jobs import _HOSTS
+    from .dag_flux_backend import WORKER_ARCH
 
     paths = profile.get("python", sys.executable)
     launcher = ("-I", "-B", str(Path(__file__).resolve().parents[1] / "tools/pact_host_stage.py"), "run")
     if isinstance(paths, str):
         return check.absolute_posix_path(paths, where="execution.python"), *launcher
     paths = check.mapping(paths, where="execution.python")
-    require(paths and paths.keys() <= {*_HOSTS, "celestia", "x86_64", "aarch64", "default"},
+    require(paths and paths.keys() <= {*WORKER_ARCH, *WORKER_ARCH.values(), "default"},
             "execution.python needs a nonempty map of hosts, architectures or default")
     for name, path in paths.items():
         check.absolute_posix_path(path, where=f"execution.python.{name}")
     return "/usr/bin/python3", *launcher, "--python-map", codec.text(paths)
 
 
-def _preflight(graph, docs, backend):
+@lru_cache(maxsize=1)
+def _worker_checks(checkout, commit, producer_manifest):
+    """Keep successful host checks for one immutable checkout and pinned tree in this process."""
+    return {}
+
+
+def _preflight(graph, docs, backend, verified):
     from .campaign_container_spec import worker_python
-    from .dag_flux_backend import _SPARKS, worker_hosts
+    from .dag_flux_backend import WORKER_ARCH, worker_hosts
 
     paths = docs["execution"].get("python", sys.executable)
     gpu_export = docs.get("measurement", {}).get("export", {}).get("device") == "cuda"
     compute = {}
     for name, node in graph.nodes.items():
         stage = stage_of(name)
-        container = (stage in GPU and name not in {"wire", "stage1", "stage4"}) or (stage == "export-arm" and gpu_export)
+        container = (stage in GPU and name not in JOINS) or (stage == "export-arm" and gpu_export)
         for host in worker_hosts(node.resource_req):
             compute[host] = compute.get(host, False) or not container
     launcher = graph.nodes["plan"].argv[:-2]
     for host, host_compute in compute.items():
-        python = worker_python(paths, host, "aarch64" if host in _SPARKS else "x86_64")
+        python = worker_python(paths, host, WORKER_ARCH[host])
+        scope = "host" if host_compute else "container"
+        if verified.get((host, python)) in ("host", scope):
+            continue
         try:
-            observed = backend.check_worker(host, (*launcher, "--check-worker", "host" if host_compute else "container"))
+            observed = backend.check_worker(host, (*launcher, "--check-worker", scope))
         except OSError as exc:
             raise ValueError(f"worker import failed on {host} for {python}: {exc}") from exc
         require(observed == f"{host} {python}", f"worker import failed on {host} for {python}: {observed!r}")
+        verified[host, python] = scope
 
 
-def _graph(docs, out, until, source, planned=None):
+def _graph(docs, out, until, source):
     profile = docs["execution"]
     launcher = _worker_launcher(profile)
     revisions = check.mapping(profile.get("revisions", {}), where="execution.revisions")
@@ -322,12 +333,9 @@ def _graph(docs, out, until, source, planned=None):
     rows, teacher, plan_digest = {}, None, None
     if TARGETS.index(until) >= TARGETS.index("wire"):
         from .pact_campaign_jobs import shard_rows
-        if planned is None:
-            from .pact_campaign_plan import campaign_plan_documents
-            plan, topology = campaign_plan_documents(docs["plan"], Path("/"))
-            plan = campaign_json(codec.encoded(plan))
-        else:
-            plan, topology = (_doc(planned[k]) for k in ("plan_inputs", "topology"))
+        from .pact_campaign_plan import campaign_plan_documents
+        plan, topology = campaign_plan_documents(docs["plan"], Path("/"))
+        plan = campaign_json(codec.encoded(plan))
         plan_digest = codec.sha256(plan)
         for stage in ("wire", "stage1"):
             options = docs["draw"][stage]
@@ -825,7 +833,14 @@ def run_campaign(spec, out, *, until="verify", dry_run=False, backend=None, ledg
     require_share(out)
     require_share(records)
     if hasattr(backend, "check_worker"):
-        _preflight(graph, docs, backend)
+        verified = {}
+        if native:
+            from .campaign_container_spec import TESSERA_PINS_ROOT
+            from .tessera_producer_tree import MANIFEST
+            from .tessera_serving_pin_core import load_tessera_serving_runtime_pin
+            manifest = TESSERA_PINS_ROOT / load_tessera_serving_runtime_pin().producer_commit / MANIFEST
+            verified = _worker_checks(checkout, source, _file(manifest)["sha256"])
+        _preflight(graph, docs, backend, verified)
     publish_atomic(out / "revisions", raw, name=plan["recipe"])
 
     with closing(ControllerLedger(ledger)) as db:
