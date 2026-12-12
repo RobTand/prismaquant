@@ -1134,3 +1134,49 @@ def test_step1a_cell_cutoff_accounts_for_siblings_bytes_and_all_caps():
                           completed_windows=1, total_windows=2, b2_lower_bound=5)
     tied = propose(costs, blocks, [dict(resident_bytes=5)], wires)
     assert not tied["forced_exclusions"]
+
+
+def test_step1a_sharing_guard_keeps_the_whole_allowance_and_reopens_prefixes():
+    from prismaquant.pact_frontier_acquisition import propose
+
+    seed, other = (f"{BF}_R{q}" for q in (512, 640))
+    block = dict(layer=0, choices=[dict(assignment={"u": f}, resident_bytes=i)
+                                   for i, f in enumerate((seed, other), 1)])
+    budgets = [dict(resident_bytes=i) for i in (1, 2)]
+    costs = {"u": {seed: {"b2": 200}}}
+    def plan(prefix, **policy):
+        costs["u"][other] = dict(status="early_stopped_lower_bound", cost_source="early_stopped_lower_bound",
+                                 completed_windows=1, total_windows=2, b2_lower_bound=prefix)
+        return propose(costs, {"b": block}, budgets, {("u", seed)}, release_sharing=policy)
+    for value in (199.5, 200.5, 201):
+        # The independent stop could certify 200 against 199.5. A second allowance would compound.
+        result = plan(value, alpha=[0, .005], budgets=budgets)
+        assert not result["certified"] and not result["forced_exclusions"]
+        batch, = result["next_batches"]
+        assert batch["early_stop_bounds"]["u"][other] == 201
+    result = plan(201.01, alpha=[0, .005], budgets=budgets)
+    assert result["certified"] and not result["next_batches"]
+    assert result["forced_exclusions"][0]["releases"][-1]["elimination_limit"] == 201
+    # Neither a weighted solve nor a restricted release has the unrestricted B2 cap.
+    for policy in [dict(budgets=budgets, gamma=1), dict(budgets=[dict(resident_bytes=3, formats={"b": [other]})])]:
+        result = plan(300, **policy)
+        assert not result["forced_exclusions"] and not result["next_batches"][0]["early_stop_bounds"]
+
+
+def test_step1a_measured_marginal_cost_groups_layers_and_shares_teacher():
+    from prismaquant.pact_frontier_acquisition import propose
+
+    fmt, other = (f"{BF}_R{q}" for q in (512, 640))
+    costs = {u: {} for u in "abc"}
+    blocks = {u: dict(layer=layer, structure=kind, choices=[dict(assignment={u: f}, resident_bytes=1)])
+              for u, layer, kind, f in (("a", 0, "dense", fmt), ("b", 0, "dense", other), ("c", 1, "head", fmt))}
+    timings = dict(teacher_seconds=7, load_seconds={"0": 4, "1": 3},
+                   dense={fmt: dict(encode_seconds=2, score_seconds=1), other: dict(encode_seconds=5, score_seconds=2)},
+                   head={fmt: dict(encode_seconds=20, score_seconds=12)})
+    def run(width):
+        return propose(costs, blocks, [dict(resident_bytes=3)], {("b", other)}, layers_per_shard=width,
+                       timings=timings)["next_batches"]
+    first, last = run(1)
+    assert first["missing_evals"] == [("a", fmt), ("b", other)] and first["missing_wires"] == [("a", fmt)]
+    assert first["marginal_seconds"] == 16 and last["marginal_seconds"] == 42
+    assert run(2)[0]["marginal_seconds"] == 51
