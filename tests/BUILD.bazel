@@ -23881,6 +23881,7 @@ pq_py_library(
         "//:prismaquant/pact_campaign_fisher",
         "//:prismaquant/pact_campaign_gold",
         "//:prismaquant/pact_campaign_probe",
+        "//:prismaquant/pact_campaign_workspace",
         "//:prismaquant/streaming_model",
         "@pq_pip//numpy",
         "@pq_pip//pytest",

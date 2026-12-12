@@ -13,20 +13,70 @@ from prismaquant import kl_fisher, memory_management as memory, streaming_model 
 from prismaquant.digests import file_sha256hex
 from prismaquant.pact_campaign_fisher import OutputFisher
 from prismaquant.pact_campaign_gold import score_window
-from prismaquant.pact_campaign_probe import capture_routes
+from prismaquant.pact_campaign_probe import _admit_stage1_window, campaign_capture_guard, capture_routes
+from prismaquant.pact_campaign_workspace import Stage1Space
 
 GIB = 1 << 30
 
 
-def guard_at(tmp_path, monkeypatch, *, available, cpu, device=None):
+def guard_at(tmp_path, monkeypatch, *, available, cpu, unified=None):
     for name, value in {"memory.max": str(cpu + 2 * GIB), "memory.current": "0",
                         "memory.stat": "anon 0\nfile 0\nshmem 0\nfile_dirty 0\nfile_writeback 0\n",
                         "membership": "0::/\n"}.items():
         (tmp_path / name).write_text(value)
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _: 0)
     monkeypatch.setattr(memory, "_host_memory_info", lambda: (available, 512 * GIB))
-    return memory.CaptureMemoryGuard("cuda" if device else "cpu", device_bytes=device,
-                                    cgroup_root=tmp_path, membership=tmp_path / "membership")
+
+    class Guard(memory.CaptureMemoryGuard):
+        def __init__(self, device, **kw):
+            super().__init__(device, cgroup_root=tmp_path, membership=tmp_path / "membership", **kw)
+
+    monkeypatch.setattr(memory, "CaptureMemoryGuard", Guard)
+    props = SimpleNamespace(total_memory=128 * GIB, is_integrated=unified)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: props)
+    monkeypatch.setattr(torch.cuda, "get_per_process_memory_fraction", lambda _: 1.)
+    monkeypatch.setattr(torch.cuda, "set_per_process_memory_fraction", lambda *args: None)
+    return campaign_capture_guard("cpu" if unified is None else "cuda:0")
+
+
+@pytest.mark.parametrize("unified,available,reserved,cpu,expected", [
+    (True, 128 * GIB, 0, 32 * GIB, 80),
+    (True, 128 * GIB - 1, 0, 32 * GIB, 73),
+    (False, 128 * GIB, 32 * GIB, 32 * GIB, 80),
+    (False, 128 * GIB, 32 * GIB + 1, 32 * GIB, 73),
+    (False, 121 * GIB - 1, 0, 32 * GIB, "physical"),
+    (False, 128 * GIB, 39 * GIB + 1, 32 * GIB, "device"),
+    (True, 128 * GIB, 0, 32 * GIB - 1, "CPU"),
+])
+def test_split_limits_include_head_and_largest_decodes(tmp_path, monkeypatch, unified, available, reserved, cpu, expected):
+    guard = guard_at(tmp_path, monkeypatch, available=available, cpu=cpu, unified=unified)
+    assert guard.device_bytes == (110 if unified else 112) * GIB
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _: reserved)
+    demand = stream._ResidentSourceDemand(
+        {"head": GIB, "0": 7 * GIB, "1": 3 * GIB, "2": 8 * GIB}, 32 * GIB, 64 * GIB, {},
+        {"head": 4 * GIB, "0": 32 * GIB, "1": 10 * GIB, "2": 30 * GIB},
+        {"head": 7 * GIB, "0": 60 * GIB, "1": 20 * GIB, "2": 64 * GIB})
+
+    def admit():
+        return demand.admit_payload(guard.check, guard.device, 3, "payload", guard.reservation_probe)
+
+    if isinstance(expected, str):
+        with pytest.raises(RuntimeError, match=f"single-layer.*capture {expected} memory refusal"):
+            admit()
+        assert guard.last["future_device_allocation_bytes"] == 73 * GIB
+    else:
+        window = admit()
+        assert guard.last["future_device_allocation_bytes"] == expected * GIB
+        assert tuple(window) == ((expected - 1) * GIB, 32 * GIB)
+    assert guard.last["future_allocation_bytes"] == 32 * GIB
+
+
+@pytest.mark.parametrize("recompute,fixed", [(2 * GIB, []), (0, [Stage1Space(renders=GIB, decode=GIB)])])
+def test_stage1_work_can_remove_the_second_window(tmp_path, monkeypatch, recompute, fixed):
+    guard = guard_at(tmp_path, monkeypatch, available=128 * GIB, cpu=32 * GIB, unified=True)
+    window = stream._LayerWindow([8 * GIB, 7 * GIB], 32 * GIB, 64 * GIB)
+    assert _admit_stage1_window(guard, window, recompute, fixed) == (72 * GIB, 32 * GIB)
+    assert not window.prefetch and guard.last["future_device_allocation_bytes"] == 74 * GIB
 
 
 @pytest.mark.parametrize("layers,capacity", [(2, 169), (1, 148), (0, 147)])
@@ -95,12 +145,12 @@ def test_route_capture_omits_the_vocabulary_plane_and_restores_the_head():
             x = input_ids.reshape(-1, 1)
             return self.lm_head(self.experts(x, x % 3, x.float() / 32))
 
-    model = Model()
-    model.experts = Experts()
     class Head(torch.nn.Module):
         def forward(self, x):
             pytest.fail("route capture projected the vocabulary")
 
+    model = Model()
+    model.experts = Experts()
     model.lm_head = Head()
     ids = torch.arange(27).view(9, 3)
     traces = capture_routes(model, {4: model.experts}, {"fit": ids}, batch=8)
@@ -116,6 +166,11 @@ def test_fisher_bounds_each_draw_and_preserves_the_cpu_rng(monkeypatch, vocab):
     rng = torch.Generator().manual_seed(1)
     labels = torch.multinomial(expected, 1, generator=rng)
     expected.scatter_add_(1, labels, torch.full_like(labels, -1., dtype=torch.float32))
+    transfers, cpu = [], torch.Tensor.cpu
+    def transfer(p, *args, **kwargs):
+        transfers.append(p.nbytes)
+        return cpu(p, *args, **kwargs)
+    monkeypatch.setattr(torch.Tensor, "cpu", transfer)
     sizes, draw = [], torch.multinomial
     def sample(p, *args, **kwargs):
         sizes.append(p.nbytes)
@@ -125,7 +180,7 @@ def test_fisher_bounds_each_draw_and_preserves_the_cpu_rng(monkeypatch, vocab):
     result = fisher.cotangent(logits)
     assert torch.equal(result, expected.view_as(logits)) and fisher.tokens == 68
     assert torch.equal(fisher.generator.get_state(), rng.get_state())
-    assert sum(sizes) == expected.nbytes and max(sizes) <= 32 << 20
+    assert transfers == sizes and sum(sizes) == expected.nbytes and max(sizes) <= 32 << 20
 
 
 @pytest.mark.parametrize("rank", [0, 1])
