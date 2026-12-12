@@ -3,6 +3,8 @@
 from hashlib import sha256
 import json
 from pathlib import Path
+import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -14,7 +16,7 @@ def checkout(monkeypatch):
     monkeypatch.setattr(dag_flux_backend.flux, "_source_git", lambda *_: "1" * 40)
 
 
-def recipe(root):
+def recipe(root, **execution):
     def pinned(name, doc):
         data = json.dumps(doc).encode()
         (root / name).write_bytes(data)
@@ -28,7 +30,7 @@ def recipe(root):
                         uniform=dict(layout="uniform", pattern=[0], run_length=1))),
                     cases=dict(cases=dict(mixed=dict(objective="workload_ms"))),
                     selection=dict(stage4=dict(arms={k: dict(kind=k) for k in ("teacher", "uniform", "pact")})), package=dict(flagship="mixed"),
-                    execution=dict(resources=dict(output_bytes=1, filesystem=str(root))))
+                    execution=dict(resources=dict(output_bytes=1, filesystem=str(root)), **execution))
     spec = root / "recipe.json"
     spec.write_text(json.dumps(dict(schema="prismaquant.pact_campaign.v1", **{
         name: pinned(name, doc) for name, doc in sections.items()})))
@@ -80,23 +82,92 @@ def test_cpu_join_has_its_own_placement_and_claims(name):
     assert join.gpus == 0 and join.exclusive is None
 
 
-@pytest.mark.parametrize("python", ["python3", "non-executable", "/bin/true"])
+def configure(spec, **settings):
+    path = Path(spec)
+    config = path.parent / "execution"
+    config.write_text(json.dumps(json.loads(config.read_bytes()) | settings))
+    doc = json.loads(path.read_bytes())
+    doc["execution"]["sha256"] = sha256(config.read_bytes()).hexdigest()
+    path.write_text(json.dumps(doc))
+
+
+@pytest.mark.parametrize("python", ["python3", "non-executable", "/bin/true", {}, {"default": "python3"},
+                                   {"sparky": "/bin/../python"}, {"sparkly": "/venv/python"}, {"default": None}])
 def test_bad_worker_python_fails_before_first_intent(tmp_path, monkeypatch, python):
     from prismaquant import pact_campaign_reconcile as controller
 
     spec, out = recipe(tmp_path)
     if python == "non-executable":
         python = spec
-    config = tmp_path / "execution"
-    config.write_text(json.dumps(json.loads(config.read_bytes()) | dict(python=python)))
-    doc = json.loads(Path(spec).read_bytes())
-    doc["execution"]["sha256"] = sha256(config.read_bytes()).hexdigest()
-    Path(spec).write_text(json.dumps(doc))
-    monkeypatch.setattr(dag_flux_backend.flux, "_source_identity", lambda _: {"commit": "1" * 40})
+    configure(spec, python=python)
     records = tmp_path / "records"
+
+    def probe(host, argv):
+        return controller.subprocess.run(argv, text=True, capture_output=True, timeout=60,
+                                         env=dag_flux_backend.flux._environment(records, {})).stdout.strip()
+
+    monkeypatch.setattr(dag_flux_backend.flux, "_source_identity", lambda _: {"commit": "1" * 40})
+    monkeypatch.setattr(dag_flux_backend.FluxBackend, "check_worker", staticmethod(probe), raising=False)
     with pytest.raises(ValueError, match="execution.python|worker import failed"):
         controller.run_campaign(spec, out, until="plan", ledger=tmp_path / "ledger", records=records)
     assert not records.exists() and not Path(out).exists()
+
+
+@pytest.mark.parametrize("broken", ["sparky", "sparklina"])
+@pytest.mark.parametrize("portable", [True, False])
+def test_every_worker_is_checked_before_plan(tmp_path, monkeypatch, broken, portable):
+    from prismaquant import pact_campaign_plan, pact_campaign_reconcile as controller
+
+    stages = {} if portable else dict(plan=dict(placement="x86_64"), capture=dict(exclusive="gb10"),
+                                     wire=dict(placement="host:dl380g10"))
+    spec, out = recipe(tmp_path, stages=stages)
+    monkeypatch.setattr(pact_campaign_plan, "campaign_plan_documents", lambda *_: (
+        dict(fixed_members={}, stacks={}, topology_sha256="a" * 64), dict(blocks=[dict(module="a", members=["a"])])))
+    records, seen = tmp_path / "records", {}
+
+    def probe(host, argv):
+        assert host not in seen
+        seen[host] = argv[-2:]
+        assert not (records / "pins/intents").exists()
+        return f"{host} {'/wrong/python' if host == broken else sys.executable}"
+
+    with pytest.raises(ValueError, match=broken):
+        controller.run_campaign(spec, out, until="wire", backend=SimpleNamespace(check_worker=probe),
+                                records=records, ledger=tmp_path / "ledger")
+    assert seen["dl380g10"] == ("--check-worker", "host")
+    assert seen[broken] == ("--check-worker", "host" if portable else "container")
+    assert not Path(out).exists() and not records.exists()
+
+
+def test_reject_unknown_revision_before_publication(tmp_path):
+    from prismaquant import pact_campaign_reconcile as controller
+
+    spec, out = recipe(tmp_path, revisions=dict(stag1=2))
+    with pytest.raises(ValueError, match="execution.revisions.*stag1"):
+        controller.run_campaign(spec, out, until="plan", backend=SimpleNamespace(),
+                                records=tmp_path / "records", ledger=tmp_path / "ledger")
+    assert not Path(out).exists()
+
+
+def test_python_changes_only_the_launch_command(tmp_path):
+    from prismaquant import pact_campaign_reconcile as controller
+
+    spec, out = recipe(tmp_path)
+    _, docs = controller._recipe(Path(spec), "capture")
+
+    def bind(python):
+        docs["execution"]["python"] = python
+        graph = controller._graph(docs, Path(out), "capture", "commit")
+        plan = graph.bind("plan", {}, {})
+        refs = plan.accepted(dict(plan_inputs=dict(sha256="1" * 64), topology=dict(sha256="2" * 64)))
+        child = graph.bind("capture", dict(plan=plan), dict(plan=refs))
+        return [(job.spec.node_key, job.attempt(1).argv) for job in (plan, child)]
+
+    first = bind(sys.executable)
+    for changed in (bind("/other/python"), bind(dict(x86_64="/x/python", aarch64="/arm/python"))):
+        for (key, argv), (other, launch) in zip(first, changed, strict=True):
+            assert key == other and len(bytes.fromhex(key)) == 32
+            assert argv != launch and argv[-5:] == launch[-5:]
 
 
 def test_saved_status_and_replay_need_no_live_job_or_local_ledger(tmp_path, monkeypatch, capsys):
@@ -145,6 +216,12 @@ def test_saved_status_and_replay_need_no_live_job_or_local_ledger(tmp_path, monk
     assert not db.exists()
     assert controller.run_campaign(spec, out, **kwargs)["exit_code"] == 0
     assert len(backend.jobs) == 1
+    intent = records / "pins/intents" / f"{attempt['key']}.1.json"
+    original = intent.read_bytes()
+    assert json.loads(original)["spec"]["argv"][0] == sys.executable
+    configure(spec, python={"default": "/another/python"})
+    assert controller.run_campaign(spec, out, **kwargs)["exit_code"] == 0
+    assert intent.read_bytes() == original and len(backend.jobs) == 1
     root = Path(out) / "objects" / attempt["key"] / "1/result"
     with monkeypatch.context() as patch:
         patch.setattr(dag_flux_backend.flux, "_source_git", lambda *_: "2" * 40)

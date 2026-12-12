@@ -1,8 +1,11 @@
 """Check the DAG against the launcher's actual job documents."""
 import json
 from pathlib import Path
+import platform
 import sys
 from types import SimpleNamespace
+
+import pytest
 
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
 from prismaquant.pact_campaign_io import read_pin, write
@@ -71,11 +74,48 @@ def test_saved_worker_boots_with_flux_environment(tmp_path, campaign_checkout, m
     probe = subprocess.run([*argv[:5], "--check-worker"], cwd=checkout, capture_output=True, text=True,
                            timeout=90, env={"PATH": "/usr/bin:/bin", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"})
     assert probe.returncode == 0 and probe.stdout.strip() == sys.executable, probe.stderr
+    profile = dict(python={platform.machine(): sys.executable, "default": "/wrong/python"})
+    mapped = controller._worker_launcher(profile)
+    checked = subprocess.run([*mapped, "--check-worker", "host"], cwd=checkout, capture_output=True, text=True,
+                             timeout=90, env=flux._environment(native, {}))
+    assert checked.returncode == 0 and checked.stdout.split()[-1] == sys.executable, checked.stderr
     assert not list(checkout.rglob("*.pyc")) and not list(producer.rglob("*.pyc"))
     package.write_text("raise RuntimeError('unchecked import')")
     refused = launch()
     assert refused.returncode != 0 and "differs from its provisioned manifest" in refused.stderr
     assert "unchecked import" not in refused.stderr
+
+
+def test_portable_launcher_resolves_on_the_worker(monkeypatch, tmp_path):
+    import runpy
+    import socket
+    from prismaquant import pact_campaign_reconcile as controller
+
+    tool = runpy.run_path(str(Path(controller.__file__).resolve().parents[1] / "tools/pact_host_stage.py"))
+    monkeypatch.setitem(tool["_spec"], "pinned_tessera_mount", lambda *_: dict(source=str(tmp_path)))
+    (tmp_path / "tessera").mkdir()
+    (tmp_path / "tessera/__init__.py").touch()
+    paths = {name: str(tmp_path / name) for name in ("sparky", "aarch64", "default")}
+    for path in paths.values():
+        Path(path).symlink_to(sys.executable)
+
+    def worker(host, arch):
+        monkeypatch.setattr(socket, "gethostname", lambda: host + ".fleet")
+        monkeypatch.setattr(platform, "machine", lambda: arch)
+        launcher = controller._worker_launcher(dict(python=paths))
+        args = ["--worker", "plan", "request", "digest", "1"]
+        argv, env = tool["host_stage_command"]("run", [*launcher[5:], *args], environ={}, executable=launcher[0])
+        assert argv[-6:] == ["run", *args] and env["PYTHONNOUSERSITE"] == "1"
+        return argv[0]
+
+    assert worker("sparky", "aarch64") == paths["sparky"]
+    assert worker("sparklina", "aarch64") == paths["aarch64"]
+    assert worker("dl380g10", "x86_64") == paths.pop("default")
+    with pytest.raises(ValueError, match="dl380g10"):
+        worker("dl380g10", "x86_64")
+    paths["sparky"] = str(tmp_path / "absent")
+    with pytest.raises(ValueError, match="sparky"):
+        worker("sparky", "aarch64")
 
 
 def test_dag_rows_preserve_platform_and_planned_bundle_host(tmp_path, campaign_checkout, put, monkeypatch):
