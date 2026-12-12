@@ -1089,3 +1089,48 @@ def test_grouped_routed_acquisition_at_tight_caps(tmp_path, count, extra, case, 
                      choices=[dict(assignment=dict.fromkeys(units,f), resident_bytes=24*n) for f,n in sizes.items()])
         tied = propose(costs, {"m":block}, [dict(resident_bytes=200)], set(product(units,sizes)))
         assert tied["missing_censuses"] == [mixed]
+
+
+def test_step1a_masked_arm_d_joint_price_and_discrete_soundness():
+    from prismaquant.pact_frontier_acquisition import propose
+
+    # Hide b's score and both mixed censuses. The unpriced (bytes, B2) floors
+    # are (1, 10) and (10, 1). The visible seed lies on the same support line.
+    lo, hi, seed, hidden = (f"{BF}_R{q}" for q in (512, 768, 1024, 640))
+    costs = {"a": {lo: {"b2": 10}, hi: {"b2": 1}, seed: {"b2": 7}}, "b": {seed: {"b2": 0}}}
+    wires = {(n, f) for n, menu in costs.items() for f in menu}
+    block = dict(layer=0, choices=[dict(assignment={"a": seed, "b": seed}, resident_bytes=4)],
+                 relaxed_formats=[{"a": [lo, hi], "b": [hidden]}], member_byte_floors={"a": {lo: 1, hi: 10}})
+    caps = range(4, 11)
+    for work in (0, 1000):
+        result = propose(costs, {"m": block}, [dict(resident_bytes=c) for c in caps], wires, max_dp_work=work)
+        for cap, row in zip(caps, result["releases"], strict=True):
+            assert row["dual_lower"] == 11 - cap
+            for masked in (0, 1, 20):
+                optimum = min(v for b, v in [(4, 7), (1, 10+masked), (10, 1+masked)] if b <= cap)
+                assert row["dual_lower"] <= row["lower"] <= optimum <= row["incumbent"]
+    tight = propose(costs, {"m": block}, [dict(resident_bytes=4)], wires, max_dp_work=0)
+    assert tight["certified"] and not tight["next_batches"]
+
+
+def test_step1a_cell_cutoff_accounts_for_siblings_bytes_and_all_caps():
+    from prismaquant.pact_frontier_acquisition import propose
+
+    lo, hi = (f"{BF}_R{q}" for q in (512, 768))
+    costs = {"a": {lo: {"b2": 7}}, "b": {lo: {"b2": 3}, hi: {"b2": 5}},
+             "c": {lo: {"b2": 8}, hi: {"b2": 0}}}
+    wires = {(n, f) for n, menu in costs.items() for f in menu}
+    blocks = {"pair": dict(layer=0, choices=[dict(assignment=dict.fromkeys("ab", f), resident_bytes=b)
+                                            for f, b in ((lo, 1), (hi, 2))]),
+              "other": dict(layer=1, choices=[dict(assignment={"c": f}, resident_bytes=b)
+                                              for f, b in ((lo, 1), (hi, 3))])}
+    def cutoff(*caps):
+        report = propose(costs, blocks, [dict(resident_bytes=c) for c in caps], wires)
+        return report["next_batches"][0]["early_stop_bounds"]["a"][hi]
+    # At cap 4 the other block can save 8 B2 for 2 bytes. Forcing hi spends one byte.
+    assert cutoff(4) == 1
+    assert cutoff(4, 5) == 5
+    costs["a"][hi] = dict(status="early_stopped_lower_bound", cost_source="early_stopped_lower_bound",
+                          completed_windows=1, total_windows=2, b2_lower_bound=5)
+    tied = propose(costs, blocks, [dict(resident_bytes=5)], wires)
+    assert not tied["forced_exclusions"]
