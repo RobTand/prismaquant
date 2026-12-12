@@ -3625,7 +3625,9 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/commingling_receipt",
         "//:prismaquant/digests",
+        "//:prismaquant/pact_campaign",
         "//:prismaquant/pact_campaign_io",
         "//:prismaquant/pact_campaign_package",
         "//:prismaquant/pact_campaign_report",
@@ -3634,8 +3636,11 @@ pq_py_library(
         "//:prismaquant/pact_checkpoint_files",
         "//:prismaquant/pact_v2_binder",
         ":pact_v2_fixtures",
-        ":test_pact_checkpoint_catalog_lib",
+        "@pq_pip//numpy",
         "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//tokenizers",
     ],
 )
 
@@ -20179,9 +20184,12 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_measure",
         "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
         "//:tools/pq_profile_child",
         "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",

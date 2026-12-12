@@ -11,7 +11,7 @@ from .commingling_receipt import ComminglingReceipt, exact_receipt_json
 from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, file_sha256hex
 from .pact_campaign_io import (
     Wave2CRecords, campaign_case_inputs, campaign_json, campaign_label, campaign_solve_json, catalog_roles, pin, pinned_bytes, read_pin, recorded_wave2c,
-    require, role_digest, source_model_accounting, write,
+    recorded_trace_digests, require, role_digest, source_model_accounting, trace_digests, write,
 )
 from .pact_campaign_mixed import require_producer_catalog, frame_key, modeled_frame, wire_cells
 from .pact_campaign_plan import block_owners, deployed, manifest_format, sidecar_formats
@@ -79,15 +79,14 @@ def _stage3_curve_point(point, frontier, accounting, fixed_wire):
 
 
 def _report_inputs(priced):
-    from .pact_campaign_prices import _trace_pair
-
     inputs, root = priced["inputs"], Path(priced["input_directory"])
     receipt = exact_receipt_json(pinned_bytes(root, inputs["receipt"]))
-    traces = _trace_pair(receipt["evidence"])
+    traces = trace_digests(receipt["evidence"])
 
     def stage1(ref):
         doc = read_pin(root, ref)
-        require(_trace_pair(doc) == traces, "Stage 1 traces differ from Stage 2")
+        pins, recorded = trace_digests(doc), recorded_trace_digests(doc)
+        require((pins or recorded) == traces == (recorded or pins), "Stage 1 traces differ from Stage 2")
         return doc
 
     combined = {}
