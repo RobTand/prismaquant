@@ -181,7 +181,8 @@ def test_integer_feasibility_outside_fractional_lp(extra_block, incumbent):
         members["side"] = ["side"]
         schedule["blocks"].append([row | dict(operators=[dict(module="side")], assignment={"side": fmt}, loss=0)])
         expected["side"] = (fmt, fmt)
-    policy = dict(support_cap=1, budgets=[dict(resident_bytes=2, formats={"b": menu}) for menu in menus])
+    # This feasibility case needs both releases to move to their second choice.
+    policy = dict(pin_flagship=False, support_cap=1, budgets=[dict(resident_bytes=2, formats={"b": menu}) for menu in menus])
     if incumbent:
         policy["incumbent"] = expected
     result = share_releases(policy, schedule, catalog, plan, members=members, frames={})
@@ -254,4 +255,4 @@ def test_step1a_pin_flagship_rejects_equal_loss_substitution():
     assert other["repo_bytes"] == 3
     pinned = single | dict(pin_flagship=True)
     with pytest.raises(ValueError, match="flagship"):
-        verified_release_rows(pinned, other | dict(policy=pinned), schedule, catalog, plan, **args)
+        verified_release_rows(pinned, other | dict(policy=pinned, pin_flagship=True), schedule, catalog, plan, **args)

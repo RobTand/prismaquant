@@ -5,6 +5,7 @@ from fractions import Fraction
 from math import inf, isfinite, nextafter, prod
 from functools import cache, lru_cache
 from heapq import heapify, heappop, heappush
+from typing import Callable
 
 from .activation_operators import candidate_format, weight_format
 from .pact_campaign_roles import format_lane
@@ -41,15 +42,23 @@ class _Option:
     relaxation: bool
     shared: tuple
     latency: Fraction | None
+    unpriced: Callable | None
+
+
+def _point(row, price, field):
+    if row.unpriced:
+        return row.unpriced(price, field)
+    return row.bytes_min, getattr(row, field)
 
 
 def _dual(menus, cap, field):
     """Intersect supporting lines of the exact lower envelope at the cap."""
-    def at(price, cheapest=False):
-        selected = [min(rows, key=lambda r: (r.bytes_min, getattr(r, field)) if cheapest else
-                        (getattr(r, field)+price*r.bytes_min, r.bytes_min)) for rows in menus.values()]
-        return sum(r.bytes_min for r in selected), sum(getattr(r, field) for r in selected)
-    small, large = at(0, True), at(0)
+    def at(price):
+        selected = [min((_point(r, price, field) for r in rows),
+                        key=None if price is None else lambda p: (p[1]+price*p[0], p[0]))
+                    for rows in menus.values()]
+        return tuple(map(sum, zip(*selected)))
+    small, large = at(None), at(0)
     price = Fraction(0)
     if small[0] > cap:
         return None, price
@@ -97,26 +106,60 @@ def _outward(number, direction):
     return nextafter(value, direction) if (value > number if direction < 0 else value < number) else value
 
 
-def _unpriced_profile(domain, groups, cost, priced, accepts=None):
-    """Find the cheapest assignment outside the explicit menu, in increasing loss order."""
-    menus = [sorted((sum(cost(n, f) for n in group), format_lane(f)[2], f)
-                    for f in set.intersection(*(set(domain[n]) for n in group))) for group in groups]
+def _group_menus(domain, groups, cost, tie):
+    return [sorted((sum(cost(n, f) for n in group), sum(tie(n, f) for n in group), format_lane(f)[2], f)
+                   for f in set.intersection(*(set(domain[n]) for n in group))) for group in groups]
+
+
+def _best_profile(groups, menus, priced, accepts=None):
+    """Visit the product in exact (cost, tie) order, skipping explicit assignments."""
     if not all(menus):
         return None, None
     start = (0,) * len(groups)
-    queue, seen = [(sum(menu[0][0] for menu in menus), start)], {start}
+    queue, seen = [(sum(menu[0][0] for menu in menus), sum(menu[0][1] for menu in menus), start)], {start}
     while queue:
-        loss, offsets = heappop(queue)
-        assignment = {n: menu[j][2] for group, menu, j in zip(groups, menus, offsets) for n in group}
+        loss, tie, offsets = heappop(queue)
+        assignment = {n: menu[j][-1] for group, menu, j in zip(groups, menus, offsets) for n in group}
         if tuple(sorted(assignment.items())) not in priced and (accepts is None or accepts(assignment)):
             return assignment, loss
         for i, (menu, j) in enumerate(zip(menus, offsets)):
             if j+1 < len(menu):
                 step = (*offsets[:i], j+1, *offsets[i+1:])
                 if step not in seen:
-                    heappush(queue, (loss + menu[j+1][0] - menu[j][0], step))
+                    heappush(queue, (loss + menu[j+1][0] - menu[j][0], tie + menu[j+1][1] - menu[j][1], step))
                     seen.add(step)
     return None, None
+
+
+def _unpriced_profile(domain, groups, cost, priced, accepts=None):
+    menus = _group_menus(domain, groups, cost, lambda n, f: 0)
+    return _best_profile(groups, menus, priced, accepts)
+
+
+def _forced_prices(groups, menus, priced, winner, best):
+    """Fix each group in turn. Only a priced completion needs another heap search."""
+    base = sum(menu[0][0] for menu in menus)
+    first = {n: menu[0][-1] for group, menu in zip(groups, menus) for n in group}
+    owner = {n: i for i, group in enumerate(groups) for n in group}
+    conflicts = set()
+    for items in priced:
+        changed = {owner[n] for n, f in items if first[n] != f}
+        if len(changed) == 1:
+            i, = changed
+            conflicts.add((i, dict(items)[groups[i][0]]))
+    for i, (group, menu) in enumerate(zip(groups, menus)):
+        for row in menu:
+            fmt = row[-1]
+            if fmt == winner[group[0]]:
+                value = best
+            elif fmt == menu[0][-1] or (i, fmt) in conflicts:
+                _, value = _best_profile(groups, [*menus[:i], [row], *menus[i+1:]], priced)
+                if value is None:
+                    continue
+            else:
+                value = base - menu[0][0] + row[0]
+            for n in group:
+                yield (n, fmt), value
 
 
 def _single_upgrade(domain, groups, size, loss, priced, cap, fits, smallest):
@@ -140,6 +183,21 @@ def _single_upgrade(domain, groups, size, loss, priced, cap, fits, smallest):
     return smallest
 
 
+def _cell_prices(rows, price):
+    """Minimum block price with each missing cell fixed, including its current prefix."""
+    forced = {}
+    for row in rows:
+        if not row.unpriced:
+            value = row.lower + price * row.bytes_min
+            for key in row.missing:
+                forced[key] = min(forced.get(key, inf), value)
+    if forced:
+        for row in rows:
+            if row.unpriced:
+                row.unpriced(price, "lower", forced)
+    return forced
+
+
 def _mixed_choices(block, domain, cell, priced, caps):
     groups = block.get("profile_groups", [(n,) for n in domain])
     floors = block.get("member_byte_floors", {})
@@ -153,13 +211,35 @@ def _mixed_choices(block, domain, cell, priced, caps):
     limit = block.get("class_limits", {}).get(lane, block.get("max_classes", 4))
     pairs = list(zip(groups[::2], groups[1::2])) if routed else []
     opening = block.get("class_opening_bytes", {}).get(lane, 0)
+    products = [(groups, opening)]
     if opening:
         # A single expert class can still have distinct gate/up and down rates.
         shared = [tuple(n for pair in pairs for n in pair[j]) for j in (0, 1)]
+        products.append((shared, 0))
         _, single = _unpriced_profile(domain, shared, size, priced)
         floor = min(floor + opening, single if single is not None else inf)
     if floor > caps[-1]:
         return
+
+    def support(price, field, forced=None):
+        """Price the independent product and its one-class exception at the same slope."""
+        def loss(n, f):
+            return cell(n, f)[int(field == "statistical")]
+        def cost(n, f):
+            return loss(n, f) + price * size(n, f)
+        points = []
+        for partition, extra in products:
+            menus = _group_menus(domain, partition, size, loss) if price is None else _group_menus(
+                domain, partition, cost, size)
+            winner, value = _best_profile(partition, menus, priced)
+            if winner is None:
+                continue
+            points.append((extra + sum(size(*k) for k in winner.items()), sum(loss(*k) for k in winner.items())))
+            if forced is not None:
+                for k, v in _forced_prices(partition, menus, priced, winner, value):
+                    if k in forced:
+                        forced[k] = min(forced[k], v + price * extra)
+        return min(points, key=None if price is None else lambda p: (p[1]+price*p[0], p[0]))
 
     def classes(assignment):
         return len({(assignment[g[0]], assignment[d[0]]) for g,d in pairs})
@@ -169,12 +249,13 @@ def _mixed_choices(block, domain, cell, priced, caps):
         minimum = sum(size(n, f) for n, f in items) + (opening if classes(assignment) > 1 else 0)
         return max(minimum, block["profile_bytes"](assignment)) if "profile_bytes" in block else minimum
 
-    # A lower bound can combine independent minima. A request must pay for its own profile.
     seen, requested = set(), set()
     for index in (0, 1):
         def loss(n, f):
             return cell(n, f)[index]
         cheapest, _ = _unpriced_profile(domain, groups, loss, priced)
+        if index == 0:
+            optimistic = cheapest
         key = tuple(cheapest.items())
         if key in seen:
             continue
@@ -212,8 +293,10 @@ def _mixed_choices(block, domain, cell, priced, caps):
                 if key not in requested:
                     yield dict(assignment=candidate, profile="mixed", resident_lower_bytes=charge(tuple(candidate.items())))
                     requested.add(key)
-        if floor <= caps[-1]:
-            yield dict(assignment=cheapest, profile="independent", relaxation=True, resident_lower_bytes=floor)
+    # The integer DP needs all tradeoffs. Its placeholder keeps the two independent floors.
+    if floor <= caps[-1]:
+        yield dict(assignment=optimistic, profile="independent", relaxation=True, resident_lower_bytes=floor,
+                   unpriced=support)
 
 
 def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, tol=.005, abs_tol=0.,
@@ -315,7 +398,7 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
             relaxed = choice.get("relaxation", False)
             complete = size is not None and not relaxed and not missing and all(has_wire(*k) for k in cells)
             opt = _Option(assignment, sum(lower), sum(band), floor, size, missing, complete,
-                          choice.get("profile", "uniform"), relaxed, shared, delay)
+                          choice.get("profile", "uniform"), relaxed, shared, delay, choice.get("unpriced"))
             opts.append(opt)
             if complete:
                 feasible.append(Choice(assignment, float(opt.lower), private, None if delay is None else float(delay), shared))
@@ -331,7 +414,7 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
         menus[name], measured[name] = opts, feasible
 
     releases, gains, seeds_needed, forced = [], defaultdict(dict), set(), defaultdict(list)
-    thresholds = defaultdict(list)
+    thresholds = {}
     min_bytes = {name: min(r.bytes_min for r in rows) for name, rows in menus.items()}
     minimum = sum(min_bytes.values())
     min_delay = {name: min(r.latency or 0 for r in rows) for name, rows in menus.items()}
@@ -395,14 +478,14 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
             if discrete is not None:
                 bound = max(bound, discrete)
         done = certified(bound)
-        minima = {n: min(r.lower+price*r.bytes_min for r in rows) for n, rows in
+        minima = {n: min(loss + price*size for r in rows for size, loss in [_point(r, price, "lower")]) for n, rows in
                   (remaining if possible else menus).items()}
         base = sum(minima.values()) - price*cap
         for name, options in menus.items():
-            # Relax the rest of this block to zero loss and zero bytes. This
-            # threshold also covers class schedules absent from physical menus.
             if upper is not None:
-                thresholds[name].append(_outward(max(0, upper-base+minima[name]), inf))
+                for key, value in _cell_prices(options, price).items():
+                    rest = value - cell(*key)[0]
+                    thresholds[key] = max(thresholds.get(key, 0), upper - base + minima[name] - rest)
             a = min((sum(cell(n, f)[0] for n, f in c.assignments.items())+price*c.resident_bytes
                      for c in known[name]), default=None)
             seed_size = min((r.bytes_min for r in options if not r.relaxation), default=None)
@@ -444,6 +527,11 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
                     dependencies.add(anchor)
 
     candidates = defaultdict(list)
+    if any(row["incumbent"] is None for row in releases):
+        thresholds.clear()
+    for name, i in dependencies:
+        for key in menus[name][i].missing:
+            thresholds.pop(key, None)
     missing_wires, missing_evals, resident_requests = set(), set(), []
     for name, options in menus.items():
         layer = legal_blocks[name]["layer"]
@@ -477,12 +565,10 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
             raise ValueError("a nonempty acquisition batch needs positive marginal seconds")
         formats = defaultdict(list)
         early = defaultdict(dict)
-        for name, i, r, _ in items:
-            if (name, i) not in dependencies and len(thresholds[name]) == len(budgets):
-                for n, f in r.missing:
-                    early[n][f] = max(thresholds[name])
         for n, f in sorted(evals):
             formats[n].append(f)
+            if (n, f) in thresholds:
+                early[n][f] = _outward(thresholds[n, f], inf)
         wire_formats = {n: set(fs) for n, fs in formats.items()}
         for _, _, option, absent in items:
             for n, f in option.assignment.items():

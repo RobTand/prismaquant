@@ -1,5 +1,6 @@
 """Price block paths against all release caps and replay the recovered integer assignments."""
 from collections import defaultdict
+from copy import copy
 from fractions import Fraction
 from math import inf, isfinite, nextafter
 from time import monotonic
@@ -245,9 +246,19 @@ class ReleaseMaster:
                 stack.append(paths(len(stack)-1, room))
         return None
 
-    def solve(self, *, alpha=.005, gamma=None, incumbent=None, indifference=None, setup_tolerance=0):
+    def solve(self, *, alpha=.005, gamma=None, incumbent=None, indifference=None, setup_tolerance=0, pin_flagship=False):
         """Minimize payload at per-release B2 caps, or normalized B2 plus gamma per decimal GB."""
+        if type(pin_flagship) is not bool:
+            raise ValueError("pin_flagship must be a boolean")
         refs, ref_gaps = self.independent()
+        master = self
+        if pin_flagship:
+            master = copy(self)
+            master.blocks = {n: block.pin_flagship(refs[n][-1]) for n, block in self.blocks.items()}
+        report = master._solve(refs, ref_gaps, alpha, gamma, incumbent, indifference, setup_tolerance)
+        return report | dict(pin_flagship=pin_flagship)
+
+    def _solve(self, refs, ref_gaps, alpha, gamma, incumbent, indifference, setup_tolerance):
         ref = self._totals(refs, independent=True)[1]
         independent = self.replay(refs, ref, independent=True)
         capped = gamma is None

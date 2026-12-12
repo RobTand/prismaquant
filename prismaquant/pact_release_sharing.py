@@ -1,4 +1,5 @@
 """Exact fixed-price paths on a finite menu of measured release choices."""
+from copy import copy
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import cached_property
@@ -164,6 +165,14 @@ class ReleaseBlock:
     @cached_property
     def options(self):
         return [{r.fmt: r for r in menu} for menu in self.menus]
+
+    def pin_flagship(self, fmt):
+        """Fix the final evaluation without changing wire ranks or shared openings."""
+        row = self.options[-1][fmt]
+        block = copy(self)
+        block.menus = (*self.menus[:-1], (row,))
+        block.options = [*self.options[:-1], {fmt: row}]
+        return block
 
     def feasible(self, path):
         rows = [menu[f] for menu, f in zip(self.options, path, strict=True)]
