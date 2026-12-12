@@ -349,7 +349,8 @@ def test_dense_fit_shares_only_the_same_stream(change):
         torch.manual_seed(6258)
         dense = {n: torch.nn.Linear(2, 2) for n in names}
 
-    def model(input_ids, use_cache):
+    model = torch.nn.ModuleDict(dense)
+    def forward(input_ids, use_cache):
         x = input_ids.float()
         for n in names:
             if n == "up_proj" and input_ids[0, 0] == 3:
@@ -357,8 +358,9 @@ def test_dense_fit_shares_only_the_same_stream(change):
                     x.neg_()
                 if change == "replace":
                     x = -x
-            dense[n](x)
+            model[n](x)
 
+    model.forward = forward
     # Opposite signs give the same Gram. The common prefix also agrees.
     fit = torch.tensor([[1, 2], [3, 4]])
     grams = stage._fit_chunk(model, fit, [[(dense, None)]], {}, 1, SimpleNamespace(check=lambda *a, **kw: None))
@@ -368,12 +370,34 @@ def test_dense_fit_shares_only_the_same_stream(change):
     assert all(torch.equal(g.hessian, torch.tensor([[10., 14.], [14., 20.]])) for g in grams.values())
 
 
-def test_shared_fit_payload_writes_one_gram(tmp_path, monkeypatch):
+@pytest.fixture
+def clone_files(monkeypatch):
+    import errno
+    ioctl = fcntl.ioctl
+    calls = []
+    def clone(dst, op, src, *args):
+        if op != 0x40049409:
+            return ioctl(dst, op, src, *args)
+        try:
+            ioctl(dst, op, src)
+            calls.append("native")
+        except OSError as error:
+            if error.errno not in (errno.EOPNOTSUPP, errno.ENOTTY, errno.EINVAL):
+                raise
+            size = os.fstat(src).st_size
+            assert os.pwrite(dst, os.pread(src, size, 0), 0) == size
+            calls.append("emulated")
+        return 0
+    monkeypatch.setattr(fcntl, "ioctl", clone)
+    return calls
+
+
+def test_shared_fit_payload_writes_one_gram(tmp_path, monkeypatch, clone_files):
     # One CPU worker, less than 32 MiB. Use the 7168:2048 width ratio at one eighth scale.
     gate, up, down = ("expert.0." + role + "_proj" for role in ("gate", "up", "down"))
     x, z = torch.arange(896.).reshape(1, -1), torch.arange(256.).reshape(1, -1)
     groups = [((gate, up), 1, (x.T @ x, x, 895.)), ((down,), 1, (z.T @ z, z, 255.))]
-    opened, ioctl = Path.open, fcntl.ioctl
+    opened = Path.open
     written = 0
 
     def meter(path, *args, **kwargs):
@@ -387,16 +411,7 @@ def test_shared_fit_payload_writes_one_gram(tmp_path, monkeypatch):
             handle.write = counted
         return handle
 
-    def clone(dst, op, src, *args):
-        if op != 0x40049409:
-            return ioctl(dst, op, src, *args)
-        # Supply copy-on-write file contents even on CI filesystems without FICLONE.
-        size = os.fstat(src).st_size
-        assert os.pwrite(dst, os.pread(src, size, 0), 0) == size
-        return 0
-
     monkeypatch.setattr(Path, "open", meter)
-    monkeypatch.setattr(fcntl, "ioctl", clone)
     entries = {k: entry for k, entry, *_ in stage._write_fit_groups(tmp_path, groups)}
     assert len({e["sha256"] for e in entries.values()}) == 3
     for key, rows in ((gate, x), (up, x), (down, z)):
@@ -405,6 +420,8 @@ def test_shared_fit_payload_writes_one_gram(tmp_path, monkeypatch):
         payload = torch.load(path, weights_only=True)
         assert payload["name"] == key and torch.equal(payload["hessian"], rows.T @ rows)
     logical = sum((tmp_path / entry["path"]).stat().st_size for entry in entries.values())
+    print(f"Hessian serializer wrote {written} of {logical} bytes with {clone_files} FICLONE")
+    assert len(clone_files) == 1
     assert 0.51 < written / logical < 0.53
 
 
@@ -1380,7 +1397,7 @@ class _TinyMtpModule(torch.nn.Module):
         return self.layers[0].mlp.experts(flat, idx, torch.ones_like(idx, dtype=flat.dtype))
 
 
-def test_capture_mtp_hessians_collection_wire_mtp_and_export_arm(tmp_path, monkeypatch):
+def test_capture_mtp_hessians_collection_wire_mtp_and_export_arm(tmp_path, monkeypatch, clone_files):
     from tessera.export import ActivationSource
     from prismaquant import grouped_experts, pact_campaign_offload as offload, pact_campaign_wire as wire_mod
     from prismaquant.tessera_calibration_cache import open_hessian_reference
@@ -1480,6 +1497,12 @@ def test_capture_mtp_hessians_collection_wire_mtp_and_export_arm(tmp_path, monke
         expected_x = (body.embed_tokens(fit[:, 1:]) + body.embed_tokens(fit[:, :-1])).reshape(-1, d).float()
         torch.testing.assert_close(owner["mtp.layers.0.self_attn.o_proj"], expected_x.T @ expected_x, rtol=1e-5, atol=1e-6)
         assert sum(owner.counts[f"mtp.layers.0.mlp.experts.{e}.gate_proj"] for e in (0, 1)) == 4
+        assert len(clone_files) == 2
+        for e in (0, 1):
+            expert = f"mtp.layers.0.mlp.experts.{e}."
+            gate = owner[expert + "gate_proj"]
+            assert torch.equal(gate.view(torch.int32), owner[expert + "up_proj"].view(torch.int32))
+            assert not torch.equal(gate, owner[expert + "down_proj"])
 
     # The same draft graph supplies output Fisher weights at its four shifted positions.
     weighted = tmp_path / "mtp-fisher"
