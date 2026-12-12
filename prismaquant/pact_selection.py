@@ -427,7 +427,6 @@ def select_pact(
     def add_role(point_id: str, role: str) -> None:
         roles.setdefault(point_id, set()).add(role)
 
-    balanced_derivation: dict[str, object] | None = None
     if not feasible:
         reason = (
             f"no point fits the byte budget {byte_budget}; the smallest is "
@@ -446,23 +445,19 @@ def select_pact(
         for name in _PICK_NAMES:
             picks[name] = _pick(None, "refused", reason=reason)
     else:
-        accuracy = min(
-            feasible,
-            key=lambda p: (p["predicted_dloss"], p["time_ms"], p["point_id"]),
-        )
         derived = _derive_knee(
             feasible, byte_budget=byte_budget, allow_unresolved=allow_unresolved
         )
         mat = derived["materiality"]
-        picks["high_accuracy"] = _pick(accuracy["point_id"], "selected")
-        add_role(accuracy["point_id"], "high_accuracy")
+        best_id = derived["best_id"]
+        picks["high_accuracy"] = _pick(best_id, "selected")
+        add_role(best_id, "high_accuracy")
         add_role(derived["fastest_id"], "endpoint_fastest")
-        add_role(derived["best_id"], "endpoint_best")
+        add_role(best_id, "endpoint_best")
         separation = derived["min_separation"] or {
             "value": None,
             "source": "not_derived",
         }
-        best_id = derived["best_id"]
         if mat["verdict"] in ("flat", "single_point"):
             # The time axis carries no material difference, so the accuracy
             # endpoint stands for all three picks.
@@ -470,11 +465,7 @@ def select_pact(
             for name in ("balanced", "high_prefill"):
                 picks[name] = _pick(best_id, status, reason=mat["reason"])
                 add_role(best_id, name)
-            picks["high_accuracy"] = _pick(best_id, "selected")
-            roles[accuracy["point_id"]].discard("high_accuracy")
-            add_role(best_id, "high_accuracy")
         elif derived["selection"] is None:
-            balanced_derivation = {"materiality": mat, "min_separation": separation}
             picks["balanced"] = _pick(None, "refused", reason=derived["refusal"])
             picks["high_prefill"] = _pick(
                 None,
@@ -494,7 +485,6 @@ def select_pact(
             add_role(balanced_id, "balanced")
             for pid in knee.neighbour_point_ids:
                 add_role(pid, "balanced_neighbour")
-            balanced_derivation = {"materiality": mat, "min_separation": separation}
             balanced_ns = _ns(by_id[balanced_id]["time_ms"])
             sub = [p for p in feasible if _ns(p["time_ms"]) <= balanced_ns]
             sub_frontier = nondominated(
@@ -546,21 +536,11 @@ def select_pact(
 
     roster = []
     for point_id in sorted(roles, key=lambda pid: (by_id[pid]["time_ms"], pid)):
-        point = by_id[point_id]
-        interval = point["time_interval_ms"]
-        roster.append(
-            {
-                "point_id": point_id,
-                "assignment_sha256": point["assignment_sha256"],
-                "bytes": point["bytes"],
-                "time_ms": point["time_ms"],
-                "time_interval_ms": None if interval is None else list(interval),
-                "predicted_dloss": point["predicted_dloss"],
-                "kernel_lanes": point["kernel_lanes"],
-                "time_samples": point["time_samples"],
-                "roles": sorted(roles[point_id]),
-            }
-        )
+        if roles[point_id]:
+            point = by_id[point_id]
+            interval = point["time_interval_ms"]
+            roster.append(dict(point, roles=sorted(roles[point_id]),
+                               time_interval_ms=None if interval is None else list(interval)))
 
     body: dict[str, object] = {
         "schema": SCHEMA,

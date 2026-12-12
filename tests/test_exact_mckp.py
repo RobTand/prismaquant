@@ -13,6 +13,7 @@ Three references:
 import itertools
 import json
 import random
+import tracemalloc
 from fractions import Fraction
 from pathlib import Path
 
@@ -55,6 +56,31 @@ def _runtime_reference(units, max_bytes):
                                       max_prefill_ms=0.0, max_states=10**9,
                                       max_transitions=10**12)
     return dict(frontier[0].assignment) if frontier else None
+
+
+def test_infeasible_budget_stops_before_hull_construction(monkeypatch):
+    monkeypatch.setattr("prismaquant.exact_mckp._lower_hull_steps", lambda _: pytest.fail("built a hull"))
+    units = dict.fromkeys(map(str, range(100_000)), [("A", 1, 1), ("B", 0, 2)])
+    diag = {}
+    assert solve_exact_mckp(units, max_bytes=99_999, diagnostics=diag) is None
+    assert diag["complete"] and not diag["feasible"] and diag["min_total_bytes"] == 100_000
+
+
+@pytest.mark.parametrize("runtime", [False, True], ids=["mckp", "runtime"])
+def test_linear_storage_on_a_single_path(runtime):
+    menu = [("A", 1, 1)] if runtime else [("A", 1, 1), ("B", 0, 2)]
+    for n in (2048, 8192):
+        units = dict.fromkeys(map(str, range(n)), menu)
+        tracemalloc.start()
+        try:
+            result = (_runtime_reference(units, n) if runtime else
+                      solve_exact_mckp(units, max_bytes=n))
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert result == dict.fromkeys(units, "A")
+        print(f"{runtime=}, {n} units, {peak} peak traced bytes")
+        assert peak < 4096 * n
 
 
 def _exact_sums(units, assignment):
@@ -183,13 +209,11 @@ def test_the_lp_bound_is_a_lower_bound_and_its_rounded_completion_fits(seed):
     rng = random.Random(2000 + seed)
     rows = [[(rng.randint(0, 30), rng.randint(-20, 40)) for _ in range(rng.randint(1, 5))]
             for _ in range(rng.randint(1, 5))]
-    min_bytes, base, steps = 0, 0, []
-    for row in rows:
-        (b0, c0), unit_steps = _lower_hull_steps(row)
-        assert (b0, c0) == min(row)
-        assert all(db > 0 and dc < 0 for db, dc in unit_steps)
-        min_bytes, base, steps = min_bytes + b0, base + c0, steps + unit_steps
-    bound = _SuffixBound(min_bytes, base, steps)
+    hulls = list(map(_lower_hull_steps, rows))
+    for row, (base, steps) in zip(rows, hulls):
+        assert base == min(row)
+        assert all(db > 0 and dc < 0 for db, dc in steps)
+    bound = _SuffixBound(hulls)
     totals = [(sum(b for b, _c in choice), sum(c for _b, c in choice))
               for choice in itertools.product(*rows)]
     for room in range(0, sum(max(b for b, _c in row) for row in rows) + 2):
@@ -203,6 +227,18 @@ def test_the_lp_bound_is_a_lower_bound_and_its_rounded_completion_fits(seed):
         assert lp <= min(feasible)
         # The fraction dropped leaves a feasible integral completion.
         assert whole >= min(feasible)
+
+
+def test_removed_hull_steps_leave_the_exact_fractional_suffix():
+    bound = _SuffixBound(map(_lower_hull_steps, [
+        [(1, 20), (2, 10), (4, 8)], [(3, 15), (5, 9)], [(0, 9), (4, 1)]]))
+    bound.remove(0)
+    assert bound.evaluate(2) is None
+    assert bound.evaluate(6) == (18, 4, 1, -8)
+    bound.remove(1)
+    assert bound.evaluate(3) == (9, 4, 3, -8)
+    bound.remove(2)
+    assert bound.evaluate(0) == (0, 0, 0, 0)
 
 
 def test_refuses_rather_than_truncates():

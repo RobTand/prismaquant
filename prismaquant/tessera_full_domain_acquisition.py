@@ -294,7 +294,7 @@ def joint_acquisition_from_cost_data(cost_data, unit_shapes, families, *,
     from .cost_stage_checkpoint import canonical_json_sha256
     from prismaquant.joint_aura_rows import JOINT_CURRENCY, joint_identity_sha256
     from .tessera_allocator import build_tessera_allocator_candidate
-    from .tessera_formats import parse_tessera_format_name, get_tessera_family
+    from .tessera_formats import fused_shared_signature, get_tessera_family, parse_tessera_format_name
 
     currency = require_run_currency(cost_data)
     if currency.get("cost_currency") != JOINT_CURRENCY or not currency.get("joint_aura_rows"):
@@ -322,8 +322,7 @@ def joint_acquisition_from_cost_data(cost_data, unit_shapes, families, *,
             raise ValueError("joint acquisition requires positive integer Linear shapes")
         if unit not in cost_data["costs"]:
             raise ValueError(f"joint acquisition has no source-bound cost unit: {unit}")
-        records_by_family = {family: [] for family in families}
-        raw_by_family = {family: {} for family in families}
+        by_family = {family: {} for family in families}
         source_identity = None
         if not isinstance(cost_data["costs"][unit], dict):
             raise ValueError(f"joint acquisition cost unit is not a row mapping: {unit}")
@@ -347,41 +346,44 @@ def joint_acquisition_from_cost_data(cost_data, unit_shapes, families, *,
             if (row.get("tessera_family", family.name) != family.name
                     or row.get("tessera_body_rate_q256", rate) != rate):
                 raise ValueError("joint acquisition format/family/rate metadata differs")
-            if (run.get("cached_rendered_weights", {}).get(unit, {}).get(fmt)
-                    != operator["rendered_weight"]):
+            if run["cached_rendered_weights"].get(unit, {}).get(fmt) != operator["rendered_weight"]:
                 raise ValueError("joint acquisition rendered weight differs from the bound run")
-            if (run.get("activation_contracts", {}).get(unit, {}).get(fmt)
-                    != operator["activation"]):
+            if run["activation_contracts"].get(unit, {}).get(fmt) != operator["activation"]:
                 raise ValueError("joint acquisition activation differs from the bound run")
-            if (family.name not in records_by_family or
-                    any(row.get(key, "measured") != "measured" for key in ("variant_label", "provenance"))):
+            if family.name not in by_family:
                 continue
-            records_by_family[family.name].append(build_tessera_allocator_candidate(
+            activation = dict(fused_shared_signature(fmt, ("activation_contract",)))["activation_contract"]
+            if operator["activation"].get("activation_contract", activation) != activation:
+                raise ValueError("joint acquisition activation differs from the format")
+            records, raw = by_family[family.name].setdefault(activation, ([], {}))
+            if any(row.get(key, "measured") != "measured" for key in ("variant_label", "provenance")):
+                continue
+            records.append(build_tessera_allocator_candidate(
                 unit, shape, family=family, body_rate_q256=rate, layout="tight",
                 schedule=None, alphabets=None, predicted_dloss=row["predicted_dloss"],
                 predicted_dloss_stderr=row["predicted_dloss_stderr"], target_profile="research"))
-            raw_by_family[family.name][fmt] = row
+            raw[fmt] = row
         if source_identity is None:
             raise ValueError(f"joint acquisition has no measured source identity for {unit}")
-        for family in families:
-            records = records_by_family[family]
-            if records:
-                report = adaptive_acquisition_from_records(
-                    family, records, max_new_points=max_new_points,
-                    alpha_loss_per_byte=alpha_loss_per_byte, boundary_policy=boundary_policy)
-            else:
-                domain, refused, transitions = _shape_acquisition_domain(family, shape)
-                report = propose_full_domain_acquisition(domain, (),
-                    max_new_points=max_new_points, boundary_policy=boundary_policy)
-                report.update(unit_name=unit, shape=list(shape),
-                    producer_refused_q256=refused, resolver_transition_q256=list(transitions))
-            report.update(currency=JOINT_CURRENCY, joint_measurement_records=raw_by_family[family],
-                joint_source_weight=source_identity, probe_identity_sha256=probe_digest,
-                joint_aura_identity_sha256=provenance["joint_aura_identity_sha256"],
-                uncertainty_scope="probe_sampling_conditional_on_fixed_calibration",
-                acquisition_byte_basis="current_public_writer_estimate_not_measured_wire",
-                interpolation_qualified=False, selected_assignment_confirmed=False)
-            reports.append(report)
+        for family, groups in by_family.items():
+            for activation, (records, raw) in (groups or {None: ([], {})}).items():
+                if records:
+                    report = adaptive_acquisition_from_records(
+                        family, records, max_new_points=max_new_points,
+                        alpha_loss_per_byte=alpha_loss_per_byte, boundary_policy=boundary_policy)
+                else:
+                    domain, refused, transitions = _shape_acquisition_domain(family, shape)
+                    report = propose_full_domain_acquisition(domain, (),
+                        max_new_points=max_new_points, boundary_policy=boundary_policy)
+                    report.update(unit_name=unit, shape=list(shape),
+                        producer_refused_q256=refused, resolver_transition_q256=list(transitions))
+                report.update(currency=JOINT_CURRENCY, activation_contract=activation, joint_measurement_records=raw,
+                    joint_source_weight=source_identity, probe_identity_sha256=probe_digest,
+                    joint_aura_identity_sha256=provenance["joint_aura_identity_sha256"],
+                    uncertainty_scope="probe_sampling_conditional_on_fixed_calibration",
+                    acquisition_byte_basis="current_public_writer_estimate_not_measured_wire",
+                    interpolation_qualified=False, selected_assignment_confirmed=False)
+                reports.append(report)
     return {"reports": reports, "cost_currency": currency,
             "joint_provenance_sha256": canonical_json_sha256(provenance, where="joint acquisition provenance"),
             "measurement_verification": "validated attested joint rows and bound raw run/operator/probe metadata; no tensor or wire payload reread"}
@@ -451,7 +453,7 @@ def load_joint_campaign_acquisition(binding: dict, *, units: Sequence[str] | Non
 
     reports = document.get("reports")
     require(isinstance(reports, list) and bool(reports), "joint acquisition requires reports")
-    shapes, families, pairs = {}, set(), set()
+    shapes, families = {}, set()
     for report in reports:
         require(isinstance(report, dict), "joint acquisition report must be a mapping")
         unit, family, shape = report.get("unit_name"), report.get("family"), report.get("shape")
@@ -461,12 +463,10 @@ def load_joint_campaign_acquisition(binding: dict, *, units: Sequence[str] | Non
         require(isinstance(shape, list) and len(shape) == 2 and
                 all(type(d) is int and d > 0 for d in shape),
                 "joint acquisition requires positive integer Linear shapes")
-        require((unit, family) not in pairs, "joint acquisition duplicate unit/family report")
         if unit in shapes:
             same(shape, shapes[unit], "shared source shape")
         shapes[unit] = shape
         families.add(family)
-        pairs.add((unit, family))
 
     cost_binding = {"path": document.get("cost_path"), "sha256": document.get("cost_sha256")}
     require(isinstance(cost_binding["path"], str) and bool(cost_binding["path"]),
@@ -475,7 +475,7 @@ def load_joint_campaign_acquisition(binding: dict, *, units: Sequence[str] | Non
     actual = joint_acquisition_from_cost_data(cost_data, shapes, sorted(families), max_new_points=0)
     for field in ("cost_currency", "joint_provenance_sha256", "measurement_verification"):
         same(document.get(field), actual[field], field)
-    expected_reports = {(r["unit_name"], r["family"]): r for r in actual["reports"]}
+    expected_reports = {(r["unit_name"], r["family"], r["activation_contract"]): r for r in actual["reports"]}
     provenance = cost_data["provenance"]
     probe_digest = joint_identity_sha256(provenance["joint_aura_identity"]["probe_identity"])
     same(provenance.get("probe_identity_sha256"), probe_digest, "run probe digest")
@@ -492,7 +492,10 @@ def load_joint_campaign_acquisition(binding: dict, *, units: Sequence[str] | Non
     requests, source_weights, total = {}, {}, 0
     for report in reports:
         unit, family = report["unit_name"], report["family"]
-        expected = expected_reports[unit, family]
+        activation = report.get("activation_contract")
+        require(activation is None or isinstance(activation, str), "invalid joint activation contract")
+        expected = expected_reports.pop((unit, family, activation), None)
+        require(expected is not None, "joint acquisition duplicate or unknown unit/family/activation report")
         request_only(report)
         for field, value in expected.items():
             if field not in proposal_fields:
@@ -516,7 +519,9 @@ def load_joint_campaign_acquisition(binding: dict, *, units: Sequence[str] | Non
         reasons = report.get("proposal_reasons")
         require(isinstance(reasons, dict) and set(reasons) == {str(q) for q in proposed},
                 "joint acquisition proposal reasons differ from requested rates")
-        requests.setdefault(unit, {})[family] = list(proposed)
+        # Each activation needs its own quality measurement. Encode each weight only once.
+        work = requests.setdefault(unit, {})
+        work[family] = list(dict.fromkeys((*work.get(family, ()), *proposed)))
         source_weights[unit] = dict(expected["joint_source_weight"])
         total += len(proposed)
     require(total > 0, "joint acquisition has no requested measurement work")
