@@ -48,6 +48,25 @@ sys.exit(pact_v2_cli.main())
     assert "usage:" in result.stdout and flag in result.stdout
 
 
+@pytest.mark.parametrize("command,flag", [([], "--assignments-dir"), (["replay"], "--layer-config")])
+def test_module_without_tessera(tmp_path, command, flag):
+    (tmp_path / "sitecustomize.py").write_text('import sys\nsys.modules["tessera"] = None\n')
+    env = {"PYTHONPATH": f"{tmp_path}:{Path(pact_v2_cli.__file__).resolve().parents[1]}"}
+
+    def run(*argv):
+        return subprocess.run([sys.executable, "-m", "prismaquant.pact_v2_cli", *command, *argv], cwd=tmp_path,
+                              env=env, capture_output=True, text=True, timeout=30)
+
+    help_text = run("--help")
+    assert help_text.returncode == 0 and flag in help_text.stdout, help_text.stderr
+    args = ["--frontier", "in", "--layer-config", "out"] if command else ["--output", "out"]
+    for name in FILE_FLAGS.values():
+        args.extend([f"--pact-{name}", "in", f"--pact-{name}-sha256", "0" * 64])
+    result = run(*args, "--pact-objective", "decode_ms", "--pact-wire-cap-bytes", "1", "--pact-latency-cap-ms", "1")
+    assert result.returncode == 2 and "pip install tessera-quant" in result.stderr, result.stderr
+    assert "Traceback" not in result.stderr and not (tmp_path / "out").exists()
+
+
 def cli_inputs(case, *, spec=None, goal="optimum", objective="decode_ms", caps=WIDE, limits=Limits()):
     inputs = case.inputs(workload=pin(case.root, "workload", asdict(spec or decode_workload())),
                          objective=objective, goal=goal, caps=caps, limits=limits, mode="eager")
