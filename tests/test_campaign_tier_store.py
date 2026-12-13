@@ -5,7 +5,7 @@ import sys
 import threading
 import weakref
 from types import SimpleNamespace
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 
 import pytest
 import torch
@@ -161,7 +161,7 @@ def test_a_sibling_whose_package_id_is_minus_one_is_an_unknown_socket(tmp_path):
     root = sysfs(tmp_path / "bad", DL380, [0, 0, 1, -1], {"h": 2})
     assert 3 not in store.node_sockets(root)
     assert store.bind_groups(2, store.numa_distances(root), store.node_sockets(root)) == ((2,),)  # no remote group
-    # Room on the own node is short: with node 3 unknown the buffer never spills to sockets 0 and 1.
+    # Room on the own node is short: with node 3 unknown the buffer never spills to NUMA nodes 0 and 1 (socket 0).
     for r in (valid, root):
         (r / "devices/system/node/node2/meminfo").write_text("Node 2 MemTotal: 100 kB\nNode 2 MemFree: 1 kB\n")
     bound = []
@@ -500,21 +500,27 @@ def test_close_cancels_queued_reads_and_never_waits_on_an_unrelated_task():
     assert ran == [] and prefetch.pending == {}
 
 
-def test_close_joins_a_read_that_is_running():
-    started, gate, ran = threading.Event(), threading.Event(), []
+def test_close_joins_a_read_that_is_running(monkeypatch):
+    started, gate, cancelled, joining, order, joined = *(threading.Event() for _ in range(4)), [], []
     def read():
         started.set()
         assert gate.wait(WAIT)
-        ran.append("a")
+        order.append("a")
+    monkeypatch.setattr(store, "wait", lambda reads: (joined.append(list(reads)), joining.set(), wait(reads))[2])
     with ThreadPoolExecutor(1) as pool:
         prefetch = AsyncDoubleBufferedPrefetcher(pool.submit, slots=2)
         prefetch.ahead("a", read)
         assert started.wait(WAIT)
-        thread = threading.Thread(target=prefetch.close)
+        prefetch.ahead("b", lambda: order.append("b"))  # queued behind the running read
+        a, b = prefetch.pending["a"], prefetch.pending["b"]
+        b.add_done_callback(lambda _: cancelled.set())
+        thread = threading.Thread(target=lambda: (prefetch.close(), order.append("closed")))
         thread.start()
+        assert cancelled.wait(WAIT) and joining.wait(WAIT)  # close() cancelled "b" and now joins "a" ...
+        assert b.cancelled() and joined == [[a]] and not a.done() and order == []  # ... which the gate still blocks
         gate.set()
         thread.join(WAIT)
-        assert not thread.is_alive() and ran == ["a"]  # the buffer it fills outlives the read
+    assert order == ["a", "closed"] and prefetch.pending == {}  # the buffer it fills outlives the read; "b" never ran
 
 
 def test_a_failed_read_surfaces_on_take_and_close_still_returns():
