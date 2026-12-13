@@ -1,0 +1,38 @@
+{
+  "schema": "prismaquant.serving_profile.v1",
+  "id": "tessera_qwen4_tp2_sm121",
+  "extends": [
+    "tessera_research_sm121"
+  ],
+  "runtime": "vllm+tessera_plugin",
+  "emulation_only": true,
+  "description": "Allocation profile for Qwen4 (qwen4_exp, qwen4_moe) at tensor-parallel world size 2 on GB10 (Blackwell sm_121). It keeps the gates of tessera_research_sm121 and replaces the tensor-parallel table. It declares no export lane.",
+  "tensor_parallel": {
+    "world_size": 2,
+    "_world_size_rationale": "Two GB10 ranks. Contract v88 serves TESSERA_E4M3_K1 at world size 2 and limits TESSERA_BF16_K1 and TESSERA_E2M1_K2 to world size 1 (RobTand/tessera#2406).",
+    "rules": [
+      {
+        "id": "qwen4_replicated",
+        "when": {
+          "regex": "\\.(hyper_connection_mixer\\.input_mix_weight_(down|up)|(attn|mlp)_hyper_connection\\.input_mix_weight_up|mlp\\.shared_expert_gate|mlp\\.gate|self_attn\\.indexer\\.index_qk_proj)$"
+        },
+        "kind": "none"
+      },
+      {
+        "id": "qwen4_column_parallel",
+        "when": {
+          "regex": "(^lm_head|^mtp\\.fc_(embedding|hidden)|\\.self_attn\\.(q|k|v|qkv)_proj|\\.linear_attn\\.in_proj_(qkv|z|qkvz|b|a|ba)|\\.ple\\.(key|value|kv)_proj|\\.(attn|mlp)_hyper_connection\\.(input_mix_weight_down|block_inject_weight|input_mix_weight_down_block_inject)|\\.(gate|up|gate_up)_proj)$"
+        },
+        "kind": "column"
+      },
+      {
+        "id": "qwen4_row_parallel",
+        "when": {
+          "regex": "\\.(self_attn\\.o_proj|linear_attn\\.out_proj|down_proj)$"
+        },
+        "kind": "row"
+      }
+    ],
+    "_rules_rationale": "ENUMERATED from the vLLM layer class of each Qwen4 Linear in Tessera's construction census (docs/measurements/construction/qwen4-35b-a3b-bb9a79c4.json and qwen4-35b-a3b-mtp-bb9a79c4.json at pin 8c6fa26c). Column: QKVParallelLinear self_attn.qkv_proj; MergedColumnParallelLinear linear_attn.in_proj_qkvz, linear_attn.in_proj_ba, ple.kv_proj, mlp.shared_expert.gate_up_proj and the two hyper-connection input_mix_weight_down_block_inject owners; ColumnParallelLinear mtp.fc_embedding and mtp.fc_hidden; ParallelLMHead lm_head. Row: RowParallelLinear self_attn.o_proj, linear_attn.out_proj and mlp.shared_expert.down_proj. Replicated: ReplicatedLinear hyper_connection_mixer, the input_mix_weight_up owners, mlp.shared_expert_gate and self_attn.indexer.index_qk_proj; GateLinear mlp.gate. A routed expert is cut inside each expert: gate and up on rows, down on columns. The PACT plan writes the axis of each unit into plan_inputs.tp_axes. Qwen4 has 2 key-value heads, so world size 2 replicates no head. The MTP draft fuses its indexer projection into self_attn.qkv_proj (Qwen4ExpQSAQKVIndexerLinear); the axis of that member is not established, and the Qwen4 model profile pins the indexer projection, so no plan contains it."
+  }
+}
