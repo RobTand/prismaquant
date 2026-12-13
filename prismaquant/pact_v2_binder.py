@@ -7,11 +7,12 @@ from dataclasses import asdict, dataclass, field, replace
 from fractions import Fraction
 from functools import lru_cache
 from itertools import chain, product
-from math import ceil
+from math import ceil, lcm
 from pathlib import Path
+from threading import Lock
 
 from .commingling_receipt import (
-    ComminglingReceipt, LaunchPair, exact_receipt_json, load_commingling_penalties, role_names_match, verify_coverage,
+    ComminglingReceipt, LaunchPair, check as receipt_check, exact_receipt_json, load_commingling_penalties, role_names_match, verify_coverage,
 )
 from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, canonical_json
@@ -35,8 +36,9 @@ class PinnedFile:
     path: Path
     sha256: str
 
-    def read_json(self):
-        raw = Path(self.path).read_bytes()
+    def read_json(self, raw=None):
+        if raw is None:
+            raw = Path(self.path).read_bytes()
         if bytes_sha256hex(raw) != self.sha256:
             raise ValueError(f"SHA-256 mismatch for {self.path}")
         return exact_receipt_json(raw)
@@ -116,8 +118,8 @@ class PhysicalSchedule:
     fixed_owners: tuple[tuple[str, str], ...] | None = None
 
     @classmethod
-    def read(cls, source: PinnedFile):
-        data = source.read_json()
+    def read(cls, source: PinnedFile, *, raw=None):
+        data = source.read_json(raw)
         if not isinstance(data, Mapping):
             raise ValueError("physical schedule must be a JSON object")
 
@@ -606,10 +608,89 @@ def _published_point(point, binding, fixed_launches):
     return dict(point_id=DIRECT_ASCII_STRICT.sha256(body), **body)
 
 
+def _check_formats(schedule, format_check):
+    if format_check is not None:
+        for fmt in sorted({fmt for menu in schedule.blocks for option in menu for fmt in option.assignment.values()}):
+            try:
+                format_check(fmt)
+            except ValueError as exc:
+                raise CoverageError(f"{fmt}: {exc}") from exc
+
+
+def _scale_binding(binding, factor):
+    """Multiply every time component by the same integer. Leave loss and byte prices unchanged."""
+    def row(values):
+        return tuple(t * factor for t in values)
+
+    def prices(values):
+        return {key: t * factor for key, t in values.items()}
+
+    problem = binding.problem
+    plan = problem.plan
+    scaled = replace(plan,
+        blocks=tuple(tuple(replace(o, block_ticks=row(o.block_ticks)) for o in menu) for menu in plan.blocks),
+        edges=tuple(replace(edge, ticks=prices(edge.ticks)) for edge in plan.edges),
+        checkpoint_ticks={key: row(ticks) for key, ticks in plan.checkpoint_ticks.items()})
+    components = {key: dict(c, isolated_ticks=row(c["isolated_ticks"]), site_ticks=tuple(map(prices, c["site_ticks"])))
+                  for key, c in binding.block_components.items()}
+    return _Binding(replace(problem, plan=scaled, ticks_per_ms=problem.ticks_per_ms * factor), binding.phases, components)
+
+
+class ReplayBindingCache:
+    """Share one verified snapshot across the cases of a single campaign."""
+
+    def __init__(self, receipt: PinnedFile, schedule: PinnedFile, scope: PinnedFile, *, schedule_raw=None):
+        self._pins = receipt, schedule, scope
+        receipt_check.sha256(receipt.sha256, where="expected_sha256")
+        self.document = receipt.read_json()
+        self.prices = ComminglingReceipt.parse(self.document, directory=receipt.path.parent, expected_scope=scope.read_json())
+        self.scope_digest = self.prices.scope_digest
+        self.physical = PhysicalSchedule.read(schedule, raw=schedule_raw)
+        self._bindings = {}
+        self._lock = Lock()
+
+    def verify(self, receipt, schedule, expected_scope):
+        if (receipt, schedule, expected_scope) != self._pins:
+            raise ValueError("replay receipt, schedule or scope pin differs")
+        return self.prices
+
+    def bind(self, spec, caps, objective, require_positive_times, format_check):
+        key = spec, objective, require_positive_times, id(format_check)
+        with self._lock:
+            if key not in self._bindings:
+                _check_formats(self.physical, format_check)
+                base = _bind_problem(self.prices, self.physical, spec, WorkloadCaps(0, None, None, 0),
+                                     objective=objective, require_positive_times=require_positive_times)
+                # Keep the callable alive. Distinct callables can compare equal or lack a hash.
+                self._bindings[key] = format_check, {1: base}
+            _, scales = self._bindings[key]
+            base = scales[1]
+            binding = base
+            cap_ticks = 0
+            if caps.latency_ms is not None:
+                (numerator,), denominator = exact_column((caps.latency_ms,))
+                # exact_column applies the weight LCM after it includes the cap denominator.
+                values = base.problem.ticks_per_ms // lcm(*(w.denominator for w in base.problem.plan.phase_weights))
+                factor = lcm(values, denominator) // values
+                if factor not in scales:
+                    scales[factor] = _scale_binding(base, factor)
+                binding = scales[factor]
+                cap_ticks = numerator * (binding.problem.ticks_per_ms // denominator)
+            plan = binding.problem.plan
+            try:
+                plan._index  # Finish validation before other threads use this plan.
+            except CoverageError:
+                # Give the solver sole use of the invalid plan. Its refusal includes the bound scales.
+                del self._bindings[key]
+        resource_caps = _bind_resource_caps(plan, caps, cap_ticks)
+        return replace(binding, problem=replace(binding.problem, caps=resource_caps))
+
+
 def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile, workload: WorkloadSpec | PinnedFile,
                     caps: WorkloadCaps, objective: str, goal="optimum", mode=None, limits=Limits(),
                     backend=None, max_loss_rel: Number | None = None, format_check=None,
-                    balanced_selection: BalancedSelectionPolicy | None = None) -> tuple[dict, _Binding | None, SolveResult]:
+                    balanced_selection: BalancedSelectionPolicy | None = None,
+                    replay_cache: ReplayBindingCache | None = None) -> tuple[dict, _Binding | None, SolveResult]:
     """Read the pinned physical menu and commingling evidence. Minimize loss within latency and byte caps."""
     if backend is None:
         backend = "rust"
@@ -633,10 +714,15 @@ def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile
             raise ValueError("max_loss_rel requires goal='frontier' and a nonnegative tolerance")
         max_loss_rel = Fraction(ticks, scale)
         selection = dict(rule="min_workload_ticks_within_relative_loss", max_loss_rel=str(max_loss_rel))
-    prices = load_commingling_penalties(receipt.path, expected_sha256=receipt.sha256, expected_scope=expected_scope)
+    if replay_cache is None:
+        if isinstance(expected_scope, PinnedFile):
+            expected_scope = expected_scope.read_json()
+        prices = load_commingling_penalties(receipt.path, expected_sha256=receipt.sha256, expected_scope=expected_scope)
+    else:
+        prices = replay_cache.verify(receipt, schedule, expected_scope)
     if mode is not None and mode != prices.scope.execution_mode:
         raise ValueError(f"unattested execution mode {mode!r}")
-    bound = PhysicalSchedule.read(schedule)
+    bound = PhysicalSchedule.read(schedule) if replay_cache is None else replay_cache.physical
     spec = load_workload_spec(workload.path, expected_sha256=workload.sha256) if isinstance(workload, PinnedFile) else workload
     weights = spec.active
     if objective != "workload_ms" and (len(weights) != 1 or weights[0][1] != 1):
@@ -645,13 +731,11 @@ def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile
         raise ValueError("prefill_ms requires a workload that permits prefill")
     binding = None
     try:
-        if format_check is not None:
-            for fmt in sorted({fmt for menu in bound.blocks for option in menu for fmt in option.assignment.values()}):
-                try:
-                    format_check(fmt)
-                except ValueError as exc:
-                    raise CoverageError(f"{fmt}: {exc}") from exc
-        binding = _bind_problem(prices, bound, spec, caps, objective=objective, require_positive_times=bool(selection))
+        if replay_cache is None:
+            _check_formats(bound, format_check)
+            binding = _bind_problem(prices, bound, spec, caps, objective=objective, require_positive_times=bool(selection))
+        else:
+            binding = replay_cache.bind(spec, caps, objective, bool(selection), format_check)
         result = solve_pact_v2(binding.problem, goal=goal, limits=limits, backend=backend)
     except CoverageError as exc:
         result = SolveResult("coverage_error", False, (), 0, 0, bound.tuple_extensions, 0, str(exc), 0, 0)
@@ -682,7 +766,8 @@ def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile
         schema=SCHEMA, objective=objective, goal=goal, status=result.status, complete=result.complete,
         selection_status="proposal", time_claim="operator_sum_proposal", research_only=True,
         certifies_placement=False, certifies_p95=False,
-        mode=prices.scope.execution_mode, scope_digest=prices.scope_digest, receipt_sha256=receipt.sha256,
+        mode=prices.scope.execution_mode, receipt_sha256=receipt.sha256,
+        scope_digest=prices.scope_digest if replay_cache is None else replay_cache.scope_digest,
         schedule_sha256=schedule.sha256, workload=workload_spec, workload_sha256=DIRECT_ASCII_STRICT.sha256(workload_spec),
         workload_file_sha256=workload.sha256 if isinstance(workload, PinnedFile) else None,
         byte_scope=bound.byte_scope, caps=resource_caps,

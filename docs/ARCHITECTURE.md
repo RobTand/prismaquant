@@ -26435,6 +26435,11 @@ the plan. A tied head without a source tensor shares the embedding count.
 Missing or inconsistent parameter counts give null whole-model bpp and a reason.
 The report includes the pinned solve summary. It replays the complete frontier
 and checks each point against the wire frames and rank census.
+The report, variant comparison and catalog replay verify one receipt, scope and schedule per price set.
+They share a validated plan across cases with the same workload, objective, timing requirement and format check.
+A finer latency cap scales all timing components by an exact integer before the solver applies the caps.
+Replay uses at most one worker per available CPU and one per case.
+The caller processes results and failures in case order. Each case still runs its own solve and any required Python proof.
 `marginal_loss_per_gb` gives the B2 loss reduction per additional decimal GB,
 in wire and resident byte order. Each point uses the best loss at the preceding
 distinct byte budget. All points at the smallest budget give null.

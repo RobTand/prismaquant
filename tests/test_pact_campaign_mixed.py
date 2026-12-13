@@ -812,7 +812,7 @@ def test_mixed_tp_catalog_cuts_match_mounted_rank_frames(tmp_path):
 def test_tp_report_rejects_repriced_cuts_with_fixed_catalog_and_receipt(tmp_path):
     from copy import deepcopy
     from prismaquant.pact_campaign_mixed import modeled_frame, wire_cells
-    from prismaquant.pact_campaign_report import _stage3_inputs
+    from prismaquant.pact_campaign_report import _replay_sources, _stage3_inputs
     from prismaquant.pact_v2_block import BlockOption
     from prismaquant.pact_v2_mixed_domain import DenseMixedSpec
     from prismaquant.pact_v2_schedule_builder import build_physical_schedule
@@ -885,7 +885,7 @@ def test_tp_report_rejects_repriced_cuts_with_fixed_catalog_and_receipt(tmp_path
         prices["rank_wire_bytes"][key] = dict(zip(("0","1"),local,strict=True))
     assert prices["rank_wire_bytes"][key] == {"0":62,"1":64}
     def replay():
-        _stage3_inputs(prices,tmp_path,ref.read_json(),combined,inputs | {"schedule":schedule})
+        _stage3_inputs(prices, tmp_path, _replay_sources(prices, tmp_path), combined, inputs | {"schedule":schedule})
     replay()
     anchor = f"{fmts[0]}/{module}"
     prices["rank_wire_bytes"][anchor]["0"] += 1
