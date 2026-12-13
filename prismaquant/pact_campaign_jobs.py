@@ -799,8 +799,10 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
         if "embedding_wire" in fields:
             require(stage in ("stage1", "export-arm") and plan.get("embedding"), "embedding_wire requires a planned embedding")
         if stage == "stage1" and "formats" in plan.get("embedding", {}):
-            if any(owns_lookup(topology, shard) for shard in inputs.get("shards", [inputs])):
-                require("embedding_wire" in fields, "Stage 1 requires the embedding wire pin")
+            primary = [s for s in inputs.get("shards", [inputs]) if owns_lookup(topology, s)]
+            if primary:
+                # An incremental join already holds the lookup from the original draw.
+                require("embedding_wire" in fields or "unit_formats" in primary[0], "Stage 1 requires the embedding wire pin")
             else:
                 fields.pop("embedding_wire", None)
         if host := host_row(name, fields):
@@ -866,7 +868,9 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
             directory = Path(payload["embedding_wire"]["path"]).parent
             require(not any(path.resolve().is_relative_to(directory) for path in writable),
                     "embedding wire requires a separate read-only input directory")
-            mount(directory, directory)
+            # For export, catalog_wires and job_pins already cover this read-only directory.
+            if stage == "stage1":
+                mount(directory, directory)
         if shards is not None:
             mount(root, root)
             external = {path for path in wires if not path.is_relative_to(root)}
@@ -1034,8 +1038,6 @@ def join_stage1(spec, base, output, *, final_output=None):
     if lookup:
         menus[lookup] = units[lookup]
     expected = {(n, f) for n, menu in (units if sparse is None else sparse).items() for f in menu}
-    if lookup and not previous:
-        expected.update((lookup, f) for f in emb["formats"])
     require(expected and (sparse is None or all(n in menus and f in menus[n] for n, f in expected))
             and (sparse is None or all(isinstance(fs, list) and fs and len(fs) == len(set(fs)) for fs in sparse.values())),
             "illegal join roster")
@@ -1200,6 +1202,7 @@ def join_stage1(spec, base, output, *, final_output=None):
                     path = str(emb_root / row["file"])
                     require(table[f][lookup] == dict(row, file=path, rel_path=path), "embedding cache differs from wire pin")
                 selected[lookup] = emb["formats"]
+                expected.update((lookup, f) for f in emb["formats"])
             roster = {(n, f) for n, menu in selected.items() for f in menu}
             require(roster <= expected and (sparse is not None or roster.isdisjoint(seen)), "wrong B2 shard roster")
             seen.update(roster)

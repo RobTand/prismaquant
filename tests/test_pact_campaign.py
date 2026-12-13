@@ -5512,6 +5512,12 @@ def test_lookup_joins_the_decoder_draw_with_existing_routes(tmp_path, stage1_bun
     fmt = BF + "_R1024"
     assert choices[fmt]["b2"] > 0 and choices[fmt]["wire_sha256"] == catalog[fmt][EMB]["blob_sha256"]
     assert choices["BF16"]["b2"] == 0 and choices["BF16"]["wire_sha256"] is None
+    previous = {k: file_pin(joined / (k + ".json")) for k in ("catalog", "sensitivity")}
+    repeated = tmp_path / "incremental"
+    first = run.parts[0]["block"]
+    join_stage1(run.spec | dict(previous=previous, unit_formats={first: list(costs[0][first])},
+                                shards=shards[:1]), tmp_path, repeated)
+    assert (repeated / "sensitivity.json").read_bytes() == (joined / "sensitivity.json").read_bytes()
     plan = read_pin(tmp_path, run.spec["plan_inputs"])
     with pytest.raises(ValueError, match="different plan_inputs"):
         captured_trace(dict(plan, experts={}), run.spec, tmp_path)
@@ -9305,7 +9311,7 @@ def test_wire_producer_write_and_read(wire_campaign, tmp_path, monkeypatch, put,
         probed_wire_gpu_arch(bad_rocm)
 
 
-def test_dynamic_embedding_menu_and_export(tmp_path, embedding_inputs, put, monkeypatch):
+def test_dynamic_embedding_menu_and_export(tmp_path, campaign_checkout, embedding_inputs, put, monkeypatch):
     from safetensors.torch import load_file
     from prismaquant.pact_campaign_plan import deployed
     from prismaquant.pact_campaign_plan import _plan_embedding
@@ -9356,6 +9362,15 @@ def test_dynamic_embedding_menu_and_export(tmp_path, embedding_inputs, put, monk
         scored_wires({EMB: source}, [fmt], directory, catalog, {EMB: tensor}, {})
         joined["catalog"].setdefault(fmt, {}).update(entries)
     base.update(catalog=put("joined", joined), embedding_wire=dict(ref, path=str(directory / ref["path"])))
+    dest = tmp_path / "export-jobs"
+    pins = {key: base[key] for key in ("plan_inputs", "topology", "image")}
+    measurement = dict(device="cuda", catalog=base["catalog"], embedding_wire=base["embedding_wire"])
+    jobs(dict(pins, stage="export-arm", work_dir=str(tmp_path / "work"), arms={"lookup": {}},
+              measurement=measurement), tmp_path, dest, dest)
+    job, = campaign_json((dest / "jobs.json").read_bytes())
+    mounts = campaign_json(job["argv"][4].encode())["container"]["mounts"]
+    assert [m for m in mounts if m["target"] == str(directory)] == [
+        dict(source=str(directory), target=str(directory), readonly=True)]
     for i, fmt in enumerate(formats):
         assignment = {"lm_head": low, EMB: fmt}
         arm = base | dict(assignment=put(f"assignment-{i}", assignment))
