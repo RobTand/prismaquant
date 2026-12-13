@@ -126,6 +126,7 @@ def test_nofollow_publication_existing_destination_remains_unchanged(tmp_path):
     assert target.read_bytes() == b"original"
     assert [path.name for path in target.parent.iterdir()] == ["artifact.json"]
 
+
 # --- moved from test_publication_staging_audit.py ----------------------------------
 
 @pytest.mark.parametrize('nofollow', [False, True])

@@ -610,6 +610,7 @@ def _magnitudes(vector):
                                    dtype=torch.int16).view(torch.bfloat16)[0])
         yield abs(value) / used
 
+
 # --- moved from test_activation_sign_coverage_audit.py -----------------------------
 # Whole vectors from the pinned table cover every signed midpoint.
 

@@ -42,6 +42,7 @@ def test_compressed_lane_declaration():
 def test_exporter_uses_codec_formats():
     assert export_native_compressed.EXPORTABLE_FORMATS is native_render_codec.EXPORTABLE_FORMATS
 
+
 # --- moved from test_codec_nvfp4_routed_acyclic.py ---------------------------------
 # Keep the NVFP4 codec independent of export orchestration (#5665).
 

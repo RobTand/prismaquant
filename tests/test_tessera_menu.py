@@ -1689,6 +1689,7 @@ def test_the_readable_width_report_says_readable_not_attested(monkeypatch):
     assert widths["menu_mode"] == tm.MENU_READABLE
     assert "readable by the pinned decoder, not attested" in line
 
+
 # --- moved from test_tessera_menu_metadata.py --------------------------------------
 # CLI menu metadata needs no numerical allocator or tensor runtime.
 

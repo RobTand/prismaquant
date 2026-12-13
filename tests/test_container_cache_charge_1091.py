@@ -165,6 +165,7 @@ def test_spec_and_sealed_cache_pair_must_agree(tmp_path):
     with pytest.raises(RuntimeError, match="disagrees"):
         _runner().local_scratch_environment(spec, env)
 
+
 # --- moved from test_cache_charge_fixture_paths_1851.py ----------------------------
 # Pure argv fixtures must not depend on pytest's physical temporary root.
 
@@ -183,7 +184,7 @@ def test_pure_argv_cases_ignore_host_overlay_tmp(overlay, name, parameters):
     # These cases only construct Docker argv; never create these paths or run Docker.
     # Old fixtures consumed this host path as a container path. Fixed fixtures
     # instead declare a non-overlay container namespace, without relaxing guards.
-    case = getattr(charge, name)
+    case = globals()[name]
     supplied = dict(parameters)
     if "tmp_path" in inspect.signature(case).parameters:
         supplied["tmp_path"] = Path(overlay) / "pq-cache-charge-1851-host-fixture"

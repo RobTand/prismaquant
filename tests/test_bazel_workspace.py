@@ -176,6 +176,7 @@ def test_original_modeling_source_paths_use_hosted_site_packages(name, rule_scop
         '(schemas.py:592) correctly rejects. Hosted setup-python retains amd64 coverage; '
         'arm64 action coverage is deferred for this same layout constraint.')
 
+
 # --- moved from test_bazel_cutover_routing.py --------------------------------------
 # amd64 actions use the fleet pool, arm64 actions BuildBuddy's hosted executors, both isolated.
 

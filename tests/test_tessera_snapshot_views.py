@@ -84,6 +84,7 @@ def test_editing_returned_limits_cannot_admit_an_unpublished_tp_degree(captured,
 
     assert menu.tessera_tp_world_attested(family, unpublished)[0] is False
 
+
 # --- moved from test_tessera_pin_views.py ------------------------------------------
 # Returned pin metadata cannot alter the cached reproducibility contract.
 

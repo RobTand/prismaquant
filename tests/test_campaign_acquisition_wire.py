@@ -120,6 +120,7 @@ def test_actual_acquired_main_binds_raw_settings_and_source_before_pricing(
     assert payload['provenance']['acquisition_schedule'] == expected_schedule
     assert payload['provenance']['acquisition'] == expected_origin
 
+
 # --- moved from test_campaign_checkpoint_settings.py -------------------------------
 # Raw checkpoint settings retain the historical producer wire identity.
 

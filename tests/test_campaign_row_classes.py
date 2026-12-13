@@ -481,6 +481,7 @@ def test_container_spec_refuses_a_string_readonly():
         container_tool.validate_container(spec)
     assert str(error.value) == "container mount readonly must be boolean"
 
+
 # --- moved from test_campaign_activation_row_admission.py --------------------------
 # Admission charges the activation row cap the campaign will actually execute.
 

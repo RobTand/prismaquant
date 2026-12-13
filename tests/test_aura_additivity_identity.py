@@ -195,6 +195,7 @@ def test_paired_report_refuses_a_comparison_row_under_the_wrong_format(rows):
     assert str(error.value) == f"paired joint AURA format identity mismatch: {UNIT_A}"
     assert (payload, assignment, comparison) == snapshot
 
+
 # --- moved from test_json_profile_route_2651_aura_additivity_gate.py ---------------
 
 def test_listed_calls_use_insertion_ascii_indent1_lax(tmp_path, monkeypatch, capsysbinary):

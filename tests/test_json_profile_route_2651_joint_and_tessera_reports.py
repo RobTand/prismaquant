@@ -171,6 +171,7 @@ def test_listed_calls_use_insertion_ascii_spaced_lax(tmp_path, monkeypatch, caps
     check_owner("receipt", received[declaration_key])
     assert not missing, f"Use text from INSERTION_ASCII_SPACED_LAX at these calls: {missing}"
 
+
 # --- moved from test_json_profile_route_2651_quantum_status.py ---------------------
 
 def test_status_record_uses_direct_ascii_spaced_strict(tmp_path, monkeypatch):

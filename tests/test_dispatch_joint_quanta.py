@@ -1454,6 +1454,7 @@ def test_the_spill_ceiling_follows_the_rows_sealed_bound_from_one_spec_read(tmp_
         sealed = json.loads(argv["argv"][argv["argv"].index("--spec") + 1])
         assert sealed['env'][_SPILL[1]] == str(reservation)
 
+
 # --- moved from test_dispatch_pbwait_verdict.py ------------------------------------
 # Native completion is exact-ID success, never a display table or early artifact.
 
@@ -1493,6 +1494,7 @@ def test_native_pilot_authority_reads_only_a_saved_native_execution(tmp_path):
                  "max_evidence_bytes": 1, "max_artifact_bytes": 1}
     with pytest.raises(PilotRefused, match="native pilot result refused"):
         gateway.read_verified_result(dispatch.PilotSelector(selection))
+
 
 # --- moved from test_dispatch_native_placement.py ----------------------------------
 # Native placement obligation of the shared-tag rule (PQ #831), with no PrismaBuild matcher.

@@ -1870,6 +1870,7 @@ def test_observation_bookkeeping_never_invents_an_unobserved_expert():
     with pytest.raises(ValueError, match="probe index"):
         observe_probe(counts, "observed", 8, {"observed_tokens": 7, "observed_calls": 1})
 
+
 # --- moved from test_stage_a_allocator_envelope.py ---------------------------------
 # Stage A enforces its explicit allocation ceiling before any backend work.
 

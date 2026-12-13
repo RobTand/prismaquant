@@ -317,6 +317,7 @@ def test_the_builder_refuses_a_row_that_is_not_on_disk_and_an_existing_package(
     with pytest.raises(FileExistsError):
         _build(tmp_path, root)
 
+
 # --- moved from test_split_package_cli_docstring.py --------------------------------
 # The manifest builder's argument help does not require Python docstrings.
 

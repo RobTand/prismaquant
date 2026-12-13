@@ -183,6 +183,7 @@ def test_join_timeout_stays_failed_after_late_sampler_retirement():
     assert not sampler.is_alive()  # retires while the caller cleans up py-spy
     assert errors, "late retirement erased the missing final telemetry window"
 
+
 # --- moved from test_profile_observer_portable_1899.py -----------------------------
 # Extract only the pure endpoint dispatcher; no host probes are executed.
 

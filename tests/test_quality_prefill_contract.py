@@ -819,6 +819,7 @@ def test_an_envelope_may_not_declare_another_envelopes_schema(kind):
     with pytest.raises(QualityPrefillContractError):
         seal_envelope(kind, body)
 
+
 # --- moved from test_quality_prefill_canonical_bytes.py ----------------------------
 # Literal prefill bytes survive retirement of the PB document adapter.
 

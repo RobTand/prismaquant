@@ -157,6 +157,7 @@ def test_saturation_refuses_an_unknown_scan_mode():
         find_saturation_bpp(grid, measure, scan="unknown")
     assert str(exc.value) == "unknown scan mode 'unknown'"
 
+
 # --- moved from test_saturation_select.py ------------------------------------------
 
 def test_bisect_mode_is_sublinear_in_measurements():

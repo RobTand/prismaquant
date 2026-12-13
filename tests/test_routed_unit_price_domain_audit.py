@@ -73,6 +73,7 @@ def test_actual_allocator_cost_schema_already_refuses_nonfinite_loss():
     with pytest.raises(SchemaValidationError, match="finite"):
         validate_cost_payload(payload)
 
+
 # --- moved from test_runtime_pricing_acyclic.py ------------------------------------
 
 def test_runtime_price_exports_share_one_definition():

@@ -307,6 +307,7 @@ def test_release_gate_refuses_an_sdist_with_engines(release, tmp_path):
     result = _gate(dist, source, ARCH)
     assert result.returncode == 1 and "carries engine files: an sdist is source only" in result.stderr, result.stderr
 
+
 # --- moved from test_check_dist.py -------------------------------------------------
 # The release gate requires every Git-tracked package file in each archive.
 

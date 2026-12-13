@@ -483,6 +483,7 @@ from cpu_staged_fixtures import (  # noqa: E402,F401
     empty_native_staged_inputs, native_staged_state,
 )
 
+
 # --- moved from test_gpu_guard.py --------------------------------------------------
 
 def test_require_cuda_hot_path_rejects_cpu_device():

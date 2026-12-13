@@ -88,6 +88,7 @@ def test_checkpoint_wire_refuses_size_that_differs_from_the_anchor(tmp_path, mon
         "cached wire length differs from the measured anchor"
     )
 
+
 # --- moved from test_campaign_partition_row_paths.py -------------------------------
 # The existing PB readset owner recognizes strict partition row filenames.
 

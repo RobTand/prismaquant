@@ -372,6 +372,7 @@ def test_streamed_builder_retires_context_when_runner_construction_fails(monkeyp
             prefetch_lookahead='invalid' if failure == 'lookahead' else 2)
     assert calls == ['shutdown']
 
+
 # --- moved from test_recorded_cas_receipt.py ---------------------------------------
 # Golden replay of an actual retained receipt, without the retired SDK.
 

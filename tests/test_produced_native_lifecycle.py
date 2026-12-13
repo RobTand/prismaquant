@@ -828,6 +828,7 @@ def test_checkpoint_partial_temporary_keeps_writer_identity_and_original_error(t
     assert attempt.reservation not in storage._checkpoint_reservations
     assert entry['produced_batch'] in pub._released
 
+
 # --- moved from test_produced_metadata_directories.py ------------------------------
 # Publication metadata setup refuses links before touching foreign fixture paths.
 

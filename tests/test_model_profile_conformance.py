@@ -1112,6 +1112,7 @@ def test_check7_source_passthrough_prefixes(profile):
     result = V._check_source_passthrough(profile, path)
     assert result.ok, result.detail
 
+
 # --- moved from test_pq2514_record.py ----------------------------------------------
 
 def test_fleet_conformance_record():

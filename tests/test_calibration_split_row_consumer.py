@@ -460,6 +460,7 @@ def test_maxima_convert_to_host_once_per_unit_and_keep_python_nan_semantics(monk
     assert counts == {'first':3,'second':3}
     assert scalar_reads == [torch.Size([]),torch.Size([])]
 
+
 # --- moved from test_indomain_prefix_transfer_audit.py -----------------------------
 # Retained prefixes must transfer only the selected rows.
 

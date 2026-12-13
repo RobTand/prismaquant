@@ -46,6 +46,7 @@ def test_lane_declarations_do_not_load_plugins():
         if isinstance(node, ast.Call):
             assert ast.unparse(node.func).split(".")[-1] not in {"import_module", "__import__"}
 
+
 # --- moved from test_lane_eligibility_scc_collapse_5773.py -------------------------
 # Check the import boundaries and Bazel owners of Tessera lane eligibility.
 
