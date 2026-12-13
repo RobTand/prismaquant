@@ -19,19 +19,9 @@ from .pact_campaign_io import (
     normalize_stage2_native_extensions, require_campaign_runtime, require_contract_native_extensions,
     require_plan_serving_image, validate_native_extensions,
 )
+from .pact_campaign_plan import require_group_name, structural_edge_id
 from .pact_v2_schedule_builder import assemble_commingling_receipt
 from .student_t import student_t_upper_tail
-
-
-def _require_group_name(block, module):
-    group = block.get("group_name")
-    require(isinstance(group, str) and group and "->" not in group,
-            f"invalid or missing topology group_name for {module}")
-    return group
-
-
-def structural_edge_id(blocks, left, right):
-    return f"{_require_group_name(blocks[left], left)}->{_require_group_name(blocks[right], right)}"
 
 
 def pool_boundary_observations(cases):
@@ -780,7 +770,7 @@ def assemble_stage2(spec, base, output):
                 affine_rank_ops.append(by_name)
             for name, op in by_name.items():
                 if name in blocks:
-                    group = _require_group_name(blocks[name], name)
+                    group = require_group_name(blocks[name], name)
                     geom = (op["structure"], tuple(op["role_rows"]), op["columns"])
                     require(group_geometry.setdefault((r, group), geom) == geom,
                             f"topology group_name {group!r} pools heterogeneous operator geometry at {name}")

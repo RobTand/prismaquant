@@ -107,6 +107,17 @@ def refinement_domain(spec, base, topology, *, plan=None, serving_image=None):
     return domain
 
 
+def require_group_name(block, module):
+    group = block.get("group_name")
+    require(isinstance(group, str) and group and "->" not in group,
+            f"invalid or missing topology group_name for {module}")
+    return group
+
+
+def structural_edge_id(blocks, left, right):
+    return f"{require_group_name(blocks[left], left)}->{require_group_name(blocks[right], right)}"
+
+
 def assignment_menus(block, domain):
     seed = {fmt for _, fmt in block["candidate_formats"]}
     return {u: seed.union(domain[u]) if domain else seed for u in block["members"]}

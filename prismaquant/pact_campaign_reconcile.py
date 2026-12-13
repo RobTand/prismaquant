@@ -645,9 +645,12 @@ def _measure(run_stage, stage, spec, output):
     operation = {"measure": "stage2", "capture": "capture-hessians", "wire": "wire-shard"}.get(stage, stage)
     request = dict(spec, stage=operation, work_dir=str(work))
     selected = request.pop("row", None)
+    stage2_arm = None
+    if stage == "measure":
+        stage2_arm, = request.pop("arms").items()
     if stage == "export-arm":
         request["measurement"] = dict(spec["measurement"], source_digest_cache=str(output.parent / "cache"))
-    jobs(request, output, rows, rows, shard_row=selected, host_python=sys.executable)
+    jobs(request, output, rows, rows, shard_row=selected, stage2_arm=stage2_arm, host_python=sys.executable)
     planned = campaign_json((rows / "jobs.json").read_bytes())
     require(len(planned) == 1, "worker requires exactly one job row")
     row, = planned
