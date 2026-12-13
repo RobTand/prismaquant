@@ -629,10 +629,16 @@ and the sdist carry no engine, and `pyproject.toml` did not change: `tools/build
 engines to the built wheel, sets `Root-Is-Purelib: false` and the platform tag in `WHEEL`, and writes `RECORD`
 again. The platform tag is the glibc of the build host (`os.confstr("CS_GNU_LIBC_VERSION")`, which gives
 `manylinux_2_39` on the `ubuntu-24.04` runners), because an engine built on that host needs no newer glibc.
-PyPI refuses a plain `linux_<arch>` tag. The wheels do not pass `auditwheel`: `pq-io-rs` needs the system
-`libcrypto.so.3` (OpenSSL 3), which the manylinux policy does not list, and the wheel does not vendor it.
-Without that library `io_rs` raises `IoRsError` when it loads the engine. A host that is not Linux with glibc
-on x86_64 or aarch64 gets the sdist, which has no engine, and each bridge refuses there. `release.yml` starts
+PyPI refuses a plain `linux_<arch>` tag. A manylinux tag also promises that the wheel needs only the libraries
+of the manylinux policy from its host (PEP 600). Each engine needs only glibc libraries, `libgcc_s.so.1` and the
+loader: `pq-io-rs` calculates SHA-256 with the `sha2` crate, not with the system `libcrypto.so.3`.
+`check_dist.host_libraries` reads the `DT_NEEDED` entries of an engine, and the wheel tool and the release gate
+both refuse a name outside its `ALLOWED_NEEDED`. A library file beside an engine is not a solution, because
+`load_sealed_cdylib` loads from a sealed copy in memory, where `$ORIGIN` is not the package directory. The
+bundled manifest is read as an engine is, as a regular file with `O_NOFOLLOW` on each path part, and only the
+fleet build may be absent: a bundle that loses an engine after its manifest was read is an error. A host that is
+not Linux with glibc on x86_64 or aarch64 gets the sdist, which has no engine. There, the three bridges with a
+Python implementation (`allocator_core_rs`, `catalog_rs`, `io_rs.library`) use it, and each other bridge refuses. `release.yml` starts
 only on a `v*` tag, so no run of it is a record for this change. No pipeline default, format, export rule, ship
 gate or serving lane changes.
 

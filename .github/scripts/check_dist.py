@@ -10,8 +10,9 @@ pattern in `[tool.setuptools.package-data]` or a line in `NOT_SHIPPED`.
 Without an architecture, the directory must hold one sdist and one pure wheel. With architectures (the release
 gives `x86_64 aarch64`), it must hold one sdist and one platform wheel for each of them, and no other wheel.
 A platform wheel carries one engine for each crate that Git tracks below `rust/crates/`. Each engine is an
-executable ELF file for the architecture of the wheel tag, and its bytes hash to its pin in
-`prismaquant/_rust_engines/engines.json`. The sdist and a pure wheel carry no engine.
+executable ELF file for the architecture of the wheel tag, its bytes hash to its pin in
+`prismaquant/_rust_engines/engines.json`, and it needs no library of the host outside `ALLOWED_NEEDED`
+(PEP 600). The sdist and a pure wheel carry no engine.
 
 Usage: check_dist.py <dist-dir> <source-root> [<arch>...]
 """
@@ -23,6 +24,7 @@ import json
 import os
 import posixpath
 import re
+import struct
 import subprocess
 import sys
 import tarfile
@@ -42,6 +44,11 @@ NOT_SHIPPED = frozenset((
 #: Where a platform wheel carries its engines, and the ELF `e_machine` of each supported architecture.
 BUNDLE = "prismaquant/_rust_engines/"
 ELF_MACHINE = {"x86_64": 62, "aarch64": 183}
+#: PEP 600: a manylinux wheel may need only the libraries of the policy from its host. This is the part of that
+#: list a Rust engine can need: glibc, the unwinder and the loader. No `libcrypto.so.*` is in the policy.
+ALLOWED_NEEDED = frozenset((
+    "libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0", "librt.so.1", "libutil.so.1", "libresolv.so.2",
+    "libgcc_s.so.1", "libstdc++.so.6", "ld-linux-x86-64.so.2", "ld-linux-aarch64.so.1"))
 #: PyPI refuses a plain `linux_<arch>` tag.
 _WHEEL = re.compile(r".+-(py3-none-(?:(any)|manylinux_\d+_\d+_(x86_64|aarch64)))\.whl")
 
@@ -53,6 +60,32 @@ def _tracked(source_root: str, below: str, what: str) -> set[str]:
         sys.exit(f"Git tracks no {what} under {source_root!r} — the "
                  "check itself is misconfigured, refusing to pass vacuously")
     return out
+
+
+def host_libraries(data: bytes, arch: str) -> set[str]:
+    """The `DT_NEEDED` names of the engine `data`, read as the loader reads them: each `PT_DYNAMIC` segment, with
+    `DT_STRTAB` (an address) found in the file through its `PT_LOAD` segment.
+
+    `ValueError` says why `data` is not an engine that a manylinux wheel for `arch` may carry. The wheel tool
+    calls this before it writes a wheel, and the release gate after.
+    """
+    if data[:6] != b"\x7fELF\x02\x01" or int.from_bytes(data[18:20], "little") != ELF_MACHINE[arch]:
+        raise ValueError(f"is not an ELF file for {arch}")
+    try:
+        (start,), (size, count) = struct.unpack_from("<Q", data, 32), struct.unpack_from("<HH", data, 54)
+        segments = [struct.unpack_from("<IIQQQQ", data, start + size * index) for index in range(count)]
+        tags = [pair for kind, _, offset, _, _, length in segments if kind == 2  # PT_DYNAMIC: (d_tag, d_val) pairs
+                for pair in struct.iter_unpack("<qQ", data[offset:offset + length])]
+        strtab, names = [value for tag, value in tags if tag == 5], set()  # DT_STRTAB
+        for address in [strtab[0] + value for tag, value in tags if tag == 1]:  # DT_NEEDED: an offset into it
+            at = [offset + address - base for kind, _, offset, base, _, length in segments
+                  if kind == 1 and base <= address < base + length][0]  # PT_LOAD
+            names.add(data[at:data.index(b"\0", at)].decode())
+    except (struct.error, LookupError, ValueError) as error:
+        raise ValueError(f"has a dynamic section that this check cannot read ({error})") from error
+    if foreign := sorted(names - ALLOWED_NEEDED):
+        raise ValueError(f"needs {foreign} of the host, which a manylinux wheel may not need (PEP 600)")
+    return names
 
 
 def _check_engines(name: str, zf: zipfile.ZipFile, tag: str, arch: str, crates: set[str]) -> None:
@@ -68,6 +101,7 @@ def _check_engines(name: str, zf: zipfile.ZipFile, tag: str, arch: str, crates: 
     if doc.get("arch") != arch or set(entries) != crates:
         sys.exit(f"wheel {name}: engines.json is for {doc.get('arch')!r} and lists {sorted(entries)}; "
                  f"expected {arch} and the tracked crates {sorted(crates)}")
+    needed: set[str] = set()
     for crate, entry in sorted(entries.items()):
         member = BUNDLE + str(entry.get("path"))
         if posixpath.dirname(member) + "/" != BUNDLE or member not in members:
@@ -75,15 +109,17 @@ def _check_engines(name: str, zf: zipfile.ZipFile, tag: str, arch: str, crates: 
         data = zf.read(member)
         if hashlib.sha256(data).hexdigest() != entry.get("sha256"):
             sys.exit(f"wheel {name}: {crate} does not hash to its SHA-256 pin in engines.json")
-        if data[:4] != b"\x7fELF" or int.from_bytes(data[18:20], "little") != ELF_MACHINE[arch]:
-            sys.exit(f"wheel {name}: {crate} is not an ELF file for {arch}")
+        try:
+            needed |= host_libraries(data, arch)
+        except ValueError as fault:
+            sys.exit(f"wheel {name}: {crate} {fault}")
         if not zf.getinfo(member).external_attr >> 16 & 0o111:
             sys.exit(f"wheel {name}: {crate} has no execute bit, which the binary bridges require")
         members.remove(member)
     if members != {BUNDLE + "engines.json"}:
         sys.exit(f"wheel {name} carries files that engines.json does not pin: "
                  f"{sorted(members - {BUNDLE + 'engines.json'})}")
-    print(f"wheel {name} OK: {len(entries)} engines match their pins for {arch}")
+    print(f"wheel {name} OK: {len(entries)} engines match their pins for {arch}; of the host they need only {sorted(needed)}")
 
 
 def main() -> None:

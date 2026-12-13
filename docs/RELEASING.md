@@ -44,17 +44,24 @@ platform wheel each for Linux x86_64 and Linux aarch64. The pure
   the wheel only on a host with that glibc or a newer one (for example Ubuntu
   24.04 or Debian 13). To support an older glibc, build the `wheel` job in an
   older image; the tool then writes the lower tag.
-- **`libcrypto.so.3`.** `pq-io-rs` links the system `libcrypto.so.3` (OpenSSL
-  3) for SHA-256. The wheel does not contain OpenSSL, so the host must have
-  that library. The manylinux policy does not list `libcrypto.so.3`:
-  `auditwheel` does not accept these wheels, and `auditwheel repair` must not
-  run on them, because it changes the engine bytes after their pins are
-  written. Without the library, `prismaquant.io_rs` raises `IoRsError` when it
-  loads the engine.
+- **Host libraries (PEP 600).** A `manylinux` tag promises that the wheel
+  needs only the libraries of the manylinux policy from its host. Each engine
+  needs only glibc libraries, `libgcc_s.so.1` and the loader. `pq-io-rs`
+  calculates SHA-256 with the `sha2` crate, which is compiled into the
+  library, so no engine needs a `libcrypto.so.*` (a host with OpenSSL 4 has no
+  `libcrypto.so.3`). `tools/build_platform_wheel.py` and `check_dist.py` read
+  the `DT_NEEDED` entries of each engine and refuse a name outside the list
+  `ALLOWED_NEEDED` of `check_dist.py`. A library file beside an engine is not
+  a solution: `ctypes` loads an engine from a sealed copy in memory, where
+  `$ORIGIN` is not the package directory. `auditwheel repair` must not run on
+  these wheels, because it changes the engine bytes after their pins are
+  written.
 - **Hosts without a platform wheel.** macOS, Windows, musl Linux, other CPU
-  architectures and an older glibc get the sdist. That install has no engine,
-  and each Rust bridge refuses with the name of its variable. These hosts are
-  not supported.
+  architectures and an older glibc get the sdist. That install has no engine.
+  The three bridges that have a Python implementation (`allocator_core_rs`,
+  `catalog_rs` and `io_rs.library`) then use it. Each other bridge needs its
+  engine and refuses with the name of its variable. These hosts are not
+  supported.
 - **Size.** The 14 x86_64 engines of the fleet build (`31e4e516b`, and
   `pq-io-rs-5490b42a9ae0` for `pq-io-rs`) are 15.3 MB before compression,
   which is far below the PyPI file limit.
@@ -130,8 +137,9 @@ nothing in this pipeline needs one.
   have a `py3-none-manylinux_<glibc>_<arch>` tag that its `WHEEL` metadata
   repeats. Each platform wheel must carry one engine for each crate that Git
   tracks below `rust/crates/`. Each engine must be an ELF file for the
-  architecture of the tag, must have an execute bit, and must hash to its pin
-  in `engines.json`. A file in `prismaquant/_rust_engines/` without a pin is
+  architecture of the tag, must have an execute bit, must hash to its pin
+  in `engines.json`, and must need no library outside `ALLOWED_NEEDED`
+  (PEP 600). A file in `prismaquant/_rust_engines/` without a pin is
   refused. The sdist and the pure wheel must carry no engine.
 - **The tag matches the built version.** A mismatch means the wrong artifact is
   about to be published under the wrong name.
@@ -150,8 +158,8 @@ nothing in this pipeline needs one.
   - the shipcard and allocator CLIs run with `--help`;
   - no engine variable is set, and `locate_engine` finds each of the 14 engines
     below the installed package, with its pin and its execute bit;
-  - the five `ctypes` libraries load, and `pq-io-rs` gives the SHA-256 of its
-    own file, which runs the runner's `libcrypto.so.3`.
+  - the five `ctypes` libraries load, `pq-io-rs` gives the SHA-256 of its own
+    file, and the `pq-graph-rs` binary runs with `--help`.
 
   The script loads no CB table. That check went with the retired codebook lane
   (archived 2026-09-25, #1304). The packaged-Gridbook-helper check was removed

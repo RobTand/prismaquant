@@ -209,8 +209,8 @@ jobs:
       # every serving profile must load out of the installed JSON, the
       # model-structure specs and run-pipeline.sh must be present in the
       # package, the CLI must work, and each of the 14 engines must come from
-      # the install and match its pin. pq-io-rs must load with the runner's
-      # libcrypto.so.3.
+      # the install and match its pin. The five libraries must load, pq-io-rs
+      # must hash a file, and the pq-graph-rs binary must run.
       #
       # This is deliberately NOT "re-run the whole suite against the install".
       # A large part of the suite asserts REPOSITORY invariants rather than
@@ -229,8 +229,9 @@ jobs:
 
   # The release set, checked as one: exactly the sdist and the two platform
   # wheels. Each wheel must carry every tracked package file and every engine,
-  # each an ELF file of the wheel's architecture that matches its pin. PyPI
-  # refuses a plain linux_<arch> tag, so the check requires manylinux tags.
+  # each an ELF file of the wheel's architecture that matches its pin and needs
+  # no host library outside the manylinux policy (PEP 600). PyPI refuses a
+  # plain linux_<arch> tag, so the check requires manylinux tags.
   dist:
     name: assemble + verify the release set
     needs: [build, wheel]

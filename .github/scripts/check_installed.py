@@ -91,7 +91,7 @@ print("  allocator CLI OK")
 
 # The Rust engines of the platform wheel. No engine variable is set and a hosted runner has no fleet mount, so
 # each engine must come from the install, verified against its pin. The five libraries are loaded, which
-# checks their ABI on this glibc, and pq-io-rs hashes a file, which runs the system libcrypto.so.3.
+# checks their ABI on this glibc, pq-io-rs hashes a file with its own SHA-256, and one binary runs.
 from prismaquant import allocator_core_rs, anchored_cost_rs, catalog_rs, io_rs, joint_quanta_rs, rust_engines  # noqa: E402
 
 if overrides := sorted(rust_engines.ALLOWED_ENV_KEYS & os.environ.keys()):
@@ -109,7 +109,10 @@ path, pin = engines["pq-io-rs"]
 with open(path, "rb") as handle:  # the resolver hashed this file to its pin with hashlib
     answer = io_rs.hash_files([(handle.fileno(), os.fstat(handle.fileno()).st_size)], workers=1)
 if answer != [pin]:
-    sys.exit(f"pq-io-rs with the system libcrypto.so.3 answered {answer}, not {pin}")
-print(f"  Rust engines OK: {len(engines)} located in the install, 5 libraries loaded")
+    sys.exit(f"pq-io-rs answered {answer}, not {pin}")
+usage = subprocess.run([engines["pq-graph-rs"][0], "--help"], capture_output=True, text=True)
+if usage.returncode != 0 or not usage.stdout.startswith("Usage: pq-graph-rs"):
+    sys.exit(f"the packaged pq-graph-rs did not run: status {usage.returncode}\n{usage.stderr}")
+print(f"  Rust engines OK: {len(engines)} located in the install, 5 libraries loaded, pq-graph-rs executed")
 
 print("installed wheel verified")

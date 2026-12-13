@@ -9,6 +9,7 @@ import json
 import os
 import platform
 import re
+import struct
 import subprocess
 import sys
 import tarfile
@@ -30,8 +31,16 @@ BUNDLE = "prismaquant/_rust_engines/"
 MANIFEST = BUNDLE + "engines.json"
 
 
-def _elf(crate: str, arch: str = ARCH) -> bytes:
-    return b"\x7fELF" + bytes(14) + MACHINE[arch].to_bytes(2, "little") + crate.encode()
+def _elf(crate: str, arch: str = ARCH, needed=("libc.so.6", "libgcc_s.so.1")) -> bytes:
+    """A minimal ELF64 file that needs ``needed``: one PT_LOAD at the address 0x1000, and one PT_DYNAMIC."""
+    names = b"\0" + b"".join(name.encode() + b"\0" for name in needed)
+    tags = [(1, names.index(name.encode())) for name in needed] + [(5, 0x1000 + 176 + 16 * (len(needed) + 2)), (0, 0)]
+    dynamic = b"".join(struct.pack("<qQ", *tag) for tag in tags)
+    size = 176 + len(dynamic) + len(names)
+    return (struct.pack("<16sHHIQQQIHHHHHH", b"\x7fELF\x02\x01\x01", 3, MACHINE[arch], 1, 0, 64, 0, 0, 64, 56, 2, 0, 0, 0)
+            + struct.pack("<IIQQQQQQ", 1, 5, 0, 0x1000, 0x1000, size, size, 0x1000)
+            + struct.pack("<IIQQQQQQ", 2, 6, 176, 0x1000 + 176, 0x1000 + 176, len(dynamic), len(dynamic), 8)
+            + dynamic + names + crate.encode())
 
 
 def _engines(directory: Path, crates=rust_engines.KNOWN_CRATES, built=None) -> Path:
@@ -116,7 +125,8 @@ def test_platform_wheel_passes_the_release_gate_and_the_resolver_finds_each_engi
         for name, data in files.items())
     result = _gate(dist, source, ARCH)
     assert result.returncode == 0, result.stderr
-    assert f"{len(rust_engines.KNOWN_CRATES)} engines match their pins for {ARCH}" in result.stdout
+    assert (f"{len(rust_engines.KNOWN_CRATES)} engines match their pins for {ARCH}; "
+            "of the host they need only ['libc.so.6', 'libgcc_s.so.1']") in result.stdout
     # The engines are in the wheel only: not in the source tree, and not in the sdist.
     assert [path.name for path in (source / "prismaquant").iterdir()] == ["__init__.py"]
     with tarfile.open(next(dist.glob("*.tar.gz"))) as sdist:
@@ -144,6 +154,9 @@ def test_built_engines_pass_the_release_gate_and_load_from_the_wheel(release, tm
     wheel = build_platform_wheel.add_engines(pure, _engines(tmp_path / "built", built=built), dist, TAG)
     result = _gate(dist, source, ARCH)
     assert result.returncode == 0, result.stderr
+    print(result.stdout)  # the DT_NEEDED names of the 14 engines on this architecture, all in the PEP 600 list
+    needed = set(re.findall(r"'([^']+)'", result.stdout.split("they need only")[1].splitlines()[0]))
+    assert needed and needed <= build_platform_wheel.gate.ALLOWED_NEEDED and not any("crypto" in name for name in needed)
     site = tmp_path / "site"
     with ZipFile(wheel) as archive:
         archive.extractall(site)
@@ -155,10 +168,13 @@ def test_built_engines_pass_the_release_gate_and_load_from_the_wheel(release, tm
     monkeypatch.setattr(rust_engines, "BUNDLED_MANIFEST_PATH", site / MANIFEST)
     bundled = site / BUNDLE / "pq-io-rs"
     assert rust_engines.locate_engine("pq-io-rs")[0] == str(bundled) != built["pq-io-rs"]
-    assert io_rs.library() is not None  # loaded from the bundle, with the libcrypto.so.3 of this host
+    assert io_rs.library() is not None  # loaded from the bundle; its SHA-256 is its own code
     with open(bundled, "rb") as handle:
         assert io_rs.hash_files([(handle.fileno(), bundled.stat().st_size)], workers=1) == [
             hashlib.sha256(bundled.read_bytes()).hexdigest()]
+    binary = bundled.with_name("pq-graph-rs")
+    binary.chmod(0o755)  # extractall drops the mode of the wheel member
+    assert subprocess.run([binary, "--help"], capture_output=True, text=True, check=True).stdout.startswith("Usage: pq-graph-rs")
 
 
 def test_default_tag_is_the_glibc_that_runs_this_process():
@@ -188,6 +204,14 @@ def test_wheel_tool_refuses_incomplete_or_changed_engines(release, tmp_path):
     Path(doc["crates"]["pq-io-rs"]["path"]).write_bytes(b"changed after the build")
     with pytest.raises(rust_engines.RustEnvError, match="sha256 mismatch"):
         build_platform_wheel.add_engines(pure, manifest, dist, TAG)
+    for data, reason in ((_elf("pq-io-rs", needed=("libc.so.6", "libcrypto.so.3")), r"pq-io-rs needs \['libcrypto.so.3'\]"),
+                         (_elf("pq-io-rs")[:200], "pq-io-rs has a dynamic section that this check cannot read"),
+                         (b"#!/bin/sh\n", f"pq-io-rs is not an ELF file for {ARCH}")):
+        Path(doc["crates"]["pq-io-rs"]["path"]).write_bytes(data)
+        doc["crates"]["pq-io-rs"]["sha256"] = hashlib.sha256(data).hexdigest()
+        manifest.write_text(json.dumps(doc))
+        with pytest.raises(SystemExit, match=reason):
+            build_platform_wheel.add_engines(pure, manifest, dist, TAG)
     assert list(dist.glob("*.whl")) == [platform_wheel]
 
 
@@ -217,8 +241,12 @@ def _mode(files, name, mode):
     (_manifest(lambda doc, files: _repin(doc, files, "pq-io-rs", _elf("pq-io-rs", OTHER))),
      f"pq-io-rs is not an ELF file for {ARCH}"),
     (_manifest(lambda doc, files: _repin(doc, files, "pq-io-rs", b"#!/bin/sh\n")), f"pq-io-rs is not an ELF file for {ARCH}"),
+    (_manifest(lambda doc, files: _repin(doc, files, "pq-io-rs", _elf("pq-io-rs", needed=("libc.so.6", "libcrypto.so.3")))),
+     r"pq-io-rs needs \['libcrypto.so.3'\] of the host, which a manylinux wheel may not need"),
+    (_manifest(lambda doc, files: _repin(doc, files, "pq-io-rs", _elf("pq-io-rs")[:200])),
+     "pq-io-rs has a dynamic section that this check cannot read"),
 ], ids=["tampered", "engine-missing", "no-manifest", "unpinned-file", "not-executable", "tag-differs", "manifest-arch",
-        "crate-missing", "parent-path", "other-machine", "not-elf"])
+        "crate-missing", "parent-path", "other-machine", "not-elf", "needs-libcrypto", "truncated-elf"])
 def test_release_gate_refuses_a_platform_wheel_with_bad_engines(release, change, reason):
     source, dist, pure, manifest = release
     wheel = build_platform_wheel.add_engines(pure, manifest, dist, TAG)

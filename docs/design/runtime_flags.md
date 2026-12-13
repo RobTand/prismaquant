@@ -377,7 +377,9 @@ check. A binary bridge runs a sealed copy of the bytes it verified. The
 a bare `PQ_TESSERA_ALLOCATOR_RS` still runs the named file. With none
 of these, the call refuses with `no <crate> engine: set <VAR>, or build the
 engines with python tools/build_rust_engines.py`. A Python reference still
-answers the inputs an engine declines.
+answers the inputs an engine declines. Outside a checkout (an install from the
+sdist), `allocator_core_rs`, `catalog_rs` and `io_rs.library` use their Python
+implementation when no source gives an engine; each other bridge refuses.
 
 | env var | default | read at |
 |---|---|---|

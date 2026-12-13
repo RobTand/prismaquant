@@ -6,10 +6,13 @@ SHA-256 pins, where prismaquant.rust_engines.locate_engine finds it. The source 
 
 The default platform tag is manylinux_<glibc of this host>_<arch>: an engine built on this host needs no newer
 glibc. PyPI refuses a plain linux_<arch> tag. For engines built on another host, give that host's tag.
+The tag also promises that an engine needs no library of the host outside the manylinux policy (PEP 600). The
+release gate owns that check (.github/scripts/check_dist.py), and this tool applies it to each engine.
 """
 import argparse
 import base64
 import csv
+import importlib.util
 import io
 import json
 import os
@@ -18,11 +21,15 @@ import sys
 import zipfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from prismaquant import rust_engines, rust_env  # noqa: E402
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from prismaquant import rust_engines  # noqa: E402
 from prismaquant.digests import bytes_sha256digest, bytes_sha256hex  # noqa: E402
 
 BUNDLE = "prismaquant/_rust_engines/"
+_GATE = importlib.util.spec_from_file_location("check_dist", ROOT / ".github/scripts/check_dist.py")
+gate = importlib.util.module_from_spec(_GATE)
+_GATE.loader.exec_module(gate)
 
 
 def host_platform(arch: str) -> str:
@@ -37,8 +44,10 @@ def host_platform(arch: str) -> str:
 
 def add_engines(wheel: Path, manifest: Path, out_dir: Path, platform_tag: str | None = None) -> Path:
     """Write the platform wheel of ``wheel`` with the engines of ``manifest`` into ``out_dir``; return its path."""
-    rust_env.load_rust_env(manifest)  # this host's arch, the env contract, and each file against its SHA-256
-    doc = json.loads(manifest.read_text(encoding="utf-8"))
+    # One read: the document that passes the checks is the document that the wheel gets.
+    doc = json.loads(manifest.read_text(encoding="utf-8"), object_pairs_hook=rust_engines._manifest_object_pairs)
+    # This host's arch, the env contract, and each file against its SHA-256.
+    rust_engines._load_rust_env_doc(doc, source=str(manifest))
     arch, crates = doc["arch"], doc["crates"]
     if crates.keys() != rust_engines.KNOWN_CRATES.keys():
         raise SystemExit(f"{manifest} lacks {sorted(rust_engines.KNOWN_CRATES.keys() - crates.keys())}: "
@@ -68,6 +77,10 @@ def add_engines(wheel: Path, manifest: Path, out_dir: Path, platform_tag: str | 
         data = Path(entry["path"]).read_bytes()
         if bytes_sha256hex(data) != entry["sha256"]:
             raise SystemExit(f"{crate} changed after its SHA-256 check: {entry['path']}")
+        try:
+            gate.host_libraries(data, arch)
+        except ValueError as fault:
+            raise SystemExit(f"{crate} {fault}: {entry['path']}") from fault
         files[BUNDLE + crate] = member(BUNDLE + crate, 0o755), data  # the binary bridges need the execute bit
         entry["path"] = crate
     bundled = {"schema": rust_engines.MANIFEST_SCHEMA, "arch": arch, "crates": dict(sorted(crates.items()))}

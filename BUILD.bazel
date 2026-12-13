@@ -11248,13 +11248,14 @@ pq_py_library(
         "tools/build_platform_wheel.py",
     ],
     data = [
+        ".github/scripts/check_dist.py",
         "tools/build_platform_wheel.py",
     ],
     deps = [
+        ":.github/scripts/check_dist",
         ":prismaquant/__init__",
         ":prismaquant/digests",
         ":prismaquant/rust_engines",
-        ":prismaquant/rust_env",
     ],
 )
 
