@@ -9,8 +9,9 @@
 //! * [`ring`]: an asynchronous, bounded spill ring over caller buffers, with
 //!   `O_DIRECT` when the file system accepts it and buffered IO when not.
 //!
-//! Only `ffi` holds `unsafe` (the C ABI and OpenSSL's SHA-256); every other
-//! module forbids it.
+//! Only `ffi` holds `unsafe` (the C ABI); every other module forbids it. SHA-256
+//! is the `sha2` crate, compiled into the library: the library needs no
+//! `libcrypto` of the host.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod fused;
@@ -30,8 +31,6 @@ pub enum Fault {
     ShortWrite,
     /// A caller argument is out of range or inconsistent.
     Args,
-    /// libcrypto failed a SHA-256 call.
-    Crypto,
     /// The kernel refused the call with this errno.
     Os(i32),
 }
@@ -44,7 +43,6 @@ impl Fault {
             Fault::Longer => 2,
             Fault::ShortWrite => 3,
             Fault::Args => 4,
-            Fault::Crypto => 5,
             Fault::Os(errno) => -errno.max(1),
         }
     }

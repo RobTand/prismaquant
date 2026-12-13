@@ -601,9 +601,10 @@ hashes on the pass that reads it and `seal` reuses that digest, `copy_extent` (a
 `_stable_shard` writes its header and tensor spans and hashes them in Rust. `_stable_shard`
 returns the shard's file record from the bytes as written, on both engines, so `_put_shard` no
 longer reads the shard back. The library takes descriptors and buffers only: every open,
-`O_NOFOLLOW`, stat fence and error text stays in Python. SHA-256 is OpenSSL's `EVP` from the
-system `libcrypto.so.3`, the code `hashlib` runs (AVX2 on dl380g10, which has no SHA-NI; ARMv8
-SHA2 on GB10). `io_rs.hash_files`, `io_rs.check_safetensors_header` (the reference
+`O_NOFOLLOW`, stat fence and error text stays in Python. SHA-256 is the `sha2` crate, compiled
+into the library (#5976), so the library needs no `libcrypto` of the host. `sha2` uses the SHA
+instructions of the CPU when it finds them (SHA-NI on x86_64, ARMv8 SHA2 on GB10) and portable code
+when it does not (dl380g10 has no SHA-NI); its rate there against `hashlib` is not measured. `io_rs.hash_files`, `io_rs.check_safetensors_header` (the reference
 `safetensors` tiling rules, stricter than `read_safetensors_header`) and `io_rs.SpillRing` (a
 bounded ticketed read/write queue over caller buffers, `O_DIRECT` with a counted fallback to
 buffered IO, close drains before it raises) are new APIs that no existing caller uses yet. A bad
