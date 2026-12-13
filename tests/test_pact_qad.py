@@ -21,7 +21,7 @@ from prismaquant.pact_checkpoint_catalog import CONFIG, MANIFEST, WEIGHT_CONTENT
 from prismaquant.pact_checkpoint_files import loader_json
 from prismaquant.tensor_digests import tensor_sha256
 
-D = 64
+D = 256
 LEAVES = ("gate_proj", "up_proj", "down_proj")
 FIT = qad.QadConfig(steps=32, learning_rate=0.012, seed=714, grad_accum_steps=2)
 
