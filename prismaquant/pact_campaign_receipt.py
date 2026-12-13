@@ -16,8 +16,8 @@ from .pact_campaign_io import (
     campaign_label, campaign_json, catalog_roles, fit_placements, pin, pinned_bytes, placement_layout, read_pin, recorded_trace_digests, require, role_digest, trace_digests, write,
 )
 from .pact_campaign_io import (
-    normalize_stage2_native_extensions, require_campaign_runtime, require_contract_native_extensions,
-    require_plan_serving_image, validate_native_extensions,
+    Stage2TokenWindows, normalize_stage2_native_extensions, require_campaign_runtime, require_contract_native_extensions,
+    require_plan_serving_image, stage2_split, validate_native_extensions,
 )
 from .pact_campaign_plan import require_group_name, structural_edge_id
 from .pact_v2_schedule_builder import assemble_commingling_receipt
@@ -650,7 +650,6 @@ def assemble_stage2(spec, base, output):
         if key in spec:
             copy(key,spec[key])
     from safetensors import safe_open
-    from .tensor_digests import token_ids_int32_sha256
 
     populations, spans = {}, {}
     if "source_token_spans" in spec:
@@ -666,14 +665,11 @@ def assemble_stage2(spec, base, output):
             if "source_token_spans" in metadata:
                 rows = campaign_json(metadata["source_token_spans"])
                 require(spans.setdefault(split, rows) == rows, "source token spans differ from contract")
-        require(ids.ndim == 2 and ids.numel() and not ids.is_floating_point() and not ids.is_complex()
-                and ids.min().item() >= 0 and ids.max().item() < 2**31, "invalid token window")
         populations[split] = ids
+    windows = Stage2TokenWindows(populations)
     require_trace_pair(spec, base, plan=plan, **populations)
     check_source_spans(populations, spans)
-    window_ids = {s:{token_ids_int32_sha256([row]) for row in ids} for s,ids in populations.items()}
-    require(window_ids["fit"].isdisjoint(window_ids["gate"]), "fit and gate token windows overlap")
-    coordinates, synchronous = {}, {}
+    coordinates, synchronous = windows.coordinates, {}
     require(type(plan["tensor_parallel"]) is int and plan["tensor_parallel"] > 0, "invalid tensor parallel degree")
     ranks = range(plan["tensor_parallel"])
     observed_binaries = {str(r): {} for r in ranks}
@@ -731,7 +727,7 @@ def assemble_stage2(spec, base, output):
             order_digest = placement.get("execution_order", {}).get("sha256")
             require((layout == "uniform" or order_digest) and inputs.get("execution_order_sha256") == order_digest,
                     "different or missing bootstrap execution order")
-            split = "gate" if layout == "alternating" else "fit"
+            split = stage2_split(layout)
             require(inputs["split"] == split and inputs["ids_sha256"] == evidence[split+"_ids"]["sha256"]
                     and inputs["source_files_sha256"] == spec["source_files"]["sha256"]
                     and inputs["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
@@ -748,18 +744,8 @@ def assemble_stage2(spec, base, output):
             require(exact_json_equals(runtime["tp"], len(ranks)), "measured world size differs from topology")
             require(_matches_prime(prime, trials) and exact_json_equals(trials["measurement"], inputs),
                     "different trial calibration or stream prime")
-            shapes = {k:dict(M=len(c["windows"])*c["context_length"],batch_size=len(c["windows"]),context_length=c["context_length"])
-                      for k,c in inputs["phases"].items()}
-            require(coordinates.setdefault(split, inputs["phases"]) == inputs["phases"], "ordered phase coordinates differ")
-            for coords in inputs["phases"].values():
-                windows, length = coords["windows"], coords["context_length"]
-                ids = populations[split]
-                require(windows and all(type(i) is int and 0 <= i < len(ids) for i in windows)
-                        and type(length) is int and 0 < length <= ids.shape[1], "invalid phase coordinates")
-                window_ids[split].update(token_ids_int32_sha256([ids[i,:length]]) for i in windows)
-            require(window_ids["fit"].isdisjoint(window_ids["gate"]), "fit and gate measured token windows overlap")
-            require(phase_shapes in (None,shapes), "phase coordinates differ")
-            phases,phase_shapes = tuple(shapes),shapes
+            phase_shapes = windows.add(split, inputs["phases"])
+            phases = tuple(inputs["phases"])
             censuses[r].append(census)
             rank_trials.append(trials["rows"])
             placements.append(census.get("isolated_cpu_placement", []))
