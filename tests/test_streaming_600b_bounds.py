@@ -276,10 +276,11 @@ def test_streamed_source_packs_bounded_fp8_expert_reads(tmp_path, monkeypatch):
     guard = guard_at(tmp_path, monkeypatch, available=16 * GIB + (64 << 20), cpu=64 << 10)
     reads, read = [], stream._read_layer_to_device
     def record(prefix, shards, *args, **kw):
-        experts = {name[len(root):].split(".")[0] for name in shards if name.startswith(root)}
+        values = read(prefix, shards, *args, **kw)
+        experts = {name[len(root):].split(".")[0] for name in values if name.startswith(root)}
         if experts:
             reads.append(experts)
-        return read(prefix, shards, *args, **kw)
+        return values
     monkeypatch.setattr(stream, "_read_layer_to_device", record)
     index = "model.safetensors.index.json"
     producer = dict(files={"model.safetensors": file_sha256hex(tmp_path / "model.safetensors")},
@@ -294,7 +295,7 @@ def test_streamed_source_packs_bounded_fp8_expert_reads(tmp_path, monkeypatch):
         release(0)
         install(1)
         stack = teacher.model.layers[1].mlp.experts
-        assert len(reads) > 1 and sum(map(len, reads)) == 8 and set.union(*reads) == set(map(str, range(8)))
+        assert list(map(len, reads)) == [4, 4] and set.union(*reads) == set(map(str, range(8)))
         for i in range(8):
             gate, up = stack.gate_up_proj[i].chunk(2)
             assert gate.eq(i + 1).all() and up.eq(2 * (i + 1)).all() and stack.down_proj[i].eq(4 * (i + 1)).all()
