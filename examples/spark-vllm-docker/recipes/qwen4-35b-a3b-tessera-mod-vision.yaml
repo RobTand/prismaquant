@@ -4,7 +4,6 @@ description: Single-Spark text, vision and MTP Tessera serving
 container: vllm-node
 solo_only: true
 mods:
-  - mods/qwen4
   - mods/tessera-qwen4
 defaults:
   model: /checkpoint

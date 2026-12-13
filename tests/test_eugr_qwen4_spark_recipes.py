@@ -22,7 +22,8 @@ IMAGE = "ghcr.io/robtand/tessera-vllm-qwen4@sha256:bb9a79c4709c1d2aed234b486b171
 PLAN = json.loads((ROOT / "configs/pact/qwen4-35b-a3b.json").read_text())
 COMMON = HF_ENGINE_ARGS + DISK_ENGINE_ARGS + option_args(engine_options(PLAN["engine_options"]))
 # Mode: (container, mods, pull_image). Variant: (served model, head arguments, --setup download).
-MODES = {"mod": ("vllm-node", ["mods/qwen4", "mods/tessera-qwen4"], False), "image": (IMAGE, [], True)}
+# The vllm-node image has native Qwen4 support, so the mod recipes list no `mods/qwen4`.
+MODES = {"mod": ("vllm-node", ["mods/tessera-qwen4"], False), "image": (IMAGE, [], True)}
 VARIANTS = {"": (REPO, TEXT_ENGINE_ARGS, REPO), "-vision": ("/checkpoint", MTP_ENGINE_ARGS, None)}
 REQUIRED = ("name", "recipe_version", "container", "command")
 OPTIONAL = dict(description=str, model=str, mods=list, defaults=dict, env=dict, solo_only=bool, pull_image=bool)
@@ -31,7 +32,19 @@ LOCKED = ("--tokenizer-mode hf", "--load-format safetensors", "--safetensors-loa
 
 MAPPER = "model_executor/models/qwen3_5.py"
 GDN = "model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py"
+REGISTRY = "model_executor/models/registry.py"
 SOURCES = {
+    REGISTRY: """\
+    "Qwen4ExpForConditionalGeneration": (
+        "vllm.models.qwen4_exp",
+        "Qwen4ExpForConditionalGeneration",
+    ),
+    "Qwen4MoeForConditionalGeneration": (
+        "vllm.models.qwen4_exp",
+        "Qwen4ExpForConditionalGeneration",
+    ),
+""",
+    "config/engram.py": "class EngramConfig: ...\n",
     MAPPER: """\
         orig_to_new_stacked={
             ".in_proj_qkv": (".in_proj_qkvz", (0, 1, 2)),
@@ -119,6 +132,11 @@ def test_patch_scopes_the_mapper_rules_and_does_not_change_a_patched_tree(tmp_pa
     (MAPPER, SOURCES[MAPPER].replace('            ".in_proj_a": (".in_proj_ba", 1),\n', "")),
     (MAPPER, SOURCES[MAPPER] * 2),
     (GDN, "        core_attn_out = torch.empty(\n"),
+    # A changed shard ID, before and after the edit.
+    (MAPPER, SOURCES[MAPPER].replace('(".in_proj_ba", 0)', '(".in_proj_ba", 1)')),
+    (MAPPER, re.sub(r'(\w)"', r'\1."', SOURCES[MAPPER]).replace('(".in_proj_ba.", 0)', '(".in_proj_ba.", 1)')),
+    # A vLLM without native Qwen4 support.
+    (REGISTRY, '    "Qwen3_5MoeForConditionalGeneration": (\n'),
 ])
 def test_patch_refuses_an_unknown_source_and_writes_no_file(tmp_path, name, text):
     sources = SOURCES | {name: text}
