@@ -349,15 +349,16 @@ def _route_plan_dirs(plan, spec, base, inputs):
 def route_capture_input_dirs(plan, spec, base, *, stage=None, verified=None):
     """Authenticate the receipt and return the prior plan directories for read-only mounts."""
     require("route_capture" in spec and "routing_traces" in spec, "missing route capture receipt or trace")
-    capture = read_pin(base, spec["route_capture"])
-    inputs = capture["inputs"]
     # All rows in one jobs() call share a plan. Check the large plan files once per pinned receipt.
     ref = pin(base, spec["route_capture"])
     if verified is None:
         verified = {}
     if ref not in verified:
-        verified[ref] = _route_plan_dirs(plan, spec, base, inputs)
-    directories = verified[ref]
+        capture = read_pin(base, spec["route_capture"])
+        require(isinstance(capture, dict) and isinstance(capture.get("inputs"), dict), "missing route capture inputs")
+        verified[ref] = capture, _route_plan_dirs(plan, spec, base, capture["inputs"])
+    capture, directories = verified[ref]
+    inputs = capture["inputs"]
     if stage and not directories:
         return directories
     if stage in ("wire-shard", "wire-mtp") and "gate_ids" not in spec and route_gate_population(spec) == "on_policy":

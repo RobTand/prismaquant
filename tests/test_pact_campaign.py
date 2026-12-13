@@ -2102,6 +2102,17 @@ def replanned_routes(tmp_path, put):
                       route_capture=receipt)
 
 
+def test_matching_route_pins_need_no_prior_plan_files(tmp_path, put, replanned_routes):
+    plan, spec = replanned_routes
+    receipt = read_pin(tmp_path, spec["route_capture"])
+    for key in ("plan_inputs", "topology"):
+        receipt["inputs"][key] = dict(spec[key], path="unmounted/" + key)
+    spec["route_capture"] = put("matching", receipt)
+    assert captured_trace(plan, spec, tmp_path) == spec["routing_traces"]
+    with pytest.raises(ValueError, match="missing route capture inputs"):
+        captured_trace(plan, dict(spec, route_capture=put("empty", {})), tmp_path)
+
+
 @pytest.mark.parametrize("change", [
     dict(model="other"), dict(config_sha256="b"*64), dict(index_sha256="c"*64), dict(profile="other"),
     dict(architectures=[]), dict(model_type=None), dict(shared_files={"files": {}}), dict(total_unique_params=1025),
@@ -6939,8 +6950,9 @@ def wire_campaign(tmp_path, monkeypatch, put):
     spec = dict(plan_inputs=put("plan", plan), topology=topo, source_digest_cache=str(tmp_path / "cache"),
                 fit_ids=write(tmp_path, "fit", save(dict(input_ids=fit))), image=QWEN4_IMAGE,
                 source_files=put("files", {"weights.safetensors": file_sha256hex(source / "weights.safetensors")}),
-                route_capture=put("routes", {}), routing_traces=put("traces", {}),
+                routing_traces=put("traces", {}),
                 calibration=put("cal", dict(text_sha256="a"*64, fit_ids_sha256=token_ids_int32_sha256(fit), fit_tokens=3)))
+    spec["route_capture"] = put("routes", dict(inputs=spec, routing_traces=spec["routing_traces"]))
     calibration = campaign_fit_draw(plan, spec, tmp_path)[1]
     h = {n: torch.eye(w.shape[1]) for n, w in logical.items()}
     for n in (b, *[name for name, unit in units.items() if unit["expert"] == 1]):
