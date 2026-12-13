@@ -26826,6 +26826,31 @@ recipes into `config.json`, `model.safetensors.index.json` and
 derive the quantization method and rebuild the module totals.
 Publish the directory after all files pass verification.
 
+**Post-PTQ distillation (#6354, research only).** Run this separate step on a materialized Tessera checkpoint.
+
+```sh
+python3 -m prismaquant.pact_qad BASE NEW --train FIT --held-out EVAL --steps 100 --grad-accum-steps 4
+```
+
+Each split directory contains `ids.safetensors`, a Gold `teacher_logits.json` index and its pinned windows.
+Each row of `input_ids` predicts the next token. The optional boolean `valid_mask` has one fewer column.
+Each window can specify a unique string `sample_id`. The default is the SHA-256 of the int64 token row.
+The two splits must use one teacher and disjoint sample IDs.
+For `prismaquant.pact_qad.topk_tail.v1`, set the index `temperature` to the training temperature.
+Each pinned safetensors window contains `indices` (int64) and `log_probs` of shape [1, positions, k].
+It also contains `tail_mass` of shape [1, positions].
+QAD computes float32 forward KL over the selected tokens and one tail category.
+It sums omitted student probabilities in log space. Full windows use the complete vocabulary.
+
+The streaming skeleton or a trusted `--model-factory package.module:callable` supplies the PyTorch model.
+The factory takes the source config without quantization metadata. Its state names must match the original source tensors.
+The decoder reads frozen Tessera roles once. The decoded model, retained optimizer state and one forward pass must fit on the selected device.
+The IO engine reads ahead two teacher windows. QAD enables gradient checkpointing when the model supports it.
+AdamW updates retained norms, routers and floating-point Linear parameters. The writer changes only their original byte ranges.
+The index, tensor layout, wires and activation scales stay fixed. The writer verifies each tensor digest and rebuilds the content manifest.
+The receipt binds the loader files and weight content. Publication requires a strict decrease in held-out KL after rounding to checkpoint precision.
+This screen does not measure served KL. The new checkpoint needs independent serving and release checks.
+
 Only an admitted proposal or a verified single-format control can win. A digest-pinned historical replay can retain other reference rows for comparison. The selector accepts `auto` or a finite nonnegative tail eta.
 Each priced projection must receive a nonzero cotangent in the fit population. Trial receipts pin the census for their rank and arm. Stage 2 checks token-window disjointness and phase coordinates across arms. The schedule and boundary receipt both price synchronous draws at the slowest rank for each draw. The exporter cuts each parent frame with the Tessera TP slicer. Before starting vLLM, each multi-rank measurement repeats the cut on the mounted checkpoint and verifies the frame size, parent digest, rank digest and ordered role hashes.
 Calibration can supply source token spans in the `source_token_spans` JSON metadata of both pinned ID tensors or in one pinned `source_token_spans` file. The file maps each split to its `ids_sha256` and `rows`. Each row names its `corpus`, `document`, inclusive token `start` and exclusive `end`. Stage 2 rejects fit/gate overlap within a document and incomplete or conflicting coordinates.
