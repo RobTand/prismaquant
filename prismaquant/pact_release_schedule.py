@@ -70,7 +70,7 @@ def _release_problem(policy, schedule, catalog, plan, *, members, frames):
                     continue
             if lookup and label == "BF16":
                 rates = (("TESSERA_BF16_K1", 4096),)
-                roles = [(codec.sha256([plan["config_sha256"], name, label]), row["wire_bytes"])]
+                roles = [(codec.sha256([frames[f"{label}/{name}"]["source_sha256"], name, label]), row["wire_bytes"])]
             else:
                 rates = tuple((family, q) for family, _, q in map(format_lane, formats))
                 roles = [(r["blob_sha256"], r["blob_bytes"]) for unit, fmt in zip(units, formats)

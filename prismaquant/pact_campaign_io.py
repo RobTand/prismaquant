@@ -271,6 +271,10 @@ def read_wire_receipt(plan, spec, base, key, label, *extra):
     return pin(base, ref).path.resolve().parent, shard
 
 
+def owns_lookup(topology, shard):
+    return shard["block"] == topology["blocks"][0]["module"] and shard["start"] == 0
+
+
 def embedding_catalog(plan, spec, base):
     emb = plan.get("embedding")
     require(emb, "unexpected embedding_wire without a planned embedding")

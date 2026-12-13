@@ -734,7 +734,8 @@ def _stage1(spec, base, output, device, lifetime):
 
     plan = read_pin(base, spec["plan_inputs"])
     measured_environment(plan, spec, "capture")
-    rosters = campaign_rosters(plan, read_pin(base, spec["topology"]), spec, "Stage 1", base)
+    topology = read_pin(base, spec["topology"])
+    rosters = campaign_rosters(plan, topology, spec, "Stage 1", base)
     wires = []
     diags = read_tensors(base, spec["hout_diags"]) if "hout_diags" in spec else None
     for sub_spec, _, members, formats in rosters:
@@ -751,8 +752,9 @@ def _stage1(spec, base, output, device, lifetime):
         wires.append((root, catalog))
     emb = plan.get("embedding") if "embedding_wire" in spec else None
     if emb:
-        from .pact_campaign_io import embedding_catalog
-        require("formats" in emb, "Stage 1 requires a variable embedding menu")
+        from .pact_campaign_io import embedding_catalog, owns_lookup
+        require("formats" in emb and sum(owns_lookup(topology, sub) for sub, *_ in rosters) == 1,
+                "Stage 1 requires a variable embedding menu and its first decoder shard")
         emb_root, emb_catalog = embedding_catalog(plan, spec, base)
     fixed = plan["fixed_members"]
     block_menus = defaultdict(set)
@@ -1045,7 +1047,7 @@ def _stage1(spec, base, output, device, lifetime):
                     if fmt in static[name]:
                         row.update(input_scales_sha256=spec["input_scales"]["sha256"],
                                    input_global_scale=input_globals[member])
-            if emb:
+            if emb and owns_lookup(topology, sub_spec):
                 cells[emb_name] = emb_cells
                 for fmt, records in emb_catalog.items():
                     cache.setdefault(fmt, {}).update(records)

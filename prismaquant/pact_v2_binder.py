@@ -192,6 +192,7 @@ def _bound_tessera_rate(fmt, structure):
 class _Inventory:
     def __init__(self, receipt):
         self.zero = (0,) * receipt.scope.tensor_parallel
+        self.embedding = None
         self.censuses = {}
         self.private = defaultdict(int)
         self.shared = defaultdict(set)
@@ -317,7 +318,7 @@ class _Inventory:
             raise CoverageError(f"fixed resident census: {exc}") from exc
         coverage.require(all(n >= c for n, c in zip(declared, captured)),
                          f"fixed resident bytes {declared} do not cover the census {captured}")
-        if hasattr(self, "embedding"):
+        if self.embedding is not None:
             coverage.require(tuple(declared) == tuple(captured), "embedding floor differs from the fixed census")
         shared = frozenset(k for owner in owners for k in self.shared[owner])
         remaining = tuple(n - sum(self.prices[k][1][r] for k in shared) for r, n in enumerate(declared))

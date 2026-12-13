@@ -173,7 +173,7 @@ def lookup_prices(emb, receipt, costs, catalog):
                 "embedding resident bytes or B2 shape differ from plan")
         if fmt == "BF16":
             require(cost["b2"] == 0 and cost["wire_sha256"] is None, "invalid raw embedding price")
-            frame = dict(container_bytes=lookup_wire_bytes(fmt, emb["shape"], None))
+            frame = dict(container_bytes=lookup_wire_bytes(fmt, emb["shape"], None), source_sha256=receipt.scope.checkpoint_sha256)
         else:
             record, = catalog_roles(catalog, fmt, owner)
             blobs[fmt] = record["blob_bytes"]

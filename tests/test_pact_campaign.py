@@ -5502,6 +5502,7 @@ def test_lookup_joins_the_decoder_draw_with_existing_routes(tmp_path, stage1_bun
     from prismaquant.pact_campaign_io import captured_trace
 
     run, out, joined = stage1_bundle, tmp_path / "bundle", tmp_path / "joined"
+    out.mkdir()
     run.stage(run.spec | dict(shards=run.parts), tmp_path, out, device="cpu")
     shards = [dict(r, path=str(out / r["path"])) for r in campaign_json((out / "bundle.json").read_bytes())["shards"]]
     join_stage1(run.spec | dict(shards=shards), tmp_path, joined)
@@ -9310,7 +9311,7 @@ def test_dynamic_embedding_menu_and_export(tmp_path, embedding_inputs, put, monk
     from prismaquant.pact_campaign_plan import _plan_embedding
     from prismaquant.pact_campaign_offload import export_arm
     from prismaquant.pact_campaign_wire import wire_embedding, scored_wires
-    from prismaquant.pact_embedding import verify_lookup_storage
+    from prismaquant.pact_embedding import lookup_bytes, lookup_wire_bytes, verify_lookup_storage
 
     plan = read_pin(tmp_path, embedding_inputs["plan_inputs"])
     config = campaign_json((Path(plan["model"]) / "config.json").read_bytes())
@@ -9329,6 +9330,10 @@ def test_dynamic_embedding_menu_and_export(tmp_path, embedding_inputs, put, monk
     for i, tier in enumerate(("a16", "fp8", "blackwell")):
         all_formats = formats + ["TESSERA_E4M3_K1_R1024", "TESSERA_E2M1_K2_R896"]
         assert menu(all_formats, platform_tier=tier)["formats"] == all_formats[:3+i]
+    assert lookup_bytes("BF16", [96, 64], 2) == [64 * 64 * 2] * 2
+    assert lookup_wire_bytes("BF16", [96, 64], None) == 96 * 64 * 2
+    full = [low, high, BF + "_R2048", BF + "_R2816", "BF16"]
+    assert menu(full)["formats"] == full
     emb = menu(formats)
     assert emb["resident_bytes_by_rank"]["BF16"] == [64 * 256 * 2]
     plan.update(embedding=emb)

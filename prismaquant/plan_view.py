@@ -183,8 +183,11 @@ def _rank_prices(module: str, prices: Sequence[int] | None, info: _Doc | None,
         if len(expected) != tp or (prices is not None and tuple(prices) != expected):
             raise ValueError("embedding rank bytes differ from plan")
         for rank, size in enumerate(expected):
-            _, start, stop = _vocabulary_partition(embedding["shape"][0], tp, rank)
-            if (_check.integer(size, where=module, minimum=0) > 0) != (start < stop):
+            width, start, stop = _vocabulary_partition(embedding["shape"][0], tp, rank)
+            raw = embedding["format"] == "BF16"
+            _check.integer(size, where=module, minimum=0)
+            valid = size == width * embedding["shape"][1] * 2 if raw else (size > 0) == (start < stop)
+            if not valid:
                 raise ValueError(f"embedding price differs from rank {rank} ownership")
         if info is not None:
             whole = _check.integer(info["resident_bytes_resident_mode"], where=module, minimum=1)
@@ -207,7 +210,9 @@ def _stock_bytes(plan: _Doc, topology: _Doc | None, manifest: _Doc | None, fixed
         if len(stock) != tp:
             raise ValueError("fixed_resident differs from the plan ranks")
         if tp == 1:
-            gather = plan.get("embedding", {}).get("resident_bytes_by_rank", [0])[0]
+            emb = plan.get("embedding", {})
+            ranks = emb.get("resident_bytes_by_rank", [0])
+            gather = (ranks[emb["reference_format"]] if "formats" in emb else ranks)[0]
             if stock[0] != source_total + gather:
                 raise ValueError("fixed_resident differs from the Stage 0 inventory")
     if tp == 1 or not stock:
@@ -265,6 +270,7 @@ def _frames(plan: _Doc, profile: _Doc | None, manifest: _Doc | None, topology: _
 
     embedding: _Doc = _check.mapping(plan.get("embedding", {}), where="embedding")
     mtp: _Doc = _check.mapping(plan.get("mtp_plan", {}), where="mtp_plan")
+    raw_lookup = None
     if "embedding" in plan:
         owner = embedding_owner(_check.string(embedding.get("tensor"), where="embedding tensor"))
         if owner != embedding.get("owner") or owner in members:
@@ -272,8 +278,19 @@ def _frames(plan: _Doc, profile: _Doc | None, manifest: _Doc | None, topology: _
         members[owner] = (owner,)
         sources[owner] = embedding["tensor"]
         native[owner], runtime[owner] = owner, embedding["runtime_module"]
+        if "formats" in embedding:
+            fmt = embedding["reference_format"]
+            if manifest is not None:
+                info = manifest["modules"].get(owner)
+                fmt = _role_formats(info, {sources[owner]: owner})[0][owner] if info is not None else "BF16"
+            if fmt not in embedding["formats"]:
+                raise ValueError("unplanned embedding format")
+            if fmt == "BF16":
+                raw_lookup = owner
+            embedding = dict(embedding, format=fmt, entry=embedding["entries"].get(fmt),
+                             resident_bytes_by_rank=embedding["resident_bytes_by_rank"][fmt])
         fixed[owner] = _check.string(embedding["format"], where="embedding format")
-        if _entry_format(embedding["entry"]) != fixed[owner]:
+        if not raw_lookup and _entry_format(embedding["entry"]) != fixed[owner]:
             raise ValueError("embedding format differs from entry")
     if "mtp_plan" in plan:
         draft = mtp.get("formats", {})
@@ -298,7 +315,7 @@ def _frames(plan: _Doc, profile: _Doc | None, manifest: _Doc | None, topology: _
     if (set(names_all) != sources.keys() or len(names_all) != len(sources)
             or len(set(sources.values())) != len(sources)):
         raise ValueError("unit roster differs from plan sources")
-    if manifest is not None and ("export_partition" in manifest or set(native.values()) != manifest["modules"].keys()):
+    if manifest is not None and ("export_partition" in manifest or set(native.values()) - {raw_lookup} != manifest["modules"].keys()):
         raise ValueError("incomplete or unexpected manifest modules")
     if not prices.keys() <= members.keys():
         raise ValueError("unknown resident price owner")
@@ -308,10 +325,10 @@ def _frames(plan: _Doc, profile: _Doc | None, manifest: _Doc | None, topology: _
     for m, names in members.items():
         if not names:
             raise ValueError(f"empty module {m}")
-        info = manifest["modules"][native[m]] if manifest is not None else None
+        info = manifest["modules"].get(native[m]) if manifest is not None else None
         formats: dict[str, str] = {}
         shapes: dict[str, _Shape] = {}
-        if manifest is not None:
+        if manifest is not None and m != raw_lookup:
             if not info:
                 raise ValueError(f"missing manifest roles for {m}")
             formats, shapes = _manifest_roles(info, {sources[n]: n for n in names})

@@ -444,6 +444,8 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
     source = put("source.json", {original.name: file_sha256hex(original)})
     quant_params = sum(len(units) * 4 for units in members.values()) + sum(t.numel() for t in raw.values())
     first_fixed = sum(tensor.size for tensor in fixed_text.values())
+    if dynamic:
+        plan_extra["unquantizable_unique_params"] = first_fixed + 4 * sum(map(len, fixed_members.values())) + 2
     plan = put("plan.json", dict(topology_sha256=topology["sha256"],
                                  total_unique_params=quant_params + first_fixed
                                  + 4 * sum(map(len, fixed_members.values())) + 2,
@@ -3195,8 +3197,17 @@ def test_embedding_frontier_packages_each_budget_and_authenticates_raw_bytes(tmp
 
     formats = [BF + "_R1024", BF + "_R1536", "BF16"]
     spec = _make_campaign(tmp_path, monkeypatch, embed_format=formats)
+    spec.update(repo_id="rdtand/fixture", base_model="org/base",
+                public_serving_image="ghcr.io/owner/test@" + QWEN4_IMAGE.split("@")[1])
     variants = spec["variants"]
-    compare_variant_frontiers(variants, tmp_path)
+    comparison = compare_variant_frontiers(variants, tmp_path)
+    plan = _json(tmp_path / "plan.json")
+    for point in comparison["variants"]["blackwell"]["cases"]["full"]["pareto_curve"]:
+        disk = point["wire_bytes"] + sum(plan["fixed_source_bytes"].values())
+        assert point["total_disk_bytes"] == disk
+        assert point["whole_model_disk_bpp"] == 8 * disk / plan["total_unique_params"]
+        assert point["whole_model_resident_bpp"] == 8 * sum(point["resident_by_rank"]) / plan["total_unique_params"]
+        assert point["payload_bpp"] == 8 * point["wire_bytes"] / plan["quantizable_params"]
     _, _, frontier, _ = catalog_frontier(tmp_path, variants["blackwell"])
     assert frontier["independent_python_verified"]
     owner = FIXED.removesuffix(".weight")
@@ -3204,7 +3215,11 @@ def test_embedding_frontier_packages_each_budget_and_authenticates_raw_bytes(tmp
     root = _package(tmp_path, spec)
     verify_revision_trees(root, spec=tmp_path / "hf.json")
     catalog = _open(root)
-    emb = _json(tmp_path / "plan.json")["embedding"]
+    for name, raw_lookup in (("main", False), ("blackwell-max-vl", True)):
+        assert _json(root / name / "shipcard.json")["build"]["revision"] == name
+        assert (owner in _json(root / name / CONFIG)["quantization_config"]["ignore"]) == raw_lookup
+        assert (owner in _json(root / name / MANIFEST)["modules"]) != raw_lookup
+    emb = plan["embedding"]
     index = sorted(catalog.table["blocks"]).index(owner)
     for fmt in formats:
         cap = gb_bytes("18") + emb["resident_bytes_by_rank"][fmt][0]

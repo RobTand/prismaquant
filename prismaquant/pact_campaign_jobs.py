@@ -17,7 +17,7 @@ from .pact_campaign_plan import assignment_menus, candidate_format, output_head_
 from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, WIRE_PLACEMENT, X86_PLACEMENT, catalog_roles, lane_bound, placement_feasible, placement_layout, require_plan_serving_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, recorded_trace_digests, trace_digests, trace_pins, write
 from .pact_campaign_io import expected_wire_producer, require_wire_producer_receipt, sensitivity_shards_digest
-from .pact_campaign_io import Stage2TokenWindows, stage2_split
+from .pact_campaign_io import Stage2TokenWindows, stage2_split, owns_lookup
 from .pact_shard_planner import HostEnvelope, LayerCostProfile, ShardPlan, plan_shards
 from .pact_planning_contracts import NumericClass, expected_numeric_class
 from .pact_wire_catalog import check_wire_origins, physical_role, physical_wire_copies
@@ -799,8 +799,7 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
         if "embedding_wire" in fields:
             require(stage in ("stage1", "export-arm") and plan.get("embedding"), "embedding_wire requires a planned embedding")
         if stage == "stage1" and "formats" in plan.get("embedding", {}):
-            if any(shard["block"] == topology["blocks"][0]["module"] and shard["start"] == 0
-                   for shard in inputs.get("shards", [inputs])):
+            if any(owns_lookup(topology, shard) for shard in inputs.get("shards", [inputs])):
                 require("embedding_wire" in fields, "Stage 1 requires the embedding wire pin")
             else:
                 fields.pop("embedding_wire", None)
@@ -1193,10 +1192,8 @@ def join_stage1(spec, base, output, *, final_output=None):
             if sparse is None and "unit_formats" in inputs:
                 require(selected.keys() == set(block["members"][start:end]) and
                         all(set(menu) == units[n] for n, menu in selected.items()), "incomplete B2 format menu")
-            if lookup and any(lookup in group for group in table.values()) or (
-                    lookup and not emb["entries"] and "embedding_wire" in inputs and shard["block"] == topology["blocks"][0]["module"]):
+            if lookup and not repair and "embedding_wire" in inputs and owns_lookup(topology, shard):
                 from .pact_campaign_io import embedding_catalog
-                require(not repair, "a lookup cannot use a Linear wire repair")
                 emb_root, records = embedding_catalog(plan, inputs, base)
                 for f, group in records.items():
                     row = group[lookup]

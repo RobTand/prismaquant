@@ -104,6 +104,8 @@ def stock_lookup_owners(receipt, lookup):
         raise ValueError("invalid embedding shape")
     owners = sorted((k, m) for k, op in receipt.scope.operators.items() if op.family == "stock"
                     for m in op.modules if m in (runtime, runtime + ".gather"))
+    if not owners or receipt.inventory_basis != "resident_tensors":
+        raise ValueError("embedding lookup requires a complete stock census")
     for row in receipt.resident_inventory:
         keys = {(o.operator, o.module) for o in row.owners}
         if keys.intersection(owners) and not keys.issubset(owners):
@@ -146,4 +148,4 @@ def reference_plan_digest(plan):
     fixed.update(format=fmt, entry=emb["entries"][fmt], resident_bytes_by_rank=rank_bytes(emb, fmt))
     params = plan["quantizable_params"] - prod(emb["shape"])
     return codec.sha256(plan | dict(embedding=fixed, quantizable_params=params,
-                                    unquantizable_unique_params=plan["total_unique_params"] - params))
+                                    unquantizable_unique_params=plan["unquantizable_unique_params"] + prod(emb["shape"])))
