@@ -5509,6 +5509,14 @@ unchanged. CPU regression and controlled-profile evidence do not establish
 regression, before/after profiles and both-Spark telemetry are recorded in
 [the dated evidence](results/2026-09-30_render_read_bound_cpu.md).
 
+Re-stamped 2026-12-13 (Refs PQ #1247): `_prepare_file_read_bound` issues the
+distinct render path `stat` calls on `io_engine.ENGINE`, one batch of
+`ENGINE.width` at a time, the same shape as `retained_admission_targets`. It
+reads the results in first-seen order, so the maximum and each refusal are the
+ones the serial loop gave. It has no flag, no cache and no new pool. The
+evidence is a CPU regression test of overlap and operation counts. It does
+not establish a representative NFS or Spark preparation speed-up.
+
 Re-stamped 2026-09-30 (PQ #1820, Refs #1091): a newly sealed container spec
 can explicitly declare a separate compilation-cache ROOT/MAX pair through the
 existing local-scratch registry. PB charges that ceiling independently; command
