@@ -13,12 +13,20 @@ class Stage1Space(NamedTuple):
     host: int = 0
     decode: int = 0
     score: int = 0
+    score_host: int = 0
+
+    def beside(self, device, host):
+        """Charge a concurrent source read once, during both decode and scoring."""
+        if not (device or host):
+            return self
+        return self._replace(host=self.host + host, decode=self.decode + device,
+                             score=self.score + device if self.score else 0, score_host=host)
 
     def check(self, callback):
         decode = reserve_allocation(callback, "Stage 1 wire decode", cpu_bytes=self.host,
                                     device_bytes=self.renders + self.decode)
         return decode and (not self.score or reserve_allocation(callback, "Stage 1 scoring workspace",
-                               device_bytes=self.renders + self.score))
+                               cpu_bytes=self.score_host, device_bytes=self.renders + self.score))
 
 
 def stage1_space(weights, records, *, cuda, sigma_bytes, graph_bytes, gpu_unpack=True):
@@ -82,13 +90,14 @@ def stage1_waves(spaces, guard, *, single=False):
                 high = mid - 1
         return low
 
-    max_payload = capacity(0) - min(s.score for s in spaces.values())
+    score_host = max(s.score_host for s in spaces.values())
+    max_payload = capacity(score_host) - min(s.score for s in spaces.values())
     groups = defaultdict(list)
     for key, item in spaces.items():
         # For a decode to fit, cumulative render bytes must finish by this
         # limit. Earliest limit first is feasible whenever any order is.
         deadline = min(max_payload, capacity(item.host) - item.decode)
-        score_limit = capacity(0) - item.score
+        score_limit = capacity(score_host) - item.score
         if item.renders > min(deadline, score_limit):
             if single:
                 return []
@@ -172,7 +181,7 @@ def reserve_stage1_wave(check, wave, spaces):
         resident += item.renders
         requests.append((item.host, resident + item.decode))
         score = max(score, item.score)
-    requests.append((0, resident + score))
+    requests.append((max(spaces[key].score_host for key in wave), resident + score))
     peak = -1
     for host, device in sorted(requests, reverse=True):
         if device > peak:

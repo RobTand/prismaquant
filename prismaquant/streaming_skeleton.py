@@ -427,6 +427,10 @@ def load_streaming_config_from_bytes(source_model, raw, *, reserve_bytes=None, t
 
     if reserve_bytes is not None:
         reserve_bytes(len(raw))
+    if config_dict.get("model_type") == "kimi_k2" and config_dict.get("architectures") == ["DeepseekV3ForCausalLM"]:
+        # Transformers has no K2 AutoConfig entry. Its checkpoint declares the stock DeepSeek decoder.
+        from transformers import DeepseekV3Config
+        return DeepseekV3Config.from_dict(config_dict)
     with NamedTemporaryFile(suffix=".json") as config:
         config.write(raw)
         config.flush()
@@ -461,7 +465,7 @@ def build_streaming_skeleton(config, *, multimodal: bool,
         config, multimodal=multimodal, log_prefix=log_prefix)
     attention_kwargs = ({"attn_implementation": attn_implementation}
                         if attn_implementation is not None else {})
-    if getattr(config, "model_type", None) in {"qwen4_moe", "qwen4_moe_text"}:
+    if getattr(config, "model_type", None) in {"qwen4_moe", "qwen4_moe_text", "deepseek_v3", "kimi_k2"}:
         # The capture hooks identify each expert by its F.linear weight view.
         attention_kwargs["experts_implementation"] = "eager"
     auto_options = (_streaming_auto_model_options(config)

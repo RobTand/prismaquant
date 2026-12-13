@@ -398,7 +398,7 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
         return model, profile, source_files
 
 
-def streamed_teacher(plan, spec, base, output, scope, *, device, resource_check, resource_probe):
+def streamed_teacher(plan, spec, base, output, scope, *, device, resource_check, resource_probe, source_authentication=None):
     """Stage 1's teacher: the head resident and one decoder layer installed at a time (no R1 limit).
 
     Returns ``(model, profile, source_files, install, release, attest, window, inflight)``; ``scope`` owns the stream.
@@ -411,10 +411,45 @@ def streamed_teacher(plan, spec, base, output, scope, *, device, resource_check,
         hooks.extend(rest)
         return model
     return (*native_teacher(plan, spec, base, output, device=device, resource_check=resource_check,
-                            load=load, scope=scope), *hooks)
+                            load=load, scope=scope, source_authentication=source_authentication), *hooks)
 
 
-def capture_routes(model, stacks, splits, *, batch=1):
+@contextmanager
+def capture_teacher(plan, spec, base, output, guard, *, source_authentication=None):
+    """Use the Stage 1 source window when the BF16 teacher already exceeds the capture budget."""
+    from .memory_management import reserve_allocation, release_streamed_anchor_allocator_cache
+
+    options = dict(device=guard.device, source_authentication=source_authentication, resource_check=guard.check)
+    size = 2 * plan.get("total_unique_params", 0)
+    if not size or reserve_allocation(guard.reservation_probe(), "resident teacher", device_bytes=size):
+        model, profile, _ = native_teacher(plan, spec, base, output, **options, prefetch_headroom=(
+            lambda: min(guard.headroom_bytes(), guard.device_headroom_bytes())) if guard.device.type == "cuda" else None)
+        yield model, profile, None
+        return
+
+    with ExitStack() as scope:
+        model, profile, _, install, release, attest, window, _ = streamed_teacher(
+            plan, spec, base, output, scope, **options, resource_probe=guard.reservation_probe)
+
+        @contextmanager
+        def stream(index, ahead=None, workspace=None):
+            if ahead is not None and workspace:
+                device, host = window
+                if not reserve_allocation(guard.reservation_probe(), "fit source prefetch",
+                        cpu_bytes=host + workspace["cpu_bytes"], device_bytes=device + workspace["device_bytes"]):
+                    ahead = None
+            install(index, ahead)
+            try:
+                yield
+            finally:
+                release(index)
+                release_streamed_anchor_allocator_cache(guard.device)
+
+        yield model, profile, stream
+        model._prismaquant_resident_source_initialization = attest()
+
+
+def capture_routes(model, stacks, splits, *, batch=1, stream=None):
     """Capture the indices and weights received by the native experts, ``batch`` sequences per forward.
 
     The batch is a campaign property, as the expert backend is: a router GEMM over more rows may round differently.
@@ -437,15 +472,34 @@ def capture_routes(model, stacks, splits, *, batch=1):
             handles.enter_context(module.register_forward_pre_hook(partial(tap, layer)))
         for split, windows in splits.items():
             draws = defaultdict(list)
-            for first in range(0, len(windows), batch):
-                tokens = windows[first:first + batch]
-                received.clear()
-                model(input_ids=tokens, use_cache=False)
-                require(received.keys() == stacks.keys(), "native forward missed a routed stack")
+            groups = windows.split(batch)
+            def collect(tokens, expected):
+                require(received.keys() == expected, "native forward missed a routed stack")
                 for layer, (ids, weights) in received.items():
                     require(ids.ndim == 2 and ids.shape[0] == tokens.numel(), "invalid native route shape")
                     for key, value in (("topk_ids", ids), ("topk_weights", weights)):
                         draws[f"{split}.layers.{layer}.{key}"].extend(value.view(len(tokens), -1, value.shape[-1]))
+                received.clear()
+
+            if stream is None:
+                for tokens in groups:
+                    model(input_ids=tokens, use_cache=False)
+                    collect(tokens, stacks.keys())
+            else:
+                from .layer_major import layer_calls, verify_boundary
+                from .layer_streaming import _get_layer_list
+                verify_boundary(model, windows[0])
+                hidden, calls = zip(*(layer_calls(model, tokens) for tokens in groups), strict=True)
+                hidden = list(hidden)
+                layers = _get_layer_list(model)[1]
+                for i, layer in enumerate(layers):
+                    with stream(i, i + 1 if i + 1 < len(layers) else None):
+                        for j, tokens in enumerate(groups):
+                            args, kwargs = calls[j][i]
+                            out = layer(hidden[j], *args, **kwargs)
+                            hidden[j] = out[0] if isinstance(out, tuple) else out
+                            collect(tokens, {i} if i in stacks else set())
+                del hidden, calls
             packed.update({key: torch.stack(rows) for key, rows in draws.items()})
     return packed
 
@@ -519,7 +573,7 @@ def _stage1_saved_activations(config, first_layer, tokens):
         return 0
     hidden = config.hidden_size
     heads = getattr(config, "num_attention_heads", 0)
-    head_dim = getattr(config, "head_dim", None) or hidden // max(heads, 1)
+    head_dim = getattr(config, "qk_head_dim", None) or getattr(config, "head_dim", None) or hidden // max(heads, 1)
     layer_types = getattr(config, "layer_types", ()) or ()
     linear = layer_types[first_layer:config.num_hidden_layers].count("linear_attention")
 
@@ -527,7 +581,7 @@ def _stage1_saved_activations(config, first_layer, tokens):
     mlp = (getattr(config, "intermediate_size", 0) or 0) + (getattr(config, "shared_expert_intermediate_size", 0) or 0)
     routed = getattr(config, "num_experts_per_tok", 0) or 0
     moe = getattr(config, "moe_intermediate_size", 0) or 0
-    experts = getattr(config, "num_experts", 0) or 0
+    experts = getattr(config, "num_experts", None) or getattr(config, "n_routed_experts", 0) or 0
     block = depth * tokens * (4 * hidden + 4 * mlp + routed * (hidden + 4 * moe + 4) + 2 * experts)
     # Eager attention keeps Q/K/V, gate rows and both softmax dtypes.
     attention = (depth - linear) * heads * tokens * (8 * head_dim + 2 * tokens)
@@ -576,8 +630,7 @@ def _admit_stage1_window(guard, window, recompute, fixed):
         if recompute and not reserve_allocation(check, "Stage 1 layer recompute", cpu_bytes=host,
                                                 device_bytes=recompute + device):
             return False
-        return all(work._replace(host=work.host + host, decode=work.decode + device).check(check)
-                   for work in fixed)
+        return all(work.beside(device, host).check(check) for work in fixed)
 
     if isinstance(window, tuple):
         reserve(guard.check)
@@ -770,35 +823,57 @@ def _stage1(spec, base, output, device, lifetime):
         return _stage1_layer_bytes(config, layer, fit.shape[1], width, *taps_at.get(layer, ({}, [])), traces,
                                    spec["k_probes"], boundary, batch)
     sigma = 16 * len(set(BF16_GRID.values)) + 8
-    spaces, fixed_work, group_members = {}, {}, {}
+    spaces, fixed_work = {}, {}
     gpu_unpack = fit.device.type == "cuda" and find_spec("triton") is not None
+    def space(i, aliases, names):
+        fixed_block = rosters[i][1]["module"] in fixed
+        return stage1_space({n: weights_by_shard[i][n] for n in names}, wires[i][1][aliases[0]],
+                            cuda=fit.device.type != "cpu", sigma_bytes=sigma, gpu_unpack=gpu_unpack,
+                            graph_bytes=0 if fixed_block else layer_bytes(layer_of[i]))
+
+    def partition(work, device_bytes, cpu_bytes):
+        """Split only a refused routed group. Keep each expert's projections and all wire aliases together."""
+        fits = guard.reservation_probe()
+        def chunks(key, request):
+            i, aliases, names = key
+            if rosters[i][1]["module"] in plan["stacks"] and not request.beside(device_bytes, cpu_bytes).check(fits):
+                experts = defaultdict(list)
+                for name in names:
+                    experts[plan["expert_units"][name]["expert"]].append(name)
+                if len(experts) > 1:
+                    groups = list(experts.values())
+                    mid = len(groups) // 2
+                    for half in (groups[:mid], groups[mid:]):
+                        members = tuple(n for expert in half for n in expert)
+                        yield from chunks((i, aliases, members), space(i, aliases, members))
+                    return
+            yield key, request
+        return dict(pair for key, item in work.items() for pair in chunks(key, item))
+
     for i, ((sub_spec, block, _, formats), weights) in enumerate(zip(rosters, weights_by_shard, strict=True)):
         root, catalog = wires[i]
         menus = sub_spec.get("unit_formats", dict.fromkeys(weights, formats))
-        fixed_block = block["module"] in fixed
         groups = defaultdict(list)
         for name in weights:
             for group in render_groups(catalog, menus[name], name, root):
                 groups[tuple(fmt for fmt, _ in group)].append(name)
         for aliases, names in groups.items():
-            group_members[i, aliases] = names
-            request = stage1_space({n: weights[n] for n in names}, catalog[aliases[0]], cuda=fit.device.type != "cpu",
-                                   sigma_bytes=sigma, graph_bytes=0 if fixed_block else layer_bytes(layer_of[i]),
-                                   gpu_unpack=gpu_unpack)
-            (fixed_work if fixed_block else spaces)[i, aliases] = request
-    first = min((layer_of[i] for i, _ in spaces), default=config.num_hidden_layers)
+            work = fixed_work if block["module"] in fixed else spaces
+            work[i, aliases, tuple(names)] = space(i, aliases, names)
+    first = min((layer_of[i] for i, _, _ in spaces), default=config.num_hidden_layers)
     recompute = {layer: layer_bytes(layer) for layer in range(first, config.num_hidden_layers + 1)}
     largest = _stage1_sweep_bytes(config, fit.shape[1], boundary, batch, recompute)
+    if fixed_work:
+        fixed_work = partition(fixed_work, *window)
     window_device, window_host = _admit_stage1_window(guard, window, largest if spaces else 0, fixed_work.values())
 
     cells_by_shard = [defaultdict(dict) for _ in rosters]
     identities = [{} for _ in rosters]
-    def decode(i, aliases, role_views=None):
+    def decode(i, aliases, names, role_views=None):
         # The views of an installed layer: a streamed layer has new storage at each install.
-        sub, block, members, _ = rosters[i]
+        _, block, _, _ = rosters[i]
         root, catalog = wires[i]
-        weights = block_projections(plan, block, members, modules, profile, sparse="unit_formats" in sub)[0]
-        selected = {n: weights[n] for n in group_members[i, aliases]}
+        selected = block_projections(plan, block, names, modules, profile, sparse=True)[0]
         rendered, cells = scored_wires(selected, aliases, root, catalog, plan["source_keys"], identities[i], role_views)
         for member, candidates in cells.items():
             cells_by_shard[i][member].update(candidates)
@@ -806,14 +881,14 @@ def _stage1(spec, base, output, device, lifetime):
 
     # A fixed-only job walks every layer, so the initialization audit covers the whole source.
     count = config.num_hidden_layers
-    walk = sorted({layer_of[i] for i, _ in fixed_work} | (set() if spaces else set(range(count))))
+    walk = sorted({layer_of[i] for i, _, _ in fixed_work} | (set() if spaces else set(range(count))))
     for position, layer in enumerate(walk):
         if layer < count:
             install(layer, next((after for after in walk[position + 1:] if after < count), None))
         try:
-            for i, aliases in fixed_work:
+            for i, aliases, names in fixed_work:
                 if layer_of[i] == layer:
-                    decode(i, aliases)
+                    decode(i, aliases, names)
         finally:
             if layer < count:
                 release(layer)
@@ -823,13 +898,14 @@ def _stage1(spec, base, output, device, lifetime):
         release_streamed_anchor_allocator_cache(fit.device)
     result, seen = {}, {}
     thresholds = {(n, f): v for n, menu in (spec.get("early_stop_bounds") or {}).items() for f, v in menu.items()}
-    require(thresholds.keys() <= {(n, f) for (i, aliases), names in group_members.items() if (i, aliases) in spaces
+    require(thresholds.keys() <= {(n, f) for _, aliases, names in spaces
                                   for n in names for f in aliases}, "unknown Stage 1 early-stop cell")
     with ExitStack() as scope:
         if spaces:
             # The reverse sweep always recomputes the head, priced or not.
-            peak = max(*(s.renders + max(s.decode, s.score) for s in spaces.values()), largest) + window_device
-            host = max(s.host for s in spaces.values()) + window_host
+            placement = partition(spaces, window_device, window_host)
+            peak = max(*(s.renders + max(s.decode, s.score) for s in placement.values()), largest) + window_device
+            host = max(s.host for s in placement.values()) + window_host
             reading = guard.check("Stage 1 scratch placement")
             progress(f"scratch placement beside device {peak} host {host} bytes: available "
                      f"{reading.get('host_mem_available_bytes')} reserved {reading.get('cuda_reserved_bytes')} "
@@ -853,15 +929,19 @@ def _stage1(spec, base, output, device, lifetime):
                     return projection_taps(dense_at, [(module, groups, partial(_stage1_route_at, traces[at], sequences))
                                                       for module, groups, at in stacks_at], observe)
                 # The next layer's prefetch is not in the guard's reading until it lands: charge it to every wave.
-                pending = inflight()
-                reserve_allocation(guard.check, "Stage 1 layer recompute", device_bytes=recompute[layer] + pending)
-                layer_spaces = {key: item._replace(decode=item.decode + pending, score=item.score + pending)
-                                for key, item in spaces.items() if layer_of[key[0]] == layer}
-                waves = stage1_waves(layer_spaces, guard) if layer_spaces else [[]]
+                pending, host = inflight()
+                reserve_allocation(guard.check, "Stage 1 layer recompute", cpu_bytes=host, device_bytes=recompute[layer] + pending)
+                def plan_waves(remaining):
+                    ahead = inflight()
+                    chunks = partition(remaining, *ahead)
+                    charged = {key: item.beside(*ahead) for key, item in chunks.items()}
+                    return chunks, charged, stage1_waves(charged, guard) if charged else [[]]
+
+                chunks, layer_spaces, waves = plan_waves({k: s for k, s in spaces.items() if layer_of[k[0]] == layer})
                 counts_at = None
                 while waves:
                     if layer_spaces and not reserve_stage1_wave(guard.reservation_probe(), waves[0], layer_spaces):
-                        waves = stage1_waves({key: layer_spaces[key] for wave in waves for key in wave}, guard)
+                        chunks, layer_spaces, waves = plan_waves({key: chunks[key] for wave in waves for key in wave})
                     wave = waves.pop(0)
                     # The input cotangents replace the output cotangents that each wave reads; no layer reads the first's.
                     windows = sweep.windows(layer, taps, expected=dense_at.keys(), propagate=not waves and layer > first)
@@ -874,9 +954,9 @@ def _stage1(spec, base, output, device, lifetime):
                     menus = {member: [] for i, (_, block, members, _) in enumerate(rosters)
                              if layer_of[i] == layer and block["module"] not in fixed for member in members}
                     progress(f"layer {layer}: decode {len(wave)} groups of physical wires")
-                    for i, aliases in wave:
-                        renders.update(decode(i, aliases, role_views))
-                        for member in group_members[i, aliases]:
+                    for i, aliases, names in wave:
+                        renders.update(decode(i, aliases, names, role_views))
+                        for member in names:
                             menus[member].extend(aliases)
                     del role_views
                     progress(f"layer {layer}: decoded {len(renders)} renders")
@@ -884,6 +964,7 @@ def _stage1(spec, base, output, device, lifetime):
                                                 structures=member_structures, windows=windows, rank_k=rank_k,
                                                 early_stop_bounds={k: thresholds[k] for k in renders if k in thresholds} if thresholds else None)
                     progress(f"layer {layer}: scored wave, {len(waves)} waves left")
+                    require(counts.keys() == menus.keys(), "incomplete Stage 1 gradient counts")
                     require(counts_at is None or counts_at == counts, "gradient counts differ across Stage 1 waves")
                     counts_at = counts
                     result.update(scores)
