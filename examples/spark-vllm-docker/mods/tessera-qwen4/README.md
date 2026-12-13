@@ -15,7 +15,7 @@ This mod prepares the `vllm-node` image for a Tessera Qwen4 checkpoint. Apply it
 2. It installs `tessera-quant` at commit `8c6fa26cd7fe84701ea90897f3bf75d143217799` with
    `uv pip install --no-deps --no-build-isolation`. It reads the installed commit before and after.
 
-The script stops with a non-zero status when a source line is not the expected line, or when the
+`run.sh` itself has not run in a container. The script stops with a non-zero status when a source line is not the expected line, or when the
 installed Tessera is not the pinned commit. It writes no file before all lines agree.
 
 The image must have `git`, `uv` and `setuptools` 77 or later. Tessera compiles its CUDA sources

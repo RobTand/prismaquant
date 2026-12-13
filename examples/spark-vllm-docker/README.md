@@ -87,13 +87,25 @@ A test compares each command with `serve_command` in `prismaquant/pact_checkpoin
 
 The recipe file writes each JSON brace two times, because the runner applies `str.format` to the command.
 
+The command has only the placeholders `{model}`, `{host}` and `{port}`. The runner options `--gpu-mem`,
+`--max-model-len` and `--tp` have no effect. Put other vLLM arguments after `--`:
+
+```sh
+./run-recipe.sh qwen4-35b-a3b-tessera-mod --solo -- --gpu-memory-utilization 0.8 --max-model-len 32768
+```
+
 ## Limits
 
 - No GPU run and no container run was done for these files. The tests read the files only.
 - On 2026-12-13, the Hub repository and the GHCR image refused a request without credentials
   (HTTP 401 and HTTP 403). Set `CONTAINER_HF_TOKEN` and use `docker login ghcr.io` until they are public.
+- That `main` is the text-only checkpoint comes from issue #6337. It was not read from the Hub.
+  The `select` command prints the revision and the arguments of each checkpoint.
 - Mod mode is outside the reviewed Qwen4 cells of the Tessera runtime contract. Those cells name
-  exact images. Tessera does not read the image name during a serve, thus it does not refuse the run.
+  exact images. In the pinned Tessera source, only the export admission, the census and the receipt
+  tools compare the image name. No serve has shown that the plugin accepts `vllm-node`.
+- `patch_vllm.py` was applied to the vLLM source of the reviewed image and to vLLM `main` at
+  `e1881041a3a6`. The `vllm-node` image follows vLLM `main`. A later change there can make the script refuse.
 - The two modes use different Tessera commits. The image has `980c6d76b353`. The mod installs the
   pin in `prismaquant/tessera_runtime/tessera_serving_runtime_pin.json`.
 - The recipes use no Qwen4 reasoning parser and no Qwen4 tool-call parser.
