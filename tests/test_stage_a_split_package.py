@@ -47,6 +47,7 @@ from tools.build_stagea_split_package import (
     build,
     quantum_manifest_name,
 )
+from tools import build_stagea_split_package as builder
 
 LAYERS = 5
 WALK_READS = ("walk/census.json", "walk/merged_checkpoint.json.parts/units/0.pkl")
@@ -315,3 +316,14 @@ def test_the_builder_refuses_a_row_that_is_not_on_disk_and_an_existing_package(
     _build(tmp_path, root)
     with pytest.raises(FileExistsError):
         _build(tmp_path, root)
+
+# --- moved from test_split_package_cli_docstring.py --------------------------------
+# The manifest builder's argument help does not require Python docstrings.
+
+@pytest.mark.parametrize("doc", [None, "Description.\n\nDetails."])
+def test_argument_help_survives_stripped_module_docstring(monkeypatch, capsys, doc):
+    monkeypatch.setattr(builder, "__doc__", doc)
+    with pytest.raises(SystemExit) as exc:
+        builder.main(["--help"])
+    assert exc.value.code == 0
+    assert "--original-manifest" in capsys.readouterr().out
