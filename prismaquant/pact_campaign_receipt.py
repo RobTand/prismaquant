@@ -650,6 +650,7 @@ def assemble_stage2(spec, base, output):
         if key in spec:
             copy(key,spec[key])
     from safetensors import safe_open
+    from .tensor_digests import token_ids_int32_sha256
 
     populations, spans = {}, {}
     if "source_token_spans" in spec:
@@ -666,7 +667,7 @@ def assemble_stage2(spec, base, output):
                 rows = campaign_json(metadata["source_token_spans"])
                 require(spans.setdefault(split, rows) == rows, "source token spans differ from contract")
         populations[split] = ids
-    windows = Stage2TokenWindows(populations)
+    windows = Stage2TokenWindows(populations, token_ids_int32_sha256)
     require_trace_pair(spec, base, plan=plan, **populations)
     check_source_spans(populations, spans)
     coordinates, synchronous = windows.coordinates, {}

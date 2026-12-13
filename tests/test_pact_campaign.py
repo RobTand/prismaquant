@@ -1521,11 +1521,12 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
                 metadata["source_token_spans"] = codec.text([
                     dict(corpus="books", document=str(i), start=start, end=start + len(row)) for i, row in enumerate(rows)])
         return write(tmp_path, name, save({"input_ids": torch.tensor(rows)}, metadata=metadata))
-    fit = tokens("fit", [[17]*width, [18]*width])
-    gate = tokens("gate", [[18], [17]] if change == "overlap" else [[23]*width, [24]*width])
     if change == "measured_overlap":
         fit = tokens("fit", [[17, 18], [25, 26]])
         gate = tokens("gate", [[17], [23]])
+    else:
+        fit = tokens("fit", [[17]*width, [18]*width])
+        gate = tokens("gate", [[18], [17]] if change == "overlap" else [[23]*width, [24]*width])
     source_files = put("files", {"model.safetensors":"1"*64})
     if on_policy:
         fit, gate, source_files = (pair[key] for key in ("fit_ids", "gate_ids", "source_files"))

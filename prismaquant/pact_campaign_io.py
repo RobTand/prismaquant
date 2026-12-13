@@ -152,9 +152,15 @@ def stage2_split(layout):
 class Stage2TokenWindows:
     """Check full token rows and measured phase windows across Stage 2 splits."""
 
-    def __init__(self, populations):
+    @classmethod
+    def from_pins(cls, base, refs):
         from .tensor_digests import token_ids_int32_sha256
 
+        return cls({split: read_tensors(base, ref).get("input_ids") for split, ref in refs.items()},
+                   token_ids_int32_sha256)
+
+    def __init__(self, populations, token_digest):
+        self.token_digest = token_digest
         self.populations = {}
         self.coordinates, self.shapes, self.windows = {}, {}, {}
         for split, ids in populations.items():
@@ -164,14 +170,12 @@ class Stage2TokenWindows:
             require(ids.min().item() >= 0 and ids.max().item() < 2**31, f"invalid token window in {split}")
             self.populations[split] = ids
             self.windows[split] = {
-                token_ids_int32_sha256([row]): f"full row window {i}, context_length={ids.shape[1]}"
+                token_digest([row]): f"full row window {i}, context_length={ids.shape[1]}"
                 for i, row in enumerate(ids)
             }
         require(self.windows["fit"].keys().isdisjoint(self.windows["gate"]), "fit and gate token windows overlap")
 
     def add(self, split, phases):
-        from .tensor_digests import token_ids_int32_sha256
-
         if split in self.coordinates:
             require(exact_json_equals(self.coordinates[split], phases), "ordered phase coordinates differ")
             return self.shapes[split]
@@ -189,7 +193,7 @@ class Stage2TokenWindows:
                     and type(length) is int and 0 < length <= ids.shape[1], f"invalid phase coordinates in {where}")
             shapes[phase] = dict(M=len(windows) * length, batch_size=len(windows), context_length=length)
             for i in windows:
-                digest = token_ids_int32_sha256([ids[i, :length]])
+                digest = self.token_digest([ids[i, :length]])
                 location = f"phase {phase!r}, window {i}, context_length={length}"
                 if digest in self.windows[opposite]:
                     raise ValueError(f"fit and gate measured token windows overlap: {split} {location} matches "

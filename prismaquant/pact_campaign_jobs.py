@@ -17,7 +17,7 @@ from .pact_campaign_plan import assignment_menus, candidate_format, output_head_
 from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, WIRE_PLACEMENT, X86_PLACEMENT, catalog_roles, lane_bound, placement_feasible, placement_layout, require_plan_serving_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, recorded_trace_digests, trace_digests, trace_pins, write
 from .pact_campaign_io import expected_wire_producer, require_wire_producer_receipt, sensitivity_shards_digest
-from .pact_campaign_io import Stage2TokenWindows, read_tensors, stage2_split
+from .pact_campaign_io import Stage2TokenWindows, stage2_split
 from .pact_shard_planner import HostEnvelope, LayerCostProfile, ShardPlan, plan_shards
 from .pact_planning_contracts import NumericClass, expected_numeric_class
 from .pact_wire_catalog import check_wire_origins, physical_role, physical_wire_copies
@@ -364,7 +364,7 @@ def _check_stage2_windows(base, common, requests):
     refs = {split: requests[0][f"{split}_ids"] for split in ("fit", "gate")}
     require(all(request[f"{split}_ids"] == ref for request in requests for split, ref in refs.items()),
             "Stage 2 arms use different fit_ids or gate_ids pins")
-    windows = Stage2TokenWindows({split: read_tensors(base, ref).get("input_ids") for split, ref in refs.items()})
+    windows = Stage2TokenWindows.from_pins(base, refs)
     for request in requests:
         windows.add(stage2_split(request["placement"]["layout"]), request.get("phases"))
     if "phases" in common:
