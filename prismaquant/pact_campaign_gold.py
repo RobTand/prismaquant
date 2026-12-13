@@ -186,10 +186,16 @@ def score_window(probe, tokens, destination, teacher):
 
 def teacher_index(gold, scope, gate, ids):
     """Refuse a ``teacher_logits.json`` index of another gate or with malformed window metadata."""
+    teacher_windows(gold, gate, ids)
+    require(gold.get("scope_digest") == scope.digest() and gold.get("model_sha256") == scope.checkpoint_sha256,
+            "wrong held-out teacher")
+
+
+def teacher_windows(gold, gate, ids):
+    """Check the token binding and file layout independently of a serving campaign."""
     windows = gold.get("windows") if isinstance(gold, dict) else None
     require(isinstance(windows, list) and all(isinstance(w, dict) for w in windows), "invalid teacher window metadata")
-    require(gold.get("scope_digest") == scope.digest() and gold.get("gate_ids_sha256") == gate
-            and gold.get("model_sha256") == scope.checkpoint_sha256 and len(windows) == len(ids), "wrong held-out teacher")
+    require(gold.get("gate_ids_sha256") == gate and len(windows) == len(ids), "wrong held-out teacher")
     dtype = gold.get("stored_dtype")
     require((gold.get("schema") == LOGIT_SCHEMA and dtype in LOGIT_DTYPES)
             or ("schema" not in gold and dtype == "float64"), "invalid teacher window schema or dtype")

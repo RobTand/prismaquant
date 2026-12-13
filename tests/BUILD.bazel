@@ -7110,6 +7110,29 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_library(
+    name = "test_pact_qad_lib",
+    srcs = [
+        "test_pact_qad.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/pact_campaign_gold",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/pact_checkpoint_catalog",
+        "//:prismaquant/pact_checkpoint_files",
+        "//:prismaquant/pact_qad",
+        "//:prismaquant/shipcard",
+        "//:prismaquant/tensor_digests",
+        "@pq_pip//numpy",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//torch",
+    ],
+)
+
 pq_py_test(
     name = "test_tessera_tp_loader_axes",
     path = "tests/test_tessera_tp_loader_axes.py",
@@ -11085,6 +11108,23 @@ pq_py_test(
         "//:pqtel/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_pact_qad",
+    path = "tests/test_pact_qad.py",
+    library = ":test_pact_qad_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
