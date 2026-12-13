@@ -344,7 +344,11 @@ def test_engine_prefers_the_local_build_then_the_platform_wheel_then_the_publish
     (lambda d: (d / "pq-io-rs").write_bytes(b"other bytes"), "sha256 mismatch"),
     (lambda d: (d / "pq-io-rs").unlink(), "cannot be opened"),
     (lambda d: ((d / "pq-io-rs").rename(d / "kept"), (d / "pq-io-rs").symlink_to(d / "kept")), "without following symlinks"),
-    (lambda d: (d.rename(d.with_name("kept")), d.symlink_to(d.with_name("kept"))), "without following symlinks"),
+    (lambda d: (d.rename(d.with_name("kept")), d.symlink_to(d.with_name("kept"))),
+     r"cannot read rust manifest \S+ without following symlinks"),
+    (lambda d: ((d / "engines.json").rename(d / "kept"), (d / "engines.json").symlink_to(d / "kept")), "symbolic link"),
+    (lambda d: ((d / "engines.json").unlink(), (d / "engines.json").mkdir()), "manifest .* is not a regular file"),
+    (lambda d: (d / "engines.json").write_bytes(b"\xff{}"), "cannot read rust manifest .* codec can't decode"),
     (lambda d: (d / "engines.json").unlink(), "cannot read rust manifest"),
     (lambda d: (d / "engines.json").write_text((d / "engines.json").read_text()[:-1] + ', "arch": "x"}'), "duplicate JSON key"),
     (_edit(lambda doc: doc.update(arch="riscv64")), "does not match expected arch"),
@@ -356,7 +360,8 @@ def test_engine_prefers_the_local_build_then_the_platform_wheel_then_the_publish
     (_edit(lambda doc: doc["crates"]["pq-io-rs"].update(path="sub/pq-io-rs")), "must be one file name"),
     (_edit(lambda doc: doc["crates"]["pq-io-rs"].update(path="..")), "must be one file name"),
     (_edit(lambda doc: doc["crates"]["pq-io-rs"].pop("path")), "must be one file name"),
-], ids=["tampered", "missing", "linked-file", "linked-directory", "no-manifest", "duplicate-key", "arch", "schema",
+], ids=["tampered", "missing", "linked-file", "linked-directory", "linked-manifest", "manifest-not-regular",
+        "manifest-not-utf8", "no-manifest", "duplicate-key", "arch", "schema",
         "crate-missing", "crate-unknown", "pin", "parent", "subdirectory", "dot-dot", "no-path"])
 def test_a_damaged_platform_wheel_never_selects_the_published_build(tmp_path, monkeypatch, damage, reason):
     published_dir = tmp_path / "published"
@@ -367,6 +372,19 @@ def test_a_damaged_platform_wheel_never_selects_the_published_build(tmp_path, mo
         rust_env.locate_engine("pq-io-rs", {})
     with pytest.raises(RustEnvError, match=reason):
         rust_env.optional_engine("pq-io-rs", {})
+
+
+def test_a_platform_wheel_that_goes_after_its_manifest_was_read_never_selects_the_published_build(tmp_path, monkeypatch):
+    """Only the fleet mount may be absent: before the source kinds, the resolver continued to the published engine."""
+    published_dir = tmp_path / "published"
+    published_dir.mkdir()
+    published, published_paths, _ = _write_full_manifest(published_dir)
+    rust_env, paths, _ = _bundle(tmp_path, monkeypatch, published=published)
+    read = rust_env._bundled_doc
+    monkeypatch.setattr(rust_env, "_bundled_doc", lambda: (read(), shutil.rmtree(paths["pq-io-rs"].parent))[0])
+    with pytest.raises(RustEnvError, match="'pq-io-rs' artifact cannot be opened"):
+        rust_env.optional_engine("pq-io-rs", {})
+    assert published_paths["pq-io-rs"].is_file()  # the valid engine that the resolver must not reach
 
 
 def test_the_absolute_path_of_a_bundled_engine_is_refused(tmp_path, monkeypatch):

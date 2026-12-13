@@ -279,12 +279,16 @@ def _absent(path: Path) -> bool:
 def _bundled_doc() -> dict:
     """The manifest of an installed platform wheel, each file name made the absolute path that the checks walk.
 
-    The package directory is resolved, so a link below it (the bundle directory or an engine) refuses the open.
+    The package directory is resolved, so a link below it (the bundle directory, the manifest or an engine)
+    refuses the open. The manifest is read as the loader reads an engine: a regular file, with no link followed.
     """
+    path = str(BUNDLED_MANIFEST_PATH)
     try:
-        doc = json.loads(BUNDLED_MANIFEST_PATH.read_text(encoding="utf-8"), object_pairs_hook=_manifest_object_pairs)
-    except (OSError, json.JSONDecodeError) as exc:
-        raise RustEnvError(f"cannot read rust manifest {BUNDLED_MANIFEST_PATH}: {exc}") from exc
+        raw = _read_cdylib(path, lambda kind: RustEnvError(LOAD_WORDING[kind].format(
+            env="manifest", path=path, limit=MAX_CDYLIB_BYTES)))
+        doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_manifest_object_pairs)
+    except (OSError, ValueError) as exc:  # ValueError: a refusal, bytes that are not UTF-8, text that is not JSON
+        raise RustEnvError(f"cannot read rust manifest {path} without following symlinks: {exc}") from exc
     crates = doc.get("crates") if isinstance(doc, dict) else None
     if not isinstance(crates, dict) or crates.keys() != KNOWN_CRATES.keys():
         raise RustEnvError(f"{BUNDLED_MANIFEST_PATH} must list each of the {len(KNOWN_CRATES)} known crates and no other")
@@ -296,13 +300,14 @@ def _bundled_doc() -> dict:
     return doc
 
 
-def _manifest_docs() -> Iterable[tuple[str, object]]:
-    """This checkout's build, then a platform wheel's engines, then the published fleet build."""
+def _manifest_docs() -> Iterable[tuple[str, str, object]]:
+    """``(kind, source, document)``: this checkout's build (``local``), then a platform wheel's engines
+    (``bundled``), then the published fleet build (``fleet``)."""
     if not _absent(LOCAL_MANIFEST_PATH):
-        yield str(LOCAL_MANIFEST_PATH), json.loads(
+        yield "local", str(LOCAL_MANIFEST_PATH), json.loads(
             LOCAL_MANIFEST_PATH.read_text(encoding="utf-8"), object_pairs_hook=_manifest_object_pairs)
     if not _absent(BUNDLED_MANIFEST_PATH.parent):  # the directory without its manifest is a damaged install
-        yield str(BUNDLED_MANIFEST_PATH), _bundled_doc()
+        yield "bundled", str(BUNDLED_MANIFEST_PATH), _bundled_doc()
     if _absent(DEFAULT_MANIFESTS_PATH):
         return
     index = json.loads(DEFAULT_MANIFESTS_PATH.read_text(encoding="utf-8"), object_pairs_hook=_manifest_object_pairs)
@@ -311,7 +316,7 @@ def _manifest_docs() -> Iterable[tuple[str, object]]:
         raise RustEnvError(f"invalid rust manifest index in {DEFAULT_MANIFESTS_PATH}")
     arch = platform.machine()
     if arch in index["architectures"]:
-        yield f"{DEFAULT_MANIFESTS_PATH}[{arch}]", index["architectures"][arch]
+        yield "fleet", f"{DEFAULT_MANIFESTS_PATH}[{arch}]", index["architectures"][arch]
 
 
 def fleet_root(arch: str) -> str:
@@ -361,14 +366,14 @@ def optional_engine(crate: str, environ: Mapping[str, str] | None = None) -> tup
         return _engines[crate]
     required = (pin is None or (mode is not None and mode[0] in environ)
                 or not _absent(CRATES_ROOT) or not _absent(CRATES_ROOT.parent / "Cargo.toml"))
-    for source, doc in _manifest_docs():
+    for kind, source, doc in _manifest_docs():
         crates = doc.get("crates") if isinstance(doc, dict) else None
         entry = crates.get(crate) if isinstance(crates, dict) else None
-        if source == str(LOCAL_MANIFEST_PATH):
+        if kind == "local":
             required = True
             if not isinstance(entry, dict) or entry.get("source_sha256") != crate_source_sha256(crate):
                 continue
-        elif isinstance(entry, dict):
+        elif kind == "fleet" and isinstance(entry, dict):  # only the fleet mount may be absent: a bundle is whole
             directory = Path(_validate_normalized_abs_path(entry.get("path"), crate)).parent
             if _absent(directory):
                 required = required or not _absent(Path(_fleet_root(crates, platform.machine())))
