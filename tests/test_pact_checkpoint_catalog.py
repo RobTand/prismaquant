@@ -2507,8 +2507,15 @@ def test_censused_head_owner_legacy_serving_fallback_and_mounted_contract(monkey
 
 
 @pytest.mark.parametrize("collision", ["ignored", "declared"])
-def test_validate_serving_targets_uses_mounted_contract(collision):
+def test_validate_serving_targets_uses_mounted_contract(collision, monkeypatch):
+    import tessera.serving.contract as tessera_contract
     from prismaquant.pact_campaign_roles import validate_serving_targets
+
+    def refuse():
+        raise AssertionError("a mounted contract must not read the packaged contract")
+
+    monkeypatch.setattr(tessera_contract, "load_serving_contract", refuse)
+    monkeypatch.setattr(tessera_contract, "contract_path", refuse)
 
     mounted = {
         "construction": {
@@ -2546,7 +2553,7 @@ def _targets_config(targets, ignore=()):
 
 @pytest.mark.parametrize("collision", ["ignored", "declared"])
 def test_validate_serving_targets_ignores_edits_to_tessera_cached_contract(collision):
-    from tessera.serving.contract import cached_serving_contract, construction_entry
+    from tessera.serving.contract import cached_serving_contract, construction_entry, vllm_module_name
     from prismaquant.pact_campaign_roles import validate_serving_targets
 
     architectures = ["Qwen4MoeForConditionalGeneration"]
@@ -2557,11 +2564,13 @@ def test_validate_serving_targets_ignores_edits_to_tessera_cached_contract(colli
     reason = "same runtime module" if collision == "declared" else "both declared and ignored"
     with pytest.raises(ValueError, match=reason):
         validate_serving_targets(config, dict.fromkeys(targets), architectures=architectures)
-    table = construction_entry(architectures, cached_serving_contract())["hf_to_vllm_mapper_unstacked"]
+    shared = construction_entry(architectures, cached_serving_contract())
+    table = shared["hf_to_vllm_mapper_unstacked"]
     saved = {field: dict(rules) for field, rules in table.items()}
     try:
         for rules in table.values():
             rules.clear()
+        assert vllm_module_name(shared, producer) == producer
         with pytest.raises(ValueError, match=reason):
             validate_serving_targets(config, dict.fromkeys(targets), architectures=architectures)
     finally:
@@ -2608,24 +2617,6 @@ def test_validate_serving_targets_reloads_a_replaced_packaged_contract(tmp_path,
     assert len(loads) == 2
     monkeypatch.setattr(tessera_contract, "load_serving_contract", lambda: {"construction": {}})
     check("replaced.custom.layers.0.proj", collides=False)
-
-
-def test_validate_serving_targets_explicit_contract_skips_the_packaged_contract(monkeypatch):
-    import tessera.serving.contract as tessera_contract
-    from prismaquant.pact_campaign_roles import validate_serving_targets
-
-    def refuse():
-        raise AssertionError("an explicit contract must not load the packaged contract")
-
-    monkeypatch.setattr(tessera_contract, "load_serving_contract", refuse)
-    monkeypatch.setattr(tessera_contract, "contract_path", refuse)
-    mapper = dict(orig_to_new_prefix={"model.custom.": "runtime.custom."}, orig_to_new_substr={}, orig_to_new_suffix={})
-    mounted = {"construction": {"architectures": [dict(
-        architecture="SyntheticMountedTargetsForCausalLM", hf_to_vllm_mapper_unstacked=mapper, offered_non_linear=[])]}}
-    targets = ["model.custom.layers.0.proj", "runtime.custom.layers.0.proj"]
-    with pytest.raises(ValueError, match="same runtime module"):
-        validate_serving_targets(_targets_config(targets), dict.fromkeys(targets),
-                                 architectures=["SyntheticMountedTargetsForCausalLM"], contract=mounted)
 
 
 def test_stage2_measure_arm_threads_mounted_contract_without_export_serving_head_helpers(tmp_path, monkeypatch):
