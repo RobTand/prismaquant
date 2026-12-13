@@ -6984,7 +6984,8 @@ def wire_campaign(tmp_path, monkeypatch, put):
                 source_files=put("files", {"weights.safetensors": file_sha256hex(source / "weights.safetensors")}),
                 routing_traces=put("traces", {}),
                 calibration=put("cal", dict(text_sha256="a"*64, fit_ids_sha256=token_ids_int32_sha256(fit), fit_tokens=3)))
-    spec["route_capture"] = put("routes", dict(inputs=spec, routing_traces=spec["routing_traces"]))
+    gate = write(tmp_path, "gate", save(dict(input_ids=torch.tensor([[4, 5, 6]]))))
+    spec["route_capture"] = put("routes", dict(inputs=dict(spec, gate_ids=gate), routing_traces=spec["routing_traces"]))
     calibration = campaign_fit_draw(plan, spec, tmp_path)[1]
     h = {n: torch.eye(w.shape[1]) for n, w in logical.items()}
     for n in (b, *[name for name, unit in units.items() if unit["expert"] == 1]):
@@ -7361,8 +7362,11 @@ def test_wire_layer_bundle_matches_single_jobs(wire_campaign, campaign_checkout,
         for filename in ["wire-shard.json", "wire-shard.pin.json", *(r["file"] for units in shard["catalog"].values()
                             for entry in units.values() for r in (entry if isinstance(entry, list) else [entry]))]:
             assert (directory / filename).read_bytes() == (original / filename).read_bytes()
+    route = read_pin(tmp, common["route_capture"])["inputs"]
+    stage1_spec = dict(spec, stage="stage1", measurement=dict(spec["measurement"], gate_ids=route["gate_ids"],
+                                                             capture_image=route["image"]))
     for width in ({}, {"layers_per_shard": 1}):
-        stage1 = plan_jobs(spec | {"stage": "stage1"} | width, f"stage1-{len(width)}")
+        stage1 = plan_jobs(stage1_spec | width, f"stage1-{len(width)}")
         roots = [wire.stage1_wire_catalog({k: v for k, v in s.items() if k != "shards"} | sub, tmp, plan)[0]
                  for s, _, _ in stage1 for sub in s.get("shards", [{}])]
         assert set(roots) == {(bundle[1]/p["path"]).parent for p in pins} | {out for _, out, _ in separate}
@@ -7375,11 +7379,11 @@ def test_wire_layer_bundle_matches_single_jobs(wire_campaign, campaign_checkout,
     duplicate = work / ("wire-" + local_dir.name)
     duplicate.symlink_to(local_dir, target_is_directory=True)
     with pytest.raises(ValueError, match="ambiguous bundled wire"):
-        plan_jobs(spec | dict(stage="stage1"), "duplicate")
+        plan_jobs(stage1_spec, "duplicate")
     duplicate.unlink()
     (local_dir / "wire-shard.pin.json").write_bytes(codec.encoded(first | dict(sha256="0"*64)))
     with pytest.raises(ValueError, match="differs from its bundle pin"):
-        plan_jobs(spec | dict(stage="stage1"), "corrupt")
+        plan_jobs(stage1_spec, "corrupt")
     other = tmp / "redirected"
     other.mkdir()
     (other/"wire-bundles").symlink_to(work/"wire-bundles", target_is_directory=True)
