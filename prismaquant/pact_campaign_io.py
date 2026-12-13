@@ -16,7 +16,7 @@ from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256h
 from .on_policy_prompts import SPLITS
 from .on_policy_verify import SPEC_KEYS, TraceDisjointnessError, verify_disjoint
 from .tokenizer_files import build_tokenizer_identity
-from .pact_embedding import embedding_entries, reference_plan_digest
+from .pact_embedding import embedding_entries
 from .pact_wire_catalog import Wave2CRecords, catalog_record, catalog_roles, role_digest, wire_roles
 from .pact_exact_v2 import Limits
 from .pact_v2_binder import BalancedSelectionPolicy, PinnedFile, WorkloadCaps, WorkloadSpec
@@ -293,16 +293,78 @@ def embedding_catalog(plan, spec, base):
     return root, catalog
 
 
-def captured_trace(plan, spec, base):
-    """Authenticate the capture inputs before a consumer opens the route tensor."""
+def _capture_identity(plan):
+    """Inputs to the BF16 teacher, independent of the formats and serving runtime."""
+    fields = ("model", "config_sha256", "index_sha256", "profile", "architectures", "model_type",
+              "shared_files", "total_unique_params", "stacks")
+    require(isinstance(plan, dict) and isinstance(plan.get("stacks"), dict) and plan["stacks"],
+            "missing routed stacks")
+    return dict({key: plan[key] for key in fields}, experts=campaign_experts(plan),
+                capture=(plan.get("environment") or {}).get("capture"))
+
+
+def _routed_blocks(base, ref, stacks):
+    topology = read_pin(base, ref)
+    require(isinstance(topology, dict) and isinstance(topology.get("blocks"), list), "missing blocks")
+    routed = {}
+    for block in topology["blocks"]:
+        if isinstance(block, dict) and (module := block.get("module")) in stacks:
+            require(module not in routed, "duplicate routed block")
+            routed[module] = block.get("layer_index"), block["members"]
+    require(routed.keys() == stacks.keys(), "incomplete routed blocks")
+    return routed
+
+
+def _route_plan_dirs(plan, spec, base, inputs):
+    for key in ("plan_inputs", "topology"):
+        require(isinstance(inputs.get(key), dict) and is_sha256hex(inputs[key].get("sha256")),
+                f"route capture has different {key}")
+    if inputs["plan_inputs"]["sha256"] == spec["plan_inputs"]["sha256"]:
+        require(inputs["topology"]["sha256"] == spec["topology"]["sha256"], "route capture has different topology")
+        return set()
+
+    root = pin(base, spec["route_capture"]).path.parent
+    try:
+        previous = read_pin(root, inputs["plan_inputs"])
+        identity = _capture_identity(plan)
+        require(exact_json_equals(_capture_identity(previous), identity), "different teacher")
+        environment = inputs.get("environment")
+        if isinstance(environment, dict) and "capture" in environment:
+            require(exact_json_equals(environment["capture"], identity["capture"]), "different capture environment")
+        tokens = [p["tokenizer_sha256"] for p in (previous, plan) if "tokenizer_sha256" in p]
+        require(all(map(is_sha256hex, tokens)) and len(set(tokens)) <= 1, "different tokenizer")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        raise ValueError("route capture has different plan_inputs") from error
+    try:
+        require(previous["topology_sha256"] == inputs["topology"]["sha256"]
+                and plan["topology_sha256"] == spec["topology"]["sha256"], "different topology binding")
+        prior = _routed_blocks(root, inputs["topology"], plan["stacks"])
+        require(exact_json_equals(prior, _routed_blocks(base, spec["topology"], plan["stacks"])),
+                "different routed blocks")
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise ValueError("route capture has different topology") from error
+    return {pin(root, inputs[key]).path.resolve().parent for key in ("plan_inputs", "topology")}
+
+
+def route_capture_input_dirs(plan, spec, base, *, stage=None, verified=None):
+    """Authenticate the receipt and return the prior plan directories for read-only mounts."""
     require("route_capture" in spec and "routing_traces" in spec, "missing route capture receipt or trace")
     capture = read_pin(base, spec["route_capture"])
     inputs = capture["inputs"]
-    previous = inputs["plan_inputs"]["sha256"]
-    require(previous == spec["plan_inputs"]["sha256"] or previous and previous == reference_plan_digest(plan),
-            "route capture has different plan_inputs")
-    for key in ("topology", "source_files", "fit_ids", "gate_ids"):
-        require(inputs[key]["sha256"] == spec[key]["sha256"], f"route capture has different {key}")
+    # All rows in one jobs() call share a plan. Check the large plan files once per pinned receipt.
+    ref = pin(base, spec["route_capture"])
+    if verified is None:
+        verified = {}
+    if ref not in verified:
+        verified[ref] = _route_plan_dirs(plan, spec, base, inputs)
+    directories = verified[ref]
+    if stage and not directories:
+        return directories
+    if stage in ("wire-shard", "wire-mtp") and "gate_ids" not in spec and route_gate_population(spec) == "on_policy":
+        # Fit-only writers pin the held-out manifest instead of mounting its token file.
+        spec = dict(spec, gate_ids=dict(sha256=read_pin(base, spec["gate_trace"])["ids_file_sha256"]))
+    for key in ("source_files", "fit_ids", "gate_ids"):
+        require(key in spec and inputs[key]["sha256"] == spec[key]["sha256"], f"route capture has different {key}")
     binding = trace_digests(spec)
     mode = route_gate_population(spec)
     require(binding == trace_digests(inputs) and mode == route_gate_population(inputs),
@@ -320,7 +382,13 @@ def captured_trace(plan, spec, base):
             "route capture has different capture image")
     trace = spec["routing_traces"]
     require(capture["routing_traces"]["sha256"] == trace["sha256"], "route capture has different trace")
-    return trace
+    return directories
+
+
+def captured_trace(plan, spec, base):
+    """Authenticate the capture inputs before a consumer opens the route tensor."""
+    route_capture_input_dirs(plan, spec, base)
+    return spec["routing_traces"]
 
 
 #: New campaigns run grouped expert blocks, eight sequences per layer call (GB10 f6zXcxRvgRm: 4.06x the eager

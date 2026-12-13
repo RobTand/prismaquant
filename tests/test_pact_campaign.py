@@ -26,7 +26,7 @@ from prismaquant.lane_eligibility import ServingContext
 from prismaquant.model_profiles import profile_from_config
 from prismaquant.pact_campaign import main as campaign_main
 from prismaquant.pact_campaign_gold import run_workload, score_window, workload_launches
-from prismaquant.pact_campaign_io import campaign_json, qualified_image, read_pin, require_campaign_runtime, role_digest, wire_roles, write
+from prismaquant.pact_campaign_io import campaign_json, captured_trace, qualified_image, read_pin, require_campaign_runtime, role_digest, wire_roles, write
 from prismaquant.rust_engines import DEFAULT_MANIFESTS_PATH
 from prismaquant.pact_campaign_jobs import jobs, shard_rows
 from prismaquant.pact_campaign_offload import arm_view, bind_export, body_source, body_view
@@ -2056,7 +2056,6 @@ def test_tied_main_head_leaves_independent_decoder_linear(tmp_path, head_campaig
 
 @pytest.mark.parametrize("field", ["topology", "plan_inputs", "source_files", "fit_ids", "gate_ids", "image", "routing_traces"])
 def test_capture_receipt_binds_each_identity(tmp_path, field):
-    from prismaquant.pact_campaign_io import captured_trace
     keys = ("plan_inputs", "topology", "source_files", "fit_ids", "gate_ids")
     pins = {k: write(tmp_path, k, k.encode()) for k in keys}
     image = "capture@sha256:"+"a"*64
@@ -2071,6 +2070,137 @@ def test_capture_receipt_binds_each_identity(tmp_path, field):
     spec = dict(pins, routing_traces=trace, route_capture=write(tmp_path, "routes.json", codec.encoded(capture)))
     with pytest.raises(ValueError, match="route capture has different"):
         captured_trace({"environment":{"capture":{"image":image}}}, spec, tmp_path)
+
+
+@pytest.fixture
+def replanned_routes(tmp_path, put):
+    fmt = BF + "_R1024"
+    block = dict(module="moe", members=["gate", "up"], layer_index=0, candidate_formats=[[fmt, fmt]])
+    old = put("receipt/plan/topology", dict(blocks=[dict(block, candidate_formats=[[fmt, fmt], ["BF16", "BF16"]])]))
+    env = dict(capture=dict(image=GLM_IMAGE, packages={"torch": "2"}), serving=dict(image=QWEN4_PLAN_IMAGE))
+    config = put("model/config.json", dict(architectures=[QWEN4_ARCH]))
+    plan = dict(model=str(tmp_path / "model"), profile="qwen4", architectures=[QWEN4_ARCH], model_type="qwen4_moe",
+                config_sha256=config["sha256"], index_sha256=None, shared_files={}, total_unique_params=1024,
+                stacks={"moe": dict(layer=0)}, experts=dict(implementation="prismaquant_grouped", sequence_batch=1),
+                environment=env, tokenizer_sha256="a"*64, topology_sha256=old["sha256"], tensor_parallel=1,
+                fixed_members={}, expert_units={n: dict(expert=0, rows=16, cols=16) for n in block["members"]})
+    previous = put("receipt/plan/inputs", plan)
+    ids = {}
+    for split, start in (("fit", 1), ("gate", 3)):
+        path = tmp_path / split
+        save_file({"input_ids": torch.tensor([[start, start+1]])}, path)
+        ids[split+"_ids"] = file_pin(path)
+    pins = dict(**ids, source_files=put("source", {}), fit_trace=put("fit_trace", {}),
+                gate_trace=put("gate_trace", dict(ids_file_sha256=ids["gate_ids"]["sha256"])))
+    inputs = dict(pins, image=GLM_IMAGE, environment=env, route_gate_population="on_policy",
+                  plan_inputs=dict(previous, path="plan/inputs"), topology=dict(old, path="plan/topology"))
+    trace = write(tmp_path, "route_tensor", b"teacher routes")
+    receipt = put("receipt/routes", dict(inputs=inputs, routing_traces=trace))
+    topology = put("current/topology", dict(blocks=[block]))
+    plan.update(topology_sha256=topology["sha256"], environment=dict(env, serving=dict(image=QWEN4_IMAGE)))
+    return plan, dict(pins, plan_inputs=put("current/plan", plan), topology=topology, routing_traces=trace,
+                      route_capture=receipt)
+
+
+@pytest.mark.parametrize("change", [
+    dict(model="other"), dict(config_sha256="b"*64), dict(index_sha256="c"*64), dict(profile="other"),
+    dict(architectures=[]), dict(model_type=None), dict(shared_files={"files": {}}), dict(total_unique_params=1025),
+    dict(experts=dict(implementation="eager", sequence_batch=1)), dict(experts={}),
+    dict(experts=dict(implementation="prismaquant_grouped", sequence_batch=2)),
+    dict(stacks={"moe": dict(layer=False)}), dict(stacks={}), dict(tokenizer_sha256="b"*64), dict(tokenizer_sha256=None),
+    dict(environment=dict(capture=dict(image=QWEN4_IMAGE, packages={"torch": "2"}))),
+    dict(environment=dict(capture=dict(image=GLM_IMAGE, packages={"torch": "3"}))),
+])
+def test_reused_routes_require_the_same_teacher(tmp_path, replanned_routes, change):
+    plan, spec = replanned_routes
+    with pytest.raises(ValueError, match="route capture has different plan_inputs"):
+        captured_trace(plan | change, spec, tmp_path)
+
+
+@pytest.mark.parametrize("case", ["members", "layer_index", "missing", "duplicate", "current_pin", "prior_pin",
+                                  "same_plan", "missing_index", "receipt_packages"])
+def test_reused_routes_bind_both_topologies_and_capture(tmp_path, put, replanned_routes, case):
+    plan, spec = replanned_routes
+    receipt = read_pin(tmp_path, spec["route_capture"])
+    inputs = receipt["inputs"]
+    if case == "same_plan":
+        inputs["plan_inputs"] = spec["plan_inputs"]
+    elif case == "current_pin":
+        plan["topology_sha256"] = "b"*64
+    elif case == "prior_pin":
+        previous = read_pin(tmp_path / "receipt", inputs["plan_inputs"])
+        put("receipt/other", dict(previous, topology_sha256="b"*64))
+        inputs["plan_inputs"] = file_pin(tmp_path / "receipt/other")
+    elif case == "receipt_packages":
+        inputs["environment"]["capture"]["packages"].clear()
+    elif case == "missing_index":
+        del plan["index_sha256"]
+    else:
+        block, = read_pin(tmp_path, spec["topology"])["blocks"]
+        blocks = {"members": [dict(block, members=["up", "gate"])], "layer_index": [dict(block, layer_index=False)],
+                  "missing": [], "duplicate": [block, block]}[case]
+        spec["topology"] = put("changed", dict(blocks=blocks))
+        plan["topology_sha256"] = spec["topology"]["sha256"]
+    spec["route_capture"] = put("receipt/replaced", receipt)
+    field = "plan_inputs" if case in ("missing_index", "receipt_packages") else "topology"
+    with pytest.raises(ValueError, match=f"route capture has different {field}"):
+        captured_trace(plan, spec, tmp_path)
+
+
+@pytest.mark.parametrize("key", ["plan_inputs", "topology"])
+@pytest.mark.parametrize("damage", ["missing", "digest", "nonobject", "invalid"])
+def test_reused_routes_authenticate_prior_files(tmp_path, put, replanned_routes, key, damage):
+    plan, spec = replanned_routes
+    receipt = read_pin(tmp_path, spec["route_capture"])
+    ref = receipt["inputs"][key]
+    path = tmp_path / "receipt" / ref["path"]
+    if damage == "missing":
+        path.unlink()
+    elif damage == "digest":
+        path.write_bytes(path.read_bytes() + b" ")
+    else:
+        path.write_bytes(b"[]" if damage == "nonobject" else b"{")
+        ref["sha256"] = file_sha256hex(path)
+        if key == "topology":
+            old = tmp_path / "receipt/plan/inputs"
+            old.write_bytes(codec.encoded(dict(campaign_json(old.read_bytes()), topology_sha256=ref["sha256"])))
+            receipt["inputs"]["plan_inputs"] = file_pin(old)
+        spec["route_capture"] = put("receipt/replaced", receipt)
+    with pytest.raises(ValueError, match=f"route capture has different {key}"):
+        captured_trace(plan, spec, tmp_path)
+
+
+@pytest.mark.parametrize("stage", ["capture-hessians", "stage1", "stage2", "wire-shard"])
+def test_reused_routes_mount_prior_plan_read_only(tmp_path, campaign_checkout, put, replanned_routes, stage, monkeypatch):
+    plan, spec = replanned_routes
+    prior, out = tmp_path / "receipt/plan", tmp_path / "jobs"
+    request = dict(stage=stage, work_dir=str(tmp_path / "work"), experts_per_shard=1,
+                   plan_inputs=spec.pop("plan_inputs"), topology=spec.pop("topology"), measurement=spec)
+    if stage == "stage1":
+        wire = tmp_path / "work/wire-moe-0-2"
+        ref = write(wire, "wire", codec.encoded(dict(inputs=dict(block="moe", start=0, end=2))))
+        write(wire, "wire-shard.pin.json", codec.encoded(ref))
+    elif stage == "stage2":
+        spec.update(phases=dict(prompt=dict(windows=[0], context_length=2)))
+        request.update(arms=dict(arm=dict(checkpoint=plan["model"], placement=dict(layout="uniform"),
+                                          assignment=put("assignment", dict.fromkeys(("gate", "up"), BF + "_R1024")))))
+    elif stage == "wire-shard":
+        del spec["gate_ids"]
+    jobs(request, tmp_path, out, out)
+    row, = campaign_json((out / "jobs.json").read_bytes())
+    launch = campaign_json(row["argv"][4].encode())["container"]
+    assert dict(source=str(prior), target=str(prior), readonly=True) in launch["mounts"]
+    assert launch["image"] == (GLM_IMAGE if stage in ("capture-hessians", "stage1") else QWEN4_IMAGE)
+    if stage != "wire-shard":
+        trace = captured_trace(plan, read_pin(out, row["spec"]), out)
+        assert Path(trace["path"]).read_bytes() == b"teacher routes"
+    spec["source_digest_cache"] = str(prior / "cache")
+    with pytest.raises(ValueError, match="route capture overlaps"):
+        jobs(request, tmp_path, out, out)
+    del spec["source_digest_cache"]
+    monkeypatch.setattr("prismaquant.pact_campaign_jobs.PACT_PROTECTED_TARGETS", (prior.parent,))
+    with pytest.raises(ValueError, match="route capture overlaps"):
+        jobs(request, tmp_path, out, out)
 
 
 def test_tp2_menu_reads_the_pinned_contract():
@@ -5440,7 +5570,9 @@ def stage1_bundle(tmp_path, monkeypatch, put, request):
             plan["environment"] = dict(capture=dict(image=QWEN4_IMAGE), serving=dict(image=None))
             spec["environment"] = dict(plan["environment"], serving=dict(image=QWEN4_PLAN_IMAGE))
             monkeypatch.setenv("PACT_IMAGE_DIGEST", QWEN4_IMAGE.split("@")[1])
-            plan.update(embedding=_plan_embedding(dict(embedding_format=fmt), cfg, header, [], 1),
+            plan.update(model=str(tmp_path), config_sha256=codec.sha256(cfg), index_sha256=None, shared_files={},
+                        architectures=cfg["architectures"], profile="qwen4", model_type="qwen4_moe",
+                        embedding=_plan_embedding(dict(embedding_format=fmt), cfg, header, [], 1),
                         quantizable_params=1000, total_unique_params=1300, unquantizable_unique_params=300)
             previous = put("v88.json", plan)
             spec["route_capture"] = put("reuse", dict(inputs=spec | dict(plan_inputs=previous), routing_traces=spec["routing_traces"]))
@@ -5503,7 +5635,7 @@ def stage1_bundle(tmp_path, monkeypatch, put, request):
 @pytest.mark.parametrize("stage1_bundle", ["lookup"], indirect=True)
 def test_lookup_joins_the_decoder_draw_with_deferred_serving_image(tmp_path, stage1_bundle, put):
     from prismaquant.pact_campaign_jobs import join_stage1
-    from prismaquant.pact_campaign_io import captured_trace, embedding_catalog
+    from prismaquant.pact_campaign_io import embedding_catalog
 
     run, out, joined = stage1_bundle, tmp_path / "bundle", tmp_path / "joined"
     out.mkdir()

@@ -27211,9 +27211,20 @@ They check image qualification for the plan's architectures even when the plan l
 Current pricing requires the Stage 2 plan even when the price spec omits the topology.
 `capture-routes` records the native teacher's top-k indices and weights for
 each routed layer on the fit and gate IDs. Pin its `routes.json` as `route_capture`
-alongside `routing_traces`. Stage 1, Stage 2 and the Stage 2 join check the plan,
-topology, source files, capture image and both token populations before consuming
-the trace. Campaigns without a declared capture environment supply `capture_image`.
+alongside `routing_traces`. Each consumer checks the source files, capture image,
+fit and gate IDs, on-policy traces, gate population and route tensor digest.
+Campaigns without a declared capture environment supply `capture_image`.
+
+A single plan digest must bind one topology digest. A new plan can reuse Stage 0
+after a change to the serving image, producers, embedding or format menus (#6368).
+The launcher mounts the prior plan and topology directories read-only.
+The launcher and trace consumers verify the pinned prior plan, both topology
+files and each plan's topology digest. Both plans must identify the same BF16
+checkpoint, profile, architectures, model type, shared files, total parameter
+count, expert backend, sequence batch, routed stacks and capture environment.
+Each tokenizer digest must be valid. If both plans supply one, they must match.
+Each topology must list each routed stack once with the same layer index and
+ordered members. Body and MTP Hessians retain their fit calibration checks.
 Stage 0 keeps the teacher resident when its BF16 weights fit the capture budget.
 When the plan exceeds that budget, route and Hessian capture use the Stage 1 source window (#6353).
 The source recorder hashes the checkpoint shards through the descriptors used by the resident loader; `AutoConfig` bootstrap and `RowEmbedding` lookups rely on `ST_RDONLY` container mounts and stat fences while #2010 remains open (`tessera_campaign.py` keeps its automatic-capture refusal intact).

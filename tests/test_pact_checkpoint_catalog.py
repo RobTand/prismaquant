@@ -2885,14 +2885,31 @@ def test_qwen4_plan_and_export_nested_embedding_and_mtp_layers(tmp_path, monkeyp
         entry={"grid": "E2M1x2", "q256": 896}, shape=[512, 256], resident_bytes_by_rank=emb_res,
     )
     assert topo["fixed_resident"] == [sum(plan["fixed_source_bytes"].values()) + emb_res[0]]
-    from prismaquant.pact_embedding import reference_plan_digest
+    from prismaquant.pact_campaign_io import captured_trace
     variable = plan_spec.copy()
     formats = [variable.pop("embedding_format"), BF + "_R1536", "BF16"]
     variable["candidate_formats"] = variable["candidate_formats"] | dict(embedding=formats)
+    capture = dict(image="teacher@sha256:" + "a"*64)
+    variable["environment"] = dict(capture=capture, serving=dict(image=QWEN4_IMAGE),
+                                   producers={"aarch64-cuda": QWEN4_IMAGE})
     build_campaign_plan(variable, tmp_path, tmp_path / "variable")
     dynamic = _json(tmp_path / "variable/plan_inputs.json")
     assert (tmp_path / "variable/topology.json").read_bytes() == (out / "topology.json").read_bytes()
-    assert reference_plan_digest(dynamic) == file_sha256hex(out / "plan_inputs.json")
+    old = tmp_path / "old"
+    wider = dict(plan_spec["candidate_formats"], routed_moe=[FORMATS[2], BF + "_R768"])
+    build_campaign_plan(dict(plan_spec, candidate_formats=wider), tmp_path, old)
+    prior = _json(old / "plan_inputs.json")
+    prior["environment"] = dict(capture=capture, serving=dict(image="old@sha256:" + "b"*64))
+    assert prior["topology_sha256"] != dynamic["topology_sha256"]
+    pins = {key: write(tmp_path, key, key.encode()) for key in ("fit_ids", "gate_ids", "source_files")}
+    inputs = dict(pins, image=capture["image"], environment=prior["environment"],
+                  plan_inputs=_replace(tmp_path, "old/plan_inputs.json", prior),
+                  topology=dict(path="old/topology.json", sha256=prior["topology_sha256"]))
+    trace = write(tmp_path, "routes", b"captured routes")
+    spec = dict(pins, route_capture=_replace(tmp_path, "routes.json", dict(inputs=inputs, routing_traces=trace)),
+                routing_traces=trace, plan_inputs=dict(path="variable/plan_inputs.json", sha256=codec.sha256(dynamic)),
+                topology=dict(path="variable/topology.json", sha256=dynamic["topology_sha256"]))
+    assert captured_trace(dynamic, spec, tmp_path) == trace
     assert dynamic["quantizable_params"] == plan["quantizable_params"] + 512 * 256
     assert dynamic["unquantizable_unique_params"] == plan["unquantizable_unique_params"] - 512 * 256
     assert dynamic["fixed_source_bytes"] == plan["fixed_source_bytes"] and FIXED not in dynamic["fixed_source_bytes"]
