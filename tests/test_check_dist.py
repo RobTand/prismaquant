@@ -14,7 +14,7 @@ def test_release_archives_require_every_tracked_package_file(tmp_path, missing_f
     module = Path("prismaquant/some_module.py")
     data = Path("prismaquant/some_patches/some_set/MANIFEST.json")
     not_shipped = Path("prismaquant/README.md")
-    with ZipFile(tmp_path / "pq.whl", "w") as wheel, tarfile.open(tmp_path / "pq.tar.gz", "w:gz") as sdist:
+    with ZipFile(tmp_path / "pq-1-py3-none-any.whl", "w") as wheel, tarfile.open(tmp_path / "pq.tar.gz", "w:gz") as sdist:
         for asset in (module, data, not_shipped):
             path = source / asset
             path.parent.mkdir(parents=True, exist_ok=True)

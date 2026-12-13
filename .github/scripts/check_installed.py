@@ -5,7 +5,8 @@ Run this from a directory that is NOT the repo root, so `import prismaquant`
 cannot resolve to the source tree. It asserts the install is genuinely
 non-editable and then does the one thing an import smoke test does not: reads
 the runtime JSON specs back out of site-packages, which is where a
-package-data regression actually shows up.
+package-data regression actually shows up. It also requires the Rust engines
+of a platform wheel: it refuses an install without them.
 """
 from __future__ import annotations
 
@@ -87,5 +88,31 @@ r = subprocess.run([sys.executable, "-m", "prismaquant.allocator", "--help"],
 if r.returncode != 0:
     sys.exit(f"`python -m prismaquant.allocator --help` failed:\n{r.stderr}")
 print("  allocator CLI OK")
+
+# The Rust engines of the platform wheel. No engine variable is set and a hosted runner has no fleet mount, so
+# each engine must come from the install, verified against its pin. The five libraries are loaded, which
+# checks their ABI on this glibc, pq-io-rs hashes a file with its own SHA-256, and one binary runs.
+from prismaquant import allocator_core_rs, anchored_cost_rs, catalog_rs, io_rs, joint_quanta_rs, rust_engines  # noqa: E402
+
+if overrides := sorted(rust_engines.ALLOWED_ENV_KEYS & os.environ.keys()):
+    sys.exit(f"unset {overrides}: this check must find the engines of the install")
+bundle = os.path.join(os.path.realpath(where), "_rust_engines") + os.sep
+engines = {crate: rust_engines.locate_engine(crate) for crate in sorted(rust_engines.KNOWN_CRATES)}
+for crate, (path, pin) in engines.items():  # the binary bridges refuse a file without the execute bit
+    if not path.startswith(bundle) or not pin or not os.access(path, os.X_OK):
+        sys.exit(f"{crate} resolved to {path!r}, not to a pinned executable engine of the install ({bundle})")
+for load in (allocator_core_rs.allocator_core_engine, anchored_cost_rs.engine, catalog_rs.catalog_rs_engine,
+             io_rs.library, joint_quanta_rs.joint_quanta_engine):
+    if load() is None:
+        sys.exit(f"{load.__module__} loaded no library from the install")
+path, pin = engines["pq-io-rs"]
+with open(path, "rb") as handle:  # the resolver hashed this file to its pin with hashlib
+    answer = io_rs.hash_files([(handle.fileno(), os.fstat(handle.fileno()).st_size)], workers=1)
+if answer != [pin]:
+    sys.exit(f"pq-io-rs answered {answer}, not {pin}")
+usage = subprocess.run([engines["pq-graph-rs"][0], "--help"], capture_output=True, text=True)
+if usage.returncode != 0 or not usage.stdout.startswith("Usage: pq-graph-rs"):
+    sys.exit(f"the packaged pq-graph-rs did not run: status {usage.returncode}\n{usage.stderr}")
+print(f"  Rust engines OK: {len(engines)} located in the install, 5 libraries loaded, pq-graph-rs executed")
 
 print("installed wheel verified")

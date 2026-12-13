@@ -99,7 +99,7 @@ pq_crate("pq-graph-rs", "2024", "bin", ["main.rs", "checkout.rs", "graph.rs", "p
          compile_data = ["python_builtins.txt", "python_stdlib.txt"])
 
 pq_crate("pq-io-rs", "2024", "cdylib", ["lib.rs", "ffi.rs", "fused.rs", "header.rs", "ring.rs"],
-         deps = ["@crates_io//:rayon", "@crates_io//:rustix", "@crates_io//:serde_json"])
+         deps = ["@crates_io//:rayon", "@crates_io//:ring", "@crates_io//:rustix", "@crates_io//:serde_json"])
 
 pq_crate("pq-joint-quanta-rs", "2024", "cdylib", ["lib.rs", "draw.rs", "pysum.rs"], deps = ["@crates_joint_quanta//:sha2"])
 

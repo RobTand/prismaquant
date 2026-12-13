@@ -1,84 +1,19 @@
-//! The only `unsafe` in the crate: both C boundaries.
-//!
-//! * Outbound, OpenSSL's `EVP` SHA-256 from the system `libcrypto.so.3`, the
-//!   same assembly CPython's `hashlib` runs (AVX2 on x86 without SHA-NI, the
-//!   ARMv8 SHA2 instructions on aarch64), behind the safe [`Sha256`].
-//! * Inbound, the C ABI `prismaquant.io_rs` loads through ctypes.
+//! The only `unsafe` in the crate: the C ABI `prismaquant.io_rs` loads through ctypes.
 //!
 //! Status: 0 done, 1 truncated, 2 longer than declared, 3 short write,
-//! 4 bad arguments, 5 libcrypto failure, 10..=20 a header refusal
-//! (`10 + HeaderFault`), `-errno` an OS error, 99 a caught panic. Every entry
-//! point checks its pointers and lengths and catches unwinds.
+//! 4 bad arguments, 10..=20 a header refusal (`10 + HeaderFault`), `-errno`
+//! an OS error, 99 a caught panic. Every entry point checks its pointers and
+//! lengths and catches unwinds.
 #![allow(unsafe_code)]
 
 use crate::fused::{self, Sha, Span};
 use crate::ring::{Op, Ring};
 use crate::{Fault, header};
 use rustix::fd::BorrowedFd;
-use std::ffi::{c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::ptr::NonNull;
 
 pub const ABI_VERSION: u32 = 1;
 const PANICKED: i32 = 99;
-
-// ---------------------------------------------------------------- libcrypto
-
-#[link(name = "libcrypto.so.3", kind = "dylib", modifiers = "+verbatim")]
-unsafe extern "C" {
-    fn EVP_MD_CTX_new() -> *mut c_void;
-    fn EVP_MD_CTX_free(ctx: *mut c_void);
-    fn EVP_sha256() -> *const c_void;
-    fn EVP_DigestInit_ex(ctx: *mut c_void, md: *const c_void, engine: *mut c_void) -> c_int;
-    fn EVP_DigestUpdate(ctx: *mut c_void, data: *const c_void, len: usize) -> c_int;
-    fn EVP_DigestFinal_ex(ctx: *mut c_void, out: *mut u8, len: *mut u32) -> c_int;
-}
-
-/// A streaming SHA-256 over OpenSSL's `EVP` interface.
-pub struct Sha256(NonNull<c_void>);
-
-// SAFETY: an EVP_MD_CTX has no thread affinity; `&mut self` serializes its use.
-unsafe impl Send for Sha256 {}
-
-impl Sha256 {
-    pub fn new() -> Result<Self, Fault> {
-        // SAFETY: EVP_MD_CTX_new takes no arguments; a null return is handled.
-        let ctx = NonNull::new(unsafe { EVP_MD_CTX_new() }).ok_or(Fault::Crypto)?;
-        let hasher = Sha256(ctx);
-        // SAFETY: `ctx` is a live context; EVP_sha256 returns a static method table.
-        if unsafe { EVP_DigestInit_ex(ctx.as_ptr(), EVP_sha256(), std::ptr::null_mut()) } != 1 {
-            return Err(Fault::Crypto);
-        }
-        Ok(hasher)
-    }
-
-    pub fn update(&mut self, data: &[u8]) -> Result<(), Fault> {
-        // SAFETY: the context is live and initialized; `data` is a valid slice.
-        match unsafe { EVP_DigestUpdate(self.0.as_ptr(), data.as_ptr().cast(), data.len()) } {
-            1 => Ok(()),
-            _ => Err(Fault::Crypto),
-        }
-    }
-
-    pub fn finalize(self) -> Result<Sha, Fault> {
-        let mut out = [0u8; 32];
-        let mut len = 0u32;
-        // SAFETY: the context is live; `out` holds the 32 bytes SHA-256 writes.
-        let ok = unsafe { EVP_DigestFinal_ex(self.0.as_ptr(), out.as_mut_ptr(), &mut len) };
-        if ok == 1 && len == 32 {
-            Ok(out)
-        } else {
-            Err(Fault::Crypto)
-        }
-    }
-}
-
-impl Drop for Sha256 {
-    fn drop(&mut self) {
-        // SAFETY: the context came from EVP_MD_CTX_new and is freed once, here.
-        unsafe { EVP_MD_CTX_free(self.0.as_ptr()) }
-    }
-}
 
 // ---------------------------------------------------------------- C ABI
 
