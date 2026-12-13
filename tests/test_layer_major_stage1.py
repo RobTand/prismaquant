@@ -262,6 +262,68 @@ def test_key_selection_keeps_the_loop_for_every_call_it_cannot_prove():
     assert not any(callable(getattr(vars(image).get("_select_tokens"), "loop", None)) for image in refused)
 
 
+def _indexer_with(loop):
+    _, _, Image, args, mask, _ = image_indexer(4)
+    return type("ShapedTextQSAIndexer", (Image,), {"_select_tokens": loop})(), args, mask
+
+
+@pytest.mark.parametrize("loop", [
+    lambda self, hidden_states, q, raw_keys, full_cos, full_sin, attention_mask: (hidden_states, attention_mask),
+    lambda self, hidden_states, q, raw_keys, full_cos, full_sin, attention_mask, **kwargs: (hidden_states, attention_mask),
+])
+def test_key_selection_replaces_a_loop_that_takes_the_six_arguments_by_position(loop):
+    from prismaquant.model_profiles.qwen4_exp import select_visible_keys
+
+    image, args, mask = _indexer_with(loop)
+    select_visible_keys(image)
+    assert image._select_tokens.loop.__func__ is loop
+    other = mask[:, :0]  # a call that the replacement cannot prove goes to the loop, by position
+    hidden, received = image._select_tokens(*args, other)
+    assert hidden is args[0] and received is other
+
+
+@pytest.mark.parametrize("loop", [
+    lambda self, hidden_states, q, raw_keys, full_cos, full_sin, *, attention_mask: "loop",
+    lambda self, hidden_states, q, raw_keys, full_cos, full_sin, *, attention_mask, **kwargs: "loop",
+    lambda self, hidden_states, q, raw_keys, full_cos, full_sin, attention_mask, /: "loop",
+    lambda self, hidden_states, /, q, raw_keys, full_cos, full_sin, attention_mask: "loop",
+    lambda self, hidden_states, q, raw_keys, full_cos, full_sin, attention_mask=None: "loop",
+    lambda self, hidden_states, q, raw_keys, full_cos, full_sin, attention_mask, *extra: "loop",
+    lambda self, hidden_states, q, raw_keys, full_cos, full_sin, attention_mask, *, budget=4: "loop",
+], ids=["keyword_only", "keyword_only_kwargs", "positional_only", "positional_only_first", "default",
+        "var_positional", "keyword_only_extra"])
+def test_key_selection_keeps_a_loop_with_another_parameter_kind_or_default(loop):
+    from prismaquant.model_profiles.qwen4_exp import select_visible_keys
+
+    image, _, _ = _indexer_with(loop)
+    select_visible_keys(image)
+    assert "_select_tokens" not in vars(image)  # the class loop stays, with its own calling convention
+
+
+@pytest.mark.parametrize(("signature", "error"), [(0, TypeError), (None, ValueError)])
+def test_key_selection_keeps_a_loop_without_a_readable_signature(signature, error):
+    import inspect
+
+    from prismaquant.model_profiles.qwen4_exp import select_visible_keys
+
+    class Unreadable:
+        @property
+        def __signature__(self):
+            if signature is None:
+                raise ValueError("no signature found")
+            return signature
+
+        def __call__(self, *args, **kwargs):
+            return "loop"
+
+    image, args, mask = _indexer_with(None)
+    loop = image._select_tokens = Unreadable()
+    with pytest.raises(error):
+        inspect.signature(loop)
+    select_visible_keys(image)
+    assert image._select_tokens is loop and loop(*args, mask) == "loop"
+
+
 def test_layer_major_refuses_state_carried_across_layers():
     from prismaquant.layer_major import layer_call
 

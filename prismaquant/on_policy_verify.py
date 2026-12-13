@@ -17,7 +17,8 @@ SPAN_SPLITS = {"calibration": "fit", "held_out_eval": "gate"}
 #: The files ``write_trace`` publishes per split, by pin name.
 PUBLISHED_FILES = {"ids": "ids.safetensors", "calibration": "calibration.json", "manifest": "manifest.json"}
 IMAGE_REFERENCE = re.compile(r"[^\s@]+@sha256:[0-9a-f]{64}")
-SERVING_BACKENDS = ("hf", "/v1/completions", "/v1/chat/completions")
+#: The ``serving.backend`` that each ``generate --backend`` records. A manifest carries both names.
+SERVING_BACKENDS = {"hf": "hf", "completions": "/v1/completions", "chat": "/v1/chat/completions"}
 
 
 class TraceDisjointnessError(ValueError):
@@ -60,8 +61,8 @@ def _manifest_fields(manifest, role, split):
     own counts and digests, and the model, checkpoint and serving identities it records."""
     if manifest.get("split_role") != split:
         raise TraceDisjointnessError(f"{role}.split_role", f"{manifest.get('split_role')!r} is not {split!r}")
-    need = ("schema", "model_id", "tokenizer_sha256", "checkpoint", "serving", "prompt_pack", "used_prompt_ids",
-            "rows", "seq_len", "row_sha256", "packed_ids_sha256")
+    need = ("schema", "model_id", "tokenizer_sha256", "checkpoint", "serving", "backend", "prompt_pack",
+            "used_prompt_ids", "rows", "seq_len", "row_sha256", "packed_ids_sha256")
     missing = [k for k in need if k not in manifest]
     if missing or manifest["schema"] != SCHEMA:
         raise TraceDisjointnessError(f"{role}.schema", f"missing {missing} or schema is not {SCHEMA}")
@@ -74,9 +75,11 @@ def _manifest_fields(manifest, role, split):
     if (not isinstance(checkpoint, dict) or not isinstance(checkpoint.get("files"), dict)
             or "config.json" not in checkpoint["files"] or checkpoint.get("sha256") != codec.sha256(checkpoint["files"])):
         raise TraceDisjointnessError(f"{role}.checkpoint", "needs config.json and a files digest it matches")
-    serving = manifest["serving"]
-    if not isinstance(serving, dict) or serving.get("backend") not in SERVING_BACKENDS:
-        raise TraceDisjointnessError(f"{role}.serving", f"backend must be one of {SERVING_BACKENDS}")
+    serving, backend = manifest["serving"], manifest["backend"]
+    # The server rules below follow serving.backend, so the two names must be one row of the table.
+    if (not isinstance(serving, dict) or not isinstance(backend, str) or backend not in SERVING_BACKENDS
+            or serving.get("backend") != SERVING_BACKENDS[backend]):
+        raise TraceDisjointnessError(f"{role}.serving", f"backend and serving.backend must be one pair of {SERVING_BACKENDS}")
     if serving["backend"] != "hf":  # the rules the server samplers enforce: an immutable image, one served model
         name, answered = serving.get("served_model_name"), serving.get("response_models")
         if (not IMAGE_REFERENCE.fullmatch(str(serving.get("image"))) or not isinstance(name, str) or not name
@@ -191,4 +194,6 @@ def verify_published_traces(root: Path):
 def source_checkpoint_sha256(checkpoint) -> str:
     """The value a PACT scope calls ``checkpoint_sha256``: the one weight shard's digest, or the digest of the shard map."""
     shards = {name: sha for name, sha in checkpoint["files"].items() if name.endswith(".safetensors")}
+    if not shards or not all(map(is_sha256hex, shards.values())):
+        raise TraceDisjointnessError("checkpoint", "needs a weight shard, and 64 lowercase hex digits for each shard")
     return next(iter(shards.values())) if len(shards) == 1 else codec.sha256(shards)

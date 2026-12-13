@@ -588,9 +588,9 @@ class HubFiles:
                 (stage / name).hardlink_to(source)
                 return True
 
-            for name, valid in ordered_io_windows(existing, lambda pool, n: pool.submit(reuse, n).result, workers=4):
-                if valid:
-                    del files[name]
+            windows = ordered_io_windows(existing, lambda pool, n: pool.submit(reuse, n).result, workers=4)
+            for name in [name for name, valid in windows if valid]:  # every reader of ``files`` has finished
+                del files[name]
             yield root
             for name in existing | files.keys():
                 os.unlink(name, dir_fd=fd)

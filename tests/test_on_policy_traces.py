@@ -67,12 +67,12 @@ CONFIG = TraceConfig(seq_len=64, target_tokens=640, sampling=Sampling(0.7, 0.95,
 
 def _trace(tmp_path, split="calibration", model=None):
     model = model or FakeModel(_model_dir(tmp_path))
-    return generate_trace(model, FakeSampler(), split, CONFIG, backend="fake")
+    return generate_trace(model, FakeSampler(), split, CONFIG, backend="hf")
 
 
 def _pair(tmp_path):
     out = tmp_path / "pair"
-    pins = generate_pair(FakeModel(_model_dir(tmp_path)), FakeSampler(), CONFIG, out, backend="fake",
+    pins = generate_pair(FakeModel(_model_dir(tmp_path)), FakeSampler(), CONFIG, out, backend="hf",
                          eval_target_tokens=256)
     return out, pins
 
@@ -98,7 +98,7 @@ def test_banks_cover_five_domains_and_share_nothing():
 
 def test_trace_packs_full_rows_with_pact_identity(tmp_path):
     model = FakeModel(_model_dir(tmp_path))
-    trace = generate_trace(model, FakeSampler(), "calibration", CONFIG, backend="fake")
+    trace = generate_trace(model, FakeSampler(), "calibration", CONFIG, backend="hf")
     m = trace.manifest
     assert list(trace.ids.shape) == [10, 64] and trace.ids.dtype == torch.int64
     assert sum(m["domain_tokens"].values()) == 640 and set(m["domain_tokens"]) == set(DOMAINS)
@@ -108,10 +108,10 @@ def test_trace_packs_full_rows_with_pact_identity(tmp_path):
     assert m["tokenizer_sha256"] == model.tokenizer_sha256 and m["checkpoint"] == model.checkpoint
     assert m["serving"] == {"backend": "hf", "device": "cpu"} and m["prompt_pack"]["ngram_n"] == NGRAM_N
     assert m["prompt_pack"]["sha256"] == prompt_pack_sha256(m["prompt_pack"]["prompts"])
-    again = generate_trace(model, FakeSampler(), "calibration", CONFIG, backend="fake")
+    again = generate_trace(model, FakeSampler(), "calibration", CONFIG, backend="hf")
     assert again.manifest == m and torch.equal(again.ids, trace.ids)
     other = generate_trace(model, FakeSampler(), "calibration",
-                           TraceConfig(64, 640, Sampling(0.7, 0.95, 32, 6)), backend="fake")
+                           TraceConfig(64, 640, Sampling(0.7, 0.95, 32, 6)), backend="hf")
     assert other.manifest["packed_ids_sha256"] != m["packed_ids_sha256"]
 
 
@@ -551,7 +551,7 @@ def test_pair_spans_satisfy_the_pact_span_check(tmp_path):
 def test_generation_refuses_colliding_banks(monkeypatch, tmp_path):
     monkeypatch.setattr(on_policy_prompts, "prompt_bank", lambda split: prompt_bank("calibration"))
     with pytest.raises(TraceDisjointnessError) as raised:
-        generate_pair(FakeModel(_model_dir(tmp_path)), FakeSampler(), CONFIG, tmp_path / "bad", backend="fake")
+        generate_pair(FakeModel(_model_dir(tmp_path)), FakeSampler(), CONFIG, tmp_path / "bad", backend="hf")
     assert raised.value.field == "prompt_pack"
     assert not (tmp_path / "bad").exists()
 
@@ -621,7 +621,7 @@ def _collide(monkeypatch, tmp_path, edit):
         return prompts
 
     monkeypatch.setattr(on_policy_prompts, "prompt_bank", bank)
-    return [generate_trace(model, FakeSampler(), s, CONFIG, backend="fake").manifest for s in ("calibration", "held_out_eval")]
+    return [generate_trace(model, FakeSampler(), s, CONFIG, backend="hf").manifest for s in ("calibration", "held_out_eval")]
 
 
 @pytest.mark.parametrize("field, edit", [
@@ -756,12 +756,31 @@ def _served(**over):
 
 def test_server_serving_provenance_is_enforced_on_the_manifest(tmp_path):
     cal, held, _, _ = _manifests(tmp_path)
-    verify_disjoint(_retag(cal, serving=_served()), _retag(held, serving=_served()))
+    cal = _retag(cal, serving=_served(), backend="completions")
+    verify_disjoint(cal, _retag(held, serving=_served(), backend="completions"))
     for bad in (_served(image="registry.example/vllm:latest"), _served(image=None), _served(response_models=["m", "other"]),
                 _served(response_models=[]), _served(served_model_name=""), _served(backend="/v1/other")):
         with pytest.raises(TraceDisjointnessError) as raised:
-            verify_disjoint(_retag(cal, serving=_served()), _retag(held, serving=bad))
+            verify_disjoint(cal, _retag(held, serving=bad, backend="completions"))
         assert raised.value.field == "held_out.serving", bad
+
+
+@pytest.mark.parametrize(("backend", "sampler", "other"), [
+    ("completions", CompletionsSampler, "chat"), ("chat", ChatSampler, "completions")])
+def test_manifest_backend_and_serving_backend_are_one_pair(tmp_path, backend, sampler, other):
+    """#6199: the server image and model rules follow ``serving.backend``, so a second name cannot select other rules."""
+    cal, held, _, _ = _manifests(tmp_path)
+    local, served = held["serving"], _served(backend=sampler.path)
+    verify_disjoint(_retag(cal, serving=served, backend=backend), _retag(held, serving=served, backend=backend))
+    for forged in (dict(backend=backend, serving=local),  # names a server and records the local backend: no image rule
+                   dict(backend="hf", serving=served), dict(backend=other, serving=served),
+                   dict(backend=sampler.path, serving=served), dict(backend="fake"), dict(backend=None), dict(backend=["hf"])):
+        with pytest.raises(TraceDisjointnessError) as raised:
+            verify_disjoint(cal, _retag(held, **forged))
+        assert raised.value.field == "held_out.serving", forged
+    with pytest.raises(TraceDisjointnessError) as raised:
+        verify_disjoint(cal, {k: v for k, v in held.items() if k != "backend"})
+    assert raised.value.field == "held_out.schema" and "backend" in str(raised.value)
 
 
 # -- samplers: P1-4 identity, P1-5 prompt echo ------------------------------------------------------------------------
@@ -897,7 +916,7 @@ def test_manifest_records_the_generation_config(tmp_path):
         generation_config = {"sha256": "5" * 64, "extras": {"top_k": 20}}
 
     model = Configured(_model_dir(tmp_path))
-    manifest = generate_trace(model, FakeSampler(), "calibration", CONFIG, backend="fake").manifest
+    manifest = generate_trace(model, FakeSampler(), "calibration", CONFIG, backend="hf").manifest
     assert manifest["sampling"]["generation_config"] == {"sha256": "5" * 64, "extras": {"top_k": 20}}
     assert _trace(tmp_path).manifest["sampling"]["generation_config"] is None
 
@@ -992,6 +1011,52 @@ def test_traces_must_come_from_the_campaigns_own_checkpoint_and_tokenizer(tmp_pa
     with pytest.raises(TraceDisjointnessError) as raised:
         require_trace_pair(spec, tmp_path, plan=dict(plan, model=str(foreign)))
     assert raised.value.field == "tokenizer_sha256"
+
+
+def test_plan_tokenizer_pin_stands_in_for_an_unmounted_model_directory(tmp_path):
+    """#6199: a plan can carry the tokenizer identity. A stage without the model mount then verifies against the pin."""
+    from prismaquant.pact_campaign_io import require_trace_pair
+
+    out, pins, spec, plan = _stage_fixture(tmp_path)
+    identity = build_tokenizer_identity(tmp_path / "model")["content_sha256"]
+    unmounted = dict(plan, model=str(tmp_path / "not-mounted"))
+    fit_m, gate_m = require_trace_pair(spec, tmp_path, plan=dict(unmounted, tokenizer_sha256=identity))
+    assert fit_m["tokenizer_sha256"] == gate_m["tokenizer_sha256"] == identity
+    assert require_trace_pair(spec, tmp_path, plan=dict(plan, tokenizer_sha256=identity)) == (fit_m, gate_m)
+    foreign, empty = _model_dir(tmp_path, "foreign"), tmp_path / "empty"
+    (foreign / "tokenizer.json").write_bytes(b'{"model": {"other": 1}}')
+    empty.mkdir()
+    other = build_tokenizer_identity(foreign)["content_sha256"]
+    for refused in (unmounted,  # no pin: the directory is the one source, as before
+                    dict(unmounted, tokenizer_sha256=None), dict(unmounted, tokenizer_sha256=other),
+                    dict(unmounted, tokenizer_sha256=identity.upper()), dict(unmounted, tokenizer_sha256=""),
+                    dict(plan, tokenizer_sha256=None),  # an explicit null pin is not an absent key
+                    dict(plan, tokenizer_sha256=other),  # mounted: the pin must be the directory's identity
+                    dict(plan, model=str(foreign), tokenizer_sha256=identity),
+                    dict(plan, model=str(foreign), tokenizer_sha256=other),  # consistent, but not the traces' tokenizer
+                    dict(plan, model=str(empty), tokenizer_sha256=identity)):  # a mounted directory without a tokenizer
+        with pytest.raises(TraceDisjointnessError) as raised:
+            require_trace_pair(spec, tmp_path, plan=refused)
+        assert raised.value.field == "tokenizer_sha256", refused
+    with pytest.raises(TraceDisjointnessError) as raised:  # Stage 4 reads the same rule through the Stage 2 receipt
+        _gold_call(tmp_path, spec, dict(unmounted, tokenizer_sha256=other), evidence_fit="calibration")
+    assert raised.value.field == "tokenizer_sha256"
+
+
+def test_plan_tokenizer_pin_never_covers_a_failed_read_of_a_mounted_directory(tmp_path, monkeypatch):
+    """#6343 R1: a dangling model link, or a tokenizer file that vanishes during hashing, refuses despite a valid pin."""
+    from prismaquant import tokenizer_files
+    from prismaquant.pact_campaign_io import require_trace_pair
+
+    out, pins, spec, plan = _stage_fixture(tmp_path)
+    pinned = dict(plan, tokenizer_sha256=build_tokenizer_identity(tmp_path / "model")["content_sha256"])
+    (tmp_path / "dangling").symlink_to(tmp_path / "not-mounted")
+    for refused, sha in ((dict(pinned, model=str(tmp_path / "dangling")), tokenizer_files.file_sha256hex),
+                         (pinned, lambda path: (_ for _ in ()).throw(FileNotFoundError(path)))):
+        monkeypatch.setattr(tokenizer_files, "file_sha256hex", sha)
+        with pytest.raises(TraceDisjointnessError) as raised:
+            require_trace_pair(spec, tmp_path, plan=refused)
+        assert raised.value.field == "tokenizer_sha256" and isinstance(raised.value.__cause__, FileNotFoundError)
 
 
 def _text_gate_spec(out, pins, spec):
@@ -1251,6 +1316,54 @@ def test_dual_report_refuses_null_digests_on_both_gates(tmp_path):
         gate["arms"]["a"]["artifact"]["weight_content_sha256"] = None
     with pytest.raises(ValueError, match="dual eval"):
         traces.dual_kl_report(text, policy, pair=out, text_gate_ids_sha256=TEXT_GATE)
+
+
+@pytest.mark.parametrize("shards", [
+    {}, {"model.safetensors": None}, {"model.safetensors": ""}, {"model.safetensors": "not-hex"},
+    {"model.safetensors": "A" * 64}, {"model.safetensors": "a" * 63},
+    {"model-00001.safetensors": "a" * 64, "model-00002.safetensors": None},
+    {"model-00001.safetensors": "a" * 64, "model-00002.safetensors": "B" * 64},
+])
+def test_source_checkpoint_needs_a_hex_digest_for_every_weight_shard(shards):
+    with pytest.raises(TraceDisjointnessError) as raised:
+        traces.source_checkpoint_sha256(dict(files={"config.json": "c" * 64, **shards}))
+    assert raised.value.field == "checkpoint"
+
+
+def test_source_checkpoint_is_the_one_shard_or_the_digest_of_the_shard_map():
+    one, two = {"model.safetensors": "a" * 64}, {"model-00001.safetensors": "a" * 64, "model-00002.safetensors": "b" * 64}
+    index = {"config.json": "c" * 64, "model.safetensors.index.json": "d" * 64}
+    assert traces.source_checkpoint_sha256(dict(files=index | one)) == "a" * 64
+    assert traces.source_checkpoint_sha256(dict(files=index | two)) == codec.sha256(two)
+
+
+@pytest.mark.parametrize(("shards", "claimed"), [
+    ({"model.safetensors": None}, None),  # one null shard with a null model identity on every record
+    ({}, codec.sha256({})),  # no shard: the digest of an empty map has the form of an identity
+    ({"model-00001.safetensors": "a" * 64, "model-00002.safetensors": None},
+     codec.sha256({"model-00001.safetensors": "a" * 64, "model-00002.safetensors": None})),
+])
+def test_dual_report_refuses_a_forged_pair_without_valid_shard_digests(tmp_path, shards, claimed):
+    """#6199: the forged pair is consistent (files digest, pins), so only the shard digests can refuse it."""
+    out, text, policy, policy_gate, n = _gates(tmp_path)
+
+    def forge(pins):
+        for split in ("calibration", "held_out_eval"):
+            path = out / split / "manifest.json"
+            manifest = json.loads(path.read_bytes())
+            files = {"config.json": manifest["checkpoint"]["files"]["config.json"], **shards}
+            raw = codec.encoded(manifest | {"checkpoint": dict(files=files, sha256=codec.sha256(files))})
+            path.write_bytes(raw)
+            pins[split]["manifest"].update(sha256=bytes_sha256hex(raw), byte_count=len(raw))
+
+    _repin(out, forge)
+    traces.verify_published_traces(out)
+    for gate in (text, policy):
+        for record in (gate["teacher"], *gate["arms"].values()):
+            record["model_sha256"] = claimed
+    with pytest.raises(TraceDisjointnessError) as raised:
+        traces.dual_kl_report(text, policy, pair=out, text_gate_ids_sha256=TEXT_GATE)
+    assert raised.value.field == "checkpoint"
 
 
 def test_dual_report_binds_both_gates_to_the_pairs_source_checkpoint(tmp_path):

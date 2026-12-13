@@ -346,7 +346,9 @@ def require_trace_pair(spec, base, *, plan=None, fit=None, gate=None, calibratio
     ``calibration`` its identity record, ``plan`` the campaign plan. Each tensor is bound to its manifest and
     pinned file, and the pair must be disjoint. With a plan, the traces must also have been sampled from this
     campaign's own checkpoint (config, index and every pinned source shard) and tokenizer, read from the plan's
-    model directory, so a stage given traces must mount it. A stage binds
+    model directory, so a stage given traces must mount it. A plan can carry ``tokenizer_sha256``, the identity
+    that ``build_tokenizer_identity`` gave for that directory: a stage that does not mount the directory then
+    uses the pin, and a stage that mounts it requires the pin to equal the directory's identity. A stage binds
     only what it read: Stage 0/1 read ``fit_ids`` and may hold a standard-text ``gate_ids``. One trace without
     the other refuses: a calibration draw is only measured against held-out tokens it is known not to share.
     """
@@ -373,10 +375,16 @@ def require_trace_pair(spec, base, *, plan=None, fit=None, gate=None, calibratio
             weights = lambda table: {name: sha for name, sha in table.items() if name.endswith(".safetensors")}
             if weights(files) != weights(pinned) or not pinned.items() <= files.items():
                 raise TraceDisjointnessError("checkpoint", "sampled from different source files than the campaign pins")
-        try:
-            identity = build_tokenizer_identity(plan["model"])["content_sha256"]
+        pinned = plan.get("tokenizer_sha256")
+        if "tokenizer_sha256" in plan and not is_sha256hex(pinned):
+            raise TraceDisjointnessError("tokenizer_sha256", "plan pin must be 64 lowercase hex digits")
+        try:  # only an absent model path (not a dangling link) takes the pin; any read error past it refuses
+            unmounted = pinned is not None and not os.path.lexists(plan["model"])
+            identity = pinned if unmounted else build_tokenizer_identity(plan["model"])["content_sha256"]
         except (KeyError, OSError, ValueError) as error:
             raise TraceDisjointnessError("tokenizer_sha256", f"campaign tokenizer unreadable: {error}") from error
+        if pinned not in (None, identity):
+            raise TraceDisjointnessError("tokenizer_sha256", "plan pin differs from the campaign model's tokenizer identity")
         if identity != fit_m["tokenizer_sha256"]:
             raise TraceDisjointnessError("tokenizer_sha256", "differs from the campaign model's tokenizer identity")
     return fit_m, gate_m

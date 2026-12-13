@@ -342,6 +342,32 @@ def matches_serving_scope(runtime, scope):
 
 def served_arm(spec, base, output, plan, modules, assignment, runtime, call, forward, labels, manifest_ref, scope, scales,
                *, contract_raw):
+    """Score one teacher or one served arm on the gate of one Stage 2 receipt.
+
+    The receipt fixes the gate and the trace pair. ``stage4_scope`` requires ``spec["gate_ids"]`` to be the
+    receipt's ``gate_ids`` evidence and the plan to be the plan of the receipt's scope. ``receipt_trace_digests``
+    requires the spec's ``fit_trace``/``gate_trace`` digests to equal the receipt's. A receipt that names the
+    traces gates on the held-out on-policy file. A receipt without them gates on standard text. Thus one pass
+    scores one gate, and scores on both gates need two Stage 2 receipts:
+
+    1. Text gate. A receipt whose request names no trace key and pins the standard-text ``gate_ids``. Run the
+       teacher pass and each arm pass with ``receipt`` set to this receipt, the same ``gate_ids`` and no
+       trace key.
+    2. On-policy gate. A receipt whose request names ``fit_trace`` and ``gate_trace`` and pins the held-out
+       ``ids.safetensors`` as ``gate_ids``. Run a second teacher pass and each arm pass with ``receipt``
+       set to this receipt and the same three pins. These passes read the tokenizer identity
+       (``require_trace_pair``) from the plan's model directory, which the Stage 4 jobs mount read-only. Only
+       a caller that omits that mount needs a plan that carries ``tokenizer_sha256``.
+    3. Join. ``python -m prismaquant.on_policy_traces dual-report --pair DIR`` takes the two teacher records
+       and the arm records of each gate. It refuses an arm name that is not one source checkpoint, one
+       assignment and one served-weight digest on both gates.
+
+    Each receipt has its own Stage 2 arms: the Stage 2 join requires each measured arm to record the trace
+    digests of its request, and the protocol digest in the scope binds those arms. The teacher logits and the
+    prices of an arm must have the scope digest of the receipt of that pass. No run has shown that a ``pact``
+    arm gets the same assignment under the two receipts. A uniform arm does not use a frontier. Selection reads
+    one receipt, so it continues to join arms on one ``gate_ids_sha256``.
+    """
     import torch
 
     from .kl_measurement import summarize_per_sequence_kl
