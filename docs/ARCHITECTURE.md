@@ -26439,6 +26439,30 @@ and checks each point against the wire frames and rank census.
 in wire and resident byte order. Each point uses the best loss at the preceding
 distinct byte budget. All points at the smallest budget give null.
 
+**Joint body and MTP proposals (#6355).** The Stage 3 report accepts a pin to
+`mtp_measurements` after a paired K=1 capture. Without the pin the report stays unchanged.
+The input schema is `prismaquant.pact_mtp_measurements.v1`.
+It carries `prices_sha256`, `solved_sha256`, `gate_trace_sha256`, a list of resident case names in `tiers`, and `bodies`.
+Each key in `bodies` is a replayed assignment SHA-256.
+Its record gives the target census in `resident_by_rank`, M=1 samples in `target_ns`, and a list of `pairs`.
+
+Use `pact_mtp.time_steps_ns` on warmed steps under the same sampling policy, runtime, and held-out trace.
+Use `pact_mtp.capture_pair` for aligned batches of target and draft logits after sampling transforms.
+Each pair binds the target assignment and timings, the draft wire digest and module formats, and the enabled census.
+Record the body subset in `body_resident_by_rank` and the total in `resident_by_rank`.
+The helper sums the minimum probability at each vocabulary entry. Divide `overlap_sum` by `positions` to get mean acceptance.
+The expected time per token is the sum of mean draft and M=2 verification times divided by one plus mean acceptance.
+This formula assumes rejection sampling and one bonus token on acceptance. It excludes greedy matching.
+
+The report checks both body counts against replay on every rank. Shared weights count once in the enabled census.
+For each distinct resident cap, the report minimizes time over measured pairs and target-only controls.
+It uses the case's `max_loss_rel` against the minimum body B2. An absent allowance permits no increase.
+Use resident-only decode cases without balanced selection. Include solves at the remaining body budgets in the same solve summary.
+Measure a target-only control from each tier's minimum-loss assignments.
+An exact time tie favors target-only decode. The report pins the capture and writes one proposal per case in `tracks.<track>.mtp.tiers`.
+Each proposal gives the body case and point, resident bytes, effective nanoseconds, speedup, and one draft or null.
+The proposals do not grant Stage 4 admission or change the packaged MTP plan.
+
 Run `python -m prismaquant.pact_campaign compare-variants SPEC OUT`. Give
 `SPEC` a `variants` map from edition names to pinned `prices` and `summary`
 files. The comparison verifies the Stage 0–2 files, replays the pinned solve,
@@ -26741,8 +26765,7 @@ For offline selection, `--platform apple-silicon` and `m1` through `m4` use A16.
 `m5` uses FP8. The selector returns `serve_command: null` for these targets.
 The A16 menu can include the BF16 rungs R2560, R3072 and R3584.
 An MTP checkpoint needs `--speculative-config` with the specified MTP config.
-The catalog requires a passthrough `lm_head.weight` or tied embeddings for MTP.
-Selection, materialization and publication refuse MTP with a Tessera wire output head.
+The draft loader needs a passthrough `lm_head.weight`, tied passthrough embeddings, or the Qwen4 shared vocabulary support above.
 The catalog retains the isolated MTP shard when the draft loader refuses it.
 
 Run `python -m prismaquant.pact_checkpoint_catalog OUT select --vram-budget 20

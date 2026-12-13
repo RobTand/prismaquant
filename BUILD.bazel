@@ -18369,6 +18369,20 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_mtp",
+    srcs = [
+        "prismaquant/pact_mtp.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/commingling_receipt",
+        ":prismaquant/contract_checks",
+        ":prismaquant/pact_campaign_roles",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "experiments/alloc_lead_asd/cpu_check_crosscheck_finite",
     srcs = [
         "experiments/alloc_lead_asd/cpu_check_crosscheck_finite.py",
@@ -18706,6 +18720,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_receipt",
         ":prismaquant/pact_campaign_roles",
         ":prismaquant/pact_checkpoint_files",
+        ":prismaquant/pact_mtp",
         ":prismaquant/pact_platform_tiers",
         ":prismaquant/pact_release_schedule",
         ":prismaquant/pact_v2_binder",
