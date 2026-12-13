@@ -376,14 +376,13 @@ def require_trace_pair(spec, base, *, plan=None, fit=None, gate=None, calibratio
             if weights(files) != weights(pinned) or not pinned.items() <= files.items():
                 raise TraceDisjointnessError("checkpoint", "sampled from different source files than the campaign pins")
         pinned = plan.get("tokenizer_sha256")
-        if pinned is not None and not is_sha256hex(pinned):
+        if "tokenizer_sha256" in plan and not is_sha256hex(pinned):
             raise TraceDisjointnessError("tokenizer_sha256", "plan pin must be 64 lowercase hex digits")
-        try:
-            identity = build_tokenizer_identity(plan["model"])["content_sha256"]
+        try:  # only an absent model path (not a dangling link) takes the pin; any read error past it refuses
+            unmounted = pinned is not None and not os.path.lexists(plan["model"])
+            identity = pinned if unmounted else build_tokenizer_identity(plan["model"])["content_sha256"]
         except (KeyError, OSError, ValueError) as error:
-            if pinned is None or not isinstance(error, FileNotFoundError):
-                raise TraceDisjointnessError("tokenizer_sha256", f"campaign tokenizer unreadable: {error}") from error
-            identity = pinned  # the model directory is not mounted: the authenticated plan carries its identity
+            raise TraceDisjointnessError("tokenizer_sha256", f"campaign tokenizer unreadable: {error}") from error
         if pinned not in (None, identity):
             raise TraceDisjointnessError("tokenizer_sha256", "plan pin differs from the campaign model's tokenizer identity")
         if identity != fit_m["tokenizer_sha256"]:

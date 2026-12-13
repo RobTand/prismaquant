@@ -1030,6 +1030,7 @@ def test_plan_tokenizer_pin_stands_in_for_an_unmounted_model_directory(tmp_path)
     for refused in (unmounted,  # no pin: the directory is the one source, as before
                     dict(unmounted, tokenizer_sha256=None), dict(unmounted, tokenizer_sha256=other),
                     dict(unmounted, tokenizer_sha256=identity.upper()), dict(unmounted, tokenizer_sha256=""),
+                    dict(plan, tokenizer_sha256=None),  # an explicit null pin is not an absent key
                     dict(plan, tokenizer_sha256=other),  # mounted: the pin must be the directory's identity
                     dict(plan, model=str(foreign), tokenizer_sha256=identity),
                     dict(plan, model=str(foreign), tokenizer_sha256=other),  # consistent, but not the traces' tokenizer
@@ -1040,6 +1041,22 @@ def test_plan_tokenizer_pin_stands_in_for_an_unmounted_model_directory(tmp_path)
     with pytest.raises(TraceDisjointnessError) as raised:  # Stage 4 reads the same rule through the Stage 2 receipt
         _gold_call(tmp_path, spec, dict(unmounted, tokenizer_sha256=other), evidence_fit="calibration")
     assert raised.value.field == "tokenizer_sha256"
+
+
+def test_plan_tokenizer_pin_never_covers_a_failed_read_of_a_mounted_directory(tmp_path, monkeypatch):
+    """#6343 R1: a dangling model link, or a tokenizer file that vanishes during hashing, refuses despite a valid pin."""
+    from prismaquant import tokenizer_files
+    from prismaquant.pact_campaign_io import require_trace_pair
+
+    out, pins, spec, plan = _stage_fixture(tmp_path)
+    pinned = dict(plan, tokenizer_sha256=build_tokenizer_identity(tmp_path / "model")["content_sha256"])
+    (tmp_path / "dangling").symlink_to(tmp_path / "not-mounted")
+    for refused, sha in ((dict(pinned, model=str(tmp_path / "dangling")), tokenizer_files.file_sha256hex),
+                         (pinned, lambda path: (_ for _ in ()).throw(FileNotFoundError(path)))):
+        monkeypatch.setattr(tokenizer_files, "file_sha256hex", sha)
+        with pytest.raises(TraceDisjointnessError) as raised:
+            require_trace_pair(spec, tmp_path, plan=refused)
+        assert raised.value.field == "tokenizer_sha256" and isinstance(raised.value.__cause__, FileNotFoundError)
 
 
 def _text_gate_spec(out, pins, spec):

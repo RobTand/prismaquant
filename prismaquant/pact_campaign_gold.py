@@ -356,8 +356,8 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     2. On-policy gate. A receipt whose request names ``fit_trace`` and ``gate_trace`` and pins the held-out
        ``ids.safetensors`` as ``gate_ids``. Run a second teacher pass and each arm pass with ``receipt``
        set to this receipt and the same three pins. These passes read the tokenizer identity
-       (``require_trace_pair``): mount the plan's model directory read-only, or use a plan that carries
-       ``tokenizer_sha256``.
+       (``require_trace_pair``) from the plan's model directory, which the Stage 4 jobs mount read-only. Only
+       a caller that omits that mount needs a plan that carries ``tokenizer_sha256``.
     3. Join. ``python -m prismaquant.on_policy_traces dual-report --pair DIR`` takes the two teacher records
        and the arm records of each gate. It refuses an arm name that is not one source checkpoint, one
        assignment and one served-weight digest on both gates.
