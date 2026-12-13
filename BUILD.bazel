@@ -19878,6 +19878,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_operators",
+        ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_roles",
         ":prismaquant/pact_continuous_surface",
     ],

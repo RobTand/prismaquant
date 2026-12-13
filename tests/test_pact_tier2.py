@@ -780,6 +780,66 @@ def test_layer_held_out_decision_selects_correction(gate_truth, expected):
         assert (exact.center, exact.lower, exact.upper, exact.interval_type) == (raw, raw, raw, "exact")
 
 
+def test_fallback_routes_use_the_capture_for_ranking_and_intervals(tmp_path):
+    from prismaquant.digests import DIRECT_ASCII_STRICT as codec
+    from prismaquant.pact_campaign_io import write
+    from prismaquant.pact_frontier_acquisition import propose
+
+    def put(name, doc):
+        return write(tmp_path, name, codec.encoded(doc))
+    low, mid, high = formats = [f"{BF}_R{q}" for q in (512, 640, 768)]
+    counts = dict(hot=2, cold=0, active=2, first=2, second=2)
+    legal = {u: dict(layer=i, structure="routed_moe", choices=[dict(assignment={u: f}) for f in formats])
+             for i, u in enumerate(counts)}
+    observations = {n: {f: dict(b2=1., shape=[1, 1]) for f in formats} for n in counts}
+    for n in ("hot", "cold", "active"):
+        del observations[n][mid]
+    pilot = dict(recipes=dict.fromkeys(formats, "window"), policy=dict(min_samples=2), alternatives=[
+        dict(unit=n, format=mid, anchors=[low, high], split="calibrate", resident_bytes=1, decision=n, option=mid)
+        for n in ("first", "second")])
+    calibration = dict(fit_ids_file_sha256="a"*64, moe_hessian_mode="routing_weighted_gate_up", moe_hessian_eps=.01)
+    plan = dict(expert_units={n: dict(tensor=n+".weight", expert=0) for n in counts})
+    provenance = dict(unrouted_fallback_units=["cold"], zero_grad_fallback_units=["hot"])
+    inputs = dict(fit_ids=dict(sha256="a"*64), moe_hessian_eps=.01, hout_diags=dict(sha256="b"*64))
+    def bind(**changes):
+        identity = dict(units=dict.fromkeys(counts, [1, 1]), calibration=calibration,
+                        hout_diag_sha256="b"*64, hout_diag_provenance=provenance,
+                        moe_hessian_layers={n: dict(routed_tokens=[c]) for n, c in counts.items()})
+        capture = put("capture-" + codec.sha256(changes), dict(identity=identity | changes))
+        inputs["hessian_reference"] = put("ref-" + capture["sha256"], dict(canonical_capture=capture,
+            counts=dict.fromkeys(counts, 4), provenance=dict(calibration, hessian_role="fit")))
+        return capture["sha256"]
+    digest = bind()
+    coverage = {n: dict(route_count=count, fallback_diagonal=True, capture_identity=digest,
+                        normalization="per_token", route_weight_included=False, route_second_moment=.25,
+                        output_fisher_mass=1.) for n, count in (("cold", 0), ("hot", 2))}
+    budgets, wires = [dict(resident_bytes=10)], set(product(counts, formats))
+    def acquire(rows):
+        return propose(observations, legal, budgets, wires, features=rows, scope="draw", pilot=pilot,
+                       fit_capture=(plan, inputs, tmp_path))
+    initial = acquire(coverage)
+    assert initial["features"] == coverage
+    assert {b["layer_bundle"]: b["expected_benefit"] for b in initial["next_batches"]} == {0: .625, 1: 0., 2: 2.5}
+    estimates = acquire({})["estimates"]
+    assert estimates["active"][mid]["interval_type"] == "log"
+    for n in ("hot", "cold"):
+        assert estimates[n][mid]["interval_type"] == "uncalibrated" and estimates[n][mid]["upper"] is None
+        assert estimates[n][low]["interval_type"] == "exact"
+    for change in (dict(route_count=0), dict(route_count=True), dict(capture_identity="wrong"), dict(normalization="sum"),
+                   dict(route_weight_included=True), dict(fallback_diagonal=False), dict(route_weight_included=0)):
+        with pytest.raises(ValueError, match="fit capture"):
+            acquire(coverage | {"hot": coverage["hot"] | change})
+    with pytest.raises(ValueError, match="pinned fit capture"):
+        propose(observations, legal, budgets, wires, features=coverage, scope="draw")
+    for claim in (dict(route_weight_included=False), dict(normalization="sum"), dict(zero_grad_fallback_units=["cold"])):
+        bind(hout_diag_provenance=provenance | claim)
+        with pytest.raises(ValueError, match="Fisher normalization or fallback"):
+            acquire({})
+    bind(moe_hessian_layers={})
+    with pytest.raises(ValueError, match="routed Hessian receipt"):
+        acquire({})
+
+
 def test_multi_cap_refinement_replays_measured_optima_and_forced_bounds():
     from prismaquant.pact_continuous_campaign import propose
     from prismaquant.pact_frontier_acquisition import snap_anchors
@@ -792,12 +852,9 @@ def test_multi_cap_refinement_replays_measured_optima_and_forced_bounds():
     legal = {u: dict(layer=i, structure="head", choices=[
         dict(assignment={u: f}, resident_bytes=size) for f, size in zip(fmts, (1, 2, 3, 4))])
         for i, u in enumerate(truth)}
-    coverage = {"cold": dict(route_count=0, fallback_diagonal=False, capture_identity="fit", normalization="per_token"),
-                "hot": dict(route_count=2, fallback_diagonal=True, capture_identity="fit", normalization="per_token")}
     budgets = [dict(resident_bytes=n) for n in (4, 5, 8)]
     wires, observations = set(), {n: {} for n in truth}
-    initial = propose(observations, legal, budgets, wires, features=coverage)
-    assert initial["features"] == coverage
+    initial = propose(observations, legal, budgets, wires)
     assert all(r["incumbent"] is None and r["lower"] == 0 for r in initial["releases"])
     assert initial["next_batches"][0]["seed"]
     results = []
@@ -965,9 +1022,19 @@ def test_shared_table_incumbent_replays_six_bytes_and_keeps_unseeded_challenger(
     def run():
         return continuous_proposals(request, templates, {n:[n] for n in costs}, costs, receipt,
             dict(fixed_resident=[0], blocks=rows), catalog, [], serving_rates=dict.fromkeys(templates, {512,640}),
-            blob_directory=tmp_path)
+            blob_directory=tmp_path, layer_indices={"a": 7, "b": 7}, fit_identity="draw")
     held = costs["b"].pop(high)
+    request["adaptive"]["fit_identity"] = "wrong"
+    with pytest.raises(ValueError, match="fit identity"):
+        run()
+    request["adaptive"]["fit_identity"] = "draw"
+    for layers in ({"a": 7, "b": 8}, {"a": 7.}, {"unknown": 7}):
+        request["adaptive"]["layers"] = layers
+        with pytest.raises(ValueError, match="topology layer_index"):
+            run()
+    request["adaptive"]["layers"] = {"a": 7}
     open_gap = run()
+    assert open_gap["next_batches"][0]["layer_bundle"] == 7
     assert high in open_gap["qualified_formats"]["b"]
     assert open_gap["acquisition"]["releases"][0]["dual_lower"] == 0.
     assert open_gap["acquisition"]["releases"][0]["incumbent"] == 1.

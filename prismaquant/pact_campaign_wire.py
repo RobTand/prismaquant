@@ -658,34 +658,39 @@ def _decode_role(raw, weight, recipe):
 STAGE1_WIRE_READ_AHEAD = 256 << 20
 
 
+def _role_file(root, part):
+    return root / part["file"], part["blob_sha256"], part["blob_bytes"]
+
+
 def render_groups(catalog, formats, name, root):
     """Formats that read the same ordered files can share one native projection."""
     groups = defaultdict(list)
     for fmt in formats:
         parts = catalog_roles(catalog, fmt, name)
-        files = tuple((root / p["file"], p["blob_sha256"], p["blob_bytes"]) for p in parts)
+        files = tuple(_role_file(root, p) for p in parts)
         groups[weight_format(fmt), files].append((fmt, parts))
     return groups.values()
 
 
-def scored_wires(weights, formats, root, catalog, source_keys, identities):
-    """Decode each pinned wire in order while the IO engine reads and hashes the next ones."""
+def scored_wires(weights, formats, root, catalog, source_keys, identities, role_views=None):
+    """Read and decode each verified role once in the current wave, in first-use order."""
     import torch
     from tessera.tensor_digest import tensor_identity
     from .io_engine import FixedBudget, ReadEntry, read_stream
-    entries, roles = [], []
+    views = {} if role_views is None else role_views
+    entries, groups = {}, []
     for name, weight in weights.items():
         if name not in identities:
             identities[name] = tensor_identity(weight)
         for group in render_groups(catalog, formats, name, root):
             aliases, variants = zip(*group)
-            parts = variants[0]
+            parts = []
             offset = 0
             for copies in zip(*variants, strict=True):
                 record = copies[0]
                 identity = record["identity"]
                 role_weight, actual = weight, identities[name]
-                if len(parts) > 1:
+                if len(variants[0]) > 1:
                     section = identity["dense_slice"]
                     count = section["source_rows"]
                     require(section["row_offset"] == offset and section["padding_rows"] == 0
@@ -699,32 +704,42 @@ def scored_wires(weights, formats, root, catalog, source_keys, identities):
                     offset += count
                 require(identity["source"] == actual,
                         f"wire differs from native source or cache for {name}")
-                i, size = len(roles), record["blob_bytes"]
-                roles.append((name, aliases, len(parts), copies, role_weight))
-                entries.append(ReadEntry(key=(name, aliases[0], i), path=str(root / record["file"]), size=size,
-                    limit=size, held_bytes=size, expected_sha256=record["blob_sha256"], group=i,
-                    decoder=lambda raw, receipt, staged: ((bytes(raw), receipt["sha256"]), None)))
+                path, digest, size = _role_file(root, record)
+                recipe = identity.get("recipe", {})
+                key = path, digest, size, role_weight.shape, weight.dtype, weight.device, recipe.get("body")
+                parts.append((key, copies, role_weight))
+                if key not in views and key not in entries:
+                    entries[key] = ReadEntry(key=(name, aliases[0], len(entries)), path=str(path), size=size,
+                        limit=size, held_bytes=size, expected_sha256=digest, group=len(entries),
+                        decoder=lambda raw, receipt, staged: (bytes(raw), None))
             require(len(parts) == 1 or offset == weight.shape[0], f"incomplete wire slices for {name}")
-    renders, cells, decoded, digests = {}, defaultdict(dict), [], []
-    largest = max((entry.size for entry in entries), default=0)
+            groups.append((name, aliases, parts))
+    renders, cells = {}, defaultdict(dict)
+    largest = max((entry.size for entry in entries.values()), default=0)
     budget = FixedBudget(buffer_bytes=max(STAGE1_WIRE_READ_AHEAD, largest), headroom=STAGE1_WIRE_READ_AHEAD)
-    with read_stream(entries, budget=budget) as stream:
-        for i, (name, aliases, count, copies, role_weight) in enumerate(roles):
-            record = copies[0]
-            (delivered,) = stream.take(i)
-            raw, digest = delivered.value
-            require(len(raw) == record["blob_bytes"], f"wire differs from native source or cache for {name}")
-            decoded.append(_decode_role(raw, role_weight, record["identity"].get("recipe", {})))
-            del raw, delivered
-            stream.release()
-            digests.append(digest)
-            path = str(root / record["file"])
-            for copy in copies:
-                copy.update(file=path, rel_path=path)
-            if len(decoded) == count:
-                render = decoded[0] if count == 1 else torch.cat(decoded)
-                for fmt in aliases:
-                    renders[name, fmt] = render
-                    cells[name][fmt] = dict(shape=list(weights[name].shape), wire_sha256=role_digest(digests))
-                decoded, digests = [], []
+    with ExitStack() as stack:
+        if entries:
+            stream = stack.enter_context(read_stream(entries.values(), budget=budget))
+        for name, aliases, parts in groups:
+            keys = []
+            for key, copies, role_weight in parts:
+                path, digest, size = key[:3]
+                if key not in views:
+                    delivered, = stream.take(entries[key].group)
+                    require(len(delivered.value) == size, f"wire differs from native source or cache for {name}")
+                    views[key] = _decode_role(delivered.value, role_weight, copies[0]["identity"].get("recipe", {}))
+                    del delivered
+                    stream.release()
+                keys.append(key)
+                for copy in copies:
+                    copy.update(file=str(path), rel_path=str(path))
+            render = views[keys[0]]
+            if len(parts) > 1:
+                render = torch.cat([views[k] for k in keys])
+                # Keep only views of the charged render. Release the per-role decode buffers now.
+                views.update(zip(keys, render.split([len(w) for _, _, w in parts]), strict=True))
+            wire_sha = role_digest([k[1] for k in keys])
+            for fmt in aliases:
+                renders[name, fmt] = render
+                cells[name][fmt] = dict(shape=list(weights[name].shape), wire_sha256=wire_sha)
     return renders, cells

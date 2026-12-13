@@ -966,11 +966,12 @@ def join_stage1(spec, base, output, *, final_output=None):
             for n in members:
                 for f in sorted(menus[n]):
                     lanes[format_lane(f)[:2]][n].append(f)
-            legal[name] = dict(layer=b.get("layer_index", -1), choices=choices,
+            legal[name] = dict(layer=b["layer_index"], choices=choices,
                                structure="routed_moe" if name in plan["stacks"] else "dense",
                                relaxed_formats=[d for d in lanes.values() if len(d) == len(members) > 1])
         # Stage 1 has no resident census. Stage 3 binds the verified fixed and variable owners.
-        report = propose(observations, legal, inventory=WireCatalog(catalog, output), scope=draw, **request)
+        report = propose(observations, legal, inventory=WireCatalog(catalog, output), scope=draw,
+                         fit_capture=(plan, draw_inputs, base), **request)
         write(output, "acquisition.json", codec.encoded(report))
     write(output, "catalog.json", codec.encoded(dict(catalog=catalog, stage1_draw_sha256=draw,
         sensitivity_shards_sha256=sensitivity_shards_digest(sensitivity), **metadata)))

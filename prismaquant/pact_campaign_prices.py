@@ -558,7 +558,9 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                 coverage[key] = {q for q in coverage[key] if op.candidate(q) in permitted}
             if "allowed_formats" in spec:
                 coverage[key] = {q for q in coverage[key] if op.candidate(q) in spec["allowed_formats"]}
+        draw = fit_capture = None
         if "adaptive" in continuous:
+            require(planned, "adaptive prices require a pinned topology")
             draw = catalog_doc.get("stage1_draw_sha256")
             if draw is not None:
                 require(catalog_doc["sensitivity_shards_sha256"] == sensitivity_shards_digest(spec["sensitivity"]),
@@ -568,13 +570,22 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                 draw = codec.sha256([first[k] for k in ("fit_ids_sha256", "k_probes", "seed_base", "weights_sha256",
                                                         "routing_traces_sha256", "components", "probe_distribution",
                                                         "temperature", "seq_len", "total_seqs")])
-            adaptive = continuous["adaptive"] | {"fit_identity": draw}
-            if planned:
-                adaptive["candidate_formats"] = {n: [f for _, f in b.candidate_formats] for n, b in planned_blocks.items()}
+            adaptive = dict(continuous["adaptive"])
+            require(is_sha256hex(draw), "invalid Stage 1 fit identity")
+            adaptive["candidate_formats"] = {n: [f for _, f in b.candidate_formats] for n, b in planned_blocks.items()}
+            if adaptive.get("features") or adaptive.get("pilot"):
+                stage1 = catalog_doc.get("stage1_inputs", {})
+                require(stage1.get("plan_inputs", {}).get("sha256") == receipt.scope.profile_sha256
+                        and stage1.get("fit_ids", {}).get("sha256") == ev["fit_ids"].sha256
+                        and stage1.get("routing_traces", {}).get("sha256") == receipt.scope.routing_trace_sha256
+                        and all(stage1.get(k) == catalog_doc.get(k) for k in ("source_files", "hessian_reference", "hout_diags")),
+                        "adaptive fit capture differs from Stage 1")
+                fit_capture = inputs, stage1, base
             continuous = continuous | {"adaptive": adaptive, "release_sharing": sharing}
         report = continuous_proposals(continuous, continuous_templates, members, costs, receipt, selected_schedule,
                                       catalog, affine_rows, serving_rates=coverage,
-                                      blob_directory=pin(base, spec["catalog"]).path.parent)
+                                      blob_directory=pin(base, spec["catalog"]).path.parent, fit_capture=fit_capture,
+                                      layer_indices={n: b.layer_index for n, b in planned_blocks.items()}, fit_identity=draw)
         if "adaptive" in continuous:
             from .pact_campaign_plan import refinement_domain
             if report["acquisition"]["sharing_pending"]:
