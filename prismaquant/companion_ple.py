@@ -51,7 +51,7 @@ def _elements(shape):
 
 def require_universal_ple(headers, where=""):
     """Refuse a PLE that is not entirely BF16: the universal release quantizes none of it."""
-    if headers and quantized_fraction(headers) != 0:
+    if any(row["dtype"] != UNIVERSAL_DTYPE for row in headers.values()):  # a zero-element tensor counts too
         raise CompanionPleRefused(f"host PLE must be BF16 in the universal release{where}")
 
 

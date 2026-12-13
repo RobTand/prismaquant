@@ -27,6 +27,17 @@ def test_main_keeps_zero_percent_of_the_ple_quantized():
         companion_ple.require_universal_ple(mixed, " at ple-00001")
 
 
+@pytest.mark.parametrize("empty", [dict(dtype="F8_E4M3", shape=[0, 64]), dict(dtype="F16", shape=[0])])
+def test_a_zero_element_tensor_that_is_not_bf16_is_refused(empty):
+    bf16 = {"a": dict(dtype="BF16", shape=[4, 8]), "z": dict(dtype="BF16", shape=[0, 64])}
+    companion_ple.require_universal_ple(bf16)  # a zero-element BF16 tensor is universal
+    companion_ple.require_universal_ple({"z": bf16["z"]})
+    for headers in ({"e": empty}, bf16 | {"e": empty}):
+        assert companion_ple.quantized_fraction(headers) == 0  # the element share does not see it
+        with pytest.raises(CompanionPleRefused, match="must be BF16 in the universal release at ple-00001"):
+            companion_ple.require_universal_ple(headers, " at ple-00001")
+
+
 def test_the_companion_manifest_round_trips_and_states_zero_quantization(tmp_path):
     assert write_into(tmp_path, "host_pinned_bf16", PLE) == (companion_ple.FILENAME,)
     path = tmp_path / companion_ple.FILENAME
