@@ -2540,6 +2540,94 @@ def test_validate_serving_targets_uses_mounted_contract(collision):
         )
 
 
+def _targets_config(targets, ignore=()):
+    return dict(config_groups={name: {"targets": [name]} for name in targets}, ignore=list(ignore))
+
+
+@pytest.mark.parametrize("collision", ["ignored", "declared"])
+def test_validate_serving_targets_ignores_edits_to_tessera_cached_contract(collision):
+    from tessera.serving.contract import cached_serving_contract, construction_entry
+    from prismaquant.pact_campaign_roles import validate_serving_targets
+
+    architectures = ["Qwen4MoeForConditionalGeneration"]
+    producer = "model.language_model.layers.0.self_attn.qkv_proj"
+    runtime = "language_model.model.layers.0.self_attn.qkv_proj"
+    targets = [producer, runtime] if collision == "declared" else [producer]
+    config = _targets_config(targets, [runtime] if collision == "ignored" else [])
+    reason = "same runtime module" if collision == "declared" else "both declared and ignored"
+    with pytest.raises(ValueError, match=reason):
+        validate_serving_targets(config, dict.fromkeys(targets), architectures=architectures)
+    table = construction_entry(architectures, cached_serving_contract())["hf_to_vllm_mapper_unstacked"]
+    saved = {field: dict(rules) for field, rules in table.items()}
+    try:
+        for rules in table.values():
+            rules.clear()
+        with pytest.raises(ValueError, match=reason):
+            validate_serving_targets(config, dict.fromkeys(targets), architectures=architectures)
+    finally:
+        for field, rules in saved.items():
+            table[field].update(rules)
+
+
+def test_validate_serving_targets_reloads_a_replaced_packaged_contract(tmp_path, monkeypatch):
+    import json
+    import tessera.serving.contract as tessera_contract
+    from prismaquant.pact_campaign_roles import _serving_contract_mapper, validate_serving_targets
+
+    def write_contract(prefix):
+        mapper = dict(orig_to_new_prefix={"model.custom.": prefix}, orig_to_new_substr={}, orig_to_new_suffix={})
+        path.write_text(json.dumps({"construction": {"architectures": [dict(
+            architecture="SyntheticPackagedForCausalLM", hf_to_vllm_mapper_unstacked=mapper,
+            offered_non_linear=[])]}}))
+
+    def check(runtime, collides):
+        targets = ["model.custom.layers.0.proj", runtime]
+        call = lambda: validate_serving_targets(_targets_config(targets), dict.fromkeys(targets),
+                                                architectures=["SyntheticPackagedForCausalLM"])
+        if collides:
+            with pytest.raises(ValueError, match="same runtime module"):
+                call()
+        else:
+            call()
+
+    path = tmp_path / "runtime_contract.json"
+    loads = []
+    monkeypatch.setattr(tessera_contract, "contract_path", lambda: path)
+    monkeypatch.setattr(tessera_contract, "load_serving_contract",
+                        lambda: loads.append(path.read_text()) or json.loads(loads[-1]))
+    write_contract("runtime.custom.")
+    check("runtime.custom.layers.0.proj", collides=True)
+    check("runtime.custom.layers.0.proj", collides=True)
+    assert len(loads) == 1
+    entry, _ = _serving_contract_mapper(["SyntheticPackagedForCausalLM"], None)
+    with pytest.raises(TypeError):
+        entry["hf_to_vllm_mapper_unstacked"]["orig_to_new_prefix"]["model.custom."] = "other.custom."
+    write_contract("replaced.custom.")
+    check("runtime.custom.layers.0.proj", collides=False)
+    check("replaced.custom.layers.0.proj", collides=True)
+    assert len(loads) == 2
+    monkeypatch.setattr(tessera_contract, "load_serving_contract", lambda: {"construction": {}})
+    check("replaced.custom.layers.0.proj", collides=False)
+
+
+def test_validate_serving_targets_explicit_contract_skips_the_packaged_contract(monkeypatch):
+    import tessera.serving.contract as tessera_contract
+    from prismaquant.pact_campaign_roles import validate_serving_targets
+
+    def refuse():
+        raise AssertionError("an explicit contract must not load the packaged contract")
+
+    monkeypatch.setattr(tessera_contract, "load_serving_contract", refuse)
+    monkeypatch.setattr(tessera_contract, "contract_path", refuse)
+    mapper = dict(orig_to_new_prefix={"model.custom.": "runtime.custom."}, orig_to_new_substr={}, orig_to_new_suffix={})
+    mounted = {"construction": {"architectures": [dict(
+        architecture="SyntheticMountedTargetsForCausalLM", hf_to_vllm_mapper_unstacked=mapper, offered_non_linear=[])]}}
+    targets = ["model.custom.layers.0.proj", "runtime.custom.layers.0.proj"]
+    with pytest.raises(ValueError, match="same runtime module"):
+        validate_serving_targets(_targets_config(targets), dict.fromkeys(targets),
+                                 architectures=["SyntheticMountedTargetsForCausalLM"], contract=mounted)
+
+
 def test_stage2_measure_arm_threads_mounted_contract_without_export_serving_head_helpers(tmp_path, monkeypatch):
     from importlib import metadata
     from types import SimpleNamespace

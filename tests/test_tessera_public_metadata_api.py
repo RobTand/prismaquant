@@ -214,7 +214,7 @@ def test_package_keeps_the_serving_runtime_outside_the_dependency_boundary():
         "prismaquant.pact_checkpoint_files.verified_module_tensors":
             ("tessera.serving.scheme", ("validate_tessera_scheme",)),
         "prismaquant.pact_campaign_roles._serving_contract_mapper":
-            ("tessera.serving.contract", ("cached_serving_contract", "construction_entry", "vllm_module_name")),
+            ("tessera.serving.contract", ("contract_path", "construction_entry", "load_serving_contract", "vllm_module_name")),
     }
     violations = []
     for path in sorted((_ROOT / 'prismaquant').rglob('*.py')):

@@ -1,7 +1,9 @@
 """Platform and role identities for the PACT checkpoint catalog."""
 
 from functools import lru_cache
+import os
 import re
+from types import MappingProxyType
 
 from .activation_operators import candidate_format, e2m1_multiclass_supported, grid_family, resolve_activation_contract
 from .digests import DIRECT_ASCII_STRICT as codec
@@ -235,10 +237,27 @@ def is_weight_only_embedding_format(fmt: str) -> bool:
 
 
 def _serving_contract_mapper(architectures, contract):
-    """The censused entry and the name mapper. Tessera validates its packaged contract one time for each process."""
-    from tessera.serving.contract import cached_serving_contract, construction_entry, vllm_module_name
+    """The censused entry and the name mapper; the packaged contract is loaded again only when its file or loader changes."""
+    from importlib.resources import as_file
+    from tessera.serving.contract import contract_path, construction_entry, load_serving_contract, vllm_module_name
 
-    return construction_entry(architectures, cached_serving_contract() if contract is None else contract), vllm_module_name
+    if contract is None:
+        with as_file(contract_path()) as path:
+            stat = os.stat(path)
+        contract = _frozen_contract(os.fspath(path), stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size,
+                                    load_serving_contract)
+    return construction_entry(architectures, contract), vllm_module_name
+
+
+@lru_cache(maxsize=1)
+def _frozen_contract(path, dev, ino, mtime_ns, size, load):
+    """A deeply read-only copy that no other caller of Tessera's contract can change."""
+    def freeze(value):
+        if isinstance(value, dict):
+            return MappingProxyType({key: freeze(item) for key, item in value.items()})
+        return tuple(map(freeze, value)) if isinstance(value, list) else value
+
+    return freeze(load())
 
 
 def validate_serving_targets(quantization, modules, *, architectures, contract=None):
