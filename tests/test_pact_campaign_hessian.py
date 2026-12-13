@@ -1883,7 +1883,8 @@ def test_output_fisher_uses_routed_population_and_preserves_active_rows():
     result = fisher.finish(keys, dict.fromkeys(keys, (3, 2)), 2)
     assert all(torch.equal(result[k], torch.ones(3)) for k in ("gate0", "up0", "up1"))
     torch.testing.assert_close(result["gate1"], torch.tensor([1.6e-11, 4., 16.]), rtol=1e-7, atol=0)
-    assert fisher.provenance == dict(unrouted_fallback_units=["gate0", "up0"], zero_grad_fallback_units=["up1"],
+    assert fisher.provenance == dict(normalization="per_token", route_weight_included=True,
+                                     unrouted_fallback_units=["gate0", "up0"], zero_grad_fallback_units=["up1"],
                                      floored_zero_rows={"gate1": 1})
     broken = OutputFisher()
     broken.tokens = 2
@@ -1896,6 +1897,7 @@ def test_capture_hout_diags_and_open_exact_wire_source(tmp_path, monkeypatch):
     from tessera import export
     from prismaquant.pact_campaign_io import read_tensors
     from prismaquant.pact_campaign_wire import _wire_activation
+    from prismaquant.pact_frontier_acquisition import propose
 
     model, fit, _ = fit_fixture(tmp_path, monkeypatch, "", 1)
     native = model.forward
@@ -1925,6 +1927,25 @@ def test_capture_hout_diags_and_open_exact_wire_source(tmp_path, monkeypatch):
     assert torch.equal(weights[expert + "gate_proj"], 16 * weights[expert + "up_proj"])
     spec.update({k: dict(receipt[k], path=str(out / receipt[k]["path"])) for k in ("hout_diags", "hessian_reference")})
     plan = read_pin(tmp_path, spec["plan_inputs"])
+    name = "model.layers.0.mlp.experts.0.gate_proj"
+    mass = weights[expert + "gate_proj"].sum().item()
+    feature = dict(capture_identity=receipt["capture_manifest"]["sha256"], normalization="per_token",
+                   route_second_moment=.25, output_fisher_mass=mass, route_count=3)
+    block = dict(layer=0, structure="routed_moe", choices=[dict(assignment={name: "TESSERA_BF16_K1_R512"})])
+    def acquire(**claims):
+        return propose({}, {"model.layers.0.mlp.experts": block}, [dict(resident_bytes=1)], set(),
+                       scope="draw", features={name: feature | claims}, fit_capture=(plan, spec, tmp_path))
+    result = acquire()
+    assert result["features"][name]["route_weight_included"] is True
+    assert result["next_batches"][0]["expected_benefit"] == 2 * mass > 0
+    with pytest.raises(ValueError, match="fit capture"):
+        acquire(route_weight_included=False)
+    with pytest.raises(ValueError, match="fit capture"):
+        acquire(fallback_diagonal=True)
+    with pytest.raises(ValueError, match="fit population"):
+        with monkeypatch.context() as change:
+            change.setitem(spec["fit_ids"], "sha256", "0"*64)
+            acquire()
     producer = export.ActivationSource
     if not hasattr(producer, "hout_identity"):
         with pytest.raises(ValueError, match="Tessera ActivationSource"):

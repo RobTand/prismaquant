@@ -697,20 +697,18 @@ class PilotCalibration:
                 for key, layers in cells.items() if len(layers) == groups}
 
     def _ranking_bands(self, samples):
-        errors = defaultdict(lambda: defaultdict(list))
-        steps = {}
+        panels = defaultdict(lambda: defaultdict(list))
         for r, additive, error in samples:
             gap, offset = _gap(r.curve, r.q)
             for role in (r.scope.role, None):
-                key = role, additive, gap
-                errors[key][r.layer].append(error)
-                steps[key] = gcd(steps.get(key, gap), offset)
+                panels[role, additive, gap][r.layer].append((offset, error))
         bands = defaultdict(dict)
-        for (role, additive, gap), layers in errors.items():
-            values = [v for group in layers.values() for v in group]
+        for (role, additive, gap), layers in panels.items():
+            offsets, values = zip(*(pair for group in layers.values() for pair in group))
             if len(layers) >= self.min_layers and len(values) >= self.min_samples and inf not in values:
-                scale = np.quantile(values, self.coverage, method="higher") + pstdev(map(median, layers.values()))
-                bands[role, additive][gap] = float(scale), len(values), steps[role, additive, gap]
+                medians = (median(v for _, v in group) for group in layers.values())
+                scale = np.quantile(values, self.coverage, method="higher") + pstdev(medians)
+                bands[role, additive][gap] = float(scale), len(values), gcd(gap, *offsets)
         return bands
 
     @staticmethod
@@ -721,8 +719,10 @@ class PilotCalibration:
             if below and above:
                 left, right = max(below), min(above)
                 a, b = cells[left], cells[right]
+                if left == right:
+                    return a[:2]
                 scale = float(np.expm1(np.interp(gap, [left, right], np.log1p([a[0], b[0]]))))
-                return scale, a[1]+(b[1] if right != left else 0)
+                return scale, a[1]+b[1]
 
     def estimate(self, curve, q, scope, layer):
         if (curve.family, curve.activation_contract, curve.structure) != scope.curve_lane():

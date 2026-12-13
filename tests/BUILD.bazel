@@ -25455,6 +25455,7 @@ pq_py_library(
         "//:prismaquant/pact_campaign_offload",
         "//:prismaquant/pact_campaign_probe",
         "//:prismaquant/pact_campaign_wire",
+        "//:prismaquant/pact_frontier_acquisition",
         "//:prismaquant/row_embedding",
         "//:prismaquant/tensor_digests",
         "//:prismaquant/tessera_calibration_cache",

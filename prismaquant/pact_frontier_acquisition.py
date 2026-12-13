@@ -327,8 +327,68 @@ def _sharing_allowances(policy, budgets, blocks):
     return allowances
 
 
+def _fit_features(features, blocks, plan, inputs, base):
+    """Bind acquisition to the fit capture. Native gradients include the router. Unit fallbacks do not."""
+    from .pact_campaign_io import pin, read_pin, require, require_fit_calibration, routed_hessian_policy, trace_digests
+
+    require({"hessian_reference", "fit_ids"} <= inputs.keys(), "missing fit capture")
+    ref = inputs["hessian_reference"]
+    descriptor = read_pin(base, ref)
+    manifest = descriptor["canonical_capture"]
+    capture = read_pin(pin(base, ref).path.parent, manifest)["identity"]
+    calibration = capture["calibration"]
+    require(descriptor["provenance"] == dict(calibration, hessian_role="fit")
+            and calibration["fit_ids_file_sha256"] == inputs["fit_ids"]["sha256"]
+            and all(calibration.get(k + "_sha256") == inputs.get(k, {}).get("sha256")
+                    for k in ("routing_traces", "route_capture", "source_files")),
+            "acquisition capture differs from the fit population")
+    policy = routed_hessian_policy(inputs)
+    require_fit_calibration(plan, calibration, policy | trace_digests(inputs))
+    fisher = capture.get("hout_diag_provenance")
+    require(("hout_diags" in inputs) == (fisher is not None)
+            and capture.get("hout_diag_sha256") == inputs.get("hout_diags", {}).get("sha256"),
+            "output Fisher differs from fit capture")
+    silent, inactive = set(), set()
+    if fisher is not None:
+        silent = set(fisher["unrouted_fallback_units"])
+        inactive = set(fisher["zero_grad_fallback_units"])
+        require(fisher.get("normalization", "per_token") == "per_token"
+                and fisher.get("route_weight_included", True) is True
+                and not silent & inactive and not (silent | inactive) & fisher.get("floored_zero_rows", {}).keys()
+                and (silent | inactive) <= capture["units"].keys(),
+                "conflicting Fisher normalization or fallback lists")
+    bound = {}
+    for module, block in blocks.items():
+        units = (block["choices"][0]["assignment"] if block.get("choices") else block["relaxed_formats"][0])
+        for name in units:
+            expert = plan["expert_units"].get(name)
+            key = (expert["tensor"] if expert else plan["source_keys"][name]).removesuffix(".weight")
+            fallback = key in silent or key in inactive
+            row = features.get(name, {})
+            expected = dict(capture_identity=manifest["sha256"], normalization="per_token", fallback_diagonal=fallback)
+            if expert:
+                # Blended gate/up Hessians count every token. The layer receipt counts expert selections.
+                layer = capture.get("moe_hessian_layers", {}).get(module)
+                require(bool(layer) == bool(policy), f"{name}: inconsistent routed Hessian receipt")
+                count = layer["routed_tokens"][expert["expert"]] if layer else descriptor["counts"][key]
+                require(type(count) is int and count >= 0 and (fisher is None or (count == 0) == (key in silent)),
+                        f"{name}: route count differs from Fisher fallback")
+                expected["route_count"] = count
+            mass = "output_fisher_mass" in row
+            expected["route_weight_included"] = bool(expert and mass and not fallback)
+            require(key in capture["units"] and (not mass or fisher is not None) and (expert or key not in silent)
+                    and (name not in features or {"capture_identity", "normalization"} <= row.keys())
+                    and (expert or not ({"route_count", "route_second_moment"} & row.keys()))
+                    and all(type(row[k]) is type(v) and row[k] == v for k, v in expected.items() if k in row),
+                    f"{name}: ranking features differ from fit capture")
+            if name in features or fallback or expected.get("route_count") == 0:
+                bound[name] = row | expected
+    require(features.keys() <= bound.keys(), "ranking features outside the acquisition roster")
+    return bound
+
+
 def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, tol=.005, abs_tol=0.,
-            scope=None, pilot=None, features=None, exclusions=(), layers_per_shard=1,
+            scope=None, pilot=None, features=None, fit_capture=None, exclusions=(), layers_per_shard=1,
             load_seconds=None, encode_seconds=None, score_seconds=None, timings=None, release_sharing=None,
             max_dp_work=250000, resident_replay=None):
     """Price a complete legal block menu using verified, same-draw Stage 1 rows.
@@ -350,10 +410,11 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
     budgets = [*budgets, *(dict(resident_bytes=c) for c in sorted(sharing.keys() - covered))]
     if pilot and not scope:
         raise ValueError("a pilot requires a fit identity")
+    if features and (not scope or not fit_capture):
+        raise ValueError("ranking features require a pinned fit capture")
+    if fit_capture and (features or pilot):
+        features = _fit_features(features, legal_blocks, *fit_capture)
     estimates = campaign_estimates(observations, legal_blocks, scope or "unscoped", pilot or {})
-    for n, f in features.items():
-        if not f.get("capture_identity") or not f.get("normalization"):
-            raise ValueError(f"{n}: ranking features need capture identity and normalization")
     timings = timings or {}
     def seconds(value, *keys):
         for k in keys:
@@ -635,10 +696,10 @@ def propose(observations, legal_blocks, budgets, inventory, *, fixed_bytes=0, to
         anchor = any((n, *format_lane(f)) in seeds for n, f in evals)
         def benefit(n, f):
             data = features.get(n, {})
-            if "expected_benefit" in data:
-                return data["expected_benefit"]
             if data.get("route_count") == 0:
                 return 0.
+            if "expected_benefit" in data:
+                return data["expected_benefit"]
             route = (1. if data.get("route_weight_included") else data.get("route_second_moment", 1.))
             energy = data.get("weight_energy", 1.) * data.get("hessian_trace_per_input", 1.)
             return route*energy*data.get("output_fisher_mass", 1.)*format_lane(f)[2]/256

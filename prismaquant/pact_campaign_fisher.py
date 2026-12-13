@@ -15,7 +15,8 @@ class OutputFisher:
         self.sums = {}
         self.tokens = 0
         self.routed_counts = {}
-        self.provenance = dict(unrouted_fallback_units=[], zero_grad_fallback_units=[], floored_zero_rows={})
+        self.provenance = dict(normalization="per_token", route_weight_included=True,
+                               unrouted_fallback_units=[], zero_grad_fallback_units=[], floored_zero_rows={})
         self.generator = torch.Generator(device="cpu").manual_seed(1)
 
     def tap(self, names, output, rows=None):

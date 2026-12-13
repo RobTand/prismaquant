@@ -269,7 +269,7 @@ def _routed_price(storage, units, formats, wires):
 
 
 def continuous_proposals(request, templates, members, costs, receipt, schedule, catalog, affine_rows, *,
-                         serving_rates, blob_directory):
+                         serving_rates, blob_directory, layer_indices=None, fit_capture=None, fit_identity=None):
     """Keep proposals outside the admitted schedule. Bind every module to a captured lane."""
     if receipt.scope.tensor_parallel != 1:
         raise ValueError("continuous campaign budgets require a TP1 resident census")
@@ -279,7 +279,8 @@ def continuous_proposals(request, templates, members, costs, receipt, schedule, 
     if any(type(b.get("fixed_bytes", fixed)) is not int or b.get("fixed_bytes", fixed) != fixed for b in request["budgets"]):
         raise ValueError("budget differs from captured fixed resident charge")
     if "adaptive" in request:
-        return adaptive_proposals(request, templates, members, costs, receipt, schedule, catalog, serving_rates, blob_directory)
+        return adaptive_proposals(request, templates, members, costs, receipt, schedule, catalog, serving_rates,
+                                  blob_directory, layer_indices=layer_indices, fit_capture=fit_capture, fit_identity=fit_identity)
     phase = request.get("latency_phase")
     from collections import defaultdict
     references = reference_lanes(request)
@@ -425,9 +426,9 @@ def price_target_frames(templates, assignment, catalog, directory):
     return totals
 
 
-def adaptive_proposals(request, templates, members, costs, receipt, schedule, catalog, coverage, directory):
+def adaptive_proposals(request, templates, members, costs, receipt, schedule, catalog, coverage, directory, *,
+                       layer_indices=None, fit_capture=None, fit_identity=None):
     """Build the domain from the captured lanes before inspecting any B2 observations."""
-    import re
     from .commingling_receipt import expert_projection_name
     from .pact_continuous_surface import continuous_domain
     from .tessera_menu import tessera_shape_legal
@@ -439,8 +440,17 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
     if request.get("release_sharing") is not None:
         config["release_sharing"] = request["release_sharing"]
     config.setdefault("timings", request.get("timings"))
-    fit_identity = config.pop("fit_identity", receipt.scope_digest)
-    layers = config.pop("layers", {})
+    fit_identity = fit_identity or receipt.scope_digest
+    if config.pop("fit_identity", fit_identity) != fit_identity:
+        raise ValueError("adaptive fit identity differs from Stage 1")
+    declared = config.pop("layers", {})
+    if layer_indices is None:
+        if declared or config.get("pilot"):
+            raise ValueError("adaptive layers require a pinned topology")
+        layer_indices = dict.fromkeys(members, -1)
+    if (not isinstance(declared, dict) or layer_indices.keys() != members.keys()
+            or any(type(i) is not int or layer_indices.get(n) != i for n, i in declared.items())):
+        raise ValueError("adaptive layers differ from pinned topology layer_index")
     planned = config.pop("candidate_formats", {})  # Seed lanes must all have a reference.
     scope = receipt.scope_digest
     fixed, = schedule["fixed_resident"]
@@ -474,9 +484,7 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
         op, info = receipt.scope.operators[key], templates[key]
         if tuple(members[name]) != op.role_order or tuple(info["member_order"]) != op.role_order:
             raise ValueError(f"{name}: acquisition member order differs from the captured lane")
-        match = re.search(r"(?:^|\.)layers\.(\d+)\.", name)
-        layer = layers.get(name, int(match[1]) if match else -1)
-        block = legal.setdefault(name, dict(layer=layer, structure="head" if name.endswith("lm_head") else op.structure,
+        block = legal.setdefault(name, dict(layer=layer_indices[name], structure="head" if name.endswith("lm_head") else op.structure,
                                             choices=[], relaxed_formats=[]))
         routed = op.structure == "routed_moe"
         slices = None if routed else dense_source_slices(info)
@@ -607,7 +615,7 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
         return receipt.resident_bytes_by_rank(phase=phase, selected=selected)[0]
 
     report = propose(costs, legal, request["budgets"], inventory, fixed_bytes=fixed, scope=fit_identity,
-                     exclusions=exclusions, resident_replay=replay, **config)
+                     exclusions=exclusions, resident_replay=replay, fit_capture=fit_capture, **config)
     proposals = []
     for release in report["releases"]:
         assignment = release["assignment"]
