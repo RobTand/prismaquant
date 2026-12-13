@@ -288,7 +288,7 @@ def test_engine_refuses_a_missing_or_tampered_engine(tmp_path, monkeypatch):
     monkeypatch.setattr(rust_env, "BUILD_SCRIPT", tmp_path / "builder.py")
     with pytest.raises(RustEnvError, match="no pq-io-rs engine") as error:
         rust_env.locate_engine("pq-io-rs", {})
-    assert rust_env.BUILD_COMMAND not in str(error.value)
+    assert rust_env.BUILD_COMMAND not in str(error.value) and "install a prismaquant platform wheel" in str(error.value)
     rust_env.BUILD_SCRIPT.touch()
     with pytest.raises(RustEnvError, match=re.escape(f"no pq-io-rs engine: set PQ_IO_RS, or build the engines with {rust_env.BUILD_COMMAND}")):
         rust_env.locate_engine("pq-io-rs", {})
@@ -299,6 +299,83 @@ def test_engine_refuses_a_missing_or_tampered_engine(tmp_path, monkeypatch):
         rust_env.locate_engine("pq-io-rs", {})
     paths["pq-io-rs"].unlink()
     with pytest.raises(RustEnvError, match="cannot be opened"):
+        rust_env.locate_engine("pq-io-rs", {})
+
+
+def _bundle(tmp_path, monkeypatch, damage=lambda directory: None, **sources):
+    """Point locate_engine at the engines of an installed platform wheel under tmp_path, after ``damage``."""
+    directory = tmp_path / "site" / "package" / "_rust_engines"
+    directory.mkdir(parents=True)
+    manifest, paths, shas = _write_full_manifest(directory)
+    doc = json.loads(manifest.read_text())
+    for entry in doc["crates"].values():
+        entry["path"] = Path(entry["path"]).name
+    manifest.rename(directory / "engines.json").write_text(json.dumps(doc))
+    damage(directory)
+    rust_env = _engine_sources(monkeypatch, tmp_path, **sources)
+    monkeypatch.setattr(rust_env, "BUNDLED_MANIFEST_PATH", directory / "engines.json")
+    return rust_env, paths, shas
+
+
+def _edit(change):
+    def damage(directory):
+        doc = json.loads((directory / "engines.json").read_text())
+        change(doc)
+        (directory / "engines.json").write_text(json.dumps(doc))
+    return damage
+
+
+def test_engine_prefers_the_local_build_then_the_platform_wheel_then_the_published_build(tmp_path, monkeypatch):
+    local_dir, published_dir = tmp_path / "local", tmp_path / "published"
+    local_dir.mkdir()
+    published_dir.mkdir()
+    local, local_paths, local_shas = _write_full_manifest(local_dir)
+    published, _, _ = _write_full_manifest(published_dir)
+    rust_env, paths, shas = _bundle(tmp_path, monkeypatch, published=published)
+    assert len(paths) == 14
+    for crate in EXPECTED_CRATE_CONTRACT:  # each bundled engine, pq-graph-rs included, before the published one
+        assert rust_env.locate_engine(crate, {}) == (str(paths[crate]), shas[crate])
+    assert rust_env.locate_engine("pq-io-rs", {"PQ_IO_RS": "/env.so", "PQ_IO_RS_SHA256": "a" * 64}) == ("/env.so", "a" * 64)
+    _engine_sources(monkeypatch, tmp_path, local=local, published=published)
+    assert rust_env.locate_engine("pq-io-rs", {}) == (str(local_paths["pq-io-rs"]), local_shas["pq-io-rs"])
+
+
+@pytest.mark.parametrize("damage,reason", [
+    (lambda d: (d / "pq-io-rs").write_bytes(b"other bytes"), "sha256 mismatch"),
+    (lambda d: (d / "pq-io-rs").unlink(), "cannot be opened"),
+    (lambda d: ((d / "pq-io-rs").rename(d / "kept"), (d / "pq-io-rs").symlink_to(d / "kept")), "without following symlinks"),
+    (lambda d: (d.rename(d.with_name("kept")), d.symlink_to(d.with_name("kept"))), "without following symlinks"),
+    (lambda d: (d / "engines.json").unlink(), "cannot read rust manifest"),
+    (lambda d: (d / "engines.json").write_text((d / "engines.json").read_text()[:-1] + ', "arch": "x"}'), "duplicate JSON key"),
+    (_edit(lambda doc: doc.update(arch="riscv64")), "does not match expected arch"),
+    (_edit(lambda doc: doc.update(schema="other")), "unexpected rust manifest schema"),
+    (_edit(lambda doc: doc["crates"].pop("pq-graph-rs")), "must list each of the 14 known crates"),
+    (_edit(lambda doc: doc["crates"].update({"evil-rs": doc["crates"]["pq-io-rs"]})), "must list each of the 14 known crates"),
+    (_edit(lambda doc: doc["crates"]["pq-io-rs"].update(sha256="A" * 64)), "invalid lowercase sha256"),
+    (_edit(lambda doc: doc["crates"]["pq-io-rs"].update(path="../_rust_engines/pq-io-rs")), "must be one file name"),
+    (_edit(lambda doc: doc["crates"]["pq-io-rs"].update(path="sub/pq-io-rs")), "must be one file name"),
+    (_edit(lambda doc: doc["crates"]["pq-io-rs"].update(path="..")), "must be one file name"),
+    (_edit(lambda doc: doc["crates"]["pq-io-rs"].pop("path")), "must be one file name"),
+], ids=["tampered", "missing", "linked-file", "linked-directory", "no-manifest", "duplicate-key", "arch", "schema",
+        "crate-missing", "crate-unknown", "pin", "parent", "subdirectory", "dot-dot", "no-path"])
+def test_a_damaged_platform_wheel_never_selects_the_published_build(tmp_path, monkeypatch, damage, reason):
+    published_dir = tmp_path / "published"
+    published_dir.mkdir()
+    published, _, _ = _write_full_manifest(published_dir)
+    rust_env, _, _ = _bundle(tmp_path, monkeypatch, damage, published=published)
+    with pytest.raises(RustEnvError, match=reason):
+        rust_env.locate_engine("pq-io-rs", {})
+    with pytest.raises(RustEnvError, match=reason):
+        rust_env.optional_engine("pq-io-rs", {})
+
+
+def test_the_absolute_path_of_a_bundled_engine_is_refused(tmp_path, monkeypatch):
+    """A correct engine named by its absolute path is still not one file name of the bundle."""
+    def absolute(directory):
+        _edit(lambda doc: doc["crates"]["pq-io-rs"].update(path=str(directory / "pq-io-rs")))(directory)
+
+    rust_env, _, _ = _bundle(tmp_path, monkeypatch, absolute)
+    with pytest.raises(RustEnvError, match="must be one file name"):
         rust_env.locate_engine("pq-io-rs", {})
 
 

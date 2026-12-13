@@ -1,4 +1,4 @@
-"""Resolve Rust engines from explicit settings, the checkout, then the fleet.
+"""Resolve Rust engines from explicit settings, the checkout, a platform wheel, then the fleet.
 
 Only callers with a Python implementation use optional_engine. A configured
 or mounted engine must pass the same checks in every installation.
@@ -247,6 +247,9 @@ LOCAL_MANIFEST_PATH = _ROOT / "rust" / "target" / "engines.json"
 CRATES_ROOT = _ROOT / "rust" / "crates"
 BUILD_SCRIPT = Path(f"{_ROOT}/tools/build_rust_engines.py")
 BUILD_COMMAND = f"python {BUILD_SCRIPT.relative_to(_ROOT)}"
+#: A platform wheel's engines: MANIFEST_SCHEMA for every known crate, each ``path`` one file name in this directory.
+BUNDLED_MANIFEST_PATH = Path(__file__).resolve().with_name("_rust_engines") / "engines.json"
+_FILE_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 _engines: dict[str, tuple[str, str | None]] = {}
 
 
@@ -273,11 +276,33 @@ def _absent(path: Path) -> bool:
     return False
 
 
+def _bundled_doc() -> dict:
+    """The manifest of an installed platform wheel, each file name made the absolute path that the checks walk.
+
+    The package directory is resolved, so a link below it (the bundle directory or an engine) refuses the open.
+    """
+    try:
+        doc = json.loads(BUNDLED_MANIFEST_PATH.read_text(encoding="utf-8"), object_pairs_hook=_manifest_object_pairs)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RustEnvError(f"cannot read rust manifest {BUNDLED_MANIFEST_PATH}: {exc}") from exc
+    crates = doc.get("crates") if isinstance(doc, dict) else None
+    if not isinstance(crates, dict) or crates.keys() != KNOWN_CRATES.keys():
+        raise RustEnvError(f"{BUNDLED_MANIFEST_PATH} must list each of the {len(KNOWN_CRATES)} known crates and no other")
+    for crate, entry in crates.items():
+        name = entry.get("path") if isinstance(entry, dict) else None
+        if not isinstance(name, str) or not _FILE_NAME_RE.fullmatch(name):
+            raise RustEnvError(f"crate {crate!r} bundled path must be one file name: {name!r}")
+        entry["path"] = f"{BUNDLED_MANIFEST_PATH.parent}/{name}"  # not a join: an absolute name would replace the base
+    return doc
+
+
 def _manifest_docs() -> Iterable[tuple[str, object]]:
-    """This checkout's build, then the published fleet build."""
+    """This checkout's build, then a platform wheel's engines, then the published fleet build."""
     if not _absent(LOCAL_MANIFEST_PATH):
         yield str(LOCAL_MANIFEST_PATH), json.loads(
             LOCAL_MANIFEST_PATH.read_text(encoding="utf-8"), object_pairs_hook=_manifest_object_pairs)
+    if not _absent(BUNDLED_MANIFEST_PATH.parent):  # the directory without its manifest is a damaged install
+        yield str(BUNDLED_MANIFEST_PATH), _bundled_doc()
     if _absent(DEFAULT_MANIFESTS_PATH):
         return
     index = json.loads(DEFAULT_MANIFESTS_PATH.read_text(encoding="utf-8"), object_pairs_hook=_manifest_object_pairs)
@@ -310,10 +335,9 @@ def _missing_engine(crate: str) -> RustEnvError:
     path, pin, _ = KNOWN_CRATES[crate]
     message = f"no {crate} engine: set {path}"
     if CRATES_ROOT.is_dir() and BUILD_SCRIPT.is_file():
-        message += f", or build the engines with {BUILD_COMMAND}"
-    elif pin:
-        message += f" and {pin} for a trusted build"
-    return RustEnvError(message)
+        return RustEnvError(f"{message}, or build the engines with {BUILD_COMMAND}")
+    return RustEnvError(message + (f" and {pin} for a trusted build" if pin else "")
+                        + ", or install a prismaquant platform wheel (linux x86_64 or aarch64 with glibc)")
 
 
 def locate_engine(crate: str, environ: Mapping[str, str] | None = None) -> tuple[str, str | None]:
@@ -325,7 +349,7 @@ def locate_engine(crate: str, environ: Mapping[str, str] | None = None) -> tuple
 
 
 def optional_engine(crate: str, environ: Mapping[str, str] | None = None) -> tuple[str, str | None] | None:
-    """Return None only outside a checkout, without an override or a fleet mount."""
+    """Return None only outside a checkout, without an override, a platform wheel or a fleet mount."""
     path_env, pin, mode = KNOWN_CRATES[crate]
     sha_env = pin or PIN_EXPORTS.get(crate)
     environ = os.environ if environ is None else environ
