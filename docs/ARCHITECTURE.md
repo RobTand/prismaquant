@@ -26249,6 +26249,9 @@ An arm cannot override `device`.
 PrismaQuant #5489 tracks a kernel hazard on dl380g10 in the Rust solver and residency mapping.
 The restricted CLI and Python entry points require a Spark host. Container jobs bind the host hostname file read-only so a private UTS hostname can identify the allocation. Selection with shipcard closure and direct checkpoint weight attestation also require a Spark. Generated jobs invoke the image's `python3` interpreter.
 Generate container rows from a clean, detached checkout with `python3 -B -m prismaquant.pact_campaign jobs`.
+Stage 2 job generation and join use the same checks for fit and gate token windows.
+Job generation refuses a shared window before it writes any arm files.
+For a single split, it uses the shared measurement phases for the absent split when the spec supplies them.
 Spark Stage 2 rows request five performance cores. Submitters must use the row's `cores` in the Flux reservation.
 The launcher reads each granted CPU's L3 cache group from sysfs and refuses a grant that spans groups.
 Podman uses the complete admitted CPU set. The launcher records the set and the shared L3 group.

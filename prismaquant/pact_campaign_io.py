@@ -11,7 +11,7 @@ import stat
 
 from .wire_producer_contract import WIRE_GPU_ARCH, require_wire_serving_image, wire_producer_images
 from .commingling_receipt import exact_receipt_json
-from .contract_checks import strict_json_loads
+from .contract_checks import exact_json_equals, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex, is_sha256hex
 from .on_policy_prompts import SPLITS
 from .on_policy_verify import SPEC_KEYS, TraceDisjointnessError, verify_disjoint
@@ -143,6 +143,66 @@ def read_tensors(base, ref):
     from safetensors.torch import load
 
     return load(pinned_bytes(base, ref))
+
+
+def stage2_split(layout):
+    return "gate" if layout == "alternating" else "fit"
+
+
+class Stage2TokenWindows:
+    """Check full token rows and measured phase windows across Stage 2 splits."""
+
+    @classmethod
+    def from_pins(cls, base, refs):
+        from .tensor_digests import token_ids_int32_sha256
+
+        return cls({split: read_tensors(base, ref).get("input_ids") for split, ref in refs.items()},
+                   token_ids_int32_sha256)
+
+    def __init__(self, populations, token_digest):
+        self.token_digest = token_digest
+        self.populations = {}
+        self.coordinates, self.shapes, self.windows = {}, {}, {}
+        for split, ids in populations.items():
+            require(ids is not None and ids.ndim == 2 and ids.numel()
+                    and not ids.is_floating_point() and not ids.is_complex(), f"invalid token window in {split}")
+            ids = ids.long()
+            require(ids.min().item() >= 0 and ids.max().item() < 2**31, f"invalid token window in {split}")
+            self.populations[split] = ids
+            self.windows[split] = {
+                token_digest([row]): f"full row window {i}, context_length={ids.shape[1]}"
+                for i, row in enumerate(ids)
+            }
+        require(self.windows["fit"].keys().isdisjoint(self.windows["gate"]), "fit and gate token windows overlap")
+
+    def add(self, split, phases):
+        if split in self.coordinates:
+            require(exact_json_equals(self.coordinates[split], phases), "ordered phase coordinates differ")
+            return self.shapes[split]
+        ids = self.populations[split]
+        opposite = "gate" if split == "fit" else "fit"
+        shapes, measured = {}, {}
+        require(isinstance(phases, Mapping) and phases, f"invalid phase coordinates in {split}")
+        for phase, coords in phases.items():
+            where = f"{split} phase {phase!r}"
+            require(isinstance(coords, Mapping) and {"windows", "context_length"} <= coords.keys(),
+                    f"invalid phase coordinates in {where}")
+            windows, length = coords["windows"], coords["context_length"]
+            require(isinstance(windows, (list, tuple)) and windows
+                    and all(type(i) is int and 0 <= i < len(ids) for i in windows)
+                    and type(length) is int and 0 < length <= ids.shape[1], f"invalid phase coordinates in {where}")
+            shapes[phase] = dict(M=len(windows) * length, batch_size=len(windows), context_length=length)
+            for i in windows:
+                digest = self.token_digest([ids[i, :length]])
+                location = f"phase {phase!r}, window {i}, context_length={length}"
+                if digest in self.windows[opposite]:
+                    raise ValueError(f"fit and gate measured token windows overlap: {split} {location} matches "
+                                     f"{opposite} {self.windows[opposite][digest]}")
+                measured[digest] = location
+        require(self.shapes.get(opposite, shapes) == shapes, "phase coordinates differ")
+        self.coordinates[split], self.shapes[split] = phases, shapes
+        self.windows[split].update(measured)
+        return shapes
 
 
 def read_pin(root, record):

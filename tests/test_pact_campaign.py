@@ -1408,7 +1408,7 @@ def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
         body_source(spec, tmp_path, body)
 
 
-@pytest.mark.parametrize("change", ["none", "rank", "arm", "overlap", "coordinates", "crossed", "wire",
+@pytest.mark.parametrize("change", ["none", "rank", "arm", "overlap", "measured_overlap", "coordinates", "crossed", "wire",
                                     "span_overlap", "span_touch", "span_missing", "valid_capture", "foreign_capture", "on_policy", "swapped_trace", "fused_trace",
                                     "singleton", "singleton_omitted", "singleton_wrong", "pricing", "stamped", "upgraded",
                                     "singleton_sidecars", "singleton_sidecars_producer", "singleton_sidecars_fit1",
@@ -1521,8 +1521,12 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
                 metadata["source_token_spans"] = codec.text([
                     dict(corpus="books", document=str(i), start=start, end=start + len(row)) for i, row in enumerate(rows)])
         return write(tmp_path, name, save({"input_ids": torch.tensor(rows)}, metadata=metadata))
-    fit = tokens("fit", [[17]*width, [18]*width])
-    gate = tokens("gate", [[18], [17]] if change == "overlap" else [[23]*width, [24]*width])
+    if change == "measured_overlap":
+        fit = tokens("fit", [[17, 18], [25, 26]])
+        gate = tokens("gate", [[17], [23]])
+    else:
+        fit = tokens("fit", [[17]*width, [18]*width])
+        gate = tokens("gate", [[18], [17]] if change == "overlap" else [[23]*width, [24]*width])
     source_files = put("files", {"model.safetensors":"1"*64})
     if on_policy:
         fit, gate, source_files = (pair[key] for key in ("fit_ids", "gate_ids", "source_files"))
@@ -1689,7 +1693,8 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
     if change == "fused_trace":
         spec["fused_evidence"] = {"gate_trace": gate}
     refusal = {"fused_trace": "duplicate fused model evidence", "swapped_trace": "Stage 2 arm differs on trace pair", "rank":"trial census", "arm":"trial census", "arm_image":"different arm runtime",
-               "overlap":"overlap", "coordinates":"coordinates",
+               "overlap":"fit and gate token windows overlap", "coordinates":"coordinates",
+               "measured_overlap": r"fit and gate measured token windows overlap.*decode.*window 0.*context_length=1",
                "wire":"rank wire", "span_overlap":"source token spans overlap", "span_missing":"missing source token spans",
                "foreign_capture":"capture.*topology",
                "foreign_plan_image":"image differs from the campaign plan",
@@ -3217,9 +3222,9 @@ def test_stage2_placements_follow_the_pinned_rank_trace(tmp_path, head_campaign,
             assert {j["name"] for j in campaign_json((out/"jobs/jobs.json").read_bytes())} == {f"stage2-{a}" for a in arms}
 
 
-def _placement_trace(put, blocks, fixed=None):
+def _placement_trace(put, blocks, fixed=None, **model):
     topology = put("topology", dict(blocks=blocks[::-1], fixed_wire_manifest=fixed or {}))
-    plan = put("plan", dict(tensor_parallel=1, topology_sha256=topology["sha256"]))
+    plan = put("plan", dict(tensor_parallel=1, topology_sha256=topology["sha256"], **model))
     measurement = dict(plan_inputs_sha256=plan["sha256"], split="fit", phases={"decode": {}}, reps=1)
     census = put("census", dict(rank=0, measurement=measurement, placement=dict(layout="uniform"),
                                 checkpoint_manifest_sha256="f"*64))
@@ -3227,6 +3232,117 @@ def _placement_trace(put, blocks, fixed=None):
                                 rows=[dict(phase="decode", rep=0, order=[b["module"] for b in blocks])]))
     execution = put("order", dict(ranks=[dict(census=census, trials=trials)], manifest_sha256="f"*64))
     return dict(topology=topology, plan_inputs=plan, execution_order=execution)
+
+
+_STAGE2_OVERLAP = "fit and gate measured token windows overlap.*"
+
+
+@pytest.mark.parametrize(("case", "error"), [
+    ("minimal", None),
+    ("prefix", _STAGE2_OVERLAP + "gate phase 'decode', window 0, context_length=1 matches fit phase 'decode', window 0"),
+    ("override", None), ("gate-only", None), ("dag-gate-override", None),
+    ("dag-fit", _STAGE2_OVERLAP + "gate phase 'decode', window 0, context_length=1"),
+    ("dag-gate", _STAGE2_OVERLAP + "fit phase 'decode', window 0, context_length=1"),
+    ("long-prefix", _STAGE2_OVERLAP + "window 0, context_length=4"),
+    ("cross-phase", _STAGE2_OVERLAP + "gate phase 'other'.*matches fit phase 'decode'"),
+    ("slice-vs-row", _STAGE2_OVERLAP + "fit phase 'decode', window 0, context_length=4 matches gate full row window 0"),
+    ("unknown-opposite", None),
+    ("full-row", "fit and gate token windows overlap"),
+    ("window-oob", "invalid phase coordinates"),
+    ("window-bool", "invalid phase coordinates"),
+    ("length-oob", "invalid phase coordinates"),
+    ("length-bool", "invalid phase coordinates"),
+    ("empty-windows", "invalid phase coordinates"),
+    ("within-split", "ordered phase coordinates differ"),
+    ("shapes", "phase coordinates differ"),
+    ("pins", "different fit_ids or gate_ids pins"),
+    ("tampered", "SHA-256 mismatch"),
+])
+def test_stage2_jobs_check_token_windows_before_writing(tmp_path, campaign_checkout, put, case, error):
+    bf, fp = BF + "_R1024", FP8 + "_R1024"
+    order = "abcde"
+    blocks = [dict(module=m, members=[m], group_name="dense", candidate_formats=[(bf, bf), (fp, fp)]) for m in order]
+    config = put("config.json", dict(architectures=[QWEN4_ARCH]))
+    pins = _placement_trace(put, blocks, model=str(tmp_path), shared_files={},
+                            architectures=[QWEN4_ARCH], config_sha256=config["sha256"])
+
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+
+    def arm(name, layout, formats):
+        placement = dict(layout=layout)
+        if layout != "uniform":
+            placement["execution_order"] = pins["execution_order"]
+        return dict(checkpoint=str(checkpoint), placement=placement,
+                    assignment=put(name, dict(zip(order, formats, strict=True))))
+
+    arms = dict(fit=arm("fit", "blocked", [fp, fp, bf, fp, bf]),
+                gate=arm("gate", "alternating", [fp, bf, fp, bf, fp]))
+    if case in ("dag-fit", "minimal"):
+        arms = dict(fit=arm("uniform", "uniform", [bf] * len(order)))
+    elif case in ("gate-only", "dag-gate-override", "dag-gate"):
+        del arms["fit"]
+
+    fit = [[248045, 19, 20, 21] + [30] * 61, [41] * 65]
+    gate = [[248045, 19, 20, 21] + [31] * 61, [42] * 65, [1056] * 65]
+    if case == "full-row":
+        gate[0] = fit[0]
+    if case == "slice-vs-row":
+        gate = [row[:4] for row in gate]
+    refs = {}
+    for split, rows in (("fit", fit), ("gate", gate)):
+        path = tmp_path / f"{split}.safetensors"
+        save_file(dict(input_ids=torch.tensor(rows)), path)
+        refs[f"{split}_ids"] = file_pin(path, base=tmp_path)
+
+    def phases(window=0, length=1):
+        return dict(decode=dict(windows=[window], context_length=length))
+
+    common = {} if case == "minimal" else refs | dict(phases=phases())
+    if case in ("override", "gate-only", "dag-gate-override", "shapes"):
+        arms["gate"]["phases"] = phases(2, 2 if case == "shapes" else 1)
+    if case == "long-prefix":
+        common["phases"] = phases(length=4)
+    if case == "cross-phase":
+        common["phases"]["other"] = phases(1)["decode"]
+        arms["gate"]["phases"] = phases(2) | dict(other=phases()["decode"])
+    if case in ("slice-vs-row", "unknown-opposite"):
+        del common["phases"], arms["gate"]
+        arms = dict(fit=arm("uniform", "uniform", [bf] * len(order)) | dict(phases=phases(length=4)))
+    if case in ("window-oob", "window-bool", "length-oob", "length-bool", "empty-windows"):
+        arms["gate"]["phases"] = {
+            "window-oob": phases(3), "window-bool": phases(True),
+            "length-oob": phases(length=66), "length-bool": phases(length=True),
+            "empty-windows": dict(decode=dict(windows=[], context_length=1)),
+        }[case]
+    if case == "within-split":
+        arms["uniform"] = arm("uniform", "uniform", [bf] * len(order)) | dict(phases=phases(1))
+        arms["gate"]["phases"] = phases(2)
+    if case == "pins":
+        arms["gate"]["fit_ids"] = refs["gate_ids"]
+    if case == "tampered":
+        common["gate_ids"] = dict(refs["gate_ids"], sha256="0" * 64)
+
+    spec = dict(stage="stage2", topology=pins["topology"], plan_inputs=pins["plan_inputs"], image=QWEN4_IMAGE,
+                work_dir=str(tmp_path / "work"), measurement=common)
+    kwargs = {}
+    if case.startswith("dag-"):
+        kwargs["stage2_arm"], = arms.items()
+    else:
+        spec["arms"] = arms
+    out = tmp_path / "jobs"
+    if error:
+        with pytest.raises(ValueError, match=error):
+            jobs(spec, tmp_path, out, out, **kwargs)
+        assert not list(out.glob("*.json"))
+    else:
+        jobs(spec, tmp_path, out, out, **kwargs)
+        rows = campaign_json((out / "jobs.json").read_bytes())
+        assert {row["name"] for row in rows} == {f"stage2-{name}" for name in arms}
+        for row in rows:
+            arm_doc = read_pin(out, row["spec"])
+            if common:
+                assert arm_doc["phases"] == arms[arm_doc["arm"]].get("phases", common.get("phases"))
 
 
 def test_stage2_hybrid_coverage_in_measured_order(tmp_path, put):
