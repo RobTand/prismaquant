@@ -26079,6 +26079,9 @@ and leaves `resident_bytes` null. A verified uniform charge must agree with the 
 Frame pricing and missing-wire requests use the same size and SHA-256 checks across activation variants.
 
 The allocator intersects the byte-price support lines and rounds to feasible whole choices.
+HiGHS has a 30-second limit per integer solve. At the limit, the allocator returns the feasible choice with the lowest B2.
+It compares the solver incumbent with the rounded allocation when available. It checks one choice per block, shared bytes, and all caps.
+If neither choice passes these checks, pricing stops with an error.
 The wire request lists only missing winning source members, families, and rates across all budgets.
 Stage 4 encodes the winners and measures served KL. The proposal grants no promotion or serving admission.
 

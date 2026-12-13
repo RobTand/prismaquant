@@ -11,7 +11,7 @@ from prismaquant.activation_operators import FP8_T2, NVFP4_T2, candidate_format,
 from prismaquant.pact_continuous_surface import (
     B2Curve, Choice, continuous_domain, pact_rate_domain, plan_ondemand_wire_targets, sparse_pact_anchors, water_fill,
 )
-from prismaquant.pact_expert_classes import RoutedStorage, partition_experts
+from prismaquant.pact_expert_classes import RoutedStorage, _routed_rates, partition_experts
 from prismaquant.pact_stage2_affine import AffineLatency, affine_observation, replay_affine_prices
 from prismaquant.tessera_runtime_contract import installed_runtime_snapshot
 
@@ -431,6 +431,14 @@ def test_native_rank_and_role_grids_follow_the_kernel():
     assert not replace(bf,tp_size=8).legal_rates("down_proj")
 
 
+@pytest.mark.parametrize("projection", ["gate_proj", "up_proj", "down_proj"])
+def test_fp8_mma_routed_rates_cover_the_full_window_domain(projection):
+    shape = (2048, 512, 1, 0, projection)
+    assert (_routed_rates(FP8, "fp8_per_token_dynamic", "sm_121", "e4m3mma", *shape)
+            == _routed_rates(BF, "bf16_unquantized", "sm_121", "value", *shape)
+            == tuple(range(256, 2049, 16)))
+
+
 def test_missing_role_wires_keep_frame_pending_and_real_parts_count_once(tmp_path):
     from hashlib import sha256
     from prismaquant.pact_continuous_campaign import price_target_frames
@@ -672,7 +680,8 @@ def window_encoding(q, code):
                        scale_plane=ScalePlaneKind.CHANNEL,scale_rows=torch.ones(512,dtype=torch.float16),completion_limit=0)
 
 
-def test_routed_winner_reprices_distinct_tables_and_requests_absent_wire(tmp_path):
+@pytest.mark.parametrize("library, table_entry_bytes", [("e4m3", 2), ("e4m3mma", 1)])
+def test_routed_winner_reprices_distinct_tables_and_requests_absent_wire(tmp_path, library, table_entry_bytes):
     from dataclasses import replace
     from types import SimpleNamespace
     from tessera.alphabet import E4M3_GRID
@@ -690,7 +699,7 @@ def test_routed_winner_reprices_distinct_tables_and_requests_absent_wire(tmp_pat
     receipt = SimpleNamespace(scope_digest="a"*64,scope=SimpleNamespace(tensor_parallel=1,operators={key:op}))
     roles = [dict(tensor=u,rows=512,cols=512,role=p) for u,p in zip(units,("w1","w3","w2"))]
     template = dict(member_order=units,source_roles=roles,roles=roles,format=fmt(low),contract=act,experts=1,
-                    native_library="e4m3",hidden_size=512,intermediate_size=512)
+                    native_library=library,hidden_size=512,intermediate_size=512)
     costs = {u:{} for u in units}
     catalog = {}
     for q,code in ((low,32),(high,40)):
@@ -702,10 +711,10 @@ def test_routed_winner_reprices_distinct_tables_and_requests_absent_wire(tmp_pat
             catalog[fmt(q)][u] = record
             costs[u][fmt(q)] = dict(shape=[512,512],wire_sha256=record["blob_sha256"],
                                     b2=(100. if u == units[2] else 1.) if q == low else .25)
-    storage = RoutedStorage(FP8,act,"sm_121","e4m3",512,512,(("a"*64,)*3,))
+    storage = RoutedStorage(FP8,act,"sm_121",library,512,512,(("a"*64,)*3,))
     base = storage.parts([(low,low)])[0]
     shared = storage.parts([(low,high)])[0]
-    exact = shared + 2*(1 << 14)  # The e4m3 value library materializes 16-bit table entries.
+    exact = shared + table_entry_bytes*(1 << 14)
     block = [dict(operators=[dict(module=module)],assignment=dict.fromkeys(units,fmt(low)),resident_bytes=[base])]
     request = dict(platform="sm_121",reference_formats={module:fmt(low)},max_classes=1,
                    budgets=[dict(resident_bytes=b) for b in (shared,exact)])

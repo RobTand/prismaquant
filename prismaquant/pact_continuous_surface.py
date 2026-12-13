@@ -288,7 +288,10 @@ class Choice:
     shared_backings: tuple = ()
 
 
-def water_fill(menus, byte_budget, *, latency_budget_ms=None):
+MILP_TIME_LIMIT_SECONDS = 30.0
+
+
+def water_fill(menus, byte_budget, *, latency_budget_ms=None, time_limit: float = MILP_TIME_LIMIT_SECONDS):
     """Solve the byte relaxation by its KKT breakpoints, then polish feasible discrete moves."""
     if not menus or type(byte_budget) is not int or byte_budget < 0:
         raise ValueError("need nonempty menus and an integer byte cap")
@@ -311,7 +314,7 @@ def water_fill(menus, byte_budget, *, latency_budget_ms=None):
                 any(c.latency_ms is None or not isfinite(c.latency_ms) or c.latency_ms < 0 for row in rows for c in row)):
             raise ValueError("latency cap requires a verified whole-option latency on every rung")
     if latency_budget_ms is not None or any(c.shared_backings for row in rows for c in row):
-        return _integer_allocation(names, rows, byte_budget, latency_budget_ms)
+        return _integer_allocation(names, rows, byte_budget, latency_budget_ms, time_limit=time_limit)
 
     hulls, events = [], []
     for i, row in enumerate(rows):
@@ -369,17 +372,21 @@ def water_fill(menus, byte_budget, *, latency_budget_ms=None):
         candidates.append([c for c,cost in zip(row, priced, strict=True) if c is pick or cost <= np.nextafter(bound, np.inf)])
     if all(len(row) == 1 for row in candidates):
         return dict(zip(names, picks, strict=True))
-    return _integer_allocation(names, candidates, byte_budget, None)
+    return _integer_allocation(names, candidates, byte_budget, None, fallback=picks, time_limit=time_limit)
 
 
-def _integer_allocation(names, rows, byte_cap, latency_cap):
+def _integer_allocation(names, rows, byte_cap, latency_cap, *, fallback=(), time_limit: float = MILP_TIME_LIMIT_SECONDS):
     """Finish the discrete choice under all supplied caps."""
     from scipy.optimize import Bounds, LinearConstraint, milp
     from scipy.sparse import coo_matrix
 
     options = [c for row in rows for c in row]
     count = len(options)
-    shared = dict(pair for c in options for pair in c.shared_backings)
+    shared = {}
+    for c in options:
+        for key, size in c.shared_backings:
+            if type(size) is not int or size < 0 or shared.setdefault(key, size) != size:
+                raise ValueError("invalid or conflicting shared backing size")
     columns = {k: count+i for i, k in enumerate(shared)}
     width = count + len(shared)
     groups = np.repeat(np.arange(len(rows)), [len(row) for row in rows])
@@ -387,7 +394,7 @@ def _integer_allocation(names, rows, byte_cap, latency_cap):
     loss = np.array([c.b2 for c in options] + [0.] * len(shared))
     constraints = [LinearConstraint(matrix.tocsr(), 1, 1),
                    LinearConstraint([c.resident_bytes for c in options] + list(shared.values()), -np.inf, byte_cap)]
-    pairs = [(j, columns[k]) for j, c in enumerate(options) for k, size in c.shared_backings]
+    pairs = [(j, columns[k]) for j, c in enumerate(options) for k, _ in c.shared_backings]
     if pairs:
         # A selected option requires every backing it reads. Each backing has one budget column.
         matrix = coo_matrix((np.tile([1, -1], len(pairs)),
@@ -395,16 +402,29 @@ def _integer_allocation(names, rows, byte_cap, latency_cap):
         constraints.append(LinearConstraint(matrix.tocsr(), -np.inf, 0))
     if latency_cap is not None:
         constraints.append(LinearConstraint([c.latency_ms for c in options] + [0.] * len(shared), -np.inf, latency_cap))
+    def feasible(picked):
+        if len(picked) != len(rows) or any(not any(c is option for option in row)
+                                         for c, row in zip(picked, rows, strict=True)):
+            return False
+        used = {k for c in picked for k, _ in c.shared_backings}
+        return (sum(shared[k] for k in used) + sum(c.resident_bytes for c in picked) <= byte_cap
+                and (latency_cap is None or fsum(c.latency_ms for c in picked) <= latency_cap))
+
+    if not isfinite(time_limit) or time_limit < 0:
+        raise ValueError("MILP time limit must be finite and nonnegative")
     result = milp(loss / (max(loss) or 1), integrality=np.ones(width), bounds=Bounds(0, 1),
-                  constraints=constraints, options={"mip_rel_gap": 0., "mip_abs_gap": 0.})
-    if not result.success:
+                  constraints=constraints, options={"mip_rel_gap": 0., "mip_abs_gap": 0., "time_limit": time_limit})
+    if not result.success and result.status != 1:
         raise ValueError(f"no verified allocation: {result.message}")
-    picked = [c for c, x in zip(options, result.x[:count], strict=True) if x > .5]
-    shared_bytes = sum(dict(pair for c in picked for pair in c.shared_backings).values())
-    if (len(picked) != len(rows) or shared_bytes + sum(c.resident_bytes for c in picked) > byte_cap
-            or latency_cap is not None and fsum(c.latency_ms for c in picked) > latency_cap):
-        raise ValueError("integer result exceeds a cap")
-    return dict(zip(names, picked, strict=True))
+    picked = ([c for c, x in zip(options, result.x[:count], strict=True) if x > .5]
+              if result.x is not None and len(result.x) == width else [])
+    verified = [picked] if feasible(picked) else []
+    if (verified or result.status == 1) and feasible(fallback):
+        verified.append(fallback)
+    if not verified:
+        raise ValueError(f"no verified allocation: {result.message}")
+    best = min(verified, key=lambda p: fsum(c.b2 for c in p))
+    return dict(zip(names, best, strict=True))
 
 
 class WireCatalog:
