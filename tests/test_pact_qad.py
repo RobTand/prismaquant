@@ -330,7 +330,9 @@ def test_stock_causal_model_without_cached_role_hashes(tmp_path, exported, frame
     owner = "model.layers.0.self_attn.o_proj"
     cfg = LlamaConfig(vocab_size=8, hidden_size=D, intermediate_size=D, num_hidden_layers=1,
                       num_attention_heads=4, num_key_value_heads=4, use_cache=False)
-    reference = LlamaForCausalLM(cfg).bfloat16().eval()
+    reference = LlamaForCausalLM(cfg).eval()
+    # Only the serialized tensors use BF16. Transformers creates the rotary frequencies in FP32.
+    reference.load_state_dict({k: t.bfloat16() for k, t in reference.state_dict().items()}, assign=True)
     state = reference.state_dict()
     state.pop(owner + ".weight").copy_(read_unit_artifact(frames[0]))
     for key in ("wire_bytes", "trellis_input_global_scale"):
@@ -351,6 +353,8 @@ def test_stock_causal_model_without_cached_role_hashes(tmp_path, exported, frame
     parts = qad._wire_parts(root, mapping, config, modules, digests)
     student = qad._student_model(root, config, modules, mapping, parts, None, "cpu").eval()
     ids = torch.arange(8)[None]
+    torch.testing.assert_close(dict(student.named_buffers()), dict(reference.named_buffers()), rtol=0, atol=0)
+    torch.testing.assert_close(student.state_dict(), reference.state_dict(), rtol=0, atol=0)
     torch.testing.assert_close(student(ids).logits, reference(ids).logits, rtol=0, atol=0)
     assert owner + ".weight" not in qad.select_trainable_parameters(student, retained=mapping.keys() - parts.keys())
 
