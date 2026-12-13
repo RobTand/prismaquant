@@ -7520,6 +7520,29 @@ pq_py_library(
 )
 
 pq_py_test(
+    name = "test_eugr_qwen4_spark_recipes",
+    path = "tests/test_eugr_qwen4_spark_recipes.py",
+    library = ":test_eugr_qwen4_spark_recipes_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/__init__",
+        "//:prismaquant/pact_campaign",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_measure",
+        "//:tools/pact_runtime_prices",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
+        "//:tools/pq_profile_child",
+        "//:tools/tessera_campaign_container",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_artifact_collection",
     path = "tests/test_artifact_collection.py",
     library = ":test_artifact_collection_lib",
@@ -19386,6 +19409,27 @@ pq_py_library(
         "//:prismaquant/tessera_calibration_cache",
         "@pq_pip//pytest",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "test_eugr_qwen4_spark_recipes_lib",
+    srcs = [
+        "test_eugr_qwen4_spark_recipes.py",
+    ],
+    data = [
+        "//:AGENTS.md",
+        "//:configs/pact/qwen4-35b-a3b.json",
+        "//:files/examples/spark-vllm-docker",
+        "test_eugr_qwen4_spark_recipes.py",
+    ],
+    deps = [
+        "//:examples/spark-vllm-docker/mods/tessera-qwen4/patch_vllm",
+        "//:prismaquant/__init__",
+        "//:prismaquant/pact_checkpoint_catalog",
+        "//:prismaquant/tessera_serving_runtime_pin",
+        "@pq_pip//pytest",
+        "@pq_pip//pyyaml",
     ],
 )
 
