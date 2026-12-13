@@ -11,6 +11,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from test_container_cache_roots_1072 import _docker_env, _scratch, _spec
 from test_dispatch_joint_quanta import _COTANGENT, _SPILL
+import inspect
 
 CACHE = ("PRISMAQUANT_CONTAINER_CACHE_ROOT", "PRISMAQUANT_CONTAINER_CACHE_MAX_BYTES")
 COMPILATION = ("HF_HOME", "TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR", "XDG_CACHE_HOME")
@@ -163,3 +164,27 @@ def test_spec_and_sealed_cache_pair_must_agree(tmp_path):
     env[CACHE[1]] = "4"
     with pytest.raises(RuntimeError, match="disagrees"):
         _runner().local_scratch_environment(spec, env)
+
+# --- moved from test_cache_charge_fixture_paths_1851.py ----------------------------
+# Pure argv fixtures must not depend on pytest's physical temporary root.
+
+@pytest.mark.parametrize("overlay", ["/tmp", "/var/tmp"])
+@pytest.mark.parametrize(
+    "name, parameters",
+    [
+        ("test_cache_forwarding_and_defaults_do_not_reuse_spill_or_tmp", {}),
+        ("test_contained_cache_pins_are_preserved", {}),
+        ("test_tmpdir_requires_an_explicit_other_charged_root", {}),
+        ("test_tmpdir_cannot_reuse_cache_or_an_uncharged_directory", {"bad_tmp": "compile/row-tmp"}),
+        ("test_tmpdir_cannot_reuse_cache_or_an_uncharged_directory", {"bad_tmp": "outside/row-tmp"}),
+    ],
+)
+def test_pure_argv_cases_ignore_host_overlay_tmp(overlay, name, parameters):
+    # These cases only construct Docker argv; never create these paths or run Docker.
+    # Old fixtures consumed this host path as a container path. Fixed fixtures
+    # instead declare a non-overlay container namespace, without relaxing guards.
+    case = getattr(charge, name)
+    supplied = dict(parameters)
+    if "tmp_path" in inspect.signature(case).parameters:
+        supplied["tmp_path"] = Path(overlay) / "pq-cache-charge-1851-host-fixture"
+    case(**supplied)
