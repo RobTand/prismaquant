@@ -215,14 +215,17 @@ def source_model_config(plan, *, source=None):
     return config
 
 
-def campaign_case_inputs(spec, case, *, receipt, schedule, scope):
+def campaign_case_inputs(spec, case, *, receipt, schedule, scope, replay_cache=None):
     from .pact_campaign_roles import format_lane
 
     policy = case.get("balanced_selection")
     require(policy is None or isinstance(policy, Mapping), "balanced_selection must be a mapping")
     if policy is not None:
         policy = BalancedSelectionPolicy(**{k: str(v) if isinstance(v, float) else v for k, v in policy.items()})
-    return dict(receipt=receipt, expected_scope=scope, schedule=schedule, mode=scope["execution_mode"],
+    mode = (scope["execution_mode"] if replay_cache is None else
+            replay_cache.verify(receipt, schedule, scope).scope.execution_mode)
+    return dict(receipt=receipt, expected_scope=scope, schedule=schedule, mode=mode,
+                **({"replay_cache": replay_cache} if replay_cache is not None else {}),
                 goal=spec["goal"], limits=Limits(**spec["limits"]),
                 **({"backend": spec["backend"]} if "backend" in spec else {}),
                 workload=WorkloadSpec(**case["workload"]), caps=WorkloadCaps(**case["caps"]),

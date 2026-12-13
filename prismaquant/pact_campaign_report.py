@@ -7,8 +7,9 @@ from math import lcm
 from pathlib import Path
 
 from .activation_operators import candidate_format
-from .commingling_receipt import ComminglingReceipt, exact_receipt_json
+from .commingling_receipt import exact_receipt_json
 from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, file_sha256hex
+from .io_engine import _digest_verify_workers, ordered_io_windows
 from .pact_campaign_io import (
     Wave2CRecords, campaign_case_inputs, campaign_json, campaign_label, campaign_solve_json, catalog_roles, pin, pinned_bytes, read_pin, recorded_wave2c,
     recorded_trace_digests, require, role_digest, source_model_accounting, trace_digests, write,
@@ -17,7 +18,7 @@ from .pact_campaign_mixed import require_producer_catalog, frame_key, modeled_fr
 from .pact_campaign_plan import block_owners, deployed, manifest_format, sidecar_formats
 from .pact_campaign_roles import EDITIONS, OPTIONAL_HEADS, block_format_key, tier_admits, validate_role_formats
 from .pact_platform_tiers import PLATFORM_TIERS, allowed_formats_for_tier, format_family, platform_tier
-from .pact_v2_binder import PhysicalSchedule, WorkloadSpec, replay_pareto_v2
+from .pact_v2_binder import PhysicalSchedule, ReplayBindingCache, WorkloadSpec, replay_pareto_v2
 from .pact_v2_cli import replay_proposal_bytes
 from .pact_v2_promotion import frontier_observations, whole_model_bpp
 
@@ -78,9 +79,16 @@ def _stage3_curve_point(point, frontier, accounting, fixed_wire):
                 **counts, **bpp)
 
 
-def _report_inputs(priced):
+def _replay_sources(priced, price_dir, schedule_raw=None):
+    root, inputs = Path(priced["input_directory"]), priced["inputs"]
+    pins = dict(receipt=pin(root, inputs["receipt"]), schedule=pin(price_dir, priced["schedule"]),
+                scope=pin(root, inputs["scope"]))
+    return dict(**pins, replay_cache=ReplayBindingCache(**pins, schedule_raw=schedule_raw))
+
+
+def _report_inputs(priced, sources):
     inputs, root = priced["inputs"], Path(priced["input_directory"])
-    receipt = exact_receipt_json(pinned_bytes(root, inputs["receipt"]))
+    receipt = sources["replay_cache"].document if sources else exact_receipt_json(pinned_bytes(root, inputs["receipt"]))
     traces = trace_digests(receipt["evidence"])
 
     def stage1(ref):
@@ -219,16 +227,14 @@ def _adaptive_topology(priced, price_dir, plan, bound, combined):
     return topology | {"blocks": blocks}
 
 
-def _stage3_inputs(priced, price_dir, receipt, combined, solve, catalog_doc=None):
+def _stage3_inputs(priced, price_dir, sources, combined, solve, catalog_doc=None):
     inputs = priced["inputs"]
     root = Path(priced["input_directory"])
     require(all(inputs[k]["sha256"] == solve[k]["sha256"] for k in ("scope", "receipt"))
             and priced["schedule"]["sha256"] == solve["schedule"]["sha256"], "solve and price inputs differ")
-    sources = dict(receipt=pin(root, inputs["receipt"]), schedule=pin(price_dir, priced["schedule"]),
-                   scope=read_pin(root, inputs["scope"]))
-    bound = ComminglingReceipt.parse(receipt, directory=sources["receipt"].path.parent, expected_scope=sources["scope"])
-    schedule = PhysicalSchedule.read(sources["schedule"])
-    require(bound.scope_digest == schedule.scope_digest == priced["scope_digest"], "price schedule scope differs")
+    cache = sources["replay_cache"]
+    bound, schedule = cache.prices, cache.physical
+    require(cache.scope_digest == schedule.scope_digest == priced["scope_digest"], "price schedule scope differs")
     plan = read_pin(root, inputs["plan_inputs"]) if "plan_inputs" in inputs else {}
     if "plan_inputs" in inputs:
         require(bound.scope.profile_sha256 == inputs["plan_inputs"]["sha256"], "price plan differs from Stage 2")
@@ -286,7 +292,15 @@ def _stage3_inputs(priced, price_dir, receipt, combined, solve, catalog_doc=None
                                                       plan_quantizable_params=plan.get("quantizable_params"),
                                                       sidecar_bytes=sum(sizes))
     formats = _realized_wire_formats(priced, schedule, bound, plan, sources["receipt"].path.parent)
-    return sources, accounting, schedule, formats, plan
+    return accounting, schedule, formats, plan
+
+
+def _ordered_cases(names, verify):
+    names = tuple(map(campaign_label, names))
+    workers = min(len(names), _digest_verify_workers())
+    if workers <= 1:
+        return ((name, verify(name)) for name in names)
+    return ordered_io_windows(names, lambda pool, name: pool.submit(verify, name).result, workers)
 
 
 def _replay_campaign_frontier(root, case, solve, name, sources):
@@ -426,11 +440,13 @@ def report_campaign(spec, base, output, *, spec_base=None, replay_recipe=None):
         require(recorded_wave2c(replay_recipe) and replay_recipe["report"] ==
                 {k: v for k, v in spec.items() if k not in ("prices", "solved")}, "unknown recorded report producer")
         require(inputs["catalog"] == replay_recipe["price"]["catalog"], "different recorded Wave 2C catalog")
-    receipt, combined, catalog_doc = _report_inputs(priced)
+    schedule_raw = None if history else pin(price_dir, priced["schedule"]).path.read_bytes()
+    sources = None if history else _replay_sources(priced, price_dir, schedule_raw)
+    receipt, combined, catalog_doc = _report_inputs(priced, sources)
     solve = solved["inputs"]
     assignments = {}
     if not history:
-        sources, accounting, physical, realized, plan = _stage3_inputs(priced, price_dir, receipt, combined, solve, catalog_doc)
+        accounting, physical, realized, plan = _stage3_inputs(priced, price_dir, sources, combined, solve, catalog_doc)
         allowed = _verified_variant_formats(priced, realized)
         require(solve["cases"].keys() == solved["cases"].keys(), "solved case roster differs")
     receipt_dir = pin(inputs_dir, inputs["receipt"]).path.parent
@@ -439,16 +455,23 @@ def report_campaign(spec, base, output, *, spec_base=None, replay_recipe=None):
     def publish(source_dir, record, name):
         return write(output, track / name, pinned_bytes(source_dir, record))
 
-    schedule = publish(price_dir, priced["schedule"], "schedule.json")
+    schedule = (publish(price_dir, priced["schedule"], "schedule.json") if history else
+                write(output, track / "schedule.json", schedule_raw))
+    del schedule_raw
     require(schedule["sha256"] == solved["inputs"]["schedule"]["sha256"]
             and inputs["receipt"]["sha256"] == solved["inputs"]["receipt"]["sha256"], "solve and price inputs differ")
     owner_index = _replay_owner_index(receipt, None if history else physical)
     cases = {}
     fixed_wire = sum(priced["fixed_frames"].values())
-    for name, case in solved["cases"].items():
-        campaign_label(name)
-        frontier = (read_pin(solved_dir, case["frontier"]) if history else
-                    _replay_campaign_frontier(solved_dir, case, solve, name, sources))
+
+    def verify(name):
+        case = solved["cases"][name]
+        if history:
+            return read_pin(solved_dir, case["frontier"])
+        return _replay_campaign_frontier(solved_dir, case, solve, name, sources)
+
+    for name, frontier in _ordered_cases(solved["cases"], verify):
+        case = solved["cases"][name]
         front = publish(solved_dir, case["frontier"], Path(name) / "frontier.json")
         require(frontier["schedule_sha256"] == schedule["sha256"] and frontier["scope_digest"] == priced["scope_digest"]
                 and frontier["receipt_sha256"] == inputs["receipt"]["sha256"],
@@ -625,9 +648,9 @@ def compare_variant_frontiers(variant_reports, base, *, tier_by_variant=None):
         summary_dir = pin(base, refs["summary"]).path.parent
         require("solved" in report, f"{name}: report requires a pinned solve summary")
         solve = campaign_solve_json(pinned_bytes(summary_dir, report["solved"]), stage="solved")["inputs"]
-        receipt, combined, catalog_doc = _report_inputs(prices)
-        sources, accounting, physical, realized, _ = _stage3_inputs(
-            prices, price_dir, receipt, combined, solve, catalog_doc)
+        sources = _replay_sources(prices, price_dir)
+        receipt, combined, catalog_doc = _report_inputs(prices, sources)
+        accounting, physical, realized, _ = _stage3_inputs(prices, price_dir, sources, combined, solve, catalog_doc)
         owner_index = _replay_owner_index(receipt, physical)
         track, = report["tracks"].values()
         require(track["cases"].keys() == solve["cases"].keys(), f"{name}: reported case roster differs")
@@ -648,10 +671,13 @@ def compare_variant_frontiers(variant_reports, base, *, tier_by_variant=None):
         cases = {}
         contracts = {}
         fixed_wire = sum(prices["fixed_frames"].values())
-        for case_name, case in track["cases"].items():
+
+        def verify(case_name):
+            return _verify_report_case(summary_dir, track["cases"][case_name], solve, case_name, sources,
+                                       prices, receipt, owner_index)
+
+        for case_name, (frontier, policy) in _ordered_cases(track["cases"], verify):
             label = f"{name}/{case_name}"
-            frontier, policy = _verify_report_case(summary_dir, case, solve, case_name, sources, prices, receipt,
-                                                   owner_index)
             require(frontier["complete"] and frontier["status"] == "complete" and frontier["points"],
                     f"{label}: requires a complete, nonempty frontier")
             contracts[case_name] = policy
@@ -718,19 +744,23 @@ def catalog_frontier(base, refs):
             and report["scope_digest"] == priced["scope_digest"] == schedule["scope_digest"]
             and priced["schedule"]["sha256"] == track["schedule"]["sha256"],
             "catalog frontier and prices have different provenance")
-    receipt, combined, catalog_doc = _report_inputs(priced)
+    price_dir = pin(base, refs["prices"]).path.parent
+    sources = _replay_sources(priced, price_dir)
+    receipt, combined, catalog_doc = _report_inputs(priced, sources)
     require(receipt["scope"]["tensor_parallel"] == 1 and receipt["inventory_basis"] == "resident_tensors",
             "catalog requires a single-card resident tensor census")
     if "release_sharing" in refs or "release_sharing" in priced:
         _require_block_local_prices(receipt, priced["members"])
     solve = campaign_solve_json(pinned_bytes(root, report["solved"]), stage="solved")["inputs"]
-    sources, _, physical, realized, _ = _stage3_inputs(priced, pin(base, refs["prices"]).path.parent, receipt,
-                                                       combined, solve, catalog_doc)
+    _, physical, realized, _ = _stage3_inputs(priced, price_dir, sources, combined, solve, catalog_doc)
     allowed = _verified_variant_formats(priced, realized)
     require(track["allowed_formats"] == allowed, "catalog edition formats differ")
     owner_index = _replay_owner_index(receipt, physical)
-    solved = [_verify_report_case(root, track["cases"][name], solve, name, sources, priced, receipt, owner_index)[0]
-              for name in names]
+
+    def verify(name):
+        return _verify_report_case(root, track["cases"][name], solve, name, sources, priced, receipt, owner_index)[0]
+
+    solved = [frontier for _, frontier in _ordered_cases(names, verify)]
     if "cases" in refs:
         frontier = _optimum_curve(solved, schedule, receipt, priced["members"].keys())
     else:

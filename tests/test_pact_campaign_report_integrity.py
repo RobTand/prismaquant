@@ -1,5 +1,8 @@
-"""Replay small CPU campaigns with one worker, one thread and a 4 GiB memory budget."""
+"""Replay small CPU campaigns with one test worker, at most two replay threads and 4 GiB of memory."""
 from dataclasses import asdict
+import os
+from threading import Barrier, Event
+from unittest.mock import Mock
 from struct import pack
 
 import numpy as np
@@ -10,6 +13,7 @@ from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 
 from prismaquant import pact_campaign, pact_campaign_package as package, pact_campaign_report as report
+from prismaquant import pact_v2_binder as binder
 from prismaquant.commingling_receipt import ComminglingScope
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
 from prismaquant.pact_campaign_io import campaign_json, read_pin, write
@@ -184,6 +188,85 @@ def test_original_spec_refuses_a_different_publication(tmp_path, monkeypatch, ch
     verify_revision_trees(root, spec=tmp_path / "hf.json" if expected in ("asset", "flagship") else None)
     with pytest.raises(ValueError, match=expected):
         verify_revision_trees(root, spec=original)
+
+
+def test_shared_replay_matches_serial_files_comparisons_and_catalog(tmp_path, monkeypatch):
+    ref = _campaign(tmp_path, monkeypatch)["variants"]["blackwell"]
+    summary = "stage3_frontier_summary.json"
+    spec = campaign_json((tmp_path / "blackwell" / summary).read_bytes())["inputs"]
+    case = spec["cases"]["full"]
+    cases = {f"c{i}": case | dict(caps=case["caps"] | dict(resident=[1108 + i], latency_ms=latency))
+             for i, latency in enumerate([None, None, None, None, "1.5", "4/3"])}
+    pact_campaign.solve_campaign(spec | dict(goal="optimum", backend="python", cases=cases), tmp_path, tmp_path / "solve")
+    request = dict(track="blackwell", summary_schema="fixture", prices=ref["prices"],
+                   solved=report.file_ref(tmp_path / "solve" / summary))
+
+    def outputs(dest):
+        refs = dict(prices=ref["prices"], summary=report.file_ref(dest / summary))
+        comparison = report.compare_variant_frontiers(dict(left=refs, right=refs), tmp_path)
+        catalog = report.catalog_frontier(tmp_path, refs | dict(cases=["c3", "c2", "c1", "c0"]))
+        assert [p["resident_by_rank"] for p in catalog[2]["points"]] == [[1108], [1109]]
+        files = {path.relative_to(dest): path.read_bytes() for path in dest.rglob("*") if path.is_file()}
+        assert {p.name for p in files} == {summary, "solved.json", "schedule.json", "frontier.json",
+                                           "replay.json", "assignment.json", "replay_proposal.json"}
+        return files, codec.encoded(comparison), codec.encoded(catalog)
+
+    serial, parallel = tmp_path / "serial", tmp_path / "parallel"
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "sched_getaffinity", lambda _: {0})
+
+        def uncached(*args, replay_cache, **kwargs):
+            return binder.replay_pareto_v2(*args, **kwargs)
+
+        patch.setattr(report, "replay_pareto_v2", uncached)
+        report.report_campaign(request, tmp_path, serial)
+        expected = outputs(serial)
+
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: {2, 4})
+    with monkeypatch.context() as patch:
+        for owner, method in [(binder.ComminglingReceipt, "parse"), (binder.PhysicalSchedule, "read"),
+                              (binder, "load_commingling_penalties"), (binder, "_bind_problem")]:
+            patch.setattr(owner, method, Mock(wraps=getattr(owner, method)))
+        solve = binder.solve_pact_v2
+        pair = Barrier(2, timeout=30)
+        plans = {}
+
+        def observe(problem, **kwargs):
+            assert "_index" in vars(problem.plan)
+            plans[problem.caps.resident] = problem.plan
+            pair.wait()
+            return solve(problem, **kwargs)
+
+        patch.setattr(binder, "solve_pact_v2", observe)
+        report.report_campaign(request, tmp_path, parallel)
+        assert binder.ComminglingReceipt.parse.call_count == binder.PhysicalSchedule.read.call_count == 1
+        assert binder.load_commingling_penalties.call_count == 0
+        assert binder._bind_problem.call_count == 1
+        assert all(plans[n,] is plans[1108,] for n in range(1109, 1113))
+        assert plans[1113,].blocks[0][0].block_ticks == (3_000_000,)
+    assert outputs(parallel) == expected
+
+    # Let the second failure arrive first. The caller still sees the first case in the summary.
+    solved = read_pin(tmp_path, request["solved"])
+    for name in ("c0", "c1"):
+        solved["cases"][name]["points"].clear()
+    write(tmp_path / "solve", "bad", codec.encoded(solved))
+    bad = report.file_ref(tmp_path / "solve" / "bad")
+    later = Event()
+    replay = report._replay_campaign_frontier
+
+    def fail_in_reverse(root, case, solve, name, sources):
+        if name == "c0":
+            assert later.wait(30)
+        try:
+            return replay(root, case, solve, name, sources)
+        finally:
+            if name == "c1":
+                later.set()
+
+    monkeypatch.setattr(report, "_replay_campaign_frontier", fail_in_reverse)
+    with pytest.raises(ValueError, match="^c0: replay point roster differs$"):
+        report.report_campaign(request | dict(solved=bad), tmp_path, tmp_path / "refused")
 
 
 def test_disk_rate_counts_each_planned_frame_once(tmp_path, monkeypatch):

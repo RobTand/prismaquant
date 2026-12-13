@@ -1124,6 +1124,13 @@ def _jsonable(value):
     return repr(value)
 
 
+def _digest_verify_workers() -> int:
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        return max(1, os.cpu_count() or 1)
+
+
 class IOEngine:
     """The process's one IO thread pool and its read streams."""
 
@@ -1132,7 +1139,7 @@ class IOEngine:
         self._pool: ThreadPoolExecutor | None = None
         # The whole CPU set: a stream holds its consumer's core back itself,
         # and only while the consumer works (``ReadStream._width``, PQ #1533).
-        self.width = max(1, len(os.sched_getaffinity(0)))
+        self.width = _digest_verify_workers()
 
     def submit(self, fn, *args):
         with self._lock:
@@ -1293,13 +1300,6 @@ class FixedBudget:
 
     def headroom_bytes(self, held_bytes: int) -> int:
         return self._headroom - held_bytes
-
-
-def _digest_verify_workers() -> int:
-    try:
-        return max(1, len(os.sched_getaffinity(0)))
-    except AttributeError:
-        return max(1, os.cpu_count() or 1)
 
 
 def _verify_file_digest_entry(
