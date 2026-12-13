@@ -36,11 +36,11 @@ from .file_identity import file_stat_signature
 from .exact_activation_contract import activation_cache_filename
 from .io_engine import ENGINE
 from .layer_streaming import _get_layer_list
-from .memory_management import reserve_allocation
+from .memory_management import capability, reserve_allocation
 from .pact_campaign_io import INDEX, campaign_experts, campaign_fit_draw, campaign_json, require_hessian_source, require_spark_host, captured_trace, measured_environment, pin, pinned_snapshot, read_pin, require, write
 from .pact_campaign_fisher import OutputFisher
 from .pact_campaign_plan import producer_blocks
-from .pact_campaign_probe import block_projections, campaign_capture_guard, native_teacher, projection_taps, require_fit_routes
+from .pact_campaign_probe import block_projections, campaign_capture_guard, capture_teacher, native_teacher, projection_taps, require_fit_routes
 from .source_read_plan import read_artifact_header
 from .streaming_initialization import _prefix_layer_index
 from .staged_tier_policy import policy_is_active
@@ -48,6 +48,7 @@ from .staged_tier_policy import policy_is_active
 FINITE_SCRATCH_BYTES = 1 << 20
 MOE_HESSIAN_BUDGET = 1 << 30
 LAYER_REPLAY_MODELS = frozenset({
+    "deepseek_v3", "kimi_k2", "deepseek_v4", "deepseek-v4",
     "lfm2", "lfm2_moe", "llama", "qwen3", "qwen3_moe", "qwen3_5", "qwen3_5_moe",
     "qwen3_5_text", "qwen3_5_moe_text", "qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text",
 })
@@ -466,9 +467,7 @@ class _RoutedFit:
         self.receipts[name] = asdict(receipt)
 
 
-def _fit_chunk(model, fit, chunk, traces, max_rows, guard, *, forwards=None, batches=None, routed=None):
-    """``batches`` holds the fit sequence range of each forward (one sequence each by default)."""
-    batches = batches or [range(s, s + 1) for s in range(fit.shape[0])]
+def _fit_plan(model, fit, chunk, traces, max_rows, batches, routed, replay):
     dense, packed = {}, {}
     for layer in chunk:
         for projections, stack in layer:
@@ -481,30 +480,38 @@ def _fit_chunk(model, fit, chunk, traces, max_rows, guard, *, forwards=None, bat
 
     streamed = {m: parents.pop("gate_up_proj") for m, parents in packed.items()
                 if routed is not None and "gate_up_proj" in parents}
-    hidden = {m: [] for m in streamed}
     widths = {(name,): module.weight.shape[1] for name, module in dense.items()}
     widths.update((siblings, getattr(module, parent).shape[-1]) for module, stack in packed.items()
                   for parent, experts in stack.items() for siblings in experts.values())
-    grams = {names: _FitGram(cols) for names, cols in widths.items()}
     widest = max(widths.values(), default=1)
     config = getattr(model, "config", None)
     text_config = getattr(config, "text_config", config)
     head = getattr(model, "lm_head", None)
-    head_names = next(((name,) for name, module in dense.items() if module is head), None)
-    head_gram = grams.get(head_names) if forwards is None else None
     vocab = max(int(getattr(text_config, "vocab_size", 0) or 0), getattr(head, "out_features", 0))
 
     tokens = max(map(len, batches)) * fit.shape[1]  # one forward's rows; the Grams are charged once
-    forward_workspace = 4 * tokens * (max(vocab, widest) if forwards is None else widest)
+    forward_workspace = 4 * tokens * (widest if replay else max(vocab, widest))
     hessian_bytes = sum(4 * cols * cols for cols in widths.values())
     prefix_bytes = sum(4 * cols * max_rows for cols in widths.values())
     workspace_bytes = 4 * widest * (2 * widest + tokens) + forward_workspace
     if streamed:
         workspace_bytes += routed.budget + sum(fit.numel() * module.gate_up_proj.shape[-1] * 4 for module in streamed)
     row_cpu_bytes, row_device_bytes = _row_lookup_workspace_bytes(model, text_config, tokens)
-    reserve_allocation(guard.check, "before fit Hessian pass", cpu_bytes=prefix_bytes + row_cpu_bytes,
-                       device_bytes=hessian_bytes + workspace_bytes + row_device_bytes)
+    charge = dict(cpu_bytes=prefix_bytes + row_cpu_bytes, device_bytes=hessian_bytes + workspace_bytes + row_device_bytes)
+    return dense, packed, streamed, widths, charge
 
+
+def _fit_chunk(model, fit, chunk, traces, max_rows, guard, *, forwards=None, batches=None, routed=None, plan=None):
+    """``batches`` holds the fit sequence range of each forward (one sequence each by default)."""
+    batches = batches or [range(s, s + 1) for s in range(fit.shape[0])]
+    dense, packed, streamed, widths, charge = plan or _fit_plan(
+        model, fit, chunk, traces, max_rows, batches, routed, forwards is not None)
+    reserve_allocation(guard.check, "before fit Hessian pass", **charge)
+    hidden = {m: [] for m in streamed}
+    grams = {names: _FitGram(cols) for names, cols in widths.items()}
+    head = getattr(model, "lm_head", None)
+    head_names = next(((name,) for name, module in dense.items() if module is head), None)
+    head_gram = grams.get(head_names) if forwards is None else None
     streams = _DenseStreams(dense)
     def observe(names, x, _weights, _out, **_rows):
         if len(names) == 1 and names[0] in dense:
@@ -708,13 +715,83 @@ def _replay_layers(model):
     return config, head, layers
 
 
-def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, width, batch=1, *, routed=None):
+def _decoder_inputs(model, fit, batches, config, guard, label):
+    from .layer_major import layer_calls, verify_boundary
+
+    count, length = fit.shape
+    expanded = config.hidden_size * (getattr(config, "hc_count", 1) or 1)
+    head_dim = getattr(config, "head_dim", None) or config.hidden_size
+    mask_rope = 4 * length * (2 * length + 8 * head_dim)
+    row_cpu, row_device = _row_lookup_workspace_bytes(model, config, max(map(len, batches)) * length)
+    reserve_allocation(guard.check, label, cpu_bytes=row_cpu,
+                       device_bytes=count * (4 * length * expanded + mask_rope) + row_device)
+    verify_boundary(model, fit[0])
+    hidden, calls = zip(*(layer_calls(model, fit[b.start:b.stop]) for b in batches), strict=True)
+    return list(hidden), calls, (mask_rope, row_cpu, row_device)
+
+
+def _expert_blocks(blocks, routed):
+    """Keep a fused projection intact. The optional routed gate/up estimator needs the full stack."""
+    groups = defaultdict(list)
+    for dense, stack in blocks:
+        if dense:
+            groups[None].append((dense, None))
+        if stack:
+            module, parents = stack
+            for parent, experts in parents.items():
+                if routed and parent == "gate_up_proj":
+                    groups[None].append(({}, (module, {parent: experts})))
+                else:
+                    for expert, names in experts.items():
+                        groups[expert].append(({}, (module, {parent: {expert: names}})))
+    return list(groups.values())
+
+
+def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, width, batch=1, *, routed=None, stream=None, writes=None):
     """Fit Gram rows, ``batch`` sequences per forward: the batch is a campaign property, as in Stage 1."""
     batches = [range(s, min(s + batch, fit.shape[0])) for s in range(0, fit.shape[0], batch)]
     replay = _replay_layers(model)
+    def capture(chunk, indices=(), final=True):
+        selected = {m: trace for i in indices for m, trace in routes[i].items()} if indices else traces
+        plan = _fit_plan(model, fit, chunk, selected, max_rows, batches, routed, bool(indices))
+        charge = plan[-1]
+        if hasattr(guard, "reservation_probe"):
+            fits = guard.reservation_probe()
+            if writes and writes.pending and not reserve_allocation(fits, "fit overlap",
+                    cpu_bytes=charge["cpu_bytes"] + sum(writes.pending.values()), device_bytes=charge["device_bytes"]):
+                writes.drain()
+                fits = guard.reservation_probe()
+            if not reserve_allocation(fits, "fit pass", **charge):
+                if len(indices) > 1 or not indices and len(chunk) > 1:
+                    mid = len(chunk) // 2
+                    yield from capture(chunk[:mid], indices[:mid])
+                    yield from capture(chunk[mid:], indices[mid:])
+                    return
+                if indices:
+                    groups = _expert_blocks([block for layer in chunk for block in layer], routed)
+                    if len(groups) > 1:
+                        mid = len(groups) // 2
+                        yield from capture(groups[:mid], indices, False)
+                        yield from capture(groups[mid:], indices, final)
+                        return
+
+        def advance(sequence):
+            h = hidden[sequence]
+            for i in indices:
+                args, kwargs = calls[sequence][i]
+                out = layers[i](h, *args, **kwargs)
+                h = out[0] if isinstance(out, tuple) else out
+            if final:
+                hidden[sequence] = h
+
+        forwards = (partial(advance, j) for j in range(len(batches))) if indices else None
+        yield _fit_chunk(model, fit, chunk, selected, max_rows, guard, forwards=forwards,
+                         batches=batches, routed=routed, plan=plan)
+
     if replay is None:
+        require(stream is None, "streamed Hessian capture requires a verified decoder boundary")
         for chunk in batched(roster.values(), width):
-            yield _fit_chunk(model, fit, chunk, traces, max_rows, guard, batches=batches, routed=routed)
+            yield from capture(chunk)
         return
 
     config, head, layers = replay
@@ -734,48 +811,15 @@ def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, width, ba
     for module, trace in traces.items():
         routes[ownership[module]][module] = trace
 
-    hidden = []
-    arguments = [[] for _ in layers]
-    count, length = fit.shape
-    expanded = config.hidden_size * (getattr(config, "hc_count", 1) or 1)
-    head_dim = getattr(config, "head_dim", None) or config.hidden_size
-    mask_rope = 4 * length * (2 * length + 8 * head_dim)
-    batch = max(map(len, batches))
-    row_cpu, row_device = _row_lookup_workspace_bytes(model, config, batch * length)
-    reserve_allocation(guard.check, "before fit decoder replay", cpu_bytes=row_cpu,
-                       device_bytes=count * (4 * length * expanded + mask_rope) + row_device)
-
-    class RecordedLayers(Exception):
-        pass
-
-    def record(index, hidden_states, *args, **kwargs):
-        if index == 0:
-            hidden.append(hidden_states)
-        arguments[index].append((args, kwargs))
-        if index == len(layers) - 1:
-            raise RecordedLayers
-        return hidden_states
-
-    # Keep the native model's exact positions, masks and per-layer arguments.
-    with torch.no_grad(), ExitStack() as stack:
-        for index, layer in enumerate(layers):
-            stack.enter_context(patch.object(layer, "forward", partial(record, index)))
-        for b in batches:
-            try:
-                model(input_ids=fit[b.start:b.stop], use_cache=False)
-            except RecordedLayers:
-                pass
-    require(len(hidden) == len(batches) and all(len(args) == len(batches) for args in arguments),
-            "native forward did not visit every decoder layer once")
-
-    def advance(layer, sequence, args, kwargs):
-        out = layer(hidden[sequence], *args, **kwargs)
-        hidden[sequence] = out[0] if isinstance(out, tuple) else out
-
-    for i, layer in enumerate(layers):
-        forwards = (partial(advance, layer, sequence, *call) for sequence, call in enumerate(arguments[i]))
-        yield _fit_chunk(model, fit, [owned[i]], routes[i], max_rows, guard, forwards=forwards, batches=batches, routed=routed)
-        arguments[i].clear()
+    hidden, calls, (mask_rope, row_cpu, row_device) = _decoder_inputs(
+        model, fit, batches, config, guard, "before fit decoder replay")
+    batch, length = max(map(len, batches)), fit.shape[1]
+    for indices in batched(range(len(layers)), 1 if stream else width):
+        with stream(indices[0]) if stream else nullcontext():
+            yield from capture([owned[i] for i in indices], indices)
+        for args in calls:
+            for i in indices:
+                args[i] = None
 
     if owned[None]:
         (name,), = (tuple(dense) for dense, _ in owned[None])
@@ -797,7 +841,7 @@ def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, width, ba
         yield {(name,): gram}
 
 
-def _fit_fisher(model, fit, roster, traces, batch, guard):
+def _fit_fisher(model, fit, roster, traces, batch, guard, stream=None):
     import tempfile
     from .hardware_tiers import capability, planes, scratch_tiers
     from .layer_major import reverse_fisher_batch, verify_boundary
@@ -852,7 +896,7 @@ def _fit_fisher(model, fit, roster, traces, batch, guard):
         ids = fit[b.start:b.stop]
         if replay:
             with ExitStack() as scope:
-                reverse_fisher_batch(model, ids, layers, taps, planes(tiers, scope, fit.device), fisher.pull_head)
+                reverse_fisher_batch(model, ids, layers, taps, planes(tiers, scope, fit.device), fisher.pull_head, stream=stream)
         else:
             with torch.enable_grad(), taps(None):
                 out = model(input_ids=ids, use_cache=False)
@@ -976,6 +1020,7 @@ def _write_fit_groups(output, groups, require_clone=False):
                 records.append((key, entry, count, maximum, identity, digest.bytes))
             require(not require_clone or (shared and digest.shared_bytes >= hessian.nbytes),
                     f"required shared Hessian write failed for {keys}")
+        del hessian, inputs
     return records
 
 
@@ -985,6 +1030,8 @@ class _FitWrites:
     def __init__(self, output, keys, guard, budget, required_clones=()):
         self.output, self.keys, self.guard, self.budget = output, keys, guard, budget
         self.required_clones = required_clones
+        self.unified = capability(getattr(guard, "device", "cpu")).unified
+        self.limit = budget
         self.workers = max(1, min(4, ENGINE.width - 1))
         self.pending = {}
         self.entries, self.counts, self.maxima, self.identities = {}, {}, {}, {}
@@ -998,15 +1045,24 @@ class _FitWrites:
             self.max_file = max(self.max_file, size)
         del self.pending[job]
 
+    def drain(self):
+        while self.pending:
+            self.collect(next(iter(self.pending)))
+
     def reserve(self, charges):
-        for job in tuple(self.pending):
-            self.collect(job)
-        peak = sum(sorted(charges, reverse=True)[:self.workers])
-        self.guard.check("before fit Hessian writes", reserve_bytes=min(peak, self.budget))
+        self.drain()
+        largest = sorted(charges, reverse=True)[:self.workers]
+        self.limit = min(sum(largest), self.budget)
+        if largest and hasattr(self.guard, "reservation_probe"):
+            fits = self.guard.reservation_probe()
+            while len(largest) > 1 and not fits("fit writer window", reserve_bytes=self.limit):
+                largest.pop()
+                self.limit = min(sum(largest), self.budget)
+        self.guard.check("before fit Hessian writes", reserve_bytes=self.limit)
 
     def submit(self, names, count, charge, stage):
         require(charge <= self.budget, f"hessian_write_budget_bytes needs {charge} bytes")
-        while len(self.pending) >= self.workers or sum(self.pending.values()) + charge > self.budget:
+        while len(self.pending) >= self.workers or sum(self.pending.values()) + charge > self.limit:
             self.collect(next(iter(self.pending)))
         keys = tuple(self.keys[n] for n in names)
         required = any(key in self.required_clones for key in keys)
@@ -1019,6 +1075,9 @@ class _FitWrites:
                 for job in tuple(self.pending):
                     if job.done():
                         self.collect(job)
+                if self.pending and (self.unified or sum(self.pending.values()) >= self.budget
+                        or not self.guard.reservation_probe()("fit writer overlap", reserve_bytes=self.budget)):
+                    self.drain()
                 grams = next(layers, None)
                 if grams is None:
                     break
@@ -1032,10 +1091,10 @@ class _FitWrites:
                 if cuda:
                     torch.cuda.empty_cache()
                 self.guard.check("after fit Hessian pass")
-            for job in tuple(self.pending):
-                self.collect(job)
+            self.drain()
         finally:
             wait(self.pending)
+            self.pending.clear()
             layers.close()
         return self.entries, self.counts, self.maxima, self.identities, self.max_file
 
@@ -1114,10 +1173,8 @@ def capture_hessians(spec, base, output, *, final_output, device="cuda"):
                     auxiliary_sha256={INDEX: plan["index_sha256"]} if plan["index_sha256"] is not None else {})
     with (patch.dict(os.environ, {DEV_MODE_ENV: CERTIFIED_VALUE}),
           cache.CaptureSourceAuthentication.recording(source, producer, resource_check=guard.check,
-                                                      release_read_pages=True) as owner):
-        model, profile, _ = native_teacher(plan, spec, base, output, device=device, source_authentication=owner,
-            resource_check=guard.check, prefetch_headroom=(
-                lambda: min(guard.headroom_bytes(), guard.device_headroom_bytes())) if fit.is_cuda else None)
+                                                      release_read_pages=True) as owner,
+          capture_teacher(plan, spec, base, output, guard, source_authentication=owner) as (model, profile, stream)):
         receipt = owner.authenticate_complete_source()
         source_files = {row["name"]: row["sha256"] for row in receipt["verified_files"]}
         require_hessian_source(plan, expected, source_files)
@@ -1128,11 +1185,11 @@ def capture_hessians(spec, base, output, *, final_output, device="cuda"):
         routed = (_RoutedFit(spec, writes, {modules[n]: n for n in plan["stacks"]})
                   if "moe_hessian_eps" in spec else None)
         passes = _fit_layers(model, profile, fit, layers, traces, max_rows, guard, width,
-                             batch=campaign_experts(plan)[1], routed=routed)
+                             batch=campaign_experts(plan)[1], routed=routed, stream=stream, writes=writes)
         entries, counts, maxima, identities, max_file = writes.write_layers(passes, lease, cuda=fit.is_cuda)
         hout = None
         if _fisher_requested(spec):
-            fisher = _fit_fisher(model, fit, layers, traces, campaign_experts(plan)[1], guard)
+            fisher = _fit_fisher(model, fit, layers, traces, campaign_experts(plan)[1], guard, stream)
             hout = _publish_fisher(fisher, output, keys, shapes, fit.numel())
         lease.require_unchanged()
     runtime = dict(torch=torch.__version__, cuda=torch.version.cuda, transformers=version("transformers"))
@@ -1258,48 +1315,19 @@ def _collect_mtp_body_hidden(model, profile, fit, traces, guard, batches):
         routes = defaultdict(dict)
         for module, trace in traces.items():
             routes[ownership[module]][module] = trace
-        hidden, arguments = [], [[] for _ in layers]
-        count, length = fit.shape
-        expanded = config.hidden_size * (getattr(config, "hc_count", 1) or 1)
-        head_dim = getattr(config, "head_dim", None) or config.hidden_size
-        mask_rope = 4 * length * (2 * length + 8 * head_dim)
-        batch_size = max(map(len, batches))
-        row_cpu, row_device = _row_lookup_workspace_bytes(model, config, batch_size * length)
-        reserve_allocation(guard.check, "before MTP body residual replay", cpu_bytes=row_cpu,
-                           device_bytes=count * (4 * length * expanded + mask_rope) + row_device)
-
-        class RecordedLayers(Exception):
-            pass
-
-        def record(index, hidden_states, *args, **kwargs):
-            if index == 0:
-                hidden.append(hidden_states)
-            arguments[index].append((args, kwargs))
-            if index == len(layers) - 1:
-                raise RecordedLayers
-            return hidden_states
-
-        with torch.no_grad(), ExitStack() as stack:
-            for index, layer in enumerate(layers):
-                stack.enter_context(patch.object(layer, "forward", partial(record, index)))
-            for b in batches:
-                try:
-                    model(input_ids=fit[b.start:b.stop], use_cache=False)
-                except RecordedLayers:
-                    pass
-        require(len(hidden) == len(batches) and all(len(args) == len(batches) for args in arguments),
-                "native forward did not visit every decoder layer once")
+        hidden, calls, _ = _decoder_inputs(model, fit, batches, config, guard, "before MTP body residual replay")
         for i, layer in enumerate(layers):
             layer_routes = routes[i]
             with torch.no_grad():
-                for sequence, (args, kwargs) in enumerate(arguments[i]):
+                for sequence, call in enumerate(calls):
+                    args, kwargs = call[i]
                     seen = set()
                     with projection_taps({}, _route_checks_for(layer_routes, batches, sequence, seen),
                                          lambda *a, **k: None):
                         out = layer(hidden[sequence], *args, **kwargs)
                     require(seen == layer_routes.keys(), "native forward missed a routed stack")
                     hidden[sequence] = out[0] if isinstance(out, tuple) else out
-            arguments[i].clear()
+                    call[i] = None
         residuals = hidden
         head_inputs = None
         if profile.mtp_body_hidden(residuals[0], None) is None:

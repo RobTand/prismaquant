@@ -2037,3 +2037,114 @@ def test_stage1_wires_verify_output_weight_of_each_dense_slice(tmp_path):
     assert catalog["fmt"]["qkv"][1]["identity"]["calibration"]["hout_diag"]["shape"] == [2]
     with pytest.raises(ValueError, match="wire output Fisher identity"):
         stage1_wire_catalog(dict(spec, wire_shard=shard("wrong", parent[:2])), tmp_path, plan)
+
+
+def test_writer_releases_the_previous_generation_before_uma_replay(tmp_path, monkeypatch):
+    """One compute thread and one writer. Each pass needs less than 2 MiB."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from weakref import ref
+
+    def run(unified, room):
+        root = tmp_path / f"{unified}-{room}"
+        root.mkdir()
+        started, release = Event(), Event()
+        tensors = []
+        guard = SimpleNamespace(check=lambda *_a, **_kw: None,
+            reservation_probe=lambda: lambda label, reserve_bytes: reserve_bytes <= room)
+        monkeypatch.setattr(stage, "capability", lambda device: SimpleNamespace(unified=unified))
+        writer = stage._FitWrites(root, dict(a="a", b="b"), guard, 4 << 20)
+        collect = writer.collect
+        def join(job):
+            assert started.wait(30)
+            release.set()
+            collect(job)
+        writer.collect = join
+
+        def submit(fn, output, groups, required):
+            tensors.append(ref(groups[0][2][0]))
+            def write():
+                started.set()
+                assert release.wait(30)
+                return fn(output, groups, required)
+            return pool.submit(write)
+
+        def layers():
+            for i, key in enumerate(("a", "b")):
+                if i:
+                    assert started.wait(30)
+                    drained = unified or room < writer.budget
+                    assert release.is_set() == drained and (tensors[0]() is None) == drained
+                gram = stage._FitGram()
+                gram.accumulate(torch.arange(32.).reshape(4, 8) + i, 1)
+                yield {(key,): gram}
+                del gram
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            monkeypatch.setattr(stage, "ENGINE", SimpleNamespace(width=3, submit=submit))
+            entries, *_ = writer.write_layers(layers(), SimpleNamespace(require_unchanged=lambda: None), cuda=False)
+        assert not writer.pending and all(t() is None for t in tensors)
+        assert all(file_sha256hex(root / e["path"]) == e["sha256"] for e in entries.values())
+        return entries, [(root / entries[k]["path"]).read_bytes() for k in ("a", "b")]
+
+    assert run(True, 8 << 20) == run(False, 8 << 20) == run(False, 2 << 20)
+
+
+@pytest.mark.parametrize("model_type", ["deepseek_v3", "kimi_k2"])
+def test_mla_fit_passes_match_native_grams_and_files(model_type, tmp_path):
+    """Use a single CPU and less than 8 MiB for two stock decoder layers."""
+    from contextlib import contextmanager, nullcontext
+    from transformers import DeepseekV3Config, DeepseekV3ForCausalLM
+    from prismaquant.model_runtime import genuine_weight_initialization
+    from prismaquant.pact_campaign_probe import capture_routes
+
+    with genuine_weight_initialization(), torch.random.fork_rng(devices=[]):
+        torch.manual_seed(6353)
+        config = DeepseekV3Config(vocab_size=32, hidden_size=16, num_hidden_layers=2, intermediate_size=32,
+            moe_intermediate_size=8, n_routed_experts=4, num_experts_per_tok=2, n_group=1, topk_group=1,
+            first_k_dense_replace=0, num_attention_heads=2, num_key_value_heads=2, q_lora_rank=8, kv_lora_rank=8,
+            qk_nope_head_dim=4, qk_rope_head_dim=4, v_head_dim=4, attn_implementation="eager", experts_implementation="eager")
+        model = DeepseekV3ForCausalLM(config).eval().requires_grad_(False)
+        model.config.model_type = model_type
+    fit = torch.tensor([[0, 1, 2], [4, 7, 9]])
+    stacks, roster = {}, {}
+    for i, layer in enumerate(model.model.layers):
+        stacks[i] = layer.mlp.experts
+        dense = {f"{i}.mla": layer.self_attn.q_a_proj, f"{i}.shared": layer.mlp.shared_experts.down_proj}
+        packed = {p: {e: tuple(f"{i}.{e}.{n}" for n in roles) for e in range(4)}
+                  for p, roles in (("gate_up_proj", ("gate", "up")), ("down_proj", ("down",)))}
+        roster[i] = [(dense, (stacks[i], packed))]
+    roster["head"] = [({"head": model.lm_head}, None)]
+    routes = capture_routes(model, stacks, dict(fit=fit))
+    traces = {m: tuple(routes[f"fit.layers.{i}.{k}"] for k in ("topk_ids", "topk_weights")) for i, m in stacks.items()}
+    @contextmanager
+    def stream(i, ahead=None):
+        yield
+    streamed = capture_routes(model, stacks, dict(fit=fit), stream=stream)
+    assert routes.keys() == streamed.keys() and all(torch.equal(t, streamed[k]) for k, t in routes.items())
+    assert stage._replay_layers(model) is not None
+
+    def run(label, width, expected, capacity=1 << 20, native=False):
+        guard = SimpleNamespace(check=lambda *a, **kw: None,
+            reservation_probe=lambda: lambda label, reserve_bytes: reserve_bytes <= capacity)
+        with model.register_forward_hook(lambda *_: None) if native else nullcontext():
+            passes = list(stage._fit_layers(model, None, fit, roster, traces, 2, guard, width))
+        assert [sorted({names[0].split(".")[0] for names in group}) for group in passes] == expected
+        groups = {k: v for group in passes for k, v in group.items()}
+        root = tmp_path / label
+        root.mkdir()
+        keys = {n: n for k in groups for n in k}
+        grams = {k: v.host_tensors()[0] for k, v in groups.items()}
+        writer = stage._FitWrites(root, keys, guard, 4 << 20)
+        records = writer.write_layers(iter_groups(passes), SimpleNamespace(require_unchanged=lambda: None), cuda=False)
+        return grams, codec.encoded(records), {n: (root / e["path"]).read_bytes() for n, e in records[0].items()}
+
+    def iter_groups(passes):
+        yield from passes
+
+    one, two = [["0"], ["1"], ["head"]], [["0", "1"], ["head"]]
+    grams, manifest, files = run("full", 3, [["0", "1", "head"]], native=True)
+    for case in (("one", 1, one), ("two", 2, two), ("limited", 2, one, 12000)):
+        actual, records, entries = run(*case)
+        assert actual.keys() == grams.keys() and all(torch.equal(actual[k], g) for k, g in grams.items())
+        assert records == manifest and entries == files

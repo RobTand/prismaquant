@@ -23867,6 +23867,7 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/dev_mode",
         "//:prismaquant/digests",
         "//:prismaquant/kl_fisher",
         "//:prismaquant/memory_management",
@@ -23876,6 +23877,7 @@ pq_py_library(
         "//:prismaquant/pact_campaign_probe",
         "//:prismaquant/pact_campaign_workspace",
         "//:prismaquant/streaming_model",
+        "//:prismaquant/tessera_calibration_cache",
         "@pq_pip//numpy",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",

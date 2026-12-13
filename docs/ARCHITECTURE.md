@@ -27121,16 +27121,20 @@ each routed layer on the fit and gate IDs. Pin its `routes.json` as `route_captu
 alongside `routing_traces`. Stage 1, Stage 2 and the Stage 2 join check the plan,
 topology, source files, capture image and both token populations before consuming
 the trace. Campaigns without a declared capture environment supply `capture_image`.
-Stage 0 `capture-hessians` runs one resident teacher in the capture image.
+Stage 0 keeps the teacher resident when its BF16 weights fit the capture budget.
+When the plan exceeds that budget, route and Hessian capture use the Stage 1 source window (#6353).
 The source recorder hashes the checkpoint shards through the descriptors used by the resident loader; `AutoConfig` bootstrap and `RowEmbedding` lookups rely on `ST_RDONLY` container mounts and stat fences while #2010 remains open (`tessera_campaign.py` keeps its automatic-capture refusal intact).
 Without an external owner, `native_teacher` (covering `capture-routes`, resident reloads via `reload=True` without duplicate `source_digest_receipt.json`, and Stage 1 `streamed_teacher` across sweeps) likewise binds `config.json` and shard reads to a certified descriptor-bound `CaptureSourceAuthentication.recording(..., closed_roster=True)` owner pinned strictly to the verified campaign inventory (including the recorded absence of `model.safetensors.index.json`), builds the streaming skeleton from those authenticated config bytes (refusing `configuration_files`), binds Qwen4 `RowEmbedding` directly to open verified descriptors (replica generation + `content_sha256` via `open_replica_descriptors` with stream attestation when `shared_files` is present, or checkpoint-backed authenticated descriptors via `dup_authenticated_descriptor` when `shared_files` is empty) (#5926).
 The resident loader can prefetch two layers when the capture guard admits both source windows.
 `RowEmbedding` reads independent shards on the shared I/O pool and restores the original row order.
 The stage checks the pinned row replica through the final layer. It checks every routed stack against the fit indices and weights.
-The stage records native layer arguments for supported stock Qwen4, Qwen3, LFM2, and Llama decoders without forward hooks.
-It runs each decoder layer once per fit window.
+Stock replay checks the decoder boundary and records the native masks, positions and rotary embeddings.
+It accepts Qwen4, Qwen3, LFM2, Llama, DeepSeek V3, Kimi K2 and compatible DeepSeek V4 decoders without forward hooks.
+`layers_per_pass` limits the active layers. The guard can split a pass before it allocates the Grams.
+The streamed teacher installs one source layer. If its Grams exceed the budget, replay splits the expert taps.
+Each subset uses the same layer input. Only the final subset advances the hidden state.
 It passes the final hidden states through the native model tail and records the actual output-head inputs with the vocabulary projection disabled.
-Fallback captures all selected projections in one native forward per fit window and observes the native head input.
+Resident fallback runs a full forward for each selected group of layers and observes the native head input.
 The stage reserves memory for its hidden states, Gram matrices, work buffers, and host writes.
 It checks free disk space for all entries before it runs the layers.
 Qwen4 replay uses the eager expert row order only when the expert module selects eager.
@@ -27142,7 +27146,9 @@ The manifest binds the experts with zero routes. The cache verifies their exact 
 It validates the whole safetensors layout on the descriptor used to check the shard digest.
 A dense projection without fit rows fails the capture.
 The campaign commits every projection, including unrouted experts. The pinned Tessera reader accepts their zero counts and verifies that each committed Gram contains only float32 positive zeros.
-The shared I/O pool writes one completed group of layers while the GPU computes the next.
+The shared I/O pool stages entries within the writer budget and the live host limit.
+On unified memory, the writer drains before the next Gram pass starts.
+A discrete device can overlap the next pass with writes when both fit the host budget.
 Pin the resulting `hessian_capture.references.json` using `hessian_capture.pin.json` for `wire-shard` and `export-arm`.
 The wire producer checks the checkpoint file digests, fit file digest, window shape, and routed receipt and trace pins.
 The stage hashes and syncs each entry before it advises page release.
@@ -27172,7 +27178,9 @@ loads at its own install, after the current one is released. (GB10 2026-12-08: t
 layer charges 20.4 GB above the host floor, and with the 68.7 GB cotangent plane on the device it ran 0-2 GB above
 that need.) The guard keeps the head and admits two layers when possible, or one without prefetch if only one fits.
 The source is read twice, once per sweep; the last forward layer can prefetch itself again for the
-reverse sweep. Capture-routes and capture-hessians keep the resident teacher.
+reverse sweep. For unpacked checkpoints, the source reader uses the profile packer to validate each expert slice.
+If the full decode exceeds the guard, it gathers and scales smaller expert groups into the final packed tensors.
+The native teacher still needs one complete source layer. Its weights participate in every forward and reverse call.
 `native_teacher` also gives each Qwen4 QSA indexer its key selection without the per-query loop of the image's
 transformers build (`model_profiles.qwen4_exp.select_visible_keys`) when no query sees more keys than the token budget:
 the loop then keeps every visible key, so the selection is the visible mask, bit for bit. A longer key axis runs the loop.
@@ -27286,6 +27294,9 @@ when the file differs from the plan or from the manifest that the catalog's host
 `compressed_companion` refuses until the pinned runtime contract publishes its route (principle 14).
 Before decoding, it checks the largest layer recompute against the guard.
 For each layer it plans the waves of that layer's shard-format pairs against the CPU cap, device envelope and physical host floor.
+When a routed group cannot fit, the planner divides it by expert before scratch placement and again at live admission.
+Each subset retains the projection order and physical wire aliases. Only the current wave holds decoded renders.
+All waves tap the full layer and must agree on each owner’s gradient count, including zero for unrouted experts.
 It first decodes formats that leave the least room for earlier renders. It verifies fixed wires once and releases their renders before scoring.
 Each wave of a layer recomputes the layer from its kept input. Only the last wave writes the input cotangents, because
 they replace the output cotangents that each wave reads; a pass after it refuses. The first scored layer writes none.

@@ -224,7 +224,7 @@ class _Overlap:
             self.stream.synchronize()
 
 
-def reverse_fisher_batch(model, ids, layers, taps, place, pull_head):
+def reverse_fisher_batch(model, ids, layers, taps, place, pull_head, *, stream=None):
     """Keep one batch's detached decoder inputs. Rebuild one layer graph per reverse step."""
     import torch
 
@@ -243,7 +243,8 @@ def reverse_fisher_batch(model, ids, layers, taps, place, pull_head):
         if i == 0:
             boundary = place("Fisher boundaries", tuple(h.shape), h.dtype, [(k, 0) for k in range(len(layers))])
         io.put(boundary, {(i, 0): h.detach()})
-        out = native[i](h, *args, **kwargs)
+        with stream(i) if stream else nullcontext():
+            out = native[i](h, *args, **kwargs)
         if i == len(layers) - 1:
             residual = out[0] if isinstance(out, tuple) else out
             last.append(residual.requires_grad_(True))
@@ -270,7 +271,7 @@ def reverse_fisher_batch(model, ids, layers, taps, place, pull_head):
             if i:
                 io.ahead(boundary, (i - 1, 0))
             args, kwargs = calls.pop()
-            with torch.enable_grad(), taps(i):
+            with stream(i) if stream else nullcontext(), torch.enable_grad(), taps(i):
                 out = layers[i](h, *args, **kwargs)
                 y = out[0] if isinstance(out, tuple) else out
                 y.backward(incoming)  # Also publish gradients to the grouped expert tap leaves.
@@ -374,7 +375,8 @@ class LayerMajor:
         import torch
         from torch.utils._pytree import tree_map_only
         args, kwargs = tree_map_only(torch.Tensor, torch.clone, self._calls[group, layer])
-        return self.layers[layer](h, *args, **kwargs)
+        out = self.layers[layer](h, *args, **kwargs)
+        return out[0] if isinstance(out, tuple) else out
 
     def _slot(self, layer):
         # Inputs below the first scored layer roll through two slots.

@@ -5280,7 +5280,11 @@ def stage1_bundle(tmp_path, monkeypatch, put, request):
         units.update({member: dict(expert=j // 2) for j, member in enumerate(members)})
         stacks[name] = dict(layer=i)
         blocks.append(dict(module=name, layer_index=i, members=members, candidate_formats=[[f, f] for f in menus[:3]]))
-        bounds.extend([(name, 0, 2), (name, 2, 4)])
+        if getattr(request, "param", None) == "whole":
+            blocks[-1]["candidate_formats"] = [[menus[0], menus[0]]]
+            bounds.append((name, 0, 4))
+        else:
+            bounds.extend([(name, 0, 2), (name, 2, 4)])
     topo = dict(blocks=blocks, fixed_wire_manifest={fixed: menus[0]})
     topo_ref = put("topology.json", topo)
     if static:
@@ -5737,6 +5741,69 @@ def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, capsys, s
     assert [step for step, _ in log] == ["decode", "decoded", "scored wave,"] * len(released)
     assert [int(n) for step, n in log if step == "decoded"] == released
     assert [int(n) for step, n in log if step == "scored wave,"] == [n for count in passes for n in reversed(range(count))]
+
+
+@pytest.mark.parametrize("stage1_bundle", ["whole"], indirect=True)
+def test_stage1_splits_one_physical_group_by_expert(tmp_path, monkeypatch, stage1_bundle):
+    """One CPU, two layers and less than 2 MiB of tensor workspace."""
+    from prismaquant import pact_campaign_probe as probe, pact_campaign_wire as wire, pact_campaign_workspace as workspace
+
+    run = stage1_bundle
+    monkeypatch.setattr(run.model.config, "vocab_size", 32)
+    spec = run.spec | dict(shards=run.parts[1:3])
+    spaces, singles, reservations, live, decoded = [], [], [], [], {}
+    space, decode = workspace.stage1_space, wire.scored_wires
+
+    def size(weights, records, **kwargs):
+        item = space(weights, records, **kwargs)
+        spaces.append(item)
+        for expert in ("0", "1"):
+            group = {n: w for n, w in weights.items() if n.split(".")[-2] == expert}
+            if group:
+                singles.append(space(group, records, **kwargs))
+        return item
+
+    def observe(*args):
+        renders, cells = decode(*args)
+        for key, value in renders.items():
+            assert key not in decoded
+            decoded[key] = value.clone()
+            live.append(weakref(value))
+        return renders, cells
+
+    def measure(label):
+        out = tmp_path / label
+        out.mkdir()
+        run.forwards.clear()
+        run.stage(spec, tmp_path, out, device="cpu")
+        assert all(r() is None for r in live)
+        return {p.relative_to(out): p.read_bytes() for p in out.rglob("*.json")}
+
+    monkeypatch.setattr(workspace, "stage1_space", size)
+    monkeypatch.setattr(wire, "scored_wires", observe)
+    expected = measure("wide")
+    assert_layer_major(run.forwards, [1, 1])
+    reference = decoded.copy()
+    decoded.clear()
+    assert len(spaces) == 2 and len(reference) == 8
+    budget = max(s.renders + max(s.decode, s.score) for s in singles)
+    guard = run.guard(budget)
+    assert all(not s.check(guard.reservation_probe()) for s in spaces)
+    check = guard._check
+    def audited(label, **charge):
+        if label == "Stage 1 renders and workspace":
+            assert all(r() is None for r in live)
+            reservations.append(charge["reserve_device_bytes"])
+        return check(label, **charge)
+    monkeypatch.setattr(guard, "_check", audited)
+    monkeypatch.setattr(probe, "campaign_capture_guard", lambda _: guard)
+    assert measure("tight") == expected
+    assert_layer_major(run.forwards, [2, 2])
+    assert len(reservations) == 4 and max(reservations) <= budget
+    assert decoded.keys() == reference.keys() and all(torch.equal(v, decoded[k]) for k, v in reference.items())
+    costs = [campaign_json(data) for path, data in expected.items() if path.name == "sensitivity.json"]
+    assert sorted(sorted(c["sequences_with_gradient"].values()) for c in costs) == [[0, 0, 2, 2], [1, 1, 2, 2]]
+    assert all(any(row["b2"] > 0 for menu in c["per_unit"].values() for row in menu.values()) for c in costs)
 
 
 def test_stage1_bundle_refuses_invalid_rosters_and_device_budget(tmp_path, monkeypatch, stage1_bundle):

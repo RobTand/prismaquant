@@ -584,7 +584,7 @@ def route_capture_job(spec, base, output):
     require_spark_host()
     from safetensors.torch import save_file
     from prismaquant.pact_campaign_io import campaign_experts, verify_route_populations
-    from prismaquant.pact_campaign_probe import capture_routes, native_teacher, read_tensors
+    from prismaquant.pact_campaign_probe import capture_routes, capture_teacher, campaign_capture_guard, read_tensors
     from prismaquant.digests import file_sha256hex
 
     plan = read_pin(base, spec["plan_inputs"])
@@ -592,16 +592,16 @@ def route_capture_job(spec, base, output):
     topo = read_pin(base, spec["topology"])
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "different route topology")
     require(spec["image"].endswith("@"+os.environ["PACT_IMAGE_DIGEST"]), "different route capture image")
-    model, profile, _ = native_teacher(plan, spec, base, output)
-    modules = {profile.live_to_recipe_name(n): m for n, m in model.named_modules()}
-    stacks = {layout["layer"]: modules[name] for name, layout in plan["stacks"].items()}
-    require(len(stacks) == len(plan["stacks"]) > 0, "route capture needs one expert stack per routed layer")
     splits = {k: read_tensors(base, spec[k+"_ids"])["input_ids"] for k in ("fit", "gate")}
     inputs = verify_route_populations(spec, base, plan, splits)
     splits = {k: ids.long().cuda() for k, ids in splits.items()}
     path = output / "routing_traces.safetensors"
-    # The batch is a campaign property: Stage 1 checks these routes against forwards of the same batch.
-    save_file(capture_routes(model, stacks, splits, batch=campaign_experts(plan)[1]), path)
+    with capture_teacher(plan, spec, base, output, campaign_capture_guard("cuda")) as (model, profile, stream):
+        modules = {profile.live_to_recipe_name(n): m for n, m in model.named_modules()}
+        stacks = {layout["layer"]: modules[name] for name, layout in plan["stacks"].items()}
+        require(len(stacks) == len(plan["stacks"]) > 0, "route capture needs one expert stack per routed layer")
+        traces = capture_routes(model, stacks, splits, batch=campaign_experts(plan)[1], stream=stream)
+    save_file(traces, path)
     write(output, "routes.json", codec.encoded(dict(inputs=inputs, routing_traces={
         "path": path.name, "sha256": file_sha256hex(path), "byte_count": path.stat().st_size})))
 
