@@ -27131,7 +27131,8 @@ The stage checks the pinned row replica through the final layer. It checks every
 Stock replay checks the decoder boundary and records the native masks, positions and rotary embeddings.
 It accepts Qwen4, Qwen3, LFM2, Llama, DeepSeek V3, Kimi K2 and compatible DeepSeek V4 decoders without forward hooks.
 `layers_per_pass` limits the active layers. The guard can split a pass before it allocates the Grams.
-The streamed teacher installs one source layer. If its Grams exceed the budget, replay splits the expert taps.
+The streamed teacher installs one source layer. It can prefetch the next layer when both fit beside the Grams.
+If the Grams exceed the budget, replay splits the expert taps.
 Each subset uses the same layer input. Only the final subset advances the hidden state.
 It passes the final hidden states through the native model tail and records the actual output-head inputs with the vocabulary projection disabled.
 Resident fallback runs a full forward for each selected group of layers and observes the native head input.
@@ -27181,6 +27182,7 @@ The source is read twice, once per sweep; the last forward layer can prefetch it
 reverse sweep. For unpacked checkpoints, the source reader uses the profile packer to validate each expert slice.
 If the full decode exceeds the guard, it gathers and scales smaller expert groups into the final packed tensors.
 The native teacher still needs one complete source layer. Its weights participate in every forward and reverse call.
+While the next read is pending, Stage 1 reserves its host and device work buffers through decode and scoring.
 `native_teacher` also gives each Qwen4 QSA indexer its key selection without the per-query loop of the image's
 transformers build (`model_profiles.qwen4_exp.select_visible_keys`) when no query sees more keys than the token budget:
 the loop then keeps every visible key, so the selection is the visible mask, bit for bit. A longer key axis runs the loop.

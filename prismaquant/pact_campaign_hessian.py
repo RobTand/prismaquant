@@ -751,9 +751,9 @@ def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, width, ba
     """Fit Gram rows, ``batch`` sequences per forward: the batch is a campaign property, as in Stage 1."""
     batches = [range(s, min(s + batch, fit.shape[0])) for s in range(0, fit.shape[0], batch)]
     replay = _replay_layers(model)
-    def capture(chunk, indices=(), final=True):
+    def capture(chunk, indices=(), final=True, plan=None):
         selected = {m: trace for i in indices for m, trace in routes[i].items()} if indices else traces
-        plan = _fit_plan(model, fit, chunk, selected, max_rows, batches, routed, bool(indices))
+        plan = plan or _fit_plan(model, fit, chunk, selected, max_rows, batches, routed, bool(indices))
         charge = plan[-1]
         if hasattr(guard, "reservation_probe"):
             fits = guard.reservation_probe()
@@ -815,8 +815,11 @@ def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, width, ba
         model, fit, batches, config, guard, "before fit decoder replay")
     batch, length = max(map(len, batches)), fit.shape[1]
     for indices in batched(range(len(layers)), 1 if stream else width):
-        with stream(indices[0]) if stream else nullcontext():
-            yield from capture([owned[i] for i in indices], indices)
+        chunk = [owned[i] for i in indices]
+        plan = _fit_plan(model, fit, chunk, traces, max_rows, batches, routed, True)
+        ahead = indices[-1] + 1
+        with stream(indices[0], ahead if ahead < len(layers) else None, plan[-1]) if stream else nullcontext():
+            yield from capture(chunk, indices, plan=plan)
         for args in calls:
             for i in indices:
                 args[i] = None

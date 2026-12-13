@@ -114,10 +114,11 @@ def test_streamed_walk_uses_only_the_admitted_window(tmp_path, monkeypatch, caps
             final_bytes={"head": GIB, "0": 21 * GIB, "1": 21 * GIB},
             window_device_bytes={"head": 7 * GIB, "0": 126 * GIB, "1": 126 * GIB},
             window_cpu_bytes={"head": 4 * GIB, "0": 63 * GIB, "1": 63 * GIB})
-    started = Event()
+    started, resume = Event(), Event()
     def read(context, layer):
         if layer == 1:
             started.set()
+            assert resume.wait(30)
         return worker(context, layer)
     monkeypatch.setattr(stream, "_resident_source_demand", sized)
     monkeypatch.setattr(stream.StreamingContext, "_prefetch_worker", read)
@@ -133,10 +134,14 @@ def test_streamed_walk_uses_only_the_admitted_window(tmp_path, monkeypatch, caps
     with walk as (model, install, release, attest, window, inflight):
         assert tuple(window) == ((168 if layers == 2 else 147) * GIB, 63 * GIB)
         install(0, 1)
-        if layers == 2:
-            assert started.wait(30)
-        else:
-            assert inflight() == 0
+        try:
+            if layers == 2:
+                assert started.wait(30)
+                assert inflight() == (147 * GIB, 63 * GIB)
+            else:
+                assert inflight() == (0, 0)
+        finally:
+            resume.set()
         release(0)
         install(1)
         assert torch.equal(model.model.layers[1].mlp.up_proj.weight, weights["model.layers.1.mlp.up_proj.weight"])

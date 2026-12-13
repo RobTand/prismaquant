@@ -2327,8 +2327,8 @@ def streamed_source_model(model_path: str, *, device: torch.device, dtype: torch
     unloads it. ``window`` gives the device and host bytes of the admitted layers
     and their largest decode transients. ``attest()`` refuses when a source
     file changed since the model opened, and returns the initialization contract
-    once a walk has installed every layer. ``inflight()`` is the device bytes of a
-    prefetch not yet delivered: the guard's reading does not hold them yet.
+    once a walk has installed every layer. ``inflight()`` gives the device and
+    host charges for a pending prefetch, including its decode workspace.
     """
     from .file_identity import file_stat_signature
 
@@ -2347,7 +2347,11 @@ def streamed_source_model(model_path: str, *, device: torch.device, dtype: torch
         def inflight():
             with context._inflight_lock:
                 future = context._inflight.get(ahead_of[0]) if ahead_of else None
-            return demand.final_bytes[str(ahead_of[0])] if future is not None and not future.done() else 0
+            if future is None or future.done():
+                return 0, 0
+            key = str(ahead_of[0])
+            cpu, dev = demand._window_transients((key,))
+            return demand.final_bytes[key] + dev, cpu
 
         def install(layer, ahead=None):
             admit(layer, f"streamed_source:before_layer:{layer}")

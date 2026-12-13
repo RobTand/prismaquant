@@ -428,11 +428,16 @@ def capture_teacher(plan, spec, base, output, guard, *, source_authentication=No
         return
 
     with ExitStack() as scope:
-        model, profile, _, install, release, attest, _, _ = streamed_teacher(
+        model, profile, _, install, release, attest, window, _ = streamed_teacher(
             plan, spec, base, output, scope, **options, resource_probe=guard.reservation_probe)
 
         @contextmanager
-        def stream(index, ahead=None):
+        def stream(index, ahead=None, workspace=None):
+            if ahead is not None and workspace:
+                device, host = window
+                if not reserve_allocation(guard.reservation_probe(), "fit source prefetch",
+                        cpu_bytes=host + workspace["cpu_bytes"], device_bytes=device + workspace["device_bytes"]):
+                    ahead = None
             install(index, ahead)
             try:
                 yield
@@ -625,8 +630,7 @@ def _admit_stage1_window(guard, window, recompute, fixed):
         if recompute and not reserve_allocation(check, "Stage 1 layer recompute", cpu_bytes=host,
                                                 device_bytes=recompute + device):
             return False
-        return all(work._replace(host=work.host + host, decode=work.decode + device).check(check)
-                   for work in fixed)
+        return all(work.beside(device, host).check(check) for work in fixed)
 
     if isinstance(window, tuple):
         reserve(guard.check)
@@ -827,14 +831,12 @@ def _stage1(spec, base, output, device, lifetime):
                             cuda=fit.device.type != "cpu", sigma_bytes=sigma, gpu_unpack=gpu_unpack,
                             graph_bytes=0 if fixed_block else layer_bytes(layer_of[i]))
 
-    def partition(work, device_bytes, cpu_bytes=0):
+    def partition(work, device_bytes, cpu_bytes):
         """Split only a refused routed group. Keep each expert's projections and all wire aliases together."""
         fits = guard.reservation_probe()
         def chunks(key, request):
             i, aliases, names = key
-            charged = request._replace(host=request.host + cpu_bytes, decode=request.decode + device_bytes,
-                                       score=request.score + device_bytes if request.score else 0)
-            if rosters[i][1]["module"] in stacks and not charged.check(fits):
+            if rosters[i][1]["module"] in plan["stacks"] and not request.beside(device_bytes, cpu_bytes).check(fits):
                 experts = defaultdict(list)
                 for name in names:
                     experts[plan["expert_units"][name]["expert"]].append(name)
@@ -861,6 +863,8 @@ def _stage1(spec, base, output, device, lifetime):
     first = min((layer_of[i] for i, _, _ in spaces), default=config.num_hidden_layers)
     recompute = {layer: layer_bytes(layer) for layer in range(first, config.num_hidden_layers + 1)}
     largest = _stage1_sweep_bytes(config, fit.shape[1], boundary, batch, recompute)
+    if fixed_work:
+        fixed_work = partition(fixed_work, *window)
     window_device, window_host = _admit_stage1_window(guard, window, largest if spaces else 0, fixed_work.values())
 
     cells_by_shard = [defaultdict(dict) for _ in rosters]
@@ -925,12 +929,12 @@ def _stage1(spec, base, output, device, lifetime):
                     return projection_taps(dense_at, [(module, groups, partial(_stage1_route_at, traces[at], sequences))
                                                       for module, groups, at in stacks_at], observe)
                 # The next layer's prefetch is not in the guard's reading until it lands: charge it to every wave.
-                pending = inflight()
-                reserve_allocation(guard.check, "Stage 1 layer recompute", device_bytes=recompute[layer] + pending)
+                pending, host = inflight()
+                reserve_allocation(guard.check, "Stage 1 layer recompute", cpu_bytes=host, device_bytes=recompute[layer] + pending)
                 def plan_waves(remaining):
-                    chunks = partition(remaining, pending)
-                    charged = {key: item._replace(decode=item.decode + pending, score=item.score + pending)
-                               for key, item in chunks.items()}
+                    ahead = inflight()
+                    chunks = partition(remaining, *ahead)
+                    charged = {key: item.beside(*ahead) for key, item in chunks.items()}
                     return chunks, charged, stage1_waves(charged, guard) if charged else [[]]
 
                 chunks, layer_spaces, waves = plan_waves({k: s for k, s in spaces.items() if layer_of[k[0]] == layer})

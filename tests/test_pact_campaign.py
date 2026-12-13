@@ -5086,6 +5086,9 @@ def test_stage1_packs_the_minimum_number_of_waves():
     # The small decode needs all the scratch. The large render fits after it.
     spaces = {"large": Stage1Space(7, score=1), "small": Stage1Space(2, decode=9, score=1)}
     assert stage1_waves(spaces, guard) == [["small", "large"]]
+    # A source read holds 1 device byte and 2 host bytes during scoring. 4 + 4 + 1 + 1 + 2 exceeds 11.
+    spaces = {k: Stage1Space(4, score=1).beside(1, 2) for k in range(2)}
+    assert stage1_waves(spaces, guard) == [[0], [1]]
 
 
 @pytest.mark.parametrize("family,rate", [(BF,3584), (FP8,1088), (FP4,896)])
@@ -5343,7 +5346,7 @@ def stage1_bundle(tmp_path, monkeypatch, put, request):
         return memory.CaptureMemoryGuard("cpu", cgroup_root=tmp_path, membership=tmp_path / "membership", device_bytes=budget)
     # The fixture teacher stays resident: install and release keep every layer.
     teacher = Mock(return_value=(model, profile, read_pin(tmp_path, spec["source_files"]), lambda *_: None,
-                                 lambda _: None, lambda: dict(status="completed"), (0, 0), lambda: 0))
+                                 lambda _: None, lambda: dict(status="completed"), (0, 0), lambda: (0, 0)))
     snapshot = Mock(wraps=probe.pinned_snapshot)
     monkeypatch.setattr(probe, "streamed_teacher", teacher)
     monkeypatch.setattr(probe, "campaign_capture_guard", lambda device: guard((64 if pair else 2) << 20))
@@ -5637,7 +5640,7 @@ def test_stage1_reads_only_the_installed_layer(tmp_path, stage1_bundle):
         layer.experts.register_forward_pre_hook(lambda *_, i=i: observed.append((i, sorted(resident))))
     model, profile, files, *_ = run.teacher.return_value
     run.teacher.return_value = (model, profile, files, install, release, lambda: dict(status="completed"), (0, 0),
-                                lambda: 0)
+                                lambda: (0, 0))
     assert documents() == expected
     assert observed and all(installed == [i] for i, installed in observed) and not resident
 
@@ -8647,7 +8650,7 @@ def _measure_refinement(wire_campaign, tmp_path, monkeypatch, menu, *, legacy=Fa
     files = read_pin(tmp_path, spec["source_files"])
     teacher = Teacher()
     monkeypatch.setattr(probe, "streamed_teacher", lambda *a, **kw: (teacher, SimpleNamespace(live_to_recipe_name=str),
-                        files, lambda *_:None, lambda _:None, lambda:dict(status="completed"), (0,0), lambda:0))
+                        files, lambda *_:None, lambda _:None, lambda:dict(status="completed"), (0,0), lambda:(0,0)))
     def reserve(label, *, reserve_bytes=0):
         assert reserve_bytes <= 16 << 20
         return {"host_mem_available_bytes": 16 << 20}

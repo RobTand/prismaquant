@@ -2118,7 +2118,7 @@ def test_mla_fit_passes_match_native_grams_and_files(model_type, tmp_path):
     routes = capture_routes(model, stacks, dict(fit=fit))
     traces = {m: tuple(routes[f"fit.layers.{i}.{k}"] for k in ("topk_ids", "topk_weights")) for i, m in stacks.items()}
     @contextmanager
-    def stream(i, ahead=None):
+    def stream(i, ahead=None, workspace=None):
         yield
     streamed = capture_routes(model, stacks, dict(fit=fit), stream=stream)
     assert routes.keys() == streamed.keys() and all(torch.equal(t, streamed[k]) for k, t in routes.items())
@@ -2128,7 +2128,8 @@ def test_mla_fit_passes_match_native_grams_and_files(model_type, tmp_path):
         guard = SimpleNamespace(check=lambda *a, **kw: None,
             reservation_probe=lambda: lambda label, reserve_bytes: reserve_bytes <= capacity)
         with model.register_forward_hook(lambda *_: None) if native else nullcontext():
-            passes = list(stage._fit_layers(model, None, fit, roster, traces, 2, guard, width))
+            passes = list(stage._fit_layers(model, None, fit, roster, traces, 2, guard, width,
+                                            stream=stream if label == "stream" else None))
         assert [sorted({names[0].split(".")[0] for names in group}) for group in passes] == expected
         groups = {k: v for group in passes for k, v in group.items()}
         root = tmp_path / label
@@ -2145,7 +2146,7 @@ def test_mla_fit_passes_match_native_grams_and_files(model_type, tmp_path):
     one, two = [["0"], ["1"], ["head"]], [["0", "1"], ["head"]]
     grams, manifest, files = run("full", 3, [["0", "1", "head"]], native=True)
     split = [["0"], ["0"], ["1"], ["1"], ["head"]]
-    for case in (("one", 1, one), ("two", 2, two), ("limited", 2, one, 12000), ("split", 2, split, 8000)):
+    for case in (("one", 1, one), ("two", 2, two), ("stream", 2, one), ("limited", 2, one, 12000), ("split", 2, split, 8000)):
         actual, records, entries = run(*case)
         assert actual.keys() == grams.keys() and all(torch.equal(actual[k], g) for k, g in grams.items())
         assert records == manifest and entries == files
