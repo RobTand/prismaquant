@@ -503,6 +503,7 @@ def test_package_refuses_unfilled_cards_and_standalone_catalog(package, capsys):
 @pytest.mark.parametrize("host", [
     "localhost", "LOCALHOST:5000", "dev.local", "test.LAN.", "127.0.0.1", "169.254.1.1", "10.0.1.2",
     "192.168.1.107:5000", "172.31.2.1", "[::1]:5000", "[fe80::1]", "[fd00::1]", "[::ffff:10.0.0.1]",
+    "nas.home.arpa", "home.arpa:5000", "registry.LocalDomain", "ghcr.io..",
 ])
 def test_refuse_nonpublic_card_image(host):
     from prismaquant.pact_checkpoint_catalog import _card_image
@@ -510,6 +511,29 @@ def test_refuse_nonpublic_card_image(host):
     suffix = "/org/image@sha256:" + "b"*64
     with pytest.raises(ValueError, match="public_serving_image"):
         _card_image(dict(serving_image="ghcr.io" + suffix, public_serving_image=host + suffix))
+
+
+@pytest.mark.parametrize("host", ["ghcr.io", "ghcr.io.", "registry.example.com:5000", "arpa.example.org"])
+def test_accept_public_card_image(host):
+    from prismaquant.pact_checkpoint_catalog import _card_image
+
+    suffix = "/org/image@sha256:" + "b"*64
+    assert _card_image(dict(serving_image="ghcr.io" + suffix, public_serving_image=host + suffix)) == host + suffix
+
+
+def test_frozen_replay_reads_the_shipcard_checkpoint_from_the_frozen_tree(package):
+    frozen = package.parent / "frozen"
+
+    def freeze(root, files):
+        copytree(root, frozen / root.name)
+        if root.name != "catalog":  # the live tree changes after its freeze: a new inode, so no other tree changes
+            (root / "config.json").unlink()
+            (root / "config.json").write_bytes(b"{}")
+        return frozen / root.name, files
+
+    assert verify_revision_trees(package, shipcard=shipcard, freeze_revision=freeze).keys() >= {"main", "catalog"}
+    with pytest.raises(ValueError, match="file identity differs"):
+        verify_revision_trees(package, shipcard=shipcard)  # the live trees did change
 
 
 @pytest.mark.parametrize("damage", [None, "main", "catalog", "conflict"])
@@ -541,13 +565,15 @@ def test_package_publishes_frozen_tiers_main_then_catalog(package, monkeypatch, 
         assert not state.events and not state.branches
         return
     shard = package / "catalog/body.safetensors"
-    scan, scans = publish_artifact._scan_file, []
+    scan, scans, assets = publish_artifact._scan_file, [], list(package.glob("*/tokenizer.json"))
 
     def track(fd, size):
         data = scan(fd, size)
         if os.path.samestat(shard.stat(), os.fstat(fd)):
             scans.append(fd)
             return replace(data, content=None)  # Exercise held descriptors with a small frame.
+        if any(os.path.samestat(asset.stat(), os.fstat(fd)) for asset in assets):
+            return replace(data, content=None)  # A loader asset above the inline size is a held descriptor too.
         return data
 
     freeze, entries = publish_artifact._freeze_artifact, []
@@ -564,7 +590,8 @@ def test_package_publishes_frozen_tiers_main_then_catalog(package, monkeypatch, 
     assert " -> ".join(order) in out and "create missing branches" in out
     assert not state.events and not state.branches and len(scans) == 1
     assert len(entries) == 3 and sum(e.owns_fd for e in entries) == 1 and all(e.fd is None for e in entries)
-    assert not list(package.glob(".prismaquant-publish-snapshot-*"))
+    assert not list(package.glob(".prismaquant-publish-snapshot-*")) and len(assets) == 3
+    assets.clear()  # The offline Hub takes a held descriptor only as LFS.
     expected = {key: (package / "catalog" / key).read_bytes() for key in plan["revisions"]["catalog"]}
     state.mutate_after_freeze = lambda: (package / "catalog" / SERVING).unlink()
     assert publish_artifact.main(args) == int(damage == "conflict")
@@ -575,6 +602,43 @@ def test_package_publishes_frozen_tiers_main_then_catalog(package, monkeypatch, 
         assert tuple(call["revision"] for call in state.create_calls) == order
         assert state.remote == expected and "shipcard.json" not in state.remote
         assert state.uploaded_lfs[shard.name] == expected[shard.name]
+
+
+def test_resume_prunes_reused_files_after_every_check_has_read_the_plan(tmp_path):
+    """Six files span two windows of four checks. The second window reads the plan after the first is resolved."""
+    from prismaquant.pact_checkpoint_files import HubFiles
+
+    events = []
+
+    class Plan(dict):
+        def __getitem__(self, name):
+            events.append("read")
+            return super().__getitem__(name)
+
+        def __delitem__(self, name):
+            events.append("prune")
+            super().__delitem__(name)
+
+    class Interrupted(Exception):
+        pass
+
+    hub = HubFiles.__new__(HubFiles)
+    hub.repo, hub.revision = "rdtand/fixture", "c" * 40
+    output, stage = tmp_path / "pull", tmp_path / "stage"
+    stage.mkdir()
+    data = {f"shard-{i}.bin": bytes([i]) * 3 for i in range(6)}
+    records = {name: dict(bytes=len(raw), sha256=bytes_sha256hex(raw)) for name, raw in data.items()}
+    with pytest.raises(Interrupted), hub.resume(dict(records), "choice", output, stage) as partial:
+        for name, raw in data.items():
+            (partial / name).write_bytes(b"bad" if name == "shard-5.bin" else raw)
+        raise Interrupted  # an interrupted pull keeps its completed files
+    files = Plan(records)
+    with hub.resume(files, "choice", output, stage) as partial:
+        assert files.keys() == {"shard-5.bin"} and not (partial / "shard-5.bin").exists()
+        assert {p.name: p.read_bytes() for p in stage.iterdir()} == {k: v for k, v in data.items() if k != "shard-5.bin"}
+        assert events.count("prune") == 5 and "read" not in events[events.index("prune"):]
+        (partial / "shard-5.bin").write_bytes(data["shard-5.bin"])  # the stage step downloads the dropped file again
+    assert not partial.exists()
 
 
 def test_resume_pull_verifies_completed_files_and_drops_corruption(package, monkeypatch, capsys):

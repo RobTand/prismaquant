@@ -1488,6 +1488,17 @@ def test_selector_rejects_invalid_pins_and_json(packaged, capsys):
     assert "requires one of --edition and --platform" in capsys.readouterr().err
 
 
+def test_library_select_requires_the_pinned_runtime_for_a_device(packaged, monkeypatch):
+    from prismaquant import pact_checkpoint_catalog as selector
+
+    catalog, budget = _open(packaged()), gb_bytes("30")
+    native = catalog.select(budget, "sm_121")
+    monkeypatch.setattr(selector, "platform_contract", lambda: (b"another runtime", {}))
+    with pytest.raises(ValueError, match="installed Tessera"):
+        catalog.select(budget, "sm_121")
+    assert catalog.select(budget, "blackwell") == native  # an edition name makes no device claim
+
+
 @pytest.mark.parametrize("serving_pin", [None, "g" * 64])
 def test_select_and_diff_require_valid_serving_pin(packaged, capsys, serving_pin):
     root = packaged(tied=True, pure_text=True)

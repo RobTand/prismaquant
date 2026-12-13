@@ -165,7 +165,7 @@ def verify_revision_trees(output, *, spec=None, shipcard=None, freeze_revision=N
                 f"file identity differs for {path}",
             )
         require(digests[inode] == expected_sha, f"file identity differs for {path}")
-    _verify_catalog_revisions(output, roots, revisions, spec, receipt.get("reuse"), shipcard)
+    _verify_catalog_revisions(roots, revisions, spec, receipt.get("reuse"), shipcard)
     return revisions
 
 
@@ -252,6 +252,15 @@ def serve_command(model, args, revision=None):
         "vllm", "serve", *target, "--dtype", "bfloat16", "--tensor-parallel-size", "1", "--enforce-eager", *args])
 
 
+def _pinned_platform_contract():
+    """Return the installed platform contract only when it is the exact pinned Tessera runtime."""
+    from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_exact_tessera_runtime_pin
+
+    contract = platform_contract()
+    require_exact_tessera_runtime_pin(load_tessera_serving_runtime_pin(), installed_contract_sha256=bytes_sha256hex(contract[0]))
+    return contract
+
+
 def _card_image(index):
     from ipaddress import ip_address
     import re
@@ -263,13 +272,13 @@ def _card_image(index):
     require(re.fullmatch(r"sha256:[0-9a-f]{64}", digest) and priced.partition("@")[2] == digest,
             "public_serving_image must match the priced serving_image digest")
     parsed = urlsplit("//" + ref)
-    host = (parsed.hostname or "").rstrip(".")
+    host = (parsed.hostname or "").removesuffix(".")
     require(re.fullmatch(r"(?:[a-zA-Z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]+)?/[a-zA-Z0-9_./:-]+", ref)
             and parsed.port != 0, "public_serving_image needs a registry and image path")
     try:
         address = ip_address(host)
     except ValueError:
-        public = ("." in host and not host.endswith((".localhost", ".local", ".lan", ".internal"))
+        public = ("." in host and not ("." + host).endswith((".localhost", ".local", ".lan", ".internal", ".home.arpa", ".localdomain"))
                   and host.split(".")[-1].isalpha() and all(host.split(".")))
     else:
         public = address.is_global and not address.is_multicast
@@ -589,6 +598,8 @@ class CheckpointCatalog:
         choice = CheckpointChoice(edition, tuple(formats), tuple(sorted(shards)), resident + extra, loss,
                                   wire, cap, kv_reserve_bytes, vision, mtp, self.engine_args(vision, mtp))
         device = device_platform(target)
+        if device:
+            _pinned_platform_contract()
         if device and (problem := self._device_problem(device, choice)):
             for name, tier in self.index["tiers"].items():
                 if (tier["native_revision"] == name and tier["resident_bytes"] <= cap
@@ -802,7 +813,7 @@ def revision_shipcard(raw, root, shipcard):
     return card
 
 
-def _verify_catalog_revisions(output, roots, revisions, spec, reuse, shipcard):
+def _verify_catalog_revisions(roots, revisions, spec, reuse, shipcard):
     from .pact_checkpoint_reuse import revision_reuse
     from .companion_ple import FILENAME as COMPANION_PLE, verify_published as verify_companion_ple
     from .pact_checkpoint_files import validate_loader_assets, verify_catalog_shards
@@ -892,7 +903,7 @@ def _verify_catalog_revisions(output, roots, revisions, spec, reuse, shipcard):
             from .shipcard_evidence import route_census_evidence_name
 
             require(SHIPCARD in actual, f"missing shipcard in revision {name}")
-            card = revision_shipcard((roots[name] / SHIPCARD).read_bytes(), output / name, shipcard)
+            card = revision_shipcard((roots[name] / SHIPCARD).read_bytes(), roots[name], shipcard)
             expected[SHIPCARD] = actual[SHIPCARD]
             evidence = None
             if (census := card["slots"].get("route.census")) is not None:
@@ -1070,10 +1081,7 @@ A named shared release can spend its configured B2 allowance to reduce repositor
                     resolve_platform_tier(tier)
                 except ValueError as exc:
                     raise ValueError(f"--platform: {exc}") from exc
-        from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_exact_tessera_runtime_pin
-
-        raw, supported = platform_contract()
-        require_exact_tessera_runtime_pin(load_tessera_serving_runtime_pin(), installed_contract_sha256=bytes_sha256hex(raw))
+        _, supported = _pinned_platform_contract()
         if command == "verify":
             from pkgutil import resolve_name
 
