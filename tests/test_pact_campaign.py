@@ -80,7 +80,7 @@ def _on_policy_stage_fixture(tmp_path):
         text_sha = bytes_sha256hex(f"trace-{split}".encode())
         manifest = {
             "schema": TRACE_SCHEMA, "split_role": split, "model_id": "model",
-            "tokenizer_sha256": tok_sha, "checkpoint": checkpoint, "serving": {"backend": "hf"},
+            "tokenizer_sha256": tok_sha, "checkpoint": checkpoint, "serving": {"backend": "hf"}, "backend": "hf",
             "prompt_pack": pack, "used_prompt_ids": [bank[0]["prompt_id"]],
             "rows": int(ids.shape[0]), "seq_len": int(ids.shape[1]),
             "row_sha256": [token_ids_int32_sha256([row]) for row in ids],
