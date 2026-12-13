@@ -26361,9 +26361,15 @@ For unmeasured row counts it checks the pinned Tessera cell.
 Stage 4 writes `teacher_logits.json` for Tessera's `tools/served_kl.py`.
 The index binds the gate IDs, Stage 2 scope, and model digest.
 It records the plan's model, the BF16 serving dtype, and the full corpus shape.
-Each window entry records the file size, SHA-256, `float64` dtype, and shape of its NumPy file.
-The served arm keeps the verified teacher window on disk through scoring.
-It closes the memory map before it removes the snapshot directory on NFS.
+The `prismaquant.pact_teacher_logits.v2` schema stores raw logits in the
+dtype of the output head: `bfloat16` (as `uint16` bits), `float16`, or `float32`.
+An index without a schema is a legacy index of `float64` log probabilities.
+Each window entry records the bare file name, file size, SHA-256, dtype, and shape of its NumPy file.
+`teacher_index` refuses a missing or malformed key as `ValueError`.
+The served arm reads each teacher window in chunks from one file descriptor
+and updates an incremental SHA-256 as it reads. It does not copy the window
+and does not memory-map it. `_open_window` folds each `..` only through a real
+directory, and `open_regular` refuses each symlink component.
 Stage 4 seals the priced role and operative activation scale identities in
 the workload evidence. Stage 5 checks the dispatch and frame evidence for
 each control and PACT point before selection.

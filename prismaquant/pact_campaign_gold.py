@@ -2,6 +2,7 @@
 from contextlib import ExitStack
 from io import BytesIO
 import os
+import stat
 from math import exp, isclose, isfinite, sqrt
 from pathlib import Path
 from statistics import mean, stdev
@@ -84,9 +85,22 @@ def _window_layout(shape, dtype):
 
 
 def _open_window(path, mode):
+    """Open a teacher window to write, or read it through ``open_regular`` after folding each ``..``.
+
+    The kernel resolves ``x/..`` through ``x``, so a ``..`` folds only a real directory ``x``, never a symlink.
+    """
     from .staged_manifest import open_regular
 
-    return open(open_regular(Path(path).absolute()) if mode == "rb" else path, mode)
+    if mode != "rb":
+        return open(path, mode)
+    parts = []
+    for part in Path(path).absolute().parts:
+        if part != "..":
+            parts.append(part)
+        elif len(parts) > 1:
+            require(stat.S_ISDIR(os.lstat(Path(*parts)).st_mode), "teacher window path crosses a symlink")
+            parts.pop()
+    return open(open_regular(Path(*parts)), mode)
 
 
 def _check_window(stream, record, shape):
@@ -168,6 +182,22 @@ def score_window(probe, tokens, destination, teacher):
     head = logits[0].float().log_softmax(-1)
     return dict(**evidence, nll=mean(losses), kl=max(0.,mean(divergence)) if teacher else None,
                 token=int(head.argmax()), logp=float(head.max()), vocab_size=vocab_size)
+
+
+def teacher_index(gold, scope, gate, ids):
+    """Refuse a ``teacher_logits.json`` index of another gate or with malformed window metadata."""
+    windows = gold.get("windows") if isinstance(gold, dict) else None
+    require(isinstance(windows, list) and all(isinstance(w, dict) for w in windows), "invalid teacher window metadata")
+    require(gold.get("scope_digest") == scope.digest() and gold.get("gate_ids_sha256") == gate
+            and gold.get("model_sha256") == scope.checkpoint_sha256 and len(windows) == len(ids), "wrong held-out teacher")
+    dtype = gold.get("stored_dtype")
+    require((gold.get("schema") == LOGIT_SCHEMA and dtype in LOGIT_DTYPES)
+            or ("schema" not in gold and dtype == "float64"), "invalid teacher window schema or dtype")
+    shape = [len(ids[0])-1, gold.get("vocab_size")]
+    require(type(shape[1]) is int and shape[1] > 0 and gold.get("shape") == [len(ids), *shape] and all(
+        w.get("dtype") == dtype and w.get("shape") == shape and {"path", "sha256", "byte_count"} <= w.keys()
+        and isinstance(w["path"], str) and os.path.basename(w["path"]) == w["path"] not in ("", ".", "..")
+        for w in windows), "invalid teacher window metadata")
 
 
 def payload_accounting(plan, priced, containers):
@@ -414,15 +444,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         require(priced["scope_digest"] == scope.digest(), "different price scope")
         gold = read_pin(base,spec["teacher_logits"])
         gold_dir = pin(base,spec["teacher_logits"]).path.parent
-        require(gold["scope_digest"] == scope.digest() and gold["gate_ids_sha256"] == gate and gold["model_sha256"] == scope.checkpoint_sha256
-                and len(gold["windows"]) == len(ids), "wrong held-out teacher")
-        dtype = gold.get("stored_dtype")
-        require((gold.get("schema") == LOGIT_SCHEMA and dtype in LOGIT_DTYPES)
-                or ("schema" not in gold and dtype == "float64"), "invalid teacher window schema or dtype")
-        shape = [len(ids[0])-1, gold["vocab_size"]]
-        require(gold["shape"] == [len(ids), *shape] and all(
-            w.get("dtype") == dtype and w.get("shape") == shape and "byte_count" in w
-            for w in gold["windows"]), "invalid teacher window metadata")
+        teacher_index(gold, scope, gate, ids)
     windows, losses, kl = [], [], []
     native = fallback = 0
     if not teacher:
