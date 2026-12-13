@@ -58,6 +58,7 @@ from .tessera_serving_pin_core import (
     library_matchers_overlap,
     load_tessera_serving_runtime_pin,
     native_extension_contract_row,
+    native_library_identity_problem,
     parse_tessera_serving_runtime_pin,
     tessera_serving_runtime_pin_path,
 )

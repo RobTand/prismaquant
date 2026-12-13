@@ -115,7 +115,7 @@ from . import record_fields
 from .activation_operators import ACTIVATION_OPERATORS, FP8_T2, NVFP4_T2, TESSERA_QUANT_METHODS
 from .tessera_activation_attestation import ROW_TERM_OPS, RowTermVector, parse_row_terms, verify_row_terms
 from . import tessera_contract_resource
-from .tessera_serving_runtime_pin import native_extension_contract_row
+from .tessera_serving_runtime_pin import native_extension_contract_row, native_library_identity_problem
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, canonical_json_bytes
 
 __all__ = [
@@ -1495,6 +1495,8 @@ def require_pin_native_extensions_match_contract(
             "name": name,
             "filename_glob": lib.get("filename_glob"),
             "match": lib.get("match"),
+            "abi_version": lib.get("abi_version"),
+            "sha256": lib.get("sha256"),
             "when_unavailable": (
                 {"status": lib["when_unavailable"].get("status"),
                  "decoder": lib["when_unavailable"].get("decoder")}
@@ -3081,6 +3083,11 @@ def _parse(payload: Mapping[str, Any], *, commit: str, sha: str, path: str,
         if not isinstance(when, Mapping):
             raise TesseraContractError(f"{at}.when_unavailable must be an object")
         _admit(when, f"{at}.when_unavailable", required=("status", "decoder"))
+        # Published together or not at all (older contracts): the pin transcribes both (#6050).
+        if entry.keys() & {"abi_version", "sha256"}:
+            problem = native_library_identity_problem(entry.get("abi_version"), entry.get("sha256"))
+            if problem:
+                raise TesseraContractError(f"{at}.{problem}")
     activation_metadata = _parse_activation_metadata(payload, path, contract_version)
 
     world, loader_axes = _parse_tensor_parallel(payload, path)

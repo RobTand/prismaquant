@@ -94,8 +94,11 @@ _NATIVE_LIBRARY_MEMBERS = frozenset({
     "name",
     "filename_glob",
     "match",
+    "abi_version",
+    "sha256",
     "when_unavailable",
 })
+_ARCHITECTURE_RE = re.compile(r"[a-z0-9_]+")
 _NATIVE_LIBRARY_NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]*")
 _FULL_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -251,6 +254,18 @@ class TesseraServingOverrideLibrary:
         }
 
 
+def native_library_identity_problem(abi_version: Any, sha256: Any) -> str | None:
+    """Why a native library's published ABI version or per-architecture digests are malformed."""
+    if type(abi_version) is not int or abi_version < 1:
+        return f"abi_version must be a positive integer, got {abi_version!r}"
+    if not (isinstance(sha256, Mapping) and sha256 and all(
+            isinstance(arch, str) and _ARCHITECTURE_RE.fullmatch(arch)
+            and isinstance(digest, str) and _SHA256_RE.fullmatch(digest)
+            for arch, digest in sha256.items())):
+        return f"sha256 must map each architecture to a lowercase SHA-256, got {sha256!r}"
+    return None
+
+
 @dataclass(frozen=True)
 class TesseraServingNativeLibrary:
     """One pinned native shared-library matcher transcribed from contract ``native_libraries`` (v84)."""
@@ -258,6 +273,10 @@ class TesseraServingNativeLibrary:
     name: str
     filename_glob: str
     match: str
+    #: The contract's published library ABI and per-architecture digests (#6050).
+    #: They are what the runtime says it ships, not a digest of a mapped library.
+    abi_version: int
+    sha256: Mapping[str, str]
     when_unavailable: Mapping[str, str | None]
 
     def as_contract_row(self) -> dict:
@@ -265,6 +284,8 @@ class TesseraServingNativeLibrary:
             "name": self.name,
             "filename_glob": self.filename_glob,
             "match": self.match,
+            "abi_version": self.abi_version,
+            "sha256": dict(self.sha256),
             "when_unavailable": {
                 "status": self.when_unavailable["status"],
                 "decoder": self.when_unavailable["decoder"],
@@ -631,10 +652,15 @@ def parse_tessera_serving_runtime_pin(
                 raise TesseraServingRuntimePinError(f"{at}.when_unavailable.status must be non-empty")
             if decoder is not None and (not isinstance(decoder, str) or not decoder):
                 raise TesseraServingRuntimePinError(f"{at}.when_unavailable.decoder must be a non-empty string or null")
+            problem = native_library_identity_problem(row["abi_version"], row["sha256"])
+            if problem:
+                raise TesseraServingRuntimePinError(f"{at}.{problem}")
             native_libraries.append(TesseraServingNativeLibrary(
                 name=name,
                 filename_glob=glob,
                 match=rule,
+                abi_version=row["abi_version"],
+                sha256=dict(row["sha256"]),
                 when_unavailable={"status": status, "decoder": decoder},
             ))
     combined = [
@@ -695,7 +721,7 @@ def _load_tracked_pin() -> TesseraServingRuntimePin:
 
 
 def _clone_pin(pin: TesseraServingRuntimePin) -> TesseraServingRuntimePin:
-    """Return a caller-owned copy isolating the nested ``when_unavailable`` dicts."""
+    """Return a caller-owned copy isolating the nested ``when_unavailable`` and ``sha256`` dicts."""
     return replace(
         pin,
         serving_native_extensions=tuple(
@@ -709,7 +735,7 @@ def _clone_pin(pin: TesseraServingRuntimePin) -> TesseraServingRuntimePin:
             for ext in pin.serving_native_extensions
         ),
         serving_native_libraries=tuple(
-            replace(lib, when_unavailable=dict(lib.when_unavailable))
+            replace(lib, sha256=dict(lib.sha256), when_unavailable=dict(lib.when_unavailable))
             for lib in pin.serving_native_libraries
         ),
     )
