@@ -65,7 +65,8 @@ def _tracked(source_root: str, below: str, what: str) -> set[str]:
 
 def host_libraries(data: bytes, arch: str) -> set[str]:
     """The `DT_NEEDED` names of the engine `data`, read as the loader reads them: each `PT_DYNAMIC` segment, with
-    `DT_STRTAB` (an address) found in the file through its `PT_LOAD` segment.
+    `DT_STRTAB` (an address) found in the file through its `PT_LOAD` segment. Each range must lie in the file, and
+    `PT_DYNAMIC`, `DT_STRTAB` and `DT_STRSZ` must each be one, so no reader can see another table.
 
     `ValueError` says why `data` is not an engine that a manylinux wheel for `arch` may carry. The wheel tool
     calls this before it writes a wheel, and the release gate after.
@@ -75,13 +76,18 @@ def host_libraries(data: bytes, arch: str) -> set[str]:
     try:
         (start,), (size, count) = struct.unpack_from("<Q", data, 32), struct.unpack_from("<HH", data, 54)
         segments = [struct.unpack_from("<IIQQQQ", data, start + size * index) for index in range(count)]
-        tags = [pair for kind, _, offset, _, _, length in segments if kind == 2  # PT_DYNAMIC: (d_tag, d_val) pairs
-                for pair in struct.iter_unpack("<qQ", data[offset:offset + length])]
-        strtab, names = [value for tag, value in tags if tag == 5], set()  # DT_STRTAB
-        for address in [strtab[0] + value for tag, value in tags if tag == 1]:  # DT_NEEDED: an offset into it
-            at = [offset + address - base for kind, _, offset, base, _, length in segments
-                  if kind == 1 and base <= address < base + length][0]  # PT_LOAD
-            names.add(data[at:data.index(b"\0", at)].decode())
+        def within(offset: int, length: int) -> bytes:  # a slice past the end would read as fewer entries
+            if length <= 0 or offset + length > len(data):
+                raise ValueError(f"the range {offset}+{length} lies outside the {len(data)}-byte file")
+            return data[offset:offset + length]
+        dynamic = [within(offset, length) for kind, _, offset, _, _, length in segments if kind == 2]  # PT_DYNAMIC
+        if len(dynamic) != 1 or len(dynamic[0]) % 16:
+            raise ValueError(f"has {len(dynamic)} PT_DYNAMIC segments, not one of whole (d_tag, d_val) pairs")
+        tags = list(struct.iter_unpack("<qQ", dynamic[0]))
+        (strtab,), (strsz,) = ([value for tag, value in tags if tag == want] for want in (5, 10))  # one DT_STRTAB, DT_STRSZ
+        table = within([offset + strtab - base for kind, _, offset, base, _, length in segments  # PT_LOAD
+                        if kind == 1 and base <= strtab < base + length][0], strsz)
+        names = {table[value:table.index(b"\0", value)].decode() for tag, value in tags if tag == 1}  # DT_NEEDED
     except (struct.error, LookupError, ValueError) as error:
         raise ValueError(f"has a dynamic section that this check cannot read ({error})") from error
     if foreign := sorted(names - ALLOWED_NEEDED):

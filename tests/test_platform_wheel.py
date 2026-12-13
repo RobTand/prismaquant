@@ -34,7 +34,7 @@ MANIFEST = BUNDLE + "engines.json"
 def _elf(crate: str, arch: str = ARCH, needed=("libc.so.6", "libgcc_s.so.1")) -> bytes:
     """A minimal ELF64 file that needs ``needed``: one PT_LOAD at the address 0x1000, and one PT_DYNAMIC."""
     names = b"\0" + b"".join(name.encode() + b"\0" for name in needed)
-    tags = [(1, names.index(name.encode())) for name in needed] + [(5, 0x1000 + 176 + 16 * (len(needed) + 2)), (0, 0)]
+    tags = [(1, names.index(name.encode())) for name in needed] + [(5, 0x1000 + 176 + 16 * (len(needed) + 3)), (10, len(names)), (0, 0)]
     dynamic = b"".join(struct.pack("<qQ", *tag) for tag in tags)
     size = 176 + len(dynamic) + len(names)
     return (struct.pack("<16sHHIQQQIHHHHHH", b"\x7fELF\x02\x01\x01", 3, MACHINE[arch], 1, 0, 64, 0, 0, 64, 56, 2, 0, 0, 0)
@@ -254,6 +254,26 @@ def test_release_gate_refuses_a_platform_wheel_with_bad_engines(release, change,
     result = _gate(dist, source, ARCH)
     assert result.returncode == 1, result.stdout
     assert result.stderr.startswith(f"wheel {wheel.name}") and re.search(reason, result.stderr), result.stderr
+
+
+def _dynamic(elf: bytes, offset: int, size: int) -> bytes:
+    """``elf`` with its PT_DYNAMIC header (the second) moved to ``offset`` and ``size``."""
+    return elf[:64 + 56 + 8] + struct.pack("<Q", offset) + elf[64 + 56 + 16:64 + 56 + 32] + struct.pack("<Q", size) + elf[64 + 56 + 40:]
+
+
+@pytest.mark.parametrize("change", [
+    lambda elf: _dynamic(elf, len(elf), 16),  # truncated at the start of PT_DYNAMIC
+    lambda elf: _dynamic(elf, 176, len(elf)),  # PT_DYNAMIC runs past the end
+    lambda elf: _dynamic(elf, 176, 0),
+    lambda elf: _dynamic(elf, 176, 24),  # not whole entries
+    lambda elf: elf[:240] + struct.pack("<qQ", 5, 0x1000) + elf[256:],  # a second DT_STRTAB replaces DT_NULL
+    lambda elf: elf[:240] + struct.pack("<qQ", 10, 1) + elf[256:],  # a second DT_STRSZ replaces DT_NULL
+], ids=["at-dynamic", "mid-dynamic", "empty-dynamic", "partial-entry", "two-strtab", "two-strsz"])
+def test_host_libraries_refuses_a_dynamic_section_out_of_the_file_or_ambiguous(change):
+    elf = _elf("pq-io-rs")
+    assert build_platform_wheel.gate.host_libraries(elf, ARCH) == {"libc.so.6", "libgcc_s.so.1"}
+    with pytest.raises(ValueError, match="has a dynamic section that this check cannot read"):
+        build_platform_wheel.gate.host_libraries(change(elf), ARCH)
 
 
 def test_release_gate_requires_exactly_the_sdist_and_one_manylinux_wheel_for_each_architecture(release, tmp_path):

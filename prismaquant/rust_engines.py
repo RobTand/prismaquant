@@ -287,7 +287,7 @@ def _bundled_doc() -> dict:
         raw = _read_cdylib(path, lambda kind: RustEnvError(LOAD_WORDING[kind].format(
             env="manifest", path=path, limit=MAX_CDYLIB_BYTES)))
         doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_manifest_object_pairs)
-    except (OSError, ValueError) as exc:  # ValueError: a refusal, bytes that are not UTF-8, text that is not JSON
+    except (OSError, ValueError, RecursionError) as exc:  # a refusal, not UTF-8, not JSON, nested too deep
         raise RustEnvError(f"cannot read rust manifest {path} without following symlinks: {exc}") from exc
     crates = doc.get("crates") if isinstance(doc, dict) else None
     if not isinstance(crates, dict) or crates.keys() != KNOWN_CRATES.keys():
