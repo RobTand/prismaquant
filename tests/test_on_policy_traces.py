@@ -1,6 +1,7 @@
 """On-policy calibration / held-out evaluation traces (#6196): banks, packing, disjointness, stage wiring."""
 import copy
 import json
+import os
 from pathlib import Path
 import socket
 import sys
@@ -1057,6 +1058,21 @@ def test_plan_tokenizer_pin_never_covers_a_failed_read_of_a_mounted_directory(tm
         with pytest.raises(TraceDisjointnessError) as raised:
             require_trace_pair(spec, tmp_path, plan=refused)
         assert raised.value.field == "tokenizer_sha256" and isinstance(raised.value.__cause__, FileNotFoundError)
+
+
+def test_plan_tokenizer_pin_never_covers_an_unsearchable_model_path(tmp_path, monkeypatch):
+    """#6199: ``os.path.lexists`` reads a ``PermissionError`` as absent; only ``FileNotFoundError`` takes the pin."""
+    from prismaquant.pact_campaign_io import require_trace_pair
+
+    out, pins, spec, plan = _stage_fixture(tmp_path)
+    locked = str(tmp_path / "locked" / "model")
+    pinned = dict(plan, model=locked, tokenizer_sha256=build_tokenizer_identity(tmp_path / "model")["content_sha256"])
+    lstat = os.lstat
+    monkeypatch.setattr(os, "lstat", lambda path, *a, **k: (_ for _ in ()).throw(PermissionError(path))
+                        if os.fspath(path) == locked else lstat(path, *a, **k))
+    with pytest.raises(TraceDisjointnessError) as raised:
+        require_trace_pair(spec, tmp_path, plan=pinned)
+    assert raised.value.field == "tokenizer_sha256" and isinstance(raised.value.__cause__, PermissionError)
 
 
 def _text_gate_spec(out, pins, spec):
