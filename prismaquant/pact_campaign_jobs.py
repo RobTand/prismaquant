@@ -17,7 +17,7 @@ from .pact_campaign_plan import assignment_menus, candidate_format, output_head_
 from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, WIRE_PLACEMENT, X86_PLACEMENT, catalog_roles, lane_bound, placement_feasible, placement_layout, require_plan_serving_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, recorded_trace_digests, trace_digests, trace_pins, write
 from .pact_campaign_io import expected_wire_producer, require_wire_producer_receipt, sensitivity_shards_digest
-from .pact_campaign_io import Stage2TokenWindows, stage2_split, owns_lookup
+from .pact_campaign_io import Stage2TokenWindows, stage2_split, owns_lookup, route_capture_input_dirs
 from .pact_shard_planner import HostEnvelope, LayerCostProfile, ShardPlan, plan_shards
 from .pact_planning_contracts import NumericClass, expected_numeric_class
 from .pact_wire_catalog import check_wire_origins, physical_role, physical_wire_copies
@@ -778,7 +778,8 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
             launcher = str(Path(checkout["source"]) / "tools/pact_host_stage.py")
             return row | dict(argv=[host_python, "-I", "-B", launcher, *row["argv"][3:]])
 
-    catalogs = {}
+    catalogs, verified_routes = {}, {}
+    protected = (*PACT_PROTECTED_TARGETS, SPARK_HOST_FILE.parent, Path(checkout["source"]))
 
     def catalog_wires(ref):
         """The directories of the cached wires and input scales that a catalog pin names. One read per catalog."""
@@ -864,6 +865,15 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
         writable = {results}
         if "source_digest_cache" in payload:
             writable.add(Path(payload["source_digest_cache"]))
+        writable_paths = writable | {path.resolve() for path in writable}
+        if "route_capture" in payload and stage in ("capture-hessians", "capture-mtp-hessians", "stage1", "stage2"):
+            prior = route_capture_input_dirs(plan, payload, base, verified=verified_routes)
+            blocked = {*protected, *writable_paths, root, root.resolve(),
+                       *(p for t in tiers or () for p in (Path(t["path"]), Path(t["path"]).resolve()))}
+            require(not any(mount_paths_overlap(path, target) for path in prior for target in blocked),
+                    "route capture overlaps a writable, protected or work directory")
+            for path in sorted(prior):
+                mount(path, path)
         if "embedding_wire" in payload:
             directory = Path(payload["embedding_wire"]["path"]).parent
             require(not any(path.resolve().is_relative_to(directory) for path in writable),
@@ -874,11 +884,9 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
         if shards is not None:
             mount(root, root)
             external = {path for path in wires if not path.is_relative_to(root)}
-            writable_paths = writable | {path.resolve() for path in writable}
             require(not any(mount_paths_overlap(path, target) for path in wires for target in writable_paths)
                     and not any(root.is_relative_to(path) for path in external),
                     "wire shard overlaps a writable directory or the work directory")
-            protected = (*PACT_PROTECTED_TARGETS, SPARK_HOST_FILE.parent, Path(checkout["source"]))
             require(not any(mount_paths_overlap(path, target) for path in wires for target in protected),
                     "wire shard overlaps a protected directory")
             roots = _wire_mount_roots(external, {*protected, *writable_paths, root})
@@ -888,8 +896,7 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
                                         or any(path.is_relative_to(directory) for directory in writable))}
         if stage == "export-arm" or "prior_catalog" in fields:
             # Both consumers read cached wires at the paths in the joined catalog.
-            blocked = {*PACT_PROTECTED_TARGETS, SPARK_HOST_FILE.parent, Path(checkout["source"]),
-                       *writable, *(path.resolve() for path in writable), *map(Path, mounts)}
+            blocked = {*protected, *writable_paths, *map(Path, mounts)}
             wires = catalog_wires(fields["catalog"] if stage == "export-arm" else fields["prior_catalog"])
             require(not any(mount_paths_overlap(path, other) for path in wires for other in blocked),
                     "cached wire directory overlaps a writable, protected or mounted directory")

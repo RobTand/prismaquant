@@ -133,19 +133,3 @@ def verify_lookup_storage(plan, assignment, backings):
             measured[rank] += row["byte_count"]
     if measured != rank_bytes(emb, fmt) or measured != lookup_bytes(fmt, emb["shape"], len(measured)):
         raise ValueError("served embedding resident bytes differ from the selected format")
-
-
-def reference_plan_digest(plan):
-    """Recover the exact single-format plan that a reused route capture pinned."""
-    from math import prod
-    from .digests import DIRECT_ASCII_STRICT as codec
-
-    emb = plan.get("embedding", {})
-    if "formats" not in emb or emb["reference_format"] == "BF16":
-        return None
-    fmt = emb["reference_format"]
-    fixed = {k: emb[k] for k in ("tensor", "owner", "runtime_module", "shape")}
-    fixed.update(format=fmt, entry=emb["entries"][fmt], resident_bytes_by_rank=rank_bytes(emb, fmt))
-    params = plan["quantizable_params"] - prod(emb["shape"])
-    return codec.sha256(plan | dict(embedding=fixed, quantizable_params=params,
-                                    unquantizable_unique_params=plan["unquantizable_unique_params"] + prod(emb["shape"])))
