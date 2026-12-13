@@ -3,7 +3,7 @@
 - **Audited final `main` commit:** `fe10ddd128fed31f35771e8d87721d09ee64565b`
 - **Audit date:** 2026-12-09
 - **Machine-checked ledger:** `docs/audits/digest_closure_audit_2544.json`
-- **Ratcheted baseline:** `tests/fixtures/duplication_baseline.json` (canonical SHA-256 `a76fbd521ceaf6a91e82fb680a81a1e623540b9b90868292b63d4f0ebdbb4b87`)
+- **Ratcheted baseline:** `tests/fixtures/duplication_baseline.json` (canonical SHA-256 `0f6e80ca666c729419b699d799cd191c83346cbfb13ebf39c38d2caf901fe40a`); #3061 (2026-12-13) shrinks same_name_helpers to 89, see `pq3061-residual-duplication-census-20261213.md`
 - **Digest owners (`DIGEST_OWNERS`):** `prismaquant/digests.py` (stdlib-only, 25 unique `JsonProfile`s + byte/file/framing/BLAKE2b helpers) and `prismaquant/tensor_digests.py`.
 
 ## Executive Verdict

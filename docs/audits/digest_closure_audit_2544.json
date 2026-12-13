@@ -16,7 +16,7 @@
     "prismaquant/digests.py",
     "prismaquant/tensor_digests.py"
   ],
-  "duplication_baseline_sha256": "a76fbd521ceaf6a91e82fb680a81a1e623540b9b90868292b63d4f0ebdbb4b87",
+  "duplication_baseline_sha256": "0f6e80ca666c729419b699d799cd191c83346cbfb13ebf39c38d2caf901fe40a",
   "summary": {
     "historical_baseline_ceiling_scopes": 199,
     "final_live_primitive_digest_scopes": 38,
