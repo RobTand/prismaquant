@@ -5437,6 +5437,9 @@ def stage1_bundle(tmp_path, monkeypatch, put, request):
             cfg = dict(architectures=[QWEN4_ARCH], tie_word_embeddings=False)
             weight = model.get_input_embeddings().weight
             header = {key: dict(shape=list(weight.shape), dtype="BF16")}
+            plan["environment"] = dict(capture=dict(image=QWEN4_IMAGE), serving=dict(image=None))
+            spec["environment"] = dict(plan["environment"], serving=dict(image=QWEN4_PLAN_IMAGE))
+            monkeypatch.setenv("PACT_IMAGE_DIGEST", QWEN4_IMAGE.split("@")[1])
             plan.update(embedding=_plan_embedding(dict(embedding_format=fmt), cfg, header, [], 1),
                         quantizable_params=1000, total_unique_params=1300, unquantizable_unique_params=300)
             previous = put("v88.json", plan)
@@ -5452,7 +5455,8 @@ def stage1_bundle(tmp_path, monkeypatch, put, request):
             record = dict(file=ref["path"], rel_path=ref["path"], blob_bytes=len(blob), blob_sha256=ref["sha256"],
                           source_wire_sha256=ref["sha256"], identity=dict(unit=EMB, source=tensor_identity(weight),
                           calibration=None, recipe=dict(grid="BF16", q256=1024)))
-            spec["embedding_wire"] = put("lookup.json", dict(inputs=spec, catalog={fmt: {EMB: record}}))
+            spec["embedding_wire"] = put("lookup.json", dict(inputs=dict(spec, image=QWEN4_PLAN_IMAGE),
+                                                             catalog={fmt: {EMB: record}}))
         for j, (name, start, end) in enumerate([*bounds, (fixed, 0, 1)]):
             item = dict(block=name, start=start, end=end)
             block, members, formats = shard_roster(plan, topo, spec | item)
@@ -5497,9 +5501,9 @@ def stage1_bundle(tmp_path, monkeypatch, put, request):
 
 
 @pytest.mark.parametrize("stage1_bundle", ["lookup"], indirect=True)
-def test_lookup_joins_the_decoder_draw_with_existing_routes(tmp_path, stage1_bundle):
+def test_lookup_joins_the_decoder_draw_with_deferred_serving_image(tmp_path, stage1_bundle, put):
     from prismaquant.pact_campaign_jobs import join_stage1
-    from prismaquant.pact_campaign_io import captured_trace
+    from prismaquant.pact_campaign_io import captured_trace, embedding_catalog
 
     run, out, joined = stage1_bundle, tmp_path / "bundle", tmp_path / "joined"
     out.mkdir()
@@ -5519,6 +5523,12 @@ def test_lookup_joins_the_decoder_draw_with_existing_routes(tmp_path, stage1_bun
                                 shards=shards[:1]), tmp_path, repeated)
     assert (repeated / "sensitivity.json").read_bytes() == (joined / "sensitivity.json").read_bytes()
     plan = read_pin(tmp_path, run.spec["plan_inputs"])
+    wire = read_pin(tmp_path, run.spec["embedding_wire"])
+    _, exported = embedding_catalog(plan, dict(run.spec, image=QWEN4_PLAN_IMAGE), tmp_path)
+    assert exported[fmt][EMB]["blob_sha256"] == catalog[fmt][EMB]["blob_sha256"]
+    wrong = put("wrong-serving-image", dict(wire, inputs=dict(wire["inputs"], image=QWEN4_IMAGE)))
+    with pytest.raises(ValueError, match="differ on environment"):
+        embedding_catalog(plan, dict(run.spec, embedding_wire=wrong), tmp_path)
     with pytest.raises(ValueError, match="different plan_inputs"):
         captured_trace(dict(plan, experts={}), run.spec, tmp_path)
 
@@ -7784,6 +7794,8 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
     gate = write(tmp_path, "gate", save({"input_ids": (torch.arange(1024, dtype=torch.int32) + 2048).reshape(2, 512)}))
     source_files = put("files", {"model.safetensors": "1" * 64})
     contract_ref = write(tmp_path, "contract.json", snapshot.raw)
+    blob = write(tmp_path, "decoder-wire", b"w")
+    digest = blob["sha256"]
     rt = dict(
         **QWEN4_CODE, packages={"torch": "2.14.0+cu130"}, tp=1,
         flags={"engine_options": '{"dtype":"bfloat16"}'}, execution_mode="eager",
@@ -7843,7 +7855,7 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
                 wire_bytes[m] = sz
                 mods_manifest[m] = dict(
                     family="TESSERA_BF16", activation_contract="bf16_unquantized", container_bytes=sz,
-                    roles=[dict(tensor=f"{m}.weight", rows=rows, cols=1024, q256=rung, cached_blob_sha256="a" * 64)],
+                    roles=[dict(tensor=f"{m}.weight", rows=rows, cols=1024, q256=rung, cached_blob_sha256=digest)],
                 )
                 op_key = f"{fmt}/{m}"
                 ops[op_key] = dict(
@@ -7926,14 +7938,15 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
         assert lo < price["estimate_ticks"] < hi and price["aa_band_ticks"] > 0
 
     catalog = put("catalog.json", {"catalog": {
-        fmt: {m: dict(blob_sha256="a" * 64, source_wire_sha256="a" * 64, blob_bytes=1) for m in order} for fmt in fmts
+        fmt: {m: dict(blob_sha256=digest, source_wire_sha256=digest, blob_bytes=1, rel_path=blob["path"])
+              for m in order} for fmt in fmts
     }})
     b2 = put("b2.json", dict(
         plan_inputs_sha256=plan["sha256"], weights_sha256="1" * 64, routing_traces_sha256=None,
         fit_ids_sha256=fit["sha256"], total_seqs=2, k_probes=1, seed_base=42, seq_len=512,
         token_scope="fixture", probe_distribution="fixture", temperature=1, components=["W", "A", "WA"],
-        per_unit={m: {fmt_lo: dict(b2=2.0, shape=[1024, 1024], wire_sha256="a" * 64),
-                      fmt_hi: dict(b2=1.0, shape=[1024, 1024], wire_sha256="a" * 64)} for m in order},
+        per_unit={m: {fmt_lo: dict(b2=2.0, shape=[1024, 1024], wire_sha256=digest),
+                      fmt_hi: dict(b2=1.0, shape=[1024, 1024], wire_sha256=digest)} for m in order},
     ))
     prices_dir = tmp_path / "prices-ok"
     price_spec = dict(
@@ -7997,14 +8010,21 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
     costs = read_pin(tmp_path, b2) | dict(plan_inputs_sha256=d_plan["sha256"])
     costs["per_unit"][EMB] = {STATIC_NVFP4: dict(b2=1., shape=shape, wire_sha256="b"*64),
                               "BF16": dict(b2=0., shape=shape, wire_sha256=None)}
+    cap = 64 + side.resident[0] + 90 + 91 + 92 + 93
+    continuous = dict(adaptive={}, platform="sm_121", reference_formats=dict.fromkeys(order, fmt_lo),
+                      budgets=[dict(resident_bytes=cap, fixed_bytes=64 + side.resident[0])])
     assemble_prices(price_spec | dict(plan_inputs=d_plan, topology=d_topo, sensitivity=[put("lookup-cost", costs)],
                                       catalog=put("lookup-catalog", lookup_catalog),
                                       receipt=file_pin(stage / "commingling_penalties.json"),
-                                      scope=file_pin(stage / "scope.json")), tmp_path, dest,
-                    lambda *a, **k: {"agreement": {"agrees": True}, "problems": []}, lambda _info: None)
+                                      scope=file_pin(stage / "scope.json"), continuous=continuous,
+                                      allowed_formats=[*fmts, STATIC_NVFP4, "BF16"]), tmp_path, dest,
+                    lambda *a, **k: {"agreement": {"agrees": True}, "problems": [], "platform": "sm_121"}, lambda _info: None)
     schedule = campaign_json((dest / "schedule.json").read_bytes())
     dynamic = campaign_json((dest / "prices.json").read_bytes())
-    assert schedule["fixed_resident"] == [64]
+    proposal, = read_pin(dest, dynamic["continuous_proposals"])["proposals"]
+    assert proposal["assignment"] == dict.fromkeys(order, fmt_hi) and proposal["resident_bytes"] == cap
+    assert schedule["embedding"]["owner"] == EMB and schedule["fixed_resident"] == [64]
+    assert schedule["fixed_owners"] == [["stock", "norm"]]
     assert dynamic["quantizable_params"] == plain["quantizable_params"] + 96 * 64
     assert dynamic["uniform_endpoints"]["lo"]["wire_bytes"] == wire + side.bytes[EMB]
     assert [o["resident_bytes"] for o in schedule["blocks"][-1]] == [side.resident, [128 * 64 * 2]]

@@ -252,7 +252,7 @@ def write(root, name, raw):
 
 def require_wire_image(plan, spec, wired, label="MTP"):
     """Sidecar wires use the plan image even when export uses an audited upgrade."""
-    image = plan_serving_image(plan) or spec.get("image")
+    image = plan_serving_image(plan) or plan_serving_image(spec) or spec.get("image")
     require(wired.get("environment") == at_plan_serving_image(plan, spec.get("environment"))
             and isinstance(image, str) and image and wired.get("image") == image,
             f"{label} wires and export-arm differ on environment")

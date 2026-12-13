@@ -492,6 +492,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         affine_rows = replay_affine_prices(affine_records, receipt, evidence, synchronous, affine_grids)
         accounting["affine_latency"] = affine_rows
     raw_schedule = priced.raw_bytes
+    all_fixed_owners = fixed_owners
     if dynamic:
         name, fmt = emb["owner"], reference_format(emb)
         lookup, slots, options, frames = lookup_prices(emb, receipt, costs, catalog)
@@ -610,8 +611,11 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                 fit_capture = inputs, stage1, base
             continuous = continuous | {"adaptive": adaptive, "release_sharing": sharing}
         # Refinement proposes only decoder rates. It uses the captured reference lookup.
-        decoder_schedule = (selected_schedule | dict(blocks=selected_schedule["blocks"][:-1], fixed_resident=live_fixed)
-                            if dynamic else selected_schedule)
+        decoder_schedule = selected_schedule
+        if dynamic:
+            decoder_schedule = dict(selected_schedule, blocks=selected_schedule["blocks"][:-1],
+                                    fixed_resident=live_fixed, fixed_owners=all_fixed_owners)
+            del decoder_schedule["embedding"]
         report = continuous_proposals(continuous, continuous_templates, members, costs, receipt, decoder_schedule,
                                       catalog, affine_rows, serving_rates=coverage,
                                       blob_directory=pin(base, spec["catalog"]).path.parent, fit_capture=fit_capture,
