@@ -4168,8 +4168,14 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/allocator_core_rs",
+        ":prismaquant/anchored_cost_rs",
+        ":prismaquant/catalog_rs",
         ":prismaquant/gguf_iq_formats",
+        ":prismaquant/io_rs",
+        ":prismaquant/joint_quanta_rs",
         ":prismaquant/lane_declarations",
+        ":prismaquant/rust_engines",
         ":prismaquant/serving_profiles",
     ],
 )
@@ -11233,6 +11239,22 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/moe_imatrix",
         "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
+    name = "tools/build_platform_wheel",
+    srcs = [
+        "tools/build_platform_wheel.py",
+    ],
+    data = [
+        "tools/build_platform_wheel.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/rust_engines",
+        ":prismaquant/rust_env",
     ],
 )
 
