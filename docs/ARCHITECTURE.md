@@ -27110,7 +27110,18 @@ requires Tessera's per-slice cached-unit API for this path.
 By default, the `jobs` command emits one `wire-shard` job per block or contiguous expert shard in the qualified serving image.
 To use multiple producer images, set `environment.producers` in the campaign plan.
 Map each worker platform to a full `repository@sha256:<64 lowercase hex digits>` reference.
-One entry selects one platform. With both entries, the planner assigns consecutive jobs to alternating platforms in sorted key order.
+For each configured platform, every host's `HostEnvelope` must admit the largest estimated device allocation in the job.
+The planner allows 120 GiB of shared memory per Spark and 12 GiB of discrete VRAM on Celestia.
+It estimates peak bytes per unit as `36 × rows × cols + 16 × cols²` from full source dimensions.
+It uses expert metadata, reverses tensor parallel splits or reads checkpoint headers for missing dense shapes.
+If no configured platform fits a job, planning stops before it writes any job files.
+
+The planner assigns jobs with only one eligible platform first. It then places the remaining jobs in order of decreasing estimated work.
+Work counts tensor elements per distinct weight recipe. Activation variants share a recipe. Sparse jobs count only the requested units and formats.
+If any shape is unknown, all jobs use recipe counts for work. Known shapes still determine memory admission.
+The planner minimizes projected work per unit of platform capacity, then current work per unit of capacity, then platform name.
+Capacity sums host speeds. With equal speeds, the two Sparks have twice the capacity of Celestia.
+Jobs keep their original order in the output.
 A dense bundle counts as one job. Each job retains the complete environment and the plan's qualified `serving.image`.
 
 | Producer key | Flux placement | Device inside the producer |
@@ -27118,7 +27129,7 @@ A dense bundle counts as one job. Each job retains the complete environment and 
 | `aarch64-cuda` | `aarch64`, Spark hosts | Assigned NVIDIA CDI index, `sm_121` |
 | `x86_64-rocm` | `host:celestia` | `/dev/kfd`, `/dev/dri`, numeric KFD group, `gfx1201` |
 
-Enrollment of `host:celestia` in the live Flux resource graph is staged separately for post-`v88` activation; until enrolled, `host:celestia` placement fails closed at Flux preflight.
+Flux lists `host:celestia` as rank 3 in `fv1-model`.
 The launcher checks the local image's repository digest and OCI architecture. It runs the image by ID with the admitted CPU set.
 Flux takes `/tmp/celestia_gpu.lock` for the celestia GPU job. The ROCm worker uses the native GPU visibility mask. The producer checks the visible GPU and the imported Tessera source.
 Each new container writes the producer image, platform, measured GPU ISA, pinned Tessera producer commit and runtime contract digest in `wire-shard.json`.
@@ -27137,6 +27148,7 @@ The producer mounts the published Rust engines for its own CPU architecture.
 
 Build a wheel from the tracked Tessera producer commit. Put that wheel in an otherwise empty directory.
 Build the image with that directory as context and the verified wheel digest as `TESSERA_WHEEL_SHA256`.
+Use `--tls-verify=false` for both the build and push of `celestia-rocm-producer` with the local HTTP registry `192.168.1.107:5000`.
 Pin the resulting registry repository digest in the campaign plan. The base digest identifies the unmodified vLLM image.
 
 A positive `layers_per_shard` groups dense blocks by layer range under `work_dir/wire-bundles`.

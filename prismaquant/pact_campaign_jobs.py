@@ -13,7 +13,7 @@ from .wire_producer_contract import wire_producer_images
 from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
 from .io_engine import DigestVerifyPool
 from .rust_engines import fleet_root
-from .pact_campaign_plan import assignment_menus, candidate_format, output_head_tensor, refinement_blocks, refinement_domain, structural_edge_id
+from .pact_campaign_plan import assignment_menus, candidate_format, output_head_tensor, refinement_blocks, refinement_domain, structural_edge_id, wire_unit_shapes
 from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, WIRE_PLACEMENT, X86_PLACEMENT, catalog_roles, lane_bound, placement_feasible, placement_layout, require_plan_serving_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, recorded_trace_digests, trace_digests, trace_pins, write
 from .pact_campaign_io import expected_wire_producer, require_wire_producer_receipt, sensitivity_shards_digest
@@ -495,7 +495,7 @@ def _wire_mount_roots(wires, blocked):
     return {Path(commonpath(paths)) for paths in branches.values()}
 
 
-def _shard_groups(spec, base, plan, topology, common):
+def _shard_groups(spec, base, plan, blocks, common):
     from .pact_campaign_plan import requested_formats
     stage = spec["stage"]
     planned = "stage1_planning" in spec
@@ -513,7 +513,6 @@ def _shard_groups(spec, base, plan, topology, common):
         sparse = wire_formats
     if stage == "stage1" and sparse == {} and wire_formats:
         return
-    blocks = refinement_blocks(plan, topology, common, base)
     if sparse is not None:
         require(isinstance(sparse, dict) and sparse and sparse.keys() <= {u for b in blocks for u in b["members"]},
                 "unknown sparse job members")
@@ -545,12 +544,71 @@ def _shard_groups(spec, base, plan, topology, common):
             yield name, dict(shards=bundle), None
 
 
+WIRE_HOSTS = {
+    "aarch64-cuda": [HostEnvelope(h, 120 << 30) for h in WIRE_PLACEMENT["aarch64-cuda"]["allowed_hosts"]],
+    "x86_64-rocm": [HostEnvelope(h, 12 << 30, host_bytes=61 << 30, uma=False)
+                    for h in WIRE_PLACEMENT["x86_64-rocm"]["allowed_hosts"]],
+}
+
+
+def _wire_estimate(inputs, blocks, shapes, recipes):
+    work = count = peak = 0
+    complete = True
+    for sub in inputs.get("shards", [inputs]):
+        block = blocks[sub["block"]]
+        selected = sub.get("unit_formats")
+        if selected is None:
+            menu = [fmt for _, fmt in block.get("candidate_formats", ())]
+            selected = dict.fromkeys(block["members"][sub["start"]:sub["end"]], menu)
+        for name, formats in selected.items():
+            n = max(1, len({recipes.get(fmt, fmt) for fmt in formats}))
+            count += n
+            if name not in shapes:
+                complete = False
+                continue
+            rows, cols = shapes[name]
+            work += rows * cols * n
+            # Tessera #2964/#3067 encoder workspace plus Hessian and LDL planes.
+            peak = max(peak, 36 * rows * cols + 16 * cols * cols)
+    return work if complete else None, max(1, count), peak
+
+
+def _wire_platforms(groups, platforms, plan, blocks):
+    shapes = wire_unit_shapes(plan)
+    recipes = {fmt: (entry["grid"], entry["q256"]) for fmt, entry in plan.get("format_entries", {}).items()}
+    capacity = {p: sum(h.speed for h in WIRE_HOSTS[p]) for p in platforms}
+    load = Counter()
+    estimates = [_wire_estimate(inputs, blocks, shapes, recipes) for _, inputs, _ in groups]
+    # Keep all jobs in the same work units when a plan lacks shape metadata.
+    complete = all(work is not None for work, _, _ in estimates)
+    pending = []
+    for i, (work, count, peak) in enumerate(estimates):
+        eligible = [p for p in platforms if all(h.admits(peak, 0) for h in WIRE_HOSTS[p])]
+        require(eligible, f"{groups[i][0]}: estimated wire peak VRAM ({peak} bytes) exceeds all "
+                f"configured wire producers ({', '.join(platforms)})")
+        pending.append((len(eligible), -(work if complete else count), i, eligible))
+    # Credit constrained jobs first, then place the longest remaining jobs first.
+    assigned = {}
+    for _, negative_cost, i, eligible in sorted(pending):
+        cost = -negative_cost
+        p = min(eligible, key=lambda p: ((load[p] + cost) / capacity[p], load[p] / capacity[p], p))
+        assigned[i] = p
+        load[p] += cost
+    return assigned
+
+
 def shard_rows(spec, base, plan, topology):
     """Plan the same row names, bounds and placement before any wire files exist."""
     common = spec["measurement"] | {k: spec[k] for k in ("plan_inputs", "topology", "refinement_domain") if k in spec}
     platforms = sorted((plan.get("environment") or {}).get("producers", {})) if spec["stage"] == "wire-shard" else []
-    for i, (name, inputs, host) in enumerate(_shard_groups(spec, base, plan, topology, common)):
-        platform = platforms[i % len(platforms)] if platforms else "aarch64-cuda"
+    blocks = refinement_blocks(plan, topology, common, base)
+    groups = _shard_groups(spec, base, plan, blocks, common)
+    assigned = {}
+    if platforms:
+        groups = list(groups)
+        assigned = _wire_platforms(groups, platforms, plan, {b["module"]: b for b in blocks})
+    for i, (name, inputs, host) in enumerate(groups):
+        platform = assigned[i] if platforms else "aarch64-cuda"
         placement = WIRE_PLACEMENT[platform]
         if host is not None:
             placement = placement | dict(placement=f"host:{host}", allowed_hosts=[host],
