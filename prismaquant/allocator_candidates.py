@@ -2573,6 +2573,7 @@ def tessera_group_composites(
             frontier, sizes = _legacy_fused_frontier(
                 menus, not (preserve_runtime_frontier or paired), label)
             work = {"fold_frontier": sizes}
+        option_name = fr.whole_group_option_namer(family)
         for total_bytes, total_cost, fmts in frontier:
             member_formats = dict(zip(members, fmts))
             trade = None
@@ -2586,7 +2587,7 @@ def tessera_group_composites(
                 total_cost = trade["predicted_dloss"]
                 if report is not None:
                     report.setdefault("__paired_trades__", {})[
-                        fr.whole_group_option_name(family, index)] = summarize_paired_rate_trade(trade)
+                        option_name(index)] = summarize_paired_rate_trade(trade)
                 # Subgroup verdicts reprice without pruning (#2288): a fused
                 # group can be a strict subgroup of its routed layer, so only
                 # a group covering the complete layer drops an option here.
@@ -2597,7 +2598,7 @@ def tessera_group_composites(
                     index += 1
                     continue
             out.append(Candidate(
-                fmt=fr.whole_group_option_name(family, index),
+                fmt=option_name(index),
                 bits_per_param=8.0 * total_bytes / max(int(n_params), 1),
                 memory_bytes=int(total_bytes),
                 predicted_dloss=max(float(total_cost), 0.0),

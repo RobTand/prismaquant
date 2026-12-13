@@ -304,8 +304,8 @@ def is_whole_group_option(fmt: object) -> bool:
     return bool(family_hook(family, "is_group_option")(fmt))
 
 
-def whole_group_option_name(promotion_class: str, index: int) -> str:
-    """The name of the ``index``-th whole-group option of one promotion class."""
+def whole_group_option_namer(promotion_class: str):
+    """``index -> name`` of one promotion class's whole-group options: one lane lookup per fold."""
     family = format_family_of(promotion_class)
     if family is None:
         raise ValueError(
@@ -313,7 +313,13 @@ def whole_group_option_name(promotion_class: str, index: int) -> str:
             "promotion class has whole-group options")
     from .lane_spec import family_hook
 
-    return family_hook(family, "group_option_name")(promotion_class, index)
+    hook = family_hook(family, "group_option_name")
+    return lambda index: hook(promotion_class, index)
+
+
+def whole_group_option_name(promotion_class: str, index: int) -> str:
+    """The name of the ``index``-th whole-group option of one promotion class."""
+    return whole_group_option_namer(promotion_class)(index)
 
 
 def fused_signature_for(fmt: object, shared_fields, *, structure=None):
