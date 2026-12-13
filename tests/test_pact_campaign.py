@@ -28,7 +28,7 @@ from prismaquant.pact_campaign import main as campaign_main
 from prismaquant.pact_campaign_gold import run_workload, score_window, workload_launches
 from prismaquant.pact_campaign_io import campaign_json, qualified_image, read_pin, require_campaign_runtime, role_digest, wire_roles, write
 from prismaquant.rust_engines import DEFAULT_MANIFESTS_PATH
-from prismaquant.pact_campaign_jobs import jobs
+from prismaquant.pact_campaign_jobs import jobs, shard_rows
 from prismaquant.pact_campaign_offload import arm_view, bind_export, body_source, body_view
 from prismaquant.pact_campaign_plan import build_campaign_plan, export_plan, shared_files
 from prismaquant.pact_campaign_prices import assemble_prices, cost_table
@@ -9039,6 +9039,72 @@ def test_wire_producer_dispatch(tmp_path, campaign_checkout, put, sparse):
         assert payload["environment"] == pins and payload["environment"]["serving"]["image"] == QWEN4_IMAGE
         if sparse:
             assert payload["unit_formats"] == {payload["block"]: [fmt]}
+
+
+@pytest.mark.parametrize("tp", [1, 2])
+def test_wire_bundle_admission_before_publication(tmp_path, campaign_checkout, put, tp):
+    """One CPU, under 1 MiB of metadata. The checkpoint has no tensor payload."""
+    model = tmp_path / "model"
+    model.mkdir()
+    shapes = dict(proj=(8192, 2048), lm_head=(248320, 2048))
+    keys = {u: u + ".weight" for u in shapes}
+    if tp == 1:
+        header = codec.encoded({keys[u]: dict(shape=shape) for u, shape in shapes.items()})
+        (model / "model.safetensors").write_bytes(struct.pack("<Q", len(header)) + header)
+    blocks = [dict(module=u, members=[u], candidate_formats=[("f", "f")], layer_index=i)
+              for i, u in enumerate(shapes)]
+    topology = put("topology", dict(blocks=blocks))
+    amd = {"x86_64-rocm": "registry/amd@sha256:" + "a" * 64}
+    env = dict(capture=dict(image=GLM_IMAGE), serving=dict(image=QWEN4_IMAGE), producers=amd)
+    plan = dict(model=str(model), topology_sha256=topology["sha256"], stacks={}, fixed_members={},
+                architectures=[QWEN4_ARCH], shared_files={}, source_keys=keys, environment=env, tensor_parallel=tp,
+                tp_axes=dict(proj="row", lm_head="column"),
+                rank_shapes=dict(proj=[8192, 1024], lm_head=[124160, 2048]) if tp == 2 else {})
+    spec = dict(stage="wire-shard", topology=topology, work_dir=str(tmp_path / "work"), measurement={},
+                plan_inputs=put("plan", plan), layers_per_shard=1, experts_per_shard=1)
+    target = tmp_path / "jobs"
+    with pytest.raises(ValueError, match="wire-chunk-1-l1-1: estimated wire peak VRAM .*wire producers .*x86_64-rocm"):
+        jobs(spec, tmp_path, target, target)
+    assert not target.exists()
+    env["producers"] = amd | {"aarch64-cuda": GLM_IMAGE}
+    rows = list(shard_rows(spec, tmp_path, plan, dict(blocks=blocks)))
+    assert [(r["name"], r["platform"]) for r in rows] == [
+        ("wire-chunk-0-l0-0", "x86_64-rocm"), ("wire-chunk-1-l1-1", "aarch64-cuda")]
+
+
+def test_wire_balances_sparse_recipes_and_experts(tmp_path):
+    """One CPU, under 1 MiB. Each work unit represents 31040 x 2048 elements."""
+    cuda, rocm = "aarch64-cuda", "x86_64-rocm"
+    entries = {f: dict(grid="g", q256=q) for f, q in (("a", 512), ("alias", 512), ("b", 640))}
+    menu = [(f, f) for f in entries]
+    experts = {f"e{i}": dict(expert=i, rows=r, cols=2048) for i, r in enumerate((31040, 93120, 93120))}
+    blocks = [dict(module="moe", members=list(experts), candidate_formats=menu)]
+    dense = dict(d0=[62080, 2048], d1=[62080, 2048], lm_head=[248320, 2048])
+    blocks.extend(dict(module=u, members=[u], candidate_formats=menu) for u in dense)
+    plan = dict(environment=dict(producers={rocm: "amd", cuda: "spark"}), stacks={"moe": {}}, fixed_members={},
+                expert_units=experts, rank_shapes=dense, format_entries=entries)
+    request = dict(e0=["a"], e1=list(entries), e2=["a"], d0=["a", "b"], d1=["b"], lm_head=["a", "alias"])
+    spec = dict(stage="wire-shard", measurement={}, experts_per_shard=1, wire_formats=request)
+    rows = list(shard_rows(spec, tmp_path, plan, dict(blocks=blocks)))
+    assert [next(iter(row["inputs"]["unit_formats"])) for row in rows] == list(request)
+    platforms = [row["platform"] for row in rows]
+    assert platforms == [cuda, rocm, cuda, cuda, rocm, cuda]
+    costs = [1, 6, 3, 4, 2, 8]
+    def makespan(order):
+        loads = Counter()
+        for platform, cost in zip(order, costs, strict=True):
+            loads[platform] += cost
+        return max(loads[cuda] / 2, loads[rocm])
+    assert makespan(platforms) == 8 < makespan([cuda, rocm] * 3)
+
+
+def test_wire_row_split_charges_full_hessian(tmp_path):
+    """One CPU, under 1 MiB. The per-rank Hessian fits. The full Hessian exceeds 12 GiB."""
+    plan = dict(environment=dict(producers={"x86_64-rocm": "amd"}), stacks={}, fixed_members={},
+                tensor_parallel=2, rank_shapes=dict(down=[1024, 16384]), tp_axes=dict(down="row"))
+    spec = dict(stage="wire-shard", measurement={}, experts_per_shard=1)
+    with pytest.raises(ValueError, match="peak VRAM"):
+        list(shard_rows(spec, tmp_path, plan, dict(blocks=[dict(module="down", members=["down"])])))
 
 
 def test_wire_producer_stage1_receipt(tmp_path, put):

@@ -6,6 +6,7 @@ from functools import lru_cache
 from itertools import groupby
 from math import prod
 from os.path import commonprefix
+from pathlib import Path
 import re
 
 from .activation_operators import candidate_activation, candidate_format, grid_activation_contract, grid_family
@@ -68,6 +69,25 @@ def legal_rank_shape(fmt, shape, degree, axis, structure):
     if not legal:
         raise ValueError(reason)
     return shard_shape(shape, degree, axis)
+
+
+def wire_unit_shapes(plan):
+    """Recover full encoder dimensions from the plan or checkpoint headers."""
+    shapes = {name: (int(u["rows"]), int(u["cols"])) for name, u in plan.get("expert_units", {}).items()}
+    degree = plan.get("tensor_parallel", 1)
+    axes = plan.get("tp_axes", {})
+    for name, (rows, cols) in plan.get("rank_shapes", {}).items():
+        axis = axes.get(name)
+        shapes.setdefault(name, (rows * degree if axis == "column" else rows,
+                                 cols * degree if axis == "row" else cols))
+    keys = plan.get("source_keys", {})
+    missing = keys.keys() - shapes.keys()
+    if missing and plan.get("model"):
+        model = Path(plan["model"])
+        if (model / "model.safetensors.index.json").is_file() or (model / "model.safetensors").is_file():
+            header = read_artifact_header(model)
+            shapes.update((name, tuple(header[keys[name]]["shape"])) for name in missing)
+    return shapes
 
 
 def requested_formats(block, members, unit_formats=None):
@@ -142,7 +162,6 @@ def producer_blocks(plan, topology):
 
 def shared_files(spec, base, expected):
     """Bind dedicated shards to the checkpoint's exact BF16 names and shapes."""
-    from pathlib import Path
     import stat
     from .source_read_plan import read_tensor_header
 
