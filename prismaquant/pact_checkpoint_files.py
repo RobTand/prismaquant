@@ -100,7 +100,9 @@ def sidecar_frame_identity(module, digests):
 def require_sidecar_frames(priced, sidecars, digests):
     """Refuse a served sidecar frame whose roles, container bytes or wire content differ from its Stage 2 price."""
     for name, info in sidecars.items():
-        require(priced["frames"][f"{info['format']}/{name}"] == sidecar_frame_identity(info, digests),
+        frame = dict(priced["frames"][f"{info['format']}/{name}"])
+        frame.pop("lookup_resident", None)
+        require(frame == sidecar_frame_identity(info, digests),
                 f"served sidecar frame differs from priced wires at {name}")
 
 
@@ -244,6 +246,11 @@ def verified_module_tensors(name, module, group, checkpoint, mapped, remainder, 
 
 
 def verify_manifest_formats(filename, row, expected, mixed_formats):
+    if expected == "BF16":
+        require(not row["modules"] and not row["groups"] and len(row["tensors"]) == 1
+                and is_embedding_weight(row["tensors"][0]) and row["passthrough_bytes"] == row["payload_bytes"],
+                "invalid raw embedding shard")
+        return {}
     require(bool(row["modules"]) == (expected is not None), f"frame roster differs in shard {filename}")
     if expected is None:
         return {}
@@ -344,6 +351,17 @@ def verify_catalog_shards(root, recipe, catalog):
         remaining = set(tensors)
         require(len(row["groups"]) == len(row["modules"]), f"config groups differ in catalog shard {filename}")
         format_binding = verify_manifest_formats(filename, row, catalog.frame_formats.get(filename), catalog.mixed_formats)
+        if catalog.frame_formats.get(filename) == "BF16":
+            tensor, = remaining
+            owner, runtime = censused_embedding_owner(tuple(config["architectures"]), tensor)
+            begin, end = header[tensor]["data_offsets"]
+            source = [header[tensor]["dtype"], header[tensor]["shape"], file_range_sha256hex(path, start + begin, end - begin)]
+            require(source == fixed_source["lookup_source"] and source[0] == "BF16"
+                    and owners[blocks[filename]] == [owner, runtime] and row.get("runtime_module", owner) == runtime
+                    and tensor not in fixed_source["bytes"], "raw embedding differs from the source or owner")
+            frames[filename] = dict(lookup_source=source, **frame_module_identity(owner, runtime))
+            embeddings.append(source[1][0])
+            continue
         if row["modules"]:
             (name, module), = row["modules"].items()
             group, = row["groups"].values()
@@ -653,7 +671,11 @@ def checkpoint_documents(catalog, choice, recipe, config, args, draft_layers):
         verify_manifest_formats(shard, row, fmt, catalog.mixed_formats)
     method = checkpoint_method(module_activation_contract(g["scheme"]["family"], g["scheme"], name)
                                for name, g in groups.items())
-    config["quantization_config"] = recipe["quantization"] | dict(quant_method=method, config_groups=groups)
+    quant = recipe["quantization"]
+    raw = [recipe["shards"][s]["tensors"][0].removesuffix(".weight") for s in selected if catalog.frame_formats.get(s) == "BF16"]
+    if raw:
+        quant = quant | dict(ignore=sorted(quant["ignore"] + raw))
+    config["quantization_config"] = quant | dict(quant_method=method, config_groups=groups)
     validate_serving_targets(config["quantization_config"], modules, architectures=config.get("architectures"))
     checkpoint_size = sum(catalog.shards[name]["bytes"] for name in selected)
     payload = sum(recipe["shards"][name]["payload_bytes"] for name in selected)

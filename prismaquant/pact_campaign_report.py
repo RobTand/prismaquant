@@ -16,7 +16,7 @@ from .pact_campaign_io import (
 )
 from .pact_campaign_mixed import require_producer_catalog, frame_key, modeled_frame, wire_cells
 from .pact_campaign_plan import block_owners, deployed, manifest_format, sidecar_formats
-from .pact_campaign_roles import EDITIONS, OPTIONAL_HEADS, block_format_key, tier_admits, validate_role_formats
+from .pact_campaign_roles import EMBEDDING_OWNERS, EDITIONS, OPTIONAL_HEADS, block_format_key, tier_admits, validate_role_formats
 from .pact_platform_tiers import PLATFORM_TIERS, allowed_formats_for_tier, format_family, platform_tier
 from .pact_v2_binder import PhysicalSchedule, ReplayBindingCache, WorkloadSpec, replay_pareto_v2
 from .pact_v2_cli import replay_proposal_bytes
@@ -240,19 +240,31 @@ def _stage3_inputs(priced, price_dir, sources, combined, solve, catalog_doc=None
         require(bound.scope.profile_sha256 == inputs["plan_inputs"]["sha256"], "price plan differs from Stage 2")
     require(priced.get("platform_tier") == inputs.get("platform_tier", plan.get("platform_tier")),
             "price platform tier differs from the campaign")
+    emb = plan.get("embedding", {})
+    require(("formats" in emb) == (schedule.embedding is not None), "embedding block differs from plan")
+    if schedule.embedding is not None:
+        from .pact_campaign_prices import lookup_prices
+        catalog = (catalog_doc if catalog_doc is not None else read_pin(root, inputs["catalog"]))["catalog"]
+        lookup, _, options, frames = lookup_prices(emb, bound, combined, catalog)
+        allowed = priced.get("allowed_formats")
+        menu = tuple(o for o in options if allowed is None or set(o.assignment.values()) <= set(allowed))
+        require(schedule.embedding == lookup and schedule.blocks[-1] == menu
+                and priced["members"].get(emb["owner"]) == [emb["owner"]]
+                and all(priced["frames"].get(k) == v for k, v in frames.items()),
+                "embedding schedule or frames differ from Stage 1")
     adaptive = "adaptive" in (inputs.get("continuous") or {})
     topo = _adaptive_topology(priced, price_dir, plan, bound, combined) if adaptive else None
     if adaptive:
         menus = {menu[0].operators[0].module: sorted({f for o in menu for f in o.assignment.values()})
-                 for menu in schedule.blocks}
-        require(len(menus) == len(schedule.blocks) and menus == priced["adaptive_formats"],
+                 for menu in schedule.blocks if menu[0].time_source != "embedding_lookup_v1"}
+        require(len(menus) + int(schedule.embedding is not None) == len(schedule.blocks) and menus == priced["adaptive_formats"],
                 "adaptive schedule differs from the measured menu")
     modeled_blocks = {}
     for menu in schedule.blocks:
         for option in menu:
             loss = sum(Fraction(combined[unit][fmt]["b2"]) for unit, fmt in option.assignment.items())
             require(loss == Fraction(option.loss), "schedule loss differs from pinned B2 prices")
-            if option.time_source != "isolated":
+            if option.time_source not in ("isolated", "embedding_lookup_v1"):
                 module = option.operators[0].module
                 legacy = f"{block_format_key(option.assignment)}/{module}"
                 key = frame_key(module, priced["members"][module], option.assignment)
@@ -367,6 +379,8 @@ def _replay_owner_index(receipt, schedule=None):
 
 def _frame_owners(frame, key, module, owner_index):
     """Return each census owner and its modeled size, if the schedule replaces that size."""
+    if "lookup_resident" in frame:
+        return []
     if "reference_operators" in frame:
         return [((op, module), n) for op, n in zip(frame["reference_operators"], frame["resident_by_rank"], strict=True)]
     return [(owner, None) for owner in owner_index[0][key, module]]
@@ -385,12 +399,14 @@ def _replay_accounting(priced, receipt, owner_index, point, digest):
             key = f"{block_format_key({u: point['assignment'][u] for u in members})}/{module}"
         keys.append(key)
         frame = priced["frames"][key]
+        if "lookup_resident" in frame:
+            live = [n + x for n, x in zip(live, frame["lookup_resident"], strict=True)]
         for owner, size in _frame_owners(frame, key, module, owner_index):
             owners.add(owner)
             if size is not None:
                 live[receipt["scope"]["operators"][owner[0]]["rank"]] += size - owner_index[1][owner]
         containers[module] = frame["container_bytes"]
-        if frame["projections"]:
+        if frame.get("projections"):
             projections[module] = frame["projections"]
     for row in inventory:
         if any((o["operator"], o["module"]) in owners for o in row["owners"]):
@@ -491,7 +507,9 @@ def report_campaign(spec, base, output, *, spec_base=None, replay_recipe=None):
             require(codec.sha256(mapping) == point["assignment_sha256"] == assign["sha256"], "replayed assignment differs")
             proof = dict(**_replay_accounting(priced, receipt, owner_index, point, front["sha256"]),
                 assignment=assign, proposal=proposal, payload_bpp=8 * (point["wire_bytes"] - fixed_wire) / priced["quantizable_params"],
-                cached_blob_sha256={u: role_digest([r["blob_sha256"] for r in catalog_roles(catalogue, fmt, u)]) for u, fmt in mapping.items()},
+                cached_blob_sha256={u: None if fmt == "BF16" and u in EMBEDDING_OWNERS else
+                                    role_digest([r["blob_sha256"] for r in catalog_roles(catalogue, fmt, u)])
+                                    for u, fmt in mapping.items()},
                 source_wire_sha256={u: combined[u][fmt]["wire_sha256"] for u, fmt in mapping.items()})
             live = proof["resident_by_rank"]
             if priced["shared_bf16_bytes"]:
@@ -771,6 +789,8 @@ def catalog_frontier(base, refs):
     # The catalog indexes frames by named roles. Campaign prices use producer order.
     frames = dict(priced["frames"])
     for menu in physical.blocks:
+        if menu[0].time_source == "embedding_lookup_v1":
+            continue
         for option in menu:
             module = option.operators[0].module
             key = frame_key(module, priced["members"][module], option.assignment)
@@ -787,8 +807,9 @@ def _edition_prices(prices, schedule, edition):
         for row in options:
             module = by_member[frozenset(row["assignment"])]
             formats = row["assignment"]
-            validate_role_formats(formats)
-            require(all(tier_admits(edition, fmt) for fmt in formats.values()),
+            if module not in EMBEDDING_OWNERS:
+                validate_role_formats(formats)
+            require(all(tier_admits(edition, fmt, fixed=module in EMBEDDING_OWNERS) for fmt in formats.values()),
                     f"{edition} excludes a candidate format at {module}")
             fmt = block_format_key(formats)
             resident, = row["resident_bytes"]
@@ -865,6 +886,8 @@ def _campaign_prices(spec, base):
     roster = {block["module"]: {fmt for _, fmt in block["candidate_formats"]} for block in topology["blocks"]}
     if "adaptive" in (black["inputs"].get("continuous") or {}):
         roster = {name: set(fs) for name, fs in black["adaptive_formats"].items()}
+    if "formats" in (emb := plan.get("embedding", {})):
+        roster[emb["owner"]] = set(emb["formats"])
     require(roster.keys() == menus["blackwell"].keys(), "Blackwell block roster differs from topology")
     for module, full in menus["blackwell"].items():
         require({fmt for _, _, _, roles in full.values() for fmt in roles.values()} == roster[module],
@@ -872,7 +895,7 @@ def _campaign_prices(spec, base):
     fixed = topology["fixed_wire_manifest"]
     for edition, (prices, _, _, _) in variants.items():
         allowed = None if prices.get("allowed_formats") is None else set(prices["allowed_formats"])
-        require(allowed is None or all(tier_admits(edition, fmt, fixed=fmt in fixed.values()) for fmt in allowed),
+        require(allowed is None or all(tier_admits(edition, fmt, fixed=fmt in fixed.values() or fmt == "BF16") for fmt in allowed),
                 f"{edition} declares an excluded format")
         for module, fmt in fixed.items():
             require(tier_admits(edition, fmt, fixed=True)
@@ -881,7 +904,7 @@ def _campaign_prices(spec, base):
         keys = [f"{fmt}/{module}" for module, fmt in fixed.items() if fmt not in ("BF16", "PASSTHROUGH")]
         for module, full in menus["blackwell"].items():
             expected = {fmt: row for fmt, row in full.items()
-                        if all(tier_admits(edition, f) for f in row[3].values())}
+                        if all(tier_admits(edition, f, fixed=module in EMBEDDING_OWNERS) for f in row[3].values())}
             require(menus[edition][module] == expected and (
                 allowed is None or all(set(row[3].values()) <= allowed for row in expected.values())),
                 f"{edition} must keep its measured Tessera menu")
@@ -931,6 +954,8 @@ def _resident_backings(priced, prices_path, shards):
     private = {}
     for (block, fmt), shard in shards.items():
         key = f"{fmt}/{block}"
+        if "lookup_resident" in priced["frames"][key]:
+            private[shard], = priced["frames"][key]["lookup_resident"]
         for owner, size in _frame_owners(priced["frames"][key], key, block, index):
             if size is None:
                 by_owner[owner].add(shard)
@@ -973,6 +998,8 @@ def _catalog_source(spec, spec_base, priced):
     identities, config = authenticated_fixed_source(plan, source_files)
     fixed = dict(bytes=plan["fixed_source_bytes"], tensors=identities,
                  ple_weight_map=plan["shared_files"].get("weight_map", {}))
+    if "BF16" in (emb := plan.get("embedding", {})).get("formats", ()):
+        fixed["lookup_source"] = identities.pop(emb["tensor"])
     if (override := spec.get("mtp_source")) is not None:
         fixed["mtp_source"], fixed["tensors"] = mtp_source_identities(plan, spec_base, override, source_files, identities)
     return plan, config, fixed
@@ -1023,9 +1050,29 @@ def _authenticate_frames(spec, base, catalog, recipe, priced, plan, topology, sh
         headers = {}
     for (block, fmt), name in (shards | pinned).items():
         row = recipe["shards"][name]
+        if fmt == "BF16":
+            emb = plan["embedding"]
+            require(block == emb["owner"] and row["tensors"] == [emb["tensor"]] and not row["modules"]
+                    and row["payload_bytes"] == priced["frames"][f"{fmt}/{block}"]["container_bytes"],
+                    "raw embedding shard differs from plan")
+            continue
         (native, module), = row["modules"].items()
         require((native, row.get("runtime_module", native)) == owners[block], f"frame owner differs at {name}")
-        if block in sidecars:
+        if block in EMBEDDING_OWNERS and block not in sidecars:
+            price = priced["frames"][f"{fmt}/{block}"]
+            require(module["resident_bytes_by_rank"] == price["lookup_resident"], "embedding shard rank bytes differ")
+            for arm in spec["exports"]:
+                export = read_pin(base, arm["binding"])
+                directory = base / arm["checkpoint"]
+                doc = read_pin(directory, dict(path="tessera_serving_manifest.json", sha256=export["manifest_sha256"]))
+                if doc["modules"].get(native) == module:
+                    parts = tensor_parts(directory, export["tensors"], row["tensors"], {})
+                    digests = _sidecar_shard(parts, catalog.shards[name]["sha256"])
+                    require_sidecar_frames(priced, {block: module | dict(source_module=native, format=fmt)}, digests)
+                    break
+            else:
+                raise ValueError("missing embedding export in the spec")
+        elif block in sidecars:
             require(codec.encoded(module) == codec.encoded(manifest["modules"][native]),
                     f"sidecar manifest differs from the spec at {name}")
             parts = tensor_parts(checkpoint, binding["tensors"], row["tensors"], headers)

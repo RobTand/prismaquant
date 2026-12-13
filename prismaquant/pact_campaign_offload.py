@@ -8,6 +8,7 @@ import stat
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_range_sha256hex, file_sha256hex
 from .pact_campaign_io import bind_source, campaign_json, pin, read_pin, require, source_model_config, write
 from .pact_campaign_roles import validate_serving_targets
+from .pact_embedding import embedding_entries, selected_format
 from .source_read_plan import read_safetensors_header, read_tensor_header, tensor_span
 from .streamed_model_identity import sha256_files
 
@@ -94,7 +95,10 @@ def authenticated_fixed_source(plan, expected_files):
     snapshot = SourceSnapshot(model, SourceDigestCache.fingerprint)
     source = source_identity(model, snapshot=snapshot)
     bind_source(plan, source, expected_files)
-    identities = passthrough_identity(model, source["tensors"], plan["fixed_source_bytes"])
+    keys = set(plan["fixed_source_bytes"])
+    if "BF16" in (emb := plan.get("embedding", {})).get("formats", ()):
+        keys.add(emb["tensor"])
+    identities = passthrough_identity(model, source["tensors"], keys)
     config = source_model_config(plan)
     snapshot.require_unchanged()
     return identities, config
@@ -457,16 +461,18 @@ def _embedding_catalog(plan, spec, base):
     emb = plan.get("embedding")
     require(emb, "unexpected embedding_wire without a planned embedding")
     root, shard = _read_wire_receipt(plan, spec, base, "embedding_wire", "embedding")
-    owner, fmt, catalog = emb["owner"], emb["format"], shard["catalog"]
-    require(catalog.keys() == {fmt} and catalog[fmt].keys() == {owner}, "embedding wire differs from planned owner or format")
-    row = catalog[fmt][owner]
-    require(isinstance(row, dict) and row["identity"]["unit"] == owner and row["identity"]["calibration"] is None
-            and row["identity"]["source"]["shape"] == emb["shape"]
-            and emb["entry"].items() <= row["identity"]["recipe"].items(), "embedding wire identity differs from plan")
-    name = row["rel_path"]
-    require(Path(name).name == name == row["file"] and stat.S_ISREG((root / name).lstat().st_mode),
-            "embedding wire must be a regular file in its shard directory")
-    return root, catalog, {owner: fmt}
+    owner, entries, catalog = emb["owner"], embedding_entries(emb), shard["catalog"]
+    require(catalog.keys() == entries.keys() and all(group.keys() == {owner} for group in catalog.values()),
+            "embedding wire differs from planned owner or format")
+    for fmt, entry in entries.items():
+        row = catalog[fmt][owner]
+        require(isinstance(row, dict) and row["identity"]["unit"] == owner and row["identity"]["calibration"] is None
+                and row["identity"]["source"]["shape"] == emb["shape"]
+                and entry.items() <= row["identity"]["recipe"].items(), "embedding wire identity differs from plan")
+        name = row["rel_path"]
+        require(Path(name).name == name == row["file"] and stat.S_ISREG((root / name).lstat().st_mode),
+                "embedding wire must be a regular file in its shard directory")
+    return root, catalog
 
 
 def _require_hout_exporter(command, env):
@@ -527,7 +533,8 @@ def export_arm(spec, base, output, *, cached_producer=None):
     if device == "cuda":
         require_spark_host()  # Only a Spark export holds a GPU.
     plan = read_pin(base,spec["plan_inputs"])
-    embedding = _embedding_catalog(plan, spec, base) if "embedding_wire" in spec else None
+    emb = plan.get("embedding")
+    wires = _embedding_catalog(plan, spec, base) if "embedding_wire" in spec else None
     container = export_environment(plan, spec, upgrade=True)
     runtime_pin = load_tessera_serving_runtime_pin()
     require_pinned_tessera_runtime(runtime_pin)
@@ -539,6 +546,19 @@ def export_arm(spec, base, output, *, cached_producer=None):
     require(table["plan_inputs"]["sha256"] == spec["plan_inputs"]["sha256"], "different shared wire catalog")
     require(table["source_files"]["sha256"] == spec["source_files"]["sha256"], "different catalog source")
     assignment = read_pin(base,spec["assignment"])
+    embedding = None
+    fmt = selected_format(emb, assignment) if emb else None
+    if emb and "formats" in emb:
+        assignment.pop(emb["owner"])
+        if fmt != "BF16":
+            if wires is None:
+                wires = None, table["catalog"]
+            else:
+                cached = table["catalog"].get(fmt, {}).get(emb["owner"])
+                require(cached and cached["blob_sha256"] == wires[1][fmt][emb["owner"]]["blob_sha256"],
+                        "embedding wire differs from Stage 1")
+    if wires and fmt != "BF16":
+        embedding = (*wires, {emb["owner"]: fmt})
     topology = read_pin(base,spec["topology"])
     for module, members in plan["fixed_members"].items():
         assignment.update(dict.fromkeys(members, topology["fixed_wire_manifest"][module]))
@@ -570,6 +590,8 @@ def export_arm(spec, base, output, *, cached_producer=None):
     source, source_config, source_id, snapshot, source_cache, proof = export_source(
         plan, spec, base, body=bool(plan["shared_files"]), container=container)
     passthrough = proof["passthrough"] if proof else passthrough_identity(source, source_id["tensors"], plan["fixed_source_bytes"])
+    if fmt == "BF16":
+        passthrough = passthrough | passthrough_identity(source, source_id["tensors"], [emb["tensor"]])
     exporter = [sys.executable, "-B", "-m", "tessera.export_serving"]
     imports = os.pathsep.join(str(Path(m.__file__).resolve().parents[1]) for m in (sys.modules[__package__], tessera))
     env = os.environ | {"TESSERA_GIT": runtime_pin.producer_commit, "PYTHONPATH": imports, "PYTHONDONTWRITEBYTECODE": "1"}
@@ -618,6 +640,9 @@ def export_arm(spec, base, output, *, cached_producer=None):
             "export changed the source configuration")
     manifest = campaign_json((checkpoint / "tessera_serving_manifest.json").read_bytes())
     validate_serving_targets(quantization, manifest["modules"], architectures=config.get("architectures"))
+    if fmt == "BF16":
+        require(emb["owner"] in quantization["ignore"] and emb["owner"] not in manifest["modules"],
+                "raw embedding must be ignored by Tessera")
     snapshot.require_unchanged()
     exported = source_identity(checkpoint)
     index_sha = (codec.sha256(composed_index(checkpoint, exported["tensors"], plan["shared_files"]))

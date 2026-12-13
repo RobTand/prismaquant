@@ -207,14 +207,13 @@ def teacher_windows(gold, gate, ids):
 
 
 def payload_accounting(plan, priced, containers):
-    """Return the wire bytes and the bits per quantizable parameter of an arm on the wire basis of the schedule.
-
-    The basis is the block and pinned frames. The embedding and MTP sidecars have no quantizable_params,
-    so their frames are in neither count.
-    """
+    """Count all selectable weights and pinned frames on the same basis as Stage 3."""
     from .pact_campaign_plan import dispatched_modules
+    from .pact_embedding import lookup_wire_bytes
 
     wire = sum(dispatched_modules(plan, containers).values())
+    if "formats" in (emb := plan.get("embedding", {})):
+        wire += containers.get(emb["owner"], lookup_wire_bytes("BF16", emb["shape"], None))
     return wire, 8 * (wire - sum(priced["fixed_frames"].values())) / priced["quantizable_params"]
 
 
@@ -473,7 +472,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
             require(frames[name] == frame_identity(info, scales.get(name),
                     modeled="reference_operators" in priced["frames"][f"{info['format']}/{name}"]),
                     f"served roles or activation scales differ from priced wires at {name}")
-        if sidecars := {name: modules[name] for name in sidecar_formats(plan)}:
+        if sidecars := {name: modules[name] for name in sidecar_formats(plan, modules)}:
             # No measured forward dispatches a sidecar through an operator. Compare its bytes before the workload.
             require_sidecar_frames(priced, sidecars, audit_wires(Path(spec["checkpoint"]), sidecars, complete=False))
         coverage, platforms = run_workload(phases, protocol["gate_phases"], ids, dispatch_scope,
@@ -601,8 +600,10 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         arm["workload_dispatch_sha256"] = codec.sha256(dispatch)
         endpoint = priced["uniform_endpoints"][spec["uniform_endpoint"]]
         require(arm["kind"] == "uniform" and endpoint["resident_by_rank"] == resident and endpoint["wire_bytes"] == wire
-                and all(modules[n]["format"] == f for n,f in endpoint["format_by_block"].items()), "uniform census differs")
+                and all(modules.get(n, {}).get("format", assignment.get(n)) == f for n,f in endpoint["format_by_block"].items()), "uniform census differs")
+    from .pact_embedding import verify_lookup_storage
     backings = [b for row in rows for b in row["backings"]]
+    verify_lookup_storage(plan, assignment, backings)
     require(native > 0 and all(resident), "empty live measurement")
     arm.update(artifact=artifact,assignment=write(output,"assignment.json",codec.encoded(assignment)),native_dispatches=native,
         fallback_dispatches=fallback,unmatched_or_missing_native_dispatches=0,resident_bytes=sum(resident),resident_delta_bytes=0,

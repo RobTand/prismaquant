@@ -9222,3 +9222,75 @@ def test_wire_producer_write_and_read(wire_campaign, tmp_path, monkeypatch, put,
     )
     with pytest.raises(ValueError, match="gcnArchName"):
         probed_wire_gpu_arch(bad_rocm)
+
+
+def test_dynamic_embedding_menu_and_export(tmp_path, embedding_inputs, put, monkeypatch):
+    from safetensors.torch import load_file
+    from prismaquant.pact_campaign_plan import deployed
+    from prismaquant.pact_campaign_plan import _plan_embedding
+    from prismaquant.pact_campaign_offload import export_arm
+    from prismaquant.pact_campaign_wire import wire_embedding, scored_wires
+    from prismaquant.pact_embedding import verify_lookup_storage
+
+    plan = read_pin(tmp_path, embedding_inputs["plan_inputs"])
+    config = campaign_json((Path(plan["model"]) / "config.json").read_bytes())
+    tensor = EMB + ".weight"
+    shape = [64, 256]
+    header = {tensor: dict(dtype="BF16", shape=shape)}
+    low, high = BF + "_R1024", BF + "_R1536"
+    formats = [low, high, "BF16"]
+    def menu(fs, **extra):
+        return _plan_embedding(dict(candidate_formats=dict(embedding=fs), **extra), config, header, [], 1)
+    with pytest.raises(ValueError, match="cannot combine"):
+        menu(formats, embedding_format=low)
+    for bad in ([], [low, low], "BF16"):
+        with pytest.raises(ValueError, match="nonempty, unique"):
+            menu(bad)
+    for i, tier in enumerate(("a16", "fp8", "blackwell")):
+        all_formats = formats + ["TESSERA_E4M3_K1_R1024", "TESSERA_E2M1_K2_R896"]
+        assert menu(all_formats, platform_tier=tier)["formats"] == all_formats[:3+i]
+    emb = menu(formats)
+    assert emb["resident_bytes_by_rank"]["BF16"] == [64 * 256 * 2]
+    plan.update(embedding=emb)
+    spec = embedding_inputs | dict(plan_inputs=put("dynamic-plan", plan))
+    directory = tmp_path / "lookups"
+    ref = wire_embedding(spec, tmp_path, directory)
+    catalog = read_pin(directory, ref)["catalog"]
+    assert set(catalog) == {low, high} and len(list(directory.glob("*.tessera"))) == 2
+    base = embedding_arm(tmp_path, spec, monkeypatch)
+    joined = read_pin(tmp_path, base["catalog"])
+    source = load_file(Path(plan["model"]) / "model.safetensors")[tensor]
+    for fmt, entries in catalog.items():
+        row = entries[EMB]
+        assert row["frame"]["container_bytes"] > row["blob_bytes"]
+        scored_wires({EMB: source}, [fmt], directory, catalog, {EMB: tensor}, {})
+        joined["catalog"].setdefault(fmt, {}).update(entries)
+    base.update(catalog=put("joined", joined), embedding_wire=dict(ref, path=str(directory / ref["path"])))
+    for i, fmt in enumerate(formats):
+        assignment = {"lm_head": low, EMB: fmt}
+        arm = base | dict(assignment=put(f"assignment-{i}", assignment))
+        output = tmp_path / f"arm-{i}"
+        export_plan(arm, tmp_path, output)
+        export_arm(arm, tmp_path, output)
+        checkpoint = output / "checkpoint"
+        manifest = campaign_json((checkpoint / "tessera_serving_manifest.json").read_bytes())
+        modules, actual = deployed(plan, read_pin(tmp_path, spec["topology"]), manifest)
+        assert actual == assignment
+        config = campaign_json((checkpoint / "config.json").read_bytes())
+        assert (EMB in config["quantization_config"]["ignore"]) == (fmt == "BF16")
+        if fmt == "BF16":
+            assert EMB not in modules
+            binding = campaign_json((output / "export_binding.json").read_bytes())
+            assert torch.equal(load_file(checkpoint / binding["tensors"][tensor])[tensor], source)
+        else:
+            assert modules[EMB]["resident_bytes_by_rank"] == emb["resident_bytes_by_rank"][fmt]
+            assert modules[EMB]["container_bytes"] == catalog[fmt][EMB]["frame"]["container_bytes"]
+        backing = dict(rank=0, byte_count=emb["resident_bytes_by_rank"][fmt][0],
+                       owners=[dict(operator="stock", module=emb["runtime_module"])])
+        verify_lookup_storage(plan, assignment, [backing])
+        with pytest.raises(ValueError, match="resident bytes"):
+            verify_lookup_storage(plan, assignment, [dict(backing, byte_count=backing["byte_count"] + 1)])
+    blob = Path(catalog[high][EMB]["file"])
+    blob.write_bytes(bytes(blob.stat().st_size))
+    with pytest.raises(ValueError, match="digest|SHA-256|sha256"):
+        scored_wires({EMB: source}, [high], directory, catalog, {EMB: tensor}, {})

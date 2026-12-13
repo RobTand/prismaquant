@@ -101,8 +101,11 @@ def plan_placements(spec, base, output):
     for name, (layout, assignment) in assignments.items():
         require_placement(blocks, topology, layout, assignment, name, domain=domain, placements=placements)
     placements.require_submitted_pairs(len(assignments))
+    emb = read_pin(base, spec["plan_inputs"]).get("embedding") if "plan_inputs" in spec else None
     arms = {}
     for name, (layout, assignment) in assignments.items():
+        if emb and "formats" in emb:
+            assignment[emb["owner"]] = emb["reference_format"]
         arms[name] = dict(placement=dict(layout=layout), assignment=write(output, f"{name}.json", codec.encoded(assignment)))
         if domain:
             arms[name]["refinement_domain"] = job_pins(spec["refinement_domain"], base)
@@ -352,6 +355,9 @@ def stage2_placement(spec, base, topology, assignment, name, *, placements=None)
     require(layout == "uniform" or ordered, "mixed measurement needs the bootstrap execution order")
     blocks = placement_blocks(spec | placement, base, topology)
     domain = refinement_domain(spec, base, topology, serving_image=spec.get("image"))
+    if "plan_inputs" in spec and (emb := read_pin(base, spec["plan_inputs"]).get("embedding")) and "formats" in emb:
+        assignment = dict(assignment)
+        require(assignment.pop(emb["owner"], None) == emb["reference_format"], "different Stage 2 embedding reference")
     result = require_placement(blocks, topology, layout, assignment, name, domain=domain, placements=placements)
     return result, tuple(block["module"] for block in blocks) if ordered else None
 
@@ -791,7 +797,13 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
         directories = {published.resolve()}
         fields = common | inputs
         if "embedding_wire" in fields:
-            require(stage == "export-arm" and plan.get("embedding"), "embedding_wire requires export-arm with a planned embedding")
+            require(stage in ("stage1", "export-arm") and plan.get("embedding"), "embedding_wire requires a planned embedding")
+        if stage == "stage1" and "formats" in plan.get("embedding", {}):
+            if any(shard["block"] == topology["blocks"][0]["module"] and shard["start"] == 0
+                   for shard in inputs.get("shards", [inputs])):
+                require("embedding_wire" in fields, "Stage 1 requires the embedding wire pin")
+            else:
+                fields.pop("embedding_wire", None)
         if host := host_row(name, fields):
             rows.append(host)
             return
@@ -851,7 +863,7 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
         writable = {results}
         if "source_digest_cache" in payload:
             writable.add(Path(payload["source_digest_cache"]))
-        if stage == "export-arm" and "embedding_wire" in payload:
+        if "embedding_wire" in payload:
             directory = Path(payload["embedding_wire"]["path"]).parent
             require(not any(path.resolve().is_relative_to(directory) for path in writable),
                     "embedding wire requires a separate read-only input directory")
@@ -1011,12 +1023,20 @@ def join_stage1(spec, base, output, *, final_output=None):
     from .pact_continuous_surface import observation_lower, require_b2_measurement, measurement_protocol
     from .pact_campaign_io import role_digest
 
+    emb = plan.get("embedding", {})
+    lookup = emb.get("owner") if "formats" in emb else None
+    if lookup:
+        units[lookup] = set(emb["formats"])
     sparse = spec.get("unit_formats")
     wire_refs = spec.get("wire_shards", [])
     previous = spec.get("previous")
     require(not wire_refs or previous and sparse is not None, "wire repair requires an incremental join")
     menus = {n: b.get("qualified_formats", {}).get(n, units[n]) for b in blocks for n in b["members"]}
+    if lookup:
+        menus[lookup] = units[lookup]
     expected = {(n, f) for n, menu in (units if sparse is None else sparse).items() for f in menu}
+    if lookup and not previous:
+        expected.update((lookup, f) for f in emb["formats"])
     require(expected and (sparse is None or all(n in menus and f in menus[n] for n, f in expected))
             and (sparse is None or all(isinstance(fs, list) and fs and len(fs) == len(set(fs)) for fs in sparse.values())),
             "illegal join roster")
@@ -1081,10 +1101,14 @@ def join_stage1(spec, base, output, *, final_output=None):
                     require_b2_measurement(row)
                 lower = observation_lower(row)
                 require(row.get("total_windows", seqs) == seqs, "wrong partial B2 window count")
-                require(n not in fixed and n in catalog.get(f, {}), f"{n}/{f}: B2 row without a variable wire")
-                roles = catalog_roles(catalog, f, n)
-                require(row.get("wire_sha256") == role_digest([r["source_wire_sha256"] for r in roles]),
-                        f"{n}/{f}: B2 wire differs from catalog")
+                if n == lookup and f == "BF16":
+                    require(row["b2"] == 0 and row["wire_sha256"] is None and row["shape"] == emb["shape"],
+                            "raw BF16 embedding must have zero B2 and no wire")
+                else:
+                    require(n not in fixed and n in catalog.get(f, {}), f"{n}/{f}: B2 row without a variable wire")
+                    roles = catalog_roles(catalog, f, n)
+                    require(row.get("wire_sha256") == role_digest([r["source_wire_sha256"] for r in roles]),
+                            f"{n}/{f}: B2 wire differs from catalog")
                 key = n, f
                 if key in owners:
                     old = docs[owners[key]][2][n][f]
@@ -1169,10 +1193,20 @@ def join_stage1(spec, base, output, *, final_output=None):
             if sparse is None and "unit_formats" in inputs:
                 require(selected.keys() == set(block["members"][start:end]) and
                         all(set(menu) == units[n] for n, menu in selected.items()), "incomplete B2 format menu")
+            if lookup and any(lookup in group for group in table.values()) or (
+                    lookup and not emb["entries"] and "embedding_wire" in inputs and shard["block"] == topology["blocks"][0]["module"]):
+                from .pact_campaign_offload import _embedding_catalog
+                require(not repair, "a lookup cannot use a Linear wire repair")
+                emb_root, records = _embedding_catalog(plan, inputs, base)
+                for f, group in records.items():
+                    row = group[lookup]
+                    path = str(emb_root / row["file"])
+                    require(table[f][lookup] == dict(row, file=path, rel_path=path), "embedding cache differs from wire pin")
+                selected[lookup] = emb["formats"]
             roster = {(n, f) for n, menu in selected.items() for f in menu}
             require(roster <= expected and (sparse is not None or roster.isdisjoint(seen)), "wrong B2 shard roster")
             seen.update(roster)
-            require(set(table) == {f for _, f in roster}, "wrong wire shard formats")
+            require(set(table) == {f for n, f in roster if (n, f) != (lookup, "BF16")}, "wrong wire shard formats")
             for fmt, group in table.items():
                 require(group.keys() == {n for n, menu in selected.items() if fmt in menu}, "wrong wire shard roster")
                 checks = []
@@ -1196,6 +1230,7 @@ def join_stage1(spec, base, output, *, final_output=None):
                 add_cost(dict(shard["sensitivity"], path=str(pin(root, shard["sensitivity"]).path.resolve())), cost)
 
     require(seen == expected, "incomplete Stage 1 measurements")
+    require(not lookup or all((lookup, f) in owners for f in emb["formats"]), "incomplete embedding B2 menu")
     for ref, doc, keep in docs:
         keep = {n: menu for n, menu in keep.items() if menu}
         if not keep:

@@ -107,6 +107,9 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             and teacher["stage2_scope_digest"] == scope.digest(), "teacher or Stage 2 scope differs")
     require(matches_serving_scope(teacher["runtime"], scope), "teacher runtime differs")
     roles = unit_structures(scope.operators, priced["members"])
+    emb = plan.get("embedding", {})
+    if "formats" in emb:
+        roles[emb["owner"]] = "embedding"
     rows, arms = {}, {}
     controls = []
     promoted = 0
@@ -206,7 +209,9 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             modules, measured = deployed(plan, read_pin(price_root, inputs["topology"]), manifest)
             require(all(info.get("container_bytes") == artifact["container_bytes"].get(m) for m, info in modules.items()
                         if "container_bytes" in info) and codec.sha256(measured) == artifact["assignment_sha256"], f"{name}: workload manifest differs")
-            require_sidecar_frames(priced, {m: modules[m] for m in sidecar_formats(plan)}, artifact["wire_digests"])
+            from .pact_embedding import verify_lookup_storage
+            verify_lookup_storage(plan, measured, census["backings"])
+            require_sidecar_frames(priced, {m: modules[m] for m in sidecar_formats(plan, modules)}, artifact["wire_digests"])
             dispatched = dispatched_modules(plan, modules)
             labels = dispatch_labels({m: info["format"] for m, info in dispatched.items()}, scope.tensor_parallel)
             phases = tuple(scope.phases)
@@ -240,7 +245,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
                 evidence_ref = next((v for k,v in evidence.items() if k.startswith("manifest/") and v["sha256"] == ref["sha256"]), None)
                 manifest = read_pin(receipt_root, evidence_ref) if evidence_ref else read_pin(arm_dir, ref)
             uniform = {manifest_format(info)[0] for info in (manifest["modules"] if historical else dispatched).values()}
-            require(set(assignment.values()) <= uniform, f"{name}: control differs from served formats")
+            require({f for n, f in assignment.items() if n != emb.get("owner")} <= uniform, f"{name}: control differs from served formats")
             row.update(uniform_control_standing(uniform, priced.get("allowed_formats"), historical=historical, name=name))
             digest = assignment_serialization_sha256(assignment)
             require(artifact["assignment_sha256"] == codec.sha256(assignment),

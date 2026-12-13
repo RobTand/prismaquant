@@ -29,7 +29,7 @@ class Stage1Space(NamedTuple):
                                cpu_bytes=self.score_host, device_bytes=self.renders + self.score))
 
 
-def stage1_space(weights, records, *, cuda, sigma_bytes, graph_bytes, gpu_unpack=True):
+def stage1_space(weights, records, *, cuda, sigma_bytes, graph_bytes, gpu_unpack=True, lookup=False):
     """Charge source hashing and one producer role decode at a time."""
     host = decode = score = wires = 0
     for name, w in weights.items():
@@ -62,7 +62,7 @@ def stage1_space(weights, records, *, cuda, sigma_bytes, graph_bytes, gpu_unpack
             decode = max(decode, scratch + (w.nbytes if len(parts) > 1 else 0))
         if graph_bytes:
             tile = min(w.numel(), max(w.shape[1], STAGE1_TILE_ELEMENTS))
-            score = max(score, graph_bytes + 32 * tile)
+            score = max(score, graph_bytes if lookup else graph_bytes + 32 * tile)
     host += min(STAGE1_WIRE_READ_AHEAD, wires)  # Verified wires waiting for the decode.
     if cuda:
         host += sigma_bytes

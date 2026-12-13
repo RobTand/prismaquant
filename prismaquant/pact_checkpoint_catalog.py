@@ -9,7 +9,7 @@ from collections import namedtuple
 from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
 from .pact_campaign_roles import (
-    EDITIONS, MTP_COUNTS, OPTIONAL_HEADS as HEADS, QWEN_VL, is_weight_only_embedding_format,
+    EDITIONS, EMBEDDING_OWNERS, MTP_COUNTS, OPTIONAL_HEADS as HEADS, QWEN_VL, is_weight_only_embedding_format,
     qwen4_mtp_shares_vocab, resolve_platform_tier, tessera_supports_qwen4_mtp_wires, tie_word_embeddings_flags,
     tier_admits,
 )
@@ -379,7 +379,7 @@ class CheckpointCatalog:
         representatives = set(role_formats.values())
         self.allowed = {}
         for edition in EDITIONS:
-            admitted = {role for role in representatives if tier_admits(edition, role)}
+            admitted = {role for role in representatives if tier_admits(edition, role, fixed=role == "BF16")}
             self.allowed[edition] = {fmt for fmt, role in role_formats.items() if role in admitted}
         require(self.allowed["blackwell"] == role_formats.keys(), "unknown catalog format")
         self.formats, self.names = formats, names
@@ -445,7 +445,7 @@ class CheckpointCatalog:
         require("--engram-config" not in self.common_args or self.components["ple"]["shards"],
                 "Engram disk offload requires PLE shards")
         format_count, shard_count = len(formats), len(names)
-        for menu in self.menus:
+        for block, menu in blocks.items():
             require(0 < len(menu) <= 65536, "invalid block menu")
             previous = -1
             for fmt, shard, wire, resident, loss in menu:
@@ -454,6 +454,9 @@ class CheckpointCatalog:
                     raise ValueError("invalid block menu indexes")
                 if not (type(wire) is type(resident) is type(loss) is int and wire >= 0 and resident >= 0 and loss >= 0):
                     raise ValueError("invalid block price")
+                if formats[fmt] == "BF16":
+                    require(block in EMBEDDING_OWNERS and loss == 0 and names[shard] == "embed-tokens-bf16.safetensors",
+                            "raw BF16 is only a zero-loss embedding choice")
                 refs.append(names[shard])
                 previous = fmt
         require(len(refs) == len(self.shards) and set(refs) == self.shards.keys(), "invalid shard ownership")

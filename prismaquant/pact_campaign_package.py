@@ -149,6 +149,8 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
     inputs_root = Path(priced["input_directory"])
     catalog = read_pin(inputs_root, inputs["catalog"])
     extra_blocks = {block for block, _ in extra_fixed}
+    emb = plan.get("embedding", {})
+    lookup = emb.get("owner") if "formats" in emb else None
     shards, components, quantization, manifest, arms = {}, None, None, None, []
     image = priced_serving_image(priced)  # the package holds exports for the image of the prices (#6184)
     for arm in sorted(spec["exports"], key=lambda item: item["binding"]["sha256"]):
@@ -165,18 +167,22 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
         validate_serving_targets(quant, doc["modules"], architectures=config.get("architectures"))
         groups = quant.pop("config_groups")
         quant.pop("quant_method")
+        if lookup and lookup not in deployed_modules:
+            require(lookup in quant["ignore"], "missing raw embedding ignore target")
+            quant["ignore"].remove(lookup)
         common = _producer_evidence(doc)
         require(quantization in (None, quant) and manifest in (None, common),
                 "export quantization or serving admission differs across arms")
         quantization, manifest = quant, common
         for block, info in deployed_modules.items():
             fmt = block_format_key(info["role_formats"])
+            if block == emb.get("owner"):
+                from .pact_embedding import rank_bytes
+                ranks = rank_bytes(emb, fmt)
+                require(info.get("resident_bytes_by_rank") == ranks and info.get("resident_bytes_resident_mode") == ranks[0],
+                        f"export embedding resident bytes differ from plan at {block}/{fmt}")
+                continue
             if block in extra_blocks:
-                if (emb := plan.get("embedding")) and block == emb["owner"]:
-                    expected_ranks = emb["resident_bytes_by_rank"]
-                    require(info.get("resident_bytes_by_rank") == expected_ranks
-                            and info.get("resident_bytes_resident_mode") == expected_ranks[0],
-                            f"export embedding resident bytes differ from plan at {block}/{fmt}")
                 continue
             price = priced["frames"][f"{fmt}/{block}"]
             expected_frame = priced["fixed_frames"].get(block, price["container_bytes"])
@@ -205,7 +211,7 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
             require(mapped == binding["tensors"], "frozen arm tensor roster differs from export binding")
             # As in Stage 4, each sidecar's roles and frozen wire bytes must be the Stage 2 price: a CPU and a
             # CUDA export of one campaign cannot both pass unless they wrote the same bytes.
-            if sidecars := {block: info for block, info in deployed_modules.items() if block in extra_blocks}:
+            if sidecars := {block: info for block, info in deployed_modules.items() if block in extra_blocks or block == lookup}:
                 require_sidecar_frames(priced, sidecars, audit_wires(frozen, sidecars, complete=False))
             remainder, headers = set(mapped), {}
             pending = {}
@@ -231,6 +237,15 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
                     pending[name] = (parts, {native: original}, {group: scheme}, role_units, runtime)
             require(all(not name.endswith((".wire", ".wire_bytes", ".input_global_scale", ".trellis_input_global_scale"))
                         for name in remainder), "unowned wire or scale in export")
+            if lookup and lookup not in deployed_modules:
+                tensor = emb["tensor"]
+                require(tensor in remainder and fixed_source["lookup_source"] == passthrough_identity(frozen, mapped, [tensor])[tensor],
+                        "raw embedding differs from source")
+                remainder.remove(tensor)
+                if (lookup, "BF16") not in pruned:
+                    name = expected[lookup, "BF16"]
+                    if name not in shards:
+                        pending[name] = (tensor_parts(frozen, mapped, [tensor], headers), {}, {}, None, emb["runtime_module"])
             swapped = remainder & mtp_parts.keys()
             parts = tensor_parts(frozen, mapped, remainder - swapped, headers) | {name: mtp_parts[name] for name in swapped}
             expected_body = fixed_source["bytes"].keys() - fixed_source["ple_weight_map"].keys()
@@ -451,7 +466,9 @@ def package_campaign(spec, base, output, *, shipcard=None):
     # Keep the original uniform shard numbers in native loader files.
     uniform = {block: sorted(fmt for fmt, (_, _, _, roles) in menu.items() if fmt in roles.values())
                for block, menu in full.items()}
-    expected = {(module, fmt): (_head_filename(fmt) if owner(module) == "lm-head" else
+    emb = plan.get("embedding", {})
+    expected = {(module, fmt): (_embed_filename(fmt) if module == emb.get("owner") else
+                                _head_filename(fmt) if owner(module) == "lm-head" else
                                 f"block-{i:03d}-{j:02d}.safetensors")
                 for i, module in enumerate(members) for j, fmt in enumerate(uniform[module]) if (module, fmt) in used_pairs}
     expected.update({(module, key): f"block-{codec.sha256([module, key])}.safetensors"
@@ -460,7 +477,7 @@ def package_campaign(spec, base, output, *, shipcard=None):
                             f"fixed-{i:03d}.safetensors")
              for i, (module, fmt) in enumerate(sorted(fixed_wires.items()))}
     extra_fixed = {}
-    if emb := plan.get("embedding"):
+    if "format" in emb:
         extra_fixed[emb["owner"], emb["format"]] = _embed_filename(emb["format"])
     if mtp_plan := plan.get("mtp_plan"):
         for i, (mod, fmt) in enumerate(sorted(mtp_plan["formats"].items())):
@@ -482,7 +499,7 @@ def package_campaign(spec, base, output, *, shipcard=None):
     fixed_floor, = variants["blackwell"][1]["fixed_resident"]
     require(all([fixed_floor] == schedule["fixed_resident"] for _, schedule, _, _ in variants.values()),
             "fixed resident floors differ")
-    if emb := plan.get("embedding"):
+    if "format" in emb:
         expected_emb = emb["resident_bytes_by_rank"][0]
         measured_emb = _measured_embedding_resident_bytes(priced, emb["runtime_module"])
         require(measured_emb == expected_emb and fixed_floor >= expected_emb,
@@ -523,7 +540,8 @@ def package_campaign(spec, base, output, *, shipcard=None):
                    fixed_source=fixed_source, resident_backings=backings,
                    config_sha256=codec.sha256(config), optional_residency=residency)
     mref = write(catalog_root, SERVING, codec.encoded(serving))
-    priced_frames = {shard: frame_price_identity(priced["frames"][f"{fmt}/{block}"])
+    priced_frames = {shard: (dict(lookup_source=fixed_source["lookup_source"]) if fmt == "BF16"
+                             else frame_price_identity(priced["frames"][f"{fmt}/{block}"]))
                      | frame_module_identity(*owners[block])
                      for (block, fmt), shard in (expected | fixed).items()}
     for (block, _), shard in extra_fixed.items():

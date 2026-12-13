@@ -116,6 +116,7 @@ class PhysicalSchedule:
     fixed_launches: Mapping[str, Mapping[str, LaunchPair]] = field(default_factory=dict)
     tuple_extensions: int = 0
     fixed_owners: tuple[tuple[str, str], ...] | None = None
+    embedding: Mapping | None = None
 
     @classmethod
     def read(cls, source: PinnedFile, *, raw=None):
@@ -204,6 +205,27 @@ class _Inventory:
                 self.prices[key] = (0, tuple(row.byte_count if r == row.rank else 0 for r in range(len(self.zero))))
                 for owner in owners:
                     self.shared[owner].add(key)
+
+    def bind_lookup(self, receipt, labels, option, loss, isolated):
+        from .pact_embedding import lookup_bytes, lookup_wire_bytes
+
+        emb = self.embedding
+        owner = emb["owner"]
+        fmt = option.assignment.get(owner)
+        try:
+            ranks = tuple(lookup_bytes(fmt, emb["shape"], len(self.zero)))
+            wire = lookup_wire_bytes(fmt, emb["shape"], emb["blob_bytes"].get(fmt))
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise CoverageError(f"invalid embedding lookup: {exc}") from exc
+        coverage.require(option.assignment == {owner: fmt} and (fmt != "BF16" or not loss)
+                         and [(u.operator, u.module, u.members) for u in option.operators]
+                         == [(k, m, (owner,)) for k, m in self.lookup_owners]
+                         and option.non_decoded_resident is None and tuple(option.resident_bytes or ()) == ranks
+                         and option.wire_bytes == wire and tuple(option.scratch_peak) == tuple(option.activation_peak) == self.zero
+                         and option.phase_ms == dict.fromkeys(receipt.scope.phases, 0),
+                         "embedding lookup differs from verified geometry or stock owners")
+        lanes = (("stock.storage_inventory", "stock"),) * len(labels)
+        return PricedBlockOption(((owner, fmt),), loss, wire, ranks, self.zero, self.zero, frozenset(), isolated, lanes, lanes)
 
     def bind(self, option, receipt, uses, verified):
         full = receipt.inventory_basis == "resident_tensors"
@@ -295,6 +317,8 @@ class _Inventory:
             raise CoverageError(f"fixed resident census: {exc}") from exc
         coverage.require(all(n >= c for n, c in zip(declared, captured)),
                          f"fixed resident bytes {declared} do not cover the census {captured}")
+        if hasattr(self, "embedding"):
+            coverage.require(tuple(declared) == tuple(captured), "embedding floor differs from the fixed census")
         shared = frozenset(k for owner in owners for k in self.shared[owner])
         remaining = tuple(n - sum(self.prices[k][1][r] for k in shared) for r, n in enumerate(declared))
         return remaining, shared, frozenset(owner_families)
@@ -302,6 +326,8 @@ class _Inventory:
 
 def _bind_option(receipt, labels, option, whole_ticks, rank_owners, inventory, loss, isolated):
     coverage.require(type(option.wire_bytes) is int and option.wire_bytes >= 0, "invalid whole-block wire bytes")
+    if option.time_source == "embedding_lookup_v1":
+        return inventory.bind_lookup(receipt, labels, option, loss, isolated)
     if option.time_source != "isolated":
         for p in labels:
             coverage.require(not receipt.scope.phases[p].single_token_decode
@@ -498,8 +524,22 @@ def _bind_problem(receipt, schedule, workload, caps, *, objective="workload_ms",
                                       (o.phase_ms[p] for o in options for p in labels)), weights=weights)
     cap_ticks, receipt_tick = times[:2]
     coverage.require(all(t >= 0 for t in times[2:]), "negative isolated duration")
+    lookup = schedule.embedding
+    n = len(schedule.blocks) - int(lookup is not None)
+    coverage.require(all((o.time_source == "embedding_lookup_v1") == (i == n)
+                         for i, menu in enumerate(schedule.blocks) for o in menu), "unexpected embedding lookup block")
+    if lookup is not None:
+        from .pact_embedding import stock_lookup_owners
+        try:
+            inventory.lookup_owners = stock_lookup_owners(receipt, lookup)
+        except ValueError as exc:
+            raise CoverageError(str(exc)) from exc
+        inventory.embedding = lookup
+        coverage.require(n > 0 and all(n not in (edge.left, edge.right) for edges in schedule.edges.values() for edge in edges),
+                         "embedding lookup cannot replace a measured edge")
     if require_positive_times:
-        coverage.require(all(t > 0 for t in times[2:]), "latency-aware selection requires positive active phase timings")
+        measured = sum(map(len, schedule.blocks[:n])) * len(labels)
+        coverage.require(all(t > 0 for t in times[2:2 + measured]), "latency-aware selection requires positive active phase timings")
     loss, ticks = iter(losses), iter(times[2:])
     blocks = tuple(tuple(_bind_option(receipt, labels, o, whole_ticks, rank_owners, inventory,
                                       next(loss), tuple(next(ticks) for _ in labels)) for o in menu)
@@ -568,6 +608,10 @@ def _bind_problem(receipt, schedule, workload, caps, *, objective="workload_ms",
             pooled = all(row.status == "equivalent_zero" for row in rows.values())
             prices = {} if pooled else {pair: row.admitted_ticks * receipt_tick for pair, row in rows.items()}
             factors.append(EdgeFactor(i, factor_id, edge.left, edge.right, prices, pooled, edge.multiplicity))
+        if lookup is not None:
+            # Complete the solver path without adding the lookup to the measured launch trace.
+            previous = traces[p][-1][0].right if traces[p] else n - 1
+            factors.append(EdgeFactor(i, "embedding_lookup_v1", previous, n, {}, True, 1))
     checkpoint = {(r.phase, r.active_set): r.price.admitted_ticks for r in receipt.checkpoint_rows}
     plan = PricedExecutionPlan(blocks, tuple(factors), fixed | fixed_backings, inventory.prices,
                               {frozenset(("family", None, f) for f in s): tuple(checkpoint[p, s] * receipt_tick for p in labels)
@@ -610,7 +654,7 @@ def _published_point(point, binding, fixed_launches):
 
 def _check_formats(schedule, format_check):
     if format_check is not None:
-        for fmt in sorted({fmt for menu in schedule.blocks for option in menu for fmt in option.assignment.values()}):
+        for fmt in sorted({fmt for menu in schedule.blocks for option in menu if option.time_source != "embedding_lookup_v1" for fmt in option.assignment.values()}):
             try:
                 format_check(fmt)
             except ValueError as exc:

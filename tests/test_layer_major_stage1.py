@@ -856,3 +856,40 @@ def test_fit_hessians_bind_the_expert_backend_and_batch(monkeypatch):
     with pytest.raises(ValueError, match="conflicts with campaign bindings"):
         io.campaign_fit_draw(legacy, spec, None)  # an eager B1 run never publishes a B8 calibration
     assert io.campaign_fit_draw(batched, spec, None)[1] == new
+
+
+def test_lookup_pullback_matches_full_qwen4_probe_with_repeated_ids():
+    model, fit = tiny("qwen4_exp")
+    fit[:, 2] = fit[:, 0]
+    name = "model.embed_tokens"
+    lookup = model.get_input_embeddings()
+    dense = {name: lookup}
+    source = lookup.weight
+    fmt = "TESSERA_BF16_K1_R1024"
+    candidate = source.roll(1, 0)
+    expected = 0.
+    reference = list(full_model_windows(model, fit, dense, [], PROBES, SEED))
+    for ids, [(_, _, _, g)] in zip(fit, reference, strict=True):
+        delta = candidate[ids].float() - source[ids].float()
+        expected += (g.float() * delta).sum((1, 2)).double().square().sum().item() / (2 * PROBES)
+
+    class ActiveRows:
+        def index_select(self, dim, ids):
+            assert dim == 0 and ids.numel() == fit.shape[1]
+            return candidate[ids]
+
+    with ExitStack() as scope:
+        sweep = scope.enter_context(LayerMajor(model, fit, -1, PROBES, SEED, resident_planes(scope)))
+        sweep.forward()
+        for layer in sweep.reverse():
+            def taps(group, observe):
+                return projection_taps(dense if layer == -1 else {}, [], observe)
+            windows = list(sweep.windows(layer, taps, propagate=layer >= 0))
+    assert layer == -1
+    for actual, direct in zip(windows, reference, strict=True):
+        assert torch.equal(actual[0][-1], direct[0][-1])
+    scores, seen = measure_b2(fit, dense, {(name, fmt): ActiveRows()}, {name: [fmt, "BF16"]}, {}, PROBES,
+                              structures={name: "embedding"}, windows=windows)
+    assert seen == {name: len(fit)}
+    assert scores[name, "BF16"] == 0 and expected > 0
+    assert scores[name, fmt] == pytest.approx(expected, rel=1e-5)
