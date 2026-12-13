@@ -2083,7 +2083,8 @@ def replanned_routes(tmp_path, put):
                 config_sha256=config["sha256"], index_sha256=None, shared_files={}, total_unique_params=1024,
                 stacks={"moe": dict(layer=0)}, experts=dict(implementation="prismaquant_grouped", sequence_batch=1),
                 environment=env, tokenizer_sha256="a"*64, topology_sha256=old["sha256"], tensor_parallel=1,
-                fixed_members={}, expert_units={n: dict(expert=0, rows=16, cols=16) for n in block["members"]})
+                fixed_members={}, mtp_plan={"mtp": {}},
+                expert_units={n: dict(expert=0, rows=16, cols=16) for n in block["members"]})
     previous = put("receipt/plan/inputs", plan)
     ids = {}
     for split, start in (("fit", 1), ("gate", 3)):
@@ -2121,6 +2122,7 @@ def test_matching_route_pins_need_no_prior_plan_files(tmp_path, put, replanned_r
     dict(stacks={"moe": dict(layer=False)}), dict(stacks={}), dict(tokenizer_sha256="b"*64), dict(tokenizer_sha256=None),
     dict(environment=dict(capture=dict(image=QWEN4_IMAGE, packages={"torch": "2"}))),
     dict(environment=dict(capture=dict(image=GLM_IMAGE, packages={"torch": "3"}))),
+    dict(environment=[]), dict(environment=["capture"]),
 ])
 def test_reused_routes_require_the_same_teacher(tmp_path, replanned_routes, change):
     plan, spec = replanned_routes
@@ -2129,7 +2131,8 @@ def test_reused_routes_require_the_same_teacher(tmp_path, replanned_routes, chan
 
 
 @pytest.mark.parametrize("case", ["members", "layer_index", "missing", "duplicate", "current_pin", "prior_pin",
-                                  "same_plan", "missing_index", "receipt_packages"])
+                                  "same_plan", "missing_index", "receipt_packages", "environment_omitted",
+                                  "environment_null", "environment_empty", "environment_list"])
 def test_reused_routes_bind_both_topologies_and_capture(tmp_path, put, replanned_routes, case):
     plan, spec = replanned_routes
     receipt = read_pin(tmp_path, spec["route_capture"])
@@ -2144,6 +2147,10 @@ def test_reused_routes_bind_both_topologies_and_capture(tmp_path, put, replanned
         inputs["plan_inputs"] = file_pin(tmp_path / "receipt/other")
     elif case == "receipt_packages":
         inputs["environment"]["capture"]["packages"].clear()
+    elif case == "environment_omitted":
+        del inputs["environment"]
+    elif case.startswith("environment_"):
+        inputs["environment"] = {"environment_null": None, "environment_empty": {}, "environment_list": []}[case]
     elif case == "missing_index":
         del plan["index_sha256"]
     else:
@@ -2153,9 +2160,22 @@ def test_reused_routes_bind_both_topologies_and_capture(tmp_path, put, replanned
         spec["topology"] = put("changed", dict(blocks=blocks))
         plan["topology_sha256"] = spec["topology"]["sha256"]
     spec["route_capture"] = put("receipt/replaced", receipt)
-    field = "plan_inputs" if case in ("missing_index", "receipt_packages") else "topology"
+    field = "plan_inputs" if case.startswith("environment_") or case in ("missing_index", "receipt_packages") else "topology"
     with pytest.raises(ValueError, match=f"route capture has different {field}"):
         captured_trace(plan, spec, tmp_path)
+
+
+def test_reused_routes_accept_legacy_capture_environment(tmp_path, put, replanned_routes):
+    plan, spec = replanned_routes
+    receipt = read_pin(tmp_path, spec["route_capture"])
+    inputs = receipt["inputs"]
+    previous = read_pin(tmp_path / "receipt", inputs["plan_inputs"])
+    for doc in (plan, previous, inputs):
+        del doc["environment"]
+    inputs["plan_inputs"] = dict(put("receipt/legacy", previous), path="legacy")
+    spec.update(plan_inputs=put("current/legacy", plan), capture_image=GLM_IMAGE,
+                route_capture=put("receipt/routes-legacy", receipt))
+    assert captured_trace(plan, spec, tmp_path) == spec["routing_traces"]
 
 
 @pytest.mark.parametrize("key", ["plan_inputs", "topology"])
@@ -2181,13 +2201,18 @@ def test_reused_routes_authenticate_prior_files(tmp_path, put, replanned_routes,
         captured_trace(plan, spec, tmp_path)
 
 
-@pytest.mark.parametrize("stage", ["capture-hessians", "stage1", "stage2", "wire-shard"])
-def test_reused_routes_mount_prior_plan_read_only(tmp_path, campaign_checkout, put, replanned_routes, stage, monkeypatch):
+@pytest.mark.parametrize(("stage", "fit_only"), [
+    ("capture-hessians", False), ("capture-mtp-hessians", False), ("stage1", False), ("stage2", False),
+    ("wire-shard", False), ("wire-shard", True),
+])
+def test_reused_routes_mount_prior_plan_read_only(tmp_path, campaign_checkout, put, replanned_routes,
+                                                stage, fit_only, monkeypatch):
     plan, spec = replanned_routes
     prior, out = tmp_path / "receipt/plan", tmp_path / "jobs"
     request = dict(stage=stage, work_dir=str(tmp_path / "work"), experts_per_shard=1,
                    plan_inputs=spec.pop("plan_inputs"), topology=spec.pop("topology"), measurement=spec)
     if stage == "stage1":
+        request["layers_per_shard"] = 1
         wire = tmp_path / "work/wire-moe-0-2"
         ref = write(wire, "wire", codec.encoded(dict(inputs=dict(block="moe", start=0, end=2))))
         write(wire, "wire-shard.pin.json", codec.encoded(ref))
@@ -2195,16 +2220,23 @@ def test_reused_routes_mount_prior_plan_read_only(tmp_path, campaign_checkout, p
         spec.update(phases=dict(prompt=dict(windows=[0], context_length=2)))
         request.update(arms=dict(arm=dict(checkpoint=plan["model"], placement=dict(layout="uniform"),
                                           assignment=put("assignment", dict.fromkeys(("gate", "up"), BF + "_R1024")))))
-    elif stage == "wire-shard":
-        del spec["gate_ids"]
+    if fit_only:
+        for key in ("gate_ids", "fit_trace", "gate_trace"):
+            del spec[key]
+        spec["route_gate_population"] = "standard_text"
     jobs(request, tmp_path, out, out)
     row, = campaign_json((out / "jobs.json").read_bytes())
     launch = campaign_json(row["argv"][4].encode())["container"]
+    assert launch["image"] == (QWEN4_IMAGE if stage in ("stage2", "wire-shard") else GLM_IMAGE)
+    if stage == "wire-shard":
+        assert all(m["target"] != str(prior) for m in launch["mounts"])
+        return
     assert dict(source=str(prior), target=str(prior), readonly=True) in launch["mounts"]
-    assert launch["image"] == (GLM_IMAGE if stage in ("capture-hessians", "stage1") else QWEN4_IMAGE)
-    if stage != "wire-shard":
-        trace = captured_trace(plan, read_pin(out, row["spec"]), out)
-        assert Path(trace["path"]).read_bytes() == b"teacher routes"
+    payload = read_pin(out, row["spec"])
+    if stage == "stage1":
+        assert len(payload["shards"]) == 1
+    trace = captured_trace(plan, payload, out)
+    assert Path(trace["path"]).read_bytes() == b"teacher routes"
     spec["source_digest_cache"] = str(prior / "cache")
     with pytest.raises(ValueError, match="route capture overlaps"):
         jobs(request, tmp_path, out, out)

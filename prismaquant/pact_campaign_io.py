@@ -299,8 +299,10 @@ def _capture_identity(plan):
               "shared_files", "total_unique_params", "stacks")
     require(isinstance(plan, dict) and isinstance(plan.get("stacks"), dict) and plan["stacks"],
             "missing routed stacks")
-    return dict({key: plan[key] for key in fields}, experts=campaign_experts(plan),
-                capture=(plan.get("environment") or {}).get("capture"))
+    env = plan.get("environment")
+    require(env is None or isinstance(env, dict), "invalid environment")
+    capture = env.get("capture") if env is not None else None
+    return dict({key: plan[key] for key in fields}, experts=campaign_experts(plan), capture=capture)
 
 
 def _routed_blocks(base, ref, stacks):
@@ -329,8 +331,10 @@ def _route_plan_dirs(plan, spec, base, inputs):
         identity = _capture_identity(plan)
         require(exact_json_equals(_capture_identity(previous), identity), "different teacher")
         environment = inputs.get("environment")
-        if isinstance(environment, dict) and "capture" in environment:
-            require(exact_json_equals(environment["capture"], identity["capture"]), "different capture environment")
+        if identity["capture"] is not None or environment is not None:
+            require(isinstance(environment, dict) and "capture" in environment
+                    and exact_json_equals(environment["capture"], identity["capture"]),
+                    "different capture environment")
         tokens = [p["tokenizer_sha256"] for p in (previous, plan) if "tokenizer_sha256" in p]
         require(all(map(is_sha256hex, tokens)) and len(set(tokens)) <= 1, "different tokenizer")
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
@@ -346,7 +350,7 @@ def _route_plan_dirs(plan, spec, base, inputs):
     return {pin(root, inputs[key]).path.resolve().parent for key in ("plan_inputs", "topology")}
 
 
-def route_capture_input_dirs(plan, spec, base, *, stage=None, verified=None):
+def route_capture_input_dirs(plan, spec, base, *, verified=None):
     """Authenticate the receipt and return the prior plan directories for read-only mounts."""
     require("route_capture" in spec and "routing_traces" in spec, "missing route capture receipt or trace")
     # All rows in one jobs() call share a plan. Check the large plan files once per pinned receipt.
@@ -359,11 +363,6 @@ def route_capture_input_dirs(plan, spec, base, *, stage=None, verified=None):
         verified[ref] = capture, _route_plan_dirs(plan, spec, base, capture["inputs"])
     capture, directories = verified[ref]
     inputs = capture["inputs"]
-    if stage and not directories:
-        return directories
-    if stage in ("wire-shard", "wire-mtp") and "gate_ids" not in spec and route_gate_population(spec) == "on_policy":
-        # Fit-only writers pin the held-out manifest instead of mounting its token file.
-        spec = dict(spec, gate_ids=dict(sha256=read_pin(base, spec["gate_trace"])["ids_file_sha256"]))
     for key in ("source_files", "fit_ids", "gate_ids"):
         require(key in spec and inputs[key]["sha256"] == spec[key]["sha256"], f"route capture has different {key}")
     binding = trace_digests(spec)

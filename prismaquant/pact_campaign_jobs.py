@@ -866,9 +866,10 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
         if "source_digest_cache" in payload:
             writable.add(Path(payload["source_digest_cache"]))
         writable_paths = writable | {path.resolve() for path in writable}
-        if "route_capture" in payload:
-            prior = route_capture_input_dirs(plan, payload, base, stage=stage, verified=verified_routes)
-            blocked = {*protected, *writable_paths, root, root.resolve(), *(Path(t["path"]).resolve() for t in tiers or ())}
+        if "route_capture" in payload and stage in ("capture-hessians", "capture-mtp-hessians", "stage1", "stage2"):
+            prior = route_capture_input_dirs(plan, payload, base, verified=verified_routes)
+            blocked = {*protected, *writable_paths, root, root.resolve(),
+                       *(p for t in tiers or () for p in (Path(t["path"]), Path(t["path"]).resolve()))}
             require(not any(mount_paths_overlap(path, target) for path in prior for target in blocked),
                     "route capture overlaps a writable, protected or work directory")
             for path in sorted(prior):
