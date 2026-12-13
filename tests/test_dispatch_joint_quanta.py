@@ -44,6 +44,7 @@ from dispatch_joint_quanta import (  # noqa: E402
 from types import SimpleNamespace
 from tools import dispatch_joint_quanta as dispatch
 from prismaquant import flux_jobs, tessera_campaign_rows
+from prismaquant.flux_jobs import FluxResources
 
 
 def stage_a_argv(manifest, campaign, **kwargs):
@@ -1492,3 +1493,28 @@ def test_native_pilot_authority_reads_only_a_saved_native_execution(tmp_path):
                  "max_evidence_bytes": 1, "max_artifact_bytes": 1}
     with pytest.raises(PilotRefused, match="native pilot result refused"):
         gateway.read_verified_result(dispatch.PilotSelector(selection))
+
+# --- moved from test_dispatch_native_placement.py ----------------------------------
+# Native placement obligation of the shared-tag rule (PQ #831), with no PrismaBuild matcher.
+#
+# The dispatcher shipped ``--tag sparky --tag sparklina``; the placement conjunction admitted neither Spark. Native
+# placement is one declared property or one host (``FluxResources.placement``), so the dispatcher's tags must be
+# exactly one native property, and the historical two-host pair must be inexpressible rather than silently
+# unplaceable. This is a placement-vocabulary proof, not a fleet placement proof.
+
+def _resources(placement):
+    return FluxResources(cores=1, memory_gib=1, gpus=0, walltime_s=60, placement=placement)
+
+def test_dispatcher_tags_are_one_native_property():
+    assert CONSUMER_TAGS == ("gb10",)
+    assert _resources(CONSUMER_TAGS[0]).placement == "gb10"
+
+@pytest.mark.parametrize("placement", ["host:sparky", "host:sparklina", "host:dl380g10", "x86_64", "aarch64"])
+def test_a_class_or_a_single_host_is_a_native_placement(placement):
+    assert _resources(placement).placement == placement
+
+@pytest.mark.parametrize("placement", ["sparky,sparklina", "sparky sparklina", "host:sparky,host:sparklina",
+                                       ("sparky", "sparklina"), "sparky", "gpu"])
+def test_the_historical_host_pair_and_unknown_tags_are_not_native_placements(placement):
+    with pytest.raises(ValueError, match="unsupported placement"):
+        _resources(placement)
