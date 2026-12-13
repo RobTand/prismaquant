@@ -1585,10 +1585,14 @@ def _live_targets(runner, names):
 
 def _prepare_file_read_bound(data, *, max_render_bytes):
     """Refuse an oversized later donor before any layer allocates read buffers."""
-    # Render shards are shared by many cells. Keep first-seen path order, but
-    # re-read each distinct size on every call rather than caching file state.
-    render_paths = dict.fromkeys(cell["render"] for cell in data.cells.values())
-    maximum = max(Path(render).stat().st_size for render in render_paths)
+    # Render shards are shared by many cells. Re-read each distinct size on every
+    # call, one IO pool width at a time, and take the results in first-seen order.
+    renders = list(dict.fromkeys(cell["render"] for cell in data.cells.values()))
+    engine, sizes = io_engine.ENGINE, []
+    for start in range(0, len(renders), engine.width):
+        futures = [engine.submit(Path(render).stat) for render in renders[start:start + engine.width]]
+        sizes += [future.result().st_size for future in futures]
+    maximum = max(sizes)
     _require(0 < maximum <= max_render_bytes,
              "original render shard exceeds the declared PWC read buffer budget")
     return maximum
