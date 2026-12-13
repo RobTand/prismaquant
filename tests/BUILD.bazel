@@ -12820,6 +12820,34 @@ pq_py_test(
 )
 
 pq_py_library(
+    name = "test_qwen4_tp2_plan_lib",
+    srcs = [
+        "test_qwen4_tp2_plan.py",
+    ],
+    data = [
+        "//:configs/pact/qwen4-35b-a3b-tp2.json",
+        "//:configs/pact/qwen4-35b-a3b.json",
+        "test_qwen4_tp2_plan.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/lane_eligibility",
+        "//:prismaquant/model_profiles/__init__",
+        "//:prismaquant/model_profiles/registry",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/pact_campaign_plan",
+        "//:prismaquant/serving_profile_data",
+        "//:prismaquant/tessera_menu",
+        "//:prismaquant/tessera_runtime_contract",
+        ":pact_v2_fixtures",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "test_stageb_spill_records_1086_lib",
     srcs = [
         "test_stageb_spill_records_1086.py",
@@ -36284,6 +36312,25 @@ pq_py_test(
         "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_qwen4_tp2_plan",
+    path = "tests/test_qwen4_tp2_plan.py",
+    library = ":test_qwen4_tp2_plan_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    data = [
+        "//:files/prismaquant/serving_profile_specs",
     ],
     timeout = "moderate",
 )

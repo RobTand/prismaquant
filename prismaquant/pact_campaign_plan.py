@@ -766,7 +766,9 @@ def campaign_plan_documents(spec, base):
         lane=lane.id, architectures=config["architectures"], model_type=config.get("model_type"), engine_options=spec.get("engine_options", {}), environment=spec.get("environment"), model=str(model.resolve()), tensor_parallel=degree, rank_shapes=rank_shapes,
         **{k: spec[k] for k in ("platform_tier", "mixed_specs", "execution_mode", "graph_mode") if k in spec},
         experts=spec.get("experts", NEW_CAMPAIGN_EXPERTS),
-        **({"tp_activation_k": verdicts} if placement else {}),
+        # The producer states the TP axis of each unit, for the rank-local shape check of the writer (tessera#2406).
+        **({"tp_activation_k": verdicts, "tp_axes": {unit: placement.kind_for(unit) for unit in rank_shapes}}
+           if placement else {}),
         shared_files=shared, format_entries=entries, fixed_members=fixed_members, fixed_entries=fixed_entries, passthrough=passthrough, fixed_source_bytes=fixed_source,
         source_keys=source_keys, expert_units=expert_units, stacks=layouts, quantizable_params=quantizable_params,
         total_unique_params=unique_params, unquantizable_unique_params=unique_params - quantizable_params,

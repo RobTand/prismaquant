@@ -879,9 +879,11 @@ def _stage1(spec, base, output, device, lifetime):
                         for member in group_members[i, aliases]:
                             menus[member].extend(aliases)
                     del role_views
+                    progress(f"layer {layer}: decoded {len(renders)} renders")
                     scores, counts = measure_b2(fit, dense_at, renders, menus, maxima, spec["k_probes"], unrouted,
                                                 structures=member_structures, windows=windows, rank_k=rank_k,
                                                 early_stop_bounds={k: thresholds[k] for k in renders if k in thresholds} if thresholds else None)
+                    progress(f"layer {layer}: scored wave, {len(waves)} waves left")
                     require(counts_at is None or counts_at == counts, "gradient counts differ across Stage 1 waves")
                     counts_at = counts
                     result.update(scores)

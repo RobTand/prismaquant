@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -5638,7 +5639,7 @@ def test_stage1_reads_only_the_installed_layer(tmp_path, stage1_bundle):
 
 
 @pytest.mark.parametrize("pressure", ["capacity", "retired", "after-plan", "disk"])
-def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bundle, pressure):
+def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, capsys, stage1_bundle, pressure):
     from prismaquant import memory_management as memory, pact_campaign_probe as probe
     from prismaquant import pact_campaign_wire as wire, pact_campaign_workspace as workspace
     from prismaquant.pact_campaign_jobs import join_stage1
@@ -5693,6 +5694,7 @@ def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bu
     renders.clear()
     releases.clear()
     run.forwards.clear()
+    capsys.readouterr()
     budget = 2 << 20 if pressure == "disk" else max(s.renders + max(s.decode, s.score) for s in spaces)
     homes = []
     if pressure == "disk":
@@ -5730,6 +5732,11 @@ def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bu
     assert homes == ([str(tmp_path)] * 2 if pressure == "disk" else [])
     assert (pressure, waves[2:], releases, run.forwards) == (pressure, plans, [1, *released], run.forwards)
     assert_layer_major(run.forwards, reverse_passes=passes)
+    # #6171: each scored wave logs its decode, the end of its decode and the end of its scoring, in that order.
+    log = re.findall(r"layer \d+: (decode|decoded|scored wave,) (\d+)", capsys.readouterr().out)
+    assert [step for step, _ in log] == ["decode", "decoded", "scored wave,"] * len(released)
+    assert [int(n) for step, n in log if step == "decoded"] == released
+    assert [int(n) for step, n in log if step == "scored wave,"] == [n for count in passes for n in reversed(range(count))]
 
 
 def test_stage1_bundle_refuses_invalid_rosters_and_device_budget(tmp_path, monkeypatch, stage1_bundle):

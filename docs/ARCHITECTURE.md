@@ -26886,6 +26886,38 @@ Fresh export plans retain the recorded file encoding. Tessera passes unselected
 routers through at source precision. Eligible pinned projections, including
 the LFM convolution inputs and outputs, have explicit checkpoint-name entries.
 
+At a tensor-parallel degree above 1 the plan reads the placement of the
+campaign's `serving_profile`. The world size of that profile must equal
+`tensor_parallel`. The plan writes `plan_inputs.tp_axes`: the TP axis (`column`,
+`row` or `none`) of each unit in `rank_shapes`, MTP units included. This is
+Option (c) of RobTand/tessera#2406: the producer states the axis, so that the
+Tessera writer can check rank-local dimensions against it. The pinned exporter
+does not read the field yet. A TP1 plan has no `tp_axes` and no
+`tp_activation_k`. For a role with a declared `tp_splits` count, the plan
+refuses a unit when that count differs from the world size on a `row` axis, or
+from 1 on another axis.
+
+Qwen4 is the only model with a TP2 campaign config (#5779).
+`model_profiles/specs/qwen4_exp.json` declares a `tp_splits` count of 2 for its
+row-parallel roles `o_proj`, `out_proj` and `down_proj`.
+`serving_profile_specs/tessera_qwen4_tp2_sm121.json` extends
+`tessera_research_sm121` with world size 2 and the axis of each Qwen4 Linear,
+enumerated from the vLLM layer classes in Tessera's construction census.
+`configs/pact/qwen4-35b-a3b-tp2.json` is the TP1 config with `tensor_parallel`
+2, that profile and a `TESSERA_E4M3_K1` menu, because contract v88 serves no
+other family at world size 2. A row unit keeps the plain rung only: the T2
+operator needs the full logical K, and the default operator of the plain rung,
+`fp8_per_token_dynamic`, scales over the rank-local K. For each body unit the
+plan checks the family world size, the loader axis, the shard geometry and the
+activation K. It checks the qualified cells for a selectable head only. Contract
+v88 has Qwen4 cells for TP1 only: each menu format has a TP1 cell and no TP2
+cell. Thus the config has no `lm_head` menu, the head stays at source precision,
+and a later stage that requires cells refuses this plan until Tessera publishes
+TP2 cells. The config has no `fixed_resident_by_rank` pin:
+no producer writes the rank-local fixed bytes, and the GB10 phase of #5779 must
+measure them before `plan` can run on the checkpoint. Gate:
+`tests/test_qwen4_tp2_plan.py`.
+
 Run `plan configs/pact/qwen4-35b-a3b.json OUT` with the same module to enumerate
 checkpoint tensors, profile fusion groups, producer-ordered expert leaves, and
 per-block candidate formats. Each `pact_campaign` CLI stage binds unset temp

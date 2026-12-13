@@ -8,7 +8,8 @@
   },
   "pact": {
     "dense_layer_end": 0,
-    "hidden_streams": 4
+    "hidden_streams": 4,
+    "tp_splits": {"o_proj": 2, "out_proj": 2, "down_proj": 2}
   },
   "staging": {
     "text_only_strip_keys": [
