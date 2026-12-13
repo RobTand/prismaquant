@@ -27,7 +27,7 @@ from .digests import (  # noqa: F401 -- re-exported: one spelling
     canonical_json_sha256,
     canonical_json_sha256_normalized,
 )
-from .digests import bytes_sha256hex, text_sha256hex
+from .digests import bytes_sha256hex, indent2_json_file_bytes, text_sha256hex
 from .io_buffers import open_nofollow_directory as open_directory, rename_new_at
 
 
@@ -100,6 +100,11 @@ def atomic_write_bytes(path: Path, payload: bytes, *, writer_identities=None,
                 writer_identities.retain(path, handle)
     finally:
         os.close(directory_fd)
+
+
+def atomic_write_json(path, value) -> None:
+    """Publish ``indent2_json_file_bytes(value)`` at ``path`` with ``atomic_write_bytes``."""
+    atomic_write_bytes(Path(path), indent2_json_file_bytes(value))
 
 
 def publish_new_bytes(path: Path, payload: bytes, *, nofollow: bool = False,

@@ -34,7 +34,8 @@ TOKEN_SCOPE = "hashlib:prismaquant/tessera_hessian.py::token_ids_sha256"
 # #3061 (#6082) consolidates the joint-aura transition lifecycle helpers; primitive_digest_sites unchanged at 199.
 # #1301/#2544 closure ratchets primitive_digest_sites from 199 to the 38 retained scopes audited in
 # docs/audits/digest_closure_audit_2544.json and same_name_helpers from 105 to 90.
-TOKEN_ONLY_BASELINE_SHA256 = "a76fbd521ceaf6a91e82fb680a81a1e623540b9b90868292b63d4f0ebdbb4b87"
+# #3061 removes _io_counters and shrinks _json to its two readers: 89 groups.
+TOKEN_ONLY_BASELINE_SHA256 = "0f6e80ca666c729419b699d799cd191c83346cbfb13ebf39c38d2caf901fe40a"
 # Supplied main 6d8288ad had 277 primitive scopes. The migration removed
 # retired PB tooling in 8c336f2e3, 728a6e8fd, a4cf01ccc, adaf3d9f6,
 # 989eaa5fc and cb07374d5. 3ffa08ae7 consolidated SealedBuffer.seal;
