@@ -1195,9 +1195,9 @@ def join_stage1(spec, base, output, *, final_output=None):
                         all(set(menu) == units[n] for n, menu in selected.items()), "incomplete B2 format menu")
             if lookup and any(lookup in group for group in table.values()) or (
                     lookup and not emb["entries"] and "embedding_wire" in inputs and shard["block"] == topology["blocks"][0]["module"]):
-                from .pact_campaign_offload import _embedding_catalog
+                from .pact_campaign_io import embedding_catalog
                 require(not repair, "a lookup cannot use a Linear wire repair")
-                emb_root, records = _embedding_catalog(plan, inputs, base)
+                emb_root, records = embedding_catalog(plan, inputs, base)
                 for f, group in records.items():
                     row = group[lookup]
                     path = str(emb_root / row["file"])

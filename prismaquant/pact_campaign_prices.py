@@ -10,11 +10,11 @@ from .pact_campaign_io import (
     Wave2CRecords, catalog_roles, cell_attests_launch, pin, pinned_bytes, read_pin, recorded_wave2c, recorded_wave2c_runtime,
     require, require_campaign_runtime, require_plan_serving_image, role_digest, sensitivity_shards_digest, source_model_accounting, write,
 )
-from .pact_campaign_mixed import campaign_mixed_specs, check_anchor_roles, wire_cells, modeled_frame, modeled_roles_digest, frame_key, require_producer_catalog
+from .pact_campaign_mixed import lookup_prices, campaign_mixed_specs, check_anchor_roles, wire_cells, modeled_frame, modeled_roles_digest, frame_key, require_producer_catalog
 from .pact_platform_tiers import allowed_formats_for_tier
 from .pact_checkpoint_files import frame_identity, frame_price_identity, sidecar_frame_identity
-from .pact_v2_block import BlockOption, OperatorUse
-from .pact_embedding import lookup_bytes, lookup_wire_bytes, rank_bytes, reference_format, stock_lookup_owners
+from .pact_v2_block import BlockOption
+from .pact_embedding import EMBEDDING_OWNERS, lookup_bytes, rank_bytes, reference_format
 from .pact_campaign_plan import (
     assignment_tag, deployed, format_entry, is_output_head, local_geometry,
     require_launch_geometry, sidecar_formats,
@@ -85,7 +85,6 @@ def cost_table(spec, base, receipt, *, replay_recipe=None):
         require(protocol in (None, current), "B2 components used different probes")
         protocol = current
         if not historical:
-            from .pact_campaign_roles import EMBEDDING_OWNERS
             formats = {fmt for name, choices in doc["per_unit"].items() if name not in EMBEDDING_OWNERS for fmt in choices}
             if any(requires_input_global_scale(grid_activation_contract(entry["grid"], entry.get("activation_contract")))
                    for entry in map(format_entry, formats)):
@@ -135,42 +134,6 @@ def captured_price_check(checks, table, scope, key, phase, q, rec, image, m):
 
 class UnrecordedPriceChecks(ValueError):
     """An archived census needs the dispatch and scale readers from its serving image."""
-
-
-def lookup_prices(emb, receipt, costs, catalog):
-    """Bind each lookup to the same captured stock slots. Only the weight and its size vary."""
-    owner = emb["owner"]
-    degree = receipt.scope.tensor_parallel
-    lookup = {k: emb[k] for k in ("owner", "shape", "runtime_module", "reference_format")}
-    owners = stock_lookup_owners(receipt, lookup)
-    lookup["blob_bytes"] = blobs = {}
-    uses = tuple(OperatorUse(k, m, (owner,)) for k, m in owners)
-    zero = [0] * degree
-    frames, menu = {}, []
-    require(costs[owner].keys() == set(emb["formats"]), "incomplete embedding B2 prices")
-    for fmt in emb["formats"]:
-        cost = costs[owner][fmt]
-        ranks = lookup_bytes(fmt, emb["shape"], degree)
-        require(rank_bytes(emb, fmt) == ranks and cost["shape"] == emb["shape"],
-                "embedding resident bytes or B2 shape differ from plan")
-        if fmt == "BF16":
-            require(cost["b2"] == 0 and cost["wire_sha256"] is None, "invalid raw embedding price")
-            frame = dict(container_bytes=lookup_wire_bytes(fmt, emb["shape"], None))
-        else:
-            record, = catalog_roles(catalog, fmt, owner)
-            blobs[fmt] = record["blob_bytes"]
-            frame = record["frame"]
-            require(record["identity"]["unit"] == owner and record["identity"]["source"]["shape"] == emb["shape"]
-                    and emb["entries"][fmt] == format_entry(fmt)
-                    and emb["entries"][fmt].items() <= record["identity"]["recipe"].items()
-                    and record["blob_sha256"] == cost["wire_sha256"]
-                    and frame["container_bytes"] == lookup_wire_bytes(fmt, emb["shape"], blobs[fmt])
-                    and is_sha256hex(frame["wire_digests"][owner + ".wire_bytes"]),
-                    "embedding price differs from the cached frame")
-        frames[f"{fmt}/{owner}"] = dict(frame, lookup_resident=ranks)
-        menu.append(BlockOption({owner: fmt}, cost["b2"], frame["container_bytes"], dict.fromkeys(receipt.scope.phases, 0),
-                                uses, ranks, zero, zero, time_source="embedding_lookup_v1"))
-    return lookup, owners, menu, frames
 
 
 def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=None, *, replay_recipe=None):

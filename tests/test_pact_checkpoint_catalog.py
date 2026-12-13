@@ -280,7 +280,7 @@ def _reports(root, put, plan, topology, source, members, frames, wires, fixed_me
     emb = _json(root / plan["path"]).get("embedding", {})
     if "formats" in emb:
         from prismaquant.commingling_receipt import ComminglingReceipt
-        from prismaquant.pact_campaign_prices import lookup_prices
+        from prismaquant.pact_campaign_mixed import lookup_prices
         owner = emb["owner"]
         b2[owner] = {fmt: dict(shape=emb["shape"], b2=loss, wire_sha256=None if not loss else wires[fmt][owner]["blob_sha256"])
                      for fmt, loss in zip(emb["formats"], (3, 1, 0), strict=True)}

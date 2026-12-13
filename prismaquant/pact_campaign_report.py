@@ -243,7 +243,7 @@ def _stage3_inputs(priced, price_dir, sources, combined, solve, catalog_doc=None
     emb = plan.get("embedding", {})
     require(("formats" in emb) == (schedule.embedding is not None), "embedding block differs from plan")
     if schedule.embedding is not None:
-        from .pact_campaign_prices import lookup_prices
+        from .pact_campaign_mixed import lookup_prices
         catalog = (catalog_doc if catalog_doc is not None else read_pin(root, inputs["catalog"]))["catalog"]
         lookup, _, options, frames = lookup_prices(emb, bound, combined, catalog)
         allowed = priced.get("allowed_formats")

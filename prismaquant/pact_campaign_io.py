@@ -16,6 +16,7 @@ from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256h
 from .on_policy_prompts import SPLITS
 from .on_policy_verify import SPEC_KEYS, TraceDisjointnessError, verify_disjoint
 from .tokenizer_files import build_tokenizer_identity
+from .pact_embedding import embedding_entries, reference_plan_digest
 from .pact_wire_catalog import Wave2CRecords, catalog_record, catalog_roles, role_digest, wire_roles
 from .pact_exact_v2 import Limits
 from .pact_v2_binder import BalancedSelectionPolicy, PinnedFile, WorkloadCaps, WorkloadSpec
@@ -249,12 +250,54 @@ def write(root, name, raw):
     return {"path": str(name), "sha256": bytes_sha256hex(raw), "byte_count": len(raw)}
 
 
+def require_wire_image(plan, spec, wired, label="MTP"):
+    """Sidecar wires use the plan image even when export uses an audited upgrade."""
+    image = plan_serving_image(plan) or spec.get("image")
+    require(wired.get("environment") == at_plan_serving_image(plan, spec.get("environment"))
+            and isinstance(image, str) and image and wired.get("image") == image,
+            f"{label} wires and export-arm differ on environment")
+
+
+def read_wire_receipt(plan, spec, base, key, label, *extra):
+    ref = spec[key]
+    shard = read_pin(base, ref)
+    wired = shard["inputs"]
+    for field in ("plan_inputs", "topology", "source_files", *extra):
+        expected = spec[field].get("sha256") if isinstance(spec.get(field), dict) else None
+        actual = wired[field].get("sha256") if isinstance(wired.get(field), dict) else None
+        require(expected and expected == actual, f"{label} wires and export-arm differ on {field}")
+    if key == "mtp_wires" or plan.get("environment") or any({"image", "environment"} & doc.keys() for doc in (spec, wired)):
+        require_wire_image(plan, spec, wired, label)
+    return pin(base, ref).path.resolve().parent, shard
+
+
+def embedding_catalog(plan, spec, base):
+    emb = plan.get("embedding")
+    require(emb, "unexpected embedding_wire without a planned embedding")
+    root, shard = read_wire_receipt(plan, spec, base, "embedding_wire", "embedding")
+    owner, entries, catalog = emb["owner"], embedding_entries(emb), shard["catalog"]
+    require(catalog.keys() == entries.keys() and all(group.keys() == {owner} for group in catalog.values()),
+            "embedding wire differs from planned owner or format")
+    for fmt, entry in entries.items():
+        row = catalog[fmt][owner]
+        require(isinstance(row, dict) and row["identity"]["unit"] == owner and row["identity"]["calibration"] is None
+                and row["identity"]["source"]["shape"] == emb["shape"]
+                and entry.items() <= row["identity"]["recipe"].items(), "embedding wire identity differs from plan")
+        name = row["rel_path"]
+        require(Path(name).name == name == row["file"] and stat.S_ISREG((root / name).lstat().st_mode),
+                "embedding wire must be a regular file in its shard directory")
+    return root, catalog
+
+
 def captured_trace(plan, spec, base):
     """Authenticate the capture inputs before a consumer opens the route tensor."""
     require("route_capture" in spec and "routing_traces" in spec, "missing route capture receipt or trace")
     capture = read_pin(base, spec["route_capture"])
     inputs = capture["inputs"]
-    for key in ("topology", "plan_inputs", "source_files", "fit_ids", "gate_ids"):
+    previous = inputs["plan_inputs"]["sha256"]
+    require(previous == spec["plan_inputs"]["sha256"] or previous and previous == reference_plan_digest(plan),
+            "route capture has different plan_inputs")
+    for key in ("topology", "source_files", "fit_ids", "gate_ids"):
         require(inputs[key]["sha256"] == spec[key]["sha256"], f"route capture has different {key}")
     binding = trace_digests(spec)
     mode = route_gate_population(spec)

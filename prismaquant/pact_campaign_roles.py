@@ -7,6 +7,7 @@ from types import MappingProxyType
 
 from .activation_operators import candidate_format, e2m1_multiclass_supported, grid_family, resolve_activation_contract
 from .digests import DIRECT_ASCII_STRICT as codec
+from .pact_embedding import EMBEDDING_OWNERS
 from .pact_platform_tiers import TIER_ORDER as EDITIONS, format_family, resolve_platform_tier, tier_admits_format
 
 
@@ -15,7 +16,6 @@ PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
 OPTIONAL_HEADS = ("vision", "mtp")
 QWEN_VL = frozenset({"Qwen4MoeForConditionalGeneration", "Qwen4ExpForConditionalGeneration"})
 MTP_COUNTS = ("mtp_num_hidden_layers", "num_mtp_layers", "num_nextn_predict_layers")
-EMBEDDING_OWNERS = ("model.embed_tokens", "model.language_model.embed_tokens")
 EMBEDDING_WEIGHTS = tuple(owner + ".weight" for owner in EMBEDDING_OWNERS)
 
 

@@ -751,9 +751,9 @@ def _stage1(spec, base, output, device, lifetime):
         wires.append((root, catalog))
     emb = plan.get("embedding") if "embedding_wire" in spec else None
     if emb:
-        from .pact_campaign_offload import _embedding_catalog
+        from .pact_campaign_io import embedding_catalog
         require("formats" in emb, "Stage 1 requires a variable embedding menu")
-        emb_root, emb_catalog = _embedding_catalog(plan, spec, base)
+        emb_root, emb_catalog = embedding_catalog(plan, spec, base)
     fixed = plan["fixed_members"]
     block_menus = defaultdict(set)
     for _, block, _, formats in rosters:

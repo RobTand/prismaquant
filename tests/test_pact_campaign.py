@@ -5370,6 +5370,9 @@ def stage1_bundle(tmp_path, monkeypatch, put, request):
                                                      Layer(1, experts=Experts())])
             self.model.head = linear()
 
+        def get_input_embeddings(self):
+            return self.model.emb
+
         def forward(self, input_ids, use_cache):
             x = self.model.emb(input_ids)
             for layer in self.model.layers:
@@ -5428,6 +5431,28 @@ def stage1_bundle(tmp_path, monkeypatch, put, request):
     spec["route_capture"] = put("route_capture.json", dict(inputs=spec, routing_traces=spec["routing_traces"]))
     parts = []
     with fixture_build():
+        if getattr(request, "param", None) == "lookup":
+            from prismaquant.pact_campaign_plan import _plan_embedding
+            fmt, key = BF + "_R1024", EMB + ".weight"
+            cfg = dict(architectures=[QWEN4_ARCH], tie_word_embeddings=False)
+            weight = model.get_input_embeddings().weight
+            header = {key: dict(shape=list(weight.shape), dtype="BF16")}
+            plan.update(embedding=_plan_embedding(dict(embedding_format=fmt), cfg, header, [], 1),
+                        quantizable_params=1000, total_unique_params=1300, unquantizable_unique_params=300)
+            previous = put("v88.json", plan)
+            spec["route_capture"] = put("reuse", dict(inputs=spec | dict(plan_inputs=previous), routing_traces=spec["routing_traces"]))
+            menu = dict(candidate_formats=dict(embedding=[fmt, "BF16"]))
+            plan.update(embedding=_plan_embedding(menu, cfg, header, [], 1),
+                        quantizable_params=1256, unquantizable_unique_params=44)
+            spec["plan_inputs"] = put("v89.json", plan)
+            grid = get_tessera_family(BF).payload_grid()
+            recipe = served_recipe(grid, 1024, "dense")
+            blob = encode_linear_planes(weight.float(), name=key, grid=grid, q256=1024, **vars(recipe))[0].blob
+            ref = write(tmp_path, "lookup.tessera", blob)
+            record = dict(file=ref["path"], rel_path=ref["path"], blob_bytes=len(blob), blob_sha256=ref["sha256"],
+                          source_wire_sha256=ref["sha256"], identity=dict(unit=EMB, source=tensor_identity(weight),
+                          calibration=None, recipe=dict(grid="BF16", q256=1024)))
+            spec["embedding_wire"] = put("lookup.json", dict(inputs=spec, catalog={fmt: {EMB: record}}))
         for j, (name, start, end) in enumerate([*bounds, (fixed, 0, 1)]):
             item = dict(block=name, start=start, end=end)
             block, members, formats = shard_roster(plan, topo, spec | item)
@@ -5469,6 +5494,26 @@ def stage1_bundle(tmp_path, monkeypatch, put, request):
     monkeypatch.setattr(probe, "pinned_snapshot", snapshot)
     return SimpleNamespace(spec=spec, parts=parts, guard=guard, teacher=teacher, snapshot=snapshot,
                            forwards=forwards, stage=probe.stage1, model=model)
+
+
+@pytest.mark.parametrize("stage1_bundle", ["lookup"], indirect=True)
+def test_lookup_joins_the_decoder_draw_with_existing_routes(tmp_path, stage1_bundle):
+    from prismaquant.pact_campaign_jobs import join_stage1
+    from prismaquant.pact_campaign_io import captured_trace
+
+    run, out, joined = stage1_bundle, tmp_path / "bundle", tmp_path / "joined"
+    run.stage(run.spec | dict(shards=run.parts), tmp_path, out, device="cpu")
+    shards = [dict(r, path=str(out / r["path"])) for r in campaign_json((out / "bundle.json").read_bytes())["shards"]]
+    join_stage1(run.spec | dict(shards=shards), tmp_path, joined)
+    catalog = campaign_json((joined / "catalog.json").read_bytes())["catalog"]
+    costs = [read_pin(joined, ref)["per_unit"] for ref in campaign_json((joined / "sensitivity.json").read_bytes())]
+    choices, = [row[EMB] for row in costs if EMB in row]
+    fmt = BF + "_R1024"
+    assert choices[fmt]["b2"] > 0 and choices[fmt]["wire_sha256"] == catalog[fmt][EMB]["blob_sha256"]
+    assert choices["BF16"]["b2"] == 0 and choices["BF16"]["wire_sha256"] is None
+    plan = read_pin(tmp_path, run.spec["plan_inputs"])
+    with pytest.raises(ValueError, match="different plan_inputs"):
+        captured_trace(dict(plan, experts={}), run.spec, tmp_path)
 
 
 def assert_layer_major(forwards, reverse_passes):

@@ -8,7 +8,8 @@ import stat
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_range_sha256hex, file_sha256hex
 from .pact_campaign_io import bind_source, campaign_json, pin, read_pin, require, source_model_config, write
 from .pact_campaign_roles import validate_serving_targets
-from .pact_embedding import embedding_entries, selected_format
+from .pact_embedding import selected_format
+from .pact_campaign_io import embedding_catalog, read_wire_receipt, require_wire_image as require_wire_image
 from .source_read_plan import read_safetensors_header, read_tensor_header, tensor_span
 from .streamed_model_identity import sha256_files
 
@@ -434,47 +435,6 @@ def _cache_manifest(directory, source, units, tree, embedding):
     return dict(schema=cached_unit.COMPOSED_CACHE_SCHEMA, source=source, children=children), ()
 
 
-def require_wire_image(plan, spec, wired, label="MTP"):
-    """Sidecar wires use the plan image even when export uses an audited upgrade."""
-    from .pact_campaign_io import at_plan_serving_image, plan_serving_image
-
-    image = plan_serving_image(plan) or spec.get("image")
-    require(wired.get("environment") == at_plan_serving_image(plan, spec.get("environment"))
-            and isinstance(image, str) and image and wired.get("image") == image,
-            f"{label} wires and export-arm differ on environment")
-
-
-def _read_wire_receipt(plan, spec, base, key, label, *extra):
-    ref = spec[key]
-    shard = read_pin(base, ref)
-    wired = shard["inputs"]
-    for field in ("plan_inputs", "topology", "source_files", *extra):
-        expected = spec[field].get("sha256") if isinstance(spec.get(field), dict) else None
-        actual = wired[field].get("sha256") if isinstance(wired.get(field), dict) else None
-        require(expected and expected == actual, f"{label} wires and export-arm differ on {field}")
-    if key == "mtp_wires" or plan.get("environment") or any({"image", "environment"} & doc.keys() for doc in (spec, wired)):
-        require_wire_image(plan, spec, wired, label)
-    return pin(base, ref).path.resolve().parent, shard
-
-
-def _embedding_catalog(plan, spec, base):
-    emb = plan.get("embedding")
-    require(emb, "unexpected embedding_wire without a planned embedding")
-    root, shard = _read_wire_receipt(plan, spec, base, "embedding_wire", "embedding")
-    owner, entries, catalog = emb["owner"], embedding_entries(emb), shard["catalog"]
-    require(catalog.keys() == entries.keys() and all(group.keys() == {owner} for group in catalog.values()),
-            "embedding wire differs from planned owner or format")
-    for fmt, entry in entries.items():
-        row = catalog[fmt][owner]
-        require(isinstance(row, dict) and row["identity"]["unit"] == owner and row["identity"]["calibration"] is None
-                and row["identity"]["source"]["shape"] == emb["shape"]
-                and entry.items() <= row["identity"]["recipe"].items(), "embedding wire identity differs from plan")
-        name = row["rel_path"]
-        require(Path(name).name == name == row["file"] and stat.S_ISREG((root / name).lstat().st_mode),
-                "embedding wire must be a regular file in its shard directory")
-    return root, catalog
-
-
 def _require_hout_exporter(command, env):
     import subprocess
 
@@ -534,7 +494,7 @@ def export_arm(spec, base, output, *, cached_producer=None):
         require_spark_host()  # Only a Spark export holds a GPU.
     plan = read_pin(base,spec["plan_inputs"])
     emb = plan.get("embedding")
-    wires = _embedding_catalog(plan, spec, base) if "embedding_wire" in spec else None
+    wires = embedding_catalog(plan, spec, base) if "embedding_wire" in spec else None
     container = export_environment(plan, spec, upgrade=True)
     runtime_pin = load_tessera_serving_runtime_pin()
     require_pinned_tessera_runtime(runtime_pin)
@@ -571,7 +531,7 @@ def export_arm(spec, base, output, *, cached_producer=None):
     if mtp_plan:
         require("mtp_wires" in spec and "mtp_hessian_reference" in spec,
                 "export-arm with mtp_plan requires pinned mtp_wires and mtp_hessian_reference")
-        mtp_root, mtp_shard = _read_wire_receipt(plan, spec, base, "mtp_wires", "MTP", "mtp_hessian_reference")
+        mtp_root, mtp_shard = read_wire_receipt(plan, spec, base, "mtp_wires", "MTP", "mtp_hessian_reference")
         mtp_inputs = mtp_shard["inputs"]
         mtp_hessian = pin(base, spec["mtp_hessian_reference"])
         require(file_sha256hex(mtp_hessian.path) == mtp_hessian.sha256, "MTP fit Hessian reference differs from pin")

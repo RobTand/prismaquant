@@ -1,6 +1,7 @@
 """Weight-only PACT lookup geometry. The decoder topology does not own the vocabulary."""
-from .activation_operators import candidate_activation
-from .pact_campaign_roles import format_lane
+from .activation_operators import candidate_activation, grid_family, validate_pact_rate
+
+EMBEDDING_OWNERS = ("model.embed_tokens", "model.language_model.embed_tokens")
 
 
 def reference_format(emb):
@@ -34,8 +35,12 @@ def lookup_bytes(fmt, shape, degree):
         return [embedding_partition(rows, degree, r)[0] * cols * 2 for r in range(degree)]
     if candidate_activation(fmt) is not None:
         raise ValueError("embedding_format cannot declare an activation contract")
-    family, _, q256 = format_lane(fmt)
-    grid = {"TESSERA_BF16_K1": "BF16", "TESSERA_E4M3_K1": "E4M3", "TESSERA_E2M1_K2": "E2M1x2"}[family]
+    family, _, rate = fmt.rpartition("_R")
+    grid = next((g for g in ("BF16", "E4M3", "E2M1x2") if grid_family(g) == family), None)
+    if grid is None or not rate.isdecimal() or str(int(rate)) != rate:
+        raise ValueError(f"invalid embedding format {fmt}")
+    q256 = int(rate)
+    validate_pact_rate(family, q256)
     if grid == "E2M1x2":
         if rows % 2:
             raise ValueError("incomplete E2M1x2 tuple in embedding rows")
@@ -79,6 +84,7 @@ def _embedding_resident_bytes(grid_name, q256, rows, cols, degree):
         out.append(body + table + scales + 9 * cols)
     return out
 
+
 def lookup_wire_bytes(fmt, shape, blob_bytes):
     from tessera.fused_frame import frame_bytes
     rows, cols = shape
@@ -91,8 +97,6 @@ def lookup_wire_bytes(fmt, shape, blob_bytes):
 
 def stock_lookup_owners(receipt, lookup):
     """Release only the private stock backings of the verified reference lookup."""
-    from .pact_campaign_roles import EMBEDDING_OWNERS
-
     runtime = lookup["runtime_module"]
     if lookup["owner"] not in EMBEDDING_OWNERS or not runtime.endswith(".embed_tokens"):
         raise ValueError("invalid embedding owner")
@@ -127,3 +131,19 @@ def verify_lookup_storage(plan, assignment, backings):
             measured[rank] += row["byte_count"]
     if measured != rank_bytes(emb, fmt) or measured != lookup_bytes(fmt, emb["shape"], len(measured)):
         raise ValueError("served embedding resident bytes differ from the selected format")
+
+
+def reference_plan_digest(plan):
+    """Recover the exact single-format plan that a reused route capture pinned."""
+    from math import prod
+    from .digests import DIRECT_ASCII_STRICT as codec
+
+    emb = plan.get("embedding", {})
+    if "formats" not in emb or emb["reference_format"] == "BF16":
+        return None
+    fmt = emb["reference_format"]
+    fixed = {k: emb[k] for k in ("tensor", "owner", "runtime_module", "shape")}
+    fixed.update(format=fmt, entry=emb["entries"][fmt], resident_bytes_by_rank=rank_bytes(emb, fmt))
+    params = plan["quantizable_params"] - prod(emb["shape"])
+    return codec.sha256(plan | dict(embedding=fixed, quantizable_params=params,
+                                    unquantizable_unique_params=plan["total_unique_params"] - params))
