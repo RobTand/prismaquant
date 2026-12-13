@@ -1,0 +1,151 @@
+"""Weight-only PACT lookup geometry. The decoder topology does not own the vocabulary."""
+from .activation_operators import candidate_activation, grid_family, validate_pact_rate
+
+EMBEDDING_OWNERS = ("model.embed_tokens", "model.language_model.embed_tokens")
+
+
+def reference_format(emb):
+    return emb["reference_format"] if "formats" in emb else emb["format"]
+
+
+def selected_format(emb, assignment):
+    if "formats" not in emb:
+        return emb["format"]
+    fmt = assignment.get(emb["owner"])
+    if fmt not in emb["formats"]:
+        raise ValueError("missing or unplanned embedding assignment")
+    return fmt
+
+
+def embedding_entries(emb):
+    return emb["entries"] if "formats" in emb else {emb["format"]: emb["entry"]}
+
+
+def rank_bytes(emb, fmt):
+    ranks = emb["resident_bytes_by_rank"]
+    return ranks[fmt] if "formats" in emb else ranks
+
+
+def lookup_bytes(fmt, shape, degree):
+    from tessera.grammar import require_column_groups
+    from tessera.vocab_geometry import embedding_partition
+    rows, cols = shape
+    if fmt == "BF16":
+        # Stock VocabParallelEmbedding allocates the padded partition, including the last rank.
+        return [embedding_partition(rows, degree, r)[0] * cols * 2 for r in range(degree)]
+    if candidate_activation(fmt) is not None:
+        raise ValueError("embedding_format cannot declare an activation contract")
+    family, _, rate = fmt.rpartition("_R")
+    grid = next((g for g in ("BF16", "E4M3", "E2M1x2") if grid_family(g) == family), None)
+    if grid is None or not rate.isdecimal() or str(int(rate)) != rate:
+        raise ValueError(f"invalid embedding format {fmt}")
+    q256 = int(rate)
+    validate_pact_rate(family, q256)
+    if grid == "E2M1x2":
+        if rows % 2:
+            raise ValueError("incomplete E2M1x2 tuple in embedding rows")
+        require_column_groups(cols, 16)
+    return _embedding_resident_bytes(grid, q256, rows, cols, degree)
+
+
+def _embedding_resident_bytes(grid_name, q256, rows, cols, degree):
+    """Exact EmbeddingLayout resident bytes per rank without importing torch or tessera.serving."""
+    from fractions import Fraction
+    from tessera.alphabet import grid_for_name
+    from tessera.grammar import bresenham_rate_schedule
+    from tessera.manifest import BodyKind, ScalePlaneKind, body_rate_cap
+    from tessera.vocab_geometry import embedding_partition
+    from tessera.wire_recipes import served_recipe
+
+    grid = grid_for_name(grid_name)
+    recipe = served_recipe(grid, q256)
+    if recipe.body != BodyKind.WINDOW or not 1 <= recipe.window_bits <= 16:
+        raise ValueError(f"unsupported embedding recipe for {grid_name}@{q256}")
+    rates = bresenham_rate_schedule(Fraction(q256 * grid.arity, 256), cols, cap=body_rate_cap(BodyKind.WINDOW, grid))
+    out = []
+    for rank in range(degree):
+        _, start, stop = embedding_partition(rows, degree, rank)
+        if start == stop:
+            out.append(0)
+            continue
+        col = body = 0
+        for rate in rates:
+            begin = col + start // grid.arity * rate
+            end = col + (-(-stop // grid.arity)) * rate
+            body += 2 + (end + 7) // 8 - begin // 8
+            col += rows // grid.arity * rate
+        table = 4 * grid.arity * (1 << recipe.window_bits)
+        if recipe.scale_plane == ScalePlaneKind.LUT:
+            groups = cols // 16
+            first, last = start * groups, stop * groups
+            scales = (last + 1) // 2 - first // 2 + 4 * 16 + 8 * groups
+        else:
+            scales = 4 * (stop - start)
+        out.append(body + table + scales + 9 * cols)
+    return out
+
+
+def lookup_wire_bytes(fmt, shape, blob_bytes):
+    from tessera.fused_frame import frame_bytes
+    rows, cols = shape
+    if fmt == "BF16":
+        return 2 * rows * cols
+    if type(blob_bytes) is not int or blob_bytes <= 0:
+        raise ValueError("missing embedding blob size")
+    return blob_bytes + frame_bytes(["embed_tokens"])
+
+
+def stock_lookup_owners(receipt, lookup):
+    """Release only the private stock backings of the verified reference lookup."""
+    runtime = lookup["runtime_module"]
+    if lookup["owner"] not in EMBEDDING_OWNERS or not runtime.endswith(".embed_tokens"):
+        raise ValueError("invalid embedding owner")
+    if len(lookup["shape"]) != 2 or any(type(x) is not int or x <= 0 for x in lookup["shape"]):
+        raise ValueError("invalid embedding shape")
+    owners = sorted((k, m) for k, op in receipt.scope.operators.items() if op.family == "stock"
+                    for m in op.modules if m in (runtime, runtime + ".gather"))
+    if not owners or receipt.inventory_basis != "resident_tensors":
+        raise ValueError("embedding lookup requires a complete stock census")
+    for row in receipt.resident_inventory:
+        keys = {(o.operator, o.module) for o in row.owners}
+        if keys.intersection(owners) and not keys.issubset(owners):
+            raise ValueError("embedding shares a backing outside its stock owner")
+    measured = receipt.resident_bytes_by_rank(phase=next(iter(receipt.scope.phases)), selected=owners)
+    if list(measured) != lookup_bytes(lookup["reference_format"], lookup["shape"], receipt.scope.tensor_parallel):
+        raise ValueError("reference embedding resident bytes differ from the census")
+    return owners
+
+
+def verify_lookup_storage(plan, assignment, backings):
+    emb = plan.get("embedding", {})
+    if "formats" not in emb:
+        return
+    fmt = selected_format(emb, assignment)
+    runtime = emb["runtime_module"]
+    measured = [0] * plan["tensor_parallel"]
+    for row in backings:
+        rank = row["rank"]
+        stock = f"rank{rank}/stock" if rank else "stock"
+        matches = [o["operator"] == stock and o["module"] in (runtime, runtime + ".gather") for o in row["owners"]]
+        if any(matches):
+            if not all(matches):
+                raise ValueError("shared embedding backing")
+            measured[rank] += row["byte_count"]
+    if measured != rank_bytes(emb, fmt) or measured != lookup_bytes(fmt, emb["shape"], len(measured)):
+        raise ValueError("served embedding resident bytes differ from the selected format")
+
+
+def reference_plan_digest(plan):
+    """Recover the exact single-format plan that a reused route capture pinned."""
+    from math import prod
+    from .digests import DIRECT_ASCII_STRICT as codec
+
+    emb = plan.get("embedding", {})
+    if "formats" not in emb or emb["reference_format"] == "BF16":
+        return None
+    fmt = emb["reference_format"]
+    fixed = {k: emb[k] for k in ("tensor", "owner", "runtime_module", "shape")}
+    fixed.update(format=fmt, entry=emb["entries"][fmt], resident_bytes_by_rank=rank_bytes(emb, fmt))
+    params = plan["quantizable_params"] - prod(emb["shape"])
+    return codec.sha256(plan | dict(embedding=fixed, quantizable_params=params,
+                                    unquantizable_unique_params=plan["unquantizable_unique_params"] + prod(emb["shape"])))

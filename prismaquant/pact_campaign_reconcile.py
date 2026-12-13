@@ -462,10 +462,11 @@ def _check_join(stage, request, output):
                     and sum(census["wire_container_bytes"].values()) == manifest["totals"]["on_disk_bytes"],
                     f"wire or resident bytes differ for {arm} rank {rank}")
             if embedding := plan.get("embedding"):
+                from .pact_embedding import rank_bytes, reference_format
                 modules = {embedding["runtime_module"], embedding["runtime_module"] + ".gather"}
                 selected = [(stock, m) for m in census["fixed_modules"] if m in modules]
                 require(receipt.resident_bytes_by_rank(phase=phase, selected=selected)[rank]
-                        == embedding["resident_bytes_by_rank"][rank], "embedding resident bytes differ")
+                        == rank_bytes(embedding, reference_format(embedding))[rank], "embedding resident bytes differ")
             if stage == "canary":
                 require(len(arms) == 1 and census["placement"]["layout"] == "uniform", "invalid bootstrap arm")
     refs = dict(receipt=_file(output / ref["path"]), scope=_file(output / "scope.json"))

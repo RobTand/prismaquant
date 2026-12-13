@@ -276,6 +276,21 @@ def _reports(root, put, plan, topology, source, members, frames, wires, fixed_me
     if fixed_members:
         receipt["evidence"]["manifest/measured"] = put("measured-producer.json", _json(root / "arm-0" / MANIFEST))
     receipt["resident_inventory"] = [dict(row, evidence="resident_tensors") for row in records]
+    lookup = None
+    emb = _json(root / plan["path"]).get("embedding", {})
+    if "formats" in emb:
+        from prismaquant.commingling_receipt import ComminglingReceipt
+        from prismaquant.pact_campaign_mixed import lookup_prices
+        owner = emb["owner"]
+        b2[owner] = {fmt: dict(shape=emb["shape"], b2=loss, wire_sha256=None if not loss else wires[fmt][owner]["blob_sha256"])
+                     for fmt, loss in zip(emb["formats"], (3, 1, 0), strict=True)}
+        parsed = ComminglingReceipt.parse(receipt, directory=root, expected_scope=scope)
+        lookup, slots, choices, prices = lookup_prices(emb, parsed, b2, wires)
+        frames.update(prices)
+        fixed -= emb_stock[1]
+        stock_owners.remove(*slots)
+        members = members | {owner: (owner,)}
+        options[owner] = dict(zip(emb["formats"], choices, strict=True))
     shared = dict(scope=put("scope.json", scope), receipt=put("receipt.json", receipt),
                   sensitivity=[put("b2.json", {"per_unit": b2})], plan_inputs=plan, topology=topology, image=QWEN4_IMAGE,
                   catalog=put("wires.json", dict(catalog=wires, source_files=source, plan_inputs=plan)))
@@ -286,9 +301,9 @@ def _reports(root, put, plan, topology, source, members, frames, wires, fixed_me
         dest = root / edition
         families = {fmt.split("_R")[0] for fmt in menu}
         schedules = tuple(tuple(option for option in row.values()
-                                if all(fmt.split("_R")[0] in families for fmt in option.assignment.values()))
+                                if all(fmt == "BF16" or fmt.split("_R")[0] in families for fmt in option.assignment.values()))
                           for row in options.values())
-        schedule = asdict(one_block(root, receipt, schedules[0][0], blocks=schedules, fixed_resident=(fixed,),
+        schedule = asdict(one_block(root, receipt, schedules[0][0], blocks=schedules, fixed_resident=(fixed,), embedding=lookup,
                                     fixed_wire=sum(fixed_frames.values()), fixed_families=fixed_families,
                                     edges=dict.fromkeys(scope["phases"], edges)).schedule)
         schedule_ref = write(dest, "schedule.json", codec.encoded(schedule))
@@ -404,7 +419,16 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
         fixed_text["lm_head.weight"] = np.zeros((2, 2), dtype=np.float16)
     fixed_text.update({key: np.arange(size // 2, dtype=np.float16) for key, size in optional.items()})
     plan_extra = {}
-    if embed_format:
+    dynamic = isinstance(embed_format, list)
+    raw = {}
+    if dynamic:
+        from prismaquant.pact_campaign_plan import _plan_embedding
+        shape = [2048, 256]
+        raw[FIXED] = torch.arange(2048 * 256).reshape(shape).bfloat16()
+        plan_extra["embedding"] = emb = _plan_embedding(dict(candidate_formats=dict(embedding=embed_format)), source_config,
+                                                        {FIXED: dict(shape=shape, dtype="BF16")}, [], 1)
+        emb_res, = emb["resident_bytes_by_rank"][embed_format[0]]
+    elif embed_format:
         from prismaquant.pact_campaign_plan import _embedding_resident_bytes
         emb_res = _embedding_resident_bytes("E2M1x2", 896, 512, 256, 1)[0]
         plan_extra["embedding"] = dict(tensor=FIXED, owner=emb_owner, runtime_module=emb_rt, format=embed_format,
@@ -416,10 +440,12 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
     source_ref = put("source/config.json", source_config)
     original = source_dir / "original.safetensors"
     save_torch_file({k: torch.from_numpy(v) for k, v in fixed_text.items()}
-                    | {PLE: torch.tensor([7, 8], dtype=torch.bfloat16)}, original)
+                    | raw | {PLE: torch.tensor([7, 8], dtype=torch.bfloat16)}, original)
     source = put("source.json", {original.name: file_sha256hex(original)})
-    quant_params = sum(len(units) * 4 for units in members.values())
+    quant_params = sum(len(units) * 4 for units in members.values()) + sum(t.numel() for t in raw.values())
     first_fixed = sum(tensor.size for tensor in fixed_text.values())
+    if dynamic:
+        plan_extra["unquantizable_unique_params"] = first_fixed + 4 * sum(map(len, fixed_members.values())) + 2
     plan = put("plan.json", dict(topology_sha256=topology["sha256"],
                                  total_unique_params=quant_params + first_fixed
                                  + 4 * sum(map(len, fixed_members.values())) + 2,
@@ -501,18 +527,29 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
             scales = (dict(w13=0.5, w2=0.25) if is_routed else dict(dense=0.5)) if static else None
             frames[f"{block_format_key(assignment)}/{module}"] = dict(container_bytes=frame, projections={}, roles_sha256=codec.sha256(roles),
                                            operative_scales=scales)
-        if embed_format:
-            eblob = bytes(range(16))
-            eframe = pack_fused([("embed_tokens", 512, eblob)])
+        lookup_fmt = embed_format[i] if dynamic else embed_format
+        if lookup_fmt and lookup_fmt != "BF16":
+            height, width = plan_extra["embedding"]["shape"]
+            grid, rate = (("BF16", int(lookup_fmt.split("_R")[1])) if dynamic else ("E2M1x2", 896))
+            family, plane = ("TESSERA_BF16", "CHANNEL") if dynamic else ("TESSERA_NVFP4", "LUT")
+            size = emb["resident_bytes_by_rank"][lookup_fmt][0] if dynamic else emb_res
+            eblob = bytes(range(16)) * (i + 1 if dynamic else 1)
+            eframe = pack_fused([("embed_tokens", height, eblob)])
             tensors[emb_owner + ".wire_bytes"] = np.frombuffer(eframe, dtype=np.uint8)
-            modules[emb_owner] = dict(structure="embedding_gather", family="TESSERA_NVFP4", grid="E2M1x2", q256=896, rows=512, cols=256,
-                wire_bytes=len(eframe), container_bytes=len(eframe), resident_bytes_resident_mode=emb_res, resident_bytes_by_rank=[emb_res],
-                roles=[dict(tensor=FIXED, role="embed_tokens", rows=512, cols=256, q256=896, blob_bytes=len(eblob))])
-            groups[emb_owner] = dict(format="TESSERA", targets=[emb_owner], scheme=dict(structure="embedding_gather", family="TESSERA_NVFP4",
-                grid="E2M1x2", q256=896, body="WINDOW", plane="LUT", rows=512, columns=256, roles=[["embed_tokens", 512]], wire_bytes=len(eframe)))
-            # Stage 2 prices a sidecar by its roles and its wire digest (sidecar_frame_identity).
-            frames[f"{embed_format}/{emb_owner}"] = dict(roles_sha256=codec.sha256(modules[emb_owner]["roles"]),
-                operative_scales=None, container_bytes=len(eframe), wire_digests={emb_owner + ".wire_bytes": embed_price_digest or bytes_sha256hex(eframe)})
+            schema = dict(structure="embedding_gather", family=family, grid=grid, q256=rate, rows=height, wire_bytes=len(eframe))
+            modules[emb_owner] = dict(schema, cols=width, container_bytes=len(eframe), resident_bytes_resident_mode=size,
+                resident_bytes_by_rank=[size], roles=[dict(tensor=FIXED, role="embed_tokens", rows=height, cols=width,
+                                                          q256=rate, blob_bytes=len(eblob))])
+            groups[emb_owner] = dict(format="TESSERA", targets=[emb_owner], scheme=dict(schema, body="WINDOW", plane=plane,
+                columns=width, roles=[["embed_tokens", height]]))
+            frame = dict(roles_sha256=codec.sha256(modules[emb_owner]["roles"]), operative_scales=None,
+                         container_bytes=len(eframe), wire_digests={emb_owner + ".wire_bytes": embed_price_digest or bytes_sha256hex(eframe)})
+            frames[f"{lookup_fmt}/{emb_owner}"] = frame
+            if dynamic:
+                digest = bytes_sha256hex(eblob)
+                wires.setdefault(lookup_fmt, {})[emb_owner] = dict(blob_sha256=digest, source_wire_sha256=digest,
+                    blob_bytes=len(eblob), frame=frame, identity=dict(unit=emb_owner, source=dict(shape=shape),
+                                                                   recipe=emb["entries"][lookup_fmt]))
         if mtp_wire_format:
             mblob = b"\x02\x02\x02"
             mframe = pack_fused([("o_proj", 256, mblob)])
@@ -525,9 +562,15 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
             frames[f"{mtp_wire_format}/{mtp_mod}"] = dict(roles_sha256=codec.sha256(modules[mtp_mod]["roles"]),
                 operative_scales=None, container_bytes=len(mframe), wire_digests={mtp_mod + ".wire_bytes": bytes_sha256hex(mframe)})
         tensors.update(fixed_text)
-        save_file(tensors, dest / "model.safetensors")
+        ignored = []
+        if lookup_fmt == "BF16":
+            tensors = {key: torch.from_numpy(value.copy()) for key, value in tensors.items()} | raw
+            save_torch_file(tensors, dest / "model.safetensors")
+            ignored.append(emb_owner)
+        else:
+            save_file(tensors, dest / "model.safetensors")
         conf = put(f"arm-{i}/{CONFIG}", dict(**source_config,
-                   quantization_config=dict(quant_method="tessera", format="mixed-precision", config_groups=groups, ignore=[])))
+                   quantization_config=dict(quant_method="tessera", format="mixed-precision", config_groups=groups, ignore=ignored)))
         gate = dict(contract="tessera/serving/runtime_contract.json", contract_version=81, construction_census={},
                     allow_unserveable=False, allow_unrouted=False, passthrough_unrouted=False,
                     unserveable_overrides=[], unrouted=[], research_selected_decoder_only=[],
@@ -2842,6 +2885,17 @@ def test_qwen4_plan_and_export_nested_embedding_and_mtp_layers(tmp_path, monkeyp
         entry={"grid": "E2M1x2", "q256": 896}, shape=[512, 256], resident_bytes_by_rank=emb_res,
     )
     assert topo["fixed_resident"] == [sum(plan["fixed_source_bytes"].values()) + emb_res[0]]
+    from prismaquant.pact_embedding import reference_plan_digest
+    variable = plan_spec.copy()
+    formats = [variable.pop("embedding_format"), BF + "_R1536", "BF16"]
+    variable["candidate_formats"] = variable["candidate_formats"] | dict(embedding=formats)
+    build_campaign_plan(variable, tmp_path, tmp_path / "variable")
+    dynamic = _json(tmp_path / "variable/plan_inputs.json")
+    assert (tmp_path / "variable/topology.json").read_bytes() == (out / "topology.json").read_bytes()
+    assert reference_plan_digest(dynamic) == file_sha256hex(out / "plan_inputs.json")
+    assert dynamic["quantizable_params"] == plan["quantizable_params"] + 512 * 256
+    assert dynamic["unquantizable_unique_params"] == plan["unquantizable_unique_params"] - 512 * 256
+    assert dynamic["fixed_source_bytes"] == plan["fixed_source_bytes"] and FIXED not in dynamic["fixed_source_bytes"]
     assert set(plan["mtp_plan"]["formats"]) == {
         "mtp.layers.0.mlp.experts", "mtp.layers.0.self_attn.qkv_proj", "mtp.layers.0.self_attn.o_proj",
         "mtp.layers.0.mlp.shared_expert.gate_up_proj", "mtp.layers.0.mlp.shared_expert.down_proj",
@@ -3147,3 +3201,49 @@ def test_public_package_requires_a_public_mirror_of_the_priced_image(tmp_path, m
     assert index["serving_image"] == QWEN4_IMAGE and index["public_serving_image"] == mirror
     card = (root / "main" / REVISION_README).read_text()
     assert mirror in card and QWEN4_IMAGE not in card and "org/base" in card
+
+
+def test_embedding_frontier_packages_each_budget_and_authenticates_raw_bytes(tmp_path, monkeypatch):
+    from prismaquant.pact_campaign_report import compare_variant_frontiers
+
+    formats = [BF + "_R1024", BF + "_R1536", "BF16"]
+    spec = _make_campaign(tmp_path, monkeypatch, embed_format=formats)
+    spec.update(repo_id="rdtand/fixture", base_model="org/base",
+                public_serving_image="ghcr.io/owner/test@" + QWEN4_IMAGE.split("@")[1])
+    variants = spec["variants"]
+    comparison = compare_variant_frontiers(variants, tmp_path)
+    plan = _json(tmp_path / "plan.json")
+    for point in comparison["variants"]["blackwell"]["cases"]["full"]["pareto_curve"]:
+        disk = point["wire_bytes"] + sum(plan["fixed_source_bytes"].values())
+        assert point["total_disk_bytes"] == disk
+        assert point["whole_model_disk_bpp"] == 8 * disk / plan["total_unique_params"]
+        assert point["whole_model_resident_bpp"] == 8 * sum(point["resident_by_rank"]) / plan["total_unique_params"]
+        assert point["payload_bpp"] == 8 * point["wire_bytes"] / plan["quantizable_params"]
+    _, _, frontier, _ = catalog_frontier(tmp_path, variants["blackwell"])
+    assert frontier["independent_python_verified"]
+    owner = FIXED.removesuffix(".weight")
+    assert {p["assignment"][owner] for p in frontier["points"]} == set(formats)
+    root = _package(tmp_path, spec)
+    verify_revision_trees(root, spec=tmp_path / "hf.json")
+    catalog = _open(root)
+    for name, raw_lookup in (("main", False), ("blackwell-max-vl", True)):
+        assert _json(root / name / "shipcard.json")["build"]["revision"] == name
+        assert (owner in _json(root / name / CONFIG)["quantization_config"]["ignore"]) == raw_lookup
+        assert (owner in _json(root / name / MANIFEST)["modules"]) != raw_lookup
+    emb = plan["embedding"]
+    index = sorted(catalog.table["blocks"]).index(owner)
+    for fmt in formats:
+        cap = gb_bytes("18") + emb["resident_bytes_by_rank"][fmt][0]
+        selected = catalog.select(cap, "blackwell")
+        assert selected.resident_bytes == cap and selected.formats[index] == fmt
+        assert [s for s in catalog.selected_files(selected) if s.startswith("embed-tokens-")] == [
+            f"embed-tokens-{fmt.lower()}.safetensors"]
+    raw = root / "catalog" / "embed-tokens-bf16.safetensors"
+    with safe_open(raw, framework="pt") as handle:
+        assert torch.equal(handle.get_tensor(FIXED), torch.arange(2048 * 256).reshape(2048, 256).bfloat16())
+    raw.chmod(0o644)
+    with raw.open("r+b") as stream:
+        stream.seek(-1, 2)
+        stream.write(b"\x00")
+    with pytest.raises(ValueError, match="digest|SHA-256|differ|changed"):
+        verify_revision_trees(root, spec=tmp_path / "hf.json")

@@ -5370,6 +5370,9 @@ def stage1_bundle(tmp_path, monkeypatch, put, request):
                                                      Layer(1, experts=Experts())])
             self.model.head = linear()
 
+        def get_input_embeddings(self):
+            return self.model.emb
+
         def forward(self, input_ids, use_cache):
             x = self.model.emb(input_ids)
             for layer in self.model.layers:
@@ -5428,6 +5431,32 @@ def stage1_bundle(tmp_path, monkeypatch, put, request):
     spec["route_capture"] = put("route_capture.json", dict(inputs=spec, routing_traces=spec["routing_traces"]))
     parts = []
     with fixture_build():
+        if getattr(request, "param", None) == "lookup":
+            from prismaquant.pact_campaign_plan import _plan_embedding
+            fmt, key = BF + "_R1024", EMB + ".weight"
+            cfg = dict(architectures=[QWEN4_ARCH], tie_word_embeddings=False)
+            weight = model.get_input_embeddings().weight
+            header = {key: dict(shape=list(weight.shape), dtype="BF16")}
+            plan["environment"] = dict(capture=dict(image=QWEN4_IMAGE), serving=dict(image=None))
+            spec["environment"] = dict(plan["environment"], serving=dict(image=QWEN4_PLAN_IMAGE))
+            monkeypatch.setenv("PACT_IMAGE_DIGEST", QWEN4_IMAGE.split("@")[1])
+            plan.update(embedding=_plan_embedding(dict(embedding_format=fmt), cfg, header, [], 1),
+                        quantizable_params=1000, total_unique_params=1300, unquantizable_unique_params=300)
+            previous = put("v88.json", plan)
+            spec["route_capture"] = put("reuse", dict(inputs=spec | dict(plan_inputs=previous), routing_traces=spec["routing_traces"]))
+            menu = dict(candidate_formats=dict(embedding=[fmt, "BF16"]))
+            plan.update(embedding=_plan_embedding(menu, cfg, header, [], 1),
+                        quantizable_params=1256, unquantizable_unique_params=44)
+            spec["plan_inputs"] = put("v89.json", plan)
+            grid = get_tessera_family(BF).payload_grid()
+            recipe = served_recipe(grid, 1024, "dense")
+            blob = encode_linear_planes(weight.float(), name=key, grid=grid, q256=1024, **vars(recipe))[0].blob
+            ref = write(tmp_path, "lookup.tessera", blob)
+            record = dict(file=ref["path"], rel_path=ref["path"], blob_bytes=len(blob), blob_sha256=ref["sha256"],
+                          source_wire_sha256=ref["sha256"], identity=dict(unit=EMB, source=tensor_identity(weight),
+                          calibration=None, recipe=dict(grid="BF16", q256=1024)))
+            spec["embedding_wire"] = put("lookup.json", dict(inputs=dict(spec, image=QWEN4_PLAN_IMAGE),
+                                                             catalog={fmt: {EMB: record}}))
         for j, (name, start, end) in enumerate([*bounds, (fixed, 0, 1)]):
             item = dict(block=name, start=start, end=end)
             block, members, formats = shard_roster(plan, topo, spec | item)
@@ -5469,6 +5498,39 @@ def stage1_bundle(tmp_path, monkeypatch, put, request):
     monkeypatch.setattr(probe, "pinned_snapshot", snapshot)
     return SimpleNamespace(spec=spec, parts=parts, guard=guard, teacher=teacher, snapshot=snapshot,
                            forwards=forwards, stage=probe.stage1, model=model)
+
+
+@pytest.mark.parametrize("stage1_bundle", ["lookup"], indirect=True)
+def test_lookup_joins_the_decoder_draw_with_deferred_serving_image(tmp_path, stage1_bundle, put):
+    from prismaquant.pact_campaign_jobs import join_stage1
+    from prismaquant.pact_campaign_io import captured_trace, embedding_catalog
+
+    run, out, joined = stage1_bundle, tmp_path / "bundle", tmp_path / "joined"
+    out.mkdir()
+    run.stage(run.spec | dict(shards=run.parts), tmp_path, out, device="cpu")
+    shards = [dict(r, path=str(out / r["path"])) for r in campaign_json((out / "bundle.json").read_bytes())["shards"]]
+    join_stage1(run.spec | dict(shards=shards), tmp_path, joined)
+    catalog = campaign_json((joined / "catalog.json").read_bytes())["catalog"]
+    costs = [read_pin(joined, ref)["per_unit"] for ref in campaign_json((joined / "sensitivity.json").read_bytes())]
+    choices, = [row[EMB] for row in costs if EMB in row]
+    fmt = BF + "_R1024"
+    assert choices[fmt]["b2"] > 0 and choices[fmt]["wire_sha256"] == catalog[fmt][EMB]["blob_sha256"]
+    assert choices["BF16"]["b2"] == 0 and choices["BF16"]["wire_sha256"] is None
+    previous = {k: file_pin(joined / (k + ".json")) for k in ("catalog", "sensitivity")}
+    repeated = tmp_path / "incremental"
+    first = run.parts[0]["block"]
+    join_stage1(run.spec | dict(previous=previous, unit_formats={first: list(costs[0][first])},
+                                shards=shards[:1]), tmp_path, repeated)
+    assert (repeated / "sensitivity.json").read_bytes() == (joined / "sensitivity.json").read_bytes()
+    plan = read_pin(tmp_path, run.spec["plan_inputs"])
+    wire = read_pin(tmp_path, run.spec["embedding_wire"])
+    _, exported = embedding_catalog(plan, dict(run.spec, image=QWEN4_PLAN_IMAGE), tmp_path)
+    assert exported[fmt][EMB]["blob_sha256"] == catalog[fmt][EMB]["blob_sha256"]
+    wrong = put("wrong-serving-image", dict(wire, inputs=dict(wire["inputs"], image=QWEN4_IMAGE)))
+    with pytest.raises(ValueError, match="differ on environment"):
+        embedding_catalog(plan, dict(run.spec, embedding_wire=wrong), tmp_path)
+    with pytest.raises(ValueError, match="different plan_inputs"):
+        captured_trace(dict(plan, experts={}), run.spec, tmp_path)
 
 
 def assert_layer_major(forwards, reverse_passes):
@@ -7732,6 +7794,8 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
     gate = write(tmp_path, "gate", save({"input_ids": (torch.arange(1024, dtype=torch.int32) + 2048).reshape(2, 512)}))
     source_files = put("files", {"model.safetensors": "1" * 64})
     contract_ref = write(tmp_path, "contract.json", snapshot.raw)
+    blob = write(tmp_path, "decoder-wire", b"w")
+    digest = blob["sha256"]
     rt = dict(
         **QWEN4_CODE, packages={"torch": "2.14.0+cu130"}, tp=1,
         flags={"engine_options": '{"dtype":"bfloat16"}'}, execution_mode="eager",
@@ -7761,6 +7825,10 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
         plan_doc["runtime_modules"] = {m: profile.to_vllm_internal_name(m) for m in order}
         if sidecars:
             plan_doc.update(sidecar_plan(monkeypatch))
+        if sidecars == "lookup":
+            from prismaquant.pact_campaign_plan import _plan_embedding
+            plan_doc["embedding"] = _plan_embedding(dict(candidate_formats=dict(embedding=[STATIC_NVFP4, "BF16"])),
+                plan_doc | dict(tie_word_embeddings=False), {EMB + ".weight": dict(dtype="BF16", shape=list(EMB_SHAPE))}, [], 1)
         side, gather = (sidecar_wires(), [EMB_RT + ".gather"]) if sidecars else (NO_SIDECARS, [])
         extra, emb_resident = side.bytes, sum(side.resident) if sidecars else 0
         totals = {"per_rank": {"tp_size": 1}} if sidecars else {}
@@ -7787,7 +7855,7 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
                 wire_bytes[m] = sz
                 mods_manifest[m] = dict(
                     family="TESSERA_BF16", activation_contract="bf16_unquantized", container_bytes=sz,
-                    roles=[dict(tensor=f"{m}.weight", rows=rows, cols=1024, q256=rung, cached_blob_sha256="a" * 64)],
+                    roles=[dict(tensor=f"{m}.weight", rows=rows, cols=1024, q256=rung, cached_blob_sha256=digest)],
                 )
                 op_key = f"{fmt}/{m}"
                 ops[op_key] = dict(
@@ -7870,14 +7938,15 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
         assert lo < price["estimate_ticks"] < hi and price["aa_band_ticks"] > 0
 
     catalog = put("catalog.json", {"catalog": {
-        fmt: {m: dict(blob_sha256="a" * 64, source_wire_sha256="a" * 64, blob_bytes=1) for m in order} for fmt in fmts
+        fmt: {m: dict(blob_sha256=digest, source_wire_sha256=digest, blob_bytes=1, rel_path=blob["path"])
+              for m in order} for fmt in fmts
     }})
     b2 = put("b2.json", dict(
         plan_inputs_sha256=plan["sha256"], weights_sha256="1" * 64, routing_traces_sha256=None,
         fit_ids_sha256=fit["sha256"], total_seqs=2, k_probes=1, seed_base=42, seq_len=512,
         token_scope="fixture", probe_distribution="fixture", temperature=1, components=["W", "A", "WA"],
-        per_unit={m: {fmt_lo: dict(b2=2.0, shape=[1024, 1024], wire_sha256="a" * 64),
-                      fmt_hi: dict(b2=1.0, shape=[1024, 1024], wire_sha256="a" * 64)} for m in order},
+        per_unit={m: {fmt_lo: dict(b2=2.0, shape=[1024, 1024], wire_sha256=digest),
+                      fmt_hi: dict(b2=1.0, shape=[1024, 1024], wire_sha256=digest)} for m in order},
     ))
     prices_dir = tmp_path / "prices-ok"
     price_spec = dict(
@@ -7927,6 +7996,44 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
     assert (wire == sum(containers.values()) - sum(side.bytes.values()) == priced["uniform_endpoints"]["lo"]["wire_bytes"]
             == plain["uniform_endpoints"]["lo"]["wire_bytes"] == lo_uniform(s_out, s_prices)["wire_bytes"])
     assert bpp == 8 * wire / priced["quantizable_params"]
+    # Reuse the measured gather as the reference and release its storage exactly once.
+    from tessera.fused_frame import frame_bytes
+    d_topo, d_plan, d_spec = build_inputs("lookup", sidecars="lookup")
+    stage, dest = tmp_path / "lookup-stage2", tmp_path / "lookup-prices"
+    assemble_stage2(d_spec, tmp_path, stage)
+    frame = side.prices[f"{STATIC_NVFP4}/{EMB}"]
+    lookup_catalog = read_pin(tmp_path, catalog)
+    shape = list(EMB_SHAPE)
+    lookup_catalog["catalog"][STATIC_NVFP4] = {EMB: dict(blob_sha256="b"*64, source_wire_sha256="b"*64,
+        blob_bytes=frame["container_bytes"] - frame_bytes(["embed_tokens"]), frame=frame,
+        identity=dict(unit=EMB, recipe=EMB_ENTRY, source=dict(shape=shape)))}
+    costs = read_pin(tmp_path, b2) | dict(plan_inputs_sha256=d_plan["sha256"])
+    costs["per_unit"][EMB] = {STATIC_NVFP4: dict(b2=1., shape=shape, wire_sha256="b"*64),
+                              "BF16": dict(b2=0., shape=shape, wire_sha256=None)}
+    cap = 64 + side.resident[0] + 90 + 91 + 92 + 93
+    continuous = dict(adaptive={}, platform="sm_121", reference_formats=dict.fromkeys(order, fmt_lo),
+                      budgets=[dict(resident_bytes=cap, fixed_bytes=64 + side.resident[0])])
+    assemble_prices(price_spec | dict(plan_inputs=d_plan, topology=d_topo, sensitivity=[put("lookup-cost", costs)],
+                                      catalog=put("lookup-catalog", lookup_catalog),
+                                      receipt=file_pin(stage / "commingling_penalties.json"),
+                                      scope=file_pin(stage / "scope.json"), continuous=continuous,
+                                      allowed_formats=[*fmts, STATIC_NVFP4, "BF16"]), tmp_path, dest,
+                    lambda *a, **k: {"agreement": {"agrees": True}, "problems": [], "platform": "sm_121"}, lambda _info: None)
+    schedule = campaign_json((dest / "schedule.json").read_bytes())
+    dynamic = campaign_json((dest / "prices.json").read_bytes())
+    proposal, = read_pin(dest, dynamic["continuous_proposals"])["proposals"]
+    assert proposal["assignment"] == dict.fromkeys(order, fmt_hi) and proposal["resident_bytes"] == cap
+    assert schedule["embedding"]["owner"] == EMB and schedule["fixed_resident"] == [64]
+    assert schedule["fixed_owners"] == [["stock", "norm"]]
+    assert dynamic["quantizable_params"] == plain["quantizable_params"] + 96 * 64
+    assert dynamic["uniform_endpoints"]["lo"]["wire_bytes"] == wire + side.bytes[EMB]
+    assert [o["resident_bytes"] for o in schedule["blocks"][-1]] == [side.resident, [128 * 64 * 2]]
+    solved = solve_and_publish_v2(receipt=PinnedFile(stage / "commingling_penalties.json", file_sha256hex(stage / "commingling_penalties.json")),
+        expected_scope=campaign_json((stage / "scope.json").read_bytes()),
+        schedule=PinnedFile(dest / "schedule.json", dynamic["schedule"]["sha256"]),
+        workload=prefill_workload(512), caps=WorkloadCaps(None, None, None, None),
+        objective="prefill_ms", goal="frontier", max_loss_rel=0)
+    assert solved["independent_python_verified"] and solved["points"]
     # A Stage 2 census that has no content digest of the sidecar frames cannot price them.
     n_topo, n_plan, n_spec = build_inputs("no-digests", sidecars=True, digests=False)
     assemble_stage2(n_spec, tmp_path, tmp_path / "stage2-no-digests")
@@ -9222,3 +9329,94 @@ def test_wire_producer_write_and_read(wire_campaign, tmp_path, monkeypatch, put,
     )
     with pytest.raises(ValueError, match="gcnArchName"):
         probed_wire_gpu_arch(bad_rocm)
+
+
+def test_dynamic_embedding_menu_and_export(tmp_path, campaign_checkout, embedding_inputs, put, monkeypatch):
+    from safetensors.torch import load_file
+    from prismaquant.pact_campaign_plan import deployed
+    from prismaquant.pact_campaign_plan import _plan_embedding
+    from prismaquant.pact_campaign_offload import export_arm
+    from prismaquant.pact_campaign_wire import wire_embedding, scored_wires
+    from prismaquant.pact_embedding import lookup_bytes, lookup_wire_bytes, verify_lookup_storage
+
+    plan = read_pin(tmp_path, embedding_inputs["plan_inputs"])
+    config = campaign_json((Path(plan["model"]) / "config.json").read_bytes())
+    tensor = EMB + ".weight"
+    shape = [64, 256]
+    header = {tensor: dict(dtype="BF16", shape=shape)}
+    low, high = BF + "_R1024", BF + "_R1536"
+    formats = [low, high, "BF16"]
+    def menu(fs, **extra):
+        return _plan_embedding(dict(candidate_formats=dict(embedding=fs), **extra), config, header, [], 1)
+    with pytest.raises(ValueError, match="cannot combine"):
+        menu(formats, embedding_format=low)
+    for bad in ([], [low, low], "BF16"):
+        with pytest.raises(ValueError, match="nonempty, unique"):
+            menu(bad)
+    for i, tier in enumerate(("a16", "fp8", "blackwell")):
+        all_formats = formats + ["TESSERA_E4M3_K1_R1024", "TESSERA_E2M1_K2_R896"]
+        assert menu(all_formats, platform_tier=tier)["formats"] == all_formats[:3+i]
+    assert lookup_bytes("BF16", [96, 64], 2) == [64 * 64 * 2] * 2
+    assert lookup_wire_bytes("BF16", [96, 64], None) == 96 * 64 * 2
+    full = [low, high, BF + "_R2048", BF + "_R2816", "BF16"]
+    assert menu(full)["formats"] == full
+    from prismaquant.pact_campaign_select import unit_structures
+    from prismaquant.select_validated_frontier import _layer_config_from_assignment
+    emb = menu(formats)
+    roles = unit_structures({}, {EMB: [EMB]}, emb)
+    control = _layer_config_from_assignment({EMB: low}, roles)[EMB]
+    assert control["tessera_format"] == low and control["tessera_body_rate_q256"] == 1024
+    assert emb["resident_bytes_by_rank"]["BF16"] == [64 * 256 * 2]
+    plan.update(embedding=emb)
+    spec = embedding_inputs | dict(plan_inputs=put("dynamic-plan", plan))
+    directory = tmp_path / "lookups"
+    ref = wire_embedding(spec, tmp_path, directory)
+    catalog = read_pin(directory, ref)["catalog"]
+    assert set(catalog) == {low, high} and len(list(directory.glob("*.tessera"))) == 2
+    base = embedding_arm(tmp_path, spec, monkeypatch)
+    joined = read_pin(tmp_path, base["catalog"])
+    source = load_file(Path(plan["model"]) / "model.safetensors")[tensor]
+    for fmt, entries in catalog.items():
+        row = entries[EMB]
+        assert row["frame"]["container_bytes"] > row["blob_bytes"]
+        scored_wires({EMB: source}, [fmt], directory, catalog, {EMB: tensor}, {})
+        joined["catalog"].setdefault(fmt, {}).update(entries)
+    base.update(catalog=put("joined", joined), embedding_wire=dict(ref, path=str(directory / ref["path"])))
+    dest = tmp_path / "export-jobs"
+    pins = {key: base[key] for key in ("plan_inputs", "topology", "image")}
+    measurement = dict(device="cuda", catalog=base["catalog"], embedding_wire=base["embedding_wire"])
+    jobs(dict(pins, stage="export-arm", work_dir=str(tmp_path / "work"), arms={"lookup": {}},
+              measurement=measurement), tmp_path, dest, dest)
+    job, = campaign_json((dest / "jobs.json").read_bytes())
+    mounts = campaign_json(job["argv"][4].encode())["container"]["mounts"]
+    assert [m for m in mounts if m["target"] == str(directory)] == [
+        dict(source=str(directory), target=str(directory), readonly=True)]
+    for i, fmt in enumerate(formats):
+        assignment = {"lm_head": low, EMB: fmt}
+        arm = base | dict(assignment=put(f"assignment-{i}", assignment))
+        output = tmp_path / f"arm-{i}"
+        export_plan(arm, tmp_path, output)
+        export_arm(arm, tmp_path, output)
+        checkpoint = output / "checkpoint"
+        manifest = campaign_json((checkpoint / "tessera_serving_manifest.json").read_bytes())
+        modules, actual = deployed(plan, read_pin(tmp_path, spec["topology"]), manifest)
+        assert actual == assignment
+        config = campaign_json((checkpoint / "config.json").read_bytes())
+        assert (EMB in config["quantization_config"]["ignore"]) == (fmt == "BF16")
+        if fmt == "BF16":
+            assert EMB not in modules
+            binding = campaign_json((output / "export_binding.json").read_bytes())
+            assert torch.equal(load_file(checkpoint / binding["tensors"][tensor])[tensor], source)
+        else:
+            assert modules[EMB]["resident_bytes_by_rank"] == emb["resident_bytes_by_rank"][fmt]
+            assert modules[EMB]["container_bytes"] == catalog[fmt][EMB]["frame"]["container_bytes"]
+        backing = dict(rank=0, byte_count=emb["resident_bytes_by_rank"][fmt][0],
+                       owners=[dict(operator="stock", module=emb["runtime_module"])])
+        verify_lookup_storage(plan, assignment, [backing])
+        with pytest.raises(ValueError, match="resident bytes"):
+            verify_lookup_storage(plan, assignment, [dict(backing, byte_count=backing["byte_count"] + 1)])
+    blob = Path(catalog[high][EMB]["file"])
+    blob.write_bytes(bytes(blob.stat().st_size))
+    from prismaquant.io_engine import EntryError
+    with pytest.raises(EntryError, match="checksum changed"):
+        scored_wires({EMB: source}, [high], directory, catalog, {EMB: tensor}, {})

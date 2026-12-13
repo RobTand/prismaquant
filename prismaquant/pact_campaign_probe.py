@@ -185,6 +185,8 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
     require(unrouted.isdisjoint(dense), "dense owner marked unrouted")
     contracts = {}
     for name, menu in menus.items():
+        if structures and structures[name] == "embedding":
+            continue
         groups = {}
         for fmt in dict.fromkeys(menu):
             spec = spec_for(fmt, structure=structures[name] if structures is not None else None)
@@ -207,6 +209,22 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
         for _, x, _, _ in window:
             uses[x] += 1
         for names, x, weights, gradient in window:
+            if len(names) == 1 and structures and structures.get(names[0]) == "embedding":
+                name, = names
+                weight, = weights
+                ids = x.reshape(-1)
+                seen[name] = seen.get(name, 0) + gradient.any()
+                grad = gradient.float().reshape(probes, -1)
+                source = weight.index_select(0, ids).float()
+                for fmt in menus[name]:
+                    key = name, fmt
+                    if fmt == "BF16":
+                        totals[key] = grad.new_zeros(())
+                    else:
+                        delta = renders[key].index_select(0, ids).float() - source
+                        z = grad @ delta.flatten()
+                        totals[key] = totals.get(key, 0) + z.double().square().sum() / (2 * probes)
+                continue
             rows = x.reshape(-1, x.shape[-1]).float()
             for name, w, g in zip(names, weights, gradient.split([w.shape[0] for w in weights], -1), strict=True):
                 if name not in menus:  # Unrequested sibling of a packed projection.
@@ -602,6 +620,9 @@ def _stage1_saved_activations(config, first_layer, tokens):
 
 def _stage1_layer_bytes(config, layer, tokens, width, dense, stacks, traces, probes, boundary, batch=1):
     """Charge one call of a layer recompute with its taps and the probe cotangents on both sides."""
+    if layer == -1:
+        # Prelude, incoming probes and their read ahead, tapped gradients and FP32 lookup rows.
+        return batch * ((4 * probes + 3) * boundary + tokens * (4 * config.hidden_size * (3 * probes + 5) + 8))
     tapped = sum(module.out_features for module in dense.values()) + sum(
         traces[at]["topk_ids"].shape[-1] * sum(getattr(module, parent).shape[-2] for parent in groups)
         for module, groups, at in stacks)
@@ -713,7 +734,8 @@ def _stage1(spec, base, output, device, lifetime):
 
     plan = read_pin(base, spec["plan_inputs"])
     measured_environment(plan, spec, "capture")
-    rosters = campaign_rosters(plan, read_pin(base, spec["topology"]), spec, "Stage 1", base)
+    topology = read_pin(base, spec["topology"])
+    rosters = campaign_rosters(plan, topology, spec, "Stage 1", base)
     wires = []
     diags = read_tensors(base, spec["hout_diags"]) if "hout_diags" in spec else None
     for sub_spec, _, members, formats in rosters:
@@ -728,6 +750,12 @@ def _stage1(spec, base, output, device, lifetime):
             roster = set(members)
             require(all(units.keys() == roster for units in catalog.values()), "wire shard member roster differs")
         wires.append((root, catalog))
+    emb = plan.get("embedding") if "embedding_wire" in spec else None
+    if emb:
+        from .pact_campaign_io import embedding_catalog, owns_lookup
+        require("formats" in emb and sum(owns_lookup(topology, sub) for sub, *_ in rosters) == 1,
+                "Stage 1 requires a variable embedding menu and its first decoder shard")
+        emb_root, emb_catalog = embedding_catalog(plan, spec, base)
     fixed = plan["fixed_members"]
     block_menus = defaultdict(set)
     for _, block, _, formats in rosters:
@@ -861,6 +889,16 @@ def _stage1(spec, base, output, device, lifetime):
             work = fixed_work if block["module"] in fixed else spaces
             work[i, aliases, tuple(names)] = space(i, aliases, names)
     first = min((layer_of[i] for i, _, _ in spaces), default=config.num_hidden_layers)
+    if emb:
+        require(spaces, "embedding scoring needs a variable decoder shard")
+        first = -1
+        emb_name = emb["owner"]
+        lookup = model.get_input_embeddings()
+        require(list(lookup.weight.shape) == emb["shape"], "teacher embedding differs from plan")
+        emb_weights = {emb_name: lookup.weight}
+        emb_spaces = {fmt: stage1_space(emb_weights, records, cuda=fit.device.type != "cpu", sigma_bytes=sigma,
+                                     graph_bytes=layer_bytes(-1), gpu_unpack=gpu_unpack, lookup=True)
+                      for fmt, records in emb_catalog.items()}
     recompute = {layer: layer_bytes(layer) for layer in range(first, config.num_hidden_layers + 1)}
     largest = _stage1_sweep_bytes(config, fit.shape[1], boundary, batch, recompute)
     if fixed_work:
@@ -904,6 +942,8 @@ def _stage1(spec, base, output, device, lifetime):
         if spaces:
             # The reverse sweep always recomputes the head, priced or not.
             placement = partition(spaces, window_device, window_host)
+            if emb:
+                placement.update(emb_spaces)
             peak = max(*(s.renders + max(s.decode, s.score) for s in placement.values()), largest) + window_device
             host = max(s.host for s in placement.values()) + window_host
             reading = guard.check("Stage 1 scratch placement")
@@ -931,6 +971,24 @@ def _stage1(spec, base, output, device, lifetime):
                 # The next layer's prefetch is not in the guard's reading until it lands: charge it to every wave.
                 pending, host = inflight()
                 reserve_allocation(guard.check, "Stage 1 layer recompute", cpu_bytes=host, device_bytes=recompute[layer] + pending)
+                if layer == -1:
+                    emb_cells, sources = {}, {}
+                    def lookup_tap(sequences, observe):
+                        return projection_taps({emb_name: lookup}, [], observe)
+                    for fmt in emb["formats"]:
+                        if fmt == "BF16":
+                            emb_cells[fmt] = dict(shape=emb["shape"], wire_sha256=None, b2=0.0)
+                            continue
+                        emb_spaces[fmt].beside(pending, host).check(guard.check)
+                        renders, cells = scored_wires(emb_weights, [fmt], emb_root, emb_catalog,
+                                                      {emb_name: emb["tensor"]}, sources)
+                        windows = sweep.windows(-1, lookup_tap, expected={emb_name}, propagate=False)
+                        scores, counts = measure_b2(fit, emb_weights, renders, [fmt], {}, spec["k_probes"],
+                                                    structures={emb_name: "embedding"}, windows=windows)
+                        emb_cells[fmt] = cells[emb_name][fmt] | dict(b2=scores[emb_name, fmt])
+                        seen.update(counts)
+                        del renders
+                    continue
                 def plan_waves(remaining):
                     ahead = inflight()
                     chunks = partition(remaining, *ahead)
@@ -989,8 +1047,13 @@ def _stage1(spec, base, output, device, lifetime):
                     if fmt in static[name]:
                         row.update(input_scales_sha256=spec["input_scales"]["sha256"],
                                    input_global_scale=input_globals[member])
+            if emb and owns_lookup(topology, sub_spec):
+                cells[emb_name] = emb_cells
+                for fmt, records in emb_catalog.items():
+                    cache.setdefault(fmt, {}).update(records)
+                emb = None
             cost = dict(served_quantizer=quantizers[name], plan_inputs_sha256=spec["plan_inputs"]["sha256"],
-                per_unit=cells, sequences_with_gradient={member: seen[member] for member in members},
+                per_unit=cells, sequences_with_gradient={member: seen.get(member, 0) for member in cells},
                 total_seqs=len(fit), seq_len=fit.shape[1], k_probes=spec["k_probes"], seed_base=spec["seed_base"],
                 fit_ids_sha256=spec["fit_ids"]["sha256"], **trace_digests(spec),
                 weights_sha256=next(iter(source_files.values())) if len(source_files) == 1 else codec.sha256(source_files),

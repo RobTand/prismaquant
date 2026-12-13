@@ -26312,12 +26312,26 @@ The stage reads the plan model or the authenticated `body_source` view. It can u
 It encodes the embedding weights without a Hessian or output Fisher weights.
 It verifies the raw Tessera unit and the resident bytes for each rank before it publishes `wire-embedding.json` and `wire-embedding.pin.json`.
 
+For sensitivity selection (#6366), put a nonempty list of unique weight formats in
+`candidate_formats.embedding`. Omit `embedding_format`. The first Tessera entry is the
+Stage 2 reference. A raw `BF16` entry uses the unmodified BF16 source. A single
+Tessera entry retains the fixed plan. The lookup is outside the decoder topology.
+It needs no Stage 0 route, trace or Hessian change.
+
+For a variable lookup, pass the receipt pin as `measurement.embedding_wire` to Stage 1.
+The first decoder shard scores the lookup. After layer zero, the reverse sweep runs the
+model prelude and pulls each probe back to the embedding output. For each window and
+probe, it projects the difference of the selected token rows onto that cotangent.
+B2 sums the squared projections divided by twice the probe count. The probes use
+the same global token count as the decoder. Stage 1 decodes one format at a time.
+Raw BF16 has zero B2 and no cached wire. The joined catalog binds each Tessera frame.
+
 Pass the receipt pin as `measurement.embedding_wire` to reuse the wire in each `export-arm` job.
 The exporter checks the plan, topology, source, plan image, owner, format and wire bytes. Containers mount the receipt directory read-only.
 If the body and MTP use an earlier producer, the embedding can use the current pinned producer.
 Tessera's v3 manifest binds two v1 child manifests by path and SHA-256. Each child names its own producer package and seal.
-This case uses no global producer flags. Without the pin, Tessera encodes the embedding during each export.
-Neither path changes the plan or the Stage 1 catalog.
+This case uses no global producer flags. Without the pin, a variable lookup uses the joined
+catalog and a fixed lookup uses the Tessera encoder.
 
 Both current pricing modes group producer slices by source role and use recipe names for producer modules.
 They check the served activation scales against the manifest and bind static B2 costs to those scales.
@@ -26642,7 +26656,16 @@ Every tier and rung that selects the same choice reuses its shard.
 The output head uses an independent `lm-head-<format>.safetensors`
 file. The fixed base, vision and MTP each use dedicated files. The PLE files
 keep their input names and bytes and charge zero GPU resident bytes.
-When `plan_inputs` declares optional `embedding` (`embedding_format`, gated on
+For a variable lookup, Stage 2 checks the reference against the stock storage on each rank.
+Stage 3 removes that storage from the fixed floor and includes one lookup choice in each
+assignment. The lookup adds zero latency delta and no measured decoder edge.
+The payload includes the selected container or the raw source tensor and counts the
+embedding parameters once. Stock BF16 reserves the padded vocabulary partition on each
+rank. Disk bytes exclude padding. Stage 4 checks the selected storage to 0 B per rank.
+Each budget selects one `embed-tokens-<format>.safetensors` shard. The raw choice
+keeps the source tensor in its own shard and adds its owner to Tessera's `ignore` list.
+
+When `plan_inputs` declares a fixed `embedding` (`embedding_format`, gated on
 Tessera `#2755` selective ownership and `#2765` `--cached-units`/`--partition`
 export) or `mtp_plan` (`mtp_formats`, gated on Tessera `#2747` PR 3 exporter
 `selected_mtp`/`MTP_DRAFT_ARCHITECTURES` and `#2756` Qwen4 serving lookup),
@@ -26667,9 +26690,9 @@ vocabulary sharing (Tessera `#2753`) on untied Qwen4 checkpoints with
 `mtp_use_dedicated_embeddings: false`, `pact_checkpoint_catalog.mtp_head_error`
 admits Tessera `lm_head` and `embed_tokens` wires on `-mtp` tiers, sets
 `components.mtp.shared_vocab: true`, and records zero `mtp_duplicate_bytes`.
-Stage 2 and Stage 4 treat the embedding and the MTP modules as sidecars
+Stage 2 and Stage 4 treat the fixed embedding and the MTP modules as sidecars
 (`sidecar_formats` in `pact_campaign_plan.py`). A sidecar has no block
-operator, launch record, isolated time or B2 price: the embedding dispatches
+operator, launch record, isolated time or B2 price. The embedding dispatches
 its own gather, and a serve without a draft model does not build the MTP
 modules. The live probe accepts a served `embedding_gather` record only from
 the censused embedding owner, and each measured forward must have one such
@@ -26694,9 +26717,8 @@ with the plan. The
 uniform endpoints, the schedule `fixed_wire`, the frontier points and the
 served `artifact.wire_bytes` use one wire basis: the block frames and the
 pinned `fixed_wire_manifest` frames (`payload_accounting` in
-`pact_campaign_gold.py`). The sidecar frames are in neither `wire_bytes` nor
-`quantizable_params`, so `payload_bpp` has neither; `artifact.container_bytes`
-lists them.
+`pact_campaign_gold.py`). The fixed sidecar frames are outside `wire_bytes` and
+`quantizable_params`. The field `artifact.container_bytes` lists them.
 The 70–90% card windows use the approved decimal GB steps. The grid clips
 at the first feasible and first minimum-loss point, deduplicates assignments,
 and prunes gains below epsilon. The card aliases use the best retained

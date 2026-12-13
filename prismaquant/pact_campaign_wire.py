@@ -507,7 +507,7 @@ def wire_embedding(spec, base, output, *, device="cuda"):
     """Encode the planned input vocabulary once, without activation calibration."""
     from safetensors import safe_open
     from tessera.cached_unit import make_unit_record, verify_cached_unit
-    from tessera.embedding_export import plan_embedding
+    from tessera.embedding_export import plan_embedding, pack_embedding
     from tessera.embedding_layout import EmbeddingLayout
     from tessera.export import encode_linear
     from tessera.export_serving import cached_input_identity
@@ -535,26 +535,46 @@ def wire_embedding(spec, base, output, *, device="cuda"):
         plan, spec, base, body="body_source" in spec, container=container)
     if proof:
         read_pin(base, spec["source_files"])
-    key, fmt, tp = emb["tensor"], emb["format"], plan["tensor_parallel"]
+    from .pact_embedding import embedding_entries, lookup_bytes, rank_bytes
+    from .pact_checkpoint_files import sidecar_frame_identity
+    from .digests import bytes_sha256hex
+
+    key, tp = emb["tensor"], plan["tensor_parallel"]
     shards = defaultdict(list)
     for name, filename in identity["tensors"].items():
         shards[filename].append(name)
-    embedding = plan_embedding(source, shards, config, emb["entry"], tp, weight_name=key)
-    require(embedding.structure == "embedding_gather" and embedding.owner == emb["owner"] and emb["entry"] == format_entry(fmt),
-            "embedding owner or format differs from plan")
+    catalog = {}
     with safe_open(source / identity["tensors"][key], framework="pt", device="cpu") as handle:
         weight = handle.get_tensor(key)
         require(list(weight.shape) == emb["shape"], "embedding shape differs from plan")
-        inputs = cached_input_identity(None, weight, key, None, embedding.grid, embedding.q256)
-        blob = encode_linear(weight.to(device).float(), name=key, grid=embedding.grid, q256=embedding.q256,
-                             verify=True, **vars(embedding.recipe)).blob
+        entries = embedding_entries(emb)
+        if "formats" in emb:
+            require(entries.keys() == set(emb["formats"]) - {"BF16"} and
+                    all(rank_bytes(emb, f) == lookup_bytes(f, emb["shape"], tp) for f in emb["formats"]),
+                    "embedding formats or resident bytes differ from plan")
+        for fmt, entry in entries.items():
+            embedding = plan_embedding(source, shards, config, entry, tp, weight_name=key)
+            require(embedding.structure == "embedding_gather" and embedding.owner == emb["owner"] and entry == format_entry(fmt),
+                    "embedding owner or format differs from plan")
+            inputs = cached_input_identity(None, weight, key, None, embedding.grid, embedding.q256)
+            exported = encode_linear(weight.to(device).float(), name=key, grid=embedding.grid, q256=embedding.q256,
+                                     verify=True, **vars(embedding.recipe))
+            blob = exported.blob
+            filename = f"embedding-{fmt}.tessera" if "formats" in emb else "embedding.tessera"
+            record = make_unit_record(blob, inputs, filename=filename)
+            verify_cached_unit(blob, record, inputs)
+            meta = parse_unit_metadata(blob)
+            sizes = [EmbeddingLayout(meta, *embedding_partition(meta.rows, tp, r)[1:]).resident_bytes() for r in range(tp)]
+            require(sizes == rank_bytes(emb, fmt), "embedding resident bytes differ from plan")
+            if "formats" in emb:
+                frame, _, info, _ = pack_embedding(exported, embedding, fit_tp=tp, stock_twin=False)
+                digest = bytes_sha256hex(memoryview(frame.numpy()))
+                record["frame"] = sidecar_frame_identity(info | dict(source_module=emb["owner"]),
+                                                          {emb["owner"] + ".wire_bytes": digest})
+                del frame
+            catalog[fmt] = {emb["owner"]: _publish_role(output, blob, record)}
+            del blob, exported
     snapshot.require_unchanged()
-    record = make_unit_record(blob, inputs, filename="embedding.tessera")
-    verify_cached_unit(blob, record, inputs)
-    meta = parse_unit_metadata(blob)
-    sizes = [EmbeddingLayout(meta, *embedding_partition(meta.rows, tp, r)[1:]).resident_bytes() for r in range(tp)]
-    require(sizes == emb["resident_bytes_by_rank"], "embedding resident bytes differ from plan")
-    catalog = {fmt: {emb["owner"]: _publish_role(output, blob, record)}}
     if cache is not None:
         write(output, "source_digest_receipt.json", codec.encoded(cache.receipt()))
     result = write(output, "wire-embedding.json", codec.encoded(dict(inputs=spec, catalog=catalog)))
@@ -637,7 +657,9 @@ def _decode_role(raw, weight, recipe):
     from tessera.unit_artifact import parse_unit_artifact, read_unit_artifact, reconstruct_unit
 
     if weight.numel() <= STAGE1_TILE_ELEMENTS or recipe.get("body") != "window":
-        return read_unit_artifact(raw, device=weight.device).to(weight.dtype)
+        decoded = read_unit_artifact(raw, device=weight.device)
+        require(decoded.shape == weight.shape, "wire geometry differs from native weight")
+        return decoded.to(weight.dtype)
     from tessera.slicing import shard_granularity, slice_unit
 
     parsed = parse_unit_artifact(raw, device=weight.device)

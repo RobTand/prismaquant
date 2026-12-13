@@ -99,8 +99,10 @@ class Case:
     def inputs(self, *, wire=None, schedule=None, **overrides):
         wire = self.wire if wire is None else wire
         schedule_doc = asdict(schedule or self.schedule)
-        if schedule_doc.get("fixed_owners") is None:
-            schedule_doc.pop("fixed_owners", None)
+        # Preserve the original bytes of schedules that predate these optional fields.
+        for key in ("fixed_owners", "embedding"):
+            if schedule_doc.get(key) is None:
+                schedule_doc.pop(key, None)
         return dict(receipt=pin(self.root, "receipt", wire), expected_scope=wire["scope"],
                     schedule=pin(self.root, "menu", schedule_doc), workload=decode_workload(),
                     caps=WIDE, objective="decode_ms") | overrides

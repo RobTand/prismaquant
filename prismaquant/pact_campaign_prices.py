@@ -1,6 +1,6 @@
 """Bind measured B2, isolated latency, resident storage and actual wire frames to one schedule."""
 from collections import defaultdict
-from dataclasses import replace
+from dataclasses import asdict, replace
 from fractions import Fraction
 from math import isfinite, prod
 
@@ -10,12 +10,13 @@ from .pact_campaign_io import (
     Wave2CRecords, catalog_roles, cell_attests_launch, pin, pinned_bytes, read_pin, recorded_wave2c, recorded_wave2c_runtime,
     require, require_campaign_runtime, require_plan_serving_image, role_digest, sensitivity_shards_digest, source_model_accounting, write,
 )
-from .pact_campaign_mixed import campaign_mixed_specs, check_anchor_roles, wire_cells, modeled_frame, modeled_roles_digest, frame_key, require_producer_catalog
+from .pact_campaign_mixed import lookup_prices, campaign_mixed_specs, check_anchor_roles, wire_cells, modeled_frame, modeled_roles_digest, frame_key, require_producer_catalog
 from .pact_platform_tiers import allowed_formats_for_tier
 from .pact_checkpoint_files import frame_identity, frame_price_identity, sidecar_frame_identity
 from .pact_v2_block import BlockOption
+from .pact_embedding import EMBEDDING_OWNERS, lookup_bytes, rank_bytes, reference_format
 from .pact_campaign_plan import (
-    _embedding_resident_bytes, assignment_tag, deployed, format_entry, is_output_head, local_geometry,
+    assignment_tag, deployed, format_entry, is_output_head, local_geometry,
     require_launch_geometry, sidecar_formats,
 )
 from .pact_v2_schedule_builder import BlockTopology, EdgeTopology, ModelTopology, build_physical_schedule
@@ -84,7 +85,7 @@ def cost_table(spec, base, receipt, *, replay_recipe=None):
         require(protocol in (None, current), "B2 components used different probes")
         protocol = current
         if not historical:
-            formats = {fmt for choices in doc["per_unit"].values() for fmt in choices}
+            formats = {fmt for name, choices in doc["per_unit"].items() if name not in EMBEDDING_OWNERS for fmt in choices}
             if any(requires_input_global_scale(grid_activation_contract(entry["grid"], entry.get("activation_contract")))
                    for entry in map(format_entry, formats)):
                 from .nvfp4_activation_contract import ServedQuantizerIdentity
@@ -206,6 +207,8 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                         parts = wires.inspect(unit, op.candidate(q))
                         require(parts and len(parts) == 1 and parts[0][1] == ref.sha256,
                                 f"{unit}: served table differs from producer wire")
+    emb = inputs.get("embedding")
+    dynamic = emb and "formats" in emb
     templates, blobs, catalog_frames = {}, {}, {}
     continuous = spec.get("continuous")
     sharing = spec.get("release_sharing", (continuous or {}).get("release_sharing"))
@@ -242,7 +245,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             raise UnrecordedPriceChecks(census_key)
         manifest = evidence(f"manifest/{arm}")
         modules = manifest["modules"] if historical else deployed(inputs, topo_doc, manifest)[0]
-        sidecars = sidecar_formats(inputs)
+        sidecars = sidecar_formats(inputs, modules)
         head = next((name for name, info in modules.items() if is_output_head(info, head_plan)), None)
         require(census["arm"] == arm and census["checkpoint_manifest_sha256"] == ev[f"manifest/{arm}"].sha256
                 and census["isolated_stream_prime_cycles"] == cycles
@@ -389,15 +392,17 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                     and local > 0 and rank_wire[label].setdefault(rank, local) == local,
                     f"sidecar frame differs for {arm}/{module}")
             extra_wire += frame
-        if not historical and (emb := inputs.get("embedding")):
-            emb_info = modules[emb["owner"]]
-            expected_ranks = emb["resident_bytes_by_rank"]
-            # The manifest prices one rank that holds the whole vocabulary, and each rank of the TP size of its export.
-            whole, = _embedding_resident_bytes(emb["entry"]["grid"], emb["entry"]["q256"], *emb["shape"], 1)
-            fitted = manifest["totals"].get("per_rank", {}).get("tp_size")
-            require(emb_info.get("resident_bytes_resident_mode") == whole and fitted in (1, degree)
-                    and emb_info.get("resident_bytes_by_rank") == (expected_ranks if fitted == degree else [whole]),
-                    f"embedding resident bytes differ from plan for {arm}")
+        if emb:
+            fmt = reference_format(emb)
+            expected_ranks = rank_bytes(emb, fmt)
+            emb_info = modules.get(emb["owner"])
+            require((emb_info or {}).get("format", "BF16") == fmt, f"wrong reference embedding for {arm}")
+            if emb_info:
+                whole, = lookup_bytes(fmt, emb["shape"], 1)
+                fitted = manifest["totals"].get("per_rank", {}).get("tp_size")
+                require(emb_info.get("resident_bytes_resident_mode") == whole and fitted in (1, degree)
+                        and emb_info.get("resident_bytes_by_rank") == (expected_ranks if fitted == degree else [whole]),
+                        f"embedding resident bytes differ from plan for {arm}")
             emb_modules = {emb["runtime_module"], emb["runtime_module"] + ".gather"}
             stock_op = "stock" if not rank else f"rank{rank}/stock"
             measured_emb = receipt.resident_bytes_by_rank(
@@ -416,6 +421,8 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             require(endpoint["format_by_block"] == arm_formats, "rank assignments differ")
             endpoint["resident_by_rank"][rank] = live[rank]
 
+    if dynamic:
+        geometry[emb["owner"]] = emb["shape"]
     require(costs.keys() == geometry.keys(), "B2 and producer unit rosters differ")
     stock = [(key, module) for key, op in receipt.scope.operators.items() if op.family == "stock" for module in op.modules]
     fixed_owners = stock + [(key, module) for key, op in receipt.scope.operators.items()
@@ -485,6 +492,27 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         affine_rows = replay_affine_prices(affine_records, receipt, evidence, synchronous, affine_grids)
         accounting["affine_latency"] = affine_rows
     raw_schedule = priced.raw_bytes
+    all_fixed_owners = fixed_owners
+    if dynamic:
+        name, fmt = emb["owner"], reference_format(emb)
+        lookup, slots, options, frames = lookup_prices(emb, receipt, costs, catalog)
+        label = f"{fmt}/{name}"
+        if fmt != "BF16":
+            require(dict(proofs[label], lookup_resident=rank_bytes(emb, fmt)) == frames[label],
+                    "captured embedding differs from Stage 1")
+        for endpoint in endpoints.values():
+            endpoint["format_by_block"][name] = fmt
+            endpoint["wire_bytes"] += frames[label]["container_bytes"]
+        proofs.update(frames)
+        for key, frame in frames.items():
+            rank_wire[key] = dict.fromkeys(range(degree), frame["container_bytes"])
+        fixed_owners = [o for o in fixed_owners if o not in slots]
+        floor = receipt.resident_bytes_by_rank(phase=phases[0], selected=fixed_owners)
+        require(tuple(a + b for a, b in zip(floor, rank_bytes(emb, fmt), strict=True)) == live_fixed,
+                "embedding does not reconcile to the fixed floor")
+        priced.schedule.update(embedding=lookup, fixed_resident=floor, fixed_owners=fixed_owners)
+        priced.schedule["blocks"].append([asdict(o) for o in options])
+        raw_schedule = codec.encoded(priced.schedule)
     allowed = spec.get("allowed_formats")
     if allowed is not None and continuous is not None and "adaptive" in continuous:
         captured = {fmt for menu in priced.schedule["blocks"] for row in menu for fmt in row["assignment"].values()}
@@ -582,7 +610,13 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                         "adaptive fit capture differs from Stage 1")
                 fit_capture = inputs, stage1, base
             continuous = continuous | {"adaptive": adaptive, "release_sharing": sharing}
-        report = continuous_proposals(continuous, continuous_templates, members, costs, receipt, selected_schedule,
+        # Refinement proposes only decoder rates. It uses the captured reference lookup.
+        decoder_schedule = selected_schedule
+        if dynamic:
+            decoder_schedule = dict(selected_schedule, blocks=selected_schedule["blocks"][:-1],
+                                    fixed_resident=live_fixed, fixed_owners=all_fixed_owners)
+            del decoder_schedule["embedding"]
+        report = continuous_proposals(continuous, continuous_templates, members, costs, receipt, decoder_schedule,
                                       catalog, affine_rows, serving_rates=coverage,
                                       blob_directory=pin(base, spec["catalog"]).path.parent, fit_capture=fit_capture,
                                       layer_indices={n: b.layer_index for n, b in planned_blocks.items()}, fit_identity=draw)
@@ -592,7 +626,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                 accounting["release_sharing_pending"] = True
             previous = refinement_domain(spec, base, topo_doc, plan=inputs, serving_image=image)
             realized = {}
-            for rows in selected_schedule["blocks"]:
+            for rows in decoder_schedule["blocks"]:
                 module = rows[0]["operators"][0]["module"]
                 seed = {f for _, f in planned_blocks[module].candidate_formats}
                 realized[module] = sorted({f for row in rows for f in row["assignment"].values()})
@@ -604,6 +638,8 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             report.update(realized_formats=realized, plan_inputs_sha256=plan_ref["sha256"], topology_sha256=inputs["topology_sha256"],
                           serving_image=image, contract_sha256=receipt.scope.contract_sha256)
         accounting["continuous_proposals"] = write(output, "continuous_proposals.json", codec.encoded(report))
+    if dynamic:
+        members[emb["owner"]] = (emb["owner"],)
     if sharing is not None:
         from .pact_release_schedule import require_block_local_backings, share_releases
         require_block_local_backings(({o.module for o in r.owners} for r in receipt.resident_inventory), members)

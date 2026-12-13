@@ -7,9 +7,11 @@ from pathlib import Path
 
 from tessera.fused_frame import frame_bytes
 
-from .digests import file_sha256hex
+from .digests import file_sha256hex, is_sha256hex
 from .pact_campaign_io import catalog_roles, require, role_digest
-from .pact_campaign_plan import assignment_tag
+from .pact_campaign_plan import assignment_tag, format_entry
+from .pact_embedding import lookup_bytes, lookup_wire_bytes, rank_bytes, stock_lookup_owners
+from .pact_v2_block import BlockOption, OperatorUse
 from .pact_campaign_roles import modeled_roles_digest, role_shape
 
 
@@ -151,3 +153,39 @@ def modeled_frame(option, members, cells, headers, source_module, degree):
 
 def frame_key(module, members, assignment):
     return f"{assignment_tag([assignment[m] for m in members])}/{module}"
+
+
+def lookup_prices(emb, receipt, costs, catalog):
+    """Bind each lookup to the same captured stock slots. Only the weight and its size vary."""
+    owner = emb["owner"]
+    degree = receipt.scope.tensor_parallel
+    lookup = {k: emb[k] for k in ("owner", "shape", "runtime_module", "reference_format")}
+    owners = stock_lookup_owners(receipt, lookup)
+    lookup["blob_bytes"] = blobs = {}
+    uses = tuple(OperatorUse(k, m, (owner,)) for k, m in owners)
+    zero = [0] * degree
+    frames, menu = {}, []
+    require(costs[owner].keys() == set(emb["formats"]), "incomplete embedding B2 prices")
+    for fmt in emb["formats"]:
+        cost = costs[owner][fmt]
+        ranks = lookup_bytes(fmt, emb["shape"], degree)
+        require(rank_bytes(emb, fmt) == ranks and cost["shape"] == emb["shape"],
+                "embedding resident bytes or B2 shape differ from plan")
+        if fmt == "BF16":
+            require(cost["b2"] == 0 and cost["wire_sha256"] is None, "invalid raw embedding price")
+            frame = dict(container_bytes=lookup_wire_bytes(fmt, emb["shape"], None), source_sha256=receipt.scope.checkpoint_sha256)
+        else:
+            record, = catalog_roles(catalog, fmt, owner)
+            blobs[fmt] = record["blob_bytes"]
+            frame = record["frame"]
+            require(record["identity"]["unit"] == owner and record["identity"]["source"]["shape"] == emb["shape"]
+                    and emb["entries"][fmt] == format_entry(fmt)
+                    and emb["entries"][fmt].items() <= record["identity"]["recipe"].items()
+                    and record["blob_sha256"] == cost["wire_sha256"]
+                    and frame["container_bytes"] == lookup_wire_bytes(fmt, emb["shape"], blobs[fmt])
+                    and is_sha256hex(frame["wire_digests"][owner + ".wire_bytes"]),
+                    "embedding price differs from the cached frame")
+        frames[f"{fmt}/{owner}"] = dict(frame, lookup_resident=ranks)
+        menu.append(BlockOption({owner: fmt}, cost["b2"], frame["container_bytes"], dict.fromkeys(receipt.scope.phases, 0),
+                                uses, ranks, zero, zero, time_source="embedding_lookup_v1"))
+    return lookup, owners, menu, frames

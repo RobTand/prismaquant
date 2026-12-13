@@ -381,6 +381,9 @@ def _measure_arm(stage, spec, base, output):
         require(codec.encoded(config) == codec.encoded(source_model_config(plan)),
                 "export changed the source configuration")
         modules, assignment = deployed(plan, topo, manifest, config=config, files=binding["files"], contract=contract)
+        emb = plan.get("embedding", {})
+        if "formats" in emb and assignment[emb["owner"]] == "BF16":
+            require(emb["owner"] in quantization["ignore"], "stock embedding missing from ignore")
         # The embedding and MTP sidecars have no block operator, so they have no label, launch record or scale here.
         dispatched = dispatched_modules(plan, modules)
         validate_serving_targets(
@@ -391,7 +394,10 @@ def _measure_arm(stage, spec, base, output):
 
             _, expected_order = stage2_placement(spec, base, topo, assignment, spec.get("arm", "Stage 2"))
         if stage == "stage4" and kind == "uniform":
-            require(len(set(assignment.values()) | {info["format"] for info in dispatched.values()}) == 1, "uniform control requires one exact format")
+            formats = {f for n, f in assignment.items() if n != emb.get("owner")}
+            require(len(formats | {info["format"] for info in dispatched.values()}) == 1
+                    and ("formats" not in emb or assignment[emb["owner"]] == emb["reference_format"]),
+                    "uniform control requires one exact format and the reference lookup")
         rank_frames = bind_export(checkpoint, plan, binding, modules=modules, campaign=spec)
         if stage == "stage4" and rank_frames:
             prices = read_pin(base, spec["prices"])
@@ -407,7 +413,7 @@ def _measure_arm(stage, spec, base, output):
         info["fixed"] = name in topo["fixed_wire_manifest"]
         info["local_role_rows"], info["local_shape"] = local_geometry(info, plan)
     names = {name: plan["runtime_modules"][name] for name in dispatched}
-    gather = None if is_teacher else plan.get("embedding", {}).get("runtime_module")
+    gather = None if is_teacher or emb.get("owner") not in modules else emb["runtime_module"]
     snapshot.require_unchanged()
     from vllm import LLM, SamplingParams
 

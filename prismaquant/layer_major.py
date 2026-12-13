@@ -117,6 +117,20 @@ def verify_boundary(model, ids):
             raise ValueError("a decoder layer receives a value that an earlier layer computes")
 
 
+def prelude_hidden(model, ids):
+    """Keep the graph from the tapped lookup through the model's own prelude."""
+    def stop(layer, *args, **kwargs):
+        if layer != 0:
+            raise ValueError("the prelude did not reach layer zero first")
+        raise _Stop(_hidden(args, kwargs)[0])
+
+    try:
+        _run(model, ids, stop)
+    except _Stop as boundary:
+        return boundary.args[0]
+    raise ValueError("missing layer zero boundary")
+
+
 def tail_logits(model, ids, hidden):
     """The model's logits when its last decoder layer outputs ``hidden``."""
     return _run(model, ids, lambda i, *args, **kwargs: hidden if i == 0 else _hidden(args, kwargs)[0]).logits
@@ -328,7 +342,7 @@ class LayerMajor:
         self.io, self.holds, self._active = _Overlap(fit.device, batch), None, WeakValueDictionary()
         # The hot cotangent plane takes the fastest tier first. One slot per sequence serves every layer (``windows``).
         self.grads = place("cotangent", (probes, *shape), dtype, [(0, s) for s in rows])
-        capacity = layer_major_slot_count(self.count, self.first)
+        capacity = layer_major_slot_count(self.count, 0 if first == -1 else first)
         slots = sorted({self._slot(layer) for layer in range(1, self.count + 1)})
         if len(slots) != min(self.count, capacity):
             raise ValueError("LayerMajor boundary slots differ from the plan")
@@ -414,12 +428,15 @@ class LayerMajor:
     def reverse(self):
         """The output head, then each layer from the last down to the first scored one."""
         yield self.count
-        for layer in range(self.count - 1, self.first - 1, -1):
-            self.install(layer, layer - 1 if layer > self.first else None)
+        first = max(0, self.first)
+        for layer in range(self.count - 1, first - 1, -1):
+            self.install(layer, layer - 1 if layer > first else None)
             try:
                 yield layer
             finally:
                 self.release(layer)
+        if self.first == -1:
+            yield -1
 
     @_sweep_iterator
     def windows(self, layer, taps, *, expected=frozenset(), propagate):
@@ -436,12 +453,12 @@ class LayerMajor:
             self.holds = None  # until the pass completes, the plane holds a mix that no layer can read
         for i, group in enumerate(groups := self.groups(layer)):
             ids = self.fit[group.start:group.stop]
-            h = self._input(layer, group).detach().requires_grad_(True)
+            h = None if layer == -1 else self._input(layer, group).detach().requires_grad_(True)
             if not head:
                 incoming = self._gather(self.grads, 0, group, dim=1)
             if i + 1 < len(groups):
                 for s in groups[i + 1]:
-                    if layer:
+                    if layer > 0:
                         self.io.ahead(self.hidden, (self._slot(layer), s))
                     if not head:
                         self.io.ahead(self.grads, (0, s))
@@ -451,7 +468,10 @@ class LayerMajor:
                 captured.append((out.requires_grad_(True), names, x, weights, rows, tokens))
 
             with taps(group, observe):
-                out = tail_logits(self.model, ids, h) if head else self._decoder(layer, group, h)
+                if layer == -1:
+                    out = prelude_hidden(self.model, ids)
+                else:
+                    out = tail_logits(self.model, ids, h) if head else self._decoder(layer, group, h)
             names = [name for _, group_names, *_ in captured for name in group_names]
             if not (len(names) == len(set(names)) and expected <= set(names)):
                 raise ValueError("incomplete or repeated taps")
@@ -461,20 +481,21 @@ class LayerMajor:
             pulled, below = [], []
             for p in range(self.probes):
                 cotangent = next(draws) if head else incoming[p]
-                *grads, g = torch.autograd.grad(out, [*outputs, h], cotangent, retain_graph=p + 1 < self.probes,
-                                                allow_unused=True)
+                grads = torch.autograd.grad(out, outputs if h is None else [*outputs, h], cotangent,
+                                            retain_graph=p + 1 < self.probes, allow_unused=True)
                 del cotangent
-                if g is None or any(t is None for t in grads):
+                if any(t is None for t in grads):
                     raise ValueError(f"priced projection has no gradient: {names[:3]}")
                 pulled.append(dict(zip(outputs, grads)))
-                below.append(g)
-            below = torch.stack(below)
+                if propagate:
+                    below.append(grads[-1])
             cotangents = {o: torch.stack([probe[o] for probe in pulled]) for o in outputs}
             if propagate:
+                below = torch.stack(below)
                 self.io.put(self.grads, {(0, s): below[:, b:b + 1] for b, s in enumerate(group)})
             # Release this group's graph before scoring its windows.
             windows = self._split(captured, cotangents, len(group), self.fit.shape[1], expected)
-            del captured, outputs, pulled, below, grads, g, out, h, draws, cotangents
+            del captured, outputs, pulled, below, grads, out, h, draws, cotangents
             incoming = None
             for window in windows:
                 yield window
@@ -495,7 +516,7 @@ class LayerMajor:
         for out, names, x, weights, rows, token in captured:
             g = cotangents[out]
             if rows is None:
-                flat = x.dim() == 2 and x.shape[0] == batch * tokens
+                flat = x.dim() == 2 and x.shape[0] == batch * tokens and x.is_floating_point()
                 if batch > 1 and not (set(names) <= dense and (flat or x.shape[0] == batch)):
                     raise ValueError("a batched sweep needs grouped expert taps; an eager expert row has no sequence")
                 for b in range(batch):
