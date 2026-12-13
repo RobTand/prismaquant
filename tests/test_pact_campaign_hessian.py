@@ -2144,7 +2144,8 @@ def test_mla_fit_passes_match_native_grams_and_files(model_type, tmp_path):
 
     one, two = [["0"], ["1"], ["head"]], [["0", "1"], ["head"]]
     grams, manifest, files = run("full", 3, [["0", "1", "head"]], native=True)
-    for case in (("one", 1, one), ("two", 2, two), ("limited", 2, one, 12000)):
+    split = [["0"], ["0"], ["1"], ["1"], ["head"]]
+    for case in (("one", 1, one), ("two", 2, two), ("limited", 2, one, 12000), ("split", 2, split, 8000)):
         actual, records, entries = run(*case)
         assert actual.keys() == grams.keys() and all(torch.equal(actual[k], g) for k, g in grams.items())
         assert records == manifest and entries == files

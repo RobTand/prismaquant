@@ -256,15 +256,15 @@ def test_streamed_source_packs_bounded_fp8_expert_reads(tmp_path, monkeypatch):
 
     with torch.random.fork_rng(devices=[]), genuine_weight_initialization():
         torch.manual_seed(6353)
-        config = DeepseekV3Config(vocab_size=32, hidden_size=16, num_hidden_layers=1, intermediate_size=32,
+        config = DeepseekV3Config(vocab_size=32, hidden_size=16, num_hidden_layers=2, intermediate_size=32,
             moe_intermediate_size=16, n_routed_experts=8, num_experts_per_tok=2, n_group=1, topk_group=1,
-            first_k_dense_replace=0, num_attention_heads=2, num_key_value_heads=2, q_lora_rank=8, kv_lora_rank=8,
+            first_k_dense_replace=1, num_mtp_layers=0, num_attention_heads=2, num_key_value_heads=2, q_lora_rank=8, kv_lora_rank=8,
             qk_nope_head_dim=4, qk_rope_head_dim=4, v_head_dim=4, attn_implementation="eager", experts_implementation="eager")
-        model = DeepseekV3ForCausalLM(config).eval()
+        model = DeepseekV3ForCausalLM(config).eval().bfloat16()
     config.architectures = ["DeepseekV3ForCausalLM"]
     settings = config.to_dict() | dict(model_type="kimi_k2", quantization_config=dict(quant_method="fp8", weight_block_size=[16, 16]))
     (tmp_path / "config.json").write_text(json.dumps(settings))
-    root = "model.layers.0.mlp.experts."
+    root = "model.layers.1.mlp.experts."
     weights = {n: w for n, w in model.state_dict().items() if not n.startswith(root)}
     for i in range(8):
         for j, role in enumerate(("gate", "up", "down")):
@@ -291,10 +291,12 @@ def test_streamed_source_packs_bounded_fp8_expert_reads(tmp_path, monkeypatch):
             resource_probe=guard.reservation_probe) as (teacher, install, release, attest, window, _)):
         assert tuple(window)[0] < 64 << 10
         install(0)
-        stack = teacher.model.layers[0].mlp.experts
+        release(0)
+        install(1)
+        stack = teacher.model.layers[1].mlp.experts
         assert len(reads) > 1 and sum(map(len, reads)) == 8 and set.union(*reads) == set(map(str, range(8)))
         for i in range(8):
             gate, up = stack.gate_up_proj[i].chunk(2)
             assert gate.eq(i + 1).all() and up.eq(2 * (i + 1)).all() and stack.down_proj[i].eq(4 * (i + 1)).all()
-        release(0)
+        release(1)
         assert stack.down_proj.is_meta and attest()["status"] == "completed"
