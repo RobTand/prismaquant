@@ -211,8 +211,7 @@ def censused_embedding_owner(architectures, tensor, *, contract=None):
     """Return (producer_owner, runtime_owner) for an admitted untied embedding_gather weight (#2755)."""
     owner = embedding_owner(tensor)
     architectures = (architectures,) if isinstance(architectures, str) else tuple(architectures or ())
-    construction_entry, vllm_module_name = _serving_contract_mapper()
-    entry = construction_entry(architectures, contract)
+    entry, vllm_module_name = _serving_contract_mapper(architectures, contract)
     if entry is None:
         raise ValueError(f"{tensor}: no construction census entry for architectures {architectures!r}")
     runtime = vllm_module_name(entry, owner)
@@ -235,10 +234,11 @@ def is_weight_only_embedding_format(fmt: str) -> bool:
     return isinstance(fmt, str) and "@" not in fmt and tier_admits("blackwell", fmt, fixed=True)
 
 
-def _serving_contract_mapper():
-    from tessera.serving.contract import construction_entry, vllm_module_name
+def _serving_contract_mapper(architectures, contract):
+    """The censused entry and the name mapper. Tessera validates its packaged contract one time for each process."""
+    from tessera.serving.contract import cached_serving_contract, construction_entry, vllm_module_name
 
-    return construction_entry, vllm_module_name
+    return construction_entry(architectures, cached_serving_contract() if contract is None else contract), vllm_module_name
 
 
 def validate_serving_targets(quantization, modules, *, architectures, contract=None):
@@ -261,9 +261,7 @@ def validate_serving_targets(quantization, modules, *, architectures, contract=N
         raise ValueError(f"targets {sorted(overlap)} are both declared and ignored")
     if not architectures:
         return
-    construction_entry, vllm_module_name = _serving_contract_mapper()
-
-    entry = construction_entry(architectures, contract)
+    entry, vllm_module_name = _serving_contract_mapper(architectures, contract)
     if entry is None:
         return
 
@@ -308,8 +306,7 @@ def _resolve_head_owner(architectures, tensor, contract=None):
         entry = export_serving.construction_entry(architectures, contract)
         owner = mapped(entry, tensor, offered(entry), required=True)
     else:
-        construction_entry, vllm_module_name = _serving_contract_mapper()
-        entry = construction_entry(architectures, contract)
+        entry, vllm_module_name = _serving_contract_mapper(architectures, contract)
         owner = _mapped_head_owner(entry, tensor, vllm_module_name=vllm_module_name)
     if owner is None:
         raise ValueError(f"construction census lacks an output head for {tensor}")
