@@ -12,8 +12,56 @@ git push origin v0.7.0
 ```
 
 The workflow then builds, gates, publishes to PyPI via OIDC, and creates the
-GitHub Release with the sdist + wheel attached. A pre-release version
-(`v0.2.0rc1`) routes to TestPyPI instead.
+GitHub Release with the sdist and the two platform wheels attached. A
+pre-release version (`v0.2.0rc1`) routes to TestPyPI instead.
+
+## Platform wheels and the Rust engines
+
+As of 2026-12-13 (PQ #5976), a release publishes three files: one sdist and one
+platform wheel each for Linux x86_64 and Linux aarch64. The pure
+`py3-none-any` wheel is not published, because it has no engine.
+
+- **Contents.** A platform wheel is the pure wheel that the sdist builds, plus
+  the directory `prismaquant/_rust_engines/`. That directory holds one file for
+  each of the 14 crates in `rust/crates/` (the 13 engines that a Python bridge
+  runs, and `pq-graph-rs`) and `engines.json`, which gives the SHA-256 of each
+  file. `prismaquant.rust_engines.locate_engine` finds an engine there after
+  the crate's own variables and a checkout build, and before the fleet build.
+  It checks the architecture, opens the file without following a link, and
+  compares the SHA-256. A bad bundle is an error; the resolver does not try
+  the next source.
+- **How it is built.** The `wheel` job runs on a runner of each architecture
+  (`ubuntu-24.04` and `ubuntu-24.04-arm`). `python tools/build_rust_engines.py
+  --all` builds each crate with `cargo build --release --locked` and writes
+  `rust/target/engines.json`. `python tools/build_platform_wheel.py <pure
+  wheel> rust/target/engines.json <out dir>` adds the engines to the pure
+  wheel. `pyproject.toml` has no build step for the engines, so the source
+  tree and the sdist get no binary.
+- **Tag.** The tag is `py3-none-manylinux_<glibc>_<arch>`, where `<glibc>` is
+  the glibc of the build host (`manylinux_2_39` on the `ubuntu-24.04`
+  runners). An engine built on a host needs no newer glibc than that host has.
+  PyPI refuses the plain `linux_x86_64` and `linux_aarch64` tags. `pip` uses
+  the wheel only on a host with that glibc or a newer one (for example Ubuntu
+  24.04 or Debian 13). To support an older glibc, build the `wheel` job in an
+  older image; the tool then writes the lower tag.
+- **`libcrypto.so.3`.** `pq-io-rs` links the system `libcrypto.so.3` (OpenSSL
+  3) for SHA-256. The wheel does not contain OpenSSL, so the host must have
+  that library. The manylinux policy does not list `libcrypto.so.3`:
+  `auditwheel` does not accept these wheels, and `auditwheel repair` must not
+  run on them, because it changes the engine bytes after their pins are
+  written. Without the library, `prismaquant.io_rs` raises `IoRsError` when it
+  loads the engine.
+- **Hosts without a platform wheel.** macOS, Windows, musl Linux, other CPU
+  architectures and an older glibc get the sdist. That install has no engine,
+  and each Rust bridge refuses with the name of its variable. These hosts are
+  not supported.
+- **Size.** The 14 x86_64 engines of the fleet build (`31e4e516b`, and
+  `pq-io-rs-5490b42a9ae0` for `pq-io-rs`) are 15.3 MB before compression,
+  which is far below the PyPI file limit.
+
+`release.yml` starts only on a `v*` tag, so the pull request for #5976 did not
+run it. The first release with platform wheels must be a pre-release tag
+(`rc`), which goes to TestPyPI.
 
 ## One-time PyPI setup — read the trap first
 
@@ -69,16 +117,26 @@ nothing in this pipeline needs one.
 
 ## What the pipeline gates before it publishes
 
-- `twine check --strict` on both artifacts.
+- `twine check --strict` on the sdist and the pure wheel, then on the release
+  set (the sdist and the two platform wheels).
 - **Every tracked package file is packaged** (`.github/scripts/check_dist.py`).
   The expected set is each file that Git tracks below `prismaquant/`, minus the
   script's named `NOT_SHIPPED` list. A package-data regression still imports
-  cleanly and only fails on a user's first real run, so the wheel and the sdist
-  must each carry the full set. `[tool.setuptools.package-data]` in
+  cleanly and only fails on a user's first real run, so each wheel and the sdist
+  must carry the full set. `[tool.setuptools.package-data]` in
   `pyproject.toml` is the one declaration; there is no `MANIFEST.in`.
+- **The release set is exactly one sdist and two platform wheels, each with
+  its engines** (`check_dist.py dist . x86_64 aarch64`). Each wheel name must
+  have a `py3-none-manylinux_<glibc>_<arch>` tag that its `WHEEL` metadata
+  repeats. Each platform wheel must carry one engine for each crate that Git
+  tracks below `rust/crates/`. Each engine must be an ELF file for the
+  architecture of the tag, must have an execute bit, and must hash to its pin
+  in `engines.json`. A file in `prismaquant/_rust_engines/` without a pin is
+  refused. The sdist and the pure wheel must carry no engine.
 - **The tag matches the built version.** A mismatch means the wrong artifact is
   about to be published under the wrong name.
-- **The wheel works non-editably** (`.github/scripts/check_installed.py`): run
+- **Each platform wheel works non-editably**
+  (`.github/scripts/check_installed.py`), on a runner of its architecture: run
   from a temp directory with no `PYTHONPATH`, so `import prismaquant` cannot
   fall back to the checkout. The script checks these items in the install:
   - `prismaquant` resolves from site-packages or dist-packages;
@@ -89,7 +147,11 @@ nothing in this pipeline needs one.
   - at least three lane specs resolve;
   - `run-pipeline.sh` is there;
   - the IQ tables load with exactly the canonical key set;
-  - the shipcard and allocator CLIs run with `--help`.
+  - the shipcard and allocator CLIs run with `--help`;
+  - no engine variable is set, and `locate_engine` finds each of the 14 engines
+    below the installed package, with its pin and its execute bit;
+  - the five `ctypes` libraries load, and `pq-io-rs` gives the SHA-256 of its
+    own file, which runs the runner's `libcrypto.so.3`.
 
   The script loads no CB table. That check went with the retired codebook lane
   (archived 2026-09-25, #1304). The packaged-Gridbook-helper check was removed

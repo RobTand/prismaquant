@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- Publish platform wheels for Linux x86_64 and aarch64 that carry the 14 Rust engines and their
+  SHA-256 pins (#5976). `rust_engines.locate_engine` finds them in the installed package.
+  `pq-io-rs` needs the system `libcrypto.so.3`. See `docs/RELEASING.md`.
 - Route the JSON writers of eight package modules and the KL row seed onto `prismaquant.digests`
   (part of #1301). Record the closure of all 20 #2646 byte-digest calls in the census.
 - Use the shared byte digest for five serve fingerprint identities (#2627).

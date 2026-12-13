@@ -610,6 +610,31 @@ buffered IO, close drains before it raises) are new APIs that no existing caller
 configuration raises `IoRsError`; there is no silent fallback. `io_rs.calls` counts the
 answers.
 
+As of: 2026-12-13, platform wheels that carry the Rust engines, PQ #5976.
+Source: `prismaquant/rust_engines.py` (`BUNDLED_MANIFEST_PATH`, `_bundled_doc`, `_manifest_docs`),
+`tools/build_platform_wheel.py`, `tools/build_rust_engines.py` (`--all`), `.github/scripts/check_dist.py`,
+`.github/scripts/check_installed.py` and `.github/workflows/release.yml`; the release procedure is in
+`docs/RELEASING.md`. A release publishes one sdist and two platform wheels,
+`py3-none-manylinux_<glibc>_x86_64` and `py3-none-manylinux_<glibc>_aarch64`. Each platform wheel is the pure
+wheel that the sdist builds, plus `prismaquant/_rust_engines/`: one file for each of the 14 `rust/crates`
+engines (`pq-graph-rs` included) and `engines.json`, a `prismaquant.rust_bins_manifest.v1` manifest whose
+`path` values are file names in that directory. `rust_engines.optional_engine` reads its sources in this order:
+the crate's own variables, this checkout's build (`rust/target/engines.json`), the engines of the installed
+platform wheel, then the published fleet build (`rust_bins_manifests.json`). When `prismaquant/_rust_engines/`
+is there, its manifest must list each known crate and no other, each `path` must be one file name, the manifest
+`arch` must equal `platform.machine()`, and each engine must open with `O_NOFOLLOW` on each path part and hash
+to its pin. A failure raises `RustEnvError`: the resolver does not continue to the fleet build. The source tree
+and the sdist carry no engine, and `pyproject.toml` did not change: `tools/build_platform_wheel.py` adds the
+engines to the built wheel, sets `Root-Is-Purelib: false` and the platform tag in `WHEEL`, and writes `RECORD`
+again. The platform tag is the glibc of the build host (`os.confstr("CS_GNU_LIBC_VERSION")`, which gives
+`manylinux_2_39` on the `ubuntu-24.04` runners), because an engine built on that host needs no newer glibc.
+PyPI refuses a plain `linux_<arch>` tag. The wheels do not pass `auditwheel`: `pq-io-rs` needs the system
+`libcrypto.so.3` (OpenSSL 3), which the manylinux policy does not list, and the wheel does not vendor it.
+Without that library `io_rs` raises `IoRsError` when it loads the engine. A host that is not Linux with glibc
+on x86_64 or aarch64 gets the sdist, which has no engine, and each bridge refuses there. `release.yml` starts
+only on a `v*` tag, so no run of it is a record for this change. No pipeline default, format, export rule, ship
+gate or serving lane changes.
+
 Source: `prismaquant/io_engine.py`, based on `f4d4166b7`.
 Retained PWC windows keep their explicit canonical regular-file metadata fence
 before and after native staged reads. Payload bytes still come from the staged
