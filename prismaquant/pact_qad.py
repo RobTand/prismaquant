@@ -5,8 +5,9 @@ import argparse
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
+from inspect import signature
 from itertools import islice
-from math import isfinite
+from math import isfinite, prod
 import os
 from pathlib import Path
 from pkgutil import resolve_name
@@ -28,7 +29,8 @@ from .pact_campaign_io import loader_inventory, read_tensors
 from .pact_campaign_roles import validate_serving_targets
 from .pact_checkpoint_catalog import CONFIG, MANIFEST, SHIPCARD, WEIGHT_CONTENT, WEIGHT_INDEX, flat_filename
 from .pact_checkpoint_files import loader_json, tensor_parts, verified_module_tensors
-from .tensor_digests import tensor_payload_buffer, tensor_sha256
+from .stage_a_chain_seed import tensor_payload_sha256
+from .tensor_digests import tensor_payload_buffer
 
 CHECK = Contract(prefix="QAD refused: ")
 require = CHECK.require
@@ -175,7 +177,7 @@ def run_qad(model, train, held_out, config=QadConfig(), *, frozen=(), retained=N
         require(all(torch.isfinite(p).all() for p in values), "non-finite parameter")
 
     def frozen_state():
-        return {key: tensor_sha256(t.reshape(-1)) for key, t in model.state_dict().items() if key not in selected}
+        return {key: tensor_payload_sha256(t) for key, t in model.state_dict().items() if key not in selected}
 
     check_finite(model.parameters())
     initial = frozen_state()
@@ -186,7 +188,7 @@ def run_qad(model, train, held_out, config=QadConfig(), *, frozen=(), retained=N
         require(len(modes) == 1, "mixed teacher modes")
         result = model(sample.input_ids.to(device))
         logits = getattr(result, "logits", result)
-        count = sample.input_ids.numel() if sample.mask is None else int(sample.mask.sum())
+        count = prod(logits.shape[:-1]) if sample.mask is None else int(sample.mask.sum())
         loss = forward_kl_loss(logits, teacher, temperature=config.temperature, mask=sample.mask)
         return loss * count, count
 
@@ -203,8 +205,11 @@ def run_qad(model, train, held_out, config=QadConfig(), *, frozen=(), retained=N
 
     train_before, eval_before = map(measure, splits)
     model.train()
-    if callable(getattr(model, "gradient_checkpointing_enable", None)):
-        model.gradient_checkpointing_enable()
+    enable = getattr(model, "gradient_checkpointing_enable", None)
+    if callable(enable):
+        # Frozen embeddings produce inputs without gradients. Reentrant checkpointing would drop the first block.
+        options = {"gradient_checkpointing_kwargs": {"use_reentrant": False}}
+        enable(**(options if "gradient_checkpointing_kwargs" in signature(enable).parameters else {}))
     masters = [p if p.dtype == torch.float32 else nn.Parameter(p.detach().float()) for p in params]
     optimizer = torch.optim.AdamW(masters, lr=config.learning_rate, weight_decay=0.)
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, config.steps)
@@ -268,7 +273,7 @@ def _teacher_split(root):
     samples = []
     for i, (tokens, record) in enumerate(zip(ids, doc["windows"], strict=True)):
         require(flat_filename(record["path"]), "invalid teacher window name")
-        key = record.get("sample_id", tensor_sha256(tokens.long()))
+        key = record.get("sample_id", tensor_payload_sha256(tokens.long()))
         samples.append(QadSample(key, tokens[None, :-1], lambda r=record: load_window(r),
                                  None if mask is None else mask[i:i+1]))
     return samples, CHECK.sha256(doc["model_sha256"], where="teacher model"), bytes_sha256hex(index)
@@ -289,8 +294,9 @@ def _stage_checkpoint(source, root):
         identities[name] = pinned_shard_identities(path, content["files"][name]["sha256"], header, root / name)
 
     each_on_io_pool(copy_shard, content["files"])
+    excluded = {*content["files"], SHIPCARD, WEIGHT_CONTENT, RECEIPT, shipcard.SERVE_MANIFEST_FILENAME}
     for file in source.iterdir():
-        if file.name in {*content["files"], SHIPCARD, WEIGHT_CONTENT, RECEIPT, shipcard.SERVE_MANIFEST_FILENAME}:
+        if file.name in excluded:
             continue
         require(not file.is_symlink(), f"linked checkpoint asset {file.name}")
         if file.is_dir():
@@ -313,7 +319,7 @@ def _checkpoint_digest(root, content):
                              weights=identity["weight_content_sha256"]))
 
 
-def _wire_parts(root, mapping, config, modules):
+def _wire_parts(root, mapping, config, modules, digests):
     quant = config["quantization_config"]
     require(quant["quant_method"] in TESSERA_QUANT_METHODS, "expected a Tessera checkpoint")
     validate_serving_targets(quant, modules, architectures=config.get("architectures"))
@@ -322,7 +328,7 @@ def _wire_parts(root, mapping, config, modules):
         name, = group["targets"]
         module = modules[name]
         found = verified_module_tensors(name, module, group, root, mapping, remaining, headers,
-                                        head=name.rsplit(".", 1)[-1] == "lm_head")
+                                        head=name.rsplit(".", 1)[-1] == "lm_head", pinned_wires=digests)
         parts.update(found)
         remaining.difference_update(found)
     require(parts and not any(k.endswith((".wire", ".wire_bytes", ".input_global_scale", ".trellis_input_global_scale"))
@@ -387,11 +393,14 @@ def _student_model(root, config, modules, mapping, wires, factory, device):
 
 
 def _write_updates(root, model, names, mapping, digests):
+    from safetensors.torch import _TYPES
+
     params = dict(model.named_parameters())
     updated = {}
     for name, (info, (path, start, end)) in tensor_parts(root, mapping, names, {}).items():
         data = params[name].detach().cpu().contiguous()
-        require(list(data.shape) == info["shape"] and data.nbytes == end - start, f"layout changed for {name}")
+        require(data.dtype == _TYPES[info["dtype"]] and list(data.shape) == info["shape"]
+                and data.nbytes == end - start, f"layout changed for {name}")
         raw = tensor_payload_buffer(data)
         digest = bytes_sha256hex(raw)
         if digest != digests[name]:
@@ -418,7 +427,7 @@ def distill_checkpoint(checkpoint, output, train, held_out, config=QadConfig(), 
         base = _checkpoint_digest(root, content)
         cfg = loader_json((root / CONFIG).read_bytes())
         modules = loader_json((root / MANIFEST).read_bytes())["modules"]
-        wires = _wire_parts(root, mapping, cfg, modules)
+        wires = _wire_parts(root, mapping, cfg, modules, digests)
         before = {k: digests[k] for k in wires}
         torch.manual_seed(config.seed)
         model = _student_model(root, cfg, modules, mapping, wires, model_factory, device)

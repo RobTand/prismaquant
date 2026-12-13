@@ -51,6 +51,8 @@ class Student(nn.Module):
 
     def forward(self, ids):
         x = self.embed(ids)
+        # Different token orders must produce different contexts.
+        x = x + x.cumsum(1) * 0.05
         if self.training and self.checkpointing:
             x = checkpoint(self.block, x, use_reentrant=False)
         else:
@@ -83,7 +85,7 @@ def frames():
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(encoder_identity, "_MEMO", [bytes.fromhex("a7" * 32)])
         return [encode_linear(torch.randn(D, D, generator=rng).bfloat16() / D**0.5, grid=grid, q256=1024,
-                              name="proj", verify=False, **asdict(served_recipe(grid, 1024))).blob for _ in range(3)]
+                              name="proj", verify=False, **asdict(served_recipe(grid, 1024))).blob for _ in range(2)]
 
 
 @pytest.fixture
@@ -98,7 +100,7 @@ def exported(tmp_path, frames):
         routed = name == "experts"
         roles = []
         size = 0
-        for i, blob in enumerate(frames[1:] if routed else frames[:1]):
+        for i, blob in enumerate(frames if routed else frames[:1]):
             for leaf in LEAVES if routed else (name,):
                 unit = f"experts.{i}.{leaf}" if routed else name
                 key = unit + ".weight"
@@ -273,11 +275,12 @@ def test_checkpoint_and_accumulation_match_combined_batch():
     model = Student({}).float()
     other = deepcopy(model)
     other.gradient_checkpointing_enable = None
-    ids = torch.arange(8)[None]
+    ids = torch.arange(8)[:, None]
     target = model(ids).detach() + torch.linspace(-1., 1., 8)
     whole = qad.QadSample("train", ids, target)
-    parts = [qad.QadSample(str(i), ids[:, s], target[:, s]) for i, s in enumerate((slice(3), slice(3, 8)))]
-    held = [replace(whole, sample_id="held")]
+    parts = [qad.QadSample(str(i), ids[s], target[s]) for i, s in enumerate((slice(3), slice(3, 8)))]
+    test_ids = ids.T.flip(-1)
+    held = [qad.QadSample("held", test_ids, model(test_ids).detach() + torch.linspace(-1., 1., 8))]
     frozen = {k for k in model.state_dict() if k.startswith(("experts.", "o_proj."))}
     config = qad.QadConfig(steps=4, learning_rate=.001)
     qad.run_qad(model, parts, held, replace(config, grad_accum_steps=2), frozen=frozen)
@@ -315,3 +318,56 @@ def test_mutated_wire_refuses(tmp_path, exported):
     with pytest.raises(ValueError, match="file identity differs"):
         qad.distill_checkpoint(base, tmp_path / "bad", *traces(tmp_path, teacher), FIT, model_factory=Student)
     assert not (tmp_path / "bad").exists() and not list(tmp_path.glob(".qad-*"))
+
+
+def test_stock_causal_model_without_cached_role_hashes(tmp_path, exported, frames):
+    from transformers import LlamaConfig, LlamaForCausalLM
+    from tessera.unit_artifact import read_unit_artifact
+
+    base, _, wires = exported
+    root = tmp_path / "direct"
+    root.mkdir()
+    owner = "model.layers.0.self_attn.o_proj"
+    cfg = LlamaConfig(vocab_size=8, hidden_size=D, intermediate_size=D, num_hidden_layers=1,
+                      num_attention_heads=4, num_key_value_heads=4, use_cache=False)
+    reference = LlamaForCausalLM(cfg).bfloat16().eval()
+    state = reference.state_dict()
+    state.pop(owner + ".weight").copy_(read_unit_artifact(frames[0]))
+    for key in ("wire_bytes", "trellis_input_global_scale"):
+        state[owner + "." + key] = wires["o_proj." + key]
+    save_file(state, root / "model.safetensors")
+    group = loader_json((base / CONFIG).read_bytes())["quantization_config"]["config_groups"]["o_proj"]
+    group["targets"] = [owner]
+    config = cfg.to_dict() | dict(quantization_config=dict(quant_method="tessera", config_groups={"g": group}))
+    module = loader_json((base / MANIFEST).read_bytes())["modules"]["o_proj"]
+    role, = module["roles"]
+    role.pop("cached_blob_sha256")
+    role.update(tensor=owner + ".weight", blob_bytes=len(frames[0]))
+    modules = {owner: module}
+    (root / CONFIG).write_bytes(codec.encoded(config))
+    (root / MANIFEST).write_bytes(codec.encoded(dict(modules=modules)))
+    mapping = loader_inventory(root)
+    digests = {key: tensor_sha256(t) for key, t in state.items()}
+    parts = qad._wire_parts(root, mapping, config, modules, digests)
+    student = qad._student_model(root, config, modules, mapping, parts, None, "cpu").eval()
+    ids = torch.arange(8)[None]
+    torch.testing.assert_close(student(ids).logits, reference(ids).logits, rtol=0, atol=0)
+    assert owner + ".weight" not in qad.select_trainable_parameters(student, retained=mapping.keys() - parts.keys())
+
+
+def test_refuse_changed_scale_and_teacher_window(tmp_path, exported):
+    base, teacher, wires = exported
+    paths = traces(tmp_path, teacher)
+    out = tmp_path / "invalid"
+    window = paths[1] / "window-0.npy"
+    data = window.read_bytes()
+    window.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    with pytest.raises(ValueError, match="teacher window digest"):
+        qad.distill_checkpoint(base, out, *paths, FIT, model_factory=Student)
+    window.write_bytes(data)
+    wires["experts.0.down_proj.input_global_scale"].mul_(2)
+    save_file(wires, base / "wires.safetensors")
+    (base / WEIGHT_CONTENT).write_bytes(codec.encoded(shipcard.build_weight_content_manifest(base)))
+    with pytest.raises(ValueError, match="differs from the manifest input_global_scale"):
+        qad.distill_checkpoint(base, out, *paths, FIT, model_factory=Student)
+    assert not out.exists() and not list(tmp_path.glob(".qad-*"))

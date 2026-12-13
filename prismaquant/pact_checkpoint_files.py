@@ -163,7 +163,7 @@ def operative_frame_scales(name, info):
             for group, values in groups.items()}
 
 
-def verified_module_tensors(name, module, group, checkpoint, mapped, remainder, headers, *, head):
+def verified_module_tensors(name, module, group, checkpoint, mapped, remainder, headers, *, head, pinned_wires=None):
     from tessera.errors import GrammarError
     from tessera.fused_frame import parse_fused
     from tessera.metadata import module_activation_contract, requires_input_global_scale
@@ -214,6 +214,11 @@ def verified_module_tensors(name, module, group, checkpoint, mapped, remainder, 
         except GrammarError as exc:
             raise ValueError(f"invalid wire frame {wire}: {exc}") from exc
         field, read = role_blob_evidence(module)
+        if pinned_wires is not None:
+            require(bytes_sha256hex(data) == pinned_wires[wire], f"wire content differs at {wire}")
+            # A direct export records blob lengths without cached producer digests.
+            if all("cached_blob_sha256" not in role for role in ordered):
+                field, read = "blob_bytes", len
         observed = [(member.name, member.rows, read(member.blob)) for member in members]
         expected = [(role["role"], role["rows"], role[field]) for role in ordered]
         require(len(data) == end - start and observed == expected, f"wire frame differs from priced roles at {wire}")
