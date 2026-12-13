@@ -1,0 +1,28 @@
+recipe_version: "1"
+name: Qwen4-35B-A3B PrismaQuant Tessera (vllm-node + mod, vision + MTP)
+description: Single-Spark text, vision and MTP Tessera serving
+container: vllm-node
+solo_only: true
+mods:
+  - mods/qwen4
+  - mods/tessera-qwen4
+defaults:
+  model: /checkpoint
+  host: "0.0.0.0"
+  port: 8000
+env:
+  TESSERA_SERVE_MODE: "resident"
+  VLLM_PLUGINS: "tessera"
+command: |
+  vllm serve {model} \
+    --host {host} \
+    --port {port} \
+    --dtype bfloat16 \
+    --tensor-parallel-size 1 \
+    --enforce-eager \
+    --tokenizer-mode hf \
+    --engram-config '{{"disk_offload":true}}' \
+    --moe-backend triton \
+    --load-format safetensors \
+    --safetensors-load-strategy lazy \
+    --speculative-config '{{"method":"mtp","num_speculative_tokens":1}}'
