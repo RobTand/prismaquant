@@ -170,6 +170,15 @@ base. An absent base policy permits initial setup; an unavailable base commit
 produces no verdict. Exceptions are `ceil(2 * largest hosted time)` and retain
 hosted run IDs. Development-run times do not set hosted limits.
 
+On 2026-12-13 ([#3200](https://github.com/RobTand/prismaquant/issues/3200)) the exceptions were
+measured again on the executors that run the gate: twelve post-merge Bazel records, 48300484356 to
+49045055394, on both architectures, all after PR #6004. A file exception reads the executor seconds
+of the file, summed across its shards. A node exception reads the slowest shard of its file, which
+is an upper limit for each node in that file. Three file limits and 18 node limits decreased to
+`ceil(2 * largest record time)`. Six node exceptions named tests that no longer exist and were
+removed. For each changed limit, `evidence` or `file_evidence` names the record and its BuildBuddy
+invocation.
+
 The initial policy uses fourteen calibration attempts: 41275735452/1,
 41277228478/1, 41278311643/1, 41278869921/1 and /2, 41280260494/2,
 41281908452/1, 41282567022/1, 41284744088/1, 41285636094/1 and /2, 41287142037/1, 41292593909/1, and 41293449843/1. Both passing and failed attempts contribute
