@@ -542,6 +542,7 @@ TESSERA_STOCK_OVERRIDE_LIBRARIES = (
 
 
 _NATIVE_LIBRARY_NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]*")
+_NATIVE_LIBRARY_MEMBERS = {"name", "filename_glob", "match", "abi_version", "sha256", "when_unavailable"}
 
 
 def _load_tessera_native_libraries_from_pin(
@@ -564,11 +565,9 @@ def _load_tessera_native_libraries_from_pin(
     seen: set[str] = set()
     for index, row in enumerate(rows):
         at = f"{where}.serving_native_libraries[{index}]"
-        if not isinstance(row, dict) or set(row) != {"name", "filename_glob", "match", "when_unavailable"}:
+        if not isinstance(row, dict) or set(row) != _NATIVE_LIBRARY_MEMBERS:
             observed = sorted(row) if isinstance(row, dict) else []
-            raise ValueError(
-                f"{at}: expected exactly ['filename_glob', 'match', 'name', 'when_unavailable'], got {observed}"
-            )
+            raise ValueError(f"{at}: expected exactly {sorted(_NATIVE_LIBRARY_MEMBERS)}, got {observed}")
         name, glob, rule = row["name"], row["filename_glob"], row["match"]
         if not isinstance(name, str) or _NATIVE_LIBRARY_NAME_RE.fullmatch(name) is None:
             raise ValueError(f"{at}.name must be a lowercase library basename, got {name!r}")
@@ -589,10 +588,20 @@ def _load_tessera_native_libraries_from_pin(
             raise ValueError(f"{at}.when_unavailable.status must be a non-empty string")
         if decoder is not None and (not isinstance(decoder, str) or not decoder):
             raise ValueError(f"{at}.when_unavailable.decoder must be a non-empty string or null")
+        abi, digests = row["abi_version"], row["sha256"]
+        if type(abi) is not int or abi < 1:
+            raise ValueError(f"{at}.abi_version must be a positive integer, got {abi!r}")
+        if not (isinstance(digests, dict) and digests and all(
+                isinstance(arch, str) and re.fullmatch(r"[a-z0-9_]+", arch)
+                and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
+                for arch, digest in digests.items())):
+            raise ValueError(f"{at}.sha256 must map each architecture to a lowercase SHA-256, got {digests!r}")
         parsed.append({
             "name": name,
             "filename_glob": glob,
             "match": rule,
+            "abi_version": abi,
+            "sha256": dict(digests),
             "when_unavailable": {"status": status, "decoder": decoder},
         })
     combined = [*native_rows, *override_rows, *parsed]
@@ -803,6 +812,10 @@ def native_library_status(
     (for example ``python_reference``) -- what an absent library *means*. Like
     ``native_extension_status`` it is a projection of ``resident_extensions``,
     kept under its own key so manifests written before it still replay.
+
+    ``abi_version`` and the per-architecture ``sha256`` are the values the
+    pinned runtime publishes for the library. They say which library the pin
+    expects; they are not a digest of the library this serve mapped.
     """
     found = [str(name) for name in (resident_basenames or ())]
     return [
@@ -811,6 +824,8 @@ def native_library_status(
             "filename_glob": entry["filename_glob"],
             "match": entry["match"],
             "resident": any(extension_predicate(entry)(name, entry) for name in found),
+            "abi_version": entry["abi_version"],
+            "sha256": dict(entry["sha256"]),
             "when_unavailable": dict(entry["when_unavailable"]),
         }
         for entry in TESSERA_NATIVE_LIBRARIES

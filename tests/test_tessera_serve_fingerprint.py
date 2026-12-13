@@ -61,6 +61,10 @@ from prismaquant.tessera_serving_runtime_pin import (
     tessera_serving_runtime_pin_path,
 )
 
+#: Tessera 8c6fa26c (contract v88) ``native_libraries[tessera-wire-rs.so].sha256``, typed here from the contract.
+WIRE_RS_SHA256 = {"aarch64": "03aa49847d8a7eec56695204d9516e6ef5c8a2792698ee4c0e30396fae8eb870",
+                  "x86_64": "02d61b7a2d4083b98b0ca71bf293ecb516f13735ffda3e869c94b473781d2325"}
+
 
 def _serve_fingerprint():
     """Load the stdlib-only tool by path, as the container bootstrap does."""
@@ -678,11 +682,13 @@ def test_stock_override_libraries_are_transcribed_and_fingerprinted(tmp_path, mo
     assert found == ["memfd:tessera-wire-rs.so", "tessera_mla_prefill_0123.so", "tessera_multi_term_nvfp4.so"]
     # Contract v84 native_libraries (tessera-wire-rs.so) transcribed into pin and fingerprint.
     pub_libs = [
-        {k: lib[k] for k in ("name", "filename_glob", "match", "when_unavailable")}
+        {k: lib[k] for k in ("name", "filename_glob", "match", "abi_version", "sha256", "when_unavailable")}
         for lib in raw_contract.get("native_libraries", ())
     ]
     assert pin.native_library_rows() == pub_libs and list(module.TESSERA_NATIVE_LIBRARIES) == pub_libs
     assert [lib["name"] for lib in pub_libs] == ["tessera-wire-rs.so"]
+    # #6050: the pin keeps the contract's library ABI and per-architecture digests (v88 values).
+    assert (pub_libs[0]["abi_version"], pub_libs[0]["sha256"]) == (3, WIRE_RS_SHA256)
     assert module.matches_tracked_extension("/memfd:tessera-wire-rs.so") is True
     # Standalone loader refuses absent, empty, duplicate, or overlapping override tables.
     base = json.loads(tessera_serving_runtime_pin_path().read_text(encoding="utf-8"))
@@ -797,15 +803,43 @@ def test_stock_override_libraries_are_transcribed_and_fingerprinted(tmp_path, mo
     with pytest.raises(TesseraServingRuntimePinError, match="tessera-wire-rs.so"):
         trc.require_pin_native_extensions_match_contract(
             contract, pin=parse_tessera_serving_runtime_pin(stripped_libs, where="stripped_libs"))
+    lib_row = base["serving_native_libraries"][0]
+    bad_identities = [{**lib_row, **change} for change in (
+        *({"abi_version": bad} for bad in (True, 3.0, "3", 0, -1, None)),
+        *({"sha256": bad} for bad in (
+            None, {}, [], "0" * 64, {"aarch64": "0" * 63}, {"aarch64": "A" * 64}, {"aarch64": None},
+            {"AArch64": "0" * 64})),
+    )] + [{k: v for k, v in lib_row.items() if k != dropped} for dropped in ("abi_version", "sha256")]
     for bad_lib_pin in (
         {k: v for k, v in base.items() if k != "serving_native_libraries"},
         {**base, "serving_native_libraries": []},
         {**base, "serving_native_libraries": base["serving_native_libraries"] * 2},
+        *({**base, "serving_native_libraries": [row]} for row in bad_identities),
     ):
         p_lib = tmp_path / "bad_lib_pin.json"
         p_lib.write_text(json.dumps(bad_lib_pin), encoding="utf-8")
         with pytest.raises(ValueError):
             module._load_tessera_native_libraries_from_pin(p_lib)
+    for row in (*bad_identities, {**lib_row, "sha256": {3: "0" * 64}}):
+        with pytest.raises(TesseraServingRuntimePinError, match="abi_version|sha256"):
+            parse_tessera_serving_runtime_pin({**base, "serving_native_libraries": [row]}, where="bad_identity")
+    # A contract whose library ABI or one digest differs from the pin's is refused by name.
+    published = contract.native_libraries[0]
+    for field, moved in (("abi_version", 4), ("sha256", {**WIRE_RS_SHA256, "x86_64": "0" * 64}),
+                         ("sha256", {"aarch64": WIRE_RS_SHA256["aarch64"]})):
+        with pytest.raises(TesseraServingRuntimePinError, match=rf"tessera-wire-rs.so'\]\.{field}"):
+            trc.require_pin_native_extensions_match_contract(
+                dataclasses.replace(contract, native_libraries=({**published, field: moved},)), pin=pin)
+    for mutator in (
+        lambda r: r["native_libraries"][0].update(abi_version=True),
+        lambda r: r["native_libraries"][0].update(sha256={"aarch64": "0" * 63}),
+        lambda r: r["native_libraries"][0].pop("sha256"),
+        lambda r: r["native_libraries"][0].pop("abi_version"),
+    ):
+        bad_raw = copy.deepcopy(raw_contract)
+        mutator(bad_raw)
+        with pytest.raises(trc.TesseraContractError, match="abi_version|sha256"):
+            trc._parse(bad_raw, commit="test", sha="test", path=str(trc.contract_path()))
     for bad_contract in (
         dataclasses.replace(
             contract,
@@ -858,6 +892,11 @@ def test_manifest_records_each_pinned_native_library_with_its_unavailable_meanin
     assert module.native_library_status(["tessera_multi_term_nvfp4.so"]) == rows(False)
     assert module.native_library_status(None) == rows(False)
     assert pinned[0]["when_unavailable"] == {"status": "substituted", "decoder": "python_reference"}
+    # #6050: each row carries the pin's library ABI and per-architecture digests, as a copy.
+    row = module.native_library_status(None)[0]
+    assert (row["abi_version"], row["sha256"]) == (3, WIRE_RS_SHA256) and type(row["abi_version"]) is int
+    row["sha256"]["aarch64"] = "changed-in-test"
+    assert module.native_library_status(None)[0]["sha256"] == WIRE_RS_SHA256
     # A projection of resident_extensions: it never moves the stack fingerprint.
     flipped = {**manifest, "native_library_status": rows(True)}
     assert module.fingerprint(flipped) == module.fingerprint(manifest)

@@ -197,6 +197,11 @@
       "name": "tessera-wire-rs.so",
       "filename_glob": "memfd:tessera-wire-rs.so*",
       "match": "basename_fnmatch",
+      "abi_version": 3,
+      "sha256": {
+        "aarch64": "03aa49847d8a7eec56695204d9516e6ef5c8a2792698ee4c0e30396fae8eb870",
+        "x86_64": "02d61b7a2d4083b98b0ca71bf293ecb516f13735ffda3e869c94b473781d2325"
+      },
       "when_unavailable": {
         "status": "substituted",
         "decoder": "python_reference"

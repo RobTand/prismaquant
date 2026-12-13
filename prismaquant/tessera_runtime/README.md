@@ -58,7 +58,7 @@ Contract v87 retained the 54 prior cells and added 12 Qwen4 cells on `sha256:a9f
 The producer and serving pin was `d4cc54645c7adee5cc89dcb1de49df25101d293f`.
 Contract v86 uses lane schema v12. Its SHA-256 is `04fa6ed23f6e547d4a34d38fbaaf08c3c5d39f96f004e89b93eea3e563c5090c`.
 
-- v84 (Tessera #2255): publishes `native_libraries` naming `tessera-wire-rs.so` (`memfd:tessera-wire-rs.so*`, `when_unavailable: {status: "substituted", decoder: "python_reference"}`). Transcribed into `serving_native_libraries` and tracked by `tools/serve_fingerprint.py`.
+- v84 (Tessera #2255): publishes `native_libraries` naming `tessera-wire-rs.so` (`memfd:tessera-wire-rs.so*`, `when_unavailable: {status: "substituted", decoder: "python_reference"}`). Transcribed into `serving_native_libraries`, with the library's `abi_version` and per-architecture `sha256` (#6050), and tracked by `tools/serve_fingerprint.py`.
 - v85 (Tessera #1239/#2371): moves `tessera_routed_fused_{e4m3,mma_e4m3,value}` `when_unavailable` to `refused` (`decoder: null`) and `lane.decoder` to `native_routed_window_classes{,_e4m3mma,_bf16}`.
 - v86 (Tessera #2747): publishes the `Qwen4ExpMTP` draft construction census (`mtp.fc_embedding`, `mtp.fc_hidden`, `mtp.layers.0.*`, excluding router/shared-expert gates and hyper-connection mixers). All 54 cells and serving gates are unchanged.
 

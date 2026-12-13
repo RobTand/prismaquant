@@ -236,7 +236,8 @@ def _native_library_status_problem(manifest: Mapping[str, Any]) -> str | None:
 
     A manifest written before the block carries none and is legacy. A carried
     block must equal the projection of ``resident_extensions`` through the
-    pinned library rows, row for row.
+    pinned library rows, row for row, with the pin's ``abi_version`` and
+    per-architecture ``sha256`` or, in a manifest older than those, without both.
     """
     if not isinstance(manifest, Mapping) or "native_library_status" not in manifest:
         return None
@@ -248,9 +249,13 @@ def _native_library_status_problem(manifest: Mapping[str, Any]) -> str | None:
         expected = native_library_status(raw_exts)
     except Exception as exc:
         return f"native_library_status cannot be replayed: {exc}"
-    # `resident` is the one non-string leaf: 1/0 must not stand in for true/false.
-    if (not isinstance(carried, list) or carried != expected
-            or any(type(row.get("resident")) is not bool for row in carried)):
+    # A manifest written before the pin kept `abi_version` and `sha256` carries rows without both.
+    legacy = [{k: v for k, v in row.items() if k not in ("abi_version", "sha256")} for row in expected]
+    # `resident` and `abi_version` are the non-string leaves: 1/0 must not stand in for
+    # true/false, and 3.0 must not stand in for 3.
+    if (not isinstance(carried, list) or carried not in (expected, legacy)
+            or any(type(row.get("resident")) is not bool or type(row.get("abi_version", 0)) is not int
+                   for row in carried)):
         return "native_library_status disagrees with resident_extensions and the pinned library rows"
     return None
 
