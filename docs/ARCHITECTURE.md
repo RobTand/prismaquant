@@ -26738,8 +26738,7 @@ For offline selection, `--platform apple-silicon` and `m1` through `m4` use A16.
 `m5` uses FP8. The selector returns `serve_command: null` for these targets.
 The A16 menu can include the BF16 rungs R2560, R3072 and R3584.
 An MTP checkpoint needs `--speculative-config` with the specified MTP config.
-The catalog requires a passthrough `lm_head.weight` or tied embeddings for MTP.
-Selection, materialization and publication refuse MTP with a Tessera wire output head.
+The draft loader needs a passthrough `lm_head.weight`, tied passthrough embeddings, or the Qwen4 shared vocabulary support above.
 The catalog retains the isolated MTP shard when the draft loader refuses it.
 
 Run `python -m prismaquant.pact_checkpoint_catalog OUT select --vram-budget 20
