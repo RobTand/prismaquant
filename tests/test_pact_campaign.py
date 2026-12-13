@@ -2622,6 +2622,43 @@ def test_teacher_window_reads_the_open_file_and_refuses_invalid_inputs(tmp_path)
         run(file_pin(path))
 
 
+def test_teacher_window_folds_dot_dot_through_directories_and_refuses_symlinks(tmp_path, monkeypatch):
+    """#6186: a relative ``..`` path opens; a ``..`` after a symlink, or a symlink component, refuses."""
+    from prismaquant.pact_campaign_gold import _open_window
+    (tmp_path/"sub").mkdir()
+    (tmp_path/"w.npy").write_bytes(b"x")
+    (tmp_path/"sub"/"w.npy").write_bytes(b"y")
+    (tmp_path/"link").symlink_to(tmp_path/"sub")
+    monkeypatch.chdir(tmp_path)
+    with _open_window("sub/../w.npy", "rb") as stream:
+        assert stream.read() == b"x"
+    with pytest.raises(ValueError, match="crosses a symlink"):
+        _open_window("sub/../link/../w.npy", "rb")
+    for refused in ("link/w.npy", "sub/../link/w.npy"):
+        with pytest.raises(OSError):
+            _open_window(refused, "rb")
+
+
+_TEACHER_WINDOW = dict(path="window-0.npy", sha256="a"*64, byte_count=1, dtype="float64", shape=[2, 3])
+_TEACHER_INDEX = dict(scope_digest="s", gate_ids_sha256="g", model_sha256="m", stored_dtype="float64",
+                      shape=[2, 2, 3], vocab_size=3, windows=[_TEACHER_WINDOW] * 2)
+
+
+@pytest.mark.parametrize("malformed", [
+    *({k: v for k, v in _TEACHER_INDEX.items() if k != key} for key in _TEACHER_INDEX),
+    _TEACHER_INDEX | {"vocab_size": "3"}, _TEACHER_INDEX | {"shape": None}, _TEACHER_INDEX | {"windows": [None] * 2},
+    _TEACHER_INDEX | {"windows": [{k: v for k, v in _TEACHER_WINDOW.items() if k != "path"}] * 2}, [],
+    *(_TEACHER_INDEX | {"windows": [_TEACHER_WINDOW | {"path": p}] * 2} for p in ("../window-0.npy", "..", 0)),
+])
+def test_teacher_index_refuses_malformed_metadata_as_value_error(malformed):
+    """#6186: a missing or malformed key of ``teacher_logits.json`` refuses as ``ValueError``, never ``KeyError``."""
+    from prismaquant.pact_campaign_gold import teacher_index
+    scope, ids = SimpleNamespace(digest=lambda: "s", checkpoint_sha256="m"), [[0, 1, 2]] * 2
+    teacher_index(_TEACHER_INDEX, scope, "g", ids)
+    with pytest.raises(ValueError):  # ``KeyError`` is not a ``ValueError``
+        teacher_index(malformed, scope, "g", ids)
+
+
 @pytest.mark.parametrize("served", [False, True], ids=["teacher", "served"])
 @pytest.mark.parametrize("interrupted", [False, True], ids=["complete", "interrupted"])
 def test_score_window_closes_one_stream(tmp_path, monkeypatch, served, interrupted):
@@ -3978,7 +4015,7 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
         runtime.update(code)
     teacher_index = put("teacher_logits", dict(scope_digest=digest, gate_ids_sha256=gate["sha256"],
         model_sha256=scope["checkpoint_sha256"], stored_dtype="float64", shape=[2, 17, 3], vocab_size=3,
-        windows=[dict(shape=[17, 3], dtype="float64", byte_count=536)] * 2))
+        windows=[dict(path="window.npy", sha256="a"*64, shape=[17, 3], dtype="float64", byte_count=536)] * 2))
     metrics = dict(eval_window_count=2, teacher_logits_sha256="a"*64, gate_ids_sha256=gate["sha256"])
     common = dict(verdict="pass", runtime=runtime, stage2_scope_digest=digest)
     teacher = put("teacher", common | dict(kind="teacher", model_sha256=scope["checkpoint_sha256"],
