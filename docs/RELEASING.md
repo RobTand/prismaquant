@@ -46,8 +46,9 @@ platform wheel each for Linux x86_64 and Linux aarch64. The pure
   older image; the tool then writes the lower tag.
 - **Host libraries (PEP 600).** A `manylinux` tag promises that the wheel
   needs only the libraries of the manylinux policy from its host. Each engine
-  needs only glibc libraries, `libgcc_s.so.1` and the loader. `pq-io-rs`
-  calculates SHA-256 with the `sha2` crate, which is compiled into the
+  needs only glibc libraries, `libgcc_s.so.1` and the loader (an engine that
+  Bazel builds also needs `libstdc++.so.6`, which the policy lists).
+  `pq-io-rs` calculates SHA-256 with `ring`, which is compiled into the
   library, so no engine needs a `libcrypto.so.*` (a host with OpenSSL 4 has no
   `libcrypto.so.3`). `tools/build_platform_wheel.py` and `check_dist.py` read
   the `DT_NEEDED` entries of each engine and refuse a name outside the list

@@ -83,7 +83,7 @@ def main():
         fd, size = h.fileno(), os.fstat(h.fileno()).st_size
         case("hash 1 file, 1 core", size, {
             "python_hashlib": ("python", lambda: file_sha256hex(one)),
-            "rust_sha2": ("rust", lambda: io_rs.read_hash_into(fd, 0, 0, size, True)),
+            "rust_ring": ("rust", lambda: io_rs.read_hash_into(fd, 0, 0, size, True)),
         }, same)
 
     def python_pool():

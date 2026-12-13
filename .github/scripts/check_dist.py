@@ -45,7 +45,8 @@ NOT_SHIPPED = frozenset((
 BUNDLE = "prismaquant/_rust_engines/"
 ELF_MACHINE = {"x86_64": 62, "aarch64": 183}
 #: PEP 600: a manylinux wheel may need only the libraries of the policy from its host. This is the part of that
-#: list a Rust engine can need: glibc, the unwinder and the loader. No `libcrypto.so.*` is in the policy.
+#: list a Rust engine can need: glibc, the unwinder, the loader, and `libstdc++.so.6` (the engines that Bazel
+#: builds). No `libcrypto.so.*` is in the policy.
 ALLOWED_NEEDED = frozenset((
     "libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0", "librt.so.1", "libutil.so.1", "libresolv.so.2",
     "libgcc_s.so.1", "libstdc++.so.6", "ld-linux-x86-64.so.2", "ld-linux-aarch64.so.1"))

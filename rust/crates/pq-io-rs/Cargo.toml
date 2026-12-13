@@ -11,9 +11,9 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 rayon = "=1.12.0"
+ring = "=0.17.14"
 rustix = { version = "=1.1.6", default-features = false, features = ["std", "fs"] }
 serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
-sha2 = "=0.10.9"
 
 [lints.rust]
 unsafe_code = "deny"

@@ -3,15 +3,22 @@
 
 use crate::Fault;
 use rayon::prelude::*;
+use ring::digest::{Context, SHA256};
 use rustix::fd::BorrowedFd;
 use rustix::io::{Errno, pread, write};
-use sha2::{Digest, Sha256};
 
 /// The read size of every loop here; it changes how bytes move, never a digest.
 pub const CHUNK: usize = 8 << 20;
 
 /// A SHA-256 digest.
 pub type Sha = [u8; 32];
+
+/// The digest of everything `hasher` took.
+fn finish(hasher: Context) -> Sha {
+    let mut sha = Sha::default();
+    sha.copy_from_slice(hasher.finish().as_ref());
+    sha
+}
 
 /// Fill `buf` from `offset` until it is full or the file ends; the bytes read.
 pub fn pread_full(fd: BorrowedFd<'_>, buf: &mut [u8], offset: u64) -> Result<usize, Fault> {
@@ -59,30 +66,30 @@ pub fn read_hash_into(
     dst: &mut [u8],
     eof: bool,
 ) -> Result<Sha, Fault> {
-    let mut hasher = Sha256::new();
+    let mut hasher = Context::new(&SHA256);
     let mut at = offset;
     for part in dst.chunks_mut(CHUNK) {
         if pread_full(fd, part, at)? != part.len() {
             return Err(Fault::Truncated);
         }
-        hasher.update(&*part);
+        hasher.update(part);
         at += part.len() as u64;
     }
     if eof {
         require_eof(fd, at)?;
     }
-    Ok(hasher.finalize().into())
+    Ok(finish(hasher))
 }
 
 /// Hash `len` bytes from `offset` through a scratch buffer of at most [`CHUNK`].
 pub fn hash_range(fd: BorrowedFd<'_>, offset: u64, len: u64, eof: bool) -> Result<Sha, Fault> {
-    let mut hasher = Sha256::new();
+    let mut hasher = Context::new(&SHA256);
     copy_into(fd, None, offset, len, &mut hasher)?;
     let end = offset.checked_add(len).ok_or(Fault::Args)?;
     if eof {
         require_eof(fd, end)?;
     }
-    Ok(hasher.finalize().into())
+    Ok(finish(hasher))
 }
 
 /// Stream `len` bytes from `src` at `offset` to `dst`'s position (if any), hashing them.
@@ -91,7 +98,7 @@ fn copy_into(
     dst: Option<BorrowedFd<'_>>,
     offset: u64,
     len: u64,
-    hasher: &mut Sha256,
+    hasher: &mut Context,
 ) -> Result<(), Fault> {
     let mut buf = vec![0u8; usize::try_from(len).map_or(CHUNK, |len| len.min(CHUNK))];
     let mut done = 0u64;
@@ -105,7 +112,7 @@ fn copy_into(
         if let Some(dst) = dst {
             write_all(dst, part)?;
         }
-        hasher.update(&*part);
+        hasher.update(part);
         done += want as u64;
     }
     Ok(())
@@ -118,9 +125,9 @@ pub fn copy_hash(
     offset: u64,
     len: u64,
 ) -> Result<Sha, Fault> {
-    let mut hasher = Sha256::new();
+    let mut hasher = Context::new(&SHA256);
     copy_into(src, Some(dst), offset, len, &mut hasher)?;
-    Ok(hasher.finalize().into())
+    Ok(finish(hasher))
 }
 
 /// One source span `[begin, end)` of a descriptor.
@@ -140,7 +147,7 @@ pub fn write_concat(
     head: &[u8],
     spans: &[Span<'_>],
 ) -> Result<(Sha, u64), Fault> {
-    let mut hasher = Sha256::new();
+    let mut hasher = Context::new(&SHA256);
     write_all(dst, head)?;
     hasher.update(head);
     let mut total = head.len() as u64;
@@ -149,7 +156,7 @@ pub fn write_concat(
         copy_into(span.fd, Some(dst), span.begin, len, &mut hasher)?;
         total = total.checked_add(len).ok_or(Fault::Args)?;
     }
-    Ok((hasher.finalize().into(), total))
+    Ok((finish(hasher), total))
 }
 
 /// Hash each `(fd, len)` whole-file entry on a pool of exactly `workers` threads.
@@ -195,7 +202,9 @@ mod tests {
     }
 
     fn sha(bytes: &[u8]) -> Sha {
-        Sha256::digest(bytes).into()
+        let mut hasher = Context::new(&SHA256);
+        hasher.update(bytes);
+        finish(hasher)
     }
 
     #[test]
@@ -209,11 +218,11 @@ mod tests {
             hex(sha(b"abc")),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
-        let mut split = Sha256::new();
+        let mut split = Context::new(&SHA256);
         split.update(b"ab");
         split.update(b"");
         split.update(b"c");
-        assert_eq!(Sha::from(split.finalize()), sha(b"abc"));
+        assert_eq!(finish(split), sha(b"abc"));
     }
 
     #[test]

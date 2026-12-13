@@ -601,10 +601,10 @@ hashes on the pass that reads it and `seal` reuses that digest, `copy_extent` (a
 `_stable_shard` writes its header and tensor spans and hashes them in Rust. `_stable_shard`
 returns the shard's file record from the bytes as written, on both engines, so `_put_shard` no
 longer reads the shard back. The library takes descriptors and buffers only: every open,
-`O_NOFOLLOW`, stat fence and error text stays in Python. SHA-256 is the `sha2` crate, compiled
-into the library (#5976), so the library needs no `libcrypto` of the host. `sha2` uses the SHA
-instructions of the CPU when it finds them (SHA-NI on x86_64, ARMv8 SHA2 on GB10) and portable code
-when it does not (dl380g10 has no SHA-NI); its rate there against `hashlib` is not measured. `io_rs.hash_files`, `io_rs.check_safetensors_header` (the reference
+`O_NOFOLLOW`, stat fence and error text stays in Python. SHA-256 is `ring`'s (0.17.14, which
+`pq-shipcard-rs` also uses), compiled into the library (#5976), so the library needs no `libcrypto` of the
+host. `ring` selects its code at run time: SHA-NI or AVX on x86_64 (dl380g10 has no SHA-NI) and ARMv8 SHA2 on
+GB10. The `sha2` crate is not used here, because its 0.10 line has an ARMv8 path only with its `asm` feature. `io_rs.hash_files`, `io_rs.check_safetensors_header` (the reference
 `safetensors` tiling rules, stricter than `read_safetensors_header`) and `io_rs.SpillRing` (a
 bounded ticketed read/write queue over caller buffers, `O_DIRECT` with a counted fallback to
 buffered IO, close drains before it raises) are new APIs that no existing caller uses yet. A bad
@@ -631,7 +631,8 @@ again. The platform tag is the glibc of the build host (`os.confstr("CS_GNU_LIBC
 `manylinux_2_39` on the `ubuntu-24.04` runners), because an engine built on that host needs no newer glibc.
 PyPI refuses a plain `linux_<arch>` tag. A manylinux tag also promises that the wheel needs only the libraries
 of the manylinux policy from its host (PEP 600). Each engine needs only glibc libraries, `libgcc_s.so.1` and the
-loader: `pq-io-rs` calculates SHA-256 with the `sha2` crate, not with the system `libcrypto.so.3`.
+loader (the engines that Bazel builds also need `libstdc++.so.6`, which the policy lists): `pq-io-rs`
+calculates SHA-256 with `ring`, not with the system `libcrypto.so.3`.
 `check_dist.host_libraries` reads the `DT_NEEDED` entries of an engine, and the wheel tool and the release gate
 both refuse a name outside its `ALLOWED_NEEDED`. A library file beside an engine is not a solution, because
 `load_sealed_cdylib` loads from a sealed copy in memory, where `$ORIGIN` is not the package directory. The

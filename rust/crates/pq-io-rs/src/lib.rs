@@ -10,8 +10,8 @@
 //!   `O_DIRECT` when the file system accepts it and buffered IO when not.
 //!
 //! Only `ffi` holds `unsafe` (the C ABI); every other module forbids it. SHA-256
-//! is the `sha2` crate, compiled into the library: the library needs no
-//! `libcrypto` of the host.
+//! is `ring`'s, compiled into the library: the library needs no `libcrypto` of
+//! the host, and uses the SHA instructions of the CPU on x86_64 and aarch64.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod fused;
