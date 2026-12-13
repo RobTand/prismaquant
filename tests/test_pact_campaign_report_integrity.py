@@ -199,6 +199,34 @@ def test_disk_rate_counts_each_planned_frame_once(tmp_path, monkeypatch):
         assert row["whole_model_resident_bpp"] == 8 * 1108 / 196612
 
 
+def test_report_selects_mtp_only_from_pinned_measurements_and_replay(tmp_path, monkeypatch):
+    ref = _campaign(tmp_path, monkeypatch, mtp=True)["variants"]["blackwell"]
+    path = "stage3_frontier_summary.json"
+    spec = campaign_json((tmp_path / "blackwell" / path).read_bytes())["inputs"]
+    spec["cases"]["full"]["caps"]["resident"] = [1200]
+    pact_campaign.solve_campaign(spec, tmp_path, tmp_path / "solve")
+    solved = report.file_ref(tmp_path / "solve" / path)
+    assignment = codec.sha256({HEAD: HIGH})
+    pair = dict(assignment_sha256=assignment, wire_sha256="a" * 64, formats={"mtp.proj": HIGH},
+                resident_by_rank=[1200], positions=2, overlap_sum=1, target_ns=[90], draft_ns=[10], verify_ns=[95])
+    body = dict(resident_by_rank=[1109], target_ns=[90], pairs=[pair])
+    measured = dict(schema="prismaquant.pact_mtp_measurements.v1", tiers=["full"], bodies={assignment: body},
+                    prices_sha256=ref["prices"]["sha256"], solved_sha256=solved["sha256"],
+                    gate_trace_sha256=bytes_sha256hex(b"gate_trace"))
+    request = dict(track="blackwell", summary_schema="fixture", prices=ref["prices"], solved=solved,
+                   mtp_measurements=write(tmp_path, "pairs", codec.encoded(measured)))
+    dest = tmp_path / "joint"
+    report.report_campaign(request, tmp_path, dest)
+    result = campaign_json((dest / path).read_bytes())["tracks"]["blackwell"]["mtp"]
+    assert result["research_only"] and read_pin(dest, result["measurements"]) == measured
+    pick = result["tiers"]["full"]
+    assert pick["effective_ns"] == "70" and pick["mtp"]["resident_by_rank"] == [91]
+    assert pick["assignment_sha256"] == assignment and pick["resident_by_rank"] == [1200]
+    (tmp_path / "pairs").write_bytes(b"{}")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        report.report_campaign(request, tmp_path, tmp_path / "changed")
+
+
 @pytest.mark.parametrize("changed", ["b2", "wires"])
 def test_replay_preserves_both_sampling_manifests_with_a_separate_text_gate(tmp_path, monkeypatch, changed):
     refs = _campaign(tmp_path, monkeypatch)["variants"]["blackwell"]

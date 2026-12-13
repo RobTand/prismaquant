@@ -286,7 +286,7 @@ def _stage3_inputs(priced, price_dir, receipt, combined, solve, catalog_doc=None
                                                       plan_quantizable_params=plan.get("quantizable_params"),
                                                       sidecar_bytes=sum(sizes))
     formats = _realized_wire_formats(priced, schedule, bound, plan, sources["receipt"].path.parent)
-    return sources, accounting, schedule, formats, schedule.fixed_families
+    return sources, accounting, schedule, formats, plan
 
 
 def _replay_campaign_frontier(root, case, solve, name, sources):
@@ -428,8 +428,9 @@ def report_campaign(spec, base, output, *, spec_base=None, replay_recipe=None):
         require(inputs["catalog"] == replay_recipe["price"]["catalog"], "different recorded Wave 2C catalog")
     receipt, combined, catalog_doc = _report_inputs(priced)
     solve = solved["inputs"]
+    assignments = {}
     if not history:
-        sources, accounting, physical, realized, _ = _stage3_inputs(priced, price_dir, receipt, combined, solve, catalog_doc)
+        sources, accounting, physical, realized, plan = _stage3_inputs(priced, price_dir, receipt, combined, solve, catalog_doc)
         allowed = _verified_variant_formats(priced, realized)
         require(solve["cases"].keys() == solved["cases"].keys(), "solved case roster differs")
     receipt_dir = pin(inputs_dir, inputs["receipt"]).path.parent
@@ -460,6 +461,7 @@ def report_campaign(spec, base, output, *, spec_base=None, replay_recipe=None):
             replay = case["points"][point_id]
             if not history:
                 _check_replay(solved_dir, replay, point, frontier, front["sha256"])
+                assignments[point_id] = point["assignment_sha256"]
             assign = publish(solved_dir, replay["assignment"], sub / "assignment.json")
             proposal = publish(solved_dir, replay["proposal"], sub / "replay_proposal.json")
             mapping = point["assignment"]
@@ -514,6 +516,15 @@ def report_campaign(spec, base, output, *, spec_base=None, replay_recipe=None):
         result.update(allowed_formats=allowed, **accounting)
         anchors["prices_sha256"] = spec["prices"]["sha256"]
         anchors["solved"] = write(output, "solved.json", solved_raw)
+        if "mtp_measurements" in spec:
+            from .pact_mtp import select_mtp_tiers
+
+            raw = pinned_bytes(base, spec["mtp_measurements"])
+            picks = select_mtp_tiers(campaign_json(raw), cases=cases, assignments=assignments,
+                mtp_plan=plan.get("mtp_plan"), tier=priced.get("platform_tier") or str(track),
+                prices_sha256=anchors["prices_sha256"], solved_sha256=anchors["solved"]["sha256"],
+                gate_trace_sha256=receipt["evidence"]["gate_trace"]["sha256"])
+            result["mtp"] = dict(research_only=True, measurements=write(output, "mtp_measurements.json", raw), tiers=picks)
     write(output, "stage3_frontier_summary.json", codec.encoded(dict(schema=spec["summary_schema"], inputs=provenance,
         scope_digest=priced["scope_digest"], decode_once=priced["decode_once"], **anchors,
         tracks={str(track): dict(**result, cases=cases, schedule=schedule)})))
@@ -615,7 +626,7 @@ def compare_variant_frontiers(variant_reports, base, *, tier_by_variant=None):
         require("solved" in report, f"{name}: report requires a pinned solve summary")
         solve = campaign_solve_json(pinned_bytes(summary_dir, report["solved"]), stage="solved")["inputs"]
         receipt, combined, catalog_doc = _report_inputs(prices)
-        sources, accounting, physical, realized, fixed_families = _stage3_inputs(
+        sources, accounting, physical, realized, _ = _stage3_inputs(
             prices, price_dir, receipt, combined, solve, catalog_doc)
         owner_index = _replay_owner_index(receipt, physical)
         track, = report["tracks"].values()
@@ -632,7 +643,7 @@ def compare_variant_frontiers(variant_reports, base, *, tier_by_variant=None):
             tier = target
         if tier:
             require(name.lower() not in PLATFORM_TIERS or tier.name == name.lower(), f"{name}: conflicting tier")
-            require(families.union(map(format_family, fixed_families)) <= tier.allowed_families,
+            require(families.union(map(format_family, physical.fixed_families)) <= tier.allowed_families,
                     f"{name}: formats outside {tier.name} tier")
         cases = {}
         contracts = {}

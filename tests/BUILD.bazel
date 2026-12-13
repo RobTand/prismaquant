@@ -5874,6 +5874,20 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "test_pact_mtp_lib",
+    srcs = [
+        "test_pact_mtp.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/pact_mtp",
+        "@pq_pip//pytest",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "test_stage_a_selected_row_diagnostic_lib",
     srcs = [
         "test_stage_a_selected_row_diagnostic.py",
@@ -16863,6 +16877,21 @@ pq_py_test(
     name = "test_native_strict_windows",
     path = "tests/test_native_strict_windows.py",
     library = ":test_native_strict_windows_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_pact_mtp",
+    path = "tests/test_pact_mtp.py",
+    library = ":test_pact_mtp_lib",
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
