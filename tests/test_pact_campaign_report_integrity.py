@@ -208,7 +208,8 @@ def test_report_selects_mtp_only_from_pinned_measurements_and_replay(tmp_path, m
     solved = report.file_ref(tmp_path / "solve" / path)
     assignment = codec.sha256({HEAD: HIGH})
     pair = dict(assignment_sha256=assignment, wire_sha256="a" * 64, formats={"mtp.proj": HIGH},
-                resident_by_rank=[1200], positions=2, overlap_sum=1, target_ns=[90], draft_ns=[10], verify_ns=[95])
+                body_resident_by_rank=[1109], resident_by_rank=[1200], positions=2, overlap_sum=1,
+                target_ns=[90], draft_ns=[10], verify_ns=[95])
     body = dict(resident_by_rank=[1109], target_ns=[90], pairs=[pair])
     measured = dict(schema="prismaquant.pact_mtp_measurements.v1", tiers=["full"], bodies={assignment: body},
                     prices_sha256=ref["prices"]["sha256"], solved_sha256=solved["sha256"],

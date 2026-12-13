@@ -13,13 +13,14 @@ BINDING = dict(prices_sha256="1" * 64, solved_sha256="2" * 64, gate_trace_sha256
 
 def _pair(assignment=SMALL, fmt=LOW, enabled=(80, 80), **changes):
     return dict(assignment_sha256=assignment, wire_sha256=codec.sha256(fmt), formats={"mtp.proj": fmt},
+                body_resident_by_rank=[60, 65] if assignment == SMALL else [80, 80],
                 resident_by_rank=list(enabled), positions=4, overlap_sum=2,
                 target_ns=[99, 101], draft_ns=[15, 25], verify_ns=[100, 100]) | changes
 
 
 def _menu():
     def case(point, resident, loss, cap, allowance=None):
-        return dict(complete=True, loss_scale=10,
+        return dict(complete=True, loss_scale=10, objective="decode_ms",
                     caps=dict(resident=cap, wire=None, latency_ms=None, placement=None, max_loss_rel=allowance),
                     pareto_curve=[dict(point_id=point, resident_by_rank=resident, loss_ticks=loss)])
 
@@ -89,6 +90,7 @@ def test_speed_ties_and_slow_drafts_keep_the_target():
     dict(formats={"mtp.proj": "TESSERA_E4M3_K1_R512"}), dict(positions=0), dict(positions=5),
     dict(overlap_sum=-1), dict(overlap_sum=5), dict(overlap_sum=True), dict(overlap_sum=float("nan")),
     dict(target_ns=[99, 100]), dict(verify_ns=[0, 90]), dict(draft_ns=[True, 5]), dict(verify_ns=[4]),
+    dict(body_resident_by_rank=[60, 64]), dict(body_resident_by_rank=[60.0, 65]),
     dict(resident_by_rank=[80]), dict(resident_by_rank=[60, 80]), dict(resident_by_rank=[80., 80]),
 ])
 def test_refuse_inconsistent_pairs(change):
@@ -120,4 +122,28 @@ def test_require_one_control_and_distinct_measurements():
         select_mtp_tiers(**data)
     data["assignments"]["p"] = "c" * 64
     with pytest.raises(ValueError, match="unreplayed"):
+        select_mtp_tiers(**data)
+
+
+def test_same_loss_on_another_body_cannot_replace_the_tier_control():
+    data = _menu()
+    data["cases"]["small"]["pareto_curve"][0]["loss_ticks"] = 10
+    del data["measured"]["bodies"][LARGE]
+    with pytest.raises(ValueError, match="medium lacks"):
+        select_mtp_tiers(**data)
+
+
+def test_refuse_inconsistent_or_incomplete_replay_and_prefill_tiers():
+    data = _menu()
+    data["cases"]["medium"]["pareto_curve"][0]["loss_ticks"] = 9
+    with pytest.raises(ValueError, match="inconsistent replay"):
+        select_mtp_tiers(**data)
+    data = _menu()
+    data["measured"]["tiers"] = ["medium"]
+    data["cases"]["small"]["complete"] = False
+    with pytest.raises(ValueError, match="unreplayed"):
+        select_mtp_tiers(**data)
+    data["cases"]["small"]["complete"] = True
+    data["cases"]["medium"].update(objective="prefill_ms", workload={})
+    with pytest.raises(ValueError, match="decode tiers"):
         select_mtp_tiers(**data)

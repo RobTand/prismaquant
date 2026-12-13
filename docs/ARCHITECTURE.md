@@ -26445,15 +26445,17 @@ Its record gives the target census in `resident_by_rank`, M=1 samples in `target
 
 Use `pact_mtp.time_steps_ns` on warmed steps under the same sampling policy, runtime, and held-out trace.
 Use `pact_mtp.capture_pair` for aligned batches of target and draft logits after sampling transforms.
-Each pair binds the target assignment and timings, the draft wire digest and module formats, and the total enabled census.
+Each pair binds the target assignment and timings, the draft wire digest and module formats, and the enabled census.
+Record the body subset in `body_resident_by_rank` and the total in `resident_by_rank`.
 The helper sums the minimum probability at each vocabulary entry. Divide `overlap_sum` by `positions` to get mean acceptance.
 The expected time per token is the sum of mean draft and M=2 verification times divided by one plus mean acceptance.
 This formula assumes rejection sampling and one bonus token on acceptance. It excludes greedy matching.
 
-The report checks the body census against replay on every rank. Shared weights count once in the enabled census.
+The report checks both body counts against replay on every rank. Shared weights count once in the enabled census.
 For each distinct resident cap, the report minimizes time over measured pairs and target-only controls.
 It uses the case's `max_loss_rel` against the minimum body B2. An absent allowance permits no increase.
-Use resident-only cases without balanced selection. Include solves at the remaining body budgets in the same solve summary.
+Use resident-only decode cases without balanced selection. Include solves at the remaining body budgets in the same solve summary.
+Measure a target-only control from each tier's minimum-loss assignments.
 An exact time tie favors target-only decode. The report pins the capture and writes one proposal per case in `tracks.<track>.mtp.tiers`.
 Each proposal gives the body case and point, resident bytes, effective nanoseconds, speedup, and one draft or null.
 The proposals do not grant Stage 4 admission or change the packaged MTP plan.

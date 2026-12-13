@@ -29,9 +29,9 @@ def _mean_ns(samples):
     return Fraction(sum(samples), len(samples))
 
 
-def capture_pair(logits, *, assignment_sha256, wire_sha256, formats, resident_by_rank,
+def capture_pair(logits, *, assignment_sha256, wire_sha256, formats, body_resident_by_rank, resident_by_rank,
                  target_ns, draft_ns, verify_ns):
-    """Reduce aligned post-sampler logits on device. Supply matched M=1, draft and M=2 step times."""
+    """Reduce aligned logits on device. Supply body and total bytes from the enabled census."""
     import torch
 
     count = 0
@@ -49,7 +49,8 @@ def capture_pair(logits, *, assignment_sha256, wire_sha256, formats, resident_by
     mass = overlap.clamp_max(count).item()
     check.require(0 <= mass <= count, "invalid sampling distribution")
     row = dict(assignment_sha256=assignment_sha256, wire_sha256=wire_sha256, formats=formats,
-               resident_by_rank=resident_by_rank, positions=count, overlap_sum=mass,
+               body_resident_by_rank=body_resident_by_rank, resident_by_rank=resident_by_rank,
+               positions=count, overlap_sum=mass,
                target_ns=target_ns, draft_ns=draft_ns, verify_ns=verify_ns)
     _timing(row)
     return row
@@ -82,7 +83,8 @@ def _measured_options(bodies, replay, plan, tier):
         seen = set()
         check.require(isinstance(body["pairs"], list), "expected a list of paired observations")
         for pair in body["pairs"]:
-            check.exact_mapping(pair, keys={"assignment_sha256", "wire_sha256", "formats", "resident_by_rank",
+            check.exact_mapping(pair, keys={"assignment_sha256", "wire_sha256", "formats",
+                                            "body_resident_by_rank", "resident_by_rank",
                                             "positions", "overlap_sum", "target_ns", "draft_ns", "verify_ns"}, where="pair")
             wire = check.sha256(pair["wire_sha256"], where="wire_sha256")
             formats = check.exact_mapping(pair["formats"], keys=plan["formats"], where="draft formats")
@@ -95,7 +97,8 @@ def _measured_options(bodies, replay, plan, tier):
                 kind = "routed_moe" if module in plan.get("stacks", {}) else "dense"
                 admit_family_rungs(family, kind, contract, [rate])
             enabled = pair["resident_by_rank"]
-            check.require(isinstance(enabled, list) and len(enabled) == len(resident)
+            check.require(exact_json_equals(pair["body_resident_by_rank"], resident)
+                          and isinstance(enabled, list) and len(enabled) == len(resident)
                           and all(type(n) is int and n > b for n, b in zip(enabled, resident)),
                           "invalid enabled census by rank")
             effective, alpha = _timing(pair)
@@ -116,10 +119,14 @@ def select_mtp_tiers(measured, *, cases, assignments, mtp_plan, tier, prices_sha
     check.require(mtp_plan and mtp_plan["formats"] and tier, "missing draft plan or platform tier")
     replay = {}
     for name, case in sorted(cases.items()):
+        if not case["complete"]:
+            continue
         for p in case["pareto_curve"]:
             point = p["point_id"]
-            replay.setdefault(assignments[point], (Fraction(p["loss_ticks"], case["loss_scale"]),
-                                                   name, point, p["resident_by_rank"]))
+            loss = Fraction(p["loss_ticks"], case["loss_scale"])
+            row = loss, name, point, p["resident_by_rank"]
+            prior = replay.setdefault(assignments[point], row)
+            check.require(prior[0] == loss and prior[3] == row[3], "inconsistent replay for one assignment")
     options = list(_measured_options(measured["bodies"], replay, mtp_plan, tier))
     tiers = measured["tiers"]
     check.require(isinstance(tiers, list) and tiers and all(isinstance(t, str) and t in cases for t in tiers),
@@ -131,13 +138,18 @@ def select_mtp_tiers(measured, *, cases, assignments, mtp_plan, tier, prices_sha
         cap = caps["resident"]
         check.require(case["complete"] and case["pareto_curve"] and cap and tuple(cap) not in budgets
                       and all(caps[k] is None for k in ("placement", "wire", "latency_ms"))
-                      and "balanced_selection" not in case, "expected distinct resident-only tiers")
+                      and "balanced_selection" not in case
+                      and (case["objective"] == "decode_ms" or case["workload"].get("decode_only")),
+                      "expected distinct resident-only decode tiers")
         budgets.add(tuple(cap))
-        best = min(Fraction(p["loss_ticks"], case["loss_scale"]) for p in case["pareto_curve"])
+        curve = case["pareto_curve"]
+        ticks = min(p["loss_ticks"] for p in curve)
+        best = Fraction(ticks, case["loss_scale"])
+        controls = {assignments[p["point_id"]] for p in curve if p["loss_ticks"] == ticks}
         limit = best + abs(best) * Fraction(caps["max_loss_rel"] or 0)
         eligible = [(time, loss, row) for time, loss, row in options if loss <= limit
                     and all(n <= b for n, b in zip(row["resident_by_rank"], cap, strict=True))]
-        check.require(any(loss == best and not row["mtp"] for _, loss, row in eligible),
+        check.require(any(row["assignment_sha256"] in controls and not row["mtp"] for _, _, row in eligible),
                       f"{name} lacks the full-budget target control")
         baseline = min(time for time, _, row in eligible if not row["mtp"])
         time, _, row = min(eligible, key=lambda x: (x[0], bool(x[2]["mtp"]), x[1], sum(x[2]["resident_by_rank"]),
