@@ -24,7 +24,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from .source_load_contract import MTP_LAYER_INITIALIZATION_SCHEMA
-from .cost_stage_checkpoint import atomic_write_bytes, prepare_journal, write_unit
+from .cost_stage_checkpoint import atomic_write_bytes, atomic_write_json, prepare_journal, write_unit
 from .digests import (
     DIRECT_ASCII_LAX,
     DIRECT_ASCII_SPACED_LAX,
@@ -165,10 +165,6 @@ def _engine_source_hashes(paths, *, resource_check=None, release_read_pages=Fals
                                       release_read_pages=release_read_pages)
                         for path in paths}) as digest_of:
         yield digest_of
-
-
-def _json(path, value):
-    atomic_write_bytes(Path(path), indent2_json_file_bytes(value))
 
 
 def capture_source_files(root):
@@ -2729,7 +2725,7 @@ def write_hessian_reference(path, descriptor):
     path = Path(path)
     temporary = path.with_name(path.name+'.tmp')
     try:
-        _json(temporary, descriptor)
+        atomic_write_json(temporary, descriptor)
         with open_hessian_reference(temporary) as owner:
             digest = owner.descriptor['capture_sha256']
         os.replace(temporary, path)

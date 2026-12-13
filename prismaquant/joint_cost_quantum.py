@@ -3639,10 +3639,6 @@ def run_layer_quantum_core(
 # --------------------------------------------------------------------------
 
 
-def _io_counters() -> dict:
-    return read_proc_io()
-
-
 def _resolved_units(resolved_windows) -> int:
     return (sum(len(window["names"]) for window in resolved_windows)
             if resolved_windows is not None else 0)
@@ -3970,7 +3966,7 @@ def run_layer_quantum(
         except QuantumHandoffRefused as exc:
             raise QuantumIdentityRefused(str(exc)) from exc
 
-    started, before_io = time.time(), _io_counters()
+    started, before_io = time.time(), read_proc_io()
     # The power sampler and the span log start before the head, so the head
     # has a span and its watts, and the counters' joules and wall time cover
     # the same interval. A failure writes what they hold (PQ #1144 follow-up).
@@ -4223,7 +4219,7 @@ def run_layer_quantum(
             result["env"]["finished_epoch"] = time.time()
             result["phases"].append({"phase": "layer-quantum", "start_epoch": started,
                                      "end_epoch": result["env"]["finished_epoch"]})
-            result["io_before"], result["io_after"] = before_io, _io_counters()
+            result["io_before"], result["io_after"] = before_io, read_proc_io()
             residency = residency_report()
             if residency is not None:
                 result["residency"] = residency

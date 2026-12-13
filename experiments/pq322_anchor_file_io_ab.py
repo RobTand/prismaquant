@@ -77,7 +77,7 @@ def main():
     from prismaquant.tessera_reader import load_declared_reader, _source_tree
     from prismaquant.production_weight_cache import ProductionWeightCache
     from prismaquant.render_cache_paths import cache_weight_filename
-    from prismaquant.tessera_joint_aura import calibrated_maxima, verify_anchor_render, load_measured_anchor_input, _prepare_file_read_bound, _io_counters
+    from prismaquant.tessera_joint_aura import calibrated_maxima, verify_anchor_render, load_measured_anchor_input, _prepare_file_read_bound, read_proc_io
     from experiments.file_read_audit import FileReadAudit
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -221,7 +221,7 @@ def main():
         torch.cuda.synchronize(); torch.cuda.reset_peak_memory_stats()
         fn = before_verify if arm == 'before' else after_verify
         name = f'{kind}-{index:02d}-{arm}'
-        before_io = _io_counters()
+        before_io = read_proc_io()
         start_epoch = time.time(); start = time.perf_counter()
         with FileReadAudit(file_map) as audit:
             if profile:
@@ -231,7 +231,7 @@ def main():
             else:
                 value, prefetch = fn(); torch.cuda.synchronize()
         elapsed = time.perf_counter() - start; end_epoch = time.time()
-        after_io = _io_counters()
+        after_io = read_proc_io()
         io_delta = {key: after_io[key] - before_io.get(key, 0) for key in after_io}
         observed = audit.summary()
         expected_opens = {'wire': 2, 'render': 3} if arm == 'before' else {'wire': 1, 'render': 1}
