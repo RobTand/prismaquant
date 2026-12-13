@@ -7806,6 +7806,10 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
         plan_doc["runtime_modules"] = {m: profile.to_vllm_internal_name(m) for m in order}
         if sidecars:
             plan_doc.update(sidecar_plan(monkeypatch))
+        if sidecars == "lookup":
+            from prismaquant.pact_campaign_plan import _plan_embedding
+            plan_doc["embedding"] = _plan_embedding(dict(candidate_formats=dict(embedding=[STATIC_NVFP4, "BF16"])),
+                plan_doc | dict(tie_word_embeddings=False), {EMB + ".weight": dict(dtype="BF16", shape=list(EMB_SHAPE))}, [], 1)
         side, gather = (sidecar_wires(), [EMB_RT + ".gather"]) if sidecars else (NO_SIDECARS, [])
         extra, emb_resident = side.bytes, sum(side.resident) if sidecars else 0
         totals = {"per_rank": {"tp_size": 1}} if sidecars else {}
@@ -7972,6 +7976,37 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
     assert (wire == sum(containers.values()) - sum(side.bytes.values()) == priced["uniform_endpoints"]["lo"]["wire_bytes"]
             == plain["uniform_endpoints"]["lo"]["wire_bytes"] == lo_uniform(s_out, s_prices)["wire_bytes"])
     assert bpp == 8 * wire / priced["quantizable_params"]
+    # Reuse the measured gather as the reference and release its storage exactly once.
+    from tessera.fused_frame import frame_bytes
+    d_topo, d_plan, d_spec = build_inputs("lookup", sidecars="lookup")
+    stage, dest = tmp_path / "lookup-stage2", tmp_path / "lookup-prices"
+    assemble_stage2(d_spec, tmp_path, stage)
+    frame = side.prices[f"{STATIC_NVFP4}/{EMB}"]
+    lookup_catalog = read_pin(tmp_path, catalog)
+    shape = list(EMB_SHAPE)
+    lookup_catalog["catalog"][STATIC_NVFP4] = {EMB: dict(blob_sha256="b"*64, source_wire_sha256="b"*64,
+        blob_bytes=frame["container_bytes"] - frame_bytes(["embed_tokens"]), frame=frame,
+        identity=dict(unit=EMB, recipe=EMB_ENTRY, source=dict(shape=shape)))}
+    costs = read_pin(tmp_path, b2) | dict(plan_inputs_sha256=d_plan["sha256"])
+    costs["per_unit"][EMB] = {STATIC_NVFP4: dict(b2=1., shape=shape, wire_sha256="b"*64),
+                              "BF16": dict(b2=0., shape=shape, wire_sha256=None)}
+    assemble_prices(price_spec | dict(plan_inputs=d_plan, topology=d_topo, sensitivity=[put("lookup-cost", costs)],
+                                      catalog=put("lookup-catalog", lookup_catalog),
+                                      receipt=file_pin(stage / "commingling_penalties.json"),
+                                      scope=file_pin(stage / "scope.json")), tmp_path, dest,
+                    lambda *a, **k: {"agreement": {"agrees": True}, "problems": []}, lambda _info: None)
+    schedule = campaign_json((dest / "schedule.json").read_bytes())
+    dynamic = campaign_json((dest / "prices.json").read_bytes())
+    assert schedule["fixed_resident"] == [64]
+    assert dynamic["quantizable_params"] == plain["quantizable_params"] + 96 * 64
+    assert dynamic["uniform_endpoints"]["lo"]["wire_bytes"] == wire + side.bytes[EMB]
+    assert [o["resident_bytes"] for o in schedule["blocks"][-1]] == [side.resident, [128 * 64 * 2]]
+    solved = solve_and_publish_v2(receipt=PinnedFile(stage / "commingling_penalties.json", file_sha256hex(stage / "commingling_penalties.json")),
+        expected_scope=campaign_json((stage / "scope.json").read_bytes()),
+        schedule=PinnedFile(dest / "schedule.json", dynamic["schedule"]["sha256"]),
+        workload=prefill_workload(512), caps=WorkloadCaps(None, None, None, None),
+        objective="prefill_ms", goal="frontier", max_loss_rel=0)
+    assert solved["independent_python_verified"] and solved["points"]
     # A Stage 2 census that has no content digest of the sidecar frames cannot price them.
     n_topo, n_plan, n_spec = build_inputs("no-digests", sidecars=True, digests=False)
     assemble_stage2(n_spec, tmp_path, tmp_path / "stage2-no-digests")
@@ -9337,5 +9372,6 @@ def test_dynamic_embedding_menu_and_export(tmp_path, embedding_inputs, put, monk
             verify_lookup_storage(plan, assignment, [dict(backing, byte_count=backing["byte_count"] + 1)])
     blob = Path(catalog[high][EMB]["file"])
     blob.write_bytes(bytes(blob.stat().st_size))
-    with pytest.raises(ValueError, match="digest|SHA-256|sha256"):
+    from prismaquant.io_engine import EntryError
+    with pytest.raises(EntryError, match="checksum changed"):
         scored_wires({EMB: source}, [high], directory, catalog, {EMB: tensor}, {})
