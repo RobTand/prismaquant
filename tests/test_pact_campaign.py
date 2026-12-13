@@ -3103,6 +3103,7 @@ def test_cost_table_refuses_unbound_or_different_teacher_plan(tmp_path, other_pl
     ("wrong-pin", "different execution order census"), ("no-pin", "needs the measured execution order"),
     ("wrong-layout", "layout differs"), ("pair-mismatch", "held-out family counts differ"),
     ("pair-match", None), ("pair-fit", None), ("pair-held", None),
+    ("pair-cut", "missing 1/2"), ("pair-cut-only", "missing 1/2"), ("pair-uniform", "missing 2/2"),
     ("pair-order", "different execution orders"), ("default-fp8", None),
     ("unknown-fp8", "placement choice outside model.layers.0.mlp.gate_up_proj"),])
 def test_stage2_placements_follow_the_pinned_rank_trace(tmp_path, head_campaign, put, campaign_checkout, case, refusal):
@@ -3138,10 +3139,14 @@ def test_stage2_placements_follow_the_pinned_rank_trace(tmp_path, head_campaign,
     layout = "uniform" if case in ("default-fp8", "unknown-fp8") else ("blocked" if case in ("impossible", "counts", "wrong-layout") else "alternating")
     arms = {"arm": (layout, pattern)}
     if paired:
-        held = alternating if case == "pair-match" else ([fp8, fp8, fp8, bf16, bf16] if case == "pair-order" else [bf16, fp8, bf16, fp8, bf16])
-        arms = {"fit": ("blocked", [fp8, fp8, fp8, bf16, bf16]), "held": ("alternating", held)}
-        if case in ("pair-fit", "pair-held"):
-            arms.pop("held" if case == "pair-fit" else "fit")
+        cut = [fp8, fp8, fp8, bf16, bf16]
+        held = {"pair-order": cut, "pair-mismatch": [bf16, fp8, bf16, fp8, bf16]}.get(case, alternating)
+        fit = cut if case.startswith("pair-cut") else [fp8, fp8, bf16, fp8, bf16]
+        arms = {"fit": ("blocked", fit), "held": ("alternating", held)}
+        if case == "pair-uniform":
+            arms["fit"] = "uniform", [fp8] * len(order)
+        if case in ("pair-fit", "pair-held", "pair-cut-only"):
+            arms.pop("fit" if case == "pair-held" else "held")
     request = dict(plan_inputs=plan, topology=topo, execution_order=execution,
                    arms={n: dict(layout=ly, run_length=1, pattern=pat) for n, (ly, pat) in arms.items()})
     if case == "wrong-pin":
@@ -3161,12 +3166,149 @@ def test_stage2_placements_follow_the_pinned_rank_trace(tmp_path, head_campaign,
         alt = pin_order("b", [order[i] for i in (0, 3, 1, 4, 2)]) if case == "pair-order" else execution
         submitted = {n: dict(checkpoint=str(tmp_path/"model"), placement=dict(layout=ly, execution_order=alt if n == "held" else execution),
                              assignment=put(n+".json", dict(zip(order, pat, strict=True)))) for n, (ly, pat) in arms.items()}
+        job_spec = dict(stage="stage2", topology=topo, plan_inputs=plan, work_dir=str(tmp_path/"work"), measurement={},
+                        image=GLM_IMAGE)
         with pytest.raises(ValueError, match=refusal) if refusal else nullcontext():
-            jobs(dict(stage="stage2", topology=topo, plan_inputs=plan, work_dir=str(tmp_path/"work"), measurement={},
-                      image=GLM_IMAGE, arms=submitted), tmp_path, out/"jobs", out/"jobs")
+            jobs(job_spec | dict(arms=submitted), tmp_path, out/"jobs", out/"jobs")
         assert (out/"jobs/jobs.json").exists() == (refusal is None)
+        if case == "pair-cut-only":
+            jobs(job_spec, tmp_path, out/"row", out/"row", stage2_arm=("fit", submitted["fit"]))
+            row, = campaign_json((out/"row/jobs.json").read_bytes())
+            assert row["name"] == "stage2-fit"
         if not refusal:
             assert {j["name"] for j in campaign_json((out/"jobs/jobs.json").read_bytes())} == {f"stage2-{a}" for a in arms}
+
+
+def _placement_trace(put, blocks, fixed=None):
+    topology = put("topology", dict(blocks=blocks[::-1], fixed_wire_manifest=fixed or {}))
+    plan = put("plan", dict(tensor_parallel=1, topology_sha256=topology["sha256"]))
+    measurement = dict(plan_inputs_sha256=plan["sha256"], split="fit", phases={"decode": {}}, reps=1)
+    census = put("census", dict(rank=0, measurement=measurement, placement=dict(layout="uniform"),
+                                checkpoint_manifest_sha256="f"*64))
+    trials = put("trials", dict(census_sha256=census["sha256"], measurement=measurement,
+                                rows=[dict(phase="decode", rep=0, order=[b["module"] for b in blocks])]))
+    execution = put("order", dict(ranks=[dict(census=census, trials=trials)], manifest_sha256="f"*64))
+    return dict(topology=topology, plan_inputs=plan, execution_order=execution)
+
+
+def test_stage2_hybrid_coverage_in_measured_order(tmp_path, put):
+    """One worker. The 232 blocks have 12 structural edges and three single occurrences."""
+    from prismaquant.commingling_receipt import ComminglingReceipt, verify_coverage
+    from prismaquant.pact_campaign_io import placement_feasible, placement_layout
+    from prismaquant.pact_campaign_jobs import plan_placements
+    from tests.pact_v2_fixtures import price, register
+
+    experts, ple, linear = "mlp.experts", "ple.kv_proj", "linear_attn.in_proj_qkvz"
+    groups = []
+    for layer in range(46):
+        if layer == 1:
+            groups.append(ple)
+        groups.extend(["self_attn.qkv_proj", "self_attn.o_proj", "mlp.gate_up_proj"] if layer % 4 == 3
+                      else [linear, "linear_attn.out_proj", "mlp.shared_expert.gate_up_proj"])
+        groups.extend(["mlp.shared_expert.down_proj", experts])
+    groups.append("lm_head")
+    order = [f"block.{i}" for i in range(len(groups))]
+    formats = {f: f + "_R1024" for f in (BF, FP8, FP4)}
+    blocks = [dict(module=m, members=[m], group_name=g, candidate_formats=[(v, v) for v in formats.values()])
+              for m, g in zip(order, groups, strict=True)]
+    spec = _placement_trace(put, blocks)
+    edges = [f"{a}->{b}" for a, b in zip(groups, groups[1:])]
+    rare = {f"{experts}->{ple}", f"{ple}->{linear}", f"{experts}->lm_head"}
+    assert len(edges) == 231 and len(set(edges)) == 12
+    assert {e for e, n in Counter(edges).items() if n == 1} == rare
+    pair = [formats[BF], formats[FP8]]
+    partial = dict(cut=dict(layout="blocked", pattern=pair, run_length=116),
+                   gate=dict(layout="alternating", pattern=pair, run_length=1))
+    with pytest.raises(ValueError, match="missing 23/24") as exc:
+        plan_placements(spec | dict(arms=partial), tmp_path, tmp_path/"partial")
+    assert all(str((edge, a, b)) in str(exc.value) for edge in rare for a, b in ((BF, FP8), (FP8, BF)))
+    assert not (tmp_path/"partial").exists()
+
+    out = tmp_path/"placements"
+    plan_placements(spec | dict(synthesize=dict(
+        fp8=dict(families=[FP8, BF], min_arms=5),
+        blackwell=dict(families=list(formats), min_edge_arms=2))), tmp_path, out)
+    arms = campaign_json((out/"placements.json").read_bytes())
+    for name, active, size, minimum in (("fp8", [BF, FP8], 5, 1), ("blackwell", list(formats), 12, 2)):
+        paths, covered = {}, Counter()
+        for label, arm in arms.items():
+            if label.startswith(name + "-"):
+                assignment = read_pin(out, arm["assignment"])
+                path = tuple(assignment[m].split("_R")[0] for m in order)
+                paths[label] = path
+                layout = "alternating" if label == name + "-gate" else "blocked"
+                assert placement_layout(path) == arm["placement"]["layout"] == layout
+                if layout == "blocked":
+                    pairs = list(zip(edges, path, path[1:]))
+                    repeat, = [e for e, a, b in pairs if a == b]
+                    assert repeat not in rare
+                    covered.update({(e, a, b) for e, a, b in pairs if a != b})
+        assert len(set(paths.values())) == len(paths) == size + 1
+        counts = Counter(paths[name + "-gate"])
+        assert placement_feasible([set(active)] * len(order), counts=counts)
+        assert all(Counter(path) == counts for path in paths.values())
+        required = {(e, a, b) for e in set(edges) for a in active for b in active if a != b}
+        assert covered.keys() == required and min(covered.values()) >= minimum
+        if name == "blackwell":
+            assert all(covered[key] == 2 for key in required if key[0] in rare)
+
+        doc = receipt_fixture(tmp_path)
+        for family in active:
+            register(doc, family, op_row(family, "module", ["module"], [1024]))
+        reachable = {}
+        for phase in doc["scope"]["phases"]:
+            lanes = {f: tuple(doc["scope"]["operators"][f]["launches"][phase]) for f in active}
+            reachable[phase] = [(e, lanes[a], lanes[b]) for e, a, b in required]
+            doc["boundary_rows"].extend(dict(phase=phase, edge=e, left=list(lanes[a]), right=list(lanes[b]),
+                                              price=price(10)) for e, a, b in covered)
+        receipt = ComminglingReceipt.parse(doc, directory=tmp_path, expected_scope=doc["scope"])
+        assert verify_coverage(receipt, reachable_edges=reachable, reachable_sites=[], reachable_active_sets=[],
+                               required_phases=reachable).status == "complete"
+
+
+def test_stage2_cover_respects_shared_refinement_lanes_and_fixed_frames(tmp_path, put):
+    from prismaquant.pact_campaign_jobs import plan_placements
+
+    bf, fp = BF + "_R1024", FP8 + "_R768"
+    blocks = [dict(module=m, group_name={"x": "start", "h": "head"}.get(m, "dense"),
+                   members=list(m), candidate_formats=[(v, v) for v in ([bf] if m in ("x", "qk", "h") else [bf, fp])])
+              for m in ("x", "qk", "a", "b", "d", "c", "h")]
+    spec = _placement_trace(put, blocks, dict(fixed=FP4 + "_R896", norm="PASSTHROUGH"))
+    domain = {u: [] for u in "xqkabdch"}
+    domain.update(q=[fp], k=[FP8 + "_R1024"])
+    spec["refinement_domain"] = put("domain", dict(schema="prismaquant.pact_continuous_proposals.v1",
+        scope_sha256="a"*64, serving_image=QWEN4_IMAGE, contract_sha256=installed_runtime_snapshot().sha256,
+        qualified_formats=domain, plan_inputs_sha256=spec["plan_inputs"]["sha256"], topology_sha256=spec["topology"]["sha256"]))
+    for n in (0, True):
+        with pytest.raises(ValueError, match="arm minimum"):
+            plan_placements(spec | dict(synthesize={"mix": dict(families=[BF, FP8, FP4], min_edge_arms=n)}),
+                            tmp_path, tmp_path/"bad")
+    out = tmp_path/"complete"
+    request = spec | dict(synthesize={"mix": dict(families=[BF, FP8, FP4])})
+    plan_placements(request, tmp_path, out)
+    plan_placements(request, tmp_path, tmp_path/"again")
+    assert (out/"placements.json").read_bytes() == (tmp_path/"again/placements.json").read_bytes()
+    arms = campaign_json((out/"placements.json").read_bytes())
+    assert set(arms) == {"mix-fit-1", "mix-gate"}
+    for arm in arms.values():
+        assert arm["refinement_domain"]["sha256"] == spec["refinement_domain"]["sha256"]
+        assigned = read_pin(out, arm["assignment"])
+        assert assigned["x"] == assigned["h"] == bf
+        assert assigned["q"] == fp and assigned["k"] == FP8 + "_R1024"
+        assert assigned["c"] == fp
+        assert sorted(assigned[m] for m in "abd") == sorted([bf, bf, fp])
+
+
+def test_stage2_requires_a_single_matched_count_vector(tmp_path, put):
+    from prismaquant.pact_campaign_jobs import plan_placements
+
+    blocks = [dict(module=m, group_name=m, members=[m], candidate_formats=[(f, f) for f in (BF, FP8)])
+              for m in "xyz"]
+    spec = _placement_trace(put, blocks)
+    # The two directions at x->y require ABB and BAA. They have different counts.
+    with pytest.raises(ValueError, match="no matched blocked coverage.*x->y"):
+        plan_placements(spec | dict(synthesize=dict(mix=dict(families=[BF, FP8]))), tmp_path, tmp_path/"out")
+    assert not (tmp_path/"out").exists()
 
 
 @pytest.mark.parametrize(("case", "error"), [
@@ -7446,7 +7588,7 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
             left_t = {order[0]: 2.0, order[1]: 2.0, order[2]: 2.0}
             right_t = {order[1]: 2.0, order[2]: 2.0, order[3]: 2.0}
             rep_jitter = (-0.014, -0.010, -0.006, -0.002, 0.002, 0.006, 0.010, 0.014)
-            aa_half = 0.0005
+            aa_half = (idx + 1) / 2048
             trial_rows = []
             for r, dj in enumerate(rep_jitter):
                 sign = 1.0 if r % 2 == 0 else -1.0
@@ -7487,6 +7629,11 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
     by_edge = {r["edge"]: r["price"]["admitted_ticks"] for r in receipt["boundary_rows"]}
     assert by_edge == {"qkv->out": 600_000, "out->qkv": 300_000}
     assert [r["price"]["admitted_ticks"] for r in receipt["checkpoint_rows"]] == [250_000]
+    # Eight paired means have a standard error of sqrt(147) microseconds and t(7) = 2.364624.
+    # The two arm differences average to 3/2048 ms in absolute value for every repetition.
+    checkpoint = receipt["checkpoint_rows"][0]["price"]
+    assert checkpoint["interval_ticks"] == [221_330, 278_670]
+    assert checkpoint["aa_band_ticks"] == 1_464
     for row in (*receipt["boundary_rows"], *receipt["checkpoint_rows"]):
         price = row["price"]
         lo, hi = price["interval_ticks"]

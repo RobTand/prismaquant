@@ -1,6 +1,7 @@
 """Write measurement job inputs without opening a CUDA device or starting vLLM."""
 from collections import Counter, defaultdict
-from itertools import groupby
+from itertools import groupby, pairwise, permutations, product
+from math import ceil, inf
 from os.path import commonpath
 from pathlib import Path
 import re
@@ -12,7 +13,7 @@ from .wire_producer_contract import wire_producer_images
 from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
 from .io_engine import DigestVerifyPool
 from .rust_engines import fleet_root
-from .pact_campaign_plan import assignment_menus, candidate_format, output_head_tensor, refinement_blocks, refinement_domain
+from .pact_campaign_plan import assignment_menus, candidate_format, output_head_tensor, refinement_blocks, refinement_domain, structural_edge_id
 from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, WIRE_PLACEMENT, X86_PLACEMENT, catalog_roles, lane_bound, placement_feasible, placement_layout, require_plan_serving_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, recorded_trace_digests, trace_digests, trace_pins, write
 from .pact_campaign_io import expected_wire_producer, require_wire_producer_receipt, sensitivity_shards_digest
@@ -54,12 +55,12 @@ def execution_order(spec, base, roster):
 
 
 def plan_placements(spec, base, output):
-    """Expand cyclic runs of menu choices into complete Stage 2 assignments."""
+    """Expand explicit patterns and synthesize matched Stage 2 placements."""
     topology = read_pin(base, spec["topology"])
     blocks = placement_blocks(spec, base, topology)
     domain = refinement_domain(spec, base, topology, serving_image=spec.get("image"))
-    assignments, placements = {}, []
-    for name, policy in spec["arms"].items():
+    assignments, placements = {}, _Placements()
+    for name, policy in spec.get("arms", {}).items():
         campaign_label(name)
         pattern = policy["pattern"]
         width = policy["run_length"]
@@ -87,10 +88,18 @@ def plan_placements(spec, base, output):
                         fmt = None
                 require(fmt is not None, f"placement choice outside {block['module']}")
             assignment.update(dict.fromkeys(block["members"], fmt))
-        placements.append(require_placement(blocks, topology, layout, assignment, name, domain=domain))
         assignments[name] = layout, assignment
+    for prefix, policy in spec.get("synthesize", {}).items():
+        campaign_label(prefix)
+        require("execution_order" in spec, "mixed placement layout needs the measured execution order")
+        for suffix, layout, assignment in _synthesize(blocks, domain, topology, **policy):
+            name = f"{prefix}-{suffix}"
+            require(name not in assignments, f"duplicate placement {name}")
+            assignments[name] = layout, assignment
     require(assignments, "empty placement set")
-    require_submitted_pairs(placements)
+    for name, (layout, assignment) in assignments.items():
+        require_placement(blocks, topology, layout, assignment, name, domain=domain, placements=placements)
+    placements.require_submitted_pairs(len(assignments))
     arms = {}
     for name, (layout, assignment) in assignments.items():
         arms[name] = dict(placement=dict(layout=layout), assignment=write(output, f"{name}.json", codec.encoded(assignment)))
@@ -111,7 +120,201 @@ def _placement_lane(fmt):
     return fmt.split("_R")[0], fmt.partition("@")[2]
 
 
-def require_placement(blocks, topology, layout, assignment, name, *, domain=None):
+def _fixed_counts(topology):
+    from .pact_platform_tiers import format_family
+
+    return Counter(format_family(fmt) if fmt == "BF16" else fmt.split("_R")[0]
+                   for fmt in topology.get("fixed_wire_manifest", {}).values() if fmt != "PASSTHROUGH")
+
+
+def _shared_lanes(per_unit):
+    return set.intersection(*({_placement_lane(f) for f in menu} for menu in per_unit.values()))
+
+
+def _edges(blocks):
+    by_name = {b["module"]: b for b in blocks}
+    return [structural_edge_id(by_name, a, b) for a, b in pairwise(by_name)]
+
+
+def _crossings(edges, menus):
+    return {(edge, a, b) for edge, (left, right) in zip(edges, pairwise(menus), strict=True)
+            for a in left for b in right if a != b}
+
+
+def _observed_crossings(edges, path):
+    return {(e, a, b) for e, (a, b) in zip(edges, pairwise(path), strict=True) if a != b}
+
+
+def _cycle_cover(edges, families, required, size, minimum):
+    """Try to attain the arm lower bound with one repeat on a common edge per arm."""
+    n = len(edges) + 1
+    frequency = Counter(edges)
+    held = tuple(families[i % len(families)] for i in range(n))
+    counts = Counter(held)
+    candidates = {}
+    for cycle in permutations(families):
+        path = tuple(cycle[i % len(cycle)] for i in range(n))
+        for i, edge in enumerate(edges):
+            if frequency[edge] == 1:
+                continue
+            fit = path[:i+1] + path[i:-1]
+            if n % len(cycle) == 2 and Counter(fit) != counts:
+                # Replace one family instead of shifting the whole suffix.
+                fit = path[:i+1] + path[i:i+1] + path[i+2:]
+            if Counter(fit) == counts:
+                candidates[fit] = _observed_crossings(edges, fit)
+    need = Counter(dict.fromkeys(required, minimum))
+    arms = []
+    for _ in range(size):
+        if not candidates:
+            return
+        def score(path):
+            hits = candidates[path] & need.keys()
+            return sum(frequency[e] == 1 for e, _, _ in hits), len(hits)
+        best = max(candidates, key=score)
+        need -= Counter(candidates.pop(best))
+        arms.append(best)
+    if not need:
+        return [held, *arms]
+
+
+def _path_cover(edges, menus, required, size, minimum):
+    """Select one path per arm through the legal menus. Arm zero has no repeats."""
+    from scipy.optimize import Bounds, LinearConstraint, milp
+    from scipy.sparse import coo_matrix
+
+    costs, integer, entries, lower, upper = [], [], [], [], []
+    def variable(cost=0, *, binary=False):
+        costs.append(cost)
+        integer.append(int(binary))
+        return len(costs) - 1
+
+    def constrain(positive, negative=(), lo=0, hi=0):
+        entries.extend((len(lower), j, 1) for j in positive)
+        entries.extend((len(lower), j, -1) for j in negative)
+        lower.append(lo)
+        upper.append(hi)
+
+    frequency = Counter(edges)
+    paths, witnesses = [], defaultdict(list)
+    for arm in range(size + 1):
+        positions = [{f: variable(binary=True) for f in menu} for menu in menus]
+        for position in positions:
+            constrain(position.values(), lo=1, hi=1)
+        for family in sorted(set().union(*menus)):
+            used = [p[family] for p in positions if family in p]
+            if arm:
+                constrain(used, [p[family] for p in paths[0] if family in p])
+            else:
+                constrain(used, lo=1, hi=inf)
+        paths.append(positions)
+        repeats, hits = [], defaultdict(list)
+        for edge, (left, right) in zip(edges, pairwise(positions), strict=True):
+            # Each arc carries the choice at both endpoints. Minimize repeats first,
+            # then the number of repeats on edges that occur only once.
+            arcs = {}
+            for a, b in product(left, right):
+                if a != b:
+                    arcs[a, b] = variable()
+                    hits[edge, a, b].append(arcs[a, b])
+                elif arm:
+                    arcs[a, b] = variable(size * len(edges) + 1 + (frequency[edge] == 1))
+                    repeats.append(arcs[a, b])
+            for side, position in enumerate((left, right)):
+                for f, choice in position.items():
+                    constrain([j for pair, j in arcs.items() if pair[side] == f], [choice])
+        if arm:
+            constrain(repeats, lo=1, hi=inf)
+            for key in sorted(required):
+                seen = variable()
+                constrain(hits[key], [seen], hi=inf)
+                witnesses[key].append(seen)
+    for seen in witnesses.values():
+        constrain(seen, lo=minimum, hi=inf)
+    rows, columns, data = zip(*entries)
+    matrix = coo_matrix((data, (rows, columns)), shape=(len(lower), len(costs)))
+    result = milp(costs, integrality=integer, bounds=Bounds(0, 1), constraints=LinearConstraint(matrix, lower, upper),
+                  options={"mip_rel_gap": 0.})
+    if result.status == 2:
+        return
+    require(result.success, f"Stage 2 placement optimization failed: {result.message}")
+    return [tuple(next(f for f, j in p.items() if result.x[j] > .5) for p in path) for path in paths]
+
+
+def _synthesize(blocks, domain, topology, families, min_edge_arms=1, min_arms=1):
+    require(isinstance(families, list) and all(isinstance(f, str) and f for f in families)
+            and len(set(families)) == len(families) >= 2, "specify distinct active families")
+    require(all(type(n) is int and n > 0 for n in (min_arms, min_edge_arms)), "invalid placement arm minimum")
+    choices = []
+    for block in blocks:
+        units = assignment_menus(block, domain)
+        table = {}
+        for lane in sorted(_shared_lanes(units)):
+            if lane[0] in families:
+                table.setdefault(lane[0], {u: min(f for f in menu if _placement_lane(f) == lane)
+                                           for u, menu in units.items()})
+        require(table, f"no active family at {block['module']}")
+        choices.append(table)
+    menus = [tuple(table) for table in choices]
+    active = sorted(set().union(*menus))
+    require(set(active) | _fixed_counts(topology).keys() == set(families) and len(active) >= 2,
+            "active families differ from the variable menus and fixed frames")
+    edges = _edges(blocks)
+    required = _crossings(edges, menus)
+    frequency = Counter(edges)
+    demand = Counter(edge for edge, _, _ in required)
+    require(required and len(edges) >= 2, "no mixed blocked placement")
+    lower = max(min_arms, min_edge_arms, ceil(len(required) * min_edge_arms / (len(edges) - 1)),
+                *(ceil(n * min_edge_arms / frequency[e]) for e, n in demand.items()))
+    paths = None
+    if len(active) <= 3 and all(len(menu) == len(active) for menu in menus):
+        paths = _cycle_cover(edges, active, required, lower, min_edge_arms)
+    if not paths:
+        for size in range(lower, max(min_arms, len(required) * min_edge_arms) + 1):
+            paths = _path_cover(edges, menus, required, size, min_edge_arms)
+            if paths:
+                break
+    require(paths, f"no matched blocked coverage for {sorted(required)}")
+    covered = Counter(key for path in paths[1:] for key in _observed_crossings(edges, path))
+    require(all(covered[key] >= min_edge_arms for key in required)
+            and all(Counter(path) == Counter(paths[0]) for path in paths), "invalid synthesized placement cover")
+    for i, path in enumerate(paths):
+        assignment = {u: fmt for table, f in zip(choices, path, strict=True) for u, fmt in table[f].items()}
+        yield (f"fit-{i}" if i else "gate"), ("blocked" if i else "alternating"), assignment
+
+
+class _Placements:
+    def __init__(self):
+        self.fit = defaultdict(list)
+        self.held = {}
+        self.required = set()
+        self.covered = set()
+        self.feasible = set()
+
+    def add(self, blocks, menus, families, counts, layout):
+        edges = _edges(blocks)
+        active = frozenset(counts)
+        self.required.update(_crossings(edges, [menu & active for menu in menus]))
+        if layout == "blocked":
+            self.fit[active].append(counts)
+            self.covered.update(_observed_crossings(edges, families))
+        else:
+            require(active not in self.held, f"duplicate alternating placement for {sorted(active)}")
+            self.held[active] = counts
+
+    def require_submitted_pairs(self, arm_count):
+        for active, counts in self.held.items():
+            partners = self.fit.get(active)
+            if partners:
+                require(counts in partners, "held-out family counts differ from submitted fit")
+        missing = self.required - self.covered
+        # A lone gate arm is a separate held-out measurement. It never supplies fit evidence.
+        if missing and (self.fit or arm_count > 1):
+            raise ValueError(f"missing {len(missing)}/{len(self.required)} Stage 2 cross-family edges in fit arms. "
+                             f"Add blocked placements for {sorted(missing)}")
+
+
+def require_placement(blocks, topology, layout, assignment, name, *, domain=None, placements=None):
     require(assignment.keys() == {unit for block in blocks for unit in block["members"]},
             f"{name}: placement assignment differs from the topology roster")
     menus, families = [], []
@@ -121,26 +324,26 @@ def require_placement(blocks, topology, layout, assignment, name, *, domain=None
         require(len(contracts) == 1 and all(assignment[u] in menu for u, menu in per_unit.items()),
                 f"{name}: assignment outside {block['module']}")
         if layout != "uniform":
-            shared = set.intersection(*({_placement_lane(f) for f in menu} for menu in per_unit.values()))
-            menus.append({family for family, _ in shared})
+            menus.append(frozenset(family for family, _ in _shared_lanes(per_unit)))
         families.append(contracts.pop()[0])
     require(placement_layout(families) == layout, f"{name}: layout differs from the selected families")
     counts = Counter(families)
-    from .pact_platform_tiers import format_family
-
-    fixed = Counter(format_family(fmt) if fmt == "BF16" else fmt.split("_R")[0]
-                    for fmt in topology.get("fixed_wire_manifest", {}).values()
-                    if fmt != "PASSTHROUGH")
+    fixed = _fixed_counts(topology)
     if layout == "uniform":
         require(len(counts.keys() | fixed.keys()) == 1,
                 f"{name}: fixed frames differ from the uniform bootstrap family")
     else:
-        require(placement_feasible(menus, counts=counts),
-                f"{name}: no blocked and alternating placements with equal family counts in the measured order")
+        key = tuple(menus), frozenset(counts.items())
+        if placements is None or key not in placements.feasible:
+            require(placement_feasible(menus, counts=counts),
+                    f"{name}: no blocked and alternating placements with equal family counts in the measured order")
+        if placements is not None:
+            placements.feasible.add(key)
+            placements.add(blocks, menus, families, counts + fixed, layout)
     return layout, counts + fixed
 
 
-def stage2_placement(spec, base, topology, assignment, name):
+def stage2_placement(spec, base, topology, assignment, name, *, placements=None):
     placement = spec.get("placement")
     require(isinstance(placement, dict) and "layout" in placement, f"{name}: missing Stage 2 placement")
     layout = placement["layout"]
@@ -148,19 +351,8 @@ def stage2_placement(spec, base, topology, assignment, name):
     require(layout == "uniform" or ordered, "mixed measurement needs the bootstrap execution order")
     blocks = placement_blocks(spec | placement, base, topology)
     domain = refinement_domain(spec, base, topology, serving_image=spec.get("image"))
-    result = require_placement(blocks, topology, layout, assignment, name, domain=domain)
+    result = require_placement(blocks, topology, layout, assignment, name, domain=domain, placements=placements)
     return result, tuple(block["module"] for block in blocks) if ordered else None
-
-
-def require_submitted_pairs(placements):
-    fit = defaultdict(list)
-    for layout, counts in placements:
-        if layout == "blocked":
-            fit[frozenset(counts)].append(counts)
-    for layout, counts in placements:
-        partners = fit.get(frozenset(counts))
-        if layout == "alternating" and partners:
-            require(counts in partners, "held-out family counts differ from submitted fit")
 
 
 def job_pins(value, base, *, directories=None):
@@ -349,8 +541,11 @@ def shard_rows(spec, base, plan, topology):
         yield dict(name=name, inputs=inputs, platform=platform, placement=placement)
 
 
-def jobs(spec, base, output, published, *, shard_row=None, host_python="python3"):
+def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host_python="python3"):
     stage = spec["stage"]
+    if stage2_arm is not None:
+        require(stage == "stage2" and "arms" not in spec, "expected one planned Stage 2 arm")
+        spec = spec | {"arms": dict([stage2_arm])}
     capture_only = stage in ("capture-routes", "capture-hessians", "capture-mtp-hessians")
     capture = stage in PACT_CAPTURE_STAGES
     serving = stage in PACT_SERVING_STAGES
@@ -687,15 +882,17 @@ def jobs(spec, base, output, published, *, shard_row=None, host_python="python3"
             return
     elif serving or stage == "export-arm":
         if stage == "stage2":
-            placements, orders = [], []
+            # The campaign DAG sends one arm per worker after it checks the full placement roster.
+            placements, orders = _Placements() if stage2_arm is None else None, []
             for name, arm in spec["arms"].items():
                 request = common | arm
-                result, order = stage2_placement(request, base, topology, read_pin(base, request["assignment"]), name)
-                placements.append(result)
+                result, order = stage2_placement(request, base, topology, read_pin(base, request["assignment"]), name,
+                                                 placements=placements)
                 if result[0] != "uniform":
                     orders.append(order)
             require(len(set(orders)) <= 1, "submitted mixed arms use different execution orders")
-            require_submitted_pairs(placements)
+            if placements is not None:
+                placements.require_submitted_pairs(len(spec["arms"]))
         for name, arm in spec["arms"].items():
             add(f"{stage}-{campaign_label(name)}", dict(arm=name, **arm), plan["tensor_parallel"] if serving else 1)
     require(rows, "empty measurement job set")

@@ -26930,7 +26930,40 @@ For text inputs, each configured M-RoPE position channel restarts at zero for ea
 
 For Stage 2, `placements` expands each arm's cyclic `pattern` of menu indices
 or format tags in runs of `run_length` adjacent blocks. The block menu supplies
-the exact dense or routed format. Pass the emitted assignments to `export-arm`,
+the exact dense or routed format. The standalone `placements` command also accepts
+`synthesize` beside `arms` (#6195). Give each mixed family set one name.
+For example, add this field to the specification with the measured order.
+
+```json
+{
+  "synthesize": {
+    "fp8": {
+      "families": ["TESSERA_BF16_K1", "TESSERA_E4M3_K1"],
+      "min_edge_arms": 2,
+      "min_arms": 5
+    }
+  }
+}
+```
+
+The planner emits one alternating `fp8-gate` and blocked arms `fp8-fit-1`, `fp8-fit-2` and so on.
+All arms in the set have identical family counts. Include fixed Tessera families in the set.
+Fixed frames contribute to counts only. A block requires a common family and activation contract across all its members.
+The planner uses the block menu and any pinned refinement domain.
+Both minima default to one. Each directed cross-family pair on each structural edge needs `min_edge_arms` fit arms.
+Repeated occurrences in one arm count once. The set needs at least `min_arms` fit arms in total.
+The planner minimizes the number of fit arms, then adjacent repeats, then repeats on single-occurrence edges.
+It tries cyclic placements with one repeat first. If these miss the lower bound, it solves the integer constraints in measured order.
+
+Before writing assignments, `placements` checks the fit arms against all reachable cross-family pairs in the submitted mixed sets.
+Stage 2 `jobs` repeats this check. A lone held-out measurement can run separately.
+The campaign controller sends individual arms to workers after the roster check.
+The error lists each missing structural edge and its ordered families. Alternating arms supply held-out measurements only.
+Stage 3 still checks the actual launches and price status for each phase.
+The checkpoint comparison pairs each held-out repetition with the fit mean for that repetition.
+Additional fit arms do not increase the number of paired repetitions or guarantee a resolved price.
+
+Pass the emitted assignments to `export-arm`,
 which calls Tessera with `--cached-units`, the fit Hessian and the scored wires.
 For a row-sliced owner, the producer records a cache unit for each attested
 source range. Each slice uses its parent's Hessian. The producer derives

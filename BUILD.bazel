@@ -9874,6 +9874,7 @@ pq_py_library(
         ":prismaquant/rust_engines",
         ":prismaquant/tessera_serving_runtime_pin",
         ":prismaquant/wire_producer_contract",
+        "@pq_pip//scipy",
     ],
 )
 
