@@ -8476,6 +8476,58 @@ def test_new_alias_upgrades_only_equivalent_ordered_legacy_roles():
     assert catalog[bare]["q"] == [dict(r, weight_wire_key=str(i)*64) for i, r in enumerate(old)]
 
 
+def test_stage1_reuses_only_shared_legacy_slices_in_each_wave(wire_campaign, tmp_path, monkeypatch):
+    """One CPU, less than 2 GiB. Both activation operators read slice zero from the same file."""
+    from tessera.unit_artifact import read_unit_artifact
+    from prismaquant import pact_campaign_probe as probe, pact_campaign_wire as wire, pact_campaign_workspace as workspace
+
+    bare = FP8 + "_R768"
+    alias = bare + "@e4m3_per_row_unfloored_t2"
+    spec, part, unit, _, _ = _measure_refinement(wire_campaign, tmp_path, monkeypatch, [bare, alias], legacy=True)
+    root = tmp_path / "wire"
+    shard = campaign_json((root / "legacy.json").read_bytes())
+    left, right = (shard["catalog"][fmt][unit] for fmt in (bare, alias))
+    right[0] = deepcopy(left[0])
+    assert right[1]["file"] != left[1]["file"]
+    ref = write(root, "partial.json", codec.encoded(shard))
+    raw = [(root / p["file"]).read_bytes() for p in left]
+    assert raw[0] != raw[1]
+    expected = torch.cat([read_unit_artifact(blob).bfloat16() for blob in raw])
+    decoded, live, seen = [], [], []
+    decode, score = wire._decode_role, wire.scored_wires
+    def observe(blob, weight, recipe):
+        decoded.append(raw.index(blob))
+        result = decode(blob, weight, recipe)
+        live.append(weakref(result))
+        return result
+    def check(*args):
+        if not args[-1]:
+            assert all(r() is None for r in live)
+        renders, cells = score(*args)
+        live.extend(weakref(view) for view in args[-1].values())
+        for (name, fmt), render in renders.items():
+            assert name == unit and torch.equal(render, expected)
+            seen.append(fmt)
+            live.append(weakref(render))
+        return renders, cells
+    monkeypatch.setattr(wire, "_decode_role", observe)
+    monkeypatch.setattr(wire, "scored_wires", check)
+    plan, _, _, _, weights = wire_campaign
+    check({unit: weights[unit]}, [bare, alias], root, deepcopy(shard["catalog"]), plan["source_keys"], {}, {})
+    assert decoded == [0, 1, 1] and seen == [bare, alias] and all(r() is None for r in live)
+    for label, calls in (("together", [0, 1, 1]), ("apart", [0, 1, 0, 1])):
+        if label == "apart":
+            monkeypatch.setattr(workspace, "stage1_waves", lambda spaces, guard: [[key] for key in spaces])
+        decoded.clear()
+        seen.clear()
+        dest = tmp_path / label
+        dest.mkdir()
+        probe.stage1(spec | part | dict(wire_shard=file_pin(root / ref["path"])), tmp_path, dest, device="cpu")
+        assert decoded == calls and seen == [bare, alias]
+        assert all(r() is None for r in live)
+        assert (dest / "sensitivity.json").read_bytes() == (tmp_path / "measure/sensitivity.json").read_bytes()
+
+
 def test_legacy_wire_only_repair_authenticates_sliced_aliases(wire_campaign, tmp_path, monkeypatch):
     from prismaquant import pact_campaign_wire as wire
     from prismaquant.pact_campaign_jobs import join_stage1

@@ -793,13 +793,13 @@ def _stage1(spec, base, output, device, lifetime):
 
     cells_by_shard = [defaultdict(dict) for _ in rosters]
     identities = [{} for _ in rosters]
-    def decode(i, aliases):
+    def decode(i, aliases, role_views=None):
         # The views of an installed layer: a streamed layer has new storage at each install.
         sub, block, members, _ = rosters[i]
         root, catalog = wires[i]
         weights = block_projections(plan, block, members, modules, profile, sparse="unit_formats" in sub)[0]
         selected = {n: weights[n] for n in group_members[i, aliases]}
-        rendered, cells = scored_wires(selected, aliases, root, catalog, plan["source_keys"], identities[i])
+        rendered, cells = scored_wires(selected, aliases, root, catalog, plan["source_keys"], identities[i], role_views)
         for member, candidates in cells.items():
             cells_by_shard[i][member].update(candidates)
         return rendered
@@ -870,14 +870,15 @@ def _stage1(spec, base, output, device, lifetime):
                             pass
                         continue
                     reserve_stage1_wave(guard.check, wave, layer_spaces)
-                    renders = {}
+                    renders, role_views = {}, {}
                     menus = {member: [] for i, (_, block, members, _) in enumerate(rosters)
                              if layer_of[i] == layer and block["module"] not in fixed for member in members}
                     progress(f"layer {layer}: decode {len(wave)} groups of physical wires")
                     for i, aliases in wave:
-                        renders.update(decode(i, aliases))
+                        renders.update(decode(i, aliases, role_views))
                         for member in group_members[i, aliases]:
                             menus[member].extend(aliases)
+                    del role_views
                     scores, counts = measure_b2(fit, dense_at, renders, menus, maxima, spec["k_probes"], unrouted,
                                                 structures=member_structures, windows=windows, rank_k=rank_k,
                                                 early_stop_bounds={k: thresholds[k] for k in renders if k in thresholds} if thresholds else None)
