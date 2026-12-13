@@ -9334,7 +9334,12 @@ def test_dynamic_embedding_menu_and_export(tmp_path, embedding_inputs, put, monk
     assert lookup_wire_bytes("BF16", [96, 64], None) == 96 * 64 * 2
     full = [low, high, BF + "_R2048", BF + "_R2816", "BF16"]
     assert menu(full)["formats"] == full
+    from prismaquant.pact_campaign_select import unit_structures
+    from prismaquant.select_validated_frontier import _layer_config_from_assignment
     emb = menu(formats)
+    roles = unit_structures({}, {EMB: [EMB]}, emb)
+    control = _layer_config_from_assignment({EMB: low}, roles)[EMB]
+    assert control["tessera_format"] == low and control["tessera_body_rate_q256"] == 1024
     assert emb["resident_bytes_by_rank"]["BF16"] == [64 * 256 * 2]
     plan.update(embedding=emb)
     spec = embedding_inputs | dict(plan_inputs=put("dynamic-plan", plan))

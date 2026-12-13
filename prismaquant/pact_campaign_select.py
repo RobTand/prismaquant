@@ -43,7 +43,7 @@ def uniform_control_standing(served_formats, allowed_formats, *, historical, nam
     return {"comparison_only": True} if len(served_formats) != 1 or excluded else {}
 
 
-def unit_structures(operators, members):
+def unit_structures(operators, members, embedding=None):
     """Map each priced unit to its operator structure; one unit never spans dense and routed operators."""
     from .pact_campaign_io import require
     roles = {}
@@ -52,6 +52,9 @@ def unit_structures(operators, members):
             for unit in members.get(module, ()):
                 require(roles.setdefault(unit, op.structure) == op.structure,
                         f"unit {unit} is claimed by operators of conflicting structures")
+    if embedding and "formats" in embedding:
+        # Uniform controls serialize the same dense weight recipe as plan_embedding.
+        roles[embedding["owner"]] = "dense"
     return roles
 
 
@@ -106,10 +109,8 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             and teacher["model_sha256"] == scope.checkpoint_sha256
             and teacher["stage2_scope_digest"] == scope.digest(), "teacher or Stage 2 scope differs")
     require(matches_serving_scope(teacher["runtime"], scope), "teacher runtime differs")
-    roles = unit_structures(scope.operators, priced["members"])
     emb = plan.get("embedding", {})
-    if "formats" in emb:
-        roles[emb["owner"]] = "embedding"
+    roles = unit_structures(scope.operators, priced["members"], emb)
     rows, arms = {}, {}
     controls = []
     promoted = 0

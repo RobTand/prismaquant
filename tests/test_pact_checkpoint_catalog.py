@@ -2885,6 +2885,17 @@ def test_qwen4_plan_and_export_nested_embedding_and_mtp_layers(tmp_path, monkeyp
         entry={"grid": "E2M1x2", "q256": 896}, shape=[512, 256], resident_bytes_by_rank=emb_res,
     )
     assert topo["fixed_resident"] == [sum(plan["fixed_source_bytes"].values()) + emb_res[0]]
+    from prismaquant.pact_embedding import reference_plan_digest
+    variable = plan_spec.copy()
+    formats = [variable.pop("embedding_format"), BF + "_R1536", "BF16"]
+    variable["candidate_formats"] = variable["candidate_formats"] | dict(embedding=formats)
+    build_campaign_plan(variable, tmp_path, tmp_path / "variable")
+    dynamic = _json(tmp_path / "variable/plan_inputs.json")
+    assert (tmp_path / "variable/topology.json").read_bytes() == (out / "topology.json").read_bytes()
+    assert reference_plan_digest(dynamic) == file_sha256hex(out / "plan_inputs.json")
+    assert dynamic["quantizable_params"] == plan["quantizable_params"] + 512 * 256
+    assert dynamic["unquantizable_unique_params"] == plan["unquantizable_unique_params"] - 512 * 256
+    assert dynamic["fixed_source_bytes"] == plan["fixed_source_bytes"] and FIXED not in dynamic["fixed_source_bytes"]
     assert set(plan["mtp_plan"]["formats"]) == {
         "mtp.layers.0.mlp.experts", "mtp.layers.0.self_attn.qkv_proj", "mtp.layers.0.self_attn.o_proj",
         "mtp.layers.0.mlp.shared_expert.gate_up_proj", "mtp.layers.0.mlp.shared_expert.down_proj",

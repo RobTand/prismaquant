@@ -657,7 +657,9 @@ def _decode_role(raw, weight, recipe):
     from tessera.unit_artifact import parse_unit_artifact, read_unit_artifact, reconstruct_unit
 
     if weight.numel() <= STAGE1_TILE_ELEMENTS or recipe.get("body") != "window":
-        return read_unit_artifact(raw, device=weight.device).to(weight.dtype)
+        decoded = read_unit_artifact(raw, device=weight.device)
+        require(decoded.shape == weight.shape, "wire geometry differs from native weight")
+        return decoded.to(weight.dtype)
     from tessera.slicing import shard_granularity, slice_unit
 
     parsed = parse_unit_artifact(raw, device=weight.device)
