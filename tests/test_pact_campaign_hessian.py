@@ -363,7 +363,8 @@ def test_dense_fit_shares_only_the_same_stream(change, pair):
     assert all(torch.equal(g.hessian, torch.tensor([[10., 14.], [14., 20.]])) for g in grams.values())
 
 
-def test_unpacked_siblings_share_storage_until_inputs_differ():
+@pytest.mark.parametrize("budget", [127, 128])
+def test_unpacked_siblings_share_storage_until_inputs_differ(budget):
     """One CPU, under 1 MiB. Verify the actual storage before the next visit."""
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(6380)
@@ -373,7 +374,9 @@ def test_unpacked_siblings_share_storage_until_inputs_differ():
     *_, streams, charge = stage._fit_plan(model, fit, [[(dense, None)]], {}, 1, [range(1)], None, False)
     # One resident 16-byte Gram, two scratch Grams, rows, forward output and input snapshot.
     assert charge == dict(cpu_bytes=16, device_bytes=96)
-    streams.reserve(SimpleNamespace(check=lambda *a, **kw: None), "fit", charge)
+    guard = SimpleNamespace(check=lambda *a, **kw: None,
+                            reservation_probe=lambda: lambda _, reserve_bytes: reserve_bytes <= budget)
+    streams.reserve(guard, "fit", charge)
     grams = {(n,): stage._FitGram(2) for n in dense}
     a, b = dense
     first = fit[:1]
@@ -381,7 +384,12 @@ def test_unpacked_siblings_share_storage_until_inputs_differ():
         streams.observe(n, first, grams, 1)
     assert grams[(a,)].hessian is grams[(b,)].hessian
     streams.observe(a, fit[1:], grams, 1)
-    streams.observe(b, torch.tensor([[0., 5.]]), grams, 1)
+    other = torch.tensor([[0., 5.]])
+    if budget == 127:
+        with pytest.raises(ValueError, match="insufficient memory for separate sibling Grams"):
+            streams.observe(b, other, grams, 1)
+        return
+    streams.observe(b, other, grams, 1)
     separate = streams.combine(grams)
     assert torch.equal(separate[(a,)].hessian, torch.tensor([[10., 14.], [14., 20.]]))
     assert torch.equal(separate[(b,)].hessian, torch.tensor([[1., 2.], [2., 29.]]))
@@ -424,6 +432,9 @@ def test_unpacked_disk_credit_requires_matching_siblings_and_clone(tmp_path, mon
     admit = partial(stage._fit_disk, tmp_path, 128 << 20)
     assert admit(keys, units) == {keys[b]}
     assert len(clone_files) == 1
+    assert admit(keys, {}, {key: [1, 4096] for key in keys.values()}) == {keys[b]}
+    with pytest.raises(ValueError, match="required shared Hessian inputs differ"):
+        stage._write_fit_groups(tmp_path, [((b,), 1, (torch.eye(64), torch.ones(1, 64), 1.))], True)
     space.free -= 1
     with pytest.raises(ValueError, match="insufficient disk"):
         admit(keys, units)

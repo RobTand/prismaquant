@@ -340,9 +340,9 @@ class _PackedFitRows:
 def _lookup_fanout(table, config):
     def dimension(*names, default=1):
         for source in (table, config):
-            for name in names:
-                if value := getattr(source, name, None):
-                    return max(1, int(value))
+            value = max(int(getattr(source, name, 0) or 0) for name in names)
+            if value > 0:
+                return value
         return default
 
     if lookups := dimension("lookup_fanout", default=0):
@@ -1065,6 +1065,7 @@ def _write_fit_groups(output, groups, require_clone=False):
         identity = tensor_identity(hessian)
         ceiling = _fit_entry_bytes(hessian.shape[0], inputs.shape[0])
         shared = len(keys) > 1 and hessian.nbytes >= 4096
+        require(not require_clone or shared, f"required shared Hessian inputs differ for {keys}")
         original, chunks = None, {}
         # Keep the tensor offsets stable when the embedded unit names have different lengths.
         with _fit_alignment(worker=True) if shared else nullcontext():
@@ -1077,7 +1078,7 @@ def _write_fit_groups(output, groups, require_clone=False):
                 require((stat.st_dev, stat.st_ino) == digest.file_identity and stat.st_size == digest.bytes,
                         f"Hessian entry changed for {key}")
                 if require_clone and original is not None:
-                    require(shared and digest.shared_bytes >= hessian.nbytes,
+                    require(digest.shared_bytes >= hessian.nbytes,
                             f"required shared Hessian write failed for {key}")
                 if original is None:
                     original = path, file_stat_signature(stat)
@@ -1130,8 +1131,6 @@ class _FitWrites:
             self.collect(next(iter(self.pending)))
         keys = tuple(self.keys[n] for n in names)
         required = any(key in self.required_clones for key in keys)
-        require(not required or any(key not in self.required_clones for key in keys),
-                f"required shared Hessian inputs differ for {keys}")
         self.pending[ENGINE.submit(_write_fit_groups, self.output, [(keys, count, stage())], required)] = charge
 
     @_fit_alignment()
