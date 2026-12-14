@@ -13526,8 +13526,12 @@ pq_py_library(
         "//:prismaquant/flux_jobs",
         "//:prismaquant/pact_campaign",
         "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/pact_campaign_jobs",
         "//:prismaquant/pact_campaign_plan",
         "//:prismaquant/pact_campaign_reconcile",
+        "//:prismaquant/pact_campaign_wire",
+        "//:prismaquant/rust_engines",
+        "//:prismaquant/tessera_calibration_cache",
         "//:prismaquant/tessera_producer_tree",
         "//:tools/pact_host_stage",
         ":pact_campaign_checkout",
@@ -29985,6 +29989,9 @@ pq_py_test(
         "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
+    ],
+    data = [
+        "//:files/rust/crates",
     ],
     timeout = "moderate",
 )

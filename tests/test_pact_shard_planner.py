@@ -316,3 +316,17 @@ def test_missing_malformed_and_conflicting_declarations_fail_closed(draw):
     receipts[0]["inputs"]["numeric_class"] = NUMERIC | dict(grouped_backend="eager")
     with pytest.raises(ValueError, match="conflicting Stage 1 numeric_class"):
         join("conflict")
+
+
+def test_long_decoder_places_the_full_menu_on_a_feasible_memory_tier():
+    # The measured six-format profile already includes all six scores per layer.
+    layers = [LayerCostProfile(1, 1, 6, 8 * GIB)] * 48
+    hosts = [HostEnvelope("card", 16 * GIB, host_bytes=32 * GIB, uma=False),
+             HostEnvelope("unified", 128 * GIB)]
+    schedule = plan_shards(layers, hosts, boundary_slot_bytes=GIB, prelude_bytes=0)
+    front, tail = schedule.shards
+    assert (front.host, front.first, front.last, front.boundary_slots) == ("unified", 0, 21, 48)
+    assert (tail.host, tail.first, tail.last, tail.boundary_slots) == ("card", 22, 47, 29)
+    assert (front.cost_s, tail.cost_s) == (228, 230)
+    with pytest.raises(ValueError, match="layer 0"):
+        plan_shards(layers, hosts[:1], boundary_slot_bytes=GIB, prelude_bytes=0)

@@ -168,7 +168,9 @@ def test_portable_launcher_resolves_on_the_worker(monkeypatch, tmp_path):
 
 def test_dag_rows_preserve_platform_and_planned_bundle_host(tmp_path, campaign_checkout, put, monkeypatch):
     """One CPU, under 8 MiB of row data. Use the production planner and launcher arguments."""
+    from tessera import native_wire
     from prismaquant import pact_campaign_reconcile as controller
+    from prismaquant.rust_engines import fleet_root
 
     def pinned(name, value):
         ref = put(name, value)
@@ -237,6 +239,335 @@ def test_dag_rows_preserve_platform_and_planned_bundle_host(tmp_path, campaign_c
         launch, payload = launched[f"wire-layers.{i}.dense-0-1"]
         assert launch["producer_platform"] == payload["producer_platform"] == platform
         assert launch["container"]["image"] == images[platform]
+        arch = platform.partition("-")[0]
+        for directory in (fleet_root(arch), str(Path(native_wire.PINNED[arch][0]).parent)):
+            assert dict(source=directory, target=directory, readonly=True) in launch["container"]["mounts"]
     assert graph.nodes["wire[wire-layers.1.dense-0-1]"].resource_req.walltime_s == 912
     assert graph.nodes["stage1[b2-chunk-0-l0-0]"].resource_req.placement == "host:sparklina"
     assert graph.nodes["stage1[b2-chunk-1-l1-1]"].resource_req.placement == "host:sparky"
+
+
+@pytest.mark.parametrize("platform", ["aarch64-cuda", "x86_64-rocm"])
+def test_wire_library_pin_covers_the_container_path_and_refuses_drift(tmp_path, campaign_checkout, put, monkeypatch, platform):
+    """One CPU and 1 MiB. Inspect the bind path without loading a native library."""
+    from tessera import native_wire
+    from prismaquant.pact_campaign_jobs import jobs
+
+    arch = platform.partition("-")[0]
+    path, digest = native_wire.PINNED[arch]
+    library = tmp_path / "fixture" / Path(path).name
+    library.parent.mkdir()
+    library.write_bytes(b"fixture")
+    monkeypatch.setitem(native_wire.PINNED, arch, (str(library), digest))
+    topology = put("topology", dict(blocks=[dict(module="proj", members=["proj"])]))
+    env = dict(capture=dict(image=QWEN4_IMAGE), serving=dict(image=QWEN4_IMAGE), producers={platform: QWEN4_IMAGE})
+    plan = put("plan", dict(model=str(tmp_path), topology_sha256=topology["sha256"], stacks={},
+               fixed_members={}, environment=env, architectures=[QWEN4_ARCH], shared_files={}))
+    spec = dict(stage="wire-shard", plan_inputs=plan, topology=topology, measurement={},
+                experts_per_shard=1, work_dir=str(tmp_path / "work"))
+    out = tmp_path / "jobs"
+    jobs(spec, tmp_path, out, out)
+    row, = json.loads((out / "jobs.json").read_bytes())
+    mounts = json.loads(row["argv"][4])["container"]["mounts"]
+    bind, = [m for m in mounts if m["target"] == str(library.parent)]
+    assert bind["readonly"] and (Path(bind["source"]) / library.name).read_bytes() == b"fixture"
+    with pytest.raises(ValueError, match="overlaps the Tessera"):
+        jobs(spec | dict(work_dir=str(library.parent / "output")), tmp_path, out, out)
+
+    alias = tmp_path / "alias"
+    alias.symlink_to(spec["work_dir"], target_is_directory=True)
+    monkeypatch.setitem(native_wire.PINNED, arch, (str(alias / library.name), digest))
+    with pytest.raises(ValueError, match="overlaps the Tessera"):
+        jobs(spec, tmp_path, out, out)
+
+    monkeypatch.setitem(native_wire.PINNED, arch, (str(library.relative_to(tmp_path)), digest))
+    with pytest.raises(ValueError, match="must be absolute"):
+        jobs(spec, tmp_path, out, out)
+
+    monkeypatch.delitem(native_wire.PINNED, arch)
+    with pytest.raises(ValueError, match="missing or invalid Tessera native wire pin"):
+        jobs(spec, tmp_path, out, out)
+    for invalid in (None, (), [str(library), digest], (str(library), "")):
+        monkeypatch.setitem(native_wire.PINNED, arch, invalid)
+        with pytest.raises(ValueError, match="missing or invalid Tessera native wire pin"):
+            jobs(spec, tmp_path, out, out)
+
+    monkeypatch.setitem(native_wire.PINNED, arch, (str(library), digest))
+    with monkeypatch.context() as drift:
+        drift.setattr(native_wire, "ABI_VERSION", native_wire.ABI_VERSION + 1)
+        with pytest.raises(ValueError, match="differs from the runtime pin"):
+            jobs(spec, tmp_path, out, out)
+    monkeypatch.setitem(native_wire.PINNED, arch, (str(library), "0" * 64))
+    with pytest.raises(ValueError, match="differs from the runtime pin"):
+        jobs(spec, tmp_path, out, out)
+
+
+def absolute_pin(root, name, doc):
+    ref = write(root, name, codec.encoded(doc))
+    return dict(path=str(root / name), sha256=ref["sha256"])
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_moe_cap_reaches_every_encoder_and_receipt(tmp_path, campaign_checkout, monkeypatch, grouped):
+    """One CPU and 2 MiB of metadata. Substitute only the device and source operations."""
+    from contextlib import nullcontext
+    from prismaquant import pact_campaign_reconcile as controller, pact_campaign_wire as wire
+
+    model = tmp_path / "model"
+    model.mkdir()
+    menu = [f"rate{i}" for i in range(6)]
+    units = {f"expert.{i}.{role}": dict(expert=i, rows=2304, cols=5120)
+             for i in range(4) for role in ("gate", "up", "down")}
+    block = dict(module="routed", layer_index=0, members=list(units), candidate_formats=[[f, f] for f in menu])
+    topology = absolute_pin(tmp_path, "topology", dict(blocks=[block]))
+    env = dict(capture=dict(image=QWEN4_IMAGE), serving=dict(image=QWEN4_IMAGE),
+               producers={"x86_64-rocm": "registry/amd@sha256:" + "b" * 64})
+    plan = absolute_pin(tmp_path, "plan", dict(model=str(model), tensor_parallel=1, topology_sha256=topology["sha256"],
+        stacks={"routed": dict(layer=0)}, expert_units=units, fixed_members={}, environment=env,
+        architectures=[QWEN4_ARCH], shared_files={}))
+    options = dict(experts_per_shard=2)
+    if grouped:
+        options.update(layers_per_shard=1, wire_formats=dict.fromkeys(units, menu))
+    docs = dict(plan={}, draw=dict(wire=options), execution=dict(resources=dict(output_bytes=4096),
+                stages=dict(wire=dict(exclusive="gb10"))))
+    refs = dict(plan_inputs=plan, topology=topology)
+    graph = plan_graph(monkeypatch, docs, tmp_path, "wire", "commit", refs)
+    capture = dict(hessian_reference=absolute_pin(tmp_path, "hessian", {}), hout_diags=absolute_pin(tmp_path, "diags", {}))
+    monkeypatch.setattr(wire, "_wire_provenance", lambda *_: None)
+    monkeypatch.setattr(wire, "_wire_activation", lambda *_: nullcontext())
+    monkeypatch.setattr(wire, "_wire_checkpoint", lambda *_: ({}, {}))
+    encoded = []
+
+    def encode(plan, spec, base, output, device, module, members, formats, *args, **kwargs):
+        encoded.append((members, formats, spec["moe_batch_cap"], spec["hout_diags"]))
+        return {}
+
+    def launch(argv, check):
+        assert check and argv[-3] == "wire-shard"
+        job = json.loads(Path(argv[-2]).read_bytes())
+        container = json.loads(argv[4])["container"]
+        assert container["image"] == env["producers"]["x86_64-rocm"]
+        assert any(m["target"] == job["source_digest_cache"] and not m["readonly"] for m in container["mounts"])
+        wire.wire_shard(job, tmp_path, Path(argv[-1]))
+
+    monkeypatch.setattr(wire, "_encode_module", encode)
+    monkeypatch.setattr(controller, "subprocess", SimpleNamespace(run=launch))
+    for name in graph.parents["wire"][1:]:
+        assert graph.nodes[name].resource_req.exclusive is None
+        spec = graph.prepare(name, dict(plan=refs, capture=capture))
+        out = tmp_path / name / "result"
+        controller._execute(None, "wire", spec, out)
+        pins = controller.accept("wire", spec, out)
+        assert len(pins) == (2 if grouped else 1)
+        spec["row"]["inputs"]["moe_batch_cap"] = 9
+        with pytest.raises(ValueError, match="shard differs"):
+            controller.accept("wire", spec, out)
+    assert encoded == [(list(units)[:6], menu, 8, capture["hout_diags"]),
+                       (list(units)[6:], menu, 8, capture["hout_diags"])]
+
+
+@pytest.mark.parametrize("tp,ep,world", [(1, 2, 2), (2, 1, 2), (2, 2, 4)])
+def test_run_refuses_the_serving_world_before_submission(tmp_path, monkeypatch, capsys, tp, ep, world):
+    """One CPU, 1 MiB. Exercise the CLI with pinned inputs, without opening Flux."""
+    from prismaquant import pact_campaign, pact_campaign_plan, flux_jobs
+
+    monkeypatch.setattr(flux_jobs, "_source_git", lambda *_: "1" * 40)
+    topology = dict(blocks=[dict(module="proj", members=["proj"])])
+    monkeypatch.setattr(pact_campaign_plan, "campaign_plan_documents", lambda spec, _: (
+        dict(spec, stacks={}, fixed_members={}, topology_sha256=codec.sha256(topology)), topology))
+    sections = dict(plan=dict(model=".", tensor_parallel=tp, ep_size=ep),
+                    draw=dict(wire=dict(experts_per_shard=1), stage1=dict(experts_per_shard=1)),
+                    measurement=dict(canary="base", arms=dict(base=dict(layout="uniform", run_length=1, pattern=[0]))),
+                    execution=dict(resources=dict(filesystem=str(tmp_path), output_bytes=1)))
+    def run(label, target):
+        spec = dict(schema="prismaquant.pact_campaign.v1", **{
+            key: absolute_pin(tmp_path, label + key, value) for key, value in sections.items()})
+        path = absolute_pin(tmp_path, label, spec)["path"]
+        return pact_campaign.main(["run", path, str(tmp_path / "out"), "--dry-run", "--until", target])
+
+    assert run("early", "stage1") == 0
+    capsys.readouterr()
+    assert run("serving", "canary") == 3
+    result = json.loads(capsys.readouterr().out)
+    assert (result["requested_ranks"], result["available_ranks"], result["first_unmet"]) == (world, 1, "measure[base]")
+    sections["plan"]["expert_parallel"] = ep + 1
+    assert run("different", "canary") == 2
+    sections["plan"]["ep_size"] = True
+    assert run("invalid", "canary") == 2
+    assert not (tmp_path / "out").exists()
+
+
+def test_plan_binds_expert_degree_and_both_file_backed_planes(tmp_path):
+    """One CPU, under 1 MiB of headers. The payload has four 32-wide rows."""
+    from prismaquant import pact_campaign_reconcile as controller
+
+    request = dict(model=str(tmp_path), tensor_parallel=1, expert_parallel=2, file_backed_tables=["lookup"])
+    topology = absolute_pin(tmp_path, "topology.json", dict(blocks=["proj"], fixed_resident=[80], ep_size=2))
+    rows = {"body.lookup.weight": 128, "body.lookup.scale": 4}
+    shared = dict(weight_map=dict.fromkeys(rows, "rows"), files={"rows": {}}, payload_bytes=132)
+    plan = dict(request, fixed_source_bytes=rows, shared_files=shared, topology_sha256=topology["sha256"],
+                config_sha256=absolute_pin(tmp_path, "config.json", {})["sha256"])
+    path = tmp_path / "plan_inputs.json"
+    path.write_bytes(codec.encoded(plan))
+    accepted = controller.accept("plan", request, tmp_path)
+    assert controller._doc(accepted["plan_inputs"])["shared_files"]["payload_bytes"] == 132
+    for drift in (dict(expert_parallel=1), dict(file_backed_tables=["other"]),
+                  dict(shared_files=dict(shared, weight_map={"body.lookup.weight": "rows"}))):
+        path.write_bytes(codec.encoded(plan | drift))
+        with pytest.raises(ValueError, match="ep_size|plan differs|table inventory"):
+            controller.accept("plan", request, tmp_path)
+
+
+@pytest.mark.parametrize("ep", [1, 2])
+def test_stage2_binds_each_rank_to_the_producer_and_measured_plan(tmp_path, ep):
+    """One CPU, under 1 MiB. A single TP rank can require two serving workers."""
+    from prismaquant import pact_campaign_reconcile as controller
+
+    plan = absolute_pin(tmp_path, "plan", dict(tensor_parallel=1, expert_parallel=ep))
+    stored = dict(stored_blob_bytes=12, stored_blob_sha256="b" * 64, shared_alphabet_sha256="c" * 64)
+    export = absolute_pin(tmp_path, "binding", dict(stored_blobs={"a" * 64: stored}))
+    arm = dict(placement=dict(layout="uniform"), export_binding=export, manifest_sha256="e" * 64)
+    request = dict(plan_inputs=plan, measurement={}, arms=dict(base=arm))
+    root = tmp_path / "work/stage2-base"
+    root.mkdir(parents=True)
+    measurement = dict(plan_inputs_sha256=plan["sha256"])
+    def rank(r, **change):
+        census = dict(rank=r, runtime=dict(tp=1, ep_size=ep), arm="base", measurement=measurement,
+                      placement=arm["placement"], checkpoint_manifest_sha256="e" * 64, export_binding_sha256=export["sha256"])
+        raw = census | change
+        (root / f"census-rank-{r}.json").write_bytes(codec.encoded(raw))
+        (root / f"trials-rank-{r}.json").write_bytes(codec.encoded(
+            dict(rows=[{"order": ["proj"]}], measurement=measurement, census_sha256=codec.sha256(raw))))
+    rank(0)
+    if ep == 2:
+        with pytest.raises(ValueError, match="rank roster"):
+            controller.accept("measure", request, tmp_path)
+        rank(1)
+    absolute_pin(root, "execution_order.json", {})
+    measured = controller.accept("measure", request, tmp_path)
+    assert controller._doc(measured[f"census/{ep-1}"])["rank"] == ep - 1
+    rank(0, export_binding_sha256="d" * 64)
+    with pytest.raises(ValueError, match="export binding"):
+        controller.accept("measure", request, tmp_path)
+    rank(0, runtime=dict(tp=1, ep_size=3))
+    with pytest.raises(ValueError, match="ep_size"):
+        controller.accept("measure", request, tmp_path)
+
+
+def test_export_rejects_wrong_stored_blob_or_parallel_fit(tmp_path):
+    """One CPU and 1 MiB of catalog metadata."""
+    from prismaquant import pact_campaign_reconcile as controller
+
+    shared = dict(weight_map={"lookup.weight": "rows", "lookup.scale": "rows"}, files=dict(rows=dict(source="/shared/rows")))
+    plan = absolute_pin(tmp_path, "plan", dict(tensor_parallel=1, expert_parallel=2, shared_files=shared))
+    stored = dict(stored_blob_bytes=12, stored_blob_sha256="b" * 64, shared_alphabet_sha256="c" * 64)
+    catalog = absolute_pin(tmp_path, "catalog", dict(plan_inputs=plan, catalog={"rate": {
+        "proj": dict(stored, blob_sha256="a" * 64)}}))
+    request = dict(plan_inputs=plan, topology=absolute_pin(tmp_path, "topology", {}), arms=dict(base={}),
+                   measurement=dict(catalog=catalog, source_files={"sha256": "e" * 64}))
+    root = tmp_path / "work/export-arm-base"
+    (root / "checkpoint").mkdir(parents=True)
+    idx = absolute_pin(tmp_path / "view", "model.safetensors.index.json", shared)
+    mounts = tmp_path / "view/mounts.json"
+    mounts.write_bytes(codec.encoded(dict(rows=dict(source="/shared/rows", read_only=True))))
+
+    def accept(ep_size, size, **extra):
+        manifest = dict(totals=dict(per_rank=dict(tp_size=1, ep_size=ep_size)))
+        (root / "checkpoint/tessera_serving_manifest.json").write_bytes(codec.encoded(manifest))
+        (root / "export_binding.json").write_bytes(codec.encoded(dict(manifest_sha256=codec.sha256(manifest),
+            plan_inputs_sha256=plan["sha256"], source_files_sha256="e" * 64,
+            tensors={}, index_sha256=idx["sha256"], stored_blobs={"a" * 64: dict(stored, stored_blob_bytes=size)}) | extra))
+        return controller.accept("export-arm", request, tmp_path)
+
+    assert controller._doc(accept(2, 12)["manifest"])["totals"]["per_rank"] == {"tp_size": 1, "ep_size": 2}
+    with pytest.raises(ValueError, match="stored_blobs"):
+        accept(2, 13)
+    with pytest.raises(ValueError, match="ep_size"):
+        accept(1, 12)
+    with pytest.raises(ValueError, match="table in body"):
+        accept(2, 12, tensors={"lookup.scale": "part"})
+    with pytest.raises(ValueError, match="checkpoint index"):
+        accept(2, 12, index_sha256="0" * 64)
+    mounts.write_bytes(codec.encoded(dict(rows=dict(source="/shared/rows", read_only=False))))
+    with pytest.raises(ValueError, match="checkpoint mounts"):
+        accept(2, 12)
+
+
+@pytest.mark.parametrize("stage", ["measure", "stage4"])
+def test_private_worker_refuses_a_second_expert_rank_before_launch(tmp_path, stage, monkeypatch):
+    from prismaquant import pact_campaign_reconcile as controller, pact_campaign_jobs
+
+    def jobs(spec, base, output, published, **kwargs):
+        write(output, "jobs.json", b'[{"hosts":1,"tensor_parallel":1}]')
+
+    monkeypatch.setattr(pact_campaign_jobs, "jobs", jobs)
+    plan = absolute_pin(tmp_path, "plan", dict(tensor_parallel=1, expert_parallel=2))
+    spec = dict(plan_inputs=plan, measurement={}, arms=dict(base={}))
+    with pytest.raises(ValueError, match="multi-device"):
+        controller._execute(None, stage, spec, tmp_path / "worker")
+    assert not (tmp_path / "worker/work").exists()
+
+
+def test_stage4_acceptance_checks_parallelism(tmp_path):
+    from prismaquant import pact_campaign_reconcile as controller
+
+    plan = absolute_pin(tmp_path, "plan", dict(tensor_parallel=1, expert_parallel=1))
+    request = dict(plan_inputs=plan, arms=dict(teacher=dict(kind="teacher")))
+    root = tmp_path / "work/stage4-teacher"
+    logits = write(root, "logits", b"teacher logits")
+    arm = dict(arm_name="teacher", kind="teacher", verdict="pass", teacher_logits=logits)
+    write(root, "arm.json", codec.encoded(arm | dict(runtime=dict(tp=1, ep=1))))
+    assert controller.accept("stage4", request, tmp_path)["teacher_logits"] == dict(logits, path=str(root / "logits"))
+    (root / "arm.json").write_bytes(codec.encoded(arm | dict(runtime=dict(tp=1, ep=2))))
+    with pytest.raises(ValueError, match="ep_size differs from plan"):
+        controller.accept("stage4", request, tmp_path)
+
+
+def test_capture_uses_canonical_identity_for_shared_grams_and_output_diagonals(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from prismaquant import pact_campaign_reconcile as controller, tessera_calibration_cache as cache
+
+    root = tmp_path / "work/capture-hessians"
+    ref = write(root, "hessian_capture.references.json", b'{}')
+    write(root, "hessian_capture.pin.json", codec.encoded(ref))
+    diags = write(root, "hout_diags.safetensors", b"diagonals")
+    identity = dict(units=["gate", "up"], hout_diag_sha256=diags["sha256"])
+    owner = SimpleNamespace(canonical_manifest=lambda: dict(identity=identity))
+    monkeypatch.setattr(cache, "open_hessian_reference", lambda path: nullcontext(owner))
+    request = dict(measurement=dict(capture_hout_diag=True))
+    refs = controller.accept("capture", request, tmp_path)
+    assert Path(refs["hout_diags"]["path"]).read_bytes() == b"diagonals"
+    unweighted = dict(measurement={})
+    with pytest.raises(ValueError, match="captured hout_diags differ from request"):
+        controller.accept("capture", unweighted, tmp_path)
+    identity["hout_diag_sha256"] = "d" * 64
+    with pytest.raises(ValueError, match="different captured"):
+        controller.accept("capture", request, tmp_path)
+    del identity["hout_diag_sha256"]
+    with pytest.raises(ValueError, match="captured hout_diags differ from request"):
+        controller.accept("capture", request, tmp_path)
+    assert set(controller.accept("capture", unweighted, tmp_path)) == {"hessian_reference"}
+
+
+def test_package_requires_bound_prices_and_report(tmp_path):
+    from prismaquant import pact_campaign_reconcile as controller
+
+    refs = dict(plan_inputs=absolute_pin(tmp_path, "plan", dict(tensor_parallel=1, expert_parallel=2)),
+                topology=absolute_pin(tmp_path, "topology", dict(ep_size=2)))
+    report = absolute_pin(tmp_path, "summary", {})
+    prices = absolute_pin(tmp_path, "prices", dict(inputs=refs))
+    package = absolute_pin(tmp_path, "package", dict(variants=dict(blackwell=dict(prices=prices, summary=report))))
+    request = controller._prepare(dict(package_pin=package), "package",
+        dict(plan=refs, select=dict(selection={}), report=dict(summary=report)))
+    commands = []
+    controller._execute(commands.append, "package", request, tmp_path / "out")
+    assert commands == [["package", str(tmp_path / "package"), str(tmp_path / "out")]]
+    wrong = absolute_pin(tmp_path, "wrong", dict(tensor_parallel=1))
+    for role, error in (("plan_inputs", "another plan"), ("topology", "another plan"),
+                        ("report", "does not include this report")):
+        mismatched = request | {role: wrong}
+        with pytest.raises(ValueError, match=error):
+            controller._execute(commands.append, "package", mismatched, tmp_path / "other")
+        with pytest.raises(ValueError, match=error):
+            controller.accept("package", mismatched, tmp_path / "out")
+    assert len(commands) == 1

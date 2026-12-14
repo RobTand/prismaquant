@@ -428,3 +428,44 @@ def test_terminal_without_failure_record_releases_drain_and_bytes(native, spark,
             status, saved.job_id, saved.record_dir, code))
         assert run.reconcile().jobs["task"].failure == FailureClass.UNCLASSIFIED
         assert run.reconcile().halted and not spark.drains and ledger.reserved("shared") == 0 and len(calls) == 1
+
+
+@pytest.mark.parametrize("placement", ["x86_64", "x86_64-rocm", "rocm"])
+def test_discrete_wire_uses_native_host_lock_and_single_grant(native, placement):
+    backend, calls = native
+    req = ResourceReq(placement=placement, gpus=1, memory_gib=40)
+    host, = adapter.worker_hosts(req)
+    assert host not in flux._HOSTS and adapter.WORKER_ARCH[host] == "x86_64"
+    task = replace(TASK, resource_req=req, operation="wire")
+    record = backend.submit(task, after=())
+    backend.validate_record(task, record, ())
+    args, = calls
+    assert f"--requires=host:{host}" in args
+    assert "--resources-shape=slot/[core=1;memory=40;gpu=1]" in args
+    assert args[-len(TASK.argv)-3:-len(TASK.argv)] == ["/usr/bin/flock", "--no-fork", f"/tmp/{host}_gpu.lock"]
+
+
+@pytest.mark.parametrize("placement", ["portable", "aarch64-cuda", "cuda", "gb10", "unified-memory"])
+def test_gpu_pool_excludes_storage_and_preserves_native_constraints(native, placement):
+    backend, calls = native
+    req = ResourceReq(placement=placement, gpus=1)
+    workers = adapter.worker_hosts(req)
+    assert len(workers) == 2 and all(adapter.WORKER_ARCH[h] == "aarch64" for h in workers)
+    backend.submit(replace(TASK, resource_req=req, operation="measure"), after=())
+    args, = calls
+    constraint = next(a for a in args if a.startswith("--requires="))
+    assert constraint.endswith(" & " + (placement if placement in {"gb10", "unified-memory"} else "aarch64"))
+    assert "--resources-shape=slot/[core=1;memory=1;gpu=4]" in args
+
+
+def test_cpu_only_worker_cannot_take_a_device_or_a_gpu_lease(native):
+    backend, calls = native
+    storage, = adapter.worker_hosts(ResourceReq(placement="x86_64"))
+    assert storage in adapter.worker_hosts(ResourceReq())
+    for req in (ResourceReq(placement=f"host:{storage}", gpus=1), ResourceReq(gpus=2),
+                ResourceReq(placement="unavailable", gpus=1)):
+        with pytest.raises(ValueError, match="no worker|physical device"):
+            backend.submit(replace(TASK, resource_req=req), after=())
+    with pytest.raises(ValueError, match="no worker"):
+        adapter.worker_hosts(ResourceReq(placement="rocm", exclusive="gb10", gpus=1))
+    assert not calls

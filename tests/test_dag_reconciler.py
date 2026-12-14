@@ -327,6 +327,7 @@ def test_trial_pin_alone_invalidates_full_join_and_all_descendants():
     pins = {"trials": "b" * 64, "census": "b" * 64}
     assert compute_node_key("join", "a" * 64, pins) == "d9a18447996dbd1de36a8dbb3586e2088b97aec943798d541a78c32dc2dc8f44"
     graph = CampaignGraph.pact(["uniform", "fit"], "uniform", lambda _: ONE)
+    assert set(graph.parents["package"]) == {"plan", "report", "select"}
 
     def keys(digest):
         bound, accepted = {}, {}
