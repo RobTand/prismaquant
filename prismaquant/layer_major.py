@@ -687,8 +687,9 @@ class LayerMajor:
                 self._ahead(layer, groups[i + 1], reverse=True)
             captured = []
 
-            def observe(names, x, weights, out, rows=None, tokens=None):
-                captured.append((out.requires_grad_(True), names, x, weights, rows, tokens))
+            def observe(names, x, weights, out, rows=None, tokens=None, positions=None):
+                captured.append((out.requires_grad_(True), names, x, weights, rows,
+                                 tokens if positions is None else positions))
 
             with taps(group, observe):
                 if layer == -1:
@@ -757,12 +758,17 @@ class LayerMajor:
                     windows[b].append((names, detached[id(x), b], weights, gb.reshape(self.probes, -1, out.shape[-1])))
                 continue
             g = g[:, rows[0]:rows[1]]
+            if batch == 1:
+                windows[0].append((names, x.detach(), weights, g))
+                continue
+            if isinstance(token, dict):
+                for b, index in token.items():
+                    windows[b].append((names, x[index].detach(), weights, g[:, index]))
+                continue
             owner = token // tokens
             for b in range(batch):
                 keep = owner == b
-                if batch == 1:
-                    windows[b].append((names, x.detach(), weights, g))
-                elif keep.any():
+                if keep.any():
                     windows[b].append((names, x[keep].detach(), weights, g[:, keep]))
         return windows
 

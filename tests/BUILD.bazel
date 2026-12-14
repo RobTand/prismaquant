@@ -41484,6 +41484,32 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_library(
+    name = "test_b2_tile_reuse_and_route_offsets_lib",
+    srcs = [
+        "test_b2_tile_reuse_and_route_offsets.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/format_registry",
+        "//:prismaquant/layer_major",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/pact_campaign_probe",
+        "//:prismaquant/pact_campaign_wire",
+        "//:prismaquant/pact_campaign_workspace",
+        "//:prismaquant/tensor_digests",
+        "//:prismaquant/tessera_formats",
+        ":deepseek_v41_fixtures",
+        ":native_source_contract_fixtures",
+        ":pact_campaign_checkout",
+        ":priced_model_screen",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//torch",
+    ],
+)
+
 pq_py_test(
     name = "test_graph_tool_import_path",
     path = "tests/test_graph_tool_import_path.py",
@@ -46141,6 +46167,23 @@ pq_py_library(
         ":pact_v2_fixtures",
         "@pq_pip//pytest",
     ],
+)
+
+pq_py_test(
+    name = "test_b2_tile_reuse_and_route_offsets",
+    path = "tests/test_b2_tile_reuse_and_route_offsets.py",
+    library = ":test_b2_tile_reuse_and_route_offsets_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
+        "//:tools/pq_profile_child",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_library(

@@ -141,8 +141,8 @@ def stage1_waves(spaces, guard, *, single=False):
             (size, deadline, limit), keys = groups[group]
             if sum(ceiling for _, ceiling in loads) < total:
                 return False
-            if sum(max(0, min(ceiling, limit, deadline) - resident) // size
-                   for resident, ceiling in loads[start:]) < remaining:
+            if size and sum(max(0, min(ceiling, limit, deadline) - resident) // size
+                            for resident, ceiling in loads[start:]) < remaining:
                 return False
             visited = set()
             for i in range(start, count):
@@ -152,7 +152,11 @@ def stage1_waves(spaces, guard, *, single=False):
                 visited.add(prior)
                 resident, ceiling = prior
                 room = min(ceiling, limit, deadline) - resident
-                for n in range(min(remaining, room // size), 0, -1):
+                if room < 0:
+                    continue
+                # Splitting zero-byte items can only lower more bin ceilings.
+                choices = range(min(remaining, room // size), 0, -1) if size else (remaining,)
+                for n in choices:
                     loads[i] = resident + n * size, min(ceiling, limit)
                     trial[i].extend(keys[remaining - n:remaining])
                     if n == remaining:
