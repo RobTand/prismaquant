@@ -614,7 +614,7 @@ def shard_rows(spec, base, plan, topology):
         groups = list(groups)
         assigned = _wire_platforms(groups, platforms, plan, {b["module"]: b for b in blocks})
     for i, (name, inputs, host) in enumerate(groups):
-        platform, peak = assigned.get(i, ("aarch64-cuda", 0))
+        platform, peak = assigned[i] if platforms else ("aarch64-cuda", 0)
         if peak and any(s["block"] in plan["stacks"] for s in inputs.get("shards", [inputs])):
             # Leave 45% of usable discrete VRAM for the runtime, source and working buffers.
             discrete = [h.device_bytes for h in WIRE_HOSTS[platform] if not h.uma]
