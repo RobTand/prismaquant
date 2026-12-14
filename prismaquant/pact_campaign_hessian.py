@@ -935,10 +935,47 @@ def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, width, ba
         yield {(name,): gram}
 
 
-def _fit_fisher(model, fit, roster, traces, batch, guard, stream=None):
+def _fisher_slices(batches, tiers, row_bytes, budget):
+    """Take the longest ordered prefix that fits a tier. Never split a campaign batch."""
+    from itertools import groupby
+    from .hardware_tiers import MEMORY
+
+    require(type(budget) is int and budget > 0, "invalid Fisher sweep budget")
+    stripes = [list(group) for _, group in groupby(
+        tiers, lambda t: t.name if t.name in MEMORY else t.bytes_per_second)]
+
+    def fits(rows):
+        size = rows * row_bytes
+        if size > budget:
+            return False
+        for stripe in stripes:
+            # Equal-bandwidth directories share slots. Each member must admit its largest share.
+            for count in range(min(len(stripe), rows), 0, -1):
+                share = -(-rows // count) * row_bytes
+                if sum(t.admits(share) for t in stripe) >= count:
+                    return True
+        return False
+
+    first = 0
+    while first < len(batches):
+        start = batches[first].start
+        end = first
+        while end < len(batches) and fits(batches[end].stop - start):
+            end += 1
+        require(end > first, f"no scratch tier admits one Fisher group ({len(batches[first]) * row_bytes} bytes)")
+        yield first, slice(start, batches[end - 1].stop)
+        first = end
+
+
+def _reserve_head(guard, nbytes):
+    return reserve_allocation(guard.reservation_probe(), "Fisher head cast", device_bytes=nbytes)
+
+
+def _fit_fisher(model, fit, roster, traces, batch, guard, stream=None, *, sweep_budget_bytes=None):
     import tempfile
-    from .hardware_tiers import capability, planes, scratch_tiers
-    from .layer_major import reverse_fisher_batch, verify_boundary
+    from .hardware_tiers import planes, scratch_tiers
+    from .layer_major import reverse_fisher_sweep
+    from .pact_campaign_probe import _stage1_layer_bytes
     from .sensitivity_probe import grouped_linear_groups
 
     dense, packed = {}, {}
@@ -950,11 +987,13 @@ def _fit_fisher(model, fit, roster, traces, batch, guard, stream=None):
                 for parent, experts in groups.items():
                     packed.setdefault(module, {}).setdefault(parent, {}).update(experts)
     fisher = OutputFisher()
+    require(packed.keys() == traces.keys(), "Fisher capture requires a trace for each routed stack")
     for module, (ids, _) in traces.items():
         fisher.record_routes(packed[module], ids, module.gate_up_proj.shape[0])
     model.requires_grad_(False)
     config = getattr(model, "config", None)
-    profile = profile_from_config(getattr(config, "text_config", config))
+    config = getattr(config, "text_config", config)
+    profile = profile_from_config(config)
     grouped = {n: grouped_linear_groups(m, profile) for n, m in dense.items()}
     replay = _replay_layers(model)
     owners = {}
@@ -963,41 +1002,65 @@ def _fit_fisher(model, fit, roster, traces, batch, guard, stream=None):
         owners = {module: i for i, layer in enumerate(layers) for module in layer.modules()}
         require(set(dense.values()) - owners.keys() <= {head} and packed.keys() <= owners.keys(),
                 "Fisher capture projection outside the decoder and head")
-        verify_boundary(model, fit[0])
-        cap = capability(fit.device)
-        def fits(cpu_bytes, device_bytes):
-            return (not cap.unified or device_bytes <= 256 << 20) and reserve_allocation(
-                guard.reservation_probe(), "Fisher boundary placement", cpu_bytes=cpu_bytes, device_bytes=device_bytes)
-
-        declared = campaign_json(os.environ.get("PRISMAQUANT_SCRATCH_TIERS", "[]").encode())
-        tiers = scratch_tiers(cap, declared or [dict(path=tempfile.gettempdir())], fits=fits)
     else:
-        require(not profile.supports_layer_replay(),
+        require(stream is None and not profile.supports_layer_replay(),
                 "Fisher capture requires verified native decoder boundaries for this model")
+
+    projections, routes = defaultdict(dict), defaultdict(dict)
+    for name, module in dense.items():
+        projections[owners.get(module)][name] = module
+    for module, trace in traces.items():
+        routes[owners.get(module)][module] = trace
 
     def observe(names, _x, _weights, out, rows=None, **_):
         fisher.tap(names, out, rows, groups=grouped.get(names[0]))
 
     batches = [range(i, min(i + batch, len(fit))) for i in range(0, len(fit), batch)]
-    for sequence, b in enumerate(batches):
-        @contextmanager
-        def taps(i):
-            selected = {m: trace for m, trace in traces.items() if owners.get(m) == i}
-            projections = {n: m for n, m in dense.items() if owners.get(m) == i}
-            seen = set()
-            stacks = [(m, packed[m], check) for m, _, check in _route_checks_for(selected, batches, sequence, seen)]
-            with projection_taps(projections, stacks, observe):
-                yield
-            require(seen == selected.keys(), "Fisher capture missed a routed stack")
 
-        ids = fit[b.start:b.stop]
-        if replay:
-            with ExitStack() as scope:
-                reverse_fisher_batch(model, ids, layers, taps, planes(tiers, scope, fit.device), fisher.pull_head, stream=stream)
-        else:
-            with torch.enable_grad(), taps(None):
-                out = model(input_ids=ids, use_cache=False)
+    @contextmanager
+    def taps(i, sequence):
+        selected, seen = routes[i], set()
+        stacks = [(m, packed[m], check) for m, _, check in _route_checks_for(selected, batches, sequence, seen)]
+        with projection_taps(projections[i], stacks, observe):
+            yield
+        require(seen == selected.keys(), "Fisher capture missed a routed stack")
+
+    if not replay:
+        for sequence, b in enumerate(batches):
+            with torch.enable_grad(), taps(None, sequence):
+                out = model(input_ids=fit[b.start:b.stop], use_cache=False)
                 fisher.backward(out.logits, len(b))
+        return fisher
+
+    streams, length = profile.hidden_streams(config), fit.shape[1]
+    itemsize = _get_layer_list(model)[0].embed_tokens.weight.element_size()
+    primary = length * config.hidden_size * streams * itemsize
+    diff, selection = auxiliary_bytes(config, length, streams, itemsize)
+    # L inputs, the tail, and a cotangent on each side of the final collapse.
+    row_bytes = (len(layers) + 1) * (primary + diff + selection) + 2 * (primary + diff)
+    if sweep_budget_bytes is None:
+        sweep_budget_bytes = 64 << 30 if stream else row_bytes * len(fit)
+    batch = min(batch, len(fit))
+    row_cpu, row_device = _row_lookup_workspace_bytes(model, config, batch * length)
+    workspace = dict(cpu_bytes=row_cpu, device_bytes=row_device + max(
+        _stage1_layer_bytes(config, i, length, 0, projections[i], [(m, packed[m], m) for m in routes[i]],
+                            {m: {"topk_ids": ids} for m, (ids, _) in routes[i].items()}, 1, primary, batch, streams)
+        for i in range(len(layers))))
+    cap = capability(fit.device)
+
+    def fits(cpu_bytes, device_bytes):
+        return (not cap.unified or device_bytes <= 256 << 20) and reserve_allocation(
+            guard.reservation_probe(), "Fisher boundary placement", cpu_bytes=cpu_bytes + row_cpu,
+            device_bytes=device_bytes + (workspace["device_bytes"] if fit.is_cuda else 0))
+
+    declared = campaign_json(os.environ.get("PRISMAQUANT_SCRATCH_TIERS", "[]").encode())
+    tiers = scratch_tiers(cap, declared or [dict(path=tempfile.gettempdir())], fits=fits)
+    for first, rows in _fisher_slices(batches, tiers, row_bytes, sweep_budget_bytes):
+        with ExitStack() as scope:
+            place = planes(tiers, scope, fit.device, stages=batch + 2)
+            reverse_fisher_sweep(model, fit[rows], layers, lambda i, j: taps(i, first + j), place,
+                                 fisher.pull_head_chunks, batch=batch, stream=stream, workspace=workspace,
+                                 reserve=partial(_reserve_head, guard))
     return fisher
 
 
@@ -1297,7 +1360,8 @@ def capture_hessians(spec, base, output, *, final_output, device="cuda"):
         entries, counts, maxima, identities, max_file = writes.write_layers(passes, lease, cuda=fit.is_cuda)
         hout = None
         if _fisher_requested(spec):
-            fisher = _fit_fisher(model, fit, layers, traces, campaign_experts(plan)[1], guard, stream)
+            fisher = _fit_fisher(model, fit, layers, traces, campaign_experts(plan)[1], guard, stream,
+                                 sweep_budget_bytes=spec.get("fisher_sweep_budget_bytes"))
             hout = _publish_fisher(fisher, output, keys, shapes, fit.numel())
         lease.require_unchanged()
     runtime = dict(torch=torch.__version__, cuda=torch.version.cuda, transformers=version("transformers"))
@@ -1541,7 +1605,7 @@ def _fit_mtp_pass(model, profile, mtp_wrapper, fit, batches, inputs, dense, pack
             else:
                 draft = mtp_wrapper.mtp(embeds, h_in, pos)
             if fisher is not None:
-                draft.backward(fisher.pull_head(draft, model.lm_head))
+                draft.backward(fisher.pull_head(draft, model.lm_head, reserve=partial(_reserve_head, guard)))
     missing = {name for name in projections if grams[(name,)].count != expected_tokens}
     require(not missing, f"unexpected MTP dense fit row count for {sorted(missing)[:3]}")
     for module, rows in observations.items():

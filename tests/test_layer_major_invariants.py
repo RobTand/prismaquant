@@ -263,3 +263,30 @@ def test_failed_wave_discards_disk_planes_and_replays_from_pins(tmp_path, monkey
     assert not installed
     with ExitStack() as scope, run(scope) as replay:
         assert score(replay) == expected
+
+
+def test_fisher_refuses_detached_decoder_or_tail_and_unplaceable_scratch():
+    class Disconnect(torch.nn.Module):
+        def forward(self, h, *args, **kwargs):
+            return h.detach().requires_grad_()
+
+    class HeadTeacher(Teacher):
+        def forward(self, input_ids, use_cache):
+            h = super().forward(input_ids, use_cache).logits
+            return SimpleNamespace(logits=self.lm_head(self.norm(h)))
+
+    model = HeadTeacher()
+    model.lm_head = torch.nn.Identity()
+    model.norm = Disconnect()
+    def run(place):
+        layer_major.reverse_fisher_batch(model, draw(), model.model.layers, lambda _: nullcontext(),
+                                         place, lambda h, _: torch.ones_like(h))
+
+    with ExitStack() as scope, pytest.raises(RuntimeError, match="no scratch tier"):
+        run(hardware_tiers.planes([], scope, "cpu"))
+    with pytest.raises(ValueError, match="lost the head input cotangent"):
+        run(lambda *_: {})
+    model.norm = torch.nn.Identity()
+    model.model.layers[1] = Disconnect()
+    with pytest.raises(ValueError, match="lost the decoder input cotangent"):
+        run(lambda *_: {})

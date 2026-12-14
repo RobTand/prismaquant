@@ -1,4 +1,6 @@
 """Capture output-channel Fisher weights for a PACT fit population."""
+from contextlib import nullcontext
+
 import torch
 
 
@@ -55,7 +57,13 @@ class OutputFisher:
             dest.copy_(self._draw(chunk))
         return out.view_as(logits)
 
-    def pull_head(self, hidden, head):
+    def pull_head(self, hidden, head, *, reserve=None):
+        """Give a standalone pull the same cast lifetime as a one-group sweep."""
+        cache = getattr(head, "fp32_weight_cache", None)
+        with cache(reserve=reserve) if cache else nullcontext():
+            return self.pull_head_chunks(hidden, head)
+
+    def pull_head_chunks(self, hidden, head):
         """Pull one token chunk through the native head. Its hook sees the native output dtype."""
         step = _token_chunks(head.out_features)
         gradient = torch.empty_like(hidden)
