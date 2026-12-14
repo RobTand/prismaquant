@@ -2097,6 +2097,20 @@ def test_weighted_export_requires_cli_option(tmp_path, has_option):
             _require_hout_exporter(cmd, dict(os.environ))
 
 
+def test_wire_chunks_limit_routed_units_before_loading_hessians():
+    """One CPU, under 1 MiB of metadata. Retain the byte and unit bounds."""
+    from prismaquant.pact_campaign_wire import _wire_chunks
+
+    units = [(i, "packed", dict(rows=2048, cols=512)) for i in range(17)]
+    chunks = list(_wire_chunks(units, {}, 1, batch_cap=8))
+    assert chunks == [units[:8], units[8:16], units[16:]]
+    assert list(_wire_chunks(units, {}, 1, batch_cap=64)) == [units[:16], units[16:]]
+    wide = [(i, "packed", dict(rows=2304, cols=5120)) for i in range(2)]
+    assert list(_wire_chunks(wide, {}, 1, batch_cap=8)) == [[wide[0]], [wide[1]]]
+    with pytest.raises(ValueError, match="batch cap"):
+        list(_wire_chunks(units, {}, 1, batch_cap=0))
+
+
 def test_stage1_wires_verify_output_weight_of_each_dense_slice(tmp_path):
     from prismaquant.pact_campaign_wire import stage1_wire_catalog
 

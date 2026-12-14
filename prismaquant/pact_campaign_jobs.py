@@ -598,7 +598,7 @@ def _wire_platforms(groups, platforms, plan, blocks):
     for _, negative_cost, i, eligible in sorted(pending):
         cost = -negative_cost
         p = min(eligible, key=lambda p: ((load[p] + cost) / capacity[p], load[p] / capacity[p], p))
-        assigned[i] = p
+        assigned[i] = p, estimates[i][2]
         load[p] += cost
     return assigned
 
@@ -614,7 +614,12 @@ def shard_rows(spec, base, plan, topology):
         groups = list(groups)
         assigned = _wire_platforms(groups, platforms, plan, {b["module"]: b for b in blocks})
     for i, (name, inputs, host) in enumerate(groups):
-        platform = assigned[i] if platforms else "aarch64-cuda"
+        platform, peak = assigned.get(i, ("aarch64-cuda", 0))
+        if peak and any(s["block"] in plan["stacks"] for s in inputs.get("shards", [inputs])):
+            # Leave 45% of usable discrete VRAM for the runtime, source and working buffers.
+            discrete = [h.device_bytes for h in WIRE_HOSTS[platform] if not h.uma]
+            if discrete:
+                inputs["moe_batch_cap"] = max(1, min(discrete) * 55 // (100 * peak))
         placement = WIRE_PLACEMENT[platform]
         if host is not None:
             placement = placement | dict(placement=f"host:{host}", allowed_hosts=[host],

@@ -27155,6 +27155,9 @@ For each configured platform, every host's `HostEnvelope` must admit the largest
 The planner allows 120 GiB of shared memory per Spark and 12 GiB of discrete VRAM on Celestia.
 It estimates peak bytes per unit as `36 × rows × cols + 16 × cols²` from full source dimensions.
 It uses expert metadata, reverses tensor parallel splits or reads checkpoint headers for missing dense shapes.
+For a routed job, the planner divides 55% of the smallest usable discrete VRAM budget by the largest unit peak.
+It rounds down to at least one unit and records `moe_batch_cap`. The remaining budget covers the runtime and workspace.
+The encoder also keeps the 16-unit and 512 MiB chunk limits. UMA jobs keep those limits alone.
 If no configured platform fits a job, planning stops before it writes any job files.
 
 The planner assigns jobs with only one eligible platform first. It then places the remaining jobs in order of decreasing estimated work.
