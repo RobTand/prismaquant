@@ -6,25 +6,26 @@ from dataclasses import dataclass, fields
 from fnmatch import fnmatchcase
 from functools import cache, lru_cache
 import json
-from pathlib import Path
+import os
 import re
 from typing import Any
 
 from .contract_checks import Contract, _optional_str
 
-_SPEC_DIR = Path(__file__).resolve().parent / "model_profiles/specs"
+_SPEC_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "model_profiles/specs")
 
 
 def read_structure_document(profile_name: str) -> str | None:
     try:
-        return (_SPEC_DIR / f"{profile_name}.json").read_text(encoding="utf-8")
+        with open(os.path.join(_SPEC_DIR, f"{profile_name}.json"), encoding="utf-8") as source:
+            return source.read()
     except FileNotFoundError:
         return None
 
 
 def structure_spec_ids() -> tuple[str, ...]:
-    return tuple(sorted(path.name.removesuffix(".json") for path in _SPEC_DIR.iterdir()
-                        if path.name.endswith(".json") and not path.name.startswith("_")))
+    return tuple(sorted(name.removesuffix(".json") for name in os.listdir(_SPEC_DIR)
+                        if name.endswith(".json") and not name.startswith("_")))
 
 
 MATCH_KEYS = frozenset({

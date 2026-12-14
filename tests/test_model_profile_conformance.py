@@ -1141,7 +1141,7 @@ def test_deepseek_v41_checkpoint_scope(tmp_path):
     assert not DeepseekV4Profile.matches("deepseek_v41_text", ["DeepseekV4ForCausalLM"])
     assert isinstance(_registry.profile_from_config(dict(model_type="deepseek_v4", architectures=["DeepseekV4ForCausalLM"])),
                       DeepseekV4Profile)
-    assert profile.pact_layer_count() == 40 and profile.pact_dense_layer_end() == 0
+    assert profile.pact_layer_count(None) == 40 and profile.pact_dense_layer_end() == 0
     assert profile.hidden_streams({"hc_count": 2}) == 4 and profile.supports_layer_replay()
     assert [profile.pact_tp_splits_for_role(k) for k in ("wo_b", "w2", "down_proj")] == [2, 2, 2]
     assert (profile.embedding_name(), profile.lm_head_name(), profile.body_layer_prefix()) == ("embed", "head", "layers")
@@ -1177,6 +1177,10 @@ def test_replay_profiles_and_residual_stream_fallback():
                        "qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"):
         profile = _registry.profile_from_config(SimpleNamespace(model_type=model_type))
         assert profile.supports_layer_replay(), model_type
+        assert profile.hidden_streams() >= 1
+        if model_type == "qwen3_5_moe_text":
+            with pytest.raises(RuntimeError, match="declares no architecture"):
+                profile.structure_spec()
         if model_type in ("llama", "lfm2"):
             assert isinstance(profile, DefaultProfile) and not profile.pact_scope_declared()
     profile = _registry.profile_from_config({"model_type": "unknown", "text_config": {"hc_mult": 3}})

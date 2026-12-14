@@ -409,7 +409,7 @@ class ModelProfile(ABC):
 
     def pact_hidden_streams(self) -> int | None:
         """Parallel residual streams, or None without a declared scope."""
-        spec = self.structure_spec()
+        spec = self._family_spec()
         if spec is None or not spec.pact.declared:
             return None
         return spec.pact.hidden_streams
@@ -427,7 +427,7 @@ class ModelProfile(ABC):
         return streams
 
     def supports_layer_replay(self) -> bool:
-        spec = self.structure_spec()
+        spec = self._family_spec()
         return bool(spec and spec.pact.supports_layer_replay)
 
     def prepare_teacher_model(self, model) -> None:
@@ -1176,7 +1176,7 @@ class ModelProfile(ABC):
         prefixes = []
         for prefix in spec.passthrough_prefixes:
             if "{layer}" in prefix:
-                prefixes.extend(prefix.format(layer=i) for i in range(self.pact_layer_count() or 0))
+                prefixes.extend(prefix.format(layer=i) for i in range(self.pact_layer_count(None) or 0))
             else:
                 prefixes.append(prefix)
         return tuple(prefixes)
@@ -1913,6 +1913,10 @@ class ModelProfile(ABC):
         decomposition rules. Explicit Python overrides remain available;
         ``build_model_graph`` exposes the resolved structure to graph consumers.
         """
+        return self._family_spec()
+
+    def _family_spec(self):
+        """Live decoders can declare replay and stream counts without a checkpoint namespace."""
         from .structure import load_structure_spec
 
         if not self._structure_spec_loaded:
