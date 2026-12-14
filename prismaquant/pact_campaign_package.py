@@ -27,7 +27,7 @@ from .pact_checkpoint_catalog import (
 )
 from .pact_checkpoint_reuse import revision_reuse
 from .pact_checkpoint_files import (
-    audit_wires, checked_tensor_header, frame_identity, frame_module_identity, frame_price_identity, freeze_file,
+    audit_wires, bind_stored_blob, checked_tensor_header, frame_identity, frame_module_identity, frame_price_identity, freeze_file,
     operative_frame_scales, require_fixed_source_bytes, require_fixed_source_identity, require_sidecar_frames, tensor_parts,
     TableUse, alphabet_inventory, authenticated_tables, require_priced_alphabets, require_used_tables, verified_module_tensors,
 )
@@ -143,15 +143,13 @@ def _mtp_source_parts(spec, base, plan, scratch):
 
 
 def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pruned, fixed, extra_fixed, fixed_floor, residency,
-                  fixed_source, config, scratch):
+                  fixed_source, config, scratch, catalog, stored_blobs):
     from .pact_campaign_offload import each_on_io_pool, passthrough_identity
     from .pact_campaign_plan import deployed, is_output_head
 
     # _catalog_source verified each pinned MTP source shard; the copy passes the same file digests.
     mtp_parts = _mtp_source_parts(spec, base, plan, scratch)
     inputs = priced["inputs"]
-    inputs_root = Path(priced["input_directory"])
-    catalog = read_pin(inputs_root, inputs["catalog"])
     extra_blocks = {block for block, _ in extra_fixed}
     emb = plan.get("embedding", {})
     lookup = emb.get("owner") if "formats" in emb else None
@@ -200,6 +198,8 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
                 wires = catalog_roles(catalog["catalog"], role_format, unit)
                 require(role["cached_blob_sha256"] == role_digest([row["blob_sha256"] for row in wires]),
                         f"export used different cached wires at {unit}/{role_format}")
+                for row in wires:
+                    bind_stored_blob(stored_blobs, row)
         arms.append((checkpoint, binding, doc, groups, deployed_modules))
     embed_shards = {shard for (block, _), shard in extra_fixed.items() if optional_component(block) != "mtp"}
     mtp_wire_shards = {shard for (block, _), shard in extra_fixed.items() if optional_component(block) == "mtp"}
@@ -230,7 +230,7 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
                 (group, scheme), = ((key, row) for key, row in groups.items() if row["targets"] == [native])
                 use = TableUse(tables)
                 parts = verified_module_tensors(native, original, scheme, frozen, mapped, remainder, headers,
-                                                head=is_output_head(info, plan), tables=use,
+                                                head=is_output_head(info, plan), tables=use, stored_blobs=stored_blobs,
                                                 stored=priced.get("stored_frames", {}).get(f"{info['format']}/{block}"))
                 if use.used:
                     arm_refs[block] = sorted(use.used)
@@ -514,7 +514,7 @@ def package_campaign(spec, base, output, *, shipcard=None):
     required_assets = {"tokenizer_config.json", *spec.get("required_loader_assets", [])}
     require(required_assets <= spec["assets"].keys(), "missing required loader assets")
     priced, variants, menus, provenance, topology = _campaign_prices(spec, base)
-    plan, config, fixed_source = _catalog_source(spec, base, priced)
+    plan, config, fixed_source, producer = _catalog_source(spec, base, priced)
     publication = publication_fields(spec, priced, plan, config)
     owners = block_owners(plan, topology, config=config)
     catalog_root = output / "catalog"
@@ -580,12 +580,13 @@ def package_campaign(spec, base, output, *, shipcard=None):
         measured_emb = _measured_embedding_resident_bytes(priced, emb["runtime_module"])
         require(measured_emb == expected_emb and all(f >= e for f, e in zip(floors, expected_emb, strict=True)),
                 f"Stage 2 fixed floor embedding resident bytes {measured_emb} differ from EmbeddingShard {expected_emb}")
-    recipe = {}
+    recipe, stored_blobs = {}, {}
     residency = _optional_residency(spec, base, priced, variants)
     with TemporaryDirectory(prefix=".mtp-", dir=catalog_root) as scratch:
         shards, components, quant, manifest, mtp_duplicate, alphabets = _arm_variants(
             spec, base, catalog_root, recipe, priced, plan, topology, expected | all_fixed, pruned, fixed, extra_fixed,
-            fixed_floor, residency, fixed_source, config, Path(scratch))
+            fixed_floor, residency, fixed_source, config, Path(scratch), producer, stored_blobs)
+    del producer
     require(plan["quantizable_params"] == priced["quantizable_params"]
             and config["architectures"] == plan["architectures"], "export and price population differ from the plan")
     text_args = required_engine_args(config, False)
@@ -659,4 +660,4 @@ def package_campaign(spec, base, output, *, shipcard=None):
     write(catalog_root, INDEX, codec.encoded(index))
     _publish_revisions(output, catalog_root, catalog, serving, native | {"main": choices[flagship]},
                        companion, base, spec.get("shipcards", {}), shipcard)
-    verify_revision_trees(output, shipcard=shipcard)
+    verify_revision_trees(output, shipcard=shipcard, stored_blobs=stored_blobs)

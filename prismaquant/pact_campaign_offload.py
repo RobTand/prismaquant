@@ -9,7 +9,7 @@ from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_range_s
 from .pact_campaign_io import bind_source, campaign_json, pin, read_pin, require, source_model_config, write
 from .pact_campaign_roles import validate_serving_targets
 from .pact_embedding import selected_format
-from .pact_checkpoint_files import authenticated_tables
+from .pact_checkpoint_files import authenticated_tables, bind_stored_blob
 from .pact_campaign_io import embedding_catalog, read_wire_receipt, require_wire_image as require_wire_image
 from .source_read_plan import read_safetensors_header, read_tensor_header, tensor_span
 from .streamed_model_identity import sha256_files
@@ -319,7 +319,7 @@ def _stage_unit(pair):
     publish_wire(target, size, digest, populate, source=path)
 
 
-def _stage_cached_units(directory, catalogs):
+def _stage_cached_units(directory, catalogs, *, stored_blobs=None):
     from .io_engine import DigestVerifyPool
     from .pact_campaign_io import catalog_roles
 
@@ -327,6 +327,8 @@ def _stage_cached_units(directory, catalogs):
     for root, catalog, assignments in catalogs:
         for name, fmt in assignments.items():
             for row in catalog_roles(catalog, fmt, name):
+                if stored_blobs is not None:
+                    bind_stored_blob(stored_blobs, row)
                 path = Path(row["rel_path"])
                 if root is not None:
                     require(not path.is_absolute(), f"MTP wire path must be relative: {path}")
@@ -566,7 +568,8 @@ def export_arm(spec, base, output, *, cached_producer=None):
             catalogs.append((*mtp_wires_bundle, mtp_assignments))
         if embedding:
             catalogs.append(embedding)
-        units, staged = _stage_cached_units(directory, catalogs)
+        stored_blobs = {}
+        units, staged = _stage_cached_units(directory, catalogs, stored_blobs=stored_blobs)
         hessian_arg = (_write_hessian_collection(directory, [(hessian.path, hessian.sha256),
                                                              (mtp_hessian.path, mtp_hessian.sha256)])
                        if mtp_hessian is not None else hessian.path)
@@ -629,6 +632,7 @@ def export_arm(spec, base, output, *, cached_producer=None):
           source_files_sha256=table["source_files"]["sha256"], rank_frames=rank_frames, index_sha256=index_sha,
           **({"image": spec["image"]} if "image" in spec else {}), body_index_sha256=exported["auxiliary_sha256"].get(INDEX),
           manifest_sha256=bytes_sha256hex(raw),
+          **(dict(stored_blobs=stored_blobs) if tables and stored_blobs else {}),
           **(dict(shared_alphabets=manifest["shared_alphabets"]) if tables else {}),
           **{k:exported[k] for k in ("config_sha256", "files", "tensors")})))
     write(output,"source_digest_receipt.json",codec.encoded(source_cache.receipt()))

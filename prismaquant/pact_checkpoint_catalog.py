@@ -103,7 +103,7 @@ def _checked_json(raw, digest, schema):
     return doc
 
 
-def verify_revision_trees(output, *, spec=None, shipcard=None, freeze_revision=None):
+def verify_revision_trees(output, *, spec=None, shipcard=None, freeze_revision=None, stored_blobs=None):
     """Compare the plan to local files or to the publisher's frozen bytes."""
     from stat import S_ISREG
 
@@ -165,7 +165,7 @@ def verify_revision_trees(output, *, spec=None, shipcard=None, freeze_revision=N
                 f"file identity differs for {path}",
             )
         require(digests[inode] == expected_sha, f"file identity differs for {path}")
-    _verify_catalog_revisions(roots, revisions, spec, receipt.get("reuse"), shipcard)
+    _verify_catalog_revisions(roots, revisions, spec, receipt.get("reuse"), shipcard, stored_blobs)
     return revisions
 
 
@@ -843,7 +843,7 @@ def revision_shipcard(raw, root, shipcard):
     return card
 
 
-def _verify_catalog_revisions(roots, revisions, spec, reuse, shipcard):
+def _verify_catalog_revisions(roots, revisions, spec, reuse, shipcard, stored_blobs):
     from .pact_checkpoint_reuse import revision_reuse
     from .companion_ple import FILENAME as COMPANION_PLE, verify_published as verify_companion_ple
     from .pact_checkpoint_files import validate_loader_assets, verify_catalog_shards
@@ -857,7 +857,7 @@ def _verify_catalog_revisions(roots, revisions, spec, reuse, shipcard):
         from .pact_campaign_io import campaign_json, read_pin
         from .pact_campaign_report import authenticate_catalog_recipe
 
-        authenticate_catalog_recipe(spec, catalog, recipe)
+        stored_blobs = authenticate_catalog_recipe(spec, catalog, recipe)
         source = campaign_json(Path(spec).read_bytes())
         require({k: v["sha256"] for k, v in source["assets"].items()} == {k: v["sha256"] for k, v in assets.items()},
                 "loader assets differ from the spec")
@@ -888,7 +888,7 @@ def _verify_catalog_revisions(roots, revisions, spec, reuse, shipcard):
     require(flagship in published and revisions.keys() == published.keys() | {"main", "catalog"}
             and all(row["native_revision"] == name for name, row in published.items()),
             "published revision roster differs from catalog")
-    require(verify_catalog_shards(root, recipe, catalog) ==
+    require(verify_catalog_shards(root, recipe, catalog, stored_blobs=stored_blobs) ==
             catalog.index["priced_frames_sha256"],
             "verified frame identities differ from priced frames")
     ple = catalog.components["ple"]

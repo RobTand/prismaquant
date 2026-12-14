@@ -511,6 +511,9 @@ def _make_campaign(root, monkeypatch, *, encoded=None, passthrough=False, tied=F
                 full, blob = frame_blob(fmt, module, blob)
                 digest = bytes_sha256hex(full)
                 wires.setdefault(fmt, {})[unit] = dict(blob_sha256=digest, source_wire_sha256=digest, blob_bytes=len(full))
+                if encoded:
+                    wires[fmt][unit].update(stored_blob_bytes=len(blob), stored_blob_sha256=bytes_sha256hex(blob),
+                                            shared_alphabet_sha256=encoded[fmt][2])
                 role = dict(tensor=source_keys[unit], rows=256, cols=256,
                             role=label, q256=q256, cached_blob_sha256=digest)
                 wire = unit + ".wire" if is_routed else native + ".wire_bytes"
@@ -3279,6 +3282,124 @@ def test_public_package_requires_a_public_mirror_of_the_priced_image(tmp_path, m
     assert mirror in card and QWEN4_IMAGE not in card and "org/base" in card
 
 
+def _reject_hydration(*args):
+    pytest.fail("a catalog-pinned member was hydrated")
+
+
+def test_catalog_pins_verify_stored_members_without_changing_the_census(tmp_path, monkeypatch):
+    from base64 import b64encode
+    from tessera.shared_alphabet import SIDECAR_NAME, checkpoint_sidecar
+    from prismaquant.pact_campaign_offload import _stage_cached_units
+    from prismaquant.pact_checkpoint_files import TableUse, restored_members, verified_module_tensors, wire_census
+    from tests.pact_shared_fixtures import shared_unit
+
+    full, blob, key, table = shared_unit(FORMATS[1])
+    cached = bytes_sha256hex(full)
+    source = tmp_path / "unit"
+    source.write_bytes(full)
+    row = dict(blob_bytes=len(full), blob_sha256=cached, source_wire_sha256=cached, identity=dict(unit="proj"),
+               rel_path=str(source), stored_blob_bytes=len(blob), stored_blob_sha256=bytes_sha256hex(blob),
+               shared_alphabet_sha256=key)
+    pins = {}
+    _stage_cached_units(tmp_path, [(None, {FORMATS[1]: {"proj": row}}, {"proj": FORMATS[1]})], stored_blobs=pins)
+    frame = pack_fused([("weight", 32, blob)])
+    wire = "proj.wire_bytes"
+    save_file({wire: np.frombuffer(frame, np.uint8)}, tmp_path / "model.safetensors")
+    side, record = checkpoint_sidecar({key: table})
+    (tmp_path / SIDECAR_NAME).write_bytes(side)
+    role = dict(role="weight", rows=32, cols=256, q256=1024, blob_bytes=len(blob), cached_blob_sha256=cached)
+    info = dict(source_module="proj", roles=[role], container_bytes=len(frame), family="TESSERA_FP8", q256=1024)
+    manifest = dict(shared_alphabets=record, totals=dict(shared_alphabet_bytes=len(side), on_disk_bytes=len(frame)+len(side)))
+    binding = dict(shared_alphabets=record)
+    digests = {wire: bytes_sha256hex(frame)}
+    expected = dict(wire_digests=digests, wire_container_bytes={"proj": len(frame)}, shared_alphabets=record,
+                    shared_alphabet_bytes=len(side), alphabet_refs={"proj": [key]},
+                    alphabet_tables={key: b64encode(table).decode("ascii")})
+    assert wire_census(tmp_path, {"proj": info}, manifest, binding) == expected
+    assert list(restored_members(frame, info, [role], {key: table}, "invalid")) == [source.read_bytes()]
+    monkeypatch.setattr("tessera.shared_alphabet.hydrate_shared_alphabet", _reject_hydration)
+    assert wire_census(tmp_path, {"proj": info}, manifest, dict(binding, stored_blobs=pins)) == expected
+    scheme = dict(family="TESSERA_FP8", structure="dense", grid="E4M3", body="WINDOW", plane="CHANNEL",
+                  q256=1024, rows=32, columns=256, roles=[["weight", 32]], wire_bytes=len(frame))
+    group = dict(format="TESSERA", targets=["proj"], scheme=scheme)
+    use = TableUse({key: table})
+
+    def verify(stored, pinned):
+        return verified_module_tensors("proj", info, group, tmp_path, {wire: "model.safetensors"}, {wire}, {},
+                                       head=False, tables=use, stored=stored, pinned_wires=pinned, stored_blobs=pins)
+
+    _, (path, begin, end) = verify(digests, digests)[wire]
+    assert use.used == {key} and (tmp_path / path).read_bytes()[begin:end] == frame
+    with pytest.raises(ValueError, match="stored wire digest"):
+        verify({wire: "0"*64}, digests)
+    with pytest.raises(ValueError, match="wire content"):
+        verify(digests, {wire: "0"*64})
+
+
+def test_minor8_inline_member_uses_the_standalone_digest(tmp_path):
+    from tessera.container import parse_head
+    from tessera.export import encode_linear
+    from tessera.export_serving import grid_for
+    from tessera.manifest import ScalePlaneKind
+    from prismaquant.pact_checkpoint_files import audit_wires
+
+    weight = torch.randn(16, 256, generator=torch.Generator().manual_seed(6380))
+    blob = encode_linear(weight, grid=grid_for("E4M3"), q256=1536, scale_plane=ScalePlaneKind.MX, scale_refit=1).blob
+    assert parse_head(blob).schema_minor == 8
+    frame = pack_fused([("weight", 16, blob)])
+    save_file({"proj.wire_bytes": np.frombuffer(frame, np.uint8)}, tmp_path / "model.safetensors")
+    role = dict(role="weight", rows=16, blob_bytes=len(blob), cached_blob_sha256=bytes_sha256hex(blob))
+    modules = {"proj": dict(source_module="proj", roles=[role], container_bytes=len(frame))}
+    assert audit_wires(tmp_path, modules) == {"proj.wire_bytes": bytes_sha256hex(frame)}
+    role["cached_blob_sha256"] = "0"*64
+    with pytest.raises(ValueError, match="invalid exported frame"):
+        audit_wires(tmp_path, modules)
+
+
+def test_routed_member_rejects_damage_even_with_a_resealed_frame(tmp_path):
+    from tessera.shared_alphabet import SIDECAR_NAME, checkpoint_sidecar
+    from prismaquant.pact_checkpoint_files import audit_wires
+    from tests.pact_shared_fixtures import shared_unit
+
+    full, stored, key, table = shared_unit(FORMATS[1])
+    cached = bytes_sha256hex(full)
+    other = bytes([table[0] ^ 1]) + table[1:]
+    alternate = bytes_sha256hex(other)
+    wire = "experts.0.up_proj.wire"
+    sidecar = tmp_path / SIDECAR_NAME
+
+    def audit(blob=stored, *, tables=None, digest=None, ref=key, delta=0, span=0, legacy=False, damage=False):
+        raw, record = checkpoint_sidecar(tables or {key: table})
+        sidecar.write_bytes(raw if not damage else raw[:-1] + bytes([raw[-1] ^ 1]))
+        manifest = dict(shared_alphabets=record, totals=dict(shared_alphabet_bytes=len(raw)))
+        frame = pack_fused([("up_proj", 32, blob)])
+        save_file({wire: np.frombuffer(frame, np.uint8)}, tmp_path / "model.safetensors")
+        pin = dict(stored_blob_bytes=len(blob)+delta, stored_blob_sha256=digest or bytes_sha256hex(blob),
+                   shared_alphabet_sha256=ref)
+        role = dict(role="up_proj", rows=32, wire=wire, blob_bytes=len(frame)+span,
+                    cached_blob_sha256="0"*64 if legacy else cached, **pin)
+        module = dict(source_layout="out_first_chunked", roles=[role], container_bytes=len(frame))
+        return audit_wires(tmp_path, {"experts": module}, manifest=manifest, stored_blobs=None if legacy else {cached: pin})
+
+    assert audit() == {wire: bytes_sha256hex(pack_fused([("up_proj", 32, stored)]))}
+    both = {key: table, alternate: other}
+    changed = stored[:-1] + bytes([stored[-1] ^ 1])
+    swapped = stored.replace(bytes.fromhex(key), bytes.fromhex(alternate))
+    assert swapped != stored
+    for data, options in [(changed, dict(digest=bytes_sha256hex(stored))), (stored, dict(digest="0"*64)),
+                          (stored, dict(ref=alternate, tables=both)), (swapped, dict(tables=both)),
+                          (stored[:8], {}), (stored[:-1], {}), (b"!" + stored[1:], {}), (full, {}),
+                          (stored, dict(span=1)), (stored, dict(delta=1)), (stored, dict(legacy=True))]:
+        with pytest.raises(ValueError, match="invalid exported frame"):
+            audit(data, **options)
+    with pytest.raises(ValueError, match="shared_alphabet_sha256"):
+        audit(tables={alternate: other})
+    with pytest.raises(ValueError, match="unreferenced"):
+        audit(tables=both)
+    with pytest.raises(ValueError, match="missing or different"):
+        audit(damage=True)
+
+
 def test_shared_alphabets_follow_selected_body_embedding_and_mtp(tmp_path, monkeypatch):
     from tessera.container import parse
     from tessera.fused_frame import parse_fused
@@ -3335,6 +3456,7 @@ def test_hub_package_shipcard_binds_shared_alphabets(tmp_path, monkeypatch):
     spec = _make_campaign(tmp_path, monkeypatch, encoded=encoded, pure_text=True)
     spec.update(repo_id="rdtand/fixture", base_model="org/base",
                 public_serving_image="ghcr.io/owner/test@" + QWEN4_IMAGE.split("@")[1])
+    monkeypatch.setattr("tessera.shared_alphabet.hydrate_shared_alphabet", _reject_hydration)
     root = _package(tmp_path, spec)
     verify_revision_trees(root, spec=tmp_path / "hf.json")
     revision = root / "main"

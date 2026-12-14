@@ -456,7 +456,8 @@ def _measure_arm(stage, spec, base, output):
         if stage == "stage4":
             from prismaquant.pact_campaign_gold import served_arm
             served_arm(spec, base, output, plan, modules, assignment, runtime, call, forward,
-                       labels, manifest_ref, scope, scales, contract_raw=contract_raw)
+                       labels, manifest_ref, scope, scales, contract_raw=contract_raw,
+                       stored_blobs=None if is_teacher else binding.get("stored_blobs"))
             if bank_sha256 is not None and not is_teacher:
                 _verify_loaded_bank_records(bank_sha256, expected_bank_so, call("extensions"))
             return

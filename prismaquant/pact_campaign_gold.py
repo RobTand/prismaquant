@@ -376,7 +376,7 @@ def matches_serving_scope(runtime, scope):
 
 
 def served_arm(spec, base, output, plan, modules, assignment, runtime, call, forward, labels, manifest_ref, scope, scales,
-               *, contract_raw):
+               *, contract_raw, stored_blobs=None):
     """Score one teacher or one served arm on the gate of one Stage 2 receipt.
 
     The receipt fixes the gate and the trace pair. ``stage4_scope`` requires ``spec["gate_ids"]`` to be the
@@ -474,7 +474,8 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
                     f"served roles or activation scales differ from priced wires at {name}")
         if sidecars := {name: modules[name] for name in sidecar_formats(plan, modules)}:
             # No measured forward dispatches a sidecar through an operator. Compare its bytes before the workload.
-            require_sidecar_frames(priced, sidecars, audit_wires(Path(spec["checkpoint"]), sidecars, complete=False))
+            require_sidecar_frames(priced, sidecars, audit_wires(Path(spec["checkpoint"]), sidecars, complete=False,
+                                                               stored_blobs=stored_blobs))
         coverage, platforms = run_workload(phases, protocol["gate_phases"], ids, dispatch_scope,
                                            dispatched, labels, launches, forward, head=head_name)
         native = sum(len(ops) for phase in coverage.values() for ops in phase["ranks"])
@@ -561,7 +562,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     checkpoint = Path(spec["checkpoint"])
     manifest = read_pin(output, manifest_ref)
     refs = {}
-    digests = audit_wires(checkpoint, modules, manifest=manifest, refs=refs)
+    digests = audit_wires(checkpoint, modules, manifest=manifest, refs=refs, stored_blobs=stored_blobs)
     shared = require_priced_alphabets(priced, modules, manifest, refs=refs, digests=digests)
     wire, bpp = payload_accounting(plan, priced, containers)
     from .pact_campaign_control import served_weight_digest

@@ -152,11 +152,12 @@ def authenticated_tables(checkpoint, manifest=None, *, binding=None, freeze=None
 
 
 class TableUse(dict):
-    """Record the keys Tessera reads when it verifies and restores the members of one module."""
+    """Track the tables and grid resolutions for one module."""
 
     def __init__(self, tables):
         super().__init__(tables)
         self.used = set()
+        self.grids = {}
 
     def get(self, key, default=None):
         self.used.add(key)
@@ -231,8 +232,35 @@ def reconcile_wire_bytes(manifest, census):
     return size
 
 
-def restored_members(data, module, ordered, tables, error, *, pinned=False):
-    """Verify the stored spans and compare the original standalone bytes with the cache pins."""
+def bind_stored_blob(pins, row):
+    """Bind both representations by the standalone SHA-256 from a pinned producer catalog."""
+    if "stored_blob_sha256" not in row:
+        return
+    digest = row["blob_sha256"]
+    pin = {key: row.get(key) for key in ("stored_blob_bytes", "stored_blob_sha256", "shared_alphabet_sha256")}
+    require(is_sha256hex(digest) and is_sha256hex(pin["stored_blob_sha256"]) and is_sha256hex(pin["shared_alphabet_sha256"])
+            and type(pin["stored_blob_bytes"]) is int and pin["stored_blob_bytes"] > 0
+            and pins.setdefault(digest, pin) == pin, f"invalid or conflicting stored blob pin for {digest}")
+
+
+def _verify_shared_blob(blob, pin, tables, error):
+    from tessera.container import SHARED_ALPHABET_SCHEMA_MINOR, parse_head
+    from tessera.shared_alphabet import verify_table
+    from tessera.unit_codec import window_table_bytes
+
+    head = parse_head(blob)
+    manifest = head.manifest
+    digest = manifest.shared_alphabet_sha256
+    require(head.schema_minor == SHARED_ALPHABET_SCHEMA_MINOR and digest is not None
+            and digest.hex() == pin.get("shared_alphabet_sha256")
+            and head.region_bytes == max(t.exact_bytes for t in manifest.terminals)
+            and head.region_offset + head.region_bytes == len(blob) == pin.get("stored_blob_bytes")
+            and bytes_sha256hex(blob) == pin.get("stored_blob_sha256"), error)
+    verify_table(digest, tables, window_table_bytes(manifest, tables.grids if isinstance(tables, TableUse) else None))
+
+
+def _checked_members(data, module, ordered, tables, error, *, pinned, stored_blobs):
+    """Verify the frame. Yield standalone bytes only for members that need restoration."""
     from tessera.errors import TesseraError
     from tessera.fused_frame import parse_fused
     from tessera.shared_alphabet import hydrate_shared_alphabet
@@ -247,17 +275,32 @@ def restored_members(data, module, ordered, tables, error, *, pinned=False):
             size = len(data) if "source_layout" in module else len(member.blob)
             require((member.name, member.rows) == (role["role"], role["rows"])
                     and ("blob_bytes" not in role or role["blob_bytes"] == size), error)
+            cached = role.get("cached_blob_sha256")
+            if stored_blobs and cached in stored_blobs:
+                require(role.get("blob_bytes") == size, error)
+                _verify_shared_blob(member.blob, stored_blobs[cached], tables, error)
+                continue
             blob = hydrate_shared_alphabet(member.blob, tables, window_table_bytes)
             if direct or blob is not member.blob:
                 require(role.get("blob_bytes") == size, error)
             if not direct:
-                require(bytes_sha256hex(blob) == role.get("cached_blob_sha256"), error)
+                require(bytes_sha256hex(blob) == cached, error)
             yield blob
     except TesseraError as exc:
         raise ValueError(f"{error}: {exc}") from exc
 
 
-def audit_wires(checkpoint, modules, *, complete=True, manifest=None, refs=None, tables=None):
+def restored_members(data, module, ordered, tables, error, *, pinned=False):
+    """Rank slicing needs every standalone member, including its original table."""
+    return _checked_members(data, module, ordered, tables, error, pinned=pinned, stored_blobs=None)
+
+
+def _verify_frame(data, module, ordered, tables, error, stored_blobs, *, pinned=False):
+    for _ in _checked_members(data, module, ordered, tables, error, pinned=pinned, stored_blobs=stored_blobs):
+        pass
+
+
+def audit_wires(checkpoint, modules, *, complete=True, manifest=None, refs=None, tables=None, stored_blobs=None):
     """Verify exported frames. A full pass also proves that every table has a consumer."""
     from safetensors import safe_open
     from tessera.shared_alphabet import SIDECAR_NAME
@@ -283,8 +326,8 @@ def audit_wires(checkpoint, modules, *, complete=True, manifest=None, refs=None,
                 data = f.get_tensor(key).numpy().tobytes()
                 name = owners[key]
                 require(key not in digests, f"duplicate exported frame {key}")
-                for _ in restored_members(data, modules[name], expected[key], usage[name], f"invalid exported frame {key} differs from priced wires"):
-                    pass
+                _verify_frame(data, modules[name], expected[key], usage[name],
+                              f"invalid exported frame {key} differs from priced wires", stored_blobs)
                 digests[key] = bytes_sha256hex(data)
                 sizes[name] += len(data)
     require(digests.keys() == expected.keys() and sizes == {k: v["container_bytes"] for k, v in modules.items()},
@@ -300,7 +343,7 @@ def audit_wires(checkpoint, modules, *, complete=True, manifest=None, refs=None,
 def wire_census(checkpoint, modules, manifest, binding):
     tables = authenticated_tables(checkpoint, manifest, binding=binding)
     refs = {}
-    digests = audit_wires(checkpoint, modules, tables=tables, refs=refs)
+    digests = audit_wires(checkpoint, modules, tables=tables, refs=refs, stored_blobs=binding.get("stored_blobs"))
     census = dict(wire_container_bytes={name: info["container_bytes"] for name, info in modules.items()},
                   wire_digests=digests, **alphabet_record(manifest), **alphabet_inventory(tables, refs))
     reconcile_wire_bytes(manifest, census)
@@ -327,7 +370,8 @@ def operative_frame_scales(name, info):
             for group, values in groups.items()}
 
 
-def verified_module_tensors(name, module, group, checkpoint, mapped, remainder, headers, *, head, tables, pinned_wires=None, stored=None):
+def verified_module_tensors(name, module, group, checkpoint, mapped, remainder, headers, *, head, tables,
+                            pinned_wires=None, stored=None, stored_blobs=None):
     from tessera.metadata import module_activation_contract, requires_input_global_scale
     from tessera.serving.scheme import validate_tessera_scheme
 
@@ -371,14 +415,15 @@ def verified_module_tensors(name, module, group, checkpoint, mapped, remainder, 
         with open(path, "rb") as source:
             source.seek(start)
             data = source.read(end - start)
+        if stored is not None or pinned_wires is not None:
+            data_digest = bytes_sha256hex(data)
         if stored is not None:
-            require(bytes_sha256hex(data) == stored.get(wire), f"stored wire digest differs at {wire}")
+            require(data_digest == stored.get(wire), f"stored wire digest differs at {wire}")
         if pinned_wires is not None:
-            require(bytes_sha256hex(data) == pinned_wires[wire], f"wire content differs at {wire}")
+            require(data_digest == pinned_wires[wire], f"wire content differs at {wire}")
         require(len(data) == end - start, f"short wire frame at {wire}")
-        for _ in restored_members(data, module, ordered, tables, f"wire frame differs from priced roles at {wire}",
-                                  pinned=pinned_wires is not None):
-            pass
+        _verify_frame(data, module, ordered, tables, f"wire frame differs from priced roles at {wire}",
+                      stored_blobs, pinned=pinned_wires is not None)
         if routed:
             key = ordered[0]["group"]
             strides[key] = max(strides.get(key, 0), len(data))
@@ -472,7 +517,7 @@ def require_fixed_source_identity(expected, actual):
         require(expected.get(name) == identity, f"fixed source tensor dtype, shape or content differs at {name}")
 
 
-def verify_catalog_shards(root, recipe, catalog):
+def verify_catalog_shards(root, recipe, catalog, *, stored_blobs=None):
     from .model_profiles import profile_from_config
 
     config = recipe["config"]
@@ -526,7 +571,7 @@ def verify_catalog_shards(root, recipe, catalog):
             head = len(roles) == 1 and roles[0]["tensor"].removesuffix(".weight") in head_names
             use = TableUse(tables)
             remaining.difference_update(verified_module_tensors(
-                name, module, group, root, mapping, remaining, headers, head=head, tables=use))
+                name, module, group, root, mapping, remaining, headers, head=head, tables=use, stored_blobs=stored_blobs))
             if use.used:
                 refs[filename] = sorted(use.used)
             runtime = row.get("runtime_module", name)

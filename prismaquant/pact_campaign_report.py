@@ -12,12 +12,12 @@ from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, file_sha25
 from .io_engine import _digest_verify_workers, ordered_io_windows
 from .pact_campaign_io import (
     Wave2CRecords, campaign_case_inputs, campaign_json, campaign_label, campaign_solve_json, catalog_roles, pin, pinned_bytes, read_pin, recorded_wave2c,
-    recorded_trace_digests, require, role_digest, source_model_accounting, trace_digests, write,
+    recorded_trace_digests, require, role_digest, source_model_accounting, trace_digests, wire_roles, write,
 )
 from .pact_campaign_mixed import require_producer_catalog, frame_key, modeled_frame, wire_cells
 from .pact_campaign_plan import block_owners, deployed, manifest_format, sidecar_formats
 from .pact_campaign_roles import EMBEDDING_OWNERS, EDITIONS, OPTIONAL_HEADS, block_format_key, tier_admits, validate_role_formats
-from .pact_checkpoint_files import reconcile_wire_bytes, require_priced_alphabets, sidecar_price
+from .pact_checkpoint_files import bind_stored_blob, reconcile_wire_bytes, require_priced_alphabets, sidecar_price
 from .pact_platform_tiers import PLATFORM_TIERS, allowed_formats_for_tier, format_family, platform_tier
 from .pact_v2_binder import PhysicalSchedule, ReplayBindingCache, WorkloadSpec, replay_pareto_v2
 from .pact_v2_cli import replay_proposal_bytes
@@ -1083,7 +1083,7 @@ def _catalog_source(spec, spec_base, priced):
         fixed["lookup_source"] = identities.pop(emb["tensor"])
     if (override := spec.get("mtp_source")) is not None:
         fixed["mtp_source"], fixed["tensors"] = mtp_source_identities(plan, spec_base, override, source_files, identities)
-    return plan, config, fixed
+    return plan, config, fixed, catalog
 
 
 def _sidecar_shard(parts, expected):
@@ -1219,7 +1219,7 @@ def authenticate_catalog_recipe(spec_path, catalog, recipe):
                     expected.append(name)
             require(catalog.index.get("release_ladders", {}).get(ladder, []) == expected,
                     "native release order differs from the release policy")
-    plan, config, fixed = _catalog_source(spec, base, priced)
+    plan, config, fixed, producer = _catalog_source(spec, base, priced)
     parallel = _catalog_parallelism(plan, topology, catalog.parallelism)
     require(parallel == catalog.parallelism, "catalog parallelism differs from the plan")
     require(codec.encoded(recipe["fixed_source"]) == codec.encoded(fixed),
@@ -1231,6 +1231,12 @@ def authenticate_catalog_recipe(spec_path, catalog, recipe):
     prices = pin(base, spec["variants"]["blackwell"]["prices"]).path
     require(recipe["resident_backings"] == _resident_backings(priced, prices, shards),
             "resident backings differ from the spec")
+    stored_blobs = {}
+    for units in producer["catalog"].values():
+        for record in units.values():
+            for row in wire_roles(record):
+                bind_stored_blob(stored_blobs, row)
+    return stored_blobs
 
 
 def _optional_residency(spec, base, priced, variants):
