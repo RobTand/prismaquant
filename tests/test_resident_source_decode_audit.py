@@ -459,6 +459,7 @@ def test_resident_reservation_covers_observed_tail_allocation(tmp_path, monkeypa
         if block == 48:
             _check_values(model, expected, torch.bfloat16, False)
             assert allocations
+            assert all(len(shape) == 2 and shape[0] % block == 0 for shape, *_ in allocations)
         else:
             # A decoder that avoids padded repeats may complete instead.
             assert model._prismaquant_resident_source_initialization["status"] == "completed"
@@ -472,7 +473,8 @@ def test_resident_reservation_covers_observed_tail_allocation(tmp_path, monkeypa
     ((8, 9), (4, 8)),
     ((9, 7), (1 << 20, 1 << 20)),
     ((9, 7), (1 << 20, 3)),
-], ids=["two-tails", "one-tail", "large-block", "large-row-block"])
+    ((33, 33), (32, 32)),
+], ids=["two-tails", "one-tail", "large-block", "large-row-block", "single-element-tail"])
 @pytest.mark.parametrize("order,dtype", [("f32_before_cast", torch.float32), ("bf16_before_multiply", torch.bfloat16)])
 def test_tail_decode_matches_logical_coordinate_scale_oracle(shape, block, order, dtype):
     rows, columns = shape

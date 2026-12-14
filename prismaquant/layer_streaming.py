@@ -387,7 +387,7 @@ def streaming_source_plan(model_path: str, *, layers_prefix: str,
     under ``source_read_plan.resident_head_prefixes`` (what ``_materialize``
     loads) and every layer in ``layers`` under ``{layers_prefix}{L}.`` (what
     ``_read_layer_to_device`` loads when layer ``L`` is installed or
-    prefetched), plus the FP8 ``weight_scale_inv`` siblings those loads read.
+    prefetched), plus the scale planes those loads read.
 
     ``layers_prefix`` is the live decoder prefix, for example
     ``model.language_model.layers.``; the base model's prefix follows from it
@@ -534,17 +534,7 @@ def _checkpoint_config(model_path: str, config: dict | None):
 
 def _declared_weight_block_size(model_path: str, *,
                                 config: dict | None = None) -> tuple[int, int]:
-    """Read `quantization_config.weight_block_size` from the checkpoint
-    config and validate it. ``config`` is the parsed config when the caller
-    already holds it (see `_checkpoint_config`).
-
-    Called only when fp8 block-scaled weights were actually found, so a
-    missing/null/malformed declaration is a hard error: the dequant grid
-    must be derived from the checkpoint, never assumed (the historical
-    hardcoded 128x128 silently mis-scales any checkpoint quantized at a
-    different block size, and per-tensor-scale fp8 checkpoints — e.g.
-    Mistral-Medium's scalar `weight_scale_inv` — are not block-dequantable
-    at all)."""
+    """Use the staged configuration when supplied. Scaled FP8 needs a declared grid."""
     try:
         cfg = _checkpoint_config(model_path, config)
     except Exception as exc:
@@ -554,20 +544,6 @@ def _declared_weight_block_size(model_path: str, *,
             f"cannot derive the fp8 dequant block size"
         ) from exc
     return weight_block_size(cfg, model_path)
-
-
-def _fp8_dequant_block(
-    fp8_scale_inv_map: dict[str, tuple[str, str]] | None,
-) -> tuple[int, int]:
-    """Dequant block size carried by the scale map.
-
-    Every map built by `_build_fp8_scale_inv_map` is an `Fp8ScaleInvMap`
-    holding the checkpoint-declared block. Plain dicts (hand-built in
-    tests/tools) keep the historical 128x128 default."""
-    block = getattr(fp8_scale_inv_map, "block", None)
-    if block is not None:
-        return (int(block[0]), int(block[1]))
-    return (128, 128)
 
 
 def _build_fp8_scale_inv_map(model_path: str, *,
@@ -731,7 +707,8 @@ def _apply_source_scale_values(out, fp8_scale_inv_map, device, *, source_authent
     # Group only identical storage and arithmetic. Never promote a mixed scale stack.
     groups = defaultdict(list)
     packed = getattr(fp8_scale_inv_map, "mxfp4_names", ())
-    config = getattr(fp8_scale_inv_map, "config", {"weight_block_size": _fp8_dequant_block(fp8_scale_inv_map)})
+    # Unannotated maps from callers predate checkpoint grid declarations.
+    config = getattr(fp8_scale_inv_map, "config", {"weight_block_size": (128, 128)})
     for name, scale in loaded_scales.items():
         desc = scaled_source_descriptor(
             name, _source_plane_header(out[name]), fp8_scale_inv_map[name][1],
@@ -806,10 +783,7 @@ def _materialize(model: nn.Module, prefixes: list[str],
     `prefixes` onto `device`, with parameters as `dtype` and buffers in their declared dtype. Uses the checkpoint-side key to
     read from safetensors but assigns to the model-side name.
 
-    When `fp8_scale_inv_map` is provided, fp8-sourced weights get their
-    128x128 block `weight_scale_inv` applied inline so the installed
-    parameter holds the true dequanted weight, not the raw fp8 codes
-    cast to bf16. See `_dequant_fp8_block_weight`.
+    Decode each scaled weight with the grid from `fp8_scale_inv_map` before installation.
 
     Returns count of tensors loaded."""
     original = getattr(source_authentication, 'is_qualified_original_material', False)
@@ -1655,11 +1629,8 @@ def _read_layer_to_device(prefix: str,
     `buffer_dtypes` carries resolved model-declared tensor precision independently
     of the requested dtype (including buffers and strict FP32 parameters).
 
-    When `fp8_scale_inv_map` is provided, native-FP8 block-scaled
-    weights are kept compressed through the host-side read and moved to
-    `device` before the 128x128 block dequant. That avoids CPU-side
-    FP8→BF16 expansion and cuts the transfer/cache traffic for those
-    tensors to the source checkpoint size until the final GPU multiply.
+    Keep FP8 and MXFP4 weights compressed until they reach `device`.
+    Apply the declared scale grid there before installing the layer.
 
     The per-tensor gather runs on the shared intra-layer read pool when
     the layer has enough tensors to be worth it (see

@@ -71,10 +71,23 @@ def dequant_fp8_block_weight(
         return multiply_full_blocks(weight, scale_inv, block, cast_multiply_order=cast_multiply_order,
                                     scale_direction=scale_direction)
     values, scale = _operands(weight, scale_inv, cast_multiply_order)
-    # Limit each repeat to the logical extent, even for a block larger than the tensor.
-    scale = scale.repeat_interleave(min(br, rows), dim=0)[:rows]
-    scale = scale.repeat_interleave(min(bc, cols), dim=1)[:, :cols]
-    return _apply_scale(values.clone() if values is weight else values, scale, scale_direction).bfloat16()
+    if values is weight:
+        values = values.clone()
+    # Broadcast over K. A padded FP32 factor matrix can exceed the resident reservation.
+    nr, nc = rows // br, cols // bc
+
+    def apply_rows(tile, factors):
+        if nc:
+            full = tile[:, :nc * bc].unflatten(1, (nc, bc))
+            _apply_scale(full, factors[:, :nc, None], scale_direction)
+        if cols % bc:
+            _apply_scale(tile[:, nc * bc:], factors[:, -1:], scale_direction)
+
+    if nr:
+        apply_rows(values[:nr * br], scale[:nr].repeat_interleave(br, dim=0))
+    if rows % br:
+        apply_rows(values[nr * br:], scale[-1:])
+    return values.bfloat16()
 
 
 def dequant_mxfp4_block_weight(weight, scale, *, cast_multiply_order="f32_before_cast",

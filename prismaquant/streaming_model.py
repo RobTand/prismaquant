@@ -811,12 +811,7 @@ class StreamingContext:
         self.prefetch_workers = int(prefetch_workers)
         self.prefetch_min_available_bytes = int(prefetch_min_available_bytes or 0)
         self.prefetch_memory_skips = 0
-        # Native-FP8 checkpoint dequant map: `{live_weight_key:
-        # (shard_path, scale_inv_ckpt_key)}`. When non-empty, every
-        # per-layer reload via `_read_layer_to_device` applies the
-        # 128x128 block dequant inline so `mod.weight` holds true
-        # dequanted weights, not raw fp8 codes cast to bf16. Empty dict
-        # for BF16-native checkpoints — loader path is unchanged.
+        # Each live scaled weight maps to its scale shard and physical key.
         self.fp8_scale_inv_map = fp8_scale_inv_map or {}
         # Optional per-expert -> packed-3D bridge for checkpoints that ship
         # MoE experts unfused while the live module is packed. None for
@@ -1295,7 +1290,8 @@ class StreamingContext:
         """Check all body slots from headers before the cache builder writes renders."""
         selected = select_source_tensors(self.weight_shard, self.weight_ckpt, [self.layers_prefix])
         geometry = source_geometry(
-            selected, {}, mxfp4=getattr(self.fp8_scale_inv_map, "mxfp4_names", ()))
+            selected, {}, mxfp4=getattr(self.fp8_scale_inv_map, "mxfp4_names", ()),
+            scale_map=self.fp8_scale_inv_map)
         if self.expert_packer is not None:
             self.expert_packer(geometry)
         if self.concat_merger is not None:
