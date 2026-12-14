@@ -15,6 +15,7 @@ from prismaquant import glm_capture_compatibility as compatibility
 from prismaquant.joint_aura import source_execution_identity
 from prismaquant.model_profiles.glm5_next import Glm5NextProfile
 from prismaquant.model_profiles.default import DefaultProfile
+from prismaquant.recorded_cas_receipt import cas_receipt_self_check
 
 EVIDENCE = Path(__file__).resolve().parents[1] / 'experiments/measurements/glm-derivative-contract-20260908'
 DRIVER = Path(__file__).resolve().parents[1] / 'tools/build_glm_derivative_image.py'
@@ -370,3 +371,24 @@ def test_streamed_builder_retires_context_when_runner_construction_fails(monkeyp
             offload_folder='unused', profile=Glm5NextProfile(),
             prefetch_lookahead='invalid' if failure == 'lookahead' else 2)
     assert calls == ['shutdown']
+
+
+# --- moved from test_recorded_cas_receipt.py ---------------------------------------
+# Golden replay of an actual retained receipt, without the retired SDK.
+
+def _recorded_receipt():
+    root = Path(__file__).resolve().parents[1]
+    return json.loads((root / "docs/measurements/artifacts/pq183-lfm-bound-2026-09-05/run09-cas-receipt.json").read_bytes())
+
+def test_real_recorded_receipt_and_a_one_bit_digest_change():
+    receipt = _recorded_receipt()
+    assert cas_receipt_self_check(receipt) is None
+    damaged = copy.deepcopy(receipt)
+    digest = damaged["receipt_sha256"]
+    damaged["receipt_sha256"] = f"{int(digest[0], 16) ^ 1:x}" + digest[1:]
+    assert cas_receipt_self_check(damaged) == "cas-receipt-digest"
+
+def test_recorded_receipt_refuses_nonfinite_result():
+    receipt = _recorded_receipt()
+    receipt["result"] = {"metric": float("nan")}
+    assert cas_receipt_self_check(receipt) == "cas-receipt-digest"

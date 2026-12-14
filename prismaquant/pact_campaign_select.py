@@ -43,7 +43,7 @@ def uniform_control_standing(served_formats, allowed_formats, *, historical, nam
     return {"comparison_only": True} if len(served_formats) != 1 or excluded else {}
 
 
-def unit_structures(operators, members):
+def unit_structures(operators, members, embedding=None):
     """Map each priced unit to its operator structure; one unit never spans dense and routed operators."""
     from .pact_campaign_io import require
     roles = {}
@@ -52,6 +52,9 @@ def unit_structures(operators, members):
             for unit in members.get(module, ()):
                 require(roles.setdefault(unit, op.structure) == op.structure,
                         f"unit {unit} is claimed by operators of conflicting structures")
+    if embedding and "formats" in embedding:
+        # Uniform controls serialize the same dense weight recipe as plan_embedding.
+        roles[embedding["owner"]] = "dense"
     return roles
 
 
@@ -106,7 +109,8 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             and teacher["model_sha256"] == scope.checkpoint_sha256
             and teacher["stage2_scope_digest"] == scope.digest(), "teacher or Stage 2 scope differs")
     require(matches_serving_scope(teacher["runtime"], scope), "teacher runtime differs")
-    roles = unit_structures(scope.operators, priced["members"])
+    emb = plan.get("embedding", {})
+    roles = unit_structures(scope.operators, priced["members"], emb)
     rows, arms = {}, {}
     controls = []
     promoted = 0
@@ -195,7 +199,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             from .pact_campaign_gold import dispatch_labels, kl_head_module, workload_evidence, priced_workload, workload_phases
             from .pact_campaign_plan import deployed, dispatched_modules, sidecar_formats
             from .pact_campaign_prices import priced_frame_identities
-            from .pact_checkpoint_files import require_sidecar_frames
+            from .pact_checkpoint_files import require_priced_alphabets, require_sidecar_frames
             require(served.get("workload_dispatch_sha256"), f"{name}: missing served workload coverage")
             require(evidence["protocol"]["sha256"] == scope.protocol_sha256
                     and evidence["gate_ids"]["sha256"] == gate, f"{name}: workload inputs differ from scope")
@@ -206,7 +210,12 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             modules, measured = deployed(plan, read_pin(price_root, inputs["topology"]), manifest)
             require(all(info.get("container_bytes") == artifact["container_bytes"].get(m) for m, info in modules.items()
                         if "container_bytes" in info) and codec.sha256(measured) == artifact["assignment_sha256"], f"{name}: workload manifest differs")
-            require_sidecar_frames(priced, {m: modules[m] for m in sidecar_formats(plan)}, artifact["wire_digests"])
+            shared = require_priced_alphabets(priced, modules, manifest, digests=artifact["wire_digests"])
+            require({k: artifact[k] for k in ("shared_alphabets", "shared_alphabet_bytes") if k in artifact} == shared,
+                    f"{name}: served shared alphabets differ")
+            from .pact_embedding import verify_lookup_storage
+            verify_lookup_storage(plan, measured, census["backings"])
+            require_sidecar_frames(priced, {m: modules[m] for m in sidecar_formats(plan, modules)}, artifact["wire_digests"])
             dispatched = dispatched_modules(plan, modules)
             labels = dispatch_labels({m: info["format"] for m, info in dispatched.items()}, scope.tensor_parallel)
             phases = tuple(scope.phases)
@@ -240,7 +249,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
                 evidence_ref = next((v for k,v in evidence.items() if k.startswith("manifest/") and v["sha256"] == ref["sha256"]), None)
                 manifest = read_pin(receipt_root, evidence_ref) if evidence_ref else read_pin(arm_dir, ref)
             uniform = {manifest_format(info)[0] for info in (manifest["modules"] if historical else dispatched).values()}
-            require(set(assignment.values()) <= uniform, f"{name}: control differs from served formats")
+            require({f for n, f in assignment.items() if n != emb.get("owner")} <= uniform, f"{name}: control differs from served formats")
             row.update(uniform_control_standing(uniform, priced.get("allowed_formats"), historical=historical, name=name))
             digest = assignment_serialization_sha256(assignment)
             require(artifact["assignment_sha256"] == codec.sha256(assignment),

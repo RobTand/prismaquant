@@ -57,7 +57,7 @@ from .stage_a_selected_row_diagnostic import (
     write_diagnostic_marker, write_diagnostic_receipt,
 )
 from .io_spans import (
-    EXPOSED_WAIT_SCHEMA, ExposedWaitLedger, GpuPowerSampler, exposed_wait_report,
+    EXPOSED_WAIT_SCHEMA, ExposedWaitLedger, GpuPowerSampler, exposed_wait_report, read_proc_io,
 )
 from .joint_adjoint_checkpoints import (
     ADJOINT_CAPTURE_ENTRY_POINT,
@@ -2379,12 +2379,6 @@ def _stage_a_kernel_profiler() -> KernelTimeProfiler:
     return KernelTimeProfiler(not_measured=KERNEL_PROFILE_NOT_MEASURED)
 
 
-def _io_counters() -> dict:
-    from .io_spans import read_proc_io
-
-    return read_proc_io()
-
-
 def bind_stage_a_produced_output(*, artifact_max_bytes):
     """Use the shared launch binding and effective artifact ceiling check."""
     from .streamed_boundary_artifacts import bind_stage_a_publication
@@ -2503,7 +2497,7 @@ def run_original_diagnostic_capture(authority_input, plan_input, session_prepara
     envelope = enforce_device_envelope("cuda", resources["gpu_bytes"],
                                        where="original selected-row diagnostic")
     owner.resource_check("before_original_diagnostic_model")
-    started, before_io = time.time(), _io_counters()
+    started, before_io = time.time(), read_proc_io()
     sampler = GpuPowerSampler().start()
     kernel = _stage_a_kernel_profiler()
     runner = None
@@ -2562,7 +2556,7 @@ def run_original_diagnostic_capture(authority_input, plan_input, session_prepara
             runner.shutdown()
         result["finished_epoch"] = time.time()
         result["gpu"] = sampler.stop()
-        result["io_before"], result["io_after"] = before_io, _io_counters()
+        result["io_before"], result["io_after"] = before_io, read_proc_io()
         result["kernel_active_s"] = kernel.block()["kernel_active_s"]
         result["kernel_profiler_error"] = kernel.error
         result["source_waits"] = source_waits.snapshot()
@@ -2777,7 +2771,7 @@ def run_adjoint_capture(
     observe_wait = waits.measure if whole_row else nullcontext
     source_observation = ExitStack()
     gpu_work_started = None
-    started, before_io = time.time(), _io_counters()
+    started, before_io = time.time(), read_proc_io()
     try:
         if os.environ.get("PRISMAQUANT_MAX_GPU_MEM_GB", "").strip():
             gpu_work_started = time.time()
@@ -2974,7 +2968,7 @@ def run_adjoint_capture(
         result["env"]["finished_epoch"] = time.time()
         result["phases"].append({"phase": "adjoint-capture", "start_epoch": started,
                                  "end_epoch": result["env"]["finished_epoch"]})
-        result["io_before"], result["io_after"] = before_io, _io_counters()
+        result["io_before"], result["io_after"] = before_io, read_proc_io()
         result["gpu"] = gpu
         result["kernel_active_s"] = kernel.block()["kernel_active_s"]
         result["kernel_profiler_error"] = kernel.error

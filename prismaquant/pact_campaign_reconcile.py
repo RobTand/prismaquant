@@ -458,14 +458,16 @@ def _check_join(stage, request, output):
             owners = [(k, m) for k, op in census["operators"].items() for m in op["modules"]]
             owners.extend((stock, m) for m in census["fixed_modules"])
             live = receipt.resident_bytes_by_rank(phase=phase, selected=owners)
-            require(live[rank] == census["resident_cuda_bytes"]
-                    and sum(census["wire_container_bytes"].values()) == manifest["totals"]["on_disk_bytes"],
+            from .pact_checkpoint_files import reconcile_wire_bytes
+            reconcile_wire_bytes(manifest, census)
+            require(live[rank] == census["resident_cuda_bytes"],
                     f"wire or resident bytes differ for {arm} rank {rank}")
             if embedding := plan.get("embedding"):
+                from .pact_embedding import rank_bytes, reference_format
                 modules = {embedding["runtime_module"], embedding["runtime_module"] + ".gather"}
                 selected = [(stock, m) for m in census["fixed_modules"] if m in modules]
                 require(receipt.resident_bytes_by_rank(phase=phase, selected=selected)[rank]
-                        == embedding["resident_bytes_by_rank"][rank], "embedding resident bytes differ")
+                        == rank_bytes(embedding, reference_format(embedding))[rank], "embedding resident bytes differ")
             if stage == "canary":
                 require(len(arms) == 1 and census["placement"]["layout"] == "uniform", "invalid bootstrap arm")
     refs = dict(receipt=_file(output / ref["path"]), scope=_file(output / "scope.json"))
@@ -645,9 +647,12 @@ def _measure(run_stage, stage, spec, output):
     operation = {"measure": "stage2", "capture": "capture-hessians", "wire": "wire-shard"}.get(stage, stage)
     request = dict(spec, stage=operation, work_dir=str(work))
     selected = request.pop("row", None)
+    stage2_arm = None
+    if stage == "measure":
+        stage2_arm, = request.pop("arms").items()
     if stage == "export-arm":
         request["measurement"] = dict(spec["measurement"], source_digest_cache=str(output.parent / "cache"))
-    jobs(request, output, rows, rows, shard_row=selected, host_python=sys.executable)
+    jobs(request, output, rows, rows, shard_row=selected, stage2_arm=stage2_arm, host_python=sys.executable)
     planned = campaign_json((rows / "jobs.json").read_bytes())
     require(len(planned) == 1, "worker requires exactly one job row")
     row, = planned

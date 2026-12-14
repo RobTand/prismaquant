@@ -111,6 +111,8 @@ python3() {
 import json, os, sys
 from prismaquant.dev_mode import dev_mode_enabled
 anchor = json.loads(os.environ["TEST_BUILD_JSON"])
+if not os.environ.get("OMIT_CACHE_SHA256"):
+    anchor["cached_units_sha256"] = "b" * 64
 anchor.update(cached_units=sys.argv[1],
               cached_encoder_source_proof_mode="permissive" if dev_mode_enabled() else "strict")
 print(json.dumps(anchor), end="")
@@ -279,9 +281,16 @@ def test_a_composed_cached_bundle_reaches_preflight_and_export(tmp_path):
     # The export's stderr is folded into its tee'd log, so read stdout.
     export = next(line for line in result.stdout.splitlines()
                   if line.startswith("TEST_EXPORT_ARGS:"))
-    assert f"--cached-units {bundle}" in export
+    assert f"--cached-units {bundle} --cached-units-sha256 {'b' * 64}" in export
     assert "--cached-expert-units" not in export
     assert "--source-digest-cache" not in export
+
+
+def test_cached_driver_requires_preflight_digest(tmp_path):
+    result = _run(tmp_path, extra_env={"TESSERA_CACHED_UNITS": str(tmp_path / "cached.json"), "OMIT_CACHE_SHA256": "1"})
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "cached_units_sha256" in result.stderr
+    assert "TEST_EXPORT_REACHED" not in result.stdout
 
 
 @pytest.mark.parametrize("value,expected", [("0", "strict"), ("1", "permissive")])

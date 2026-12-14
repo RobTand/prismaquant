@@ -7,9 +7,12 @@ from pathlib import Path
 
 from tessera.fused_frame import frame_bytes
 
-from .digests import file_sha256hex
+from .digests import file_sha256hex, is_sha256hex
 from .pact_campaign_io import catalog_roles, require, role_digest
-from .pact_campaign_plan import assignment_tag
+from .pact_campaign_plan import assignment_tag, format_entry
+from .pact_embedding import lookup_bytes, lookup_wire_bytes, rank_bytes, stock_lookup_owners
+from .pact_v2_block import BlockOption, OperatorUse
+from .pact_wire_catalog import stored_bytes
 from .pact_campaign_roles import modeled_roles_digest, role_shape
 
 
@@ -40,7 +43,7 @@ def check_anchor_roles(info, choices, catalog, template):
         records = catalog_roles(catalog, fmt, unit)
         for role, record in zip(group, records, strict=True):
             header = frame_bytes((role["role"],)) if "source_layout" in info else 0
-            require(role["blob_bytes"] == header + record["blob_bytes"]
+            require(role["blob_bytes"] == header + stored_bytes(record)
                     and role["cached_blob_sha256"] == record["blob_sha256"],
                     f"catalog differs from measured wire role {unit}/{fmt}/{role['role']}")
 
@@ -85,7 +88,7 @@ def wire_cells(module, info, block, specs, catalog, costs, wire, blobs, *, direc
             require(len(parts) == len(group) and list(cost["shape"]) == [sum(r["rows"] for r in group), group[0]["cols"]]
                     and cost["wire_sha256"] == role_digest([r["source_wire_sha256"] for r in parts]),
                     f"catalog or B2 differs for {unit}/{fmt}")
-            blobs[unit, fmt] = sum(r["blob_bytes"] for r in parts)
+            blobs[unit, fmt] = sum(map(stored_bytes, parts))
             records.extend(parts)
         size = sum(headers) + sum(blobs[m, fmt] for m in members)
         if (module, fmt) in wire:
@@ -106,7 +109,7 @@ def wire_cells(module, info, block, specs, catalog, costs, wire, blobs, *, direc
         for i, (unit, group) in enumerate(zip(members, groups, strict=True)):
             parts = records[start:start+len(group)]
             rows = [role_shape(r) | dict(q256=int(fmt.partition("@")[0].rsplit("_R", 1)[1]),
-                                         cached_blob_sha256=v["blob_sha256"], blob_bytes=v["blob_bytes"])
+                                         cached_blob_sha256=v["blob_sha256"], blob_bytes=stored_bytes(v))
                     for r, v in zip(group, parts, strict=True)]
             if routed:
                 rows[0]["blob_bytes"] += headers[i]
@@ -151,3 +154,39 @@ def modeled_frame(option, members, cells, headers, source_module, degree):
 
 def frame_key(module, members, assignment):
     return f"{assignment_tag([assignment[m] for m in members])}/{module}"
+
+
+def lookup_prices(emb, receipt, costs, catalog):
+    """Bind each lookup to the same captured stock slots. Only the weight and its size vary."""
+    owner = emb["owner"]
+    degree = receipt.scope.tensor_parallel
+    lookup = {k: emb[k] for k in ("owner", "shape", "runtime_module", "reference_format")}
+    owners = stock_lookup_owners(receipt, lookup)
+    lookup["blob_bytes"] = blobs = {}
+    uses = tuple(OperatorUse(k, m, (owner,)) for k, m in owners)
+    zero = [0] * degree
+    frames, menu = {}, []
+    require(costs[owner].keys() == set(emb["formats"]), "incomplete embedding B2 prices")
+    for fmt in emb["formats"]:
+        cost = costs[owner][fmt]
+        ranks = lookup_bytes(fmt, emb["shape"], degree)
+        require(rank_bytes(emb, fmt) == ranks and cost["shape"] == emb["shape"],
+                "embedding resident bytes or B2 shape differ from plan")
+        if fmt == "BF16":
+            require(cost["b2"] == 0 and cost["wire_sha256"] is None, "invalid raw embedding price")
+            frame = dict(container_bytes=lookup_wire_bytes(fmt, emb["shape"], None), source_sha256=receipt.scope.checkpoint_sha256)
+        else:
+            record, = catalog_roles(catalog, fmt, owner)
+            blobs[fmt] = stored_bytes(record)
+            frame = record["frame"]
+            require(record["identity"]["unit"] == owner and record["identity"]["source"]["shape"] == emb["shape"]
+                    and emb["entries"][fmt] == format_entry(fmt)
+                    and emb["entries"][fmt].items() <= record["identity"]["recipe"].items()
+                    and record["blob_sha256"] == cost["wire_sha256"]
+                    and frame["container_bytes"] == lookup_wire_bytes(fmt, emb["shape"], blobs[fmt])
+                    and is_sha256hex(frame["wire_digests"][owner + ".wire_bytes"]),
+                    "embedding price differs from the cached frame")
+        frames[f"{fmt}/{owner}"] = dict(frame, lookup_resident=ranks)
+        menu.append(BlockOption({owner: fmt}, cost["b2"], frame["container_bytes"], dict.fromkeys(receipt.scope.phases, 0),
+                                uses, ranks, zero, zero, time_source="embedding_lookup_v1"))
+    return lookup, owners, menu, frames

@@ -463,8 +463,17 @@ def test_native_library_status_is_replayed_when_carried():
     code, _ = compare(_result(0.0200, manifest=good), _result(0.0100, manifest=good),
                       metric="kl_confident_mean")
     assert code == 0
+    # A manifest written before the pin kept abi_version and sha256 carries neither, and still replays.
+    legacy = {k: v for k, v in absent[0].items() if k not in ("abi_version", "sha256")}
+    assert status["abi_version"] == 3 and legacy.keys() | {"abi_version", "sha256"} == absent[0].keys()
+    old = dict(BASE_MANIFEST, native_library_status=[legacy])
+    assert compare(_result(0.0200, manifest=old), _result(0.0100, manifest=good), metric="kl_confident_mean")[0] == 0
+    moved = {**status["sha256"], "x86_64": "0" * 64}
     for bad in ([{**status, "resident": True}], [], "absent", None,
-                [{**status, "resident": 0}], [{**status, "resident": 0.0}]):
+                [{**status, "resident": 0}], [{**status, "resident": 0.0}],
+                *([{**absent[0], "abi_version": value}] for value in (3.0, 4, True, "3", None)),
+                *([{**absent[0], "sha256": value}] for value in (moved, {"aarch64": moved["aarch64"]}, {}, None)),
+                [{**legacy, "abi_version": 3}], [{**legacy, "sha256": status["sha256"]}]):
         tampered = dict(BASE_MANIFEST, native_library_status=bad)
         code, lines = compare(_result(0.0200, manifest=tampered), _result(0.0100, manifest=good),
                               metric="kl_confident_mean")

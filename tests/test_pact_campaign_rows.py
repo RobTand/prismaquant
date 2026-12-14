@@ -145,7 +145,7 @@ def test_dag_rows_preserve_platform_and_planned_bundle_host(tmp_path, campaign_c
 
     model = tmp_path / "model"
     model.mkdir()
-    blocks = [dict(module=f"layers.{i}.dense", members=[f"proj{i}"], layer_index=i) for i in range(2)]
+    blocks = [dict(module=f"layers.{i}.dense", members=[f"proj{i}"], layer_index=i // 3) for i in range(6)]
     topo = pinned("topology", dict(blocks=blocks))
     images = {"aarch64-cuda": QWEN4_IMAGE, "x86_64-rocm": "registry/amd@sha256:" + "b" * 64}
     env = dict(capture=dict(image=QWEN4_IMAGE), serving=dict(image=QWEN4_IMAGE), producers=images)
@@ -182,9 +182,10 @@ def test_dag_rows_preserve_platform_and_planned_bundle_host(tmp_path, campaign_c
             ref = write(dest, "wire-shard.json", codec.encoded(dict(inputs=payload)))
             write(dest, "wire-shard.pin.json", codec.encoded(ref))
         else:
-            shard, = payload["shards"]
-            wire = read_pin(dest, shard["wire_shard"])
-            assert wire["inputs"]["block"] == shard["block"]
+            assert len(payload["shards"]) == 3
+            for shard in payload["shards"]:
+                wire = read_pin(dest, shard["wire_shard"])
+                assert wire["inputs"]["block"] == shard["block"]
 
     monkeypatch.setattr(controller, "subprocess", SimpleNamespace(run=launch))
     accepted = dict(plan=planned, capture=dict(hessian_reference=pinned("hessian", {})))
@@ -200,8 +201,8 @@ def test_dag_rows_preserve_platform_and_planned_bundle_host(tmp_path, campaign_c
         if name != "wire":
             generated, = json.loads((output / "jobs/jobs.json").read_bytes())
             assert generated["placement"] == node.resource_req.placement
-    assert set(launched) == {"wire-layers.0.dense-0-1", "wire-layers.1.dense-0-1", "b2-chunk-0-l0-0", "b2-chunk-1-l1-1"}
-    for i, platform in enumerate(("aarch64-cuda", "x86_64-rocm")):
+    assert set(launched) == {*(f"wire-layers.{i}.dense-0-1" for i in range(6)), "b2-chunk-0-l0-0", "b2-chunk-1-l1-1"}
+    for i, platform in enumerate(("aarch64-cuda", "x86_64-rocm", "aarch64-cuda") * 2):
         launch, payload = launched[f"wire-layers.{i}.dense-0-1"]
         assert launch["producer_platform"] == payload["producer_platform"] == platform
         assert launch["container"]["image"] == images[platform]

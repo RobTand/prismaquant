@@ -381,8 +381,7 @@ def _routed_total_cached(family, contract, library, degree, hidden, intermediate
         total = (copies * table + projections * parts.routed_window_part_resident_bytes(experts)
                  + inverse + 2 * parts.static_input_scale_bytes(native, contract))
     else:
-        # Each launch price already includes one table.
-        total = 4 * experts + 8 * len(classes) - (len(layouts) - copies) * table
+        total = 4 * experts - (len(layouts) - copies) * table
     for part in layouts:
         total += routed_window_unit_resident_bytes(native, part["rows"], part["cols"], part["rates"],
                                                   window_bits=recipe.window_bits, tile_rows=TILE_ROWS)

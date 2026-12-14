@@ -55,6 +55,7 @@ from prismaquant.model_profiles.base import ModelProfile
 from prismaquant.model_profiles.default import DefaultProfile
 from prismaquant.model_profiles.laguna import LagunaProfile
 from prismaquant.model_profiles.qwen3_5 import Qwen3_5Profile
+from pathlib import Path
 
 PROFILE_CLASSES = list(_registry._REGISTERED) + [DefaultProfile]
 PROFILE_IDS = [c.__name__ for c in PROFILE_CLASSES]
@@ -1110,3 +1111,12 @@ def test_check7_source_passthrough_prefixes(profile):
         pytest.skip("no checkpoint configured in $PQ_CONFORMANCE_MODELS")
     result = V._check_source_passthrough(profile, path)
     assert result.ok, result.detail
+
+
+# --- moved from test_pq2514_record.py ----------------------------------------------
+
+def test_fleet_conformance_record():
+    record = Path("docs/measurements/pq2514-fleet-conformance.md").read_text()
+    assert "tests/test_model_profile_conformance.py" in record
+    assert "Glm5NextProfile" in record
+    assert "not integration and not slow" in record

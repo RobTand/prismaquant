@@ -12,6 +12,19 @@ from .base import ModelProfile, _read_config_value
 from .qwen3_5 import Qwen3_5Profile
 
 
+LOOP_PARAMETERS = ("hidden_states", "q", "raw_keys", "full_cos", "full_sin", "attention_mask")
+
+
+def _is_key_selection_loop(loop):
+    """Whether ``loop`` takes exactly the six loop arguments by position or by keyword, with no default."""
+    try:
+        parameters = [p for p in inspect.signature(loop).parameters.values() if p.kind is not p.VAR_KEYWORD]
+    except (TypeError, ValueError):
+        return False
+    return (tuple(p.name for p in parameters) == LOOP_PARAMETERS
+            and all(p.kind is p.POSITIONAL_OR_KEYWORD and p.default is p.empty for p in parameters))
+
+
 def select_visible_keys(model):
     """Give each QSA indexer its key selection without the per-query loop where the loop changes nothing, bit for bit.
 
@@ -20,6 +33,7 @@ def select_visible_keys(model):
     All other calls run the model's own loop: a longer key axis, a mask that is not the 4D mask of this batch, and a
     16-bit default float dtype (the loop joins its key indices through that dtype, which rounds them).
     Only an indexer with the loop in ``_select_tokens``, with these parameters and a consistent budget, is changed.
+    Each parameter must be positional-or-keyword with no default, because the replacement passes all six by position.
     """
     def without_loop(loop, budget):
         def select(hidden_states, q, raw_keys, full_cos, full_sin, attention_mask, **kwargs):
@@ -38,9 +52,7 @@ def select_visible_keys(model):
         budget, ratio = getattr(indexer, "token_budget", None), getattr(indexer, "compress_ratio", None)
         if (type(indexer).__name__.endswith("TextQSAIndexer") and callable(loop) and not hasattr(loop, "loop")
                 and type(budget) is int and type(ratio) is int and ratio > 0
-                and getattr(indexer, "block_topk", None) == budget // ratio
-                and [p.name for p in inspect.signature(loop).parameters.values() if p.kind is not p.VAR_KEYWORD]
-                == ["hidden_states", "q", "raw_keys", "full_cos", "full_sin", "attention_mask"]):
+                and getattr(indexer, "block_topk", None) == budget // ratio and _is_key_selection_loop(loop)):
             indexer._select_tokens = without_loop(loop, budget)
 
 

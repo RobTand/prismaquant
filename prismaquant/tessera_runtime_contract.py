@@ -115,7 +115,7 @@ from . import record_fields
 from .activation_operators import ACTIVATION_OPERATORS, FP8_T2, NVFP4_T2, TESSERA_QUANT_METHODS
 from .tessera_activation_attestation import ROW_TERM_OPS, RowTermVector, parse_row_terms, verify_row_terms
 from . import tessera_contract_resource
-from .tessera_serving_runtime_pin import native_extension_contract_row
+from .tessera_serving_runtime_pin import native_extension_contract_row, native_library_identity_problem
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, canonical_json_bytes
 
 __all__ = [
@@ -451,15 +451,15 @@ TESSERA_DEV_PIN_ENV = "PRISMAQUANT_TESSERA_DEV_PIN"
 #: Contract v83 extends the Qwen4 rung ladders and records gfx1201 KL evidence.
 #: Contract v87 adds 12 Qwen4 cells and updates both Qwen4 construction rows.
 #: Contract v88 adds 16 Qwen4 cells (incl. full-band E4M3 T1 and E2M1 T2 routed from R128) and updates both Qwen4 construction rows.
-#: At 8c6fa26cd7fe contract v88 bytes stay identical while producer fixes #2977 (hout_diags partition options), #2905/#2959, and #3003/#3004 land.
-TESSERA_DEV_PIN_COMMIT = "8c6fa26cd7fe84701ea90897f3bf75d143217799"
+#: Contract v89 retains all 82 cells and adds 16 Qwen4 cells for image 008bfe7b (TP1, resident, eager).
+TESSERA_DEV_PIN_COMMIT = "d5fab08085aa2551cfaa8a69d392cc5c262f7fb9"
 
 #: sha256 of ``tessera/serving/runtime_contract.json`` at that commit -- the
 #: bytes a human read when the answer below was accepted.  Recorded, and
 #: compared into provenance against the bytes this run read, so prose-only
 #: drift is visible; it is not the refusal.
 TESSERA_DEV_PIN_CONTRACT_SHA256 = (
-    "dbca0f83ef2f5e0050c6125bb18d69c28596aa70ed41a669ecec895e14faa6f1"
+    "5884ee14d92bb99e795b2795fa428df68aa50be722a9f69efba2c80d727565f7"
 )
 
 #: Reviewed admission values, separate from the installed runtime's identity.
@@ -1495,6 +1495,8 @@ def require_pin_native_extensions_match_contract(
             "name": name,
             "filename_glob": lib.get("filename_glob"),
             "match": lib.get("match"),
+            "abi_version": lib.get("abi_version"),
+            "sha256": lib.get("sha256"),
             "when_unavailable": (
                 {"status": lib["when_unavailable"].get("status"),
                  "decoder": lib["when_unavailable"].get("decoder")}
@@ -3081,6 +3083,11 @@ def _parse(payload: Mapping[str, Any], *, commit: str, sha: str, path: str,
         if not isinstance(when, Mapping):
             raise TesseraContractError(f"{at}.when_unavailable must be an object")
         _admit(when, f"{at}.when_unavailable", required=("status", "decoder"))
+        # Published together or not at all (older contracts): the pin transcribes both (#6050).
+        if entry.keys() & {"abi_version", "sha256"}:
+            problem = native_library_identity_problem(entry.get("abi_version"), entry.get("sha256"))
+            if problem:
+                raise TesseraContractError(f"{at}.{problem}")
     activation_metadata = _parse_activation_metadata(payload, path, contract_version)
 
     world, loader_axes = _parse_tensor_parallel(payload, path)

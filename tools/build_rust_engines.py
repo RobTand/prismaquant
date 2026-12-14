@@ -2,8 +2,10 @@
 
 Each entry records the SHA-256 of the crate's build inputs; prismaquant.rust_engines.locate_engine
 uses an entry only while the checkout still holds those sources, and before the published fleet build.
-pq-graph-rs is CI tooling that Bazel builds, so it is not built here.
+pq-graph-rs is CI tooling that Bazel builds, so it is built here only with --all, for a platform wheel
+(tools/build_platform_wheel.py).
 """
+import argparse
 import json
 import platform
 import subprocess
@@ -34,10 +36,13 @@ def cargo_build(crate: str, target: Path) -> str:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--all", action="store_true", help="also build pq-graph-rs, which a platform wheel carries")
+    everything = parser.parse_args().all
     target = rust_engines.LOCAL_MANIFEST_PATH.parent
     crates = {}
     for crate, (path_env, sha_env, mode) in sorted(rust_engines.KNOWN_CRATES.items()):
-        if crate == "pq-graph-rs":  # CI tooling that Bazel builds; no Python bridge runs it
+        if crate == "pq-graph-rs" and not everything:  # CI tooling that Bazel builds; no Python bridge runs it
             continue
         path = cargo_build(crate, target)
         with open(path, "rb") as handle:

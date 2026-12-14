@@ -11,11 +11,12 @@ import stat
 
 from .wire_producer_contract import WIRE_GPU_ARCH, require_wire_serving_image, wire_producer_images
 from .commingling_receipt import exact_receipt_json
-from .contract_checks import strict_json_loads
+from .contract_checks import exact_json_equals, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex, is_sha256hex
 from .on_policy_prompts import SPLITS
 from .on_policy_verify import SPEC_KEYS, TraceDisjointnessError, verify_disjoint
 from .tokenizer_files import build_tokenizer_identity
+from .pact_embedding import embedding_entries
 from .pact_wire_catalog import Wave2CRecords, catalog_record, catalog_roles, role_digest, wire_roles
 from .pact_exact_v2 import Limits
 from .pact_v2_binder import BalancedSelectionPolicy, PinnedFile, WorkloadCaps, WorkloadSpec
@@ -145,6 +146,66 @@ def read_tensors(base, ref):
     return load(pinned_bytes(base, ref))
 
 
+def stage2_split(layout):
+    return "gate" if layout == "alternating" else "fit"
+
+
+class Stage2TokenWindows:
+    """Check full token rows and measured phase windows across Stage 2 splits."""
+
+    @classmethod
+    def from_pins(cls, base, refs):
+        from .tensor_digests import token_ids_int32_sha256
+
+        return cls({split: read_tensors(base, ref).get("input_ids") for split, ref in refs.items()},
+                   token_ids_int32_sha256)
+
+    def __init__(self, populations, token_digest):
+        self.token_digest = token_digest
+        self.populations = {}
+        self.coordinates, self.shapes, self.windows = {}, {}, {}
+        for split, ids in populations.items():
+            require(ids is not None and ids.ndim == 2 and ids.numel()
+                    and not ids.is_floating_point() and not ids.is_complex(), f"invalid token window in {split}")
+            ids = ids.long()
+            require(ids.min().item() >= 0 and ids.max().item() < 2**31, f"invalid token window in {split}")
+            self.populations[split] = ids
+            self.windows[split] = {
+                token_digest([row]): f"full row window {i}, context_length={ids.shape[1]}"
+                for i, row in enumerate(ids)
+            }
+        require(self.windows["fit"].keys().isdisjoint(self.windows["gate"]), "fit and gate token windows overlap")
+
+    def add(self, split, phases):
+        if split in self.coordinates:
+            require(exact_json_equals(self.coordinates[split], phases), "ordered phase coordinates differ")
+            return self.shapes[split]
+        ids = self.populations[split]
+        opposite = "gate" if split == "fit" else "fit"
+        shapes, measured = {}, {}
+        require(isinstance(phases, Mapping) and phases, f"invalid phase coordinates in {split}")
+        for phase, coords in phases.items():
+            where = f"{split} phase {phase!r}"
+            require(isinstance(coords, Mapping) and {"windows", "context_length"} <= coords.keys(),
+                    f"invalid phase coordinates in {where}")
+            windows, length = coords["windows"], coords["context_length"]
+            require(isinstance(windows, (list, tuple)) and windows
+                    and all(type(i) is int and 0 <= i < len(ids) for i in windows)
+                    and type(length) is int and 0 < length <= ids.shape[1], f"invalid phase coordinates in {where}")
+            shapes[phase] = dict(M=len(windows) * length, batch_size=len(windows), context_length=length)
+            for i in windows:
+                digest = self.token_digest([ids[i, :length]])
+                location = f"phase {phase!r}, window {i}, context_length={length}"
+                if digest in self.windows[opposite]:
+                    raise ValueError(f"fit and gate measured token windows overlap: {split} {location} matches "
+                                     f"{opposite} {self.windows[opposite][digest]}")
+                measured[digest] = location
+        require(self.shapes.get(opposite, shapes) == shapes, "phase coordinates differ")
+        self.coordinates[split], self.shapes[split] = phases, shapes
+        self.windows[split].update(measured)
+        return shapes
+
+
 def read_pin(root, record):
     return campaign_json(pinned_bytes(root, record))
 
@@ -155,14 +216,17 @@ def source_model_config(plan, *, source=None):
     return config
 
 
-def campaign_case_inputs(spec, case, *, receipt, schedule, scope):
+def campaign_case_inputs(spec, case, *, receipt, schedule, scope, replay_cache=None):
     from .pact_campaign_roles import format_lane
 
     policy = case.get("balanced_selection")
     require(policy is None or isinstance(policy, Mapping), "balanced_selection must be a mapping")
     if policy is not None:
         policy = BalancedSelectionPolicy(**{k: str(v) if isinstance(v, float) else v for k, v in policy.items()})
-    return dict(receipt=receipt, expected_scope=scope, schedule=schedule, mode=scope["execution_mode"],
+    mode = (scope["execution_mode"] if replay_cache is None else
+            replay_cache.verify(receipt, schedule, scope).scope.execution_mode)
+    return dict(receipt=receipt, expected_scope=scope, schedule=schedule, mode=mode,
+                **({"replay_cache": replay_cache} if replay_cache is not None else {}),
                 goal=spec["goal"], limits=Limits(**spec["limits"]),
                 **({"backend": spec["backend"]} if "backend" in spec else {}),
                 workload=WorkloadSpec(**case["workload"]), caps=WorkloadCaps(**case["caps"]),
@@ -186,13 +250,121 @@ def write(root, name, raw):
     return {"path": str(name), "sha256": bytes_sha256hex(raw), "byte_count": len(raw)}
 
 
-def captured_trace(plan, spec, base):
-    """Authenticate the capture inputs before a consumer opens the route tensor."""
+def require_wire_image(plan, spec, wired, label="MTP"):
+    """Sidecar wires use the plan image even when export uses an audited upgrade."""
+    image = plan_serving_image(plan) or plan_serving_image(spec) or spec.get("image")
+    require(wired.get("environment") == at_plan_serving_image(plan, spec.get("environment"))
+            and isinstance(image, str) and image and wired.get("image") == image,
+            f"{label} wires and export-arm differ on environment")
+
+
+def read_wire_receipt(plan, spec, base, key, label, *extra):
+    ref = spec[key]
+    shard = read_pin(base, ref)
+    wired = shard["inputs"]
+    for field in ("plan_inputs", "topology", "source_files", *extra):
+        expected = spec[field].get("sha256") if isinstance(spec.get(field), dict) else None
+        actual = wired[field].get("sha256") if isinstance(wired.get(field), dict) else None
+        require(expected and expected == actual, f"{label} wires and export-arm differ on {field}")
+    if key == "mtp_wires" or plan.get("environment") or any({"image", "environment"} & doc.keys() for doc in (spec, wired)):
+        require_wire_image(plan, spec, wired, label)
+    return pin(base, ref).path.resolve().parent, shard
+
+
+def owns_lookup(topology, shard):
+    return shard["block"] == topology["blocks"][0]["module"] and shard["start"] == 0
+
+
+def embedding_catalog(plan, spec, base):
+    emb = plan.get("embedding")
+    require(emb, "unexpected embedding_wire without a planned embedding")
+    root, shard = read_wire_receipt(plan, spec, base, "embedding_wire", "embedding")
+    owner, entries, catalog = emb["owner"], embedding_entries(emb), shard["catalog"]
+    require(catalog.keys() == entries.keys() and all(group.keys() == {owner} for group in catalog.values()),
+            "embedding wire differs from planned owner or format")
+    for fmt, entry in entries.items():
+        row = catalog[fmt][owner]
+        require(isinstance(row, dict) and row["identity"]["unit"] == owner and row["identity"]["calibration"] is None
+                and row["identity"]["source"]["shape"] == emb["shape"]
+                and entry.items() <= row["identity"]["recipe"].items(), "embedding wire identity differs from plan")
+        name = row["rel_path"]
+        require(Path(name).name == name == row["file"] and stat.S_ISREG((root / name).lstat().st_mode),
+                "embedding wire must be a regular file in its shard directory")
+    return root, catalog
+
+
+def _capture_identity(plan):
+    """Inputs to the BF16 teacher, independent of the formats and serving runtime."""
+    fields = ("model", "config_sha256", "index_sha256", "profile", "architectures", "model_type",
+              "shared_files", "total_unique_params", "stacks")
+    require(isinstance(plan, dict) and isinstance(plan.get("stacks"), dict) and plan["stacks"],
+            "missing routed stacks")
+    env = plan.get("environment")
+    require(env is None or isinstance(env, dict), "invalid environment")
+    capture = env.get("capture") if env is not None else None
+    return dict({key: plan[key] for key in fields}, experts=campaign_experts(plan), capture=capture)
+
+
+def _routed_blocks(base, ref, stacks):
+    topology = read_pin(base, ref)
+    require(isinstance(topology, dict) and isinstance(topology.get("blocks"), list), "missing blocks")
+    routed = {}
+    for block in topology["blocks"]:
+        if isinstance(block, dict) and (module := block.get("module")) in stacks:
+            require(module not in routed, "duplicate routed block")
+            routed[module] = block.get("layer_index"), block["members"]
+    require(routed.keys() == stacks.keys(), "incomplete routed blocks")
+    return routed
+
+
+def _route_plan_dirs(plan, spec, base, inputs):
+    for key in ("plan_inputs", "topology"):
+        require(isinstance(inputs.get(key), dict) and is_sha256hex(inputs[key].get("sha256")),
+                f"route capture has different {key}")
+    if inputs["plan_inputs"]["sha256"] == spec["plan_inputs"]["sha256"]:
+        require(inputs["topology"]["sha256"] == spec["topology"]["sha256"], "route capture has different topology")
+        return set()
+
+    root = pin(base, spec["route_capture"]).path.parent
+    try:
+        previous = read_pin(root, inputs["plan_inputs"])
+        identity = _capture_identity(plan)
+        require(exact_json_equals(_capture_identity(previous), identity), "different teacher")
+        environment = inputs.get("environment")
+        if identity["capture"] is not None or environment is not None:
+            require(isinstance(environment, dict) and "capture" in environment
+                    and exact_json_equals(environment["capture"], identity["capture"]),
+                    "different capture environment")
+        tokens = [p["tokenizer_sha256"] for p in (previous, plan) if "tokenizer_sha256" in p]
+        require(all(map(is_sha256hex, tokens)) and len(set(tokens)) <= 1, "different tokenizer")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        raise ValueError("route capture has different plan_inputs") from error
+    try:
+        require(previous["topology_sha256"] == inputs["topology"]["sha256"]
+                and plan["topology_sha256"] == spec["topology"]["sha256"], "different topology binding")
+        prior = _routed_blocks(root, inputs["topology"], plan["stacks"])
+        require(exact_json_equals(prior, _routed_blocks(base, spec["topology"], plan["stacks"])),
+                "different routed blocks")
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise ValueError("route capture has different topology") from error
+    return {pin(root, inputs[key]).path.resolve().parent for key in ("plan_inputs", "topology")}
+
+
+def route_capture_input_dirs(plan, spec, base, *, verified=None):
+    """Authenticate the receipt and return the prior plan directories for read-only mounts."""
     require("route_capture" in spec and "routing_traces" in spec, "missing route capture receipt or trace")
-    capture = read_pin(base, spec["route_capture"])
+    # All rows in one jobs() call share a plan. Check the large plan files once per pinned receipt.
+    ref = pin(base, spec["route_capture"])
+    if verified is None:
+        verified = {}
+    if ref not in verified:
+        capture = read_pin(base, spec["route_capture"])
+        require(isinstance(capture, dict) and isinstance(capture.get("inputs"), dict), "missing route capture inputs")
+        verified[ref] = capture, _route_plan_dirs(plan, spec, base, capture["inputs"])
+    capture, directories = verified[ref]
     inputs = capture["inputs"]
-    for key in ("topology", "plan_inputs", "source_files", "fit_ids", "gate_ids"):
-        require(inputs[key]["sha256"] == spec[key]["sha256"], f"route capture has different {key}")
+    for key in ("source_files", "fit_ids", "gate_ids"):
+        require(key in spec and inputs[key]["sha256"] == spec[key]["sha256"], f"route capture has different {key}")
     binding = trace_digests(spec)
     mode = route_gate_population(spec)
     require(binding == trace_digests(inputs) and mode == route_gate_population(inputs),
@@ -210,7 +382,13 @@ def captured_trace(plan, spec, base):
             "route capture has different capture image")
     trace = spec["routing_traces"]
     require(capture["routing_traces"]["sha256"] == trace["sha256"], "route capture has different trace")
-    return trace
+    return directories
+
+
+def captured_trace(plan, spec, base):
+    """Authenticate the capture inputs before a consumer opens the route tensor."""
+    route_capture_input_dirs(plan, spec, base)
+    return spec["routing_traces"]
 
 
 #: New campaigns run grouped expert blocks, eight sequences per layer call (GB10 f6zXcxRvgRm: 4.06x the eager
@@ -346,7 +524,9 @@ def require_trace_pair(spec, base, *, plan=None, fit=None, gate=None, calibratio
     ``calibration`` its identity record, ``plan`` the campaign plan. Each tensor is bound to its manifest and
     pinned file, and the pair must be disjoint. With a plan, the traces must also have been sampled from this
     campaign's own checkpoint (config, index and every pinned source shard) and tokenizer, read from the plan's
-    model directory, so a stage given traces must mount it. A stage binds
+    model directory, so a stage given traces must mount it. A plan can carry ``tokenizer_sha256``, the identity
+    that ``build_tokenizer_identity`` gave for that directory: a stage that does not mount the directory then
+    uses the pin, and a stage that mounts it requires the pin to equal the directory's identity. A stage binds
     only what it read: Stage 0/1 read ``fit_ids`` and may hold a standard-text ``gate_ids``. One trace without
     the other refuses: a calibration draw is only measured against held-out tokens it is known not to share.
     """
@@ -373,10 +553,19 @@ def require_trace_pair(spec, base, *, plan=None, fit=None, gate=None, calibratio
             weights = lambda table: {name: sha for name, sha in table.items() if name.endswith(".safetensors")}
             if weights(files) != weights(pinned) or not pinned.items() <= files.items():
                 raise TraceDisjointnessError("checkpoint", "sampled from different source files than the campaign pins")
-        try:
-            identity = build_tokenizer_identity(plan["model"])["content_sha256"]
+        pinned = plan.get("tokenizer_sha256")
+        if "tokenizer_sha256" in plan and not is_sha256hex(pinned):
+            raise TraceDisjointnessError("tokenizer_sha256", "plan pin must be 64 lowercase hex digits")
+        try:  # only an absent model path (not a dangling link or an unsearchable one) takes the pin
+            try:  # ``os.path.lexists`` would read a ``PermissionError`` as absent
+                unmounted = pinned is not None and not os.lstat(plan["model"])
+            except FileNotFoundError:
+                unmounted = True
+            identity = pinned if unmounted else build_tokenizer_identity(plan["model"])["content_sha256"]
         except (KeyError, OSError, ValueError) as error:
             raise TraceDisjointnessError("tokenizer_sha256", f"campaign tokenizer unreadable: {error}") from error
+        if pinned not in (None, identity):
+            raise TraceDisjointnessError("tokenizer_sha256", "plan pin differs from the campaign model's tokenizer identity")
         if identity != fit_m["tokenizer_sha256"]:
             raise TraceDisjointnessError("tokenizer_sha256", "differs from the campaign model's tokenizer identity")
     return fit_m, gate_m
@@ -813,7 +1002,14 @@ def readonly_files(paths):
 
 def loader_inventory(checkpoint, *, snapshot=None, readonly=False):
     from tessera.checkpoint_identity import source_inventory
+    from tessera.shared_alphabet import SIDECAR_NAME
     shards = {p.name for p in checkpoint.glob("*.safetensors")}
+    if SIDECAR_NAME in shards:
+        shards.remove(SIDECAR_NAME)
+        if snapshot is not None:
+            snapshot.watch(checkpoint / SIDECAR_NAME)
+        if readonly:
+            readonly_files([checkpoint / SIDECAR_NAME])
     if readonly:
         readonly_files(checkpoint/n for n in shards | {"config.json"})
         if (checkpoint/INDEX).exists():
@@ -821,6 +1017,8 @@ def loader_inventory(checkpoint, *, snapshot=None, readonly=False):
             declared = campaign_json((checkpoint/INDEX).read_bytes())["weight_map"]
             require(set(declared.values()) == shards, "read-only shard inventory differs from the checkpoint index")
     mapping = source_inventory(checkpoint, snapshot=snapshot)
+    if not (checkpoint / INDEX).exists():
+        mapping = {k: v for k, v in mapping.items() if v != SIDECAR_NAME}
     require(set(mapping.values()) == shards, "safetensors loader inventory differs from the checkpoint index")
     return mapping
 

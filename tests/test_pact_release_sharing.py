@@ -105,6 +105,63 @@ def test_highs_receives_zero_absolute_and_relative_gaps(monkeypatch):
             for key in ("mip_abs_gap", "mip_rel_gap")] == [(_core.HighsStatus.kOk, 0.)] * 4
 
 
+@pytest.mark.parametrize("status, vector, expected", [
+    pytest.param(1, (0, 1, 0, 1, 0, 1), ("high", "low", "low"), id="over-byte-cap"),
+    pytest.param(1, (1, 1, 0, 0, 1, 0), ("high", "low", "low"), id="duplicate-row"),
+    pytest.param(1, (1, 0, 0, 1, 0, 1), ("low", "high", "high"), id="better-incumbent"),
+    pytest.param(1, (1, 0, 1, 0, 1, 0), ("high", "low", "low"), id="better-fallback"),
+    pytest.param(1, None, ("high", "low", "low"), id="no-incumbent"),
+    pytest.param(0, (1, 0, 1, 0, 1, 0), ("high", "low", "low"), id="success-with-higher-b2"),
+    pytest.param(0, (1, 1, 0, 0, 1, 0), None, id="invalid-success"),
+    pytest.param(2, None, None, id="infeasible"),
+])
+def test_highs_result_replays_budget_and_block_choices(monkeypatch, status, vector, expected):
+    from types import SimpleNamespace
+    from scipy import optimize
+    from prismaquant.pact_continuous_surface import Choice, water_fill
+
+    def solve(*args, options, **kwargs):
+        assert options["time_limit"] == 12.5
+        return SimpleNamespace(success=status == 0, status=status, x=vector, message="solver result")
+
+    monkeypatch.setattr(optimize, "milp", solve)
+    # The rounded allocation upgrades A. Only the joint B and C upgrade can beat it.
+    menus = {u: [Choice({u:"low"}, loss, 1), Choice({u:"high"}, 0., size)]
+             for u, loss, size in [("a", 5., 4), ("b", 3., 3), ("c", 3., 3)]}
+    if expected is None:
+        with pytest.raises(ValueError, match="no verified allocation: solver result"):
+            water_fill(menus, 7, time_limit=12.5)
+    else:
+        picks = water_fill(menus, 7, time_limit=12.5)
+        assert {u: c.assignments[u] for u, c in picks.items()} == dict(zip(menus, expected, strict=True))
+        assert sum(c.resident_bytes for c in picks.values()) == (7 if expected[0] == "low" else 6)
+
+
+@pytest.mark.parametrize("status, vector, byte_cap, latency_cap, accepted", [
+    (1, (1, 1, 1), 6, 4., True),
+    (1, (1, 1, 0), 5, 4., False),
+    (1, (1, 1, 1), 6, 3., False),
+    (1, None, 6, 4., False),
+    (2, None, 6, 3., False),
+])
+def test_highs_result_replays_shared_bytes_and_latency(monkeypatch, status, vector, byte_cap, latency_cap, accepted):
+    from types import SimpleNamespace
+    from scipy import optimize
+    from prismaquant.pact_continuous_surface import Choice, water_fill
+
+    def solve(*args, options, **kwargs):
+        assert options["time_limit"] == 30.
+        return SimpleNamespace(success=False, status=status, x=vector, message="solver result")
+
+    monkeypatch.setattr(optimize, "milp", solve)
+    menus = {u: [Choice({u:"high"}, 0., 1, 2., (("table", 4),))] for u in ("a", "b")}
+    if accepted:
+        assert water_fill(menus, byte_cap, latency_budget_ms=latency_cap) == {u: row[0] for u, row in menus.items()}
+    else:
+        with pytest.raises(ValueError, match="no verified allocation: solver result"):
+            water_fill(menus, byte_cap, latency_budget_ms=latency_cap)
+
+
 def test_reentry_aliases_and_wire_order():
     a = option("T1", "A", 1, ["a"])
     alias = option("T2", "A", 1, ["a"])

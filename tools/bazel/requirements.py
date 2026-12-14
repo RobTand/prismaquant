@@ -40,8 +40,8 @@ PYTHON = '3.12'
 TORCH_INDEX = 'https://download.pytorch.org/whl/cpu'
 TESSERA = 'https://github.com/RobTand/tessera/archive/{}.tar.gz'
 # This archive is installed separately with --no-deps and has no uv.lock entry.
-TESSERA_ARCHIVE = ('8c6fa26cd7fe84701ea90897f3bf75d143217799',
-                   '3826ea3ec651f1c664805b55e83aa2f486362bbaa5216f93e473e8d7ad43fad9')
+TESSERA_ARCHIVE = ('d5fab08085aa2551cfaa8a69d392cc5c262f7fb9',
+                   'c9d6906ae70f7f5a7ad7f36c3053091f43e378691e08f97dcb823b2ef86679a1')
 PIN = re.compile(r'^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*(?:==\s*([^\s;\\]+)|@\s*(\S+))', re.MULTILINE)
 
 

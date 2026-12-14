@@ -376,9 +376,9 @@ def test_signed_solver_selects_between_emitted_wire_and_resident_prices(tmp_path
     import torch
     from safetensors.torch import save_file
     from tessera import export_serving
-    from tessera.container import parse, plane_ranges
+    from tessera.container import parse
     from tessera.fused_frame import parse_fused
-    from tessera.planes import PlaneKind
+    from tessera.shared_alphabet import SIDECAR_NAME, read_shared_tables
 
     root = Path(__file__).resolve().parents[1]
     pin = json.loads((root / "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json").read_bytes())["commit"]
@@ -406,8 +406,8 @@ def test_signed_solver_selects_between_emitted_wire_and_resident_prices(tmp_path
     monkeypatch.setattr("sys.argv", ["export_tessera_serving", str(src), str(out), "--device", "cpu", "--no-verify",
                                      "--plan-json", str(menu), "--input-scales", str(scales)])
     export_serving.main()
-    shard, = out.glob("*.safetensors")
-    raw = shard.read_bytes()
+    assert {p.name for p in out.glob("*.safetensors")} == {"model.safetensors", SIDECAR_NAME}
+    raw = (out / "model.safetensors").read_bytes()
     length, = struct.unpack_from("<Q", raw)
     header = json.loads(raw[8:8 + length])
     data = raw[8 + length:]
@@ -415,17 +415,20 @@ def test_signed_solver_selects_between_emitted_wire_and_resident_prices(tmp_path
     scale = fused + ".trellis_input_global_scale"
     assert set(spans) == {scale, *(n + ".wire_bytes" for n in (fused, full, compact))}
     assert (header[scale]["dtype"], len(spans[scale])) == ("F32", 4)
-    assert len(parse_fused(spans[fused + ".wire_bytes"])) == 2
-    tables = []
-    for name in (full, compact):
-        member, = parse_fused(spans[name + ".wire_bytes"])
-        frame = parse(member.blob)
-        table, = [size for desc, _, size, _ in plane_ranges(frame.manifest, frame.terminal)
-                  if desc.kind == PlaneKind.ALPHABET]
-        tables.append(table)
-    assert tables[0] > 0 and tables[0] == tables[1]
+    tables = read_shared_tables(out / SIDECAR_NAME)
+    sidecar = (out / SIDECAR_NAME).stat().st_size
+    def digests(name):
+        return [parse(m.blob).manifest.shared_alphabet_sha256.hex() for m in parse_fused(spans[name + ".wire_bytes"])]
 
-    modules = json.loads((out / "tessera_serving_manifest.json").read_bytes())["modules"]
+    gate_table, up_table = digests(fused)
+    full_table, = digests(full)
+    compact_table, = digests(compact)
+    assert gate_table == up_table and full_table == compact_table
+    assert {key: len(value) for key, value in tables.items()} == {gate_table: 16384, full_table: 16384}
+    assert gate_table != full_table
+    manifest = json.loads((out / export_serving.WIRE_MANIFEST_NAME).read_bytes())
+    assert manifest["totals"]["on_disk_bytes"] == len(data) - len(spans[scale]) + sidecar
+    modules = manifest["modules"]
     def row(site, source, fmt, loss=0):
         m = modules[source]
         return option(site, fmt, wire=m["container_bytes"] + (4 if source == fused else 0),
@@ -436,10 +439,10 @@ def test_signed_solver_selects_between_emitted_wire_and_resident_prices(tmp_path
     blocks = [[row(n, full, "R1024"), row(n, compact, "R768", loss)] for n, loss in ((full, 3), (compact, 1))]
     families = pair.needs | blocks[0][0].needs
     assert len(families) == 2
-    bound = plan([pair], *blocks, prices={f: (0, (0,)) for f in families}, checkpoint={families: (0,)})
+    bound = plan([pair], *blocks, prices={f: (0, (0,)) for f in families}, checkpoint={families: (0,)}, wire=sidecar)
     saved_wire = len(spans[full + ".wire_bytes"]) - len(spans[compact + ".wire_bytes"])
     saved_resident = modules[full]["resident_bytes_resident_mode"] - modules[compact]["resident_bytes_resident_mode"]
-    wire = len(data) + saved_wire
+    wire = len(data) + sidecar + saved_wire
     resident = sum(m["resident_bytes_resident_mode"] for m in modules.values()) + saved_resident
     assert saved_wire > 0 and saved_resident > 0
     for byte_cap, rank_cap, compact_count in ((wire, resident, 0), (wire - 1, resident, 1),
@@ -450,7 +453,8 @@ def test_signed_solver_selects_between_emitted_wire_and_resident_prices(tmp_path
         assert dict(winner.assignment) == expected
         assert winner.totals.wire == wire - compact_count * saved_wire
         assert winner.totals.resident_by_rank == (resident - compact_count * saved_resident,)
-    assert solve(bound, Caps(wire, (resident - 2 * saved_resident - tables[0],), None, 0)).status == "infeasible"
+    too_small = resident - 2 * saved_resident - len(tables[full_table])
+    assert solve(bound, Caps(wire, (too_small,), None, 0)).status == "infeasible"
 
 
 def test_fixed_only_plan_reprices_actual_empty_set_and_stock_edges():

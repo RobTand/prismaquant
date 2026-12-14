@@ -9,6 +9,7 @@ from zipfile import ZipFile
 
 import pytest
 
+from prismaquant import pact_v2_binder as binder
 from prismaquant.commingling_receipt import _LAYOUT_COMMIT, ComminglingScope, load_commingling_penalties
 from prismaquant.digests import DIRECT_ASCII_STRICT, bytes_sha256hex
 from prismaquant.fused_tuple_pruner import EnumeratedTupleCandidate
@@ -143,6 +144,84 @@ def test_replay_3d_frontier_bytes_from_292083c93(tmp_path):
     digest = "55191882152f918e2536661e83f4c93338f773cc53701cc942359706fee3ffc9"
     check = replay_pareto_v2(doc, raw, digest, point_id=point["point_id"], **args)
     assert check.assignment_sha256 == DIRECT_ASCII_STRICT.sha256({"x": BF+"_R512"})
+
+
+def _cached_inputs(root, inputs):
+    scope = pin(root, "scope", inputs["expected_scope"])
+    cache = binder.ReplayBindingCache(inputs["receipt"], inputs["schedule"], scope)
+    return inputs | dict(expected_scope=scope, replay_cache=cache)
+
+
+def test_replay_binding_scales_weighted_signed_prices_exactly(menu):
+    for edge in menu.wire["boundary_rows"]:
+        edge["price"] = price(-19)
+    inputs = menu.inputs(workload=BLEND, objective="workload_ms", backend="python")
+    cached = _cached_inputs(menu.root, inputs)
+    plans = []
+    # The base scale includes the weight denominator 3. The cap still triples the value LCM.
+    for cap, scale in [(None, 3_000_000), ("1.5", 3_000_000), ("4/3", 9_000_000), ("5/3", 9_000_000)]:
+        change = dict(caps=replace(WIDE, latency_ms=cap))
+        expected = solve_and_publish_v2(**(inputs | change))
+        doc, binding, _ = binder._solve_document(**(cached | change))
+        assert doc["ticks_per_ms"] == scale
+        assert best(doc)["breakdown"]["edges"][0]["ticks"] == -19 * (scale // 1_000_000)
+        assert DIRECT_ASCII_STRICT.encoded(solve_and_publish_v2(**(cached | change))) == DIRECT_ASCII_STRICT.encoded(expected)
+        plans.append(binding.problem.plan)
+    assert plans[0] is plans[1] and plans[2] is plans[3] and plans[0] is not plans[2]
+    for token in (True, "NaN", "1e19", "1e-19", float("inf")):
+        change = dict(caps=replace(WIDE, latency_ms=token))
+        with pytest.raises(ValueError) as original:
+            solve_and_publish_v2(**(inputs | change))
+        with pytest.raises(ValueError) as shared:
+            solve_and_publish_v2(**(cached | change))
+        assert str(shared.value) == str(original.value)
+
+
+def test_cached_replay_checks_pins_workload_and_binding_policy(tmp_path):
+    inputs = _cached_inputs(tmp_path, historical_frontier_inputs(tmp_path)) | dict(backend="python")
+    workload = pin(tmp_path, "workload", asdict(inputs["workload"]))
+    doc = solve_and_publish_v2(**(inputs | dict(workload=workload)))
+    raw = DIRECT_ASCII_STRICT.encoded(doc)
+    digest = bytes_sha256hex(raw)
+
+    def replay(**changes):
+        return replay_pareto_v2(doc, raw, digest, point_id=None, **(inputs | dict(workload=workload) | changes))
+
+    assert [r.assignment_sha256 for r in replay()] == [DIRECT_ASCII_STRICT.sha256({"x": BF + f"_R{q}"}) for q in (1024, 512)]
+    for field in ("receipt", "schedule", "expected_scope"):
+        for change in (dict(path=tmp_path / "other"), dict(sha256="0" * 64)):
+            with pytest.raises(ValueError, match="^replay receipt, schedule or scope pin differs$"):
+                replay(**{field: replace(inputs[field], **change)})
+    with pytest.raises(ValueError, match="unattested execution mode"):
+        replay(mode="other")
+    workload.path.write_bytes(b"{}")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        replay()
+    with pytest.raises(ValueError, match="frontier SHA-256 mismatch"):
+        replay_pareto_v2(doc, raw + b" ", digest, point_id=None, **inputs)
+
+    def solve(**changes):
+        return binder._solve_document(**(inputs | changes))
+
+    base = solve()[1].problem.plan
+    assert solve(objective="workload_ms")[1].problem.plan is not base
+    assert solve(objective="workload_ms", workload=prefill_workload(2048))[0]["status"] == "coverage_error"
+    assert "positive active phase timings" in solve(max_loss_rel=0)[0]["first_refusal"]
+    assert solve(format_check=str)[1].problem.plan is not base
+
+    def reject(fmt):
+        raise ValueError("excluded")
+
+    refused = solve(format_check=reject)[0]
+    assert refused["status"] == "coverage_error" and refused["first_refusal"] == f"{BF}_R1024: excluded"
+
+
+def test_cached_replay_preserves_plan_validation_refusal(menu):
+    invalid = replace(menu.schedule, placement=replace(menu.schedule.placement, fixed=(-1,)))
+    inputs = menu.inputs(schedule=invalid, backend="python")
+    expected = solve_and_publish_v2(**inputs)
+    assert expected["status"] == "coverage_error" and expected["ticks_per_ms"] == 1_000_000
+    assert solve_and_publish_v2(**_cached_inputs(menu.root, inputs)) == expected
 
 
 def test_replay_non_first_frontier_point_and_refuse_each_changed_input(menu):
@@ -330,6 +409,10 @@ def test_signed_site_residual_and_hold_for_fused_and_split_readers(tmp_path, fus
     block, = point["breakdown"]["blocks"]
     assert (block["isolated_ticks"], block["site_ticks"], block["block_ticks"]) == ([1_000_000], [{key[0]: -57}], [999_943])
     assert point["breakdown"]["checkpoint_ticks"] == [33]
+    finer = case.inputs(caps=replace(cap, latency_ms="3/7"), backend="python")
+    scaled = solve_and_publish_v2(**_cached_inputs(tmp_path, finer))
+    assert scaled == solve_and_publish_v2(**finer)
+    assert best(scaled)["breakdown"]["blocks"][0]["site_ticks"] == [{key[0]: -399}]
     assert case.run(caps=replace(cap, placement=(29,)))["status"] == "infeasible"
     wire["site_rows"][0]["price"] = price(0, hold=True)
     refused = case.run(caps=replace(cap, wire=0))

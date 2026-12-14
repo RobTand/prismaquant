@@ -8,6 +8,9 @@ import stat
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_range_sha256hex, file_sha256hex
 from .pact_campaign_io import bind_source, campaign_json, pin, read_pin, require, source_model_config, write
 from .pact_campaign_roles import validate_serving_targets
+from .pact_embedding import selected_format
+from .pact_checkpoint_files import authenticated_tables
+from .pact_campaign_io import embedding_catalog, read_wire_receipt, require_wire_image as require_wire_image
 from .source_read_plan import read_safetensors_header, read_tensor_header, tensor_span
 from .streamed_model_identity import sha256_files
 
@@ -94,7 +97,10 @@ def authenticated_fixed_source(plan, expected_files):
     snapshot = SourceSnapshot(model, SourceDigestCache.fingerprint)
     source = source_identity(model, snapshot=snapshot)
     bind_source(plan, source, expected_files)
-    identities = passthrough_identity(model, source["tensors"], plan["fixed_source_bytes"])
+    keys = set(plan["fixed_source_bytes"])
+    if "BF16" in (emb := plan.get("embedding", {})).get("formats", ()):
+        keys.add(emb["tensor"])
+    identities = passthrough_identity(model, source["tensors"], keys)
     config = source_model_config(plan)
     snapshot.require_unchanged()
     return identities, config
@@ -165,6 +171,7 @@ def read_rank_frame_receipt(plan, modules, checkpoint, campaign):
 
 def bind_export(checkpoint, plan, binding, *, composed=True, modules=None, campaign=None):
     """Check the files that the loader will open against the completed export."""
+    authenticated_tables(checkpoint, binding=binding)
     mapping = loader_inventory(checkpoint)
     index = checkpoint/INDEX
     shared = plan["shared_files"] if composed else {}
@@ -430,45 +437,6 @@ def _cache_manifest(directory, source, units, tree, embedding):
     return dict(schema=cached_unit.COMPOSED_CACHE_SCHEMA, source=source, children=children), ()
 
 
-def require_wire_image(plan, spec, wired, label="MTP"):
-    """Sidecar wires use the plan image even when export uses an audited upgrade."""
-    from .pact_campaign_io import at_plan_serving_image, plan_serving_image
-
-    image = plan_serving_image(plan) or spec.get("image")
-    require(wired.get("environment") == at_plan_serving_image(plan, spec.get("environment"))
-            and isinstance(image, str) and image and wired.get("image") == image,
-            f"{label} wires and export-arm differ on environment")
-
-
-def _read_wire_receipt(plan, spec, base, key, label, *extra):
-    ref = spec[key]
-    shard = read_pin(base, ref)
-    wired = shard["inputs"]
-    for field in ("plan_inputs", "topology", "source_files", *extra):
-        expected = spec[field].get("sha256") if isinstance(spec.get(field), dict) else None
-        actual = wired[field].get("sha256") if isinstance(wired.get(field), dict) else None
-        require(expected and expected == actual, f"{label} wires and export-arm differ on {field}")
-    if key == "mtp_wires" or plan.get("environment") or any({"image", "environment"} & doc.keys() for doc in (spec, wired)):
-        require_wire_image(plan, spec, wired, label)
-    return pin(base, ref).path.resolve().parent, shard
-
-
-def _embedding_catalog(plan, spec, base):
-    emb = plan.get("embedding")
-    require(emb, "unexpected embedding_wire without a planned embedding")
-    root, shard = _read_wire_receipt(plan, spec, base, "embedding_wire", "embedding")
-    owner, fmt, catalog = emb["owner"], emb["format"], shard["catalog"]
-    require(catalog.keys() == {fmt} and catalog[fmt].keys() == {owner}, "embedding wire differs from planned owner or format")
-    row = catalog[fmt][owner]
-    require(isinstance(row, dict) and row["identity"]["unit"] == owner and row["identity"]["calibration"] is None
-            and row["identity"]["source"]["shape"] == emb["shape"]
-            and emb["entry"].items() <= row["identity"]["recipe"].items(), "embedding wire identity differs from plan")
-    name = row["rel_path"]
-    require(Path(name).name == name == row["file"] and stat.S_ISREG((root / name).lstat().st_mode),
-            "embedding wire must be a regular file in its shard directory")
-    return root, catalog, {owner: fmt}
-
-
 def _require_hout_exporter(command, env):
     import subprocess
 
@@ -508,8 +476,7 @@ def export_arm(spec, base, output, *, cached_producer=None):
     In a container the body is a read-only mount. On a host it is the
     ``body_view`` directory: its files must be the pinned mounts' inodes, and
     the source snapshot fences them from hashing to the end of the export.
-    Tessera runs from the tree this process imported, which the launcher
-    checked, and writes no bytecode into it.
+    The exporter checks the cache manifest before it loads any producer.
     """
     import subprocess
     import sys
@@ -527,7 +494,8 @@ def export_arm(spec, base, output, *, cached_producer=None):
     if device == "cuda":
         require_spark_host()  # Only a Spark export holds a GPU.
     plan = read_pin(base,spec["plan_inputs"])
-    embedding = _embedding_catalog(plan, spec, base) if "embedding_wire" in spec else None
+    emb = plan.get("embedding")
+    wires = embedding_catalog(plan, spec, base) if "embedding_wire" in spec else None
     container = export_environment(plan, spec, upgrade=True)
     runtime_pin = load_tessera_serving_runtime_pin()
     require_pinned_tessera_runtime(runtime_pin)
@@ -539,6 +507,19 @@ def export_arm(spec, base, output, *, cached_producer=None):
     require(table["plan_inputs"]["sha256"] == spec["plan_inputs"]["sha256"], "different shared wire catalog")
     require(table["source_files"]["sha256"] == spec["source_files"]["sha256"], "different catalog source")
     assignment = read_pin(base,spec["assignment"])
+    embedding = None
+    fmt = selected_format(emb, assignment) if emb else None
+    if emb and "formats" in emb:
+        assignment.pop(emb["owner"])
+        if fmt != "BF16":
+            if wires is None:
+                wires = None, table["catalog"]
+            else:
+                cached = table["catalog"].get(fmt, {}).get(emb["owner"])
+                require(cached and cached["blob_sha256"] == wires[1][fmt][emb["owner"]]["blob_sha256"],
+                        "embedding wire differs from Stage 1")
+    if wires and fmt != "BF16":
+        embedding = (*wires, {emb["owner"]: fmt})
     topology = read_pin(base,spec["topology"])
     for module, members in plan["fixed_members"].items():
         assignment.update(dict.fromkeys(members, topology["fixed_wire_manifest"][module]))
@@ -551,7 +532,7 @@ def export_arm(spec, base, output, *, cached_producer=None):
     if mtp_plan:
         require("mtp_wires" in spec and "mtp_hessian_reference" in spec,
                 "export-arm with mtp_plan requires pinned mtp_wires and mtp_hessian_reference")
-        mtp_root, mtp_shard = _read_wire_receipt(plan, spec, base, "mtp_wires", "MTP", "mtp_hessian_reference")
+        mtp_root, mtp_shard = read_wire_receipt(plan, spec, base, "mtp_wires", "MTP", "mtp_hessian_reference")
         mtp_inputs = mtp_shard["inputs"]
         mtp_hessian = pin(base, spec["mtp_hessian_reference"])
         require(file_sha256hex(mtp_hessian.path) == mtp_hessian.sha256, "MTP fit Hessian reference differs from pin")
@@ -570,6 +551,8 @@ def export_arm(spec, base, output, *, cached_producer=None):
     source, source_config, source_id, snapshot, source_cache, proof = export_source(
         plan, spec, base, body=bool(plan["shared_files"]), container=container)
     passthrough = proof["passthrough"] if proof else passthrough_identity(source, source_id["tensors"], plan["fixed_source_bytes"])
+    if fmt == "BF16":
+        passthrough = passthrough | passthrough_identity(source, source_id["tensors"], [emb["tensor"]])
     exporter = [sys.executable, "-B", "-m", "tessera.export_serving"]
     imports = os.pathsep.join(str(Path(m.__file__).resolve().parents[1]) for m in (sys.modules[__package__], tessera))
     env = os.environ | {"TESSERA_GIT": runtime_pin.producer_commit, "PYTHONPATH": imports, "PYTHONDONTWRITEBYTECODE": "1"}
@@ -591,7 +574,8 @@ def export_arm(spec, base, output, *, cached_producer=None):
         manifest = write(directory, "manifest.json", codec.encoded(document))
         destination = directory / "part" if head_image else checkpoint
         cmd = [*exporter,str(source),str(destination),"--plan-json",str(plan_path),
-               "--device",device,"--cached-units",str(directory/manifest["path"]),"--hessian",str(hessian_arg),
+               "--device",device,"--cached-units",str(directory/manifest["path"]),
+               "--cached-units-sha256",manifest["sha256"],"--hessian",str(hessian_arg),
                "--producer-authority",str(AUTHORITY_PATH),"--source-digest-cache",str(cache_path)]
         if hout is not None:
             from safetensors.torch import save_file
@@ -616,10 +600,22 @@ def export_arm(spec, base, output, *, cached_producer=None):
     quantization = config.pop("quantization_config")
     require(codec.encoded(config) == codec.encoded(source_config),
             "export changed the source configuration")
-    manifest = campaign_json((checkpoint / "tessera_serving_manifest.json").read_bytes())
+    raw = (checkpoint / "tessera_serving_manifest.json").read_bytes()
+    manifest = campaign_json(raw)
+    tables = authenticated_tables(checkpoint, manifest)
     validate_serving_targets(quantization, manifest["modules"], architectures=config.get("architectures"))
+    if fmt == "BF16":
+        require(emb["owner"] in quantization["ignore"] and emb["owner"] not in manifest["modules"],
+                "raw embedding must be ignored by Tessera")
     snapshot.require_unchanged()
     exported = source_identity(checkpoint)
+    if tables:
+        name = manifest["shared_alphabets"]["file"]
+        if name in exported["files"]:
+            require(INDEX not in exported["auxiliary_sha256"] and
+                    exported["files"].pop(name) == manifest["shared_alphabets"]["sha256"],
+                    "shared alphabets must be outside the loader index")
+            exported["tensors"] = {k: v for k, v in exported["tensors"].items() if v != name}
     index_sha = (codec.sha256(composed_index(checkpoint, exported["tensors"], plan["shared_files"]))
                  if plan["shared_files"] else exported["auxiliary_sha256"].get(INDEX))
     require(passthrough_identity(checkpoint, exported["tensors"], passthrough) == passthrough,
@@ -632,6 +628,7 @@ def export_arm(spec, base, output, *, cached_producer=None):
     write(output, "export_binding.json", codec.encoded(dict(plan_inputs_sha256=spec["plan_inputs"]["sha256"],
           source_files_sha256=table["source_files"]["sha256"], rank_frames=rank_frames, index_sha256=index_sha,
           **({"image": spec["image"]} if "image" in spec else {}), body_index_sha256=exported["auxiliary_sha256"].get(INDEX),
-          manifest_sha256=file_sha256hex(checkpoint/"tessera_serving_manifest.json"),
+          manifest_sha256=bytes_sha256hex(raw),
+          **(dict(shared_alphabets=manifest["shared_alphabets"]) if tables else {}),
           **{k:exported[k] for k in ("config_sha256", "files", "tensors")})))
     write(output,"source_digest_receipt.json",codec.encoded(source_cache.receipt()))

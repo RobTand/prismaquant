@@ -25,7 +25,6 @@ from prismaquant.digests import (
 )
 from prismaquant import tessera_calibration_cache as calibration_cache
 from prismaquant.tessera_calibration_cache import (
-    _json,
     _load_execution,
     fold_load_receipt,
     merge_load_execution,
@@ -50,7 +49,7 @@ def test_the_changed_writer_writes_those_bytes(tmp_path):
     inputs, rows = _table()
     for index, value in enumerate(inputs["json_file_values"]):
         target = tmp_path / f"capture-{index}.json"
-        _json(target, value)
+        calibration_cache.atomic_write_json(target, value)
         assert target.read_bytes().hex() == rows[f"A{index}"]["hex"]
 
 

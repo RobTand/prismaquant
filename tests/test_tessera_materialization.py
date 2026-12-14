@@ -379,7 +379,7 @@ def _completed(selection, monkeypatch, *, hessian=False):
         _capture, _scales, capture_digest = tc.write_export_inputs(root,
             hessians={n:torch.eye(N) for n in _units()}, hessian_rows={n:8 for n in _units()},
             hessian_identity=calibration, static_scales={}, static_scale_policy='fixture')
-    tm._json(root/'complete.json', dict(identity=identity, group=0, units=sorted(_units()),
+    tm.atomic_write_json(root/'complete.json', dict(identity=identity, group=0, units=sorted(_units()),
         calibration_identity=calibration, capture_sha256=capture_digest))
     return path, root
 
@@ -409,7 +409,7 @@ def test_finalize_refuses_incomplete_or_contradictory_evidence(selection, monkey
     elif defect == 'completion':
         data = json.loads((root/'complete.json').read_text())
         data['units'].remove(selection.missing)
-        tm._json(root/'complete.json', data)
+        tm.atomic_write_json(root/'complete.json', data)
     elif defect == 'producer':
         monkeypatch.setattr(ReceiptAPI, 'encoder_source_sha256', lambda self:'changed')
     elif defect == 'recipe':
@@ -436,7 +436,7 @@ def test_finalize_unions_hessians_and_requires_exact_priced_overlap(selection, m
         static_scales={}, static_scale_policy='fixture')
     complete = json.loads((root/'complete.json').read_text())
     complete['capture_sha256'] = digest
-    tm._json(root/'complete.json', complete)
+    tm.atomic_write_json(root/'complete.json', complete)
     with pytest.raises(RuntimeError, match='disagrees with priced overlap'):
         tm.finalize(path)
     assert not selection.output.exists()

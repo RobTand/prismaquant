@@ -1,5 +1,10 @@
 # prismaquant release: build, verify, publish to PyPI, attach to a GitHub Release.
 #
+# ARTIFACTS: one sdist and two platform wheels (linux x86_64 and aarch64). Each
+# platform wheel is the pure wheel that the sdist builds, plus the 14 Rust
+# engines of rust/crates and their SHA-256 pins (docs/RELEASING.md). The pure
+# wheel is not published: it has no engine.
+#
 # TRIGGER: tag pushes matching `v*` ONLY. There is deliberately no
 # `push: branches:` and no `release:` trigger, so this file is safe to merge
 # before the PyPI project exists — merging it, or any later commit to main, can
@@ -64,10 +69,11 @@ jobs:
       - name: twine check
         run: python -m twine check --strict dist/*
 
-      # prismaquant is pure Python, so the packaging risk is the runtime JSON
+      # The Python package's packaging risk is the runtime JSON
       # (model-structure + serving-constraint specs) and run-pipeline.sh. A
       # package-data regression still imports cleanly and only fails when a
-      # user asks for a profile, so it must be caught here.
+      # user asks for a profile, so it must be caught here. The pure wheel
+      # comes from the sdist, so this step also proves that the sdist builds.
       - name: Assert runtime data files are packaged
         run: python .github/scripts/check_dist.py dist .
 
@@ -107,18 +113,30 @@ jobs:
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
-          name: dist
-          path: dist/
+          name: sdist
+          path: dist/*.tar.gz
           if-no-files-found: error
 
-  # The gate a broken package cannot pass: the wheel is installed
-  # non-editably into a clean interpreter, the tests are staged OUTSIDE the
-  # checkout so imports cannot fall back to the source tree, and the runtime
-  # specs must resolve from site-packages.
-  verify:
-    name: verify installed wheel
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: pure-wheel
+          path: dist/*.whl
+          if-no-files-found: error
+
+  # One platform wheel for each architecture, built on a runner of that
+  # architecture: the pure wheel from `build`, plus the engines that cargo
+  # builds here with each crate's Cargo.lock. The runner's own cargo is the one
+  # the hosted Bazel lane uses (bazel-hosted.yml) on both runners. The wheel
+  # platform tag is the glibc of this runner (manylinux_2_39 on ubuntu-24.04).
+  wheel:
+    name: platform wheel (${{ matrix.arch }})
     needs: build
-    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
@@ -128,7 +146,51 @@ jobs:
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
         with:
-          name: dist
+          name: pure-wheel
+          path: pure
+
+      # --all also builds pq-graph-rs. Both tools import only the standard
+      # library and the stdlib-only modules of the checkout.
+      - name: Build the Rust engines and the platform wheel
+        run: |
+          set -euo pipefail
+          cargo --version
+          python tools/build_rust_engines.py --all
+          mkdir dist
+          python tools/build_platform_wheel.py pure/*.whl rust/target/engines.json dist
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          ls dist/*-py3-none-manylinux_*_${{ matrix.arch }}.whl
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: wheel-${{ matrix.arch }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  # The gate a broken package cannot pass: each platform wheel is installed
+  # non-editably into a clean interpreter on a runner of its architecture, the
+  # checks are staged OUTSIDE the checkout so imports cannot fall back to the
+  # source tree, and the runtime specs and the Rust engines must resolve from
+  # site-packages. This runner has no Rust build tree and no engine variable.
+  verify:
+    name: verify installed wheel (${{ matrix.arch }})
+    needs: wheel
+    strategy:
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+        with:
+          name: wheel-${{ matrix.arch }}
           path: dist
 
       # CPU torch explicitly: the default PyPI wheel drags a full CUDA stack
@@ -146,7 +208,9 @@ jobs:
       # cannot fall back to the checkout: it must resolve from site-packages,
       # every serving profile must load out of the installed JSON, the
       # model-structure specs and run-pipeline.sh must be present in the
-      # package, and the CLI must work.
+      # package, the CLI must work, and each of the 14 engines must come from
+      # the install and match its pin. The five libraries must load, pq-io-rs
+      # must hash a file, and the pq-graph-rs binary must run.
       #
       # This is deliberately NOT "re-run the whole suite against the install".
       # A large part of the suite asserts REPOSITORY invariants rather than
@@ -163,9 +227,49 @@ jobs:
           CUDA_VISIBLE_DEVICES: ""
         run: python "${GITHUB_WORKSPACE}/.github/scripts/check_installed.py"
 
+  # The release set, checked as one: exactly the sdist and the two platform
+  # wheels. Each wheel must carry every tracked package file and every engine,
+  # each an ELF file of the wheel's architecture that matches its pin and needs
+  # no host library outside the manylinux policy (PEP 600). PyPI refuses a
+  # plain linux_<arch> tag, so the check requires manylinux tags.
+  dist:
+    name: assemble + verify the release set
+    needs: [build, wheel]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+        with:
+          name: sdist
+          path: dist
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+
+      - name: twine check + engines in each platform wheel
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip twine
+          python -m twine check --strict dist/*
+          python .github/scripts/check_dist.py dist . x86_64 aarch64
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
   publish:
     name: publish to ${{ needs.build.outputs.environment }}
-    needs: [build, verify]
+    needs: [build, verify, dist]
     runs-on: ubuntu-24.04
     # A fork that pushes a v* tag must never attempt to publish prismaquant.
     if: github.repository == 'RobTand/prismaquant'
@@ -196,7 +300,7 @@ jobs:
 
   github-release:
     name: github release
-    needs: [build, publish]
+    needs: [build, dist, publish]
     runs-on: ubuntu-24.04
     permissions:
       contents: write   # only this job may write to the repo

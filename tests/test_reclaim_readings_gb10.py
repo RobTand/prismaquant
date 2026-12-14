@@ -48,6 +48,15 @@ says why. Anywhere else, a missing CUDA device or cgroup fails the probe
 rather than skipping it: a skipped probe certifies nothing. Each reading is
 printed as one ``reclaim-reading`` JSON line, so a run with ``-s`` is the
 receipt.
+
+A passing run also keeps its evidence (PQ #3352). Each case writes one
+``reclaim_evidence_<case>.json`` (``reclaim_evidence.evidence_dir`` says
+where) before it asserts anything. The record holds the device that torch
+reports, the kernel driver's version line, the cgroup and its processes, the
+readings, the payload and the device allocator's bytes. A case then fails
+unless its record qualifies: the device is a GB10, and the cgroup and the
+device allocator account for the host's rise. A host rise that they do not
+account for is another process's, so it is not evidence of this reclaimer.
 """
 from __future__ import annotations
 
@@ -55,6 +64,7 @@ import json
 import os
 import time
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -66,6 +76,7 @@ from prismaquant import joint_statistics_replay as replay
 from prismaquant import memory_management as mm
 
 from cgroup_readings import READING_GRAIN, committed, own_cgroup, pages, quiet, renders
+from reclaim_evidence import evidence, evidence_dir, write_evidence
 
 pytestmark = pytest.mark.own_cgroup
 
@@ -107,8 +118,34 @@ def _reading(scope, device):
     torch.cuda.synchronize(device)
     reading = committed(scope)
     reading["reserved"] = int(torch.cuda.memory_reserved(device))
+    reading["allocated"] = int(torch.cuda.memory_allocated(device))
     reading.update(_host())
     return reading
+
+
+def _identity(scope, device):
+    """The device, the driver and the cgroup that a case is read on, taken before its first reading."""
+    properties = torch.cuda.get_device_properties(device)
+    try:  # the NVIDIA kernel driver's own version line; a record without it does not qualify
+        driver = Path("/proc/driver/nvidia/version").read_text().splitlines()[0].strip()
+    except (OSError, IndexError):
+        driver = None
+    return dict(
+        device=dict(name=torch.cuda.get_device_name(device),
+                    capability=list(torch.cuda.get_device_capability(device)),
+                    total_memory=properties.total_memory, uuid=str(getattr(properties, "uuid", "")),
+                    integrated=getattr(properties, "is_integrated", None),
+                    torch=str(torch.__version__), cuda=torch.version.cuda, driver_version=driver),
+        cgroup=dict(scope=str(scope), pid=os.getpid(),
+                    pids=[int(pid) for pid in (scope / "cgroup.procs").read_text().split()]))
+
+
+def _retained(tmp_path, case, identity, before, after, settled, freed, declared):
+    """Keep the case's evidence before anything is asserted on it; why it does not qualify."""
+    record = evidence(case, before=before, after=after, settled=dict(settled, seconds=SETTLE_SECONDS),
+                      freed=freed, declared=declared, grain=READING_GRAIN, **identity)
+    print("reclaim-evidence " + str(write_evidence(evidence_dir(tmp_path), record)))
+    return record["unqualified"]
 
 
 def _settled():
@@ -138,6 +175,7 @@ def _freed(total):
 
 def test_a_render_stream_reclaim_lowers_what_it_declares(tmp_path, device):
     scope = own_cgroup()
+    identity = _identity(scope, device)
     cache, keys, each = renders(tmp_path, COUNT, SHAPE)
     entries = [entry for group in range(COUNT // PER_GROUP)
                for entry in cache.retained_read_entries(
@@ -150,6 +188,8 @@ def test_a_render_stream_reclaim_lowers_what_it_declares(tmp_path, device):
             freed = stream.reclaim(_freed(COUNT * each))
             after = _reading(scope, device)
             settled = _settled()
+    unqualified = _retained(tmp_path, "render_stream", identity, before, after, settled, freed,
+                            replay.RENDER_STREAM_RECLAIM_LOWERS)
     dropped = freed // each
     assert freed == dropped * each > 0
     drops, lowered = _moved("render_stream", before, after, settled, freed)
@@ -157,10 +197,12 @@ def test_a_render_stream_reclaim_lowers_what_it_declares(tmp_path, device):
     assert freed - READING_GRAIN <= drops["committed"] <= dropped * pages(each) + READING_GRAIN
     assert drops["reserved"] == 0
     assert lowered == replay.RENDER_STREAM_RECLAIM_LOWERS
+    assert not unqualified, unqualified
 
 
-def test_a_render_device_cache_reclaim_lowers_what_it_declares(device):
+def test_a_render_device_cache_reclaim_lowers_what_it_declares(tmp_path, device):
     scope = own_cgroup()
+    identity = _identity(scope, device)
     source = torch.zeros(SHAPE, dtype=torch.float32, device=device)
     rendered = torch.ones(SHAPE, dtype=torch.bfloat16)
     each = rendered.numel() * rendered.element_size()
@@ -176,15 +218,19 @@ def test_a_render_device_cache_reclaim_lowers_what_it_declares(device):
     freed = cache.reclaim(_freed(COUNT * each))
     after = _reading(scope, device)
     settled = _settled()
+    unqualified = _retained(tmp_path, "render_cache", identity, before, after, settled, freed,
+                            replay.RENDER_CACHE_RECLAIM_LOWERS)
     assert freed == _freed(COUNT * each)
     drops, lowered = _moved("render_cache", before, after, settled, freed)
     # None of it was charged to the memcg.
     assert abs(drops["committed"]) <= READING_GRAIN
     assert lowered == replay.RENDER_CACHE_RECLAIM_LOWERS
+    assert not unqualified, unqualified
 
 
-def test_a_spill_replay_reclaim_lowers_what_it_declares(device):
+def test_a_spill_replay_reclaim_lowers_what_it_declares(tmp_path, device):
     scope = own_cgroup()
+    identity = _identity(scope, device)
     block = spill_mod.SPILL_SEAL_BLOCK_BYTES
     read_bytes = spill_mod.READ_BYTES - block
     held = spill_mod._host_buffer_bytes(read_bytes, block, True)
@@ -212,9 +258,12 @@ def test_a_spill_replay_reclaim_lowers_what_it_declares(device):
             freed = spill_mod.StageBReplaySpill.reclaim_replay(spill, _freed(count * held))
             after = _reading(scope, device)
             settled = _settled()
+    unqualified = _retained(tmp_path, "spill_replay", identity, before, after, settled, freed,
+                            replay.SPILL_REPLAY_RECLAIM_LOWERS)
     assert freed >= _freed(count * held)
     drops, lowered = _moved("spill_replay", before, after, settled, freed)
     # The pinned buffers' pages, to within the cgroup reading's grain.
     assert freed - READING_GRAIN <= drops["committed"] <= freed + READING_GRAIN
     assert drops["reserved"] == 0
     assert lowered == replay.SPILL_REPLAY_RECLAIM_LOWERS
+    assert not unqualified, unqualified

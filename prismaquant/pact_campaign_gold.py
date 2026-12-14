@@ -2,12 +2,13 @@
 from contextlib import ExitStack
 from io import BytesIO
 import os
+import stat
 from math import exp, isclose, isfinite, sqrt
 from pathlib import Path
 from statistics import mean, stdev
 
 from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256
-from .pact_checkpoint_files import audit_wires, require_sidecar_frames
+from .pact_checkpoint_files import audit_wires, require_priced_alphabets, require_sidecar_frames
 from .pact_campaign_io import (
     cell_attests_launch, campaign_json, campaign_label, pin, read_pin, require, require_campaign_runtime,
     receipt_trace_digests, require_plan_serving_image, verify_served_native_extensions, write,
@@ -84,9 +85,22 @@ def _window_layout(shape, dtype):
 
 
 def _open_window(path, mode):
+    """Open a teacher window to write, or read it through ``open_regular`` after folding each ``..``.
+
+    The kernel resolves ``x/..`` through ``x``, so a ``..`` folds only a real directory ``x``, never a symlink.
+    """
     from .staged_manifest import open_regular
 
-    return open(open_regular(Path(path).absolute()) if mode == "rb" else path, mode)
+    if mode != "rb":
+        return open(path, mode)
+    parts = []
+    for part in Path(path).absolute().parts:
+        if part != "..":
+            parts.append(part)
+        elif len(parts) > 1:
+            require(stat.S_ISDIR(os.lstat(Path(*parts)).st_mode), "teacher window path crosses a symlink")
+            parts.pop()
+    return open(open_regular(Path(*parts)), mode)
 
 
 def _check_window(stream, record, shape):
@@ -170,15 +184,36 @@ def score_window(probe, tokens, destination, teacher):
                 token=int(head.argmax()), logp=float(head.max()), vocab_size=vocab_size)
 
 
-def payload_accounting(plan, priced, containers):
-    """Return the wire bytes and the bits per quantizable parameter of an arm on the wire basis of the schedule.
+def teacher_index(gold, scope, gate, ids):
+    """Refuse a ``teacher_logits.json`` index of another gate or with malformed window metadata."""
+    teacher_windows(gold, gate, ids)
+    require(gold.get("scope_digest") == scope.digest() and gold.get("model_sha256") == scope.checkpoint_sha256,
+            "wrong held-out teacher")
 
-    The basis is the block and pinned frames. The embedding and MTP sidecars have no quantizable_params,
-    so their frames are in neither count.
-    """
+
+def teacher_windows(gold, gate, ids):
+    """Check the token binding and file layout independently of a serving campaign."""
+    windows = gold.get("windows") if isinstance(gold, dict) else None
+    require(isinstance(windows, list) and all(isinstance(w, dict) for w in windows), "invalid teacher window metadata")
+    require(gold.get("gate_ids_sha256") == gate and len(windows) == len(ids), "wrong held-out teacher")
+    dtype = gold.get("stored_dtype")
+    require((gold.get("schema") == LOGIT_SCHEMA and dtype in LOGIT_DTYPES)
+            or ("schema" not in gold and dtype == "float64"), "invalid teacher window schema or dtype")
+    shape = [len(ids[0])-1, gold.get("vocab_size")]
+    require(type(shape[1]) is int and shape[1] > 0 and gold.get("shape") == [len(ids), *shape] and all(
+        w.get("dtype") == dtype and w.get("shape") == shape and {"path", "sha256", "byte_count"} <= w.keys()
+        and isinstance(w["path"], str) and os.path.basename(w["path"]) == w["path"] not in ("", ".", "..")
+        for w in windows), "invalid teacher window metadata")
+
+
+def payload_accounting(plan, priced, containers):
+    """Count all selectable weights and pinned frames on the same basis as Stage 3."""
     from .pact_campaign_plan import dispatched_modules
+    from .pact_embedding import lookup_wire_bytes
 
     wire = sum(dispatched_modules(plan, containers).values())
+    if "formats" in (emb := plan.get("embedding", {})):
+        wire += containers.get(emb["owner"], lookup_wire_bytes("BF16", emb["shape"], None))
     return wire, 8 * (wire - sum(priced["fixed_frames"].values())) / priced["quantizable_params"]
 
 
@@ -342,6 +377,32 @@ def matches_serving_scope(runtime, scope):
 
 def served_arm(spec, base, output, plan, modules, assignment, runtime, call, forward, labels, manifest_ref, scope, scales,
                *, contract_raw):
+    """Score one teacher or one served arm on the gate of one Stage 2 receipt.
+
+    The receipt fixes the gate and the trace pair. ``stage4_scope`` requires ``spec["gate_ids"]`` to be the
+    receipt's ``gate_ids`` evidence and the plan to be the plan of the receipt's scope. ``receipt_trace_digests``
+    requires the spec's ``fit_trace``/``gate_trace`` digests to equal the receipt's. A receipt that names the
+    traces gates on the held-out on-policy file. A receipt without them gates on standard text. Thus one pass
+    scores one gate, and scores on both gates need two Stage 2 receipts:
+
+    1. Text gate. A receipt whose request names no trace key and pins the standard-text ``gate_ids``. Run the
+       teacher pass and each arm pass with ``receipt`` set to this receipt, the same ``gate_ids`` and no
+       trace key.
+    2. On-policy gate. A receipt whose request names ``fit_trace`` and ``gate_trace`` and pins the held-out
+       ``ids.safetensors`` as ``gate_ids``. Run a second teacher pass and each arm pass with ``receipt``
+       set to this receipt and the same three pins. These passes read the tokenizer identity
+       (``require_trace_pair``) from the plan's model directory, which the Stage 4 jobs mount read-only. Only
+       a caller that omits that mount needs a plan that carries ``tokenizer_sha256``.
+    3. Join. ``python -m prismaquant.on_policy_traces dual-report --pair DIR`` takes the two teacher records
+       and the arm records of each gate. It refuses an arm name that is not one source checkpoint, one
+       assignment and one served-weight digest on both gates.
+
+    Each receipt has its own Stage 2 arms: the Stage 2 join requires each measured arm to record the trace
+    digests of its request, and the protocol digest in the scope binds those arms. The teacher logits and the
+    prices of an arm must have the scope digest of the receipt of that pass. No run has shown that a ``pact``
+    arm gets the same assignment under the two receipts. A uniform arm does not use a frontier. Selection reads
+    one receipt, so it continues to join arms on one ``gate_ids_sha256``.
+    """
     import torch
 
     from .kl_measurement import summarize_per_sequence_kl
@@ -388,15 +449,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         require(priced["scope_digest"] == scope.digest(), "different price scope")
         gold = read_pin(base,spec["teacher_logits"])
         gold_dir = pin(base,spec["teacher_logits"]).path.parent
-        require(gold["scope_digest"] == scope.digest() and gold["gate_ids_sha256"] == gate and gold["model_sha256"] == scope.checkpoint_sha256
-                and len(gold["windows"]) == len(ids), "wrong held-out teacher")
-        dtype = gold.get("stored_dtype")
-        require((gold.get("schema") == LOGIT_SCHEMA and dtype in LOGIT_DTYPES)
-                or ("schema" not in gold and dtype == "float64"), "invalid teacher window schema or dtype")
-        shape = [len(ids[0])-1, gold["vocab_size"]]
-        require(gold["shape"] == [len(ids), *shape] and all(
-            w.get("dtype") == dtype and w.get("shape") == shape and "byte_count" in w
-            for w in gold["windows"]), "invalid teacher window metadata")
+        teacher_index(gold, scope, gate, ids)
     windows, losses, kl = [], [], []
     native = fallback = 0
     if not teacher:
@@ -419,7 +472,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
             require(frames[name] == frame_identity(info, scales.get(name),
                     modeled="reference_operators" in priced["frames"][f"{info['format']}/{name}"]),
                     f"served roles or activation scales differ from priced wires at {name}")
-        if sidecars := {name: modules[name] for name in sidecar_formats(plan)}:
+        if sidecars := {name: modules[name] for name in sidecar_formats(plan, modules)}:
             # No measured forward dispatches a sidecar through an operator. Compare its bytes before the workload.
             require_sidecar_frames(priced, sidecars, audit_wires(Path(spec["checkpoint"]), sidecars, complete=False))
         coverage, platforms = run_workload(phases, protocol["gate_phases"], ids, dispatch_scope,
@@ -506,13 +559,16 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     resident = [row["resident_cuda_bytes"] for row in rows]
     containers = {n:v["container_bytes"] for n,v in modules.items()}
     checkpoint = Path(spec["checkpoint"])
-    digests = audit_wires(checkpoint,modules)
+    manifest = read_pin(output, manifest_ref)
+    refs = {}
+    digests = audit_wires(checkpoint, modules, manifest=manifest, refs=refs)
+    shared = require_priced_alphabets(priced, modules, manifest, refs=refs, digests=digests)
     wire, bpp = payload_accounting(plan, priced, containers)
     from .pact_campaign_control import served_weight_digest
     artifact = dict(weight_content_sha256=served_weight_digest(checkpoint),quantizable_params=priced["quantizable_params"],wire_bytes=wire,container_bytes=containers,
         payload_bpp=bpp,
         wire_digests=digests, exported_wire_sha256=codec.sha256(digests), assignment_sha256=codec.sha256(assignment),
-        manifest=manifest_ref)
+        manifest=manifest_ref, **shared)
     dispatch = dict(gate_ids_sha256=gate, manifest_sha256=manifest_ref["sha256"],
                     frames_sha256=codec.sha256(frames), phases=coverage)
     if head_dispatches:
@@ -536,7 +592,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         require(proposal["__prismaquant__"]["prefill_frontier_replay"]["point_id"] == point["point_id"], "different replay")
         platform, = platforms
         export_metadata = campaign_export_metadata(scope, image=spec["image"], platform=platform,
-            modules=modules, assignment=assignment, manifest=read_pin(output, manifest_ref))
+            modules=modules, assignment=assignment, manifest=manifest)
         arm["tessera_serving_scope"] = export_metadata["tessera_serving_scope"]
         if hessian := export_metadata.get("tessera_hessian"):
             arm["hessian"] = hessian
@@ -547,8 +603,10 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         arm["workload_dispatch_sha256"] = codec.sha256(dispatch)
         endpoint = priced["uniform_endpoints"][spec["uniform_endpoint"]]
         require(arm["kind"] == "uniform" and endpoint["resident_by_rank"] == resident and endpoint["wire_bytes"] == wire
-                and all(modules[n]["format"] == f for n,f in endpoint["format_by_block"].items()), "uniform census differs")
+                and all(modules.get(n, {}).get("format", assignment.get(n)) == f for n,f in endpoint["format_by_block"].items()), "uniform census differs")
+    from .pact_embedding import verify_lookup_storage
     backings = [b for row in rows for b in row["backings"]]
+    verify_lookup_storage(plan, assignment, backings)
     require(native > 0 and all(resident), "empty live measurement")
     arm.update(artifact=artifact,assignment=write(output,"assignment.json",codec.encoded(assignment)),native_dispatches=native,
         fallback_dispatches=fallback,unmatched_or_missing_native_dispatches=0,resident_bytes=sum(resident),resident_delta_bytes=0,

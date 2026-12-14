@@ -164,7 +164,7 @@ CPU hot paths (exact search, DP allocation, cryptographic I/O, catalog & shipcar
 
 - **Search & allocation:** [`pact-solve-rs`](rust/crates/pact-solve-rs), [`pq-allocator-core-rs`](rust/crates/pq-allocator-core-rs), `pq-alloc-candidates-rs`, `pq-tessera-allocator-rs`, `pq-frontier-trace-rs`
 - **Pricing & cost kernels:** `pq-anchored-cost-rs`, `pq-measured-prices-rs`, `pq-rate-surface-rs`, `pq-joint-quanta-rs`
-- **I/O, integrity & tooling:** [`pq-io-rs`](rust/crates/pq-io-rs) (fused `pread`/copy + OpenSSL EVP SHA-256, safetensors streaming, async spill ring), [`pq-catalog-rs`](rust/crates/pq-catalog-rs), [`pq-shipcard-rs`](rust/crates/pq-shipcard-rs), `pq-resource-report-rs`, `pq-graph-rs`
+- **I/O, integrity & tooling:** [`pq-io-rs`](rust/crates/pq-io-rs) (fused `pread`/copy + SHA-256, safetensors streaming, async spill ring), [`pq-catalog-rs`](rust/crates/pq-catalog-rs), [`pq-shipcard-rs`](rust/crates/pq-shipcard-rs), `pq-resource-report-rs`, `pq-graph-rs`
 
 ---
 

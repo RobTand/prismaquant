@@ -21,9 +21,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from . import tessera_expert_projection as tep
-from .cost_stage_checkpoint import atomic_write_bytes
+from .cost_stage_checkpoint import atomic_write_bytes, atomic_write_json
 from .nvfp4_activation_contract import resolve_input_global_scale_policy
-from .digests import DIRECT_ASCII_INDENT2_LAX, file_sha256hex, indent2_json_file_bytes
+from .digests import DIRECT_ASCII_INDENT2_LAX, file_sha256hex
 from .tessera_lane import SELECTION_REQUEST_SCHEMA as REQUEST_SCHEMA
 
 PLAN_SCHEMA = "prismaquant.tessera_selected_wire_plan.v1"
@@ -31,10 +31,6 @@ STAGE = "tessera_selected_wire"
 
 
 _sha = file_sha256hex
-
-
-def _json(path, value):
-    atomic_write_bytes(Path(path), indent2_json_file_bytes(value))
 
 
 def _request(path):
@@ -120,7 +116,7 @@ def plan(request_path, census_path, workspace, spec_path, *, anchor_batch_size=1
                   request_sha256=_sha(request_path), census_path=str(Path(census_path).resolve()),
                   census_sha256=_sha(census_path), workspace=str(workspace), groups=groups)
     plan_path = workspace / 'plan.json'
-    _json(plan_path, result)
+    atomic_write_json(plan_path, result)
     memory_spec = {**spec, 'max_act_rows': provenance['max_act_rows'],
                    'campaign_argv': ['--max-act-rows', str(provenance['max_act_rows'])]}
     rows = []
@@ -131,7 +127,7 @@ def plan(request_path, census_path, workspace, spec_path, *, anchor_batch_size=1
                                             list(group['assignment']), census),
             timeout_s=int(spec.get('timeout_s', 86400)), module='prismaquant.tessera_materialization')
         rows.append(row)
-    _json(workspace / 'manifest.json', rows)
+    atomic_write_json(workspace / 'manifest.json', rows)
     return result
 
 
@@ -333,7 +329,7 @@ def run(plan_path, group_index, *, anchor_batch_size=1):
     capture, scale_file, digest = tc.write_export_inputs(root, hessians=hessians if want_h else None,
         hessian_rows=counts, hessian_identity=calibration, static_scales=scales,
         static_scale_policy=scale_policy)
-    _json(root / 'complete.json', dict(identity=identity, group=group_index,
+    atomic_write_json(root / 'complete.json', dict(identity=identity, group=group_index,
         capture_path=None if capture is None else str(capture), capture_sha256=digest,
         input_scales_path=None if scale_file is None else str(scale_file),
         units=names, calibration_identity=calibration))
@@ -497,14 +493,14 @@ def finalize(plan_path):
         capture_sha256=digest, verified_source_units=sorted(completed_names),
         selection_prices='unchanged_sampled_stack_estimates')
     candidate = root / 'verified-layer-config.json'
-    _json(candidate, config)
+    atomic_write_json(candidate, config)
     export.require_priced_export_inputs(candidate, hessian_path=capture,
                                        input_scales_path=scale_path)
     atomic_write_bytes(Path(request['output_path']), candidate.read_bytes())
     report = dict(layer_config=request['output_path'], hessian=None if capture is None else str(capture),
                   input_scales=None if scale_path is None else str(scale_path),
                   wire_dir=str(wire_dir), verified_source_units=len(completed_names))
-    _json(root / 'result.json', report)
+    atomic_write_json(root / 'result.json', report)
     return report
 
 

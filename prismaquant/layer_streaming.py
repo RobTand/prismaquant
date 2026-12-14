@@ -1183,6 +1183,7 @@ def _pack_per_expert_into_packed(
     projection_names_for,
     live_param_shape,
     resolve_live_param=str,
+    destinations=None,
 ) -> int:
     """Copy per-expert checkpoint tensors into their final packed 3D params.
 
@@ -1265,7 +1266,10 @@ def _pack_per_expert_into_packed(
         for i in range(target[0]):
             offset = 0
             for proj in order:
-                tensor = out.pop(by_expert[i][proj])
+                key = by_expert[i][proj]
+                if destinations is not None:
+                    destinations[key] = packed_full, target, i, offset
+                tensor = out.pop(key)
                 rows = tensor.shape[0]
                 packed[i].narrow(0, offset, rows).copy_(tensor)
                 offset += rows
@@ -1519,10 +1523,10 @@ def _build_expert_packer(model: nn.Module, weight_ckpt: dict[str, str]):
         return None  # live module is per-expert too — no gap to bridge
     live_names = {prof.live_to_recipe_name(name): name for name in live_shapes}
 
-    def _packer(out):
+    def _packer(out, *, destinations=None):
         _pack_per_expert_into_packed(
             out,
-            is_per_expert=_match_per_expert,
+            is_per_expert=_match_per_expert, destinations=destinations,
             parent_for_projection=prof.packed_expert_parent_for_projection,
             projection_names_for=prof.packed_expert_projection_names,
             live_param_shape=live_shapes.get,

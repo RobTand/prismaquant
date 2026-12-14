@@ -1,10 +1,13 @@
 """Platform and role identities for the PACT checkpoint catalog."""
 
 from functools import lru_cache
+import os
 import re
+from types import MappingProxyType
 
 from .activation_operators import candidate_format, e2m1_multiclass_supported, grid_family, resolve_activation_contract
 from .digests import DIRECT_ASCII_STRICT as codec
+from .pact_embedding import EMBEDDING_OWNERS
 from .pact_platform_tiers import TIER_ORDER as EDITIONS, format_family, resolve_platform_tier, tier_admits_format
 
 
@@ -13,7 +16,6 @@ PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
 OPTIONAL_HEADS = ("vision", "mtp")
 QWEN_VL = frozenset({"Qwen4MoeForConditionalGeneration", "Qwen4ExpForConditionalGeneration"})
 MTP_COUNTS = ("mtp_num_hidden_layers", "num_mtp_layers", "num_nextn_predict_layers")
-EMBEDDING_OWNERS = ("model.embed_tokens", "model.language_model.embed_tokens")
 EMBEDDING_WEIGHTS = tuple(owner + ".weight" for owner in EMBEDDING_OWNERS)
 
 
@@ -211,8 +213,7 @@ def censused_embedding_owner(architectures, tensor, *, contract=None):
     """Return (producer_owner, runtime_owner) for an admitted untied embedding_gather weight (#2755)."""
     owner = embedding_owner(tensor)
     architectures = (architectures,) if isinstance(architectures, str) else tuple(architectures or ())
-    construction_entry, vllm_module_name = _serving_contract_mapper()
-    entry = construction_entry(architectures, contract)
+    entry, vllm_module_name = _serving_contract_mapper(architectures, contract)
     if entry is None:
         raise ValueError(f"{tensor}: no construction census entry for architectures {architectures!r}")
     runtime = vllm_module_name(entry, owner)
@@ -235,10 +236,28 @@ def is_weight_only_embedding_format(fmt: str) -> bool:
     return isinstance(fmt, str) and "@" not in fmt and tier_admits("blackwell", fmt, fixed=True)
 
 
-def _serving_contract_mapper():
-    from tessera.serving.contract import construction_entry, vllm_module_name
+def _serving_contract_mapper(architectures, contract):
+    """The censused entry and the name mapper; the packaged contract is loaded again only when its file or loader changes."""
+    from importlib.resources import as_file
+    from tessera.serving.contract import contract_path, construction_entry, load_serving_contract, vllm_module_name
 
-    return construction_entry, vllm_module_name
+    if contract is None:
+        with as_file(contract_path()) as path:
+            stat = os.stat(path)
+        contract = _frozen_contract(os.fspath(path), stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size,
+                                    load_serving_contract)
+    return construction_entry(architectures, contract), vllm_module_name
+
+
+@lru_cache(maxsize=1)
+def _frozen_contract(path, dev, ino, mtime_ns, size, load):
+    """A deeply read-only copy that no other caller of Tessera's contract can change."""
+    def freeze(value):
+        if isinstance(value, dict):
+            return MappingProxyType({key: freeze(item) for key, item in value.items()})
+        return tuple(map(freeze, value)) if isinstance(value, list) else value
+
+    return freeze(load())
 
 
 def validate_serving_targets(quantization, modules, *, architectures, contract=None):
@@ -261,9 +280,7 @@ def validate_serving_targets(quantization, modules, *, architectures, contract=N
         raise ValueError(f"targets {sorted(overlap)} are both declared and ignored")
     if not architectures:
         return
-    construction_entry, vllm_module_name = _serving_contract_mapper()
-
-    entry = construction_entry(architectures, contract)
+    entry, vllm_module_name = _serving_contract_mapper(architectures, contract)
     if entry is None:
         return
 
@@ -308,8 +325,7 @@ def _resolve_head_owner(architectures, tensor, contract=None):
         entry = export_serving.construction_entry(architectures, contract)
         owner = mapped(entry, tensor, offered(entry), required=True)
     else:
-        construction_entry, vllm_module_name = _serving_contract_mapper()
-        entry = construction_entry(architectures, contract)
+        entry, vllm_module_name = _serving_contract_mapper(architectures, contract)
         owner = _mapped_head_owner(entry, tensor, vllm_module_name=vllm_module_name)
     if owner is None:
         raise ValueError(f"construction census lacks an output head for {tensor}")

@@ -858,6 +858,8 @@ def test_a4_scale_keys_and_weight_spans_match_the_pinned_serving_writer(tmp_path
     from tessera.container import parse
     from tessera.encoder_identity import _fixture_weight, encoder_fixture_id
     from tessera.fused import pack_fused, parse_fused
+    from tessera.shared_alphabet import SIDECAR_NAME, hydrate_shared_alphabet, read_shared_tables
+    from tessera.unit_codec import window_table_bytes
 
     src = tmp_path / "source"
     src.mkdir()
@@ -933,45 +935,45 @@ def test_a4_scale_keys_and_weight_spans_match_the_pinned_serving_writer(tmp_path
     assert {scale for name, tensor in tensors.items() for scale in rate.input_scale_keys(
         name, tensor.shape, "dense" if name in dense_all else "routed_moe", None)} == spans.keys()
 
-    def unit_price(uid, role):
-        structure = "dense" if uid in dense_all else "routed_moe"
-        shape = tuple(tensors[uid].shape)
-        breakdown = tessera_tensor_payload_breakdown(
-            shape, family=rate.family, body_rate_q256=896,
-            structure=structure, unit_id=uid, member_name=role)
-        priced = rate.unit_bytes(shape, uid, structure) + rate.unit_name_bytes(uid, shape)
-        return shape, breakdown, priced
+    tables = read_shared_tables(out / SIDECAR_NAME)
+    assert [len(table) for table in tables.values()] == [16384]
+    totals = json.loads((out / export_serving.WIRE_MANIFEST_NAME).read_text())["totals"]
+    sidecar = (out / SIDECAR_NAME).stat().st_size
+    assert totals["shared_alphabet_bytes"] == sidecar
+    assert totals["checkpoint_bytes"] == shard.stat().st_size + sidecar
+    frames = [blob for key, blob in raw_by_key.items() if key not in spans]
+    assert totals["on_disk_bytes"] == sum(map(len, frames)) + sidecar
 
-    # Check every exported dense & routed Tessera wire container: manifest
-    # unit_id, exact plane-region bytes, and total span within ratio_slack_bytes.
     seen_units = set()
-    for key, blob in raw_by_key.items():
-        if key.endswith("input_global_scale"):
-            continue
-        if blob.startswith(b"TSRFUSE1"):
-            members = parse_fused(blob)
-            for member in members:
-                parsed = parse(member.blob)
-                uid = parsed.manifest.branch.unit_id
-                assert uid in tensors
-                seen_units.add(uid)
-                shape, breakdown, priced = unit_price(uid, member.name)
-                assert priced == breakdown["total_bytes"]
-                assert len(parsed.plane_region) == breakdown["payload_bytes"]
-                single_blob = pack_fused([(member.name, shape[0], member.blob)])
-                assert 0 <= priced - len(single_blob) <= breakdown["ratio_slack_bytes"]
-                if len(members) == 1:
-                    assert 0 <= priced - len(blob) <= breakdown["ratio_slack_bytes"]
-        else:
-            parsed = parse(blob)
+    wire_bytes = 0
+    for blob in frames:
+        members = parse_fused(blob)
+        assert pack_fused([(m.name, m.rows, m.blob) for m in members]) == blob
+        for member in members:
+            stored = parse(member.blob)
+            assert stored.manifest.schema_minor == 9
+            unit = hydrate_shared_alphabet(member.blob, tables, window_table_bytes)
+            parsed = parse(unit)
             uid = parsed.manifest.branch.unit_id
             assert uid in tensors
             seen_units.add(uid)
-            role = uid.removesuffix(".weight").rsplit(".", 1)[-1]
-            shape, breakdown, priced = unit_price(uid, role)
+            structure = "dense" if uid in dense_all else "routed_moe"
+            shape = tuple(tensors[uid].shape)
+            assert member.rows == shape[0]
+            breakdown = tessera_tensor_payload_breakdown(
+                shape, family=rate.family, body_rate_q256=896,
+                structure=structure, unit_id=uid, member_name=member.name)
+            priced = rate.unit_bytes(shape, uid, structure) + rate.unit_name_bytes(uid, shape)
             assert priced == breakdown["total_bytes"]
             assert len(parsed.plane_region) == breakdown["payload_bytes"]
-            assert 0 <= priced - len(pack_fused([(role, shape[0], blob)])) <= breakdown["ratio_slack_bytes"]
+            assert len(stored.plane_region) == breakdown["payload_bytes"] - breakdown["alphabet_bytes"]
+            wire_bytes += breakdown["payload_bytes"]
+            single = pack_fused([(member.name, member.rows, unit)])
+            assert 0 <= priced - len(single) <= breakdown["ratio_slack_bytes"]
+            if len(members) == 1:
+                reference = len(stored.manifest.encode()) - len(parsed.manifest.encode())
+                assert 0 <= priced - breakdown["alphabet_bytes"] + reference - len(blob) <= breakdown["ratio_slack_bytes"]
+    assert totals["wire_bytes"] == wire_bytes
     assert seen_units == set(tensors)
 
 

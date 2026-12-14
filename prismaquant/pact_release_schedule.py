@@ -56,7 +56,8 @@ def _release_problem(policy, schedule, catalog, plan, *, members, frames):
     if type(max_classes) is not int or not 1 <= max_classes <= 4:
         raise ValueError("max_classes must be in [1, 4]")
     for rows in schedule["blocks"]:
-        name = rows[0]["operators"][0]["module"]
+        lookup = rows[0].get("time_source") == "embedding_lookup_v1"
+        name = plan["embedding"]["owner"] if lookup else rows[0]["operators"][0]["module"]
         units = tuple(members[name])
         options, sizes = [], {}
         for row in rows:
@@ -67,9 +68,13 @@ def _release_problem(policy, schedule, catalog, plan, *, members, frames):
             if len(set(formats)) > 1 and name in plan.get("stacks", {}):
                 if measured_class_count(units, formats) > max_classes:
                     continue
-            rates = tuple((family, q) for family, _, q in map(format_lane, formats))
-            roles = [(r["blob_sha256"], r["blob_bytes"]) for unit, fmt in zip(units, formats)
-                     for r in catalog_roles(catalog, fmt, unit)]
+            if lookup and label == "BF16":
+                rates = (("TESSERA_BF16_K1", 4096),)
+                roles = [(codec.sha256([frames[f"{label}/{name}"]["source_sha256"], name, label]), row["wire_bytes"])]
+            else:
+                rates = tuple((family, q) for family, _, q in map(format_lane, formats))
+                roles = [(r["blob_sha256"], r["blob_bytes"]) for unit, fmt in zip(units, formats)
+                         for r in catalog_roles(catalog, fmt, unit)]
             # Equal frames share ordered role content, geometry from the same block, rates and length.
             frame = codec.sha256([name, rates, roles, row["wire_bytes"]])
             inventory[name, label] = frame, row["wire_bytes"], roles

@@ -262,6 +262,68 @@ def test_key_selection_keeps_the_loop_for_every_call_it_cannot_prove():
     assert not any(callable(getattr(vars(image).get("_select_tokens"), "loop", None)) for image in refused)
 
 
+def _indexer_with(loop):
+    _, _, Image, args, mask, _ = image_indexer(4)
+    return type("ShapedTextQSAIndexer", (Image,), {"_select_tokens": loop})(), args, mask
+
+
+@pytest.mark.parametrize("loop", [
+    lambda self, hidden_states, q, raw_keys, full_cos, full_sin, attention_mask: (hidden_states, attention_mask),
+    lambda self, hidden_states, q, raw_keys, full_cos, full_sin, attention_mask, **kwargs: (hidden_states, attention_mask),
+])
+def test_key_selection_replaces_a_loop_that_takes_the_six_arguments_by_position(loop):
+    from prismaquant.model_profiles.qwen4_exp import select_visible_keys
+
+    image, args, mask = _indexer_with(loop)
+    select_visible_keys(image)
+    assert image._select_tokens.loop.__func__ is loop
+    other = mask[:, :0]  # a call that the replacement cannot prove goes to the loop, by position
+    hidden, received = image._select_tokens(*args, other)
+    assert hidden is args[0] and received is other
+
+
+@pytest.mark.parametrize("loop", [
+    lambda self, hidden_states, q, raw_keys, full_cos, full_sin, *, attention_mask: "loop",
+    lambda self, hidden_states, q, raw_keys, full_cos, full_sin, *, attention_mask, **kwargs: "loop",
+    lambda self, hidden_states, q, raw_keys, full_cos, full_sin, attention_mask, /: "loop",
+    lambda self, hidden_states, /, q, raw_keys, full_cos, full_sin, attention_mask: "loop",
+    lambda self, hidden_states, q, raw_keys, full_cos, full_sin, attention_mask=None: "loop",
+    lambda self, hidden_states, q, raw_keys, full_cos, full_sin, attention_mask, *extra: "loop",
+    lambda self, hidden_states, q, raw_keys, full_cos, full_sin, attention_mask, *, budget=4: "loop",
+], ids=["keyword_only", "keyword_only_kwargs", "positional_only", "positional_only_first", "default",
+        "var_positional", "keyword_only_extra"])
+def test_key_selection_keeps_a_loop_with_another_parameter_kind_or_default(loop):
+    from prismaquant.model_profiles.qwen4_exp import select_visible_keys
+
+    image, _, _ = _indexer_with(loop)
+    select_visible_keys(image)
+    assert "_select_tokens" not in vars(image)  # the class loop stays, with its own calling convention
+
+
+@pytest.mark.parametrize(("signature", "error"), [(0, TypeError), (None, ValueError)])
+def test_key_selection_keeps_a_loop_without_a_readable_signature(signature, error):
+    import inspect
+
+    from prismaquant.model_profiles.qwen4_exp import select_visible_keys
+
+    class Unreadable:
+        @property
+        def __signature__(self):
+            if signature is None:
+                raise ValueError("no signature found")
+            return signature
+
+        def __call__(self, *args, **kwargs):
+            return "loop"
+
+    image, args, mask = _indexer_with(None)
+    loop = image._select_tokens = Unreadable()
+    with pytest.raises(error):
+        inspect.signature(loop)
+    select_visible_keys(image)
+    assert image._select_tokens is loop and loop(*args, mask) == "loop"
+
+
 def test_layer_major_refuses_state_carried_across_layers():
     from prismaquant.layer_major import layer_call
 
@@ -794,3 +856,40 @@ def test_fit_hessians_bind_the_expert_backend_and_batch(monkeypatch):
     with pytest.raises(ValueError, match="conflicts with campaign bindings"):
         io.campaign_fit_draw(legacy, spec, None)  # an eager B1 run never publishes a B8 calibration
     assert io.campaign_fit_draw(batched, spec, None)[1] == new
+
+
+def test_lookup_pullback_matches_full_qwen4_probe_with_repeated_ids():
+    model, fit = tiny("qwen4_exp")
+    fit[:, 2] = fit[:, 0]
+    name = "model.embed_tokens"
+    lookup = model.get_input_embeddings()
+    dense = {name: lookup}
+    source = lookup.weight
+    fmt = "TESSERA_BF16_K1_R1024"
+    candidate = source.roll(1, 0)
+    expected = 0.
+    reference = list(full_model_windows(model, fit, dense, [], PROBES, SEED))
+    for ids, [(_, _, _, g)] in zip(fit, reference, strict=True):
+        delta = candidate[ids].float() - source[ids].float()
+        expected += (g.float() * delta).sum((1, 2)).double().square().sum().item() / (2 * PROBES)
+
+    class ActiveRows:
+        def index_select(self, dim, ids):
+            assert dim == 0 and ids.numel() == fit.shape[1]
+            return candidate[ids]
+
+    with ExitStack() as scope:
+        sweep = scope.enter_context(LayerMajor(model, fit, -1, PROBES, SEED, resident_planes(scope)))
+        sweep.forward()
+        for layer in sweep.reverse():
+            def taps(group, observe):
+                return projection_taps(dense if layer == -1 else {}, [], observe)
+            windows = list(sweep.windows(layer, taps, propagate=layer >= 0))
+    assert layer == -1
+    for actual, direct in zip(windows, reference, strict=True):
+        assert torch.equal(actual[0][-1], direct[0][-1])
+    scores, seen = measure_b2(fit, dense, {(name, fmt): ActiveRows()}, {name: [fmt, "BF16"]}, {}, PROBES,
+                              structures={name: "embedding"}, windows=windows)
+    assert seen == {name: len(fit)}
+    assert scores[name, "BF16"] == 0 and expected > 0
+    assert scores[name, fmt] == pytest.approx(expected, rel=1e-5)

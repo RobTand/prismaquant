@@ -101,6 +101,20 @@ def test_pinned_roster_survives_export_and_input_mutation(tmp_path: Path) -> Non
     assert not any(name.startswith("tessera.serving.") for name in sys.modules.keys() - before)
 
 
+def test_selected_lookup_preserves_the_deployed_inventory() -> None:
+    plan, manifest = campaign()
+    emb = plan["embedding"]
+    emb.update(formats=[FMT, "BF16"], reference_format=emb.pop("format"), entries={FMT: emb.pop("entry")},
+               resident_bytes_by_rank={FMT: [1024], "BF16": [65536]})
+    assert next(u for u in PlanView(plan).deployed_units() if u.name == EMB).format == FMT
+    assert PlanView(plan, manifest=manifest).rank_local_storage()[0].resident_bytes == 15936
+    del manifest["modules"][EMB]
+    raw = PlanView(plan, manifest=manifest)
+    assert next(u for u in raw.deployed_units() if u.name == EMB).format == "BF16"
+    assert raw.rank_local_storage()[0].resident_bytes == 15936 - 1024 + 65536
+    assert all(op.module != EMB for op in raw.dispatched_ops())
+
+
 @pytest.mark.parametrize("missing", [EMB, MTP, "language_model.lm_head"])
 def test_incomplete_export_refuses(missing: str) -> None:
     plan, manifest = campaign()
