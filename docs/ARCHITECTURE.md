@@ -27196,8 +27196,17 @@ It estimates peak bytes per unit as `36 × rows × cols + 16 × cols²` from ful
 It uses expert metadata, reverses tensor parallel splits or reads checkpoint headers for missing dense shapes.
 For a routed job, the planner divides 55% of the smallest usable discrete VRAM budget by the largest unit peak.
 It rounds down to at least one unit and records `moe_batch_cap`. The remaining budget covers the runtime and workspace.
-The encoder also keeps the 16-unit and 512 MiB chunk limits. UMA jobs keep those limits alone.
 If no configured platform fits a job, planning stops before it writes any job files.
+
+**Stage 1 wire batches.** The encoder limits chunks to 16 units and applies any smaller `moe_batch_cap` to routed units.
+It budgets one sixth of free device memory, up to 4 GiB. The CPU and devices without memory data use 512 MiB.
+A single large unit runs alone. Packed experts share one source tensor until its last chunk finishes.
+Unpacked experts share one reader per module. The encoder groups equal shapes and keeps sibling projections together when both limits permit.
+It charges each weight separately. Siblings with the same verified Hessian share one metric and factor per plane and keep their own output weights.
+The reader decodes native weights on the CPU and hashes each logical projection or dense slice once before transfer.
+Each format gets a separate input identity with its served recipe and any slice scale.
+One I/O worker prepares the next routed chunk while the caller encodes the current chunk. A cap of one selects serial execution.
+The caller publishes rank sizes and catalog entries in plan order.
 
 The planner assigns jobs with only one eligible platform first. It then places the remaining jobs in order of decreasing estimated work.
 Work counts tensor elements per distinct weight recipe. Activation variants share a recipe. Sparse jobs count only the requested units and formats.
