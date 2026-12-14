@@ -241,8 +241,10 @@ def _explain_decline(payload: Any, *, where: str) -> Never:
         raise TesseraRouteTraceError(f"{where}: header identity_version must be an integer")
     if rank is not None and not _wire_int(rank):
         raise TesseraRouteTraceError(f"{where}: header rank must be a non-negative integer")
-    if world is not None and (not _wire_int(world, 1) or (rank is not None and rank >= world)):
-        raise TesseraRouteTraceError(f"{where}: header world_size must be a positive integer greater than rank")
+    if world is not None and not _wire_int(world, 1):
+        raise TesseraRouteTraceError(f"{where}: header world_size must be a positive integer")
+    if rank is not None and world is not None and rank >= world:
+        raise TesseraRouteTraceError(f"{where}: header rank must be less than world_size")
     if platform is not None and not isinstance(platform, str):
         raise TesseraRouteTraceError(f"{where}: header platform must be a string")
     if source is not None and not isinstance(source, str):
