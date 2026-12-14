@@ -1436,7 +1436,8 @@ def _publish_package(args, output, stack):
         digest = None if root.name == "catalog" else files[SHIPCARD_FILENAME]["sha256"]
         snapshot = snapshots[root.name] = stack.enter_context(
             _freeze_artifact(root, expected_shipcard_sha256=digest, shared=shared))
-        return snapshot.root, {e.relative_path: dict(bytes=e.size, sha256=e.sha256) for e in snapshot.entries}
+        records = {e.relative_path: dict(bytes=e.size, sha256=e.sha256) for e in snapshot.entries}
+        return snapshot.root, records, _frozen_file_views(snapshot)
 
     revisions = pact.verify_revision_trees(output, spec=args.spec, shipcard=shipcard, freeze_revision=freeze)
     index = next(e for e in snapshots["catalog"].entries if e.relative_path == pact.INDEX)

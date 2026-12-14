@@ -117,7 +117,7 @@ def verify_revision_trees(output, *, spec=None, shipcard=None, freeze_revision=N
     digests = {}
     unique_inodes = {}
     verified_paths = []
-    roots = {}
+    roots, frozen = {}, {}
     for name, files in revisions.items():
         require(flat_filename(name), "invalid revision name")
         root = roots[name] = output / name
@@ -129,7 +129,7 @@ def verify_revision_trees(output, *, spec=None, shipcard=None, freeze_revision=N
                 paths[path.relative_to(root).as_posix()] = path
         require(paths.keys() == files.keys(), f"file roster differs in revision {name}")
         if freeze_revision is not None:
-            roots[name], observed = freeze_revision(root, files)
+            roots[name], observed, frozen[name] = freeze_revision(root, files)
             require(observed == files, f"frozen files differ from upload plan in revision {name}")
             continue
         for filename, path in paths.items():
@@ -152,7 +152,7 @@ def verify_revision_trees(output, *, spec=None, shipcard=None, freeze_revision=N
             f"file identity differs for {path}",
         )
         require(digests[inode] == expected_sha, f"file identity differs for {path}")
-    _verify_catalog_revisions(roots, revisions, spec, receipt.get("reuse"), shipcard, stored_blobs)
+    _verify_catalog_revisions(roots, frozen, revisions, spec, receipt.get("reuse"), shipcard, stored_blobs)
     return revisions
 
 
@@ -817,7 +817,7 @@ class CheckpointCatalog:
         return dict(zip(LOADER_FILES, documents, strict=True))
 
 
-def revision_shipcard(raw, root, shipcard):
+def revision_shipcard(raw, root, shipcard, *, frozen_files=None):
     """Check the same release fields on intake and on frozen-tree replay."""
     from .pact_checkpoint_files import loader_json
 
@@ -835,12 +835,14 @@ def revision_shipcard(raw, root, shipcard):
     slots = CHECK.mapping(card.get("slots"), where="shipcard slots")
     require(all(record is None or isinstance(record, dict) for record in slots.values()), "invalid shipcard slot")
     if shipcard is not None:
-        require(digest == shipcard.compute_model_sha(root), "shipcard model_sha differs from checkpoint")
+        identity = (shipcard.compute_model_sha(root) if frozen_files is None else
+                    shipcard.snapshot_checkpoint_identity(root, frozen_files=frozen_files)["model_sha"])
+        require(digest == identity, "shipcard model_sha differs from checkpoint")
         require(set(shipcard.required_slots(card, model_dir=root)) <= slots.keys(), "missing required shipcard slot")
     return card
 
 
-def _verify_catalog_revisions(roots, revisions, spec, reuse, shipcard, stored_blobs):
+def _verify_catalog_revisions(roots, frozen, revisions, spec, reuse, shipcard, stored_blobs):
     from .pact_checkpoint_reuse import revision_reuse
     from .companion_ple import FILENAME as COMPANION_PLE, verify_published as verify_companion_ple
     from .pact_checkpoint_files import validate_loader_assets, verify_catalog_shards
@@ -943,7 +945,9 @@ def _verify_catalog_revisions(roots, revisions, spec, reuse, shipcard, stored_bl
             from .shipcard_evidence import route_census_evidence_name
 
             require(SHIPCARD in actual, f"missing shipcard in revision {name}")
-            card = revision_shipcard((roots[name] / SHIPCARD).read_bytes(), roots[name], shipcard)
+            views = frozen.get(name)
+            raw = (roots[name] / SHIPCARD).read_bytes() if views is None else views[SHIPCARD]["read_bytes"]()
+            card = revision_shipcard(raw, roots[name], shipcard, frozen_files=views)
             expected[SHIPCARD] = actual[SHIPCARD]
             evidence = None
             if (census := card["slots"].get("route.census")) is not None:
