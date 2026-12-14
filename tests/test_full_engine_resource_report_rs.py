@@ -4,6 +4,8 @@ The differential tests run the engine that ``rust_engines.locate_engine`` finds.
 verdict or refusal text; the sweep also counts what Rust decided, since a count padded with deferrals is a screen.
 """
 import collections
+import dataclasses
+import hashlib
 import copy
 import json
 import os
@@ -133,6 +135,8 @@ def parity(monkeypatch, tmp_path, request):
     tally, found, asked, decide = collections.Counter(), [], [], bridge.decide
     monkeypatch.setattr(bridge, "decide", lambda *args, **kw: asked.append(decide(*args, **kw)) or asked[-1])
 
+    digest = hashlib.sha256()
+
     def run(reference, engine, mode, kwargs):
         asked.clear()
         for name, value in ((bridge.ENV, ENGINE), (PIN_ENV, PIN)):
@@ -151,12 +155,15 @@ def parity(monkeypatch, tmp_path, request):
         # The engine run already asked the engine about these bytes; ask again only if the reader refused before it.
         answered = (asked or [decide(mode, Path(reference["path"]).read_bytes(), kwargs.get("expected_run_identity"))])[-1] is not None
         tally[f"{label}/{mode}/{'decided' if answered else 'deferred'}/{python[0]}"] += 1
+        result = python if answered else ("defer",)
+        digest.update(json.dumps(result, sort_keys=True, default=dataclasses.asdict).encode())
         return python
 
     def settle(min_decided=0.9):
         decided = sum(n for key, n in tally.items() if "/decided/" in key)
         assert not found, [str(m)[:1200] for m in found[:6]]
         assert decided >= min_decided * sum(tally.values()), dict(tally)
+        print("REPORT_BASELINE", request.node.name, digest.hexdigest())
         return tally
 
     same.settle = settle
