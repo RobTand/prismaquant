@@ -1,4 +1,4 @@
-"""Execute a single-host vLLM measurement using the campaign's deployment and calibration."""
+"""Measure vLLM workers against the campaign deployment and calibration."""
 from collections import defaultdict
 from contextlib import contextmanager
 from functools import partial
@@ -22,7 +22,9 @@ from prismaquant.pact_campaign_io import require_spark_host, runtime_result, ser
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
 from prismaquant.pact_campaign_io import measured_environment, campaign_label, pin, read_pin, require, source_model_config, write
 from prismaquant.pact_campaign_roles import validate_serving_targets
-from tools.pact_runtime_live import TraceIndex, live_probe_worker
+from prismaquant.pact_campaign_jobs import world_size
+from prismaquant.pact_campaign_receipt import require_expert_ranks
+from tools.pact_runtime_live import TraceIndex, live_probe_worker, worker_action
 
 
 def launch_agreement(contract, scope, op, phase, fmt, record, image, *, measured=False, m=None, cells=None):
@@ -155,14 +157,98 @@ def serving_options(plan, spec):
     options = pinned | spec.get("engine_options", {})
     require(all(options[k] == v for k, v in pinned.items()), "engine option differs from the plan")
     require(options.setdefault("load_format", "safetensors") == "safetensors", "campaign requires the safetensors loader")
-    require(options.keys() <= {"max_model_len", "max_num_seqs", "max_num_batched_tokens",
+    degree = world_size(plan, spec)
+    ep = plan.get("expert_parallel", 1)
+    executor = "mp" if degree > 1 else "uni"
+    parallel = set()
+    if ep > 1:
+        executor = "external_launcher"
+        parallel = {"enable_expert_parallel", "distributed_executor_backend", "data_parallel_size",
+                    "expert_placement_strategy"}
+        require(options.get("enable_expert_parallel") is True
+                and options.get("distributed_executor_backend", executor) == executor
+                and type(options.setdefault("data_parallel_size", ep)) is int and options["data_parallel_size"] == ep
+                and options.get("expert_placement_strategy", "linear") ==
+                    pinned.get("expert_placement_strategy", "linear") in ("linear", "round_robin"),
+                "EP requires enable_expert_parallel and one external launcher process per rank")
+    require(options.keys() <= parallel | {"max_model_len", "max_num_seqs", "max_num_batched_tokens",
                                "gpu_memory_utilization", "kv_cache_memory_bytes", "language_model_only",
                                "moe_backend", "load_format", "safetensors_load_strategy",
                                "compilation_config", "enforce_eager"}, "unknown campaign engine option")
     return dict(options, model=spec["checkpoint"], dtype="bfloat16", enforce_eager=enforce_eager,
-        tensor_parallel_size=plan["tensor_parallel"], distributed_executor_backend="mp" if plan["tensor_parallel"] > 1 else "uni",
+        tensor_parallel_size=plan["tensor_parallel"], distributed_executor_backend=executor,
         skip_tokenizer_init=True, enable_prefix_caching=False, async_scheduling=False, enable_chunked_prefill=False,
         trust_remote_code=False, **({"engram_config": {"disk_offload": True}} if plan["shared_files"] else {}))
+
+
+def _expert_inventory(probe, stacks):
+    import socket
+    from vllm.distributed import get_dp_group, get_tp_group, get_world_group
+
+    world, tp, ep = get_world_group(), get_tp_group(), get_dp_group()
+    local, roster = {}, {}
+    for name in stacks:
+        module = probe.live[name]
+        mapping = getattr(module, "expert_map", None)
+        require(mapping is not None, f"missing live expert map at {name}")
+        slots = mapping.tolist()
+        require(len(slots) == module.global_num_experts
+                and all(type(n) is int and n >= -1 for n in slots), f"invalid live expert map at {name}")
+        owned = sorted((slot, i) for i, slot in enumerate(slots) if slot >= 0)
+        require([slot for slot, _ in owned] == list(range(len(owned))), f"invalid local expert slots at {name}")
+        roster[name] = list(range(len(slots)))
+        local[name] = [i for _, i in owned]
+    return dict(world_rank=world.rank, world_size=world.world_size, tp_size=tp.world_size, ep_size=ep.world_size,
+                tp_rank=tp.rank_in_group, ep_rank=ep.rank_in_group, host=socket.gethostname(),
+                global_expert_order=roster, local_expert_ids=local, local_expert_map_sha256=codec.sha256(local))
+
+
+def _ep_worker(model, request, stacks):
+    from vllm.distributed import get_world_group
+    from prismaquant.pact_campaign_io import runtime_reply
+
+    world = get_world_group()
+    action, args = request["action"], request["args"]
+
+    def execute():
+        if action == "open":
+            scratch = Path(args["scratch"]) / f"worker-{world.rank}"
+            scratch.mkdir(parents=True, exist_ok=True)
+            worker_action(model, action, dict(args, scratch=str(scratch)))
+            probe = model._prismaquant_pact_probe
+            probe.rank = world.rank
+            return _expert_inventory(probe, stacks)
+        result = worker_action(model, action, args)
+        if action == "inventory":
+            probe = model._prismaquant_pact_probe
+            result.update(_expert_inventory(probe, stacks), peak_memory_bytes=probe.torch.cuda.max_memory_allocated())
+            if (traffic := getattr(model, "collective_bytes", None)) is not None:
+                result["collective_bytes"] = traffic
+        return result
+
+    return runtime_reply(dict(request, rank=world.rank), execute)
+
+
+def _worker_replies(llm, plan, request, group=None):
+    """External launchers return one local result each. Bind the gather to this exact call."""
+    degree = world_size(plan)
+    worker = live_probe_worker
+    if group is not None:
+        import torch.distributed as dist
+        require(group.world_size == degree, "different live world size")
+        worker = partial(_ep_worker, stacks=tuple(plan["stacks"]))
+        if request["action"] in ("begin", "isolate"):
+            dist.barrier(group=group.cpu_group)
+    replies = llm.apply_model(partial(worker, request=request))
+    if group is not None:
+        require(len(replies) == 1, "external launcher must own one worker")
+        local, replies = replies[0], [None] * degree
+        dist.all_gather_object(replies, local, group=group.cpu_group)
+    require(len(replies) == degree, "incomplete live worker replies")
+    rows = [runtime_result(codec.sha256(dict(request, rank=r)), reply) for r, reply in enumerate(replies)]
+    if group is not None and request["action"] in ("open", "inventory"):
+        require_expert_ranks(plan, rows)
+    return rows
 
 
 def measurement_manifest(checkpoint, digest, archive):
@@ -329,6 +415,10 @@ def _measure_arm(stage, spec, base, output):
     from importlib.metadata import version
     runtime = dict(**identity, packages={k:version(k) for k in ("vllm", "torch", "transformers")}, flags=flags, tp=plan["tensor_parallel"],
         execution_mode=execution_mode, decode_once=decode_once)
+    degree = world_size(plan, topo)
+    ep = plan.get("expert_parallel", 1)
+    if ep > 1:
+        runtime.update(ep_size=ep, world_size=degree)
     if bank_sha256 is not None:
         runtime["built_extensions_sha256"] = bank_sha256
     if graph_mode != "none":
@@ -419,8 +509,12 @@ def _measure_arm(stage, spec, base, output):
 
     llm = LLM(**options)
     snapshot.require_unchanged()
-    degree = plan["tensor_parallel"]
-    require(torch.cuda.device_count() >= degree, "all TP ranks must be on the same host")
+    group = None
+    if ep > 1:
+        from vllm.distributed import get_world_group
+        group = get_world_group()
+    else:
+        require(torch.cuda.device_count() >= degree, "all TP ranks must be on the same host")
     from prismaquant.pact_campaign_gold import dispatch_labels
     labels = dispatch_labels({m:v["format"] for m,v in dispatched.items()}, degree)
     sequence = 0
@@ -432,17 +526,13 @@ def _measure_arm(stage, spec, base, output):
         if action == "extensions":
             args["patterns"] = extension_patterns
         request = dict(campaign_sha256=campaign, sequence=sequence, action=action, args=args)
-        replies = llm.apply_model(partial(live_probe_worker, request=request))
-        require(len(replies) == degree, "incomplete live worker replies")
-        return [runtime_result(codec.sha256(dict(request, rank=r)), reply) for r, reply in enumerate(replies)]
+        return _worker_replies(llm, plan, request, group)
     from prismaquant.pact_campaign_io import campaign_json
     config = campaign_json((checkpoint/"config.json").read_bytes())
     text_config = config.get("text_config", config)
     rope = text_config.get("rope_parameters") or text_config.get("rope_scaling") or {}
     channels = len(rope["mrope_section"]) if "mrope_section" in rope else 1
-    ranks = call("open", names=names, manifests=dispatched, expected_rank_count=degree, scratch=str(output),
-                 position_channels=channels, embedding=gather)
-    require(list(ranks) == list(range(degree)), "incomplete or unordered local vLLM ranks")
+    ranks = range(degree)
     def forward(prompts, *, mode, routes=None, stop_after=None):
         call("begin", mode=mode, prompts=prompts, routes=routes, stop_after=stop_after)
         max_tokens = 2 if mode == "graph_whole" else 1
@@ -453,6 +543,10 @@ def _measure_arm(stage, spec, base, output):
             require_forward_geometry(rows, modules, prompts, plan)
         return rows, generations
     try:
+        opened = call("open", names=names, manifests=dispatched, expected_rank_count=plan["tensor_parallel"],
+                      scratch=str(output), position_channels=channels, embedding=gather)
+        if ep == 1:
+            require(opened == list(ranks), "incomplete or unordered local vLLM ranks")
         if stage == "stage4":
             from prismaquant.pact_campaign_gold import served_arm
             served_arm(spec, base, output, plan, modules, assignment, runtime, call, forward,
@@ -547,6 +641,8 @@ def _measure_arm(stage, spec, base, output):
         extensions = call("extensions")
         if bank_sha256 is not None:
             _verify_loaded_bank_records(bank_sha256, expected_bank_so, extensions)
+        if group is not None and group.rank:
+            return
         from prismaquant.pact_checkpoint_files import wire_census
         wires = wire_census(checkpoint, modules, manifest, binding)
         rank_files = []
@@ -573,6 +669,8 @@ def _measure_arm(stage, spec, base, output):
                 census["rank_frames_sha256"] = codec.sha256(frames)
                 require(frames.keys() == wires["wire_container_bytes"].keys(), "incomplete producer rank frame roster")
                 census["rank_wire_bytes"] = {m:sum(f["bytes"] for f in table.values()) for m,table in frames.items()}
+            if ep > 1:
+                census["graph_mode"] = graph_mode
             census_ref = write(output,f"census-rank-{r}.json",codec.encoded(census))
             trial_ref = write(output,f"trials-rank-{r}.json",codec.encoded(dict(census_sha256=census_ref["sha256"],measurement=measurement,prime_cycles=spec["isolated_stream_prime_cycles"],rows=trials[r])))
             rank_files.append(dict(census=census_ref, trials=trial_ref))

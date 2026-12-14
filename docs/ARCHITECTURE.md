@@ -3728,6 +3728,32 @@ A Tessera LUT index costs four bits per `scale_group_k` weights.
 K of 16 (default), 32 and 64 costs 0.25, 0.125 and 0.0625 bpp respectively.
 Pricing does not grant serving eligibility.
 
+## Multi-rank EP measurement, receipts and table offload (#6400)
+
+For EP greater than one, set `enable_expert_parallel` to true.
+Start one external vLLM process per world rank. TP controls tensor geometry.
+The EP coordinate selects the expert owner. TP varies first.
+Each worker reads the global-to-local map from every live routed module.
+The measurement checks the worker coordinates and the ordered local IDs against the producer partition.
+It rejects missing, repeated or misplaced experts. The plan can select linear or round-robin placement.
+See `tools/pact_runtime_measure.py:154` and `prismaquant/pact_campaign_receipt.py:568`.
+
+The protocol binds TP, EP, host evidence, frame and storage inventories, graph mode, and peak memory.
+The commingling schema uses its existing `tensor_parallel` field for the storage owner count, TP × EP.
+Each arm retains the rank trials. The join takes the maximum for each paired event before it computes the mean.
+The report replays the rank evidence and uses the largest rank for capacity.
+Whole-model accounting still sums all ranks. These checks do not qualify a new serving cell.
+See `prismaquant/pact_campaign_receipt.py:548` and `prismaquant/pact_campaign_report.py:128`.
+
+Before planning, run `python -m prismaquant.pact_campaign_offload MODEL OUTPUT` on the checkpoint file system.
+Use the returned model path and disk offload pins together.
+The command reads `file_backed_tables` from the configuration or `--file-backed-tables`.
+It separates mixed shards into read-only table and body files. It links unchanged shards.
+The row binding records byte ranges, shapes, source and output hashes, and file generations.
+The pinned body proof permits digest reuse only for an unchanged, read-only, regular file.
+Each arm checks the open descriptor and the path. A changed generation or writable file requires a full hash.
+See `prismaquant/pact_campaign_offload.py:34` and `prismaquant/pact_campaign_offload.py:104`.
+
 ## Campaign checkpoint, stream journal and wire reader
 
 | Identity field | Classification | Reason and source |
