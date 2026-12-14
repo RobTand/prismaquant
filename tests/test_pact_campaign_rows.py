@@ -273,6 +273,30 @@ def test_wire_library_pin_covers_the_container_path_and_refuses_drift(tmp_path, 
     assert bind["readonly"] and (Path(bind["source"]) / library.name).read_bytes() == b"fixture"
     with pytest.raises(ValueError, match="overlaps the Tessera"):
         jobs(spec | dict(work_dir=str(library.parent / "output")), tmp_path, out, out)
+
+    alias = tmp_path / "alias"
+    alias.symlink_to(spec["work_dir"], target_is_directory=True)
+    monkeypatch.setitem(native_wire.PINNED, arch, (str(alias / library.name), digest))
+    with pytest.raises(ValueError, match="overlaps the Tessera"):
+        jobs(spec, tmp_path, out, out)
+
+    monkeypatch.setitem(native_wire.PINNED, arch, (str(library.relative_to(tmp_path)), digest))
+    with pytest.raises(ValueError, match="must be absolute"):
+        jobs(spec, tmp_path, out, out)
+
+    monkeypatch.delitem(native_wire.PINNED, arch)
+    with pytest.raises(ValueError, match="missing or invalid Tessera native wire pin"):
+        jobs(spec, tmp_path, out, out)
+    for invalid in (None, (), [str(library), digest], (str(library), "")):
+        monkeypatch.setitem(native_wire.PINNED, arch, invalid)
+        with pytest.raises(ValueError, match="missing or invalid Tessera native wire pin"):
+            jobs(spec, tmp_path, out, out)
+
+    monkeypatch.setitem(native_wire.PINNED, arch, (str(library), digest))
+    with monkeypatch.context() as drift:
+        drift.setattr(native_wire, "ABI_VERSION", native_wire.ABI_VERSION + 1)
+        with pytest.raises(ValueError, match="differs from the runtime pin"):
+            jobs(spec, tmp_path, out, out)
     monkeypatch.setitem(native_wire.PINNED, arch, (str(library), "0" * 64))
     with pytest.raises(ValueError, match="differs from the runtime pin"):
         jobs(spec, tmp_path, out, out)
@@ -484,6 +508,21 @@ def test_private_worker_refuses_a_second_expert_rank_before_launch(tmp_path, sta
     assert not (tmp_path / "worker/work").exists()
 
 
+def test_stage4_acceptance_checks_parallelism(tmp_path):
+    from prismaquant import pact_campaign_reconcile as controller
+
+    plan = absolute_pin(tmp_path, "plan", dict(tensor_parallel=1, expert_parallel=1))
+    request = dict(plan_inputs=plan, arms=dict(teacher=dict(kind="teacher")))
+    root = tmp_path / "work/stage4-teacher"
+    logits = write(root, "logits", b"teacher logits")
+    arm = dict(arm_name="teacher", kind="teacher", verdict="pass", teacher_logits=logits)
+    write(root, "arm.json", codec.encoded(arm | dict(runtime=dict(tp=1, ep=1))))
+    assert controller.accept("stage4", request, tmp_path)["teacher_logits"] == dict(logits, path=str(root / "logits"))
+    (root / "arm.json").write_bytes(codec.encoded(arm | dict(runtime=dict(tp=1, ep=2))))
+    with pytest.raises(ValueError, match="ep_size differs from plan"):
+        controller.accept("stage4", request, tmp_path)
+
+
 def test_capture_uses_canonical_identity_for_shared_grams_and_output_diagonals(tmp_path, monkeypatch):
     from contextlib import nullcontext
     from prismaquant import pact_campaign_reconcile as controller, tessera_calibration_cache as cache
@@ -498,15 +537,19 @@ def test_capture_uses_canonical_identity_for_shared_grams_and_output_diagonals(t
     request = dict(measurement=dict(capture_hout_diag=True))
     refs = controller.accept("capture", request, tmp_path)
     assert Path(refs["hout_diags"]["path"]).read_bytes() == b"diagonals"
+    unweighted = dict(measurement={})
+    with pytest.raises(ValueError, match="captured hout_diags differ from request"):
+        controller.accept("capture", unweighted, tmp_path)
     identity["hout_diag_sha256"] = "d" * 64
     with pytest.raises(ValueError, match="different captured"):
         controller.accept("capture", request, tmp_path)
     del identity["hout_diag_sha256"]
-    with pytest.raises(ValueError, match="missing captured"):
+    with pytest.raises(ValueError, match="captured hout_diags differ from request"):
         controller.accept("capture", request, tmp_path)
+    assert set(controller.accept("capture", unweighted, tmp_path)) == {"hessian_reference"}
 
 
-def test_package_cannot_reuse_prices_for_another_plan(tmp_path):
+def test_package_requires_bound_prices_and_report(tmp_path):
     from prismaquant import pact_campaign_reconcile as controller
 
     refs = dict(plan_inputs=absolute_pin(tmp_path, "plan", dict(tensor_parallel=1, expert_parallel=2)),
@@ -519,6 +562,12 @@ def test_package_cannot_reuse_prices_for_another_plan(tmp_path):
     commands = []
     controller._execute(commands.append, "package", request, tmp_path / "out")
     assert commands == [["package", str(tmp_path / "package"), str(tmp_path / "out")]]
-    request["plan_inputs"] = absolute_pin(tmp_path, "wrong", dict(tensor_parallel=1))
-    with pytest.raises(ValueError, match="another plan"):
-        controller._execute(commands.append, "package", request, tmp_path / "other")
+    wrong = absolute_pin(tmp_path, "wrong", dict(tensor_parallel=1))
+    for role, error in (("plan_inputs", "another plan"), ("topology", "another plan"),
+                        ("report", "does not include this report")):
+        mismatched = request | {role: wrong}
+        with pytest.raises(ValueError, match=error):
+            controller._execute(commands.append, "package", mismatched, tmp_path / "other")
+        with pytest.raises(ValueError, match=error):
+            controller.accept("package", mismatched, tmp_path / "out")
+    assert len(commands) == 1

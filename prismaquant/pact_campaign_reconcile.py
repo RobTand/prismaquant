@@ -406,8 +406,6 @@ def _graph(docs, out, until, source):
         refs = accept(stage, request, output)
         if stage == "plan" and plan_digest:
             require(refs["plan_inputs"]["sha256"] == plan_digest, "worker plan differs from preflight")
-        if stage == "stage4" and "arm" in refs:
-            _check_runtime(plan, _doc(refs["arm"])["runtime"])
         return refs
 
     graph = CampaignGraph.pact(tuple(policy.get("arms", {})), policy.get("canary"), build, until=until,
@@ -527,6 +525,17 @@ def _order_proof(arms):
     return dict(manifest_sha256=row["manifest"]["sha256"], ranks=ranks)
 
 
+def _check_package_inputs(request):
+    package = _doc(request["package"])
+    path = Path(request["package"]["path"])
+    prices = read_pin(path.parent, package["variants"]["blackwell"]["prices"])
+    require(all(prices["inputs"][k]["sha256"] == request[k]["sha256"] for k in ("plan_inputs", "topology")),
+            "package belongs to another plan")
+    require(any(v["summary"]["sha256"] == request["report"]["sha256"] for v in package["variants"].values()),
+            "package does not include this report")
+    return path
+
+
 def accept(stage, request, output):
     """Return only checked, named stage outputs. The controller seals the whole tree separately."""
     def files(**names):
@@ -633,9 +642,10 @@ def accept(stage, request, output):
         with open_hessian_reference(Path(ref["path"])) as owner:
             identity = owner.canonical_manifest()["identity"]
             outputs = dict(hessian_reference=ref)
-            require(not request["measurement"].get("capture_hout_diag") or identity.get("hout_diag_sha256"),
-                    "missing captured hout_diags")
-            if digest := identity.get("hout_diag_sha256"):
+            digest = identity.get("hout_diag_sha256")
+            require(bool(digest) == bool(request["measurement"].get("capture_hout_diag")),
+                    "captured hout_diags differ from request")
+            if digest:
                 outputs["hout_diags"] = _file(root / "hout_diags.safetensors")
                 require(outputs["hout_diags"]["sha256"] == digest, "different captured hout_diags")
             return outputs
@@ -700,6 +710,7 @@ def accept(stage, request, output):
         doc = _doc(ref)
         require((doc["arm_name"], doc["kind"], doc["verdict"]) == (name, arm["kind"], "pass"),
                 f"unverified served arm {name}")
+        _check_runtime(_doc(request["plan_inputs"]), doc["runtime"])
         if arm["kind"] == "teacher":
             return dict(arm=ref, teacher_logits=dict(doc["teacher_logits"], path=str(root / doc["teacher_logits"]["path"])))
         require(doc["teacher_logits"] == arm["teacher_logits"], "different teacher logits")
@@ -711,8 +722,8 @@ def accept(stage, request, output):
     if stage == "package":
         from . import shipcard
         from .pact_checkpoint_catalog import verify_revision_trees
-        _doc(request["package"])
-        verify_revision_trees(output, spec=Path(request["package"]["path"]), shipcard=shipcard)
+        path = _check_package_inputs(request)
+        verify_revision_trees(output, spec=path, shipcard=shipcard)
         _doc(request["package"])
         return files(upload_plan="upload-plan.json")
     require(stage == "verify" and campaign_json((output / "verified.json").read_bytes()) == request,
@@ -780,13 +791,7 @@ def _execute(run_stage, stage, spec, output):
         _doc(spec["package"])
         write(output, "verified.json", codec.encoded(spec))
     elif stage == "package":
-        package = _doc(spec["package"])
-        prices = read_pin(Path(spec["package"]["path"]).parent, package["variants"]["blackwell"]["prices"])
-        require(all(prices["inputs"][k]["sha256"] == spec[k]["sha256"] for k in ("plan_inputs", "topology")),
-                "package belongs to another plan")
-        require(any(v["summary"]["sha256"] == spec["report"]["sha256"] for v in package["variants"].values()),
-                "package does not include this report")
-        run_stage(["package", spec["package"]["path"], str(output)])
+        run_stage(["package", str(_check_package_inputs(spec)), str(output)])
     else:
         operation = {"uniform": "placements", "canary": "join-stage2", "stage2": "join-stage2"}.get(stage, stage)
         _direct(run_stage, operation, spec, output)

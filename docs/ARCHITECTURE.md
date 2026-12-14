@@ -26275,9 +26275,10 @@ Portable GPU requests use the CUDA pool. The wire planner assigns work across pi
 Workers can share work within one platform. A retry keeps its platform, image and batch limit.
 Container rows mount the PrismaQuant engines and the pinned Tessera native wire directory read-only
 for the worker architecture. The wire library digest and ABI must match the campaign runtime pin.
+The controller refuses missing wire pins and checks both directory paths before and after symlink resolution.
 Stage 1 uses the capture platform. Its measured score times must cover the requested format menu.
-The canonical capture reader checks shared Gram inputs. The controller passes the pinned output diagonals
-to the wire, Stage 1 and export jobs when the capture includes them.
+The canonical capture reader checks shared Gram inputs. The controller requires output diagonals to match
+the capture request and passes their pin to the wire, Stage 1 and export jobs when requested.
 
 Use `plan.tensor_parallel` and optional `plan.expert_parallel` (default 1).
 The controller accepts `ep_size` as an alias and refuses conflicting declarations.
@@ -26288,7 +26289,8 @@ The current Stage 2 receipt also requires one owner per tensor rank.
 For file-backed tables, prepare the body source and shared proof before export.
 The controller checks the weight and scale inventory, composed index and read-only table mounts.
 Stage 2 binds each shared-alphabet census to its export and producer catalog.
-Packaging checks the price inputs against the accepted plan and topology.
+Stage 4 acceptance checks the arm's tensor and expert parallel degrees against the plan.
+Package execution and acceptance check the price inputs against the plan and topology and verify the report digest.
 
 `dag_identity.py` and `dag_protocol.py` define node keys and job states.
 `dag_reconciler.py` locks one local SQLite ledger for all campaigns in the records directory.

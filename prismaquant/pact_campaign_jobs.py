@@ -891,13 +891,20 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
             writable.add(Path(payload["source_digest_cache"]))
         writable_paths = writable | {Path(t["path"]) for t in tiers or ()}
         writable_paths |= {path.resolve() for path in writable_paths}
-        if wire := native_wire.PINNED.get(arch):
+        pinned = [lib for lib in tessera_pin.serving_native_libraries
+                  if lib.name == native_wire.MEMFD_NAME and arch in lib.sha256]
+        if pinned or arch in native_wire.PINNED:
+            wire = native_wire.PINNED.get(arch)
+            require(isinstance(wire, tuple) and len(wire) == 2
+                    and all(isinstance(value, str) and value for value in wire),
+                    f"missing or invalid Tessera native wire pin for {arch}")
             library, digest = wire
-            require(any(lib.name == native_wire.MEMFD_NAME and lib.abi_version == native_wire.ABI_VERSION
-                        and lib.sha256.get(arch) == digest for lib in tessera_pin.serving_native_libraries),
+            require(any(lib.abi_version == native_wire.ABI_VERSION and lib.sha256[arch] == digest for lib in pinned),
                     "Tessera native wire library differs from the runtime pin")
             wire_dir = Path(library).parent
-            require(not any(mount_paths_overlap(path, wire_dir) for path in writable_paths),
+            require(wire_dir.is_absolute(), "Tessera native wire directory must be absolute")
+            wire_paths = (wire_dir, wire_dir.resolve())
+            require(not any(mount_paths_overlap(path, candidate) for path in writable_paths for candidate in wire_paths),
                     "writable campaign directory overlaps the Tessera native wire library")
             mount(wire_dir, wire_dir)
         if "route_capture" in payload and stage in ("capture-hessians", "capture-mtp-hessians", "stage1", "stage2"):
