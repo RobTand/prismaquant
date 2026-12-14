@@ -493,11 +493,13 @@ def test_relative_package_pin_resolves_once(tmp_path):
     spec.write_text(json.dumps(document))
     with pytest.raises(ValueError, match="exactly one"):
         controller._recipe(spec, "package")
-    package.write_text(json.dumps(dict(variant="blackwell", exports=[dict(checkpoint="../model")])))
+    package.write_text(json.dumps(dict(variant="blackwell", exports=[dict(checkpoint="../model")],
+                                       mtp_source=dict(directory="mtp-checkpoint"))))
     document["package"] = dict(path="specs/package.json", sha256=sha256(package.read_bytes()).hexdigest())
     spec.write_text(json.dumps(document))
     template = controller._recipe(spec, "verify")[1]["package"]
     assert template["exports"] == [dict(checkpoint=str(tmp_path / "model"))]
+    assert template["mtp_source"]["directory"] == str(package.parent / "mtp-checkpoint")
 
 
 @pytest.mark.parametrize("failure", ["lost-ack", "broker-restart", "missing-record"])

@@ -136,6 +136,10 @@ def _recipe(spec, until):
             else:
                 for arm in docs["package"].get("exports", ()):
                     arm["checkpoint"] = str((base / arm["checkpoint"]).resolve())
+                if (mtp := docs["package"].get("mtp_source")) is not None:
+                    directory = mtp["directory"]
+                    require(isinstance(directory, str) and directory, "invalid MTP source directory")
+                    mtp["directory"] = str(base / directory)
     if "measurement" in docs:
         policy = docs["measurement"]
         world_size(docs["plan"], policy, *(policy.get(k, {}) for k in ("export", "measure", "join")))

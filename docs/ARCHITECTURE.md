@@ -175,7 +175,7 @@ The fleet metadata CLI and its dependencies remain in use.
 <!-- flux-current-start -->
 ## Current execution: stock Flux
 
-As of: 2026-12-14. Placement requires one eligible online rank per requested node (`prismaquant/flux_jobs.py:213`).
+As of: 2026-12-14. Placement requires one eligible online rank per requested node (`prismaquant/flux_jobs.py:217`).
 Source: `prismaquant/flux_jobs.py`, `prismaquant/staged_launch.py`,
 `prismaquant/tessera_campaign_rows.py`, `tools/tessera_campaign_container.py`.
 
@@ -26299,19 +26299,21 @@ and the container has no network. The worker refuses a row that does not cover e
 See `prismaquant/pact_campaign_jobs.py:685` and `tools/tessera_campaign_container.py:842`.
 CPU joins use one node. The Stage 2 receipt counts storage owners in `tensor_parallel`.
 The controller checks every world rank and the runtime TP and EP dimensions against the plan.
-See `prismaquant/pact_campaign_reconcile.py:161` and `prismaquant/pact_campaign_reconcile.py:497`.
+See `prismaquant/pact_campaign_reconcile.py:170` and `prismaquant/pact_campaign_reconcile.py:508`.
 For file-backed tables, prepare the body source and shared proof before export.
 The controller checks the weight and scale inventory, composed index and read-only table mounts.
 Stage 2 binds each shared-alphabet census to its export and producer catalog.
 Stage 4 acceptance checks the arm's tensor and expert parallel degrees against the plan.
 Supply one pinned package document. A complete static spec can also use the explicit `package_pin` section.
 For a template, set `variant` to the edition that this campaign produces. Omit its `prices` and `summary` pins.
-Keep the other edition pins and release settings. After selection, the package worker seals `package.json`
+Keep the other edition pins and release settings. The controller uses the template directory for relative
+checkpoint and MTP source paths. After selection, the package worker seals `package.json`
 with the accepted plan, topology, Stage 1 catalog, prices, solve, report and selection pins.
 The catalog index records its SHA-256. Verification checks that file and the same sealed revision tree.
 Revision verification still counts only TP ranks in the resident census (`prismaquant/pact_checkpoint_catalog.py:903`).
 It cannot admit a TP=1, EP=2 resident vector until it checks the full world size.
-See `prismaquant/pact_campaign_reconcile.py:602` and `prismaquant/pact_campaign_package.py:495`.
+See `prismaquant/pact_campaign_reconcile.py:106`, `prismaquant/pact_campaign_reconcile.py:637`
+and `prismaquant/pact_campaign_package.py:495`.
 
 `dag_identity.py` and `dag_protocol.py` define node keys and job states.
 `dag_reconciler.py` locks one local SQLite ledger for all campaigns in the records directory.
@@ -26324,9 +26326,11 @@ The controller checks every intent on each tick. It skips a terminal write only 
 still match and no claim remains. A new controller or owner pin triggers a full rebuild.
 `JobBackend.host_capacity()` returns one `HostCapacity` per host. The inventory separates physical GPUs
 from scheduler shares and lists the CPU cores, memory and exclusive pools that each host offers.
-For `nodes > 1`, Flux reserves the hosts in sorted order. If a host is busy, the backend releases
-the drains and files that it just acquired. It renews and reclaims each owner's leases together.
-See `prismaquant/dag_protocol.py:37` and `prismaquant/dag_flux_backend.py:282`.
+For `nodes > 1`, the backend acquires leases in sorted host order. The Flux resource shape requests one slot
+on each node. If too few hosts remain, the backend releases the drains and files that it just acquired.
+It reclaims drains by owner and attempt and keeps the drains for active or unknown submissions.
+See `prismaquant/dag_protocol.py:37`, `prismaquant/flux_jobs.py:356`, `prismaquant/dag_flux_backend.py:296`
+and `prismaquant/dag_flux_backend.py:374`.
 `artifact_store.py` seals accepted trees read-only. It hashes each physical file once per tree
 and verifies each name, including hard links across revisions. Each controller verifies each accepted pin once per process.
 

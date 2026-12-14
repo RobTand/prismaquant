@@ -168,9 +168,10 @@ class FluxJobsTests(unittest.TestCase):
             self.assertEqual([r['rank'] for r in profile['rank_health'] if r['eligible']], [1, 4])
         saved, run = self.submit_fixture(resources=resources)
         argv = run.call_args.args[0]
-        self.assertEqual(argv[argv.index('-N') + 1], '2')
+        self.assertNotIn('-N', argv)
+        self.assertNotIn('-n', argv)
         self.assertIn('--requires=host:sparklina,sparky', argv)
-        self.assertIn('--resources-shape=slot=2/[core=5;memory=60;gpu=4]', argv)
+        self.assertIn('--resources-shape=node=2/socket/numanode/slot/[core=5;memory=60;gpu=4]', argv)
         launch = jobs.validate_launch(saved, source=self.source, argv=['/bin/echo', 'known'], resources=resources)
         self.assertEqual(launch['resources']['nodes'], 2)
         with self.assertRaisesRegex(ValueError, 'application intent'):
@@ -826,14 +827,19 @@ esac
         resources = jobs.FluxResources(2, 3, 0, 60, 'host:sparklina,sparky', nodes=2)
         allocation = self.allocation()
         allocation['execution']['nodelist'] = ['sparky,sparklina']
-        allocation['execution']['R_lite'][0]['rank'] = '4-5'
+        allocation['execution']['R_lite'] = [{'rank': '5', 'children': {'core': '0-1'}},
+                                             {'rank': '4', 'children': {'core': '5-6'}}]
         nodes = allocation['scheduling']['graph']['nodes']
         for item in self.allocation()['scheduling']['graph']['nodes']:
             leaf = item['metadata']
             leaf['rank'] = 4
             if leaf['type'] == 'core':
+                leaf['id'] += 5
                 leaf['properties']['os-pus'] = str(leaf['id'])
             nodes.append(item)
+        with patch.object(jobs.socket, 'gethostname', return_value='sparky'), \
+                patch.object(os, 'sched_getaffinity', return_value={5, 6}):
+            jobs._require_allocation(allocation, resources, {4, 5})
         with patch.object(jobs.socket, 'gethostname', return_value='sparklina'), \
                 patch.object(os, 'sched_getaffinity', return_value={20, 21}):
             jobs._require_allocation(allocation, resources, {4, 5})

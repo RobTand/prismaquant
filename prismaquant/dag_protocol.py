@@ -62,8 +62,8 @@ class LeasePool(str):
     """Carry the width through the controller's three-argument reservation call."""
 
     def __new__(cls, pool, nodes):
-        value = super().__new__(cls, pool)
-        value.nodes = nodes
+        value = super().__new__(cls, check.string(pool, where="exclusive pool"))
+        value.nodes = check.integer(nodes, where="lease count", minimum=1)
         return value
 
     def __getnewargs__(self):

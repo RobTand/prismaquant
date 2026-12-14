@@ -167,7 +167,6 @@ class FluxBackend:
         except FileNotFoundError:
             return None
         check.require(entries == {str(i + 1) for i in range(len(entries))}, "incomplete submission history")
-        lease = self._owned_lease(node_key) if with_lease else None
         ids = []
         for i in range(1, len(entries) + 1):
             directory = root / str(i)
@@ -177,11 +176,14 @@ class FluxBackend:
                 saved = flux.load_submission(directory)
             except (flux.SubmissionUnknown, FileNotFoundError):
                 check.require(i == len(entries), "retry after an unknown attempt")
-                return SubmissionRecord(node_key, None, tuple(ids), lease)
+                ids.append(None)
+                break
             if check_source:
                 check.require(flux._saved_launch(saved)["source"] == self._source, "saved source differs from checkout")
             ids.append(SubmissionId(f"{node_key}/{i}/{saved.job_id}"))
-        return SubmissionRecord(node_key, ids[-1], tuple(ids[:-1]), lease) if ids else None
+        if ids:
+            lease = self._owned_lease(node_key, len(ids) - 1) if with_lease else None
+            return SubmissionRecord(node_key, ids[-1], tuple(ids[:-1]), lease)
 
     def _settings(self, spec, dependencies, leased):
         req = spec.resource_req
@@ -269,16 +271,17 @@ class FluxBackend:
                           "invalid lease host")
             yield path, lease, identity
 
-    def _owned_leases(self, owner):
-        matches = [lease for _, lease, _ in self._lease_files() if lease.owner == owner]
-        check.require(all(m.count == len(matches) and m.prior_attempts == matches[0].prior_attempts
-                          for m in matches), "partial or conflicting exclusive leases")
-        return matches
+    def _owned_entries(self, owner):
+        return [entry for entry in self._lease_files() if entry[1].owner == owner]
 
-    def _owned_lease(self, owner):
-        held = self._owned_leases(owner)
-        if held:
+    def _owned_lease(self, owner, prior):
+        held = [lease for _, lease, _ in self._owned_entries(owner) if lease.prior_attempts == prior]
+        if held and all(m.count == len(held) for m in held):
             return ExclusiveLease(",".join(m.resource_id for m in held), owner, min(m.expires_at for m in held))
+
+    def _active_attempt(self, record):
+        sid = record.submission_id
+        return sid is None or self.poll([sid])[sid].active
 
     def _release_drains(self, entries):
         for path, lease, identity in entries:
@@ -293,26 +296,44 @@ class FluxBackend:
     def acquire_exclusive_lease(self, host_or_pool: str, owner: str, ttl_s: int, *, count=1) -> ExclusiveLease:
         check.sha256(owner, where="lease owner")
         check.integer(ttl_s, where="lease TTL", minimum=1)
-        check.integer(count, where="lease count", minimum=1)
         if isinstance(host_or_pool, LeasePool):
-            check.require(count in (1, host_or_pool.nodes), "different exclusive lease width")
-            count = host_or_pool.nodes
+            if type(count) is int and count == 1:
+                count = host_or_pool.nodes
+            check.require(count == host_or_pool.nodes, "different exclusive lease width")
+            host_or_pool = str(host_or_pool)
+        check.integer(count, where="lease count", minimum=1)
         hosts = _pool_hosts(self._capacities, host_or_pool)
-        check.require(hosts, "unknown exclusive resource")
+        check.require(len(hosts) >= count, "exclusive pool has too few hosts")
         self.leases.mkdir(parents=True, exist_ok=True)
-        held = self._owned_leases(owner)
-        check.require(len(held) in (0, count) and all(m.resource_id in hosts for m in held),
-                      "owner already holds a different host set")
+        entries = self._owned_entries(owner)
+        record = self._load_record(owner, check_source=False, with_lease=False)
+        prior = record.attempt if record else 0
+        held = [lease for _, lease, _ in entries]
+        if held:
+            conflict = "partial or conflicting exclusive leases"
+            oldest = min(m.prior_attempts for m in held)
+            check.require(len(held) <= count and all(m.prior_attempts <= prior for m in held), conflict)
+            live = oldest < prior and self._active_attempt(record)
+            expected = prior - 1 if live else prior
+            complete = len(held) == count and all(m.count == count and m.resource_id in hosts
+                                                  and m.prior_attempts == expected for m in held)
+            if not complete:
+                check.require(not live, conflict)
+                self._release_drains(entries)
+                if any(path.exists() for path, _, _ in entries):
+                    raise BlockingIOError("releasing orphaned partial exclusive lease")
+                held = []
         expires = self.clock() + ttl_s
         if held:
             hosts = tuple(m.resource_id for m in held)
             expires = max(expires, *(m.expires_at for m in held))
         elif count > 1:
             hosts = sorted(hosts)
-        prior = None if held else self.reconcile(owner)
         created, ready = [], []
         try:
-            for host in hosts:
+            for index, host in enumerate(hosts):
+                if not held and len(hosts) - index < count - len(ready):
+                    break
                 path = self.leases / f"{host}.json"
                 try:
                     if held:
@@ -321,7 +342,7 @@ class FluxBackend:
                         if (path.exists() or _fv1e(host, "resource", "drain", "-no", "{reason}")
                                 or _fv1e(host, "jobs", "--filter=running", "-no", "{id}")):
                             continue
-                        lease = _DrainLease(host, owner, expires, prior.attempt if prior else 0, count)
+                        lease = _DrainLease(host, owner, expires, prior, count)
                         try:
                             publish_staged_json(path, asdict(lease))
                         except FileExistsError:
@@ -353,16 +374,15 @@ class FluxBackend:
     def reclaim_expired_leases(self, *, protected=frozenset(), terminal=frozenset()) -> None:
         groups = {}
         for entry in self._lease_files():
-            groups.setdefault(entry[1].owner, []).append(entry)
-        for owner, entries in groups.items():
+            lease = entry[1]
+            groups.setdefault((lease.owner, lease.prior_attempts), []).append(entry)
+        for (owner, prior), entries in groups.items():
             if owner in protected:
                 continue
-            prior, = {lease.prior_attempts for _, lease, _ in entries}
             if (owner, prior + 1) not in terminal:
                 record = self._load_record(owner, check_source=False, with_lease=False)
                 if record and record.attempt > prior:
-                    sid = record.submission_id
-                    if sid is None or self.poll([sid])[sid].active:
+                    if self._active_attempt(record):
                         continue
                 elif max(m.expires_at for _, m, _ in entries) > self.clock():
                     continue

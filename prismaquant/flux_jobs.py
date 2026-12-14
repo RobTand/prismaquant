@@ -354,8 +354,8 @@ def validate_job(*, checkout: Path, resources: FluxResources, environment=None, 
 
 
 def _shape(resources):
-    slots = 'slot' if resources.nodes == 1 else f'slot={resources.nodes}'
-    return (f'{slots}/[core={resources.cores};memory={resources.memory_gib}'
+    prefix = 'slot' if resources.nodes == 1 else f'node={resources.nodes}/socket/numanode/slot'
+    return (f'{prefix}/[core={resources.cores};memory={resources.memory_gib}'
             + (f';gpu={resources.gpus}]' if resources.gpus else ']'))
 
 
@@ -522,7 +522,6 @@ def _native_arguments(argv, source, resources, record_dir, dependencies, environ
     if resources.nodes > 1:
         if profile != _PROFILE:
             raise ValueError('multi-host jobs require the current Flux profile')
-        args.extend(['-N', str(resources.nodes), '-n', str(resources.nodes)])
         payload = _payload(f"roots = {_HOSTS!r}\nout = out / host\nout.mkdir()")
     if resources.placement == 'host:celestia':
         payload = _payload("roots = {'celestia': ('/tmp', 'tmpfs')}")
@@ -772,7 +771,8 @@ def _require_allocation(allocation, resources, ranks):
     counts = dict(core=resources.cores, memory=resources.memory_gib, gpu=resources.gpus)
     if any(n['rank'] not in allocated for n in nodes if n['type'] in counts):
         raise ValueError('current native resource leaves span ranks')
-    rows = ((rank, row) for row in execution['R_lite'] for rank in sorted(_allocation_ids(row['rank'])))
+    rows = sorted(((rank, row) for row in execution['R_lite'] for rank in _allocation_ids(row['rank'])),
+                  key=lambda item: item[0])
     for host, (rank, row) in zip(hosts, rows, strict=True):
         leaves = {kind: [n for n in nodes if n['type'] == kind and n['rank'] == rank] for kind in counts}
         if any(len(leaves[k]) != count for k, count in counts.items()):
