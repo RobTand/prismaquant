@@ -2449,19 +2449,38 @@ def test_verified_vendored_replay_refuses_unregistered_and_changed_code(monkeypa
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_streamed_bundle_grams_and_output_fisher_match_native_model(tmp_path, monkeypatch, dtype):
+@pytest.mark.parametrize("batch", [1, 2])
+def test_streamed_bundle_grams_and_output_fisher_match_native_model(tmp_path, monkeypatch, dtype, batch, request):
+    """One CPU worker, five eight-token windows, under 64 MiB of weights and replay tensors."""
     from contextlib import ExitStack, contextmanager
     import json
     from prismaquant.pact_campaign_probe import capture_routes, projection_taps
+    from prismaquant import pact_campaign_fisher
+    from prismaquant.layer_major import reverse_fisher_batch
+    from prismaquant.row_embedding import RowEmbedding
     from tests.deepseek_v41_fixtures import boundary_draw
 
     model, fit, dense, stacks = boundary_draw(dtype)
+    engram = model.model.layers[1].engram
+    if batch == 2:
+        fit = torch.cat((fit, fit[:1].flip(1)))
+        monkeypatch.setattr(pact_campaign_fisher, "HEAD_CHUNK", 4)
+        original = model(fit[:2]).logits
+        path = tmp_path / "engram.safetensors"
+        path.write_bytes(save({"embed": engram.embed.weight}))
+        engram.embed = RowEmbedding((60, 32), [(path, "embed")], device="cpu", dtype=dtype)
+        request.addfinalizer(engram.embed.close)
+        assert engram.embed.weight.nbytes == 0 and torch.equal(model(fit[:2]).logits, original)
     assert stage._replay_layers(model) is not None
     visited = []
 
     @contextmanager
-    def stream(i, *args):
-        visited.append(i)
+    def stream(i, ahead, workspace):
+        assert model.lm_head._cached_fp32_weight is None
+        assert workspace["device_bytes"] > 0
+        if batch == 2:
+            assert workspace["cpu_bytes"] > 0
+        visited.append((i, ahead))
         yield
 
     roster = {i: [({n: m for n, m in dense.items() if n.startswith(f"model.layers.{i}.")}, stack)]
@@ -2484,54 +2503,197 @@ def test_streamed_bundle_grams_and_output_fisher_match_native_model(tmp_path, mo
         assert stage._replay_layers(model) is None
         expected = grams(None)
     actual = grams(stream)
-    assert visited == list(range(6)) and expected.keys() == actual.keys()
+    forward = [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, None)]
+    reverse = [(5, 4), (4, 3), (3, 2), (2, 1), (1, 0), (0, None)]
+    assert visited == forward and expected.keys() == actual.keys()
     names = {n for units in actual for n in units}
     assert actual["lm_head",][0] == fit.numel() and dense.keys() <= names and len(names) == len(dense) + 6 * 12
     for k, (count, gram, prefix, peak) in expected.items():
         c, g, p, a = actual[k]
         assert (c, a) == (count, peak) and torch.equal(g, gram) and torch.equal(p, prefix), k
 
-    # One sequence per call keeps the native head reduction in the same order as pull_head.
-    visited.clear()
-    routes = traces(1)
-    oracle = stage.OutputFisher()
+    routes = traces(batch)
+    batches = fit.split(batch)
     shapes = {n: m.weight.shape for n, m in dense.items()}
+    oracle, single = stage.OutputFisher(), stage.OutputFisher()
     for module, groups in stacks.values():
-        oracle.record_routes(groups, routes[module][0], 4)
+        for fisher in (oracle, single):
+            fisher.record_routes(groups, routes[module][0], 4)
         for parent, experts in groups.items():
             for e, names in experts.items():
                 parts = getattr(module, parent)[e].chunk(len(names), 0)
                 shapes.update((n, part.shape) for n, part in zip(names, parts, strict=True))
 
+    # Record signed gradients as well as sums at both KV owners, their consumers and the Engram projection.
+    values, tap = {}, stage.OutputFisher.tap
+    def record(self, names, out, *args, **kwargs):
+        tap(self, names, out, *args, **kwargs)
+        name = names[0]
+        if name.endswith(("compressor.wkv", "engram.wkv", "attn.wo_b")):
+            pair = [out.detach().clone()]
+            values.setdefault(self, {}).setdefault(name, []).append(pair)
+            out.register_hook(lambda grad: pair.append(grad.clone()))
+    monkeypatch.setattr(stage.OutputFisher, "tap", record)
+
     def observe(names, x, w, out, rows=None, **_):
-        if not names[0].endswith(".wo_a"):
+        if names == ("lm_head",) and batch == 2:
+            # Native backward produces the whole gradient. Sum its rows in the head's four-token chunks.
+            def reduce_head(grad):
+                for chunk in grad.reshape(-1, 4, 32):
+                    oracle.sums.setdefault("lm_head", torch.zeros(32)).add_(chunk.square().sum(0))
+            out.register_hook(reduce_head)
+        elif not names[0].endswith(".wo_a"):
             oracle.tap(names, out, rows)
 
-    # The next projection sees the native channel order of all groups in a single axis.
+    def stack_at(i, start, end):
+        m, groups = stacks[i]
+        return m, groups, lambda: tuple(t[start:end].reshape(-1, 2) for t in routes[m])
+
     with ExitStack() as hooks:
         for i, layer in enumerate(model.model.layers):
             hooks.enter_context(layer.attn.wo_b.register_forward_pre_hook(
                 lambda _, args, i=i: oracle.tap((f"model.layers.{i}.attn.wo_a",), args[0])))
-        for s, ids in enumerate(fit):
-            packed = [(m, groups, lambda m=m: tuple(t[s] for t in routes[m])) for m, groups in stacks.values()]
+        for j, ids in enumerate(batches):
+            packed = [stack_at(i, j * batch, (j + 1) * batch) for i in stacks]
             with projection_taps(dense, packed, observe):
-                oracle.backward(model(ids[None]).logits, 1)
+                oracle.backward(model(ids).logits, len(ids))
+
+    def observe_single(names, x, w, out, rows=None, **_):
+        single.tap(names, out, rows, groups=getattr(dense.get(names[0]), "n_groups", None))
+
+    @contextmanager
+    def one_arg(i):
+        assert model.lm_head._cached_fp32_weight is None
+        visited.append(i)
+        yield
+
+    visited.clear()
+    for j, ids in enumerate(batches):
+        def taps(i):
+            packed = [stack_at(i, j * batch, (j + 1) * batch)] if i is not None else []
+            return projection_taps(roster[i][0][0], packed, observe_single)
+        reverse_fisher_batch(model, ids, model.model.layers, taps, lambda *_: {}, single.pull_head, stream=one_arg)
+    assert visited == [*range(6), *reversed(range(6))] * len(batches)
 
     monkeypatch.setenv("PRISMAQUANT_SCRATCH_TIERS", json.dumps([dict(path=str(tmp_path))]))
     def fits(label, reserve_bytes, reserve_device_bytes):
-        return not reserve_device_bytes
+        return not reserve_device_bytes or label == "Fisher head cast"
     setattr(fits, memory_management.SEPARATE_RESERVATIONS, True)
     guard.reservation_probe = lambda: fits
-    fisher = stage._fit_fisher(model, fit, roster, routes, 1, guard, stream=stream)
-    assert visited == [*range(6), *reversed(range(6))] * len(fit)
-    assert fisher.tokens == oracle.tokens == fit.numel()
-    assert dense.keys() <= oracle.sums.keys() == fisher.sums.keys()
-    assert all(fisher.sums[f"model.layers.{i}.attn.compressor.wkv"].any() for i in (1, 3))
-    for k, v in oracle.sums.items():
-        torch.testing.assert_close(fisher.sums[k], v, rtol=0, atol=0, msg=k)
+    weight = model.lm_head.weight
+    cast, casts = weight.float, []
+    def count_cast():
+        casts.append(len(visited))
+        return cast()
+    monkeypatch.setattr(weight, "float", count_cast)
+    results = {"batch": single}
+    for tag, budget, sweeps in (("all", None, 1), ("split", (60 << 10) * dtype.itemsize, 2)):
+        visited.clear()
+        casts.clear()
+        if batch == 1 and tag == "split":
+            budget //= 2
+        results[tag] = stage._fit_fisher(model, fit, roster, routes, batch, guard, stream, sweep_budget_bytes=budget)
+        assert visited == (forward + reverse) * sweeps
+        assert casts == ([6] if sweeps == 1 else [6, 18])
+
+    assert dense.keys() <= oracle.sums.keys()
+    assert all(oracle.sums[f"model.layers.{i}.attn.compressor.wkv"].any() for i in (1, 3))
+    assert len(values[oracle]) == 9
+    for tag, fisher in results.items():
+        assert fisher.tokens == oracle.tokens == fit.numel()
+        assert torch.equal(fisher.generator.get_state(), oracle.generator.get_state())
+        assert fisher.routed_counts == oracle.routed_counts
+        assert fisher.sums.keys() == oracle.sums.keys()
+        for k, v in oracle.sums.items():
+            torch.testing.assert_close(fisher.sums[k], v, rtol=0, atol=0, msg=f"{tag} {k}")
+        for name, pairs in values[oracle].items():
+            assert len(pairs) == len(batches)
+            for (x, g), (y, h) in zip(pairs, values[fisher][name], strict=True):
+                assert torch.equal(x, y) and torch.equal(g, h), (tag, name)
     keys = {n: n for n in shapes}
-    diags = fisher.finish(keys, shapes, fit.numel())
-    expected = oracle.finish(keys, shapes, fit.numel())
-    for n, shape in shapes.items():
-        assert diags[n].shape == (shape[0],) and torch.equal(diags[n], expected[n]), n
-    print(f"A3 {dtype} exact_grams={len(actual)} exact_fisher_diags={len(diags)} tokens={fisher.tokens}")
+    reference = stage._publish_fisher(oracle, tmp_path / "native", keys, shapes, fit.numel())
+    for tag, fisher in results.items():
+        result = stage._publish_fisher(fisher, tmp_path / tag, keys, shapes, fit.numel())
+        assert result == reference and file_sha256hex(tmp_path / tag / "hout_diags.safetensors") == reference["sha256"]
+    print(f"A6 {dtype} batch={batch} exact_grams={len(actual)} exact_fisher_diags={len(shapes)} sha256={reference['sha256']}")
+
+
+def test_fisher_scratch_refuses_a_partial_group_and_incomplete_routes(tmp_path, monkeypatch):
+    from prismaquant.hardware_tiers import Tier
+    from tests.deepseek_v41_fixtures import boundary_draw
+    from tests.native_source_contract_fixtures import producer_cpu_guard
+
+    batches = [range(2), range(2, 4), range(4, 5)]
+    tiers = [Tier("device", 1, lambda size: size <= 300)]
+    assert list(stage._fisher_slices(batches, tiers, 100, 500)) == [(0, slice(0, 2)), (1, slice(2, 5))]
+    stripe = [Tier(path, 2, lambda size: size <= 300) for path in ("first", "second")]
+    assert list(stage._fisher_slices(batches, stripe, 100, 500)) == [(0, slice(0, 5))]
+    place = stage._fisher_planes(lambda *_: {}, 16)
+    place("hidden", (1, 4), torch.bfloat16, [(0, 0), (0, 1)])
+    with pytest.raises(ValueError, match="tail exceeds"):
+        place("tail", (1, 1), torch.float32, [(0, 0)])
+    for size in (0, -1, True, 199):
+        with pytest.raises(ValueError, match="sweep budget|one Fisher group"):
+            list(stage._fisher_slices(batches, tiers, 100, size))
+    with pytest.raises(ValueError, match="one Fisher group"):
+        list(stage._fisher_slices(batches, [], 100, 500))
+
+    model, fit, _, stacks = boundary_draw()
+    guard = producer_cpu_guard(tmp_path, monkeypatch)
+    roster = {1: [({}, stacks[1])]}
+    with pytest.raises(ValueError, match="trace for each routed stack"):
+        stage._fit_fisher(model, fit, roster, {}, 2, guard)
+    # Suppress the route tap even though the stack is present and has a trace.
+    module, _ = stacks[1]
+    trace = {module: (torch.zeros(4, 8, 2, dtype=torch.long), torch.ones(4, 8, 2))}
+    monkeypatch.setattr(stage, "projection_taps", lambda *_: stage.nullcontext())
+    with pytest.raises(ValueError, match="missed a routed stack"):
+        stage._fit_fisher(model, fit, roster, trace, 2, guard)
+
+
+def test_head_sweep_owns_one_cast_and_preserves_chunk_hooks(monkeypatch):
+    from weakref import ref
+    from tests.deepseek_v41_fixtures import boundary_draw
+    from prismaquant import pact_campaign_fisher as fisher
+
+    model, _, _, _ = boundary_draw(torch.bfloat16)
+    head = model.lm_head
+    monkeypatch.setattr(fisher, "HEAD_CHUNK", 3)
+    inputs = torch.randn(3, 8, 32, generator=torch.Generator().manual_seed(6403)).bfloat16()
+    casts, charges = [], []
+    cast = head.weight.float
+    def counted():
+        casts.append(1)
+        return cast()
+    monkeypatch.setattr(head.weight, "float", counted)
+
+    def collect(admit):
+        casts.clear()
+        capture, chunks = fisher.OutputFisher(), []
+        def hook(module, args, out):
+            chunks.append(out.detach())
+            capture.tap(("head",), out)
+
+        with head.register_forward_hook(hook), head.fp32_weight_cache(reserve=lambda size: charges.append(size) or admit):
+            gradients = [capture.pull_head(x, head) for x in inputs.split(2)]
+            if admit:
+                held = ref(head._cached_fp32_weight)
+                assert held().dtype == torch.float32 and held().nbytes == 4096
+        assert head._cached_fp32_weight is None
+        if admit:
+            assert held() is None
+        assert len(casts) == (1 if admit else 9)
+        assert [x.shape[1] for x in chunks] == [3, 3, 2] * 3
+        return torch.cat(chunks, 1), torch.cat(gradients), capture.sums["head"], capture.generator.get_state()
+
+    for cached, uncached in zip(collect(True), collect(False), strict=True):
+        torch.testing.assert_close(cached, uncached, atol=0, rtol=0)
+    assert charges == [4096, 4096]
+    casts.clear()
+    fisher.OutputFisher().pull_head(inputs, head)
+    assert len(casts) == 1 and head._cached_fp32_weight is None
+    with pytest.raises(RuntimeError, match="abort"):
+        with head.fp32_weight_cache():
+            assert head._cached_fp32_weight is not None
+            raise RuntimeError("abort")
+    assert head._cached_fp32_weight is None and list(head.state_dict()) == ["weight"]

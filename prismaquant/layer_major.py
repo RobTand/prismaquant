@@ -1,4 +1,4 @@
-"""Exact layer-major Stage 1 sweeps with one decoder layer resident.
+"""Exact layer-major Fisher and Stage 1 sweeps with one decoder layer resident.
 
 The forward sweep runs each decoder layer once over every sequence and keeps
 only layer inputs. The reverse sweep starts at the output head, recomputes one
@@ -7,7 +7,7 @@ and gives that layer's taps to scoring at once. The model's own forward supplies
 every layer argument, so each layer call here is the call that the full model
 makes. Only the hidden state may cross a layer boundary.
 """
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import fields, is_dataclass
 from functools import partial, wraps
 from unittest.mock import patch
@@ -356,7 +356,7 @@ def _same_view(a, b):
 
 
 class _Bundles:
-    """Store only new leaves. A Fisher slot holds a batch and a Stage 1 slot holds one sequence."""
+    """Store only new leaves. Each slot holds one sequence."""
 
     def __init__(self, place, io, rows):
         self.place, self.io, self.rows = place, io, rows
@@ -441,85 +441,6 @@ class _Bundles:
         return gradients[""]
 
 
-def reverse_fisher_batch(model, ids, layers, taps, place, pull_head, *, stream=None):
-    """Keep one batch's detached decoder inputs. Rebuild one layer graph per reverse step."""
-    import torch
-
-    native = [layer.forward for layer in layers]
-    calls, last, head_inputs = [], [], []
-    boundary = bundles = None
-    io = _Overlap(ids.device)
-    group = range(1)
-
-    def ahead(i):
-        io.ahead(boundary, (i, 0))
-        if bundles:
-            bundles.ahead(i, group)
-
-    @torch.no_grad()
-    def forward(i, *args, **kwargs):
-        nonlocal boundary, bundles
-        h, args, kwargs = _hidden(args, kwargs)
-        if i != len(calls):
-            raise ValueError("Fisher replay requires one call per decoder layer in order")
-        calls.append(_arguments(args, kwargs))
-        if i == 0:
-            primary = h
-            if not isinstance(h, torch.Tensor):
-                bundles = _Bundles(place, io, group)
-                primary = bundles.save(0, group, len(ids), None, h)
-            boundary = place("Fisher boundaries", tuple(primary.shape), primary.dtype, [(k, 0) for k in range(len(layers))])
-        else:
-            primary = h if isinstance(h, torch.Tensor) else _flatten(h, len(ids))[1][""]
-        io.put(boundary, {(i, 0): primary.detach()})
-        with stream(i) if stream else nullcontext():
-            out = decoder_output(native[i], h, args, kwargs, len(ids))
-        if i == len(layers) - 1:
-            out, diff = _grad_input(out, len(ids))
-            last.append(diff or {"": out})
-        elif not isinstance(out, torch.Tensor):
-            bundles = bundles or _Bundles(place, io, group)
-            bundles.save(i + 1, group, len(ids), h, out)
-        return out
-
-    def defer_head(h):
-        head_inputs.append(h)
-        return h
-
-    try:
-        # Retain the native final norm (including Qwen4's hyper-connection mixer) once per batch.
-        with torch.enable_grad(), patch.object(model.lm_head, "forward", defer_head):
-            head_input = _run(model, ids, forward).logits
-        if len(last) != 1 or len(head_inputs) != 1 or head_input is not head_inputs.pop():
-            raise ValueError("Fisher replay requires a native decoder followed by an unmodified logit head")
-        io.drain()
-        ahead(len(layers) - 1)
-        with taps(None):
-            head_grad = pull_head(head_input, model.lm_head)
-        tail = last.pop()
-        grads = torch.autograd.grad(head_input, tuple(tail.values()), head_grad, allow_unused=True)
-        incoming = {k: g for k, g in zip(tail, grads, strict=True) if g is not None}
-        if "" not in incoming:
-            raise ValueError("Fisher replay lost the head input cotangent")
-        del head_grad, head_input, tail, grads
-        for i in reversed(range(len(layers))):
-            h = io.get(boundary, (i, 0))
-            h, diff = _grad_input(bundles.load(i, group, h) if bundles else h, len(ids))
-            if i:
-                ahead(i - 1)
-            args, kwargs = calls.pop()
-            with stream(i) if stream else nullcontext(), torch.enable_grad(), taps(i):
-                out = decoder_output(layers[i], h, args, kwargs, len(ids))
-                # backward also publishes gradients to the grouped expert tap leaves.
-                torch.autograd.backward(*_active(out, incoming.pop(""), incoming, len(ids)))
-                incoming = {k: t.grad.detach() for k, t in (diff or {"": h}).items() if t.grad is not None}
-                if "" not in incoming:
-                    raise ValueError("Fisher replay lost the decoder input cotangent")
-            del out, h, diff
-    finally:
-        io.close()
-
-
 def _sweep_iterator(steps):
     """Keep suspended walks and waves within the lifetime of their scratch planes."""
     @wraps(steps)
@@ -543,38 +464,51 @@ class LayerMajor:
     Use it as a context manager: its exit joins all plane I/O before the planes close.
     """
 
-    def __init__(self, model, fit, first, probes, seed, place, *, install=None, release=None, batch=1):
-        import torch
-        from torch.utils._pytree import tree_iter
+    def __init__(self, model, fit, first, probes, seed, place, *, install=None, release=None, batch=1, keep_prelude=False):
         self.model, self.fit, self.first, self.probes, self.seed = model, fit, first, probes, seed
         self.layers = _layers(model)
         self.count, self.batch = len(self.layers), batch
-        rows = range(len(fit))
         self.install, self.release = install or (lambda layer, ahead: None), release or (lambda _: None)
         verify_boundary(model, fit[0])
-        # Each tier probes live allocations at place(). Keep the snapshots resident before either probe.
+        self.place, self.keep_prelude = place, keep_prelude
+        self.io, self.holds, self._active = _Overlap(fit.device, batch), None, WeakValueDictionary()
+        self.bundles = self.head = self.hidden = self.grads = None
         self._calls = {}
+        with ExitStack() as setup:
+            setup.callback(self.io.close)
+            self._prepare()
+            setup.pop_all()
+
+    def _prepare(self):
+        import torch
+        from torch.utils._pytree import tree_iter
+
+        rows = range(len(self.fit))
         for group in self.groups(0):
-            h0, calls = layer_calls(model, fit[group.start:group.stop])
+            h0, calls = layer_calls(self.model, self.fit[group.start:group.stop])
             self._calls.update(((group, i), call) for i, call in enumerate(calls))
             primary = h0 if isinstance(h0, torch.Tensor) else _flatten(h0, len(group))[1][""]
-            shape, dtype = (1, *primary.shape[1:]), primary.dtype
+            if self.hidden is None:
+                self.shape, self.dtype = (1, *primary.shape[1:]), primary.dtype
+                if self.keep_prelude:
+                    self.hidden = self.place("Fisher boundaries", self.shape, self.dtype,
+                                             [(i, s) for i in range(self.count) for s in rows])
+            if self.keep_prelude:
+                self._save(0, group, None, h0)
             del h0, primary
         self.prelude_bytes = sum(s.nbytes() for s in {t.untyped_storage() for t in tree_iter(self._calls)
                                                        if isinstance(t, torch.Tensor)})
         print(f"[scratch] resident decoder prelude: {self.prelude_bytes} bytes", flush=True)
-        self.io, self.holds, self._active = _Overlap(fit.device, batch), None, WeakValueDictionary()
-        self.place, self.shape, self.dtype = place, shape, dtype
-        self.bundles = self.head = None
-        # The hot cotangent plane takes the fastest tier first. One slot per sequence serves every layer (``windows``).
-        self.grads = place("cotangent", (probes, *shape), dtype, [(0, s) for s in rows])
-        capacity = layer_major_slot_count(self.count, 0 if first == -1 else first)
+        self.grads = self.place("cotangent", (self.probes, *self.shape), self.dtype, [(0, s) for s in rows])
+        if self.keep_prelude:
+            return
+        capacity = layer_major_slot_count(self.count, 0 if self.first == -1 else self.first)
         slots = sorted({self._slot(layer) for layer in range(1, self.count + 1)})
         if len(slots) != min(self.count, capacity):
             raise ValueError("LayerMajor boundary slots differ from the plan")
         if self.first == self.count:
             slots = range(capacity)
-        self.hidden = place("boundary", shape, dtype, [(i, s) for i in slots for s in rows])
+        self.hidden = self.place("boundary", self.shape, self.dtype, [(i, s) for i in slots for s in rows])
 
     def __enter__(self):
         self._require_open()
@@ -606,7 +540,7 @@ class LayerMajor:
         return [rows[s:s + n] for s in rows[::n]]
 
     def _input(self, layer, group):
-        if layer:
+        if layer or self.keep_prelude:
             plane, slot, _ = self._planes(layer)
             primary = self._gather(plane, slot, group)
             return self.bundles.load(layer, group, primary) if self.bundles else primary
@@ -625,7 +559,7 @@ class LayerMajor:
         return self.hidden, self._slot(layer), self.grads
 
     def _ahead(self, layer, group, *, reverse=False):
-        if layer > 0:
+        if layer > 0 or self.keep_prelude:
             plane, slot, _ = self._planes(layer)
             for s in group:
                 self.io.ahead(plane, (slot, s))
@@ -646,7 +580,7 @@ class LayerMajor:
             self.bundles = self.bundles or _Bundles(self.place, self.io, range(len(self.fit)))
             out = self.bundles.save(index, group, len(group), h, out)
         shape = (1, *out.shape[1:])
-        if (shape, out.dtype) != (self.shape, self.dtype):
+        if (self.keep_prelude and index == self.count) or (shape, out.dtype) != (self.shape, self.dtype):
             if index != self.count:
                 raise ValueError("a decoder layer output differs from its input boundary")
             if self.head is None:
@@ -657,31 +591,41 @@ class LayerMajor:
         self.io.put(plane, {(slot, s): out[b:b + 1] for b, s in enumerate(group)})
 
     def _slot(self, layer):
+        if self.keep_prelude:
+            return layer
         # Inputs below the first scored layer roll through two slots.
         return layer - self.first + 2 if layer >= self.first else layer % 2
 
-    def forward(self):
+    @contextmanager
+    def _installed(self, layer, ahead):
+        self.install(layer, ahead)
+        try:
+            yield
+        finally:
+            self.release(layer)
+
+    def forward(self, *, stream=None):
         """Run each layer once over every sequence. Keep inputs from the first scored layer on."""
         import torch
         self._require_open()
-        # The last forward layer prefetches itself again for the reverse sweep.
-        turn = self.count - 1 if self.first < self.count else None
+        # Stage 1 can prefetch the last layer on the turn. Fisher needs the space for the head.
+        turn = self.count - 1 if self.first < self.count and not self.keep_prelude else None
         for layer in range(self.count):
-            self.install(layer, layer + 1 if layer + 1 < self.count else turn)
-            try:
-                with torch.no_grad():
-                    for i, group in enumerate(groups := self.groups(layer)):
-                        h = self._input(layer, group)
-                        if layer and i + 1 < len(groups):
-                            self._ahead(layer, groups[i + 1])
-                        if not layer and not isinstance(h, torch.Tensor):
-                            self.bundles = self.bundles or _Bundles(self.place, self.io, range(len(self.fit)))
-                            self.bundles.save(0, group, len(group), None, h)
-                        out = self._decoder(layer, group, h)
-                        self._save(layer + 1, group, h, out)
-                        del h, out
-            finally:
-                self.release(layer)
+            ahead = layer + 1 if layer + 1 < self.count else turn
+            groups = self.groups(layer)
+            if self.keep_prelude:
+                self._ahead(layer, groups[0])
+            with (stream or self._installed)(layer, ahead), torch.no_grad():
+                for i, group in enumerate(groups):
+                    h = self._input(layer, group)
+                    if (layer or self.keep_prelude) and i + 1 < len(groups):
+                        self._ahead(layer, groups[i + 1])
+                    if not layer and not self.keep_prelude and not isinstance(h, torch.Tensor):
+                        self.bundles = self.bundles or _Bundles(self.place, self.io, range(len(self.fit)))
+                        self.bundles.save(0, group, len(group), None, h)
+                    out = self._decoder(layer, group, h)
+                    self._save(layer + 1, group, h, out)
+                    del h, out
         self.io.drain()
 
     def _gather(self, plane, slot, group, dim=0):
@@ -703,17 +647,21 @@ class LayerMajor:
             aux[key] = flat[..., :shape.numel()].view(self.probes, len(group), *shape)
         return primary, aux
 
+    def _put_grads(self, layer, group, diff, below):
+        import torch
+        if self.bundles:
+            below = self.bundles.put_grads(layer, group, diff, below)
+        below = torch.stack(below)
+        self.io.put(self._planes(layer)[2], {(0, s): below[:, b:b + 1] for b, s in enumerate(group)})
+
     @_sweep_iterator
     def reverse(self):
         """The output head, then each layer from the last down to the first scored one."""
         yield self.count
         first = max(0, self.first)
         for layer in range(self.count - 1, first - 1, -1):
-            self.install(layer, layer - 1 if layer > first else None)
-            try:
+            with self._installed(layer, layer - 1 if layer > first else None):
                 yield layer
-            finally:
-                self.release(layer)
         if self.first == -1:
             yield -1
 
@@ -774,10 +722,7 @@ class LayerMajor:
                     below.append(grads[len(outputs):] if diff else grads[-1])
             cotangents = {o: torch.stack([probe[o] for probe in pulled]) for o in outputs}
             if propagate:
-                if self.bundles:
-                    below = self.bundles.put_grads(layer, group, diff, below)
-                below = torch.stack(below)
-                self.io.put(self._planes(layer)[2], {(0, s): below[:, b:b + 1] for b, s in enumerate(group)})
+                self._put_grads(layer, group, diff, below)
             # Release this group's graph before scoring its windows.
             windows = self._split(captured, cotangents, len(group), self.fit.shape[1], expected)
             del captured, outputs, pulled, below, grads, out, h, draws, cotangents, inputs, diff, active
@@ -820,3 +765,88 @@ class LayerMajor:
                 elif keep.any():
                     windows[b].append((names, x[keep].detach(), weights, g[:, keep]))
         return windows
+
+
+def _fisher_stream(stream, workspace):
+    """Bind the stream once. An error inside an install must propagate."""
+    from inspect import signature
+
+    if stream is None:
+        return lambda i, ahead: nullcontext()
+    call = signature(stream)
+    for n in (3, 2, 1):
+        try:
+            call.bind(*(0, None, workspace)[:n])
+        except TypeError:
+            continue
+        return lambda i, ahead: stream(*(i, ahead, workspace)[:n])
+    raise TypeError("invalid Fisher layer stream")
+
+
+def _fisher_head(model, ids, h, inputs, head_taps, pull_head):
+    """Run the native tail once, then pull the ordered head chunks through it."""
+    import torch
+
+    seen = []
+
+    def defer_head(hidden):
+        seen.append(hidden)
+        return hidden
+
+    with patch.object(model.lm_head, "forward", defer_head):
+        hidden = tail_logits(model, ids, h)
+    if len(seen) != 1 or hidden is not seen.pop():
+        raise ValueError("Fisher replay requires a native decoder followed by an unmodified logit head")
+    with head_taps:
+        head_grad = pull_head(hidden, model.lm_head)
+    return torch.autograd.grad(hidden, inputs, head_grad, allow_unused=True)
+
+
+def reverse_fisher_sweep(model, fit, layers, taps, place, pull_head, *, batch, stream=None, workspace=None, reserve=None):
+    """Replay one scratch-sized slice. Each projection sees groups in fit order."""
+    import torch
+
+    install = _fisher_stream(stream, workspace)
+    with LayerMajor(model, fit, 0, 1, None, place, batch=batch, keep_prelude=True) as sweep:
+        if tuple(layers) != tuple(sweep.layers):
+            raise ValueError("Fisher layers differ from the native decoder")
+        sweep.forward(stream=install)
+        groups = sweep.groups(0)
+        head = sweep.count
+
+        def pull(layer, j, group):
+            h, diff = _grad_input(sweep._input(layer, group), len(group))
+            inputs = tuple(diff.values()) if diff else (h,)
+            if layer != head:
+                primary, aux = sweep._incoming(layer, group)
+            if j + 1 < len(groups):
+                sweep._ahead(layer, groups[j + 1], reverse=True)
+            if layer == head:
+                grads = _fisher_head(model, fit[group.start:group.stop], h, inputs, taps(None, j), pull_head)
+            else:
+                with taps(layer, j):
+                    out = sweep._decoder(layer, group, h)
+                    # Backward also publishes the grouped expert tap gradients.
+                    incoming = {k: g[0] for k, g in (aux or {}).items()}
+                    torch.autograd.backward(*_active(out, primary[0], incoming, len(group)))
+                del sweep._calls[group, layer]
+                grads = tuple(t.grad for t in inputs)
+            if grads[0] is None:
+                origin = "head" if layer == head else "decoder"
+                raise ValueError(f"Fisher replay lost the {origin} input cotangent")
+            if layer:
+                sweep._put_grads(layer, group, diff, [grads if diff else grads[0]])
+
+        cache = getattr(model.lm_head, "fp32_weight_cache", None)
+        head_scope = cache(reserve=reserve) if cache else nullcontext()
+        for i in range(head, -1, -1):
+            sweep._ahead(i, groups[0], reverse=True)
+            with head_scope if i == head else install(i, i - 1 if i else None), torch.enable_grad():
+                for j, group in enumerate(groups):
+                    pull(i, j, group)
+        sweep.io.drain()
+
+
+def reverse_fisher_batch(model, ids, layers, taps, place, pull_head, *, stream=None):
+    """Replay a single group with the original per-layer tap interface."""
+    reverse_fisher_sweep(model, ids, layers, lambda i, _: taps(i), place, pull_head, batch=len(ids), stream=stream)

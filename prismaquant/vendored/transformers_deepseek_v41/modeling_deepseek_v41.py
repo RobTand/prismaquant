@@ -1,4 +1,5 @@
 """Differentiable text prefill for the DeepSeek V4.1 Flash 1214 checkpoint."""
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 import math
 from pathlib import Path
@@ -460,8 +461,28 @@ class DeepseekV41Model(nn.Module):
 
 
 class OutputHead(nn.Linear):
+    _cached_fp32_weight = None
+    _cache_active = False
+
+    @contextmanager
+    def fp32_weight_cache(self, *, reserve=None):
+        # Nested pulls inherit the sweep's admission, including a refusal.
+        if self._cache_active:
+            yield
+            return
+        self._cache_active = True
+        try:
+            if reserve is None or reserve(4 * self.weight.numel()):
+                # A float32 Parameter returns itself from float(). Keep it out of the module registry.
+                self._cached_fp32_weight = self.weight.float().view_as(self.weight)
+            yield
+        finally:
+            self._cached_fp32_weight = None
+            self._cache_active = False
+
     def forward(self, x):
-        return F.linear(x.float(), self.weight.float())
+        weight = self._cached_fp32_weight
+        return F.linear(x.float(), weight if weight is not None else self.weight.float())
 
 
 class DeepseekV41ForCausalLM(PreTrainedModel):
