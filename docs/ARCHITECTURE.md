@@ -2859,9 +2859,9 @@ checkpoint names and provides the GLM leaf mapping. Scoped route receipts replay
 carried launcher declarations through `tessera.image_metadata` with explicit
 receipt inputs. Shape guards, refusal payloads and exact replay equality remain
 active. Package-root resource traversal reads the exact packaged JSON.
-The producer and serving pin is `8c6fa26cd7fe84701ea90897f3bf75d143217799` under schema v2.
-Contract v88 uses lane schema v12, has 82 cells, and has SHA-256
-`dbca0f83ef2f5e0050c6125bb18d69c28596aa70ed41a669ecec895e14faa6f1`.
+The schema v2 pin for the Tessera 1.89.0 producer and serving runtime is `d5fab08085aa2551cfaa8a69d392cc5c262f7fb9`.
+Contract v89 uses lane schema v12, has 98 cells, and has SHA-256
+`5884ee14d92bb99e795b2795fa428df68aa50be722a9f69efba2c80d727565f7`.
 E2M1 R896 cells name dense and routed units on IMG-G `f8dbe1a0` at TP1 only, covering R896 on `run_tables: [[7]]` beside `TESSERA_E2M1_K2` `allowable_rungs` `[128, 1024]` (v71).
 PrismaQuant admits dense and routed units within those cells.
 Tessera #1719 removes the routed E2M1 start-state requirement. Whole TP1 units pass the lane predicate.
@@ -2873,7 +2873,7 @@ An exact-image cell also requires its own image in the receipt. The Qwen4 and gf
 PQ2471 grants narrow to BF16 TP1 and E4M3 TP2. They add no new rung or image.
 Contract v72–v78 also publish `activation_operators` (four `T=1`/`T=2` operators), `supported_quant_methods` (`["tessera", "tessera_activation_v1"]`), `stock_activation_overrides` (SM121 IMG-N `compressed-tensors` NVFP4 T2), `fused_module.fields.activation_contract = "shared"`, `tessera.activation-quantizer.v3` `row_terms_v1` attestations for `sm_121` and bare-metal ROCm `gfx1151`/`gfx1201`, Order 6C routed FP8 `T=2` native extensions (`tessera_regdirect_routed*.so`, `tessera_two_term_fp8_quant*.so`; v76), below-`sm_89` FP16 E4M3 Triton stamps (`native_window_gemm_f16`, `native_window_moe_compact_f16`; v77), and per-`(platform, family)` `arithmetic_identities` plus cell `arithmetic_identity` and `evidence.arithmetic.silicon_receipt` enforcement for non-`sm_121` cells (v78, #1841). Contract v79 adds four RDNA register-direct HIP libraries.
 All 11 published `native_extensions` rows, all three published stock kernel and activation override library matchers (`tessera_mla_prefill_*.so`, `tessera_mhc_fused_*.so`, `tessera_multi_term_nvfp4*.so`), and the v84 `native_libraries` entry (`tessera-wire-rs.so`, matched via `memfd:tessera-wire-rs.so*`) are transcribed into `tessera_serving_runtime_pin.json` and tracked by `tools/serve_fingerprint.py`.
-Each serve manifest also carries `native_library_status` (#6050): one row per pinned library with its `name`, `filename_glob`, `match`, whether it is `resident`, its `abi_version`, its per-architecture `sha256`, and its `when_unavailable` status and substitute decoder (`substituted` / `python_reference` for `tessera-wire-rs.so`). Like `native_extension_status` it is a projection of `resident_extensions`, excluded from both fingerprints. `fill-control` arm validation and `tools/kl_ab.py` replay a carried block and refuse one that disagrees; a manifest written before #6050 carries none and still validates. When one arm has a pinned library resident and the other does not, `tools/kl_ab.py` names the library and its substitute decoder, as it does for extensions. The pin transcribes the contract's library `abi_version` (3 at v88) and per-architecture `sha256` (`aarch64`, `x86_64`) into each `serving_native_libraries` row. The pin parser, the contract reader and `tools/serve_fingerprint.py` refuse a malformed value, and the pin-against-contract check refuses a difference. These are the values the runtime publishes for the library. They are not a digest of the library that a serve mapped. A carried block must have both values equal to the pin's, with an integer `abi_version`; a block written before the pin kept them has neither and still validates.
+Each serve manifest also carries `native_library_status` (#6050): one row per pinned library with its `name`, `filename_glob`, `match`, whether it is `resident`, its `abi_version`, its per-architecture `sha256`, and its `when_unavailable` status and substitute decoder (`substituted` / `python_reference` for `tessera-wire-rs.so`). Like `native_extension_status` it is a projection of `resident_extensions`, excluded from both fingerprints. `fill-control` arm validation and `tools/kl_ab.py` replay a carried block and refuse one that disagrees; a manifest written before #6050 carries none and still validates. When one arm has a pinned library resident and the other does not, `tools/kl_ab.py` names the library and its substitute decoder, as it does for extensions. The pin transcribes the contract's library `abi_version` (3 at v89) and per-architecture `sha256` (`aarch64`, `x86_64`) into each `serving_native_libraries` row. The pin parser, the contract reader and `tools/serve_fingerprint.py` refuse a malformed value, and the pin-against-contract check refuses a difference. These are the values the runtime publishes for the library. They are not a digest of the library that a serve mapped. A carried block must have both values equal to the pin's, with an integer `abi_version`; a block written before the pin kept them has neither and still validates.
 The 18 cells retained from v78 have evidence grade `route_only` and no arithmetic receipt.
 Admission records show each parsed cell grade. The evidence policy stays unchanged.
 Tessera #1718 makes refusal text name `evidence.grade`. It states that route-only evidence does not attest arithmetic.
@@ -26985,13 +26985,13 @@ row-parallel roles `o_proj`, `out_proj` and `down_proj`.
 `tessera_research_sm121` with world size 2 and the axis of each Qwen4 Linear,
 enumerated from the vLLM layer classes in Tessera's construction census.
 `configs/pact/qwen4-35b-a3b-tp2.json` is the TP1 config with `tensor_parallel`
-2, that profile and a `TESSERA_E4M3_K1` menu, because contract v88 serves no
+2, that profile and a `TESSERA_E4M3_K1` menu, because contract v89 serves no
 other family at world size 2. A row unit keeps the plain rung only: the T2
 operator needs the full logical K, and the default operator of the plain rung,
 `fp8_per_token_dynamic`, scales over the rank-local K. For each body unit the
 plan checks the family world size, the loader axis, the shard geometry and the
 activation K. It checks the qualified cells for a selectable head only. Contract
-v88 has Qwen4 cells for TP1 only: each menu format has a TP1 cell and no TP2
+v89 has Qwen4 cells for TP1 only: each menu format has a TP1 cell and no TP2
 cell. Thus the config has no `lm_head` menu, the head stays at source precision,
 and a later stage that requires cells refuses this plan until Tessera publishes
 TP2 cells. The config has no `fixed_resident_by_rank` pin:
@@ -27199,8 +27199,11 @@ The capture job also checks the pinned Transformers, Torch and FLA versions.
 Qwen4 uses the verified `qwen4-5774-capture` image by its registry digest.
 The plan pins `sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799`.
 Contract v88 retains its 20 cells and v87's 12 cells on `sha256:a9f987fdbd3e4493973ca4715eeb707620ef7d4fb3c8c391a0a9b7d730fbb70d`, and adds 16 cells on `sha256:bb9a79c4709c1d2aed234b486b17175bac662764ac40e210b53794b63532259d`, a derivative with Tessera `980c6d76b353` (adding full-band E4M3 T1 `256..2048` dense/routed and restoring E2M1 T2 routed from `R128`).
-The Qwen4 construction census selects the v88 derivative for serving. All three images carry the mapper patch approved in Tessera #2425.
-The SHA-256 of `vllm/model_executor/models/qwen3_5.py` is `26bc836a98a0707cbefcebb90c93ef0d6f1ea31a3e1bcc262eeb64fe94fae3d6` on all three images.
+These three images carry the mapper patch approved in Tessera #2425.
+The SHA-256 of `vllm/model_executor/models/qwen3_5.py` is `26bc836a98a0707cbefcebb90c93ef0d6f1ea31a3e1bcc262eeb64fe94fae3d6` on those three images.
+Contract v89 retains those cells and adds 16 Qwen4 cells for `192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:008bfe7b637722ea22255f2149c19755faee6a14bac58c1e2f9f9d9c1db8e61e`.
+The Qwen4 body and MTP draft construction censuses select this image, which contains Tessera 1.89.0 at `46de4f36c438`.
+These cells attest to eager, resident TP1 routes only. They supply no compiled routes or served KL results.
 The image-bound cells cover eager, resident TP1 decode and batch for the plan's BF16, FP8 T2, and E2M1 T2 candidates.
 The dense FP8 T2 menu includes R1024 as the uniform FP8 control and R1088 as a second candidate.
 `join-stage2` assembles their
@@ -32232,7 +32235,7 @@ checkpoint is unchanged after collection. The fill and frozen publication
 replay refuse a scoped census with missing or different `checkpoint_identity`
 digests (#5807). The fill reads and hashes the shards through an open checkpoint
 snapshot. It refuses a symlink at the checkpoint root or a weight manifest
-that differs from the shard bytes. At the pinned Tessera commit `8c6fa26cd`,
+that differs from the shard bytes. At the pinned Tessera commit `d5fab0808`,
 `tools/tessera_route_census.py` emits `checkpoint_identity` after the
 checkpoint snapshot check from RobTand/tessera#2440.
 Open the shipcard before the census run so both snapshots include its weight

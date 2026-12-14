@@ -42,16 +42,16 @@ TESSERA_SERVING_RUNTIME_CONTRACT_SHA256_PENDING = "PENDING_TESSERA_CONTRACT_SHA2
 # Re-exported by prismaquant.tessera_serving_runtime_pin; moving the pin edits
 # prismaquant/tessera_runtime/tessera_serving_runtime_pin.json and these
 # constants together in one reviewed commit.
-# Contract v88 qualifies 16 Qwen4 cells on the image with Tessera 980c6d76b353.
+# Contract v89 adds 16 eager Qwen4 cells for the image with Tessera 46de4f36c438.
 TESSERA_SERVING_RUNTIME_PINNED_COMMIT = (
-    "8c6fa26cd7fe84701ea90897f3bf75d143217799"
+    "d5fab08085aa2551cfaa8a69d392cc5c262f7fb9"
 )
-TESSERA_SERVING_RUNTIME_PINNED_VERSION = "0.1.0"
+TESSERA_SERVING_RUNTIME_PINNED_VERSION = "1.89.0"
 TESSERA_SERVING_RUNTIME_PINNED_CONTRACT_SHA256 = (
-    "dbca0f83ef2f5e0050c6125bb18d69c28596aa70ed41a669ecec895e14faa6f1"
+    "5884ee14d92bb99e795b2795fa428df68aa50be722a9f69efba2c80d727565f7"
 )
 TESSERA_SERVING_RUNTIME_PINNED_PRODUCER_COMMIT = (
-    "8c6fa26cd7fe84701ea90897f3bf75d143217799"
+    "d5fab08085aa2551cfaa8a69d392cc5c262f7fb9"
 )
 TESSERA_SERVING_RUNTIME_PINNED_SERVING_SOURCE_SHA256: str | None = None
 

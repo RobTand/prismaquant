@@ -274,7 +274,7 @@ def test_qwen4_image_binds_admitted_cells_and_construction_census():
         cell_id = cell["id"].split("_runtime_")[0] + "_runtime_" + canonical_json_sha256(scope, where="runtime")
         duplicates.append(cell | {"id": cell_id, "runtime": runtime})
     variant = contract | {"lane_eligibility": lane | {"cells": lane["cells"] + duplicates}}
-    assert len(variant["lane_eligibility"]["cells"]) == 98
+    assert len(variant["lane_eligibility"]["cells"]) == 114
     with pytest.raises(ValueError, match="differs from the construction census"):
         qualified_image(qwen4, mirror, contract=variant)
 
@@ -282,7 +282,7 @@ def test_qwen4_image_binds_admitted_cells_and_construction_census():
     cell = next(c for c in admitted if c["structure"] == "dense"
                 and c["activation_contract"] == "e4m3_per_row_unfloored_t2")
     cell["runtime"]["kernel_build"] = "different-toolchain"
-    assert len(lane["cells"]) == 82
+    assert len(lane["cells"]) == 98
     with pytest.raises(ValueError, match="differs from the campaign plan"):
         qualified_image(qwen4, QWEN4_IMAGE, contract=contract, pinned=QWEN4_PLAN_IMAGE)
 
@@ -420,7 +420,7 @@ def test_legacy_construction_census_requires_one_kernel_build(absent):
     contract = campaign_json(installed_runtime_snapshot().raw)
     plan = {"architectures": ["Lfm2MoeForCausalLM"]}
     cells = qualified_image(plan, LFM_IMAGE, contract=contract)
-    assert len(cells) == 8 and len(contract["lane_eligibility"]["cells"]) == 82
+    assert len(cells) == 8 and len(contract["lane_eligibility"]["cells"]) == 98
     if absent:
         for cell in cells:
             del cell["runtime"]["kernel_build"]
@@ -446,7 +446,7 @@ def test_serving_image_upgrade_is_the_plan_runtime_with_other_tessera_code(chang
                                  image_id="94c90f57a60dd5070c728a0ceaec5ee69cb327a375abb3a06e9415064b585f33")
     cells = contract["lane_eligibility"]["cells"]
     new = [cell for cell in cells if cell["runtime"]["image"] == QWEN4_IMAGE]
-    assert len(new) == 16 and len(cells) == 82
+    assert len(new) == 16 and len(cells) == 98
     if change in ("vllm", "torch", "kernel_build"):  # one cell of the upgraded image was measured on another base
         new[0]["runtime"][change] += ".post1"
     elif change == "no_code":

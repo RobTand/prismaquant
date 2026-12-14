@@ -22,7 +22,7 @@ PLACEMENT = load_serving_profile_metadata(CONFIG["serving_profile"]).tensor_para
 PACT = profile_from_config(dict(architectures=[QWEN4_ARCH])).structure_spec().pact
 PLAIN = "TESSERA_E4M3_K1_R1024"
 # The TP axis of the vLLM class that Tessera's construction census records for each Qwen4 Linear, and the weight
-# shape in Qwen4-35B-A3B. The census is docs/measurements/construction/qwen4-35b-a3b-bb9a79c4.json at the pin.
+# shape in Qwen4-35B-A3B. The census is docs/measurements/construction/qwen4-35b-a3b-008bfe7b.json at the pin.
 CENSUS = {
     "self_attn.q_proj": ("column", (8192, 2048)), "self_attn.k_proj": ("column", (512, 2048)),
     "self_attn.v_proj": ("column", (512, 2048)), "self_attn.o_proj": ("row", (2048, 4096)),
@@ -57,7 +57,7 @@ def test_the_tp2_config_differs_from_the_tp1_config_in_the_world_size_only():
     changed = {"tensor_parallel", "serving_profile", "candidate_formats"}
     assert {k: v for k, v in CONFIG.items() if k not in changed} == {k: v for k, v in tp1.items() if k not in changed}
     assert CONFIG["tensor_parallel"] == PLACEMENT.world_size == 2 and tp1["tensor_parallel"] == 1
-    # Contract v88 serves only this family at world size 2.
+    # Contract v89 serves only this family at world size 2.
     menus = CONFIG["candidate_formats"]
     assert {fmt.split("_R")[0] for formats in menus.values() for fmt in formats} == {"TESSERA_E4M3_K1"}
     # No Qwen4 cell attests TP2, so the head has no menu and stays at source precision.
@@ -151,7 +151,7 @@ def test_the_tp1_plan_states_no_axis_and_the_tp2_plan_refuses_a_different_world_
     assert tp1["tensor_parallel"] == 1 and tp1["rank_shapes"] == {} and not tp1.keys() & {"tp_axes", "tp_activation_k"}
     with pytest.raises(ValueError, match="serving profile and campaign world sizes differ"):
         planned(spec | dict(serving_profile="tessera_research_sm121"), tmp_path, "world")
-    # Contract v88 has Qwen4 cells for TP1 only, so a selectable head is refused at TP2.
+    # Contract v89 has Qwen4 cells for TP1 only, so a selectable head is refused at TP2.
     menus = spec["candidate_formats"]
     with pytest.raises(ValueError, match="no producer-supported head candidate.*do not attest TP2"):
         planned(spec | dict(candidate_formats=menus | dict(lm_head=menus["dense"])), tmp_path, "head")

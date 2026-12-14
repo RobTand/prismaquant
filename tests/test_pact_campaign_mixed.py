@@ -1214,7 +1214,7 @@ def test_fit_routed_class_models_and_join_stage2(tmp_path, monkeypatch):
     protocol = dict(route_capture_sha256=capture["sha256"], source_files_sha256=weights["sha256"], split="fit",
                     ids_sha256=fit_ids["sha256"], routing_sha256=route["sha256"], plan_inputs_sha256=plan["sha256"],
                     phases={D: {"windows": [0], "context_length": 1}}, reps=8)
-    rt = dict(**QWEN4_CODE, packages={"tessera": "0.1.0"}, tp=1, flags={"engine_options": '{"dtype":"bfloat16"}'},
+    rt = dict(**QWEN4_CODE, packages={"tessera": "1.89.0"}, tp=1, flags={"engine_options": '{"dtype":"bfloat16"}'},
               execution_mode="eager", decode_once="0", built_extensions_sha256="d" * 64,
               contract_sha256=snap.sha256, image_digest=QWEN4_IMAGE.split("@")[1])
     def make_arm(tag, profiles, ms, jitter=0.0, *, override_rt=None, override_ext=None, prime=2000,

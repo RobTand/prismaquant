@@ -22,7 +22,6 @@ made into a review event, the exact anti-pattern
 ``TESSERA_DEV_PIN_COMMIT``'s docstring names. The pin moves when a human moves
 it.
 """
-import copy
 import hashlib
 import json
 import re
@@ -138,14 +137,13 @@ def test_the_pinned_version_is_the_version_the_pinned_bytes_publish():
 def test_version_is_release_is_recorded_and_not_a_gate():
     """Rob retired the tag, so a gate that still demanded it would restore it."""
     pin = load_tessera_serving_runtime_pin()
-    assert pin.version_is_release is False
-    require_pinned_tessera_runtime(pin)  # admits anyway
+    assert pin.version == "1.89.0" and pin.version_is_release is True
+    require_pinned_tessera_runtime(pin)
 
-    released = copy.deepcopy(_pin_payload())
-    released["version_is_release"] = True
+    unreleased = _pin_payload() | {"version_is_release": False}
     require_exact_tessera_runtime_pin(
-        parse_tessera_serving_runtime_pin(released, where="fixture"),
-        installed_contract_sha256=released["contract_sha256"])
+        parse_tessera_serving_runtime_pin(unreleased, where="fixture"),
+        installed_contract_sha256=unreleased["contract_sha256"])
 
 
 def test_a_pending_commit_still_cannot_be_marked_released():

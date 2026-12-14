@@ -61,7 +61,7 @@ from prismaquant.tessera_serving_runtime_pin import (
     tessera_serving_runtime_pin_path,
 )
 
-#: Tessera 8c6fa26c (contract v88) ``native_libraries[tessera-wire-rs.so].sha256``, typed here from the contract.
+#: Tessera d5fab080 (contract v89) ``native_libraries[tessera-wire-rs.so].sha256``, typed here from the contract.
 WIRE_RS_SHA256 = {"aarch64": "03aa49847d8a7eec56695204d9516e6ef5c8a2792698ee4c0e30396fae8eb870",
                   "x86_64": "02d61b7a2d4083b98b0ca71bf293ecb516f13735ffda3e869c94b473781d2325"}
 
@@ -687,7 +687,7 @@ def test_stock_override_libraries_are_transcribed_and_fingerprinted(tmp_path, mo
     ]
     assert pin.native_library_rows() == pub_libs and list(module.TESSERA_NATIVE_LIBRARIES) == pub_libs
     assert [lib["name"] for lib in pub_libs] == ["tessera-wire-rs.so"]
-    # #6050: the pin keeps the contract's library ABI and per-architecture digests (v88 values).
+    # #6050: the pin keeps the contract's library ABI and per-architecture digests (v89 values).
     assert (pub_libs[0]["abi_version"], pub_libs[0]["sha256"]) == (3, WIRE_RS_SHA256)
     assert module.matches_tracked_extension("/memfd:tessera-wire-rs.so") is True
     # Standalone loader refuses absent, empty, duplicate, or overlapping override tables.

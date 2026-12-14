@@ -16,7 +16,7 @@ native Qwen4 support. Do not apply `mods/qwen4` before it.
      On the vLLM source of the reviewed image, that result has SHA-256 `26bc836a…`, as `AGENTS.md` records.
    - `model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py`: one output buffer starts at zero.
      Without the edit, the startup profile reads memory that has no value (Tessera #2503).
-2. It installs `tessera-quant` at commit `8c6fa26cd7fe84701ea90897f3bf75d143217799` with
+2. It installs `tessera-quant` at commit `d5fab08085aa2551cfaa8a69d392cc5c262f7fb9` with
    `uv pip install --no-deps --no-build-isolation`. It reads the installed commit before and after.
 
 `run.sh` itself has not run in a container. The script stops with a non-zero status when vLLM has no native Qwen4 support, when a source line is not the expected line, or when the

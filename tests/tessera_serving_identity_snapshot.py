@@ -38,6 +38,7 @@ adds Qwen4ExpMTP (v86); all 54 cells and serving admission gates are unchanged.
 At e9e959e0/v87 the snapshot includes the 12 additional Qwen4 cells on the derivative image.
 At 23b4a4c1/v88 the snapshot includes the 16 additional Qwen4 cells on the post-#2949 image bb9a79c4.
 At 8c6fa26c/v88 the contract bytes and all 82 cells are unchanged; only the recorded pin commit moves.
+At d5fab080/v89 the snapshot adds 16 Qwen4 cells on image 008bfe7b and records release 1.89.0.
 The snapshot queries each Qwen4 cell with its declared activation contract.
 This is an admission snapshot, never compiled/model/performance qualification.
 
