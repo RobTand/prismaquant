@@ -7155,7 +7155,7 @@ def test_wire_shard_serial_bytes_and_batch_schedule(wire_campaign, tmp_path, mon
     if cap is not None:
         for invalid in (0, True):
             with pytest.raises(ValueError, match="invalid MoE batch cap"):
-                wire._encode_wire_shard(plan, spec | dict(moe_batch_cap=invalid), tmp_path, tmp_path / "invalid",
+                wire._encode_wire_shard(plan, spec | dict(moe_batch_cap=invalid), tmp_path, tmp_path / f"invalid-{invalid}",
                                         "cpu", block, members, formats, sut)
 
 
