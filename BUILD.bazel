@@ -1683,6 +1683,7 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_plan",
+        ":prismaquant/pact_campaign_ranks",
         ":prismaquant/pact_checkpoint_files",
         ":prismaquant/pact_cpu_placement",
         ":prismaquant/pact_stage2_affine",
@@ -6385,13 +6386,17 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
+        ":prismaquant/file_identity",
         ":prismaquant/io_engine",
+        ":prismaquant/ngram_source",
         ":prismaquant/pact_campaign_fisher",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_plan",
+        ":prismaquant/pact_campaign_ranks",
         ":prismaquant/pact_campaign_roles",
         ":prismaquant/pact_checkpoint_files",
         ":prismaquant/pact_embedding",
+        ":prismaquant/safetensors_header",
         ":prismaquant/source_read_plan",
         ":prismaquant/staged_manifest",
         ":prismaquant/streamed_model_identity",
@@ -15029,6 +15034,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_campaign_prices",
         ":prismaquant/pact_campaign_probe",
+        ":prismaquant/pact_campaign_ranks",
         ":prismaquant/pact_campaign_roles",
         ":prismaquant/pact_checkpoint_files",
         ":prismaquant/tessera_serving_runtime_pin",
@@ -18847,6 +18853,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_mixed",
         ":prismaquant/pact_campaign_offload",
         ":prismaquant/pact_campaign_plan",
+        ":prismaquant/pact_campaign_ranks",
         ":prismaquant/pact_campaign_receipt",
         ":prismaquant/pact_campaign_roles",
         ":prismaquant/pact_checkpoint_files",
@@ -20104,6 +20111,19 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/tensor_digests",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/pact_campaign_ranks",
+    srcs = [
+        "prismaquant/pact_campaign_ranks.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+        ":prismaquant/pact_campaign_io",
     ],
 )
 
