@@ -428,3 +428,175 @@ def test_six_recipe_identities_hash_each_cpu_role_once(tmp_path, monkeypatch, la
     first, alias = (wire.wire_roles(catalog[fmt][name])[0] for fmt in ("E2M1x2-896", "alias"))
     first["identity"]["source"].clear()
     assert alias["identity"]["source"] == tensor_identity(roles[0])
+    if packed:
+        from tessera.export import encode_linear
+
+        extra = activation.for_unit(tensor, 32, "cpu", scale_plane=recipe.scale_plane)
+        direct = encode_linear(weight.float(), name=tensor, grid=grid, q256=896, **vars(recipe), **extra)
+        assert (tmp_path / alias["file"]).read_bytes() == direct.blob
+
+
+def test_d4_batched_lut_and_source_reuse(tmp_path, monkeypatch):
+    """Two CPUs, 1 GiB. Follow both role identities and the exact fit objects across six rates."""
+    from types import SimpleNamespace
+    from tessera import export, export_serving, tensor_digest
+
+    weights = {f"u{i}.weight": torch.full((32, 64), i + 1, dtype=torch.bfloat16) for i in range(2)}
+    save_file(weights, tmp_path / "weights.safetensors")
+    names = {k.removesuffix(".weight"): k for k in weights}
+    rates = (256, 384, 512, 640, 768, 896)
+    entries = {str(q): dict(grid="E2M1x2", q256=q) for q in rates}
+    entries["fp8"] = dict(grid="E4M3", q256=1024)
+    plan = dict(model=str(tmp_path), tensor_parallel=1, format_entries=entries, source_keys=names,
+                producer_modules=dict(pair="pair"), runtime_modules=dict(pair="pair"), stacks={}, expert_units={})
+    checkpoint = {}, dict.fromkeys(weights, "weights.safetensors")
+    activation = SimpleNamespace(for_unit=lambda *a, **kw: {})
+    parts = {k: [SimpleNamespace(row_offset=0, source_rows=32, role=k)] for k in weights}
+    monkeypatch.setattr(wire, "_dense_roles", lambda *a: (parts, {}))
+    monkeypatch.setattr(wire, "_write_role", lambda out, filename, blob, identity: dict(blob=blob))
+    observed, fits, seen = [], [], []
+
+    def digest(weight):
+        observed.append(tensor_identity(weight))
+        return observed[-1]
+
+    def identity(producer, role, name, routed, grid, rate, *, activation, source_identity, **options):
+        assert source_identity is observed[-1] and source_identity == tensor_identity(weights[name])
+        assert options == (policy if grid.name == "E2M1x2" else dict(scale_refit=policy["scale_refit"]))
+        return dict(source=source_identity, recipe=dict(grid=grid.name, q256=rate, **options))
+
+    def prepare(batch, *, grid, scale_grid, scale_group_k, with_diagonals):
+        assert (grid.name, scale_grid, scale_group_k, with_diagonals) == (
+            "E2M1x2", policy["scale_grid"], policy["scale_group_k"], False)
+        fits.append([(w, w._version) for w in batch])
+        return tuple(fits[-1])
+
+    def encode(batch, *, names, grid, q256, scale_refit, **options):
+        assert scale_refit == policy["scale_refit"]
+        seen.append(q256)
+        if grid.name == "E4M3":
+            assert not {"scale_grid", "scale_group_k", "initial_lut_scales"} & options.keys()
+            return [(SimpleNamespace(blob=b"fp8"),) for _ in batch]
+        frames = []
+        assert (options["scale_grid"], options["scale_group_k"]) == (policy["scale_grid"], policy["scale_group_k"])
+        for name, w, token, initial in zip(names, batch, options["initial_lut_scales"], fits[0], strict=True):
+            assert token is initial and token[0] is w and token[1] == w._version
+            assert torch.equal(w, weights[name].float())
+            frames.append((SimpleNamespace(blob=bytes([int(w[0, 0])])),))
+        return frames
+
+    monkeypatch.setattr(export_serving, "cached_input_identity", identity)
+    monkeypatch.setattr(tensor_digest, "tensor_identity", digest)
+    monkeypatch.setattr(export, "prepare_initial_lut_scales", prepare, raising=False)
+    monkeypatch.setattr(export, "encode_linears_planes", encode)
+    settings = dict(scale_refit=2, scale_grid="po2", scale_group_k=32)
+    keys = set()
+    fp8_keys = {}
+    for change in ({}, dict(scale_refit=3), dict(scale_grid="ue4m3"), dict(scale_group_k=16)):
+        policy = settings | change
+        observed.clear()
+        fits.clear()
+        seen.clear()
+        catalog = wire._encode_module(plan | policy, {}, tmp_path, tmp_path, "cpu", "pair", list(names),
+                                      list(entries), activation, checkpoint)
+        assert observed == [tensor_identity(w) for w in weights.values()]
+        assert seen == [*rates, 1024] and len(fits) == 1 and len(fits[0]) == 2
+        for name in names:
+            row = catalog["fp8"][name]
+            assert row["blob"] == b"fp8"
+            assert row["identity"]["recipe"] == dict(grid="E4M3", q256=1024, scale_refit=policy["scale_refit"])
+            fp8_keys.setdefault((name, policy["scale_refit"]), set()).add(row["weight_wire_key"])
+        for rate in rates:
+            for i, name in enumerate(names):
+                row = catalog[str(rate)][name]
+                assert row["blob"] == bytes([i + 1])
+                assert row["identity"]["recipe"] == dict(grid="E2M1x2", q256=rate, **policy)
+                assert row["weight_wire_key"] not in keys
+                keys.add(row["weight_wire_key"])
+    assert len(fp8_keys) == 4 and all(len(group) == 1 for group in fp8_keys.values())
+
+
+def test_d4_lut_starts_follow_the_diagonal_mode(monkeypatch):
+    """One CPU, 16 MiB. Use one weight in three diagonal modes."""
+    from collections import defaultdict
+    from types import SimpleNamespace
+    from tessera import export
+    from tessera.export_serving import grid_for
+    from tessera.wire_recipes import served_recipe
+
+    grid = grid_for("E2M1x2")
+    weight = torch.zeros(32, 64)
+    diagonals = object()
+    starts = {True: object(), False: object()}
+    fits, published = [], {}
+
+    def prepare(batch, *, grid, with_diagonals):
+        assert grid.name == "E2M1x2" and len(batch) == 1 and batch[0] is weight
+        fits.append(with_diagonals)
+        return [starts[with_diagonals]]
+
+    def encode(batch, *, names, per_unit, **options):
+        assert all("with_diagonals" not in extra for extra in per_unit)
+        if names == ["external"]:
+            assert per_unit == [{"diagonals": diagonals}]
+            assert not {"with_diagonals", "initial_lut_scales"} & options.keys()
+        else:
+            mode = names == ["fit"]
+            assert options["with_diagonals"] is mode and per_unit == [{}]
+            assert options["initial_lut_scales"] == [starts[mode]]
+        return [(SimpleNamespace(blob=name.encode()),) for name in names]
+
+    monkeypatch.setattr(export, "prepare_initial_lut_scales", prepare, raising=False)
+    monkeypatch.setattr(export, "encode_linears_planes", encode)
+    inputs = [("fp4", (name, name, {}), weight, extra, ((i, 0, 0),))
+              for i, (name, extra) in enumerate((
+                  ("plain", {}), ("fit", {"with_diagonals": True}),
+                  ("external", {"diagonals": diagonals, "with_diagonals": True}),
+              ))]
+    wire._encode_chunk(inputs, {"fp4": (grid, 896, served_recipe(grid, 896))}, defaultdict(list),
+                       lambda key, blob, identity: published.update({key: blob}), None)
+    assert fits == [False, True]
+    assert published == {"plain": b"plain", "fit": b"fit", "external": b"external"}
+
+
+@pytest.mark.parametrize("key,value", [("scale_refit", 4), ("scale_grid", "po2"), ("scale_group_k", 32)])
+def test_wire_policy_requires_both_tessera_interfaces(monkeypatch, key, value):
+    from tessera import export, export_serving
+
+    policy = {key: value}
+    def unsupported(weights):
+        pytest.fail("unsupported Tessera call")
+
+    monkeypatch.setattr(export_serving, "cached_input_identity", unsupported)
+    with pytest.raises(ValueError, match=key):
+        wire._prepare_chunk([], None, "cpu", {}, [], None, {}, {}, None, **policy)
+    monkeypatch.setattr(export, "encode_linears_planes", unsupported)
+    with pytest.raises(ValueError, match=key):
+        wire._encode_chunk([], {}, {}, None, None, **policy)
+
+
+@pytest.mark.parametrize("policy", [dict(scale_grid="po2"), dict(scale_group_k=32)])
+def test_pinned_tessera_batch_wrapper_refuses_unsupported_scale_policy(policy):
+    with pytest.raises(ValueError, match="Tessera does not support .* on .*encode_linears_planes"):
+        wire._encode_chunk([], {}, {}, None, None, **policy)
+
+
+def test_pinned_tessera_embedding_wrapper_refuses_unsupported_scale_policy(tmp_path):
+    """One CPU, 256 MiB. Read a real checkpoint and check Tessera's scalar entry point."""
+    key = "model.embed_tokens.weight"
+    config = dict(model_type="qwen3", architectures=["Qwen3ForCausalLM"], vocab_size=64, hidden_size=256,
+                  num_hidden_layers=1, tie_word_embeddings=False)
+    cfg = wire.write(tmp_path, "config.json", wire.codec.encoded(config))
+    weights = tmp_path / "model.safetensors"
+    save_file({name: torch.zeros(64, 256, dtype=torch.bfloat16) for name in (key, "lm_head.weight")}, weights)
+    topology = wire.write(tmp_path, "topology.json", b"{}")
+    embedding = dict(tensor=key, owner="model.embed_tokens", shape=[64, 256], format="TESSERA_E2M1_K2_R896",
+                     entry=dict(grid="E2M1x2", q256=896))
+    plan = dict(model=str(tmp_path), tensor_parallel=1, config_sha256=cfg["sha256"], index_sha256=None,
+                topology_sha256=topology["sha256"], embedding=embedding, scale_grid="po2")
+    spec = dict(plan_inputs=wire.write(tmp_path, "plan_inputs.json", wire.codec.encoded(plan)), topology=topology,
+                source_files=wire.write(tmp_path, "source_files.json", wire.codec.encoded({weights.name: wire.file_sha256hex(weights)})),
+                device="cpu")
+    with pytest.raises(ValueError, match="Tessera does not support scale_grid on .*encode_linear"):
+        wire.wire_embedding(spec, tmp_path, tmp_path / "wire")
+    assert not (tmp_path / "wire").exists()

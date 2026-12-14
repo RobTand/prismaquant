@@ -318,6 +318,87 @@ def absolute_pin(root, name, doc):
     return dict(path=str(root / name), sha256=ref["sha256"])
 
 
+@pytest.mark.parametrize("capacity,totals", [
+    (240, [40, 80, 240]), (160, [40, 160, 160]), (140, [80, 140, 140]), (123, [118, 119, 123]),
+])
+def test_affine_placements_cover_each_block(tmp_path, put, capacity, totals):
+    """One CPU, 2 MiB of metadata. Read the generated pins as Stage 2 does."""
+    from prismaquant.pact_campaign_jobs import plan_placements, stage2_placement
+
+    rungs = [f"TESSERA_E2M1_K2_R{q}" for q in (512, 640, 768)]
+    costs = dict(zip(rungs, (1, 2, 6)))
+    blocks = [dict(module=f"b{i}", members=[f"u{i}", f"v{i}"], candidate_formats=[[f, f] for f in rungs])
+              for i in range(40)]
+    topo = dict(blocks=blocks)
+    policy = dict(rungs=rungs, block_bytes={b["module"]: costs for b in blocks},
+                  capacity_bytes=capacity + 17, fixed_bytes=17)
+    spec = dict(topology=put("topology", topo), affine_arms=dict(probe=policy))
+    out = tmp_path / "placements"
+    plan_placements(spec, tmp_path, out)
+    arms = json.loads((out / "placements.json").read_bytes())
+    assert set(arms) == {"probe-1", "probe-2", "probe-3"}
+    measured = []
+    for name, arm in sorted(arms.items()):
+        assignment = read_pin(out, arm["assignment"])
+        (layout, _), _ = stage2_placement(arm, out, topo, assignment, name)
+        assert layout == "uniform"
+        assert all(assignment[f"u{i}"] == assignment[f"v{i}"] for i in range(40))
+        measured.append([assignment[f"u{i}"] for i in range(40)])
+    assert [sum(costs[f] for f in arm) for arm in measured] == totals
+    assert all(set(column) == set(rungs) for column in zip(*measured))
+    if capacity == 240:
+        assert measured == [[f] * 40 for f in rungs]
+    if capacity == 123:
+        assert all(sorted(arm.count(f) for f in rungs) == [13, 13, 14] for arm in measured)
+
+
+def test_affine_capacity_refusals_and_unequal_blocks():
+    """One CPU, 256 MiB. Only the two small blocks together can offset the large block."""
+    from prismaquant.pact_campaign_jobs import plan_affine_arms
+
+    rungs = [f"TESSERA_E2M1_K2_R{q}" for q in (512, 640, 768)]
+    # In this block order the four symmetric patterns have peaks of 18, 17, 14 and 13 bytes.
+    costs = {b: dict(zip(rungs, row)) for b, row in zip("bac", [(1, 4, 5), (1, 2, 8), (1, 4, 5)])}
+    policy = dict(rungs=rungs, block_bytes=costs, capacity_bytes=11)
+    arms = plan_affine_arms(list(costs), **policy)
+    assert all(set(column) == set(rungs) for column in zip(*arms))
+    assert sorted(sum(costs[b][f] for b, f in zip(costs, arm)) for arm in arms) == [10, 10, 11]
+    for override, reason in [
+        (dict(capacity_bytes=2), "canary"), (dict(capacity_bytes=10), "capacity"),
+        (dict(rungs=rungs[:2]), "three"), (dict(rungs=rungs[:2]+rungs[1:]), "increase"),
+        (dict(capacity_bytes=float("inf")), "capacity"), (dict(fixed_bytes=-1), "fixed"),
+        (dict(capacity_bytes=True), "capacity"), (dict(fixed_bytes=False), "fixed"),
+        (dict(block_bytes=costs | {"c": {}}), "block bytes"),
+        (dict(block_bytes=costs | {"a": dict(zip(rungs, (True, 2, 8)))}), "block bytes"),
+        (dict(block_bytes=costs | {"a": dict.fromkeys(rungs, float("nan"))}), "block bytes"),
+        (dict(block_bytes=costs | {"b": dict.fromkeys(rungs, 0)}), "block bytes"),
+    ]:
+        with pytest.raises(ValueError, match=reason):
+            plan_affine_arms(list(costs), **(policy | override))
+    with pytest.raises(ValueError, match="invalid affine block byte roster"):
+        plan_affine_arms([], rungs=rungs, block_bytes={}, capacity_bytes=11)
+
+    # Total demand is 26 bytes. Each 9-byte rung needs at least 2 more bytes in its arm.
+    costs = {b: dict(zip(rungs, (2, 2, 9))) for b in "ab"}
+    with pytest.raises(ValueError, match="no three affine arms fit the resident capacity"):
+        plan_affine_arms(list(costs), rungs=rungs, block_bytes=costs, capacity_bytes=10)
+
+
+def test_affine_placement_names_cannot_overlap_explicit_arms(tmp_path, put):
+    from prismaquant.pact_campaign_jobs import plan_placements
+
+    rungs = [f"TESSERA_E2M1_K2_R{q}" for q in (512, 640, 768)]
+    block = dict(module="b", members=["u"], candidate_formats=[[f, f] for f in rungs])
+    spec = dict(topology=put("topology", dict(blocks=[block])),
+                arms={"probe-1": dict(pattern=[0], run_length=1, layout="uniform")},
+                affine_arms=dict(probe=dict(rungs=rungs, block_bytes={"b": dict(zip(rungs, (1, 2, 6)))},
+                                            capacity_bytes=6)))
+    out = tmp_path / "placements"
+    with pytest.raises(ValueError, match="duplicate placement probe-1"):
+        plan_placements(spec, tmp_path, out)
+    assert not out.exists()
+
+
 def test_canary_reuses_its_trials_in_the_full_affine_fit(tmp_path, campaign_checkout):
     """One CPU, 1 GiB. Assemble and accept both receipts from three uniform measurements."""
     from struct import pack

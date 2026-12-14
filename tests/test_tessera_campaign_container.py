@@ -914,9 +914,9 @@ def test_wire_producer_rocm_argv(monkeypatch):
         return real_stat(path, *a, **k)
     monkeypatch.setattr(Path, "stat", device_stat)
     devices = {"HIP_VISIBLE_DEVICES": "0", "ROCR_VISIBLE_DEVICES": "0"}
-    def create(environ):
+    def create(environ, gpus=1):
         return runner.podman_command(document, command, cwd=source["checkout"], image_id="sha256:" + "a" * 64,
-            admission=with_admission(gpus=1), cidfile=CIDFILE, environ=environ)
+            admission=with_admission(gpus=gpus), cidfile=CIDFILE, environ=environ)
     argv = create(devices)
     assert "--device=/dev/kfd" in argv and "--device=/dev/dri" in argv
     assert argv[argv.index("--group-add") + 1] == "990"
@@ -926,6 +926,9 @@ def test_wire_producer_rocm_argv(monkeypatch):
     for bad in ({}, {"HIP_VISIBLE_DEVICES": "0,1"}, devices | {"ROCR_VISIBLE_DEVICES": "1"}):
         with pytest.raises(RuntimeError, match="GPU|visible|VISIBLE"):
             create(bad)
+    mapped = {"CUDA_VISIBLE_DEVICES": "0", "FLUX_GPU_SHARES": "0,1,2,3"}
+    with pytest.raises(RuntimeError, match="GPU grant"):
+        create(devices | mapped, 4)
     monkeypatch.setattr(runner.os, "uname", lambda: SimpleNamespace(machine="aarch64"))
     with pytest.raises(RuntimeError, match="worker architecture"):
         create(devices)
@@ -933,3 +936,14 @@ def test_wire_producer_rocm_argv(monkeypatch):
     cuda = create({"CUDA_VISIBLE_DEVICES": "2"})
     assert cuda[cuda.index("--device") + 1] == "nvidia.com/gpu=2"
     assert "--device=/dev/kfd" not in cuda and "--group-add" not in cuda
+    full = create(mapped, 4)
+    assert full.count("--device") == 1 and full[full.index("--device") + 1] == "nvidia.com/gpu=0"
+    for grant in (0, 1, 2, 3, 5, 4.0, True):
+        with pytest.raises(RuntimeError, match="GPU grant"):
+            create(mapped, grant)
+    for bad in ({"CUDA_VISIBLE_DEVICES": "0"}, mapped | {"CUDA_VISIBLE_DEVICES": "0,1"},
+                mapped | {"FLUX_GPU_SHARES": "0,1,2"}, mapped | {"FLUX_GPU_SHARES": "0,1,2,2"}):
+        with pytest.raises(RuntimeError, match="GPU|CUDA_VISIBLE_DEVICES"):
+            create(bad, 4)
+    with pytest.raises(RuntimeError, match="GPU shares"):
+        create(mapped | {"FLUX_GPU_SHARES": "0"})
