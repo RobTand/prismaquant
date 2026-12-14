@@ -1,0 +1,340 @@
+"""Cross-module PACT worker and offload tests. Use one CPU and up to 2 GiB of RAM."""
+import pytest
+
+
+def _ep_plan():
+    return dict(tensor_parallel=1, expert_parallel=2, stacks={"router": dict(layer=0, experts=4, source="router")},
+                engine_options=dict(enable_expert_parallel=True), shared_files={})
+
+
+def _worker(rank):
+    from prismaquant.digests import DIRECT_ASCII_STRICT as codec
+    local = {"router": [[0, 1], [2, 3]][rank]}
+    return dict(world_size=2, world_rank=rank, tp_size=1, tp_rank=0, ep_size=2, ep_rank=rank,
+                host=f"worker-{rank}", global_expert_order={"router": [0, 1, 2, 3]},
+                local_expert_ids=local, local_expert_map_sha256=codec.sha256(local))
+
+
+def test_external_ep_executor_preserves_tensor_geometry():
+    from tools.pact_runtime_measure import serving_options
+    spec = dict(checkpoint="/weights")
+    plan = _ep_plan()
+    opts = serving_options(plan, spec)
+    assert (opts["distributed_executor_backend"], opts["tensor_parallel_size"],
+            opts["data_parallel_size"], opts["enable_expert_parallel"]) == ("external_launcher", 1, 2, True)
+    for ep in (0, -1, True, 1, 2.0):
+        with pytest.raises(ValueError):
+            serving_options(dict(plan, expert_parallel=ep), spec)
+    for extra in ({}, {"enable_expert_parallel": 1}, {"enable_expert_parallel": True, "data_parallel_size": 1},
+                  {"distributed_executor_backend": "uni"}, {"trust_remote_code": True}):
+        with pytest.raises(ValueError):
+            serving_options(dict(plan, engine_options=extra), spec)
+    for tp, backend in [(1, "uni"), (2, "mp")]:
+        legacy = serving_options(dict(tensor_parallel=tp, shared_files={}), spec)
+        assert legacy["distributed_executor_backend"] == backend and "data_parallel_size" not in legacy
+
+
+def test_collect_external_workers_and_reject_unattested_experts(monkeypatch):
+    import torch.distributed as dist
+    from types import SimpleNamespace
+    from prismaquant.digests import DIRECT_ASCII_STRICT as codec
+    from prismaquant.pact_campaign_io import runtime_reply
+    from tools.pact_runtime_measure import _worker_replies
+
+    request = dict(action="open", sequence=1, campaign_sha256="a" * 64)
+    def reply(rank, row):
+        return runtime_reply(dict(request, rank=rank), lambda: row)
+    llm = SimpleNamespace(apply_model=lambda fn: [reply(0, _worker(0))])
+    group = SimpleNamespace(world_size=2, cpu_group=object())
+    other = [reply(1, _worker(1))]
+    def gather(out, local, group):
+        out[:] = [local, *other]
+    monkeypatch.setattr(dist, "all_gather_object", gather)
+    ranks = _worker_replies(llm, _ep_plan(), request, group)
+    assert [(r["tp_rank"], r["ep_rank"], r["host"]) for r in ranks] == [(0, 0, "worker-0"), (0, 1, "worker-1")]
+    for update in (dict(ep_rank=0), dict(world_rank=0), dict(world_size=3), dict(ep_size=1), dict(tp_size=True),
+                   dict(global_expert_order={"router": [1, 0, 2, 3]}), dict(local_expert_map_sha256="a" * 64),
+                   *[dict(local_expert_ids=ids, local_expert_map_sha256=codec.sha256(ids))
+                     for ids in ({"router": [1, 3]}, {"router": [2]}, {})]):
+        other[:] = [reply(1, _worker(1) | update)]
+        with pytest.raises(ValueError):
+            _worker_replies(llm, _ep_plan(), request, group)
+    other.clear()
+    with pytest.raises(ValueError, match="incomplete"):
+        _worker_replies(llm, _ep_plan(), request, group)
+
+
+def _ep_stage2(root, change=None):
+    import torch
+    from safetensors.torch import save
+    from prismaquant.digests import DIRECT_ASCII_STRICT as codec
+    from prismaquant.pact_campaign_io import write
+    from prismaquant.tessera_runtime_contract import installed_runtime_snapshot
+    from tests.pact_v2_fixtures import BF, QWEN4_ARCH, QWEN4_CODE, QWEN4_IMAGE, op_row
+
+    def put(name, value):
+        return write(root, name, codec.encoded(value))
+    topo = put("topology", dict(blocks=[dict(module="router", group_name="router")], fixed_resident=[5, 5]))
+    plan = dict(_ep_plan(), topology_sha256=topo["sha256"], architectures=[QWEN4_ARCH])
+    inputs = dict(plan_inputs=put("plan", plan), topology=topo, source_files=put("files", {"model": "1"*64}),
+                  fit_ids=write(root, "fit", save({"input_ids": torch.tensor([[1]])})),
+                  gate_ids=write(root, "gate", save({"input_ids": torch.tensor([[2]])})), image=QWEN4_IMAGE)
+    traces = write(root, "traces", save({"fit.layers.0.topk_ids": torch.tensor([[[0, 2]]])}))
+    capture = put("capture", dict(inputs=inputs, routing_traces=traces))
+    measurement = dict(source_files_sha256=inputs["source_files"]["sha256"], split="fit", ids_sha256=inputs["fit_ids"]["sha256"],
+                       routing_sha256=traces["sha256"], route_capture_sha256=capture["sha256"],
+                       plan_inputs_sha256=inputs["plan_inputs"]["sha256"], reps=8,
+                       phases={"decode": dict(windows=[0], context_length=1)})
+    runtime = dict(**QWEN4_CODE, tp=1, ep_size=2, world_size=2, flags={}, packages={}, execution_mode="eager",
+                   decode_once="0", contract_sha256=installed_runtime_snapshot().sha256, image_digest=QWEN4_IMAGE.split("@")[1])
+    roles = [dict(expert=i, wire=f"expert-{i}") for i in range(4)]
+    manifest = put("manifest", dict(modules={"router": dict(roles=roles)}))
+    frames = [dict(router={f"expert-{i}": {"bytes": i + 4} for i in pair}) for pair in ([0, 1], [2, 3])]
+    ranks = [dict(rank=r, tp_rank=0, ep_rank=r, local_expert_ids=_worker(r)["local_expert_ids"],
+                  rank_frames_sha256=codec.sha256(frames[r])) for r in range(2)]
+    export = put("export", dict(manifest_sha256=manifest["sha256"], plan_inputs_sha256=measurement["plan_inputs_sha256"],
+        source_files_sha256=measurement["source_files_sha256"], rank_frames=frames,
+        parallelism=dict(tp_size=1, ep_size=2, world_size=2, ranks=ranks)))
+    arm = dict(manifest=manifest, export_binding=export, census=[], trials=[])
+    for rank in range(2):
+        prefix = "rank1/" if rank else ""
+        label = prefix + BF + "_R1024/router"
+        op = op_row(BF, "router", ["0.gate", "1.gate", "2.gate", "3.gate"], [1024]*4, rank=rank)
+        op.update(structure="routed_moe", launches={"decode": ["kernel", "decoder"]})
+        backings = [dict(rank=rank, backing=name, byte_count=size,
+                         owners=[dict(operator=key, module=name, tensor="weight")])
+                    for name, size, key in [("norm", 5, prefix + "stock"), ("router", 10 + rank, label)]]
+        doc = dict(_worker(rank), rank=rank, runtime=runtime, graph_mode="none", peak_memory_bytes=20 + 4 * rank,
+                   arm="fit", measurement=measurement, placement=dict(layout="uniform"), isolated_stream_prime_cycles=1000,
+                   operators={label: op}, fixed_modules=["norm"], backings=backings, resident_cuda_bytes=15 + rank,
+                   export_binding_sha256=export["sha256"], checkpoint_manifest_sha256=manifest["sha256"],
+                   rank_frames_sha256=codec.sha256(frames[rank]), rank_wire_bytes={"router": [9, 13][rank]},
+                   native_extensions={"fixture.so": "b"*64})
+        if rank and change:
+            doc.update(change)
+        census = put(f"worker-{rank}", doc)
+        arm["census"].append(census)
+        rows = []
+        for rep in range(8):
+            ms = (7 if rank else 2) if rep % 2 else (3 if rank else 5)
+            draw = dict(isolated={"router": ms}, whole=ms, left={}, right={}, joined={})
+            rows.append(dict(phase="decode", rep=rep, order=["router"], A=draw, B=draw))
+        arm["trials"].append(put(f"trial-{rank}", dict(census_sha256=census["sha256"], prime_cycles=1000,
+                                                       measurement=measurement, rows=rows)))
+    return plan, dict(inputs, routing_traces=traces, route_capture=capture, capture_image=QWEN4_IMAGE,
+                      arms={"fit": arm}, scope=dict(checkpoint_kind="checkpoint"))
+
+
+def test_ep_join_and_report_replay_each_rank(tmp_path):
+    from prismaquant.pact_campaign_io import campaign_json, read_pin
+    from prismaquant.pact_campaign_receipt import assemble_stage2
+    from prismaquant.pact_campaign_report import _verify_ep_receipt, _catalog_parallelism
+
+    plan, spec = _ep_stage2(tmp_path)
+    out = tmp_path / "stage2"
+    assemble_stage2(spec, tmp_path, out)
+    receipt = read_pin(out, campaign_json((out / "receipt.pin.json").read_bytes()))
+    assert receipt["scope"]["rank_ownership"] == ["rank0", "rank1"]
+    summary = _verify_ep_receipt(plan, receipt, out)["arms"]["fit"]
+    assert (summary["resident_by_rank"], summary["fixed_resident"], summary["max_resident_bytes"]) == ([15, 16], [5, 5], 16)
+    assert summary["peak_memory_by_rank"] == [20, 24] and summary["peak_memory_bytes"] == 24
+    assert [r["A"] for r in summary["paired_ms"]] == [5, 7] * 4
+    assert read_pin(out, receipt["evidence"]["synchronous_isolated"]) == {"fit": {"decode": {"router": 6}}}
+    fit = dict(tp_size=1, ep_size=2, ranks=[dict(rank=0), dict(rank=1)])
+    _catalog_parallelism(plan, dict(fixed_resident=[5, 5]), fit)
+    with pytest.raises(ValueError, match="fit ranks"):
+        _catalog_parallelism(plan, {}, dict(fit, ranks=[dict(rank=0)]))
+    with pytest.raises(ValueError, match="rank count"):
+        _catalog_parallelism(plan, dict(fixed_resident=[5]), fit)
+    del receipt["evidence"]["census/fit/rank-1"]
+    with pytest.raises(ValueError, match="EP evidence"):
+        _verify_ep_receipt(plan, receipt, out)
+    spec["arms"]["fit"]["trials"].pop()
+    with pytest.raises(ValueError, match="rank roster"):
+        assemble_stage2(spec, tmp_path, tmp_path / "missing")
+
+
+@pytest.mark.parametrize("change", [dict(local_expert_ids={}), dict(ep_size=1), dict(peak_memory_bytes=None),
+                                    dict(world_rank=0), dict(global_expert_order={"router": [0, 1, 2]})])
+def test_ep_join_rejects_unattested_rank(tmp_path, change):
+    from prismaquant.pact_campaign_receipt import assemble_stage2
+    _, spec = _ep_stage2(tmp_path, change)
+    with pytest.raises(ValueError, match="expert|EP|ep_size"):
+        assemble_stage2(spec, tmp_path, tmp_path / "stage2")
+
+
+def _table_checkpoint(root, mixed):
+    from prismaquant.pact_campaign_io import INDEX, write
+    from prismaquant.digests import DIRECT_ASCII_STRICT as codec
+    rows = {"lookup.weight": ("F8_E4M3", [2, 32], bytes(range(64))),
+            "lookup.scale": ("F8_E8M0", [2, 1], b"\x7f\x80")}
+    if mixed:
+        rows["wkv"] = ("BF16", [2], b"\x00\x80\xff\x7f")
+    header, body = {}, b""
+    for key, (dtype, shape, payload) in rows.items():
+        header[key] = dict(dtype=dtype, shape=shape, data_offsets=[len(body), len(body) + len(payload)])
+        body += payload
+    raw = codec.encoded(header)
+    name = "raw.safetensors"
+    write(root, name, len(raw).to_bytes(8, "little") + raw + body)
+    write(root, INDEX, codec.encoded(dict(weight_map=dict.fromkeys(rows, name))))
+    write(root, "config.json", codec.encoded(dict(file_backed_tables=["lookup"])))
+    return root / name
+
+
+def test_raw_table_split_and_shared_lease(tmp_path, monkeypatch):
+    from prismaquant import pact_campaign_offload as offload
+    from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
+    from prismaquant.ngram_source import open_replica, validate_table_headers
+    from prismaquant.pact_campaign_io import INDEX, campaign_json, read_pin, write
+    from prismaquant.pact_campaign_plan import shared_files
+    from prismaquant.source_read_plan import read_tensor_header
+
+    original = _table_checkpoint(tmp_path / "raw", True)
+    root = tmp_path / "prepared"
+    request = offload.prepare_table_shards(original.parent, root)
+    mapping, proof = open_replica(root, root)
+    assert set(mapping) == {"lookup.weight", "lookup.scale"}
+    table = root / mapping["lookup.weight"]
+    headers = read_tensor_header(table)
+    validate_table_headers(headers, offload=True)
+    names, refs = shared_files(request["disk_offload"], root, headers)
+    body = root / campaign_json((root / INDEX).read_bytes())["weight_map"]["wkv"]
+    assert set(read_tensor_header(body)) == {"wkv"} and set(headers) == set(names)
+    assert body.stat().st_mode & 0o777 == table.stat().st_mode & 0o777 == 0o444
+    split = proof["split_sources"][original.name]
+    assert split["sha256"] == file_sha256hex(original)
+    for k, payload in (("lookup.weight", bytes(range(64))), ("lookup.scale", b"\x7f\x80"), ("wkv", b"\x00\x80\xff\x7f")):
+        plane = split["planes"][k]
+        dest = root / plane["file"]
+        assert dest.read_bytes()[slice(*plane["split_range"])] == original.read_bytes()[slice(*plane["source_range"])] == payload
+        assert plane["source_sha256"] == plane["split_sha256"] == bytes_sha256hex(payload)
+        assert split["files"][dest.name]["sha256"] == file_sha256hex(dest)
+    plan = dict(model=str(root), shared_files=dict(files=refs, weight_map=names, payload_bytes=66),
+                index_sha256=file_sha256hex(root / INDEX), config_sha256=file_sha256hex(root / "config.json"),
+                fixed_source_bytes={"wkv": 4, "lookup.weight": 64, "lookup.scale": 2})
+    def put(name, doc):
+        return write(tmp_path, name, codec.encoded(doc))
+    inputs = dict(plan_inputs=put("plan", plan), source_files=put("files", {p.name: file_sha256hex(p) for p in (body, table)}))
+    prepared = tmp_path / "body"
+    offload.body_source(inputs, tmp_path, prepared)
+    shared = put("proof", campaign_json((prepared / "shared_proof.json").read_bytes()))
+    assert read_pin(tmp_path, shared)["files"] == {body.name: file_sha256hex(body)}
+    import os
+    os.link(body, prepared / body.name)
+    view = dict(inputs, body=str(prepared), shared_proof=shared,
+                body_index=dict(path=INDEX, sha256=file_sha256hex(prepared / INDEX)))
+    def refuse_read(handle):
+        pytest.fail("read an unchanged sealed table")
+    monkeypatch.setattr(offload, "file_digest_sha256hex", refuse_read)
+    for arm in ("one", "two"):
+        offload.arm_view(view, tmp_path, tmp_path / arm)
+        assert campaign_json((tmp_path / arm / "mounts.json").read_bytes())[table.name]["source"] == str(table)
+
+
+def test_dedicated_table_is_not_rewritten_and_mutation_cannot_publish(tmp_path, monkeypatch):
+    from prismaquant import pact_campaign_offload as offload
+    dedicated = _table_checkpoint(tmp_path / "dedicated", False)
+    dedicated.chmod(0o444)
+    offload.prepare_table_shards(dedicated.parent, tmp_path / "view")
+    assert dedicated.samefile(tmp_path / "view" / dedicated.name)
+    source = _table_checkpoint(tmp_path / "raw", True)
+    before = offload._generation
+    def replace_source(path, stream, signature):
+        source.rename(source.with_suffix(".original"))
+        source.write_bytes(b"new")
+        before(path, stream, signature)
+    monkeypatch.setattr(offload, "_generation", replace_source)
+    with pytest.raises(ValueError, match="changed during read"):
+        offload.prepare_table_shards(source.parent, tmp_path / "rejected")
+    assert not (tmp_path / "rejected").exists()
+
+
+@pytest.mark.parametrize("change", ["mtime", "inode", "size", "mode", "ctime"])
+def test_digest_lease_rehashes_changed_generations(tmp_path, change, monkeypatch):
+    import os
+    from prismaquant import pact_campaign_offload as offload
+    from prismaquant.digests import bytes_sha256hex
+    path = tmp_path / "rows"
+    path.write_bytes(b"rows")
+    path.chmod(0o444)
+    digest = bytes_sha256hex(b"rows")
+    lease = offload._shared_digest(path, digest)
+    if change == "mtime":
+        os.utime(path, ns=(0, path.stat().st_mtime_ns - 10**9))
+    elif change == "inode":
+        path.rename(tmp_path / "old")
+        path.write_bytes(b"rows")
+        path.chmod(0o444)
+    elif change == "ctime":
+        lease["generation"][-1] -= 1
+    else:
+        path.chmod(0o644)
+        if change == "size":
+            path.write_bytes(b"other")
+            path.chmod(0o444)
+    reads = []
+    original = offload.file_digest_sha256hex
+    def observe(handle):
+        reads.append(original(handle))
+        return reads[-1]
+    monkeypatch.setattr(offload, "file_digest_sha256hex", observe)
+    if change == "size":
+        with pytest.raises(ValueError, match="digest differs"):
+            offload._shared_digest(path, digest, lease)
+    else:
+        result = offload._shared_digest(path, digest, lease)
+        assert (result is None) == (change == "mode")
+    assert reads == [bytes_sha256hex(b"other" if change == "size" else b"rows")]
+
+
+def test_ep_export_binds_replicated_tp1_frames(tmp_path, monkeypatch):
+    import torch
+    from safetensors.torch import save
+    from tessera.export import ActivationSource
+    from prismaquant.digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
+    from prismaquant.pact_campaign_io import campaign_json, read_pin, write
+    from prismaquant.pact_campaign_offload import export_arm
+    from prismaquant.pact_campaign_plan import export_plan, format_entry
+    from prismaquant.pact_campaign_wire import _encode_wire_shard
+    from tests.pact_v2_fixtures import BF, QWEN4_ARCH, QWEN4_IMAGE
+
+    def put(name, obj):
+        return write(tmp_path, name, codec.encoded(obj))
+
+    monkeypatch.setattr("prismaquant.pact_campaign_io.CONTAINER_MARKERS", ())
+    monkeypatch.delenv("PACT_IMAGE_DIGEST", raising=False)
+    monkeypatch.setattr("prismaquant.pact_campaign_io.readonly_files", lambda paths: all(p.is_file() for p in paths))
+    fmt = BF + "_R1024"
+    config = put("model/config.json", dict(architectures=[QWEN4_ARCH], model_type="qwen4_moe", vocab_size=64,
+                 hidden_size=256, num_hidden_layers=1, tie_word_embeddings=False))
+    weights = torch.arange(64 * 256).float().cos().reshape(64, 256).bfloat16()
+    shard = write(tmp_path / "model", "model.safetensors", save({"lm_head.weight": weights}))
+    block = dict(module="lm_head", members=["lm_head"], candidate_formats=[[fmt, fmt]])
+    topology = put("topology", dict(blocks=[block], fixed_wire_manifest={}))
+    plan = dict(model=str(tmp_path / "model"), architectures=[QWEN4_ARCH], tensor_parallel=1, expert_parallel=2,
+                shared_files={}, fixed_members={}, fixed_entries={}, fixed_source_bytes={}, passthrough={},
+                rank_shapes={}, stacks={}, expert_units={}, output_head_tensor="lm_head.weight",
+                source_keys=dict(lm_head="lm_head.weight"), producer_modules=dict(lm_head="lm_head"),
+                runtime_modules=dict(lm_head="language_model.lm_head"), format_entries={fmt: format_entry(fmt)},
+                config_sha256=config["sha256"], topology_sha256=topology["sha256"], index_sha256=None)
+    fit = tmp_path / "fit.pt"
+    torch.save(dict(H=dict(lm_head=torch.eye(256)),
+                    provenance=dict(text_sha256="a"*64, fit_tokens=256, fit_ids_sha256="b"*64)), fit)
+    spec = dict(image=QWEN4_IMAGE, plan_inputs=put("plan", plan), topology=topology, input_scales=None,
+                source_files=put("source", {shard["path"]: shard["sha256"]}), source_digest_cache=str(tmp_path / "cache"),
+                hessian_reference=dict(path=fit.name, sha256=file_sha256hex(fit)))
+    wires = tmp_path / "wires"
+    ref = _encode_wire_shard(plan, spec, tmp_path, wires, "cpu", block, ["lm_head"], [fmt], ActivationSource.from_capture(fit))
+    catalog = read_pin(wires, ref)["catalog"]
+    unit = catalog[fmt]["lm_head"]
+    unit["rel_path"] = str(wires / unit["file"])
+    spec["catalog"] = put("catalog", dict(spec, catalog=catalog))
+    spec["assignment"] = put("assignment", dict(lm_head=fmt))
+    dest = tmp_path / "export"
+    export_plan(spec, tmp_path, dest)
+    export_arm(spec, tmp_path, dest)
+    binding = campaign_json((dest / "export_binding.json").read_bytes())
+    a, b = binding["rank_frames"]
+    assert a == b and set(a) == {"lm_head"}
+    assert [(r["tp_rank"], r["ep_rank"]) for r in binding["parallelism"]["ranks"]] == [(0, 0), (0, 1)]

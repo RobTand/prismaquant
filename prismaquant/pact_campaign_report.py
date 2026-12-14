@@ -16,7 +16,7 @@ from .pact_campaign_io import (
 )
 from .pact_campaign_mixed import require_producer_catalog, frame_key, modeled_frame, wire_cells
 from .pact_campaign_plan import block_owners, deployed, manifest_format, sidecar_formats
-from .pact_campaign_jobs import world_size
+from .pact_campaign_ranks import world_size
 from .pact_campaign_receipt import combined_backings, compiled_decode_phase_names, ep_arm_evidence, slowest_rank_trials
 from .pact_campaign_roles import EMBEDDING_OWNERS, EDITIONS, OPTIONAL_HEADS, block_format_key, tier_admits, validate_role_formats
 from .pact_checkpoint_files import catalog_stored_blobs, reconcile_wire_bytes, require_priced_alphabets, sidecar_price
@@ -180,7 +180,8 @@ def _verify_ep_receipt(plan, receipt, root):
 
 def _receipt_degree(plan, scope):
     # Dense operator fixtures have no routed workers. Their EP field only describes the package.
-    if scope.checkpoint_kind == "operator_fixture" and not plan.get("stacks") and scope.structure == "dense":
+    if (plan.get("expert_parallel", 1) > 1 and not plan.get("stacks")
+            and scope.checkpoint_kind == "operator_fixture" and scope.structure == "dense"):
         return plan["tensor_parallel"]
     return world_size(plan)
 
@@ -1117,13 +1118,21 @@ def _catalog_parallelism(plan, topology, fit=None):
                 require(type(source[name]) is int and source[name] == value, f"catalog {key} differs from plan")
     if fit is not None and dimensions.get("ep_size", 1) > 1:
         require("ep_size" in fit, "missing catalog ep_size")
-    degree = world_size(plan)
+    degree = world_size(plan, topology, fit or {})
     if "fixed_resident" in topology:
-        require(len(topology["fixed_resident"]) == degree, "catalog topology rank count differs")
+        # The header-only plan has TP estimates until the routed owners are known.
+        count = len(topology["fixed_resident"])
+        require(count == degree or (fit is None and not plan.get("stacks") and count == dimensions["tp_size"]),
+                "catalog topology rank count differs")
     if fit is not None and "ranks" in fit:
         ranks = fit["ranks"]
         require(isinstance(ranks, list) and all(isinstance(row, dict) and type(row.get("rank")) is int for row in ranks)
                 and sorted(row["rank"] for row in ranks) == list(range(degree)), "incomplete catalog fit ranks")
+        for row in ranks:
+            owner, lane = divmod(row["rank"], dimensions["tp_size"])
+            for key, n in (("tp_rank", lane), ("ep_rank", owner), ("world_rank", row["rank"])):
+                if key in row:
+                    require(type(row[key]) is int and row[key] == n, "different catalog fit ranks")
     return dimensions
 
 

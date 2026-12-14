@@ -3736,7 +3736,7 @@ The EP coordinate selects the expert owner. TP varies first.
 Each worker reads the global-to-local map from every live routed module.
 The measurement checks the worker coordinates and the ordered local IDs against the producer partition.
 It rejects missing, repeated or misplaced experts. The plan can select linear or round-robin placement.
-See `tools/pact_runtime_measure.py:154` and `prismaquant/pact_campaign_receipt.py:568`.
+See `tools/pact_runtime_measure.py:154` and `prismaquant/pact_campaign_ranks.py:20`.
 
 The protocol binds TP, EP, host evidence, frame and storage inventories, graph mode, and peak memory.
 The commingling schema uses its existing `tensor_parallel` field for the storage owner count, TP × EP.

@@ -13,8 +13,7 @@ from .digests import DIRECT_ASCII_SPACED_STRICT, FILE_BLOCK_BYTES, IncrementalSh
 from .ngram_source import _ngram_layout, table_patterns, table_tensors, validate_table_headers
 from .safetensors_header import read_descriptor_header
 from .staged_manifest import open_regular
-from .pact_campaign_jobs import world_size
-from .pact_campaign_receipt import expert_ranks, producer_parallelism
+from .pact_campaign_ranks import expert_ranks, producer_parallelism, world_size
 from .pact_campaign_io import bind_source, campaign_json, pin, read_pin, require, source_model_config, write
 from .pact_campaign_roles import validate_serving_targets
 from .pact_embedding import selected_format
@@ -349,6 +348,9 @@ def bind_export(checkpoint, plan, binding, *, composed=True, modules=None, campa
         require(campaign is not None, "missing rank-frame campaign inputs")
         observed = read_rank_frame_receipt(plan, modules, checkpoint, campaign)
         require(observed == binding["rank_frames"], "served rank frames or roles differ from producer")
+        if plan.get("expert_parallel", 1) > 1:
+            require(codec.encoded(binding.get("parallelism")) == codec.encoded(producer_parallelism(plan, observed)),
+                    "served EP ranks differ from producer")
         return observed
 
 

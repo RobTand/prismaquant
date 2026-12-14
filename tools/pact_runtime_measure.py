@@ -22,8 +22,7 @@ from prismaquant.pact_campaign_io import require_spark_host, runtime_result, ser
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
 from prismaquant.pact_campaign_io import measured_environment, campaign_label, pin, read_pin, require, source_model_config, write
 from prismaquant.pact_campaign_roles import validate_serving_targets
-from prismaquant.pact_campaign_jobs import world_size
-from prismaquant.pact_campaign_receipt import require_expert_ranks
+from prismaquant.pact_campaign_ranks import require_expert_ranks, world_size
 from tools.pact_runtime_live import TraceIndex, live_probe_worker, worker_action
 
 
