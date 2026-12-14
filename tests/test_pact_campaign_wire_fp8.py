@@ -168,15 +168,20 @@ def test_wire_chunk_limits(monkeypatch):
     assert widths(budget_bytes=8 << 30, batch_cap=64) == [16, 1]
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (12 << 30, 16 << 30))
     assert wire._wire_chunk_budget("cuda") == 2 << 30
+    def unavailable(device):
+        raise RuntimeError("no device memory counters")
+    monkeypatch.setattr(torch.cuda, "mem_get_info", unavailable)
+    assert wire._wire_chunk_budget("cuda") == 512 << 20
     for invalid in (0, -1, True):
         with pytest.raises(ValueError, match="invalid MoE batch cap"):
             widths(batch_cap=invalid)
-    # Two 90 MiB weights and a 200 MiB metric. An extra byte would split them.
+    # Two 90 MiB weights and a 200 MiB metric need exactly 380 MiB.
     pair = lambda unit: unit[0] // 2
     assert widths(budget_bytes=380 << 20, hessian_key=pair) == [2] * 8 + [1]
     assert widths(budget_bytes=380 << 20) == [1] * 17
     assert widths(budget_bytes=(380 << 20) - 1, hessian_key=pair) == [1] * 17
     assert widths(budget_bytes=large, batch_cap=3, hessian_key=pair) == [2] * 7 + [3]
+    assert widths(budget_bytes=670 << 20, hessian_key=lambda u: u[0] % 2) == [3] * 5 + [2]
     assert [len(c) for c in wire._wire_chunks(units, {}, 2, budget_bytes=large)] == [8, 8, 1]
 
 
@@ -241,6 +246,9 @@ def test_expert_wire_bytes_and_order(tmp_path, monkeypatch, packed):
         names = [name.removesuffix(".weight") for name in kwargs["names"]]
         for name, extra in zip(names, kwargs["per_unit"], strict=True):
             assert torch.equal(extra["row_weight"], diags[name])
+        if not packed and names[0].endswith(".w1"):
+            first, second = kwargs["per_unit"]
+            assert first["ldl"] is second["ldl"]
         batches.append(names)
         return encode(weights, **kwargs)
 
@@ -270,13 +278,27 @@ def test_wire_prefetch_overlap_and_release(tmp_path, monkeypatch, failure):
     from contextlib import contextmanager
     from threading import Event, current_thread
     from weakref import ref
+    import safetensors
     from tessera import export
 
     run, _, _ = expert_source(tmp_path, False)
     encoding, ready = Event(), Event()
-    workers, reads, buffers, closed = set(), [], [], []
+    completed = []
+    workers, reads, buffers, closed, handles = set(), [], [], [], []
     sources, prepare, encode = wire._wire_sources, wire._prepare_chunk, export.encode_linears_planes
     read_error, encode_error = OSError("input failed"), RuntimeError("encode failed")
+    original_open, chunks = safetensors.safe_open, wire._wire_chunks
+
+    def observe_open(*args, **kwargs):
+        handle = original_open(*args, **kwargs)
+        if current_thread() in workers:
+            handles.append(handle)
+        return handle
+
+    def bounded(*args, **kwargs):
+        for index, chunk in enumerate(chunks(*args, **kwargs)):
+            assert index <= len(completed) + 1
+            yield chunk
 
     @contextmanager
     def observe_source(*args):
@@ -286,10 +308,13 @@ def test_wire_prefetch_overlap_and_release(tmp_path, monkeypatch, failure):
                 reads.append(key)
                 if len(reads) == 3:
                     assert encoding.wait(30)
-                    if failure in ("read", "both"):
-                        ready.set()
-                        raise read_error
-                return read(key)
+                if len(reads) == 4 and failure in ("read", "both"):
+                    ready.set()
+                    raise read_error
+                weight, binding = read(key)
+                if len(reads) == 3:
+                    buffers.append(ref(weight))
+                return weight, binding
             try:
                 yield observe, shape
             finally:
@@ -306,11 +331,15 @@ def test_wire_prefetch_overlap_and_release(tmp_path, monkeypatch, failure):
         if not encoding.is_set():
             encoding.set()
             assert ready.wait(30)
-            assert len(reads) == (3 if failure in ("read", "both") else 4)
+            assert len(reads) == 4
             if failure in ("encode", "both"):
                 raise encode_error
-        return encode(weights, **kwargs)
+        result = encode(weights, **kwargs)
+        completed.append(kwargs["names"])
+        return result
 
+    monkeypatch.setattr(safetensors, "safe_open", observe_open)
+    monkeypatch.setattr(wire, "_wire_chunks", bounded)
     monkeypatch.setattr(wire, "_wire_sources", observe_source)
     monkeypatch.setattr(wire, "_prepare_chunk", observe_prepare)
     monkeypatch.setattr(export, "encode_linears_planes", observe_encode)
@@ -325,5 +354,8 @@ def test_wire_prefetch_overlap_and_release(tmp_path, monkeypatch, failure):
     else:
         assert len(run(2, output)[FMT]) == len(reads) == 9
     assert len(workers) == 1 and closed == [True]
-    if failure in ("encode", None):
-        assert len(buffers) == 2 and all(buffer() is None for buffer in buffers)
+    handle, = handles
+    with pytest.raises(safetensors.SafetensorError, match="closed"):
+        handle.keys()
+    assert len(buffers) == (1 if failure in ("read", "both") else 3)
+    assert all(buffer() is None for buffer in buffers)

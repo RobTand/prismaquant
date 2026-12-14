@@ -264,6 +264,9 @@ def _dense_roles(plan, spec, base, owner, runtime, shapes, model, entries):
     return partitions, scales
 
 
+_CPU_CHUNK_BYTES = 512 << 20
+
+
 def _wire_chunk_budget(device):
     import torch
 
@@ -274,32 +277,39 @@ def _wire_chunk_budget(device):
             pass
         else:
             return min(4 << 30, min(free, total) // 6)
-    return 512 << 20
+    return _CPU_CHUNK_BYTES
 
 
-def _wire_chunks(units, shapes, plane_count, *, batch_cap=None, budget_bytes=512 << 20, hessian_key=None):
+def _wire_chunks(units, shapes, plane_count, *, batch_cap=None, budget_bytes=_CPU_CHUNK_BYTES, hessian_key=None):
     # Budget both weights and one Hessian and LDL factor per distinct metric and plane.
     limit = 16
     if batch_cap is not None:
         require(type(batch_cap) is int and batch_cap > 0, "invalid MoE batch cap")
         limit = min(limit, batch_cap)
-    chunk, seen, size = [], set(), 0
-    for key, siblings in groupby(units, key=hessian_key or (lambda unit: unit[0])):
-        for group in batched(siblings, limit):
-            _, tensor, routed = group[0]
-            rows, cols = (routed["rows"], routed["cols"]) if routed else shapes[tensor]
-            weight, metric = 8 * rows * cols, 8 * plane_count * cols * cols
-            # Keep siblings together across odd caps and byte boundaries when they fit.
-            width = max(1, (budget_bytes - metric) // weight)
-            for part in batched(group, width):
-                cost = len(part) * weight
-                if chunk and (len(chunk) + len(part) > limit or
-                              size + cost + (0 if key in seen else metric) > budget_bytes):
-                    yield chunk
-                    chunk, seen, size = [], set(), 0
-                chunk.extend(part)
-                size += cost + (0 if key in seen else metric)
-                seen.add(key)
+
+    def geometry(unit):
+        i, tensor, routed = unit
+        rows, cols = (routed["rows"], routed["cols"]) if routed else shapes[tensor]
+        if hessian_key is None:
+            return rows, cols, i, None
+        return rows, cols, hessian_key(unit), (routed.get("group"), routed.get("expert"))
+
+    chunk, seen, size, shape = [], set(), 0, None
+    for (rows, cols, key, _), siblings in groupby(units, geometry):
+        weight, metric = 8 * rows * cols, 8 * plane_count * cols * cols
+        # Keep siblings together across odd caps and byte boundaries when they fit.
+        width = min(limit, max(1, (budget_bytes - metric) // weight))
+        for group in batched(siblings, width):
+            cost = len(group) * weight
+            if chunk and (len(chunk) + len(group) > limit or
+                          (hessian_key is not None and (rows, cols) != shape) or
+                          size + cost + (0 if key in seen else metric) > budget_bytes):
+                yield chunk
+                chunk, seen, size = [], set(), 0
+            shape = rows, cols
+            chunk.extend(group)
+            size += cost + (0 if key in seen else metric)
+            seen.add(key)
     if chunk:
         yield chunk
 
@@ -313,8 +323,15 @@ def _prefetch_chunks(chunks, prepare, device):
     stream = torch.cuda.current_stream(device) if torch.device(device).type == "cuda" else None
 
     def load(chunk):
-        with torch.cuda.stream(stream):
-            return prepare(chunk)
+        from traceback import clear_frames
+
+        try:
+            with torch.cuda.stream(stream):
+                return prepare(chunk)
+        except BaseException as error:
+            # A future retains its exception, including any partial input tensors.
+            clear_frames(error.__traceback__)
+            raise
 
     def submit(pool, chunk):
         return lambda: pool.submit(load, chunk)
@@ -326,6 +343,19 @@ def _prefetch_chunks(chunks, prepare, device):
             _, pending = next(tasks, (None, None))
             yield inputs
             del inputs
+
+
+def _expert_metrics(units, activation):
+    """Plan from commitments. The reader still verifies each sibling's capture."""
+    from tessera.tensor_digest import tensor_identity
+
+    owner = activation.hessians
+    metrics = {}
+    for i, tensor, _ in units:
+        name = activation.unit_name(tensor)
+        identity = owner.commitment(name) if hasattr(owner, "commitment") else tensor_identity(owner[name])
+        metrics[i] = identity["sha256"]
+    return metrics
 
 
 def _weighted_slice(activation, tensor, part, parent_rows, encoding_identity):
@@ -397,6 +427,8 @@ def _prepare_chunk(chunk, read, device, recipes, planes, activation, partitions,
                     inputs = encoding_input_identity(role, tensor, grid, rate, activation=activation, **settings)
                 elif derive:
                     inputs = derive(role, tensor, routed, grid, rate)
+                    require(inputs["calibration"]["hessian"]["sha256"] == metrics[i],
+                            f"{tensor}: Hessian changed after wire planning")
                 else:
                     inputs = cached_input_identity(None, role, tensor, routed, grid, rate, activation=activation)
                 for f, alias in group:
@@ -421,9 +453,9 @@ def _encode_chunk(inputs, recipes, slots, submit, reuse):
         if key not in slots and not (reuse and reuse(key, i, fmt, j, identity)):
             prepared[fmt][fp32.shape].append((item, fp32, extra))
         slots[key].append(slot)
-    for fmt, shapes in prepared.items():
+    for fmt in recipes:
         grid, rate, recipe = recipes[fmt]
-        for group in shapes.values():
+        for group in prepared[fmt].values():
             for schedule in split_by_shared_schedule(group):
                 for indices in batched(schedule, 16):
                     items, weights, extras = zip(*(group[k] for k in indices))
@@ -583,8 +615,10 @@ def _encode_module(plan, spec, base, output, device, module, members, formats, a
             return
         with closing(_prefetch_chunks(chunks, prepare, device)) as ready:
             for inputs in ready:
-                _encode_chunk(inputs, recipes, slots, submit, reuse)
-                del inputs
+                try:
+                    _encode_chunk(inputs, recipes, slots, submit, reuse)
+                finally:
+                    del inputs
 
     with _wire_writer(output, physical) as submit:
         if kind == "dense":
@@ -595,37 +629,34 @@ def _encode_module(plan, spec, base, output, device, module, members, formats, a
                 encode((u for units in by_source.values() for u in units), lambda tensor, _: read(tensor),
                        shapes=shapes, parts=parts, scales=scales)
         else:
-            unpacked = defaultdict(list)
+            unpacked = []
             for key, units in by_source.items():
                 if len(units) == 1 and units[0][2]["source_layout"] == MOE_SOURCE_UNPACKED:
-                    unit = units[0][2]
-                    unpacked[unit["rows"], unit["cols"]].append(units[0])
+                    unpacked.extend(units)
                     continue
                 with _wire_sources(source, checkpoint, device) as (read, _):
                     packed, binding = read(key)
-                    encode(units, lambda _, unit: (packed_expert_weight(packed, unit), binding))
-                    del packed
+                    try:
+                        encode(units, lambda _, unit: (packed_expert_weight(packed, unit), binding))
+                    finally:
+                        del packed
             if unpacked:
                 from functools import partial
                 from tessera.cached_unit import CachedUnitIdentity
                 from tessera.export_serving import cached_input_identity
-                from tessera.tensor_digest import tensor_identity
 
-                derive = CachedUnitIdentity(partial(cached_input_identity, None), activation)
                 with _wire_sources(source, checkpoint, device) as (read, _):
                     def read_expert(_, unit):
                         weight, binding = read(unit["source_tensor"])
                         return packed_expert_weight(weight, unit), binding
 
-                    for units in unpacked.values():
-                        metrics = {}
-                        for i, tensor, unit in units:
-                            name = activation.unit_name(tensor)
-                            owner = activation.hessians
-                            identity = owner.commitment(name) if hasattr(owner, "commitment") else tensor_identity(owner[name])
-                            metrics[i] = unit["group"], unit["expert"], identity["sha256"]
-                        units.sort(key=lambda u: metrics[u[0]])
-                        encode(units, read_expert, metrics=metrics, derive=derive)
+                    if spec.get("moe_batch_cap") == 1:
+                        encode(unpacked, read_expert)
+                    else:
+                        derive = CachedUnitIdentity(partial(cached_input_identity, None), activation)
+                        metrics = _expert_metrics(unpacked, activation)
+                        unpacked.sort(key=lambda u: (u[2]["rows"], u[2]["cols"], u[2]["group"], u[2]["expert"], metrics[u[0]]))
+                        encode(unpacked, read_expert, metrics=metrics, derive=derive)
 
     if not mtp and plan["tensor_parallel"] > 1:
         pending = []
