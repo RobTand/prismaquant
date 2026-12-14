@@ -167,7 +167,7 @@ def _request_file(spec):
                   and path.name in ("request.json", f"request-{number}.json"), "wrong attempt request path")
     raw, identity = read_document(path, 16 << 20)
     check.require(bytes_sha256hex(raw) == digest, "saved request digest differs")
-    return path, identity, decode_document(raw)
+    return path, identity, raw
 
 
 def _chosen_hosts(spec, lease, intent):
@@ -176,7 +176,7 @@ def _chosen_hosts(spec, lease, intent):
     check.require(isinstance(hosts, list), "invalid chosen_hosts")
     pins = tuple(req.placement[5:].split(",")) if req.placement.startswith("host:") else ()
     chosen = lease.leased_hosts if lease else tuple(hosts) or pins
-    if hosts:
+    if "chosen_hosts" in intent and (hosts or req.eligible_hosts or lease):
         check.require(tuple(hosts) == chosen and len(set(hosts)) == len(hosts) == req.nodes
                       and (not pins or pins == chosen) and (not req.eligible_hosts or set(hosts) <= set(req.eligible_hosts)),
                       "conflicting chosen_hosts")
@@ -196,7 +196,7 @@ class _Fleet:
 
     def __init__(self, capacities, owners, saved):
         self.capacities = capacities
-        self.owners = owners
+        self.owners = dict(owners)
         self.reserved = set()
         self.free = {h: (c.gpus, c.cores, c.memory_gib) for h, c in capacities.items()}
         self.count = Counter()
@@ -219,7 +219,8 @@ class _Fleet:
             req = spec.resource_req
             eligible = eligible_hosts_for(req, capacities)
             fitting = self.fitting(req, eligible, spec.node_key)
-            self.charge(req, (fitting or eligible)[:req.nodes], spec.node_key)
+            hosts = fitting + tuple(h for h in eligible if h not in fitting)
+            self.charge(req, hosts[:req.nodes], spec.node_key)
 
     def charge(self, req, hosts, key):
         for h in hosts:
@@ -247,7 +248,24 @@ class _Fleet:
 
         return tuple(sorted(filter(fits, eligible), key=score))
 
-    def reserve(self, req, eligible):
+    def assign(self, spec, eligible, backend, prior):
+        key, req = spec.node_key, spec.resource_req
+        fitting = self.fitting(req, eligible, key)
+        if not self.capacities or len(fitting) >= req.nodes:
+            if not prior:
+                check.require(backend.reconcile(key) is None, "submission without durable intent")
+            if not req.exclusive:
+                return fitting[:req.nodes], None
+            pool = LeasePool(str(req.exclusive), req.nodes, fitting)
+            try:
+                lease = backend.acquire_exclusive_lease(pool, key, req.ttl_s)
+            except BlockingIOError:
+                pass
+            else:
+                chosen = lease.leased_hosts
+                check.require(len(chosen) == req.nodes and (not self.capacities or set(chosen) <= set(fitting)),
+                              "lease outside eligible hosts")
+                return chosen, lease
         if req.exclusive or req.nodes > 1:
             hosts = sorted(eligible, key=lambda h: (h in self.owners or self.count[h] > 0, h))
             self.reserved.update(hosts[:req.nodes])
@@ -389,8 +407,8 @@ class Reconciler:
             chosen = _chosen_hosts(spec, record.lease, intent)
             check.require(not node.resource_req.eligible_hosts or chosen and set(chosen) <= set(node.resource_req.eligible_hosts),
                           "saved host outside eligible_hosts")
-            attempt = bound.on_hosts(node, record.attempt, chosen)
-            expected = attempt.attempt(record.attempt)
+            dispatch = bound.on_hosts(node, record.attempt, chosen)
+            expected = dispatch.attempt(record.attempt)
             # A terminal pin authenticates the original intent, including its exact launcher.
             sealed = pin.exists() and bound.request is not None
             check.require((spec.argv == expected.argv or sealed and spec.argv[-3:] == expected.argv[-3:])
@@ -410,7 +428,7 @@ class Reconciler:
             if job.state == JobState.SUCCEEDED:
                 outputs = self.verified.get(digest)
                 if outputs is None:
-                    outputs = attempt.verify(node, record, self.graph.accept, install=raw is None)
+                    outputs = dispatch.verify(node, record, self.graph.accept, install=raw is None)
             data = _terminal(record, job, intent) | dict(request=bound.digest, inputs=bound.inputs, outputs=outputs)
             if raw is not None:
                 check.require(codec.encoded(decode_document(raw)) == codec.encoded(data), f"conflicting pin for {name}")
@@ -452,8 +470,8 @@ class Reconciler:
             saved = self._owned_attempts()
             key = check.sha256(attempt["key"], where="node key")
             spec, record, job, intent = saved[key]
-            path, _, request = _request_file(spec)
-            check.require(path.parent == root / key and request["name"] == name and record.attempt == attempt["attempt"]
+            path, _, raw = _request_file(spec)
+            check.require(path.parent == root / key and decode_document(raw)["name"] == name and record.attempt == attempt["attempt"]
                           and attempt["state"] == JobState.UNKNOWN and job.state == JobState.UNKNOWN
                           and record.submission_id == attempt["id"], "not the saved UNKNOWN attempt")
             _publish_attempt(self._pin(record), _terminal(record, _ABANDONED, intent))
@@ -499,47 +517,37 @@ class Reconciler:
                 if req.placement in self.caps and fleet.active[req.placement] >= self.caps[req.placement]:
                     result.waiting[name] = f"concurrency limit on {req.placement}"
                     continue
-                claims, capacity = storage_claims(req, self.usage, self.ceiling)
-                for fs, size in claims.items():
-                    free = capacity[fs] - self.ledger.reserved(fs)
-                    if size > free:
-                        result.waiting[name] = f"byte ceiling on {fs}: need {size}, available {free}"
-                        break
-                else:
-                    fitting = fleet.fitting(req, eligible, key)
-                    if capacities and len(fitting) < req.nodes:
-                        fleet.reserve(req, eligible)
-                        result.waiting[name] = "exclusive resource busy" if req.exclusive else "host capacity busy"
-                        result.waiting_for_lease |= bool(req.exclusive)
-                        continue
-                    prior = result.records.get(name)
-                    if not prior:
-                        check.require(self.backend.reconcile(key) is None, "submission without durable intent")
-                    lease = None
-                    chosen = fitting[:req.nodes]
-                    if req.exclusive:
-                        pool = LeasePool(str(req.exclusive), req.nodes, fitting)
-                        try:
-                            lease = self.backend.acquire_exclusive_lease(pool, key, req.ttl_s)
-                        except BlockingIOError:
-                            fleet.reserve(req, eligible)
-                            result.waiting[name] = "exclusive resource busy"
-                            result.waiting_for_lease = True
-                            continue
-                        chosen = lease.leased_hosts
-                    if capacities:
-                        check.require(len(chosen) == req.nodes and set(chosen) <= set(fitting), "lease outside eligible hosts")
-                        fleet.charge(req, chosen, key)
-                    self._submit(result, name, prior, claims, lease, chosen, bool(capacities))
-                    fleet.active[req.placement] += 1
-                    slots -= 1
+                claims = self._claims(req, result, name)
+                if claims is None:
+                    continue
+                prior = result.records.get(name)
+                assignment = fleet.assign(bound.spec, eligible, self.backend, prior)
+                if assignment is None:
+                    result.waiting[name] = "exclusive resource busy" if req.exclusive else "host capacity busy"
+                    result.waiting_for_lease |= bool(req.exclusive)
+                    continue
+                chosen, lease = assignment
+                if capacities:
+                    fleet.charge(req, chosen, key)
+                self._submit(result, name, prior, claims, lease, chosen, bool(capacities))
+                fleet.active[req.placement] += 1
+                slots -= 1
             return result
+
+    def _claims(self, req, result, name):
+        claims, capacity = storage_claims(req, self.usage, self.ceiling)
+        for fs, size in claims.items():
+            free = capacity[fs] - self.ledger.reserved(fs)
+            if size > free:
+                result.waiting[name] = f"byte ceiling on {fs}: need {size}, available {free}"
+                return None
+        return claims
 
     def _ready(self, result, capacities):
         durations = {name: node.resource_req.estimated_duration_s or node.resource_req.walltime_s
                      for name, node in self.graph.nodes.items()}
         weights = _critical_path_weights(self.graph, durations)
-        ready = {}
+        ready = []
         for index, (name, bound) in enumerate(result.bound.items()):
             prior = result.records.get(name)
             if prior and (result.jobs[name].failure != FailureClass.TRANSIENT_INFRA or prior.attempt > self.max_retries):
@@ -547,23 +555,23 @@ class Reconciler:
             req = bound.spec.resource_req
             check.require(capacities or not req.eligible_hosts, "eligible_hosts requires host capacity")
             hosts = eligible_hosts_for(req, capacities) if capacities else ()
-            ready[name] = (-weights[name], -durations[name], len(hosts), index), hosts
-        return ((name, ready[name][1]) for name in sorted(ready, key=ready.get))
+            ready.append(((-weights[name], -durations[name], len(hosts), index), name, hosts))
+        return ((name, hosts) for _, name, hosts in sorted(ready))
 
     def _submit(self, result, name, prior, claims, lease, chosen, pin_hosts):
         bound = result.bound[name]
         key, req = bound.spec.node_key, bound.spec.resource_req
         history = (*prior.previous, prior.submission_id) if prior else ()
         intent = SubmissionRecord(key, None, history, lease)
-        attempt = bound.on_hosts(self.graph.nodes[name], intent.attempt, chosen)
-        spec = attempt.attempt(intent.attempt)
+        dispatch = bound.on_hosts(self.graph.nodes[name], intent.attempt, chosen)
+        spec = dispatch.attempt(intent.attempt)
         if pin_hosts:
             spec = replace(spec, resource_req=replace(req, placement="host:" + ",".join(chosen)))
         after = tuple(result.records[p].submission_id for p in self.graph.parents[name])
         _publish_attempt(self.intents / self._pin(intent).name, dict(
             spec=asdict(spec), previous=history, lease=asdict(lease) if lease else None,
             claims=claims, after=after, chosen_hosts=list(chosen), placement=req.placement))
-        attempt.attempt(intent.attempt, write=True)
+        dispatch.publish_request()
         self.ledger.record(intent, _UNKNOWN, claims)
         try:
             record = self.backend.submit(spec, after=after)

@@ -744,3 +744,18 @@ def test_drain_cannot_take_a_busy_or_disallowed_producer(native, spark, tmp_path
         other = CampaignGraph(dict(other=Node(TASK.argv, resource_req=ResourceReq(placement="cuda"))))
         Reconciler(other, backend, db, pins).reconcile()
         assert "--requires=host:sparklina" in calls[2]
+
+
+def test_shared_pair_pins_both_hosts_without_a_drain(native, tmp_path, monkeypatch):
+    from contextlib import closing
+
+    backend, calls = native
+    monkeypatch.setattr(adapter, "_fv1e", lambda *_: pytest.fail("drained a shared host"))
+    shared = ResourceReq(nodes=2, gpus=1, placement="cuda")
+    graph = CampaignGraph(dict(pair=Node(TASK.argv, resource_req=shared)))
+    with closing(ControllerLedger(tmp_path / "db")) as db:
+        status = Reconciler(graph, backend, db, backend.records / "pins").reconcile()
+    assert status.records["pair"].lease is None
+    args, = calls
+    assert "--requires=host:sparklina,sparky" in args
+    assert "--resources-shape=node=2/socket/numanode/slot/[core=1;memory=1;gpu=4]" in args

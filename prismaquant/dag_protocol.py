@@ -64,7 +64,7 @@ class HostCapacity:
 
 
 class LeasePool(str):
-    """Carry the width through the controller's three-argument reservation call."""
+    """Carry the width and candidate hosts through the three-argument reservation call."""
 
     def __new__(cls, pool, nodes, hosts=()):
         value = super().__new__(cls, check.string(pool, where="exclusive pool"))
@@ -122,6 +122,8 @@ class ResourceReq:
 
 def placement_hosts_for(req: ResourceReq, capacities: Mapping[str, HostCapacity]) -> tuple[str, ...]:
     """Resolve producer policy in inventory order, before scheduling CPU and memory."""
+    check.require(all(isinstance(c, HostCapacity) and c.host == h for h, c in capacities.items()),
+                  "invalid host capacity inventory")
     placement = req.placement
     allowed = set(req.eligible_hosts)
     check.require(allowed <= capacities.keys(), "unknown host in eligible_hosts")
@@ -137,8 +139,8 @@ def placement_hosts_for(req: ResourceReq, capacities: Mapping[str, HostCapacity]
             return not cap.host_only
         if placement == cap.arch:
             return not cap.host_only or req.gpus > 0
-        if placement == "unified-memory":
-            return "gb10" in cap.exclusive_pools
+        if placement == "unified-memory" and "gb10" in cap.exclusive_pools:
+            return True
         return placement in (cap.platform, cap.platform.partition("-")[2], *cap.exclusive_pools)
 
     hosts = tuple(h for h, c in capacities.items() if (not allowed or h in allowed) and matches(c)

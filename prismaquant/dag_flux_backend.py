@@ -16,10 +16,11 @@ from .dag_protocol import (
 from .digests import DIRECT_ASCII_STRICT
 from .staged_manifest import decode_document, publish_staged_json, read_document, unlink_owned
 
+_SPARK_SHARED_GIB = 36
 _CAPACITY = {c.host: c for c in (
     HostCapacity("dl380g10", "x86_64", "x86_64", 0, 40, 128),
     HostCapacity("celestia", "x86_64-rocm", "x86_64", 1, 6, 24, host_only=True),
-    *(HostCapacity(h, "aarch64-cuda", "aarch64", 1, 10, 108, 4, ("gb10",), shared_memory_gib=36)
+    *(HostCapacity(h, "aarch64-cuda", "aarch64", 1, 10, 108, 4, ("gb10",), shared_memory_gib=_SPARK_SHARED_GIB)
       for h in ("sparky", "sparklina")),
 )}
 _PLATFORM = {h: c.platform for h, c in _CAPACITY.items()}
@@ -43,8 +44,10 @@ def _pool_hosts(capacities, pool):
 
 
 def worker_hosts(req, capacities=None):
-    check.require(req.nodes == 1 or req.exclusive, "multiple nodes require an exclusive pool")
+    check.require(req.nodes == 1 or req.exclusive or req.placement.startswith("host:"),
+                  "multiple nodes require an exclusive pool or pinned hosts")
     if capacities is None:
+        # Standalone native launch translation has no controller admission budget.
         return placement_hosts_for(req, _CAPACITY)
     eligible = eligible_hosts_for(req, capacities)
     return tuple(h for h in capacities if h in eligible)
@@ -109,6 +112,9 @@ class FluxBackend:
         self._capacities = dict(_CAPACITY if host_capacities is None else host_capacities)
         check.require(all(isinstance(c, HostCapacity) and c.host == h for h, c in self._capacities.items()),
                       "invalid host capacity inventory")
+        for h, cap in self._capacities.items():
+            if "gb10" in cap.exclusive_pools and (cap.shared_memory_gib or cap.memory_gib) > _SPARK_SHARED_GIB:
+                self._capacities[h] = replace(cap, shared_memory_gib=_SPARK_SHARED_GIB)
 
     def host_capacity(self) -> dict[str, HostCapacity]:
         return self._capacities.copy()
@@ -191,12 +197,14 @@ class FluxBackend:
                           "lease does not cover placement")
             hosts = leased
             placement = "host:" + ",".join(hosts)
+        elif req.nodes > 1:
+            check.require(placement.startswith("host:") and len(hosts) == req.nodes, "multiple nodes require pinned hosts")
         elif req.eligible_hosts or placement == "gpu" or placement.startswith("host:") and len(hosts) > 1:
-            hosts = eligible_hosts_for(req, self._capacities)[:1]
-            placement = f"host:{hosts[0]}"
+            hosts = sorted(worker_hosts(req, self._capacities))[:req.nodes]
+            placement = "host:" + ",".join(hosts)
         if not req.exclusive:
-            check.require(all(req.memory_gib <= (self._capacities[h].shared_memory_gib or 36)
-                              for h in hosts if "gb10" in self._capacities[h].exclusive_pools),
+            check.require(all(c.shared_memory_gib is None or req.memory_gib <= c.shared_memory_gib
+                              for c in (self._capacities[h] for h in hosts)),
                           "large Spark jobs need an exclusive host or gb10 lease")
         shares, = {self._capacities[h].shares_per_gpu * req.gpus for h in hosts}
         resources = flux.FluxResources(req.cores, req.memory_gib, shares, req.walltime_s, placement, req.nodes)
@@ -230,7 +238,6 @@ class FluxBackend:
         check.require(spec.attempt == len(history) + 1, "attempt sequence mismatch")
         for saved in dependencies:
             flux.validate_dependency(saved)
-        check.require(req.nodes == 1 or req.exclusive, "multiple nodes require an exclusive pool")
         lease = None
         if req.exclusive:
             hosts = worker_hosts(req, self._capacities)

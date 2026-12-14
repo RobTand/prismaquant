@@ -213,7 +213,7 @@ def test_bad_worker_python_fails_before_first_intent(tmp_path, python):
 
     with pytest.raises(ValueError, match="execution.python|worker import failed"):
         controller.run_campaign(spec, out, until="plan", ledger=tmp_path / "ledger", records=records,
-                                backend=SimpleNamespace(check_worker=probe))
+                                backend=SimpleNamespace(check_worker=probe, host_capacity=dag_flux_backend._CAPACITY.copy))
     assert not records.exists() and not Path(out).exists()
 
 
@@ -253,7 +253,7 @@ def test_reject_unknown_revision_before_publication(tmp_path):
 
     spec, out = recipe(tmp_path, revisions=dict(stag1=2))
     with pytest.raises(ValueError, match="execution.revisions.*stag1"):
-        controller.run_campaign(spec, out, until="plan", backend=SimpleNamespace(),
+        controller.run_campaign(spec, out, until="plan", backend=SimpleNamespace(host_capacity=dag_flux_backend._CAPACITY.copy),
                                 records=tmp_path / "records", ledger=tmp_path / "ledger")
     assert not Path(out).exists()
 

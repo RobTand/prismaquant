@@ -26344,7 +26344,7 @@ The controller checks every intent on each tick. It skips a terminal write only 
 still match and no claim remains. A new controller or owner pin triggers a full rebuild.
 `JobBackend.host_capacity()` returns one `HostCapacity` per host. The inventory separates physical GPUs
 from scheduler shares and lists the CPU cores, memory and exclusive pools that each host offers.
-For `nodes > 1`, the backend acquires leases in sorted host order. The Flux resource shape requests one slot
+For exclusive jobs with `nodes > 1`, the backend acquires leases in sorted host order. The Flux resource shape requests one slot
 on each node. If too few hosts remain, the backend releases the drains and files that it just acquired.
 It reclaims drains by owner and attempt and keeps the drains for active or unknown submissions.
 See `eligible_hosts_for` in `prismaquant/dag_protocol.py`, `_shape` in `prismaquant/flux_jobs.py`

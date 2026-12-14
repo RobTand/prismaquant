@@ -86,18 +86,24 @@ class BoundJob:
         digest = bytes_sha256hex(codec.encoded(request) + b"\n")
         return replace(self, request=request, digest=digest, request_name=f"request-{number}.json")
 
+    def publish_request(self):
+        if self.root is None:
+            return
+        if self.request_name == "request.json":
+            self.store.publish_request(self.root, self.request, self.digest)
+        else:
+            path = self.root / self.request_name
+            self.root.mkdir(parents=True, exist_ok=True)
+            check.require(publish_staged_json(path, self.request) == self.digest, "attempt request digest differs")
+            path.chmod(0o444)
+
     def attempt(self, number, *, write=False):
         spec = replace(self.spec, attempt=number)
         if self.root is None:
             return spec
-        path = self.root / self.request_name
-        if write and self.request_name == "request.json":
-            self.store.publish_request(self.root, self.request, self.digest)
-        elif write:
-            self.root.mkdir(parents=True, exist_ok=True)
-            check.require(publish_staged_json(path, self.request) == self.digest, "attempt request digest differs")
-            path.chmod(0o444)
-        return replace(spec, argv=(*spec.argv, str(path), self.digest, str(number)))
+        if write:
+            self.publish_request()
+        return replace(spec, argv=(*spec.argv, str(self.root / self.request_name), self.digest, str(number)))
 
     def verify(self, node, record, accept, *, install):
         if self.root is None:

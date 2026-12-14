@@ -634,3 +634,47 @@ def test_attempt_request_and_key_survive_retry_on_another_producer(tmp_path, led
     path.write_bytes(original)
     with pytest.raises(ValueError, match="digest"):
         run.reconcile()
+
+
+@pytest.mark.parametrize("blocked", ["storage", "drain", "wrong producer"])
+def test_reservation_scope_and_untrusted_lease(tmp_path, ledger, fleet, monkeypatch, blocked):
+    def acquire(pool, owner, ttl):
+        if blocked == "wrong producer":
+            return ExclusiveLease("host_b", owner, ttl)
+        raise BlockingIOError
+
+    monkeypatch.setattr(fleet, "acquire_exclusive_lease", acquire)
+    hosts = ("host_a",) if blocked == "wrong producer" else ()
+    graph = CampaignGraph(dict(drain=task(600, exclusive="gb10", eligible_hosts=hosts, output_bytes=10),
+                               first=task(40, placement="cuda", gpus=1), second=task(30, placement="cuda", gpus=1)))
+    run = dag.Reconciler(graph, fleet, ledger, tmp_path, usage=lambda _: dag.DiskUsage(
+        device_id="fs", used_bytes=80 if blocked == "storage" else 0, total_bytes=100))
+    if blocked == "wrong producer":
+        with pytest.raises(ValueError, match="outside eligible"):
+            run.reconcile()
+        assert not fleet.specs
+    elif blocked == "storage":
+        assert run.reconcile().waiting == {"drain": "byte ceiling on fs: need 10, available 8"}
+        assert [s.resource_req.placement for s in fleet.specs] == ["host:host_a", "host:host_b"]
+    else:
+        assert run.reconcile().waiting == {"drain": "exclusive resource busy", "second": "host capacity busy"}
+        assert [s.resource_req.placement for s in fleet.specs] == ["host:host_b"]
+
+
+def test_interrupted_before_native_submit_can_rebind_after_proven_absence(tmp_path, ledger, fleet, monkeypatch):
+    def interrupt(spec, *, after):
+        assert dag.Path(spec.argv[-3]).is_file()
+        raise InterruptedError
+
+    node = replace(task(placement="cuda"), bind_host=lambda request, hosts: request | {"producer": hosts[0]})
+    graph = CampaignGraph(dict(work=node), root=tmp_path / "objects", prepare=lambda *_: {},
+                          accept=lambda *_: {}, store=SimpleNamespace())
+    path = graph.bind("work", {}, {}).root / "request-1.json"
+    with monkeypatch.context() as patch:
+        patch.setattr(fleet, "submit", interrupt)
+        with pytest.raises(InterruptedError):
+            dag.Reconciler(graph, fleet, ledger, tmp_path).reconcile()
+    assert json.loads(path.read_bytes())["producer"] == "host_a"
+    del fleet.capacities["host_a"]
+    record = dag.Reconciler(graph, fleet, ledger, tmp_path).reconcile().records["work"]
+    assert record.attempt == 1 and json.loads(path.read_bytes())["producer"] == "host_b"
