@@ -624,33 +624,16 @@ def _require_fp8_scale(
     t: torch.Tensor,
     fp8_scale_inv_map: dict[str, tuple[str, str]] | None,
 ) -> None:
-    """Fail fast on a float8 source tensor with no dequant scale mapping.
-
-    Casting raw fp8 codes to bf16 installs values in the fp8 *code*
-    range (±448 for e4m3) instead of true dequanted weights — the
-    historical fp8-range bug that silently poisoned probe/cost passes on
-    native-FP8 checkpoints. An unmapped fp8 tensor means the scale-map
-    scan missed it, so raise instead of guessing."""
-    if (t.dtype in (torch.int8, torch.uint8) and model_name.rpartition(".")[2] == "weight"
-            and not _is_fp8_scaled_tensor(model_name, fp8_scale_inv_map)):
-        raise ValueError(f"{model_name}: integer source weight has no scale plane")
-    if t.dtype not in FLOAT8_DTYPES:
-        return
+    """Prevent installation of raw packed bytes or unscaled FP8 codes."""
     if _is_fp8_scaled_tensor(model_name, fp8_scale_inv_map):
         return
-    if _allow_unscaled_fp8():
-        return
-    raise RuntimeError(
-        f"native-FP8 tensor {model_name!r} (dtype {t.dtype}) has no entry "
-        f"in fp8_scale_inv_map — casting raw fp8 codes to bf16 would "
-        f"install values in the code range (±448) instead of true "
-        f"dequanted weights (the historical fp8-range bug). The scale map "
-        f"is built by _build_fp8_scale_inv_map from `.weight_scale_inv` "
-        f"siblings (or the model profile's fp8_scale_pairs override, e.g. "
-        f"DSv4's `.scale` siblings); check the checkpoint's scale tensor "
-        f"naming against that scan. Set PRISMAQUANT_ALLOW_UNSCALED_FP8=1 "
-        f"only if this tensor is genuinely scale-free."
-    )
+    if t.dtype in (torch.int8, torch.uint8) and model_name.rpartition(".")[2] == "weight":
+        raise ValueError(f"{model_name}: integer source weight has no scale plane")
+    if t.dtype in FLOAT8_DTYPES and not _allow_unscaled_fp8():
+        raise RuntimeError(
+            f"native-FP8 tensor {model_name!r} ({t.dtype}) has no entry in fp8_scale_inv_map. "
+            "Check its .scale or .weight_scale_inv companion and the profile mapping. "
+            "Use PRISMAQUANT_ALLOW_UNSCALED_FP8=1 only for scale-free sources.")
 
 
 # Bound the live packed bytes, int32 gather indices and FP32 product per launch.
