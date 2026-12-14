@@ -27267,7 +27267,14 @@ It checks free disk space for all entries before it runs the layers.
 Qwen4 replay uses the eager expert row order only when the expert module selects eager.
 Grouped and batched experts supply rows from their native matrix operations.
 The stage adds float32 Gram matrices in fit window order.
-Gate and up projections share one Gram computation. Each entry stores the first `max_act_rows` input rows, which defaults to one.
+Packed gate and up projections share one Gram computation.
+Sibling roles `gate_proj/up_proj`, `w1/w3` and `q_proj/k_proj/v_proj` can share one resident Gram per parent and input width.
+Each visit must match the input tensor, version, values, visit and row counts, and the exact Gram, maximum and prefix bits.
+The guard checks extra storage for separate sums. Disk admission credits a clone only after a successful `FICLONE` probe on the destination.
+Each required clone must share the Gram bytes or capture fails.
+Row lookup uses each table's declared fanout or derives it from the head count, n-gram size and width.
+Host reads and device transfers include the scale bytes for each unique row.
+Each entry stores the first `max_act_rows` input rows, which defaults to one.
 A routed expert with no fit tokens has an empty input tensor, a zero Gram, and a count and maximum of zero.
 The manifest binds the experts with zero routes. The cache verifies their exact checkpoint names and shapes.
 It validates the whole safetensors layout on the descriptor used to check the shard digest.

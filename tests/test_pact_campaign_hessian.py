@@ -332,9 +332,10 @@ def test_fit_writer_limits_bytes_before_host_staging(tmp_path, monkeypatch, slot
         assert torch.equal(owner["lm_head"], torch.tensor([[1215., 567.], [567., 486.]]))
 
 
-@pytest.mark.parametrize("change", ["none", "mutate", "replace"])
-def test_dense_fit_shares_only_the_same_stream(change):
-    names = ("gate_proj", "up_proj", "q_proj", "k_proj", "v_proj", "down_proj")
+@pytest.mark.parametrize("pair", [("gate_proj", "up_proj"), ("w1", "w3")])
+@pytest.mark.parametrize("change", ["none", "mutate", "replace", "alias"])
+def test_dense_fit_shares_only_the_same_stream(change, pair):
+    names = (*pair, "q_proj", "k_proj", "v_proj", "down_proj")
     with torch.random.fork_rng():
         torch.manual_seed(6258)
         dense = {n: torch.nn.Linear(2, 2) for n in names}
@@ -343,11 +344,13 @@ def test_dense_fit_shares_only_the_same_stream(change):
     def forward(input_ids, use_cache):
         x = input_ids.float()
         for n in names:
-            if n == "up_proj" and input_ids[0, 0] == 3:
+            if n == pair[1] and input_ids[0, 0] == 3:
                 if change == "mutate":
                     x.neg_()
                 if change == "replace":
                     x = -x
+                if change == "alias":
+                    x.data.neg_()  # The version and all three capture statistics still match.
             model[n](x)
 
     model.forward = forward
@@ -355,9 +358,33 @@ def test_dense_fit_shares_only_the_same_stream(change):
     fit = torch.tensor([[1, 2], [3, 4]])
     grams = stage._fit_chunk(model, fit, [[(dense, None)]], {}, 1, SimpleNamespace(check=lambda *a, **kw: None))
     assert ("q_proj", "k_proj", "v_proj") in grams and ("down_proj",) in grams
-    assert (("gate_proj", "up_proj") in grams) == (change == "none")
+    assert (pair in grams) == (change == "none")
     assert {name for group in grams for name in group} == set(names)
     assert all(torch.equal(g.hessian, torch.tensor([[10., 14.], [14., 20.]])) for g in grams.values())
+
+
+def test_unpacked_siblings_share_storage_until_inputs_differ():
+    """One CPU, under 1 MiB. Verify the actual storage before the next visit."""
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(6380)
+        dense = {f"expert.0.{role}": torch.nn.Linear(2, 1) for role in ("w1", "w3")}
+    model = torch.nn.Module()
+    fit = torch.tensor([[1., 2.], [3., 4.]])
+    *_, streams, charge = stage._fit_plan(model, fit, [[(dense, None)]], {}, 1, [range(1)], None, False)
+    # One resident 16-byte Gram, two scratch Grams, rows, forward output and input snapshot.
+    assert charge == dict(cpu_bytes=16, device_bytes=96)
+    streams.reserve(SimpleNamespace(check=lambda *a, **kw: None), "fit", charge)
+    grams = {(n,): stage._FitGram(2) for n in dense}
+    a, b = dense
+    first = fit[:1]
+    for n in dense:
+        streams.observe(n, first, grams, 1)
+    assert grams[(a,)].hessian is grams[(b,)].hessian
+    streams.observe(a, fit[1:], grams, 1)
+    streams.observe(b, torch.tensor([[0., 5.]]), grams, 1)
+    separate = streams.combine(grams)
+    assert torch.equal(separate[(a,)].hessian, torch.tensor([[10., 14.], [14., 20.]]))
+    assert torch.equal(separate[(b,)].hessian, torch.tensor([[1., 2.], [2., 29.]]))
 
 
 @pytest.fixture
@@ -383,6 +410,32 @@ def clone_files(monkeypatch):
 
 def unsupported_clone(*args):
     raise OSError(errno.EOPNOTSUPP, "unsupported")
+
+
+@pytest.mark.parametrize("roles", [("w1", "w3"), ("gate_proj", "up_proj")])
+def test_unpacked_disk_credit_requires_matching_siblings_and_clone(tmp_path, monkeypatch, clone_files, roles):
+    """One CPU, under 1 MiB. A 64 MiB Gram has two 1 MiB end blocks."""
+    a, b = (f"expert.0.{r}" for r in roles)
+    keys = {n: f"key.{n}" for n in (a, b)}
+    units = {n: dict(cols=4096, expert=0, source_tensor=n + ".weight") for n in keys}
+    space = SimpleNamespace(free=66 << 20)
+    monkeypatch.setattr(stage, "disk_usage", lambda _: space)
+    monkeypatch.setattr(stage.os, "statvfs", lambda _: SimpleNamespace(f_bsize=4096))
+    admit = partial(stage._fit_disk, tmp_path, 128 << 20)
+    assert admit(keys, units) == {keys[b]}
+    assert len(clone_files) == 1
+    space.free -= 1
+    with pytest.raises(ValueError, match="insufficient disk"):
+        admit(keys, units)
+    space.free += 1
+    other = "expert.1." + roles[1]
+    with pytest.raises(ValueError, match="insufficient disk"):
+        admit({a: a, other: other}, {a: units[a], other: units[b]})
+    with pytest.raises(ValueError, match="insufficient disk"):
+        admit(keys, units | {b: dict(units[b], cols=2048)})
+    monkeypatch.setattr(fcntl, "ioctl", unsupported_clone)
+    with pytest.raises(ValueError, match="insufficient disk"):
+        admit(keys, units)
 
 
 @pytest.mark.parametrize("process_global", [True, False], ids=["global", "native"])
@@ -974,6 +1027,33 @@ def test_fit_publish_syncs_destination_parent(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "fsync", sync)
     pact_campaign.main(["capture-hessians", str(tmp_path / "spec.json"), str(out)])
     assert trace == ["staged", "renamed", "parent synced"]
+
+
+def test_row_lookup_workspace_sums_table_payloads_and_paired_scales():
+    """One CPU, under 1 MiB. The tables have metadata only."""
+    from prismaquant.row_embedding import RowEmbedding
+
+    class Table(RowEmbedding):
+        def __init__(self, source):
+            torch.nn.Module.__init__(self)
+            self.num_embeddings, self.embedding_dim = 384_000_000, 256
+            self.parts = [None]
+            self.source_dtype = source
+            self.weight = torch.empty(0, dtype=torch.bfloat16)
+
+    plain = Table(torch.bfloat16)
+    plain.heads_per_ngram, plain.ngram_size = 2, 3
+    scaled = Table(torch.float8_e4m3fn)
+    scaled.scale_cols, scaled.scale_dtype = 8, torch.float8_e8m0fnu
+    config = SimpleNamespace(engram_n_heads=4, engram_max_ngram_size=2, engram_head_dim=256)
+    size = partial(stage._row_lookup_workspace_bytes, text_config=config, seq_len=2)
+    # Twelve BF16 rows. The scaled table reads sixteen 264-byte rows with eight scales each.
+    assert size(plain) == (9760, 12384)
+    assert size(scaled) == (8960, 16640)
+    tables = torch.nn.ModuleList([plain, scaled])
+    assert size(tables) == (18720, 29024)
+    scaled.lookup_fanout = 3
+    assert size(tables) == (13280, 18624)
 
 
 def test_fit_chunk_reserves_row_embedding_cpu_lookup_workspace(tmp_path, monkeypatch):
