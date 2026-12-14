@@ -285,7 +285,9 @@ def test_moe_cap_reaches_every_encoder_and_receipt(tmp_path, campaign_checkout, 
     def launch(argv, check):
         assert check and argv[-3] == "wire-shard"
         job = json.loads(Path(argv[-2]).read_bytes())
-        assert json.loads(argv[4])["container"]["image"] == env["producers"]["x86_64-rocm"]
+        container = json.loads(argv[4])["container"]
+        assert container["image"] == env["producers"]["x86_64-rocm"]
+        assert any(m["target"] == job["source_digest_cache"] and not m["readonly"] for m in container["mounts"])
         wire.wire_shard(job, tmp_path, Path(argv[-1]))
 
     monkeypatch.setattr(wire, "_encode_module", encode)
@@ -396,7 +398,8 @@ def test_export_rejects_wrong_stored_blob_or_parallel_fit(tmp_path):
     """One CPU and 1 MiB of catalog metadata."""
     from prismaquant import pact_campaign_reconcile as controller
 
-    plan = absolute_pin(tmp_path, "plan", dict(tensor_parallel=1, expert_parallel=2, shared_files={}))
+    shared = dict(weight_map={"lookup.weight": "rows", "lookup.scale": "rows"}, files=dict(rows=dict(source="/shared/rows")))
+    plan = absolute_pin(tmp_path, "plan", dict(tensor_parallel=1, expert_parallel=2, shared_files=shared))
     stored = dict(stored_blob_bytes=12, stored_blob_sha256="b" * 64, shared_alphabet_sha256="c" * 64)
     catalog = absolute_pin(tmp_path, "catalog", dict(plan_inputs=plan, catalog={"rate": {
         "proj": dict(stored, blob_sha256="a" * 64)}}))
@@ -404,13 +407,16 @@ def test_export_rejects_wrong_stored_blob_or_parallel_fit(tmp_path):
                    measurement=dict(catalog=catalog, source_files={"sha256": "e" * 64}))
     root = tmp_path / "work/export-arm-base"
     (root / "checkpoint").mkdir(parents=True)
+    idx = absolute_pin(tmp_path / "view", "model.safetensors.index.json", shared)
+    mounts = tmp_path / "view/mounts.json"
+    mounts.write_bytes(codec.encoded(dict(rows=dict(source="/shared/rows", read_only=True))))
 
-    def accept(ep_size, size):
+    def accept(ep_size, size, **extra):
         manifest = dict(totals=dict(per_rank=dict(tp_size=1, ep_size=ep_size)))
         (root / "checkpoint/tessera_serving_manifest.json").write_bytes(codec.encoded(manifest))
         (root / "export_binding.json").write_bytes(codec.encoded(dict(manifest_sha256=codec.sha256(manifest),
             plan_inputs_sha256=plan["sha256"], source_files_sha256="e" * 64,
-            stored_blobs={"a" * 64: dict(stored, stored_blob_bytes=size)})))
+            tensors={}, index_sha256=idx["sha256"], stored_blobs={"a" * 64: dict(stored, stored_blob_bytes=size)}) | extra))
         return controller.accept("export-arm", request, tmp_path)
 
     assert controller._doc(accept(2, 12)["manifest"])["totals"]["per_rank"] == {"tp_size": 1, "ep_size": 2}
@@ -418,6 +424,13 @@ def test_export_rejects_wrong_stored_blob_or_parallel_fit(tmp_path):
         accept(2, 13)
     with pytest.raises(ValueError, match="ep_size"):
         accept(1, 12)
+    with pytest.raises(ValueError, match="table in body"):
+        accept(2, 12, tensors={"lookup.scale": "part"})
+    with pytest.raises(ValueError, match="checkpoint index"):
+        accept(2, 12, index_sha256="0" * 64)
+    mounts.write_bytes(codec.encoded(dict(rows=dict(source="/shared/rows", read_only=False))))
+    with pytest.raises(ValueError, match="checkpoint mounts"):
+        accept(2, 12)
 
 
 @pytest.mark.parametrize("stage", ["measure", "stage4"])

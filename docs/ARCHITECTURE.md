@@ -26269,12 +26269,32 @@ The joins of GPU rows inherit common resources and the stage placement. They req
 Stage 4 measures the teacher before the control and candidate arms.
 The joins require all rows. Stage 1 refuses a mix of observed and absent numeric classes.
 
+The controller checks each GPU row against its eligible hosts before submission.
+An x86 GPU request selects the ROCm producer. A CPU request for the same architecture selects the storage pool.
+Portable GPU requests use the CUDA pool. The wire planner assigns work across pinned producer platforms.
+Workers can share work within one platform. A retry keeps its platform, image and batch limit.
+Stage 1 uses the capture platform. Its measured score times must cover the requested format menu.
+The canonical capture reader checks shared Gram inputs. The controller passes the pinned output diagonals
+to the wire, Stage 1 and export jobs when the capture includes them.
+
+Use `plan.tensor_parallel` and optional `plan.expert_parallel` (default 1).
+The controller accepts `ep_size` as an alias and refuses conflicting declarations.
+The serving world size is their product. The export fit still has one entry per tensor rank.
+For a world size above one, use `--until stage1`. A target that needs measurement returns
+`RESOURCE_REFUSAL` before submission. The Flux worker can launch one serving rank.
+The current Stage 2 receipt also requires one owner per tensor rank.
+For file-backed tables, prepare the body source and shared proof before export.
+The controller checks the weight and scale inventory, composed index and read-only table mounts.
+Stage 2 binds each shared-alphabet census to its export and producer catalog.
+Packaging checks the price inputs against the accepted plan and topology.
+
 `dag_identity.py` and `dag_protocol.py` define node keys and job states.
 `dag_reconciler.py` locks one local SQLite ledger for all campaigns in the records directory.
 The owner pin `records/pins/controller.json` binds the controller host and ledger path.
 The controller recovers byte claims and leases from shared intents before admission.
 `dag_flux_backend.py` checks native Flux results and owns the exclusive drains.
-`artifact_store.py` seals accepted trees read-only. Each controller verifies each accepted pin once per process.
+`artifact_store.py` seals accepted trees read-only. It hashes each physical file once per tree
+and verifies each name, including hard links across revisions. Each controller verifies each accepted pin once per process.
 
 Only a confirmed infrastructure failure permits an automatic retry.
 A verified terminal failure without a matching classification releases the claim and lease as `UNCLASSIFIED`.

@@ -28,7 +28,7 @@ from .dag_protocol import FailureClass, JobState, ResourceReq, SubmissionRecord,
 from .dag_reconciler import ControllerLedger, Reconciler, require_share, storage_claims
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .pact_campaign_io import (
-    RESOURCE_EXIT, SPARK_PLACEMENT, campaign_json, campaign_label, campaign_solve_json, pin, pinned_bytes, read_pin, require,
+    INDEX, RESOURCE_EXIT, SPARK_PLACEMENT, campaign_json, campaign_label, campaign_solve_json, pin, pinned_bytes, read_pin, require,
     resource_refusal, shard_suffix, write,
 )
 from .pact_campaign_jobs import world_size
@@ -144,7 +144,7 @@ def _recipe(spec, until):
     return raw, docs
 
 
-def _stage_resources(profile, name, placement=None):
+def _stage_resources(profile, name, placement=None, allowed_hosts=None):
     stage = stage_of(name)
     overrides = profile.get("stages", {})
     values = profile["resources"] | overrides.get(stage, {}) | overrides.get(name, {})
@@ -173,8 +173,9 @@ def _stage_resources(profile, name, placement=None):
     if req.gpus:
         from .dag_flux_backend import worker_hosts
         hosts = worker_hosts(req)
-        require(stage == "wire" or set(hosts) <= set(SPARK_PLACEMENT["allowed_hosts"]),
-                f"{stage} requires a capture or serving GPU")
+        if allowed_hosts is None and stage != "wire":
+            allowed_hosts = SPARK_PLACEMENT["allowed_hosts"]
+        require(allowed_hosts is None or set(hosts) <= set(allowed_hosts), f"{stage} placement differs from eligible workers")
     require(req.output_bytes > 0, f"missing byte claim for {stage}")
     return req
 
@@ -380,7 +381,7 @@ def _graph(docs, out, until, source):
         if stage == "export-arm" and policy.get("export", {}).get("device") == "cuda":
             placement = "aarch64"
         return Node((*launcher, "--worker", stage),
-                    resource_req=_stage_resources(profile, name, placement),
+                    resource_req=_stage_resources(profile, name, placement, row and row["placement"]["allowed_hosts"]),
                     revision=revisions.get(name),
                     input_pins=dict(code=codec.sha256(source), output_root=codec.sha256(str(out))))
 
@@ -587,12 +588,16 @@ def accept(stage, request, output):
                 catalog = _doc(request["measurement"]["catalog"])
                 require(catalog["plan_inputs"]["sha256"] == request["plan_inputs"]["sha256"], "different producer plan")
                 require_stored_blobs(binding, catalog_stored_blobs(catalog["catalog"]))
-            if plan["shared_files"]:
-                require(binding["tensors"].keys().isdisjoint(plan["shared_files"]["weight_map"]),
-                        "file-backed table in body export")
-                require((output / "view").is_dir(), "missing shared checkpoint view")
-            if (output / "view").exists():
-                refs["checkpoint_mounts"] = _file(output / "view/mounts.json")
+            view = output / "view"
+            if shared := plan["shared_files"]:
+                require(binding["tensors"].keys().isdisjoint(shared["weight_map"]), "file-backed table in body export")
+                require(_file(view / INDEX)["sha256"] == binding["index_sha256"], "different shared checkpoint index")
+                refs["checkpoint_mounts"] = _file(view / "mounts.json")
+                mounts = _doc(refs["checkpoint_mounts"])
+                require(all(mounts.get(k) == dict(source=v["source"], read_only=True) for k, v in shared["files"].items()),
+                        "different shared checkpoint mounts")
+            elif view.exists():
+                refs["checkpoint_mounts"] = _file(view / "mounts.json")
             return refs
         root = output / "work" / f"stage2-{arm}"
         refs = {}

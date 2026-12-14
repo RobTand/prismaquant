@@ -13,24 +13,22 @@ from .dag_protocol import (
     ExclusiveLease, FailureClass, JobSpec, JobState, JobStatus, SubmissionId, SubmissionRecord, check,
 )
 from .digests import DIRECT_ASCII_STRICT
-from .pact_campaign_io import SPARK_PLACEMENT, WIRE_PLACEMENT, X86_PLACEMENT
 from .staged_manifest import decode_document, publish_staged_json, read_document, unlink_owned
 
-_SPARKS = tuple(SPARK_PLACEMENT["allowed_hosts"])
-_GPU = {host: platform for platform, pool in WIRE_PLACEMENT.items() for host in pool["allowed_hosts"]}
-WORKER_ARCH = dict.fromkeys(flux._HOSTS, X86_PLACEMENT["placement"]) | {
-    host: platform.partition("-")[0] for host, platform in _GPU.items()}
+_SPARKS = ("sparky", "sparklina")
+_PLATFORM = {"dl380g10": "x86_64", "celestia": "x86_64-rocm", **dict.fromkeys(_SPARKS, "aarch64-cuda")}
+WORKER_ARCH = {host: platform.partition("-")[0] for host, platform in _PLATFORM.items()}
 _RUNTIME = {"XDG_RUNTIME_DIR": "/run/user/1000"}
 
 
 def _placement(req):
     placement = req.placement
-    # Flux excludes host-only producers from its portable and architecture pools.
-    for platform, pool in WIRE_PLACEMENT.items():
+    for host, platform in _PLATFORM.items():
         arch, _, runtime = platform.partition("-")
-        if placement in (platform, runtime) or req.gpus and placement == arch:
-            return pool["placement"]
-    return SPARK_PLACEMENT["placement"] if req.gpus and placement == "portable" else placement
+        if runtime and (placement in (platform, runtime) or req.gpus and placement == arch):
+            # The architecture pool excludes host-only producers.
+            return arch if host in flux._HOSTS else f"host:{host}"
+    return "aarch64" if req.gpus and placement == "portable" else placement
 
 
 def worker_hosts(req):
@@ -41,10 +39,10 @@ def worker_hosts(req):
     elif placement.startswith("host:") and placement[5:] in WORKER_ARCH:
         hosts = (placement[5:],)
     else:
-        arch = SPARK_PLACEMENT["placement"] if placement in {"gb10", "unified-memory"} else placement
+        arch = "aarch64" if placement in {"gb10", "unified-memory"} else placement
         hosts = tuple(host for host in flux._HOSTS if WORKER_ARCH[host] == arch)
     if req.gpus:
-        hosts = tuple(h for h in hosts if h in _GPU)
+        hosts = tuple(h for h in hosts if _PLATFORM[h] != WORKER_ARCH[h])
     if req.exclusive:
         hosts = tuple(h for h in hosts if h in _SPARKS and req.exclusive in ("gb10", h))
     check.require(hosts, f"no worker for placement {placement} and lease {req.exclusive}")
