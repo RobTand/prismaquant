@@ -9,6 +9,7 @@ from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_range_s
 from .pact_campaign_io import bind_source, campaign_json, pin, read_pin, require, source_model_config, write
 from .pact_campaign_roles import validate_serving_targets
 from .pact_embedding import selected_format
+from .pact_checkpoint_files import authenticated_tables
 from .pact_campaign_io import embedding_catalog, read_wire_receipt, require_wire_image as require_wire_image
 from .source_read_plan import read_safetensors_header, read_tensor_header, tensor_span
 from .streamed_model_identity import sha256_files
@@ -170,6 +171,7 @@ def read_rank_frame_receipt(plan, modules, checkpoint, campaign):
 
 def bind_export(checkpoint, plan, binding, *, composed=True, modules=None, campaign=None):
     """Check the files that the loader will open against the completed export."""
+    authenticated_tables(checkpoint, binding=binding)
     mapping = loader_inventory(checkpoint)
     index = checkpoint/INDEX
     shared = plan["shared_files"] if composed else {}
@@ -598,13 +600,22 @@ def export_arm(spec, base, output, *, cached_producer=None):
     quantization = config.pop("quantization_config")
     require(codec.encoded(config) == codec.encoded(source_config),
             "export changed the source configuration")
-    manifest = campaign_json((checkpoint / "tessera_serving_manifest.json").read_bytes())
+    raw = (checkpoint / "tessera_serving_manifest.json").read_bytes()
+    manifest = campaign_json(raw)
+    tables = authenticated_tables(checkpoint, manifest)
     validate_serving_targets(quantization, manifest["modules"], architectures=config.get("architectures"))
     if fmt == "BF16":
         require(emb["owner"] in quantization["ignore"] and emb["owner"] not in manifest["modules"],
                 "raw embedding must be ignored by Tessera")
     snapshot.require_unchanged()
     exported = source_identity(checkpoint)
+    if tables:
+        name = manifest["shared_alphabets"]["file"]
+        if name in exported["files"]:
+            require(INDEX not in exported["auxiliary_sha256"] and
+                    exported["files"].pop(name) == manifest["shared_alphabets"]["sha256"],
+                    "shared alphabets must be outside the loader index")
+            exported["tensors"] = {k: v for k, v in exported["tensors"].items() if v != name}
     index_sha = (codec.sha256(composed_index(checkpoint, exported["tensors"], plan["shared_files"]))
                  if plan["shared_files"] else exported["auxiliary_sha256"].get(INDEX))
     require(passthrough_identity(checkpoint, exported["tensors"], passthrough) == passthrough,
@@ -617,6 +628,7 @@ def export_arm(spec, base, output, *, cached_producer=None):
     write(output, "export_binding.json", codec.encoded(dict(plan_inputs_sha256=spec["plan_inputs"]["sha256"],
           source_files_sha256=table["source_files"]["sha256"], rank_frames=rank_frames, index_sha256=index_sha,
           **({"image": spec["image"]} if "image" in spec else {}), body_index_sha256=exported["auxiliary_sha256"].get(INDEX),
-          manifest_sha256=file_sha256hex(checkpoint/"tessera_serving_manifest.json"),
+          manifest_sha256=bytes_sha256hex(raw),
+          **(dict(shared_alphabets=manifest["shared_alphabets"]) if tables else {}),
           **{k:exported[k] for k in ("config_sha256", "files", "tensors")})))
     write(output,"source_digest_receipt.json",codec.encoded(source_cache.receipt()))

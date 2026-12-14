@@ -5,7 +5,7 @@ from fractions import Fraction
 from math import isfinite, prod
 
 from .commingling_receipt import load_commingling_penalties
-from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
+from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, is_sha256hex
 from .pact_campaign_io import (
     Wave2CRecords, catalog_roles, cell_attests_launch, pin, pinned_bytes, read_pin, recorded_wave2c, recorded_wave2c_runtime,
     require, require_campaign_runtime, require_plan_serving_image, role_digest, sensitivity_shards_digest, source_model_accounting, write,
@@ -136,6 +136,50 @@ class UnrecordedPriceChecks(ValueError):
     """An archived census needs the dispatch and scale readers from its serving image."""
 
 
+def _capture_alphabets(census, manifest, modules, inventory):
+    """Bind the keys and stored frame digests to the same module and format on every rank."""
+    from .pact_checkpoint_files import reconcile_wire_bytes, role_wire
+
+    size = reconcile_wire_bytes(manifest, census)
+    if size:
+        inventory.setdefault("alphabet_tables", {}).update(census["alphabet_tables"])
+        refs = inventory.setdefault("alphabet_refs", {})
+        frames = inventory.setdefault("stored_frames", {})
+        for name, info in modules.items():
+            label = f"{info['format']}/{name}"
+            keys = census["alphabet_refs"].get(name, [])
+            digests = {key: census["wire_digests"][key] for key in {role_wire(info, r) for r in info["roles"]}}
+            require(all(is_sha256hex(d) for d in digests.values()) and frames.setdefault(label, digests) == digests
+                    and refs.setdefault(label, keys) == keys, f"stored frame differs at {label}")
+    return size
+
+
+def _catalog_alphabets(inventory, catalog, directory, label, assignment):
+    """A modeled choice can use a table that no reference arm selected."""
+    from base64 import b64encode
+    from tessera.shared_alphabet import strip_shared_alphabet
+
+    keys = set()
+    for unit, fmt in assignment.items():
+        if fmt == "BF16":
+            continue
+        for row in catalog_roles(catalog, fmt, unit):
+            key = row.get("shared_alphabet_sha256")
+            if key is None:
+                continue
+            keys.add(key)
+            tables = inventory.setdefault("alphabet_tables", {})
+            if key not in tables:
+                blob = pinned_bytes(directory, dict(path=row["rel_path"], sha256=row["blob_sha256"]))
+                stored, actual, table = strip_shared_alphabet(blob)
+                require(actual == key and len(stored) == row["stored_blob_bytes"]
+                        and bytes_sha256hex(stored) == row["stored_blob_sha256"], "different modeled shared alphabet")
+                tables[key] = b64encode(table).decode("ascii")
+    if keys:
+        require(inventory.setdefault("alphabet_refs", {}).setdefault(label, sorted(keys)) == sorted(keys),
+                f"catalog shared alphabet differs for {label}")
+
+
 def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=None, *, replay_recipe=None):
     topo_doc = read_pin(base, spec["topology"]) if "topology" in spec else None
     planned = ModelTopology.from_json(topo_doc) if "topology" in spec else None
@@ -216,7 +260,8 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
     if continuous is not None:
         from .pact_continuous_campaign import reference_lanes
         reference_keys = {(lane[0], fmt) for lane,fmt in reference_lanes(continuous).items()}
-    fixed_frames = {}
+    fixed_frames, alphabets = {}, {}
+    directory = pin(base, spec["catalog"]).path.parent
     shared = inputs.get("shared_files", {}).get("payload_bytes", 0)
     names = {k.removeprefix("manifest/") for k in ev if k.startswith("manifest/")}
     wanted = {(arm, rank): f"census/{arm}" + (f"/rank-{rank}" if degree > 1 else "")
@@ -271,6 +316,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                     and census["rank_frames_sha256"] == codec.sha256(frames) and frames.keys() == modules.keys()
                     and census["rank_wire_bytes"] == {m:sum(f["bytes"] for f in by_key.values())
                                                        for m,by_key in frames.items()}, "different producer rank frames")
+        shared_bytes = _capture_alphabets(census, manifest, modules, alphabets)
         arm_formats = {}
         for key, operator in census["operators"].items():
             op = receipt.scope.operators[key]
@@ -339,6 +385,8 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                 records = catalog_roles(catalog, choices[unit], unit)
                 require(role["cached_blob_sha256"] == role_digest([r["blob_sha256"] for r in records]),
                         f"exported and cached roles differ for {unit}/{fmt}")
+            if not historical and shared_bytes:
+                _catalog_alphabets(alphabets, catalog, directory, label, choices)
             if module in pinned:
                 frame = info["container_bytes"]
                 require(fmt == pinned[module] and frame > 0 and census["wire_container_bytes"][module] == frame
@@ -412,11 +460,13 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             require(measured_emb == expected_ranks[rank],
                     f"Stage 2 census embedding resident bytes {measured_emb} differ from EmbeddingShard {expected_ranks[rank]} for {arm}")
         total = sum(fixed_frames.values()) + extra_wire + sum(proofs[f"{fmt}/{module}"]["container_bytes"] for module, fmt in arm_formats.items())
-        require(total == manifest["totals"]["on_disk_bytes"] and live[rank] == census["resident_cuda_bytes"],
+        require(total + shared_bytes == manifest["totals"]["on_disk_bytes"] and live[rank] == census["resident_cuda_bytes"],
                 f"wire or resident totals differ for {arm}")
         if census["placement"]["layout"] == "uniform":
             # The endpoint uses the wire basis of the schedule: the block and pinned frames, without the sidecars.
+            from .pact_checkpoint_files import alphabet_record
             endpoint = endpoints.setdefault(arm, dict(format_by_block=arm_formats, wire_bytes=total - extra_wire,
+                                                      **alphabet_record(manifest),
                                                       resident_by_rank=[0] * degree))
             require(endpoint["format_by_block"] == arm_formats, "rank assignments differ")
             endpoint["resident_by_rank"][rank] = live[rank]
@@ -506,6 +556,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         proofs.update(frames)
         for key, frame in frames.items():
             rank_wire[key] = dict.fromkeys(range(degree), frame["container_bytes"])
+            _catalog_alphabets(alphabets, catalog, directory, key, {name: key.split("/", 1)[0]})
         fixed_owners = [o for o in fixed_owners if o not in slots]
         floor = receipt.resident_bytes_by_rank(phase=phases[0], selected=fixed_owners)
         require(tuple(a + b for a, b in zip(floor, rank_bytes(emb, fmt), strict=True)) == live_fixed,
@@ -565,6 +616,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                 require(all(frame.get(k) == v for k, v in proofs[label].items())
                         and list(local) == [rank_wire[label][r] for r in range(degree)],
                         "modeled frame differs from exact capture")
+            _catalog_alphabets(alphabets, catalog, directory, label, option.assignment)
             proofs[label] = frame
             rank_wire[label] = dict(enumerate(local))
     if continuous is not None:
@@ -646,6 +698,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         if not accounting.get("release_sharing_pending"):
             report = share_releases(sharing, selected_schedule, catalog, inputs, members=members, frames=proofs)
             accounting["release_sharing"] = write(output, "release_sharing.json", codec.encoded(report))
+    accounting.update(alphabets)
     schedule = write(output, "schedule.json", raw_schedule)
     write(output, "prices.json", codec.encoded(dict(schedule=schedule, scope_digest=receipt.scope_digest,
         inputs=spec, input_directory=str(base), fixed_frames=fixed_frames, shared_bf16_bytes=shared, quantizable_params=sum(prod(s) for s in geometry.values()), uniform_endpoints=endpoints,

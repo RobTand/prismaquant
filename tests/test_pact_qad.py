@@ -89,7 +89,9 @@ def frames():
 
 
 @pytest.fixture
-def exported(tmp_path, frames):
+def exported(tmp_path, frames, request):
+    from tessera.shared_alphabet import SIDECAR_NAME, checkpoint_sidecar, strip_shared_alphabet
+    tables = {}
     from tessera.unit_artifact import read_unit_artifact
     root = tmp_path / "base"
     root.mkdir()
@@ -105,13 +107,17 @@ def exported(tmp_path, frames):
                 unit = f"experts.{i}.{leaf}" if routed else name
                 key = unit + ".weight"
                 wire = unit + (".wire" if routed else ".wire_bytes")
-                frame = pack_fused([(leaf, D, blob)])
+                stored = blob
+                if getattr(request, "param", False):
+                    stored, digest, tables_value = strip_shared_alphabet(blob)
+                    tables[digest] = tables_value
+                frame = pack_fused([(leaf, D, stored)])
                 wires[wire] = torch.frombuffer(bytearray(frame), dtype=torch.uint8)
                 wires[unit + (".input_global_scale" if routed else ".trellis_input_global_scale")] = torch.tensor([0.5])
                 size += len(frame)
                 retained.pop(key).copy_(read_unit_artifact(blob))
                 row = dict(role=leaf, tensor=key, rows=D, cols=D, q256=1024, wire_bytes=len(blob),
-                           cached_blob_sha256=bytes_sha256hex(blob))
+                           cached_blob_sha256=bytes_sha256hex(blob), blob_bytes=len(frame if routed else stored))
                 if routed:
                     row.update(expert=i, storage_expert=i, wire=wire, group="w2" if leaf == "down_proj" else "w13",
                                input_global_scale=0.5, source_tensor=key)
@@ -140,7 +146,12 @@ def exported(tmp_path, frames):
         mapping.update(dict.fromkeys(state, file))
     payload = sum(t.nbytes for t in (retained | wires).values())
     (root / WEIGHT_INDEX).write_bytes(codec.encoded(dict(metadata=dict(total_size=payload), weight_map=mapping)))
-    (root / MANIFEST).write_bytes(codec.encoded(dict(modules=modules)))
+    data, record = checkpoint_sidecar(tables)
+    doc = dict(modules=modules)
+    if data:
+        (root / SIDECAR_NAME).write_bytes(data)
+        doc.update(shared_alphabets=record, totals=dict(shared_alphabet_bytes=len(data)))
+    (root / MANIFEST).write_bytes(codec.encoded(doc))
     (root / CONFIG).write_bytes(codec.encoded(dict(quantization_config=dict(quant_method="tessera", config_groups=groups))))
     (root / WEIGHT_CONTENT).write_bytes(codec.encoded(shipcard.build_weight_content_manifest(root)))
     return root, teacher.eval(), wires
@@ -200,8 +211,11 @@ def assert_export(base, out, wires, mode):
     manifest = shipcard.read_weight_content_manifest(out)
     assert manifest == shipcard.build_weight_content_manifest(out)
     shipcard.snapshot_checkpoint_identity(out, require_serving_manifest=True)
-    shipcard.verify_safetensors_content_once(out, expected_weight_manifest=manifest, expected_tensor_to_file=loader_inventory(base),
-                                            expected_tensor_sha256=expected | {k: tensor_sha256(t) for k, t in after.items()})
+    from tessera.shared_alphabet import SIDECAR_NAME
+    tables = loader_json((base / MANIFEST).read_bytes()).get("shared_alphabets", {}).get("tables", {})
+    shipcard.verify_safetensors_content_once(out, expected_weight_manifest=manifest,
+        expected_tensor_to_file=loader_inventory(base) | dict.fromkeys(tables, SIDECAR_NAME),
+        expected_tensor_sha256=expected | {k: tensor_sha256(t) for k, t in after.items()} | {k: k for k in tables})
     print("QAD evidence", codec.text(receipt))
     return receipt
 
@@ -216,6 +230,18 @@ def test_export_and_repeat(tmp_path, exported, mode):
     again = tmp_path / "again"
     assert qad.distill_checkpoint(base, again, *paths, FIT, model_factory=Student) == result
     assert {p.name: p.read_bytes() for p in out.iterdir()} == {p.name: p.read_bytes() for p in again.iterdir()}
+
+
+@pytest.mark.parametrize("exported", [True], indirect=True)
+def test_qad_preserves_shared_tables(tmp_path, exported):
+    from tessera.shared_alphabet import SIDECAR_NAME
+
+    base, teacher, wires = exported
+    out = tmp_path / "shared"
+    result = qad.distill_checkpoint(base, out, *traces(tmp_path, teacher), FIT, model_factory=Student)
+    assert assert_export(base, out, wires, "full") == result
+    assert (out / SIDECAR_NAME).read_bytes() == (base / SIDECAR_NAME).read_bytes()
+    assert SIDECAR_NAME not in loader_inventory(out).values()
 
 
 def test_bad_eval_discards_stage(tmp_path, exported):

@@ -75,12 +75,14 @@ def package(tmp_path):
     components["base"]["params"] += 256**2
     fixed = dict(tensors=identities, bytes={k: r["payload_bytes"] for r in rows.values() for k in r["tensors"]},
                  ple_weight_map={ple: "ngram-00001.safetensors"})
-    wire = pack_fused([("o_proj", 256, b"wire")])
+    from tests.pact_shared_fixtures import shared_unit
+    blob = shared_unit(FORMATS[2])[0]
+    wire = pack_fused([("o_proj", 256, blob)])
     size = len(wire)
     filename, tensor = "body.safetensors", module + ".wire_bytes"
     shards[filename] = put(filename, save({tensor: torch.tensor(list(wire), dtype=torch.uint8)}))
     roles = [dict(tensor=module + ".weight", role="o_proj", rows=256, cols=256, q256=1024,
-                  cached_blob_sha256=bytes_sha256hex(b"wire"))]
+                  cached_blob_sha256=bytes_sha256hex(blob))]
     frame = dict(family="TESSERA_BF16", structure="dense", q256=1024, roles=roles, wire_bytes=size,
                  container_bytes=size, resident_bytes_resident_mode=size)
     scheme = dict(family="TESSERA_BF16", structure="dense", grid="BF16", body="WINDOW", plane="CHANNEL",

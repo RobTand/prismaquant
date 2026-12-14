@@ -469,7 +469,8 @@ class CheckpointCatalog:
             digests.append(digest)
         require(not "".join(files).strip(_FILE_CHARACTERS) and not "".join(digests).strip(_HEX_CHARACTERS),
                 "invalid file identity")
-        require(self.shards.keys().isdisjoint(assets), "loader asset collides with a shard")
+        from tessera.shared_alphabet import SIDECAR_NAME
+        require(self.shards.keys().isdisjoint(assets) and SIDECAR_NAME not in files, "loader asset collides with a shard")
         require({"tokenizer_config.json", "tokenizer.json"} <= assets.keys(),
                 "loader assets need a tokenizer config and vocabulary")
         self.resident = {}
@@ -624,8 +625,13 @@ class CheckpointCatalog:
             if shard in self.fixed_formats and (problem := operator_problem(device, self.fixed_formats[shard])):
                 return f"{shard}: {problem}"
 
+    def sidecar(self, choice):
+        from .pact_checkpoint_files import selected_sidecar
+        return selected_sidecar(self.table, choice.shards)
+
     def describe(self, choice, *, card_bytes=None):
-        disk = sum(self.shards[name]["bytes"] for name in choice.shards)
+        data, record = self.sidecar(choice)
+        disk = sum(self.shards[name]["bytes"] for name in choice.shards) + len(data)
         whole = self.table["total_unique_params"]
         resident_params = self.components["base"]["params"] + sum(
             row["params"] for row in self._heads(choice.vision, choice.mtp))
@@ -646,17 +652,18 @@ class CheckpointCatalog:
                     payload_bpp=8 * choice.wire_bytes / self.table["quantizable_params"],
                     whole_model_resident_bpp=8 * choice.resident_bytes / resident_params,
                     whole_model_disk_bpp=8 * disk / whole,
-                    shards=list(choice.shards))
+                    shards=list(choice.shards), **(dict(shared_alphabet_bytes=len(data)) if record else {}))
 
     def tier_diff(self, before, after):
         def selected(name):
             row = self.index["tiers"][self.index["flagship"] if name == "main" else name]
-            return set(self.select(row["resident_bytes"], row["edition"], vision=row["vision"], mtp=row["mtp"], release=row.get("release")).shards)
+            choice = self.select(row["resident_bytes"], row["edition"], vision=row["vision"], mtp=row["mtp"], release=row.get("release"))
+            return set(choice.shards), len(self.sidecar(choice)[0])
 
-        left, right = selected(before), selected(after)
+        (left, old), (right, new) = selected(before), selected(after)
         added, removed = sorted(right - left), sorted(left - right)
         return dict(added=added, removed=removed, reused=sorted(left & right),
-                    byte_delta=sum(self.shards[n]["bytes"] for n in added)
+                    byte_delta=new - old + sum(self.shards[n]["bytes"] for n in added)
                     - sum(self.shards[n]["bytes"] for n in removed))
 
     def matching_tier(self, choice, release):
@@ -769,18 +776,25 @@ class CheckpointCatalog:
         return files | {REVISION_README: text.encode()}
 
     def write_checkpoint(self, choice, recipe, output):
-        for name, doc in self._checkpoint_documents(choice, recipe).items():
+        data, record = self.sidecar(choice)
+        docs = self._checkpoint_documents(choice, recipe, sidecar=(data, record))
+        for name, doc in docs.items():
             with (output / name).open("xb") as handle:
                 handle.write(codec.encoded(doc))
 
-    def _checkpoint_documents(self, choice, recipe):
+        if record:
+            with (output / record["file"]).open("xb") as handle:
+                handle.write(data)
+        return (*docs, record["file"]) if record else tuple(docs)
+
+    def _checkpoint_documents(self, choice, recipe, *, sidecar=None):
         from .pact_checkpoint_files import checkpoint_documents
 
         config = component_config(recipe["config"], vision=choice.vision, mtp=choice.mtp)
         args = self.common_args + required_engine_args(config, choice.vision, choice.mtp)
         counts, _, _ = _mtp_fields(config)
         layers = counts[0][0][counts[0][1]] if counts else 0
-        documents = checkpoint_documents(self, choice, recipe, config, args, layers)
+        documents = checkpoint_documents(self, choice, recipe, config, args, layers, sidecar or self.sidecar(choice))
         if choice.mtp:
             require(not self.components["mtp"].get("shared_vocab") or qwen4_mtp_shares_vocab(config), MTP_HEAD_ERROR)
             if (set(config.get("architectures") or ()) & QWEN_VL
@@ -895,6 +909,9 @@ def _verify_catalog_revisions(roots, revisions, spec, reuse, shipcard):
         choice = catalog.select(tier["resident_bytes"], tier["edition"], vision=tier["vision"], mtp=tier["mtp"], release=tier.get("release"))
         actual = revisions[name]
         expected = catalog.selected_files(choice)
+        data, record = catalog.sidecar(choice)
+        if record:
+            expected[record["file"]] = dict(bytes=len(data), sha256=record["sha256"])
         if name == "main":
             expected.update({key: revisions["catalog"][key] for key in (INDEX, SENSITIVITY)})
         if "common_engine_args" in catalog.index:
@@ -917,14 +934,14 @@ def _verify_catalog_revisions(roots, revisions, spec, reuse, shipcard):
                 expected[evidence] = actual[evidence]
             model = {k: v for k, v in actual.items() if k not in (SHIPCARD, evidence)}
             require(card["build"]["revision"] == name and card["build"]["files_sha256"] == codec.sha256(model)
-                    and card["artifact_bytes"] == sum(catalog.shards[s]["bytes"] for s in choice.shards),
+                    and card["artifact_bytes"] == sum(catalog.shards[s]["bytes"] for s in choice.shards) + len(data),
                     f"shipcard differs in revision {name}")
         require(expected == {key: value for key, value in actual.items() if key not in LOADER_FILES},
                 f"shard or asset roster differs in revision {name}")
         identity = (choice.edition, choice.shards, choice.vision, choice.mtp)
         if identity not in loader_digests:
             loader_digests[identity] = {file: codec.sha256(doc)
-                                        for file, doc in catalog._checkpoint_documents(choice, recipe).items()}
+                                        for file, doc in catalog._checkpoint_documents(choice, recipe, sidecar=(data, record)).items()}
         for file, digest in loader_digests[identity].items():
             require(actual[file]["sha256"] == digest, f"loader document {file} differs in revision {name}")
     if reuse is not None or "release_rows" in catalog.table:
@@ -1149,7 +1166,7 @@ A named shared release can spend its configured B2 allowance to reduce repositor
             else:
                 files = catalog.selected_files(choice)
                 download, disk = fetch.estimate(files) if hub else (0, sum(r["bytes"] for r in files.values()))
-                result.update(download_bytes=download, additional_disk_bytes=disk)
+                result.update(download_bytes=download, additional_disk_bytes=disk + result.get("shared_alphabet_bytes", 0))
             if apple:
                 result.update(serve_command=None, message="Tessera has no Apple Silicon serve runtime yet. "
                               "python -m tessera.metal_pull is transport only.")

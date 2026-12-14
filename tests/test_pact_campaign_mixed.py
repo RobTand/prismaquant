@@ -311,6 +311,11 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
               head: (("logits",256),)}
     for unit in projections:
         pieces[unit] = ((unit.rsplit(".",1)[1], 256),)
+    from tessera.shared_alphabet import SIDECAR_NAME, checkpoint_sidecar
+    from prismaquant.pact_checkpoint_files import wire_census
+    from tests.pact_shared_fixtures import shared_unit
+
+    encoded = {q: shared_unit(fmt(q)) for q in set().union(*rates.values())}
     catalog, b2 = {}, {}
     role_rows = {}
     for name in modules:
@@ -318,12 +323,13 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
             for u in members[name]:
                 offset, records, rows = 0, [], []
                 for role, height in pieces[u]:
-                    blob = (role.encode() + bytes(q//128))
+                    blob, stored, key, _ = encoded[q]
                     digest = bytes_sha256hex(blob)
                     records.append(dict(blob_bytes=len(blob), blob_sha256=digest, source_wire_sha256=digest,
-                                        rel_path=write(tmp_path, f"blobs/{u}-{role}-{q}", blob)["path"]))
+                                        stored_blob_bytes=len(stored), stored_blob_sha256=bytes_sha256hex(stored),
+                                        shared_alphabet_sha256=key, rel_path=write(tmp_path, f"blobs/{u}-{role}-{q}", blob)["path"]))
                     rows.append(dict(role=role, rows=height, cols=256, q256=q, tensor=units[u], row_offset=offset,
-                                     source_rows=shapes[u][0], padding_rows=0, cached_blob_sha256=digest, blob_bytes=len(blob)))
+                                     source_rows=shapes[u][0], padding_rows=0, cached_blob_sha256=digest, blob_bytes=len(stored)))
                     offset += height
                 catalog.setdefault(fmt(q), {})[u] = records
                 role_rows[u,q] = rows
@@ -338,7 +344,7 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
                 b2.setdefault(u, {})[fmt(q)] = dict(shape=shapes[u], b2=loss,
                     wire_sha256=role_digest([r["source_wire_sha256"] for r in records]))
 
-    def manifest_at(mapping):
+    def manifest_at(mapping, output=None):
         result = {}
         for name in modules:
             rows = [r for u in members[name] for r in role_rows[u,mapping[u]]]
@@ -352,7 +358,19 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
                 continue
             frame = pack_fused([(r["role"], r["rows"], bytes(r["blob_bytes"])) for r in rows])
             result[plan["runtime_modules"][head] if name == head else name] = dict(family="TESSERA_BF16", roles=rows, container_bytes=len(frame))
-        return dict(modules=result, totals=dict(on_disk_bytes=sum(v["container_bytes"] for v in result.values())))
+        data, record = checkpoint_sidecar({encoded[q][2]: encoded[q][3] for q in mapping.values()})
+        if output:
+            frames = {}
+            for name, info in result.items():
+                groups = ({r["wire"]: [r] for r in info["roles"]} if "source_layout" in info
+                          else {name + ".wire_bytes": info["roles"]})
+                for key, roles in groups.items():
+                    frame = pack_fused([(r["role"], r["rows"], encoded[r["q256"]][1]) for r in roles])
+                    frames[key] = torch.frombuffer(bytearray(frame), dtype=torch.uint8)
+            write(output, "model.safetensors", save(frames))
+            write(output, SIDECAR_NAME, data)
+        return dict(modules=result, shared_alphabets=record, totals=dict(shared_alphabet_bytes=len(data),
+                    on_disk_bytes=sum(v["container_bytes"] for v in result.values()) + len(data)))
 
     def head_bytes(q):
         # CUDA LANE_FUSED BF16 (value): words + module/role wscales + init + has_init + runs + bdesc + table16.
@@ -363,7 +381,9 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
         assigned = {u: rates[n][end] for n in modules for u in members[n]}
         if arm == "mixed":
             assigned.update({u:768 for u in projections if not u.endswith("down_proj")})
-        manifest = manifest_at(assigned)
+        manifest = manifest_at(assigned, tmp_path/arm)
+        wires = wire_census(tmp_path/arm, deployed(plan, topo, manifest)[0], manifest,
+                            dict(shared_alphabets=manifest["shared_alphabets"]))
         ref = put("manifest-"+arm, manifest)
         ops, backings, launches = {}, [], {}
         def own(key, module, name, size):
@@ -396,7 +416,7 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
                       native_extensions={"fixture.so":"b"*64}, checkpoint_manifest_sha256=ref["sha256"],
                       placement=dict(layout="uniform"), isolated_stream_prime_cycles=2000, backings=backings,
                       resident_cuda_bytes=sum(v["byte_count"] for v in backings), launch_records={D:launches},
-                      wire_container_bytes={m: manifest["modules"][plan["runtime_modules"][head] if m == head else m]["container_bytes"] for m in modules},
+                      **wires,
                       runtime=dict(**QWEN4_CODE, packages={}, tp=1, flags={"engine_options":'{"dtype":"bfloat16"}'}, execution_mode="eager", decode_once="0",
                                    contract_sha256=installed_runtime_snapshot().sha256, image_digest=QWEN4_IMAGE.split("@")[1]))
         census_ref = put("census-"+arm, census)
@@ -539,7 +559,8 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
     manifest = manifest_at({u:entry["unit_q256"].get(u,entry["q256"]) if u in projections else exported[t]["q256"]
                             for u,t in units.items()})
     deployed_modules, actual = deployed(plan, topo, manifest)
-    assert actual == wanted and manifest["totals"]["on_disk_bytes"] == point["wire_bytes"]
+    assert proof["shared_alphabets"] == manifest["shared_alphabets"]
+    assert actual == wanted and manifest["totals"]["on_disk_bytes"] == point["wire_bytes"] + proof["shared_alphabet_bytes"]
     scope = ComminglingScope.parse(rec["scope"])
     for other in (replace(scope, serving_source_sha256="0"*64),
                   replace(scope, runtime_image="mirror@"+scope.runtime_image_digest)):
@@ -666,7 +687,6 @@ def exercise_stage4(root, monkeypatch, request, prices_dir, table, scope, point,
                     manifest_at, head_bytes, gate_ids, weights, runtime, modules, lane, routed_lane, routed_bytes):
     from types import SimpleNamespace
     import torch
-    from safetensors.torch import save_file
     from prismaquant import pact_campaign_gold as gold, pact_campaign_io as io
     from prismaquant.pact_campaign_report import file_ref
     from prismaquant.pact_campaign_select import select
@@ -701,22 +721,17 @@ def exercise_stage4(root, monkeypatch, request, prices_dir, table, scope, point,
             spec.update(case="balanced", point_id=point["point_id"], frontier=file_ref(prices_dir/case["frontier"]["path"]),
                         proposal=file_ref(prices_dir/proposal["path"]))
         rates = {u:int(f.rsplit("_R",1)[1]) for u,f in assignment.items()}
-        manifest = manifest_at(rates)
+        manifest = manifest_at(rates, out)
         manifest_ref = write(out, "manifest.json", codec.encoded(manifest))
         deployed_modules, actual = deployed(plan, topology, manifest)
         labels = dispatch_labels({m:v["format"] for m,v in deployed_modules.items()}, 1)
-        frames, records, inventory = {}, {}, {"norm.weight":8}
+        records, inventory = {}, {"norm.weight":8}
         for name, info in deployed_modules.items():
-            groups = {r["wire"]:[r] for r in info["roles"]} if name == moe else {info["source_module"]+".wire_bytes":info["roles"]}
-            for key, rows in groups.items():
-                data = pack_fused([(r["role"],r["rows"],r["role"].encode()+bytes(r["q256"]//128)) for r in rows])
-                frames[key] = torch.frombuffer(bytearray(data), dtype=torch.uint8)
             pair = routed_lane if name == moe else lane
             height = sum(r["rows"] for r in info["roles"])
             records[name] = dict(kind="dense", state="served", reason=None, symbol=pair[0], decoder=pair[1],
                                  platform="sm_121", contract="bf16_unquantized", policy="TESSERA_BF16:resident",
                                  shape=f"M{1 if name == head else 2}:N{height}:K256")
-        save_file(frames, out/"model.safetensors")
         inventory[head] = head_bytes(rates[head])
         inventory[moe] = routed_bytes([(rates[f"{moe}.{i}.gate_proj"],rates[f"{moe}.{i}.down_proj"]) for i in (0,1)])
         inventory[body+".scale"] = 3
@@ -760,7 +775,9 @@ def exercise_stage4(root, monkeypatch, request, prices_dir, table, scope, point,
             arm = codec_json(out/"arm.json")
             expected = (teacher.exp() * (teacher - logits.double().log_softmax(-1))).sum().item()
             assert arm["metrics"]["kl_per_sample"] == [expected, expected]
-            assert arm["resident_delta_bytes"] == 0 and arm["artifact"]["wire_bytes"] == sum(t.numel() for t in frames.values())
+            assert arm["resident_delta_bytes"] == 0
+            assert arm["artifact"]["shared_alphabets"] == manifest["shared_alphabets"]
+            assert arm["artifact"]["wire_bytes"] + arm["artifact"]["shared_alphabet_bytes"] == manifest["totals"]["on_disk_bytes"]
             arms.append(file_ref(out/"arm.json"))
     selection = dict(arms=arms, mode="best-kl", teacher=file_ref(root/"gold-teacher/arm.json"), scope=request["scope"],
                      prices=common["prices"], frontier_summary=file_ref(prices_dir/"stage3_frontier_summary.json"))
@@ -792,8 +809,19 @@ def test_mixed_tp_catalog_cuts_match_mounted_rank_frames(tmp_path):
         ref = write(tmp_path, name+".tessera", blob)
         roles.append(dict(tensor=name, role=name, rows=32, cols=256, cached_blob_sha256=ref["sha256"]))
         payload.append((name,32,blob))
+    from tessera.shared_alphabet import SIDECAR_NAME, checkpoint_sidecar, strip_shared_alphabet
+    tables, stored = {}, []
+    for role, (name, rows, blob) in zip(roles, payload, strict=True):
+        short, digest, tables_value = strip_shared_alphabet(blob)
+        tables[digest] = tables_value
+        role.update(blob_bytes=len(short))
+        stored.append((name, rows, short))
+    data, record = checkpoint_sidecar(tables)
+    write(tmp_path, SIDECAR_NAME, data)
+    write(tmp_path, "tessera_serving_manifest.json", codec.encoded(dict(
+        shared_alphabets=record, totals=dict(shared_alphabet_bytes=len(data)))))
     key = "linear.wire_bytes"
-    save_file({key:torch.frombuffer(bytearray(pack_fused(payload)),dtype=torch.uint8)}, tmp_path/"model.safetensors")
+    save_file({key:torch.frombuffer(bytearray(pack_fused(stored)),dtype=torch.uint8)}, tmp_path/"model.safetensors")
     write(tmp_path, "config.json", b"{}")
     plan = dict(tensor_parallel=2, rank_shapes={"q":[16,256],"k":[16,256]})
     info = dict(source_roles=roles, member_order=["q","k"], source_module="linear", roles=roles)

@@ -21,6 +21,7 @@ from prismaquant.pact_campaign_roles import block_format_key
 from prismaquant.pact_checkpoint_catalog import INDEX, SENSITIVITY, SERVING, verify_revision_trees
 from prismaquant.pact_checkpoint_files import tensor_parts, verify_catalog_shards
 from prismaquant.pact_v2_binder import BlockOption, OperatorUse
+from tests.pact_shared_fixtures import shared_unit
 from tests.pact_v2_fixtures import BF, D, FP4, P, QWEN4_IMAGE, census_row, one_block, op_row, price, receipt_fixture
 
 HEAD, EMB, NORM = "lm_head", "model.embed_tokens", "model.norm.weight"
@@ -59,7 +60,7 @@ def _campaign(root, monkeypatch, *, mtp=False):
     for i, fmt in enumerate((LOW, HIGH)):
         dest = root / fmt
         modules, groups, tensors = {}, {}, fixed.copy()
-        for name, role, rows, blob in [(HEAD, "weight", 256, b"ab" + b"c" * i), (EMB, "embed_tokens", 512, bytes(16))]:
+        for name, role, rows, blob in [(HEAD, "weight", 256, shared_unit(fmt)[0]), (EMB, "embed_tokens", 512, shared_unit(LOW)[0])]:
             emb = name == EMB
             wire = pack_fused([(role, rows, blob)])
             tensors[name + ".wire_bytes"] = np.frombuffer(wire, np.uint8)
@@ -158,9 +159,11 @@ def test_original_spec_refuses_a_different_publication(tmp_path, monkeypatch, ch
             module["input_global_scale"] = 2.0
             data[begin:end] = pack("<f", 2.)
         else:
-            data[end - 1] ^= 1
+            blob = shared_unit(LOW, "swap")[0]
+            assert blob != shared_unit(LOW)[0] and len(blob) == len(shared_unit(LOW)[0])
+            data[end - len(blob):end] = blob
             if change == "role":
-                module["roles"][0]["cached_blob_sha256"] = bytes_sha256hex(data[end - 2:end])
+                module["roles"][0]["cached_blob_sha256"] = bytes_sha256hex(blob)
         catalog.shards[name]["sha256"] = replace(root / name, bytes(data))
         catalog.index.update(priced_frames_sha256=verify_catalog_shards(root, recipe, catalog),
                              sensitivity_sha256=replace(root / SENSITIVITY, codec.encoded(catalog.table)),
@@ -273,8 +276,8 @@ def test_disk_rate_counts_each_planned_frame_once(tmp_path, monkeypatch):
     refs = _campaign(tmp_path, monkeypatch, mtp=True)["variants"]
     summary = read_pin(tmp_path, refs["blackwell"]["summary"])["tracks"]["blackwell"]
     replay = report.compare_variant_frontiers(refs, tmp_path)["variants"]["blackwell"]
-    head = len(pack_fused([("weight", 256, b"ab")]))
-    disk = head + len(pack_fused([("embed_tokens", 512, bytes(16))])) + 53 + 8
+    head = len(pack_fused([("weight", 256, shared_unit(LOW)[0])]))
+    disk = head + len(pack_fused([("embed_tokens", 512, shared_unit(LOW)[0])])) + 53 + 8
     for track in (summary, replay):
         row = track["cases"]["full"]["pareto_curve"][0]
         assert row["wire_bytes"] == head and row["payload_bpp"] == 8 * head / 65536

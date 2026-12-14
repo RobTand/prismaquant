@@ -458,8 +458,9 @@ def _check_join(stage, request, output):
             owners = [(k, m) for k, op in census["operators"].items() for m in op["modules"]]
             owners.extend((stock, m) for m in census["fixed_modules"])
             live = receipt.resident_bytes_by_rank(phase=phase, selected=owners)
-            require(live[rank] == census["resident_cuda_bytes"]
-                    and sum(census["wire_container_bytes"].values()) == manifest["totals"]["on_disk_bytes"],
+            from .pact_checkpoint_files import reconcile_wire_bytes
+            reconcile_wire_bytes(manifest, census)
+            require(live[rank] == census["resident_cuda_bytes"],
                     f"wire or resident bytes differ for {arm} rank {rank}")
             if embedding := plan.get("embedding"):
                 from .pact_embedding import rank_bytes, reference_format

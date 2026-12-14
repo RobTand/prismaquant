@@ -355,7 +355,18 @@ def _write_role(output, filename, blob, identity):
     return _publish_role(output, blob, make_unit_record(blob, identity, filename=filename))
 
 
+def _record_storage(blob, record):
+    from tessera.shared_alphabet import strip_shared_alphabet
+    from .digests import bytes_sha256hex
+
+    if record["identity"]["recipe"]["body"] == "window":
+        stored, digest, _ = strip_shared_alphabet(blob)
+        record.update(stored_blob_bytes=len(stored), stored_blob_sha256=bytes_sha256hex(stored),
+                      shared_alphabet_sha256=digest)
+
+
 def _publish_role(output, blob, record):
+    _record_storage(blob, record)
     filename = record["file"]
     publish_wire(output / filename, record["blob_bytes"], record["blob_sha256"],
                  lambda path: write(path.parent, path.name, blob))
@@ -461,6 +472,8 @@ def _encode_module(plan, spec, base, output, device, module, members, formats, a
                     publish_wire(output / filename, row["blob_bytes"], row["blob_sha256"],
                                  lambda dest: copyfile(path, dest), source=path)
                     physical[key] = dict(row, file=filename, rel_path=filename)
+                    if "stored_blob_bytes" not in row and identity["recipe"]["body"] == "window":
+                        _record_storage((output / filename).read_bytes(), physical[key])
                     if producer is not None:
                         physical[key]["copied_by"] = producer
                     return True

@@ -106,43 +106,205 @@ def require_sidecar_frames(priced, sidecars, digests):
                 f"served sidecar frame differs from priced wires at {name}")
 
 
-def audit_wires(checkpoint, modules, *, complete=True):
-    """Return the digest of each exported frame. An incomplete audit reads only the frames of the given modules."""
-    from safetensors import safe_open
-    from tessera.fused_frame import parse_fused
+def alphabet_record(manifest):
+    """Read the two fields that bind the shared file to the checkpoint."""
+    size = manifest.get("totals", {}).get("shared_alphabet_bytes", 0)
+    require(type(size) is int, "invalid shared_alphabet_bytes")
+    if "shared_alphabets" not in manifest:
+        require(size == 0, "undeclared shared_alphabet_bytes")
+        return {}
+    from tessera.shared_alphabet import SIDECAR_NAME
+    record = manifest["shared_alphabets"]
+    require(isinstance(record, dict) and record.get("file") == SIDECAR_NAME and size > 0
+            and record.get("tables"), "invalid shared_alphabets record")
+    return dict(shared_alphabets=record, shared_alphabet_bytes=size)
 
-    expected, readers = defaultdict(list), {}
-    for info in modules.values():
-        field, read = role_blob_evidence(info)
+
+def authenticated_tables(checkpoint, manifest=None, *, binding=None, freeze=None):
+    """Read the one regular file whose bytes the export pins. Never include it in the loader index."""
+    from safetensors import SafetensorError
+    from tessera.errors import TesseraError
+    from tessera.shared_alphabet import SIDECAR_NAME, parse_shared_tables, sidecar_bytes
+
+    if manifest is None:
+        path = checkpoint / "tessera_serving_manifest.json"
+        manifest = loader_json(path.read_bytes()) if path.exists() else {}
+    evidence = alphabet_record(manifest)
+    record = evidence.get("shared_alphabets")
+    if binding is not None:
+        require(binding.get("shared_alphabets") == record, "export binding differs from shared_alphabets")
+    try:
+        raw = sidecar_bytes(checkpoint / SIDECAR_NAME)
+        if not evidence:
+            require(raw is None, f"undeclared {SIDECAR_NAME}")
+            return {}
+        require(raw and len(raw) == evidence["shared_alphabet_bytes"] and bytes_sha256hex(raw) == record.get("sha256"),
+                f"missing or different {SIDECAR_NAME}")
+        tables = parse_shared_tables(raw, checkpoint)
+    except (TesseraError, SafetensorError) as exc:
+        raise ValueError(f"invalid {SIDECAR_NAME}: {exc}") from exc
+    require(codec.encoded(record["tables"]) == codec.encoded({k: len(v) for k, v in tables.items()}),
+            "shared_alphabets table roster or lengths differ")
+    if freeze is not None:
+        with (freeze / SIDECAR_NAME).open("xb") as handle:
+            handle.write(raw)
+    return tables
+
+
+class TableUse(dict):
+    """Record the keys Tessera reads when it verifies and restores the members of one module."""
+
+    def __init__(self, tables):
+        super().__init__(tables)
+        self.used = set()
+
+    def get(self, key, default=None):
+        self.used.add(key)
+        return super().get(key, default)
+
+
+def require_used_tables(tables, refs):
+    require(tables.keys() == {key for keys in refs.values() for key in keys},
+            "missing or unreferenced shared alphabet table")
+
+
+def alphabet_inventory(tables, refs):
+    """Store a single copy per digest so replay can serialize any selected subset with Tessera."""
+    from base64 import b64encode
+
+    require_used_tables(tables, refs)
+    return dict(alphabet_tables={k: b64encode(v).decode("ascii") for k, v in tables.items()},
+                alphabet_refs=refs) if tables else {}
+
+
+def selected_sidecar(inventory, names):
+    from base64 import b64decode
+    from tessera.shared_alphabet import checkpoint_sidecar
+
+    refs = inventory.get("alphabet_refs", {})
+    keys = {k for name in names for k in refs.get(name, ())}
+    return checkpoint_sidecar({k: b64decode(inventory["alphabet_tables"][k], validate=True) for k in keys})
+
+
+def sidecar_price(inventory, names):
+    data, record = selected_sidecar(inventory, names)
+    return dict(shared_alphabets=record, shared_alphabet_bytes=len(data)) if record else {}
+
+
+def require_priced_alphabets(priced, modules, manifest, *, refs=None, digests=None):
+    """Match each selected module with its captured or modeled table set."""
+    labels = {name: f"{info['format']}/{name}" for name, info in modules.items()}
+    expected = sidecar_price(priced, labels.values())
+    require(alphabet_record(manifest) == expected, "checkpoint shared alphabets differ from prices")
+    if expected:
+        require(sum(info["container_bytes"] for info in modules.values()) + expected["shared_alphabet_bytes"]
+                == manifest["totals"]["on_disk_bytes"], "checkpoint on_disk_bytes differ from prices")
+    if refs is not None:
+        require(refs == {m: keys for m, label in labels.items() if (keys := priced.get("alphabet_refs", {}).get(label))},
+                "module shared alphabets differ from prices")
+    if digests is not None:
+        for label in labels.values():
+            for key, digest in priced.get("stored_frames", {}).get(label, {}).items():
+                require(digests.get(key) == digest, f"stored wire digest differs at {key}")
+    return expected
+
+
+def reconcile_wire_bytes(manifest, census):
+    """Reconcile container bytes and the single shared file against the sealed export."""
+    expected = alphabet_record(manifest)
+    size = census.get("shared_alphabet_bytes", 0)
+    require(type(size) is int and size == expected.get("shared_alphabet_bytes", 0)
+            and ("shared_alphabets" in census) == bool(expected)
+            and census.get("shared_alphabets") == expected.get("shared_alphabets"),
+            "census shared_alphabets or shared_alphabet_bytes differ")
+    wire = census["wire_container_bytes"]
+    require(type(manifest["totals"].get("on_disk_bytes")) is int and all(type(n) is int and n > 0 for n in wire.values())
+            and sum(wire.values()) + size == manifest["totals"]["on_disk_bytes"],
+            "wire or resident totals differ from manifest on_disk_bytes")
+    if expected:
+        require(set(census["alphabet_refs"]) <= wire.keys()
+                and sidecar_price(census, wire) == expected
+                and census["alphabet_tables"].keys() == expected["shared_alphabets"]["tables"].keys(),
+                "shared alphabet references differ from the export")
+    else:
+        require(not census.get("alphabet_refs") and not census.get("alphabet_tables"), "undeclared shared alphabets")
+    return size
+
+
+def restored_members(data, module, ordered, tables, error, *, pinned=False):
+    """Verify the stored spans and compare the original standalone bytes with the cache pins."""
+    from tessera.errors import TesseraError
+    from tessera.fused_frame import parse_fused
+    from tessera.shared_alphabet import hydrate_shared_alphabet
+    from tessera.unit_codec import window_table_bytes
+
+    direct = (pinned or module.get("structure") == "embedding_gather") and all(
+        "cached_blob_sha256" not in role for role in ordered)
+    try:
+        members = parse_fused(data)
+        require(len(members) == len(ordered), error)
+        for member, role in zip(members, ordered, strict=True):
+            size = len(data) if "source_layout" in module else len(member.blob)
+            require((member.name, member.rows) == (role["role"], role["rows"])
+                    and ("blob_bytes" not in role or role["blob_bytes"] == size), error)
+            blob = hydrate_shared_alphabet(member.blob, tables, window_table_bytes)
+            if direct or blob is not member.blob:
+                require(role.get("blob_bytes") == size, error)
+            if not direct:
+                require(bytes_sha256hex(blob) == role.get("cached_blob_sha256"), error)
+            yield blob
+    except TesseraError as exc:
+        raise ValueError(f"{error}: {exc}") from exc
+
+
+def audit_wires(checkpoint, modules, *, complete=True, manifest=None, refs=None, tables=None):
+    """Verify exported frames. A full pass also proves that every table has a consumer."""
+    from safetensors import safe_open
+    from tessera.shared_alphabet import SIDECAR_NAME
+
+    if tables is None:
+        tables = authenticated_tables(checkpoint, manifest)
+    expected, owners = defaultdict(list), {}
+    usage = {name: TableUse(tables) for name in modules}
+    for name, info in modules.items():
         for role in info["roles"]:
             key = role_wire(info, role)
-            expected[key].append((role["role"],role["rows"],role[field]))
-            readers[key] = read
-    digests, size = {}, 0
+            require(owners.setdefault(key, name) == name, f"duplicate wire owner {key}")
+            expected[key].append(role)
+    digests, sizes = {}, defaultdict(int)
     for shard in sorted(checkpoint.glob("*.safetensors")):
-        with safe_open(shard, framework="pt",device="cpu") as f:
+        if shard.name == SIDECAR_NAME:
+            continue
+        with safe_open(shard, framework="pt", device="cpu") as f:
             for key in f.keys():
                 if key not in expected:
-                    require(not complete or not key.endswith((".wire",".wire_bytes")), f"undeclared exported wire {key}")
+                    require(not complete or not key.endswith((".wire", ".wire_bytes")), f"undeclared exported wire {key}")
                     continue
                 data = f.get_tensor(key).numpy().tobytes()
-                require(key not in digests and [(v.name,v.rows,readers[key](v.blob)) for v in parse_fused(data)] == expected[key],
-                        f"invalid exported frame {key}")
+                name = owners[key]
+                require(key not in digests, f"duplicate exported frame {key}")
+                for _ in restored_members(data, modules[name], expected[key], usage[name], f"invalid exported frame {key} differs from priced wires"):
+                    pass
                 digests[key] = bytes_sha256hex(data)
-                size += len(data)
-    require(digests.keys() == expected.keys() and size == sum(v["container_bytes"] for v in modules.values()),
+                sizes[name] += len(data)
+    require(digests.keys() == expected.keys() and sizes == {k: v["container_bytes"] for k, v in modules.items()},
             "exported wire or container roster differs")
+    used = {k: sorted(v.used) for k, v in usage.items() if v.used}
+    if complete:
+        require_used_tables(tables, used)
+    if refs is not None:
+        refs.update(used)
     return digests
 
 
-def role_blob_evidence(module):
-    """Return the role field that binds each blob of a module, and the function that reads its value from a blob.
-
-    A cached role records the digest of its blob. The exporter encodes an embedding_gather frame and records its size.
-    """
-    if module.get("structure") == "embedding_gather" and all("cached_blob_sha256" not in role for role in module["roles"]):
-        return "blob_bytes", len
-    return "cached_blob_sha256", bytes_sha256hex
+def wire_census(checkpoint, modules, manifest, binding):
+    tables = authenticated_tables(checkpoint, manifest, binding=binding)
+    refs = {}
+    digests = audit_wires(checkpoint, modules, tables=tables, refs=refs)
+    census = dict(wire_container_bytes={name: info["container_bytes"] for name, info in modules.items()},
+                  wire_digests=digests, **alphabet_record(manifest), **alphabet_inventory(tables, refs))
+    reconcile_wire_bytes(manifest, census)
+    return census
 
 
 def operative_frame_scales(name, info):
@@ -165,9 +327,7 @@ def operative_frame_scales(name, info):
             for group, values in groups.items()}
 
 
-def verified_module_tensors(name, module, group, checkpoint, mapped, remainder, headers, *, head, pinned_wires=None):
-    from tessera.errors import GrammarError
-    from tessera.fused_frame import parse_fused
+def verified_module_tensors(name, module, group, checkpoint, mapped, remainder, headers, *, head, tables, pinned_wires=None, stored=None):
     from tessera.metadata import module_activation_contract, requires_input_global_scale
     from tessera.serving.scheme import validate_tessera_scheme
 
@@ -211,19 +371,14 @@ def verified_module_tensors(name, module, group, checkpoint, mapped, remainder, 
         with open(path, "rb") as source:
             source.seek(start)
             data = source.read(end - start)
-        try:
-            members = parse_fused(data)
-        except GrammarError as exc:
-            raise ValueError(f"invalid wire frame {wire}: {exc}") from exc
-        field, read = role_blob_evidence(module)
+        if stored is not None:
+            require(bytes_sha256hex(data) == stored.get(wire), f"stored wire digest differs at {wire}")
         if pinned_wires is not None:
             require(bytes_sha256hex(data) == pinned_wires[wire], f"wire content differs at {wire}")
-            # A direct export records blob lengths without cached producer digests.
-            if all("cached_blob_sha256" not in role for role in ordered):
-                field, read = "blob_bytes", len
-        observed = [(member.name, member.rows, read(member.blob)) for member in members]
-        expected = [(role["role"], role["rows"], role[field]) for role in ordered]
-        require(len(data) == end - start and observed == expected, f"wire frame differs from priced roles at {wire}")
+        require(len(data) == end - start, f"short wire frame at {wire}")
+        for _ in restored_members(data, module, ordered, tables, f"wire frame differs from priced roles at {wire}",
+                                  pinned=pinned_wires is not None):
+            pass
         if routed:
             key = ordered[0]["group"]
             strides[key] = max(strides.get(key, 0), len(data))
@@ -339,7 +494,9 @@ def verify_catalog_shards(root, recipe, catalog):
     components = {shard: key for key, row in catalog.components.items() for shard in row["shards"]}
     passthrough, offloaded, identities = {}, {}, {}
     embeddings, heads = [], []
-    frames = {}
+    frames, refs = {}, {}
+    from base64 import b64decode
+    tables = {k: b64decode(v, validate=True) for k, v in catalog.table.get("alphabet_tables", {}).items()}
     for filename, row in recipe["shards"].items():
         path = str(root / filename)
         header, start, size = checked_tensor_header(path)
@@ -367,8 +524,11 @@ def verify_catalog_shards(root, recipe, catalog):
             group, = row["groups"].values()
             roles = module["roles"]
             head = len(roles) == 1 and roles[0]["tensor"].removesuffix(".weight") in head_names
+            use = TableUse(tables)
             remaining.difference_update(verified_module_tensors(
-                name, module, group, root, mapping, remaining, headers, head=head))
+                name, module, group, root, mapping, remaining, headers, head=head, tables=use))
+            if use.used:
+                refs[filename] = sorted(use.used)
             runtime = row.get("runtime_module", name)
             require(owners[blocks[filename]] == [name, runtime],
                     f"verified frame identities differ from priced frames at {filename}")
@@ -403,6 +563,8 @@ def verify_catalog_shards(root, recipe, catalog):
             passthrough[name] = end - begin
             identities[name] = [header[name]["dtype"], header[name]["shape"],
                                 file_range_sha256hex(path, start + begin, end - begin)]
+    require_used_tables(tables, refs)
+    require(refs == catalog.table.get("alphabet_refs", {}), "catalog shared alphabet references differ")
     require(ple == offloaded, "host PLE shard inventory differs from the source plan")
     require_fixed_source_bytes(fixed_source["bytes"], passthrough)
     require(fixed_source["tensors"].keys() == passthrough.keys(), "fixed source identity roster differs")
@@ -648,7 +810,7 @@ class HubFiles:
                 pass
 
 
-def checkpoint_documents(catalog, choice, recipe, config, args, draft_layers):
+def checkpoint_documents(catalog, choice, recipe, config, args, draft_layers, sidecar):
     from tessera.metadata import fp4_predicate_record, module_activation_contract, requires_input_global_scale
 
     from .activation_operators import checkpoint_method
@@ -680,7 +842,9 @@ def checkpoint_documents(catalog, choice, recipe, config, args, draft_layers):
     checkpoint_size = sum(catalog.shards[name]["bytes"] for name in selected)
     payload = sum(recipe["shards"][name]["payload_bytes"] for name in selected)
     passthrough = sum(recipe["shards"][name]["passthrough_bytes"] for name in selected)
-    totals = _manifest_totals(modules, passthrough, checkpoint_size)
+    from tessera.serving_parts import summarize_modules
+    data, record = sidecar
+    totals = summarize_modules(modules, passthrough, checkpoint_size + len(data), sidecar_bytes=len(data))
     evidence = recipe["manifest"]
     routed = {name: row for name, row in modules.items() if row.get("structure") == "routed_moe"}
     moe = evidence["routed_moe"]
@@ -699,6 +863,8 @@ def checkpoint_documents(catalog, choice, recipe, config, args, draft_layers):
                                   ranks=[dict(rank=0, items=items, total_bytes=sum(items.values()))],
                                   note="These line items exclude other dense tensors and passthrough tensors.")
     manifest = {key: evidence[key] for key in ("git", "source", "serving_gate", "requires_lanes")}
+    if record:
+        manifest["shared_alphabets"] = record
     manifest.update(modules=modules, totals=totals, catalog_sha256=codec.sha256(catalog.index),
                     optional_heads=dict(vision=choice.vision, mtp=choice.mtp), required_engine_args=list(args),
                     vllm_fp4_predicate=fp4_predicate_record(method, recipe["quantization"]["format"],
@@ -722,25 +888,3 @@ def _checkpoint_parts(recipe, shards):
         groups.update(row["groups"])
         mapping.update(dict.fromkeys(tensors, name))
     return modules, groups, mapping
-
-
-def _manifest_totals(modules, passthrough, checkpoint_size):
-    def summarize(rows):
-        roles = [role for module in rows for role in module["roles"]]
-        params = sum(role["rows"] * role["cols"] for role in roles)
-        wire = sum(row["wire_bytes"] for row in rows)
-        resident = sum(row["resident_bytes_resident_mode"] for row in rows)
-        return dict(modules=len(rows), units=len(roles), quantized_params=params, wire_bytes=wire,
-                    wire_bpp=8 * wire / params if params else None, resident_mode_bytes=resident,
-                    resident_mode_bpp=8 * resident / params if params else None)
-
-    rows = modules.values()
-    totals = summarize(rows)
-    disk = sum(row.get("checkpoint_tensor_bytes", row["container_bytes"]) for row in rows)
-    params = totals["quantized_params"]
-    return totals | dict(
-        on_disk_bytes=disk, on_disk_bpp=8 * disk / params if params else None,
-        by_family={family: summarize([row for row in rows if row["family"] == family])
-                   for family in sorted({row["family"] for row in rows})},
-        passthrough_bytes=passthrough, checkpoint_bytes=checkpoint_size,
-        streamed_mode_note="Dense streamed storage depends on the reader. Routed WINDOW classes require resident mode.")

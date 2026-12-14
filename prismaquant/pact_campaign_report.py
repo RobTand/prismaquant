@@ -17,6 +17,7 @@ from .pact_campaign_io import (
 from .pact_campaign_mixed import require_producer_catalog, frame_key, modeled_frame, wire_cells
 from .pact_campaign_plan import block_owners, deployed, manifest_format, sidecar_formats
 from .pact_campaign_roles import EMBEDDING_OWNERS, EDITIONS, OPTIONAL_HEADS, block_format_key, tier_admits, validate_role_formats
+from .pact_checkpoint_files import reconcile_wire_bytes, require_priced_alphabets, sidecar_price
 from .pact_platform_tiers import PLATFORM_TIERS, allowed_formats_for_tier, format_family, platform_tier
 from .pact_v2_binder import PhysicalSchedule, ReplayBindingCache, WorkloadSpec, replay_pareto_v2
 from .pact_v2_cli import replay_proposal_bytes
@@ -45,14 +46,26 @@ def _pareto_curve(rows, loss_scale):
     return ordered
 
 
-def _stage3_curve_point(point, frontier, accounting, fixed_wire):
+def assignment_sidecar(priced, assignment):
+    refs = priced.get("alphabet_refs", {})
+    if not refs:
+        return {}
+    members = priced["members"]
+    labels = [key for key in refs if key.split("/", 1)[1] not in members]
+    labels.extend(frame_key(name, units, assignment) for name, units in members.items())
+    return sidecar_price(priced, labels)
+
+
+def _stage3_curve_point(point, frontier, accounting, fixed_wire, priced=None):
     fixed = accounting["fixed_source_bytes_total"]
     wire = point["wire_bytes"]
+    shared = assignment_sidecar(priced, point["assignment"]) if priced else {}
     ranks = point["resident_by_rank"]
     resident = sum(ranks)
     counts = dict(total_unique_params=accounting["total_unique_params"],
                   unquantizable_unique_params=accounting["unquantizable_unique_params"],
-                  total_disk_bytes=None if fixed is None else wire + fixed + accounting.get("sidecar_bytes", 0),
+                  total_disk_bytes=None if fixed is None else wire + fixed + accounting.get("sidecar_bytes", 0)
+                  + shared.get("shared_alphabet_bytes", 0),
                   total_resident_bytes=resident)
     quantizable = accounting["quantizable_params"]
     planned = accounting["plan_quantizable_params"]
@@ -76,7 +89,7 @@ def _stage3_curve_point(point, frontier, accounting, fixed_wire):
                 resident_by_rank=ranks, payload_bpp=8 * (wire - fixed_wire) / quantizable,
                 loss_ticks=point["loss"], surrogate_loss=point["loss"] / frontier["loss_scale"],
                 workload_ticks=point["workload_ticks"], workload_latency_ms=point["workload_ticks"] / frontier["ticks_per_ms"],
-                **counts, **bpp)
+                **counts, **bpp, **shared)
 
 
 def _replay_sources(priced, price_dir, schedule_raw=None):
@@ -142,12 +155,22 @@ def _realized_wire_formats(prices, schedule, receipt, plan, receipt_dir):
                 "price topology differs from plan")
         topology = topology | {"fixed_wire_manifest": fixed}
     degree = receipt.scope.tensor_parallel
-    if fixed or degree > 1:
-        manifests = {k: ref for k, ref in receipt.evidence.items() if k.startswith("manifest/")}
+    manifests = {k: ref for k, ref in receipt.evidence.items() if k.startswith("manifest/")}
+    if fixed or degree > 1 or manifests:
         require(manifests, "fixed frames require pinned producer manifest evidence")
         for name, ref in manifests.items():
             manifest = read_pin(receipt_dir, {"path": ref.path, "sha256": ref.sha256})
+            if not (fixed or degree > 1 or "shared_alphabets" in manifest):
+                continue
             mapped = deployed(plan, topology, manifest)[0] if plan and (topology is not None or degree > 1) else {}
+            if "shared_alphabets" in manifest:
+                arm = name.removeprefix("manifest/")
+                for rank in range(degree):
+                    key = f"census/{arm}" + (f"/rank-{rank}" if degree > 1 else "")
+                    source = receipt.evidence[key]
+                    census = read_pin(receipt_dir, dict(path=source.path, sha256=source.sha256))
+                    reconcile_wire_bytes(manifest, census)
+                    require_priced_alphabets(prices, mapped, manifest, refs=census["alphabet_refs"], digests=census["wire_digests"])
             if degree > 1:
                 arm = name.removeprefix("manifest/")
                 export = receipt.evidence.get("export/" + arm)
@@ -421,7 +444,7 @@ def _replay_accounting(priced, receipt, owner_index, point, digest):
             keys.append(key)
         rank_wire["wire_bytes_by_rank"] = [sum(priced["rank_wire_bytes"][k][str(rank)] for k in keys)
                                            for rank in range(degree)]
-    return dict(**rank_wire, verdict="pass", point_id=point["point_id"], frontier_sha256=digest,
+    return dict(**rank_wire, **assignment_sidecar(priced, point["assignment"]), verdict="pass", point_id=point["point_id"], frontier_sha256=digest,
                 solve_assignment_sha256=point["assignment_sha256"], replay_assignment_sha256=point["assignment_sha256"],
                 wire_bytes=wire, resident_by_rank=live, manifest_wire_delta_bytes=0, census_resident_delta_bytes=[0] * len(live),
                 container_bytes=containers, routed_container_bytes_by_projection=projections)
@@ -517,7 +540,7 @@ def report_campaign(spec, base, output, *, spec_base=None, replay_recipe=None):
                 proof["wire_bytes_including_shared_bf16"] = point["wire_bytes"] + priced["shared_bf16_bytes"]
             points[point_id] = write(output, track / sub / "replay.json", codec.encoded(proof))
             if not history:
-                curve.append(_stage3_curve_point(point, frontier, accounting, fixed_wire))
+                curve.append(_stage3_curve_point(point, frontier, accounting, fixed_wire, priced))
         cases[name] = dict(status=frontier["status"], first_refusal=frontier["first_refusal"], frontier=front, points=points)
         if not history:
             cases[name].update(_case_policy(frontier) | {k: frontier[k] for k in ("complete", "loss_scale", "ticks_per_ms")})
@@ -699,7 +722,7 @@ def compare_variant_frontiers(variant_reports, base, *, tier_by_variant=None):
             require(frontier["complete"] and frontier["status"] == "complete" and frontier["points"],
                     f"{label}: requires a complete, nonempty frontier")
             contracts[case_name] = policy
-            curve = [_stage3_curve_point(point, frontier, accounting, fixed_wire) for point in frontier["points"]]
+            curve = [_stage3_curve_point(point, frontier, accounting, fixed_wire, prices) for point in frontier["points"]]
             cases[case_name] = dict(**policy, loss_scale=frontier["loss_scale"], ticks_per_ms=frontier["ticks_per_ms"],
                                     pareto_curve=_pareto_curve(curve, frontier["loss_scale"]),
                                     latency_decomposition={p["point_id"]: {k: str(v) for k, v in
@@ -874,6 +897,9 @@ def _campaign_prices(spec, base):
     menus = {edition: _edition_prices(prices, schedule, edition)
              for edition, (prices, schedule, _, _) in variants.items()}
     require(all(shared == provenance and prices["members"] == black["members"]
+                and prices.get("alphabet_tables") == black.get("alphabet_tables")
+                and prices.get("alphabet_refs") == black.get("alphabet_refs")
+                and prices.get("stored_frames") == black.get("stored_frames")
                 and prices["fixed_frames"] == black["fixed_frames"] and prices["quantizable_params"] == black["quantizable_params"]
                 for prices, _, _, shared in variants.values()), "editions have different Stage 0–2 inputs")
     root = Path(black["input_directory"])

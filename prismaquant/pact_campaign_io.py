@@ -1002,7 +1002,14 @@ def readonly_files(paths):
 
 def loader_inventory(checkpoint, *, snapshot=None, readonly=False):
     from tessera.checkpoint_identity import source_inventory
+    from tessera.shared_alphabet import SIDECAR_NAME
     shards = {p.name for p in checkpoint.glob("*.safetensors")}
+    if SIDECAR_NAME in shards:
+        shards.remove(SIDECAR_NAME)
+        if snapshot is not None:
+            snapshot.watch(checkpoint / SIDECAR_NAME)
+        if readonly:
+            readonly_files([checkpoint / SIDECAR_NAME])
     if readonly:
         readonly_files(checkpoint/n for n in shards | {"config.json"})
         if (checkpoint/INDEX).exists():
@@ -1010,6 +1017,8 @@ def loader_inventory(checkpoint, *, snapshot=None, readonly=False):
             declared = campaign_json((checkpoint/INDEX).read_bytes())["weight_map"]
             require(set(declared.values()) == shards, "read-only shard inventory differs from the checkpoint index")
     mapping = source_inventory(checkpoint, snapshot=snapshot)
+    if not (checkpoint / INDEX).exists():
+        mapping = {k: v for k, v in mapping.items() if v != SIDECAR_NAME}
     require(set(mapping.values()) == shards, "safetensors loader inventory differs from the checkpoint index")
     return mapping
 

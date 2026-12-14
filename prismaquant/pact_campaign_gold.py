@@ -8,7 +8,7 @@ from pathlib import Path
 from statistics import mean, stdev
 
 from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256
-from .pact_checkpoint_files import audit_wires, require_sidecar_frames
+from .pact_checkpoint_files import audit_wires, require_priced_alphabets, require_sidecar_frames
 from .pact_campaign_io import (
     cell_attests_launch, campaign_json, campaign_label, pin, read_pin, require, require_campaign_runtime,
     receipt_trace_digests, require_plan_serving_image, verify_served_native_extensions, write,
@@ -559,13 +559,16 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     resident = [row["resident_cuda_bytes"] for row in rows]
     containers = {n:v["container_bytes"] for n,v in modules.items()}
     checkpoint = Path(spec["checkpoint"])
-    digests = audit_wires(checkpoint,modules)
+    manifest = read_pin(output, manifest_ref)
+    refs = {}
+    digests = audit_wires(checkpoint, modules, manifest=manifest, refs=refs)
+    shared = require_priced_alphabets(priced, modules, manifest, refs=refs, digests=digests)
     wire, bpp = payload_accounting(plan, priced, containers)
     from .pact_campaign_control import served_weight_digest
     artifact = dict(weight_content_sha256=served_weight_digest(checkpoint),quantizable_params=priced["quantizable_params"],wire_bytes=wire,container_bytes=containers,
         payload_bpp=bpp,
         wire_digests=digests, exported_wire_sha256=codec.sha256(digests), assignment_sha256=codec.sha256(assignment),
-        manifest=manifest_ref)
+        manifest=manifest_ref, **shared)
     dispatch = dict(gate_ids_sha256=gate, manifest_sha256=manifest_ref["sha256"],
                     frames_sha256=codec.sha256(frames), phases=coverage)
     if head_dispatches:
@@ -589,7 +592,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         require(proposal["__prismaquant__"]["prefill_frontier_replay"]["point_id"] == point["point_id"], "different replay")
         platform, = platforms
         export_metadata = campaign_export_metadata(scope, image=spec["image"], platform=platform,
-            modules=modules, assignment=assignment, manifest=read_pin(output, manifest_ref))
+            modules=modules, assignment=assignment, manifest=manifest)
         arm["tessera_serving_scope"] = export_metadata["tessera_serving_scope"]
         if hessian := export_metadata.get("tessera_hessian"):
             arm["hessian"] = hessian
