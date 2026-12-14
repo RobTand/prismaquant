@@ -891,8 +891,10 @@ def _serving_network(spec, stage, admission, environ):
     if not isinstance(devices, list):
         raise RuntimeError("rdma_devices must be a list")
     for name in devices:
-        if (canonical_absolute(name) is None or not ((path := Path(name)) == _IB and path.is_dir()
-                or path.parent == _IB and path.is_char_device()) or path.resolve() != path):
+        if canonical_absolute(name) is None:
+            raise RuntimeError("invalid RDMA device path")
+        path = Path(name)
+        if not (path == _IB and path.is_dir() or path.parent == _IB and path.is_char_device()) or path.resolve() != path:
             raise RuntimeError("missing or unapproved RDMA device")
     return tuning | {key.upper(): str(config[key]) for key in _RENDEZVOUS}, devices
 

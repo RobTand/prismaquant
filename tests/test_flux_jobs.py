@@ -220,6 +220,10 @@ class FluxJobsTests(unittest.TestCase):
         self.assertFalse((self.record / 'container.json').exists())
         self.assertEqual([(self.record / h / 'container.cid').read_text() for h in hosts], hosts)
         self.assertEqual(self.collect_fixture(submission=saved).status, 'succeeded')
+        collision = self.record / 'container.cid'
+        collision.write_text('unowned')
+        self.assertEqual(self.collect_fixture(submission=saved).status, 'unknown')
+        collision.unlink()
         for host in hosts:
             record = self.record / host / 'container.json'
             raw = record.read_text()
@@ -873,6 +877,7 @@ esac
                     jobs._require_allocation(self.allocation(core_class), self.resources, ranks)
 
     def test_pair_checks_both_hosts_and_only_local_affinity(self):
+        self.enterContext(patch.dict(os.environ, FLUX_JOB_NNODES='2', FLUX_TASK_RANK='0'))
         resources = jobs.FluxResources(2, 3, 0, 60, 'host:sparklina,sparky', nodes=2)
         allocation = self.allocation()
         allocation['execution']['nodelist'] = ['sparky,sparklina']
@@ -898,8 +903,11 @@ esac
             jobs._require_allocation(compressed, pair, {4, 5})
             query.assert_called_once_with(['hostlist', '--expand', 'spark[1-2]'], uri=None)
             query.return_value = 'spark2 spark1\n'
-            with self.assertRaisesRegex(ValueError, 'affinity'):
+            with self.assertRaisesRegex(ValueError, 'task rank'):
                 jobs._require_allocation(compressed, pair, {4, 5})
+            with patch.dict(os.environ, FLUX_TASK_RANK='1'), self.assertRaisesRegex(ValueError, 'affinity'):
+                jobs._require_allocation(compressed, pair, {4, 5})
+        os.environ['FLUX_TASK_RANK'] = '1'
         with patch.object(jobs.socket, 'gethostname', return_value='sparklina'), \
                 patch.object(os, 'sched_getaffinity', return_value={20, 21}):
             jobs._require_allocation(allocation, resources, {4, 5})

@@ -181,7 +181,7 @@ def allocation_hosts(execution, *, uri=None):
             not isinstance(hosts, str) or not hosts for hosts in nodelist):
         raise ValueError('live Flux R requires a nonempty nodelist')
     names = ','.join(nodelist)
-    if '[' in names or ']' in names:
+    if uri is not None or '[' in names or ']' in names:
         return _checked(['hostlist', '--expand', names], uri=uri).split()
     return names.split(',')
 
@@ -772,6 +772,9 @@ def _require_allocation(allocation, resources, ranks):
     if (len(hosts) != resources.nodes or local not in hosts or len(set(hosts)) != len(hosts)
             or resources.nodes > 1 and set(hosts) != set(resources.placement[5:].split(','))):
         raise ValueError('current native allocation host/rank differs')
+    if resources.nodes > 1 and (os.environ.get('FLUX_JOB_NNODES') != str(resources.nodes)
+                                or os.environ.get('FLUX_TASK_RANK') != str(hosts.index(local))):
+        raise ValueError('Flux task rank differs from the live hostlist')
     allocated = _instance_ranks(allocation)
     if len(allocated) != len(hosts) or not allocated <= ranks:
         raise ValueError('current native allocation rank differs')
@@ -990,9 +993,12 @@ def collect_job(submission: FluxSubmission, *, wait: bool = True) -> ExecutionRe
                 from .staged_manifest import read_document
                 resources = FluxResources(**launch['resources'])
                 hosts = resources.placement[5:].split(',') if resources.nodes > 1 else ['']
-                containers = resources.nodes > 1 and any(
-                    (submission.record_dir / host / name).exists()
-                    for host in [*hosts, ''] for name in ('container.json', 'container.cid'))
+                containers = False
+                if resources.nodes > 1:
+                    handles = ('container.json', 'container.cid')
+                    if any((submission.record_dir / name).exists() for name in handles):
+                        raise ValueError('shared container handle in a multi-node job')
+                    containers = any((submission.record_dir / host / name).exists() for host in hosts for name in handles)
                 for host in hosts:
                     directory = submission.record_dir / host
                     scratch = _native_document(read_document(directory / 'scratch.json', 1 << 20)[0])

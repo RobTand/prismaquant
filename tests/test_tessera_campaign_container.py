@@ -110,7 +110,7 @@ def ep_launch(monkeypatch, tmp_path):
     def launch(stage="stage2", *, single=False, owned=False, environment=None, **fields):
         request = dict(pact_stage=stage, container=dict(image="fixture"), checkout_mount=mount,
                        env=runner._spec_contract["pact_container_environment"](stage, "fixture"), **fields)
-        command = ["python3", "-m", "prismaquant.pact_campaign", stage, "/job", "/result"]
+        command = ["python3", "-m", runner._spec_contract["PACT_MODULE"], stage, "/job", "/result"]
         admission = with_admission(gpus=1, record_dir=str(directory))
         if not single:
             admission["hosts"] = ("worker0", "worker1")
@@ -153,8 +153,9 @@ def test_ep_network_rejects_foreign_or_malformed_requests(ep_launch, monkeypatch
         ep_launch(distributed=EP)
 
 
-@pytest.mark.parametrize("stage", ["stage2", "stage4"])
-def test_ep_network_is_explicit_and_recorded_before_create(ep_launch, monkeypatch, tmp_path, stage):
+@pytest.mark.parametrize("stage,mode,device", [("stage2", "host", "/dev/infiniband"), ("stage4", "host", "/dev/infiniband/uverbs0"),
+                                                ("stage4", "none", "/dev/infiniband"), ("stage2", "host", "/dev/kfd")])
+def test_ep_network_is_explicit_and_recorded_before_create(ep_launch, monkeypatch, tmp_path, stage, mode, device):
     from types import SimpleNamespace
 
     ib, cid = "/dev/infiniband", "a" * 64
@@ -177,13 +178,18 @@ def test_ep_network_is_explicit_and_recorded_before_create(ep_launch, monkeypatc
             assert sorted(distributed) == sorted(["MASTER_ADDR=worker0", "MASTER_PORT=29501", "RANK=1",
                                                   "WORLD_SIZE=2", "LOCAL_RANK=0", *(f"{k}={v}" for k, v in tuning.items())])
             Path(argv[argv.index("--cidfile") + 1]).write_text(cid)
-        host = dict(NetworkMode="host", CpusetCpus="21,22,23,30", Devices=[dict(PathOnHost=ib, PathInContainer=ib)])
+        host = dict(NetworkMode=mode, CpusetCpus="21,22,23,30", Devices=[dict(PathOnHost=device, PathInContainer=device)])
         return subprocess.CompletedProcess(argv, int(argv[1] == "container"),
                                            json.dumps([dict(Id=cid, Image="b" * 64, HostConfig=host)]), "")
 
     monkeypatch.setattr(subprocess, "run", podman)
-    monkeypatch.setattr(subprocess, "Popen", lambda *a: SimpleNamespace(wait=lambda: 0, poll=lambda: 0))
-    assert ep_launch(stage, owned=True, distributed=config) == 0
+    allowed = mode == "host" and device != "/dev/kfd"
+    def start(argv):
+        assert allowed and argv[1] == "start"
+        return SimpleNamespace(wait=lambda: 0, poll=lambda: 0)
+    monkeypatch.setattr(subprocess, "Popen", start)
+    code = ep_launch(stage, owned=True, distributed=config)
+    assert code == (0 if allowed else _runner().EXIT_CREATE_FAILED)
     saved = json.loads(record.read_bytes())
     assert saved["removed"] and saved["cidfile"] == str(directory / "container.cid")
     assert {k: saved[k] for k in EP} == EP and saved["network"] == "host"
