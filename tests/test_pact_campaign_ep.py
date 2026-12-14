@@ -95,7 +95,7 @@ def test_live_tp_copies_have_the_same_round_robin_partition(monkeypatch):
         _expert_inventory(probe, plan["stacks"])
 
 
-def _ep_stage2(root, change=None):
+def _ep_stage2(root, change=None, *, fit_change=None):
     import torch
     from safetensors.torch import save
     from prismaquant.digests import DIRECT_ASCII_STRICT as codec
@@ -119,7 +119,8 @@ def _ep_stage2(root, change=None):
     runtime = dict(**QWEN4_CODE, tp=1, ep_size=2, world_size=2, flags={}, packages={}, execution_mode="eager",
                    decode_once="0", contract_sha256=installed_runtime_snapshot().sha256, image_digest=QWEN4_IMAGE.split("@")[1])
     roles = [dict(expert=i, wire=f"expert-{i}") for i in range(4)]
-    manifest = put("manifest", dict(modules={"router": dict(roles=roles)}))
+    fit = dict(tp_size=1, ep_size=2, ranks=[dict(rank=0), dict(rank=1)]) | (fit_change or {})
+    manifest = put("manifest", dict(modules={"router": dict(roles=roles)}, totals=dict(per_rank=fit)))
     frames = [dict(router={f"expert-{i}": {"bytes": i + 4} for i in pair}) for pair in ([0, 1], [2, 3])]
     ranks = [dict(rank=r, tp_rank=0, ep_rank=r, local_expert_ids=_worker(r)["local_expert_ids"],
                   rank_frames_sha256=codec.sha256(frames[r])) for r in range(2)]
@@ -199,6 +200,14 @@ def test_ep_join_rejects_unattested_rank(tmp_path, change):
     from prismaquant.pact_campaign_receipt import assemble_stage2
     _, spec = _ep_stage2(tmp_path, change)
     with pytest.raises(ValueError, match="expert|EP|ep_size"):
+        assemble_stage2(spec, tmp_path, tmp_path / "stage2")
+
+
+@pytest.mark.parametrize("fit", [dict(ep_size=1), dict(tp_size=2), dict(ranks=[dict(rank=0)])])
+def test_ep_join_rejects_inconsistent_export_fit(tmp_path, fit):
+    from prismaquant.pact_campaign_receipt import assemble_stage2
+    _, spec = _ep_stage2(tmp_path, fit_change=fit)
+    with pytest.raises(ValueError, match="ep_size|tp_size|fit ranks"):
         assemble_stage2(spec, tmp_path, tmp_path / "stage2")
 
 

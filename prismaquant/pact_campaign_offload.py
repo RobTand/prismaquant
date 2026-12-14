@@ -13,7 +13,7 @@ from .digests import DIRECT_ASCII_SPACED_STRICT, FILE_BLOCK_BYTES, IncrementalSh
 from .ngram_source import _ngram_layout, table_patterns, table_tensors, validate_table_headers
 from .safetensors_header import read_descriptor_header
 from .staged_manifest import open_regular
-from .pact_campaign_ranks import expert_ranks, producer_parallelism, worker_count
+from .pact_campaign_ranks import campaign_rank_count, expert_ranks, producer_parallelism
 from .pact_campaign_io import bind_source, campaign_json, pin, read_pin, require, source_model_config, write
 from .pact_campaign_roles import validate_serving_targets
 from .pact_embedding import selected_format
@@ -368,7 +368,7 @@ def bind_export(checkpoint, plan, binding, *, composed=True, modules=None, campa
             "served body or configuration differs from export")
     if shared:
         bind_shared_view(shared, checkpoint, mapping)
-    if composed and worker_count(plan) > 1:
+    if composed and campaign_rank_count(plan) > 1:
         require(campaign is not None, "missing rank-frame campaign inputs")
         observed = read_rank_frame_receipt(plan, modules, checkpoint, campaign)
         require(observed == binding["rank_frames"], "served rank frames or roles differ from producer")
@@ -807,11 +807,11 @@ def export_arm(spec, base, output, *, cached_producer=None):
     require(passthrough_identity(checkpoint, exported["tensors"], passthrough) == passthrough,
             "export changed a passthrough tensor")
     rank_frames = []
-    if worker_count(plan, spec) > 1:
+    if campaign_rank_count(plan, spec) > 1:
         from .pact_campaign_plan import deployed
         modules, _ = deployed(plan, topology, manifest, config=config, files=exported["files"])
         rank_frames = read_rank_frame_receipt(plan, modules, checkpoint, spec)
-        require(len(rank_frames) == worker_count(plan), "incomplete producer rank frames")
+        require(len(rank_frames) == campaign_rank_count(plan), "incomplete producer rank frames")
     placement = {}
     if plan.get("expert_parallel", 1) > 1:
         placement["parallelism"] = producer_parallelism(plan, rank_frames)

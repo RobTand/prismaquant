@@ -3736,14 +3736,16 @@ The EP coordinate selects the expert owner. TP varies first.
 Each worker reads the global-to-local map from every live routed module.
 The measurement checks the worker coordinates and the ordered local IDs against the producer partition.
 It rejects missing, repeated or misplaced experts. The plan can select linear or round-robin placement.
-See `tools/pact_runtime_measure.py:154` and `prismaquant/pact_campaign_ranks.py:20`.
+See `tools/pact_runtime_measure.py:153` and `prismaquant/pact_campaign_ranks.py:21`.
 
 The protocol binds TP, EP, host evidence, frame and storage inventories, graph mode, and peak memory.
 The commingling schema uses its existing `tensor_parallel` field for the storage owner count, TP × EP.
 Each arm retains the rank trials. The join takes the maximum for each paired event before it computes the mean.
 The report replays the rank evidence and uses the largest rank for capacity.
 Whole-model accounting still sums all ranks. These checks do not qualify a new serving cell.
-See `prismaquant/pact_campaign_receipt.py:548` and `prismaquant/pact_campaign_report.py:128`.
+When a manifest supplies a fit, it must cover every world rank and declare both sizes.
+A TP-only producer fit cannot attest EP. Pricing and Gold still require a matching scope.
+See `prismaquant/pact_campaign_receipt.py:548` and `prismaquant/pact_campaign_report.py:130`.
 
 Before planning, run `python -m prismaquant.pact_campaign_offload MODEL OUTPUT` on the checkpoint file system.
 Use the returned model path and disk offload pins together.

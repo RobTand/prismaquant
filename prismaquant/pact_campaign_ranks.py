@@ -4,7 +4,7 @@ from .digests import DIRECT_ASCII_STRICT as codec
 from .pact_campaign_io import require
 
 
-def worker_count(plan, *declarations):
+def campaign_rank_count(plan, *declarations):
     """Check the physical dimensions and any explicit claims about the worker count."""
     tp, ep = plan.get("tensor_parallel"), plan.get("expert_parallel", 1)
     require(type(tp) is int and tp > 0 and type(ep) is int and ep > 0,
@@ -21,7 +21,7 @@ def worker_count(plan, *declarations):
 def expert_ranks(plan):
     """Map each world rank to the producer's ordered local expert IDs, per stack."""
     tp, ep = plan["tensor_parallel"], plan["expert_parallel"]
-    ranks = [{} for _ in range(worker_count(plan))]
+    ranks = [{} for _ in range(campaign_rank_count(plan))]
     strategy = plan.get("engine_options", {}).get("expert_placement_strategy", "linear")
     require(strategy in ("linear", "round_robin"), "invalid EP placement")
     for module, layout in plan["stacks"].items():
@@ -58,3 +58,20 @@ def require_expert_ranks(plan, rows):
         local = row.get("local_expert_ids")
         require(exact_json_equals(local, expected) and row.get("local_expert_map_sha256") == codec.sha256(local),
                 "live expert partition differs from producer")
+
+
+def require_campaign_fit_ranks(plan, fit):
+    """Each producer fit rank has one physical TP and EP coordinate."""
+    require(isinstance(fit, dict) and "tp_size" in fit, "missing catalog tp_size")
+    if plan.get("expert_parallel", 1) > 1:
+        require("ep_size" in fit, "missing catalog ep_size")
+    degree = campaign_rank_count(plan, fit)
+    ranks = fit.get("ranks")
+    require(isinstance(ranks, list) and all(isinstance(row, dict) and type(row.get("rank")) is int for row in ranks)
+            and sorted(row["rank"] for row in ranks) == list(range(degree)), "incomplete catalog fit ranks")
+    for row in ranks:
+        owner, lane = divmod(row["rank"], plan["tensor_parallel"])
+        campaign_rank_count(plan, row)
+        for key, n in (("tp_rank", lane), ("ep_rank", owner), ("world_rank", row["rank"])):
+            if key in row:
+                require(exact_json_equals(row[key], n), "different catalog fit ranks")

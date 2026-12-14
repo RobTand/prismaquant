@@ -22,7 +22,7 @@ from prismaquant.pact_campaign_io import require_spark_host, runtime_result, ser
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
 from prismaquant.pact_campaign_io import measured_environment, campaign_label, pin, read_pin, require, source_model_config, write
 from prismaquant.pact_campaign_roles import validate_serving_targets
-from prismaquant.pact_campaign_ranks import require_expert_ranks, worker_count
+from prismaquant.pact_campaign_ranks import campaign_rank_count, require_expert_ranks
 from tools.pact_runtime_live import TraceIndex, live_probe_worker, worker_action
 
 
@@ -156,7 +156,7 @@ def serving_options(plan, spec):
     options = pinned | spec.get("engine_options", {})
     require(all(options[k] == v for k, v in pinned.items()), "engine option differs from the plan")
     require(options.setdefault("load_format", "safetensors") == "safetensors", "campaign requires the safetensors loader")
-    degree = worker_count(plan, spec)
+    degree = campaign_rank_count(plan, spec)
     ep = plan.get("expert_parallel", 1)
     executor = "mp" if degree > 1 else "uni"
     parallel = set()
@@ -232,7 +232,7 @@ def _ep_worker(model, request, stacks):
 
 def _worker_replies(llm, plan, request, group=None):
     """External launchers return one local result each. Bind the gather to this exact call."""
-    degree = worker_count(plan)
+    degree = campaign_rank_count(plan)
     worker = live_probe_worker
     if group is not None:
         import torch.distributed as dist
@@ -416,7 +416,7 @@ def _measure_arm(stage, spec, base, output):
     from importlib.metadata import version
     runtime = dict(**identity, packages={k:version(k) for k in ("vllm", "torch", "transformers")}, flags=flags, tp=plan["tensor_parallel"],
         execution_mode=execution_mode, decode_once=decode_once)
-    degree = worker_count(plan, topo)
+    degree = campaign_rank_count(plan, topo)
     ep = plan.get("expert_parallel", 1)
     if ep > 1:
         runtime.update(ep_size=ep, world_size=degree)

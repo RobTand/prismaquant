@@ -16,8 +16,10 @@ from .pact_campaign_io import (
 )
 from .pact_campaign_mixed import require_producer_catalog, frame_key, modeled_frame, wire_cells
 from .pact_campaign_plan import block_owners, deployed, manifest_format, sidecar_formats
-from .pact_campaign_ranks import worker_count
-from .pact_campaign_receipt import combined_backings, compiled_decode_phase_names, ep_arm_evidence, slowest_rank_trials
+from .pact_campaign_ranks import campaign_rank_count, require_campaign_fit_ranks
+from .pact_campaign_receipt import (
+    _matches_prime, _phase_trials, combined_backings, compiled_decode_phase_names, ep_arm_evidence, slowest_rank_trials,
+)
 from .pact_campaign_roles import EMBEDDING_OWNERS, EDITIONS, OPTIONAL_HEADS, block_format_key, tier_admits, validate_role_formats
 from .pact_checkpoint_files import catalog_stored_blobs, reconcile_wire_bytes, require_priced_alphabets, sidecar_price
 from .pact_platform_tiers import PLATFORM_TIERS, allowed_formats_for_tier, format_family, platform_tier
@@ -130,7 +132,7 @@ def _verify_ep_receipt(plan, receipt, root):
     from statistics import mean
 
     scope, evidence = receipt["scope"], receipt["evidence"]
-    degree = worker_count(plan)
+    degree = campaign_rank_count(plan)
     require(scope["tensor_parallel"] == degree and scope["rank_ownership"] == [f"rank{r}" for r in range(degree)]
             and evidence.get("protocol", {}).get("sha256") == scope["protocol_sha256"], "different EP scope")
 
@@ -147,9 +149,6 @@ def _verify_ep_receipt(plan, receipt, root):
     censuses, summaries, isolated = defaultdict(list), {}, {}
     for arm, refs in arms.items():
         manifest = read("manifest/" + arm, refs["manifest"])
-        if (fit := manifest.get("totals", {}).get("per_rank")) is not None:
-            require("ranks" in fit, "missing EP fit ranks")
-            _catalog_parallelism(plan, {}, fit)
         producer = read("export/" + arm, refs["export_binding"])
         require(producer["manifest_sha256"] == refs["manifest"]["sha256"]
                 and producer["plan_inputs_sha256"] == scope["profile_sha256"]
@@ -164,6 +163,7 @@ def _verify_ep_receipt(plan, receipt, root):
                     and census["measurement"]["plan_inputs_sha256"] == scope["profile_sha256"]
                     and census["measurement"]["source_files_sha256"] == producer["source_files_sha256"]
                     and census["graph_mode"] == scope.get("graph_mode", "none")
+                    and _matches_prime(census["isolated_stream_prime_cycles"], trial)
                     and trial["census_sha256"] == refs["census"][r]["sha256"]
                     and codec.encoded(trial["measurement"]) == codec.encoded(census["measurement"]),
                     "different EP census or trial")
@@ -172,8 +172,11 @@ def _verify_ep_receipt(plan, receipt, root):
             trials.append(trial["rows"])
         draws = slowest_rank_trials(trials, compiled_decode_phases=compiled)
         summaries[arm] = ep_arm_evidence(plan, rows, producer, manifest, draws)
-        isolated[arm] = {p: {m: mean(d[side]["isolated"][m] for d in draws if d["phase"] == p
-                                      for side in ("A", "B")) for m in draws[0]["order"]} for p in scope["phases"]}
+        isolated[arm] = {}
+        for phase in scope["phases"]:
+            samples = _phase_trials(draws, phase, rows[0]["measurement"]["reps"])
+            isolated[arm][phase] = {m: mean(d[side]["isolated"][m] for d in samples for side in ("A", "B"))
+                                    for m in samples[0]["order"]}
     parallel = dict(tp_size=plan["tensor_parallel"], ep_size=plan["expert_parallel"], world_size=degree, arms=summaries)
     require(codec.encoded(parallel) == codec.encoded(protocol.get("parallelism"))
             and codec.encoded(isolated) == codec.encoded(read("synchronous_isolated")), "different EP admission evidence")
@@ -192,7 +195,7 @@ def _receipt_degree(plan, scope):
     if (plan.get("expert_parallel", 1) > 1 and not plan.get("stacks")
             and scope.checkpoint_kind == "operator_fixture" and scope.structure == "dense"):
         return plan["tensor_parallel"]
-    return worker_count(plan)
+    return campaign_rank_count(plan)
 
 
 def _realized_wire_formats(prices, schedule, receipt, plan, receipt_dir):
@@ -411,7 +414,7 @@ def _stage3_inputs(priced, price_dir, sources, combined, solve, catalog_doc=None
                                                       plan_quantizable_params=plan.get("quantizable_params"),
                                                       sidecar_bytes=sum(sizes))
     if plan.get("expert_parallel", 1) > 1 and _receipt_degree(plan, bound.scope) > plan["tensor_parallel"]:
-        require(len(schedule.fixed_resident) == worker_count(plan), "catalog schedule rank count differs")
+        require(len(schedule.fixed_resident) == campaign_rank_count(plan), "catalog schedule rank count differs")
         accounting["parallelism"] = _verify_ep_receipt(plan, cache.document, sources["receipt"].path.parent)
     formats = _realized_wire_formats(priced, schedule, bound, plan, sources["receipt"].path.parent)
     return accounting, schedule, formats, plan
@@ -1122,7 +1125,7 @@ def _catalog_parallelism(plan, topology, fit=None):
         dimensions["ep_size"] = plan.get("expert_parallel", 1)
     if fit is not None and dimensions.get("ep_size", 1) > 1:
         require("ep_size" in fit, "missing catalog ep_size")
-    degree = worker_count(plan, topology, fit or {})
+    degree = campaign_rank_count(plan, topology, fit or {})
     if "fixed_resident" in topology:
         # The header-only plan has TP estimates until the routed owners are known.
         count = len(topology["fixed_resident"])
@@ -1130,14 +1133,7 @@ def _catalog_parallelism(plan, topology, fit=None):
         require(count == degree or (estimate and count == dimensions["tp_size"]),
                 "catalog topology rank count differs")
     if fit is not None and "ranks" in fit:
-        ranks = fit["ranks"]
-        require(isinstance(ranks, list) and all(isinstance(row, dict) and type(row.get("rank")) is int for row in ranks)
-                and sorted(row["rank"] for row in ranks) == list(range(degree)), "incomplete catalog fit ranks")
-        for row in ranks:
-            owner, lane = divmod(row["rank"], dimensions["tp_size"])
-            for key, n in (("tp_rank", lane), ("ep_rank", owner), ("world_rank", row["rank"])):
-                if key in row:
-                    require(type(row[key]) is int and row[key] == n, "different catalog fit ranks")
+        require_campaign_fit_ranks(plan, fit)
     return dimensions
 
 

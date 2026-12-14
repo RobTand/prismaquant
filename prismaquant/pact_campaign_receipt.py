@@ -20,7 +20,7 @@ from .pact_campaign_io import (
     require_plan_serving_image, stage2_split, validate_native_extensions,
 )
 from .pact_campaign_plan import require_group_name, structural_edge_id
-from .pact_campaign_ranks import producer_parallelism, require_expert_ranks, worker_count
+from .pact_campaign_ranks import campaign_rank_count, producer_parallelism, require_campaign_fit_ranks, require_expert_ranks
 from .pact_checkpoint_files import bind_stored_blob, require_stored_blobs
 from .pact_v2_schedule_builder import assemble_commingling_receipt
 from .student_t import student_t_upper_tail
@@ -568,6 +568,8 @@ def slowest_rank_trials(rank_trials, *, compiled_decode_phases=frozenset()):
 def ep_arm_evidence(plan, rows, producer, manifest, combined):
     """Rebuild the admission values from the rank evidence at join and report time."""
     require_expert_ranks(plan, rows)
+    if (fit := manifest.get("totals", {}).get("per_rank")) is not None:
+        require_campaign_fit_ranks(plan, fit)
     frames = producer.get("rank_frames", [])
     require(len(frames) == len(rows), "incomplete EP rank frames")
     require(exact_json_equals(producer.get("parallelism"), producer_parallelism(plan, frames)),
@@ -576,11 +578,12 @@ def ep_arm_evidence(plan, rows, producer, manifest, combined):
     resident, peaks, fixed, workers = [], [], [], []
     for rank, (row, local) in enumerate(zip(rows, frames, strict=True)):
         runtime = row["runtime"]
-        require(worker_count(plan, runtime, row, row["measurement"]) == len(rows)
+        require(campaign_rank_count(plan, runtime, row, row["measurement"]) == len(rows)
                 and exact_json_equals(runtime, rows[0]["runtime"])
                 and exact_json_equals(row["measurement"], rows[0]["measurement"])
                 and exact_json_equals(row.get("rank"), rank) and exact_json_equals(runtime.get("tp"), row["tp_size"])
                 and exact_json_equals(runtime.get("ep_size"), row["ep_size"])
+                and exact_json_equals(runtime.get("ep", row["ep_size"]), row["ep_size"])
                 and exact_json_equals(runtime.get("world_size"), len(rows))
                 and row.get("graph_mode") == runtime.get("graph_mode", "none"), "different EP runtime")
         require(all(exact_json_equals(op["rank"], rank) for op in row["operators"].values())
@@ -736,7 +739,7 @@ def assemble_stage2(spec, base, output):
     require_trace_pair(spec, base, plan=plan, **populations)
     check_source_spans(populations, spans)
     coordinates, synchronous = windows.coordinates, {}
-    ranks = range(worker_count(plan, topo, spec))
+    ranks = range(campaign_rank_count(plan, topo, spec))
     ep_arms = {}
     observed_binaries = {str(r): {} for r in ranks}
     censuses = defaultdict(list)
@@ -816,7 +819,7 @@ def assemble_stage2(spec, base, output):
             for filename, digest in validate_native_extensions(census.get("native_extensions")).items():
                 observed_binaries[str(r)].setdefault(filename, set()).add(digest)
             require(exact_json_equals(runtime["tp"], plan["tensor_parallel"])
-                    and worker_count(plan, runtime, census, inputs) == len(ranks), "measured world size differs from topology")
+                    and campaign_rank_count(plan, runtime, census, inputs) == len(ranks), "measured world size differs from topology")
             require(_matches_prime(prime, trials) and exact_json_equals(trials["measurement"], inputs),
                     "different trial calibration or stream prime")
             phase_shapes = windows.add(split, inputs["phases"])
@@ -943,7 +946,7 @@ def assemble_stage2(spec, base, output):
         measured["runtime_image"] = image
     expected = spec["scope"]
     if ep_arms:
-        worker_count(plan, expected)
+        campaign_rank_count(plan, expected)
         # The closed commingling schema calls the number of storage owners tensor_parallel.
         expected = {k: v for k, v in expected.items()
                     if k not in ("tensor_parallel", "expert_parallel", "tp_size", "ep_size", "world_size")}
