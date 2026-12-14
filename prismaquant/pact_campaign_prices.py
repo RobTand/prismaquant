@@ -12,7 +12,9 @@ from .pact_campaign_io import (
 )
 from .pact_campaign_mixed import lookup_prices, campaign_mixed_specs, check_anchor_roles, wire_cells, modeled_frame, modeled_roles_digest, frame_key, require_producer_catalog
 from .pact_platform_tiers import allowed_formats_for_tier
-from .pact_checkpoint_files import frame_identity, frame_price_identity, sidecar_frame_identity
+from .pact_checkpoint_files import (
+    catalog_stored_blobs, frame_identity, frame_price_identity, require_stored_blobs, sidecar_frame_identity,
+)
 from .pact_v2_block import BlockOption
 from .pact_embedding import EMBEDDING_OWNERS, lookup_bytes, rank_bytes, reference_format
 from .pact_campaign_plan import (
@@ -284,6 +286,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
     times = defaultdict(list)
     head_plan = {"output_head_tensor": "lm_head.weight"} if historical else inputs
     has_shared = False
+    stored_blobs = None
     for (arm, rank), census_key in sorted(wanted.items()):
         census = evidence(census_key)
         checks = census.get("price_checks")
@@ -308,13 +311,22 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                     and trials_doc.get("rows")
                     and all(row.get("order") == order for row in trials_doc["rows"]),
                     f"measured trace order differs from Stage 2 trials for {arm}")
+        export = f"export/{arm}"
+        if degree > 1 or "export_binding_sha256" in census or export in ev:
+            require(export in ev and census.get("export_binding_sha256") == ev[export].sha256,
+                    "census differs from export binding")
+            if rank == 0:
+                producer = evidence(export)
+                require(producer["manifest_sha256"] == ev[f"manifest/{arm}"].sha256
+                        and producer["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"], "different producer rank frames")
+                if "stored_blobs" in producer:
+                    require_producer_catalog(receipt, spec["catalog"])
+                    if stored_blobs is None:
+                        stored_blobs = catalog_stored_blobs(catalog)
+                    require_stored_blobs(producer, stored_blobs)
         if degree > 1:
-            producer = evidence(f"export/{arm}")
             frames = producer["rank_frames"][rank]
-            require(census["export_binding_sha256"] == ev[f"export/{arm}"].sha256
-                    and producer["manifest_sha256"] == ev[f"manifest/{arm}"].sha256
-                    and producer["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
-                    and census["rank_frames_sha256"] == codec.sha256(frames) and frames.keys() == modules.keys()
+            require(census["rank_frames_sha256"] == codec.sha256(frames) and frames.keys() == modules.keys()
                     and census["rank_wire_bytes"] == {m:sum(f["bytes"] for f in by_key.values())
                                                        for m,by_key in frames.items()}, "different producer rank frames")
         shared_bytes = _capture_alphabets(census, manifest, modules, alphabets)

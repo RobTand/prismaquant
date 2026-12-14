@@ -230,7 +230,8 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
                 (group, scheme), = ((key, row) for key, row in groups.items() if row["targets"] == [native])
                 use = TableUse(tables)
                 parts = verified_module_tensors(native, original, scheme, frozen, mapped, remainder, headers,
-                                                head=is_output_head(info, plan), tables=use, stored_blobs=stored_blobs,
+                                                head=is_output_head(info, plan), tables=use,
+                                                stored_blobs=stored_blobs if tables else None,
                                                 stored=priced.get("stored_frames", {}).get(f"{info['format']}/{block}"))
                 if use.used:
                     arm_refs[block] = sorted(use.used)

@@ -16,6 +16,7 @@ from .pact_campaign_roles import (
     is_embedding_weight, optional_component, require_distinct_block_owners, routed_rungs, tie_word_embeddings_flags,
     tier_admits, validate_serving_targets,
 )
+from .pact_wire_catalog import wire_roles
 from .source_read_plan import read_safetensors_header, tensor_span
 
 
@@ -232,15 +233,35 @@ def reconcile_wire_bytes(manifest, census):
     return size
 
 
+def _valid_stored_blob(pin):
+    return (isinstance(pin, dict) and type(pin.get("stored_blob_bytes")) is int and pin["stored_blob_bytes"] > 0
+            and is_sha256hex(pin.get("stored_blob_sha256")) and is_sha256hex(pin.get("shared_alphabet_sha256")))
+
+
 def bind_stored_blob(pins, row):
     """Bind both representations by the standalone SHA-256 from a pinned producer catalog."""
     if "stored_blob_sha256" not in row:
         return
     digest = row["blob_sha256"]
     pin = {key: row.get(key) for key in ("stored_blob_bytes", "stored_blob_sha256", "shared_alphabet_sha256")}
-    require(is_sha256hex(digest) and is_sha256hex(pin["stored_blob_sha256"]) and is_sha256hex(pin["shared_alphabet_sha256"])
-            and type(pin["stored_blob_bytes"]) is int and pin["stored_blob_bytes"] > 0
-            and pins.setdefault(digest, pin) == pin, f"invalid or conflicting stored blob pin for {digest}")
+    require(is_sha256hex(digest) and _valid_stored_blob(pin) and pins.setdefault(digest, pin) == pin,
+            f"invalid or conflicting stored blob pin for {digest}")
+
+
+def catalog_stored_blobs(catalog):
+    pins = {}
+    for units in catalog.values():
+        for record in units.values():
+            for row in wire_roles(record):
+                bind_stored_blob(pins, row)
+    return pins
+
+
+def require_stored_blobs(binding, pins):
+    stored = binding.get("stored_blobs", {})
+    require(isinstance(stored, dict) and all(_valid_stored_blob(pin) and pin == pins.get(digest)
+                                            for digest, pin in stored.items()),
+            "export stored_blobs differ from the producer catalog")
 
 
 def _verify_shared_blob(blob, pin, tables, error):
@@ -248,14 +269,15 @@ def _verify_shared_blob(blob, pin, tables, error):
     from tessera.shared_alphabet import verify_table
     from tessera.unit_codec import window_table_bytes
 
+    require(_valid_stored_blob(pin), error)
     head = parse_head(blob)
     manifest = head.manifest
     digest = manifest.shared_alphabet_sha256
     require(head.schema_minor == SHARED_ALPHABET_SCHEMA_MINOR and digest is not None
-            and digest.hex() == pin.get("shared_alphabet_sha256")
+            and digest.hex() == pin["shared_alphabet_sha256"]
             and head.region_bytes == max(t.exact_bytes for t in manifest.terminals)
-            and head.region_offset + head.region_bytes == len(blob) == pin.get("stored_blob_bytes")
-            and bytes_sha256hex(blob) == pin.get("stored_blob_sha256"), error)
+            and head.region_offset + head.region_bytes == len(blob) == pin["stored_blob_bytes"]
+            and bytes_sha256hex(blob) == pin["stored_blob_sha256"], error)
     verify_table(digest, tables, window_table_bytes(manifest, tables.grids if isinstance(tables, TableUse) else None))
 
 
@@ -266,6 +288,7 @@ def _checked_members(data, module, ordered, tables, error, *, pinned, stored_blo
     from tessera.shared_alphabet import hydrate_shared_alphabet
     from tessera.unit_codec import window_table_bytes
 
+    require(stored_blobs is None or isinstance(stored_blobs, dict), error)
     direct = (pinned or module.get("structure") == "embedding_gather") and all(
         "cached_blob_sha256" not in role for role in ordered)
     try:
@@ -276,7 +299,7 @@ def _checked_members(data, module, ordered, tables, error, *, pinned, stored_blo
             require((member.name, member.rows) == (role["role"], role["rows"])
                     and ("blob_bytes" not in role or role["blob_bytes"] == size), error)
             cached = role.get("cached_blob_sha256")
-            if stored_blobs and cached in stored_blobs:
+            if stored_blobs and is_sha256hex(cached) and cached in stored_blobs:
                 require(role.get("blob_bytes") == size, error)
                 _verify_shared_blob(member.blob, stored_blobs[cached], tables, error)
                 continue
@@ -343,7 +366,8 @@ def audit_wires(checkpoint, modules, *, complete=True, manifest=None, refs=None,
 def wire_census(checkpoint, modules, manifest, binding):
     tables = authenticated_tables(checkpoint, manifest, binding=binding)
     refs = {}
-    digests = audit_wires(checkpoint, modules, tables=tables, refs=refs, stored_blobs=binding.get("stored_blobs"))
+    digests = audit_wires(checkpoint, modules, tables=tables, refs=refs,
+                          stored_blobs=binding.get("stored_blobs") if tables else None)
     census = dict(wire_container_bytes={name: info["container_bytes"] for name, info in modules.items()},
                   wire_digests=digests, **alphabet_record(manifest), **alphabet_inventory(tables, refs))
     reconcile_wire_bytes(manifest, census)
@@ -571,7 +595,8 @@ def verify_catalog_shards(root, recipe, catalog, *, stored_blobs=None):
             head = len(roles) == 1 and roles[0]["tensor"].removesuffix(".weight") in head_names
             use = TableUse(tables)
             remaining.difference_update(verified_module_tensors(
-                name, module, group, root, mapping, remaining, headers, head=head, tables=use, stored_blobs=stored_blobs))
+                name, module, group, root, mapping, remaining, headers, head=head, tables=use,
+                stored_blobs=stored_blobs if tables else None))
             if use.used:
                 refs[filename] = sorted(use.used)
             runtime = row.get("runtime_module", name)

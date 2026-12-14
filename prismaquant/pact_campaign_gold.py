@@ -8,7 +8,9 @@ from pathlib import Path
 from statistics import mean, stdev
 
 from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256
-from .pact_checkpoint_files import audit_wires, require_priced_alphabets, require_sidecar_frames
+from .pact_checkpoint_files import (
+    audit_wires, authenticated_tables, catalog_stored_blobs, require_priced_alphabets, require_sidecar_frames,
+)
 from .pact_campaign_io import (
     cell_attests_launch, campaign_json, campaign_label, pin, read_pin, require, require_campaign_runtime,
     receipt_trace_digests, require_plan_serving_image, verify_served_native_extensions, write,
@@ -376,7 +378,7 @@ def matches_serving_scope(runtime, scope):
 
 
 def served_arm(spec, base, output, plan, modules, assignment, runtime, call, forward, labels, manifest_ref, scope, scales,
-               *, contract_raw, stored_blobs=None):
+               *, contract_raw):
     """Score one teacher or one served arm on the gate of one Stage 2 receipt.
 
     The receipt fixes the gate and the trace pair. ``stage4_scope`` requires ``spec["gate_ids"]`` to be the
@@ -474,8 +476,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
                     f"served roles or activation scales differ from priced wires at {name}")
         if sidecars := {name: modules[name] for name in sidecar_formats(plan, modules)}:
             # No measured forward dispatches a sidecar through an operator. Compare its bytes before the workload.
-            require_sidecar_frames(priced, sidecars, audit_wires(Path(spec["checkpoint"]), sidecars, complete=False,
-                                                               stored_blobs=stored_blobs))
+            require_sidecar_frames(priced, sidecars, audit_wires(Path(spec["checkpoint"]), sidecars, complete=False))
         coverage, platforms = run_workload(phases, protocol["gate_phases"], ids, dispatch_scope,
                                            dispatched, labels, launches, forward, head=head_name)
         native = sum(len(ops) for phase in coverage.values() for ops in phase["ranks"])
@@ -561,8 +562,13 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     containers = {n:v["container_bytes"] for n,v in modules.items()}
     checkpoint = Path(spec["checkpoint"])
     manifest = read_pin(output, manifest_ref)
+    tables = authenticated_tables(checkpoint, manifest)
+    stored_blobs = None
+    if tables and "producer_catalog" in stage2["evidence"]:
+        producer = read_pin(receipt_dir, stage2["evidence"]["producer_catalog"])
+        stored_blobs = catalog_stored_blobs(producer["catalog"])
     refs = {}
-    digests = audit_wires(checkpoint, modules, manifest=manifest, refs=refs, stored_blobs=stored_blobs)
+    digests = audit_wires(checkpoint, modules, tables=tables, refs=refs, stored_blobs=stored_blobs)
     shared = require_priced_alphabets(priced, modules, manifest, refs=refs, digests=digests)
     wire, bpp = payload_accounting(plan, priced, containers)
     from .pact_campaign_control import served_weight_digest

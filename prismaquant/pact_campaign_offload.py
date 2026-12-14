@@ -327,13 +327,13 @@ def _stage_cached_units(directory, catalogs, *, stored_blobs=None):
     for root, catalog, assignments in catalogs:
         for name, fmt in assignments.items():
             for row in catalog_roles(catalog, fmt, name):
-                if stored_blobs is not None:
-                    bind_stored_blob(stored_blobs, row)
                 path = Path(row["rel_path"])
                 if root is not None:
                     require(not path.is_absolute(), f"MTP wire path must be relative: {path}")
                     path = (root / path).resolve()
                     require(path.is_relative_to(root), f"MTP wire path escapes shard root: {path}")
+                elif stored_blobs is not None:
+                    bind_stored_blob(stored_blobs, row)
                 digest, size = row["blob_sha256"], row["blob_bytes"]
                 target = directory / (digest + ".tessera")
                 if target in staged:

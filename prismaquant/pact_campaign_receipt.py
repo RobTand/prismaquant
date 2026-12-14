@@ -20,6 +20,7 @@ from .pact_campaign_io import (
     require_plan_serving_image, stage2_split, validate_native_extensions,
 )
 from .pact_campaign_plan import require_group_name, structural_edge_id
+from .pact_checkpoint_files import bind_stored_blob, require_stored_blobs
 from .pact_v2_schedule_builder import assemble_commingling_receipt
 from .student_t import student_t_upper_tail
 
@@ -679,13 +680,15 @@ def assemble_stage2(spec, base, output):
     group_geometry = {}
     runtime, phases, prime, order, phase_shapes = None,None,None,None,None
     assignments = {"fit":set(), "gate":set()}
+    stored_blobs = {}
     if "catalog" in spec:
         catalog = campaign_json(copy("producer_catalog", spec["catalog"]))
         require(catalog["plan_inputs"]["sha256"] == spec["plan_inputs"]["sha256"],
                 "producer catalog belongs to a different plan")
         for fmt, units in catalog["catalog"].items():
             for unit in units:
-                catalog_roles(catalog["catalog"], fmt, unit)
+                for row in catalog_roles(catalog["catalog"], fmt, unit):
+                    bind_stored_blob(stored_blobs, row)
     for arm, records in spec["arms"].items():
         campaign_label(arm)
         manifest = copy(f"manifest/{arm}",records["manifest"])
@@ -697,12 +700,6 @@ def assemble_stage2(spec, base, output):
                     parts = catalog_roles(catalog["catalog"], info["role_formats"][unit], unit)
                     require(role_digest([p["blob_sha256"] for p in parts]) == role["cached_blob_sha256"],
                             f"{unit}: Stage 2 manifest differs from producer catalog")
-        if len(ranks) > 1:
-            producer = campaign_json(copy(f"export/{arm}",records["export_binding"]))
-            require(producer["manifest_sha256"] == records["manifest"]["sha256"]
-                    and producer["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
-                    and producer["source_files_sha256"] == spec["source_files"]["sha256"]
-                    and len(producer["rank_frames"]) == len(ranks), "different producer rank manifest")
         rank_trials = []
         placements = []
         affine_rank_ops = []
@@ -713,10 +710,21 @@ def assemble_stage2(spec, base, output):
             census = campaign_json(copy(f"census/{arm}{suffix}",records["census"][r]))
             trials = campaign_json(copy(f"trials/{arm}{suffix}",records["trials"][r]))
             require(trials["census_sha256"] == records["census"][r]["sha256"], "trial census differs")
+            if len(ranks) > 1 or "export_binding_sha256" in census:
+                require("export_binding" in records and census.get("export_binding_sha256") == records["export_binding"]["sha256"],
+                        "census differs from export binding")
+                if r == 0:
+                    producer = campaign_json(copy(f"export/{arm}", records["export_binding"]))
+                    require(producer["manifest_sha256"] == records["manifest"]["sha256"]
+                            and producer["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
+                            and producer["source_files_sha256"] == spec["source_files"]["sha256"]
+                            and (len(ranks) == 1 or len(producer["rank_frames"]) == len(ranks)), "different producer rank manifest")
+                    require_stored_blobs(producer, stored_blobs)
+            elif "export_binding" in records:
+                require("stored_blobs" not in read_pin(base, records["export_binding"]), "census omits export binding")
             if len(ranks) > 1:
                 expected = {m:sum(f["bytes"] for f in table.values()) for m,table in producer["rank_frames"][r].items()}
-                require(census["export_binding_sha256"] == records["export_binding"]["sha256"]
-                        and census["rank_frames_sha256"] == codec.sha256(producer["rank_frames"][r])
+                require(census["rank_frames_sha256"] == codec.sha256(producer["rank_frames"][r])
                         and exact_json_equals(census["rank_wire_bytes"], expected), "rank wire differs from producer manifest")
             inputs = census["measurement"]
             require(inputs.get("route_capture_sha256") == evidence.get("route_capture", {}).get("sha256"),

@@ -12,12 +12,12 @@ from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, file_sha25
 from .io_engine import _digest_verify_workers, ordered_io_windows
 from .pact_campaign_io import (
     Wave2CRecords, campaign_case_inputs, campaign_json, campaign_label, campaign_solve_json, catalog_roles, pin, pinned_bytes, read_pin, recorded_wave2c,
-    recorded_trace_digests, require, role_digest, source_model_accounting, trace_digests, wire_roles, write,
+    recorded_trace_digests, require, role_digest, source_model_accounting, trace_digests, write,
 )
 from .pact_campaign_mixed import require_producer_catalog, frame_key, modeled_frame, wire_cells
 from .pact_campaign_plan import block_owners, deployed, manifest_format, sidecar_formats
 from .pact_campaign_roles import EMBEDDING_OWNERS, EDITIONS, OPTIONAL_HEADS, block_format_key, tier_admits, validate_role_formats
-from .pact_checkpoint_files import bind_stored_blob, reconcile_wire_bytes, require_priced_alphabets, sidecar_price
+from .pact_checkpoint_files import catalog_stored_blobs, reconcile_wire_bytes, require_priced_alphabets, sidecar_price
 from .pact_platform_tiers import PLATFORM_TIERS, allowed_formats_for_tier, format_family, platform_tier
 from .pact_v2_binder import PhysicalSchedule, ReplayBindingCache, WorkloadSpec, replay_pareto_v2
 from .pact_v2_cli import replay_proposal_bytes
@@ -1231,12 +1231,7 @@ def authenticate_catalog_recipe(spec_path, catalog, recipe):
     prices = pin(base, spec["variants"]["blackwell"]["prices"]).path
     require(recipe["resident_backings"] == _resident_backings(priced, prices, shards),
             "resident backings differ from the spec")
-    stored_blobs = {}
-    for units in producer["catalog"].values():
-        for record in units.values():
-            for row in wire_roles(record):
-                bind_stored_blob(stored_blobs, row)
-    return stored_blobs
+    return catalog_stored_blobs(producer["catalog"])
 
 
 def _optional_residency(spec, base, priced, variants):
