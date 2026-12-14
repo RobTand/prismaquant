@@ -1573,9 +1573,9 @@ rules; malformed native pairs refuse before an ordinary HF load. Ordinary
 floating-point sources retain that load path. Fisher keeps FP32 gradients;
 validation keeps its effective evaluation dtype.
 
-Native source bindings use `prismaquant.source_model_binding.v2` and bind the
-existing checkpoint identity, effective dtype and
-`prismaquant.native_fp8_source_decode.v1`. They cover text heads and body,
+The October source bindings used `prismaquant.source_model_binding.v2` with
+the checkpoint identity, effective dtype and the v1 decoder. The current
+decoder is `prismaquant.native_fp8_source_decode.v2` (#6377). They cover text heads and body,
 not MTP or visual delivery. Old native cache directories and trusted shards
 require a fresh build. Ordinary-source v1 bindings retain their trust policy.
 Fresh expert provenance identifies its new measurements; it does not qualify
@@ -3702,6 +3702,31 @@ by default. Source citations are to this rebased branch.
 | capture_load_policy, including nested fields | Comparability: refuse | Selects capture loading/verification behavior. tessera_joint_aura.py:1944 |
 | source_capture_compatibility, including nested fields | Comparability: refuse | Carries the source/capture compatibility contract. tessera_joint_aura.py:1945 |
 | max_render_bytes | Comparability: refuse | Explicit qualification resource configuration remains bound. tessera_joint_aura.py:1946 |
+
+## Checkpoint source views and scale costs (#6377)
+
+`source_read_plan.SourceTensorDescriptor` binds the physical weight and scale
+keys, dtypes, block grid, arithmetic and logical shape. Read declarations from
+the model or its text configuration, including nested `quantization_config`.
+The planner counts logical parameters and excludes scale planes. File-backed
+tables retain their own 1×32 grid and stay outside the quantizer.
+
+The wire reader and the streamed teacher decode the same source planes.
+MXFP4 stores two E2M1 codes per byte along K, low nibble first. Integer
+repacking preserves code 8. The floating view normalizes both zeros.
+E8M0 bytes 0 and 255 mean 2⁻¹²⁷ and NaN. Block FP8 uses the declared grid,
+including 32×32, 128×128 and 1×32. `cast_multiply_order` defaults to
+`f32_before_cast`. Select `bf16_before_multiply` for BF16 operands.
+The native decoder now binds `prismaquant.native_fp8_source_decode.v2`.
+Rebuild native caches and retained costs that used the v1 decoder.
+Admission charges packed bytes, scales and the logical decode workspace.
+The existing expert reader splits the load into bounded chunks.
+
+Stock RTN resolves ties toward the lower signed value. Native weight packing
+uses the lower magnitude. Served activation rounding uses nearest even.
+A Tessera LUT index costs four bits per `scale_group_k` weights.
+K of 16 (default), 32 and 64 costs 0.25, 0.125 and 0.0625 bpp respectively.
+Pricing does not grant serving eligibility.
 
 ## Campaign checkpoint, stream journal and wire reader
 
@@ -9695,7 +9720,7 @@ declared input is then read through a lifetime-pinned lease window
   instead of opening the pool copy;
 - For FP8 weights, `_build_fp8_scale_inv_map` passes the staged config to
   `_declared_weight_block_size`, `source_read_plan.declared_fp4_expert_dtype`
-  and `_check_declared_mxfp4_scale_fmt`. DeepSeek-V4's `fp8_scale_pairs` reads
+  and `source_read_plan.check_mxfp4_scale_fmt`. DeepSeek-V4's `fp8_scale_pairs` reads
   the supplied index. For live head tensors, `streaming_source_plan` uses
   the supplied model or builds a meta skeleton.
   Nor does a Qwen3.5-MoE source reach its profile's own index read (`source_tensor_name`).
@@ -24138,7 +24163,7 @@ The hybrid stage also binds the raw cost bytes
 Native retained-cost admission remains strict in dev mode.
 For a native source, ordinary text cost cells require `source_model_binding.v2`.
 The binding covers shards, config, index, root Python metadata, effective dtype
-and `prismaquant.native_fp8_source_decode.v1`.
+and `prismaquant.native_fp8_source_decode.v2`.
 Profile-declared MTP and visual rows carry checkpoint-and-dtype evidence.
 Each sidecar row carries one evidence form.
 `prepriced_cost.checkpoint_only_cost_qnames` identifies these regions through the profile schedule.
@@ -30401,7 +30426,7 @@ pre-guard directories. Native decoded sources require a fresh directory.
 Source-aware producers bind the original checkpoint's safetensors, source
 metadata and effective load dtype. Ordinary sources use
 `prismaquant.source_model_binding.v1`; actual mapped block-scaled FP8 text
-sources use v2 with `prismaquant.native_fp8_source_decode.v1`.
+sources use v2 with `prismaquant.native_fp8_source_decode.v2`.
 The existing checkpoint identity owner uses mutation-sensitive stat reuse for
 this binding, even in dev mode; recorded-provenance callers keep their existing
 policy. The resident base sidecar owns the binding for dense and packed-only

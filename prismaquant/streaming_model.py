@@ -32,7 +32,7 @@ from .streaming_skeleton import (
 )
 from .source_read_plan import (
     select_source_tensors, check_sealed_selection, source_geometry,
-    _PACKED_BYTE_DTYPES,
+    _PACKED_BYTE_DTYPES, separate_scale_planes, source_setting,
     declared_expert_dtype_covers,
     declared_fp4_expert_dtype,
 )
@@ -288,8 +288,7 @@ def _bypass_hf_fp8_module_rewrite(model_path: str, *, source_authentication=None
         if source_authentication is not None:
             raise
         return False
-    qc = cfg.get("quantization_config") or {}
-    if qc.get("quant_method") != "fp8" or "weight_block_size" not in qc:
+    if source_setting(cfg, "quant_method") != "fp8" or source_setting(cfg, "weight_block_size") is None:
         return False
     from .model_profiles import DeadVendoredOverrideError, profile_from_config
 
@@ -542,14 +541,11 @@ def _resident_source_demand(model, *, dtype, heads, layers_prefix, num_layers,
                             pack_experts, merge_concat, resource_probe=None, device=None):
     """Bound final state and one serialized head/layer source window.
 
-    R is its raw payload, S its scale payload, and X its logical bytes at
-    the wider of BF16 and installed precision. The existing gather/decode
-    owners can hold raw/stack copies, BF16 code/product/tail-scale planes,
-    and a packed/concat/compaction or final-cast destination. Charge
-    2R+2X+2S to host staging and 2R+5X+2S to device transients. These are
-    conservative allocation bounds, not a measured peak. FP8 tail repeats
-    are capped by logical axes. Overlapping repeated planes use below 4X;
-    scale conversion and other decoded values keep that stage within 5X.
+    R and S count the physical weight and scale bytes. X counts logical
+    bytes at the wider of BF16 and installed precision. Each packed byte
+    expands to two values. Reserve 2R+2X+2S for host staging and 2R+5X+2S
+    for device work, including the FP32 decode and final conversion.
+    Apply the same bounds to each admitted expert chunk.
     """
     from .source_read_plan import read_safetensors_header, tensor_span
 
@@ -605,7 +601,8 @@ def _resident_source_demand(model, *, dtype, heads, layers_prefix, num_layers,
         scales = [fp8_scale_inv_map[name] for pairs in selected.values()
                   for name, _ in pairs if name in fp8_scale_inv_map]
         raw, scale = payload_bytes(weights), payload_bytes(scales)
-        geometry = source_geometry(selected, headers)
+        geometry = source_geometry(selected, headers, mxfp4=getattr(fp8_scale_inv_map, "mxfp4_names", ()),
+                                   scale_map=fp8_scale_inv_map)
         win_cpu, win_dev = transients(raw, expanded[window], scale)
         destinations = {}
         if window != "head":
@@ -814,12 +811,7 @@ class StreamingContext:
         self.prefetch_workers = int(prefetch_workers)
         self.prefetch_min_available_bytes = int(prefetch_min_available_bytes or 0)
         self.prefetch_memory_skips = 0
-        # Native-FP8 checkpoint dequant map: `{live_weight_key:
-        # (shard_path, scale_inv_ckpt_key)}`. When non-empty, every
-        # per-layer reload via `_read_layer_to_device` applies the
-        # 128x128 block dequant inline so `mod.weight` holds true
-        # dequanted weights, not raw fp8 codes cast to bf16. Empty dict
-        # for BF16-native checkpoints — loader path is unchanged.
+        # Each live scaled weight maps to its scale shard and physical key.
         self.fp8_scale_inv_map = fp8_scale_inv_map or {}
         # Optional per-expert -> packed-3D bridge for checkpoints that ship
         # MoE experts unfused while the live module is packed. None for
@@ -1298,7 +1290,8 @@ class StreamingContext:
         """Check all body slots from headers before the cache builder writes renders."""
         selected = select_source_tensors(self.weight_shard, self.weight_ckpt, [self.layers_prefix])
         geometry = source_geometry(
-            selected, {}, mxfp4=getattr(self.fp8_scale_inv_map, "mxfp4_names", ()))
+            selected, {}, mxfp4=getattr(self.fp8_scale_inv_map, "mxfp4_names", ()),
+            scale_map=self.fp8_scale_inv_map)
         if self.expert_packer is not None:
             self.expert_packer(geometry)
         if self.concat_merger is not None:
@@ -1951,21 +1944,6 @@ def _build_streaming_context(model_path: str, *,
             model_path, multimodal=multimodal, **authenticated,
             **({'profile': profile} if (original_material or source_authentication is not None) else {}),
             **({'live_name': scope.live_name} if scope is not None else {}))
-        # Native-FP8 source dequant map. Populated only for checkpoints that
-        # ship `.weight_scale_inv` siblings (MiniMax-M2/M2.7, DeepSeek-V3).
-        # Empty dict for plain BF16 checkpoints — `_read_layer_to_device`
-        # then skips the dequant pass entirely. This map is THE fix for the
-        # probe/cost/export mismatch where the streaming loader previously
-        # cast fp8 codes to bf16 without applying the 128x128 block scale,
-        # leaving every downstream pass operating on raw codes (range ±448)
-        # instead of true weights (range ±0.2).
-        fp8_scale_inv_map = _build_fp8_scale_inv_map(
-            model_path, multimodal=multimodal, **authenticated,
-            **({'profile': profile, 'config': active_config}
-               if (original_material or source_authentication is not None) else {}))
-        fp4_source = declared_fp4_expert_dtype(
-            model_path, **({'config': active_config}
-                           if (original_material or source_authentication is not None) else {}))
     row_files = frozenset()
     if not source_snapshot_only:
         from .io_engine import ENGINE
@@ -1975,12 +1953,22 @@ def _build_streaming_context(model_path: str, *,
             config=active_config if active_config is not None else getattr(profile, "_declared_config", None),
             file_backed_tables=file_backed_tables,
             source_authentication=source_authentication, replica_binding=replica_binding, submit_read=ENGINE.submit)
+    with observe_source_read():
+        # Keep scale planes outside the live module roster. Decode them with their source weights.
+        fp8_scale_inv_map = _build_fp8_scale_inv_map(
+            model_path, multimodal=multimodal, active_weights=weight_shard, **authenticated,
+            **({'profile': profile, 'config': active_config}
+               if (original_material or source_authentication is not None) else {}))
+        fp4_source = declared_fp4_expert_dtype(
+            model_path, **({'config': active_config}
+                           if (original_material or source_authentication is not None) else {}))
+    separate_scale_planes(weight_shard, weight_ckpt, fp8_scale_inv_map)
     expert_packer = _build_expert_packer(model, weight_ckpt)
     concat_merger = _build_concat_merger(model, weight_ckpt)
     resident_demand = window = None
     if resident_resource_check is not None:
-        if source_snapshot_only or source_scope is not None or fp4_source:
-            raise ValueError("resident source delivery requires a text body without packed FP4")
+        if source_snapshot_only or source_scope is not None:
+            raise ValueError("resident source delivery requires a text body")
         resident_demand = _resident_source_demand(
             model, dtype=dtype, heads=_head_prefixes(model, base_prefix),
             layers_prefix=layers_prefix, num_layers=num_layers,

@@ -153,27 +153,15 @@ E8M0_MAX_EXP = 127               # byte 254; byte 255 is the E8M0 NaN code
 def mxfp8_ue8m0_shared_exponent(amax: torch.Tensor) -> torch.Tensor:
     """Smallest integer ``e`` with ``amax / 2**e <= 448``, clamped to E8M0.
 
-    THIS IS THE WHOLE POINT OF THE FORMAT, so it is worth being explicit
-    about how it differs from the OCP/compressed-tensors rule that
-    ``mxfp8_e4m3_qdq`` above delegates to.
+    The compressed-tensors mantissa mask carries at a significand of 1.75.
+    It can select a larger exponent and halve the normalized elements.
+    For example, 448 selects +1. The value 1.125*2^-6 then becomes
+    9*2^-10, which lies between two E4M3 subnormals.
 
-    The OCP rule derives the shared exponent by rounding the block amax to a
-    power of two and subtracting the element-format exponent. That can pick an
-    exponent SMALLER than the one the data was already stored at, which scales
-    the group UP — and scaling up is not free at the bottom of the E4M3 grid,
-    because the smallest normals fall off the subnormal ladder when halved.
-    Concretely, a group holding both 448 and 1.125*2^-6 gets shared exponent
-    +1 from the OCP rule, and 1.125*2^-6 / 2 = 9*2^-10 is not an E4M3 value:
-    it rounds, and the round-trip is lossy.
-
-    The ceil rule below picks the smallest exponent that does not CLIP, i.e.
-    it never scales a group up past the point where its own maximum still
-    fits. For any input whose values are already E4M3 codes times a shared
-    power of two — which is exactly the DeepSeek ``fp8_e4m3_ue8m0_block128``
-    body convention — this yields ``e <= E_block``, so every element is an
-    E4M3 code scaled DOWN by a power of two, which is always exactly
-    representable. That makes the re-encode lossless; see
-    ``tests/test_mxfp8_ue8m0.py``.
+    The covering rule selects the smallest exponent that prevents clipping.
+    For E4M3 codes with source exponent E_block, it gives e <= E_block.
+    Each normalized code therefore stays unchanged or scales up by a power
+    of two. Both results fit exactly on the E4M3 grid.
 
     Computed from ``frexp`` rather than ``log2`` so it is exact integer
     arithmetic with no rounding at the boundary: ``amax = f * 2**E`` with

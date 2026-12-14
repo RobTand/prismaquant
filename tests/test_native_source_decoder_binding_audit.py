@@ -20,7 +20,7 @@ from tests.native_source_contract_fixtures import producer_cpu_guard, producer_s
 
 V1 = "prismaquant.source_model_binding.v1"
 V2 = "prismaquant.source_model_binding.v2"
-DECODE = "prismaquant.native_fp8_source_decode.v1"
+DECODE = "prismaquant.native_fp8_source_decode.v2"
 
 
 @pytest.fixture(scope="module")
@@ -194,7 +194,7 @@ def test_actual_native_headers_cannot_fall_back_to_ordinary_binding(tmp_path, so
         identity.build_source_model_binding(root, dtype=torch.bfloat16)
 
 
-@pytest.mark.parametrize("damage", ["missing-contract", "unknown-contract", "v1-with-contract"])
+@pytest.mark.parametrize("damage", ["missing-contract", "unknown-contract", "bf16-first", "v1-with-contract"])
 def test_binding_parser_requires_versioned_native_contract(sources, damage):
     binding = identity.build_source_model_binding(sources[True], dtype=torch.bfloat16)
     assert binding["schema"] == V2
@@ -202,10 +202,32 @@ def test_binding_parser_requires_versioned_native_contract(sources, damage):
         del binding["source_decode"]
     elif damage == "unknown-contract":
         binding["source_decode"] = "unknown-native-decoder"
+    elif damage == "bf16-first":
+        binding["source_decode"] = "prismaquant.native_fp8_source_decode.v1"
     else:
         binding["schema"] = V1
     with pytest.raises(ValueError, match="binding"):
         identity.validate_source_model_binding(binding, where="native contract admission")
+
+
+def test_native_binding_checks_exponent_siblings_as_scales(tmp_path, sources):
+    from safetensors.torch import save_file
+
+    config = json.loads((sources[False] / "config.json").read_text())
+    config["quantization_config"] = dict(expert_dtype="fp4", weight_block_size=[32, 32])
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    expert = "model.layers.0.mlp.experts.0.gate_proj"
+    dense = "model.layers.0.self_attn.o_proj"
+    tensors = {expert + ".weight": torch.ones(2, 16, dtype=torch.int8),
+               expert + ".scale": torch.full((2, 1), 127, dtype=torch.uint8).view(torch.float8_e8m0fnu),
+               dense + ".weight": torch.ones(2, 32).to(torch.float8_e4m3fn),
+               dense + ".scale": torch.full((1, 1), 128, dtype=torch.uint8).view(torch.float8_e8m0fnu)}
+    save_file(tensors, tmp_path / "model.safetensors")
+    assert identity.source_model_decode_contract(tmp_path) == DECODE
+    del tensors[expert + ".scale"]
+    save_file(tensors, tmp_path / "model.safetensors")
+    with pytest.raises(ValueError, match="scale"):
+        identity.source_model_decode_contract(tmp_path)
 
 
 @pytest.mark.parametrize("auxiliary", ["mtp.fc.weight", "model.visual.proj.weight"])

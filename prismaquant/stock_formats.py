@@ -19,7 +19,7 @@ from prismaquant.nvfp4_activation_contract import (
 )
 from .format_grids import (
     _codebook_on_device, _e2m1_codebook,
-    _mx_rounded_amax_power2, cpu_e2m1_codebook,
+    _mx_rounded_amax_power2, cpu_e2m1_codebook, rtn_pick_high,
 )
 from .registry_nvfp4 import _nvfp4_export_aligned_rtn, registry_rtn_levers
 from prismaquant.schemas import (  # noqa: F401 -- re-exported for old import paths
@@ -494,7 +494,7 @@ def _build_codebooks():
     return codebooks
 
 
-def _make_rtn(codebook_name: str, group_size: int, mx_scale: bool = False):
+def _make_rtn(codebook_name: str, group_size: int, mx_scale: bool = False, *, tie_rule="lower_signed"):
     """Defer RTN setup until the first tensor. Keep device copies outside Dynamo."""
     mx_num_bits = {"fp4_e2m1": 4, "fp8_e4m3": 8}.get(codebook_name)
     # Keep per-token RTN eager. Its compiled specialization can reuse a
@@ -529,7 +529,7 @@ def _make_rtn(codebook_name: str, group_size: int, mx_scale: bool = False):
         idx_hi = idx.clamp_max(cb.numel() - 1)
         lo = cb[idx_lo]
         hi = cb[idx_hi]
-        choose_hi = (hi - x).abs() < (x - lo).abs()
+        choose_hi = rtn_pick_high(x, lo, hi, idx_hi, tie_rule=tie_rule, zero_index=cb.numel() // 2)
         q = torch.where(choose_hi, hi, lo)
         w_rec = q * scale
         return w_rec.reshape(orig_shape).to(w.dtype)
@@ -853,50 +853,25 @@ register_format(FormatSpec(
     activation_quantize_dequantize=lambda x: x.clone(),
 ))
 
-# Source-FP8 passthrough, UE8M0 block-scale variant — the DeepSeek-V3.1/V4
-# spelling of block-FP8. Same E4M3 element grid and same 128x128 block as
-# FP8_SOURCE, but the block scale is a ONE-BYTE unsigned E8M0 exponent
-# (config.json ``quantization_config.scale_fmt == "ue8m0"``) rather than the
-# FP32 ``weight_scale_inv`` plane FP8_SOURCE was written for.
-#
-# This is a DIFFERENT ON-DISK CONTRACT, not a cosmetic difference, which is why
-# it gets its own format instead of widening FP8_SOURCE:
-#
-#   * bytes. FP8_SOURCE charges 32 bits per 128x128 block (8.00195 bpw); this
-#     charges 8 (8.00049 bpw). Measured on DSv4-Flash: ``layers.0.attn.wo_a``
-#     is 33,554,432 weight bytes + 2,048 scale bytes, which is this formula
-#     exactly and NOT FP8_SOURCE's.
-#   * bit-exactness. The FP8_SOURCE export path widens its scale plane to FP32
-#     on write. Doing that here would quadruple the scale bytes and emit a
-#     tensor the checkpoint's own loader does not expect — the opposite of a
-#     passthrough.
-#
-# Serving: this block-128 wire contract WAS consumed by the retired Gridbook
-# lane's dedicated ``Fp8SourceW8A16LinearMethod`` (lane retired 2026-09-02,
-# archive/gridbook_lane_2026-09-02/).  Under that contract the stored E4M3
-# weight plane and UE8M0 scale plane stayed resident and byte-verbatim and
-# BF16 activations crossed the route unchanged -- which is why the format sits
-# in ``SOURCE_PASSTHROUGH_CONTRACTS`` (W and A both identity).  It is
-# deliberately distinct from ``MXFP8_UE8M0_G32`` above, which is a producer
-# re-encode with dynamic per-32 MXFP8 activations (W8A8).  Since the
-# retirement no sanctioned lane serves this wire: ``allocator_candidates``
-# carries the row as ``ROUTE_STATUS_BLOCKED`` and export fails closed on it.
-# This registry declaration states the numerical contract, not release status.
-register_format(FormatSpec(
-    name="FP8_BLOCK_UE8M0_SOURCE",
-    weight_bits=8, group_size=128, scale_bits=8,
-    scale_dtype_name="uint8_e8m0",
-    weight_element_dtype="fp8_e4m3",
-    scale_block_shape=(128, 128),
-    act_bits=None,
-    family="fp", min_capability_sm=89,
-    autoround_config=lambda: dict(bits=8, group_size=128,
-                                   data_type="fp8_e4m3", sym=True,
-                                   scale_fmt="ue8m0",
-                                   act_bits=16, act_data_type="float"),
-    quantize_dequantize=lambda w: w.clone(),
-    activation_quantize_dequantize=lambda x: x.clone(),
-))
+
+def fp8_block_ue8m0_source(block_shape=(128, 128)):
+    """Price the physical byte grid. Only the legacy 128x128 view has a registry entry."""
+    block = tuple(block_shape)
+    if block not in ((1, 32), (32, 32), (128, 128)) or any(type(n) is not int for n in block):
+        raise ValueError(f"unsupported UE8M0 source block {block}")
+    return FormatSpec(
+        name="FP8_BLOCK_UE8M0_SOURCE",
+        weight_bits=8, group_size=block[1], scale_bits=8,
+        scale_dtype_name="uint8_e8m0", weight_element_dtype="fp8_e4m3",
+        scale_block_shape=block, act_bits=None, family="fp", min_capability_sm=89,
+        autoround_config=lambda: dict(bits=8, group_size=block[1], data_type="fp8_e4m3",
+                                      sym=True, scale_fmt="ue8m0", act_bits=16, act_data_type="float"),
+        quantize_dequantize=lambda w: w.clone(),
+        activation_quantize_dequantize=lambda x: x.clone(),
+    )
+
+
+register_format(fp8_block_ue8m0_source())
 
 # Source-MXFP4 passthrough — the OCP-MX sibling of FP8_SOURCE, for models whose
 # ROUTED EXPERTS ship as nibble-packed E2M1 with per-32-block E8M0 scales

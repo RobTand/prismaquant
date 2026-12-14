@@ -266,8 +266,7 @@ _GGUF_FORMAT_NAMES = frozenset(
 _RETIRED_CODEBOOK_DATA_TYPES = {"nvfp4_cb": "NVFP4_CB_K", "fp8_cb": "FP8_CB_K"}
 
 # Checkpoint ``quantization_config.scale_fmt`` spellings that mean a one-byte
-# UE8M0 block exponent. Kept as a literal so this module stays torch-free;
-# ``layer_streaming._E8M0_SCALE_FMTS`` is the decode-side twin.
+# UE8M0 block exponent. See ``source_read_plan.check_mxfp4_scale_fmt`` for decode.
 _UE8M0_SCALE_FMTS = frozenset({"ue8m0", "e8m0"})
 
 #: Shape of a Tessera rung name. The authority for a rung's *legality* is

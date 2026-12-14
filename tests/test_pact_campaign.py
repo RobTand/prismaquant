@@ -2447,10 +2447,10 @@ def test_fresh_lfm_wave2c_export_plans(tmp_path):
         owners = [f"experts.{i}." for i in range(32)] if layer >= 2 else [""]
         names.extend(prefix + f"feed_forward.{owner}{role}.weight" for owner in owners for role in ("w1", "w3", "w2"))
     # build_campaign_plan only reads the safetensors header; give real 256x256 shapes a sparse payload.
-    size = 256 * 256
+    size = 2 * 256 * 256  # Sparse BF16 payload. Unpaired U8 is not a weight format.
     offset, meta = 0, {}
     for n in names + routers:
-        meta[n] = dict(dtype="U8", shape=[256, 256], data_offsets=[offset, offset + size])
+        meta[n] = dict(dtype="BF16", shape=[256, 256], data_offsets=[offset, offset + size])
         offset += size
     header = codec.encoded(meta)
     with (tmp_path / "model.safetensors").open("wb") as shard:
@@ -9767,3 +9767,26 @@ def test_dynamic_embedding_menu_and_export(tmp_path, campaign_checkout, embeddin
     from prismaquant.io_engine import EntryError
     with pytest.raises(EntryError, match="checksum changed"):
         scored_wires({EMB: source}, [high], directory, catalog, {EMB: tensor}, {})
+
+
+@pytest.mark.parametrize("storage", ["I8", "U8"])
+def test_logical_parameter_inventory_reconciles_tables_and_packed_experts(storage):
+    from prismaquant.pact_campaign_plan import checkpoint_parameter_counts
+
+    expert = "layers.0.ffn.experts.7.w1"
+    table = {"table.weight": dict(dtype="F8_E4M3", shape=[12, 64]),
+             "table.scale": dict(dtype="F8_E8M0", shape=[12, 2])}
+    header = table | {expert + ".weight": dict(dtype=storage, shape=[3, 32]),
+                      expert + ".scale": dict(dtype="F8_E8M0", shape=[3, 2]),
+                      "norm.weight": dict(dtype="BF16", shape=[64]),
+                      "hc_scale": dict(dtype="F32", shape=[3]), "other.scale": dict(dtype="F32", shape=[3])}
+    counts = checkpoint_parameter_counts(header, registered_params=set(header), file_backed=table)
+    assert counts == {"table.weight": 768, expert + ".weight": 192, "norm.weight": 64, "hc_scale": 3}
+    ple = sum(checkpoint_parameter_counts({"table.weight": table["table.weight"]}).values())
+    assert ple == 768 and sum(counts.values()) - ple == 259
+    header[expert + ".scale"]["shape"] = [2, 3]
+    with pytest.raises(ValueError, match="declared MXFP4"):
+        checkpoint_parameter_counts(header)
+    del header[expert + ".scale"]
+    with pytest.raises(ValueError, match="missing checkpoint tensor"):
+        checkpoint_parameter_counts(header)

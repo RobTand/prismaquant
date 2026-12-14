@@ -392,3 +392,29 @@ def test_grouped_fp4_activation_values_and_input(monkeypatch, compiled):
             with_outlier = torch.cat([batch, 1000.0 * torch.ones(1, 32)], dim=0)
             assert torch.equal(rtn(batch), rtn(with_outlier)[:4])
     assert compile_rtn.call_count == int(compiled)
+
+
+@pytest.mark.parametrize("rule,expected,indices", [
+    ("lower_signed", [-1., .5, -1.5, 1., -3., 2., 6.], [10, 1, 11, 2, 13, 4, 7]),
+    ("lower_magnitude", [-.5, .5, -1., 1., -2., 2., 6.], [9, 1, 10, 2, 12, 4, 7]),
+    ("nearest_even", [-1., 1., -1., 1., -2., 2., 6.], [10, 2, 10, 2, 12, 4, 7]),
+])
+def test_rtn_ties_use_the_encoded_grid(rule, expected, indices):
+    from prismaquant.native_render_codec import _round_to_codebook
+
+    values = torch.tensor([-.75, .75, -1.25, 1.25, -2.5, 2.5, 6.])
+    assert fr._make_rtn("fp4_e2m1", 0, tie_rule=rule)(values).tolist() == expected
+    assert _round_to_codebook(values, tie_rule=rule).tolist() == indices
+    assert fr._make_rtn("fp4_e2m1", 0)(values).tolist() == [-1., .5, -1.5, 1., -3., 2., 6.]
+    assert _round_to_codebook(values).tolist() == [9, 1, 10, 2, 12, 4, 7]
+
+
+def test_ue8m0_source_counts_partial_blocks_without_changing_registry():
+    from prismaquant.stock_formats import fp8_block_ue8m0_source
+
+    for block, size in [((1, 32), 2178), ((32, 32), 2116), ((128, 128), 2113)]:
+        spec = fp8_block_ue8m0_source(block)
+        assert spec.memory_bytes_for_shape((33, 64)) == size
+    assert fr.get_format("FP8_BLOCK_UE8M0_SOURCE").scale_block_shape == (128, 128)
+    with pytest.raises(ValueError, match="unsupported"):
+        fp8_block_ue8m0_source((16, 32))
