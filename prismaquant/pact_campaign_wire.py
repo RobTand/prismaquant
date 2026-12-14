@@ -1,7 +1,7 @@
 """Encode a bounded wire shard and verify its receipt in the capture image."""
 from collections import defaultdict
 from concurrent.futures import FIRST_COMPLETED, wait
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from itertools import batched, groupby
 from pathlib import Path
 import os
@@ -9,7 +9,7 @@ import os
 from .activation_operators import ACTIVATION_OPERATORS, grid_activation_contract, requires_input_global_scale, resolve_activation_contract, weight_format
 from .wire_producer_contract import PRODUCER_IMAGE_ENV, TESSERA_PRODUCER_TARGET, probed_wire_gpu_arch, wire_producer_images
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
-from .io_engine import ENGINE
+from .io_engine import ENGINE, ordered_io_windows
 from .pact_campaign_io import bind_source, campaign_fit_draw, campaign_json, require_fit_calibration, shard_suffix, require_hessian_source, measured_environment, pin, read_pin, require, write, require_spark_host
 from .pact_campaign_plan import output_head_tensor, refinement_blocks, requested_formats
 from .pact_wire_catalog import allowed_producers, check_origin, check_wire_origins, physical_identity, physical_wire_copies, producer_ref
@@ -196,7 +196,7 @@ def _wire_checkpoint(plan, spec, base, output):
 
 @contextmanager
 def _wire_sources(source, checkpoint, device):
-    """Open each shard once per dense module or physical expert tensor."""
+    """Open each shard once per module or packed expert tensor."""
     import torch
     from safetensors import safe_open
     from tessera.tensor_digest import tensor_identity
@@ -264,23 +264,68 @@ def _dense_roles(plan, spec, base, owner, runtime, shapes, model, entries):
     return partitions, scales
 
 
-def _wire_chunks(units, shapes, plane_count, *, batch_cap=None):
-    # Budget a source and FP32 weight, plus a full Hessian and LDL factor per plane.
+def _wire_chunk_budget(device):
+    import torch
+
+    if torch.device(device).type == "cuda":
+        try:
+            free, total = torch.cuda.mem_get_info(device)
+        except (RuntimeError, AssertionError):
+            pass
+        else:
+            return min(4 << 30, min(free, total) // 6)
+    return 512 << 20
+
+
+def _wire_chunks(units, shapes, plane_count, *, batch_cap=None, budget_bytes=512 << 20, hessian_key=None):
+    # Budget both weights and one Hessian and LDL factor per distinct metric and plane.
     limit = 16
     if batch_cap is not None:
         require(type(batch_cap) is int and batch_cap > 0, "invalid MoE batch cap")
         limit = min(limit, batch_cap)
-    chunk, size = [], 0
-    for i, tensor, routed in units:
-        rows, cols = (routed["rows"], routed["cols"]) if routed else shapes[tensor]
-        cost = 8 * (rows * cols + plane_count * cols * cols)
-        if chunk and (len(chunk) == limit or size + cost > (512 << 20)):
-            yield chunk
-            chunk, size = [], 0
-        chunk.append((i, tensor, routed))
-        size += cost
+    chunk, seen, size = [], set(), 0
+    for key, siblings in groupby(units, key=hessian_key or (lambda unit: unit[0])):
+        for group in batched(siblings, limit):
+            _, tensor, routed = group[0]
+            rows, cols = (routed["rows"], routed["cols"]) if routed else shapes[tensor]
+            weight, metric = 8 * rows * cols, 8 * plane_count * cols * cols
+            # Keep siblings together across odd caps and byte boundaries when they fit.
+            width = max(1, (budget_bytes - metric) // weight)
+            for part in batched(group, width):
+                cost = len(part) * weight
+                if chunk and (len(chunk) + len(part) > limit or
+                              size + cost + (0 if key in seen else metric) > budget_bytes):
+                    yield chunk
+                    chunk, seen, size = [], set(), 0
+                chunk.extend(part)
+                size += cost + (0 if key in seen else metric)
+                seen.add(key)
     if chunk:
         yield chunk
+
+
+def _prefetch_chunks(chunks, prepare, device):
+    """Queue one input on the I/O worker. Join it before closing the source."""
+    import torch
+
+    # Use the caller's stream for every device operation, including native decode
+    # and LDL. The encoder only reads completed inputs and never calls the reader.
+    stream = torch.cuda.current_stream(device) if torch.device(device).type == "cuda" else None
+
+    def load(chunk):
+        with torch.cuda.stream(stream):
+            return prepare(chunk)
+
+    def submit(pool, chunk):
+        return lambda: pool.submit(load, chunk)
+
+    with closing(ordered_io_windows(chunks, submit, workers=1)) as tasks:
+        _, pending = next(tasks, (None, None))
+        while pending is not None:
+            inputs = pending.result()
+            _, pending = next(tasks, (None, None))
+            yield inputs
+            del inputs
 
 
 def _weighted_slice(activation, tensor, part, parent_rows, encoding_identity):
@@ -301,21 +346,30 @@ def _weighted_slice(activation, tensor, part, parent_rows, encoding_identity):
     return settings
 
 
-def _encode_chunk(chunk, read, device, recipes, planes, activation, partitions, scales, slots, submit, requested=None, reuse=None):
+def _prepare_chunk(chunk, read, device, recipes, planes, activation, partitions, scales, requested,
+                   *, metrics=None, derive=None):
     from .tessera_serving_runtime_pin import TESSERA_SERVING_RUNTIME_PINNED_PRODUCER_COMMIT
     from tessera.cached_unit import dense_role_input_identity, dense_role_name, encoding_input_identity
-    from tessera.export import encode_linears_planes
-    from tessera.export_serving import cached_input_identity, split_by_shared_schedule
+    from tessera.export_serving import cached_input_identity
 
     aliases = defaultdict(list)
     for f, (fmt, (grid, rate, recipe)) in enumerate(recipes.items()):
         aliases[grid.name, rate, recipe].append((f, fmt))
-    prepared = {group[0][1]: defaultdict(list) for group in aliases.values()}
+    prepared, shared = [], {}
     for i, tensor, routed in chunk:
         weight, binding = read(tensor, routed)
         weight = weight.to(device).contiguous()
         rows, cols = weight.shape
         whole_settings = None
+        if metrics is not None and metrics[i] in shared:
+            # A sibling still owns its verified capture and output Fisher vector.
+            name = activation.unit_name(tensor)
+            if hasattr(activation.hessians, "verified_identity"):
+                activation.hessians.verified_identity(name)
+            whole_settings = shared[metrics[i]]
+            if activation.hout_diags is not None:
+                whole_settings = {p: dict(extra, row_weight=activation.hout_diags[name])
+                                  for p, extra in whole_settings.items()}
         for j, part in enumerate(partitions.get(tensor, (None,))):
             sliced = part is not None and (part.row_offset != 0 or part.source_rows != rows)
             settings = _weighted_slice(activation, tensor, part, rows, encoding_input_identity) if sliced else {}
@@ -323,6 +377,8 @@ def _encode_chunk(chunk, read, device, recipes, planes, activation, partitions, 
                 extras = {plane: activation.for_unit(tensor, cols, device, scale_plane=plane, **settings) for plane in planes}
                 if not settings:
                     whole_settings = extras
+                    if metrics is not None:
+                        shared[metrics[i]] = extras
             else:
                 extras = whole_settings
             role = weight.narrow(0, part.row_offset, part.source_rows) if sliced else weight
@@ -337,19 +393,34 @@ def _encode_chunk(chunk, read, device, recipes, planes, activation, partitions, 
                     if not group:
                         continue
                 grid, rate, recipe = recipes[fmt]
-                inputs = (encoding_input_identity(role, tensor, grid, rate, activation=activation, **settings)
-                          if sliced else cached_input_identity(None, role, tensor, routed, grid, rate, activation=activation))
+                if sliced:
+                    inputs = encoding_input_identity(role, tensor, grid, rate, activation=activation, **settings)
+                elif derive:
+                    inputs = derive(role, tensor, routed, grid, rate)
+                else:
+                    inputs = cached_input_identity(None, role, tensor, routed, grid, rate, activation=activation)
                 for f, alias in group:
                     identity = (dense_role_input_identity(inputs, part, rows, input_global_scale=scales.get(alias))
                                 if sliced else inputs)
                     wire_key = codec.sha256(dict(producer=TESSERA_SERVING_RUNTIME_PINNED_PRODUCER_COMMIT,
                         name=name, recipe=recipe.to_config(), grid=grid.name, q256=rate, inputs=physical_identity(identity),
                         **binding))
-                    if wire_key not in slots and not (reuse and reuse(wire_key, i, fmt, j, identity)):
-                        item = (wire_key, name, identity)
-                        prepared[fmt][role.shape].append((item, fp32, extras[recipe.scale_plane]))
-                    slots[wire_key].append(((i, f, j), rank_role, identity, binding))
+                    slot = ((i, f, j), rank_role, identity, binding)
+                    prepared.append((fmt, (wire_key, name, identity), fp32, extras[recipe.scale_plane], slot))
+    return prepared
 
+
+def _encode_chunk(inputs, recipes, slots, submit, reuse):
+    from tessera.export import encode_linears_planes
+    from tessera.export_serving import split_by_shared_schedule
+
+    prepared = defaultdict(lambda: defaultdict(list))
+    for fmt, item, fp32, extra, slot in inputs:
+        key, _, identity = item
+        i, _, j = slot[0]
+        if key not in slots and not (reuse and reuse(key, i, fmt, j, identity)):
+            prepared[fmt][fp32.shape].append((item, fp32, extra))
+        slots[key].append(slot)
     for fmt, shapes in prepared.items():
         grid, rate, recipe = recipes[fmt]
         for group in shapes.values():
@@ -441,7 +512,7 @@ def _encode_wire_shard(plan, spec, base, output, device, block, members, formats
 
 def _encode_module(plan, spec, base, output, device, module, members, formats, activation, checkpoint, *,
                    mtp=False, block_members=(), prior=None, producer=None):
-    from tessera.export_serving import grid_for, packed_expert_weight
+    from tessera.export_serving import MOE_SOURCE_UNPACKED, grid_for, packed_expert_weight
     from tessera.wire_recipes import served_recipe
     from .pact_campaign_plan import format_entry
 
@@ -496,23 +567,65 @@ def _encode_module(plan, spec, base, output, device, module, members, formats, a
                         physical[key]["copied_by"] = producer
                     return True
             return False
+    budget = _wire_chunk_budget(device)
+
+    def encode(units, read, *, shapes=None, parts=None, scales=None, metrics=None, derive=None):
+        def prepare(chunk):
+            return _prepare_chunk(chunk, read, device, recipes, planes, activation, parts or {}, scales or {},
+                                  requested, metrics=metrics, derive=derive)
+
+        cap = spec.get("moe_batch_cap") if kind == "routed_moe" else None
+        chunks = _wire_chunks(units, shapes, len(planes), batch_cap=cap, budget_bytes=budget,
+                              hessian_key=(lambda unit: metrics[unit[0]]) if metrics is not None else None)
+        if kind == "dense" or cap == 1:
+            for chunk in chunks:
+                _encode_chunk(prepare(chunk), recipes, slots, submit, reuse)
+            return
+        with closing(_prefetch_chunks(chunks, prepare, device)) as ready:
+            for inputs in ready:
+                _encode_chunk(inputs, recipes, slots, submit, reuse)
+                del inputs
+
     with _wire_writer(output, physical) as submit:
         if kind == "dense":
             with _wire_sources(source, checkpoint, device) as (read, shape):
                 shapes = {key: shape(key) for key in geometry}
                 owner = module if mtp else plan["producer_modules"][module]
                 parts, scales = _dense_roles(plan, spec, base, owner, owners["runtime_modules"][module], shapes, checkpoint[0], entries)
-                for chunk in _wire_chunks((u for units in by_source.values() for u in units), shapes, len(planes)):
-                    _encode_chunk(chunk, lambda tensor, _: read(tensor), device, recipes, planes, activation,
-                                  parts, scales, slots, submit, requested, reuse)
+                encode((u for units in by_source.values() for u in units), lambda tensor, _: read(tensor),
+                       shapes=shapes, parts=parts, scales=scales)
         else:
+            unpacked = defaultdict(list)
             for key, units in by_source.items():
+                if len(units) == 1 and units[0][2]["source_layout"] == MOE_SOURCE_UNPACKED:
+                    unit = units[0][2]
+                    unpacked[unit["rows"], unit["cols"]].append(units[0])
+                    continue
                 with _wire_sources(source, checkpoint, device) as (read, _):
                     packed, binding = read(key)
-                    for chunk in _wire_chunks(units, {}, len(planes), batch_cap=spec.get("moe_batch_cap")):
-                        _encode_chunk(chunk, lambda _, unit: (packed_expert_weight(packed, unit), binding), device,
-                                      recipes, planes, activation, {}, {}, slots, submit, requested, reuse)
+                    encode(units, lambda _, unit: (packed_expert_weight(packed, unit), binding))
                     del packed
+            if unpacked:
+                from functools import partial
+                from tessera.cached_unit import CachedUnitIdentity
+                from tessera.export_serving import cached_input_identity
+                from tessera.tensor_digest import tensor_identity
+
+                derive = CachedUnitIdentity(partial(cached_input_identity, None), activation)
+                with _wire_sources(source, checkpoint, device) as (read, _):
+                    def read_expert(_, unit):
+                        weight, binding = read(unit["source_tensor"])
+                        return packed_expert_weight(weight, unit), binding
+
+                    for units in unpacked.values():
+                        metrics = {}
+                        for i, tensor, unit in units:
+                            name = activation.unit_name(tensor)
+                            owner = activation.hessians
+                            identity = owner.commitment(name) if hasattr(owner, "commitment") else tensor_identity(owner[name])
+                            metrics[i] = unit["group"], unit["expert"], identity["sha256"]
+                        units.sort(key=lambda u: metrics[u[0]])
+                        encode(units, read_expert, metrics=metrics, derive=derive)
 
     if not mtp and plan["tensor_parallel"] > 1:
         pending = []

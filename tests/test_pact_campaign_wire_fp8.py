@@ -151,3 +151,179 @@ def test_wire_refuses_unpaired_integer(tmp_path, dtype):
     with wire._wire_sources(tmp_path, ({}, {key: "w.safetensors"}), "cpu") as (read, _):
         with pytest.raises(ValueError, match="missing checkpoint tensor"):
             read(key)
+
+
+def test_wire_chunk_limits(monkeypatch):
+    """One CPU, under 1 MiB. Use dimensions only."""
+    units = [(i, str(i), dict(rows=2304, cols=5120)) for i in range(17)]
+
+    def widths(**options):
+        return [len(chunk) for chunk in wire._wire_chunks(units, {}, 1, **options)]
+
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (96 << 30, 120 << 30))
+    large = wire._wire_chunk_budget("cuda:0")
+    assert large == 4 << 30 and widths(budget_bytes=large) == [14, 3]
+    assert widths(budget_bytes=wire._wire_chunk_budget("cpu")) == [1] * 17
+    assert widths(budget_bytes=large, batch_cap=4) == [4, 4, 4, 4, 1]
+    assert widths(budget_bytes=8 << 30, batch_cap=64) == [16, 1]
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (12 << 30, 16 << 30))
+    assert wire._wire_chunk_budget("cuda") == 2 << 30
+    for invalid in (0, -1, True):
+        with pytest.raises(ValueError, match="invalid MoE batch cap"):
+            widths(batch_cap=invalid)
+    # Two 90 MiB weights and a 200 MiB metric. An extra byte would split them.
+    pair = lambda unit: unit[0] // 2
+    assert widths(budget_bytes=380 << 20, hessian_key=pair) == [2] * 8 + [1]
+    assert widths(budget_bytes=380 << 20) == [1] * 17
+    assert widths(budget_bytes=(380 << 20) - 1, hessian_key=pair) == [1] * 17
+    assert widths(budget_bytes=large, batch_cap=3, hessian_key=pair) == [2] * 7 + [3]
+    assert [len(c) for c in wire._wire_chunks(units, {}, 2, budget_bytes=large)] == [8, 8, 1]
+
+
+def expert_source(root, packed):
+    from tessera.source_digest_cache import SourceDigestCache
+
+    model = root / "model"
+    config = dict(quantization_config=dict(expert_dtype="fp4")) if not packed else {}
+    cfg = wire.write(model, "config.json", wire.codec.encoded(config))
+    gen = torch.Generator().manual_seed(6389)
+    weights, units, hessians, diags = {}, {}, {}, {}
+    for role, group, rows, cols in (("w1", "in", 32, 64), ("w2", "out", 64, 32), ("w3", "in", 32, 64)):
+        source = STACK + "." + role
+        if packed:
+            weights[source] = torch.randn(3, rows, cols, generator=gen).bfloat16()
+        for expert in range(3):
+            name = f"{STACK}.{expert}.{role}"
+            key = name + ".weight"
+            if not packed:
+                weights[key] = torch.randint(-128, 128, (rows, cols // 2), generator=gen, dtype=torch.int8)
+                weights[name + ".scale"] = torch.full((rows, cols // 32), 126, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+            units[name] = dict(tensor=key, source_tensor=source if packed else key, expert=expert,
+                source_layout="packed" if packed else MOE_SOURCE_UNPACKED, projection=role, group=group,
+                source_slice=dict(expert=expert, selector="whole", transpose=False) if packed else None,
+                rows=rows, cols=cols)
+            hessians[name] = torch.eye(cols) * (expert + 1)
+            diags[name] = torch.rand(rows, generator=gen) + 0.5
+    path = model / "weights.safetensors"
+    save_file(weights, path)
+    cache = root / "cache"
+    cache.mkdir()
+    digest = SourceDigestCache(cache, source=model, quiescent_seconds=0).sha256(path)
+    spec = dict(source_digest_cache=str(cache), source_files=wire.write(root, "files", wire.codec.encoded({path.name: digest})))
+    plan = dict(model=str(model), tensor_parallel=2, format_entries={}, stacks={STACK: {}}, expert_units=units,
+                rank_shapes={name: [u["rows"] // 2, u["cols"]] for name, u in units.items()},
+                config_sha256=cfg["sha256"], index_sha256=None)
+    activation = ActivationSource(hessians, dict(text_sha256="a"*64, fit_tokens=2, fit_ids_sha256="b"*64), hout_diags=diags)
+
+    def run(cap, output):
+        checkpoint = config, wire.campaign_source(plan, spec, root, output)["tensors"]
+        return wire._encode_module(plan, dict(moe_batch_cap=cap), root, output, "cpu", STACK,
+                                   list(units), [FMT], activation, checkpoint)
+
+    return run, units, diags
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_expert_wire_bytes_and_order(tmp_path, monkeypatch, packed):
+    """Two CPUs, 4 GiB. Compare every published file, rank size and logical slot."""
+    from tessera import export
+    from unittest.mock import Mock
+
+    run, units, diags = expert_source(tmp_path, packed)
+    serial, batched = tmp_path / "serial", tmp_path / "batched"
+    reference = run(1, serial)
+    opens = Mock(wraps=wire._wire_sources)
+    monkeypatch.setattr(wire, "_wire_sources", opens)
+    encode, batches, ranks = export.encode_linears_planes, [], []
+    capture = wire._capture_rank_sizes
+
+    def observe(weights, **kwargs):
+        names = [name.removesuffix(".weight") for name in kwargs["names"]]
+        for name, extra in zip(names, kwargs["per_unit"], strict=True):
+            assert torch.equal(extra["row_weight"], diags[name])
+        batches.append(names)
+        return encode(weights, **kwargs)
+
+    def rank_sizes(plan, module, output, pending):
+        ranks.extend(name for name, _, _ in pending)
+        capture(plan, module, output, pending)
+
+    monkeypatch.setattr(export, "encode_linears_planes", observe)
+    monkeypatch.setattr(wire, "_capture_rank_sizes", rank_sizes)
+    actual = run(2 if packed else 3, batched)
+    assert ranks == list(actual[FMT]) == list(units)
+    assert opens.call_count == (3 if packed else 1)
+    assert any(len(names) > 1 for names in batches)
+    if not packed:
+        for expert in range(3):
+            assert [f"{STACK}.{expert}.w1", f"{STACK}.{expert}.w3"] in batches
+        assert all("native_mxfp4" in row for row in actual[FMT].values())
+    assert wire.codec.encoded(actual) == wire.codec.encoded(reference)
+    assert len(list(serial.glob("*.tessera"))) == len(units)
+    assert (serial / "source_digest_receipt.json").is_file()
+    assert {p.name: p.read_bytes() for p in batched.iterdir()} == {p.name: p.read_bytes() for p in serial.iterdir()}
+
+
+@pytest.mark.parametrize("failure", ["encode", "read", "both", None])
+def test_wire_prefetch_overlap_and_release(tmp_path, monkeypatch, failure):
+    """Two CPUs, 4 GiB. Hold the first encode until the next input arrives."""
+    from contextlib import contextmanager
+    from threading import Event, current_thread
+    from weakref import ref
+    from tessera import export
+
+    run, _, _ = expert_source(tmp_path, False)
+    encoding, ready = Event(), Event()
+    workers, reads, buffers, closed = set(), [], [], []
+    sources, prepare, encode = wire._wire_sources, wire._prepare_chunk, export.encode_linears_planes
+    read_error, encode_error = OSError("input failed"), RuntimeError("encode failed")
+
+    @contextmanager
+    def observe_source(*args):
+        with sources(*args) as (read, shape):
+            def observe(key):
+                workers.add(current_thread())
+                reads.append(key)
+                if len(reads) == 3:
+                    assert encoding.wait(30)
+                    if failure in ("read", "both"):
+                        ready.set()
+                        raise read_error
+                return read(key)
+            try:
+                yield observe, shape
+            finally:
+                closed.append(all(not thread.is_alive() for thread in workers))
+
+    def observe_prepare(*args, **kwargs):
+        inputs = prepare(*args, **kwargs)
+        if len(reads) == 4:
+            buffers.extend(ref(row[2]) for row in inputs)
+            ready.set()
+        return inputs
+
+    def observe_encode(weights, **kwargs):
+        if not encoding.is_set():
+            encoding.set()
+            assert ready.wait(30)
+            assert len(reads) == (3 if failure in ("read", "both") else 4)
+            if failure in ("encode", "both"):
+                raise encode_error
+        return encode(weights, **kwargs)
+
+    monkeypatch.setattr(wire, "_wire_sources", observe_source)
+    monkeypatch.setattr(wire, "_prepare_chunk", observe_prepare)
+    monkeypatch.setattr(export, "encode_linears_planes", observe_encode)
+    output = tmp_path / "out"
+    if failure:
+        error = read_error if failure == "read" else encode_error
+        with pytest.raises(type(error)) as caught:
+            run(2, output)
+        assert caught.value is error
+        if failure != "read":
+            assert not list(output.glob("*.tessera"))
+    else:
+        assert len(run(2, output)[FMT]) == len(reads) == 9
+    assert len(workers) == 1 and closed == [True]
+    if failure in ("encode", None):
+        assert len(buffers) == 2 and all(buffer() is None for buffer in buffers)
