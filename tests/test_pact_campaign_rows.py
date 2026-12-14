@@ -318,6 +318,62 @@ def absolute_pin(root, name, doc):
     return dict(path=str(root / name), sha256=ref["sha256"])
 
 
+@pytest.mark.parametrize("capacity,totals", [
+    (240, [40, 80, 240]), (160, [40, 160, 160]), (140, [80, 140, 140]), (123, [118, 119, 123]),
+])
+def test_affine_placements_cover_each_block(tmp_path, put, capacity, totals):
+    """One CPU, 2 MiB of metadata. Read the generated pins as Stage 2 does."""
+    from prismaquant.pact_campaign_jobs import plan_placements, stage2_placement
+
+    rungs = [f"TESSERA_E2M1_K2_R{q}" for q in (512, 640, 768)]
+    costs = dict(zip(rungs, (1, 2, 6)))
+    blocks = [dict(module=f"b{i}", members=[f"u{i}", f"v{i}"], candidate_formats=[[f, f] for f in rungs])
+              for i in range(40)]
+    topo = dict(blocks=blocks)
+    policy = dict(rungs=rungs, block_bytes={b["module"]: costs for b in blocks},
+                  capacity_bytes=capacity + 17, fixed_bytes=17)
+    spec = dict(topology=put("topology", topo), affine_arms=dict(probe=policy))
+    out = tmp_path / "placements"
+    plan_placements(spec, tmp_path, out)
+    arms = json.loads((out / "placements.json").read_bytes())
+    assert set(arms) == {"probe-1", "probe-2", "probe-3"}
+    measured = []
+    for name, arm in sorted(arms.items()):
+        assignment = read_pin(out, arm["assignment"])
+        (layout, _), _ = stage2_placement(arm, out, topo, assignment, name)
+        assert layout == "uniform"
+        assert all(assignment[f"u{i}"] == assignment[f"v{i}"] for i in range(40))
+        measured.append([assignment[f"u{i}"] for i in range(40)])
+    assert [sum(costs[f] for f in arm) for arm in measured] == totals
+    assert all(set(column) == set(rungs) for column in zip(*measured))
+    if capacity == 240:
+        assert measured == [[f] * 40 for f in rungs]
+    if capacity == 123:
+        assert all(sorted(arm.count(f) for f in rungs) == [13, 13, 14] for arm in measured)
+
+
+def test_affine_capacity_refusals_and_unequal_blocks():
+    """One CPU, 256 MiB. Only the two small blocks together can offset the large block."""
+    from prismaquant.pact_campaign_jobs import plan_affine_arms
+
+    rungs = [f"TESSERA_E2M1_K2_R{q}" for q in (512, 640, 768)]
+    costs = {b: dict(zip(rungs, row)) for b, row in zip("abc", [(1, 2, 8), (1, 4, 5), (1, 4, 5)])}
+    policy = dict(rungs=rungs, block_bytes=costs, capacity_bytes=11)
+    arms = plan_affine_arms(list(costs), **policy)
+    assert all(set(column) == set(rungs) for column in zip(*arms))
+    assert all(sum(costs[b][f] for b, f in zip(costs, arm)) <= 11 for arm in arms)
+    for override, reason in [
+        (dict(capacity_bytes=2), "canary"), (dict(capacity_bytes=10), "capacity"),
+        (dict(rungs=rungs[:2]), "three"), (dict(rungs=rungs[:2]+rungs[1:]), "increase"),
+        (dict(capacity_bytes=float("inf")), "capacity"), (dict(fixed_bytes=-1), "fixed"),
+        (dict(block_bytes=costs | {"c": {}}), "block bytes"),
+        (dict(block_bytes=costs | {"a": dict.fromkeys(rungs, float("nan"))}), "block bytes"),
+        (dict(block_bytes=costs | {"b": dict.fromkeys(rungs, 0)}), "block bytes"),
+    ]:
+        with pytest.raises(ValueError, match=reason):
+            plan_affine_arms(list(costs), **(policy | override))
+
+
 def test_canary_reuses_its_trials_in_the_full_affine_fit(tmp_path, campaign_checkout):
     """One CPU, 1 GiB. Assemble and accept both receipts from three uniform measurements."""
     from struct import pack

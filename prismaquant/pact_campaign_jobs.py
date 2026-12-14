@@ -13,7 +13,7 @@ from .wire_producer_contract import wire_producer_images
 from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
 from .io_engine import DigestVerifyPool
 from .rust_engines import fleet_root
-from .pact_campaign_plan import assignment_menus, candidate_format, output_head_tensor, refinement_blocks, refinement_domain, structural_edge_id, wire_unit_shapes
+from .pact_campaign_plan import assignment_menus, candidate_format, output_head_tensor, refinement_blocks, refinement_domain, structural_edge_id, wire_scale_policy, wire_unit_shapes
 from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, WIRE_PLACEMENT, X86_PLACEMENT, catalog_roles, lane_bound, placement_feasible, placement_layout, require_plan_serving_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, recorded_trace_digests, trace_digests, trace_pins, write
 from .pact_campaign_io import expected_wire_producer, require_wire_producer_receipt, sensitivity_shards_digest
@@ -69,6 +69,63 @@ def execution_order(spec, base, roster):
     return order
 
 
+def _affine_patterns(n, anchors):
+    low, mid, high = anchors
+    yield tuple((f,) * n for f in anchors)
+    # Keep the low canary if possible. Otherwise split the endpoints around a uniform interior.
+    for fixed, other in ((low, mid), (mid, low)):
+        yield ((fixed,) * n, (high,) * (n // 2) + (other,) * (n - n // 2),
+               (other,) * (n // 2) + (high,) * (n - n // 2))
+    yield tuple(tuple(anchors[(i + shift) % 3] for i in range(n)) for shift in range(3))
+
+
+def _affine_cover(costs, anchors, available):
+    """Unequal block sizes can require a different permutation at each block."""
+    from scipy.optimize import Bounds, LinearConstraint, milp
+    from scipy.sparse import eye, kron
+
+    orders = tuple(permutations(anchors))
+    columns = [tuple(row[f] for f in order) for row in costs for order in orders]
+    one = kron(eye(len(costs)), [[1] * len(orders)])
+    result = milp([int(order[0] != anchors[0]) for order in orders] * len(costs),
+                  integrality=1, bounds=Bounds(0, 1), constraints=[
+                      LinearConstraint(one, 1, 1), LinearConstraint(list(zip(*columns)), 0, available)])
+    if result.status != 2:
+        require(result.success, f"affine placement optimization failed: {result.message}")
+        selected = result.x.reshape(len(costs), len(orders)).argmax(axis=1)
+        yield tuple(zip(*(orders[i] for i in selected)))
+
+
+def plan_affine_arms(blocks, *, rungs, block_bytes, capacity_bytes, fixed_bytes=0):
+    """Assign three measured rates per block within one resident byte budget."""
+    from .pact_campaign_roles import format_lane
+    from itertools import chain
+
+    require(type(capacity_bytes) is int and capacity_bytes > 0 and type(fixed_bytes) is int and fixed_bytes >= 0,
+            "invalid affine capacity or fixed bytes")
+    require(isinstance(rungs, (list, tuple)) and len(rungs) >= 3, "affine arms need three distinct rungs")
+    lanes = [format_lane(f) for f in rungs]
+    require(len({lane[:2] for lane in lanes}) == 1 and all(a[2] < b[2] for a, b in pairwise(lanes)),
+            "affine rungs must increase in one family and activation contract")
+    require(blocks and isinstance(block_bytes, dict) and len(set(blocks)) == len(blocks)
+            and block_bytes.keys() == set(blocks), "invalid affine block byte roster")
+    costs = [block_bytes[b] for b in blocks]
+    require(all(isinstance(row, dict) and all(type(row.get(f)) is int and row[f] > 0 for f in rungs)
+                for row in costs), "missing or invalid affine block bytes")
+    available = capacity_bytes - fixed_bytes
+    low, high = rungs[0], rungs[-1]
+    require(sum(row[low] for row in costs) <= available, "low canary exceeds capacity")
+    for i in sorted(range(1, len(rungs)-1), key=lambda i: abs(2*lanes[i][2] - lanes[0][2] - lanes[-1][2])):
+        anchors = low, rungs[i], high
+        if sum(row[f] for row in costs for f in anchors) > 3 * available:
+            continue
+        for arms in chain(_affine_patterns(len(blocks), anchors), _affine_cover(costs, anchors, available)):
+            if all(sum(row[f] for row, f in zip(costs, arm, strict=True)) <= available for arm in arms):
+                require(all(set(column) == set(anchors) for column in zip(*arms)), "incomplete affine anchors")
+                return arms
+    raise ValueError("no three affine arms fit the resident capacity")
+
+
 def plan_placements(spec, base, output):
     """Expand explicit patterns and synthesize matched Stage 2 placements."""
     topology = read_pin(base, spec["topology"])
@@ -104,6 +161,14 @@ def plan_placements(spec, base, output):
                 require(fmt is not None, f"placement choice outside {block['module']}")
             assignment.update(dict.fromkeys(block["members"], fmt))
         assignments[name] = layout, assignment
+    for prefix, policy in spec.get("affine_arms", {}).items():
+        campaign_label(prefix)
+        patterns = plan_affine_arms([b["module"] for b in blocks], **policy)
+        for i, pattern in enumerate(patterns, 1):
+            name = f"{prefix}-{i}"
+            require(name not in assignments, f"duplicate placement {name}")
+            # Layout describes the family sequence. Only the rate varies between blocks.
+            assignments[name] = "uniform", {u: f for b, f in zip(blocks, pattern, strict=True) for u in b["members"]}
     for prefix, policy in spec.get("synthesize", {}).items():
         campaign_label(prefix)
         require("execution_order" in spec, "mixed placement layout needs the measured execution order")
@@ -786,6 +851,8 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
     require(not (common.keys() | {"producer_platform", "image", "environment", "built_extensions", "cached_producer_commit"}) & spec["measurement"].keys(),
             "measurement overrides campaign or topology pins")
     common.update(spec["measurement"], image=image)
+    if stage in ("wire-shard", "wire-mtp", "wire-embedding"):
+        common.update(wire_scale_policy(plan, spec, common))
     if "refinement_domain" in common:
         require(all(arm.get("refinement_domain", common["refinement_domain"])["sha256"] == common["refinement_domain"]["sha256"]
                     for arm in spec.get("arms", {}).values()), "arm overrides refinement domain")
