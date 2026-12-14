@@ -1254,3 +1254,35 @@ def test_checkpoint_profile_directory_override(tmp_path, monkeypatch, warm_first
         )
         assert metadata.structure_match("deepseek_v4").claims("custom", [])
     check_shipped_profiles()
+
+
+def test_v41_live_and_checkpoint_maps(tmp_path):
+    from prismaquant.ngram_source import table_modules, table_patterns
+    from prismaquant.model_structure_metadata import checkpoint_capabilities
+
+    cfg = {"model_type": "deepseek_v41", "text_config": {"model_type": "deepseek_v41_text"}}
+    profile = _registry.profile_from_config(cfg)
+    assert not profile.trust_remote_code
+    assert profile.live_output_head_name() == "lm_head"
+    assert checkpoint_capabilities(cfg).reference_impl_files == profile.spec.reference_impl_files
+    assert profile.packed_expert_projection_names("gate_up_proj") == ("w1", "w3")
+    assert profile.packed_expert_projection_names("down_proj") == ("w2",)
+    assert profile.pinned_names() == ("ffn.gate",)
+    keys = [f"layers.1.ffn.experts.0.w{i}.weight" for i in (1, 2, 3)]
+    assert V._check_packed_experts(profile, _write_index(tmp_path, keys)).ok
+    table = "layers.1.engram.embed"
+    names = {table, "model." + table}
+    assert table_modules(names, table_patterns(None, cfg, profile)) == names
+    for name in keys + ["head.weight", "embed.weight", "norm.weight", "layers.1.hc_attn_fn", table + ".scale"]:
+        live = profile.checkpoint_to_live_name(name)
+        assert profile.source_tensor_name(profile.live_to_recipe_name(live)) == name
+    assert profile.checkpoint_to_live_name("layers.1.attn.wkv.scale") is None
+    raw = {layer + suffix: "a" for suffix in (".weight", ".scale") for layer in (table, "layers.1.attn.wkv")}
+    assert profile.fp8_scale_pairs(tmp_path, raw_weight_map=raw) == {
+        "model.layers.1.attn.wkv.weight": (str(tmp_path / "a"), "layers.1.attn.wkv.scale")}
+
+
+@pytest.mark.parametrize("paths", [["../a"], ["/a"], ["x/../a"], ["a", "a"], [""], [1], "model.py", ["C:/a"]])
+def test_reference_implementation_paths_must_be_unique_and_relative(paths):
+    with pytest.raises(ValueError, match="reference_impl_files"):
+        STRUCT.ModelStructureSpec.from_dict({"id": "x", "reference_impl_files": paths})

@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from fnmatch import fnmatchcase
+import json
+from pathlib import Path
 
 from .base import ModelProfile
-from .structure import ModelStructureSpec
+from .structure import ModelStructureSpec, apply_name_rewrites
 
 
 class SpecMatchProfile(ModelProfile):
@@ -19,6 +22,7 @@ class SpecMatchProfile(ModelProfile):
         self._structure_spec = spec
         self._structure_spec_loaded = True
         self.priority = int(spec.priority)
+        self.file_backed_tables = spec.file_backed_tables
 
     # ------------------------------------------------------------
     # Identity + match
@@ -66,7 +70,38 @@ class SpecMatchProfile(ModelProfile):
             return None
         if not multimodal and any(ckpt_key.startswith(prefixes) for _, prefixes in self._spec.optional_components or ()):
             return None
-        return super().checkpoint_to_live_name(ckpt_key, multimodal=multimodal)
+        name = super().checkpoint_to_live_name(ckpt_key, multimodal=multimodal)
+        if name is None:
+            return None
+        suffix = self._spec.scale_suffix
+        if suffix and name.endswith(suffix) and not self._file_backed(name.removesuffix(suffix)):
+            return None
+        return apply_name_rewrites(name, self._spec.checkpoint_to_live)
+
+    def _file_backed(self, name):
+        return any(fnmatchcase(name, pattern) for pattern in self.file_backed_tables or ())
+
+    def live_output_head_name(self):
+        return self.checkpoint_to_live_name(self.lm_head_name() + ".weight").removesuffix(".weight")
+
+    def fp8_scale_pairs(self, model_path, *, raw_weight_map=None):
+        suffix = self._spec.scale_suffix
+        if not suffix:
+            return None
+        if raw_weight_map is None:
+            from ..source_read_plan import read_tensor_header
+            index = Path(model_path) / "model.safetensors.index.json"
+            single = Path(model_path) / "model.safetensors"
+            raw_weight_map = (json.loads(index.read_bytes())["weight_map"] if index.exists() else
+                              dict.fromkeys(read_tensor_header(single), single.name))
+        pairs = {}
+        for key, shard in raw_weight_map.items():
+            if key.endswith(suffix) and not self._file_backed(stem := key.removesuffix(suffix)):
+                if live := self.checkpoint_to_live_name(stem + ".weight"):
+                    if stem + ".weight" not in raw_weight_map:
+                        raise ValueError(f"{key} has no weight sibling")
+                    pairs[live] = str(Path(model_path) / shard), key
+        return pairs
 
     @property
     def spec(self) -> ModelStructureSpec:

@@ -1436,3 +1436,42 @@ def test_dual_report_binds_each_gate_to_its_population_and_teacher(tmp_path):
     (out / "held_out_eval" / "ids.safetensors").write_bytes(b"tampered")  # an unpublished/forged pair is refused
     with pytest.raises(TraceDisjointnessError):
         traces.dual_kl_report(text, policy, **kw)
+
+
+def test_checkpoint_binds_profile_reference_code_and_teacher_rechecks_it(tmp_path):
+    from prismaquant.on_policy_sampling import on_policy_checkpoint_identity
+    from prismaquant.pact_campaign_io import require_trace_pair
+
+    root = _model_dir(tmp_path)
+    assert on_policy_checkpoint_identity(root) == _checkpoint_oracle(root)
+    (root / "config.json").write_text('{"model_type":"deepseek_v41"}')
+    (root / "encoding").mkdir()
+    (root / "encoding/encoding.py").write_text("raise AssertionError")
+    (root / "inference").mkdir()
+    scripts = ["model", "kernel", "convert", "engram", "generate"]
+    expected = _checkpoint_oracle(root)["files"]
+    for name in scripts:
+        path = f"inference/{name}.py"
+        (root / path).write_text(name)
+        expected[path] = bytes_sha256hex(name.encode())
+    model = FakeModel(root)
+    model.checkpoint = on_policy_checkpoint_identity(root)
+    assert model.checkpoint == dict(files=expected, sha256=codec.sha256(expected))
+    assert traces.source_checkpoint_sha256(model.checkpoint) == expected["model.safetensors"]
+    out = tmp_path / "pair"
+    pins = generate_pair(model, FakeSampler(), CONFIG, out, backend="hf", eval_target_tokens=256)
+    spec, plan = _spec_for(out, pins, root), _plan(tmp_path)
+    require_trace_pair(spec, tmp_path, plan=plan)
+    source = root / "inference/model.py"
+    source.write_text("changed")
+    assert on_policy_checkpoint_identity(root)["sha256"] != model.checkpoint["sha256"]
+    with pytest.raises(TraceDisjointnessError, match="reference implementation"):
+        require_trace_pair(spec, tmp_path, plan=plan)
+    source.unlink()
+    with pytest.raises(FileNotFoundError):
+        on_policy_checkpoint_identity(root)
+    outside = tmp_path / "outside.py"
+    outside.write_text("model")
+    source.symlink_to(outside)
+    with pytest.raises(ValueError, match="escapes"):
+        on_policy_checkpoint_identity(root)

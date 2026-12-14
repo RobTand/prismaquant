@@ -13,6 +13,14 @@ _VENDOR_DIR = Path(__file__).parent
 
 
 _QWEN3_REGISTERED = False
+_VERIFIED: dict[str, tuple[type, Path]] = {}
+
+
+def registered_vendored_roots() -> frozenset[Path]:
+    """Return only the packages whose verified auto mapping still resolves."""
+    return frozenset(root for name, (cls, root) in _VERIFIED.items()
+                     if name not in OVERRIDE_ERRORS and _resolve_auto_causal_lm(name) is cls)
+
 
 #: model_type -> failure message, for any override whose verification failed.
 #: Both current callers of the register functions (`prismaquant/__init__.py` and
@@ -185,6 +193,7 @@ def register_qwen3() -> None:
     from .transformers_qwen3.modeling_qwen3 import Qwen3ForCausalLM
 
     _force_auto_causal_lm_override("qwen3", Qwen3Config, Qwen3ForCausalLM)
+    _VERIFIED["qwen3"] = Qwen3ForCausalLM, (_VENDOR_DIR / "transformers_qwen3").resolve()
     _QWEN3_REGISTERED = True
 
 
@@ -290,3 +299,25 @@ def register_deepseek_v4() -> None:
     # model construction in the probe path.
     from .dsv4_probe_experts import enable_per_expert_experts
     enable_per_expert_experts()
+    _VERIFIED["deepseek_v4"] = DeepseekV4ForCausalLM, vendored_dir.resolve()
+
+
+def register_deepseek_v41() -> None:
+    """Verify the checkpoint wrapper and the staged text model independently."""
+    from transformers import AutoConfig
+    from .transformers_deepseek_v41.modeling_deepseek_v41 import DeepseekV41ForCausalLM, DeepseekV41TextForCausalLM
+
+    root = (_VENDOR_DIR / "transformers_deepseek_v41").resolve()
+    for cls in (DeepseekV41ForCausalLM, DeepseekV41TextForCausalLM):
+        config = cls.config_class
+        name = config.model_type
+        if _VERIFIED.get(name) == (cls, root) and _resolve_auto_causal_lm(name) is cls:
+            continue
+        if Path(sys.modules[cls.__module__].__file__).resolve().parent != root:
+            _fatal(name, f"expected {cls.__name__} from {root}")
+        AutoConfig.register(name, config, exist_ok=True)
+        _force_auto_causal_lm_override(name, config, cls)
+        _VERIFIED[name] = cls, root
+
+
+PROFILE_REGISTRATIONS = {"deepseek_v41": register_deepseek_v41}

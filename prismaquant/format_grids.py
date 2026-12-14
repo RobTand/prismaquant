@@ -73,3 +73,34 @@ def _mx_rounded_amax_power2(amax: torch_types.Tensor) -> torch_types.Tensor:
     sign_exponent_mask = ((1 << (8 + 1)) - 1) << 23
     rounded = torch.bitwise_and(raw + val_to_add, sign_exponent_mask)
     return rounded.to(torch.int32).view(torch.float32)
+
+
+def nvfp4_e2m1_magnitude_index(normalized: torch_types.Tensor) -> torch_types.Tensor:
+    """The positive-E2M1 index 0..7 a normalised value rounds to.
+
+    THE tie-break, in one place.  Positive E2M1 encodings are indices 0..7; on
+    an exact midpoint round-to-nearest-even selects the candidate whose encoded
+    index has an even least-significant bit, rather than always selecting the
+    lower magnitude -- which is what makes this rule, and not merely this
+    arithmetic, the thing a runtime attestation has to confirm.  Both
+    :func:`nvfp4_activation_qdq_served` and
+    :func:`prismaquant.tessera_runtime_contract.require_activation_quantizer_attested`
+    call it, so an attested rule and a priced rule cannot be two objects
+    (principle 8).
+    """
+    import torch
+    positive = _e2m1_positive_table(normalized.device)
+    magnitude = normalized.abs().contiguous()
+    upper_index = torch.bucketize(magnitude, positive).clamp_max(
+        positive.numel() - 1
+    )
+    lower_index = (upper_index - 1).clamp_min(0)
+    lower = positive[lower_index]
+    upper = positive[upper_index]
+    lower_distance = (magnitude - lower).abs()
+    upper_distance = (upper - magnitude).abs()
+    tie = upper_distance == lower_distance
+    choose_upper = (upper_distance < lower_distance) | (
+        tie & ((upper_index & 1) == 0)
+    )
+    return torch.where(choose_upper, upper_index, lower_index)

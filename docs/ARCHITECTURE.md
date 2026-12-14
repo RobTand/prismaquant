@@ -27347,6 +27347,11 @@ time. `native_teacher` installs
 `prismaquant.grouped_experts` on every expert stack: the SiLU-gated block's forward and backward as grouped GEMMs in
 the eager loop's (expert, slot, token) row order, on CUDA through `prismaquant.kernels.triton_grouped` (tile tables on
 the device, no host synchronization; `torch.nn.functional.grouped_mm` copies its offsets to the host on sm121).
+An expert stack can declare a positive `swiglu_limit`. The gate has only an upper limit.
+The up projection has both limits. The backward pass keeps the derivative at each exact limit.
+With `pre_down_routing_weight`, the stack multiplies the FP32 activation by the route weight before the down projection.
+The down tap then records the weighted input and receives the unscaled output gradient.
+Stacks without these options keep the original SiLU and post-projection routing order.
 A tapped grouped stack records one zero tap per projection over its sorted rows. `LayerMajor(batch=B)` runs B
 sequences through each layer call and splits each window back per sequence: a dense tap on its batch dimension or on
 its flattened token rows, a grouped expert tap by the sequence of each row's token. A batched sweep refuses eager
@@ -33861,6 +33866,23 @@ without torch. The catalog index records `mtp_speculative_tokens` for selection.
 Old indexes default to one. The reader checks the count against the pinned
 serving config. V4.1 requests five tokens. These declarations do not qualify
 a serving lane, a draft decoder or a kernel.
+
+**V4.1 text prefill (#6379).** The verified auto mappings cover both the nested checkpoint and the staged text config.
+`naming.checkpoint_to_live` maps `embed`, `layers`, `norm` and `head` to the Transformers tree.
+The recipe keeps the checkpoint names. The expert packer concatenates `w1` and `w3` in that order.
+It installs `w2` as the down projection. The router stays pinned.
+The loader pairs linear weights with `.scale` and leaves both Engram planes available to `RowEmbedding`.
+
+Each block carries four streams, the next pre-mix and the shared attention state through its hidden output.
+The last FFN supplies the mix for the final collapse. Only source layers compute compressed keys or select indices.
+The candidate source selects blocks for later indexers. The grouped output projection reads K32 E4M3 inputs with power-of-two scales.
+The reference casts use a straight-through gradient for calibration.
+Replay verifies installed forward code against the source in registered packages. Registration alone does not admit a replay boundary.
+
+`reference_impl_files` lists unique relative checkpoint paths. The on-policy checkpoint digest covers these files.
+The mounted campaign checks the reference code against the trace pair. The PACT weight digest still covers only weight shards.
+The V4.1 list covers `model.py`, `kernel.py`, `convert.py`, `engram.py` and `generate.py` under `inference/`.
+The identity check reads the files without executing them.
 
 **`concat_merges` — N→1 source concatenations.** A checkpoint may store one live parameter as
 several separate tensors that the modelling code concatenates on load (transformers'

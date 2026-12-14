@@ -48,7 +48,6 @@ from .staged_tier_policy import policy_is_active
 
 FINITE_SCRATCH_BYTES = 1 << 20
 MOE_HESSIAN_BUDGET = 1 << 30
-QWEN4_EXPERT_CLASSES = {"Qwen4MoeTextExperts", "Qwen4ExpTextExperts"}
 _GATE_UP = (("gate_proj", "up_proj"), ("w1", "w3"))
 _SIBLING_FAMILIES = (*_GATE_UP, ("q_proj", "k_proj", "v_proj"))
 _SIBLING_ROLES = {role: family for family in _SIBLING_FAMILIES for role in family}
@@ -296,7 +295,7 @@ class _DenseStreams:
 
 
 class _PackedFitRows:
-    """Replay the native Qwen4 expert GEMMs in the exact routed row order."""
+    """Replay the default SiLU expert GEMMs in the exact routed row order."""
 
     def __init__(self, module, groups, trace_ids, grams, max_rows):
         self.module, self.groups, self.grams, self.max_rows = module, groups, grams, max_rows
@@ -597,8 +596,8 @@ def _fit_chunk(model, fit, chunk, traces, max_rows, guard, *, forwards=None, bat
                 f"{getattr(getattr(module, 'config', None), '_experts_implementation', None)!r}"
             )
         elif (backend == "eager" and impl is None and forwards is not None
-              and type(module).__module__.startswith("transformers.models.qwen4_")
-              and type(module).__name__ in QWEN4_EXPERT_CLASSES):
+              and grouped_experts.supports(module) and not getattr(module, "swiglu_limit", None)
+              and not getattr(module, "pre_down_routing_weight", False)):
             direct[module] = _PackedFitRows(module, groups, traces[module][0], grams, max_rows)
     if forwards is None:
         forwards = (partial(model, input_ids=fit[b.start:b.stop], use_cache=False) for b in batches)
@@ -647,8 +646,11 @@ def _stock_replay_forwards(model):
     from transformers.modeling_layers import GradientCheckpointingLayer
     from .row_embedding import RowEmbedding
 
+    from .vendored.registration import registered_vendored_roots
+
+    vendored = registered_vendored_roots()
     kernels_paths = getattr(sys.modules.get("kernels"), "__path__", None) or ()
-    roots = tuple(Path(path).resolve() for path in (*transformers_paths, *torch.__path__, *kernels_paths))
+    roots = tuple(Path(path).resolve() for path in (*transformers_paths, *torch.__path__, *kernels_paths, *vendored))
     row_source = Path(__file__).resolve().with_name("row_embedding.py")
     sources = {}
 
@@ -694,7 +696,7 @@ def _stock_replay_forwards(model):
                 or module._backward_pre_hooks or module._backward_hooks):
             return False
         cls = type(module)
-        if cls.__module__.startswith("transformers.models.qwen4_") and cls.__name__ in QWEN4_EXPERT_CLASSES:
+        if getattr(module, "has_gate", None) is not None:
             eff_backend, eff_impl = _resolved_expert_backend(module)
             if grouped_experts.active(module):  # tapped replay calls grouped_experts.experts itself
                 if eff_impl is not grouped_experts._experts_forward:
@@ -730,7 +732,8 @@ def _stock_replay_forwards(model):
             continue
         stock_module = sys.modules.get(cls.__module__)
         if (getattr(stock_module, cls.__name__, None) is not cls
-                or (cls is not RowEmbedding and not cls.__module__.startswith(("torch.nn.", "transformers.")))):
+                or (cls is not RowEmbedding and not cls.__module__.startswith(("torch.nn.", "transformers."))
+                    and Path(getattr(stock_module, "__file__", "") or "").resolve().parent not in vendored)):
             return False
         owner = next(base for base in cls.__mro__ if "forward" in vars(base))
         function = cls.forward
@@ -765,7 +768,7 @@ def _replay_layers(model):
             or not callable(getattr(body, "embed_tokens", None))
             or nn_module._global_forward_pre_hooks or nn_module._global_forward_hooks
             or nn_module._global_backward_pre_hooks or nn_module._global_backward_hooks
-            or not all(type(module).__module__.startswith("transformers.models.")
+            or not all(type(module).__module__.startswith(("transformers.models.", "prismaquant.vendored."))
                        for module in (model, body, *layers))
             or not _stock_replay_forwards(model)):
         return None

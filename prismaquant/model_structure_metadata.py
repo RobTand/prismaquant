@@ -172,10 +172,16 @@ class CheckpointCapabilities:
     optional_components: tuple[tuple[str, tuple[str, ...]], ...] | None = None
     lm_head_name: str | None = None
     embedding_name: str | None = None
+    reference_impl_files: tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, payload):
         check = Contract()
+        files = payload.get("reference_impl_files", [])
+        check.require(isinstance(files, list), "reference_impl_files must be an array")
+        for name in files:
+            check.absolute_posix_path("/" + check.string(name, where="reference_impl_files"), where="reference_impl_files")
+        check.require(len(files) == len(set(files)), "duplicate reference_impl_files")
         shards = payload.get("shard_regexes", {})
         components = None
         if "optional_components" in shards:
@@ -190,7 +196,7 @@ class CheckpointCapabilities:
                                   "overlapping optional_components")
                     seen.append(prefix)
             components = tuple((name, tuple(prefixes)) for name, prefixes in groups.items())
-        return cls(serving=_capability_block(ServingSpec, payload, "serving"),
+        return cls(reference_impl_files=tuple(files), serving=_capability_block(ServingSpec, payload, "serving"),
                    loader_assets=_capability_block(LoaderAssetsSpec, payload, "loader_assets"),
                    optional_components=components, lm_head_name=_optional_str(shards.get("lm_head_name")),
                    embedding_name=_optional_str(shards.get("embedding_name")))

@@ -3819,6 +3819,7 @@ pq_py_test(
         "//:prismaquant/model_profiles/structure/__init__",
         "//:prismaquant/vendored/__init__",
         "//:prismaquant/vendored/transformers_deepseek_v4/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:prismaquant/vendored/transformers_qwen3/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
@@ -10009,6 +10010,7 @@ pq_py_test(
         "//:prismaquant/model_profiles/structure/__init__",
         "//:prismaquant/vendored/__init__",
         "//:prismaquant/vendored/transformers_deepseek_v4/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:prismaquant/vendored/transformers_qwen3/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
@@ -11603,6 +11605,7 @@ pq_py_test(
         "//:prismaquant/model_profiles/structure/__init__",
         "//:prismaquant/vendored/__init__",
         "//:prismaquant/vendored/transformers_deepseek_v4/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:prismaquant/vendored/transformers_qwen3/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
@@ -12043,6 +12046,7 @@ pq_py_test(
         "//:prismaquant/model_profiles/structure/__init__",
         "//:prismaquant/vendored/__init__",
         "//:prismaquant/vendored/transformers_deepseek_v4/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:prismaquant/vendored/transformers_qwen3/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
@@ -12477,6 +12481,7 @@ pq_py_test(
         "//:prismaquant/model_profiles/structure/__init__",
         "//:prismaquant/vendored/__init__",
         "//:prismaquant/vendored/transformers_deepseek_v4/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:prismaquant/vendored/transformers_qwen3/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
@@ -13177,6 +13182,21 @@ pq_py_test(
     name = "test_tessera_runtime_contract_v72",
     path = "tests/test_tessera_runtime_contract_v72.py",
     library = ":test_tessera_runtime_contract_v72_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_deepseek_v41_modeling",
+    path = "tests/test_deepseek_v41_modeling.py",
+    library = ":test_deepseek_v41_modeling_lib",
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
@@ -14003,6 +14023,7 @@ pq_py_test(
         "//:prismaquant/staged_launch",
         "//:prismaquant/vendored/__init__",
         "//:prismaquant/vendored/transformers_deepseek_v4/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:prismaquant/vendored/transformers_qwen3/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/pq_profile_child",
@@ -15550,6 +15571,7 @@ pq_py_library(
         "//:prismaquant/model_profiles/structure/__init__",
         "//:prismaquant/model_profiles/validate",
         "//:prismaquant/model_structure_metadata",
+        "//:prismaquant/ngram_source",
         "//:prismaquant/serving_profile_data",
         "//:prismaquant/serving_profiles",
         "@pq_pip//pytest",
@@ -19848,6 +19870,7 @@ pq_py_test(
         "//:prismaquant/model_profiles/structure/__init__",
         "//:prismaquant/vendored/__init__",
         "//:prismaquant/vendored/transformers_deepseek_v4/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:prismaquant/vendored/transformers_qwen3/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/pq_profile_child",
@@ -22010,6 +22033,7 @@ pq_py_test(
         "//:prismaquant/model_profiles/structure/__init__",
         "//:prismaquant/vendored/__init__",
         "//:prismaquant/vendored/transformers_deepseek_v4/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:prismaquant/vendored/transformers_qwen3/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
@@ -22578,6 +22602,7 @@ pq_py_test(
         "//:prismaquant/model_profiles/structure/__init__",
         "//:prismaquant/vendored/__init__",
         "//:prismaquant/vendored/transformers_deepseek_v4/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:prismaquant/vendored/transformers_qwen3/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
@@ -22791,6 +22816,7 @@ pq_py_test(
         "//:prismaquant/model_profiles/structure/__init__",
         "//:prismaquant/vendored/__init__",
         "//:prismaquant/vendored/transformers_deepseek_v4/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:prismaquant/vendored/transformers_qwen3/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
@@ -24672,6 +24698,7 @@ pq_py_test(
         "//:prismaquant/model_profiles/structure/__init__",
         "//:prismaquant/vendored/__init__",
         "//:prismaquant/vendored/transformers_deepseek_v4/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:prismaquant/vendored/transformers_qwen3/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
@@ -25208,6 +25235,11 @@ pq_py_library(
         "//:prismaquant/tessera_export_lane",
         "//:prismaquant/tessera_reuse_authority",
         "//:prismaquant/tessera_serving_runtime_pin",
+        "//:prismaquant/vendored/__init__",
+        "//:prismaquant/vendored/registration",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/configuration_deepseek_v41",
+        "//:prismaquant/vendored/transformers_deepseek_v41/modeling_deepseek_v41",
         ":native_source_contract_fixtures",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
@@ -27858,6 +27890,16 @@ pq_py_library(
         ":staged_native_fixtures",
         "@pq_pip//pytest",
     ],
+)
+
+pq_py_test(
+    name = "test_grouped_experts",
+    path = "tests/test_grouped_experts.py",
+    library = ":test_grouped_experts_lib",
+    deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_library(
@@ -31076,6 +31118,7 @@ pq_py_test(
         "//:prismaquant/model_profiles/structure/__init__",
         "//:prismaquant/vendored/__init__",
         "//:prismaquant/vendored/transformers_deepseek_v4/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:prismaquant/vendored/transformers_qwen3/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/pq_profile_child",
@@ -31097,6 +31140,7 @@ pq_py_test(
         "//:prismaquant/model_profiles/structure/__init__",
         "//:prismaquant/vendored/__init__",
         "//:prismaquant/vendored/transformers_deepseek_v4/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:prismaquant/vendored/transformers_qwen3/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
@@ -32621,6 +32665,29 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_library(
+    name = "test_deepseek_v41_modeling_lib",
+    srcs = [
+        "test_deepseek_v41_modeling.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/grouped_experts",
+        "//:prismaquant/layer_streaming",
+        "//:prismaquant/model_profiles/__init__",
+        "//:prismaquant/model_profiles/registry",
+        "//:prismaquant/row_embedding",
+        "//:prismaquant/vendored/__init__",
+        "//:prismaquant/vendored/registration",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/modeling_deepseek_v41",
+        "@pq_pip//safetensors",
+        "@pq_pip//tokenizers",
+        "@pq_pip//torch",
+        "@pq_pip//transformers",
+    ],
+)
+
 pq_py_test(
     name = "test_stage_b_workspace_profile",
     path = "tests/test_stage_b_workspace_profile.py",
@@ -32662,6 +32729,7 @@ pq_py_test(
         "//:prismaquant/model_profiles/structure/__init__",
         "//:prismaquant/vendored/__init__",
         "//:prismaquant/vendored/transformers_deepseek_v4/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:prismaquant/vendored/transformers_qwen3/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
@@ -35281,6 +35349,7 @@ pq_py_test(
         "//:prismaquant/model_profiles/structure/__init__",
         "//:prismaquant/vendored/__init__",
         "//:prismaquant/vendored/transformers_deepseek_v4/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:prismaquant/vendored/transformers_qwen3/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
@@ -38117,6 +38186,7 @@ pq_py_test(
         "//:prismaquant/model_profiles/structure/__init__",
         "//:prismaquant/vendored/__init__",
         "//:prismaquant/vendored/transformers_deepseek_v4/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:prismaquant/vendored/transformers_qwen3/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
@@ -41739,6 +41809,7 @@ pq_py_test(
         "//:prismaquant/model_profiles/structure/__init__",
         "//:prismaquant/vendored/__init__",
         "//:prismaquant/vendored/transformers_deepseek_v4/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:prismaquant/vendored/transformers_qwen3/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/pq_profile_child",
@@ -42440,6 +42511,7 @@ pq_py_test(
         "//:prismaquant/model_profiles/structure/__init__",
         "//:prismaquant/vendored/__init__",
         "//:prismaquant/vendored/transformers_deepseek_v4/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:prismaquant/vendored/transformers_qwen3/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
@@ -43102,6 +43174,7 @@ pq_py_test(
         "//:prismaquant/model_profiles/structure/__init__",
         "//:prismaquant/vendored/__init__",
         "//:prismaquant/vendored/transformers_deepseek_v4/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:prismaquant/vendored/transformers_qwen3/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
@@ -43580,6 +43653,7 @@ pq_py_test(
         "//:prismaquant/model_profiles/structure/__init__",
         "//:prismaquant/vendored/__init__",
         "//:prismaquant/vendored/transformers_deepseek_v4/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
         "//:prismaquant/vendored/transformers_qwen3/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
@@ -44142,6 +44216,20 @@ pq_py_test(
         "//:files/prismaquant/lane_specs",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_grouped_experts_lib",
+    srcs = [
+        "test_grouped_experts.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/grouped_experts",
+        "@pq_pip//pytest",
+        "@pq_pip//torch",
+        "@pq_pip//transformers",
+    ],
 )
 
 pq_py_library(

@@ -385,6 +385,11 @@ def _resolve(model_type: str, archs: list[str]) -> ModelProfile:
             continue
         # Outside the swallow, deliberately (see the docstring).
         _refuse_dead_vendored_override(model_type)
+        if isinstance(inst, SpecMatchProfile):
+            from ..vendored.registration import PROFILE_REGISTRATIONS
+            if register := PROFILE_REGISTRATIONS.get(inst.name):
+                register()
+                inst.trust_remote_code = False
         return inst
     fallback = DefaultProfile(architectures=archs)
     fallback.declare_config(model_type, archs)

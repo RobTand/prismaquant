@@ -20,12 +20,15 @@ _EXPORTS = {
     "VendoredOverrideError": ".registration",
     "register_qwen3": ".registration",
     "register_deepseek_v4": ".registration",
+    "register_deepseek_v41": ".registration",
+    "registered_vendored_roots": ".registration",
     "_resolve_auto_causal_lm": ".registration",
     "_force_auto_causal_lm_override": ".registration",
     "_QWEN3_REGISTERED": ".registration",
 }
 
-__all__ = ["register_qwen3", "register_deepseek_v4", "OVERRIDE_ERRORS", "VendoredOverrideError"]
+__all__ = ["register_qwen3", "register_deepseek_v4", "register_deepseek_v41", "registered_vendored_roots",
+           "OVERRIDE_ERRORS", "VendoredOverrideError"]
 
 
 def __getattr__(name):

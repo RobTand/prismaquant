@@ -24,7 +24,7 @@ from typing import Protocol
 
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
 from .on_policy_verify import IMAGE_REFERENCE
-from .prompt_encoder import resolve_prompt_encoder
+from .prompt_encoder import checkpoint_reference_impl_files, resolve_prompt_encoder
 from .tokenizer_files import build_tokenizer_identity
 
 INDEX = "model.safetensors.index.json"
@@ -246,15 +246,17 @@ class ChatSampler(_ServerSampler):
 
 
 def on_policy_checkpoint_identity(directory) -> dict:
-    """The unquantized checkpoint by content: ``config.json``, the safetensors index and every weight shard,
-    keyed as PACT's ``source_files`` pin keys them."""
+    """Bind config, index, weight shards and any profile-declared reference implementation."""
     root = Path(directory)
     names = ["config.json", *([INDEX] if (root / INDEX).is_file() else []),
              *sorted(p.name for p in root.glob("*.safetensors"))]
     missing = [n for n in names if not (root / n).is_file()]
     if missing or not any(n.endswith(".safetensors") for n in names):
         _fail_on_policy_sampling(f"{root} is not a safetensors checkpoint directory ({missing or 'no weight shards'})")
-    files = {name: file_sha256hex(root / name) for name in names}
+    raw = (root / "config.json").read_bytes()
+    files = {"config.json": bytes_sha256hex(raw)}
+    files.update(checkpoint_reference_impl_files(root, json.loads(raw)))
+    files.update((name, file_sha256hex(root / name)) for name in names[1:])
     return dict(files=files, sha256=codec.sha256(files))
 
 

@@ -6,6 +6,44 @@
     "model_type": ["deepseek_v41", "deepseek_v41_text"],
     "architectures": ["DeepseekV41*"]
   },
+  "reference_impl_files": [
+    "inference/model.py", "inference/kernel.py", "inference/convert.py",
+    "inference/engram.py", "inference/generate.py"
+  ],
+  "file_backed_tables": ["layers.*.engram.embed"],
+  "naming": {
+    "checkpoint_to_live": [
+      {"prefix": "embed.", "replace": "model.embed_tokens."},
+      {"prefix": "layers.", "replace": "model.layers."},
+      {"prefix": "norm.", "replace": "model.norm."},
+      {"prefix": "head.", "replace": "lm_head."}
+    ],
+    "live_to_recipe": [
+      {"regex": "^model[.]embed_tokens(?=[.]|$)", "replace": "embed", "stop": true},
+      {"regex": "^lm_head(?=[.]|$)", "replace": "head", "stop": true},
+      {"prefix": "model.", "replace": ""}
+    ],
+    "recipe_to_source": [
+      {"prefix": "model.embed_tokens.", "replace": "embed.", "stop": true},
+      {"prefix": "lm_head.", "replace": "head.", "stop": true},
+      {"prefix": "model.", "replace": ""}
+    ],
+    "scale_suffix": ".scale"
+  },
+  "packed_experts": {
+    "param_names": ["gate_up_proj", "down_proj"],
+    "module_class_names": ["DeepseekV41Experts"],
+    "split_for_formats": ["*"],
+    "projection_splits": {"down_proj": ["w2"]},
+    "format_groups": [["gate_up_proj", "down_proj"], ["w1", "w2", "w3"]]
+  },
+  "concat_merges": [{"target": "gate_up_proj", "sources": ["w1.weight", "w3.weight"], "dim": 0}],
+  "moe": {
+    "unpacked_expert_projection_names": ["w1", "w2", "w3"],
+    "per_expert_regex": "re:^(model[.])?layers[.][0-9]+[.]ffn[.]experts[.][0-9]+[.]w[123]$"
+  },
+  "pinned_names": ["ffn.gate"],
+  "probe": {"grouped_module_class_names": ["DeepseekV41GroupedLinear"]},
   "pact": {
     "dense_layer_end": 0,
     "hidden_streams": 4,
@@ -28,7 +66,8 @@
   },
   "staging": {
     "text_only_strip_keys": ["vision_config", "image_token_id"],
-    "promote_inner_model_type": true
+    "promote_inner_model_type": true,
+    "bypass_hf_fp8_module_rewrite": true
   },
   "passthrough_prefixes": [
     "mtp.", "vision.", "aligner.", "image_start", "image_end", "image_newline", "norm.",
