@@ -24,6 +24,7 @@ from typing import Protocol
 
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
 from .on_policy_verify import IMAGE_REFERENCE
+from .prompt_encoder import resolve_prompt_encoder
 from .tokenizer_files import build_tokenizer_identity
 
 INDEX = "model.safetensors.index.json"
@@ -263,12 +264,17 @@ GENERATION_EXTRAS = ("top_k", "min_p", "repetition_penalty")
 class HfTokenizer:
     """The tokenizer side of a local model directory: chat-template render, decode, identity. Loads no weights."""
 
-    def __init__(self, directory):
+    def __init__(self, directory, *, prompt_encoder=None):
         from transformers import AutoTokenizer
 
         self.directory = Path(directory)
         self.model_id = self.directory.name
-        self.tokenizer_sha256 = build_tokenizer_identity(directory)["content_sha256"]
+        self.prompt_encoder = encoder = resolve_prompt_encoder(directory, prompt_encoder=prompt_encoder)
+        self.require_completions_backend = bool(encoder and encoder.require_completions_backend)
+        identity = build_tokenizer_identity(directory, prompt_encoder=encoder.spec if encoder else None)
+        if encoder and identity["files"][encoder.spec["module_path"]]["sha256"] != encoder.module_sha256:
+            _fail_on_policy_sampling("prompt encoder changed during tokenizer initialization")
+        self.tokenizer_sha256 = identity["content_sha256"]
         self.checkpoint = on_policy_checkpoint_identity(directory)
         compat = self.directory / "tokenizer-compat"
         self.tokenizer = AutoTokenizer.from_pretrained(compat if compat.is_dir() else directory)
@@ -278,6 +284,8 @@ class HfTokenizer:
             sha256=bytes_sha256hex(raw), extras={k: v for k, v in json.loads(raw).items() if k in GENERATION_EXTRAS})
 
     def render(self, messages, tools, template_kwargs):
+        if self.prompt_encoder is not None:
+            return self.prompt_encoder.render(self.tokenizer, messages, tools, template_kwargs)
         text = self.tokenizer.apply_chat_template(list(messages), tools=list(tools) or None, tokenize=False,
                                                   add_generation_prompt=True, **dict(template_kwargs))
         return self.tokenizer.encode(text, add_special_tokens=False)

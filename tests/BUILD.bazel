@@ -27681,6 +27681,22 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "test_prompt_encoder_lib",
+    srcs = [
+        "test_prompt_encoder.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/model_structure_metadata",
+        "//:prismaquant/on_policy_prompts",
+        "//:prismaquant/on_policy_sampling",
+        "//:prismaquant/prompt_encoder",
+        "//:prismaquant/tokenizer_files",
+        "@pq_pip//pytest",
+    ],
+)
+
 pq_py_test(
     name = "test_stage_a_retirement_pb_1073",
     path = "tests/test_stage_a_retirement_pb_1073.py",
@@ -37391,6 +37407,19 @@ pq_py_test(
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_prompt_encoder",
+    path = "tests/test_prompt_encoder.py",
+    library = ":test_prompt_encoder_lib",
+    deps = [
+        ":conftest",
+    ],
+    data = [
+        "//:files/prismaquant/model_profiles/specs",
     ],
     timeout = "moderate",
 )

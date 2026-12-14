@@ -815,6 +815,30 @@ def test_completions_sampler_sends_prompt_ids_and_returns_sampled_ids():
     assert sampler.serving == dict(backend="/v1/completions", served_model_name="m", image=IMAGE, response_models=["m"])
 
 
+def test_local_prompt_ids_reach_completions_and_never_chat(tmp_path, monkeypatch):
+    from prismaquant import on_policy_sampling
+
+    root = _model_dir(tmp_path)
+    model = FakeModel(root)
+    model.require_completions_backend = True
+    server = _Server(dict(GOOD, choices=[{"token_ids": [11, 12, 2]}]))
+    completions = CompletionsSampler(server, "m", IMAGE)
+    for backend, sampler in (("chat", completions), ("completions", ChatSampler(server, "m", IMAGE))):
+        with pytest.raises(ValueError, match="--backend completions"):
+            generate_trace(model, sampler, "calibration", CONFIG, backend=backend)
+    monkeypatch.setattr(on_policy_sampling, "HfTokenizer", lambda directory: model)
+    with pytest.raises(ValueError, match="--backend completions"):
+        traces.main(["generate", "--backend", "chat", "--model", str(root), "--out", str(tmp_path / "out")])
+    assert not server.calls
+    first = prompt_bank("calibration")[0]
+    ids = model.render(first["messages"], first["tools"], first["template_kwargs"])
+    width = len(ids) + 3
+    trace = generate_trace(model, completions, "calibration", TraceConfig(width, width), backend="completions")
+    (path, payload), = server.calls
+    assert path == "/v1/completions" and "messages" not in payload
+    assert payload["prompt"] == ids and trace.ids[0].tolist() == [*ids, 11, 12, 2]
+
+
 @pytest.mark.parametrize("answer", [
     {"model": "m", "choices": [{"text": "only text"}], "usage": {"completion_tokens": 3}},
     {"model": "m", "choices": [{"token_ids": [11, 12, 2]}], "usage": {"completion_tokens": 4}},

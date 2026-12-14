@@ -32,6 +32,26 @@ def test_legacy_teacher_tokenizer_record_keeps_exact_values(tmp_path):
                 "content_sha256": hashlib.sha256(raw).hexdigest()}
     assert build_tokenizer_identity(tmp_path) == expected
     assert teacher.tokenizer_identity(tmp_path) == expected
+    (tmp_path / "config.json").write_text('{"model_type":"qwen3"}')
+    assert build_tokenizer_identity(tmp_path) == expected
+
+
+def test_extra_identity_tree_checks_all_files_and_skips_bytecode(tmp_path):
+    root = tmp_path / "model"
+    directory = root / "encoding"
+    (directory / "__pycache__").mkdir(parents=True)
+    (root / "tokenizer.json").write_bytes(b"{}")
+    for name in ("encoding.py", "notes.txt", "__pycache__/entry", "ignored.pyc", "ignored.pyo"):
+        (directory / name).write_text(name)
+    record = build_tokenizer_identity(root, extra_paths=["encoding"])
+    assert set(record["files"]) == {"tokenizer.json", "encoding/encoding.py", "encoding/notes.txt"}
+    assert record == build_tokenizer_identity(root, extra_paths=["encoding/encoding.py", "encoding/notes.txt"])
+    with pytest.raises(FileNotFoundError):
+        build_tokenizer_identity(root, extra_paths=["encoding/missing"])
+    (directory / "link").symlink_to(tmp_path)
+    for name in ("encoding", "encoding/link", "encoding/../tokenizer.json", str(root / "tokenizer.json")):
+        with pytest.raises(ValueError):
+            build_tokenizer_identity(root, extra_paths=[name])
 
 
 def test_empty_tokenizer_refuses_at_both_boundaries(tmp_path):

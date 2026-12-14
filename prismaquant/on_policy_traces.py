@@ -50,7 +50,10 @@ class TraceConfig:
         if type(self.concurrency) is not int or self.concurrency < 1 or self.concurrency > sys.maxsize:
             raise ValueError(f"on-policy concurrency must be an integer in [1, {sys.maxsize}]")
 
-    def check_backend(self, backend):
+    def check_backend(self, backend, model=None, sampler=None):
+        if getattr(model, "require_completions_backend", False) and (backend == "chat" or isinstance(sampler, ChatSampler)):
+            raise ValueError("This checkpoint's local prompt encoder requires --backend completions "
+                             "to send prompt IDs without the server chat template")
         if backend == "hf" and self.concurrency > 1:
             raise ValueError("the hf backend requires concurrency=1")
 
@@ -75,11 +78,11 @@ def _trace_requests(model, bank, seed):
 
 def generate_trace(model, sampler, split, config: TraceConfig, *, backend: str) -> Trace:
     """Sample until ``target_tokens // seq_len`` full rows exist; the unfilled remainder is dropped and counted."""
+    config.check_backend(backend, model, sampler)
     import torch
 
     from .tensor_digests import token_ids_int32_sha256
 
-    config.check_backend(backend)
     if config.concurrency > 1:
         require_concurrent_sampler(sampler)
     rows = config.target_tokens // config.seq_len
@@ -373,11 +376,12 @@ def main(argv=None):
 
     config = TraceConfig(args.seq_len, args.target_tokens,
                          Sampling(args.temperature, args.top_p, args.max_new_tokens, args.seed), args.concurrency)
-    config.check_backend(args.backend)
     if args.backend == "hf":
+        config.check_backend(args.backend)
         model = sampler = HfModel(args.model, device=args.device, dtype=args.dtype)
     else:  # the server owns the weights: load only the tokenizer side here
         model = HfTokenizer(args.model)
+        config.check_backend(args.backend, model)
         sampler = (CompletionsSampler if args.backend == "completions" else ChatSampler)(
             _http_post(args.base_url), args.served_model_name or model.model_id, args.serving_image)
     pins = generate_pair(model, sampler, config, args.out, backend=args.backend,
