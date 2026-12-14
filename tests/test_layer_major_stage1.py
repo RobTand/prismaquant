@@ -1060,3 +1060,79 @@ def test_boundary_bundle_rejects_state_mutation_invalid_leaves_and_missing_tap()
 
         with pytest.raises(ValueError, match="priced projection has no gradient"):
             list(sweep.windows(1, missing, propagate=True))
+
+
+def test_streamed_routes_and_collapsed_head_match_native_prefill():
+    from contextlib import contextmanager
+    from prismaquant.layer_major import auxiliary_bytes, prelude_hidden, tail_logits, verify_boundary
+    from tests.deepseek_v41_fixtures import boundary_draw
+
+    model, fit, _, stacks = boundary_draw()
+    experts = {i: m for i, (m, _) in stacks.items()}
+    verify_boundary(model, fit[0])
+    ids = fit[:2]
+    h = prelude_hidden(model, ids)
+    assert h.shape == (2, 8, 4, 32)
+    saved = []
+    with model.model.layers[-1].register_forward_hook(lambda m, a, out: saved.extend((out, a[0]))):
+        expected = model(ids).logits
+    assert saved[0].shape == (2, 8, 32)
+    assert torch.equal(tail_logits(model, ids, saved[0]), expected)
+    last = saved[1].attention
+    assert auxiliary_bytes(model.config.text_config, 8, 4, itemsize=4) == (
+        saved[1].pre_mix[0].nbytes + last.compress_kv[0].nbytes,
+        last.index_k[0].nbytes + last.topk_idxs[0].nbytes + last.candidates[0].nbytes)
+    native = capture_routes(model, experts, {"fit": fit}, batch=2)
+
+    @contextmanager
+    def stream(i, ahead):
+        with ExitStack() as scope:
+            for j, module in experts.items():
+                if i != j:
+                    scope.enter_context(module.register_forward_pre_hook(lambda *_: pytest.fail("unloaded layer")))
+            yield
+
+    actual = capture_routes(model, experts, {"fit": fit}, batch=2, stream=stream)
+    assert len(native) == 12 and actual.keys() == native.keys()
+    assert all(torch.equal(actual[k], v) for k, v in native.items())
+
+
+def test_tuple_view_reuses_the_producer_and_adds_both_consumer_gradients():
+    from types import SimpleNamespace
+
+    class Block(torch.nn.Module):
+        def __init__(self, i):
+            super().__init__()
+            self.i = i
+
+        def forward(self, h):
+            if self.i == 0:
+                return h, (h * 2, None)
+            x, (skip, _) = h
+            return (x + skip, (skip.view_as(skip), None)) if self.i == 1 else x + 3 * skip
+
+    class Teacher(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.layers = torch.nn.ModuleList(Block(i) for i in range(3))
+            self.lookup = torch.nn.Embedding.from_pretrained(torch.eye(3) / 8)
+
+        def forward(self, input_ids, use_cache):
+            h = self.lookup(input_ids)
+            for layer in self.model.layers:
+                h = layer(h)
+            return SimpleNamespace(logits=h)
+
+    model, fit = Teacher(), torch.tensor([[1, 2], [0, 2]])
+    dense, placed = {"lookup": model.lookup}, []
+    reference = list(full_model_windows(model, fit, dense, [], PROBES, SEED))
+    with LayerMajor(model, fit, -1, PROBES, SEED, lambda name, *_: placed.append(name) or {}, batch=2) as sweep:
+        sweep.forward()
+        for i in sweep.reverse():
+            def tap(group, observe):
+                return projection_taps(dense if i == -1 else {}, [], observe)
+            windows = list(sweep.windows(i, tap, expected=dense.keys() if i == -1 else frozenset(), propagate=i >= 0))
+    assert placed.count("boundary.1.0") == 1
+    for actual, expected in zip(windows, reference, strict=True):
+        assert torch.equal(actual[0][-1], expected[0][-1]) and actual[0][-1].any()

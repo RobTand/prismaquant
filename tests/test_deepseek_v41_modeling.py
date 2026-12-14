@@ -20,39 +20,19 @@ from prismaquant.vendored.transformers_deepseek_v41.modeling_deepseek_v41 import
 from tests.deepseek_v41_fixtures import boundary_draw, tiny_model
 
 
-def test_streamed_routes_and_collapsed_head_match_native_prefill():
-    from contextlib import contextmanager
-    from prismaquant.layer_major import auxiliary_bytes, prelude_hidden, tail_logits, verify_boundary
-    from prismaquant.pact_campaign_probe import capture_routes
-
-    model, fit, _, stacks = boundary_draw()
-    experts = {i: m for i, (m, _) in stacks.items()}
-    verify_boundary(model, fit[0])
-    ids = fit[:2]
-    h = prelude_hidden(model, ids)
-    assert h.shape == (2, 8, 4, 32)
-    saved = []
-    with model.model.layers[-1].register_forward_hook(lambda m, a, out: saved.extend((out, a[0]))):
-        expected = model(ids).logits
-    assert saved[0].shape == (2, 8, 32)
-    assert torch.equal(tail_logits(model, ids, saved[0]), expected)
-    last = saved[1].attention
-    assert auxiliary_bytes(model.config.text_config, 8, 4, itemsize=4) == (
-        saved[1].pre_mix[0].nbytes + last.compress_kv[0].nbytes,
-        last.index_k[0].nbytes + last.topk_idxs[0].nbytes + last.candidates[0].nbytes)
-    native = capture_routes(model, experts, {"fit": fit}, batch=2)
-
-    @contextmanager
-    def stream(i, ahead):
-        with ExitStack() as scope:
-            for j, module in experts.items():
-                if i != j:
-                    scope.enter_context(module.register_forward_pre_hook(lambda *_: pytest.fail("unloaded layer")))
-            yield
-
-    actual = capture_routes(model, experts, {"fit": fit}, batch=2, stream=stream)
-    assert len(native) == 12 and actual.keys() == native.keys()
-    assert all(torch.equal(actual[k], v) for k, v in native.items())
+def test_native_skip_lifetimes_and_collapse():
+    model, fit, _, _ = boundary_draw()
+    outputs = []
+    with ExitStack() as scope:
+        for layer in model.model.layers:
+            scope.enter_context(layer.register_forward_hook(lambda m, a, out: outputs.append(out)))
+        model(fit[:2])
+    assert all(o.streams.shape == (2, 8, 4, 32) and o.pre_mix.shape == (2, 8, 4) for o in outputs[:-1])
+    assert outputs[-1].shape == (2, 8, 32)
+    keys = [o.attention.compress_kv for o in outputs[:-1]]
+    assert keys[0] is None and keys[1] is keys[2] and keys[3] is keys[4]
+    assert keys[1].shape == (2, 4, 32) and keys[3].shape == (2, 8, 32)
+    assert outputs[3].attention.candidates is outputs[4].attention.candidates
 
 
 @pytest.mark.parametrize("config,model_type", [
