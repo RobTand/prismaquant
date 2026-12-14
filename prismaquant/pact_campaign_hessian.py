@@ -36,7 +36,7 @@ from .file_identity import file_stat_signature
 from .exact_activation_contract import activation_cache_filename
 from .io_engine import ENGINE
 from .layer_streaming import _get_layer_list
-from .memory_management import capability, reserve_allocation
+from .memory_management import ResourceRefusal, capability, reserve_allocation
 from .pact_campaign_io import INDEX, campaign_experts, campaign_fit_draw, campaign_json, require_hessian_source, require_spark_host, captured_trace, measured_environment, pin, pinned_snapshot, read_pin, require, write
 from .pact_campaign_fisher import OutputFisher
 from .pact_campaign_plan import producer_blocks
@@ -53,6 +53,18 @@ LAYER_REPLAY_MODELS = frozenset({
     "qwen3_5_text", "qwen3_5_moe_text", "qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text",
 })
 QWEN4_EXPERT_CLASSES = {"Qwen4MoeTextExperts", "Qwen4ExpTextExperts"}
+_GATE_UP = (("gate_proj", "up_proj"), ("w1", "w3"))
+_SIBLING_FAMILIES = (*_GATE_UP, ("q_proj", "k_proj", "v_proj"))
+_SIBLING_ROLES = {role: family for family in _SIBLING_FAMILIES for role in family}
+
+
+def _sibling_groups(widths):
+    groups = defaultdict(list)
+    for name, cols in widths.items():
+        parent, _, role = name.rpartition(".")
+        if family := _SIBLING_ROLES.get(role):
+            groups[parent, family, cols].append(name)
+    return [tuple(names) for names in groups.values() if len(names) > 1]
 
 
 def _clone_file(destination, source):
@@ -65,8 +77,8 @@ def _clone_file(destination, source):
         return False
 
 
-def _fit_disk(output, required, keys, units):
-    """Only count a saving when the plan proves a packed pair and the destination supports clones."""
+def _fit_disk(output, required, keys, units, shapes=None):
+    """Require a successful clone on the destination for every saving in the plan."""
     free = disk_usage(output).free
     if free >= required:
         return set()
@@ -74,15 +86,13 @@ def _fit_disk(output, required, keys, units):
     shared = set()
     # Leave both partial end blocks and all activation rows in the disk reservation.
     edges = 2 * max(os.statvfs(output).f_bsize, 1 << 20)
-    for name, key in keys.items():
-        if name.endswith(".up_proj") and name in units:
-            up = units[name]
-            gate = name.removesuffix(".up_proj") + ".gate_proj"
-            if (gate in keys and gate in units and up.get("source_tensor", "").removesuffix(".weight").endswith(".gate_up_proj")
-                    and all(up[field] == units[gate].get(field) for field in ("source_tensor", "expert", "cols"))
-                    and 4 * up["cols"]**2 > edges):
-                shared.add(key)
-                required -= 4 * up["cols"]**2 - edges
+    widths = {name: units[name]["cols"] if name in units else shapes[key][1]
+              for name, key in keys.items() if name in units or shapes is not None}
+    for names in _sibling_groups(widths):
+        saving = 4 * widths[names[0]]**2 - edges
+        if saving > 0 and len({units.get(n, {}).get("expert") for n in names}) == 1:
+            shared.update(keys[n] for n in names[1:])
+            required -= (len(names) - 1) * saving
     if free >= required:
         with TemporaryFile(dir=output) as src, TemporaryFile(dir=output) as dst:
             src.write(bytes(4096))
@@ -111,7 +121,7 @@ def _fit_preflight(source, plan, groups, spec, output):
                     physical = header[unit["source_tensor"]]["shape"]
                     axis = -2 if unit["source_slice"]["transpose"] else -1
                     require(physical[axis] == shape[1], f"source input width differs for {key}")
-                if unit.get("group") == "w13" or member.endswith((".gate_proj", ".up_proj")):
+                if unit.get("group") == "w13" or _SIBLING_ROLES.get(member.rpartition(".")[2]) in _GATE_UP:
                     routed = max(routed, shape[1])
             require(member not in keys and key not in shapes and filename not in filenames,
                     f"duplicate capture unit or filename for {key}")
@@ -132,7 +142,7 @@ def _fit_preflight(source, plan, groups, spec, output):
     required = sum(sizes) + max(sizes) + (64 << 20)
     if _fisher_requested(spec):
         required += sum(8 * n for n, _ in shapes.values())
-    return keys, shapes, limit, _fit_disk(output, required, keys, plan["expert_units"])
+    return keys, shapes, limit, _fit_disk(output, required, keys, plan["expert_units"], shapes)
 
 
 def _capture_roster(plan, blocks, profile, modules, keys, shapes):
@@ -172,7 +182,7 @@ class _FitGram:
         self.prefix = []
         self.count = self.visits = 0
 
-    def accumulate(self, x, max_rows):
+    def accumulate(self, x, max_rows, *, shared=False):
         cols = x.shape[-1]
         if self.cols is None:
             self.cols = cols
@@ -186,7 +196,11 @@ class _FitGram:
             self.hessian = gram
             self.maximum = rows.abs().amax()
         else:
-            self.hessian += gram
+            # A sibling can still need the sum from the previous visit.
+            if shared:
+                self.hessian = torch.add(self.hessian, gram, out=gram)
+            else:
+                self.hessian += gram
             self.maximum = torch.maximum(self.maximum, rows.abs().amax())
         room = max_rows - self.count
         if room > 0:
@@ -205,43 +219,83 @@ class _FitGram:
         return self.hessian.cpu().contiguous(), torch.cat(self.prefix).cpu().contiguous(), float(self.maximum)
 
 
+def _same_fit(a, b):
+    def same(x, y):
+        return x is y or torch.equal(x.view(torch.int32), y.view(torch.int32))
+    return ((a.visits, a.count) == (b.visits, b.count)
+            and same(a.hessian, b.hessian) and same(a.maximum, b.maximum)
+            and len(a.prefix) == len(b.prefix) and all(map(same, a.prefix, b.prefix)))
+
+
 class _DenseStreams:
-    """Match sibling taps by tensor identity and version at every visit."""
+    """Keep one cumulative Gram per verified family between visits."""
 
     def __init__(self, dense):
-        families = defaultdict(list)
-        for name in dense:
-            parent, _, role = name.rpartition(".")
-            if role in ("gate_proj", "up_proj", "q_proj", "k_proj", "v_proj"):
-                families[parent, role in ("gate_proj", "up_proj")].append(name)
-        self.siblings = {n: tuple(group) for group in families.values() if len(group) > 1 for n in group}
-        self.inputs, self.different = {}, set()
+        widths = {name: mod.weight.shape[1] for name, mod in dense.items()}
+        self.groups = _sibling_groups(widths)
+        self.siblings = {n: group for group in self.groups for n in group}
+        self.pending, self.different = {}, set()
+        self.extra = 0
 
-    def observe(self, name, visit, x):
+    def gram_bytes(self, widths, tokens):
+        copies = {(n,) for group in self.groups for n in group[1:]}
+        # One input snapshot detects alias writes that do not change the version.
+        self.snapshot = 4 * tokens * max((widths[n] for n in copies), default=0)
+        return sum(4 * c**2 for n, c in widths.items() if n not in copies) + self.snapshot
+
+    def reserve(self, guard, label, charge):
+        reserve_allocation(guard.check, label, **charge)
+        self.charge = charge
+        self.check = guard.check
+        self.fits = guard.reservation_probe() if self.groups and hasattr(guard, "reservation_probe") else None
+
+    def _extend(self, size):
+        self.extra += size
+        if self.fits:
+            if not reserve_allocation(self.fits, "separate sibling Grams", cpu_bytes=self.charge["cpu_bytes"],
+                                      device_bytes=self.charge["device_bytes"] + self.extra):
+                raise ResourceRefusal("insufficient memory for separate sibling Grams")
+        else:
+            reserve_allocation(self.check, "separate sibling Grams", device_bytes=size)
+
+    def observe(self, name, x, grams, max_rows):
+        gram = grams[(name,)]
         names = self.siblings.get(name)
-        if names and names not in self.different:
-            if x.is_inference():
-                self.different.add(names)
+        gram.accumulate(x.detach(), max_rows, shared=bool(names))
+        if not names or names in self.different:
+            return
+        if names not in self.pending and not x.is_inference():
+            # The pass includes two scratch Grams. Interleaved families need another old sum and input.
+            extra = 4 * gram.cols**2 + x.nbytes if self.pending else max(0, x.nbytes - self.snapshot)
+            if extra:
+                self._extend(extra)
+            self.pending[names] = ref(x), x._version, x.data_ptr(), x.detach().clone(), gram, {name}, extra
+            return
+        if names in self.pending:
+            original, version, ptr, rows, first, seen, extra = self.pending[names]
+            if (name not in seen and original() is x and version == x._version and ptr == x.data_ptr()
+                    and torch.equal(rows, x) and _same_fit(first, gram)):
+                gram.hessian = first.hessian
+                seen.add(name)
+                if len(seen) == len(names):
+                    del self.pending[names]
+                    self.extra -= extra
                 return
-            first, version = self.inputs.setdefault((names, visit), (ref(x), x._version))
-            if first() is not x or version != x._version:
-                self.different.add(names)
+            del self.pending[names]
+            self.extra -= extra
+        self.different.add(names)
+        self._extend((len(names) - 1) * 4 * gram.cols**2)
 
     def combine(self, grams):
-        for names in dict.fromkeys(self.siblings.values()):
-            if names in self.different:
+        for names in self.groups:
+            if names in self.different or names in self.pending:
                 continue
             first, *others = (grams[(n,)] for n in names)
-            # Some aliases can change storage without advancing the version counter.
-            if all((g.visits, g.count) == (first.visits, first.count)
-                   and torch.equal(g.hessian.view(torch.int32), first.hessian.view(torch.int32))
-                   and torch.equal(g.maximum, first.maximum)
-                   and len(g.prefix) == len(first.prefix)
-                   and all(torch.equal(x.view(torch.int32), y.view(torch.int32))
-                           for x, y in zip(g.prefix, first.prefix)) for g in others):
+            if all(_same_fit(first, g) for g in others):
                 for name in names:
                     del grams[(name,)]
                 grams[names] = first
+        self.pending.clear()
         return grams
 
 
@@ -284,28 +338,34 @@ class _PackedFitRows:
             start = end
         return result
 
+def _lookup_fanout(table, config):
+    def dimension(*names, default=1):
+        for source in (table, config):
+            value = max(int(getattr(source, name, 0) or 0) for name in names)
+            if value > 0:
+                return value
+        return default
+
+    if lookups := dimension("lookup_fanout", default=0):
+        return lookups
+    heads = dimension("heads_per_ngram", "engram_n_heads")
+    size = dimension("ngram_size", "engram_max_ngram_size")
+    width = dimension("ple_embed_dim", "engram_head_dim", "hidden_size")
+    return max(heads * size, (width + table.embedding_dim - 1) // table.embedding_dim)
+
+
 def _row_lookup_workspace_bytes(model, text_config, seq_len):
     from .row_embedding import RowEmbedding
 
-    tables = [module for module in model.modules() if isinstance(module, RowEmbedding)]
-    if not tables:
-        return 0, 0
-    heads = max(1, int(getattr(text_config, "heads_per_ngram", 1) or 1))
-    ngram_size = max(1, int(getattr(text_config, "ngram_size", 1) or 1))
-    embed_width = max(
-        int(getattr(text_config, "ple_embed_dim", 0) or 0),
-        int(getattr(text_config, "hidden_size", 0) or 0),
-    )
-    per_token = ngram_size * heads
     cpu_bytes = device_bytes = 0
-    for table in tables:
-        src_elem = torch.empty((), dtype=table.source_dtype).element_size()
+    for table in model.modules():
+        if not isinstance(table, RowEmbedding):
+            continue
+        scale_cols = getattr(table, "scale_cols", 0)
+        scale_bytes = scale_cols * table.scale_dtype.itemsize if scale_cols else 0
+        src_bytes = table.embedding_dim * table.source_dtype.itemsize + scale_bytes
         dst_elem = table.weight.element_size()
-        lookups = (
-            max(per_token, (embed_width + table.embedding_dim - 1) // table.embedding_dim)
-            if embed_width > 0 else per_token
-        )
-        ids_count = seq_len * lookups
+        ids_count = seq_len * _lookup_fanout(table, text_config)
         unique_rows = min(table.num_embeddings, ids_count)
         unique_index_bytes = unique_rows * 8
         # Host phase 1: ids.detach().cpu() plus torch.unique(sorted=True, return_inverse=True)
@@ -315,14 +375,14 @@ def _row_lookup_workspace_bytes(model, text_config, seq_len):
         # plus unique.tolist() and worst-case scattered read-span tuples in RowEmbedding.forward.
         span_overhead = unique_rows * 256 + len(table.parts) * 256
         read_peak = (
-            unique_rows * table.embedding_dim * src_elem
+            unique_rows * src_bytes
             + 2 * ids_count * 8
             + unique_index_bytes
             + span_overhead
         )
         cpu_bytes += max(sort_peak, read_peak)
-        # Device: transferred unique rows, inverse index, and gathered output tensor.
-        device_bytes += (unique_rows + ids_count) * table.embedding_dim * dst_elem + ids_count * 8
+        # The gathered output no longer needs the scales for the unique source rows.
+        device_bytes += (unique_rows + ids_count) * table.embedding_dim * dst_elem + ids_count * 8 + unique_rows * scale_bytes
     return cpu_bytes, device_bytes
 
 
@@ -491,32 +551,33 @@ def _fit_plan(model, fit, chunk, traces, max_rows, batches, routed, replay):
 
     tokens = max(map(len, batches)) * fit.shape[1]  # one forward's rows; the Grams are charged once
     forward_workspace = 4 * tokens * (widest if replay else max(vocab, widest))
-    hessian_bytes = sum(4 * cols * cols for cols in widths.values())
+    streams = _DenseStreams(dense)
+    hessian_bytes = streams.gram_bytes(widths, tokens)
     prefix_bytes = sum(4 * cols * max_rows for cols in widths.values())
     workspace_bytes = 4 * widest * (2 * widest + tokens) + forward_workspace
     if streamed:
         workspace_bytes += routed.budget + sum(fit.numel() * module.gate_up_proj.shape[-1] * 4 for module in streamed)
     row_cpu_bytes, row_device_bytes = _row_lookup_workspace_bytes(model, text_config, tokens)
     charge = dict(cpu_bytes=prefix_bytes + row_cpu_bytes, device_bytes=hessian_bytes + workspace_bytes + row_device_bytes)
-    return dense, packed, streamed, widths, charge
+    return dense, packed, streamed, widths, streams, charge
 
 
 def _fit_chunk(model, fit, chunk, traces, max_rows, guard, *, forwards=None, batches=None, routed=None, plan=None):
     """``batches`` holds the fit sequence range of each forward (one sequence each by default)."""
     batches = batches or [range(s, s + 1) for s in range(fit.shape[0])]
-    dense, packed, streamed, widths, charge = plan or _fit_plan(
+    dense, packed, streamed, widths, streams, charge = plan or _fit_plan(
         model, fit, chunk, traces, max_rows, batches, routed, forwards is not None)
-    reserve_allocation(guard.check, "before fit Hessian pass", **charge)
+    streams.reserve(guard, "before fit Hessian pass", charge)
     hidden = {m: [] for m in streamed}
     grams = {names: _FitGram(cols) for names, cols in widths.items()}
     head = getattr(model, "lm_head", None)
     head_names = next(((name,) for name, module in dense.items() if module is head), None)
     head_gram = grams.get(head_names) if forwards is None else None
-    streams = _DenseStreams(dense)
     def observe(names, x, _weights, _out, **_rows):
         if len(names) == 1 and names[0] in dense:
-            streams.observe(names[0], grams[names].visits, x)
-        grams[names].accumulate(x, max_rows)
+            streams.observe(names[0], x, grams, max_rows)
+        else:
+            grams[names].accumulate(x, max_rows)
 
     def routes(module):
         require(module not in seen, "native forward repeated a routed stack")
@@ -1005,6 +1066,7 @@ def _write_fit_groups(output, groups, require_clone=False):
         identity = tensor_identity(hessian)
         ceiling = _fit_entry_bytes(hessian.shape[0], inputs.shape[0])
         shared = len(keys) > 1 and hessian.nbytes >= 4096
+        require(not require_clone or shared, f"required shared Hessian inputs differ for {keys}")
         original, chunks = None, {}
         # Keep the tensor offsets stable when the embedded unit names have different lengths.
         with _fit_alignment(worker=True) if shared else nullcontext():
@@ -1016,13 +1078,14 @@ def _write_fit_groups(output, groups, require_clone=False):
                 stat = path.stat()
                 require((stat.st_dev, stat.st_ino) == digest.file_identity and stat.st_size == digest.bytes,
                         f"Hessian entry changed for {key}")
+                if require_clone and original is not None:
+                    require(digest.shared_bytes >= hessian.nbytes,
+                            f"required shared Hessian write failed for {key}")
                 if original is None:
                     original = path, file_stat_signature(stat)
                 release_activation_cache_file_pages(path, expected_stat=stat, durable=False)
                 entry = dict(path=str(path.relative_to(output)), sha256=digest.hexdigest())
                 records.append((key, entry, count, maximum, identity, digest.bytes))
-            require(not require_clone or (shared and digest.shared_bytes >= hessian.nbytes),
-                    f"required shared Hessian write failed for {keys}")
         del hessian, inputs
     return records
 
@@ -1394,17 +1457,18 @@ def _fit_mtp_pass(model, profile, mtp_wrapper, fit, batches, inputs, dense, pack
     streams = _DenseStreams(projections)
     observations = {m: [] for m in packed if m in active and routed and "gate_up_proj" in packed[m]}
     expected_tokens = fit.shape[0] * (fit.shape[1] - 1)
-    reserve_allocation(guard.check, "before MTP Hessian pass", cpu_bytes=4 * max_rows * sum(widths.values()),
-                       device_bytes=sum(4 * c**2 for c in widths.values()) + (routed.budget if observations else 0)
-                       + sum(4 * expected_tokens * m.gate_up_proj.shape[-1] for m in observations))
+    tokens = max(map(len, batches)) * (fit.shape[1] - 1)
+    scratch = 8 * max(widths.values(), default=0)**2
+    streams.reserve(guard, "before MTP Hessian pass", dict(cpu_bytes=4 * max_rows * sum(widths.values()),
+        device_bytes=streams.gram_bytes(widths, tokens) + scratch + (routed.budget if observations else 0)
+        + sum(4 * expected_tokens * m.gate_up_proj.shape[-1] for m in observations)))
     mtp_params = inspect.signature(mtp_wrapper.mtp.forward).parameters
     needs_pos_mask = "position_embeddings" in mtp_params and "causal_mask" in mtp_params
     with torch.set_grad_enabled(fisher is not None), ExitStack() as scope:
         for name, mod in dense.items():
-            def observe_linear(_mod, args, kwargs, _key=(name,)):
+            def observe_linear(_mod, args, kwargs, _name=name):
                 x = args[0] if args else next(iter(kwargs.values()))
-                streams.observe(_key[0], grams[_key].visits, x)
-                grams[_key].accumulate(x.detach(), max_rows)
+                streams.observe(_name, x, grams, max_rows)
             if fisher is not None:
                 scope.enter_context(mod.register_forward_hook(lambda _m, _args, out, n=name: fisher.tap((n,), out)))
             if name in projections:

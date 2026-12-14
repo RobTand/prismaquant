@@ -251,13 +251,17 @@ def _dense_roles(plan, spec, base, owner, runtime, shapes, model, entries):
     return partitions, scales
 
 
-def _wire_chunks(units, shapes, plane_count):
+def _wire_chunks(units, shapes, plane_count, *, batch_cap=None):
     # Budget a source and FP32 weight, plus a full Hessian and LDL factor per plane.
+    limit = 16
+    if batch_cap is not None:
+        require(type(batch_cap) is int and batch_cap > 0, "invalid MoE batch cap")
+        limit = min(limit, batch_cap)
     chunk, size = [], 0
     for i, tensor, routed in units:
         rows, cols = (routed["rows"], routed["cols"]) if routed else shapes[tensor]
         cost = 8 * (rows * cols + plane_count * cols * cols)
-        if chunk and (len(chunk) == 16 or size + cost > (512 << 20)):
+        if chunk and (len(chunk) == limit or size + cost > (512 << 20)):
             yield chunk
             chunk, size = [], 0
         chunk.append((i, tensor, routed))
@@ -492,7 +496,7 @@ def _encode_module(plan, spec, base, output, device, module, members, formats, a
             for key, units in by_source.items():
                 with _wire_sources(source, checkpoint, device) as (read, _):
                     packed, binding = read(key)
-                    for chunk in _wire_chunks(units, {}, len(planes)):
+                    for chunk in _wire_chunks(units, {}, len(planes), batch_cap=spec.get("moe_batch_cap")):
                         _encode_chunk(chunk, lambda _, unit: (packed_expert_weight(packed, unit), binding), device,
                                       recipes, planes, activation, {}, {}, slots, submit, requested, reuse)
                     del packed

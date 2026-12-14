@@ -21,6 +21,37 @@ def plan_graph(monkeypatch, docs, root, until, commit, refs):
     return controller._graph(docs, root, until, commit)
 
 
+@pytest.mark.parametrize("platform,wide", [
+    ("x86_64-rocm", True), ("x86_64-rocm", False), ("aarch64-cuda", True),
+])
+def test_wire_job_limits_experts_by_discrete_vram(tmp_path, campaign_checkout, put, platform, wide):
+    """One CPU, under 1 MiB of metadata. Keep the 64 experts in one shard."""
+    from prismaquant import pact_campaign
+
+    model = tmp_path / "model"
+    model.mkdir()
+    units = {f"moe.{i}.w1": dict(expert=i, rows=512, cols=2048) for i in range(64)}
+    if wide:
+        units["moe.32.w1"].update(rows=2304, cols=5120)
+    topology = put("topology", dict(blocks=[dict(module="moe", members=list(units))]))
+    env = dict(capture=dict(image=QWEN4_IMAGE), serving=dict(image=QWEN4_IMAGE), producers={platform: QWEN4_IMAGE})
+    plan = put("plan", dict(model=str(model), topology_sha256=topology["sha256"], stacks={"moe": {}},
+        expert_units=units, fixed_members={}, environment=env, architectures=[QWEN4_ARCH], shared_files={}))
+    put("request", dict(stage="wire-shard", plan_inputs=plan, topology=topology, measurement={},
+                        experts_per_shard=64, work_dir=str(tmp_path / "work")))
+    output = tmp_path / "jobs"
+    pact_campaign.main(["jobs", str(tmp_path / "request"), str(output)])
+    row, = json.loads((output / "jobs.json").read_bytes())
+    job = read_pin(output, row["spec"])
+    assert (job["producer_platform"], job["start"], job["end"]) == (platform, 0, 64)
+    if platform == "aarch64-cuda":
+        assert "moe_batch_cap" not in job
+    elif wide:
+        assert job["moe_batch_cap"] == 8
+    else:
+        assert job["moe_batch_cap"] >= 64
+
+
 def test_saved_worker_boots_with_flux_environment(tmp_path, campaign_checkout, monkeypatch):
     """One CPU, 1 GiB. Run the real wire join with only the Flux environment."""
     import shutil

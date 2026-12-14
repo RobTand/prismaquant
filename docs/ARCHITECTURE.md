@@ -27162,6 +27162,9 @@ For each configured platform, every host's `HostEnvelope` must admit the largest
 The planner allows 120 GiB of shared memory per Spark and 12 GiB of discrete VRAM on Celestia.
 It estimates peak bytes per unit as `36 × rows × cols + 16 × cols²` from full source dimensions.
 It uses expert metadata, reverses tensor parallel splits or reads checkpoint headers for missing dense shapes.
+For a routed job, the planner divides 55% of the smallest usable discrete VRAM budget by the largest unit peak.
+It rounds down to at least one unit and records `moe_batch_cap`. The remaining budget covers the runtime and workspace.
+The encoder also keeps the 16-unit and 512 MiB chunk limits. UMA jobs keep those limits alone.
 If no configured platform fits a job, planning stops before it writes any job files.
 
 The planner assigns jobs with only one eligible platform first. It then places the remaining jobs in order of decreasing estimated work.
@@ -27274,7 +27277,14 @@ It checks free disk space for all entries before it runs the layers.
 Qwen4 replay uses the eager expert row order only when the expert module selects eager.
 Grouped and batched experts supply rows from their native matrix operations.
 The stage adds float32 Gram matrices in fit window order.
-Gate and up projections share one Gram computation. Each entry stores the first `max_act_rows` input rows, which defaults to one.
+Packed gate and up projections share one Gram computation.
+Sibling roles `gate_proj/up_proj`, `w1/w3` and `q_proj/k_proj/v_proj` can share one resident Gram per parent and input width.
+Each visit must match the input tensor, version, values, visit and row counts, and the exact Gram, maximum and prefix bits.
+The guard checks extra storage for separate sums. Disk admission credits a clone only after a successful `FICLONE` probe on the destination.
+Each required clone must share the Gram bytes or capture fails.
+Row lookup uses each table's declared fanout or derives it from the head count, n-gram size and width.
+Host reads and device transfers include the scale bytes for each unique row.
+Each entry stores the first `max_act_rows` input rows, which defaults to one.
 A routed expert with no fit tokens has an empty input tensor, a zero Gram, and a count and maximum of zero.
 The manifest binds the experts with zero routes. The cache verifies their exact checkpoint names and shapes.
 It validates the whole safetensors layout on the descriptor used to check the shard digest.

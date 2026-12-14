@@ -7056,8 +7056,8 @@ def serial_wire_files(plan, spec, root, block, formats, weights, activation):
     return rank_roles
 
 
-@pytest.mark.parametrize("kind", ["dense", "routed"])
-def test_wire_shard_serial_bytes_and_batch_schedule(wire_campaign, tmp_path, monkeypatch, kind):
+@pytest.mark.parametrize("kind, cap", [("dense", None), ("routed", None), ("routed", 1)])
+def test_wire_shard_serial_bytes_and_batch_schedule(wire_campaign, tmp_path, monkeypatch, kind, cap):
     from contextlib import contextmanager
     from tessera import compensate, export
     from prismaquant import pact_campaign_wire as wire
@@ -7069,6 +7069,8 @@ def test_wire_shard_serial_bytes_and_batch_schedule(wire_campaign, tmp_path, mon
     block = blocks[int(kind == "routed")]
     members = block["members"]
     spec = spec | dict(block=block["module"], start=0, end=len(members))
+    if cap is not None:
+        spec["moe_batch_cap"] = cap
     def source():
         return export.ActivationSource.from_capture(tmp_path / spec["hessian_reference"]["path"],
             canonical_capture=CANONICAL_CAPTURE, ldlq_block={"max_penalty": 1.01})
@@ -7148,8 +7150,13 @@ def test_wire_shard_serial_bytes_and_batch_schedule(wire_campaign, tmp_path, mon
     assert unit_reads == dict.fromkeys(members, 2)
     assert len(set(plane_calls)) == len(plane_calls) == 2 * len(members)
     assert len(factors) == len(members)
-    assert any(len(names) > 1 for names, _, _ in batches)
+    assert any(len(names) > 1 for names, _, _ in batches) == (cap is None)
     assert len({width for _, shape, width in batches if shape == (32, 64)}) == 2
+    if cap is not None:
+        for invalid in (0, True):
+            with pytest.raises(ValueError, match="invalid MoE batch cap"):
+                wire._encode_wire_shard(plan, spec | dict(moe_batch_cap=invalid), tmp_path, tmp_path / f"invalid-{invalid}",
+                                        "cpu", block, members, formats, sut)
 
 
 @pytest.mark.parametrize("kind, role_count", [("dense", 2), ("head", 1), ("routed", 1)])
