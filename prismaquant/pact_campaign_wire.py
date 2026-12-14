@@ -567,7 +567,9 @@ def wire_embedding(spec, base, output, *, device="cuda"):
             sizes = [EmbeddingLayout(meta, *embedding_partition(meta.rows, tp, r)[1:]).resident_bytes() for r in range(tp)]
             require(sizes == rank_bytes(emb, fmt), "embedding resident bytes differ from plan")
             if "formats" in emb:
-                frame, _, info, _ = pack_embedding(exported, embedding, fit_tp=tp, stock_twin=False)
+                frame, _, info, _ = pack_embedding(exported, embedding, fit_tp=tp, stock_twin=False, shared_tables={})
+                record["stored_blob_bytes"] = info["roles"][0]["blob_bytes"]
+                info["roles"][0]["cached_blob_sha256"] = record["blob_sha256"]
                 digest = bytes_sha256hex(memoryview(frame.numpy()))
                 record["frame"] = sidecar_frame_identity(info | dict(source_module=emb["owner"]),
                                                           {emb["owner"] + ".wire_bytes": digest})
