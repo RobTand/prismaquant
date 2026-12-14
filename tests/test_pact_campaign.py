@@ -6876,8 +6876,7 @@ def test_embedding_wire_export(tmp_path, monkeypatch, embedding_inputs, embeddin
     from tessera.source_profiles import ENCODER_SOURCE_V1
     from prismaquant.pact_campaign_offload import export_arm
 
-    tree = None
-    current = Path(cached_unit.__file__).resolve().parent
+    tree, current = None, Path(cached_unit.__file__).resolve().parent
     with monkeypatch.context() as patch:
         if historical:
             tree = tmp_path / "older"
@@ -6903,7 +6902,7 @@ def test_embedding_wire_export(tmp_path, monkeypatch, embedding_inputs, embeddin
         assert cmd[2:4] == ["-m", "tessera.export_serving"]
         assert "--cached-producer-package" not in cmd and "--cached-producer-source-sha256" not in cmd
         cache = Path(cmd[cmd.index("--cached-units") + 1])
-        manifest = campaign_json(cache.read_bytes())
+        manifest = read_pin(cache.parent, dict(path=cache.name, sha256=cmd[cmd.index("--cached-units-sha256") + 1]))
         if historical:
             assert manifest["schema"] == cached_unit.COMPOSED_CACHE_SCHEMA
             body, embedding = manifest["children"]
@@ -6921,7 +6920,6 @@ embedding_export.encode_embedding = export_serving.encode_embedding = embedding_
 export_serving.main()
 """
         return run([*cmd[:2], "-c", check, *cmd[4:]], **kwargs)
-
     monkeypatch.setattr(subprocess, "run", run_checked)
     spec["embedding_wire"] = embedding_wire
     export_plan(spec, tmp_path, adopted)
