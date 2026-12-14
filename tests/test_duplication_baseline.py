@@ -200,7 +200,7 @@ def test_digest_closure_audit_2544_matches_live_and_baseline(root_inventory, bas
     assert audit["supplemental_json_dump_sort_keys_calls"] == []
     assert set(audit["digest_owners"]) == inventory.DIGEST_OWNERS
     retained = [row["scope"] for row in audit["retained_scopes"]]
-    assert len(retained) == len(set(retained)) == 38
+    assert len(retained) == len(set(retained)) == 37
     assert set(root_inventory["primitive_digest_sites"]) == set(baseline["primitive_digest_sites"]) == set(retained)
     for row in audit["retained_scopes"]:
         assert (ROOT / row["file"]).is_file(), row["file"]

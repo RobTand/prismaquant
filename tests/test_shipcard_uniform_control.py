@@ -1772,7 +1772,7 @@ def test_round7_a_file_that_changes_between_scope_reads_refuses(tmp_path, monkey
     (tmp_path / "config.json").write_text("{}")
     tokenizer = tmp_path / "tokenizer.json"
     tokenizer.write_text('{"version": 1}')
-    original, reads = sc._reference_model_sha, []
+    original, reads = sc._snapshot_model_sha, []
 
     def read_then_edit(*args, **kwargs):
         digest = original(*args, **kwargs)
@@ -1781,7 +1781,7 @@ def test_round7_a_file_that_changes_between_scope_reads_refuses(tmp_path, monkey
             tokenizer.write_text('{"version": 2, "longer": true}')
         return digest
 
-    monkeypatch.setattr(sc, "_reference_model_sha", read_then_edit)
+    monkeypatch.setattr(sc, "_snapshot_model_sha", read_then_edit)
     with pytest.raises(ValueError, match="tokenizer.json changed between identity scope reads"):
         with open_checkpoint_snapshot(tmp_path, compute_legacy_scopes=True):
             pass

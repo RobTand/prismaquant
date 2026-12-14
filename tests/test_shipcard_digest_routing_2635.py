@@ -68,19 +68,12 @@ def test_file_wrapper_keeps_error_to_none(tmp_path, monkeypatch, error):
     assert calls == [path]
 
 
-def test_model_and_manifest_consumers_use_the_file_owner(tmp_path, monkeypatch):
+def test_model_and_manifest_hashes_match_the_input_bytes(tmp_path, monkeypatch):
     config = b'{"model_type":"tiny"}'
     auxiliary = "café\x00tokenizer".encode()
     (tmp_path / "config.json").write_bytes(config)
     (tmp_path / "tokenizer.json").write_bytes(auxiliary)
-    calls = []
-
-    def owner(path):
-        calls.append(path.name)
-        return digests.file_sha256hex(path)
-
-    monkeypatch.setattr(shipcard, "file_sha256hex", owner)
-    monkeypatch.setattr(shipcard.shipcard_rs, "shipcard_engine", lambda: None)  # the Python reference routes through the owner
+    monkeypatch.setattr(shipcard, "file_sha256hex", lambda *_: pytest.fail("Python file hash"))
     payload = {
         "config_sha": hashlib.sha256(config).hexdigest(),
         "weights": {},
@@ -93,8 +86,6 @@ def test_model_and_manifest_consumers_use_the_file_owner(tmp_path, monkeypatch):
         payload, sort_keys=True, separators=(",", ":"), default=str
     ).encode()).hexdigest()
     assert shipcard.compute_model_sha(tmp_path) == expected
-    assert calls == ["config.json", "tokenizer.json"]
-    calls.clear()
     raw = b"finished weight bytes\x00\xff"
     (tmp_path / "weights.safetensors").write_bytes(raw)
     manifest = shipcard.build_weight_content_manifest(tmp_path)
@@ -105,11 +96,10 @@ def test_model_and_manifest_consumers_use_the_file_owner(tmp_path, monkeypatch):
             "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest(),
         }},
     }
-    assert calls == ["weights.safetensors"]
 
 
 @pytest.mark.parametrize("drift", [False, True], ids=["one-pass", "stat-drift"])
-def test_retained_descriptor_verifier_keeps_its_read_contract(tmp_path, monkeypatch, drift):
+def test_rust_receipt_binds_one_read_to_the_file_stat(tmp_path, drift):
     header = json.dumps({
         "b": {"dtype": "U8", "shape": [3], "data_offsets": [3, 6]},
         "a": {"dtype": "U8", "shape": [3], "data_offsets": [0, 3]},
@@ -117,49 +107,17 @@ def test_retained_descriptor_verifier_keeps_its_read_contract(tmp_path, monkeypa
     raw = len(header).to_bytes(8, "little") + header + b"abc\x00\xffz"
     path = tmp_path / "weights.safetensors"
     path.write_bytes(raw)
-    fd = os.open(path, os.O_RDONLY)
-    initial = os.fstat(fd)
-    real_read, real_fstat = os.read, os.fstat
-    reads, fences = [], []
-
-    def read(held_fd, size):
-        assert held_fd == fd
-        offset = os.lseek(fd, 0, os.SEEK_CUR)
-        chunk = real_read(fd, min(size, 5))
-        reads.append((offset, size, chunk))
-        return chunk
-
-    def fstat(held_fd):
-        assert held_fd == fd
-        fences.append(held_fd)
-        if drift:
-            os.utime(path, ns=(initial.st_atime_ns, initial.st_mtime_ns + 1_000_000))
-        return real_fstat(held_fd)
-
-    monkeypatch.setattr(shipcard.os, "read", read)
-    monkeypatch.setattr(shipcard.os, "fstat", fstat)
-    try:
-        if drift:
-            with pytest.raises(ValueError, match="file stat changed"):
-                shipcard._verify_open_safetensors_fd(fd, name=path.name, initial_stat=initial)
-        else:
-            record, byte_count, read_count = shipcard._verify_open_safetensors_fd(
-                fd, name=path.name, initial_stat=initial)
-            assert record == {
-                "stat": shipcard._content_stat(initial),
-                "sha256": hashlib.sha256(raw).hexdigest(),
-                "tensor_sha256": {"a": hashlib.sha256(b"abc").hexdigest(),
-                                  "b": hashlib.sha256(b"\x00\xffz").hexdigest()},
-            }
-            assert (byte_count, read_count) == (len(raw), len(reads))
-        assert fences == [fd]
-        assert b"".join(chunk for _, _, chunk in reads) == raw
-        cursor = 0
-        for offset, size, chunk in reads:
-            assert offset == cursor
-            assert 0 < len(chunk) <= size <= 1024 * 1024
-            cursor += len(chunk)
-        assert os.lseek(fd, 0, os.SEEK_CUR) == len(raw)
-        assert real_fstat(fd).st_ino == initial.st_ino
-    finally:
-        os.close(fd)
+    ledger = {"a": hashlib.sha256(b"abc").hexdigest(), "b": hashlib.sha256(b"\x00\xffz").hexdigest()}
+    initial = path.stat()
+    expected = dict(expected_weight_manifest=shipcard.build_weight_content_manifest(tmp_path),
+                    expected_tensor_sha256=ledger, expected_tensor_to_file=dict.fromkeys(ledger, path.name))
+    receipt = shipcard.verify_safetensors_content_once(tmp_path, **expected)
+    assert receipt["files"] == {path.name: {
+        "stat": shipcard._content_stat(initial), "sha256": hashlib.sha256(raw).hexdigest(), "tensor_sha256": ledger}}
+    assert (receipt["content_read_passes"], receipt["content_bytes_read"], receipt["read_calls"]) == (1, len(raw), 4)
+    if drift:
+        os.utime(path, ns=(initial.st_atime_ns, initial.st_mtime_ns + 1_000_000_000))
+        with pytest.raises(ValueError, match="weight container changed after content receipt"):
+            shipcard.validate_safetensors_content_receipt(tmp_path, receipt, **expected)
+    else:
+        shipcard.validate_safetensors_content_receipt(tmp_path, receipt, **expected)
