@@ -128,10 +128,14 @@ def _recipe(spec, until):
                 docs[name].setdefault("expert_parallel", docs[name].pop("ep_size"))
             require("tensor_parallel" in parsed, "missing tensor_parallel")
             world_size(docs[name], parsed)
-        if name == "package" and ("package_pin" in recipe or "variant" not in parsed and
-                                  all("prices" in v and "summary" in v for v in parsed.get("variants", {}).values())):
-            del docs["package"]
-            docs["package_pin"] = dict(ref, path=str(section_path))
+        if name == "package":
+            complete = all("prices" in v and "summary" in v for v in parsed.get("variants", {}).values())
+            if "package_pin" in recipe or "variant" not in parsed and complete:
+                del docs["package"]
+                docs["package_pin"] = dict(ref, path=str(section_path))
+            else:
+                for arm in docs["package"].get("exports", ()):
+                    arm["checkpoint"] = str((base / arm["checkpoint"]).resolve())
     if "measurement" in docs:
         policy = docs["measurement"]
         world_size(docs["plan"], policy, *(policy.get(k, {}) for k in ("export", "measure", "join")))
