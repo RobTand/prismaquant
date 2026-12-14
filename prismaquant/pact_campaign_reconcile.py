@@ -372,15 +372,17 @@ def _preflight(graph, docs, backend, verified):
 
     paths = docs["execution"].get("python", sys.executable)
     gpu_export = docs.get("measurement", {}).get("export", {}).get("device") == "cuda"
+    capacities = backend.host_capacity() if hasattr(backend, "host_capacity") else None
     compute = {}
     for name, node in graph.nodes.items():
         stage = stage_of(name)
         container = (stage in GPU and name not in JOINS) or (stage == "export-arm" and gpu_export)
-        for host in worker_hosts(node.resource_req):
+        hosts = worker_hosts(node.resource_req, capacities) if capacities is not None else worker_hosts(node.resource_req)
+        for host in hosts:
             compute[host] = compute.get(host, False) or not container
     launcher = graph.nodes["plan"].argv[:-2]
     for host, host_compute in compute.items():
-        python = worker_python(paths, host, WORKER_ARCH[host])
+        python = worker_python(paths, host, capacities[host].arch if capacities is not None else WORKER_ARCH[host])
         scope = "host" if host_compute else "container"
         if verified.get((host, python)) in ("host", scope):
             continue
@@ -876,9 +878,11 @@ def _measure(run_stage, stage, spec, output):
     planned = campaign_json((rows / "jobs.json").read_bytes())
     require(len(planned) == 1, "worker requires exactly one job row")
     row, = planned
-    require(row["hosts"] == 1 and world_size(row) == 1, "requires a multi-device plan")
+    degree = 1
     if stage in ("measure", "stage4"):
-        require(world_size(_doc(spec["plan_inputs"]), spec["measurement"]) == 1, "requires a multi-device plan")
+        degree = world_size(_doc(spec["plan_inputs"]), spec["measurement"])
+    require(row["hosts"] == degree == world_size(row) and degree == int(os.environ.get("FLUX_JOB_NNODES", 1)),
+            "requires a multi-device plan with one worker per serving rank")
     if selected:
         require(row["name"] == selected["name"] and row["placement"] == selected["placement"]["placement"],
                 "job differs from planned row")
@@ -927,11 +931,20 @@ def run_worker(run_stage, stage, request_path, digest, attempt):
         require(native.parts[-2:] == directory.parts[-2:], "foreign attempt directory")
         request = _doc(dict(path=str(path), sha256=digest))
         require(request["schema"] == "prismaquant.pact_job.v1" and stage_of(request["name"]) == stage, "wrong request")
+        rank = int(os.environ.get("FLUX_TASK_RANK", 0))
+        nodes = int(os.environ.get("FLUX_JOB_NNODES", 1))
+        if nodes > 1 or rank:
+            require(stage in ("measure", "stage4") and 0 <= rank < nodes == int(os.environ["FLUX_JOB_SIZE"])
+                    and os.environ["FLUX_TASK_LOCAL_ID"] == "0"
+                    and world_size(_doc(request["spec"]["plan_inputs"])) == nodes, "wrong Flux rank layout")
+        if rank:
+            directory = directory.with_name(f"{attempt}-rank-{rank}")
         directory.mkdir()
         output = directory / ("result" if stage in PRIVATE else "stage")
         _execute(run_stage, stage, request["spec"], output)
-        publish_staged_json(directory / "completion.json", dict(key=path.parent.name, request=digest,
-                            attempt=int(attempt), tree=_campaign_tree(output, sync=True)))
+        if not rank:
+            publish_staged_json(directory / "completion.json", dict(key=path.parent.name, request=digest,
+                                attempt=int(attempt), tree=_campaign_tree(output, sync=True)))
         return 0
     except (SystemExit, ImportError, OSError, RuntimeError, ValueError, KeyError, TypeError, MemoryError,
             subprocess.CalledProcessError) as exc:
@@ -948,7 +961,8 @@ def run_worker(run_stage, stage, request_path, digest, attempt):
         else:
             failure = FailureClass.CONTRACT_FAILURE
         print(f"{stage} {failure}: {cause}", file=sys.stderr)
-        publish_staged_json(native / "failure.json", failure_record(native, os.environ["FLUX_JOB_ID"], stage, code, failure))
+        if os.environ.get("FLUX_TASK_RANK", "0") == "0":
+            publish_staged_json(native / "failure.json", failure_record(native, os.environ["FLUX_JOB_ID"], stage, code, failure))
         return code
 
 

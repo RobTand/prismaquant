@@ -822,6 +822,25 @@ esac
                 with self.subTest(core_class=core_class):
                     jobs._require_allocation(self.allocation(core_class), self.resources, ranks)
 
+    def test_pair_checks_both_hosts_and_only_local_affinity(self):
+        resources = jobs.FluxResources(2, 3, 0, 60, 'host:sparklina,sparky', nodes=2)
+        allocation = self.allocation()
+        allocation['execution']['nodelist'] = ['sparky,sparklina']
+        allocation['execution']['R_lite'][0]['rank'] = '4-5'
+        nodes = allocation['scheduling']['graph']['nodes']
+        for item in self.allocation()['scheduling']['graph']['nodes']:
+            leaf = item['metadata']
+            leaf['rank'] = 4
+            if leaf['type'] == 'core':
+                leaf['properties']['os-pus'] = str(leaf['id'])
+            nodes.append(item)
+        with patch.object(jobs.socket, 'gethostname', return_value='sparklina'), \
+                patch.object(os, 'sched_getaffinity', return_value={20, 21}):
+            jobs._require_allocation(allocation, resources, {4, 5})
+            nodes.pop()
+            with self.assertRaisesRegex(ValueError, 'admitted resources'):
+                jobs._require_allocation(allocation, resources, {4, 5})
+
     def test_allocation_refuses_counts_rank_core_ids_and_physical_affinity_mismatch(self):
         mutations = {
             'missing-core': lambda a: a['scheduling']['graph']['nodes'].pop(0),

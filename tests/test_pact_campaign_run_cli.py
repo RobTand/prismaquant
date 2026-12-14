@@ -670,6 +670,39 @@ def test_ep_preview_reserves_the_spark_pair_for_every_serving_row(tmp_path, monk
     assert "3 eligible Spark hosts" in capsys.readouterr().out and not Path(out).exists()
 
 
+def test_ep_workers_isolate_rank_outputs_and_publish_once(tmp_path, monkeypatch):
+    from prismaquant import pact_campaign_reconcile as controller
+
+    key = "a" * 64
+    native = tmp_path / "records" / key / "1"
+    native.mkdir(parents=True)
+    plan = tmp_path / "plan.json"
+    plan.write_text('{"tensor_parallel":1,"expert_parallel":2}')
+    request = tmp_path / key / "request.json"
+    request.parent.mkdir()
+    request.write_text(json.dumps(dict(schema="prismaquant.pact_job.v1", name="measure[uniform]",
+                                       spec=dict(plan_inputs=controller._file(plan)))))
+    digest = sha256(request.read_bytes()).hexdigest()
+    for name, value in dict(OUT=native, FLUX_JOB_ID=101, FLUX_JOB_NNODES=2, FLUX_JOB_SIZE=2,
+                            FLUX_TASK_LOCAL_ID=0).items():
+        monkeypatch.setenv(name, str(value))
+    def measure(run, stage, spec, output):
+        controller.write(output, "evidence", b"measured")
+    monkeypatch.setattr(controller, "_measure", measure)
+    monkeypatch.setenv("FLUX_TASK_RANK", "1")
+    monkeypatch.setenv("FLUX_TASK_LOCAL_ID", "1")
+    assert controller.run_worker(None, "measure", request, digest, "1") == 2
+    assert list(request.parent.iterdir()) == [request]
+    monkeypatch.setenv("FLUX_TASK_LOCAL_ID", "0")
+    assert controller.run_worker(None, "measure", request, digest, "1") == 0
+    assert (request.parent / "1-rank-1/stage/evidence").read_bytes() == b"measured"
+    assert not list(request.parent.glob("*/completion.json"))
+    monkeypatch.setenv("FLUX_TASK_RANK", "0")
+    assert controller.run_worker(None, "measure", request, digest, "1") == 0
+    receipt = json.loads((request.parent / "1/completion.json").read_bytes())
+    assert receipt == dict(key=key, attempt=1, request=digest, tree=controller.artifact_tree_sha256(request.parent / "1/stage"))
+
+
 def test_ep_census_checks_world_and_expert_coordinates():
     from prismaquant import pact_campaign_reconcile as controller
 

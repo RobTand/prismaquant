@@ -175,7 +175,7 @@ The fleet metadata CLI and its dependencies remain in use.
 <!-- flux-current-start -->
 ## Current execution: stock Flux
 
-Placement requires one eligible online rank per requested node (`prismaquant/flux_jobs.py:213`).
+As of: 2026-12-14. Placement requires one eligible online rank per requested node (`prismaquant/flux_jobs.py:213`).
 Source: `prismaquant/flux_jobs.py`, `prismaquant/staged_launch.py`,
 `prismaquant/tessera_campaign_rows.py`, `tools/tessera_campaign_container.py`.
 
@@ -26293,6 +26293,10 @@ The controller accepts `ep_size` as an alias and refuses conflicting declaration
 The serving world size is their product. Each export fit must cover every world rank.
 For routed TP=1 and EP=2, the graph reserves both Sparks for each Stage 2 and Stage 4 arm, including the teacher.
 Each host supplies one GPU. A single-host pin or a request above the pool size fails before submission.
+Each Flux task checks its rank and writes to a separate directory. Only rank zero publishes completion.
+Live two-host serving still requires a distributed launch contract. The current job builder declares one host
+and the container has no network. The worker refuses a row that does not cover every serving rank.
+See `prismaquant/pact_campaign_jobs.py:685` and `tools/tessera_campaign_container.py:842`.
 CPU joins use one node. The Stage 2 receipt counts storage owners in `tensor_parallel`.
 The controller checks every world rank and the runtime TP and EP dimensions against the plan.
 See `prismaquant/pact_campaign_reconcile.py:161` and `prismaquant/pact_campaign_reconcile.py:497`.
@@ -26305,6 +26309,8 @@ For a template, set `variant` to the edition that this campaign produces. Omit i
 Keep the other edition pins and release settings. After selection, the package worker seals `package.json`
 with the accepted plan, topology, Stage 1 catalog, prices, solve, report and selection pins.
 The catalog index records its SHA-256. Verification checks that file and the same sealed revision tree.
+Revision verification still counts only TP ranks in the resident census (`prismaquant/pact_checkpoint_catalog.py:903`).
+It cannot admit a TP=1, EP=2 resident vector until it checks the full world size.
 See `prismaquant/pact_campaign_reconcile.py:602` and `prismaquant/pact_campaign_package.py:495`.
 
 `dag_identity.py` and `dag_protocol.py` define node keys and job states.

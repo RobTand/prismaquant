@@ -281,23 +281,22 @@ class FluxBackend:
             return ExclusiveLease(",".join(m.resource_id for m in held), owner, min(m.expires_at for m in held))
 
     def _release_drains(self, entries):
-        try:
-            for _, lease, _ in entries:
+        for path, lease, identity in entries:
+            try:
                 host = lease.resource_id
                 if _fv1e(host, "resource", "drain", "-no", "{reason}") == self._reason(lease):
                     _fv1e(host, "resource", "undrain", "0")
-        except subprocess.SubprocessError:
-            return
-        for path, _, identity in entries:
+            except subprocess.SubprocessError:
+                continue
             unlink_owned(path, identity)
 
     def acquire_exclusive_lease(self, host_or_pool: str, owner: str, ttl_s: int, *, count=1) -> ExclusiveLease:
         check.sha256(owner, where="lease owner")
         check.integer(ttl_s, where="lease TTL", minimum=1)
+        check.integer(count, where="lease count", minimum=1)
         if isinstance(host_or_pool, LeasePool):
             check.require(count in (1, host_or_pool.nodes), "different exclusive lease width")
             count = host_or_pool.nodes
-        check.integer(count, where="lease count", minimum=1)
         hosts = _pool_hosts(self._capacities, host_or_pool)
         check.require(hosts, "unknown exclusive resource")
         self.leases.mkdir(parents=True, exist_ok=True)
