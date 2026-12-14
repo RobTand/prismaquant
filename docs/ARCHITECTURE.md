@@ -26635,9 +26635,11 @@ Use the Transformers revision from the target serving image to package and verif
 The packager loads the native config and tokenizer with local files and
 `trust_remote_code=False`. It encodes `Hello` and requires at least one token.
 It compiles the chat templates and renders a prompt.
-Vision also requires native image and processor configs. Qwen4 vision requires
-`video_preprocessor_config.json`. The native multimodal processor must load an
-image processor and render a prompt.
+By default, vision requires native image and processor configs.
+The native processor must load an image processor and render a prompt.
+Qwen4 also requires `video_preprocessor_config.json`. The DeepSeek V4.1 profile
+sets `loader_assets.require_native_processor` to false. This checkpoint supplies
+its own image encoding code. The tokenizer checks still apply.
 Assets that declare remote code fail the loader check.
 List any additional required filenames in `required_loader_assets`.
 Give `optional_resident_bytes` a receipt pin for each supported optional head.
@@ -33835,14 +33837,30 @@ and dispatches through `_resolve`, which walks `detection_order()`; unmatched mo
 `DefaultProfile(architectures=archs)`. `tests/test_spec_match_profile.py` asserts that priority
 order still reproduces the list literal exactly.
 
-`detection_order()` folds in a second kind of candidate: a **`SpecMatchProfile`**
-(`model_profiles/spec_profile.py`) per `specs/<id>.json` whose `id` no registered Python
-profile claims, matched by its declarative `match` block. All eleven shipped specs are claimed
-by a Python profile, so today the live order contains none — landing the reader changed
-detection for exactly zero shipped models, which is the point (see §8.3 Tier A).
-`qwen4_exp` and `glm5_next` were registered on 2026-08-26; while their specs sat unclaimed,
-`detection_order()` folded in two `SpecMatchProfile`s and
-`tests/test_spec_match_profile.py::test_python_profile_wins_over_a_same_named_spec` was red.
+For each unclaimed spec with a `match` block, `detection_order()` adds a
+`SpecMatchProfile`. DeepSeek V4.1, DeepSeek V3 and Kimi K2 use this path.
+DeepSeek V4.1 has priority 165. The V4 profile at 170 excludes the V4.1
+architectures and model types. The two profiles use different tensor names.
+
+**PACT checkpoint capabilities (2026-12-14, #6379).** The V4.1 profile declares
+`embed`, `head`, 40 body layers in the reference config, and four residual streams.
+The three draft layers use a separate `mtp.` prefix. A separate draft requires
+a positive depth. An appended draft must start at the end of the body and have
+one layer. The profile expands `{layer}` in passthrough prefixes before it
+compares them with the start of a checkpoint key.
+
+`pact.supports_layer_replay` permits the native boundary checks. It does not
+grant a PACT measurement scope by itself. Llama and LFM2 keep the default
+profile. The teacher calls `prepare_teacher_model` before capture.
+`prompt_encoder` declares the module, functions, identity files and thinking
+settings. Profile detection does not execute the checkpoint module.
+
+`model_structure_metadata.checkpoint_capabilities` reads the embedding and
+head names, optional tensor prefixes, serving arguments and loader requirements
+without torch. The catalog index records `mtp_speculative_tokens` for selection.
+Old indexes default to one. The reader checks the count against the pinned
+serving config. V4.1 requests five tokens. These declarations do not qualify
+a serving lane, a draft decoder or a kernel.
 
 **`concat_merges` — N→1 source concatenations.** A checkpoint may store one live parameter as
 several separate tensors that the modelling code concatenates on load (transformers'
@@ -34009,6 +34027,7 @@ glob)` tests:
 | key | form | why it exists |
 |---|---|---|
 | `model_type` | exact strings | the common case |
+| `model_type_exclude` | globs | Veto a conflicting model type before the architecture match. |
 | `architectures` | `fnmatch` globs (a bare class name is a valid exact glob) | exact Qwen3 dense/MoE entrypoints and Qwen3.5/3.6 family prefixes |
 | `architectures_exclude` | globs; any hit **vetoes** the whole match | `qwen3_5_dense`'s `not any("Moe" in arch)` |
 | `priority` (top level) | int, lower first | replaces the comment-encoded `_REGISTERED` order |

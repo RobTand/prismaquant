@@ -409,10 +409,33 @@ class ModelProfile(ABC):
 
     def pact_hidden_streams(self) -> int | None:
         """Parallel residual streams, or None without a declared scope."""
-        spec = self.structure_spec()
+        spec = self._family_spec()
         if spec is None or not spec.pact.declared:
             return None
         return spec.pact.hidden_streams
+
+    def hidden_streams(self, config=None) -> int:
+        """Return the residual stream count for checkpoint or live decoder configs."""
+        if streams := self.pact_hidden_streams():
+            return streams
+        if config is not None and not isinstance(config, dict):
+            config = getattr(config, "text_config", config)
+            config = {k: getattr(config, k, None) for k in ("hc_count", "hc_mult")}
+        streams = _read_config_alias_with_fallback(config, self._declared_config, "hc_count", "hc_mult") or 1
+        if type(streams) is not int or streams < 1:
+            raise ValueError("hidden streams must be a positive integer")
+        return streams
+
+    def supports_layer_replay(self) -> bool:
+        spec = self._family_spec()
+        return bool(spec and spec.pact.supports_layer_replay)
+
+    def prepare_teacher_model(self, model) -> None:
+        """Apply any profile-specific teacher setup before capture."""
+
+    def prompt_encoder_spec(self):
+        spec = self.structure_spec()
+        return spec.prompt_encoder if spec else None
 
     def pact_tp_splits_for_role(self, role: str) -> int | None:
         """TP split count for one role, or None without a declaration."""
@@ -1148,9 +1171,15 @@ class ModelProfile(ABC):
         source checkpoint as-is (typically visual encoder + MTP when
         not being quantized)."""
         spec = self.structure_spec()
-        if spec is not None and spec.passthrough_prefixes:
-            return spec.passthrough_prefixes
-        return ()
+        if spec is None:
+            return ()
+        prefixes = []
+        for prefix in spec.passthrough_prefixes:
+            if "{layer}" in prefix:
+                prefixes.extend(prefix.format(layer=i) for i in range(self.pact_layer_count(None) or 0))
+            else:
+                prefixes.append(prefix)
+        return tuple(prefixes)
 
     def serving_profile_id(self) -> str | None:
         """Default serving/backend constraint profile for this model family."""
@@ -1884,6 +1913,10 @@ class ModelProfile(ABC):
         decomposition rules. Explicit Python overrides remain available;
         ``build_model_graph`` exposes the resolved structure to graph consumers.
         """
+        return self._family_spec()
+
+    def _family_spec(self):
+        """Live decoders can declare replay and stream counts without a checkpoint namespace."""
         from .structure import load_structure_spec
 
         if not self._structure_spec_loaded:

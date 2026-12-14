@@ -414,8 +414,7 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
                     and set().union(*(table.tensor_names for table in tables)) == shared["weight_map"].keys()
                     and model._prismaquant_ngram_source["content_sha256"] == shared["row_binding"]["content_sha256"],
                     "native teacher did not load the pinned file-backed table")
-        from .model_profiles.qwen4_exp import select_visible_keys
-        select_visible_keys(model)
+        profile.prepare_teacher_model(model)
         return model, profile, source_files
 
 
@@ -588,7 +587,7 @@ def _stage1_route_at(trace, sequences):
     return ids, trace["topk_weights"][sequences].reshape(ids.shape) if "topk_weights" in trace else None
 
 
-def _stage1_saved_activations(config, first_layer, tokens):
+def _stage1_saved_activations(config, first_layer, tokens, streams):
     depth = config.num_hidden_layers - first_layer
     if depth <= 0:
         return 0
@@ -613,15 +612,15 @@ def _stage1_saved_activations(config, first_layer, tokens):
         key, value = config.linear_key_head_dim, config.linear_value_head_dim
         attention += linear * config.linear_num_value_heads * chunks * (
             chunk * (12 * (key + value) + 8 * chunk) + 2 * key * value)
-    # Qwen4 saves two BF16 rows and an FP32 norm row per hyper-connection.
+    # Save two BF16 rows and an FP32 norm row per hyper-connection.
     # Charge both residuals per decoder layer and the mixer before the output head.
-    branches = getattr(config, "hc_count", 0)
+    branches = streams if streams > 1 else 0
     hyper = (2 * depth + 1) * tokens * branches * (2 * hidden + 4)
     hyper += (2 * depth + 1) * tokens * getattr(config, "hc_lowrank", 0)
     return 4 * (block + attention + hyper)
 
 
-def _stage1_layer_bytes(config, layer, tokens, width, dense, stacks, traces, probes, boundary, batch=1):
+def _stage1_layer_bytes(config, layer, tokens, width, dense, stacks, traces, probes, boundary, batch=1, streams=None):
     """Charge one call of a layer recompute with its taps and the probe cotangents on both sides."""
     if layer == -1:
         # Prelude, incoming probes and their read ahead, tapped gradients and FP32 lookup rows.
@@ -630,7 +629,10 @@ def _stage1_layer_bytes(config, layer, tokens, width, dense, stacks, traces, pro
         traces[at]["topk_ids"].shape[-1] * sum(getattr(module, parent).shape[-2] for parent in groups)
         for module, groups, at in stacks)
     head = 9 * config.vocab_size if layer == config.num_hidden_layers else 0
-    saved = _stage1_saved_activations(config, layer, tokens) - _stage1_saved_activations(config, layer + 1, tokens)
+    if streams is None:
+        from .model_profiles import profile_from_config
+        streams = profile_from_config(config).hidden_streams(config)
+    saved = _stage1_saved_activations(config, layer, tokens, streams) - _stage1_saved_activations(config, layer + 1, tokens, streams)
     # Logits and Fisher buffers at the head, input QDQ and deltas, tapped outputs and their cotangents.
     # Rows: the input, its gradient, the cotangents above and below, and one read ahead and one write behind.
     # A call over a batch holds every term once per sequence: attention is quadratic only within a sequence.
@@ -638,10 +640,10 @@ def _stage1_layer_bytes(config, layer, tokens, width, dense, stacks, traces, pro
         4 * tokens * (head + 12 * width + (1 + probes) * tapped + 4) + saved + (4 * probes + 3) * boundary)
 
 
-def _stage1_sweep_bytes(config, tokens, boundary, batch, recompute):
+def _stage1_sweep_bytes(config, tokens, boundary, batch, recompute, streams=None):
     """The largest charge of the two sweeps. The forward sweep runs every decoder layer at the batch, also the
     layers below the first scored one, with no taps and no cotangents."""
-    return max(*recompute.values(), *(_stage1_layer_bytes(config, layer, tokens, 0, {}, [], {}, 0, boundary, batch)
+    return max(*recompute.values(), *(_stage1_layer_bytes(config, layer, tokens, 0, {}, [], {}, 0, boundary, batch, streams)
                                       for layer in range(config.num_hidden_layers)))
 
 
@@ -848,11 +850,12 @@ def _stage1(spec, base, output, device, lifetime):
     width = max((w.shape[1] for (_, b, _, _), weights in zip(rosters, weights_by_shard, strict=True)
                  if b["module"] not in fixed for w in weights.values()), default=0)
     # One sequence's boundary row of the BF16 teacher.
-    boundary = fit.shape[1] * config.hidden_size * max(getattr(config, "hc_count", 0) or 1, 1) * torch.bfloat16.itemsize
+    streams = profile.hidden_streams(config)
+    boundary = fit.shape[1] * config.hidden_size * streams * torch.bfloat16.itemsize
     batch = min(campaign_experts(plan)[1], len(fit))
     def layer_bytes(layer):
         return _stage1_layer_bytes(config, layer, fit.shape[1], width, *taps_at.get(layer, ({}, [])), traces,
-                                   spec["k_probes"], boundary, batch)
+                                   spec["k_probes"], boundary, batch, streams)
     sigma = 16 * len(set(BF16_GRID.values)) + 8
     spaces, fixed_work = {}, {}
     gpu_unpack = fit.device.type == "cuda" and find_spec("triton") is not None
@@ -903,7 +906,7 @@ def _stage1(spec, base, output, device, lifetime):
                                      graph_bytes=layer_bytes(-1), gpu_unpack=gpu_unpack, lookup=True)
                       for fmt, records in emb_catalog.items()}
     recompute = {layer: layer_bytes(layer) for layer in range(first, config.num_hidden_layers + 1)}
-    largest = _stage1_sweep_bytes(config, fit.shape[1], boundary, batch, recompute)
+    largest = _stage1_sweep_bytes(config, fit.shape[1], boundary, batch, recompute, streams)
     if fixed_work:
         fixed_work = partition(fixed_work, *window)
     window_device, window_host = _admit_stage1_window(guard, window, largest if spaces else 0, fixed_work.values())

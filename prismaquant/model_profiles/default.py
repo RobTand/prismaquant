@@ -18,7 +18,16 @@ override only what differs.
 """
 from __future__ import annotations
 
+from functools import cache
+
 from .base import ModelProfile
+
+
+@cache
+def _replay_only_types():
+    from .structure import iter_structure_specs
+
+    return frozenset(spec.id for spec in iter_structure_specs() if not spec.match.declared and spec.pact.supports_layer_replay)
 
 
 class DefaultProfile(ModelProfile):
@@ -45,6 +54,10 @@ class DefaultProfile(ModelProfile):
     @property
     def name(self) -> str:
         return "default"
+
+    def supports_layer_replay(self) -> bool:
+        """Replay-only specs keep the default format limits and fusion rules."""
+        return self._declared_model_type in _replay_only_types()
 
     def vllm_architecture_class(self) -> str | None:
         # Hand the first declared HF architecture through to the base

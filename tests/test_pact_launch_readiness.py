@@ -682,3 +682,95 @@ def test_resume_pull_verifies_completed_files_and_drops_corruption(package, monk
     assert calls.count("tokenizer.json") == 2 and calls.count("chat_template.jinja") == 1
     assert (dest / "tokenizer.json").read_bytes() == (root / "tokenizer.json").read_bytes()
     assert not partial.exists()
+
+
+def _flash_config():
+    return dict(model_type="deepseek_v41", architectures=["DeepseekV41ForCausalLM"],
+                text_config=dict(model_type="deepseek_v41_text", num_hidden_layers=40, num_nextn_predict_layers=3),
+                vision_config=dict(num_hidden_layers=32))
+
+
+def test_checkpoint_component_owners():
+    from prismaquant.pact_campaign_roles import embedding_owner, is_embedding_weight, optional_component
+    from prismaquant.pact_embedding import embedding_owners
+
+    flash, qwen = _flash_config(), dict(model_type="qwen4_moe")
+    for name in ("vision.blocks.0.attn.wo.weight", "aligner.w2.bias", "image_start", "image_end", "image_newline"):
+        assert optional_component(name, flash) == "vision"
+        assert optional_component(name, qwen) is optional_component(name) is None
+    assert optional_component("mtp.2.norm.weight", flash) == "mtp"
+    assert optional_component("layers.1.engram.embed.weight", flash) is None
+    for name, group in [("model.visual.blocks.0.w", "vision"), ("model.mtp.norm.weight", "mtp")]:
+        assert optional_component(name, flash) is None
+        assert optional_component(name, qwen) == optional_component(name) == group
+    assert embedding_owners(flash) == ("embed",)
+    assert embedding_owner("embed.weight", flash) == "embed"
+    assert not is_embedding_weight("layers.1.engram.embed.weight", flash)
+    for owner in ("model.embed_tokens", "model.language_model.embed_tokens"):
+        assert embedding_owner(owner + ".weight", qwen) == embedding_owner(owner + ".weight") == owner
+        assert not is_embedding_weight(owner + ".weight", flash)
+    with pytest.raises(ValueError, match="input embedding"):
+        embedding_owner("embed.weight", qwen)
+
+
+def test_stock_lookup_releases_only_the_declared_private_backing():
+    from types import SimpleNamespace
+    from prismaquant.commingling_receipt import ComminglingReceipt
+    from prismaquant.pact_embedding import stock_lookup_owners
+
+    scope = SimpleNamespace(operators={"stock": SimpleNamespace(rank=0, family="stock", modules=["embed", "head"])},
+                            phases=["decode"], tensor_parallel=1)
+    row = SimpleNamespace(rank=0, byte_count=129280 * 5120 * 2, owners=[SimpleNamespace(operator="stock", module="embed")])
+    receipt = ComminglingReceipt("fixture", scope, 1, {}, (), (), (), (), "resident_tensors", (row,))
+    lookup = dict(owner="embed", runtime_module="embed", shape=[129280, 5120], reference_format="BF16")
+    assert stock_lookup_owners(receipt, lookup, _flash_config()) == [("stock", "embed")]
+    for other in ("head", "layers.14.engram.embed"):
+        with pytest.raises(ValueError, match="invalid embedding owner"):
+            stock_lookup_owners(receipt, dict(lookup, runtime_module=other))
+    row.owners.append(SimpleNamespace(operator="stock", module="head"))
+    with pytest.raises(ValueError, match="shares a backing"):
+        stock_lookup_owners(receipt, lookup)
+
+
+def test_profile_loader_and_draft_settings(tmp_path):
+    from prismaquant.pact_checkpoint_catalog import MTP_ENGINE_ARGS, mtp_head_error, required_engine_args
+    from prismaquant.pact_checkpoint_files import validate_loader_assets
+
+    flash = _flash_config()
+    qwen = dict(model_type="qwen4_exp", architectures=["Qwen4ExpForConditionalGeneration"], vision_config={"depth": 1})
+    draft = ("--speculative-config", '{"method":"mtp","num_speculative_tokens":5}')
+    assert required_engine_args(flash, False, True) == ("--language-model-only", *draft)
+    assert required_engine_args(flash, True, True) == draft
+    assert required_engine_args(qwen, True, True) == MTP_ENGINE_ARGS
+    assert required_engine_args(qwen, False) == ("--language-model-only",)
+    assert mtp_head_error(flash, {"head.weight", "embed.weight"}) is None
+    assert mtp_head_error(flash, {"lm_head.weight"}) is not None
+    ple = dict(shards=["ngram.safetensors"])
+    assert launch_args(dict(assets={}), flash, ple, "cuda") == ()
+    assert launch_args(dict(assets={}), qwen, ple, "cuda") == tuple(HF + DISK)
+    validate_loader_assets(tmp_path, {}, flash)
+    with pytest.raises(ValueError, match="preprocessor_config.json"):
+        validate_loader_assets(tmp_path, {}, qwen)
+    files = {"preprocessor_config.json": {"image_processor_type": "CLIPImageProcessorPil"},
+             "processor_config.json": {"processor_class": "LlavaProcessor"}}
+    for name, data in files.items():
+        (tmp_path / name).write_bytes(codec.encoded(data))
+    with pytest.raises(ValueError, match="video_preprocessor_config.json"):
+        validate_loader_assets(tmp_path, files, qwen)
+    with pytest.raises(ValueError, match="no verified engine argument"):
+        required_engine_args(dict(architectures=["UnknownForCausalLM"], vision_config={"depth": 1}), False)
+
+
+def test_catalog_binds_draft_tokens_to_serving_config(package):
+    root = package / "catalog"
+    recipe = json.loads((root / SERVING).read_bytes())
+    recipe.update(config=_flash_config(), config_sha256=codec.sha256(_flash_config()))
+    index = dict(_open(package).index, serving_sha256=codec.sha256(recipe), mtp_speculative_tokens=5)
+    catalog = CheckpointCatalog(codec.encoded(index), (root / SENSITIVITY).read_bytes())
+    catalog._serving_recipe(codec.encoded(recipe))
+    choice = catalog.select(30 * 10**9, "gb10", mtp=True)
+    assert choice.required_engine_args[-1] == '{"method":"mtp","num_speculative_tokens":5}'
+    assert b'"num_speculative_tokens":5' in catalog.revision_metadata("main", choice)["README.md"]
+    del index["mtp_speculative_tokens"]
+    with pytest.raises(ValueError, match="engine arguments differ"):
+        CheckpointCatalog(codec.encoded(index), (root / SENSITIVITY).read_bytes())._serving_recipe(codec.encoded(recipe))

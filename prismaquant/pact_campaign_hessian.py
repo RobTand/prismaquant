@@ -37,6 +37,7 @@ from .exact_activation_contract import activation_cache_filename
 from .io_engine import ENGINE
 from .layer_streaming import _get_layer_list
 from .memory_management import ResourceRefusal, capability, reserve_allocation
+from .model_profiles import profile_from_config
 from .pact_campaign_io import INDEX, campaign_experts, campaign_fit_draw, campaign_json, require_hessian_source, require_spark_host, captured_trace, measured_environment, pin, pinned_snapshot, read_pin, require, write
 from .pact_campaign_fisher import OutputFisher
 from .pact_campaign_plan import producer_blocks
@@ -47,11 +48,6 @@ from .staged_tier_policy import policy_is_active
 
 FINITE_SCRATCH_BYTES = 1 << 20
 MOE_HESSIAN_BUDGET = 1 << 30
-LAYER_REPLAY_MODELS = frozenset({
-    "deepseek_v3", "kimi_k2", "deepseek_v4", "deepseek-v4",
-    "lfm2", "lfm2_moe", "llama", "qwen3", "qwen3_moe", "qwen3_5", "qwen3_5_moe",
-    "qwen3_5_text", "qwen3_5_moe_text", "qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text",
-})
 QWEN4_EXPERT_CLASSES = {"Qwen4MoeTextExperts", "Qwen4ExpTextExperts"}
 _GATE_UP = (("gate_proj", "up_proj"), ("w1", "w3"))
 _SIBLING_FAMILIES = (*_GATE_UP, ("q_proj", "k_proj", "v_proj"))
@@ -758,7 +754,7 @@ def _replay_layers(model):
     config = getattr(model, "config", None)
     config = getattr(config, "text_config", config)
     head = getattr(model, "lm_head", None)
-    if (getattr(config, "model_type", None) not in LAYER_REPLAY_MODELS
+    if (not profile_from_config(config).supports_layer_replay()
             or not isinstance(head, torch.nn.Linear) or not getattr(config, "hidden_size", None)):
         return None
     try:
@@ -780,7 +776,7 @@ def _decoder_inputs(model, fit, batches, config, guard, label):
     from .layer_major import layer_calls, verify_boundary
 
     count, length = fit.shape
-    expanded = config.hidden_size * (getattr(config, "hc_count", 1) or 1)
+    expanded = config.hidden_size * profile_from_config(config).hidden_streams(config)
     head_dim = getattr(config, "head_dim", None) or config.hidden_size
     mask_rope = 4 * length * (2 * length + 8 * head_dim)
     row_cpu, row_device = _row_lookup_workspace_bytes(model, config, max(map(len, batches)) * length)
@@ -939,7 +935,7 @@ def _fit_fisher(model, fit, roster, traces, batch, guard, stream=None):
         tiers = scratch_tiers(cap, declared or [dict(path=tempfile.gettempdir())], fits=fits)
     else:
         config = getattr(model, "config", None)
-        require(getattr(getattr(config, "text_config", config), "model_type", None) not in LAYER_REPLAY_MODELS,
+        require(not profile_from_config(getattr(config, "text_config", config)).supports_layer_replay(),
                 "Fisher capture requires verified native decoder boundaries for this model")
 
     def observe(names, _x, _weights, out, rows=None, **_):

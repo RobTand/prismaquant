@@ -1,7 +1,18 @@
 """Weight-only PACT lookup geometry. The decoder topology does not own the vocabulary."""
 from .activation_operators import candidate_activation, grid_family, validate_pact_rate
+from .model_structure_metadata import checkpoint_capabilities, declared_checkpoint_capabilities
 
-EMBEDDING_OWNERS = ("model.embed_tokens", "model.language_model.embed_tokens")
+_STANDARD_OWNERS = ("model.embed_tokens", "model.language_model.embed_tokens")
+EMBEDDING_OWNERS = _STANDARD_OWNERS + tuple(dict.fromkeys(
+    spec.embedding_name for spec in declared_checkpoint_capabilities()
+    if spec.embedding_name and spec.embedding_name not in _STANDARD_OWNERS))
+
+
+def embedding_owners(config=None):
+    if config is None:
+        return EMBEDDING_OWNERS
+    owner = checkpoint_capabilities(config).embedding_name
+    return (owner,) if owner and owner not in _STANDARD_OWNERS else _STANDARD_OWNERS
 
 
 def reference_format(emb):
@@ -95,10 +106,12 @@ def lookup_wire_bytes(fmt, shape, blob_bytes):
     return blob_bytes + frame_bytes(["embed_tokens"])
 
 
-def stock_lookup_owners(receipt, lookup):
+def stock_lookup_owners(receipt, lookup, config=None):
     """Release only the private stock backings of the verified reference lookup."""
     runtime = lookup["runtime_module"]
-    if lookup["owner"] not in EMBEDDING_OWNERS or not runtime.endswith(".embed_tokens"):
+    owner = lookup["owner"]
+    if owner not in embedding_owners(config) or not (
+            runtime == owner or "." in owner and runtime.endswith("." + owner.rsplit(".", 1)[-1])):
         raise ValueError("invalid embedding owner")
     if len(lookup["shape"]) != 2 or any(type(x) is not int or x <= 0 for x in lookup["shape"]):
         raise ValueError("invalid embedding shape")

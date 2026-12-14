@@ -1614,6 +1614,7 @@ class _TinyMtpModule(torch.nn.Module):
 def test_capture_mtp_hessians_collection_wire_mtp_and_export_arm(tmp_path, monkeypatch, clone_files):
     from tessera.export import ActivationSource
     from prismaquant import grouped_experts, pact_campaign_offload as offload, pact_campaign_wire as wire_mod
+    from prismaquant.model_profiles.qwen4_exp import Qwen4ExpProfile
     from prismaquant.tessera_calibration_cache import open_hessian_reference
     from prismaquant.tessera_reuse_authority import CANONICAL_CAPTURE
     from tests.native_source_contract_fixtures import producer_cpu_guard
@@ -1659,12 +1660,11 @@ def test_capture_mtp_hessians_collection_wire_mtp_and_export_arm(tmp_path, monke
     built_mtp, grouped_calls, orig_grouped = [], [], grouped_experts.experts
     monkeypatch.setattr(grouped_experts, "experts", lambda mod, *a, **k: (grouped_calls.append(mod), orig_grouped(mod, *a, **k))[1])
 
-    class _Profile:
+    class _Profile(Qwen4ExpProfile):
         name = "synthetic_qwen4"
         def live_to_recipe_name(self, k): return k.replace("model.language_model.", "model.")
         def body_layer_prefix(self): return "model.language_model.layers"
         def has_mtp(self): return True
-        def mtp_body_hidden(self, residual, head_input): return residual
         def build_mtp_module(self, _cfg):
             m = _TinyMtpModule(d); built_mtp.append(m); return m
         def read_mtp_source_state_dict(self, _src): return {k: v.clone() for k, v in mtp_src.state_dict().items()}

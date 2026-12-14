@@ -48,6 +48,7 @@
   "passthrough_prefixes": [],
   "pinned_names": [],
   "pact": {
+    "supports_layer_replay": true,
     "dense_layer_end": 0,
     "band_width": 6,
     "tp_splits": {"down_proj": 2},

@@ -54,14 +54,17 @@ class SpecMatchProfile(ModelProfile):
             return
         prefix = self._spec.mtp_source_prefix
         depth = text.get("num_nextn_predict_layers", 0)
-        if type(depth) is not int or depth != (1 if prefix else 0):
+        appended = prefix and prefix.startswith(self.body_layer_prefix() + ".")
+        if type(depth) is not int or (depth < 1 if prefix else depth != 0) or (appended and depth != 1):
             raise ValueError(f"{self.name}: num_hidden_layers and num_nextn_predict_layers conflict with the draft scope")
-        if prefix and (prefix != f"{self.body_layer_prefix()}.{self.pact_layer_count(config)}."
-                       or prefix not in self.source_passthrough_prefixes()):
+        if prefix and (prefix not in self._spec.passthrough_prefixes or not prefix.endswith(".")
+                       or appended and prefix != f"{self.body_layer_prefix()}.{self.pact_layer_count(config)}."):
             raise ValueError(f"{self.name}: num_hidden_layers conflicts with draft prefix {prefix}")
 
     def checkpoint_to_live_name(self, ckpt_key: str, *, multimodal: bool = False) -> str | None:
         if self._spec.mtp_source_prefix and ckpt_key.startswith(self._spec.mtp_source_prefix):
+            return None
+        if not multimodal and any(ckpt_key.startswith(prefixes) for _, prefixes in self._spec.optional_components or ()):
             return None
         return super().checkpoint_to_live_name(ckpt_key, multimodal=multimodal)
 

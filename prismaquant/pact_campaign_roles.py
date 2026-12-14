@@ -7,25 +7,27 @@ from types import MappingProxyType
 
 from .activation_operators import candidate_format, e2m1_multiclass_supported, grid_family, resolve_activation_contract
 from .digests import DIRECT_ASCII_STRICT as codec
-from .pact_embedding import EMBEDDING_OWNERS
+from .model_structure_metadata import checkpoint_capabilities, declared_checkpoint_capabilities
+from .pact_embedding import EMBEDDING_OWNERS, embedding_owners
 from .pact_platform_tiers import TIER_ORDER as EDITIONS, format_family, resolve_platform_tier, tier_admits_format
 
 
 _FORMAT = re.compile(r"(TESSERA_(?:BF16_K1|E4M3_K1|E2M1_K2))_R([1-9][0-9]*)(?:@([a-z0-9_]+))?")
 PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
 OPTIONAL_HEADS = ("vision", "mtp")
-QWEN_VL = frozenset({"Qwen4MoeForConditionalGeneration", "Qwen4ExpForConditionalGeneration"})
+QWEN_VL = frozenset(arch for spec in declared_checkpoint_capabilities() if spec.serving.require_mtp_wire_lookup
+                    for arch in spec.serving.vision_architectures)
 MTP_COUNTS = ("mtp_num_hidden_layers", "num_mtp_layers", "num_nextn_predict_layers")
 EMBEDDING_WEIGHTS = tuple(owner + ".weight" for owner in EMBEDDING_OWNERS)
 
 
-def is_embedding_weight(name: str) -> bool:
-    return name in EMBEDDING_WEIGHTS
+def is_embedding_weight(name: str, config=None) -> bool:
+    return name.endswith(".weight") and name.removesuffix(".weight") in embedding_owners(config)
 
 
-def embedding_owner(name: str) -> str:
-    if not is_embedding_weight(name):
-        raise ValueError(f"{name}: expected an input embedding weight in {EMBEDDING_WEIGHTS}")
+def embedding_owner(name: str, config=None) -> str:
+    if not is_embedding_weight(name, config):
+        raise ValueError(f"{name}: expected an input embedding weight for {embedding_owners(config)}")
     return name.removesuffix(".weight")
 
 
@@ -168,10 +170,15 @@ def tie_word_embeddings_flags(config) -> list[bool]:
     return ties
 
 
+def requires_mtp_wire_lookup(config):
+    architectures = set(config.get("architectures") or ())
+    spec = checkpoint_capabilities({"architectures": tuple(architectures)})
+    return spec.serving.require_mtp_wire_lookup and bool(architectures) and architectures <= set(spec.serving.vision_architectures)
+
+
 def qwen4_mtp_shares_vocab(config) -> bool:
     """True when Qwen4ExpMTP shares target lm_head and embed_tokens without duplicating storage (#2753)."""
-    architectures = set(config.get("architectures") or ())
-    if not architectures or not architectures <= QWEN_VL:
+    if not requires_mtp_wire_lookup(config):
         return False
     if any(tie_word_embeddings_flags(config)):
         return False
@@ -211,8 +218,8 @@ def _selective_embedding_owners() -> dict[str, str]:
 
 def censused_embedding_owner(architectures, tensor, *, contract=None):
     """Return (producer_owner, runtime_owner) for an admitted untied embedding_gather weight (#2755)."""
-    owner = embedding_owner(tensor)
     architectures = (architectures,) if isinstance(architectures, str) else tuple(architectures or ())
+    owner = embedding_owner(tensor, {"architectures": architectures})
     entry, vllm_module_name = _serving_contract_mapper(architectures, contract)
     if entry is None:
         raise ValueError(f"{tensor}: no construction census entry for architectures {architectures!r}")
@@ -344,11 +351,11 @@ def censused_head_owner(architectures, tensor, *, contract=None):
     return _cached_head_owner(architectures, tensor)
 
 
-def optional_component(tensor):
-    if tensor.startswith("model.visual."):
-        return "vision"
-    if tensor.startswith(("mtp.", "model.mtp.")):
-        return "mtp"
+def optional_component(tensor, config=None):
+    groups = checkpoint_capabilities(config).optional_components if config is not None else None
+    if groups is None:
+        groups = (("vision", ("model.visual.",)), ("mtp", ("mtp.", "model.mtp.")))
+    return next((name for name, prefixes in groups if tensor.startswith(prefixes)), None)
 
 
 @lru_cache(maxsize=4096)

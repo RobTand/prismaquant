@@ -19,7 +19,10 @@ PROFILE_SPECS = ROOT / "prismaquant" / "model_profiles" / "specs"
 
 def test_profiles_leave_the_output_head_unpinned():
     specs = {p.stem: load_structure_spec(p.stem) for p in PROFILE_SPECS.glob("*.json")}
-    assert len(specs) == 13
+    assert set(specs) == {
+        "deepseek_v3", "deepseek_v4", "deepseek_v41", "gemma4", "glm5_next", "hy_v3", "kimi_k2",
+        "laguna", "lfm2", "lfm2_moe", "llama", "minimax_m2", "qwen3", "qwen3_5", "qwen3_5_dense", "qwen4_exp",
+    }
     assert {name for name, spec in specs.items() if spec.pinned_names} == {
         "deepseek_v3", "glm5_next", "kimi_k2", "lfm2_moe", "qwen4_exp",
     }
