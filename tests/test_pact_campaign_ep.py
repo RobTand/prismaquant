@@ -95,7 +95,7 @@ def test_live_tp_copies_have_the_same_round_robin_partition(monkeypatch):
         _expert_inventory(probe, plan["stacks"])
 
 
-def _ep_stage2(root, change=None, *, fit_change=None):
+def _ep_stage2(root, change=None, *, fit_change=None, runtime_ep=2):
     import torch
     from safetensors.torch import save
     from prismaquant.digests import DIRECT_ASCII_STRICT as codec
@@ -118,6 +118,8 @@ def _ep_stage2(root, change=None, *, fit_change=None):
                        phases={"decode": dict(windows=[0], context_length=1)})
     runtime = dict(**QWEN4_CODE, tp=1, ep_size=2, world_size=2, flags={}, packages={}, execution_mode="eager",
                    decode_once="0", contract_sha256=installed_runtime_snapshot().sha256, image_digest=QWEN4_IMAGE.split("@")[1])
+    if runtime_ep is not None:
+        runtime["ep"] = runtime_ep
     roles = [dict(expert=i, wire=f"expert-{i}") for i in range(4)]
     fit = dict(tp_size=1, ep_size=2, ranks=[dict(rank=0), dict(rank=1)]) | (fit_change or {})
     manifest = put("manifest", dict(modules={"router": dict(roles=roles)}, totals=dict(per_rank=fit)))
@@ -154,7 +156,7 @@ def _ep_stage2(root, change=None, *, fit_change=None):
         arm["trials"].append(put(f"trial-{rank}", dict(census_sha256=census["sha256"], prime_cycles=1000,
                                                        measurement=measurement, rows=rows)))
     return plan, dict(inputs, routing_traces=traces, route_capture=capture, capture_image=QWEN4_IMAGE,
-                      arms={"fit": arm}, scope=dict(checkpoint_kind="checkpoint"))
+                      arms={"fit": arm}, scope=dict(checkpoint_kind="checkpoint", ep=2))
 
 
 def test_ep_join_and_report_replay_each_rank(tmp_path):
@@ -167,6 +169,8 @@ def test_ep_join_and_report_replay_each_rank(tmp_path):
     assemble_stage2(spec, tmp_path, out)
     receipt = read_pin(out, campaign_json((out / "receipt.pin.json").read_bytes()))
     assert receipt["scope"]["rank_ownership"] == ["rank0", "rank1"]
+    runtime = read_pin(out, receipt["evidence"]["census/fit/rank-0"])["runtime"]
+    assert runtime["ep"] == plan["expert_parallel"] == runtime["ep_size"] == 2
     summary = _verify_ep_receipt(plan, receipt, out)["arms"]["fit"]
     assert (summary["resident_by_rank"], summary["fixed_resident"], summary["max_resident_bytes"]) == ([15, 16], [5, 5], 16)
     assert summary["peak_memory_by_rank"] == [20, 24] and summary["peak_memory_bytes"] == 24
@@ -246,6 +250,15 @@ def test_ep_join_rejects_inconsistent_export_fit(tmp_path, fit):
     from prismaquant.pact_campaign_receipt import assemble_stage2
     _, spec = _ep_stage2(tmp_path, fit_change=fit)
     with pytest.raises(ValueError, match="ep_size|tp_size|fit ranks"):
+        assemble_stage2(spec, tmp_path, tmp_path / "stage2")
+
+
+@pytest.mark.parametrize("ep", [None, 1, 2.0])
+def test_ep_join_rejects_missing_or_invalid_runtime_ep(tmp_path, ep):
+    from prismaquant.pact_campaign_receipt import assemble_stage2
+
+    _, spec = _ep_stage2(tmp_path, runtime_ep=ep)
+    with pytest.raises(ValueError, match="different EP runtime"):
         assemble_stage2(spec, tmp_path, tmp_path / "stage2")
 
 

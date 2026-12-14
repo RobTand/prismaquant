@@ -419,7 +419,7 @@ def _measure_arm(stage, spec, base, output):
     degree = campaign_rank_count(plan, topo)
     ep = plan.get("expert_parallel", 1)
     if ep > 1:
-        runtime.update(ep_size=ep, world_size=degree)
+        runtime.update(ep=ep, ep_size=ep, world_size=degree)
     if bank_sha256 is not None:
         runtime["built_extensions_sha256"] = bank_sha256
     if graph_mode != "none":
@@ -443,6 +443,7 @@ def _measure_arm(stage, spec, base, output):
         from prismaquant.pact_campaign_gold import stage4_scope
         scope = stage4_scope(spec, base)
         require(plan["tensor_parallel"] == scope.tensor_parallel, "Stage 4 plan differs from tensor parallel degree")
+        require(ep == getattr(scope, "expert_parallel", 1), "Stage 4 plan differs from expert parallel degree")
     if is_teacher:
         from tessera.checkpoint_identity import source_identity
         from prismaquant.pact_campaign_io import bind_source

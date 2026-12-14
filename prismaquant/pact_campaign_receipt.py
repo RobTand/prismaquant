@@ -583,7 +583,7 @@ def ep_arm_evidence(plan, rows, producer, manifest, combined):
                 and exact_json_equals(row["measurement"], rows[0]["measurement"])
                 and exact_json_equals(row.get("rank"), rank) and exact_json_equals(runtime.get("tp"), row["tp_size"])
                 and exact_json_equals(runtime.get("ep_size"), row["ep_size"])
-                and exact_json_equals(runtime.get("ep", row["ep_size"]), row["ep_size"])
+                and exact_json_equals(runtime.get("ep"), row["ep_size"])
                 and exact_json_equals(runtime.get("world_size"), len(rows))
                 and row.get("graph_mode") == runtime.get("graph_mode", "none"), "different EP runtime")
         require(all(exact_json_equals(op["rank"], rank) for op in row["operators"].values())
@@ -947,9 +947,11 @@ def assemble_stage2(spec, base, output):
     expected = spec["scope"]
     if ep_arms:
         campaign_rank_count(plan, expected)
+        require(exact_json_equals(expected.get("ep", plan["expert_parallel"]), plan["expert_parallel"]),
+                "requested ep differs from plan")
         # The closed commingling schema calls the number of storage owners tensor_parallel.
         expected = {k: v for k, v in expected.items()
-                    if k not in ("tensor_parallel", "expert_parallel", "tp_size", "ep_size", "world_size")}
+                    if k not in ("tensor_parallel", "expert_parallel", "tp_size", "ep", "ep_size", "world_size")}
     require(expected.get("graph_mode", "none") == graph_mode, "requested graph_mode differs from measurement")
     if "serving_source_sha256" in runtime:
         measured["serving_source_sha256"] = runtime["serving_source_sha256"]
