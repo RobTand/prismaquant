@@ -1865,11 +1865,13 @@ def test_capture_mtp_hessians_collection_wire_mtp_and_export_arm(tmp_path, monke
 
 
 @pytest.mark.parametrize("capacity,available,pin,expected", [
-    (120 << 30, 120, None, 16 << 30), (120 << 30, 32, None, 8 << 30), (2 << 30, 120, None, 1 << 30),
-    (120 << 30, 120, 900 << 20, 900 << 20), (2 << 30, 120, 3 << 30, None), (899 << 20, 120, None, None),
+    (120 << 30, 120, None, (16 << 30, 78, 5)),
+    (120 << 30, 32, None, (8 << 30, 37, 11)),
+    (2 << 30, 120, None, (1 << 30, 1, 384)),
+    (120 << 30, 120, 900 << 20, (900 << 20, 1, 384)),
+    (2 << 30, 120, 3 << 30, None), (899 << 20, 120, None, None),
 ])
 def test_routed_budget_admission(tmp_path, monkeypatch, capacity, available, pin, expected):
-    from dataclasses import make_dataclass
     from tests.native_source_contract_fixtures import producer_cpu_guard
 
     producer_cpu_guard(tmp_path, monkeypatch)
@@ -1884,10 +1886,13 @@ def test_routed_budget_admission(tmp_path, monkeypatch, capacity, available, pin
     if pin is not None:
         spec["moe_hessian_budget_bytes"] = pin
     routed = stage._RoutedFit(spec, writes, {module: "layer"})
-    budgets = []
-    def stream(*args, budget_bytes, **kwargs):
+    budgets, stream_layer = [], routed.stream
+    def stream(batches, *, width, experts, budget_bytes, eps, **kwargs):
+        # Scale K and the square planes together. Tessera can run all 384 experts on CPU.
+        assert width == 5120
         budgets.append(budget_bytes)
-        return make_dataclass("Receipt", [])()
+        return stream_layer(lambda: ((x[:, :20], p) for x, p in batches()), width=20, experts=experts,
+                            eps=eps, budget_bytes=budget_bytes // 256**2, sink=lambda *_: None)
     routed.stream = stream
     rows = [(torch.ones(1, 5120), torch.zeros(1, 1, dtype=torch.long), torch.ones(1, 1))]
     capture = partial(routed.write_layer, module, dict.fromkeys(range(384)), rows, 1)
@@ -1897,8 +1902,10 @@ def test_routed_budget_admission(tmp_path, monkeypatch, capacity, available, pin
         assert not budgets
     else:
         capture()
-        assert budgets == [expected]
-        assert guard.last["future_device_allocation_bytes"] >= expected
+        receipt = routed.receipts["layer"]
+        budget, = budgets
+        assert (budget, receipt["chunk"], receipt["passes"]) == expected
+        assert guard.last["future_device_allocation_bytes"] > budget
         assert guard.last["future_allocation_bytes"] >= writes.limit > 0
 
 

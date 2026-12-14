@@ -26984,7 +26984,7 @@ The shared term includes every layer token. An expert with zero routed mass rece
 MTP uses its own teacher-forced draft activations and router weights for the same calculation.
 The canonical gate/up entries count that full input population. The layer receipt records the selected token count and mass per expert.
 Down projections use the observed intermediate activations of each expert.
-Stage 0 checks each source width after logical decoding and before it selects the slice axis.
+Stage 0 selects the input axis from the logical source shape after it accounts for packing.
 An explicit `moe_hessian_budget_bytes` must fit one untiled expert (36 × input width² bytes).
 Otherwise Stage 0 plans at least 1 GiB and enough for one expert.
 On CUDA it selects the largest power of two above that floor through 16 GiB that the capture guard admits.
