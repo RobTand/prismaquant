@@ -14,7 +14,7 @@ from prismaquant.format_registry import get_format
 from prismaquant.layer_major import LayerMajor
 from tests.deepseek_v41_fixtures import boundary_draw
 from tests.priced_model_screen import priced_model_screen  # noqa: F401
-from tests.test_pact_campaign import put, stage1_bundle  # noqa: F401
+from tests.pact_campaign_checkout import put  # noqa: F401
 
 W = "TESSERA_BF16_K1_R1024"
 A = "TESSERA_E4M3_K1_R1024@e4m3_per_row_unfloored_t2"
@@ -213,31 +213,65 @@ def test_streamed_gate_integer_ids_and_cast_lifetime(monkeypatch):
     assert charges == [4 * head.weight.numel()] * 3
 
 
-def test_zero_visit_shard_preserves_pins_without_rendering(tmp_path, monkeypatch, stage1_bundle):
-    from prismaquant import grouped_experts, pact_campaign_wire
-    from prismaquant.pact_campaign_io import read_pin
+def test_zero_visit_shard_preserves_pins_without_rendering(tmp_path, monkeypatch, put):
+    from copy import deepcopy
+    from safetensors.torch import save
+    from tessera.export import encode_linear_planes, served_recipe
+    from tessera.fixture_build import fixture_build
+    from tessera.tensor_digest import tensor_identity
+    from prismaquant import pact_campaign_wire as wire
+    from prismaquant.pact_campaign_io import campaign_json, read_pin, write
+    from prismaquant.tensor_digests import token_ids_int32_sha256
+    from prismaquant.tessera_formats import get_tessera_family
+    from tests.native_source_contract_fixtures import producer_cpu_guard
 
-    run = stage1_bundle
-    part = run.parts[3]  # Layer 1 routes every token to expert 1. This shard owns expert 0.
-    def stage(label):
-        dest = tmp_path / label
-        dest.mkdir()
-        run.stage(run.spec | part, tmp_path, dest, device="cpu")
-        return {p.name: p.read_bytes() for p in dest.glob("*.json")}
-
-    expected = stage("eager")
-    assert b'"b2":0.0' in expected["sensitivity.json"]
-    module = run.model.model.layers[1].experts
-    module.gate_up_proj = module.gate_up
-    module.down_proj = torch.eye(32, dtype=torch.bfloat16).expand(2, -1, -1)
-    module.config = SimpleNamespace(_experts_implementation=grouped_experts.IMPLEMENTATION)
-    module.forward = partial(grouped_experts.experts, module)
-    run.teacher.return_value[1].packed_expert_parent_for_projection = lambda _: "gate_up_proj"
-    monkeypatch.setattr(pact_campaign_wire, "scored_wires", lambda *_: pytest.fail("rendered an absent expert"))
-    assert stage("grouped") == expected
-    catalog = read_pin(tmp_path, part["wire_shard"])["catalog"]
-    role = next(iter(next(iter(catalog.values())).values()))
-    path = (tmp_path / part["wire_shard"]["path"]).parent / role["file"]
-    path.write_bytes(bytes(role["blob_bytes"]))
+    model, fit, _, stacks = boundary_draw(torch.bfloat16)
+    module = stacks[5][0]
+    model.model.layers[5].ffn.gate.bias[3] = -1000
+    fit = fit[:3]
+    routes = probe.capture_routes(model, {5: module}, {"fit": fit}, batch=2)
+    assert not (routes["fit.layers.5.topk_ids"] == 3).any()
+    block = "model.layers.5.ffn.experts"
+    owner = block + ".3.down"
+    topo = put("topology", dict(blocks=[dict(module=block, members=[owner], candidate_formats=[[W, W]])]))
+    plan = dict(topology_sha256=topo["sha256"], fixed_members={}, stacks={block: {}}, source_keys={},
+                experts=dict(implementation="prismaquant_grouped", sequence_batch=2), expert_units={owner: dict(expert=3)})
+    files = {"teacher": "a" * 64}
+    image = "capture@sha256:" + "a" * 64
+    ids = write(tmp_path, "ids", save(dict(input_ids=fit)))
+    spec = dict(plan_inputs=put("plan", plan), topology=topo, fit_ids=ids, gate_ids=ids, source_files=put("files", files),
+                block=block, start=0, end=1, k_probes=1, seed_base=6412, image=image, capture_image=image,
+                routing_traces=write(tmp_path, "routes", save(routes)), hessian_reference=put("hessian", {}),
+                calibration=put("cal", dict(fit_ids_sha256=token_ids_int32_sha256(fit), fit_tokens=fit.numel())))
+    spec["route_capture"] = put("capture", dict(inputs=spec, routing_traces=spec["routing_traces"]))
+    weight = module.down_proj[3]
+    with fixture_build():
+        grid = get_tessera_family(W.split("_R")[0]).payload_grid()
+        recipe = served_recipe(grid, 1024, "routed_moe")
+        blob = encode_linear_planes(weight.float(), name=owner, grid=grid, q256=1024, **vars(recipe))[0].blob
+    pin = write(tmp_path, "wire", blob)
+    role = dict(file="wire", blob_bytes=len(blob), blob_sha256=pin["sha256"], source_wire_sha256=pin["sha256"],
+                identity=dict(source=tensor_identity(weight), recipe=dict(q256=1024, **recipe.to_config())))
+    catalog = {W: {owner: role}}
+    spec["wire_shard"] = put("shard", dict(inputs=spec, catalog=catalog))
+    reference = deepcopy(catalog)
+    _, cells = wire.scored_wires({owner: weight}, [W], tmp_path, reference, {}, {})
+    guard = producer_cpu_guard(tmp_path, monkeypatch)
+    profile = SimpleNamespace(live_to_recipe_name=str, hidden_streams=lambda c: c.hc_mult,
+                              packed_expert_parent_for_projection=lambda _: "down_proj",
+                              packed_expert_projection_names=lambda _: ("down",))
+    monkeypatch.setattr(probe, "campaign_capture_guard", lambda _: guard)
+    monkeypatch.setattr(probe, "streamed_teacher", lambda *a, **kw: (model, profile, files, lambda *_: None,
+                        lambda _: None, lambda: dict(status="completed"), (0, 0), lambda: (0, 0)))
+    monkeypatch.setattr(wire, "scored_wires", lambda *_: pytest.fail("rendered an absent expert"))
+    out = tmp_path / "out"
+    out.mkdir()
+    probe.stage1(spec, tmp_path, out, device="cpu")
+    manifest = read_pin(out, campaign_json((out / "shard.pin.json").read_bytes()))
+    shard = read_pin(out, manifest["sensitivity"])
+    assert shard["per_unit"] == {owner: {W: cells[owner][W] | dict(b2=0.)}}
+    assert shard["sequences_with_gradient"] == {owner: 0}
+    assert (out / "cache.json").read_bytes() == probe.codec.encoded(dict(catalog=reference))
+    (tmp_path / "wire").write_bytes(bytes(len(blob)))
     with pytest.raises(ValueError, match="wire differs from native source"):
-        stage("damaged")
+        probe.stage1(spec, tmp_path, out, device="cpu")
