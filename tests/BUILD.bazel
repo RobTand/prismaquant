@@ -15549,6 +15549,7 @@ pq_py_library(
         "//:prismaquant/model_profiles/spec_profile",
         "//:prismaquant/model_profiles/structure/__init__",
         "//:prismaquant/model_profiles/validate",
+        "//:prismaquant/model_structure_metadata",
         "//:prismaquant/serving_profile_data",
         "//:prismaquant/serving_profiles",
         "@pq_pip//pytest",
@@ -21370,6 +21371,7 @@ pq_py_test(
         ":conftest",
     ],
     data = [
+        "//:files/prismaquant/model_profiles/specs",
         "//:files/prismaquant/serving_profile_specs",
     ],
     timeout = "moderate",

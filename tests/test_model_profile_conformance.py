@@ -1215,3 +1215,42 @@ def test_prompt_encoder_contract():
 def test_invalid_checkpoint_capabilities(bad):
     with pytest.raises(ValueError):
         STRUCT.ModelStructureSpec.from_dict(dict(id="test", **bad))
+
+
+@pytest.mark.parametrize("warm_first", [False, True], ids=["cold", "warm"])
+def test_checkpoint_profile_directory_override(tmp_path, monkeypatch, warm_first):
+    from prismaquant import model_structure_metadata as metadata
+    from prismaquant.model_profiles.deepseek_v4 import DeepseekV4Profile
+
+    metadata._default_documents.cache_clear()
+    metadata._default_declared_capabilities.cache_clear()
+    metadata._default_capabilities.cache_clear()
+    config = dict(model_type="deepseek_v4", architectures=["DeepseekV4ForCausalLM"])
+
+    def check_shipped_profiles():
+        assert metadata.checkpoint_structure_document(config, config)["id"] == "deepseek_v4"
+        assert DeepseekV4Profile.matches(**config)
+        assert metadata.structure_match("deepseek_v4").claims(None, config["architectures"])
+        capability = metadata.checkpoint_capabilities(config)
+        assert capability.lm_head_name == "head"
+        declared = metadata.declared_checkpoint_capabilities()
+        assert capability in declared
+        assert {entry.lm_head_name for entry in declared}.isdisjoint({"custom", "updated"})
+
+    if warm_first:
+        check_shipped_profiles()
+    with monkeypatch.context() as override:
+        override.setattr(metadata, "_SPEC_DIR", tmp_path)
+        spec = tmp_path / "test.json"
+        document = {"match": dict(config, model_type=[config["model_type"]])}
+        for name in ("custom", "updated"):
+            document["shard_regexes"] = {"lm_head_name": name}
+            spec.write_text(json.dumps(document), encoding="utf-8")
+            assert metadata.checkpoint_structure_document(config, config) == document
+            assert metadata.checkpoint_capabilities(config).lm_head_name == name
+            assert [entry.lm_head_name for entry in metadata.declared_checkpoint_capabilities()] == [name]
+        (tmp_path / "named.json").write_text(
+            '{"id":"deepseek_v4","priority":1001,"match":{"model_type":["custom"]}}', encoding="utf-8"
+        )
+        assert metadata.structure_match("deepseek_v4").claims("custom", [])
+    check_shipped_profiles()

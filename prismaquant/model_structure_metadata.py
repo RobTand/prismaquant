@@ -13,6 +13,7 @@ from typing import Any
 from .contract_checks import Contract, _optional_str
 
 _SPEC_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "model_profiles/specs")
+_DEFAULT_SPEC_DIR = _SPEC_DIR
 
 
 def read_structure_document(profile_name: str) -> str | None:
@@ -43,15 +44,21 @@ MATCH_KEYS = frozenset({
 SPEC_DEFAULT_PRIORITY = 1000
 
 
-@cache
-def _documents():
+def _load_documents():
     docs = (json.loads(read_structure_document(name)) for name in structure_spec_ids())
     return tuple((SpecMatch.from_dict(doc.get("match")), doc)
                  for doc in sorted(docs, key=lambda value: value.get("priority", SPEC_DEFAULT_PRIORITY)))
 
 
+_default_documents = cache(_load_documents)
+
+
+def _documents():
+    return _default_documents() if os.fspath(_SPEC_DIR) == _DEFAULT_SPEC_DIR else _load_documents()
+
+
 def structure_match(profile_name):
-    return next(match for match, doc in _documents() if doc["id"] == profile_name)
+    return next(match for match, doc in _documents() if doc.get("id") == profile_name)
 
 
 def checkpoint_structure_document(config, text):
@@ -190,22 +197,33 @@ class CheckpointCapabilities:
 
 
 def checkpoint_capabilities(config):
-    """Resolve once per checkpoint identity, including when callers classify individual tensors."""
+    """Cache results by checkpoint identity for the shipped profiles."""
     text = config.get("text_config", config)
-    return _capabilities(config.get("model_type"), tuple(config.get("architectures") or ()),
-                         text.get("model_type"), tuple(text.get("architectures") or ()))
+    resolve = _default_capabilities if os.fspath(_SPEC_DIR) == _DEFAULT_SPEC_DIR else _capabilities
+    return resolve(config.get("model_type"), tuple(config.get("architectures") or ()),
+                   text.get("model_type"), tuple(text.get("architectures") or ()))
 
 
-@lru_cache(maxsize=128)
 def _capabilities(model_type, architectures, text_type, text_architectures):
     doc = checkpoint_structure_document(dict(model_type=model_type, architectures=architectures),
                                         dict(model_type=text_type, architectures=text_architectures))
     return CheckpointCapabilities.from_dict(doc or {})
 
 
-@cache
-def declared_checkpoint_capabilities():
+_default_capabilities = lru_cache(maxsize=128)(_capabilities)
+
+
+def _declared_capabilities():
     return tuple(CheckpointCapabilities.from_dict(doc) for _, doc in _documents())
+
+
+_default_declared_capabilities = cache(_declared_capabilities)
+
+
+def declared_checkpoint_capabilities():
+    if os.fspath(_SPEC_DIR) == _DEFAULT_SPEC_DIR:
+        return _default_declared_capabilities()
+    return _declared_capabilities()
 
 
 @dataclass(frozen=True)
