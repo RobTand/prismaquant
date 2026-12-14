@@ -640,3 +640,118 @@ def test_stage4_binds_teacher_logits_and_joins_only_accepted_arms(tmp_path):
     selection = controller._prepare(docs, "select", parents | dict(solve=dict(summary={})))
     assert controller._doc(selection["teacher"])["arm_name"] == "base"
     assert [controller._doc(ref)["arm_name"] for ref in selection["arms"]] == ["control", "candidate"]
+
+
+def test_ep_preview_reserves_the_spark_pair_for_every_serving_row(tmp_path, monkeypatch, capsys):
+    from prismaquant import pact_campaign_plan
+
+    spec, out = recipe(tmp_path)
+    configure(spec, section="plan", expert_parallel=2)
+    configure(spec, section="package", variant="blackwell", variants={"blackwell": {"case": "mixed"}})
+    topology = dict(blocks=[dict(module="router", members=["left", "right"])])
+    monkeypatch.setattr(pact_campaign_plan, "campaign_plan_documents", lambda plan, _: (
+        dict(plan, stacks={"router": {"experts": 2}}, fixed_members={}, topology_sha256="a" * 64,
+             expert_units=dict(left=dict(expert=0), right=dict(expert=1))), topology))
+    argv = ["run", spec, out, "--dry-run"]
+    assert pact_campaign.main(argv) == 0
+    nodes = json.loads(capsys.readouterr().out)["nodes"]
+    assert set(nodes["package"]["after"]) == {"plan", "stage1", "price", "solve", "report", "select"}
+    for name in ("measure[uniform]", "stage4[teacher]", "stage4[uniform]", "stage4[pact]"):
+        req = nodes[name]["resources"]
+        assert (req["nodes"], req["exclusive"], req["gpus"]) == (2, "gb10", 1)
+    assert nodes["stage4"]["resources"]["gpus"] == 0
+    for name in ("measure", "stage4[teacher]"):
+        configure(spec, stages={name: {"placement": "host:sparky"}})
+        assert pact_campaign.main(argv) == 2
+        assert "2 eligible Spark hosts" in capsys.readouterr().out
+    configure(spec, stages={})
+    configure(spec, section="plan", expert_parallel=3)
+    assert pact_campaign.main(argv) == 2
+    assert "3 eligible Spark hosts" in capsys.readouterr().out and not Path(out).exists()
+
+
+def test_ep_census_checks_world_and_expert_coordinates():
+    from prismaquant import pact_campaign_reconcile as controller
+
+    plan = dict(tensor_parallel=1, expert_parallel=2, stacks={"router": {"experts": 2}})
+    runtime = dict(tp=1, ep=2, world_size=2)
+    census = dict(rank=1, world_rank=1, ep_rank=1, tp_rank=0, runtime=runtime, measurement={}, export_binding_sha256="e" * 64)
+    def bind(**change):
+        controller._bind_rank_census(plan, census | change, {"sha256": "e" * 64}, {}, 1)
+    bind()
+    for change in (dict(rank=True), dict(world_rank=0), dict(ep_rank=0), dict(tp_rank=1),
+                   dict(runtime=dict(tp=1, ep_size=2, world_size=2)), dict(runtime=dict(runtime, ep=1)),
+                   dict(runtime=dict(runtime, world_size=1)), dict(measurement=dict(world_size=4))):
+        with pytest.raises(ValueError):
+            bind(**change)
+
+
+def test_package_template_binds_accepted_pins_and_revision_tree(tmp_path, monkeypatch):
+    from prismaquant import pact_campaign_reconcile as controller
+
+    def put(name, **data):
+        path = tmp_path / name
+        path.write_text(json.dumps(data))
+        return dict(path=str(path), sha256=sha256(path.read_bytes()).hexdigest())
+
+    topo = put("topology", ep_size=2)
+    plan = put("plan", topology_sha256=topo["sha256"], tensor_parallel=1, expert_parallel=2, file_backed_tables=["table"])
+    catalog = put("catalog", plan_inputs=plan)
+    prices = put("prices", inputs=dict(plan_inputs=plan, topology=topo, catalog=catalog))
+    solved = put("solved", cases={"mixed": {}})
+    report = put("summary", prices_sha256=prices["sha256"], solved=solved)
+    selection = put("selection", selected={"label": "mixed"})
+    parents = dict(plan=dict(plan_inputs=plan, topology=topo), stage1=dict(catalog=catalog), price=dict(prices=prices),
+                   solve=dict(summary=solved), report=dict(summary=report), select=dict(selection=selection))
+    docs = dict(package=dict(variant="blackwell", flagship="mixed", variants={"blackwell": {"case": "mixed"}}))
+    for bad in ({}, dict(docs, package_pin=report)):
+        with pytest.raises(ValueError, match="exactly one"):
+            controller._prepare(bad, "package", parents)
+    request = controller._prepare(docs, "package", parents)
+    output = tmp_path / "result"
+    catalog_api = controller.pact_checkpoint_catalog
+
+    def package(argv):
+        verb, path, dest = argv
+        assert verb == "package" and Path(path) == output / "package.json" and not Path(path).stat().st_mode & 0o222
+        raw = Path(path).read_bytes()
+        spec = json.loads(raw)
+        assert spec["variants"]["blackwell"] == dict(case="mixed", prices=prices, summary=report)
+        assert spec["campaign"] == dict(plan_inputs=plan, topology=topo, catalog=catalog, prices=prices,
+                                        report=report, solved=solved, selection=selection)
+        index = json.dumps(dict(package_sha256=sha256(raw).hexdigest())).encode()
+        files = {"catalog": {"manifests/index.json", "manifests/serving.json", "sensitivity.json"},
+                 "main": {*catalog_api.LOADER_FILES, catalog_api.REVISION_README, "manifests/index.json", "sensitivity.json"}}
+        revisions = {}
+        for revision, names in files.items():
+            revisions[revision] = {}
+            for name in names:
+                data = index if name == "manifests/index.json" else b"payload"
+                controller.write(Path(dest) / revision, name, data)
+                revisions[revision][name] = dict(bytes=len(data), sha256=sha256(data).hexdigest())
+        controller.write(Path(dest), "upload-plan.json", json.dumps(dict(
+            schema="prismaquant.pact_checkpoint_catalog.upload.v1", revisions=revisions)).encode())
+
+    # Exercise the real file roster and digest verifier with small stand-ins for model bytes.
+    monkeypatch.setattr(catalog_api, "_verify_catalog_revisions", lambda *args: None)
+    controller._execute(package, "package", request, output)
+    refs = controller.accept("package", request, output)
+    assert refs["package"] == dict(path=str(output / "package.json"), sha256=sha256((output / "package.json").read_bytes()).hexdigest())
+    tree = dict(path=str(output), sha256=controller.artifact_tree_sha256(output))
+    verify = controller._prepare(docs, "verify", dict(package=dict(refs, tree=tree)))
+    controller._execute(None, "verify", verify, tmp_path / "verification")
+    assert json.loads((tmp_path / "verification/verified.json").read_bytes()) == dict(package=refs["package"], revisions=tree)
+    for role in ("plan_inputs", "topology", "catalog", "prices", "solved", "report", "selection"):
+        with pytest.raises(ValueError, match="SHA-256"):
+            controller.accept("package", dict(request, **{role: put("other", selected={"label": "other"})}), output)
+        path = Path(request[role]["path"])
+        original = path.read_bytes()
+        path.write_bytes(b"{}")
+        with pytest.raises(ValueError, match="SHA-256"):
+            controller.accept("package", request, output)
+        path.write_bytes(original)
+    (output / "revisions/main/config.json").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="file identity differs"):
+        controller.accept("package", request, output)
+    with pytest.raises(ValueError, match="revision tree changed"):
+        controller._execute(None, "verify", verify, tmp_path / "replay")

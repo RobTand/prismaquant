@@ -175,7 +175,7 @@ The fleet metadata CLI and its dependencies remain in use.
 <!-- flux-current-start -->
 ## Current execution: stock Flux
 
-As of: 2026-11-15. Removed unused Tessera tools, schedule, census tools, dispatcher, reseal commands, and PrismaBuild mechanisms. Placement requires one eligible online rank. Sources below describe the current implementation.
+Placement requires one eligible online rank per requested node (`prismaquant/flux_jobs.py:213`).
 Source: `prismaquant/flux_jobs.py`, `prismaquant/staged_launch.py`,
 `prismaquant/tessera_campaign_rows.py`, `tools/tessera_campaign_container.py`.
 
@@ -26290,15 +26290,22 @@ the capture request and passes their pin to the wire, Stage 1 and export jobs wh
 
 Use `plan.tensor_parallel` and optional `plan.expert_parallel` (default 1).
 The controller accepts `ep_size` as an alias and refuses conflicting declarations.
-The serving world size is their product. The export fit still has one entry per tensor rank.
-For a world size above one, use `--until stage1`. A target that needs measurement returns
-`RESOURCE_REFUSAL` before submission. The Flux worker can launch one serving rank.
-The current Stage 2 receipt also requires one owner per tensor rank.
+The serving world size is their product. Each export fit must cover every world rank.
+For routed TP=1 and EP=2, the graph reserves both Sparks for each Stage 2 and Stage 4 arm, including the teacher.
+Each host supplies one GPU. A single-host pin or a request above the pool size fails before submission.
+CPU joins use one node. The Stage 2 receipt counts storage owners in `tensor_parallel`.
+The controller checks every world rank and the runtime TP and EP dimensions against the plan.
+See `prismaquant/pact_campaign_reconcile.py:161` and `prismaquant/pact_campaign_reconcile.py:497`.
 For file-backed tables, prepare the body source and shared proof before export.
 The controller checks the weight and scale inventory, composed index and read-only table mounts.
 Stage 2 binds each shared-alphabet census to its export and producer catalog.
 Stage 4 acceptance checks the arm's tensor and expert parallel degrees against the plan.
-Package execution and acceptance check the price inputs against the plan and topology and verify the report digest.
+Supply one pinned package document. A complete static spec can also use the explicit `package_pin` section.
+For a template, set `variant` to the edition that this campaign produces. Omit its `prices` and `summary` pins.
+Keep the other edition pins and release settings. After selection, the package worker seals `package.json`
+with the accepted plan, topology, Stage 1 catalog, prices, solve, report and selection pins.
+The catalog index records its SHA-256. Verification checks that file and the same sealed revision tree.
+See `prismaquant/pact_campaign_reconcile.py:602` and `prismaquant/pact_campaign_package.py:495`.
 
 `dag_identity.py` and `dag_protocol.py` define node keys and job states.
 `dag_reconciler.py` locks one local SQLite ledger for all campaigns in the records directory.
@@ -26309,7 +26316,11 @@ It interleaves placements by queue depth and preserves graph order within each r
 by placement. Each wire pool defaults to one slot per eligible host. Pending and unknown jobs retain their slots.
 The controller checks every intent on each tick. It skips a terminal write only when the pin digest and ledger row
 still match and no claim remains. A new controller or owner pin triggers a full rebuild.
-`dag_flux_backend.py` checks native Flux results and owns the exclusive drains.
+`JobBackend.host_capacity()` returns one `HostCapacity` per host. The inventory separates physical GPUs
+from scheduler shares and lists the CPU cores, memory and exclusive pools that each host offers.
+For `nodes > 1`, Flux reserves the hosts in sorted order. If a host is busy, the backend releases
+the drains and files that it just acquired. It renews and reclaims each owner's leases together.
+See `prismaquant/dag_protocol.py:37` and `prismaquant/dag_flux_backend.py:282`.
 `artifact_store.py` seals accepted trees read-only. It hashes each physical file once per tree
 and verifies each name, including hard links across revisions. Each controller verifies each accepted pin once per process.
 
