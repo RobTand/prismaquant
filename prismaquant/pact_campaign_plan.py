@@ -177,7 +177,7 @@ def shared_files(spec, base, expected):
         by_file[name].add(tensor)
     from .ngram_source import validate_table_headers
     if any(row.get("dtype", "BF16") != "BF16" for row in expected.values()):
-        validate_table_headers(expected)
+        validate_table_headers(expected, offload=True)
     mounts = {}
     for name, tensors in by_file.items():
         path = root / name
@@ -555,10 +555,11 @@ def campaign_plan_documents(spec, base):
                 raise ValueError(f"expected a two-byte source tensor at {k}")
             fixed[k] = sizes[k]
     from .ngram_source import table_tensors, validate_table_headers
-    tables = spec.get("file_backed_tables", config.get("file_backed_tables", getattr(profile, "file_backed_tables", None)))
+    declared = config.get("file_backed_tables", (config.get("text_config") or {}).get("file_backed_tables"))
+    tables = spec.get("file_backed_tables", declared or getattr(profile, "file_backed_tables", None))
     if tables:
         rows = table_tensors(header, tables)
-        validate_table_headers(rows)
+        validate_table_headers(rows, offload=True)
         fixed.update({k: sizes[k] for k in rows})
     shared = {}
     if offload := spec.get("disk_offload"):

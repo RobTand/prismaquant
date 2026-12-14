@@ -1027,15 +1027,19 @@ def _resident_backings(priced, prices_path, shards):
 
 def _catalog_parallelism(plan, topology, fit=None):
     """Bind the export fit to the plan and every declared topology dimension."""
-    dimensions = {}
+    require(fit is None or "tp_size" in fit, "missing catalog tp_size")
+    dimensions = {"tp_size": plan.get("tensor_parallel")}
+    ep = topology.get("expert_parallel", topology.get("ep_size", 1))
+    if "expert_parallel" in plan or "expert_parallel" in topology or "ep_size" in topology or "ep_size" in (fit or {}):
+        dimensions["ep_size"] = plan.get("expert_parallel", ep)
     for field, key in (("tensor_parallel", "tp_size"), ("expert_parallel", "ep_size")):
-        value = plan.get(field, topology.get(field, topology.get(key, 1)) if key == "ep_size" else None)
+        value = dimensions.get(key, 1)
         require(type(value) is int and value > 0, f"{field} must be a positive integer")
-        for source, name in ((topology, field), (topology, key), (fit, key)):
-            if source is not None and (name in source or source is fit and key == "tp_size"):
-                require(type(source.get(name)) is int and source[name] == value, f"catalog {key} differs from plan")
-        if key == "tp_size" or field in plan or field in topology or key in topology or fit and key in fit:
-            dimensions[key] = value
+        for source, name in ((topology, field), (topology, key), (fit or {}, key)):
+            if name in source:
+                require(type(source[name]) is int and source[name] == value, f"catalog {key} differs from plan")
+    if "fixed_resident" in topology:
+        require(len(topology["fixed_resident"]) == dimensions["tp_size"], "catalog topology rank count differs")
     return dimensions
 
 
@@ -1199,6 +1203,8 @@ def authenticate_catalog_recipe(spec_path, catalog, recipe):
             require(catalog.index.get("release_ladders", {}).get(ladder, []) == expected,
                     "native release order differs from the release policy")
     plan, config, fixed = _catalog_source(spec, base, priced)
+    parallel = _catalog_parallelism(plan, topology, catalog.parallelism)
+    require(parallel == catalog.parallelism, "catalog parallelism differs from the plan")
     require(codec.encoded(recipe["fixed_source"]) == codec.encoded(fixed),
             "fixed source inventory differs from the spec")
     require(codec.sha256(config) == recipe["config_sha256"], "source config differs from the spec")

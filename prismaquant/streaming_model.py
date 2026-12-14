@@ -1968,10 +1968,11 @@ def _build_streaming_context(model_path: str, *,
                            if (original_material or source_authentication is not None) else {}))
     row_files = frozenset()
     if (getattr(profile, "file_backed_tables", None) or profile.file_backed_embedding) and not source_snapshot_only:
+        from .io_engine import ENGINE
         from .row_embedding import bind_row_embeddings
         row_files = bind_row_embeddings(
             model_path, profile, model, weight_shard, weight_ckpt, device, dtype,
-            source_authentication=source_authentication, replica_binding=replica_binding)
+            source_authentication=source_authentication, replica_binding=replica_binding, submit_read=ENGINE.submit)
     expert_packer = _build_expert_packer(model, weight_ckpt)
     concat_merger = _build_concat_merger(model, weight_ckpt)
     resident_demand = window = None

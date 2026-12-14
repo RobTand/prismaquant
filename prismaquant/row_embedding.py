@@ -13,7 +13,6 @@ from torch import nn
 
 from .file_identity import file_stat_signature
 from .mapped_weights import DescriptorShardReader
-from .mxfp4_widen import dequantize_mxfp8
 from .ngram_source import table_modules, table_tensors, validate_table_headers
 from .residency_shard_reader import _pread_into
 
@@ -69,7 +68,7 @@ def _open_bound_descriptor(path: Path) -> _BoundDescriptor:
 
 
 class RowEmbedding(nn.Module):
-    def __init__(self, shape, parts, *, device, dtype, handles=None, watched_metadata=(), scale_parts=None):
+    def __init__(self, shape, parts, *, device, dtype, handles=None, watched_metadata=(), scale_parts=None, submit_read=None):
         super().__init__()
         self.num_embeddings, self.embedding_dim = shape
         # HF uses weight.device to place its hash IDs. The table has no resident storage.
@@ -79,6 +78,7 @@ class RowEmbedding(nn.Module):
         self.source_dtype = self.scale_dtype = self.block_size = None
         self.scale_cols = 0
         self.tensor_names = set()
+        self._submit_read = submit_read
         self._watched_metadata = tuple((Path(path), sig) for path, sig in watched_metadata)
         descriptors = []
         total = 0
@@ -106,7 +106,9 @@ class RowEmbedding(nn.Module):
                 self.tensor_names.add(name)
                 return bound, reader.tensor_span(name)
 
-            for (path, name), scale in zip(parts, scale_parts if scale_parts is not None else [None] * len(parts), strict=True):
+            parts = tuple(parts)
+            scales = scale_parts if scale_parts is not None else [None] * len(parts)
+            for (path, name), scale in zip(parts, scales, strict=True):
                 bound, (start, _, source_dtype, dims, code) = span(path, name)
                 planes = [(bound, start)]
                 sibling = name.removesuffix("weight") + "scale"
@@ -114,6 +116,8 @@ class RowEmbedding(nn.Module):
                     scale = path, sibling
                 headers = {"table.weight": dict(dtype=code, shape=dims)}
                 if scale is not None:
+                    if scale[1] != sibling:
+                        raise ValueError(f"wrong scale sibling for {name}")
                     scale_bound, (offset, _, _, shape, scale_code) = span(*scale)
                     headers["table.scale"] = dict(dtype=scale_code, shape=shape)
                     planes.append((scale_bound, offset))
@@ -158,9 +162,8 @@ class RowEmbedding(nn.Module):
         rows = torch.empty((len(unique), self.embedding_dim), dtype=self.source_dtype, device="cpu")
         buffers = [rows]
         if self.scale_cols:
-            from .io_engine import ENGINE
-            buffers.append(torch.empty((len(unique), self.scale_cols), dtype=torch.uint8, device="cpu"))
-            submit_read = submit_read or ENGINE.submit
+            buffers.append(torch.empty((len(unique), self.scale_cols), dtype=self.scale_dtype, device="cpu"))
+            submit_read = submit_read or self._submit_read
         widths = [buf.size(1) * buf.element_size() for buf in buffers]
         reads = defaultdict(list)
         for i, row in enumerate(unique.tolist()):
@@ -201,11 +204,14 @@ class RowEmbedding(nn.Module):
                 read_shard(bound, requests)
         self._require_watched_metadata_unchanged(phase="during lookup")
         if self.scale_cols:
-            rows = dequantize_mxfp8(rows.to(ids.device), buffers[1].to(ids.device), dtype=self.weight.dtype)
+            blocks = rows.to(ids.device).float().view(len(unique), self.scale_cols, self.block_size)
+            blocks.mul_(buffers[1].to(ids.device).float().unsqueeze(-1))
+            rows = blocks.view_as(rows)
         return rows.to(ids.device, self.weight.dtype)[inverse.to(ids.device)]
 
 
-def bind_row_embeddings(checkpoint, profile, model, weight_shard, weight_ckpt, device, dtype, *, source_authentication, replica_binding=None):
+def bind_row_embeddings(checkpoint, profile, model, weight_shard, weight_ckpt, device, dtype, *,
+                        source_authentication, replica_binding=None, submit_read=None):
     from .staged_tier_policy import policy_is_active
 
     patterns = getattr(profile, "file_backed_tables", None) or getattr(getattr(model, "config", None), "file_backed_tables", None)
@@ -276,7 +282,7 @@ def bind_row_embeddings(checkpoint, profile, model, weight_shard, weight_ckpt, d
             row_table = RowEmbedding(
                 modules[table].weight.shape, [part(key) for key in names], device=device, dtype=dtype,
                 scale_parts=[part(key) if key in keys else None for key in scales],
-                handles=handles, watched_metadata=watched_metadata)
+                handles=handles, watched_metadata=watched_metadata, submit_read=submit_read)
             owned.callback(row_table.close)
             bound_tables[table] = row_table
         if patterns and consumed != table_tensors(weight_shard, patterns).keys():

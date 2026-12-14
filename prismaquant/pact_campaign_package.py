@@ -294,7 +294,7 @@ def _link_table(source, target, ref):
             f"invalid offload file at {source}")
     try:
         with source.open("rb") as src, target.open("xb") as dst:
-            fcntl.ioctl(dst, 0x40049409, src)  # FICLONE
+            fcntl.ioctl(dst, 0x40049409, src.fileno())  # FICLONE
     except OSError as exc:
         if exc.errno not in (errno.EOPNOTSUPP, errno.ENOTTY, errno.EINVAL, errno.ENOSYS):
             raise
@@ -321,6 +321,8 @@ def _components(fixed_floor, root, recipe, plan, shared, mapped, fixed, mtp_wire
     require(ple_map.keys() <= expected.keys(), "host PLE roster differs from the source plan")
     if ple:
         require(table_tensors(expected, patterns).keys() == ple_map.keys(), "offload shard contains a non-PLE tensor")
+    elif patterns:
+        require(not table_tensors(expected, patterns, required=False), "missing file-backed table shards")
     require(not table_tensors(shared, patterns, required=False), "host PLE leaked into the body export")
     for name, row in shared.items():
         component = optional_component(name)
@@ -358,7 +360,7 @@ def _components(fixed_floor, root, recipe, plan, shared, mapped, fixed, mtp_wire
             shards[name] = _put_shard(root, recipe, name, parts, frozen=record)
             ple_names.append(name)
     if patterns:
-        validate_table_headers(ple_headers)
+        validate_table_headers(ple_headers, offload=True)
     ple_params = sum(checkpoint_parameter_counts({k: v for k, v in ple_headers.items() if not k.endswith(".scale")}).values())
     components = dict(base=dict(shards=sorted(fixed | {name for name in groups if name.startswith(("base-", "lm-head-"))}),
                                 resident_bytes=fixed_floor),

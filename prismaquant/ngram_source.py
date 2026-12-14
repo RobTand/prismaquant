@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import stat
 
-from .digests import DIRECT_ASCII_SPACED_STRICT, IncrementalSha256, file_sha256hex, is_sha256hex
+from .digests import DIRECT_ASCII_SPACED_STRICT, IncrementalSha256, chunks_sha256hex, is_sha256hex
 from .file_identity import file_stat_signature
 from .safetensors_header import read_descriptor_header
 from .source_read_plan import tensor_span
@@ -40,7 +40,7 @@ def table_tensors(table, patterns=None, *, required=True):
     return {key: table[key] for key, name in modules.items() if name in selected}
 
 
-def validate_table_headers(headers):
+def validate_table_headers(headers, *, offload=False):
     """Validate the whole roster, including scale siblings stored in other shards."""
     for key, row in headers.items():
         stem, _, leaf = key.rpartition(".")
@@ -54,7 +54,7 @@ def validate_table_headers(headers):
         if weight["dtype"] == "F8_E4M3":
             if not scale or scale["dtype"] != "F8_E8M0" or cols % 32 or list(scale["shape"]) != [rows, cols // 32]:
                 raise ValueError(f"missing or invalid block-32 table scale for {key}")
-        elif scale or weight["dtype"] not in ("BF16", "F16", "F32"):
+        elif scale or weight["dtype"] not in (("BF16",) if offload else ("BF16", "F16", "F32")):
             raise ValueError(f"invalid table dtype or scale for {key}")
         if "data_offsets" in row:
             start, end = row["data_offsets"]
@@ -70,11 +70,11 @@ def _patterns(checkpoint, patterns, owner=None):
     if owner is None and not path.exists():
         return None
     config = owner.read_json(path) if owner is not None else _read_checked_json(path)[0]
-    return config.get("file_backed_tables", config.get("text_config", {}).get("file_backed_tables"))
+    return config.get("file_backed_tables", (config.get("text_config") or {}).get("file_backed_tables"))
 
 
 def _shards_from_table(table, root, patterns):
-    files = table_tensors(table, patterns)
+    files = table_tensors(table, ("ple_embedding.ngram_embedding",) if patterns is None else patterns)
     if not files or any(Path(name).name != name or not name.endswith(".safetensors") for name in files.values()):
         raise ValueError(f"invalid n-gram index in {root}")
     return files
@@ -136,6 +136,7 @@ def _verify_replica_content_on_fds(replica, directory, fds, receipt, *, source_a
     release_pages = bool(getattr(source_authentication, "release_read_pages", False))
     page = os.sysconf("SC_PAGE_SIZE") if release_pages else 0
     hashes = receipt.get("shard_sha256")
+    headers = {}
     content = IncrementalSha256()
     for key in sorted(hashes if hashes else replica):
         path = directory / (key if hashes else replica[key])
@@ -144,7 +145,9 @@ def _verify_replica_content_on_fds(replica, directory, fds, receipt, *, source_a
             start, end = 0, signature[2]
             content = IncrementalSha256()
         else:
-            _, start, end = tensor_span(*read_descriptor_header(fd), path, key)
+            if path not in headers:
+                headers[path] = read_descriptor_header(fd)
+            _, start, end = tensor_span(*headers[path], path, key)
             content.update(key.encode() + b"\0")
         offset = start
         advised = (start + page - 1) // page * page if release_pages else 0
@@ -209,14 +212,19 @@ def verify_replica(checkpoint, directory, *, file_backed_tables=None):
                 size -= count
         validate_table_headers(headers)
         if patterns:
+            def digest(path):
+                stream = opened[path][0]
+                stream.seek(0)
+                return chunks_sha256hex(iter(lambda: stream.read(4 << 20), b""))
+
             for name in sorted(set(replica.values())):
                 keys = {k for k, shard in replica.items() if shard == name}
                 originals = {source[k] for k in keys}
                 path = directory / name
                 if len(originals) != 1 or opened[path][1][0].keys() - {"__metadata__"} != keys:
                     raise ValueError(f"expected a dedicated source shard at {name}")
-                hashes[name] = file_sha256hex(path)
-                if file_sha256hex(checkpoint / originals.pop()) != hashes[name]:
+                hashes[name] = digest(path)
+                if digest(checkpoint / originals.pop()) != hashes[name]:
                     raise ValueError(f"n-gram replica bytes differ for {name}")
     if _ngram_layout(checkpoint, directory, patterns)[2] != layout:
         raise ValueError("n-gram files changed during verification")
@@ -264,8 +272,10 @@ def open_replica_descriptors(checkpoint, directory, *, source_authentication=Non
             raise ValueError("n-gram binding differs from the checkpoint or replica; verify the staged files again")
         if expected_binding is not None and expected_binding != receipt:
             raise ValueError("row replica differs from authenticated campaign binding")
+        if bool(patterns) != ("shard_sha256" in receipt):
+            raise ValueError("row binding and file-backed table declarations differ")
         if patterns:
-            hashes = receipt.get("shard_sha256", {})
+            hashes = receipt["shard_sha256"]
             if (hashes.keys() != replica_generations.keys() or not all(map(is_sha256hex, hashes.values()))
                     or DIRECT_ASCII_SPACED_STRICT.sha256(hashes) != receipt["content_sha256"]):
                 raise ValueError("invalid file-backed table shard hashes")
