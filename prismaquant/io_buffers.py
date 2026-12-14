@@ -298,25 +298,12 @@ class SealedBuffer:
     def fill(self, fd: int, *, source_offset: int = 0, require_eof: bool = True) -> bool:
         """Read ``fd`` from offset 0 into the buffer; whether it held exactly ``size`` bytes.
 
-        With ``pq-io-rs`` configured the read hashes on the same pass, and
-        :meth:`seal` reuses that digest instead of reading the bytes again.
+        Rust hashes the bytes during the read. Seal reuses that digest.
         """
-        self._digest = None  # a failed refill must not leave an earlier fill's digest for seal()
-        if self.size and io_rs.library() is not None:
-            self._digest = io_rs.read_hash_into_buffer(fd, source_offset, self._map, require_eof)
-            return self._digest is not None
-        offset = 0
-        if self.size:
-            view = memoryview(self._map)
-            try:
-                while offset < self.size:
-                    got = os.preadv(fd, [view[offset:]], source_offset + offset)
-                    if got <= 0:
-                        break
-                    offset += got
-            finally:
-                view.release()
-        return offset == self.size and (not require_eof or os.pread(fd, 1, source_offset + self.size) == b"")
+        self._digest = None
+        target = self._map if self.size else bytearray()
+        self._digest = io_rs.read_hash_into_buffer(fd, source_offset, target, require_eof)
+        return self._digest is not None
 
     def seal(self) -> str:
         """Hash the bytes read, drop the writable mapping and seal; the SHA-256 hex."""
@@ -391,33 +378,9 @@ class SealedBuffer:
 
 def copy_extent(source_fd, destination_fd, source_offset, length, *, chunk_bytes=8 << 20):
     """Offline bounded copy on the caller thread, hashing the bytes written."""
-    from .digests import chunks_sha256hex
     if type(chunk_bytes) is not int or chunk_bytes <= 0:
         raise ValueError('copy chunk size must be a positive integer')
-    if io_rs.library() is not None:
-        return io_rs.copy_hash(source_fd, destination_fd, source_offset, length)
-
-    def copied_chunks():
-        copied = 0
-        while copied < length:
-            raw = os.pread(source_fd, min(chunk_bytes, length - copied), source_offset + copied)
-            if not raw:
-                raise RuntimeError('source extent truncated while copying')
-            view = memoryview(raw)
-            try:
-                written = 0
-                while written < len(view):
-                    moved = os.write(destination_fd, view[written:])
-                    if moved <= 0:
-                        raise RuntimeError('object publication short write')
-                    written += moved
-            finally:
-                view.release()
-            copied += len(raw)
-            yield raw
-
-    return chunks_sha256hex(copied_chunks())
-
+    return io_rs.copy_hash(source_fd, destination_fd, source_offset, length)
 
 
 def rename_new_at(directory_fd: int, source: str, target: str) -> None:

@@ -5439,8 +5439,8 @@ pq_py_library(
         ":prismaquant/activation_operators",
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
-        ":prismaquant/io_buffers",
         ":prismaquant/io_engine",
+        ":prismaquant/io_rs",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
         ":prismaquant/model_structure_metadata",
@@ -5612,7 +5612,6 @@ pq_py_library(
         ":prismaquant/shipcard_evidence",
         ":prismaquant/shipcard_rs",
         ":prismaquant/shipcard_slots",
-        ":prismaquant/source_read_plan",
     ],
 )
 
@@ -8791,6 +8790,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
+        ":prismaquant/runtime_price_primitives",
         ":prismaquant/rust_engines",
     ],
 )
@@ -18589,7 +18589,6 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/record_fields",
         ":prismaquant/resource_report_rs",
         ":prismaquant/runtime_price_primitives",
     ],

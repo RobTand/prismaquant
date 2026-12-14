@@ -1,19 +1,8 @@
-"""Optional Rust engine for the resource-report consumer.
+"""Run the required report engine on digest-checked bytes.
 
-``PQ_RESOURCE_REPORT_RS`` names the ``pq-resource-report-rs`` binary
-(``rust/crates/pq-resource-report-rs``) by absolute path, and
-``PQ_RESOURCE_REPORT_RS_SHA256`` pins its bytes. Both unset, Python decides everything and
-this module does nothing; the pin alone raises. Set, the configuration is checked first and every fault
-raises: a blank value, a relative path, a symlink, a non-regular file, a missing or
-malformed pin, or bytes that do not hash to the pin. The bytes that hash correctly are
-copied into a sealed memfd and that copy is the program that runs, so the file cannot
-change between the check and the run.
-
-The engine reads bytes whose digest Python already checked and answers with a verdict,
-a refusal in Python's own words, or ``defer`` for anything it cannot decide exactly as
-Python would. Only an unset variable, ``defer`` or an ``expected`` value the engine
-cannot read exactly fall back to Python. A crash, a malformed reply, a reply of the
-wrong kind for the mode or a reply with other fields raises.
+PQ_RESOURCE_REPORT_RS and PQ_RESOURCE_REPORT_RS_SHA256 override the pinned
+build. The verified copy runs from a sealed memfd. Reject a deferred request
+or an identity that JSON cannot represent exactly.
 """
 from __future__ import annotations
 
@@ -32,6 +21,7 @@ from typing import Any, Mapping
 from .contract_checks import strict_json_loads
 from .digests import bytes_sha256hex
 from .rust_engines import locate_engine
+from .runtime_price_primitives import RuntimePriceError
 
 ENV = "PQ_RESOURCE_REPORT_RS"
 PIN_ENV = "PQ_RESOURCE_REPORT_RS_SHA256"
@@ -86,7 +76,7 @@ def _rr_verified_copy(fd: int, path: str, pin: str) -> int:
     return memfd
 
 
-def _rr_engine() -> int | None:
+def _rr_engine() -> int:
     """The sealed memfd that holds the verified engine."""
     path, pin = locate_engine("pq-resource-report-rs")
     pin = pin or ""
@@ -133,7 +123,7 @@ def _native(value: Any, ancestors: tuple = ()) -> bool:
     return kind is dict and all(type(key) is str and _native(key, inner) and _native(item, inner) for key, item in value.items())
 
 
-def _expected_line(expected: Mapping | None) -> bytes | None:
+def _expected_line(expected: Mapping | None) -> bytes:
     if not expected:
         return b"null"
     try:
@@ -141,7 +131,7 @@ def _expected_line(expected: Mapping | None) -> bytes | None:
             return json.dumps(expected, allow_nan=False).encode()
     except (RecursionError, ValueError):
         pass
-    return None
+    raise RuntimePriceError("expected_run_identity must be an exact JSON object")
 
 
 def _nonnegative(value: Any) -> bool:
@@ -184,19 +174,19 @@ def _rr_reply(mode: str, text: bytes) -> dict:
     return out
 
 
-def decide(mode: str, raw: bytes, expected: Mapping | None = None) -> dict | None:
-    """The engine's outcome for ``mode`` (``read`` or ``consume``), or ``None`` when Python decides.
+class ReportDeclined(RuntimePriceError):
+    """The engine cannot decide this report."""
 
-    The engine configuration is checked before the input is, so a bad
-    configuration raises whatever ``expected`` holds.
-    """
+
+def decide(mode: str, raw: bytes, expected: Mapping | None = None) -> dict:
+    """Check the engine before encoding the expected identity."""
     memfd = _rr_engine()
-    line = None if memfd is None else _expected_line(expected)
-    if line is None:
-        return None
+    line = _expected_line(expected)
     done = subprocess.run([f"/proc/self/fd/{memfd}", mode], input=line + b"\n" + raw, capture_output=True,
                           check=False, pass_fds=(memfd,))
     if done.returncode != 0:
         raise _unusable(f"{mode} exited {done.returncode}: {done.stderr.decode(errors='replace')}")
     out = _rr_reply(mode, done.stdout)
-    return None if out["outcome"] == "defer" else out
+    if out["outcome"] == "defer":
+        raise ReportDeclined(f"{ENV}: {mode} declined invalid JSON artifact or unsupported input: {out['why']}")
+    return out

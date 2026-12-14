@@ -531,7 +531,7 @@ def test_frozen_replay_reads_the_shipcard_checkpoint_from_the_frozen_tree(packag
         if root.name != "catalog":  # the live tree changes after its freeze: a new inode, so no other tree changes
             (root / "config.json").unlink()
             (root / "config.json").write_bytes(b"{}")
-        return frozen / root.name, files
+        return frozen / root.name, files, None  # The copied tree contains only regular files.
 
     assert verify_revision_trees(package, shipcard=shipcard, freeze_revision=freeze).keys() >= {"main", "catalog"}
     with pytest.raises(ValueError, match="file identity differs"):

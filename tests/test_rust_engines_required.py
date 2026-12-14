@@ -1,4 +1,4 @@
-"""In a source checkout every Rust bridge refuses a missing engine (#5975)."""
+"""Check missing engines in source checkouts and sdist installs (#5975)."""
 from __future__ import annotations
 
 import re
@@ -52,7 +52,12 @@ def test_a_missing_engine_is_refused(monkeypatch, tmp_path, crate):
     monkeypatch.setattr(rust_engines, "_engines", {})
     monkeypatch.setattr(rust_engines, "BUILD_SCRIPT", tmp_path / "builder.py")
     rust_engines.BUILD_SCRIPT.touch()
+    monkeypatch.setattr(rust_engines, "CRATES_ROOT", tmp_path / "crates")
+    rust_engines.CRATES_ROOT.mkdir()
     path_env = rust_engines.KNOWN_CRATES[crate][0]
     with pytest.raises(rust_engines.RustEnvError, match="^" + re.escape(
             f"no {crate} engine: set {path_env}, or build the engines with {rust_engines.BUILD_COMMAND}") + "$"):
         ENTRY_POINTS[crate]()
+    rust_engines.CRATES_ROOT.rmdir()
+    with pytest.raises(rust_engines.RustEnvError, match=f"no {crate} engine: set {path_env}.*platform wheel"):
+        rust_engines.locate_engine(crate)

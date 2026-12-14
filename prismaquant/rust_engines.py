@@ -1,7 +1,7 @@
 """Resolve Rust engines from explicit settings, the checkout, a platform wheel, then the fleet.
 
-Only callers with a Python implementation use optional_engine. A configured
-or mounted engine must pass the same checks in every installation.
+Use locate_engine for every installation. Only allocator_core_rs still imports
+optional_engine until A5a switches that caller to locate_engine.
 load_sealed_cdylib is the one loader of the ctypes bridges, and seal_engine
 makes the sealed copy that a bridge executes as a program.
 """

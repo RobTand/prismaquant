@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from . import io_rs
 from .ngram_source import table_tensors, validate_table_headers
 from .companion_ple import require_universal_ple, write_into as write_companion_ple
-from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, file_sha256hex
+from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from .file_identity import file_stat_signature
 from .pact_campaign_io import campaign_label, catalog_roles, loader_inventory, pin, pinned_bytes, priced_serving_image, read_pin, require_export_image, role_digest, write
 from .pact_campaign_report import (
@@ -60,30 +60,15 @@ def _stable_shard(destination, parts):
     raw += b" " * (-len(raw) % 8)
     head = len(raw).to_bytes(8, "little") + raw
     spans = [parts[name][1] for name in sorted(parts)]
-    with destination.open("xb") as output:
-        if io_rs.library() is not None:
-            with ExitStack() as stack:
-                # One descriptor per source file, however many of its spans the shard takes.
-                fds = {path: stack.enter_context(open(path, "rb")).fileno()
-                       for path in dict.fromkeys(path for path, _, _ in spans)}
-                written = io_rs.write_concat(output.fileno(), head, [(fds[p], b, e) for p, b, e in spans])
-            require(written is not None, f"short tensor read from one of {sorted(fds)}")
-            sha256, size = written
-            return offset, dict(sha256=sha256, bytes=size)
-        digest = IncrementalSha256()
-        output.write(head)
-        digest.update(head)
-        for path, begin, end in spans:
-            with open(path, "rb") as source:
-                source.seek(begin)
-                remaining = end - begin
-                while remaining:
-                    chunk = source.read(min(remaining, 4 * 1024 * 1024))
-                    require(chunk, f"short tensor read from {path}")
-                    output.write(chunk)
-                    digest.update(chunk)
-                    remaining -= len(chunk)
-    return offset, dict(sha256=digest.hexdigest(), bytes=len(head) + offset)
+    io_rs.library()  # Resolve before creating the destination.
+    with ExitStack() as stack:
+        fds = {path: stack.enter_context(open(path, "rb")).fileno()
+               for path in dict.fromkeys(path for path, _, _ in spans)}
+        with destination.open("xb") as output:
+            written = io_rs.write_concat(output.fileno(), head, [(fds[p], b, e) for p, b, e in spans])
+    require(written is not None, f"short tensor read from one of {sorted(fds)}")
+    sha256, size = written
+    return offset, dict(sha256=sha256, bytes=size)
 
 
 def _put_shard(root, recipe, name, parts, *, modules=None, groups=None, frozen=None, role_units=None):

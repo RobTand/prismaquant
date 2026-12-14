@@ -73,7 +73,6 @@ from __future__ import annotations
 
 import errno
 import fcntl
-import hashlib
 import json
 import math
 import os
@@ -88,7 +87,6 @@ from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory, gettempdir
 from typing import Any, Callable, Iterable, Mapping
 
-from .source_read_plan import safetensors_prefix_length
 from .checkpoint_identity import check_checkpoint_load_config
 from .digests import DIRECT_UTF8_LAX, IncrementalSha256, bytes_sha256hex, canonical_json_sha256, file_sha256hex
 from .mount_facts import MOUNTINFO_PATH, descriptor_mount_id, find_mount
@@ -577,17 +575,6 @@ def _identity_excluded(legacy_readme_hashed: bool, legacy_figures_hashed: bool) 
     return excluded
 
 
-def _auxiliary_files(root: Path, excluded: set[str]):
-    for path in sorted(root.rglob("*")):
-        _require_not_shipcard_stage(path, root)
-        if path.parent != root and path.name.endswith(_WEIGHT_SUFFIXES) and path.is_file():
-            raise ValueError(f"nested weight container is unsupported: {path.relative_to(root)}")
-        if (not (path.parent == root and is_route_census_evidence_file(path.name))
-                and path.is_file() and path.name not in excluded
-                and path.suffix not in {".safetensors", ".pqcb"}):
-            yield path
-
-
 def compute_model_sha(
     model_dir: str | os.PathLike,
     *,
@@ -632,30 +619,27 @@ def compute_model_sha(
 
 
 def _model_shas(model_dir, scopes) -> list[str]:
-    """Every scope's identity: one native pass, else the Python reference per scope."""
-    return shipcard_rs.native_or_reference(
-        shipcard_rs.shipcard_engine(), "identity", lambda: [_reference_model_sha(model_dir, *s) for s in scopes],
-        root=model_dir, scopes=[[bool(flag) for flag in s] for s in scopes])
+    """Hash every requested scope in one Rust pass."""
+    return shipcard_rs.run_shipcard(
+        shipcard_rs.shipcard_engine(), "identity", root=Path(model_dir),
+        scopes=[[bool(flag) for flag in scope] for scope in scopes])
 
 
-def _reference_model_sha(
-    model_dir,
-    legacy_native_scope,
+def _snapshot_model_sha(
+    root: Path,
     legacy_readme_hashed,
     legacy_figures_hashed,
     *,
-    dir_fd: int | None = None,
+    dir_fd: int,
     frozen_files: Mapping[str, Mapping[str, Any]] | None = None,
     allow_symlinks: bool = False,
     prehashed_auxiliary: Mapping[str, tuple[int, str]] | None = None,
     absent_auxiliary: frozenset[str] = frozenset(),
     signatures: dict[str, tuple[int, int, int, int, int]] | None = None,
 ) -> str:
+    """Bind a held directory or publisher snapshot without reopening its path."""
     from .digests import text_sha256hex
 
-    root = Path(model_dir)
-    if dir_fd is None and frozen_files is None and not root.is_dir():
-        raise FileNotFoundError(f"model dir does not exist: {root}")
     _require_no_shipcard_stages(root, dir_fd=dir_fd, frozen_files=frozen_files)
     payload: dict[str, Any] = {}
     if frozen_files is not None:
@@ -663,12 +647,6 @@ def _reference_model_sha(
             payload["config_sha"] = str(frozen_files["config.json"]["sha256"])
     elif prehashed_auxiliary and "config.json" in prehashed_auxiliary:
         payload["config_sha"] = str(prehashed_auxiliary["config.json"][1])
-    else:
-        cfg_read = _read_top_file_bytes(
-            root, "config.json", dir_fd=dir_fd, allow_symlinks=allow_symlinks
-        )
-        if cfg_read is not None:
-            payload["config_sha"] = bytes_sha256hex(cfg_read[0])
     quant_read = _read_top_file_bytes(
         root,
         "quant_config.json",
@@ -734,7 +712,7 @@ def _reference_model_sha(
             for rel, info in sorted(frozen_files.items())
             if "/" not in rel and rel.endswith(".pqcb")
         }
-    elif dir_fd is not None:
+    else:
         codebooks = {}
         for name in sorted(_list_checkpoint_directory(dir_fd)):
             if isinstance(name, str) and name.endswith(".pqcb"):
@@ -743,66 +721,44 @@ def _reference_model_sha(
                 )
                 codebooks[name] = {"bytes": cb_size, "sha256": cb_sha}
                 _keep_first_signature(signatures, name, cb_sig)
-    else:
-        codebooks = {
-            p.name: {
-                "bytes": p.stat().st_size,
-                "sha256": file_sha256hex(p),
-            }
-            for p in sorted(root.glob("*.pqcb"))
-        }
     if codebooks:
         payload["codebooks"] = codebooks
-    if raw_quant_cfg is not None or not legacy_native_scope:
-        excluded = _identity_excluded(legacy_readme_hashed, legacy_figures_hashed)
-        auxiliary: dict[str, dict[str, Any]] = {}
-        if frozen_files is not None:
-            for rel, info in sorted(frozen_files.items()):
-                name = PurePosixPath(rel).name
-                if (name in excluded or is_route_census_evidence_file(rel)
-                        or PurePosixPath(name).suffix in {".safetensors", ".pqcb"}):
-                    continue
-                if rel in absent_auxiliary:
-                    raise ValueError(f"{rel} appeared during checkpoint snapshot")
-                if prehashed_auxiliary and rel in prehashed_auxiliary:
-                    size_b, digest_hex = prehashed_auxiliary[rel]
-                    auxiliary[rel] = {"bytes": int(size_b), "sha256": digest_hex}
-                else:
-                    auxiliary[rel] = {
-                        "bytes": int(info["size"]),
-                        "sha256": str(info["sha256"]),
-                    }
-        elif dir_fd is not None:
-            auxiliary = _walk_dir_fd_auxiliary(
-                dir_fd,
-                root,
-                excluded,
-                allow_symlinks=allow_symlinks,
-                prehashed_auxiliary=prehashed_auxiliary,
-                absent_auxiliary=absent_auxiliary,
-                signatures=signatures,
+    excluded = _identity_excluded(legacy_readme_hashed, legacy_figures_hashed)
+    auxiliary: dict[str, dict[str, Any]] = {}
+    if frozen_files is not None:
+        for rel, info in sorted(frozen_files.items()):
+            name = PurePosixPath(rel).name
+            if (name in excluded or is_route_census_evidence_file(rel)
+                    or PurePosixPath(name).suffix in {".safetensors", ".pqcb"}):
+                continue
+            if rel in absent_auxiliary:
+                raise ValueError(f"{rel} appeared during checkpoint snapshot")
+            if prehashed_auxiliary and rel in prehashed_auxiliary:
+                size_b, digest_hex = prehashed_auxiliary[rel]
+                auxiliary[rel] = {"bytes": int(size_b), "sha256": digest_hex}
+            else:
+                auxiliary[rel] = {
+                    "bytes": int(info["size"]),
+                    "sha256": str(info["sha256"]),
+                }
+    else:
+        auxiliary = _walk_dir_fd_auxiliary(
+            dir_fd,
+            root,
+            excluded,
+            allow_symlinks=allow_symlinks,
+            prehashed_auxiliary=prehashed_auxiliary,
+            absent_auxiliary=absent_auxiliary,
+            signatures=signatures,
+        )
+    if prehashed_auxiliary:
+        missing_pre = [name for name in prehashed_auxiliary if name not in auxiliary]
+        if missing_pre:
+            raise ValueError(
+                f"prehashed checkpoint files disappeared during snapshot: {missing_pre}"
             )
-        else:
-            for path in _auxiliary_files(root, excluded):
-                rel = path.relative_to(root).as_posix()
-                if rel in absent_auxiliary:
-                    raise ValueError(f"{rel} appeared during checkpoint snapshot")
-                if prehashed_auxiliary and rel in prehashed_auxiliary:
-                    size_b, digest_hex = prehashed_auxiliary[rel]
-                    auxiliary[rel] = {"bytes": int(size_b), "sha256": digest_hex}
-                else:
-                    auxiliary[rel] = {
-                        "bytes": int(path.stat().st_size),
-                        "sha256": file_sha256hex(path),
-                    }
-        if prehashed_auxiliary:
-            missing_pre = [name for name in prehashed_auxiliary if name not in auxiliary]
-            if missing_pre:
-                raise ValueError(
-                    f"prehashed checkpoint files disappeared during snapshot: {missing_pre}"
-                )
-        if auxiliary:
-            payload["auxiliary_files"] = auxiliary
+    if auxiliary:
+        payload["auxiliary_files"] = auxiliary
     return text_sha256hex(_canonical_json(payload))
 
 
@@ -1050,12 +1006,12 @@ def open_checkpoint_snapshot(
             else:
                 absent_set.add(TESSERA_SERVING_MANIFEST_FILENAME)
             scopes = (
-                ((False, False, False), (False, True, False), (False, False, True))
+                ((False, False), (True, False), (False, True))
                 if compute_legacy_scopes
-                else ((False, False, False),)
+                else ((False, False),)
             )
             accepted = tuple(
-                _reference_model_sha(
+                _snapshot_model_sha(
                     opened_root,
                     *scope,
                     dir_fd=directory_fd,
@@ -1492,30 +1448,11 @@ def build_weight_content_manifest(model_dir: str | os.PathLike) -> dict[str, Any
     """Hash each finished safetensors container once at the export boundary."""
     engine = shipcard_rs.shipcard_engine()
     root = Path(model_dir)
-    files = sorted(root.glob("*.safetensors"))
-    if not files:
+    if not any(root.glob("*.safetensors")):
         raise FileNotFoundError(f"no safetensors weights to attest under {root}")
-    return shipcard_rs.native_or_reference(
-        engine, "weight_manifest", lambda: _reference_weight_content_manifest(root, files), root=root,
+    return shipcard_rs.run_shipcard(
+        engine, "weight_manifest", root=root,
         exact={"schema": WEIGHT_CONTENT_MANIFEST_SCHEMA, "algorithm": "sha256"})
-
-
-def _reference_weight_content_manifest(root: Path, files: list[Path]) -> dict[str, Any]:
-    before = weight_stat_attestation(root)
-    manifest = {
-        "schema": WEIGHT_CONTENT_MANIFEST_SCHEMA,
-        "algorithm": "sha256",
-        "files": {
-            path.name: {
-                "bytes": int(path.stat().st_size),
-                "sha256": file_sha256hex(path),
-            }
-            for path in files
-        },
-    }
-    if weight_stat_attestation(root) != before:
-        raise ValueError("weight files changed while building their content manifest")
-    return manifest
 
 
 def read_weight_content_manifest(
@@ -1762,80 +1699,6 @@ def safetensors_header_spans(
     return tuple(spans)
 
 
-def _read_exact_fd(
-    fd: int,
-    length: int,
-    *,
-    digest: Any,
-    tensor_digest: Any | None = None,
-    capture: bool = False,
-) -> tuple[bytes, int]:
-    chunks: list[bytes] = []
-    remaining = int(length)
-    calls = 0
-    while remaining:
-        chunk = os.read(fd, min(1024 * 1024, remaining))
-        calls += 1
-        if not chunk:
-            raise ValueError("truncated safetensors content during verification")
-        digest.update(chunk)
-        if tensor_digest is not None:
-            tensor_digest.update(chunk)
-        if capture:
-            chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks), calls
-
-
-def _verify_open_safetensors_fd(
-    fd: int,
-    *,
-    name: str,
-    initial_stat: os.stat_result,
-) -> tuple[dict[str, object], int, int]:
-    """Hash one container and all tensor spans in one forward traversal."""
-
-    full_digest = hashlib.sha256()
-    raw_length, read_calls = _read_exact_fd(
-        fd, 8, digest=full_digest, capture=True
-    )
-    header_length = safetensors_prefix_length(
-        raw_length, int(initial_stat.st_size), max_bytes=_MAX_SAFETENSORS_HEADER_BYTES,
-        short_error="truncated safetensors content during verification",
-        range_error=lambda length: f"{name}: invalid safetensors header length {length}")
-    raw_header, calls = _read_exact_fd(
-        fd, header_length, digest=full_digest, capture=True
-    )
-    read_calls += calls
-    data_bytes = int(initial_stat.st_size) - 8 - header_length
-    spans = safetensors_header_spans(
-        raw_header,
-        data_bytes=data_bytes,
-        where=name,
-    )
-    tensor_digests: dict[str, str] = {}
-    bytes_read = 8 + header_length
-    for start, end, tensor_name in spans:
-        tensor_digest = hashlib.sha256()
-        _ignored, calls = _read_exact_fd(
-            fd,
-            end - start,
-            digest=full_digest,
-            tensor_digest=tensor_digest,
-        )
-        read_calls += calls
-        bytes_read += end - start
-        tensor_digests[tensor_name] = tensor_digest.hexdigest()
-    final_stat = os.fstat(fd)
-    if _content_stat(final_stat) != _content_stat(initial_stat):
-        raise ValueError(f"{name}: file stat changed during content verification")
-    return {
-        "stat": _content_stat(final_stat),
-        "sha256": full_digest.hexdigest(),
-        "tensor_sha256": dict(sorted(tensor_digests.items())),
-    }, bytes_read, read_calls
-
-
 def _open_artifact_directory(root: Path) -> tuple[int, dict[str, int]]:
     before = root.lstat()
     if not stat.S_ISDIR(before.st_mode) or root.is_symlink():
@@ -1891,52 +1754,6 @@ def _open_regular_nofollow(
     return fd, opened
 
 
-def _read_safetensors_containers(root: Path, expected_names: list[str]) -> list[Any]:
-    """Hash each named container once; ``[root identity, files, bytes, calls]``."""
-    directory_fd, root_identity = _open_artifact_directory(root)
-    files: dict[str, dict[str, object]] = {}
-    content_bytes_read = 0
-    read_calls = 0
-    try:
-        names = _current_safetensors_names(directory_fd)
-        if names != expected_names:
-            raise ValueError(
-                f"safetensors set differs from weight manifest in {root}"
-            )
-        for name in names:
-            fd, opened = _open_regular_nofollow(directory_fd, name)
-            try:
-                record, bytes_read, calls = _verify_open_safetensors_fd(
-                    fd, name=name, initial_stat=opened
-                )
-            finally:
-                os.close(fd)
-            current = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-            if not stat.S_ISREG(current.st_mode) or (
-                _content_stat(current) != record["stat"]
-            ):
-                raise ValueError(
-                    f"{name}: path changed during content verification"
-                )
-            files[name] = record
-            content_bytes_read += bytes_read
-            read_calls += calls
-        if _current_safetensors_names(directory_fd) != names:
-            raise ValueError(
-                f"safetensors namespace changed during verification: {root}"
-            )
-        current_root = root.lstat()
-        if (
-            not stat.S_ISDIR(current_root.st_mode)
-            or int(current_root.st_dev) != root_identity["device"]
-            or int(current_root.st_ino) != root_identity["inode"]
-        ):
-            raise ValueError(f"artifact root changed during verification: {root}")
-    finally:
-        os.close(directory_fd)
-    return [root_identity, files, content_bytes_read, read_calls]
-
-
 def verify_safetensors_content_once(
     model_dir: str | os.PathLike,
     *,
@@ -1979,10 +1796,8 @@ def verify_safetensors_content_once(
     expected_tensors = _closed_tensor_digest_ledger(
         expected_tensor_sha256, where=root
     )
-    root_identity, files, content_bytes_read, read_calls = shipcard_rs.native_or_reference(
-        engine,
-        "verify_safetensors", lambda: _read_safetensors_containers(root, expected_names),
-        root=root, names=expected_names)
+    root_identity, files, content_bytes_read, read_calls = shipcard_rs.run_shipcard(
+        engine, "verify_safetensors", root=root, names=expected_names)
 
     observed_manifest = {
         "schema": WEIGHT_CONTENT_MANIFEST_SCHEMA,

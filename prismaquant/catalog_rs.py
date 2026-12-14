@@ -1,4 +1,4 @@
-"""Catalog helpers use a pinned library when available and return None on a portable install."""
+"""Load the pinned pq-catalog-rs library for every catalog operation."""
 from __future__ import annotations
 
 from array import array
@@ -8,7 +8,7 @@ import threading
 
 from .allocator_core_rs import AllocatorCoreError, _check_path as _check_abs_path
 from .digests import is_sha256hex
-from .rust_engines import load_sealed_cdylib, optional_engine
+from .rust_engines import load_sealed_cdylib, locate_engine
 
 LIB_ENV = "PQ_CATALOG_RS"
 SHA_ENV = "PQ_CATALOG_RS_SHA256"
@@ -61,11 +61,8 @@ class NonFiniteJsonError(ValueError):
         self.constant = constant
 
 
-def catalog_rs_engine() -> ctypes.CDLL | None:
-    engine = optional_engine("pq-catalog-rs")
-    if engine is None:
-        return None
-    path, pin = engine
+def catalog_rs_engine() -> ctypes.CDLL:
+    path, pin = locate_engine("pq-catalog-rs")
     if not is_sha256hex(pin):
         raise CatalogRsError(f"{LIB_ENV} requires its lowercase SHA-256 in {SHA_ENV}")
     try:
@@ -84,10 +81,8 @@ def _exact_bytes(data: bytes | bytearray | memoryview) -> bytes:
     return data if type(data) is bytes else bytes(memoryview(data))
 
 
-def rs_bytes_sha256hex(data: bytes | bytearray | memoryview) -> str | None:
+def rs_bytes_sha256hex(data: bytes | bytearray | memoryview) -> str:
     lib = catalog_rs_engine()
-    if lib is None:
-        return None
     raw = _exact_bytes(data)
     out = ctypes.create_string_buffer(64)
     rc = lib.pqcat_bytes_sha256_hex(raw, len(raw), out)
@@ -109,10 +104,8 @@ def _raise_json_error(rc: int, err_buf: ctypes.Array[ctypes.c_char], err_len: ct
     raise CatalogRsError(f"pq-catalog-rs JSON kernel failed with status {rc}")
 
 
-def rs_strict_json_validate_and_hash(raw: bytes, *, reject_constants: bool = True) -> str | None:
+def rs_strict_json_validate_and_hash(raw: bytes, *, reject_constants: bool = True) -> str:
     lib = catalog_rs_engine()
-    if lib is None:
-        return None
     raw = _exact_bytes(raw)
     out_hex = ctypes.create_string_buffer(64)
     err_buf = ctypes.create_string_buffer(256)
@@ -128,10 +121,8 @@ def rs_strict_json_validate_and_hash(raw: bytes, *, reject_constants: bool = Tru
 
 def rs_canonical_encode_and_hash(
     raw: bytes, *, ensure_ascii: bool = True, allow_nan: bool = False,
-) -> tuple[bytes, str] | None:
+) -> tuple[bytes, str]:
     lib = catalog_rs_engine()
-    if lib is None:
-        return None
     raw = _exact_bytes(raw)
     out_hex = ctypes.create_string_buffer(64)
     out_cap = max(len(raw) * 2, 256)
@@ -157,10 +148,8 @@ def rs_canonical_encode_and_hash(
     return out_buf.raw[: out_len.value], out_hex.raw.decode("ascii")
 
 
-def rs_encode_choices(indices: Sequence[int], width: int) -> str | None:
+def rs_encode_choices(indices: Sequence[int], width: int) -> str:
     lib = catalog_rs_engine()
-    if lib is None:
-        return None
     if type(width) is not int or not (1 <= width <= 16):
         raise ValueError("invalid frontier choice width")
     max_val = 1 << width
@@ -188,10 +177,8 @@ def rs_encode_choices(indices: Sequence[int], width: int) -> str | None:
     return out_buf.raw[: out_len.value].decode("ascii")
 
 
-def rs_decode_choices(b64: str, count: int, width: int) -> list[int] | None:
+def rs_decode_choices(b64: str, count: int, width: int) -> list[int]:
     lib = catalog_rs_engine()
-    if lib is None:
-        return None
     if type(width) is not int or not (1 <= width <= 16):
         raise ValueError("invalid frontier choice width")
     raw_b64 = _exact_bytes(b64.encode("ascii"))
@@ -209,11 +196,9 @@ def rs_decode_choices(b64: str, count: int, width: int) -> list[int] | None:
     return list(out)
 
 
-def rs_hash_files_parallel(entries: Sequence[tuple[str, int, int, int]]) -> list[str] | None:
+def rs_hash_files_parallel(entries: Sequence[tuple[str, int, int, int]]) -> list[str]:
     """Hash ``(path, st_dev, st_ino, st_size)`` entries in parallel with O_NOFOLLOW + fstat."""
     lib = catalog_rs_engine()
-    if lib is None:
-        return None
     items = list(entries)
     if not items:
         return []
