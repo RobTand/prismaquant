@@ -33868,6 +33868,7 @@ serving config. V4.1 requests five tokens. These declarations do not qualify
 a serving lane, a draft decoder or a kernel.
 
 **V4.1 text prefill (#6379).** The verified auto mappings cover both the nested checkpoint and the staged text config.
+If either mapping fails, profile detection raises `DeadVendoredOverrideError` for both model types.
 `naming.checkpoint_to_live` maps `embed`, `layers`, `norm` and `head` to the Transformers tree.
 The recipe keeps the checkpoint names. The expert packer concatenates `w1` and `w3` in that order.
 It installs `w2` as the down projection. The router stays pinned.

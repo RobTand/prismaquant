@@ -323,6 +323,10 @@ def _sparse_attn(q, kv, sink, ids):
 
 
 class DeepseekV41GroupedLinear(nn.Linear):
+    def __init__(self, in_features: int, out_features: int, n_groups: int, bias: bool = False):
+        super().__init__(in_features, out_features, bias=bias)
+        self.n_groups = int(n_groups)
+
     def forward(self, x):
         weight = self.weight.view(x.size(-2), -1, x.size(-1))
         return torch.einsum("bsgd,grd->bsgr", x, weight)
@@ -339,7 +343,7 @@ class Attention(nn.Module):
         self.wq_b = nn.Linear(c.q_lora_rank, c.num_attention_heads * d, bias=False)
         self.wkv = nn.Linear(h, d, bias=False)
         self.kv_norm = RMSNorm(d, c.rms_norm_eps)
-        self.wo_a = DeepseekV41GroupedLinear(c.num_attention_heads * d // c.o_groups, c.o_groups * c.o_lora_rank, bias=False)
+        self.wo_a = DeepseekV41GroupedLinear(c.num_attention_heads * d // c.o_groups, c.o_groups * c.o_lora_rank, c.o_groups)
         self.wo_b = nn.Linear(c.o_groups * c.o_lora_rank, h, bias=False)
         self.compressor = Compressor(c, self.ratio) if layer in c.kv_source_layer_ids else None
         self.indexer = Indexer(c, layer) if layer in c.index_source_layer_ids else None

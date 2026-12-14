@@ -3800,6 +3800,8 @@ pq_py_library(
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/base",
         ":prismaquant/model_profiles/structure/__init__",
+        ":prismaquant/vendored/__init__",
+        ":prismaquant/vendored/registration",
         "@pq_pip//safetensors",
     ],
 )

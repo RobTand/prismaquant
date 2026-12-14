@@ -307,20 +307,26 @@ def register_deepseek_v4() -> None:
 
 def register_deepseek_v41() -> None:
     """Verify the checkpoint wrapper and the staged text model independently."""
-    from transformers import AutoConfig
+    try:
+        from transformers import AutoConfig
 
-    root = (_VENDOR_DIR / "transformers_deepseek_v41").resolve()
-    package = importlib.import_module(f".{root.name}.modeling_deepseek_v41", __package__)
-    for cls in (package.DeepseekV41ForCausalLM, package.DeepseekV41TextForCausalLM):
-        config = cls.config_class
-        name = config.model_type
-        if _VERIFIED.get(name) == (cls, root) and _resolve_auto_causal_lm(name) is cls:
-            continue
-        if Path(sys.modules[cls.__module__].__file__).resolve().parent != root:
-            _fatal(name, f"expected {cls.__name__} from {root}")
-        AutoConfig.register(name, config, exist_ok=True)
-        _force_auto_causal_lm_override(name, config, cls)
-        _VERIFIED[name] = cls, root
+        root = (_VENDOR_DIR / "transformers_deepseek_v41").resolve()
+        package = importlib.import_module(f".{root.name}.modeling_deepseek_v41", __package__)
+        for cls in (package.DeepseekV41ForCausalLM, package.DeepseekV41TextForCausalLM):
+            config = cls.config_class
+            name = config.model_type
+            if (name not in OVERRIDE_ERRORS and _VERIFIED.get(name) == (cls, root)
+                    and _resolve_auto_causal_lm(name) is cls):
+                continue
+            if Path(sys.modules[cls.__module__].__file__).resolve().parent != root:
+                _fatal(name, f"expected {cls.__name__} from {root}")
+            AutoConfig.register(name, config, exist_ok=True)
+            _force_auto_causal_lm_override(name, config, cls)
+            _VERIFIED[name] = cls, root
+    except Exception as error:
+        detail = str(error) or type(error).__name__
+        OVERRIDE_ERRORS.update(dict.fromkeys(("deepseek_v41", "deepseek_v41_text"), detail))
+        raise
 
 
 PROFILE_REGISTRATIONS = {"deepseek_v41": register_deepseek_v41}

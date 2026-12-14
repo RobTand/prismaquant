@@ -730,9 +730,10 @@ def _stock_replay_forwards(model):
         if cls in checked:
             continue
         stock_module = sys.modules.get(cls.__module__)
+        stock_file = getattr(stock_module, "__file__", None)
         if (getattr(stock_module, cls.__name__, None) is not cls
                 or (cls is not RowEmbedding and not cls.__module__.startswith(("torch.nn.", "transformers."))
-                    and Path(getattr(stock_module, "__file__", "") or "").resolve().parent not in vendored)):
+                    and (not stock_file or Path(stock_file).resolve().parent not in vendored))):
             return False
         owner = next(base for base in cls.__mro__ if "forward" in vars(base))
         function = cls.forward

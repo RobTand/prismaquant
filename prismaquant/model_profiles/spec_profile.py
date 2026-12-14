@@ -24,6 +24,13 @@ class SpecMatchProfile(ModelProfile):
         self.priority = int(spec.priority)
         self.file_backed_tables = spec.file_backed_tables
 
+    def register_vendored_modeling(self) -> None:
+        from ..vendored.registration import PROFILE_REGISTRATIONS
+
+        if register := PROFILE_REGISTRATIONS.get(self.name):
+            register()
+            self.trust_remote_code = False
+
     # ------------------------------------------------------------
     # Identity + match
     # ------------------------------------------------------------

@@ -49,8 +49,10 @@ def _function():
     import torch
     from torch.nn import functional as F
 
-    # Scalar clamp changed its derivative at equality in PyTorch 2.14.
-    clipped = torch.ge if torch.__version__ >= (2, 14) else torch.gt
+    with torch.inference_mode(False), torch.enable_grad():
+        boundary = torch.tensor(1.0, device="cpu", dtype=torch.float32, requires_grad=True)
+        boundary.clamp(max=1.0).backward()
+    clipped = torch.gt if boundary.grad.item() else torch.ge
 
     def branches(gate, up, limit, pre):
         if limit:
@@ -88,16 +90,15 @@ def _function():
             act = F.silu(gate_c)
             grad = grad.to(up_w.dtype)
             routed = weights.reshape(-1)[pairs]
+            scale = None if ctx.pre else routed.to(grad.dtype)
+            down = grad[tokens] if ctx.taps else None
+            if ctx.taps and scale is not None:
+                down = down * scale.unsqueeze(-1)
+            mid = (_gemm(down, down_w, offs=ends) if ctx.taps
+                   else _gemm(grad, down_w, offs=ends, rows=tokens, scale=scale))
             if ctx.pre:
-                down = grad[tokens]
-                d_mid = _gemm(down, down_w, offs=ends).float()
+                d_mid = mid.float()
                 mid = d_mid * routed.unsqueeze(-1)
-            else:
-                routed = routed.to(grad.dtype)
-                # Fuse the gather and scale unless the caller needs the down cotangent.
-                down = grad[tokens] * routed.unsqueeze(-1) if ctx.taps else None
-                mid = (_gemm(down, down_w, offs=ends) if ctx.taps
-                       else _gemm(grad, down_w, offs=ends, rows=tokens, scale=routed))
             dg = torch.ops.aten.silu_backward(mid * up_c, gate_c)
             du = mid * act
             if ctx.limit:

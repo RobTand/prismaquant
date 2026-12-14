@@ -1,4 +1,5 @@
 """CPU text prefill. Each case uses one worker and less than 4 MiB of model weights."""
+import pytest
 import torch
 from safetensors.torch import save_file
 from tokenizers import Tokenizer, models
@@ -6,10 +7,11 @@ from transformers import AutoConfig, AutoModelForCausalLM
 
 from prismaquant import grouped_experts
 from prismaquant.layer_streaming import _build_expert_packer, _model_tensor_dtypes
-from prismaquant.model_profiles import profile_from_model
+from prismaquant.model_profiles import DeadVendoredOverrideError, detect_profile, profile_from_model
 from prismaquant.ngram_source import table_modules, table_patterns
 from prismaquant.row_embedding import RowEmbedding, bind_row_embeddings
-from prismaquant.vendored import register_deepseek_v41
+from prismaquant.sensitivity_probe import grouped_linear_groups
+from prismaquant.vendored import register_deepseek_v41, registration
 from prismaquant.vendored.transformers_deepseek_v41.modeling_deepseek_v41 import (
     DeepseekV41ForCausalLM, LayerState, _qdq, select_candidate_blocks,
 )
@@ -40,8 +42,25 @@ def tiny_model():
     return model.eval().requires_grad_(False)
 
 
+@pytest.mark.parametrize("config,model_type", [
+    ({"model_type": "deepseek_v41"}, "deepseek_v41"),
+    ({"model_type": "deepseek_v41_text"}, "deepseek_v41_text"),
+    ({"architectures": ["DeepseekV41ForCausalLM"]}, "deepseek_v41"),
+])
+def test_profile_refuses_failed_override(config, model_type, tmp_path, monkeypatch):
+    monkeypatch.setattr(registration, "OVERRIDE_ERRORS", {})
+    monkeypatch.setattr(registration, "_resolve_auto_causal_lm", lambda _: None)
+    monkeypatch.setattr(AutoConfig, "register", lambda *args, **kwargs: None)
+    monkeypatch.setattr(AutoModelForCausalLM, "register", lambda *args, **kwargs: None)
+    for _ in range(2):
+        with pytest.raises(DeadVendoredOverrideError, match=f"model_type={model_type!r}.*UPSTREAM"):
+            detect_profile(str(tmp_path), config=config)
+
+
 def test_full_prefill_and_backward_match_grouped_and_preserve_causality():
     model = tiny_model()
+    profile = profile_from_model(model)
+    assert grouped_linear_groups(model.model.layers[0].attn.wo_a, profile) == model.config.text_config.o_groups
     ids = torch.tensor([[3, 7, 9, 3, 2], [6, 6, 7, 3, 1]])
     embedding = model.model.embed_tokens.weight.requires_grad_()
     eager = model(ids).logits
