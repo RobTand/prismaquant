@@ -24,7 +24,7 @@ def test_profiles_leave_the_output_head_unpinned():
         "laguna", "lfm2", "lfm2_moe", "llama", "minimax_m2", "qwen3", "qwen3_5", "qwen3_5_dense", "qwen4_exp",
     }
     assert {name for name, spec in specs.items() if spec.pinned_names} == {
-        "deepseek_v3", "glm5_next", "kimi_k2", "lfm2_moe", "qwen4_exp",
+        "deepseek_v3", "deepseek_v41", "glm5_next", "kimi_k2", "lfm2_moe", "qwen4_exp",
     }
     for spec in specs.values():
         assert not {"lm_head", "head"}.intersection(spec.pinned_names)
