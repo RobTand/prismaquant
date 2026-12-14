@@ -1,22 +1,10 @@
 """Exact serialized bytes for one Tessera Linear, from Tessera's own layout.
 
-This replaces ``trellis_footprint`` (archived 2026-09-02 under
-``archive/trellis_wire_2026-09-02/``, #118) in the allocator's byte path.  The
-two are not ports of each other and must not be: ``trellis_footprint`` prices the
-``gridbook.trellis.wire.v1`` layout -- an 88-byte binary header, its own row
-alignment and block-offset rules -- and Tessera has a different wire
-(``prismaquant.tessera.v1``) with a different plane set.  Re-deriving Tessera's
-byte count here from Gridbook's model would produce a number that no exporter
-would ever write.
-
-So nothing here counts bytes. ``tessera.layout`` does, through the shared
-plane/terminal extent arithmetic used by the artifact writer. Older producers
-expose that arithmetic through ``build_planes`` / ``build_terminal``; newer
-ones also expose payload-free extent builders. This module arranges the call
-and reports the result. That is deliberate: the
-allocator's byte budget, the accountant's figures and the exported artifact
-have to be one number, and the only way to guarantee that is to have one
-implementation of it.
+Tessera's layout builders size the self-contained unit from the encoder.
+The serving writer stores each distinct WINDOW table once per checkpoint
+and writes its digest in each member. The serving manifest reports that
+storage separately as ``on_disk_bytes``. Its ``wire_bytes`` still counts the
+full plane region of each unit.
 
 The allocator reads four fields -- ``exact_bpw``, ``format``, ``shape`` and
 ``total_bytes``.  The rest is provenance, carried so a priced candidate can be
