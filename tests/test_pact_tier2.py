@@ -130,8 +130,7 @@ def test_class_dp_matches_exhaustive_partition_and_producer(k):
         groups["w13"].append([gate,up])
         groups["w2"].append([down])
     assert normalize_expert_metadata(ids,metadata["expert_classes"],groups) == metadata
-    # Exhaust all cuts and all rung pairs. Independently count BF16 packed words,
-    # weight scales, init, has_init, descriptor tensors, table, inverse and counters.
+    # Exhaust all cuts and rung pairs. The inverse map is independent of class count.
     from tessera.resident_pricing import lut_stack_resident_bytes
     from tessera.table_plan import routed_table_plan
     samples = [512,528,544]
@@ -139,7 +138,7 @@ def test_class_dp_matches_exhaustive_partition_and_producer(k):
         layouts = [dict(rows=512,cols=512,rates=(q//256,)*(512-(q%256)*2)+(q//256+1,)*((q%256)*2),
                         projection=p,expert=e,window_bits=14,table_sha256="a"*64)
                    for e,(a,b) in enumerate(profiles) for p,q in zip(("gate_proj","up_proj","down_proj"),(a,a,b))]
-        return sum(lut_stack_resident_bytes("TESSERA_BF16",4,layouts,class_count=len(set(profiles)),
+        return sum(lut_stack_resident_bytes("TESSERA_BF16",4,layouts,
                                             tile_rows=512,table_element_bytes=2,table_plan=routed_table_plan))
     chosen = [(fmt_q(e,"up_proj"),fmt_q(e,"down_proj")) for e in range(4)]
     assert selected.choice.resident_bytes == native_size(chosen)
@@ -152,7 +151,7 @@ def test_class_dp_matches_exhaustive_partition_and_producer(k):
                 for a,b,pair in zip((0,*cuts),(*cuts,4),pairs):
                     for e in (1,3,0,2)[a:b]:
                         profiles[e] = pair
-                size = base + sum((2*(a-512)+b-512)*128 for a,b in profiles)+8*(len(set(profiles))-1)
+                size = base + sum((2*(a-512)+b-512)*128 for a,b in profiles)
                 loss = sum(w*(1.7*2**(-(a-512)/16)+.35*2**(-(b-512)/16))
                            for w,(a,b) in zip((8.,1.,16.,2.),profiles))
                 best = min(best,loss+price*size)
@@ -1084,14 +1083,15 @@ def test_mixed_profile_request_uses_physical_member_floors():
     assert doc["missing_censuses"] == [dict(block="block", assignment={"a":hi, "b":lo}, profile="mixed")]
 
 
-def test_reopen_nonadjacent_profile_at_no_charge():
+@pytest.mark.parametrize("cost,last", [(4096,512), (4098,544)])
+def test_reopen_or_add_a_profile_at_no_charge(cost, last):
     storage = RoutedStorage(BF, resolve_activation_contract(BF), "sm_121", "value", 512, 512, (("a"*64,)*3,)*4)
-    costs = [(4097,2149,101)]*2 + [(4197,2049,101), (4098,2149,1)]
+    costs = [(4097,2149,101)]*2 + [(4197,2049,101), (cost,2149,1)]
     curves = {u: curve(u, dict(zip((512,528,544), costs[e] if u.endswith("down_proj") else (1,1,1))),
                        structure="routed_moe") for i,u in enumerate(experts()) for e in [i//3]}
     result = partition_experts(curves, storage, max_classes=3, byte_price=1).choice
     assert [result.assignments[f"a.experts.{e}.down_proj"] for e in range(4)] == [
-        f"{BF}_R{q}" for q in (512,512,528,512)]
+        f"{BF}_R{q}" for q in (512,512,528,last)]
 
 
 def test_verified_latency_excludes_challenger_before_bounds():
@@ -1131,8 +1131,8 @@ def test_routed_requests_obey_class_and_assignment_byte_limits():
     assert result["releases"][0]["lower"] <= 10
 
 
-@pytest.mark.parametrize("count,extra,case,winners", [(4,0,"shared",()), (4,0,"distinct",()), (8,65536,"shared",()),
-    (8,65544,"shared",(7,)), (8,65544,"reverse",(0,)), (8,131080,"shared",(6,7))])
+@pytest.mark.parametrize("count,extra,case,winners", [(4,0,"shared",()), (4,0,"distinct",()), (8,65535,"shared",()),
+    (8,65536,"shared",(7,)), (8,65536,"reverse",(0,)), (8,131072,"shared",(6,7))])
 def test_grouped_routed_acquisition_at_tight_caps(tmp_path, count, extra, case, winners):
     from tessera.alphabet import BF16_GRID
     from tessera.unit_artifact import build_unit_artifact
@@ -1160,7 +1160,6 @@ def test_grouped_routed_acquisition_at_tight_caps(tmp_path, count, extra, case, 
         for i, u in enumerate(units):
             target = max(0,2-i//6) if case == "reverse" else min(2,i//6)
             costs[u][fmt] = dict(b2=abs(j-target) if u.endswith("w2") else j, wire_sha256=catalog[fmt][u]["blob_sha256"])
-    # Each 512 x 512 down projection adds two bits per weight. The second class adds 8 bytes.
     cap = backings[0][0] + extra
     request = dict(platform="sm_121", reference_formats={"m":lo}, max_classes=limit, adaptive={}, budgets=[dict(resident_bytes=cap)])
     result = adaptive_proposals(request, {ref:info}, {"m":units}, costs, acquisition_receipt(ops, backings),
