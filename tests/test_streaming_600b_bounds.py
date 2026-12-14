@@ -251,7 +251,8 @@ def test_gold_releases_each_chunk_and_preserves_fp64_receipts(tmp_path, monkeypa
         run(pin)
 
 
-def test_streamed_source_packs_bounded_fp8_expert_reads(tmp_path, monkeypatch):
+@pytest.mark.parametrize("packed", [False, True])
+def test_streamed_source_packs_bounded_fp8_expert_reads(tmp_path, monkeypatch, packed):
     """One CPU, 8 routed experts. Check scaled BF16 slices and the complete source witness."""
     from safetensors.torch import save_file
     from transformers import DeepseekV3Config, DeepseekV3ForCausalLM
@@ -259,26 +260,35 @@ def test_streamed_source_packs_bounded_fp8_expert_reads(tmp_path, monkeypatch):
     from prismaquant.dev_mode import CERTIFIED_VALUE, DEV_MODE_ENV
     from prismaquant.model_runtime import genuine_weight_initialization
 
+    width = 32 if packed else 16
     with torch.random.fork_rng(devices=[]), genuine_weight_initialization():
         torch.manual_seed(6353)
-        config = DeepseekV3Config(vocab_size=32, hidden_size=16, num_hidden_layers=2, intermediate_size=32,
-            moe_intermediate_size=16, n_routed_experts=8, num_experts_per_tok=2, n_group=1, topk_group=1,
+        config = DeepseekV3Config(vocab_size=32, hidden_size=width, num_hidden_layers=2, intermediate_size=32,
+            moe_intermediate_size=width, n_routed_experts=8, num_experts_per_tok=2, n_group=1, topk_group=1,
             first_k_dense_replace=1, num_mtp_layers=0, num_attention_heads=2, num_key_value_heads=2, q_lora_rank=8, kv_lora_rank=8,
             qk_nope_head_dim=4, qk_rope_head_dim=4, v_head_dim=4, attn_implementation="eager", experts_implementation="eager")
         model = DeepseekV3ForCausalLM(config).eval().bfloat16()
     config.architectures = ["DeepseekV3ForCausalLM"]
     settings = config.to_dict() | dict(model_type="kimi_k2", quantization_config=dict(quant_method="fp8", weight_block_size=[16, 16]))
+    if packed:
+        settings["quantization_config"].update(expert_dtype="fp4", weight_block_size=[32, 32])
     (tmp_path / "config.json").write_text(json.dumps(settings))
     root = "model.layers.1.mlp.experts."
     weights = {n: w for n, w in model.state_dict().items() if not n.startswith(root)}
     for i in range(8):
         for j, role in enumerate(("gate", "up", "down")):
             name = f"{root}{i}.{role}_proj.weight"
-            weights[name] = torch.full((16, 16), i + 1.).to(torch.float8_e4m3fn)
-            weights[name + "_scale_inv"] = torch.tensor([[2. ** j]])
+            if packed:
+                weights[name] = torch.full((32, 16), 0x22, dtype=torch.int8)
+                weights[name.removesuffix(".weight") + ".scale"] = torch.full(
+                    (32, 1), 127 + i + j, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+            else:
+                weights[name] = torch.full((16, 16), i + 1.).to(torch.float8_e4m3fn)
+                weights[name + "_scale_inv"] = torch.tensor([[2. ** j]])
     save_file(weights, tmp_path / "model.safetensors")
     (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": dict.fromkeys(weights, "model.safetensors")}))
-    guard = guard_at(tmp_path, monkeypatch, available=16 * GIB + (64 << 20), cpu=64 << 10)
+    budget = (256 if packed else 64) << 10
+    guard = guard_at(tmp_path, monkeypatch, available=16 * GIB + (64 << 20), cpu=budget)
     reads, read = [], stream._read_layer_to_device
     def record(prefix, shards, *args, **kw):
         values = read(prefix, shards, *args, **kw)
@@ -295,7 +305,7 @@ def test_streamed_source_packs_bounded_fp8_expert_reads(tmp_path, monkeypatch):
           stream.streamed_source_model(str(tmp_path), device="cpu", dtype=torch.bfloat16, source_authentication=owner,
             offload_folder=str(tmp_path / "work"), resource_check=guard.check,
             resource_probe=guard.reservation_probe) as (teacher, install, release, attest, window, _)):
-        assert tuple(window)[0] < 64 << 10
+        assert tuple(window)[0] < budget
         install(0)
         release(0)
         install(1)
@@ -303,6 +313,7 @@ def test_streamed_source_packs_bounded_fp8_expert_reads(tmp_path, monkeypatch):
         assert list(map(len, reads)) == [4, 4] and set.union(*reads) == set(map(str, range(8)))
         for i in range(8):
             gate, up = stack.gate_up_proj[i].chunk(2)
-            assert gate.eq(i + 1).all() and up.eq(2 * (i + 1)).all() and stack.down_proj[i].eq(4 * (i + 1)).all()
+            value = 2 ** i if packed else i + 1
+            assert gate.eq(value).all() and up.eq(2 * value).all() and stack.down_proj[i].eq(4 * value).all()
         release(1)
         assert stack.down_proj.is_meta and attest()["status"] == "completed"

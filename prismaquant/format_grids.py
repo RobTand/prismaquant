@@ -64,6 +64,19 @@ def _e2m1_positive_table(device) -> torch_types.Tensor:
     return grid[-len(_E2M1_POSITIVE):]
 
 
+def rtn_pick_high(x, low, high, high_index, *, tie_rule, zero_index=0, negative=None):
+    """Choose the nearest code on a signed grid or a magnitude grid with separate signs."""
+    lower, upper = (x - low).abs(), (high - x).abs()
+    closer = upper < lower
+    if tie_rule == "lower_signed":
+        return closer if negative is None else closer | ((upper == lower) & negative)
+    if tie_rule == "lower_magnitude":
+        return closer if negative is not None else closer | ((upper == lower) & (high.abs() < low.abs()))
+    if tie_rule == "nearest_even":
+        return closer | ((upper == lower) & (((high_index - zero_index) & 1) == 0))
+    raise ValueError(f"unsupported RTN tie_rule={tie_rule!r}")
+
+
 def _mx_rounded_amax_power2(amax: torch_types.Tensor) -> torch_types.Tensor:
     """Round the block maximum with the FP4 mantissa mask."""
     import torch

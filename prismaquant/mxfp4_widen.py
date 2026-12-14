@@ -30,7 +30,7 @@ than 2^128), and a NaN block must stay a NaN block. Copying makes the scale side
 bit-exact by construction rather than by agreement.
 
 THE ONE NORMALIZATION, STATED OUT LOUD. E2M1 code ``0x8`` is negative zero. This
-module emits POSITIVE zero for it, matching the repo's own MXFP4 decode LUT in
+module emits POSITIVE zero for it in floating-point views, matching the repo's own MXFP4 decode LUT in
 ``layer_streaming._read_layer_to_device`` (whose ``pair_lut`` maps both zero
 codes to ``+0.0``). The dequantized *values* are therefore identical to the
 reference decoder's for every input, which is the property that matters; a
@@ -139,6 +139,27 @@ class Mxfp8Widened:
                 f"{tuple(self.weight_scale.shape)}:{self.weight_scale.dtype})")
 
 
+def unpack_mxfp4_nibbles(packed: torch.Tensor) -> torch.Tensor:
+    """Split the low nibble first. Code 8 stays distinct from code 0."""
+    if packed.dtype not in (torch.uint8, torch.int8):
+        raise ValueError("expected packed MXFP4 bytes")
+    raw = packed.view(torch.uint8)
+    return torch.stack((raw & 15, raw >> 4), dim=-1).flatten(-2)
+
+
+def repack_mxfp4_nibbles(codes: torch.Tensor) -> torch.Tensor:
+    """Pack unsigned E2M1 codes without a floating-point conversion."""
+    if codes.dtype != torch.uint8 or codes.shape[-1] % 2 or (codes > 15).any():
+        raise ValueError("expected pairs of unsigned four-bit codes")
+    return codes[..., ::2] | (codes[..., 1::2] << 4)
+
+
+def mxfp4_pair_table(device):
+    values = torch.tensor(E2M1_VALUES, dtype=torch.float32, device=device)
+    codes = unpack_mxfp4_nibbles(torch.arange(256, device=device, dtype=torch.uint8))
+    return values[codes.int()].view(256, 2)
+
+
 def e2m1_to_e4m3_table(device: torch.device | None = None) -> torch.Tensor:
     """``(256, 2)`` byte -> (low nibble, high nibble) E4M3 element pair.
 
@@ -148,12 +169,7 @@ def e2m1_to_e4m3_table(device: torch.device | None = None) -> torch.Tensor:
     ``FP4_TABLE`` documents for this checkpoint family.
     """
 
-    values = torch.tensor(E2M1_VALUES, dtype=torch.float32, device=device)
-    codes = torch.arange(256, device=device)
-    pair = torch.stack([values[codes & 0x0F], values[codes >> 4]], dim=-1)
-    # Cast once, here: every entry is exactly representable, so this is a
-    # relabelling of the table rather than a rounding of the data.
-    return pair.to(torch.float8_e4m3fn)
+    return mxfp4_pair_table(device).to(torch.float8_e4m3fn)
 
 
 def _check_geometry(packed: torch.Tensor, scale: torch.Tensor) -> int:

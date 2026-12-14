@@ -36,6 +36,7 @@ import io
 import json
 import os
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from collections.abc import Callable, Iterable, Mapping, Sequence
 
@@ -48,51 +49,24 @@ Span = tuple[str, int, int]
 _LAYER_NAME = re.compile(r"^((?:[^.]+\.)*?layers\.)[0-9]+(?:\.|$)")
 
 
-# Per-expert routed-expert tensor qnames (`...experts.<id>....`). Matches
-# both live (`model.layers.N.mlp.experts.7.gate_proj.weight`) and DSv4
-# checkpoint (`layers.N.ffn.experts.7.w1.weight`) naming.
-_EXPERT_TENSOR_RE = re.compile(r"\.experts\.\d+\.")
-# safetensors dtype names for a 1-byte integer plane — what a nibble-packed
-# MXFP4 expert weight ships as. Both spellings must be priced the same way
-# the decode treats them: `layer_streaming._check_mxfp4_packed_grid` accepts
-# int8 *and* uint8 nibble-packs, so sizing only "I8" would leave a U8
-# checkpoint undercounted 4x.
+_EXPERT_TENSOR_RE = re.compile(r"(?:^|\.)experts\.\d+\.")
 _PACKED_BYTE_DTYPES = frozenset({"I8", "U8"})
+_E8M0_DTYPES = _PACKED_BYTE_DTYPES | {"F8_E8M0"}
 
 
 def declared_expert_dtype_covers(name: str) -> bool:
-    """Whether the checkpoint's `expert_dtype` declaration covers `name`.
-
-    **ROUTED experts only — verified against the real checkpoint.** The
-    declaration reads like a statement about all of a layer's experts, and
-    this predicate used to widen to `mlp.shared_experts.*` on that
-    reasoning. The real `deepseek-ai/DeepSeek-V4-Flash` headers say
-    otherwise (safetensors metadata, four shards spanning the model):
-
-        layers.N.ffn.experts.{i}.w{1,2,3}.weight   I8        <- nibble-packed
-        layers.N.ffn.experts.{i}.w{1,2,3}.scale    F8_E8M0
-        layers.N.ffn.shared_experts.w{1,2,3}.weight  F8_E4M3 <- block-FP8
-        layers.N.ffn.shared_experts.w{1,2,3}.scale   F8_E8M0
-
-    i.e. the shared expert is ordinary block-FP8, 2304/2304 routed-expert
-    weights are I8 and 9/9 shared-expert weights are F8_E4M3. The authors'
-    own converter agrees and is the tie-breaker: `inference/convert.py`
-    gates the fp4 path on ``"experts" in name and dtype == torch.int8``, so
-    an F8_E4M3 shared expert never enters it.
-
-    Widening to shared experts would therefore send a block-FP8 tensor into
-    the MXFP4 decode, where `_check_mxfp4_packed_grid` refuses a non-int8
-    weight — a hard DSv4 load failure. Keep this routed-only.
-
-    Nothing here inspects a tensor's shape or dtype: the trigger stays the
-    config declaration (`declared_fp4_expert_dtype`) and the packed layout
-    stays a hard assertion after the fact
-    (`layer_streaming._check_mxfp4_packed_grid`). Non-expert tensors
-    (attention projections, the router gate, norms) and the shared expert
-    keep the block-FP8 dequant path and its `_check_fp8_scale_grid`
-    assertion.
-    """
+    """Only numbered routed experts inherit expert_dtype. Shared experts use the dense grid."""
     return bool(_EXPERT_TENSOR_RE.search(name))
+
+
+def source_setting(config, field, default=None):
+    """Read a source declaration from the model or its text configuration."""
+    text = config.get("text_config")
+    sections = (config, text) if isinstance(text, dict) else (config,)
+    for section in (*sections, *(s.get("quantization_config") for s in sections)):
+        if isinstance(section, dict) and section.get(field) is not None:
+            return section[field]
+    return default
 
 
 def declared_fp4_expert_dtype(model_path: str, *,
@@ -117,15 +91,114 @@ def declared_fp4_expert_dtype(model_path: str, *,
                 cfg = json.load(f)
         if not isinstance(cfg, dict):
             return False
-        tc = cfg.get("text_config")
-        tc = tc if isinstance(tc, dict) else {}
-        val = cfg.get("expert_dtype") or tc.get("expert_dtype") or ""
+        val = source_setting(cfg, "expert_dtype")
     except Exception:
         # Absent, unreadable, or unexpectedly-shaped config: not declared.
         # Sizing wrongly here silently mis-budgets the streaming cache, so
         # every failure mode resolves to "verbatim" rather than to a guess.
         return False
     return str(val).lower() in {"fp4", "mxfp4", "mx_fp4"}
+
+
+def weight_block_size(cfg: dict, model_path: str) -> tuple[int, int]:
+    block = source_setting(cfg, "weight_block_size")
+    if not block:
+        raise RuntimeError(f"checkpoint at {model_path!r} needs a declared weight_block_size for block FP8")
+    if (not isinstance(block, (list, tuple)) or len(block) != 2
+            or any(type(n) is not int or n <= 0 for n in block)):
+        raise RuntimeError(f"unsupported weight_block_size={block!r} at {model_path!r}, expected two positive ints")
+    return tuple(block)
+
+
+def check_fp8_scale_grid(name, weight_shape, scale_shape, block):
+    expected = tuple(-(-n // b) for n, b in zip(weight_shape, block))
+    if len(weight_shape) != 2 or tuple(scale_shape) != expected:
+        raise ValueError(f"fp8 weight_scale_inv for {name!r} has shape {tuple(scale_shape)}, "
+                         f"expected {expected} for {tuple(weight_shape)} at block {block}. "
+                         "Check for a transposed scale grid.")
+
+
+def source_scale_key(key, inventory):
+    """Resolve the physical companion from the index, including across shards."""
+    candidates = [key + "_scale_inv"]
+    if key.endswith(".weight"):
+        candidates.append(key.removesuffix(".weight") + ".scale")
+    matches = [k for k in candidates if k in inventory]
+    if len(matches) > 1:
+        raise ValueError(f"{key}: ambiguous scale planes {matches}")
+    return matches[0] if matches else None
+
+
+def check_mxfp4_scale_fmt(config):
+    fmt = source_setting(config, "scale_fmt")
+    if fmt and str(fmt).lower().replace("_", "").replace("-", "") not in ("ue8m0", "e8m0"):
+        raise ValueError(f"MXFP4 requires an E8M0 scale plane, got scale_fmt={fmt!r}")
+
+
+@dataclass(frozen=True, slots=True)
+class SourceTensorDescriptor:
+    weight_key: str
+    weight_dtype: str
+    physical_shape: tuple[int, ...]
+    logical_shape: tuple[int, ...]
+    quantizable: bool
+    packing_axis: int | None = None
+    nibble_order: str | None = None
+    zero_sign_policy: str = "preserve"
+    block_shape: tuple[int, int] | None = None
+    scale_key: str | None = None
+    scale_dtype: str | None = None
+    scale_direction: str = "multiply"
+    cast_multiply_order: str = "f32_before_cast"
+
+
+def source_descriptor(key, header, config=None, *, quantizable=True):
+    """Resolve a source view from safetensors metadata. No payload reads."""
+    row = header[key]
+    shape, dtype = tuple(row["shape"]), row["dtype"]
+    if dtype in ("BF16", "F16", "F32", "F64"):
+        return SourceTensorDescriptor(key, dtype, shape, shape, quantizable)
+    scale_key = source_scale_key(key, header)
+    if scale_key is None:
+        raise ValueError(f"missing checkpoint tensor {key}_scale_inv or sibling .scale for {dtype}")
+    return scaled_source_descriptor(key, row, scale_key, header[scale_key], config, quantizable=quantizable)
+
+
+def scaled_source_descriptor(key, row, scale_key, scale, config, *, quantizable=True, mxfp4=None):
+    """Apply the same grid checks to indexed headers and profile-mapped live pairs."""
+    shape, dtype = tuple(row["shape"]), row["dtype"]
+    grid, encoding = tuple(scale["shape"]), scale["dtype"]
+    if any(type(n) is not int or n <= 0 for n in (*shape, *grid)):
+        raise ValueError(f"{key}: invalid source dimensions {shape}, {grid}")
+    cfg = config or {}
+    order = source_setting(cfg, "cast_multiply_order", "f32_before_cast")
+    direction = source_setting(cfg, "scale_direction", "multiply")
+    if order not in ("f32_before_cast", "bf16_before_multiply") or direction not in ("multiply", "divide"):
+        raise ValueError(f"{key}: unsupported source arithmetic {order!r}, {direction!r}")
+    if mxfp4 is None:
+        # A header-only inventory needs a typed exponent plane. Raw bytes need a declaration.
+        mxfp4 = ((config is None and dtype in _PACKED_BYTE_DTYPES and encoding == "F8_E8M0")
+                 or (declared_expert_dtype_covers(key) and declared_fp4_expert_dtype("", config=cfg)))
+    logical, axis, nibble = shape, None, None
+    if mxfp4:
+        check_mxfp4_scale_fmt(cfg)
+        if (dtype not in _PACKED_BYTE_DTYPES or encoding not in _E8M0_DTYPES
+                or len(shape) != 2 or shape[1] % 16 or grid != (shape[0], shape[1] // 16)):
+            raise ValueError(f"{key}: declared MXFP4 requires packed I8/U8 and a 1x32 E8M0 grid, "
+                             f"got {dtype} {shape} and {encoding} {grid}")
+        logical, axis, nibble = (shape[0], shape[1] * 2), -1, "low_first"
+        block = (1, 32)
+    else:
+        block = weight_block_size(cfg, key) if quantizable else (1, 32)
+        check_fp8_scale_grid(key, shape, grid, block)
+        if dtype not in ("F8_E4M3", "F8_E5M2", "BF16", "F32") or encoding not in (_E8M0_DTYPES | {"F32", "BF16"}):
+            raise ValueError(f"{key}: unsupported block FP8 planes {dtype} and {encoding}")
+        if not quantizable and (dtype != "F8_E4M3" or encoding != "F8_E8M0" or shape[1] % 32):
+            raise ValueError(f"{key}: invalid file-backed table")
+    return SourceTensorDescriptor(key, dtype, shape, logical, quantizable, axis, nibble,
+                                  zero_sign_policy="normalize" if mxfp4 else "preserve",
+                                  block_shape=block, scale_key=scale_key, scale_dtype=encoding,
+                                  scale_direction=direction, cast_multiply_order=order)
 
 
 def resident_head_prefixes(base_prefix: str,
@@ -193,6 +266,8 @@ def live_weight_map(raw_weight_map: Mapping[str, str], model_dir: str,
     model_to_shard: dict[str, str] = {}
     model_to_ckpt: dict[str, str] = {}
     for ckpt, shard in raw_weight_map.items():
+        if ckpt.endswith(".scale") and ckpt.removesuffix(".scale") + ".weight" in raw_weight_map:
+            continue
         live = to_live(ckpt)
         if live is None:
             continue
@@ -223,7 +298,7 @@ def select_source_tensors(model_to_shard: Mapping[str, str],
     return by_shard
 
 
-def source_geometry(selected, headers, *, mxfp4=()):
+def source_geometry(selected, headers, *, mxfp4=(), scale_map=None):
     """Read indexed tensor shapes for the streaming layout bridges."""
     import torch
 
@@ -238,8 +313,16 @@ def source_geometry(selected, headers, *, mxfp4=()):
             if (not isinstance(shape, list)
                     or any(type(dim) is not int or dim < 0 for dim in shape)):
                 raise ValueError(f"{name}: source shape is invalid: {shape!r}")
-            if name in mxfp4:
+            if scale_map and name in scale_map:
+                path, scale_key = scale_map[name]
+                scale_row = headers[path][0][scale_key]
+                shape = scaled_source_descriptor(
+                    key, header[key], scale_key, scale_row, scale_map.config,
+                    mxfp4=name in mxfp4).logical_shape
+            elif name in mxfp4:
                 shape = [*shape[:-1], shape[-1] * 2]
+            elif scale_map is not None and header[key]["dtype"] in _PACKED_BYTE_DTYPES and key.endswith(".weight"):
+                raise ValueError(f"{key}: integer source weight has no scale plane")
             geometry[name] = torch.empty(shape, device="meta", dtype=torch.float32)
     return geometry
 

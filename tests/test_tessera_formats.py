@@ -2000,3 +2000,16 @@ def test_served_route_refusal_template_cache_invalidates_on_contract_change(monk
 
 
 from priced_model_screen import priced_model_screen  # noqa: F401  (module-scoped model screen)
+
+
+def test_lut_group_price_includes_each_index_once():
+    spec = get_tessera_family("TESSERA_E2M1_K2")
+    wire = recipe_from_wire_names(1, "lut16")
+    forest = _forest_bpp(spec, 512, REFERENCE_SHAPE, wire)
+    for k, price in [(16, Fraction(1, 4)), (32, Fraction(1, 8)), (64, Fraction(1, 16))]:
+        options = dict(recipe=wire, shape=REFERENCE_SHAPE, scale_group_k=k)
+        assert wire_overhead_q256(spec, rung=512, **options) == (forest + price) * 256
+        assert artifact_bpp(spec, 512, **options) == 2 + forest + price
+    for invalid in (0, 8, 24, 128, 32., True):
+        with pytest.raises(TesseraFormatError, match="scale_group_k"):
+            artifact_bpp(spec, 512, recipe=wire, shape=REFERENCE_SHAPE, scale_group_k=invalid)

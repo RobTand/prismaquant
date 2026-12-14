@@ -3703,6 +3703,29 @@ by default. Source citations are to this rebased branch.
 | source_capture_compatibility, including nested fields | Comparability: refuse | Carries the source/capture compatibility contract. tessera_joint_aura.py:1945 |
 | max_render_bytes | Comparability: refuse | Explicit qualification resource configuration remains bound. tessera_joint_aura.py:1946 |
 
+## Checkpoint source views and scale costs (#6377)
+
+`source_read_plan.SourceTensorDescriptor` binds the physical weight and scale
+keys, dtypes, block grid, arithmetic and logical shape. Read declarations from
+the model or its text configuration, including nested `quantization_config`.
+The planner counts logical parameters and excludes scale planes. File-backed
+tables retain their own 1×32 grid and stay outside the quantizer.
+
+The wire reader and the streamed teacher decode the same source planes.
+MXFP4 stores two E2M1 codes per byte along K, low nibble first. Integer
+repacking preserves code 8. The floating view normalizes both zeros.
+E8M0 bytes 0 and 255 mean 2⁻¹²⁷ and NaN. Block FP8 uses the declared grid,
+including 32×32, 128×128 and 1×32. `cast_multiply_order` defaults to
+`f32_before_cast`. Select `bf16_before_multiply` for BF16 operands.
+Admission charges packed bytes, scales and the logical decode workspace.
+The existing expert reader splits the load into bounded chunks.
+
+Stock RTN resolves ties toward the lower signed value. Native weight packing
+uses the lower magnitude. Served activation rounding uses nearest even.
+A Tessera LUT index costs four bits per `scale_group_k` weights.
+K of 16 (default), 32 and 64 costs 0.25, 0.125 and 0.0625 bpp respectively.
+Pricing does not grant serving eligibility.
+
 ## Campaign checkpoint, stream journal and wire reader
 
 | Identity field | Classification | Reason and source |
@@ -9695,7 +9718,7 @@ declared input is then read through a lifetime-pinned lease window
   instead of opening the pool copy;
 - For FP8 weights, `_build_fp8_scale_inv_map` passes the staged config to
   `_declared_weight_block_size`, `source_read_plan.declared_fp4_expert_dtype`
-  and `_check_declared_mxfp4_scale_fmt`. DeepSeek-V4's `fp8_scale_pairs` reads
+  and `source_read_plan.check_mxfp4_scale_fmt`. DeepSeek-V4's `fp8_scale_pairs` reads
   the supplied index. For live head tensors, `streaming_source_plan` uses
   the supplied model or builds a meta skeleton.
   Nor does a Qwen3.5-MoE source reach its profile's own index read (`source_tensor_name`).

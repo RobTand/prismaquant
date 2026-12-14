@@ -76,6 +76,7 @@ __all__ = [
     "FUSED_MODULE_SHAPE_FIELDS",
     "SCALE_PLANE_BITS_Q256",
     "SCALE_LUT_BITS_Q256",
+    "lut_scale_bits_q256",
     "SCALE_PLANE_NAMES",
     "TesseraServingRoute",
     "family_q256_bounds",
@@ -162,10 +163,16 @@ SUPERBLOCK_WEIGHTS = 256
 #: refinement per half of 16.  A flat 0.5 bits per position on top of the body.
 #: Priced here so the allocator never has to know the layout.
 SCALE_PLANE_BITS_Q256 = Q256_UNIT // 2
-#: The LUT scale plane (tessera schema minor 1, 2026-09-01): the same 4-bit
-#: word per half of 16, now an index into a per-unit sixteen-entry E4M3 table
-#: carried in the manifest, and no base plane.  A flat 0.25 bits per position.
-SCALE_LUT_BITS_Q256 = Q256_UNIT // 4
+
+
+def lut_scale_bits_q256(scale_group_k: int = 16) -> int:
+    """One four-bit LUT index per scale group."""
+    if type(scale_group_k) is not int or scale_group_k not in (16, 32, 64):
+        raise TesseraFormatError(f"unsupported LUT scale_group_k={scale_group_k!r}")
+    return 4 * Q256_UNIT // scale_group_k
+
+
+SCALE_LUT_BITS_Q256 = lut_scale_bits_q256()
 
 
 #: The wire's spelling of a scale plane, in the vocabulary this module and
@@ -726,6 +733,7 @@ def wire_overhead_q256(
     scale_plane: "str | None" = None,
     *,
     recipe: "WireRecipe | None" = None,
+    scale_group_k: int = 16,
     shape: "Sequence[int] | None" = None,
     rung: "int | None" = None,
 ) -> Fraction:
@@ -738,7 +746,7 @@ def wire_overhead_q256(
       extra bits per code, i.e. per ``arity`` positions.  A WINDOW body has no
       super-symbols and pays none of it.
     * **a block scale plane**: a flat ``SCALE_PLANE_BITS_Q256`` (S6b) or
-      ``SCALE_LUT_BITS_Q256`` (LUT).
+      four bits per ``scale_group_k`` positions (LUT).
     * **a CHANNEL scale plane**: 16 bits per output *row* on DIAG_SV, which is
       ``16 / columns`` per position -- a per-unit cost, so it needs ``shape``.
     * **a WINDOW body's table**: ``code_bytes * 2^window_bits`` bytes inline
@@ -794,7 +802,7 @@ def wire_overhead_q256(
     if plane == "s6b":
         total += SCALE_PLANE_BITS_Q256
     elif plane == "lut16":
-        total += SCALE_LUT_BITS_Q256
+        total += lut_scale_bits_q256(scale_group_k)
 
     if shape is None:
         raise TesseraFormatError(
@@ -1338,6 +1346,7 @@ def artifact_bpp(
     scale_plane: "str | None" = None,
     *,
     recipe: "WireRecipe | None" = None,
+    scale_group_k: int = 16,
     shape: "Sequence[int] | None" = None,
 ) -> Fraction:
     """Bits per position the artifact weighs: body, completion, wire overhead.
@@ -1411,7 +1420,7 @@ def artifact_bpp(
             "(tessera.encode.encode_unit); price it at completion=0"
         )
     overhead = wire_overhead_q256(
-        spec, recipe=wire, shape=shape, rung=body_rate_q256,
+        spec, recipe=wire, shape=shape, rung=body_rate_q256, scale_group_k=scale_group_k,
     )
     return (body + spent + overhead) / Q256_UNIT
 

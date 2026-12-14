@@ -32,7 +32,7 @@ from .streaming_skeleton import (
 )
 from .source_read_plan import (
     select_source_tensors, check_sealed_selection, source_geometry,
-    _PACKED_BYTE_DTYPES,
+    _PACKED_BYTE_DTYPES, source_setting,
     declared_expert_dtype_covers,
     declared_fp4_expert_dtype,
 )
@@ -288,8 +288,7 @@ def _bypass_hf_fp8_module_rewrite(model_path: str, *, source_authentication=None
         if source_authentication is not None:
             raise
         return False
-    qc = cfg.get("quantization_config") or {}
-    if qc.get("quant_method") != "fp8" or "weight_block_size" not in qc:
+    if source_setting(cfg, "quant_method") != "fp8" or source_setting(cfg, "weight_block_size") is None:
         return False
     from .model_profiles import DeadVendoredOverrideError, profile_from_config
 
@@ -605,7 +604,8 @@ def _resident_source_demand(model, *, dtype, heads, layers_prefix, num_layers,
         scales = [fp8_scale_inv_map[name] for pairs in selected.values()
                   for name, _ in pairs if name in fp8_scale_inv_map]
         raw, scale = payload_bytes(weights), payload_bytes(scales)
-        geometry = source_geometry(selected, headers)
+        geometry = source_geometry(selected, headers, mxfp4=getattr(fp8_scale_inv_map, "mxfp4_names", ()),
+                                   scale_map=fp8_scale_inv_map)
         win_cpu, win_dev = transients(raw, expanded[window], scale)
         destinations = {}
         if window != "head":
@@ -1951,14 +1951,7 @@ def _build_streaming_context(model_path: str, *,
             model_path, multimodal=multimodal, **authenticated,
             **({'profile': profile} if (original_material or source_authentication is not None) else {}),
             **({'live_name': scope.live_name} if scope is not None else {}))
-        # Native-FP8 source dequant map. Populated only for checkpoints that
-        # ship `.weight_scale_inv` siblings (MiniMax-M2/M2.7, DeepSeek-V3).
-        # Empty dict for plain BF16 checkpoints — `_read_layer_to_device`
-        # then skips the dequant pass entirely. This map is THE fix for the
-        # probe/cost/export mismatch where the streaming loader previously
-        # cast fp8 codes to bf16 without applying the 128x128 block scale,
-        # leaving every downstream pass operating on raw codes (range ±448)
-        # instead of true weights (range ±0.2).
+        # Keep scale planes outside the live module roster. Decode them with their source weights.
         fp8_scale_inv_map = _build_fp8_scale_inv_map(
             model_path, multimodal=multimodal, **authenticated,
             **({'profile': profile, 'config': active_config}
@@ -1979,8 +1972,8 @@ def _build_streaming_context(model_path: str, *,
     concat_merger = _build_concat_merger(model, weight_ckpt)
     resident_demand = window = None
     if resident_resource_check is not None:
-        if source_snapshot_only or source_scope is not None or fp4_source:
-            raise ValueError("resident source delivery requires a text body without packed FP4")
+        if source_snapshot_only or source_scope is not None:
+            raise ValueError("resident source delivery requires a text body")
         resident_demand = _resident_source_demand(
             model, dtype=dtype, heads=_head_prefixes(model, base_prefix),
             layers_prefix=layers_prefix, num_layers=num_layers,

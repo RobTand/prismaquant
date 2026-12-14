@@ -262,11 +262,11 @@ def test_dequant_copy_policy_preserves_disabled_and_original_arithmetic(
 # d) the batched block decode runs in chunks, in place (FABLE-2 S4, T12)
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize("order", ["f32_before_cast", "bf16_before_multiply"])
 @pytest.mark.parametrize("count", [1, 5, 6, 7])
-def test_chunked_in_place_block_decode_is_bit_exact_and_bounds_each_launch(tmp_path, monkeypatch, count):
+def test_chunked_in_place_block_decode_is_bit_exact_and_bounds_each_launch(tmp_path, monkeypatch, count, order):
     """The old path stacked a whole shape bucket and multiplied it out of place: 5 B per element at its peak."""
     from prismaquant import layer_streaming as LS
-    from prismaquant.fp8_block_decode import multiply_full_blocks
 
     monkeypatch.setattr(LS, "_DECODE_CHUNK", 3)
     generator = torch.Generator().manual_seed(count)
@@ -280,14 +280,14 @@ def test_chunked_in_place_block_decode_is_bit_exact_and_bounds_each_launch(tmp_p
             scales[f"{kind}{i}"] = torch.rand(rows // block[0], cols // block[1], generator=generator) * 3 + 1e-3
     shard = tmp_path / "scale.safetensors"
     save_file(scales, str(shard))
-    mapping = Fp8ScaleInvMap({name: (str(shard), name) for name in weights}, block=block)
-    # The reference is the old path: one bf16 stack of a whole bucket, one out-of-place product.
+    mapping = Fp8ScaleInvMap({name: (str(shard), name) for name in weights}, block=block,
+                             config=dict(weight_block_size=block, cast_multiply_order=order))
+    # Compute each logical coordinate without tiled views or in-place writes.
+    dtype = torch.float32 if order == "f32_before_cast" else torch.bfloat16
     expected = {}
-    for kind in shapes:
-        names = [name for name in weights if name.startswith(kind)]
-        product = multiply_full_blocks(torch.stack([weights[n] for n in names]).to(torch.bfloat16),
-                                       torch.stack([scales[n] for n in names]).to(torch.bfloat16), block)
-        expected.update(zip(names, product))
+    for name, weight in weights.items():
+        expanded = scales[name].to(dtype).repeat_interleave(4, 0).repeat_interleave(8, 1)
+        expected[name] = (weight.to(dtype) * expanded).bfloat16()
     stacked, originals = [], dict(weights)
 
     class Copies:
@@ -329,3 +329,49 @@ def test_layer_read_threads_follow_the_cpu_affinity_not_the_host_core_count(monk
     assert LS.layer_read_threads() == 3
     monkeypatch.setattr(os, "cpu_count", lambda: None)
     assert LS.layer_read_threads() == 1
+
+
+def test_declared_layouts_and_file_backed_table(tmp_path):
+    from prismaquant.source_read_plan import declared_fp4_expert_dtype, source_descriptor
+
+    expert, weight = "layers.0.ffn.experts.2.w1.weight", "a.weight"
+    cfg = dict(quantization_config=dict(expert_dtype="fp4", weight_block_size=[32, 32]))
+    header = {expert: dict(dtype="I8", shape=[33, 32]), "layers.0.ffn.experts.2.w1.scale": dict(dtype="F8_E8M0", shape=[33, 2]),
+              weight: dict(dtype="F8_E4M3", shape=[33, 64]), "a.scale": dict(dtype="F8_E8M0", shape=[2, 2]),
+              "b.weight": dict(dtype="BF16", shape=[3, 9])}
+    for config in (cfg, {"text_config": cfg}):
+        assert declared_fp4_expert_dtype(str(tmp_path), config=config)
+        desc = source_descriptor(expert, header, config)
+        assert (desc.physical_shape, desc.logical_shape, desc.block_shape) == ((33, 32), (33, 64), (1, 32))
+        assert (desc.nibble_order, desc.packing_axis, desc.scale_dtype) == ("low_first", -1, "F8_E8M0")
+        dense = source_descriptor(weight, header, config)
+        assert (dense.block_shape, dense.scale_key, dense.scale_direction) == ((32, 32), "a.scale", "multiply")
+    plain = source_descriptor("b.weight", header, cfg)
+    assert plain.logical_shape == (3, 9) and plain.block_shape is plain.scale_key is None
+    header["a.scale"]["shape"] = [33, 2]
+    assert source_descriptor(weight, header, dict(weight_block_size=[1, 32])).block_shape == (1, 32)
+    table = source_descriptor(weight, header, cfg, quantizable=False)
+    assert not table.quantizable and table.block_shape == (1, 32)
+    header["a.weight_scale_inv"] = dict(dtype="F32", shape=[1, 1])
+    with pytest.raises(ValueError, match="ambiguous"):
+        source_descriptor(weight, header, cfg)
+    del header["a.scale"]
+    desc = source_descriptor(weight, header, dict(weight_block_size=[128, 128]))
+    assert (desc.scale_key, desc.scale_dtype, desc.cast_multiply_order) == ("a.weight_scale_inv", "F32", "f32_before_cast")
+
+
+def test_fp8_cast_order_and_exponent_rails_preserve_inputs():
+    codes = torch.full((32, 64), 1.125).to(torch.float8_e4m3fn)
+    scales = torch.tensor([[1.0038, 2.]])
+    raw = codes.view(torch.uint8).clone(), scales.clone()
+    first = _dequant_fp8_block_weight(codes, scales, (32, 32))
+    legacy = _dequant_fp8_block_weight(codes, scales, (32, 32), cast_multiply_order="bf16_before_multiply")
+    assert first[:, :32].eq(1.1328125).all() and legacy[:, :32].eq(1.125).all()
+    assert torch.equal(codes.view(torch.uint8), raw[0]) and torch.equal(scales, raw[1])
+    exponents = torch.tensor([[0, 255]], dtype=torch.uint8)
+    for plane in (exponents, exponents.view(torch.float8_e8m0fnu)):
+        result = _dequant_fp8_block_weight(codes, plane, (32, 32))
+        assert result[:, :32].float().eq(1.125 * 2.**-127).all() and result[:, 32:].isnan().all()
+    assert exponents.tolist() == [[0, 255]]
+    with pytest.raises(ValueError, match="cast_multiply_order"):
+        _dequant_fp8_block_weight(codes, scales, (32, 32), cast_multiply_order="guess")

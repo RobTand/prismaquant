@@ -200,7 +200,8 @@ def _wire_sources(source, checkpoint, device):
     import torch
     from safetensors import safe_open
     from tessera.tensor_digest import tensor_identity
-    from .fp8_block_decode import FLOAT8_DTYPES, dequant_fp8_block_weight, weight_block_size
+    from .fp8_block_decode import dequant_fp8_block_weight, dequant_mxfp4_block_weight, scale_values
+    from .source_read_plan import source_descriptor, source_scale_key
 
     model, source_map = checkpoint
     files = {}
@@ -212,22 +213,37 @@ def _wire_sources(source, checkpoint, device):
                 files[path] = stack.enter_context(safe_open(source / path, framework="pt", device="cpu"))
             return files[path]
 
-        def read(key):
-            weight = shard(key).get_tensor(key)
-            if weight.dtype not in FLOAT8_DTYPES:
-                return weight, {}
-            require(weight.ndim == 2, f"{key}: expected a native FP8 matrix")
-            scale_key = key + "_scale_inv"
-            scale = shard(scale_key).get_tensor(scale_key)
-            block = weight_block_size(model, str(source))
-            require(scale.is_floating_point() and torch.isfinite(scale.bfloat16()).all(),
-                    f"{scale_key}: expected finite floating-point scales in BF16")
-            # Decode in physical coordinates. A fused role can start inside a block.
-            decoded = dequant_fp8_block_weight(weight.to(device), scale, block, name=key)
-            return decoded, dict(native_fp8=dict(weight=tensor_identity(weight), weight_scale_inv=tensor_identity(scale),
-                                                 block=list(block), cast_order="bf16(weight) * bf16(weight_scale_inv)"))
+        def metadata(key):
+            view = shard(key).get_slice(key)
+            return dict(shape=view.get_shape(), dtype=view.get_dtype())
 
-        yield read, lambda key: shard(key).get_slice(key).get_shape()
+        def describe(key):
+            header = {key: metadata(key)}
+            if scale_key := source_scale_key(key, source_map):
+                header[scale_key] = metadata(scale_key)
+            return source_descriptor(key, header, model)
+
+        def read(key):
+            desc = describe(key)
+            weight = shard(key).get_tensor(key)
+            if desc.scale_key is None:
+                return weight, {}
+            scale = shard(desc.scale_key).get_tensor(desc.scale_key)
+            factors = scale_values(scale)
+            require(torch.isfinite(factors).all() and (desc.scale_direction != "divide" or factors.ne(0).all()),
+                    f"{desc.scale_key}: expected finite scales and nonzero divisors")
+            # Decode before slicing. A fused role can start inside a block.
+            arithmetic = dict(cast_multiply_order=desc.cast_multiply_order, scale_direction=desc.scale_direction)
+            if desc.packing_axis is None:
+                decoded = dequant_fp8_block_weight(weight.to(device), scale, desc.block_shape, name=key, **arithmetic)
+                kind = "native_fp8"
+            else:
+                decoded = dequant_mxfp4_block_weight(weight.to(device), scale.to(device), **arithmetic)
+                kind = "native_mxfp4"
+            return decoded, {kind: dict(weight=tensor_identity(weight), scale=tensor_identity(scale),
+                                        scale_key=desc.scale_key, block=list(desc.block_shape), **arithmetic)}
+
+        yield read, lambda key: describe(key).logical_shape
 
 
 def _dense_roles(plan, spec, base, owner, runtime, shapes, model, entries):

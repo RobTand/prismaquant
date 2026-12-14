@@ -473,17 +473,18 @@ def test_resident_reservation_covers_observed_tail_allocation(tmp_path, monkeypa
     ((9, 7), (1 << 20, 1 << 20)),
     ((9, 7), (1 << 20, 3)),
 ], ids=["two-tails", "one-tail", "large-block", "large-row-block"])
-def test_tail_decode_matches_logical_coordinate_scale_oracle(shape, block):
+@pytest.mark.parametrize("order,dtype", [("f32_before_cast", torch.float32), ("bf16_before_multiply", torch.bfloat16)])
+def test_tail_decode_matches_logical_coordinate_scale_oracle(shape, block, order, dtype):
     rows, columns = shape
     codes = torch.linspace(-3.0, 3.0, rows * columns).reshape(shape).to(torch.float8_e4m3fn)
     grid = tuple((size + width - 1) // width for size, width in zip(shape, block))
     scales = torch.linspace(0.2, 2.3, grid[0] * grid[1]).reshape(grid)
     # Index logical source coordinates directly; do not repeat a padded block.
-    row_scales = scales.to(torch.bfloat16)[torch.arange(rows) // block[0]]
+    row_scales = scales.to(dtype)[torch.arange(rows) // block[0]]
     logical_scales = row_scales[:, torch.arange(columns) // block[1]]
-    expected = codes.to(torch.bfloat16) * logical_scales
+    expected = (codes.to(dtype) * logical_scales).bfloat16()
 
-    actual = decoder._dequant_fp8_block_weight(codes, scales, block, name="tail-oracle")
+    actual = decoder._dequant_fp8_block_weight(codes, scales, block, name="tail-oracle", cast_multiply_order=order)
 
     assert actual.shape == shape and actual.dtype == torch.bfloat16
     assert torch.equal(actual, expected)

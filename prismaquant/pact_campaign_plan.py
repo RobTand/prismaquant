@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 
 from .activation_operators import candidate_activation, candidate_format, grid_activation_contract, grid_family
-from .source_read_plan import read_artifact_header
+from .source_read_plan import _PACKED_BYTE_DTYPES, read_artifact_header, source_descriptor
 from .lane_declarations import load_lane_spec
 from .model_runtime import registered_model_buffers as _registered_model_buffers
 from .pact_embedding import _embedding_resident_bytes as _embedding_resident_bytes, lookup_bytes, reference_format, selected_format, rank_bytes, embedding_entries
@@ -87,7 +87,7 @@ def wire_unit_shapes(plan):
         model = Path(plan["model"])
         if (model / "model.safetensors.index.json").is_file() or (model / "model.safetensors").is_file():
             header = read_artifact_header(model)
-            shapes.update((name, tuple(header[keys[name]]["shape"])) for name in missing)
+            shapes.update((name, _logical_shape(keys[name], header)) for name in missing)
     return shapes
 
 
@@ -190,7 +190,7 @@ def shared_files(spec, base, expected):
 
 
 _FLOAT_PARAM_DTYPES = frozenset({
-    "F64", "F32", "F16", "BF16", "F8_E4M3", "F8_E5M2", "F8_E8M0", "C64", "C128",
+    "F64", "F32", "F16", "BF16", "F8_E4M3", "F8_E5M2", "C64", "C128",
 })
 _PERSISTENT_BUFFER_LEAVES = frozenset({
     "inv_freq", "causal_mask", "position_ids", "cos_cached", "sin_cached",
@@ -198,7 +198,7 @@ _PERSISTENT_BUFFER_LEAVES = frozenset({
     "expert_bias", "e_score_correction_bias",
 })
 _QUANTIZATION_AUX_LEAVES = frozenset({
-    "weight_scale", "weight_scales", "weight_scale_inv",
+    "scale", "weight_scale", "weight_scales", "weight_scale_inv",
     "input_scale", "input_scales", "input_scale_inv",
     "global_scale", "weight_global_scale", "input_global_scale", "output_global_scale",
     "activation_scale", "activation_scales", "activation_scale_inv",
@@ -206,10 +206,17 @@ _QUANTIZATION_AUX_LEAVES = frozenset({
     "k_scale", "v_scale", "q_scale", "scale_inv",
     "weight_zero_point", "input_zero_point", "zero_point", "qzeros",
 })
-_QUANTIZATION_AUX_SUFFIXES = tuple(f"_{name}" for name in _QUANTIZATION_AUX_LEAVES)
+_QUANTIZATION_AUX_SUFFIXES = tuple(f"_{name}" for name in _QUANTIZATION_AUX_LEAVES if name != "scale")
 
 
-def checkpoint_parameter_counts(header, *, registered_params=(), registered_buffers=(),
+def _logical_shape(key, header, config=None):
+    row = header[key]
+    if row.get("dtype") in _PACKED_BYTE_DTYPES:
+        return source_descriptor(key, header, config).logical_shape
+    return tuple(row["shape"])
+
+
+def checkpoint_parameter_counts(header, *, config=None, registered_params=(), registered_buffers=(),
                                 tied=False, quantized_sources=(), head_aliases=()):
     """Count parameters by tensor name, excluding serialized buffers and tied duplicates."""
     quantized_set = set(quantized_sources)
@@ -220,12 +227,12 @@ def checkpoint_parameter_counts(header, *, registered_params=(), registered_buff
     }
     counts = {}
     for k, row in header.items():
-        if k in registered_buffers:
+        leaf = k.rsplit(".", 1)[-1]
+        if k in registered_buffers or leaf in ("scale", "weight_scale_inv") or row.get("dtype") == "F8_E8M0":
             continue
         if k not in registered_params:
-            if row.get("dtype") not in _FLOAT_PARAM_DTYPES and k not in quantized_set:
+            if row.get("dtype") not in _FLOAT_PARAM_DTYPES | _PACKED_BYTE_DTYPES and k not in quantized_set:
                 continue
-            leaf = k.rsplit(".", 1)[-1]
             if (leaf in _PERSISTENT_BUFFER_LEAVES
                     or leaf.endswith("_inv_freq") or leaf.endswith("_original_inv_freq")
                     or (k not in quantized_set and (
@@ -237,7 +244,7 @@ def checkpoint_parameter_counts(header, *, registered_params=(), registered_buff
             require(k not in quantized_set, f"output head {k} shares the input embeddings")
             if tuple(row["shape"]) in embed_shapes:
                 continue
-        counts[k] = prod(row["shape"])
+        counts[k] = prod(_logical_shape(k, header, config))
     return counts
 
 
@@ -370,7 +377,7 @@ def _plan_mtp_modules(spec, config, profile, structure, surface, header, degree,
             continue
         layer_str, _, _ = name.removeprefix(prefix).partition(".")
         require(layer_str.isdigit() and 0 <= int(layer_str) < mtp_count, f"out-of-range MTP layer tensor {name}")
-        shape = tuple(meta["shape"])
+        shape = _logical_shape(name, header, config)
         probe = name if name.endswith(".weight") else name + ".weight"
         if not name.endswith(".weight") and packed_re.match(probe):
             require(len(shape) >= 3, f"expected rank>=3 packed MTP expert tensor at {name}")
@@ -534,6 +541,10 @@ def campaign_plan_documents(spec, base):
                     and any(declared[name] in head_aliases for name in common),
                     "conflicting output head declarations in candidate_formats and fixed_wire_manifest")
     header = read_artifact_header(model)
+    for sources in (dense, routed):
+        for key in sources:
+            if header[key]["dtype"] in _PACKED_BYTE_DTYPES:
+                sources[key] = _logical_shape(key, header, config)
     draft = set()
     prefix = structure.mtp_source_prefix
     if prefix and prefix.startswith(profile.body_layer_prefix() + "."):
@@ -726,7 +737,7 @@ def campaign_plan_documents(spec, base):
     # Count unique registered model parameters; serialized buffers remain in fixed_source_bytes.
     registered_params, registered_buffers, tied = _registered_model_buffers(model, config)
     parameters = checkpoint_parameter_counts(
-        header, registered_params=registered_params, registered_buffers=registered_buffers,
+        header, config=config, registered_params=registered_params, registered_buffers=registered_buffers,
         tied=tied, quantized_sources=quantized_sources, head_aliases=head_aliases)
     optional_params = {"vision": 0, "mtp": 0}
     for key, n in parameters.items():

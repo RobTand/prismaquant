@@ -12,12 +12,14 @@ FMT = "TESSERA_BF16_K1_R1024"
 STACK = "model.layers.0.mlp.experts"
 
 
-def encode(root, monkeypatch, kind, weight, scale, block=(128, 128)):
+def encode(root, monkeypatch, kind, weight, scale, block=(128, 128), order=None):
     routed = kind == "expert"
     name = STACK + ".0.gate_proj" if routed else "model.layers.0.qkv_proj"
     key, module = name + ".weight", STACK if routed else name
     rows, cols = weight.shape
     config = dict(model_type="toy", quantization_config=dict(quant_method="fp8", weight_block_size=list(block)))
+    if order:
+        config["quantization_config"]["cast_multiply_order"] = order
     files = {key: "weight.safetensors"}
     save_file({key: weight}, root / files[key])
     if scale is not None:
@@ -37,17 +39,18 @@ def encode(root, monkeypatch, kind, weight, scale, block=(128, 128)):
 
 
 @pytest.mark.parametrize("kind", ["dense", "expert", "fused"])
-def test_fp8_teacher_matches_wire(tmp_path, monkeypatch, kind):
+@pytest.mark.parametrize("order,first", [(None, 1.1328125), ("bf16_before_multiply", 1.125)])
+def test_fp8_teacher_matches_wire(tmp_path, monkeypatch, kind, order, first):
     codes = torch.randn(160, 160, generator=torch.Generator().manual_seed(6259))
     codes[0, 0] = 1.125
     codes = codes.to(torch.float8_e4m3fn)
     scales = torch.tensor([[1.0038, 2.0], [0.5, 4.0]])
-    catalog, name, key, config, files = encode(tmp_path, monkeypatch, kind, codes, scales)
+    catalog, name, key, config, files = encode(tmp_path, monkeypatch, kind, codes, scales, order=order)
     scale_map = layer_streaming._build_fp8_scale_inv_map(str(tmp_path), raw_weight_map=files, config=config)
     teacher = layer_streaming._read_layer_to_device(
         "model.layers.0.", {key: str(tmp_path / files[key])}, {key: key}, torch.bfloat16,
         torch.device("cpu"), fp8_scale_inv_map=scale_map)[key]
-    assert teacher[0, 0] == 1.125  # BF16 rounds the scale before the product.
+    assert teacher[0, 0] == first
     assert torch.equal(teacher[128:, 128:], codes[128:, 128:].bfloat16() * 4)
     renders, _ = wire.scored_wires({name: teacher}, [FMT], tmp_path, catalog, {name: key}, {})
     assert renders[name, FMT].shape == teacher.shape
@@ -55,8 +58,9 @@ def test_fp8_teacher_matches_wire(tmp_path, monkeypatch, kind):
     expected = teacher.split([64, 96]) if kind == "fused" else [teacher]
     assert [r["identity"]["source"] for r in roles] == [tensor_identity(w) for w in expected]
     for role in roles:
-        assert role["native_fp8"] == dict(weight=tensor_identity(codes), weight_scale_inv=tensor_identity(scales),
-                                          block=[128, 128], cast_order="bf16(weight) * bf16(weight_scale_inv)")
+        assert role["native_fp8"] == dict(weight=tensor_identity(codes), scale=tensor_identity(scales),
+                                          scale_key=key + "_scale_inv", block=[128, 128],
+                                          scale_direction="multiply", cast_multiply_order=order or "f32_before_cast")
     teacher[-1, -1] += 1
     with pytest.raises(ValueError, match="wire differs from native source"):
         wire.scored_wires({name: teacher}, [FMT], tmp_path, catalog, {name: key}, {})
@@ -109,5 +113,41 @@ def test_full_blocks_with_scales_in_the_weight_shard(tmp_path):
     with wire._wire_sources(tmp_path, (config, dict.fromkeys(tensors, "model.safetensors")), "cpu") as (read, _):
         weight, _ = read(key)
     assert weight.dtype == torch.bfloat16
-    assert torch.all(weight[:, :128] == 1.125)
+    assert torch.all(weight[:, :128] == 1.1328125)
     assert torch.all(weight[:, 128:] == 2.25)
+
+
+@pytest.mark.parametrize("packed_dtype", [torch.int8, torch.uint8])
+def test_wire_and_teacher_load_mixed_planes(tmp_path, packed_dtype):
+    expert, dense = STACK + ".2.up_proj", "model.layers.0.dense"
+    key, other = expert + ".weight", dense + ".weight"
+    config = dict(text_config=dict(quantization_config=dict(expert_dtype="fp4", weight_block_size=[32, 32])))
+    weights = {key: torch.full((2, 16), 0xD1, dtype=torch.uint8).view(packed_dtype),
+               other: torch.full((33, 64), 1.5).to(torch.float8_e4m3fn)}
+    scales = {expert + ".scale": torch.tensor([[126], [128]], dtype=torch.uint8).view(torch.float8_e8m0fnu),
+              dense + ".scale": torch.tensor([[127, 129], [128, 126]], dtype=torch.uint8).view(torch.float8_e8m0fnu)}
+    save_file(weights, tmp_path / "w.safetensors")
+    save_file(scales, tmp_path / "s.safetensors")
+    files = dict.fromkeys(weights, "w.safetensors") | dict.fromkeys(scales, "s.safetensors")
+    mapping = layer_streaming._build_fp8_scale_inv_map(str(tmp_path), raw_weight_map=files, config=config)
+    teacher = layer_streaming._read_layer_to_device(
+        "model.layers.0.", dict.fromkeys(weights, str(tmp_path / "w.safetensors")), {k: k for k in weights},
+        torch.bfloat16, torch.device("cpu"), fp8_scale_inv_map=mapping)
+    with wire._wire_sources(tmp_path, (config, files), "cpu") as (read, shape):
+        assert tuple(shape(key)) == (2, 32)
+        packed, receipt = read(key)
+        assert receipt["native_mxfp4"]["scale"] == tensor_identity(scales[expert + ".scale"])
+        assert torch.equal(packed, torch.tensor([[0.25, -1.5], [1., -6.]]).repeat(1, 16))
+        full, _ = read(other)
+        assert torch.equal(full[:32], torch.tensor([1.5, 6.]).repeat_interleave(32).repeat(32, 1))
+        assert torch.equal(full[32], torch.tensor([3., 0.75]).repeat_interleave(32))
+        assert torch.equal(teacher[key], packed) and torch.equal(teacher[other], full)
+
+
+@pytest.mark.parametrize("dtype", [torch.int8, torch.uint8])
+def test_wire_refuses_unpaired_integer(tmp_path, dtype):
+    key = STACK + ".0.up_proj.weight"
+    save_file({key: torch.ones(2, 16, dtype=dtype)}, tmp_path / "w.safetensors")
+    with wire._wire_sources(tmp_path, ({}, {key: "w.safetensors"}), "cpu") as (read, _):
+        with pytest.raises(ValueError, match="missing checkpoint tensor"):
+            read(key)
