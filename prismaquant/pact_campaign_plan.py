@@ -555,8 +555,8 @@ def campaign_plan_documents(spec, base):
                 raise ValueError(f"expected a two-byte source tensor at {k}")
             fixed[k] = sizes[k]
     from .ngram_source import table_tensors, validate_table_headers
-    declared = config.get("file_backed_tables", (config.get("text_config") or {}).get("file_backed_tables"))
-    tables = spec.get("file_backed_tables", declared or getattr(profile, "file_backed_tables", None))
+    configured_tables = config.get("file_backed_tables", (config.get("text_config") or {}).get("file_backed_tables"))
+    tables = spec.get("file_backed_tables", configured_tables or getattr(profile, "file_backed_tables", None))
     if tables:
         rows = table_tensors(header, tables)
         validate_table_headers(rows, offload=True)
