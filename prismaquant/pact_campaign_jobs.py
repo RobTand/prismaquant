@@ -23,13 +23,27 @@ from .pact_planning_contracts import NumericClass, expected_numeric_class
 from .pact_wire_catalog import check_wire_origins, physical_role, physical_wire_copies
 
 
+def world_size(plan, *declarations):
+    world = 1
+    for field, alias in (("tensor_parallel", "tp_size"), ("expert_parallel", "ep_size")):
+        degree = plan.get(field, 1)
+        require(type(degree) is int and degree > 0, f"{field} must be a positive integer")
+        for doc in (plan, *declarations):
+            for key in (field, alias):
+                if key in doc:
+                    require(type(doc[key]) is int and doc[key] == degree, f"{key} differs from plan")
+        world *= degree
+    return world
+
+
 def execution_order(spec, base, roster):
     ref = spec["execution_order"]
     proof = read_pin(base, ref)
     root = pin(base, ref).path.parent
     plan = read_pin(base, spec["plan_inputs"])
     ranks = proof["ranks"]
-    require(plan["topology_sha256"] == spec["topology"]["sha256"] and len(ranks) == plan["tensor_parallel"] > 0,
+    require(plan["topology_sha256"] == spec["topology"]["sha256"]
+            and len(ranks) == world_size(plan),
             "execution order has different topology or rank count")
     order = None
     measurement = None
@@ -947,6 +961,8 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
                     "Use fewer layers per shard or move the wires to a safe shared directory.")
         job = write(output, f"{name}.json", codec.encoded(payload))
         row = job_row(name, job, results, placement=placement, image=row_image, tensor_parallel=ranks)
+        if serving and "expert_parallel" in plan:
+            row["expert_parallel"] = plan["expert_parallel"]
         if producer_platforms:
             row["gpus"] = 1
         if stage == "stage2":  # This row uses SPARK_PLACEMENT. Each GB10 L3 serves five performance cores.

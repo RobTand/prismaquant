@@ -28,9 +28,10 @@ from .dag_protocol import FailureClass, JobState, ResourceReq, SubmissionRecord,
 from .dag_reconciler import ControllerLedger, Reconciler, require_share, storage_claims
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .pact_campaign_io import (
-    RESOURCE_EXIT, campaign_json, campaign_label, campaign_solve_json, pin, pinned_bytes, read_pin, require,
+    RESOURCE_EXIT, SPARK_PLACEMENT, campaign_json, campaign_label, campaign_solve_json, pin, pinned_bytes, read_pin, require,
     resource_refusal, shard_suffix, write,
 )
+from .pact_campaign_jobs import world_size
 from .staged_manifest import publish_staged_json, read_document
 
 SCHEMA = "prismaquant.pact_campaign.v1"
@@ -118,11 +119,15 @@ def _recipe(spec, until):
         docs[name] = _resolve_pins(parsed, base)
         if name == "plan":
             docs[name]["model"] = str((base / parsed["model"]).resolve())
-            check.integer(parsed["tensor_parallel"], where="tensor_parallel", minimum=1)
+            if "ep_size" in parsed:
+                docs[name].setdefault("expert_parallel", docs[name].pop("ep_size"))
+            require("tensor_parallel" in parsed, "missing tensor_parallel")
+            world_size(docs[name], parsed)
         if name == "package":
             docs["package_pin"] = dict(ref, path=str(section_path))
     if "measurement" in docs:
         policy = docs["measurement"]
+        world_size(docs["plan"], policy, *(policy.get(k, {}) for k in ("export", "measure", "join")))
         arm = check.mapping(policy["arms"], where="arms")[policy["canary"]]
         require(policy.get("observations", {}).keys() <= policy["arms"].keys(), "unknown observation arm")
         require(arm["layout"] == "uniform" and len(set(arm["pattern"])) == 1, "need a uniform canary")
@@ -156,7 +161,7 @@ def _stage_resources(profile, name, placement=None):
             values["placement"] = placement
         host = values.get("placement", "")
         if host.startswith("host:") and values.get("exclusive") == "gb10":
-            values["exclusive"] = None if host == "host:celestia" else host[5:]
+            values["exclusive"] = host[5:] if host[5:] in SPARK_PLACEMENT["allowed_hosts"] else None
     if values.get("gpus") or stage in {"price", "solve", "select"}:
         values.setdefault("placement", "aarch64")
     if stage == "measure":
@@ -165,6 +170,11 @@ def _stage_resources(profile, name, placement=None):
     if stage == "export-arm":
         values.setdefault("placement", "x86_64")
     req = ResourceReq(**values)
+    if req.gpus:
+        from .dag_flux_backend import worker_hosts
+        hosts = worker_hosts(req)
+        require(stage == "wire" or set(hosts) <= set(SPARK_PLACEMENT["allowed_hosts"]),
+                f"{stage} requires a capture or serving GPU")
     require(req.output_bytes > 0, f"missing byte claim for {stage}")
     return req
 
@@ -222,7 +232,7 @@ def _prepare(docs, name, parents, row=None):
         teacher, = [v["arm"] for v in parents.values() if "teacher_logits" in v]
         return dict(teacher=teacher, arms=[v["arm"] for v in parents.values() if "arm" in v and "teacher_logits" not in v])
     if stage == "package":
-        return dict(package=docs["package_pin"], selection=parents["select"]["selection"],
+        return plan | dict(package=docs["package_pin"], selection=parents["select"]["selection"],
                     report=parents["report"]["summary"])
     if stage == "verify":
         return dict(package=docs["package_pin"], revisions=parents["package"]["tree"])
@@ -233,7 +243,7 @@ def _prepare(docs, name, parents, row=None):
         common.update(_stage_pins(parents["capture-routes"], "route_capture", "routing_traces"))
     if stage in ("canary", "stage2"):
         roster = [canary] if stage == "canary" else list(measurement["arms"])
-        ranks = range(_doc(plan["plan_inputs"])["tensor_parallel"])
+        ranks = range(world_size(_doc(plan["plan_inputs"])))
         arms = {}
         for label in roster:
             measured = parents[f"measure[{label}]"]
@@ -252,7 +262,10 @@ def _prepare(docs, name, parents, row=None):
         return options | plan | dict(arms={arm: item}, measurement=options.get("measurement", {}) | common |
             _stage_pins(parents["stage2"], "scope", "receipt") | _stage_pins(parents["price"], "prices"))
     if stage in ("wire", "stage1", "export-arm"):
-        common.update(_stage_pins(parents["capture"], "hessian_reference"))
+        capture = parents["capture"]
+        common["hessian_reference"] = capture["hessian_reference"]
+        if "hout_diags" in capture:
+            common["hout_diags"] = capture["hout_diags"]
     if stage in ("export-arm", "measure"):
         placements = parents["uniform" if arm == canary else "placements"]["placements"]
         item = _doc(placements)[arm]
@@ -265,7 +278,9 @@ def _prepare(docs, name, parents, row=None):
             item.update(checkpoint=str(Path(export["manifest"]["path"]).parent),
                         manifest_sha256=export["manifest"]["sha256"], export_binding=export["export_binding"])
         config = measurement.get("export" if stage == "export-arm" else "measure", {})
-        request = plan | dict(measurement=config | common, arms={arm: item | dict(assignment=assignment)})
+        launch = {k: config[k] for k in ("environment", "image", "built_extensions", "cached_producer_commit") if k in config}
+        options = {k: v for k, v in config.items() if k not in launch}
+        request = plan | launch | dict(measurement=options | common, arms={arm: item | dict(assignment=assignment)})
         if stage == "measure":
             request["observation"] = measurement.get("observations", {}).get(arm)
             if "checkpoint_mounts" in export:
@@ -382,7 +397,7 @@ def _graph(docs, out, until, source):
             inputs = row["inputs"]
             def bind_wire(shard):
                 return shard | dict(wire_shard=wires[shard_suffix(shard)])
-            inputs = dict(shards=[bind_wire(s) for s in inputs["shards"]]) if "shards" in inputs else bind_wire(inputs)
+            inputs = inputs | dict(shards=[bind_wire(s) for s in inputs["shards"]]) if "shards" in inputs else bind_wire(inputs)
             row = row | dict(inputs=inputs)
         return _prepare(docs, name, parents, row)
 
@@ -420,6 +435,16 @@ def coverage(spec):
     return failures
 
 
+def _check_census(plan, census, export, binding):
+    runtime = census.get("runtime", {})
+    degree = world_size(plan, census, runtime, census["measurement"])
+    require(runtime.get("tp") == plan["tensor_parallel"]
+            and runtime.get("ep", runtime.get("ep_size", 1)) == plan.get("expert_parallel", 1),
+            "different measured parallelism")
+    if degree > 1 or "stored_blobs" in binding or "export_binding_sha256" in census:
+        require(census.get("export_binding_sha256") == export["sha256"], "census differs from export binding")
+
+
 def _check_join(stage, request, output):
     from .commingling_receipt import load_commingling_penalties
     from .pact_campaign_jobs import execution_order
@@ -434,9 +459,11 @@ def _check_join(stage, request, output):
     receipt = load_commingling_penalties(output / ref["path"], expected_sha256=ref["sha256"],
                                          expected_scope=scope, evidence_root=output)
     plan = _doc(request["plan_inputs"])
-    degree = plan["tensor_parallel"]
+    degree = world_size(plan, scope)
     require(receipt.scope.profile_sha256 == request["plan_inputs"]["sha256"]
-            and receipt.scope.tensor_parallel == degree and receipt.inventory_basis == "resident_tensors"
+            and receipt.scope.tensor_parallel == plan["tensor_parallel"]
+            and len(receipt.scope.rank_ownership) == degree and receipt.inventory_basis == "resident_tensors"
+            and receipt.evidence["producer_catalog"].sha256 == request["catalog"]["sha256"]
             and receipt.scope.protocol_sha256 == _file(output / "protocol.json")["sha256"]
             == receipt.evidence["protocol"].sha256, "different Stage 2 scope or protocol")
     order = execution_order(request, Path("/"), {b["module"] for b in _doc(request["topology"])["blocks"]})
@@ -445,12 +472,16 @@ def _check_join(stage, request, output):
         require(len(row["census"]) == len(row["trials"]) == degree, "incomplete rank roster")
         manifest = _doc(row["manifest"])
         require(receipt.evidence[f"manifest/{arm}"].sha256 == row["manifest"]["sha256"], "manifest differs")
+        export = row["export_binding"]
+        require(receipt.evidence[f"export/{arm}"].sha256 == export["sha256"], "export binding differs")
+        binding = _doc(export)
         for rank in range(degree):
             for kind in ("census", "trials"):
                 suffix = f"/rank-{rank}" if degree > 1 else ""
                 require(receipt.evidence[f"{kind}/{arm}{suffix}"].sha256 == row[kind][rank]["sha256"],
                         f"different {kind} for {arm} rank {rank}")
             census, trials = (_doc(row[k][rank]) for k in ("census", "trials"))
+            _check_census(plan, census, export, binding)
             require(census["rank"] == rank and census["arm"] == arm and trials["rows"]
                     and trials["census_sha256"] == row["census"][rank]["sha256"]
                     and all(draw["order"] == order for draw in trials["rows"]), "wrong measured order or rank")
@@ -497,12 +528,25 @@ def accept(stage, request, output):
         return {role: _file(output / path) for role, path in names.items()}
 
     if stage == "plan":
+        from .pact_campaign_report import _catalog_parallelism
+        from .ngram_source import table_tensors
+
         refs = files(plan_inputs="plan_inputs.json", topology="topology.json")
         plan = _doc(refs["plan_inputs"])
-        require(plan["topology_sha256"] == refs["topology"]["sha256"] and _doc(refs["topology"])["blocks"]
-                and plan["tensor_parallel"] == request["tensor_parallel"] and plan["model"] == request["model"]
+        topology = _doc(refs["topology"])
+        _catalog_parallelism(plan, topology)
+        require(plan["topology_sha256"] == refs["topology"]["sha256"] and topology["blocks"]
+                and world_size(request, plan) == world_size(plan) and plan["model"] == request["model"]
+                and ("file_backed_tables" not in request or request["file_backed_tables"] == plan.get("file_backed_tables"))
                 and plan["config_sha256"] == _file(Path(plan["model"]) / "config.json")["sha256"],
                 "plan differs from request or topology")
+        if patterns := plan.get("file_backed_tables"):
+            tables = table_tensors(plan["fixed_source_bytes"], patterns)
+            shared = plan["shared_files"]
+            if shared or request.get("disk_offload"):
+                require(tables.keys() == shared["weight_map"].keys()
+                        and set(shared["weight_map"].values()) == shared["files"].keys()
+                        and shared["payload_bytes"] == sum(tables.values()), "different file-backed table inventory")
         return refs
     if stage in ("canary", "stage2"):
         return _check_join(stage, request, output)
@@ -518,7 +562,12 @@ def accept(stage, request, output):
         return refs
     if stage in ("export-arm", "measure"):
         arm, = request["arms"]
+        plan = _doc(request["plan_inputs"])
+        degree = world_size(plan, request["measurement"], request["arms"][arm])
         if stage == "export-arm":
+            from .pact_campaign_report import _catalog_parallelism
+            from .pact_checkpoint_files import catalog_stored_blobs, require_stored_blobs
+
             root = output / "work" / f"export-arm-{arm}"
             refs = dict(manifest=_file(root / "checkpoint/tessera_serving_manifest.json"),
                         export_binding=_file(root / "export_binding.json"))
@@ -527,16 +576,36 @@ def accept(stage, request, output):
                     and binding["plan_inputs_sha256"] == request["plan_inputs"]["sha256"]
                     and binding["source_files_sha256"] == request["measurement"]["source_files"]["sha256"],
                     "wrong export binding")
+            manifest = _doc(refs["manifest"])
+            fit = manifest["totals"].get("per_rank")
+            require(fit is not None or plan.get("expert_parallel", 1) == 1, "missing export ep_size")
+            _catalog_parallelism(plan, _doc(request["topology"]), fit)
+            if "stored_blobs" in binding:
+                catalog = _doc(request["measurement"]["catalog"])
+                require(catalog["plan_inputs"]["sha256"] == request["plan_inputs"]["sha256"], "different producer plan")
+                require_stored_blobs(binding, catalog_stored_blobs(catalog["catalog"]))
+            if plan["shared_files"]:
+                require(binding["tensors"].keys().isdisjoint(plan["shared_files"]["weight_map"]),
+                        "file-backed table in body export")
+                require((output / "view").is_dir(), "missing shared checkpoint view")
             if (output / "view").exists():
                 refs["checkpoint_mounts"] = _file(output / "view/mounts.json")
             return refs
         root = output / "work" / f"stage2-{arm}"
         refs = {}
-        for r in range(_doc(request["plan_inputs"])["tensor_parallel"]):
+        export = request["arms"][arm]["export_binding"]
+        binding = _doc(export)
+        for kind in ("census", "trials"):
+            require({p.name for p in root.glob(f"{kind}-rank-*.json")} ==
+                    {f"{kind}-rank-{r}.json" for r in range(degree)}, "wrong Stage 2 rank roster")
+        for r in range(degree):
             for kind in ("census", "trials"):
                 refs[f"{kind}/{r}"] = _file(root / f"{kind}-rank-{r}.json")
             census, trials = (_doc(refs[f"{kind}/{r}"]) for kind in ("census", "trials"))
+            _check_census(plan, census, export, binding)
             require(census["arm"] == arm and census["rank"] == r and trials["rows"]
+                    and census["measurement"]["plan_inputs_sha256"] == request["plan_inputs"]["sha256"]
+                    and trials["measurement"] == census["measurement"]
                     and census["placement"] == request["arms"][arm]["placement"]
                     and census["checkpoint_manifest_sha256"] == request["arms"][arm]["manifest_sha256"]
                     and trials["census_sha256"] == refs[f"census/{r}"]["sha256"], "wrong Stage 2 rank")
@@ -552,8 +621,13 @@ def accept(stage, request, output):
         ref = _resolve_pins(campaign_json((root / "hessian_capture.pin.json").read_bytes()), root)
         require(ref["path"] == str(root / "hessian_capture.references.json"), "wrong Hessian reference")
         from .tessera_calibration_cache import open_hessian_reference
-        with open_hessian_reference(Path(ref["path"])):
-            return dict(hessian_reference=ref)
+        with open_hessian_reference(Path(ref["path"])) as owner:
+            identity = owner.canonical_manifest()["identity"]
+            outputs = dict(hessian_reference=ref)
+            if digest := identity.get("hout_diag_sha256"):
+                outputs["hout_diags"] = _file(root / "hout_diags.safetensors")
+                require(outputs["hout_diags"]["sha256"] == digest, "different captured hout_diags")
+            return outputs
     if stage in ("wire", "stage1") and "row" in request:
         row = request["row"]
         root = output / "work"
@@ -568,9 +642,10 @@ def accept(stage, request, output):
         else:
             refs = [local_pin("wire-shard" if stage == "wire" else "shard")]
         outputs = {}
+        common = {k: v for k, v in inputs.items() if k != "shards"} | _stage_pins(request, "plan_inputs", "topology")
         for shard, ref in zip(inputs.get("shards", [inputs]), refs, strict=True):
             recorded = read_pin(dest, ref)["inputs"]
-            require(all(recorded.get(k) == v for k, v in (shard | _stage_pins(request, "plan_inputs", "topology")).items()),
+            require(all(recorded.get(k) == v for k, v in (common | shard).items()),
                     "shard differs from its plan")
             outputs[f"shard/{shard_suffix(shard)}"] = dict(ref, path=str(dest / ref["path"]))
         require(outputs and len(outputs) == len(refs), "missing or repeated shard")
@@ -625,7 +700,9 @@ def accept(stage, request, output):
     if stage == "package":
         from . import shipcard
         from .pact_checkpoint_catalog import verify_revision_trees
-        verify_revision_trees(output, shipcard=shipcard)
+        _doc(request["package"])
+        verify_revision_trees(output, spec=Path(request["package"]["path"]), shipcard=shipcard)
+        _doc(request["package"])
         return files(upload_plan="upload-plan.json")
     require(stage == "verify" and campaign_json((output / "verified.json").read_bytes()) == request,
             "invalid verification record")
@@ -656,7 +733,7 @@ def _measure(run_stage, stage, spec, output):
     planned = campaign_json((rows / "jobs.json").read_bytes())
     require(len(planned) == 1, "worker requires exactly one job row")
     row, = planned
-    require(row["hosts"] == 1 and row.get("tensor_parallel", 1) == 1, "requires a multi-device plan")
+    require(row["hosts"] == 1 and world_size(row) == 1, "requires a multi-device plan")
     if selected:
         require(row["name"] == selected["name"] and row["placement"] == selected["placement"]["placement"],
                 "job differs from planned row")
@@ -691,6 +768,9 @@ def _execute(run_stage, stage, spec, output):
         write(output, "verified.json", codec.encoded(spec))
     elif stage == "package":
         package = _doc(spec["package"])
+        prices = read_pin(Path(spec["package"]["path"]).parent, package["variants"]["blackwell"]["prices"])
+        require(all(prices["inputs"][k]["sha256"] == spec[k]["sha256"] for k in ("plan_inputs", "topology")),
+                "package belongs to another plan")
         require(any(v["summary"]["sha256"] == spec["report"]["sha256"] for v in package["variants"].values()),
                 "package does not include this report")
         run_stage(["package", spec["package"]["path"], str(output)])
@@ -828,11 +908,12 @@ def run_campaign(spec, out, *, until="verify", dry_run=False, backend=None, ledg
     def gate(name, accepted):
         return coverage(_solve_spec(docs["cases"], accepted)) if name == "price" else {}
 
-    if "measurement" in docs and docs["plan"]["tensor_parallel"] > 1:
+    world = world_size(docs["plan"])
+    if "measurement" in docs and world > 1:
         name = f"measure[{docs['measurement']['canary']}]"
         if name in nodes:
             return plan | dict(exit_code=3, reason="RESOURCE_REFUSAL", first_unmet=name,
-                               requested_ranks=docs["plan"]["tensor_parallel"], available_ranks=1)
+                               requested_ranks=world, available_ranks=1)
     if dry_run:
         return _preview_campaign(graph, plan, saved.get("attempts", {}), gate)
     require_share(out)

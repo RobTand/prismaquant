@@ -54,7 +54,7 @@ def _pact_edges(arms, canary, routed):
                            *(f"{stage}[{arm}]" for arm in arms for stage in ("export-arm", "measure")))
     edges.update(price=("plan", "stage1", "stage2"), solve=("price", "stage2"),
                  report=("price", "solve"), stage4=(*common, "stage2", "price", "solve", "report"),
-                 select=("stage2", "price", "solve", "stage4"), package=("report", "select"),
+                 select=("stage2", "price", "solve", "stage4"), package=("plan", "report", "select"),
                  verify=("package",))
     return edges
 
