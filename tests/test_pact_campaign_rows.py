@@ -168,7 +168,9 @@ def test_portable_launcher_resolves_on_the_worker(monkeypatch, tmp_path):
 
 def test_dag_rows_preserve_platform_and_planned_bundle_host(tmp_path, campaign_checkout, put, monkeypatch):
     """One CPU, under 8 MiB of row data. Use the production planner and launcher arguments."""
+    from tessera import native_wire
     from prismaquant import pact_campaign_reconcile as controller
+    from prismaquant.rust_engines import fleet_root
 
     def pinned(name, value):
         ref = put(name, value)
@@ -237,9 +239,43 @@ def test_dag_rows_preserve_platform_and_planned_bundle_host(tmp_path, campaign_c
         launch, payload = launched[f"wire-layers.{i}.dense-0-1"]
         assert launch["producer_platform"] == payload["producer_platform"] == platform
         assert launch["container"]["image"] == images[platform]
+        arch = platform.partition("-")[0]
+        for directory in (fleet_root(arch), str(Path(native_wire.PINNED[arch][0]).parent)):
+            assert dict(source=directory, target=directory, readonly=True) in launch["container"]["mounts"]
     assert graph.nodes["wire[wire-layers.1.dense-0-1]"].resource_req.walltime_s == 912
     assert graph.nodes["stage1[b2-chunk-0-l0-0]"].resource_req.placement == "host:sparklina"
     assert graph.nodes["stage1[b2-chunk-1-l1-1]"].resource_req.placement == "host:sparky"
+
+
+@pytest.mark.parametrize("platform", ["aarch64-cuda", "x86_64-rocm"])
+def test_wire_library_pin_covers_the_container_path_and_refuses_drift(tmp_path, campaign_checkout, put, monkeypatch, platform):
+    """One CPU and 1 MiB. Inspect the bind path without loading a native library."""
+    from tessera import native_wire
+    from prismaquant.pact_campaign_jobs import jobs
+
+    arch = platform.partition("-")[0]
+    path, digest = native_wire.PINNED[arch]
+    library = tmp_path / "fixture" / Path(path).name
+    library.parent.mkdir()
+    library.write_bytes(b"fixture")
+    monkeypatch.setitem(native_wire.PINNED, arch, (str(library), digest))
+    topology = put("topology", dict(blocks=[dict(module="proj", members=["proj"])]))
+    env = dict(capture=dict(image=QWEN4_IMAGE), serving=dict(image=QWEN4_IMAGE), producers={platform: QWEN4_IMAGE})
+    plan = put("plan", dict(model=str(tmp_path), topology_sha256=topology["sha256"], stacks={},
+               fixed_members={}, environment=env, architectures=[QWEN4_ARCH], shared_files={}))
+    spec = dict(stage="wire-shard", plan_inputs=plan, topology=topology, measurement={},
+                experts_per_shard=1, work_dir=str(tmp_path / "work"))
+    out = tmp_path / "jobs"
+    jobs(spec, tmp_path, out, out)
+    row, = json.loads((out / "jobs.json").read_bytes())
+    mounts = json.loads(row["argv"][4])["container"]["mounts"]
+    bind, = [m for m in mounts if m["target"] == str(library.parent)]
+    assert bind["readonly"] and (Path(bind["source"]) / library.name).read_bytes() == b"fixture"
+    with pytest.raises(ValueError, match="overlaps the Tessera"):
+        jobs(spec | dict(work_dir=str(library.parent / "output")), tmp_path, out, out)
+    monkeypatch.setitem(native_wire.PINNED, arch, (str(library), "0" * 64))
+    with pytest.raises(ValueError, match="differs from the runtime pin"):
+        jobs(spec, tmp_path, out, out)
 
 
 def absolute_pin(root, name, doc):

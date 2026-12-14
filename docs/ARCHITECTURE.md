@@ -26273,6 +26273,8 @@ The controller checks each GPU row against its eligible hosts before submission.
 An x86 GPU request selects the ROCm producer. A CPU request for the same architecture selects the storage pool.
 Portable GPU requests use the CUDA pool. The wire planner assigns work across pinned producer platforms.
 Workers can share work within one platform. A retry keeps its platform, image and batch limit.
+Container rows mount the PrismaQuant engines and the pinned Tessera native wire directory read-only
+for the worker architecture. The wire library digest and ABI must match the campaign runtime pin.
 Stage 1 uses the capture platform. Its measured score times must cover the requested format menu.
 The canonical capture reader checks shared Gram inputs. The controller passes the pinned output diagonals
 to the wire, Stage 1 and export jobs when the capture includes them.

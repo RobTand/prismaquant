@@ -698,9 +698,9 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
     topology = read_pin(base, spec["topology"])
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "job topology differs")
     tessera_mount = contract = None
+    tessera_pin = load_tessera_serving_runtime_pin()
+    require_exact_tessera_runtime_pin(tessera_pin, installed_contract_sha256=tessera_pin.contract_sha256)
     if stage != "capture-routes":
-        tessera_pin = load_tessera_serving_runtime_pin()
-        require_exact_tessera_runtime_pin(tessera_pin, installed_contract_sha256=tessera_pin.contract_sha256)
         tessera_mount = pact_tessera_mount(stage, tessera_pin.producer_commit, tessera_pin.contract_sha256)
     # Only export-arm, Stage 2 and Stage 4 can serve an audited upgrade of the plan image (#6184). The audit reads
     # the contract of the provisioned tree, and not the contract of the Tessera that this process installs.
@@ -879,18 +879,30 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
             config = Path(plan["model"]) / "config.json"
             mount(config.resolve(strict=True), config)
         mount("/etc/hostname", SPARK_HOST_FILE)
-        rust = fleet_root(platform.split("-")[0])
-        mount(rust, rust)  # The Rust engines are mandatory (cac2c364e).
+        from tessera import native_wire
+
+        arch = platform.partition("-")[0]
+        rust = fleet_root(arch)
+        mount(rust, rust)
         for tier in tiers or ():
             mount(tier["path"], tier["path"], readonly=False)
         writable = {results}
         if "source_digest_cache" in payload:
             writable.add(Path(payload["source_digest_cache"]))
-        writable_paths = writable | {path.resolve() for path in writable}
+        writable_paths = writable | {Path(t["path"]) for t in tiers or ()}
+        writable_paths |= {path.resolve() for path in writable_paths}
+        if wire := native_wire.PINNED.get(arch):
+            library, digest = wire
+            require(any(lib.name == native_wire.MEMFD_NAME and lib.abi_version == native_wire.ABI_VERSION
+                        and lib.sha256.get(arch) == digest for lib in tessera_pin.serving_native_libraries),
+                    "Tessera native wire library differs from the runtime pin")
+            wire_dir = Path(library).parent
+            require(not any(mount_paths_overlap(path, wire_dir) for path in writable_paths),
+                    "writable campaign directory overlaps the Tessera native wire library")
+            mount(wire_dir, wire_dir)
         if "route_capture" in payload and stage in ("capture-hessians", "capture-mtp-hessians", "stage1", "stage2"):
             prior = route_capture_input_dirs(plan, payload, base, verified=verified_routes)
-            blocked = {*protected, *writable_paths, root, root.resolve(),
-                       *(p for t in tiers or () for p in (Path(t["path"]), Path(t["path"]).resolve()))}
+            blocked = {*protected, *writable_paths, root, root.resolve()}
             require(not any(mount_paths_overlap(path, target) for path in prior for target in blocked),
                     "route capture overlaps a writable, protected or work directory")
             for path in sorted(prior):
