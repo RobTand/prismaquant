@@ -65,6 +65,69 @@ DONE = JobStatus(JobState.SUCCEEDED)
 TRANSIENT = JobStatus(JobState.FAILED, FailureClass.TRANSIENT_INFRA)
 
 
+def test_pending_wire_pool_cannot_fill_other_slots(tmp_path, ledger, backend):
+    def rows(prefix, placement):
+        req = ResourceReq(placement=placement, gpus=1)
+        return {f"{prefix}{i}": replace(ONE, resource_req=req) for i in range(8)}
+
+    graph = CampaignGraph(rows("rx", "host:celestia") | rows("spark", "aarch64-cuda"))
+    options = dict(max_concurrent=4, max_concurrent_per_placement={"host:celestia": 1})
+    first = dag.Reconciler(graph, backend, ledger, tmp_path, **options).reconcile()
+    assert list(first.jobs) == ["rx0", "spark0", "spark1", "spark2"]
+    backend.jobs.update({"job-0": JobStatus(JobState.PENDING), "job-1": DONE})
+    run = dag.Reconciler(graph, backend, ledger, tmp_path, **options)
+    assert run.reconcile().records["spark3"].submission_id == "job-4"
+    backend.jobs["job-0"] = JobStatus(JobState.UNKNOWN)
+    backend.jobs["job-2"] = DONE
+    status = run.reconcile()
+    assert status.records["spark4"].submission_id == "job-5"
+    assert status.waiting["rx1"] == "concurrency limit on host:celestia"
+    backend.jobs["job-0"] = DONE
+    assert run.reconcile().records["rx1"].submission_id == "job-6"
+    for bad in (0, True, 1.5):
+        with pytest.raises(ValueError, match="slot cap"):
+            dag.Reconciler(graph, backend, ledger, tmp_path, max_concurrent_per_placement={"rx": bad})
+
+
+def test_terminal_ticks_do_not_write_and_recovery_repairs_ledger(tmp_path, ledger, backend):
+    graph = CampaignGraph(dict(one=ONE, two=ONE))
+    run = dag.Reconciler(graph, backend, ledger, tmp_path)
+    run.reconcile()
+    backend.jobs.update({"job-0": DONE, "job-1": DONE})
+    db = ledger.db
+    before = db.total_changes
+    accepted = run.reconcile().accepted
+    assert accepted.keys() == {"one", "two"} and db.total_changes > before
+    statements = []
+    db.set_trace_callback(statements.append)
+    before = db.total_changes
+    for _ in range(3):
+        assert run.reconcile().accepted == accepted
+    assert db.total_changes == before
+    assert statements and all(sql.startswith("SELECT") for sql in statements)
+    db.execute("UPDATE attempts SET state='RUNNING' WHERE id='job-0'")
+    db.execute("INSERT INTO claims SELECT node,attempt,'stale',12 FROM attempts WHERE id='job-1'")
+    assert run.reconcile().accepted == accepted
+    assert db.execute("SELECT state FROM attempts").fetchall() == [("SUCCEEDED",)] * 2
+    assert ledger.reserved("stale") == 0
+    before = db.total_changes
+    assert dag.Reconciler(graph, backend, ledger, tmp_path).reconcile().accepted == accepted
+    assert db.total_changes == before + 2
+    pin = next(tmp_path.glob("*.1.json"))
+    pin.write_bytes(pin.read_bytes() + b"\n")
+    before = db.total_changes
+    assert run.reconcile().accepted == accepted
+    assert db.total_changes == before + 1
+    owner = tmp_path / "controller.json"
+    owner.write_bytes(owner.read_bytes() + b"\n")
+    before = db.total_changes
+    assert run.reconcile().accepted == accepted
+    assert db.total_changes == before + 2
+    (tmp_path / "intents" / pin.name).unlink()
+    with pytest.raises(ValueError, match="missing durable reservation"):
+        run.reconcile()
+
+
 def test_identity_wires_only_dependencies_and_rejects_bad_graphs():
     nodes = dict(first=ONE, unrelated=ONE, last=replace(ONE, after=("first",)))
     original = CampaignGraph(nodes)

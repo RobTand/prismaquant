@@ -39,7 +39,8 @@ def recipe(root, **execution):
 
 def test_dry_run_closes_dependencies_without_side_effects(tmp_path, monkeypatch, capsys):
     from prismaquant import pact_campaign_plan
-    args = recipe(tmp_path)
+    from prismaquant.dag_protocol import ResourceReq
+    args = recipe(tmp_path, max_concurrent_per_placement={"host:celestia": 3})
     topology = dict(blocks=[dict(module=x, members=[x]) for x in ("a", "b")])
     plan_inputs = dict(fixed_members={}, stacks={}, topology_sha256="a" * 64)
     monkeypatch.setattr(pact_campaign_plan, "campaign_plan_documents", lambda *_: (plan_inputs, topology))
@@ -49,6 +50,10 @@ def test_dry_run_closes_dependencies_without_side_effects(tmp_path, monkeypatch,
     plan = json.loads(capsys.readouterr().out)
     assert plan["target"] == "verify" and plan["deferred"]
     nodes = plan["nodes"]
+    assert plan["limits"]["max_concurrent_per_placement"] == {"aarch64": 2, "host:celestia": 3}
+    for stage in ("price", "solve", "select"):
+        req = ResourceReq(**nodes[stage]["resources"])
+        assert (req.placement, req.gpus, dag_flux_backend.worker_hosts(req)) == ("x86_64", 0, ("dl380g10",))
     assert set(nodes["wire"]["after"]) == {"plan", "wire[wire-a-0-1]", "wire[wire-b-0-1]"}
     assert set(nodes["stage1"]["after"]) == {"plan", "stage1[b2-a-0-1]", "stage1[b2-b-0-1]"}
     assert set(nodes["stage4"]["after"]) == {"plan", "stage4[teacher]", "stage4[uniform]", "stage4[pact]"}
@@ -63,6 +68,30 @@ def test_dry_run_closes_dependencies_without_side_effects(tmp_path, monkeypatch,
     assert pact_campaign.main(["run", *args, "--dry-run"]) == 2
     assert "SHA-256" in capsys.readouterr().out
     assert not (tmp_path / "out").exists()
+
+
+def test_row_time_limits_and_cpu_overrides():
+    from prismaquant.pact_campaign_reconcile import _stage_resources
+
+    profile = dict(resources=dict(output_bytes=1), stages={})
+    for name in ("capture-routes", "capture", "wire[x]", "stage1[x]", "measure[x]", "stage4[x]"):
+        req = _stage_resources(profile, name)
+        assert req.ttl_s == req.walltime_s > 11582
+    profile["stages"] = {"wire": dict(ttl_s=14400), "wire[x]": dict(ttl_s=22000),
+                         "join-wire": dict(walltime_s=900)}
+    for name, seconds in (("wire[x]", 22000), ("wire[y]", 14400), ("wire", 900)):
+        req = _stage_resources(profile, name)
+        assert req.ttl_s == req.walltime_s == seconds
+    for value in (0, -1, False, 2.5, "900"):
+        profile["stages"]["wire[x]"]["ttl_s"] = value
+        with pytest.raises(ValueError, match="ttl_s|walltime_s"):
+            _stage_resources(profile, "wire[x]")
+    for stage in ("price", "solve", "select"):
+        for placement in ("aarch64", "host:sparky"):
+            profile["stages"][stage] = dict(placement=placement)
+            req = _stage_resources(profile, stage)
+            assert (req.placement, req.gpus) == (placement, 0)
+            assert "sparky" in dag_flux_backend.worker_hosts(req)
 
 
 @pytest.mark.parametrize("name", ["wire", "stage1", "stage2", "stage4"])
@@ -82,13 +111,89 @@ def test_cpu_join_has_its_own_placement_and_claims(name):
     assert join.gpus == 0 and join.exclusive is None
 
 
-def configure(spec, **settings):
+@pytest.mark.parametrize("name,limits", [
+    ("stage1[0]", (86400, 86400)),
+    ("wire[0]", (28800, 28800)),
+    ("wire[1]", (3600, 7200)),
+    ("wire", (900, 900)),
+    ("stage2", (1200, 1200)),
+])
+def test_time_limits_follow_the_most_specific_scope(name, limits):
+    from prismaquant.pact_campaign_reconcile import _stage_resources
+
+    profile = dict(resources=dict(output_bytes=1, walltime_s=1800), stages={
+        "stage1": dict(ttl_s=86400), "wire": dict(ttl_s=14400),
+        "wire[0]": dict(walltime_s=28800), "wire[1]": dict(walltime_s=3600, ttl_s=7200),
+        "join-wire": dict(ttl_s=900), "stage2": dict(ttl_s=3600), "join-stage2": dict(walltime_s=1200)})
+    req = _stage_resources(profile, name)
+    assert (req.walltime_s, req.ttl_s) == limits
+
+
+def configure(spec, *, section="execution", **settings):
     path = Path(spec)
-    config = path.parent / "execution"
+    config = path.parent / section
     config.write_text(json.dumps(json.loads(config.read_bytes()) | settings))
     doc = json.loads(path.read_bytes())
-    doc["execution"]["sha256"] = sha256(config.read_bytes()).hexdigest()
+    doc[section]["sha256"] = sha256(config.read_bytes()).hexdigest()
     path.write_text(json.dumps(doc))
+
+
+@pytest.fixture
+def dry_stage3(tmp_path, monkeypatch, capsys):
+    from prismaquant import pact_campaign_plan
+
+    topology = dict(blocks=[dict(module="a", members=["a"])])
+    plan = dict(fixed_members={}, stacks={}, topology_sha256="a" * 64)
+    monkeypatch.setattr(pact_campaign_plan, "campaign_plan_documents", lambda *_: (plan, topology))
+    monkeypatch.setattr(dag_flux_backend, "FluxBackend", lambda *a: pytest.fail("opened backend"))
+    args = recipe(tmp_path)
+
+    def preview(stage, *, error=None, **overrides):
+        configure(args[0], **overrides)
+        assert pact_campaign.main(["run", *args, "--until", stage, "--dry-run"]) == (2 if error else 0)
+        output = capsys.readouterr().out
+        assert not Path(args[1]).exists()
+        if error:
+            assert error in output
+        else:
+            return json.loads(output)["nodes"][stage]["resources"]
+
+    return args[0], preview
+
+
+@pytest.mark.parametrize("common,override,expected", [
+    ({}, {}, "aarch64"),
+    (dict(placement="x86_64"), {}, "aarch64"),
+    (dict(placement="portable"), dict(placement="host:sparky"), "host:sparky"),
+    ({}, dict(placement="x86_64"), None),
+])
+def test_fill_control_select_requires_a_spark(dry_stage3, tmp_path, common, override, expected):
+    spec, preview = dry_stage3
+    configure(spec, section="selection", select=dict(fill_control={}))
+    gpu_stages = {name: dict(placement="aarch64") for name in ("capture", "stage1", "measure", "stage4")}
+    config = dict(resources=dict(output_bytes=1, filesystem=str(tmp_path), **common),
+                  stages=gpu_stages | {"select": override})
+    if expected is None:
+        preview("select", error="select placement differs from eligible workers", **config)
+    else:
+        req = preview("select", **config)
+        assert (req["placement"], req["gpus"]) == (expected, 0)
+
+
+@pytest.mark.parametrize("placement,lease", [("aarch64", "gb10"), ("host:sparky", "sparky")])
+def test_large_cpu_solve_keeps_its_lease(dry_stage3, placement, lease):
+    _, preview = dry_stage3
+    req = preview("solve", stages=dict(solve=dict(placement=placement, memory_gib=64, exclusive="gb10")))
+    assert (req["placement"], req["memory_gib"], req["gpus"], req["exclusive"]) == (placement, 64, 0, lease)
+
+
+@pytest.mark.parametrize("stage,override,error", [
+    ("price", dict(gpus=1), "price does not use a GPU"),
+    ("solve", dict(placement="x86_64", exclusive="gb10"), "no worker for placement x86_64 and lease gb10"),
+])
+def test_stage3_rejects_invalid_resources(dry_stage3, stage, override, error):
+    _, preview = dry_stage3
+    preview(stage, stages={stage: override}, error=error)
 
 
 @pytest.mark.parametrize("python", ["python3", "non-executable", "/bin/true", {}, {"default": "python3"},

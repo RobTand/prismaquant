@@ -17,6 +17,23 @@ SPARKS = [HostEnvelope(name, 128_000_000_000, startup_s=5) for name in ("sparky"
 LAYER = LayerCostProfile(forward_s=1, reverse_s=2, score_s=3)
 
 
+def test_bounded_stage1_spans_preserve_wire_shards_and_memory_limits():
+    parts = [(dict(module=f"stack{i}", layer_index=i), (i, j)) for i in range(40) for j in range(12)]
+    layers = [LayerCostProfile(1, 0, 5, 8)] * 40
+    hosts = [HostEnvelope(name, 48) for name in ("first", "second")]
+    memory = dict(boundary_slot_bytes=1, prelude_bytes=0, max_span_layers=20)
+    schedule, bundles = plan_stage1_bundles(parts, {}, layers, hosts, **memory)
+    assert [(s.first, s.last, s.peak_bytes, s.cost_s) for s in schedule.shards] == [
+        (0, 19, 48, 140), (20, 39, 31, 140)]
+    assert [part for _, span in bundles for part in span] == [part for _, part in parts]
+    assert len(plan_shards(layers, hosts, **(memory | dict(max_span_layers=19))).shards) == 3
+    with pytest.raises(ValueError, match="layer 0"):
+        plan_shards(layers, [HostEnvelope("small", 47)], **memory)
+    for limit in (False, 0, 1.5):
+        with pytest.raises(ValueError, match="max_span_layers"):
+            plan_shards(layers, hosts, **(memory | dict(max_span_layers=limit)))
+
+
 def test_qwen4_35b_full_sweeps_and_live_bytes():
     plan = plan_shards([LAYER] * 40, SPARKS, boundary_slot_bytes=2 * GIB, beside_bytes=32 * GIB,
                        head_peak_bytes=2 * GIB, write_behind_bytes=GIB, allocator_margin_bytes=GIB)

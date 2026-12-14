@@ -24,11 +24,11 @@ from .catalog_rs import rs_hash_files_parallel
 from .io_buffers import rename_new_at
 from .cost_stage_checkpoint import atomic_write_bytes
 from .dag_graph import CampaignGraph, Node, TARGETS, stage_of
-from .dag_protocol import FailureClass, JobState, ResourceReq, SubmissionRecord, check
+from .dag_protocol import FailureClass, JobState, ResourceReq, SubmissionRecord, check, placement_limits
 from .dag_reconciler import ControllerLedger, Reconciler, require_share, storage_claims
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .pact_campaign_io import (
-    INDEX, RESOURCE_EXIT, SPARK_PLACEMENT, campaign_json, campaign_label, campaign_solve_json, pin, pinned_bytes, read_pin, require,
+    INDEX, RESOURCE_EXIT, SPARK_PLACEMENT, WIRE_PLACEMENT, campaign_json, campaign_label, campaign_solve_json, pin, pinned_bytes, read_pin, require,
     resource_refusal, shard_suffix, write,
 )
 from .pact_campaign_jobs import world_size
@@ -41,6 +41,8 @@ RECORDS = Path("/mnt/shared/prismaquant/campaigns")
 LEDGER = Path.home() / ".local/state/prismaquant/controller.sqlite3"
 GPU = {"capture-routes", "capture", "wire", "stage1", "measure", "stage4"}
 JOINS = {"wire", "stage1", "stage2", "stage4"}
+STAGE_HOURS = {"capture-routes": 6, "capture": 24, "wire": 6, "stage1": 24, "export-arm": 6,
+               "measure": 6, "stage4": 12, "price": 2, "solve": 6, "select": 2, "package": 6, "verify": 6}
 
 
 # These stages write absolute references. Keep their private version paths stable.
@@ -144,37 +146,60 @@ def _recipe(spec, until):
     return raw, docs
 
 
+def _time_limits(layer):
+    if "walltime_s" in layer and "ttl_s" not in layer:
+        return layer | {"ttl_s": layer["walltime_s"]}
+    if "ttl_s" in layer and "walltime_s" not in layer:
+        return layer | {"walltime_s": layer["ttl_s"]}
+    return layer
+
+
 def _stage_resources(profile, name, placement=None, allowed_hosts=None):
     stage = stage_of(name)
     overrides = profile.get("stages", {})
-    values = profile["resources"] | overrides.get(stage, {}) | overrides.get(name, {})
+    common = _time_limits(profile["resources"])
+    if stage == "select" and placement is not None:
+        common = common | {"placement": placement}
+    values = common | _time_limits(overrides.get(stage, {})) | _time_limits(overrides.get(name, {}))
     if name in JOINS:
         if stage in GPU:
             # Only placement carries over from a GPU row to its CPU join.
-            values = dict(profile["resources"], placement=values.get("placement", "portable"))
-        values.update(overrides.get(f"join-{name}", {}))
+            values = dict(common, placement=values.get("placement", "portable"))
+        values.update(_time_limits(overrides.get(f"join-{name}", {})))
         values.update(gpus=0, exclusive=None)
+    elif stage in {"price", "solve", "select"}:
+        values.setdefault("gpus", 0)
+        require(values["gpus"] == 0, f"{stage} does not use a GPU")
+        values.setdefault("placement", "x86_64")
     elif stage in GPU or placement:
         values.setdefault("gpus", 1)
         require(values["gpus"] == 1, f"{stage} requires one device")
         if placement:
             values["placement"] = placement
-        host = values.get("placement", "")
-        if host.startswith("host:") and values.get("exclusive") == "gb10":
-            values["exclusive"] = host[5:] if host[5:] in SPARK_PLACEMENT["allowed_hosts"] else None
-    if values.get("gpus") or stage in {"price", "solve", "select"}:
+    spark_hosts = SPARK_PLACEMENT["allowed_hosts"]
+    host = values.get("placement")
+    if values.get("exclusive") == "gb10" and isinstance(host, str) and host.startswith("host:"):
+        if host[5:] in spark_hosts:
+            values["exclusive"] = host[5:]
+        elif stage == "wire" and placement:
+            # The GB10 lease applies only to Spark wire producers.
+            values["exclusive"] = None
+    if values.get("gpus"):
         values.setdefault("placement", "aarch64")
     if stage == "measure":
         values.setdefault("cores", 5)
         require(values["cores"] == 5, "Stage 2 requires five cores")
     if stage == "export-arm":
         values.setdefault("placement", "x86_64")
+    seconds = 3600 if name in JOINS else 3600 * STAGE_HOURS.get(stage, 1)
+    values.setdefault("walltime_s", seconds)
+    values.setdefault("ttl_s", seconds)
     req = ResourceReq(**values)
-    if req.gpus:
+    if req.gpus and allowed_hosts is None and stage != "wire":
+        allowed_hosts = spark_hosts
+    if req.gpus or req.exclusive or allowed_hosts is not None:
         from .dag_flux_backend import worker_hosts
         hosts = worker_hosts(req)
-        if allowed_hosts is None and stage != "wire":
-            allowed_hosts = SPARK_PLACEMENT["allowed_hosts"]
         require(allowed_hosts is None or set(hosts) <= set(allowed_hosts), f"{stage} placement differs from eligible workers")
     require(req.output_bytes > 0, f"missing byte claim for {stage}")
     return req
@@ -191,6 +216,13 @@ def _solve_spec(cases, accepted):
 
 def _draw_inputs(draw):
     return {k: v for k, v in draw.items() if k not in ("capture", "wire", "stage1", "capture-routes")}
+
+
+def _draw_options(draw, stage):
+    options = draw.get(stage, {})
+    if stage == "stage1":
+        return {"experts_per_shard": draw["wire"]["experts_per_shard"]} | options
+    return options
 
 
 def _prepare(docs, name, parents, row=None):
@@ -251,7 +283,10 @@ def _prepare(docs, name, parents, row=None):
             arms[label] = _stage_pins(parents[f"export-arm[{label}]"], "manifest", "export_binding") | dict(
                 purpose=stage, census=[measured[f"census/{r}"] for r in ranks],
                 trials=[measured[f"trials/{r}"] for r in ranks])
-        return measurement.get("join", {}) | common | plan | dict(
+        join = measurement.get("join", {}) | common
+        if stage == "canary":
+            join.pop("affine_latency", None)
+        return join | plan | dict(
             catalog=parents["stage1"]["catalog"], arms=arms, execution_order=parents[f"measure[{canary}]"]["execution_order"])
     if stage == "stage4":
         options = docs["selection"]["stage4"]
@@ -288,7 +323,7 @@ def _prepare(docs, name, parents, row=None):
                 item = request["arms"][arm]
                 item["checkpoint_mounts"] = export["checkpoint_mounts"]
         return request
-    options = draw.get(stage, {})
+    options = _draw_options(draw, stage)
     if row:
         plan["row"] = row
     return options | plan | dict(measurement=options.get("measurement", {}) | common)
@@ -354,7 +389,7 @@ def _graph(docs, out, until, source):
         plan = campaign_json(codec.encoded(plan))
         plan_digest = codec.sha256(plan)
         for stage in ("wire", "stage1"):
-            options = docs["draw"][stage]
+            options = _draw_options(docs["draw"], stage)
             spec = dict(options, stage="wire-shard" if stage == "wire" else stage,
                         plan_inputs=dict(sha256=plan_digest), topology=dict(sha256=plan["topology_sha256"]),
                         measurement=options.get("measurement", {}) | _draw_inputs(docs["draw"]))
@@ -377,11 +412,13 @@ def _graph(docs, out, until, source):
     def build(name):
         stage = stage_of(name)
         row = rows.get(stage, {}).get(name)
-        placement = row and row["placement"]["placement"]
+        location = row["placement"] if row else {}
         if stage == "export-arm" and policy.get("export", {}).get("device") == "cuda":
-            placement = "aarch64"
+            location = SPARK_PLACEMENT
+        if stage == "select" and docs["selection"].get("select", {}).get("fill_control") is not None:
+            location = SPARK_PLACEMENT
         return Node((*launcher, "--worker", stage),
-                    resource_req=_stage_resources(profile, name, placement, row and row["placement"]["allowed_hosts"]),
+                    resource_req=_stage_resources(profile, name, location.get("placement"), location.get("allowed_hosts")),
                     revision=revisions.get(name),
                     input_pins=dict(code=codec.sha256(source), output_root=codec.sha256(str(out))))
 
@@ -906,7 +943,9 @@ def run_campaign(spec, out, *, until="verify", dry_run=False, backend=None, ledg
     spec, out = Path(spec).resolve(), Path(out).resolve()
     raw, docs = _recipe(spec, until)
     profile = docs["execution"]
+    caps = {p["placement"]: len(p["allowed_hosts"]) for p in WIRE_PLACEMENT.values()}
     limits = dict(max_concurrent=check.integer(profile.get("max_concurrent", 8), where="max_concurrent", minimum=1),
+                  max_concurrent_per_placement=caps | placement_limits(profile.get("max_concurrent_per_placement", {})),
                   max_retries=check.integer(profile.get("max_retries", 2), where="max_retries", minimum=0))
     saved = campaign_status(out) if dry_run and (out / "status.json").exists() else {}
     from .dag_flux_backend import FluxBackend, flux

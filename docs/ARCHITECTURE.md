@@ -26227,11 +26227,31 @@ Set CPU placement and claims in `execution.stages` under `join-wire`, `join-stag
 The joins of GPU rows inherit common resources and the stage placement. They request no GPU or exclusive lease.
 Stage 4 measures the teacher before the control and candidate arms.
 The joins require all rows. Stage 1 refuses a mix of observed and absent numeric classes.
+The canary joins one uniform arm to establish execution order. Only the full Stage 2 join uses
+`measurement.join.affine_latency`. It reuses the canary census and trials with their original pins.
+The controller defaults `price`, `solve` and `select` to `x86_64` with zero GPUs.
+Selection with `fill_control` uses the Spark pool. Its stage placement can select a worker in that pool.
+Set `execution.stages.<stage>.exclusive` to request a Spark lease for a CPU stage.
+
+Set positive integer `walltime_s` and `ttl_s` in `execution.resources` or `execution.stages` by stage or exact row name.
+Flux enforces the wall time. The exclusive lease uses the TTL.
+At each scope, one limit sets both values. Set both limits at the same scope to give them different values.
+The defaults are 24 hours for capture and Stage 1, 12 for Stage 4 and six for route capture,
+wire, export, measurement, solve, package and verification. Price and selection get two hours.
+CPU joins and other stages get one hour. An expired lease does not prove that the worker stopped.
 
 The controller checks each GPU row against its eligible hosts before submission.
 An x86 GPU request selects the ROCm producer. A CPU request for the same architecture selects the storage pool.
 Portable GPU requests use the CUDA pool. The wire planner assigns work across pinned producer platforms.
 Workers can share work within one platform. A retry keeps its platform, image and batch limit.
+The wire planner sums relative host speeds for each eligible platform. The defaults are 1 per CUDA host
+and 0.88 per ROCm host. Set `draw.wire.wire_speeds` to a map of eligible host names and positive relative speeds.
+When any producer has discrete VRAM, each routed unit needs positive integer rows and columns for the batch limit.
+Stage 1 inherits `draw.wire.experts_per_shard` if its own width is absent. It keeps each wire shard's exact bounds.
+Set `draw.stage1.stage1_planning` to a pinned profile with `plan_inputs_sha256`, layer costs, host budgets and
+`boundary_slot_bytes`. The optional positive integer `max_span_layers` in that profile bounds each contiguous span.
+The planner accounts for the entire sweep and boundary plane. It uses distinct hosts when feasible.
+For fixed widths, set `layers_per_shard` separately on wire and Stage 1. Omit it on Stage 1 with a planning profile.
 Container rows mount the PrismaQuant engines and the pinned Tessera native wire directory read-only
 for the worker architecture. The wire library digest and ABI must match the campaign runtime pin.
 The controller refuses missing wire pins and checks both directory paths before and after symlink resolution.
@@ -26255,6 +26275,11 @@ Package execution and acceptance check the price inputs against the plan and top
 `dag_reconciler.py` locks one local SQLite ledger for all campaigns in the records directory.
 The owner pin `records/pins/controller.json` binds the controller host and ledger path.
 The controller recovers byte claims and leases from shared intents before admission.
+It interleaves placements by queue depth and preserves graph order within each round.
+`execution.max_concurrent` defaults to eight. `execution.max_concurrent_per_placement` sets positive slot limits
+by placement. Each wire pool defaults to one slot per eligible host. Pending and unknown jobs retain their slots.
+The controller checks every intent on each tick. It skips a terminal write only when the pin digest and ledger row
+still match and no claim remains. A new controller or owner pin triggers a full rebuild.
 `dag_flux_backend.py` checks native Flux results and owns the exclusive drains.
 `artifact_store.py` seals accepted trees read-only. It hashes each physical file once per tree
 and verifies each name, including hard links across revisions. Each controller verifies each accepted pin once per process.

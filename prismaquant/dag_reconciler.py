@@ -1,5 +1,6 @@
 """Serialize admission locally. Durable attempt intents cover the whole admission domain."""
 
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 import fcntl
@@ -11,7 +12,7 @@ import sqlite3
 
 from .dag_graph import CampaignGraph
 from .dag_protocol import (
-    DiskUsage, ExclusiveLease, FailureClass, JobBackend, JobSpec, JobState, JobStatus, ResourceReq, SubmissionRecord, check,
+    DiskUsage, ExclusiveLease, FailureClass, JobBackend, JobSpec, JobState, JobStatus, ResourceReq, SubmissionRecord, check, placement_limits,
 )
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .mount_facts import descriptor_mount_id, find_mount
@@ -93,14 +94,23 @@ class ControllerLedger:
             fcntl.flock(lock, fcntl.LOCK_EX)
             yield
 
-    def record(self, record, status, claims):
-        key = (record.node_key, record.attempt)
+    @staticmethod
+    def row(record, status):
         lease = record.lease
+        return (record.node_key, record.attempt, record.submission_id, status.state, status.failure,
+                lease and lease.resource_id, lease and lease.expires_at)
+
+    def unclaimed(self):
+        return set(self.db.execute("""SELECT node,attempt,id,state,failure,resource,expires FROM attempts AS a
+            WHERE NOT EXISTS (SELECT 1 FROM claims WHERE node=a.node AND attempt=a.attempt)"""))
+
+    def record(self, record, status, claims):
+        row = self.row(record, status)
+        key = row[:2]
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             self.db.execute("""INSERT OR REPLACE INTO attempts(node,attempt,id,state,failure,resource,expires)
-                               VALUES (?,?,?,?,?,?,?)""", (*key, record.submission_id, status.state, status.failure,
-                                lease and lease.resource_id, lease and lease.expires_at))
+                               VALUES (?,?,?,?,?,?,?)""", row)
             self.db.execute("DELETE FROM claims WHERE node=? AND attempt=?", key)
             if status.active:
                 self.db.executemany("INSERT INTO claims VALUES (?,?,?,?)",
@@ -151,17 +161,20 @@ def _spec(doc):
 
 class Reconciler:
     def __init__(self, graph: CampaignGraph, backend: JobBackend, ledger: ControllerLedger, pins: Path, *,
-                 max_concurrent=8, max_retries=2, ceiling=0.88, usage=filesystem_usage, gate=None):
+                 max_concurrent=8, max_concurrent_per_placement=None, max_retries=2, ceiling=0.88, usage=filesystem_usage, gate=None):
         self.gate = gate
         self.graph, self.backend, self.ledger = graph, backend, ledger
         self.pins = Path(pins).resolve()
         self.intents = self.pins / "intents"
         self.max_concurrent = check.integer(max_concurrent, where="max_concurrent", minimum=1)
+        self.caps = placement_limits({} if max_concurrent_per_placement is None else max_concurrent_per_placement)
         self.max_retries = check.integer(max_retries, where="max_retries", minimum=0)
         self.ceiling = Fraction(str(ceiling))
         check.require(0 < self.ceiling <= Fraction(88, 100), "invalid filesystem ceiling")
         self.usage = usage
         self.verified = {}
+        self.terminal = {}
+        self.owner = None
 
     def _pin(self, record):
         return self.pins / f"{record.node_key}.{record.attempt}.json"
@@ -176,6 +189,8 @@ class Reconciler:
     def _recover(self):
         """Restore every active claim, including attempts outside the selected graph."""
         active, history = {}, {}
+        persisted = self.ledger.unclaimed()
+        terminal = {}
         lookup = getattr(self.backend, "accounting_record", self.backend.reconcile)
         for path in sorted(self.intents.glob("*.json")):
             raw, identity = read_document(path, 16 << 20)
@@ -190,7 +205,8 @@ class Reconciler:
             ack = path.with_suffix(".ack")
             submitted = _read_attempt(ack)["id"] if ack.exists() else None
             if pin.exists():
-                saved = _read_attempt(pin)
+                raw = read_document(pin, 16 << 20)[0]
+                saved = decode_document(raw)
                 check.require(saved["node_key"] == key and saved["attempt"] == spec.attempt
                               and saved["intent"] == codec.sha256(intent), "conflicting terminal pin")
                 job = JobStatus(JobState(saved["state"]), FailureClass(saved["failure"]) if saved["failure"] else None,
@@ -201,7 +217,10 @@ class Reconciler:
                 else:
                     check.require(not job.active and record.submission_id, "unconfirmed terminal pin")
                 check.require(submitted == record.submission_id, "terminal pin differs from acknowledgement")
-                self.ledger.record(record, job, {})
+                attempt_key = key, spec.attempt
+                digest = terminal[attempt_key] = bytes_sha256hex(raw)
+                if self.terminal.get(attempt_key) != digest or self.ledger.row(record, job) not in persisted:
+                    self.ledger.record(record, job, {})
             else:
                 observed = lookup(key)
                 if (observed is None or observed.attempt < spec.attempt) and (submitted or path.with_suffix(".unknown").exists()):
@@ -233,7 +252,7 @@ class Reconciler:
                 job = _UNKNOWN
                 self.ledger.record(record, job, intent["claims"])
             history[key, record.attempt] = (spec, record, job, intent)
-        for row in self.ledger.db.execute("SELECT node,attempt FROM attempts WHERE state IN ('PENDING','RUNNING','UNKNOWN')"):
+        for row in self.ledger.db.execute("SELECT node,attempt FROM attempts"):
             check.require(row in history, "missing durable reservation")
         if hasattr(self.backend, "attempts"):
             check.require(self.backend.attempts() <= history.keys(), "native attempt without durable intent")
@@ -253,6 +272,7 @@ class Reconciler:
                 job = polled.get(record.submission_id, _UNKNOWN)
                 self.ledger.record(record, job, intent["claims"])
             latest[key] = (spec, record, job, intent)
+        self.terminal = terminal
         return latest
 
     def _outcome(self, name, bound, item, result):
@@ -286,6 +306,7 @@ class Reconciler:
                 check.require(codec.encoded(decode_document(raw)) == codec.encoded(data), f"conflicting pin for {name}")
             else:
                 digest = _publish_attempt(pin, data)
+                self.terminal[record.node_key, record.attempt] = digest
             if job.state == JobState.SUCCEEDED:
                 self.verified[digest] = outputs
                 result.accepted[name] = bound.accepted(outputs)
@@ -299,10 +320,14 @@ class Reconciler:
         self.pins.mkdir(parents=True, exist_ok=True)
         path = self.pins / "controller.json"
         owner = dict(host=socket.gethostname(), ledger=str(self.ledger.path))
-        if path.exists():
-            check.require(_read_attempt(path) == owner, f"different controller owns {path}")
-        else:
+        if not path.exists():
             _publish_attempt(path, owner)
+        raw, generation = read_document(path, 16 << 20)
+        check.require(decode_document(raw) == owner, f"different controller owns {path}")
+        if generation != self.owner:
+            self.owner = generation
+            self.terminal.clear()
+            self.verified.clear()
         self.intents.mkdir(exist_ok=True)
         return self._recover()
 
@@ -352,16 +377,29 @@ class Reconciler:
             self._release(saved)
             if result.halted or result.coverage:
                 return result
-            slots = self.max_concurrent - sum(j.active for j in result.jobs.values())
+            active = Counter(saved[result.records[n].node_key][0].resource_req.placement
+                             for n, job in result.jobs.items() if job.active)
+            slots = self.max_concurrent - active.total()
+            # Interleave ready placements by queue depth. Keep graph order within each round.
+            depth, ready = active.copy(), {}
             for name, bound in result.bound.items():
                 prior = result.records.get(name)
                 if prior and (result.jobs[name].failure != FailureClass.TRANSIENT_INFRA
                               or prior.attempt > self.max_retries):
                     continue
+                placement = bound.spec.resource_req.placement
+                ready[name] = depth[placement]
+                depth[placement] += 1
+            for name in sorted(ready, key=ready.get):
+                bound = result.bound[name]
+                prior = result.records.get(name)
+                key, req = bound.spec.node_key, bound.spec.resource_req
                 if slots <= 0:
                     result.waiting[name] = "concurrency limit"
                     continue
-                key, req = bound.spec.node_key, bound.spec.resource_req
+                if active[req.placement] >= self.caps.get(req.placement, self.max_concurrent):
+                    result.waiting[name] = f"concurrency limit on {req.placement}"
+                    continue
                 claims, capacity = storage_claims(req, self.usage, self.ceiling)
                 for fs, size in claims.items():
                     free = capacity[fs] - self.ledger.reserved(fs)
@@ -400,5 +438,6 @@ class Reconciler:
                 self.ledger.record(replace(record, lease=lease), job, claims)
                 result.records[name], result.jobs[name] = record, job
                 result.waiting.pop(name, None)
+                active[req.placement] += 1
                 slots -= 1
             return result
