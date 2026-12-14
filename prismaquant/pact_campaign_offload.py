@@ -12,7 +12,7 @@ from .file_identity import file_stat_signature
 from .digests import DIRECT_ASCII_SPACED_STRICT, FILE_BLOCK_BYTES, IncrementalSha256
 from .ngram_source import _ngram_layout, table_patterns, table_tensors, validate_table_headers
 from .safetensors_header import read_descriptor_header
-from .staged_manifest import open_regular
+from .staged_manifest import open_directory, open_regular
 from .pact_campaign_ranks import campaign_rank_count, expert_ranks, producer_parallelism
 from .pact_campaign_io import bind_source, campaign_json, pin, read_pin, require, source_model_config, write
 from .pact_campaign_roles import validate_serving_targets
@@ -95,6 +95,7 @@ def _split_planes(path, directory, names, tables):
         require(cursor == size, "source payload size differs")
         for name, (target, digest) in outputs.items():
             target.flush()
+            os.fsync(target.fileno())
             os.fchmod(target.fileno(), 0o444)
             files[name] = dict(sha256=digest.hexdigest(), generation=file_stat_signature(os.fstat(target.fileno())))
         _generation(path, source, before)
@@ -115,24 +116,30 @@ def prepare_table_shards(model, output, *, file_backed_tables=None):
         by_file[name].add(key)
     origin = dict(model=str(model), config_sha256=bytes_sha256hex(config), index_sha256=codec.sha256(mapping),
                   file_backed_tables=list(patterns))
-    def generations(root):
-        return {p.name: list(file_stat_signature(p.lstat())) for p in root.iterdir()
-                if p.name != "table-preparation.json" and p.is_file()}
+    def generations(root, *, strict=False):
+        entries = {}
+        for path in root.iterdir():
+            info = path.lstat()
+            regular = stat.S_ISREG(info.st_mode)
+            require(regular or not strict, f"invalid table preparation entry at {path}")
+            if path.name != "table-preparation.json" and (regular or (not strict and path.is_file())):
+                entries[path.name] = list(file_stat_signature(info))
+        return entries
 
-    if output.exists():
+    if output.exists() or output.is_symlink():
         marker = output / "table-preparation.json"
         require(stat.S_ISDIR(output.lstat().st_mode) and marker.exists()
                 and stat.S_ISREG(marker.lstat().st_mode) and not marker.lstat().st_mode & 0o222,
                 "missing sealed table preparation")
         saved = campaign_json(marker.read_bytes())
         require(saved["origin"] == origin and saved["request"]["model"] == str(output)
-                and saved["source"] == generations(model) and saved["view"] == generations(output),
+                and saved["source"] == generations(model) and saved["view"] == generations(output, strict=True),
                 "stale table preparation")
         return saved["request"]
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent) as pending:
         root = Path(pending)
-        splits, hashes, headers = {}, {}, {}
+        splits, dedicated, hashes, headers = {}, {}, {}, {}
         for name, keys in by_file.items():
             path = model / name
             selected = keys & tables.keys()
@@ -145,10 +152,28 @@ def prepare_table_shards(model, output, *, file_backed_tables=None):
                 os.link(path, root / name)
             if selected:
                 dest = mapping[next(iter(selected))]
-                current = read_tensor_header(root / dest)
+                if name in splits:
+                    current = read_tensor_header(root / dest)
+                    hashes[dest] = splits[name]["files"][dest]["sha256"]
+                else:
+                    with os.fdopen(open_regular(root / dest), "rb") as source:
+                        fd = source.fileno()
+                        before = file_stat_signature(os.fstat(fd))
+                        digest = IncrementalSha256()
+                        current, base, size = read_descriptor_header(fd, loads=campaign_json,
+                            consume=lambda prefix, blob: digest.update(prefix + blob))
+                        current.pop("__metadata__", None)
+                        source.seek(base)
+                        for offset in range(base, size, FILE_BLOCK_BYTES):
+                            count = min(FILE_BLOCK_BYTES, size - offset)
+                            chunk = source.read(count)
+                            require(len(chunk) == count, f"short shard read at {path}")
+                            digest.update(chunk)
+                        _generation(root / dest, source, before)
+                        _generation(path, source, before)
+                        dedicated[dest], hashes[dest] = list(before), digest.hexdigest()
                 require(current.keys() == selected, f"wrong shared shard roster at {dest}")
                 headers.update(current)
-                hashes[dest] = splits[name]["files"][dest]["sha256"] if name in splits else file_sha256hex(root / dest)
         validate_table_headers(headers, offload=True)
         for path in model.iterdir():
             if path.name != INDEX and path.suffix in (".json", ".txt", ".jinja", ".model"):
@@ -156,7 +181,12 @@ def prepare_table_shards(model, output, *, file_backed_tables=None):
                 os.link(path, root / path.name)
         def seal(name, value):
             ref = write(root, name, codec.encoded(value))
-            (root / name).chmod(0o444)
+            fd = open_regular(root / name)
+            try:
+                os.fchmod(fd, 0o444)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
             return dict(ref, path=str(output / name))
         seal(INDEX, dict(weight_map=mapping))
         index = seal("ngram.index.json", dict(weight_map={k: mapping[k] for k in tables}))
@@ -166,14 +196,23 @@ def prepare_table_shards(model, output, *, file_backed_tables=None):
                        content_sha256=DIRECT_ASCII_SPACED_STRICT.sha256(hashes), split_sources=splits))
         request = dict(model=str(output), file_backed_tables=list(patterns),
                        disk_offload=dict(index=index, sha256sums=sums, row_binding=binding))
-        source, view = generations(model), generations(root)
+        source, view = generations(model), generations(root, strict=True)
         for name, split in splits.items():
             require(source[name] == list(split["generation"]) and all(
                 view[k] == list(v["generation"]) for k, v in split["files"].items()), "source changed during split")
+        require(all(source.get(name) == before == view.get(name) for name, before in dedicated.items()),
+                "dedicated table shard changed during preparation")
         require((model / "config.json").read_bytes() == config and codec.sha256(loader_inventory(model)) == origin["index_sha256"],
                 "checkpoint changed during split")
         seal("table-preparation.json", dict(request=request, origin=origin, source=source, view=view))
-        root.rename(output)
+        with ExitStack() as stack:
+            directory = open_directory(root)
+            stack.callback(os.close, directory)
+            parent = open_directory(output.parent)
+            stack.callback(os.close, parent)
+            os.fsync(directory)
+            root.rename(output)
+            os.fsync(parent)
     return request
 
 
@@ -343,8 +382,10 @@ def read_rank_frame_receipt(plan, modules, checkpoint, campaign):
         local = frames[rank % tp].copy()
         for name, ids in owned.items():
             roles = modules[name]["roles"]
-            keys = {r["wire"] for r in roles if r["expert"] in ids}
-            require(keys and keys.isdisjoint(r["wire"] for r in roles if r["expert"] not in ids)
+            selected = [r for r in roles if r["expert"] in ids]
+            keys = {r["wire"] for r in selected}
+            require({r["expert"] for r in selected} == set(ids)
+                    and keys.isdisjoint(r["wire"] for r in roles if r["expert"] not in ids)
                     and {r["wire"] for r in roles} == local[name].keys(), "ambiguous EP wire ownership")
             local[name] = {k: local[name][k] for k in keys}
         result.append(local)

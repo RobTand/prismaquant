@@ -38,9 +38,11 @@ def expert_ranks(plan):
 
 def producer_parallelism(plan, frames):
     tp = plan["tensor_parallel"]
+    owners = expert_ranks(plan)
+    require(len(frames) == len(owners), "producer frame count differs from plan")
     return dict(tp_size=tp, ep_size=plan["expert_parallel"], world_size=len(frames),
                 ranks=[dict(rank=r, tp_rank=r % tp, ep_rank=r // tp, local_expert_ids=ids,
-                            rank_frames_sha256=codec.sha256(frames[r])) for r, ids in enumerate(expert_ranks(plan))])
+                            rank_frames_sha256=codec.sha256(frames[r])) for r, ids in enumerate(owners)])
 
 
 def require_expert_ranks(plan, rows):

@@ -1129,7 +1129,7 @@ def _catalog_parallelism(plan, topology, fit=None):
     if "fixed_resident" in topology:
         # The header-only plan has TP estimates until the routed owners are known.
         count = len(topology["fixed_resident"])
-        estimate = fit is None and "world_size" not in topology and ("profile" in plan or not plan.get("stacks"))
+        estimate = "world_size" not in topology and ("profile" in plan or not plan.get("stacks"))
         require(count == degree or (estimate and count == dimensions["tp_size"]),
                 "catalog topology rank count differs")
     if fit is not None and "ranks" in fit:

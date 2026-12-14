@@ -193,6 +193,44 @@ def test_ep_join_and_report_replay_each_rank(tmp_path):
         assemble_stage2(spec, tmp_path, tmp_path / "missing")
 
 
+def test_report_accepts_profile_topology_with_tp_header_estimates(tmp_path):
+    from types import SimpleNamespace
+    from prismaquant.digests import DIRECT_ASCII_STRICT as codec
+    from prismaquant.pact_campaign_io import write
+    from prismaquant.pact_campaign_report import _catalog_parallelism, _realized_wire_formats
+    from tests.pact_v2_fixtures import BF
+
+    roles = [dict(expert=i, role=role, tensor=f"router.{i}.{role}.weight", rows=32, cols=256, q256=1024)
+             for i in range(4) for role in ("gate_proj", "up_proj", "down_proj")]
+    units = {r["tensor"].removesuffix(".weight"): dict(tensor=r["tensor"]) for r in roles}
+    topology = dict(fixed_resident=[5], fixed_wire_manifest={}, blocks=[dict(module="router", members=list(units))])
+    plan = dict(_ep_plan(), profile="fixture", fixed_members={}, source_keys={}, expert_units=units,
+                runtime_modules={"router": "router"})
+    fit = dict(tp_size=1, ep_size=2, ranks=[dict(rank=0), dict(rank=1)])
+    assert _catalog_parallelism(plan, topology, fit) == {"tp_size": 1, "ep_size": 2}
+    with pytest.raises(ValueError, match="fit ranks"):
+        _catalog_parallelism(plan, topology, dict(fit, ranks=fit["ranks"][:1]))
+    with pytest.raises(ValueError, match="rank count"):
+        _catalog_parallelism(plan, dict(topology, world_size=2), fit)
+
+    def put(name, value):
+        return write(tmp_path, name, codec.encoded(value))
+
+    fmt = BF + "_R1024"
+    manifest = put("manifest", dict(modules=dict(router=dict(family="TESSERA_BF16", roles=roles, structure="routed_moe")),
+                                   totals=dict(per_rank=fit)))
+    export = put("export", dict(manifest_sha256=manifest["sha256"], rank_frames=[
+        dict(router={"first": dict(bytes=9)}), dict(router={"second": dict(bytes=13)})]))
+    scope = SimpleNamespace(operators={}, tensor_parallel=2)
+    receipt = SimpleNamespace(scope=scope, evidence={"manifest/fit": SimpleNamespace(**manifest),
+                                                     "export/fit": SimpleNamespace(**export)})
+    prices = dict(inputs=dict(topology=put("topology", topology)), input_directory=str(tmp_path), stock=[], fixed_frames={},
+                  rank_wire_bytes={f"{fmt}/router": {"0": 9, "1": 13}})
+    schedule = SimpleNamespace(fixed_owners=(), fixed_wire=0, fixed_resident=[5, 5],
+                               blocks=((SimpleNamespace(assignment=dict.fromkeys(units, fmt)),),))
+    assert _realized_wire_formats(prices, schedule, receipt, plan, tmp_path) == {fmt}
+
+
 @pytest.mark.parametrize("change", [dict(local_expert_ids={}), dict(ep_size=1), dict(peak_memory_bytes=None),
                                     dict(collective_bytes=-1), dict(fixed_modules=[]),
                                     dict(world_rank=0), dict(global_expert_order={"router": [0, 1, 2]})])
@@ -314,10 +352,14 @@ def test_raw_table_split_and_shared_lease(tmp_path, monkeypatch):
 
 def test_dedicated_table_is_not_rewritten_and_mutation_cannot_publish(tmp_path, monkeypatch):
     from prismaquant import pact_campaign_offload as offload
+    from prismaquant.digests import file_sha256hex
+    from prismaquant.pact_campaign_io import read_pin
     dedicated = _table_checkpoint(tmp_path / "dedicated", False)
     dedicated.chmod(0o444)
-    offload.prepare_table_shards(dedicated.parent, tmp_path / "view")
-    assert dedicated.samefile(tmp_path / "view" / dedicated.name)
+    view = tmp_path / "view"
+    request = offload.prepare_table_shards(dedicated.parent, view)
+    assert dedicated.samefile(view / dedicated.name)
+    assert read_pin(view, request["disk_offload"]["sha256sums"]) == {dedicated.name: file_sha256hex(dedicated)}
     source = _table_checkpoint(tmp_path / "raw", True)
     before = offload._generation
     def replace_source(path, stream, signature):
@@ -328,6 +370,60 @@ def test_dedicated_table_is_not_rewritten_and_mutation_cannot_publish(tmp_path, 
     with pytest.raises(ValueError, match="changed during read"):
         offload.prepare_table_shards(source.parent, tmp_path / "rejected")
     assert not (tmp_path / "rejected").exists()
+
+
+@pytest.mark.parametrize("step", ["read_descriptor_header", "_ngram_layout"])
+def test_dedicated_table_rejects_mutation_before_seal(tmp_path, monkeypatch, step):
+    from prismaquant import pact_campaign_offload as offload
+
+    source = _table_checkpoint(tmp_path / "raw", False)
+    output = tmp_path / "rejected"
+    original = getattr(offload, step)
+
+    def change_shard(*args, **kwargs):
+        result = original(*args, **kwargs)
+        with source.open("ab") as shard:
+            shard.write(b"changed")
+        return result
+
+    monkeypatch.setattr(offload, step, change_shard)
+    with pytest.raises(ValueError, match="shard changed"):
+        offload.prepare_table_shards(source.parent, output)
+    assert not (output / "table-preparation.json").exists()
+    assert not output.exists()
+
+
+def test_table_preparation_rejects_dangling_output_before_split(tmp_path, monkeypatch):
+    from prismaquant import pact_campaign_offload as offload
+
+    source = _table_checkpoint(tmp_path / "raw", True)
+    output = tmp_path / "view"
+    output.symlink_to(tmp_path / "missing")
+    monkeypatch.setattr(offload, "_split_planes", lambda *args: pytest.fail("split a shard for a dangling output"))
+    with pytest.raises(ValueError, match="missing sealed table preparation"):
+        offload.prepare_table_shards(source.parent, output)
+    assert output.is_symlink()
+
+
+@pytest.mark.parametrize("entry", ["directory", "symlink", "fifo"])
+def test_table_preparation_reuse_rejects_nonregular_entries(tmp_path, entry):
+    import os
+    from prismaquant import pact_campaign_offload as offload
+
+    source = _table_checkpoint(tmp_path / "raw", False)
+    (source.parent / ".cache").mkdir()
+    output = tmp_path / "view"
+    request = offload.prepare_table_shards(source.parent, output)
+    assert offload.prepare_table_shards(source.parent, output) == request
+    extra = output / "unexpected"
+    if entry == "directory":
+        extra.mkdir()
+    elif entry == "symlink":
+        extra.symlink_to(tmp_path / "missing")
+    else:
+        os.mkfifo(extra)
+    with pytest.raises(ValueError, match="invalid table preparation entry"):
+        offload.prepare_table_shards(source.parent, output)
 
 
 @pytest.mark.parametrize("change", ["mtime", "inode", "size", "mode", "ctime"])
@@ -438,3 +534,23 @@ def test_tp_slicer_frames_follow_each_ep_owner(tmp_path, monkeypatch):
     roles.append(dict(expert=0, wire="w2"))
     with pytest.raises(ValueError, match="ambiguous EP"):
         read_rank_frame_receipt(plan, modules, tmp_path, {})
+
+
+@pytest.mark.parametrize("count", [1, 3])
+def test_producer_parallelism_rejects_frame_count_mismatch(count):
+    from prismaquant.pact_campaign_offload import producer_parallelism
+
+    with pytest.raises(ValueError, match="producer frame count"):
+        producer_parallelism(_ep_plan(), [{}] * count)
+
+
+def test_rank_frame_receipt_rejects_missing_owned_expert(tmp_path, monkeypatch):
+    from prismaquant import pact_campaign_io
+    from prismaquant.pact_campaign_offload import read_rank_frame_receipt
+
+    roles = [dict(expert=i, wire=f"w{i}") for i in (0, 2, 3)]
+    frames = [dict(router={r["wire"]: dict(bytes=1) for r in roles})]
+    monkeypatch.setattr(pact_campaign_io, "runtime_command", lambda *args: frames)
+    modules = dict(router=dict(roles=roles, member_order=[], source_roles=[]))
+    with pytest.raises(ValueError, match="ambiguous EP"):
+        read_rank_frame_receipt(_ep_plan(), modules, tmp_path, {})
