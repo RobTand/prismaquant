@@ -1,8 +1,4 @@
-"""The opt-in Rust route-trace engine may change speed, never an outcome.
-
-Unset config runs the Python reference. A configured engine that is unusable, crashes, or answers
-wrongly raises; only exit status 2 with no output, or input outside the exact domain, runs Python.
-"""
+"""Only a well-formed answer from the pinned trace engine can qualify a rank."""
 import errno
 import hashlib
 import json
@@ -15,7 +11,6 @@ import pytest
 
 from prismaquant import frontier_trace_rs as rs
 from prismaquant.rust_engines import RustEnvError, locate_engine
-from prismaquant import tessera_route_trace_gate as gate
 
 REAL = dict(zip((rs.BINARY_ENV, rs.PIN_ENV), locate_engine("pq-frontier-trace-rs")))
 FIELDS = ["rank", "world_size", "rank_source", "rank_conflict", "platform", "identity_version"]
@@ -30,7 +25,6 @@ TRACE = {"schema": rs.TRACE_SCHEMA, "grade": "exact", "header": HEADER, "histogr
 def engine_off(monkeypatch):
     for name in (rs.BINARY_ENV, rs.PIN_ENV):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv(rs.ALWAYS_ENV, "1")
 
 
 @pytest.fixture
@@ -63,14 +57,13 @@ def trace(reply):
 ])
 @pytest.mark.parametrize("payload", [object(), b"{}"])
 def test_bad_config_raises_before_the_input_is_judged(monkeypatch, env, payload):
-    monkeypatch.delenv(rs.ALWAYS_ENV)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     with pytest.raises((rs.FrontierTraceRsError, RustEnvError)):
         rs.route_trace(payload)
 
 
-def test_a_binary_that_is_not_the_pinned_executable_regular_file_raises_before_the_floor(engine, tmp_path, monkeypatch):
+def test_a_binary_that_is_not_the_pinned_executable_regular_file_raises(engine, tmp_path, monkeypatch):
     path = engine()
     pin = os.environ[rs.PIN_ENV]
     real = tmp_path / "real"
@@ -82,7 +75,6 @@ def test_a_binary_that_is_not_the_pinned_executable_regular_file_raises_before_t
     os.mkfifo(tmp_path / "fifo")
     (tmp_path / "plain").write_bytes(path.read_bytes())
     (tmp_path / "plain").chmod(0o644)
-    monkeypatch.delenv(rs.ALWAYS_ENV)
     for bad in (tmp_path / "parent" / "engine", tmp_path / "leaf", tmp_path / "fifo", tmp_path, tmp_path / "missing",
                 tmp_path / "plain"):
         monkeypatch.setenv(rs.BINARY_ENV, str(bad))
@@ -152,21 +144,25 @@ def test_engine_status_other_than_a_clean_decline_raises(engine, code, reply):
         rs.route_trace(b"{}")
 
 
-def test_clean_decline_runs_python(engine):
+def test_clean_decline_is_an_error(engine):
     engine(code=2)
-    assert rs.route_trace(b"{}") is None
+    with pytest.raises(rs.TraceDeclined):
+        rs.route_trace(b"{}")
 
 
-@pytest.mark.parametrize("payload", [{"schema": 1}, bytearray(b"{}"), "\ud800", None, 7])
-def test_input_outside_the_exact_domain_never_reaches_the_engine(engine, payload):
+@pytest.mark.parametrize("payload", [{"a": float("nan")}, bytearray(b"{}"), "\ud800", None, 7])
+def test_unencodable_input_fails_closed(engine, payload):
     engine(code=17)
-    assert rs.route_trace(payload) is None
+    with pytest.raises(rs.FrontierTraceRsError, match="cannot encode"):
+        rs.route_trace(payload)
 
 
-def test_the_size_floor_keeps_small_traces_in_python(engine, monkeypatch):
+@pytest.mark.parametrize("payload", [b"{}", "{}", {}])
+def test_even_small_traces_reach_the_engine(engine, payload, tmp_path):
     engine(code=17)
-    monkeypatch.delenv(rs.ALWAYS_ENV)
-    assert rs.route_trace(b"{}") is None
+    with pytest.raises(rs.FrontierTraceRsError, match="exited 17"):
+        rs.route_trace(payload)
+    assert (tmp_path / "stdin").read_bytes() == b"{}"
 
 
 def test_a_valid_reply_is_unpacked_in_gate_order(engine):
@@ -225,7 +221,8 @@ def test_the_active_integer_digit_limit_travels_with_the_request(engine, tmp_pat
     try:
         for limit in (0, 640, 5000):
             sys.set_int_max_str_digits(limit)
-            assert rs.route_trace(b"{}") is None
+            with pytest.raises(rs.TraceDeclined):
+                rs.route_trace(b"{}")
             assert (tmp_path / "args").read_text().split() == ["trace", str(limit)]
     finally:
         sys.set_int_max_str_digits(old)
@@ -294,12 +291,14 @@ def test_the_real_engine_declines_every_shape_dimension_python_refuses_on_digits
     old = sys.get_int_max_str_digits()
     try:
         sys.set_int_max_str_digits(4300)
-        with pytest.raises(ValueError, match="limit"):
-            gate.parse_route_trace_document(doc, where="t")
-        assert rs.route_trace(doc) is None
+        with pytest.raises(rs.TraceDeclined):
+            rs.route_trace(doc)
         sys.set_int_max_str_digits(0)
-        gate.parse_route_trace_document(doc, where="t")
-        assert (rs.route_trace(doc) is not None) == (not shape.startswith("M{d}"))
+        if shape.startswith("M{d}"):  # M must also fit in a u64.
+            with pytest.raises(rs.TraceDeclined):
+                rs.route_trace(doc)
+        else:
+            assert rs.route_trace(doc)[2]["token_counts"] == [1]
     finally:
         sys.set_int_max_str_digits(old)
 
