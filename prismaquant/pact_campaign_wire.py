@@ -201,7 +201,7 @@ def _wire_sources(source, checkpoint, device):
     from safetensors import safe_open
     from tessera.tensor_digest import tensor_identity
     from .fp8_block_decode import dequant_fp8_block_weight, dequant_mxfp4_block_weight, scale_values
-    from .source_read_plan import source_descriptor, source_scale_key
+    from .source_read_plan import source_descriptor
 
     model, source_map = checkpoint
     files = {}
@@ -218,10 +218,7 @@ def _wire_sources(source, checkpoint, device):
             return dict(shape=view.get_shape(), dtype=view.get_dtype())
 
         def describe(key):
-            header = {key: metadata(key)}
-            if scale_key := source_scale_key(key, source_map):
-                header[scale_key] = metadata(scale_key)
-            return source_descriptor(key, header, model)
+            return source_descriptor(key, source_map, model, metadata=metadata)
 
         def read(key):
             desc = describe(key)

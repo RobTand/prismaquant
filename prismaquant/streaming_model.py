@@ -541,14 +541,11 @@ def _resident_source_demand(model, *, dtype, heads, layers_prefix, num_layers,
                             pack_experts, merge_concat, resource_probe=None, device=None):
     """Bound final state and one serialized head/layer source window.
 
-    R is its raw payload, S its scale payload, and X its logical bytes at
-    the wider of BF16 and installed precision. The existing gather/decode
-    owners can hold raw/stack copies, BF16 code/product/tail-scale planes,
-    and a packed/concat/compaction or final-cast destination. Charge
-    2R+2X+2S to host staging and 2R+5X+2S to device transients. These are
-    conservative allocation bounds, not a measured peak. FP8 tail repeats
-    are capped by logical axes. Overlapping repeated planes use below 4X;
-    scale conversion and other decoded values keep that stage within 5X.
+    R and S count the physical weight and scale bytes. X counts logical
+    bytes at the wider of BF16 and installed precision. Each packed byte
+    expands to two values. Reserve 2R+2X+2S for host staging and 2R+5X+2S
+    for device work, including the FP32 decode and final conversion.
+    Apply the same bounds to each admitted expert chunk.
     """
     from .source_read_plan import read_safetensors_header, tensor_span
 

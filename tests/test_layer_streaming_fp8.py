@@ -282,13 +282,17 @@ def test_chunked_in_place_block_decode_is_bit_exact_and_bounds_each_launch(tmp_p
     save_file(scales, str(shard))
     mapping = Fp8ScaleInvMap({name: (str(shard), name) for name in weights}, block=block,
                              config=dict(weight_block_size=block, cast_multiply_order=order))
-    # Compute each logical coordinate without tiled views or in-place writes.
+    # Retain the original whole-bucket tile oracle, including its BF16 NaN words.
+    # A contiguous elementwise product can canonicalize NaNs differently.
     dtype = torch.float32 if order == "f32_before_cast" else torch.bfloat16
     expected = {}
-    for name, weight in weights.items():
-        expanded = scales[name].to(dtype).repeat_interleave(4, 0).repeat_interleave(8, 1)
-        expected[name] = (weight.to(dtype) * expanded).bfloat16()
-    stacked, originals = [], dict(weights)
+    for kind, (rows, cols) in shapes.items():
+        names = [name for name in weights if name.startswith(kind)]
+        codes = torch.stack([weights[n] for n in names]).to(dtype)
+        factors = torch.stack([scales[n] for n in names]).to(dtype)
+        product = codes.view(count, rows // 4, 4, cols // 8, 8) * factors[:, :, None, :, None]
+        expected.update(zip(names, product.reshape_as(codes).bfloat16()))
+    stacked, originals = [], {n: w.clone() for n, w in weights.items()}
 
     class Copies:
         enabled = False
@@ -306,6 +310,9 @@ def test_chunked_in_place_block_decode_is_bit_exact_and_bounds_each_launch(tmp_p
         assert out[name].dtype == torch.bfloat16 and out[name].shape == value.shape
         # Bit for bit, with NaN payloads and signed zeros: compare the stored words.
         assert torch.equal(out[name].view(torch.int16), value.view(torch.int16)), name
+        expanded = scales[name].to(dtype).repeat_interleave(4, 0).repeat_interleave(8, 1)
+        direct = (weights[name].to(dtype) * expanded).bfloat16()
+        torch.testing.assert_close(out[name], direct, rtol=0, atol=0, equal_nan=True)
         assert torch.equal(originals[name].view(torch.uint8), weights[name].view(torch.uint8))  # inputs untouched
     chunks = -(-count // 3)
     assert len(stacked) == 2 * 2 * chunks and max(stacked) == min(count, 3)  # a weight and a scale stack per chunk

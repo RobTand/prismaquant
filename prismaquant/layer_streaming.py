@@ -599,7 +599,7 @@ def _build_fp8_scale_inv_map(model_path: str, *,
                 return Fp8ScaleInvMap()
         explicit = {}
         for key in raw_weight_map:
-            if key.endswith(".weight") and (scale := source_scale_key(key, raw_weight_map)):
+            if key.rpartition(".")[2] == "weight" and (scale := source_scale_key(key, raw_weight_map)):
                 live = profile.checkpoint_to_live_name(key, multimodal=multimodal)
                 if live is not None:
                     explicit[live] = (os.path.join(model_path, raw_weight_map[scale]), scale)
@@ -615,7 +615,7 @@ def _build_fp8_scale_inv_map(model_path: str, *,
     if declared_fp4_expert_dtype(model_path, config=cfg):
         check_mxfp4_scale_fmt(cfg)
         packed = frozenset(name for name in explicit if declared_expert_dtype_covers(name))
-    block = _declared_weight_block_size(model_path, config=cfg) if len(packed) < len(explicit) else (1, 32)
+    block = (1, 32) if len(packed) == len(explicit) else _declared_weight_block_size(model_path, config=cfg)
     return Fp8ScaleInvMap(explicit, block, packed, config=cfg)
 
 
@@ -623,12 +623,12 @@ _SOURCE_DTYPES = {value: name for name, value in _SAFETENSORS_DTYPE_TO_TORCH.ite
 _SOURCE_DTYPES.update({torch.uint8: "U8", torch.int8: "I8", torch.float8_e8m0fnu: "F8_E8M0"})
 
 
-def _plane(tensor):
+def _source_plane_header(tensor):
     return dict(shape=tensor.shape, dtype=_SOURCE_DTYPES.get(tensor.dtype, str(tensor.dtype)))
 
 
 def _check_mxfp4_packed_grid(name, weight, scale):
-    scaled_source_descriptor(name, _plane(weight), "scale", _plane(scale), {}, mxfp4=True)
+    scaled_source_descriptor(name, _source_plane_header(weight), "scale", _source_plane_header(scale), {}, mxfp4=True)
 
 
 def _is_fp8_scaled_tensor(
@@ -655,8 +655,8 @@ def _require_fp8_scale(
     historical fp8-range bug that silently poisoned probe/cost passes on
     native-FP8 checkpoints. An unmapped fp8 tensor means the scale-map
     scan missed it, so raise instead of guessing."""
-    if t.dtype in (torch.int8, torch.uint8) and model_name.endswith(".weight") and not _is_fp8_scaled_tensor(
-            model_name, fp8_scale_inv_map):
+    if (t.dtype in (torch.int8, torch.uint8) and model_name.rpartition(".")[2] == "weight"
+            and not _is_fp8_scaled_tensor(model_name, fp8_scale_inv_map)):
         raise ValueError(f"{model_name}: integer source weight has no scale plane")
     if t.dtype not in FLOAT8_DTYPES:
         return
@@ -716,7 +716,7 @@ def _apply_source_scale_values(out, fp8_scale_inv_map, device, *, source_authent
         return 0
 
     # Step 1: Read all scales from source safetensors once per shard.
-    loaded_scales: dict[str, torch.Tensor] = {}  # name -> fp32 scale (cpu)
+    loaded_scales: dict[str, torch.Tensor] = {}
     for shard, reads in scale_reads.items():
         with (observe_source_read(),
               _source_safe_open(shard, framework="pt", source_authentication=source_authentication) as f):
@@ -733,8 +733,9 @@ def _apply_source_scale_values(out, fp8_scale_inv_map, device, *, source_authent
     packed = getattr(fp8_scale_inv_map, "mxfp4_names", ())
     config = getattr(fp8_scale_inv_map, "config", {"weight_block_size": _fp8_dequant_block(fp8_scale_inv_map)})
     for name, scale in loaded_scales.items():
-        desc = scaled_source_descriptor(name, _plane(out[name]), fp8_scale_inv_map[name][1],
-                                        _plane(scale), config, mxfp4=name in packed)
+        desc = scaled_source_descriptor(
+            name, _source_plane_header(out[name]), fp8_scale_inv_map[name][1],
+            _source_plane_header(scale), config, mxfp4=name in packed)
         groups[desc.physical_shape, desc.weight_dtype, desc.scale_dtype, desc.block_shape,
                desc.cast_multiply_order, desc.scale_direction, desc.packing_axis].append(name)
 

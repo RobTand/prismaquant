@@ -5,7 +5,7 @@ strict reads. For a source checkpoint with FP8 weights the source plan's
 ``_build_fp8_scale_inv_map`` still opened ``config.json`` at its pool path for
 the dequant block size and the MXFP4 declarations
 (``_declared_weight_block_size``, ``source_read_plan.declared_fp4_expert_dtype``,
-``_check_declared_mxfp4_scale_fmt``), and DeepSeek-V4's ``fp8_scale_pairs``
+``source_read_plan.check_mxfp4_scale_fmt``), and DeepSeek-V4's ``fp8_scale_pairs``
 opened the checkpoint index there. These tests use a real FP8 checkpoint
 (``float8_e4m3fn`` weights, ``weight_scale_inv`` block scales, a
 ``quantization_config.weight_block_size``, an index) and check that:

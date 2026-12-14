@@ -30,12 +30,8 @@ than 2^128), and a NaN block must stay a NaN block. Copying makes the scale side
 bit-exact by construction rather than by agreement.
 
 THE ONE NORMALIZATION, STATED OUT LOUD. E2M1 code ``0x8`` is negative zero. This
-module emits POSITIVE zero for it in floating-point views, matching the repo's own MXFP4 decode LUT in
-``layer_streaming._read_layer_to_device`` (whose ``pair_lut`` maps both zero
-codes to ``+0.0``). The dequantized *values* are therefore identical to the
-reference decoder's for every input, which is the property that matters; a
-consumer that distinguished -0.0 from +0.0 in a weight would already disagree
-with how this repo reads the source.
+module emits positive zero for it in the floating-point views that streaming
+and widening share. The integer helpers preserve both zero codes.
 
 WHAT THIS MODULE DELIBERATELY DOES NOT DO. It does not decide *whether* a unit
 should be widened, does not touch the exporter's declaration, and does not
@@ -63,6 +59,8 @@ __all__ = [
     "MXFP8_GROUPED_ROUTE_STATUS",
     "MXFP8_GROUPED_ROUTE_EVIDENCE",
     "Mxfp8Widened",
+    "unpack_mxfp4_nibbles",
+    "repack_mxfp4_nibbles",
     "e2m1_to_e4m3_table",
     "mxfp4_source_to_mxfp8",
     "dequantize_mxfp4_source",

@@ -216,7 +216,7 @@ def _logical_shape(key, header, config=None):
     return tuple(row["shape"])
 
 
-def checkpoint_parameter_counts(header, *, config=None, registered_params=(), registered_buffers=(),
+def checkpoint_parameter_counts(header, *, config=None, file_backed=(), registered_params=(), registered_buffers=(),
                                 tied=False, quantized_sources=(), head_aliases=()):
     """Count parameters by tensor name, excluding serialized buffers and tied duplicates."""
     quantized_set = set(quantized_sources)
@@ -231,7 +231,8 @@ def checkpoint_parameter_counts(header, *, config=None, registered_params=(), re
         if k in registered_buffers or leaf in ("scale", "weight_scale_inv") or row.get("dtype") == "F8_E8M0":
             continue
         if k not in registered_params:
-            if row.get("dtype") not in _FLOAT_PARAM_DTYPES | _PACKED_BYTE_DTYPES and k not in quantized_set:
+            if (row.get("dtype") not in _FLOAT_PARAM_DTYPES and row.get("dtype") not in _PACKED_BYTE_DTYPES
+                    and k not in quantized_set):
                 continue
             if (leaf in _PERSISTENT_BUFFER_LEAVES
                     or leaf.endswith("_inv_freq") or leaf.endswith("_original_inv_freq")
@@ -244,7 +245,9 @@ def checkpoint_parameter_counts(header, *, config=None, registered_params=(), re
             require(k not in quantized_set, f"output head {k} shares the input embeddings")
             if tuple(row["shape"]) in embed_shapes:
                 continue
-        counts[k] = prod(_logical_shape(k, header, config))
+        shape = (source_descriptor(k, header, config, quantizable=False).logical_shape
+                 if k in file_backed else _logical_shape(k, header, config))
+        counts[k] = prod(shape)
     return counts
 
 
@@ -372,12 +375,12 @@ def _plan_mtp_modules(spec, config, profile, structure, surface, header, degree,
     prefix = profile.mtp_layer_prefix() + "."
     packed_re, routed_re = surface.PACKED_EXPERT_ND, surface.ROUTED_EXPERT_2D
     mtp_dense, mtp_packed, mtp_routed = {}, {}, {}
-    for name, meta in header.items():
+    for name in header:
         if not name.startswith(prefix):
             continue
         layer_str, _, _ = name.removeprefix(prefix).partition(".")
         require(layer_str.isdigit() and 0 <= int(layer_str) < mtp_count, f"out-of-range MTP layer tensor {name}")
-        shape = _logical_shape(name, header, config)
+        shape = _logical_shape(name, header, config) if name.endswith(".weight") else tuple(header[name]["shape"])
         probe = name if name.endswith(".weight") else name + ".weight"
         if not name.endswith(".weight") and packed_re.match(probe):
             require(len(shape) >= 3, f"expected rank>=3 packed MTP expert tensor at {name}")
@@ -737,7 +740,8 @@ def campaign_plan_documents(spec, base):
     # Count unique registered model parameters; serialized buffers remain in fixed_source_bytes.
     registered_params, registered_buffers, tied = _registered_model_buffers(model, config)
     parameters = checkpoint_parameter_counts(
-        header, config=config, registered_params=registered_params, registered_buffers=registered_buffers,
+        header, config=config, file_backed=rows if tables else (),
+        registered_params=registered_params, registered_buffers=registered_buffers,
         tied=tied, quantized_sources=quantized_sources, head_aliases=head_aliases)
     optional_params = {"vision": 0, "mtp": 0}
     for key, n in parameters.items():

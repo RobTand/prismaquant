@@ -488,3 +488,21 @@ def test_tail_decode_matches_logical_coordinate_scale_oracle(shape, block, order
 
     assert actual.shape == shape and actual.dtype == torch.bfloat16
     assert torch.equal(actual, expected)
+
+
+def test_resident_demand_separates_packed_bytes_from_logical_values(tmp_path):
+    """The meta layer has 64 logical weights and two exponent bytes."""
+    model = torch.nn.Module()
+    model.layers = torch.nn.ModuleList([torch.nn.Linear(32, 2, bias=False, device="meta")])
+    name, scale = "layers.0.weight", "layers.0.scale"
+    path = str(tmp_path / "weights.safetensors")
+    save_file({name: torch.full((2, 16), 0x21, dtype=torch.int8),
+               scale: torch.full((2, 1), 127, dtype=torch.uint8).view(torch.float8_e8m0fnu)}, path)
+    mapping = decoder.Fp8ScaleInvMap({name: (path, scale)}, block=(1, 32), mxfp4_names=frozenset({name}))
+    demand = owner._resident_source_demand(
+        model, dtype=torch.bfloat16, heads=(), layers_prefix="layers.", num_layers=1,
+        weight_shard={name: path}, weight_ckpt={name: name}, fp8_scale_inv_map=mapping,
+        pack_experts=None, merge_concat=None)
+    assert demand.final_bytes == {"head": 0, "0": 128}
+    assert demand.window_cpu_bytes["0"] == 324
+    assert demand.window_device_bytes["0"] == 708

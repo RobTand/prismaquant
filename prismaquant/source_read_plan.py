@@ -103,15 +103,15 @@ def check_fp8_scale_grid(name, weight_shape, scale_shape, block):
     expected = tuple(-(-n // b) for n, b in zip(weight_shape, block))
     if len(weight_shape) != 2 or tuple(scale_shape) != expected:
         raise ValueError(f"fp8 weight_scale_inv for {name!r} has shape {tuple(scale_shape)}, "
-                         f"expected {expected} for {tuple(weight_shape)} at block {block}. "
+                         f"expected (out_blocks, in_blocks)={expected} for {tuple(weight_shape)} at block {block}. "
                          "Check for a transposed scale grid.")
 
 
 def source_scale_key(key, inventory):
     """Resolve the physical companion from the index, including across shards."""
     candidates = [key + "_scale_inv"]
-    if key.endswith(".weight"):
-        candidates.append(key.removesuffix(".weight") + ".scale")
+    if key.rpartition(".")[2] == "weight":
+        candidates.append(key.removesuffix("weight") + "scale")
     matches = [k for k in candidates if k in inventory]
     if len(matches) > 1:
         raise ValueError(f"{key}: ambiguous scale planes {matches}")
@@ -141,16 +141,17 @@ class SourceTensorDescriptor:
     cast_multiply_order: str = "f32_before_cast"
 
 
-def source_descriptor(key, header, config=None, *, quantizable=True):
+def source_descriptor(key, header, config=None, *, quantizable=True, metadata=None):
     """Resolve a source view from safetensors metadata. No payload reads."""
-    row = header[key]
+    read = metadata or header.__getitem__
+    row = read(key)
     shape, dtype = tuple(row["shape"]), row["dtype"]
     if dtype in ("BF16", "F16", "F32", "F64"):
         return SourceTensorDescriptor(key, dtype, shape, shape, quantizable)
     scale_key = source_scale_key(key, header)
     if scale_key is None:
         raise ValueError(f"missing checkpoint tensor {key}_scale_inv or sibling .scale for {dtype}")
-    return scaled_source_descriptor(key, row, scale_key, header[scale_key], config, quantizable=quantizable)
+    return scaled_source_descriptor(key, row, scale_key, read(scale_key), config, quantizable=quantizable)
 
 
 def scaled_source_descriptor(key, row, scale_key, scale, config, *, quantizable=True, mxfp4=None):
@@ -310,9 +311,11 @@ def source_geometry(selected, headers, *, mxfp4=(), scale_map=None):
                 raise ValueError(f"{name}: source shape is invalid: {shape!r}")
             if scale_map and name in scale_map:
                 path, scale_key = scale_map[name]
+                if path not in headers:
+                    headers[path] = read_safetensors_header(path)
                 scale_row = headers[path][0][scale_key]
                 shape = scaled_source_descriptor(
-                    key, header[key], scale_key, scale_row, scale_map.config,
+                    key, header[key], scale_key, scale_row, getattr(scale_map, "config", {}),
                     mxfp4=name in mxfp4).logical_shape
             elif name in mxfp4:
                 shape = [*shape[:-1], shape[-1] * 2]
