@@ -1032,7 +1032,7 @@ def _selection_budget(flags):
 
 def main(argv=None):
     from getopt import GetoptError, gnu_getopt
-    from .tessera_serving_pin_core import tessera_install_command
+    from .tessera_serving_pin_core import load_tessera_serving_runtime_pin, tessera_install_command
     from pathlib import Path
     import sys
 
@@ -1157,11 +1157,10 @@ A named shared release can spend its configured B2 allowance to reduce repositor
             result["catalog_commit"] = fetch.revision
         print(codec.text(result))
     except (GetoptError, ImportError, KeyError, TypeError, ValueError, OSError) as exc:
-        message = str(exc)
+        message = f"unknown name {exc}" if isinstance(exc, KeyError) else str(exc)
         if isinstance(exc, ImportError) and (not exc.name or exc.name.split(".")[0] == "tessera"):
-            message = f"Tessera is required. Run {tessera_install_command()}"
-        elif isinstance(exc, KeyError):
-            message = f"unknown name {exc}"
+            pin = load_tessera_serving_runtime_pin()
+            message = f"Tessera commit {pin.commit} is required. Run {tessera_install_command(pin)}"
         print(f"{sys.argv[0]}: {message}", file=sys.stderr)
         raise SystemExit(2) from None
 

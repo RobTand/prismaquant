@@ -18,13 +18,14 @@ from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime
 QWEN4_V81 = "8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799"
 QWEN4_V87 = "a9f987fdbd3e4493973ca4715eeb707620ef7d4fb3c8c391a0a9b7d730fbb70d"
 QWEN4_V88 = "bb9a79c4709c1d2aed234b486b17175bac662764ac40e210b53794b63532259d"
+QWEN4_V89 = "008bfe7b637722ea22255f2149c19755faee6a14bac58c1e2f9f9d9c1db8e61e"
 
 
 def _installed_payload() -> dict:
     return json.loads(runtime.contract_path().read_text(encoding="utf-8"))
 
 def _parse_table(payload: dict) -> lane.EligibilityTable:
-    return lane.eligibility_table_from_contract(payload, version="0.1.0", commit="fixture", sha256="fixture", path="fixture")
+    return lane.eligibility_table_from_contract(payload, version="1.89.0", commit="fixture", sha256="fixture", path="fixture")
 
 def _parse_contract(payload: dict) -> runtime.TesseraContract:
     return runtime._parse(payload, commit="fixture", sha="fixture", path="fixture")
@@ -49,7 +50,7 @@ def test_current_pin_retains_arithmetic_identities_and_publishes_rdna_extensions
     require_pinned_tessera_runtime()
     payload = _installed_payload()
     contract, table, pin = _parse_contract(payload), _parse_table(payload), load_tessera_serving_runtime_pin()
-    assert contract.contract_version == 88 and len(contract.cells) == 82 and len(contract.native_extensions) == 11
+    assert contract.contract_version == 89 and len(contract.cells) == 98 and len(contract.native_extensions) == 11
     assert [lib["name"] for lib in contract.native_libraries] == ["tessera-wire-rs.so"]
     assert {row["architecture"] for row in payload["construction"]["architectures"]} >= {
         "Qwen4MoeForConditionalGeneration", "Qwen4ExpMTP",
@@ -85,8 +86,10 @@ def test_qwen4_cells_bind_image_and_keep_the_smoke_gate():
                  "9bfc839de777f59cb3b0cbfca4e6e28aeabdf7cfdd6e1fa22e0916976c45742a"),
         QWEN4_V88: (16, "980c6d76b3535192a0153ba3d639df8ab67ee441",
                  "914fda95f27f49952c1134b73f889fee2fcc080108dd716838e726d9a7c2c8bf"),
+        QWEN4_V89: (16, "46de4f36c438fa23753fc10764795c7d1257b837",
+                 "6b04bb7ac7dd7b7dc4fa601badec88954094717f4c78abcd4b628f79f3ba5ef1"),
     }
-    assert len(cells) == 48
+    assert len(cells) == 64
     for digest, (count, _, _) in codes.items():
         assert sum(c.runtime_image.endswith("@sha256:" + digest) for c in cells) == count
     refused = set()
@@ -115,7 +118,7 @@ def test_qwen4_cells_bind_image_and_keep_the_smoke_gate():
 
 
 @pytest.mark.parametrize(("image", "routed_e2m1_min", "has_fp8_t1"), [
-    (QWEN4_V81, 128, False), (QWEN4_V87, 256, False), (QWEN4_V88, 128, True),
+    (QWEN4_V81, 128, False), (QWEN4_V87, 256, False), (QWEN4_V88, 128, True), (QWEN4_V89, 128, True),
 ])
 def test_qwen4_measured_rungs_and_mixed_fused_receipt(image, routed_e2m1_min, has_fp8_t1):
     payload = _installed_payload()

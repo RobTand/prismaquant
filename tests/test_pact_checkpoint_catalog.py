@@ -548,7 +548,7 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
             if dynamic:
                 digest = bytes_sha256hex(eblob)
                 wires.setdefault(lookup_fmt, {})[emb_owner] = dict(blob_sha256=digest, source_wire_sha256=digest,
-                    blob_bytes=len(eblob), frame=frame, identity=dict(unit=emb_owner, source=dict(shape=shape),
+                    blob_bytes=len(eblob), stored_blob_bytes=len(eblob), frame=frame, identity=dict(unit=emb_owner, source=dict(shape=shape),
                                                                    recipe=emb["entries"][lookup_fmt]))
         if mtp_wire_format:
             mblob = b"\x02\x02\x02"

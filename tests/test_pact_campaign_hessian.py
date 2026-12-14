@@ -176,7 +176,6 @@ def test_published_fit_reference(tmp_path, monkeypatch, width):
             for role, factor in (("gate_proj", 1), ("up_proj", 1), ("down_proj", 3)):
                 rows[f"model.language_model.layers.{layer}.mlp.experts.{expert}.{role}"] = selected * factor
     expected = {k: sum(torch.outer(row, row) for row in data) for k, data in rows.items()}
-    # Use the authenticated open file directly on fleet hosts. Tessera normally reopens it through procfs for mmap.
     load = load_hessian_descriptors(monkeypatch)
     with open_hessian_reference(ref) as owner:
         assert set(owner) == rows.keys()
@@ -187,10 +186,11 @@ def test_published_fit_reference(tmp_path, monkeypatch, width):
     census = read_pin(out, receipt["census"])
     activation = ActivationSource.from_capture(ref, canonical_capture=CANONICAL_CAPTURE, refit_objective="hessian",
                                                ldlq_sigma=None, ldlq_block=2)
-    try:
+    with activation.hessians:
         assert all(activation.provenance[k] == v for k, v in calibration.items())
         for name, gram in expected.items():
-            assert torch.equal(activation.for_unit(name + ".weight", 2, "cpu")["refit_metric"], gram)
+            metric = gram + torch.eye(2) * (gram.trace() / 2)
+            assert torch.equal(activation.for_unit(name + ".weight", 2, "cpu")["refit_metric"], metric)
             assert census["counts"][name] == len(rows[name])
             entry = load(out / manifest["entries"][name]["path"], weights_only=True)
             assert torch.equal(entry["inputs"], rows[name][:2]) and entry["max_abs"] == rows[name].abs().max()
@@ -200,8 +200,6 @@ def test_published_fit_reference(tmp_path, monkeypatch, width):
                                                                           receipt["census"]["sha256"]))
         build = write(tmp_path, "build.json", codec.encoded(dict(priced_inputs=priced)))
         PricedInputsSnapshot(tmp_path / build["path"], build["sha256"]).require(activation, {})
-    finally:
-        activation.hessians.close()
 
     from prismaquant import pact_campaign_wire as wire
     monkeypatch.setattr(wire, "require_spark_host", lambda: None)
@@ -566,7 +564,7 @@ def test_zero_routes_at_tessera_publication(zero_route_capture):
             resident_hessians=resident | {zero: gram})
         with activation.hessians:
             if valid:
-                assert torch.equal(activation.for_unit(zero + ".weight", 2, "cpu")["refit_metric"], gram)
+                assert torch.equal(activation.for_unit(zero + ".weight", 2, "cpu")["refit_metric"], 2 * torch.eye(2))
             else:
                 with pytest.raises(GrammarError, match="resident Hessian must contain only"):
                     activation.for_unit(zero + ".weight", 2, "cpu")

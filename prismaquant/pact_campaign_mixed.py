@@ -176,7 +176,7 @@ def lookup_prices(emb, receipt, costs, catalog):
             frame = dict(container_bytes=lookup_wire_bytes(fmt, emb["shape"], None), source_sha256=receipt.scope.checkpoint_sha256)
         else:
             record, = catalog_roles(catalog, fmt, owner)
-            blobs[fmt] = record["blob_bytes"]
+            blobs[fmt] = record["stored_blob_bytes"]
             frame = record["frame"]
             require(record["identity"]["unit"] == owner and record["identity"]["source"]["shape"] == emb["shape"]
                     and emb["entries"][fmt] == format_entry(fmt)

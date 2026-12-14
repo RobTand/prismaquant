@@ -2,7 +2,7 @@
 # Add the pinned Tessera plugin and its Qwen4 source edits to the vllm-node image.
 set -euo pipefail
 
-TESSERA_COMMIT=8c6fa26cd7fe84701ea90897f3bf75d143217799
+TESSERA_COMMIT=d5fab08085aa2551cfaa8a69d392cc5c262f7fb9
 MOD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Read the installed distributions without importing vLLM or initializing CUDA.

@@ -17,7 +17,7 @@ from weakref import ref as weakref
 
 import pytest
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 from tessera.activation_operators import require_full_activation_k
 
 from prismaquant.commingling_receipt import ComminglingScope
@@ -274,7 +274,7 @@ def test_qwen4_image_binds_admitted_cells_and_construction_census():
         cell_id = cell["id"].split("_runtime_")[0] + "_runtime_" + canonical_json_sha256(scope, where="runtime")
         duplicates.append(cell | {"id": cell_id, "runtime": runtime})
     variant = contract | {"lane_eligibility": lane | {"cells": lane["cells"] + duplicates}}
-    assert len(variant["lane_eligibility"]["cells"]) == 98
+    assert len(variant["lane_eligibility"]["cells"]) == 114
     with pytest.raises(ValueError, match="differs from the construction census"):
         qualified_image(qwen4, mirror, contract=variant)
 
@@ -282,7 +282,7 @@ def test_qwen4_image_binds_admitted_cells_and_construction_census():
     cell = next(c for c in admitted if c["structure"] == "dense"
                 and c["activation_contract"] == "e4m3_per_row_unfloored_t2")
     cell["runtime"]["kernel_build"] = "different-toolchain"
-    assert len(lane["cells"]) == 82
+    assert len(lane["cells"]) == 98
     with pytest.raises(ValueError, match="differs from the campaign plan"):
         qualified_image(qwen4, QWEN4_IMAGE, contract=contract, pinned=QWEN4_PLAN_IMAGE)
 
@@ -420,7 +420,7 @@ def test_legacy_construction_census_requires_one_kernel_build(absent):
     contract = campaign_json(installed_runtime_snapshot().raw)
     plan = {"architectures": ["Lfm2MoeForCausalLM"]}
     cells = qualified_image(plan, LFM_IMAGE, contract=contract)
-    assert len(cells) == 8 and len(contract["lane_eligibility"]["cells"]) == 82
+    assert len(cells) == 8 and len(contract["lane_eligibility"]["cells"]) == 98
     if absent:
         for cell in cells:
             del cell["runtime"]["kernel_build"]
@@ -446,7 +446,7 @@ def test_serving_image_upgrade_is_the_plan_runtime_with_other_tessera_code(chang
                                  image_id="94c90f57a60dd5070c728a0ceaec5ee69cb327a375abb3a06e9415064b585f33")
     cells = contract["lane_eligibility"]["cells"]
     new = [cell for cell in cells if cell["runtime"]["image"] == QWEN4_IMAGE]
-    assert len(new) == 16 and len(cells) == 82
+    assert len(new) == 16 and len(cells) == 98
     if change in ("vllm", "torch", "kernel_build"):  # one cell of the upgraded image was measured on another base
         new[0]["runtime"][change] += ".post1"
     elif change == "no_code":
@@ -868,9 +868,16 @@ def test_cached_qwen4_head_refuses_foreign_image_without_environment(tmp_path, m
             assert sorted(p.name for p in arm.iterdir()) == ["plan.json"]
 
 
+def checkpoint_unit(checkpoint, index, key):
+    from tessera.fused_frame import parse_fused
+    from tessera.shared_alphabet import SIDECAR_NAME, hydrate_shared_alphabet, read_shared_tables
+    from tessera.unit_codec import window_table_bytes
+
+    member, = parse_fused(load_file(checkpoint / index[key])[key].numpy().tobytes())
+    return hydrate_shared_alphabet(member.blob, read_shared_tables(checkpoint / SIDECAR_NAME), window_table_bytes)
+
+
 def test_cached_qwen4_head_exports_the_selected_activation_over_one_wire(tmp_path, monkeypatch, put):
-    from safetensors import safe_open
-    from tessera.fused import parse_fused
     from prismaquant.pact_campaign_offload import export_arm
 
     formats = (STATIC_NVFP4, STATIC_NVFP4 + "@e2m1_group16_ue4m3_dynamic_t2")
@@ -891,19 +898,14 @@ def test_cached_qwen4_head_exports_the_selected_activation_over_one_wire(tmp_pat
         assert campaign_json((arm / "export_binding.json").read_bytes())["manifest_sha256"] == file_sha256hex(manifest)
         index = campaign_json((checkpoint / "model.safetensors.index.json").read_bytes())["weight_map"]
         key, = (k for k in index if k.endswith(".wire_bytes"))
-        with safe_open(checkpoint / index[key], framework="pt") as shard:
-            member, = parse_fused(shard.get_tensor(key).numpy().tobytes())
-            assert member.blob == physical.read_bytes()
+        assert checkpoint_unit(checkpoint, index, key) == physical.read_bytes()
         scales = [k for k in index if k.endswith(".trellis_input_global_scale")]
         assert len(scales) == int(fmt == STATIC_NVFP4)
         if scales:
-            with safe_open(checkpoint / index[scales[0]], framework="pt") as shard:
-                assert shard.get_tensor(scales[0]).item() == 2.5
+            assert load_file(checkpoint / index[scales[0]])[scales[0]].item() == 2.5
 
 
 def test_cached_legacy_glm_head_binds_the_image(tmp_path, monkeypatch, put):
-    from safetensors import safe_open
-    from tessera.fused import parse_fused
     from prismaquant.pact_campaign_offload import export_arm
     from prismaquant.pact_campaign_plan import is_output_head
 
@@ -936,10 +938,7 @@ def test_cached_legacy_glm_head_binds_the_image(tmp_path, monkeypatch, put):
     binding = campaign_json((tmp_path / "export_binding.json").read_bytes())
     index = campaign_json((checkpoint / "model.safetensors.index.json").read_bytes())["weight_map"]
     key, = (name for name in index if name.endswith(".wire_bytes"))
-    with safe_open(checkpoint / index[key], framework="pt") as shard:
-        member, = parse_fused(shard.get_tensor(key).numpy().tobytes())
-    wire = read_pin(tmp_path, spec["catalog"])["catalog"][fmt]["lm_head"]
-    assert member.blob == Path(wire["rel_path"]).read_bytes()
+    assert checkpoint_unit(checkpoint, index, key) == Path(table["catalog"][fmt]["lm_head"]["rel_path"]).read_bytes()
     assert binding["manifest_sha256"] == file_sha256hex(checkpoint / "tessera_serving_manifest.json")
 
 
@@ -6797,7 +6796,7 @@ def test_embedding_wire_jobs(tmp_path, campaign_checkout, embedding_inputs, embe
 
 
 def embedding_arm(root, spec, monkeypatch):
-    from safetensors.torch import load_file, save
+    from safetensors.torch import save
     from prismaquant import pact_campaign_wire as wire
     from prismaquant.pact_campaign_io import campaign_fit_draw
     from prismaquant.tensor_digests import token_ids_int32_sha256
@@ -6876,8 +6875,7 @@ def test_embedding_wire_export(tmp_path, monkeypatch, embedding_inputs, embeddin
     from tessera.source_profiles import ENCODER_SOURCE_V1
     from prismaquant.pact_campaign_offload import export_arm
 
-    tree = None
-    current = Path(cached_unit.__file__).resolve().parent
+    tree, current = None, Path(cached_unit.__file__).resolve().parent
     with monkeypatch.context() as patch:
         if historical:
             tree = tmp_path / "older"
@@ -6903,7 +6901,7 @@ def test_embedding_wire_export(tmp_path, monkeypatch, embedding_inputs, embeddin
         assert cmd[2:4] == ["-m", "tessera.export_serving"]
         assert "--cached-producer-package" not in cmd and "--cached-producer-source-sha256" not in cmd
         cache = Path(cmd[cmd.index("--cached-units") + 1])
-        manifest = campaign_json(cache.read_bytes())
+        manifest = read_pin(cache.parent, dict(path=cache.name, sha256=cmd[cmd.index("--cached-units-sha256") + 1]))
         if historical:
             assert manifest["schema"] == cached_unit.COMPOSED_CACHE_SCHEMA
             body, embedding = manifest["children"]
@@ -6921,7 +6919,6 @@ embedding_export.encode_embedding = export_serving.encode_embedding = embedding_
 export_serving.main()
 """
         return run([*cmd[:2], "-c", check, *cmd[4:]], **kwargs)
-
     monkeypatch.setattr(subprocess, "run", run_checked)
     spec["embedding_wire"] = embedding_wire
     export_plan(spec, tmp_path, adopted)
@@ -8177,15 +8174,14 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
             == plain["uniform_endpoints"]["lo"]["wire_bytes"] == lo_uniform(s_out, s_prices)["wire_bytes"])
     assert bpp == 8 * wire / priced["quantizable_params"]
     # Reuse the measured gather as the reference and release its storage exactly once.
-    from tessera.fused_frame import frame_bytes
     d_topo, d_plan, d_spec = build_inputs("lookup", sidecars="lookup")
     stage, dest = tmp_path / "lookup-stage2", tmp_path / "lookup-prices"
     assemble_stage2(d_spec, tmp_path, stage)
-    frame = side.prices[f"{STATIC_NVFP4}/{EMB}"]
     lookup_catalog = read_pin(tmp_path, catalog)
     shape = list(EMB_SHAPE)
+    size = side.modules[EMB]["roles"][0]["blob_bytes"]
     lookup_catalog["catalog"][STATIC_NVFP4] = {EMB: dict(blob_sha256="b"*64, source_wire_sha256="b"*64,
-        blob_bytes=frame["container_bytes"] - frame_bytes(["embed_tokens"]), frame=frame,
+        blob_bytes=size, stored_blob_bytes=size, frame=side.prices[f"{STATIC_NVFP4}/{EMB}"],
         identity=dict(unit=EMB, recipe=EMB_ENTRY, source=dict(shape=shape)))}
     costs = read_pin(tmp_path, b2) | dict(plan_inputs_sha256=d_plan["sha256"])
     costs["per_unit"][EMB] = {STATIC_NVFP4: dict(b2=1., shape=shape, wire_sha256="b"*64),
@@ -9512,17 +9508,14 @@ def test_wire_producer_write_and_read(wire_campaign, tmp_path, monkeypatch, put,
 
 
 def test_dynamic_embedding_menu_and_export(tmp_path, campaign_checkout, embedding_inputs, put, monkeypatch):
-    from safetensors.torch import load_file
-    from prismaquant.pact_campaign_plan import deployed
-    from prismaquant.pact_campaign_plan import _plan_embedding
+    from prismaquant.pact_campaign_plan import deployed, _plan_embedding
     from prismaquant.pact_campaign_offload import export_arm
     from prismaquant.pact_campaign_wire import wire_embedding, scored_wires
     from prismaquant.pact_embedding import lookup_bytes, lookup_wire_bytes, verify_lookup_storage
 
     plan = read_pin(tmp_path, embedding_inputs["plan_inputs"])
     config = campaign_json((Path(plan["model"]) / "config.json").read_bytes())
-    tensor = EMB + ".weight"
-    shape = [64, 256]
+    tensor, shape = EMB + ".weight", [64, 256]
     header = {tensor: dict(dtype="BF16", shape=shape)}
     low, high = BF + "_R1024", BF + "_R1536"
     formats = [low, high, "BF16"]
@@ -9557,8 +9550,6 @@ def test_dynamic_embedding_menu_and_export(tmp_path, campaign_checkout, embeddin
     joined = read_pin(tmp_path, base["catalog"])
     source = load_file(Path(plan["model"]) / "model.safetensors")[tensor]
     for fmt, entries in catalog.items():
-        row = entries[EMB]
-        assert row["frame"]["container_bytes"] > row["blob_bytes"]
         scored_wires({EMB: source}, [fmt], directory, catalog, {EMB: tensor}, {})
         joined["catalog"].setdefault(fmt, {}).update(entries)
     base.update(catalog=put("joined", joined), embedding_wire=dict(ref, path=str(directory / ref["path"])))
@@ -9583,19 +9574,22 @@ def test_dynamic_embedding_menu_and_export(tmp_path, campaign_checkout, embeddin
         assert actual == assignment
         config = campaign_json((checkpoint / "config.json").read_bytes())
         assert (EMB in config["quantization_config"]["ignore"]) == (fmt == "BF16")
+        binding = campaign_json((output / "export_binding.json").read_bytes())
         if fmt == "BF16":
             assert EMB not in modules
-            binding = campaign_json((output / "export_binding.json").read_bytes())
             assert torch.equal(load_file(checkpoint / binding["tensors"][tensor])[tensor], source)
         else:
+            row = catalog[fmt][EMB]
+            assert checkpoint_unit(checkpoint, binding["tensors"], EMB + ".wire_bytes") == (directory / row["file"]).read_bytes()
             assert modules[EMB]["resident_bytes_by_rank"] == emb["resident_bytes_by_rank"][fmt]
-            assert modules[EMB]["container_bytes"] == catalog[fmt][EMB]["frame"]["container_bytes"]
+            assert modules[EMB]["container_bytes"] == row["frame"]["container_bytes"] == lookup_wire_bytes(fmt, shape, row["stored_blob_bytes"])
+            assert row["frame"]["roles_sha256"] == codec.sha256(manifest["modules"][EMB]["roles"])
         backing = dict(rank=0, byte_count=emb["resident_bytes_by_rank"][fmt][0],
                        owners=[dict(operator="stock", module=emb["runtime_module"])])
         verify_lookup_storage(plan, assignment, [backing])
         with pytest.raises(ValueError, match="resident bytes"):
             verify_lookup_storage(plan, assignment, [dict(backing, byte_count=backing["byte_count"] + 1)])
-    blob = Path(catalog[high][EMB]["file"])
+    blob = directory / catalog[high][EMB]["file"]
     blob.write_bytes(bytes(blob.stat().st_size))
     from prismaquant.io_engine import EntryError
     with pytest.raises(EntryError, match="checksum changed"):

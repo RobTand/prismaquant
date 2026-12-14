@@ -474,8 +474,7 @@ def export_arm(spec, base, output, *, cached_producer=None):
     In a container the body is a read-only mount. On a host it is the
     ``body_view`` directory: its files must be the pinned mounts' inodes, and
     the source snapshot fences them from hashing to the end of the export.
-    Tessera runs from the tree this process imported, which the launcher
-    checked, and writes no bytecode into it.
+    The exporter checks the cache manifest before it loads any producer.
     """
     import subprocess
     import sys
@@ -573,7 +572,8 @@ def export_arm(spec, base, output, *, cached_producer=None):
         manifest = write(directory, "manifest.json", codec.encoded(document))
         destination = directory / "part" if head_image else checkpoint
         cmd = [*exporter,str(source),str(destination),"--plan-json",str(plan_path),
-               "--device",device,"--cached-units",str(directory/manifest["path"]),"--hessian",str(hessian_arg),
+               "--device",device,"--cached-units",str(directory/manifest["path"]),
+               "--cached-units-sha256",manifest["sha256"],"--hessian",str(hessian_arg),
                "--producer-authority",str(AUTHORITY_PATH),"--source-digest-cache",str(cache_path)]
         if hout is not None:
             from safetensors.torch import save_file

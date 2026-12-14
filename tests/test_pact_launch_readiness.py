@@ -448,7 +448,7 @@ def test_selector_checks_pin_before_reading_a_catalog(tmp_path, monkeypatch, cap
         with pytest.raises(SystemExit, match="2"):
             main([str(tmp_path), "select", "--budget", "24", "--edition", "fp8"])
         error = capsys.readouterr().err
-        assert "Traceback" not in error and load_tessera_serving_runtime_pin().commit in error and "pip install" in error
+        assert "Traceback" not in error and load_tessera_serving_runtime_pin().commit in error and 'pip install "tessera-quant[serve]==1.89.0"' in error
 
 
 @pytest.mark.parametrize("mode,cap", [("kv", 17), ("balanced", 19.25), ("max", 21.5)])
