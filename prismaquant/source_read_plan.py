@@ -71,18 +71,7 @@ def source_setting(config, field, default=None):
 
 def declared_fp4_expert_dtype(model_path: str, *,
                               config: dict | None = None) -> bool:
-    """True when the checkpoint config *explicitly* declares packed-FP4
-    routed experts (DSv4-Flash: top-level `expert_dtype: "fp4"` alongside a
-    block-FP8 `quantization_config`; the MXFP4 scale siblings are E8M0).
-
-    This declaration — never a tensor-shape heuristic — is what gates the
-    streaming loader's MXFP4 decode (`layer_streaming` step 3b) and what
-    the resident-size estimators key on: a nibble-packed I8 expert byte
-    dequants to 2 logical elements of the execution dtype.
-
-    ``config`` is the checkpoint's parsed `config.json` when the caller
-    already read it, for example off the stage under the Stage B
-    preparation's strict reads (PQ #1219); the file is then not opened."""
+    """Check the routed expert declaration. A staged config avoids another file read."""
     try:
         if config is not None:
             cfg = config
@@ -266,8 +255,6 @@ def live_weight_map(raw_weight_map: Mapping[str, str], model_dir: str,
     model_to_shard: dict[str, str] = {}
     model_to_ckpt: dict[str, str] = {}
     for ckpt, shard in raw_weight_map.items():
-        if ckpt.endswith(".scale") and ckpt.removesuffix(".scale") + ".weight" in raw_weight_map:
-            continue
         live = to_live(ckpt)
         if live is None:
             continue
@@ -277,6 +264,14 @@ def live_weight_map(raw_weight_map: Mapping[str, str], model_dir: str,
             raise ValueError(f"checkpoint keys {first!r} and {second!r} map to the same live parameter {live!r}")
         model_to_shard[live] = os.path.join(model_dir, shard)
     return model_to_shard, model_to_ckpt
+
+
+def separate_scale_planes(shards, names, scales):
+    """Remove scale companions from the live roster after row tables take their planes."""
+    if scales:
+        keys = {key for _, key in scales.values()}
+        for name in [n for n, key in names.items() if key in keys]:
+            del names[name], shards[name]
 
 
 def select_source_tensors(model_to_shard: Mapping[str, str],

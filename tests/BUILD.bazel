@@ -29541,6 +29541,7 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/format_registry",
         "//:prismaquant/native_render_codec",
+        "//:prismaquant/stock_formats",
         "@pq_pip//compressed_tensors",
         "@pq_pip//pytest",
         "@pq_pip//torch",
@@ -39539,8 +39540,8 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
-        "//:prismaquant/fp8_block_decode",
         "//:prismaquant/layer_streaming",
+        "//:prismaquant/source_read_plan",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
         "@pq_pip//torch",

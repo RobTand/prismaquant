@@ -32,7 +32,7 @@ from .streaming_skeleton import (
 )
 from .source_read_plan import (
     select_source_tensors, check_sealed_selection, source_geometry,
-    _PACKED_BYTE_DTYPES, source_setting,
+    _PACKED_BYTE_DTYPES, separate_scale_planes, source_setting,
     declared_expert_dtype_covers,
     declared_fp4_expert_dtype,
 )
@@ -1951,14 +1951,6 @@ def _build_streaming_context(model_path: str, *,
             model_path, multimodal=multimodal, **authenticated,
             **({'profile': profile} if (original_material or source_authentication is not None) else {}),
             **({'live_name': scope.live_name} if scope is not None else {}))
-        # Keep scale planes outside the live module roster. Decode them with their source weights.
-        fp8_scale_inv_map = _build_fp8_scale_inv_map(
-            model_path, multimodal=multimodal, **authenticated,
-            **({'profile': profile, 'config': active_config}
-               if (original_material or source_authentication is not None) else {}))
-        fp4_source = declared_fp4_expert_dtype(
-            model_path, **({'config': active_config}
-                           if (original_material or source_authentication is not None) else {}))
     row_files = frozenset()
     if not source_snapshot_only:
         from .io_engine import ENGINE
@@ -1968,6 +1960,16 @@ def _build_streaming_context(model_path: str, *,
             config=active_config if active_config is not None else getattr(profile, "_declared_config", None),
             file_backed_tables=file_backed_tables,
             source_authentication=source_authentication, replica_binding=replica_binding, submit_read=ENGINE.submit)
+    with observe_source_read():
+        # Keep scale planes outside the live module roster. Decode them with their source weights.
+        fp8_scale_inv_map = _build_fp8_scale_inv_map(
+            model_path, multimodal=multimodal, active_weights=weight_shard, **authenticated,
+            **({'profile': profile, 'config': active_config}
+               if (original_material or source_authentication is not None) else {}))
+        fp4_source = declared_fp4_expert_dtype(
+            model_path, **({'config': active_config}
+                           if (original_material or source_authentication is not None) else {}))
+    separate_scale_planes(weight_shard, weight_ckpt, fp8_scale_inv_map)
     expert_packer = _build_expert_packer(model, weight_ckpt)
     concat_merger = _build_concat_merger(model, weight_ckpt)
     resident_demand = window = None

@@ -47,7 +47,7 @@ from .source_read_plan import (
     live_weight_map,
     resident_head_prefixes,
     safetensors_prefix_length,
-    select_source_tensors,
+    select_source_tensors, separate_scale_planes,
 )
 
 try:
@@ -449,6 +449,7 @@ def streaming_source_plan(model_path: str, *, layers_prefix: str,
     fp8 = _build_fp8_scale_inv_map(model_path, multimodal=multimodal,
                                    raw_weight_map=raw, profile=profile,
                                    config=staged_config)
+    separate_scale_planes(model_to_shard, model_to_ckpt, fp8)
     base_prefix = base_prefix_of_layers(layers_prefix)
     head_prefixes = (_head_prefixes(root, base_prefix) if root is not None
                      else resident_head_prefixes(base_prefix))
@@ -572,7 +573,7 @@ def _fp8_dequant_block(
 def _build_fp8_scale_inv_map(model_path: str, *,
                              multimodal: bool = False, source_authentication=None,
                              raw_weight_map: dict[str, str] | None = None,
-                             profile=None, config: dict | None = None,
+                             profile=None, config: dict | None = None, active_weights=None,
                              ) -> "Fp8ScaleInvMap":
     """Resolve scale companions from the profile or the staged index, without reading payloads."""
     if config is None and getattr(source_authentication, 'is_qualified_original_material', False):
@@ -602,6 +603,8 @@ def _build_fp8_scale_inv_map(model_path: str, *,
                 live = profile.checkpoint_to_live_name(key, multimodal=multimodal)
                 if live is not None:
                     explicit[live] = (os.path.join(model_path, raw_weight_map[scale]), scale)
+    if active_weights is not None:
+        explicit = {k: pair for k, pair in explicit.items() if k in active_weights}
     if not explicit:
         return Fp8ScaleInvMap()
     try:
