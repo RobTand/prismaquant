@@ -3,7 +3,7 @@ from collections import defaultdict
 from dataclasses import asdict
 from fnmatch import fnmatchcase
 from functools import lru_cache
-from itertools import groupby
+from itertools import chain, groupby
 from math import prod
 from os.path import commonprefix
 from pathlib import Path
@@ -461,16 +461,19 @@ def _plan_mtp_modules(spec, config, profile, structure, surface, header, degree,
                 quantized_sources=sorted(q_sources), rank_shapes=rank_shapes)
 
 
-def wire_scale_policy(*sources):
-    """Keep absent options out of the plan. A wire request cannot change a planned value."""
+def wire_scale_policy(plan, *requests):
+    """Read the scale policy from the plan. Requests can echo planned values."""
     policy = {}
-    for source in sources:
-        for key, choices in (("scale_refit", (2, 3, 4)), ("scale_grid", ("po2", "ue4m3")),
-                             ("scale_group_k", (16, 32, 64))):
-            value = source.get(key)
-            if value is not None:
-                require(type(value) is type(choices[0]) and value in choices, f"invalid {key}")
-                require(policy.setdefault(key, value) == value, f"conflicting {key}")
+    for key, choices in (("scale_refit", (2, 3, 4)), ("scale_grid", ("po2", "ue4m3")),
+                         ("scale_group_k", (16, 32, 64))):
+        value = plan.get(key)
+        if value is not None:
+            require(type(value) is type(choices[0]) and value in choices, f"invalid {key}")
+            policy[key] = value
+        for request in requests:
+            if key in request:
+                require(key in plan and type(request[key]) is type(value) and request[key] == value,
+                        f"{key} differs from plan_inputs")
     return policy
 
 
@@ -744,6 +747,15 @@ def campaign_plan_documents(spec, base):
                 "output head requires one exact format for a uniform control")
     embedding_plan = _plan_embedding(spec, config, header, fixed_patterns, degree)
     mtp_plan = _plan_mtp_modules(spec, config, profile, structure, surface, header, degree, placement=placement)
+    if {"scale_grid", "scale_group_k"} & plan_extra.keys():
+        lookup = embedding_entries(embedding_plan) if embedding_plan else {}
+        if plan_extra.get("scale_group_k") in (32, 64):
+            require(all(entry["grid"] != "E2M1x2" for entry in lookup.values()),
+                    "E2M1x2 embedding requires scale_group_k=16")
+        planned = chain(lookup.values(), fixed_entries.values(), (mtp_plan or {}).get("entries", {}).values(),
+                        (entries[fmt] for layer in ordered for block in layer for _, fmt in block.candidate_formats))
+        require(any(entry["grid"] == "E2M1x2" for entry in planned),
+                "scale_grid and scale_group_k require an E2M1x2 format")
     quantized_sources = set(source_keys.values()) | set(packed) | set(routed)
     if embedding_plan is not None:
         quantized_sources.add(embedding_plan["tensor"])

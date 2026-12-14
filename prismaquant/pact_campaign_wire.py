@@ -380,7 +380,7 @@ def _expert_identity(activation):
 
     committed = CachedUnitIdentity(derive, activation)
 
-    @wraps(committed)
+    @wraps(committed, updated=())
     def identity(*args, **options):
         nonlocal base
         try:
@@ -391,14 +391,35 @@ def _expert_identity(activation):
     return identity
 
 
+def _option_target(fn):
+    if getattr(fn, "__module__", None) == "tessera.export" and any(
+            p.kind == Parameter.VAR_KEYWORD for p in signature(fn).parameters.values()):
+        from tessera import linear_encoding
+
+        name = fn.__name__
+        name = {"encode_linear": "encode_linear_planes", "encode_linears": "encode_linears_planes"}.get(name, name)
+        inner = getattr(linear_encoding, name, None)
+        if callable(inner):
+            return inner
+    return fn
+
+
 def _accepts_option(fn, key):
     return any(p.kind == Parameter.VAR_KEYWORD or (p.name == key and p.kind != Parameter.POSITIONAL_ONLY)
-               for p in signature(fn).parameters.values())
+               for p in signature(_option_target(fn)).parameters.values())
 
 
-def _require_options(fn, policy):
-    for key in policy:
+def _require_options(fn, *policies):
+    for key in dict.fromkeys(k for policy in policies for k in policy):
         require(_accepts_option(fn, key), f"Tessera does not support {key} on {fn}")
+
+
+def _format_scale_policy(policy, grid, recipe):
+    from tessera.manifest import ScalePlaneKind
+
+    if grid.name == "E2M1x2" and recipe.scale_plane == ScalePlaneKind.LUT:
+        return policy
+    return {k: v for k, v in policy.items() if k == "scale_refit"}
 
 
 def _source_option(weight, *factories):
@@ -442,8 +463,9 @@ def _prepare_chunk(chunk, read, device, recipes, planes, activation, partitions,
     from tessera.export_serving import cached_input_identity
 
     factories = (cached_input_identity, derive) if derive else (cached_input_identity,)
+    policies = {fmt: _format_scale_policy(policy, grid, recipe) for fmt, (grid, _, recipe) in recipes.items()}
     for fn in factories:
-        _require_options(fn, policy)
+        _require_options(fn, *(policies.values() or (policy,)))
     aliases = defaultdict(list)
     for f, (fmt, (grid, rate, recipe)) in enumerate(recipes.items()):
         aliases[grid.name, rate, recipe].append((f, fmt))
@@ -486,24 +508,25 @@ def _prepare_chunk(chunk, read, device, recipes, planes, activation, partitions,
                     if not group:
                         continue
                 grid, rate, recipe = recipes[fmt]
+                options = policies[fmt]
                 if base is None:
                     fp32 = role.to(device).float()
                     if fp32.is_inference():
                         with torch.inference_mode(False):
                             fp32 = fp32.clone()
-                if base is None or source or policy:
+                if base is None or source or options:
                     if derive:
-                        base = derive(role, tensor, routed, grid, rate, **source, **policy)
+                        base = derive(role, tensor, routed, grid, rate, **source, **options)
                         require(base["calibration"]["hessian"]["sha256"] == metrics[i],
                                 f"{tensor}: Hessian changed after wire planning")
                     else:
                         base = cached_input_identity(None, role, tensor, routed, grid, rate,
-                                                     activation=activation, **settings, **source, **policy)
-                    _check_recipe(base, policy)
+                                                     activation=activation, **settings, **source, **options)
+                    _check_recipe(base, options)
                 config = recipe.to_config()
                 for f, alias in group:
                     inputs = deepcopy(base)
-                    if not (source or policy):
+                    if not (source or options):
                         inputs["recipe"] = dict(grid=grid.name, q256=rate, **config)
                     identity = (dense_role_input_identity(inputs, part, rows, input_global_scale=scales.get(alias))
                                 if sliced else inputs)
@@ -521,7 +544,8 @@ def _encode_chunk(inputs, recipes, slots, submit, reuse, **policy):
     from tessera.manifest import ScalePlaneKind
 
     encode = export.encode_linears_planes
-    _require_options(encode, policy)
+    policies = {fmt: _format_scale_policy(policy, grid, recipe) for fmt, (grid, _, recipe) in recipes.items()}
+    _require_options(encode, *(policies.values() or (policy,)))
     prepare = getattr(export, "prepare_initial_lut_scales", None)
     fit = prepare and _accepts_option(encode, "initial_lut_scales")
     starts = {}
@@ -531,10 +555,12 @@ def _encode_chunk(inputs, recipes, slots, submit, reuse, **policy):
         i, _, j = slot[0]
         if key not in slots and not (reuse and reuse(key, i, fmt, j, identity)):
             transform = {}
-            if fit and recipes[fmt][2].scale_plane == ScalePlaneKind.LUT:
+            if extra.get("diagonals") is not None:
+                extra = {k: v for k, v in extra.items() if k != "with_diagonals"}
+            elif fit and recipes[fmt][2].scale_plane == ScalePlaneKind.LUT:
                 extra = dict(extra)
-                transform = {k: extra.pop(k) for k in ("half", "scale_headroom", "rotation") if k in extra}
-                transform["with_diagonals"] = extra.get("diagonals") is not None
+                transform = {k: extra.pop(k) for k in ("half", "scale_headroom", "rotation", "with_diagonals") if k in extra}
+                transform.setdefault("with_diagonals", False)
             prepared[fmt][fp32.shape, tuple(transform.items())].append((item, fp32, extra))
         slots[key].append(slot)
     for fmt in recipes:
@@ -543,7 +569,7 @@ def _encode_chunk(inputs, recipes, slots, submit, reuse, **policy):
             for schedule in split_by_shared_schedule(group):
                 for indices in batched(schedule, 16):
                     items, weights, extras = zip(*(group[k] for k in indices))
-                    options = vars(recipe) | policy | dict(transform)
+                    options = vars(recipe) | policies[fmt] | dict(transform)
                     if transform:
                         binding = {k: options[k] for k in ("half", "scale_grid", "scale_group_k", "scale_headroom",
                                                           "rotation", "with_diagonals") if k in options}
@@ -782,6 +808,7 @@ def wire_embedding(spec, base, output, *, device="cuda"):
     from .tessera_serving_runtime_pin import require_pinned_tessera_runtime
 
     plan = read_pin(base, spec["plan_inputs"])
+    policy = wire_scale_policy(plan, spec)
     emb = plan.get("embedding")
     require(emb, "wire-embedding requires embedding in plan_inputs")
     require(not {"hessian_reference", "hout_diags"} & spec.keys(), "wire-embedding is weights-only")
@@ -816,19 +843,19 @@ def wire_embedding(spec, base, output, *, device="cuda"):
             require(entries.keys() == set(emb["formats"]) - {"BF16"} and
                     all(rank_bytes(emb, f) == lookup_bytes(f, emb["shape"], tp) for f in emb["formats"]),
                     "embedding formats or resident bytes differ from plan")
-        policy = wire_scale_policy(plan, spec)
-        _require_options(cached_input_identity, policy)
-        _require_options(encode_linear, policy)
         source_option = _source_option(weight, cached_input_identity)
         for fmt, entry in entries.items():
             embedding = plan_embedding(source, shards, config, entry, tp, weight_name=key)
             require(embedding.structure == "embedding_gather" and embedding.owner == emb["owner"] and entry == format_entry(fmt),
                     "embedding owner or format differs from plan")
+            options = _format_scale_policy(policy, embedding.grid, embedding.recipe)
+            _require_options(encode_linear, options)
+            _require_options(cached_input_identity, options)
             inputs = cached_input_identity(None, weight, key, None, embedding.grid, embedding.q256,
-                                           **source_option, **policy)
-            _check_recipe(inputs, policy)
+                                           **source_option, **options)
+            _check_recipe(inputs, options)
             exported = encode_linear(weight.to(device).float(), name=key, grid=embedding.grid, q256=embedding.q256,
-                                     verify=True, **vars(embedding.recipe), **policy)
+                                     verify=True, **vars(embedding.recipe), **options)
             blob = exported.blob
             filename = f"embedding-{fmt}.tessera" if "formats" in emb else "embedding.tessera"
             record = make_unit_record(blob, inputs, filename=filename)
@@ -881,10 +908,10 @@ def wire_mtp(spec, base, output, *, device="cuda"):
 
 
 def stage1_wire_catalog(spec, base, plan, *, diags=None):
-
     ref = spec["wire_shard"]
     root = pin(base, ref).path.resolve().parent
     shard = read_pin(base, ref)
+    wire_scale_policy(plan, spec, shard["inputs"])
     for key in ("block", "start", "end", "plan_inputs", "topology", "source_files", "fit_ids", "calibration",
                 "hessian_reference", "input_scales", "environment", "fit_trace", "gate_trace", "hout_diags", "moe_hessian_eps"):
         require(spec.get(key) == shard["inputs"].get(key), f"wire producer and B2 differ on {key}")

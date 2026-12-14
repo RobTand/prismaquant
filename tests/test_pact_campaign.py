@@ -1892,6 +1892,10 @@ def test_campaign_wire_scale_options(tmp_path, head_campaign):
         plan, topology = campaign_plan_documents(spec | options, tmp_path)
         return codec.encoded(plan), codec.encoded(topology)
 
+    for key in ("scale_grid", "scale_group_k"):
+        with pytest.raises(ValueError, match="require an E2M1x2 format"):
+            build({key: policy[key]})
+    spec["candidate_formats"]["dense"].append(STATIC_NVFP4)
     original, topology = build({})
     assert not policy.keys() & campaign_json(original).keys()
     assert build(dict.fromkeys(policy)) == (original, topology)
@@ -1900,6 +1904,38 @@ def test_campaign_wire_scale_options(tmp_path, head_campaign):
                      ("scale_group_k", False), ("scale_group_k", 128)):
         with pytest.raises(ValueError, match=key):
             build({key: bad})
+
+
+def test_campaign_refuses_an_embedding_group_size_outside_its_resident_plan(tmp_path):
+    """One CPU, 256 MiB. Plan the lookup against a checkpoint with an untied vocabulary."""
+    from prismaquant.pact_campaign_plan import campaign_plan_documents
+
+    model = tmp_path / "model"
+    write(model, "config.json", codec.encoded(dict(model_type="qwen3", architectures=["Qwen3ForCausalLM"],
+        num_hidden_layers=1, hidden_size=64, vocab_size=64, tie_word_embeddings=False)))
+    save_file({n: torch.zeros(64, 64, dtype=torch.bfloat16) for n in
+               ("model.layers.0.self_attn.o_proj.weight", "model.embed_tokens.weight", "lm_head.weight")},
+              model / "model.safetensors")
+    spec = dict(model=str(model), lane="tessera", tensor_parallel=1, embedding_format=STATIC_NVFP4,
+                candidate_formats={"dense": ["TESSERA_E4M3_K1_R1024"]})
+    plan, _ = campaign_plan_documents(spec | dict(scale_group_k=16), tmp_path)
+    assert plan["embedding"]["entry"]["grid"] == "E2M1x2"
+    with pytest.raises(ValueError, match="E2M1x2 embedding requires scale_group_k=16"):
+        campaign_plan_documents(spec | dict(scale_group_k=32), tmp_path)
+
+
+@pytest.mark.parametrize("key,value,override", [
+    ("scale_refit", 3, 4), ("scale_grid", "po2", "ue4m3"), ("scale_group_k", 32, 16),
+])
+def test_wire_request_can_only_echo_the_planned_scale_policy(key, value, override):
+    from prismaquant.pact_campaign_plan import wire_scale_policy
+
+    planned = {key: value}
+    assert wire_scale_policy(planned, {}) == planned
+    assert wire_scale_policy(planned, {}, planned) == planned
+    for plan, request in [({}, planned), ({}, {key: None}), (planned, {key: override}), (planned, {key: None})]:
+        with pytest.raises(ValueError, match=f"{key} differs from plan_inputs"):
+            wire_scale_policy(plan, {}, request)
 
 
 @pytest.mark.parametrize(("mode", "refusal"), [
@@ -5969,14 +6005,17 @@ def test_join_stage1_binds_every_b2_candidate_to_its_wire(stage1_bundle, tmp_pat
     root = Path(refs[0]["path"]).parent
     shard = read_pin(root, refs[0])
     fmt = FP8 + "_R2048@e4m3_per_row_unfloored_t2"
-    for fault, reason in (("missing", "incomplete B2 format menu"), ("wrong", "B2 wire differs")):
+    for fault, reason in (("missing", "incomplete B2 format menu"), ("wrong", "B2 wire differs"),
+                          ("scale", "scale_group_k differs from plan_inputs")):
         cost = read_pin(root, shard["sensitivity"])
         rows = cost["per_unit"][run.parts[0]["block"]]
         if fault == "missing":
             del rows[fmt]
-        else:
+        elif fault == "wrong":
             rows[fmt]["wire_sha256"] = "f" * 64
         changed = shard | dict(sensitivity=write(root, fault + "-cost.json", codec.encoded(cost)))
+        if fault == "scale":
+            changed["inputs"] = shard["inputs"] | dict(scale_group_k=32)
         write(root, fault + ".json", codec.encoded(changed))
         dest = tmp_path / fault
         with pytest.raises(ValueError, match=reason):
@@ -9488,6 +9527,8 @@ def test_wire_producer_stage1_receipt(tmp_path, put):
         ref = put(label, dict(inputs=inputs, catalog={}, producer=receipt))
         return wire.stage1_wire_catalog(dict(environment=environment, image=GLM_IMAGE, wire_shard=ref), tmp_path, plan)
     assert consume("valid") == (tmp_path, {})
+    with pytest.raises(ValueError, match="scale_grid differs from plan_inputs"):
+        consume("unplanned-scale", inputs=producer | dict(scale_grid="po2"))
     for field, bad in dict(image=QWEN4_IMAGE, platform="aarch64-cuda", gpu_arch="sm_121",
                            tessera_commit="f" * 40, contract_sha256="f" * 64).items():
         with pytest.raises(ValueError, match="producer"):

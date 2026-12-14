@@ -1182,6 +1182,7 @@ def join_stage1(spec, base, output, *, final_output=None):
             "illegal join roster")
     require(previous is None or sparse is not None, "incremental join requires an explicit sparse roster")
     prior = read_pin(base, previous["catalog"]) if previous else {}
+    wire_scale_policy(plan, spec, prior.get("stage1_inputs", {}))
     catalog = prior.get("catalog", {})
     fixed = {n for members in plan["fixed_members"].values() for n in members}
     shard_refs = spec.get("shards", [])
@@ -1202,6 +1203,7 @@ def join_stage1(spec, base, output, *, final_output=None):
     def pin_identity(value):
         return value["sha256"] if isinstance(value, dict) and "path" in value and "sha256" in value else value
     def draw_identity(inputs, receipt):
+        wire_scale_policy(plan, inputs)
         require(observed(receipt) == numeric_class, "shards used different Stage 1 numeric_class")
         expected_class = expected_numeric_class(spec, plan, inputs)
         require(expected_class is None or historical or expected_class == numeric_class,
@@ -1315,6 +1317,7 @@ def join_stage1(spec, base, output, *, final_output=None):
             require(inputs["topology"]["sha256"] == spec["topology"]["sha256"], "different Stage 1 topology")
             require(inputs["plan_inputs"]["sha256"] == spec["plan_inputs"]["sha256"], "different Stage 1 plan")
             if repair:
+                wire_scale_policy(plan, inputs)
                 require(all(pin_identity(inputs.get(k)) == pin_identity(draw_inputs.get(k))
                             for k in keys if k not in ("image", "k_probes", "seed_base")),
                         "replacement wire uses different calibration or source")
