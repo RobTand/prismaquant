@@ -581,8 +581,7 @@ def test_pinned_tessera_batch_wrapper_refuses_unsupported_scale_policy(policy):
         wire._encode_chunk([], {}, {}, None, None, **policy)
 
 
-def test_pinned_tessera_embedding_wrapper_refuses_unsupported_scale_policy(tmp_path):
-    """One CPU, 256 MiB. Read a real checkpoint and check Tessera's scalar entry point."""
+def _embedding_spec(tmp_path, **settings):
     key = "model.embed_tokens.weight"
     config = dict(model_type="qwen3", architectures=["Qwen3ForCausalLM"], vocab_size=64, hidden_size=256,
                   num_hidden_layers=1, tie_word_embeddings=False)
@@ -591,12 +590,247 @@ def test_pinned_tessera_embedding_wrapper_refuses_unsupported_scale_policy(tmp_p
     save_file({name: torch.zeros(64, 256, dtype=torch.bfloat16) for name in (key, "lm_head.weight")}, weights)
     topology = wire.write(tmp_path, "topology.json", b"{}")
     embedding = dict(tensor=key, owner="model.embed_tokens", shape=[64, 256], format="TESSERA_E2M1_K2_R896",
-                     entry=dict(grid="E2M1x2", q256=896))
+                     entry=dict(grid="E2M1x2", q256=896), resident_bytes_by_rank=[141760])
     plan = dict(model=str(tmp_path), tensor_parallel=1, config_sha256=cfg["sha256"], index_sha256=None,
-                topology_sha256=topology["sha256"], embedding=embedding, scale_grid="po2")
+                topology_sha256=topology["sha256"], embedding=embedding, **settings)
     spec = dict(plan_inputs=wire.write(tmp_path, "plan_inputs.json", wire.codec.encoded(plan)), topology=topology,
                 source_files=wire.write(tmp_path, "source_files.json", wire.codec.encoded({weights.name: wire.file_sha256hex(weights)})),
                 device="cpu")
+    return spec
+
+
+def test_pinned_tessera_embedding_wrapper_refuses_unsupported_scale_policy(tmp_path):
+    """One CPU, 256 MiB. Read a real checkpoint and check Tessera's scalar entry point."""
+    spec = _embedding_spec(tmp_path, scale_grid="po2")
     with pytest.raises(ValueError, match="Tessera does not support scale_grid on .*encode_linear"):
         wire.wire_embedding(spec, tmp_path, tmp_path / "wire")
     assert not (tmp_path / "wire").exists()
+
+
+def test_pinned_tessera_does_not_accept_d5_options():
+    from tessera import export, linear_encoding, cached_unit, shared_alphabet
+
+    assert wire._option_target(export.encode_linears_planes) is linear_encoding.encode_linears_planes
+    assert not wire._accepts_option(export.encode_linears_planes, "column_importance")
+    assert not wire._accepts_option(cached_unit.make_unit_record, "observed_wire")
+    assert not wire._accepts_option(shared_alphabet.strip_shared_alphabet, "observed_wire")
+
+
+@pytest.mark.parametrize("grid_name,fit", [("E2M1x2", True), ("E2M1x2", False), ("E4M3", True)])
+def test_column_scores_follow_each_binding_across_rates(monkeypatch, grid_name, fit):
+    """One CPU, 16 MiB. Reuse a weight with equal but distinct calibration tensors."""
+    from collections import defaultdict
+    from types import SimpleNamespace
+    from tessera import export
+    from tessera.export_serving import grid_for
+    from tessera.manifest import RotationState
+    from tessera.wire_recipes import served_recipe
+
+    grid = grid_for(grid_name)
+    recipes = {q: (grid, q, served_recipe(grid, q)) for q in (224, 352, 480, 608, 736, 864)}
+    weight = torch.ones(32, 64)
+    tensors = dict(ldl=torch.eye(64), hessian_diag=torch.ones(64), refit_metric=torch.eye(64), row_weight=torch.ones(32))
+    base = dict(tensors, ldl_block=16, refit_reach_floor=True, refit_metric_trailing=torch.eye(64))
+    cases = dict(plain=base, other=base, block=dict(base, ldl_block=8), fit=dict(base, with_diagonals=True),
+                 rotated=dict(base, rotation=RotationState.R_IN_ONLY), external=dict(base, diagonals=object()))
+    cases.update({k: base | {k: v.clone()} for k, v in tensors.items()})
+    weights = dict.fromkeys(cases, weight)
+    weights["other"] = weight.clone()
+    batches, handles, published = [], {}, {}
+
+    def prepare(batch, *, per_unit, rotation=RotationState.NONE, with_diagonals):
+        batches.append(len(batch))
+        assert all(extra.keys() == tensors.keys() | {"ldl_block"} for extra in per_unit)
+        return [SimpleNamespace(weight=w, calibration=extra, rotation=rotation, mode=with_diagonals,
+                                versions=[t._version for t in (w, *(extra[k] for k in tensors))])
+                for w, extra in zip(batch, per_unit, strict=True)]
+
+    def encode(batch, *, names, per_unit, **options):
+        assert options["verify"]
+        if names == ["external"]:
+            assert per_unit == [cases["external"]]
+            assert not {"column_importance", "initial_lut_scales", "with_diagonals"} & options.keys()
+        else:
+            assert ("initial_lut_scales" in options) == (fit and grid_name == "E2M1x2")
+            for name, w, extra, handle in zip(names, batch, per_unit, options["column_importance"], strict=True):
+                expected = cases[name]
+                assert handles.setdefault(name, handle) is handle
+                assert w is handle.weight is weights[name] and not w.is_inference()
+                assert handle.rotation is options.get("rotation", RotationState.NONE) is expected.get("rotation", RotationState.NONE)
+                assert handle.mode is options["with_diagonals"] is (name == "fit")
+                assert "rotation" not in extra and "with_diagonals" not in extra
+                assert extra["refit_metric_trailing"] is base["refit_metric_trailing"]
+                assert handle.calibration["ldl_block"] == extra["ldl_block"] == expected["ldl_block"]
+                assert all(handle.calibration[k] is extra[k] is expected[k] for k in tensors)
+                assert handle.versions == [t._version for t in (w, *(extra[k] for k in tensors))]
+        return [(SimpleNamespace(blob=name.encode(), observed_wire=object()),) for name in names]
+
+    monkeypatch.setattr(export, "prepare_column_importance_scores", prepare, raising=False)
+    starts = (lambda batch, **kw: tuple(batch)) if fit else None
+    monkeypatch.setattr(export, "prepare_initial_lut_scales", starts, raising=False)
+    monkeypatch.setattr(export, "encode_linears_planes", encode)
+    inputs = [(q, ((q, name), name, {}), weights[name], extra, ((i, q, 0),))
+              for q in recipes for i, (name, extra) in enumerate(cases.items())]
+    wire._encode_chunk(inputs, recipes, defaultdict(list), lambda k, blob, identity: published.update({k: blob}), None)
+    assert sorted(batches) == [1, 1, 1, 6]
+    assert published == {(q, name): name.encode() for q in recipes for name in cases}
+
+
+@pytest.mark.parametrize("mode", ["batch", "embedding", "absent", "legacy"])
+def test_verified_wire_reaches_record_and_window_storage(tmp_path, monkeypatch, mode):
+    """Two CPUs, 1 GiB. Check the published bytes with the pinned record and alphabet readers."""
+    from collections import defaultdict
+    from hashlib import sha256
+    from types import SimpleNamespace
+    from tessera import cached_unit, export, shared_alphabet
+    from tessera.export_serving import cached_input_identity, grid_for
+    from tessera.wire_recipes import served_recipe
+
+    make, strip = cached_unit.make_unit_record, shared_alphabet.strip_shared_alphabet
+    observation = None if mode == "absent" else object()
+    missing = object()
+    received = []
+
+    def observe(fn):
+        def read(blob, *args, observed_wire=missing, **kw):
+            assert observed_wire is (missing if mode == "absent" else observation)
+            received.append((fn, blob))
+            return fn(blob, *args, **kw)
+        return read
+
+    if mode != "legacy":
+        monkeypatch.setattr(cached_unit, "make_unit_record", observe(make))
+        monkeypatch.setattr(shared_alphabet, "strip_shared_alphabet", observe(strip))
+    weight, grid = torch.ones(32, 64), grid_for("E2M1x2")
+    recipe = served_recipe(grid, 896)
+    if mode == "embedding":
+        spec = _embedding_spec(tmp_path)
+        encode = export.encode_linear
+        def scalar(w, **options):
+            nonlocal blob
+            assert options["verify"]
+            blob = encode(w, **options).blob
+            return SimpleNamespace(blob=blob, observed_wire=observation)
+        monkeypatch.setattr(export, "encode_linear", scalar)
+        ref = wire.wire_embedding(spec, tmp_path, tmp_path)
+        catalog = wire.read_pin(tmp_path, ref)["catalog"]
+        record = next(iter(catalog.values()))["model.embed_tokens"]
+    else:
+        identity = cached_input_identity(None, weight, "unit.weight", None, grid, 896)
+        blob = export.encode_linear(weight, name="unit.weight", grid=grid, q256=896, **vars(recipe)).blob
+        def batch(weights, *, verify, **kw):
+            assert verify
+            return [(SimpleNamespace(blob=blob, observed_wire=observation),)]
+        monkeypatch.setattr(export, "encode_linears_planes", batch)
+        results = {}
+        inputs = [("fmt", ("key", "unit.weight", identity), weight, {}, ((0, 0, 0),))]
+        with wire._wire_writer(tmp_path, results) as submit:
+            wire._encode_chunk(inputs, {"fmt": (grid, 896, recipe)}, defaultdict(list), submit, None)
+        record = results["key"]
+    if mode != "legacy":
+        assert [fn for fn, _ in received] == [make, strip] and all(raw is blob for _, raw in received)
+    assert (tmp_path / record["file"]).read_bytes() == blob
+    stored, digest, _ = strip(blob)
+    assert record["blob_sha256"] == sha256(blob).hexdigest()
+    assert record["stored_blob_sha256"] == sha256(stored).hexdigest()
+    assert record["shared_alphabet_sha256"] == digest
+
+
+@pytest.fixture
+def hout_capture(tmp_path, monkeypatch):
+    """One CPU, 16 MiB. Use real file pins and a capture with one unused projection."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from safetensors.torch import save
+
+    vectors = {"z": torch.tensor([1., 2., 3.]), "a": torch.tensor([9.], dtype=torch.float64), "unused": torch.ones(2)}
+    ref = wire.write(tmp_path, "hout.safetensors", save(vectors))
+    spec = dict(hout_diags=ref, source_files=wire.write(tmp_path, "sources", b"{}"),
+                hessian_reference=wire.write(tmp_path, "fit.references.json", b"{}"))
+    plan = dict(config_sha256="a"*64, index_sha256=None, fixed_members={}, stacks={},
+                source_keys={"dense": "z.weight"}, expert_units={"routed": dict(tensor="a.weight")})
+    identity = dict(source_files={"config.json": plan["config_sha256"]}, hout_diag_sha256=ref["sha256"],
+                    units={"a": [1, 8], "z": [3, 8], "unused": [2, 8]})
+    owner = SimpleNamespace(document_sha256=spec["hessian_reference"]["sha256"],
+                            canonical_manifest=lambda: dict(identity=identity))
+    def capture(path, *, canonical_capture, hout_diags):
+        return SimpleNamespace(hessians=nullcontext(owner), provenance={}, hout_diags=hout_diags)
+    monkeypatch.setattr(ActivationSource, "from_capture", capture)
+    monkeypatch.setattr(wire, "campaign_fit_draw", lambda *a: (None, {}))
+    return plan, spec, identity, vectors
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_wire_bundle_and_catalog_load_only_their_hout_units(tmp_path, monkeypatch, hout_capture, indexed):
+    from types import MappingProxyType
+    from safetensors import safe_open
+    from tessera import activation_source
+
+    plan, spec, identity, vectors = hout_capture
+    index = dict(file_sha256=identity["hout_diag_sha256"]) if indexed else None
+    if indexed:
+        spec["hout_diags_index"] = wire.write(tmp_path, "index.json", wire.codec.encoded(index))
+    requests = []
+    def subset(path, units, *, expected_file_sha256, index):
+        assert path == tmp_path / "hout.safetensors" and expected_file_sha256 == wire.file_sha256hex(path)
+        requests.append((units, index))
+        with safe_open(path, framework="pt") as file:
+            return MappingProxyType({u: file.get_tensor(u) for u in units})
+    monkeypatch.setattr(activation_source, "load_hout_diags_subset", subset, raising=False)
+    monkeypatch.setattr("prismaquant.pact_campaign_io.read_tensors", lambda *a: pytest.fail("full diagonal read"))
+    blocks = [dict(module=n, members=[n, "unused"], candidate_formats=[[FMT, FMT]]) for n in ("dense", "routed")]
+    topology = wire.write(tmp_path, "topology", wire.codec.encoded(dict(blocks=blocks)))
+    plan["topology_sha256"] = topology["sha256"]
+    job = dict(spec, topology=topology, plan_inputs=wire.write(tmp_path, "plan", wire.codec.encoded(plan)),
+               shards=[dict(block=b["module"], start=0, end=1) for b in blocks])
+    monkeypatch.setattr(wire, "_wire_provenance", lambda *a: None)
+    monkeypatch.setattr(wire, "_wire_checkpoint", lambda *a: ({}, {}))
+    def encode(plan, spec, base, output, device, module, members, formats, activation, *args, **kwargs):
+        assert activation.hout_diags.keys() == {"z", "a"}
+        assert all(torch.equal(activation.hout_diags[u], vectors[u]) for u in ("z", "a"))
+        return {}
+    monkeypatch.setattr(wire, "_encode_module", encode)
+    wire.wire_shard(job, tmp_path, tmp_path / "out", device="cpu")
+    calibration = dict(hout_diag=tensor_identity(vectors["z"][1:]))
+    role = dict(blob_bytes=1, blob_sha256="b"*64, source_wire_sha256="b"*64,
+                identity=dict(calibration=calibration, dense_slice=dict(row_offset=1, source_rows=2)))
+    def catalog(name):
+        shard = dict(inputs=spec, catalog={FMT: {"dense": role}})
+        return wire.stage1_wire_catalog(dict(spec, wire_shard=wire.write(tmp_path, name, wire.codec.encoded(shard))),
+                                        tmp_path, plan)
+    catalog("good")
+    assert requests == [(["a", "z"], index), (["z"], index)]
+    calibration["hout_diag"] = tensor_identity(vectors["z"][:2])
+    with pytest.raises(ValueError, match="wire output Fisher identity"):
+        catalog("wrong")
+    if indexed:
+        (tmp_path / "index.json").write_bytes(b"{}")
+        with pytest.raises(ValueError, match="SHA-256 mismatch"):
+            catalog("bad-index")
+
+
+def test_hout_subset_preserves_manifest_and_vector_checks(tmp_path, monkeypatch, hout_capture):
+    from tessera import activation_source
+
+    plan, spec, identity, vectors = hout_capture
+    with wire._wire_activation(plan, spec, tmp_path, units={"z"}) as source:
+        assert source.hout_diags.keys() == vectors.keys()
+    selected = {"z": vectors["z"]}
+    monkeypatch.setattr(activation_source, "load_hout_diags_subset", lambda *a, **kw: selected, raising=False)
+
+    def refuse(reason):
+        with pytest.raises(ValueError, match=reason), wire._wire_activation(plan, spec, tmp_path, units={"z"}):
+            pytest.fail("invalid output weights reached the encoder")
+
+    with monkeypatch.context() as patch:
+        patch.setitem(identity, "hout_diag_sha256", "0"*64)
+        refuse("differ from the Hessian capture")
+    with monkeypatch.context() as patch:
+        patch.delitem(identity["units"], "z")
+        refuse("unit roster")
+    selected.clear()
+    refuse("unit roster")
+    for vector in (torch.ones(2), torch.ones(3, dtype=torch.int32), torch.tensor([1., 2., float("nan")]),
+                   torch.tensor([1., 0., 3.])):
+        selected["z"] = vector
+        refuse("finite, strictly positive weight")

@@ -68,10 +68,32 @@ def campaign_source(plan, spec, base, output, *, receipt=True):
     return identity
 
 
-@contextmanager
-def _wire_activation(plan, spec, base, *, mtp=False):
-    from tessera.export import ActivationSource
+def _hout_unit(plan, member):
+    expert = plan["expert_units"].get(member)
+    tensor = expert["tensor"] if expert else plan["source_keys"][member]
+    return tensor.removesuffix(".weight")
+
+
+def _load_hout_diags(base, spec, units, prefix=""):
+    from tessera import activation_source
     from .pact_campaign_io import read_tensors
+
+    ref = spec[prefix + "hout_diags"]
+    subset = getattr(activation_source, "load_hout_diags_subset", None)
+    if units is None or not callable(subset):
+        return read_tensors(base, ref), None
+    units = set(units)
+    index = None
+    if prefix + "hout_diags_index" in spec:
+        index = read_pin(base, spec[prefix + "hout_diags_index"])
+        require(isinstance(index, dict) and index.get("file_sha256") == ref["sha256"],
+                "hout_diags index differs from the file pin")
+    return subset(pin(base, ref).path, sorted(units), expected_file_sha256=ref["sha256"], index=index), units
+
+
+@contextmanager
+def _wire_activation(plan, spec, base, units=None, *, mtp=False):
+    from tessera.export import ActivationSource
     from .pact_campaign_fisher import validate_diags
     from .tessera_reuse_authority import CANONICAL_CAPTURE
 
@@ -85,7 +107,7 @@ def _wire_activation(plan, spec, base, *, mtp=False):
     if ref is not None:
         require(hasattr(ActivationSource, "hout_identity"),
                 "hout_diags requires a Tessera ActivationSource with output row weights")
-        settings["hout_diags"] = read_tensors(base, ref)
+        settings["hout_diags"], units = _load_hout_diags(base, spec, units, prefix)
     activation = ActivationSource.from_capture(hessian.path, canonical_capture=CANONICAL_CAPTURE, **settings)
     with activation.hessians as owner:
         require(owner.document_sha256 == hessian.sha256, "opened Hessian reference differs from pin")
@@ -94,7 +116,11 @@ def _wire_activation(plan, spec, base, *, mtp=False):
         require(identity.get("hout_diag_sha256") == (ref["sha256"] if ref else None),
                 "hout_diags differ from the Hessian capture")
         if ref is not None:
-            validate_diags(settings["hout_diags"], identity["units"])
+            shapes = identity["units"]
+            if units is not None:
+                require(units <= shapes.keys(), "hout_diags differ from the Hessian unit roster")
+                shapes = {name: shapes[name] for name in units}
+            validate_diags(settings["hout_diags"], shapes)
         _, calibration = campaign_fit_draw(plan, spec, base)
         require_fit_calibration(plan, activation.provenance, calibration)
         yield activation
@@ -140,7 +166,8 @@ def wire_shard(spec, base, output, *, device="cuda"):
         prior = document["catalog"]
     bundled = "shards" in spec
     require(not bundled or not (output.parent.is_symlink() or output.is_symlink()), "bundle output directory must not be a symlink")
-    with _wire_activation(plan, spec, base) as activation:
+    units = (_hout_unit(plan, name) for _, _, members, _ in rosters for name in members)
+    with _wire_activation(plan, spec, base, units) as activation:
         checkpoint = _wire_checkpoint(plan, spec, base, output)
         refs = []
         for sub, block, members, formats in rosters:
@@ -538,6 +565,26 @@ def _prepare_chunk(chunk, read, device, recipes, planes, activation, partitions,
     return prepared
 
 
+def _column_scores(prepare, cache, weights, extras, options):
+    transform = {k: options[k] for k in ("rotation", "with_diagonals") if k in options}
+    tensors = ("ldl", "hessian_diag", "refit_metric", "row_weight")
+    keys = [(id(w), *(id(extra.get(k)) for k in tensors), extra.get("ldl_block"), tuple(transform.items()))
+            for w, extra in zip(weights, extras)]
+    missing = {k: (w, extra) for k, w, extra in zip(keys, weights, extras) if k not in cache}
+    if missing:
+        batch, calibration = zip(*missing.values())
+        per_unit = [{k: extra[k] for k in (*tensors, "ldl_block") if k in extra} for extra in calibration]
+        scores = prepare(batch, per_unit=per_unit, **transform)
+        cache.update(zip(missing, scores, strict=True))
+    return [cache[k] for k in keys]
+
+
+def _observed_option(fn, observed):
+    if observed is not None and _accepts_option(fn, "observed_wire"):
+        return dict(observed_wire=observed)
+    return {}
+
+
 def _encode_chunk(inputs, recipes, slots, submit, reuse, **policy):
     from tessera import export
     from tessera.export_serving import split_by_shared_schedule
@@ -548,7 +595,9 @@ def _encode_chunk(inputs, recipes, slots, submit, reuse, **policy):
     _require_options(encode, *(policies.values() or (policy,)))
     prepare = getattr(export, "prepare_initial_lut_scales", None)
     fit = prepare and _accepts_option(encode, "initial_lut_scales")
-    starts = {}
+    prepare_scores = getattr(export, "prepare_column_importance_scores", None)
+    score = callable(prepare_scores) and _accepts_option(encode, "column_importance")
+    starts, scores = {}, {}
     prepared = defaultdict(lambda: defaultdict(list))
     for fmt, item, fp32, extra, slot in inputs:
         key, _, identity = item
@@ -557,7 +606,7 @@ def _encode_chunk(inputs, recipes, slots, submit, reuse, **policy):
             transform = {}
             if extra.get("diagonals") is not None:
                 extra = {k: v for k, v in extra.items() if k != "with_diagonals"}
-            elif fit and recipes[fmt][2].scale_plane == ScalePlaneKind.LUT:
+            elif score or (fit and recipes[fmt][2].scale_plane == ScalePlaneKind.LUT):
                 extra = dict(extra)
                 transform = {k: extra.pop(k) for k in ("half", "scale_headroom", "rotation", "with_diagonals") if k in extra}
                 transform.setdefault("with_diagonals", False)
@@ -570,7 +619,7 @@ def _encode_chunk(inputs, recipes, slots, submit, reuse, **policy):
                 for indices in batched(schedule, 16):
                     items, weights, extras = zip(*(group[k] for k in indices))
                     options = vars(recipe) | policies[fmt] | dict(transform)
-                    if transform:
+                    if transform and fit and recipe.scale_plane == ScalePlaneKind.LUT:
                         binding = {k: options[k] for k in ("half", "scale_grid", "scale_group_k", "scale_headroom",
                                                           "rotation", "with_diagonals") if k in options}
                         keys = [(id(w), grid, tuple(binding.items())) for w in weights]
@@ -580,31 +629,35 @@ def _encode_chunk(inputs, recipes, slots, submit, reuse, **policy):
                             planes = prepare(tuple(missing.values()), grid=grid, **binding)
                             starts.update(zip(missing, planes, strict=True))
                         options["initial_lut_scales"] = [starts[k] for k in keys]
+                    if transform and score:
+                        options["column_importance"] = _column_scores(prepare_scores, scores, weights, extras, options)
                     encoded = encode(weights, names=[item[1] for item in items],
                         per_unit=[dict(extra) for extra in extras], grid=grid, q256=rate, verify=True, **options)
                     for (key, _, identity), frame in zip(items, encoded, strict=True):
-                        submit(key, frame[0].blob, identity)
-                    del encoded, frame
+                        observed = getattr(frame[0], "observed_wire", None)
+                        submit(key, frame[0].blob, identity, **_observed_option(submit, observed))
+                    del encoded, frame, observed
 
 
-def _write_role(output, filename, blob, identity):
+def _write_role(output, filename, blob, identity, observed_wire=None):
     from tessera.cached_unit import make_unit_record
 
-    return _publish_role(output, blob, make_unit_record(blob, identity, filename=filename))
+    record = make_unit_record(blob, identity, filename=filename, **_observed_option(make_unit_record, observed_wire))
+    return _publish_role(output, blob, record, observed_wire)
 
 
-def _record_storage(blob, record):
+def _record_storage(blob, record, observed_wire=None):
     from tessera.shared_alphabet import strip_shared_alphabet
     from .digests import bytes_sha256hex
 
     if record["identity"]["recipe"]["body"] == "window":
-        stored, digest, _ = strip_shared_alphabet(blob)
+        stored, digest, _ = strip_shared_alphabet(blob, **_observed_option(strip_shared_alphabet, observed_wire))
         record.update(stored_blob_bytes=len(stored), stored_blob_sha256=bytes_sha256hex(stored),
                       shared_alphabet_sha256=digest)
 
 
-def _publish_role(output, blob, record):
-    _record_storage(blob, record)
+def _publish_role(output, blob, record, observed_wire=None):
+    _record_storage(blob, record, observed_wire)
     filename = record["file"]
     publish_wire(output / filename, record["blob_bytes"], record["blob_sha256"],
                  lambda path: write(path.parent, path.name, blob))
@@ -626,13 +679,14 @@ def _wire_writer(output, results):
                 results[wire_key] = future.result()
                 queued_bytes -= size
 
-    def submit(wire_key, blob, identity):
+    def submit(wire_key, blob, identity, *, observed_wire=None):
         nonlocal queued_bytes
         size = len(blob)
         collect(block=False)
         while pending and (len(pending) >= 32 or queued_bytes + size > (256 << 20)):
             collect(block=True)
-        future = ENGINE.submit(_write_role, output, wire_key + ".tessera", blob, identity)
+        observation = () if observed_wire is None else (observed_wire,)
+        future = ENGINE.submit(_write_role, output, wire_key + ".tessera", blob, identity, *observation)
         pending[future] = wire_key, size
         queued_bytes += size
 
@@ -858,8 +912,9 @@ def wire_embedding(spec, base, output, *, device="cuda"):
                                      verify=True, **vars(embedding.recipe), **options)
             blob = exported.blob
             filename = f"embedding-{fmt}.tessera" if "formats" in emb else "embedding.tessera"
-            record = make_unit_record(blob, inputs, filename=filename)
-            verify_cached_unit(blob, record, inputs)
+            observed = getattr(exported, "observed_wire", None)
+            record = make_unit_record(blob, inputs, filename=filename, **_observed_option(make_unit_record, observed))
+            verify_cached_unit(blob, record, inputs, **_observed_option(verify_cached_unit, observed))
             meta = parse_unit_metadata(blob)
             sizes = [EmbeddingLayout(meta, *embedding_partition(meta.rows, tp, r)[1:]).resident_bytes() for r in range(tp)]
             require(sizes == rank_bytes(emb, fmt), "embedding resident bytes differ from plan")
@@ -871,8 +926,8 @@ def wire_embedding(spec, base, output, *, device="cuda"):
                 record["frame"] = sidecar_frame_identity(info | dict(source_module=emb["owner"]),
                                                           {emb["owner"] + ".wire_bytes": digest})
                 del frame
-            catalog[fmt] = {emb["owner"]: _publish_role(output, blob, record)}
-            del blob, exported
+            catalog[fmt] = {emb["owner"]: _publish_role(output, blob, record, observed)}
+            del blob, exported, observed
     snapshot.require_unchanged()
     if cache is not None:
         write(output, "source_digest_receipt.json", codec.encoded(cache.receipt()))
@@ -895,7 +950,8 @@ def wire_mtp(spec, base, output, *, device="cuda"):
     require_pinned_tessera_runtime()
     if plan.get("environment"):
         qualified_image(plan, spec["image"])
-    with _wire_activation(plan, spec, base, mtp=True) as activation:
+    units = (_hout_unit(mtp_plan, name) for module in mtp_plan["formats"] for name in mtp_plan["members"][module])
+    with _wire_activation(plan, spec, base, units, mtp=True) as activation:
         checkpoint = _wire_checkpoint(plan, spec, base, output)
         catalog = defaultdict(dict)
         for module, fmt in sorted(mtp_plan["formats"].items()):
@@ -922,8 +978,8 @@ def stage1_wire_catalog(spec, base, plan, *, diags=None):
             require(spec[key]["sha256"] == shard["inputs"][key]["sha256"], f"wire producer and B2 differ on {key}")
     from tessera.tensor_digest import tensor_identity
     if "hout_diags" in spec and diags is None:
-        from .pact_campaign_io import read_tensors
-        diags = read_tensors(base, spec["hout_diags"])
+        units = (_hout_unit(plan, member) for group in shard["catalog"].values() for member in group)
+        diags, _ = _load_hout_diags(base, spec, units)
     expected = {}
     for fmt, group in shard["catalog"].items():
         for member in group:
@@ -931,9 +987,7 @@ def stage1_wire_catalog(spec, base, plan, *, diags=None):
                 identity = role["identity"]
                 want = None
                 if diags is not None:
-                    tensor = (plan["expert_units"][member]["tensor"] if member in plan["expert_units"]
-                              else plan["source_keys"][member])
-                    vector = diags[tensor.removesuffix(".weight")]
+                    vector = diags[_hout_unit(plan, member)]
                     part = identity.get("dense_slice", {})
                     bounds = (part.get("row_offset", 0), part.get("source_rows", len(vector)))
                     if (member, bounds) not in expected:
