@@ -8255,6 +8255,7 @@ pq_py_library(
         ":prismaquant/layer_streaming",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
+        ":prismaquant/ngram_source",
         ":prismaquant/sensitivity_probe",
         ":prismaquant/source_read_plan",
         ":prismaquant/staged_whole_file",
