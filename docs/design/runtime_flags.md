@@ -376,8 +376,8 @@ check. A binary bridge runs a sealed copy of the bytes it verified. The
 `PQ_TESSERA_ALLOCATOR_RS_SHA256`. With that pin, the bridge runs the sealed bytes;
 a bare `PQ_TESSERA_ALLOCATOR_RS` still runs the named file. With none
 of these, the call refuses with `no <crate> engine: set <VAR>, or build the
-engines with python tools/build_rust_engines.py`. The catalog, I/O, report, shipcard, measured price and
-route trace bridges require a pinned engine even for an sdist installation.
+engines with python tools/build_rust_engines.py`. Every Rust bridge requires a
+pinned engine even for an sdist installation, subject to the bare path exception above.
 
 | env var | default | read at |
 |---|---|---|

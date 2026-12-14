@@ -30,6 +30,7 @@ ENTRY_POINTS = {
 
 def test_every_python_bridge_is_listed():
     assert ENTRY_POINTS.keys() == rust_engines.KNOWN_CRATES.keys() - {"pq-graph-rs"}
+    assert not hasattr(rust_engines, "optional_engine")
 
 
 @pytest.mark.parametrize("crate,bridge,error", [
