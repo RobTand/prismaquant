@@ -689,13 +689,17 @@ def test_verified_wire_reaches_record_and_window_storage(tmp_path, monkeypatch, 
     from tessera.wire_recipes import served_recipe
 
     make, strip = cached_unit.make_unit_record, shared_alphabet.strip_shared_alphabet
-    observation = None if mode == "absent" else object()
     missing = object()
-    received = []
+    frames, received = [], []
+
+    def verified(blob):
+        observation = None if mode == "absent" else cached_unit.ObservedWire(blob)
+        frames.append(SimpleNamespace(blob=blob, observed_wire=observation))
+        return frames[-1]
 
     def observe(fn):
         def read(blob, *args, observed_wire=missing, **kw):
-            assert observed_wire is (missing if mode == "absent" else observation)
+            assert observed_wire is (missing if mode == "absent" else frames[0].observed_wire)
             received.append((fn, blob))
             return fn(blob, *args, **kw)
         return read
@@ -709,26 +713,26 @@ def test_verified_wire_reaches_record_and_window_storage(tmp_path, monkeypatch, 
         spec = _embedding_spec(tmp_path)
         encode = export.encode_linear
         def scalar(w, **options):
-            nonlocal blob
             assert options["verify"]
-            blob = encode(w, **options).blob
-            return SimpleNamespace(blob=blob, observed_wire=observation)
+            return verified(encode(w, **options).blob)
         monkeypatch.setattr(export, "encode_linear", scalar)
         ref = wire.wire_embedding(spec, tmp_path, tmp_path)
         catalog = wire.read_pin(tmp_path, ref)["catalog"]
         record = next(iter(catalog.values()))["model.embed_tokens"]
     else:
         identity = cached_input_identity(None, weight, "unit.weight", None, grid, 896)
-        blob = export.encode_linear(weight, name="unit.weight", grid=grid, q256=896, **vars(recipe)).blob
+        unit = export.encode_linear(weight, name="unit.weight", grid=grid, q256=896, **vars(recipe))
         def batch(weights, *, verify, **kw):
             assert verify
-            return [(SimpleNamespace(blob=blob, observed_wire=observation),)]
+            return [(verified(unit.blob),)]
         monkeypatch.setattr(export, "encode_linears_planes", batch)
         results = {}
         inputs = [("fmt", ("key", "unit.weight", identity), weight, {}, ((0, 0, 0),))]
         with wire._wire_writer(tmp_path, results) as submit:
             wire._encode_chunk(inputs, {"fmt": (grid, 896, recipe)}, defaultdict(list), submit, None)
         record = results["key"]
+    frame, = frames
+    blob = frame.blob
     if mode != "legacy":
         assert [fn for fn, _ in received] == [make, strip] and all(raw is blob for _, raw in received)
     assert (tmp_path / record["file"]).read_bytes() == blob
