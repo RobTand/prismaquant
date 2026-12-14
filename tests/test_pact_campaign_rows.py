@@ -243,7 +243,8 @@ def test_dag_rows_preserve_platform_and_planned_bundle_host(tmp_path, campaign_c
 
 
 def absolute_pin(root, name, doc):
-    return dict(write(root, name, codec.encoded(doc)), path=str(root / name))
+    ref = write(root, name, codec.encoded(doc))
+    return dict(path=str(root / name), sha256=ref["sha256"])
 
 
 @pytest.mark.parametrize("grouped", [False, True])
@@ -361,7 +362,8 @@ def test_stage2_binds_each_rank_to_the_producer_and_measured_plan(tmp_path, ep):
     from prismaquant import pact_campaign_reconcile as controller
 
     plan = absolute_pin(tmp_path, "plan", dict(tensor_parallel=1, expert_parallel=ep))
-    export = absolute_pin(tmp_path, "binding", dict(stored_blobs={"a" * 64: {}}))
+    stored = dict(stored_blob_bytes=12, stored_blob_sha256="b" * 64, shared_alphabet_sha256="c" * 64)
+    export = absolute_pin(tmp_path, "binding", dict(stored_blobs={"a" * 64: stored}))
     arm = dict(placement=dict(layout="uniform"), export_binding=export, manifest_sha256="e" * 64)
     request = dict(plan_inputs=plan, measurement={}, arms=dict(base=arm))
     root = tmp_path / "work/stage2-base"
@@ -419,14 +421,18 @@ def test_export_rejects_wrong_stored_blob_or_parallel_fit(tmp_path):
 
 
 @pytest.mark.parametrize("stage", ["measure", "stage4"])
-def test_private_worker_refuses_a_second_expert_rank_before_writing_rows(tmp_path, stage):
-    from prismaquant import pact_campaign_reconcile as controller
+def test_private_worker_refuses_a_second_expert_rank_before_launch(tmp_path, stage, monkeypatch):
+    from prismaquant import pact_campaign_reconcile as controller, pact_campaign_jobs
 
+    def jobs(spec, base, output, published, **kwargs):
+        write(output, "jobs.json", b'[{"hosts":1,"tensor_parallel":1}]')
+
+    monkeypatch.setattr(pact_campaign_jobs, "jobs", jobs)
     plan = absolute_pin(tmp_path, "plan", dict(tensor_parallel=1, expert_parallel=2))
     spec = dict(plan_inputs=plan, measurement={}, arms=dict(base={}))
     with pytest.raises(ValueError, match="multi-device"):
         controller._execute(None, stage, spec, tmp_path / "worker")
-    assert not (tmp_path / "worker").exists()
+    assert not (tmp_path / "worker/work").exists()
 
 
 def test_capture_uses_canonical_identity_for_shared_grams_and_output_diagonals(tmp_path, monkeypatch):

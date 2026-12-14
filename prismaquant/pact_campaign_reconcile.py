@@ -734,13 +734,13 @@ def _measure(run_stage, stage, spec, output):
         stage2_arm, = request.pop("arms").items()
     if stage in ("wire", "stage1", "export-arm"):
         request["measurement"] = dict(source_digest_cache=str(output.parent / "cache")) | spec["measurement"]
-    if stage in ("measure", "stage4"):
-        require(world_size(_doc(spec["plan_inputs"]), spec["measurement"]) == 1, "requires a multi-device plan")
     jobs(request, output, rows, rows, shard_row=selected, stage2_arm=stage2_arm, host_python=sys.executable)
     planned = campaign_json((rows / "jobs.json").read_bytes())
     require(len(planned) == 1, "worker requires exactly one job row")
     row, = planned
     require(row["hosts"] == 1 and world_size(row) == 1, "requires a multi-device plan")
+    if stage in ("measure", "stage4"):
+        require(world_size(_doc(spec["plan_inputs"]), spec["measurement"]) == 1, "requires a multi-device plan")
     if selected:
         require(row["name"] == selected["name"] and row["placement"] == selected["placement"]["placement"],
                 "job differs from planned row")
