@@ -6,7 +6,7 @@ import pytest
 from prismaquant.tessera_campaign_table import StackExpertSample, StackSampleError, validate_stack_sample, draw_stack_sample
 import hashlib
 from prismaquant.digests import DIRECT_ASCII_SPACED_LAX_DEFAULT_STR
-from prismaquant.tessera_campaign_table import MergeRefused, _keystream, require_equal
+from prismaquant.tessera_campaign_table import MergeRefused, require_equal
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -91,17 +91,14 @@ def test_comparison_profile_keeps_spaces_unicode_nonfinite_and_fallback():
 
 @pytest.mark.parametrize("seed,label", [(42, "audit:stack"), (-17, "café😀")])
 def test_sampling_stream_keeps_sha256_counter_word_order(seed, label):
-    stream = _keystream(seed, label)
-    for counter in range(3):
-        expected = hashlib.sha256(f'{seed}:{label}:{counter}'.encode()).digest()
-        for offset in range(0, 32, 8):
-            assert next(stream) == int.from_bytes(expected[offset:offset + 8], 'big') / (1 << 64)
-
-
-def test_sampling_stream_refuses_a_surrogate():
-    with pytest.raises(UnicodeEncodeError) as error:
-        next(_keystream(0, "\ud800"))
-    assert (error.value.encoding, error.value.object, error.value.start) == ("utf-8", "0:\ud800:0", 2)
+    names = [f"u{i:02}" for i in range(12)]
+    draw = draw_stack_sample(dict.fromkeys(names, 1.0), 3, seed=seed, stack=label)
+    words = [int.from_bytes(hashlib.sha256(f"{seed}:pps:{label}:{counter}".encode()).digest()[i:i+8], "big") / (1 << 64)
+             for counter in range(3) for i in range(0, 32, 8)]
+    for i, word in zip(range(11, 0, -1), words):
+        j = int(word * (i + 1))
+        names[i], names[j] = names[j], names[i]
+    assert draw["permutation"] == names and draw["start"] == words[-1]
 
 
 # --- moved from test_tessera_sampling_design_validation.py ----------------------------------

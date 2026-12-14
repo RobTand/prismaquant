@@ -71,7 +71,7 @@ def _encode_solver_request(request):
     payload = DIRECT_ASCII_STRICT.encoded(request)
     if len(payload) > MAX_REQUEST_BYTES:
         raise ValueError(f"pact-solve-rs {request['schema']} needs {len(payload)} bytes, limit {MAX_REQUEST_BYTES}. "
-                         "Reduce the block menus or use the Python backend.")
+                         "Reduce the block menus.")
     return payload
 
 
@@ -122,6 +122,7 @@ def _pact_solve_exchange(request):
 def solve(problem, goal, limits, baseline, reprice):
     request, position = _wire(problem, goal, limits, baseline)
     doc, digest = _pact_solve_exchange(request)
+    _response.require(is_sha256hex(digest), "solver binary digest")
     _response.require(type(doc) is dict and doc.keys() == {"schema", "status", "first_refusal", "points", "counters"}
                       and doc["schema"] == RESULT, "schema")
     status, refusal, points, counters = (doc[k] for k in ("status", "first_refusal", "points", "counters"))

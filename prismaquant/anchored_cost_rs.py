@@ -1,7 +1,5 @@
 """ctypes bridge to the ``pq-anchored-cost-rs`` cdylib (stdlib only; #5647).
 
-Every call returns ``None`` when the Rust kernel refuses.  The caller then re-runs
-its Python reference, which raises the native error; Rust never words an error.
 The library is the engine that :func:`prismaquant.rust_engines.locate_engine` finds; with none it
 refuses. ``PQ_ANCHORED_COST_ENGINE``, when set, must be ``rust`` (#6074).
 The library is a trusted binary: ``PQ_ANCHORED_COST_RS_SHA256`` pins its digest. The loader opens an
@@ -58,15 +56,15 @@ def _doubles(values) -> array:
 
 
 def fit_shape(lib, units, keys, values, features, reference):
-    """``(coefficients, log_shape, rank, n_units)`` or None.
+    """``(coefficients, log_shape, rank, n_units)`` or a refusal.
 
     ``units``/``keys`` are per-observation labels; ``features`` maps key to its row.
     """
     if not len(units) == len(keys) == len(values):
         raise ValueError("fit_shape buffers differ in length")
     widths = {len(row) for row in features.values()}
-    if len(widths) != 1 or reference not in features:
-        return None
+    if len(widths) != 1 or not all(widths) or reference not in features:
+        raise ValueError("invalid shape feature width or reference")
     width = widths.pop()
     unit_id = {name: i for i, name in enumerate(sorted(set(units)))}
     key_id = {name: i for i, name in enumerate(features)}
@@ -77,19 +75,25 @@ def fit_shape(lib, units, keys, values, features, reference):
     status = lib.pqac_fit_shape(len(x), _addr(u), _addr(k), _addr(x), len(flat), width, _addr(flat),
                                 key_id[reference], _addr(coefficients), _addr(log_shape), _addr(info))
     if status:
-        return None
+        reasons = {2: "panel unit has fewer than two rungs",
+                   3: "panel design rank is 0 of 1" if width == 1 else f"panel design rank is below {width}",
+                   4: "duplicate unit/key shape observation", 5: "shape design arithmetic is not representable",
+                   6: "shape solve pivot reconstruction failed", 7: "log shape must be finite",
+                   8: "shape coefficient must be finite"}
+        raise ValueError(reasons.get(status, f"pq-anchored-cost-rs fit failed with status {status}"))
     calls["fit"] += 1
     return tuple(coefficients), dict(zip(features, log_shape)), info[0], info[1]
 
 
 def dex(lib, aura, weight):
-    """``(differences, rms, max_abs)`` or None."""
+    """``(differences, rms, max_abs)`` or a refusal."""
     a, w = _doubles(aura), _doubles(weight)
     if len(a) != len(w):
         raise ValueError("dex buffers differ in length")
     diff, stats = array("d", bytes(8 * len(a))), array("d", bytes(16))
-    if lib.pqac_dex(len(a), _addr(a), _addr(w), _addr(diff), _addr(stats)):
-        return None
+    status = lib.pqac_dex(len(a), _addr(a), _addr(w), _addr(diff), _addr(stats))
+    if status:
+        raise ValueError(f"pq-anchored-cost-rs weight-MSE diagnostic failed with status {status}")
     calls["dex"] += 1
     return list(diff), stats[0], stats[1]
 

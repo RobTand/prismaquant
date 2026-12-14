@@ -1,4 +1,4 @@
-"""Optional native kernels for ``tessera_campaign_table`` (PQ #5661).
+"""Native kernels for ``tessera_campaign_table`` (PQ #5661).
 
 ``PQ_JOINT_QUANTA_RS`` names an absolute, normalized path to
 ``libpq_joint_quanta_rs.so`` (built from ``rust/crates/pq-joint-quanta-rs``) and
@@ -20,11 +20,7 @@ is cached under ``(path, pin)`` for the life of the process (append-only, never
 closed), so every later call with the same pair reads no disk; a different path or pin
 misses the cache and is verified in full.
 
-A loaded engine answers or declines. In ``auto`` a decline (input outside what the
-engine proves it answers identically) returns ``None``/``False`` and the caller's
-Python reference runs, raising its own refusals. In ``rust`` a decline raises. A fault
-code or a malformed reply raises in both modes: a configured engine never falls back
-in silence.
+Both modes raise on a decline, fault or malformed reply.
 
 Imports only the standard library and ``rust_engines``, which finds the library and holds
 the loader (``load_sealed_cdylib``).
@@ -88,64 +84,35 @@ def _jq_load_library(path: str, pin: str) -> ctypes.CDLL:
                               signatures=_SIGNATURES, error=RuntimeError, wording=_WORDING)
 
 
-def _jq_only(values, kind) -> bool:
-    """Every value is exactly ``kind``: compared by identity, so no metaclass can answer for a subclass."""
-    return {*map(id, map(type, values))} <= {id(kind)}
-
-
-def _jq_exactly(values, kind) -> bool:
-    return (type(values) is list or type(values) is tuple) and _jq_only(values, kind)
-
-
 class _Native:
-    def __init__(self, lib: ctypes.CDLL, strict: bool = False):
-        self._lib, self._strict = lib, strict
-
-    def _decline(self, name: str):
-        if self._strict:
-            raise RuntimeError(f"{ENGINE} declined {name}: unsupported input in rust mode")
-
-    def _answered(self, name: str, code: int) -> bool:
-        if code == _OK:
-            return True
-        if code != _DECLINED:
-            raise RuntimeError(f"{ENGINE} {name} faulted (code {code})")
-        self._decline(name)
-        return False
-
-    def exact_draw_inputs(self, weights, n, seed, stack) -> bool:
-        """True when every input the reference would convert, sort or format is an exact built-in.
-
-        Checked on the caller's own values before any conversion, because a subclass can
-        answer differently each time Python reads it.
-        """
-        exact = (type(weights) is dict and type(n) is int and type(seed) is int and type(stack) is str
-                 and _jq_only(weights, str) and _jq_only(weights.values(), float))
-        return exact or self._decline("draw inputs") or False
+    def __init__(self, lib: ctypes.CDLL):
+        self._lib = lib
 
     def draw(self, sizes, want, seed, stack):
-        """The PPS draw over non-census ``sizes`` (floats, finite, nonnegative, name order).
-
-        Returns ``(pi, certainty, permutation, start, remaining, drawn)`` -- indices into
-        ``sizes`` -- or ``None`` when the engine declines. Only exact ``float``, ``int`` and
-        ``str`` values are eligible: a subclass can answer differently each time it is read.
-        """
+        """Return checked probabilities, flags, order and sample indices for a non-census draw."""
         n = len(sizes) if type(sizes) is list or type(sizes) is tuple else 0
-        eligible = (type(want) is int and type(seed) is int and type(stack) is str
-                    and 0 < want < n < 1 << 32 and _jq_exactly(sizes, float))
+        if (type(want) is not int or type(seed) is not int or type(stack) is not str
+                or not 0 < want < n < 1 << 32 or any(type(v) is not float for v in sizes)):
+            raise RuntimeError(f"{ENGINE} declined pq_draw inputs")
         try:
-            prefix = f"{seed}:pps:{stack}:".encode() if eligible else None
-        except UnicodeEncodeError:
-            prefix = None
-        if prefix is None:
-            return self._decline("pq_draw")
+            prefix = f"{seed}:pps:{stack}:".encode()
+        except UnicodeEncodeError as exc:
+            raise RuntimeError(f"{ENGINE} declined pq_draw stack name") from exc
         given, head = array("d", sizes), array("B", prefix)
         pi, flags = array("d", bytes(8 * n)), array("B", bytes(n))
         order, meta, start = array("I", bytes(4 * n)), array("q", bytes(24)), array("d", bytes(8))
         code = self._lib.pq_draw(_jq_address(given), n, want, _jq_address(head), len(head), _jq_address(pi),
                                  _jq_address(flags), _jq_address(order), _jq_address(meta), _jq_address(start))
-        if not self._answered("pq_draw", code):
-            return None
+        if code == _DECLINED:
+            # Exactly one random draw remains if the smallest of the top want-1
+            # weights covers the sum of all smaller weights.
+            ordered = sorted(sizes, reverse=True)
+            if want == 1 or ordered[want - 2] >= sum(ordered[want - 1:]):
+                raise RuntimeError(f"{ENGINE} declined stack {stack}: --stack-sample {want} leaves exactly one "
+                                   "randomly drawn expert and no variance estimate")
+            raise RuntimeError(f"{ENGINE} declined pq_draw for stack {stack}")
+        if code != _OK:
+            raise RuntimeError(f"{ENGINE} pq_draw faulted (code {code})")
         length, remaining, has_start = meta
         certainty = [i for i, flag in enumerate(flags) if flag & 1]
         drawn = [i for i, flag in enumerate(flags) if flag & 2]
@@ -167,8 +134,8 @@ class _Native:
 
 def joint_quanta_engine() -> _Native:
     """The configured engine; raises when misconfigured."""
-    mode, path, pin = _jq_configuration()
+    _, path, pin = _jq_configuration()
     with _lock:  # append-only: a loaded handle is never evicted or closed
         if (path, pin) not in _libraries:
             _libraries[path, pin] = _jq_load_library(path, pin)
-        return _Native(_libraries[path, pin], strict=mode == "rust")
+        return _Native(_libraries[path, pin])

@@ -87,20 +87,35 @@ def _frontier_row(args, *, path=None, label="served"):
     )
 
 
-@pytest.mark.parametrize("verified", [True, False])
-def test_native_promotion_requires_independent_proof(tmp_path, served, verified):
+@pytest.mark.parametrize("fields, refusal", [
+    ({}, None),
+    (dict(solver_backend="python", solver_binary_sha256=None, replay_backend=None,
+          independent_python_verified=False), None),
+    (dict(independent_python_verified=False), "independent Python"),
+    (dict(independent_python_verified=1), "independent Python"),
+    (dict(replay_backend="python"), "independent Python"),
+    (dict(solver_binary_sha256="forged"), "solver_binary_sha256"),
+    (dict(solver_backend="python"), "invalid Python solver provenance"),
+    (dict(solver_backend="other"), "invalid Python solver provenance"),
+    (None, "incomplete frontier solver provenance"),
+])
+def test_promotion_checks_solver_provenance(tmp_path, served, fields, refusal):
     proposal, receipt, frontier = served
     doc = json.loads(frontier.read_bytes()) | dict(solver_backend="rust", solver_binary_sha256="a"*64,
-                                                  replay_backend="rust", independent_python_verified=verified)
+                                                  replay_backend="rust", independent_python_verified=True)
+    if fields is None:
+        del doc["solver_binary_sha256"]
+    else:
+        doc.update(fields)
     frontier.write_bytes(_canonical(doc))
     pin = _sha(frontier.read_bytes())
     proposal[META]["prefill_frontier_replay"]["frontier_sha256"] = pin
     args = _write_inputs(tmp_path, proposal, receipt | {"frontier_sha256": pin}, frontier)
-    if verified:
+    if refusal is None:
         promotion.admit_served_pact_v2_proposal(**args)
         assert json.loads(args["output"].read_bytes())[META]["selection_status"] == "validated"
     else:
-        with pytest.raises(ValueError, match="independent Python proof"):
+        with pytest.raises(ValueError, match=refusal):
             promotion.admit_served_pact_v2_proposal(**args)
 
 

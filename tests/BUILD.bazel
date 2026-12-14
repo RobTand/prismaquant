@@ -8816,12 +8816,10 @@ pq_py_library(
         "//:experiments/sparse_rate_curve_oracle",
         "//:experiments/sparse_rate_dataset",
         "//:experiments/sparse_rate_family_transfer",
-        "//:experiments/sparse_rate_gridbook_transfer",
         "//:experiments/sparse_rate_models",
         "//:experiments/sparse_rate_study_seal",
         "//:prismaquant/__init__",
         "//:prismaquant/adaptive_anchored_shape",
-        "//:prismaquant/anchored_shape",
         "//:prismaquant/qnames",
         "@pq_pip//numpy",
         "@pq_pip//pytest",
@@ -16571,6 +16569,16 @@ pq_py_library(
 )
 
 pq_py_test(
+    name = "test_anchored_fit",
+    path = "tests/test_anchored_fit.py",
+    library = ":test_anchored_fit_lib",
+    deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_routed_expert_namespace_aliasing",
     path = "tests/test_routed_expert_namespace_aliasing.py",
     library = ":test_routed_expert_namespace_aliasing_lib",
@@ -20222,6 +20230,21 @@ pq_py_library(
         "//:prismaquant/quality_prefill_contract",
         "//:prismaquant/quality_prefill_flux",
         ":staged_native_fixtures",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
+    name = "test_anchored_fit_lib",
+    srcs = [
+        "test_anchored_fit.py",
+    ],
+    deps = [
+        "//:experiments/sparse_rate_gridbook_transfer",
+        "//:prismaquant/__init__",
+        "//:prismaquant/anchored_fit",
+        "//:prismaquant/anchored_shape",
+        "@pq_pip//numpy",
         "@pq_pip//pytest",
     ],
 )

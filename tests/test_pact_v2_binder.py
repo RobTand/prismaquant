@@ -155,7 +155,7 @@ def _cached_inputs(root, inputs):
 def test_replay_binding_scales_weighted_signed_prices_exactly(menu):
     for edge in menu.wire["boundary_rows"]:
         edge["price"] = price(-19)
-    inputs = menu.inputs(workload=BLEND, objective="workload_ms", backend="python")
+    inputs = menu.inputs(workload=BLEND, objective="workload_ms")
     cached = _cached_inputs(menu.root, inputs)
     plans = []
     # The base scale includes the weight denominator 3. The cap still triples the value LCM.
@@ -178,7 +178,7 @@ def test_replay_binding_scales_weighted_signed_prices_exactly(menu):
 
 
 def test_cached_replay_checks_pins_workload_and_binding_policy(tmp_path):
-    inputs = _cached_inputs(tmp_path, historical_frontier_inputs(tmp_path)) | dict(backend="python")
+    inputs = _cached_inputs(tmp_path, historical_frontier_inputs(tmp_path))
     workload = pin(tmp_path, "workload", asdict(inputs["workload"]))
     doc = solve_and_publish_v2(**(inputs | dict(workload=workload)))
     raw = DIRECT_ASCII_STRICT.encoded(doc)
@@ -218,7 +218,7 @@ def test_cached_replay_checks_pins_workload_and_binding_policy(tmp_path):
 
 def test_cached_replay_preserves_plan_validation_refusal(menu):
     invalid = replace(menu.schedule, placement=replace(menu.schedule.placement, fixed=(-1,)))
-    inputs = menu.inputs(schedule=invalid, backend="python")
+    inputs = menu.inputs(schedule=invalid)
     expected = solve_and_publish_v2(**inputs)
     assert expected["status"] == "coverage_error" and expected["ticks_per_ms"] == 1_000_000
     assert solve_and_publish_v2(**_cached_inputs(menu.root, inputs)) == expected
@@ -409,7 +409,7 @@ def test_signed_site_residual_and_hold_for_fused_and_split_readers(tmp_path, fus
     block, = point["breakdown"]["blocks"]
     assert (block["isolated_ticks"], block["site_ticks"], block["block_ticks"]) == ([1_000_000], [{key[0]: -57}], [999_943])
     assert point["breakdown"]["checkpoint_ticks"] == [33]
-    finer = case.inputs(caps=replace(cap, latency_ms="3/7"), backend="python")
+    finer = case.inputs(caps=replace(cap, latency_ms="3/7"))
     scaled = solve_and_publish_v2(**_cached_inputs(tmp_path, finer))
     assert scaled == solve_and_publish_v2(**finer)
     assert best(scaled)["breakdown"]["blocks"][0]["site_ticks"] == [{key[0]: -399}]

@@ -64,7 +64,8 @@ def test_freeze_without_io_engine(tmp_path):
 
 def test_solve_without_allocator_engine():
     low, high = Candidate("NVFP4", 4, 4, 2.0), Candidate("FP8", 8, 8, 0.5)
-    assert solve_allocation({"x": {"n_params": 8}}, {"x": [low, high]}, 8) == ({"x": "FP8"}, {"x": high})
+    with pytest.raises(rust_engines.RustEnvError, match="set PQ_ALLOCATOR_CORE_RS_LIB"):
+        solve_allocation({"x": {"n_params": 8}}, {"x": [low, high]}, 8)
 
 
 @pytest.mark.parametrize("bridge,resolve,error", [

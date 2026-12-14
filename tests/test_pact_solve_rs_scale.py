@@ -46,24 +46,20 @@ def test_large_incomparable_bucket_and_terminal_match_all_pairs():
              option("expert", "dominated", resident=(13, 7, 1234, 2766))]
     bound = problem(rows[::-1])
     native = solve(bound, backend="rust")
-    proof = solve(bound, backend="python")
-    assert native.complete and proof.complete, (native.first_refusal, proof.first_refusal)
-    assert native.dominance_checks == proof.dominance_checks
-    assert native.points == proof.points
+    assert native.complete
     assert len(native.points) == 4001
     assert [(p.totals.vector, p.assignment) for p in native.points] == list(all_pairs(rows))
 
 
-@pytest.mark.parametrize("backend", ["python", "rust"])
-def test_full_batch_charges_one_query_and_keeps_global_limits(backend):
+def test_full_batch_charges_one_query_and_keeps_global_limits():
     rows = [option("x", str(i), resident=(i, 64 - i, i, 64 - i)) for i in range(65)]
     bound = problem(rows)
     # Each reduction spends 2,016 pairs for the first 64 witnesses and one indexed query.
     for limits, refusal in [(Limits(max_dominance_checks=4033), "max_dominance_checks at block 1"),
                             (Limits(max_states=64), "max_states at block 0")]:
-        stopped = solve(bound, backend=backend, limits=limits)
+        stopped = solve(bound, limits=limits)
         assert (stopped.status, stopped.first_refusal, stopped.points) == ("search_limit", refusal, ())
-    result = solve(bound, backend=backend, limits=Limits(max_dominance_checks=4034))
+    result = solve(bound, limits=Limits(max_dominance_checks=4034))
     assert result.complete and result.dominance_checks == 4034
     assert [(p.totals.vector, p.assignment) for p in result.points] == list(all_pairs(rows))
 
@@ -92,8 +88,9 @@ def test_compact_wire_matches_legacy_bytes_and_independent_proof(monkeypatch):
 
     monkeypatch.setattr(adapter.subprocess, "run", compare_frames)
     native = solve(bound, backend="rust")
-    proof = solve(bound, backend="python")
-    assert native.complete and native.points == proof.points
+    assert native.complete
+    assert [p.assignment for p in native.points] == [
+        tuple(sorted((*menu[i].assignment, *bound.plan.blocks[1][0].assignment))) for i in range(1, 32, 2)]
     assert len(native.points) == 16 and native.points[0].assignment[0] == (names[0], formats[1])
     frame, = frames
     assert frame == DIRECT_ASCII_STRICT.encoded(adapter._compact(_legacy(bound)))
