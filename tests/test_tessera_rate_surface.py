@@ -543,7 +543,7 @@ def test_a_reply_over_the_byte_budget_is_refused(monkeypatch, engine):
 def test_refusal_raises_and_a_good_reply_is_used(monkeypatch, engine):
     monkeypatch.setenv("PQ_RATE_SURFACE_RS_SHA256", hashlib.sha256(engine.read_bytes()).hexdigest())
     _stub(monkeypatch, 2)
-    with pytest.raises(RuntimeError, match="exit 2"):
+    with pytest.raises(TesseraFormatError, match="boom"):
         rates._greedy_allocate(*_GREEDY)
     _stub(monkeypatch, 0, b'{"chosen": [0, 1]}')
     assert rates._greedy_allocate(*_GREEDY) == {"a": 1, "b": 2}
@@ -635,7 +635,7 @@ def test_transfer_gate_runs_in_rust_and_matches_python_bit_for_bit(monkeypatch, 
         if want[0] == "ok":
             assert got == want, seed
         else:
-            assert got[0] == "TesseraFormatError" or (got[0] == "RuntimeError" and "exit 2" in got[1]), seed
+            assert got[0] == "TesseraFormatError", seed
         outcomes.append(want[0])
     assert outcomes.count("ok") > 60 and len(set(outcomes)) > 1  # parity holds on passes and on refusals
     assert served.count(("transfer_regret", 0)) > 60 and ("transfer_regret", 2) in served
@@ -697,7 +697,7 @@ def _moment(**kw):
 def test_dense_rung_prices_match_python_exactly_and_wide_spans_are_refused(monkeypatch, served, surface, rungs, ran):
     call = lambda: rates._rs_predict([(surface, rungs)], rates._rs_read())
     if ran == "refused":
-        with pytest.raises(RuntimeError, match="anchor span"):
+        with pytest.raises(TesseraFormatError, match="anchor span"):
             call()
     else:
         want, got = _both(monkeypatch, call)
@@ -753,6 +753,54 @@ def test_production_gate_scores_in_rust_and_matches_python_bit_for_bit(monkeypat
         want, got = _both(monkeypatch, call)
         assert got == want and want[0] == "ok", seed
     assert served.count(("transfer_scores", 0)) >= 10
+
+
+@pytest.mark.parametrize("reason,exit_code", [
+    ("three pooled rows", 2), ("no spread", 2), ("loss currency", None), ("projections", None),
+])
+def test_production_gate_reports_insufficient_transfer_evidence(served, reason, exit_code):
+    records, population = _population(random.Random(0), stacks=2)
+    if reason == "three pooled rows":
+        records = {n: dataclasses.replace(s, sampled_experts=s.sampled_experts[:2]) for n, s in records.items()}
+    elif reason == "no spread":
+        records = {n: dataclasses.replace(s, reference_mse={e: dict.fromkeys(s.projections, 1.0) for e in s.experts})
+                   for n, s in records.items()}
+    elif reason == "loss currency":
+        records["s1"] = dataclasses.replace(records["s1"], currency="other")
+    else:
+        records["s1"] = dataclasses.replace(records["s1"], projections=("up", "down"))
+    verdict = rates.production_stack_transfer_regret_gate(
+        records, problem=_Problem(), population=population, format_rates={"A": 960, "B": 640},
+        byte_budget=120, draws=50)
+    assert verdict["status"] == "insufficient_evidence" and verdict["passes"] is False
+    assert reason in verdict["evidence_reason"]
+    assert served == ([("transfer_scores", exit_code)] if exit_code else [])
+
+
+def test_transfer_gates_use_the_shared_target_rungs(served):
+    records, population = _population(random.Random(0), stacks=2)
+    extra = records["s0"]
+    records["s0"] = dataclasses.replace(extra, sampled_mse=extra.sampled_mse | {896: extra.sampled_mse[768]})
+    research = rates.stack_transfer_regret_gate(
+        records, unit_bytes={n: {640: 60, 768: 80, 960: 100} for n in records}, byte_budget=120, draws=50)
+    production = rates.production_stack_transfer_regret_gate(
+        records, problem=_Problem(), population=population, format_rates={"A": 960, "B": 640},
+        byte_budget=120, draws=50)
+    assert research["target_q256"] == production["target_q256"] == [640, 768]
+    assert research["passes"] is production["passes"] is True
+    assert research["predicted_assignment"] == {"s0": 640, "s1": 640}
+    assert production["predicted_assignment"] == {"u0": "B", "u1": "B"}
+    assert served == [("transfer_regret", 0), ("transfer_scores", 0)]
+
+
+@pytest.mark.parametrize("code,reply", [(1, b""), (0, b"not JSON")])
+def test_production_gate_raises_on_transfer_engine_fault(monkeypatch, engine, code, reply):
+    records, population = _population(random.Random(0), stacks=2)
+    _stub(monkeypatch, code, reply)
+    with pytest.raises(RuntimeError, match="pq-rate-surface-rs"):
+        rates.production_stack_transfer_regret_gate(
+            records, problem=_Problem(), population=population, format_rates={"A": 960, "B": 640},
+            byte_budget=120, draws=50)
 
 
 def test_a_string_reference_mse_is_never_coerced_for_the_engine(monkeypatch, served):

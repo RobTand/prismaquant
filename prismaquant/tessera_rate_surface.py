@@ -206,7 +206,10 @@ def _rs_call(op: str, build, keys: set, data: bytes) -> dict:
     with _rs_engine(data) as (argv, fd):
         done = subprocess.run(argv, input=request, capture_output=True, pass_fds=(fd,))
     if done.returncode:
-        raise RuntimeError(f"pq-rate-surface-rs exit {done.returncode}: {done.stderr.decode(errors='replace').strip()}")
+        diagnostic = done.stderr.decode(errors="replace").strip()
+        if done.returncode == 2 and diagnostic:
+            raise TesseraFormatError(diagnostic)
+        raise RuntimeError(f"pq-rate-surface-rs exit {done.returncode}: {diagnostic}")
     try:
         out = strict_json_loads(done.stdout.decode("utf-8"), duplicate=lambda _: ValueError("duplicate key"),
                                 constant=lambda name: ValueError(f"{name} is not JSON"))
@@ -1631,9 +1634,11 @@ def _rs_payload(samples, targets, draws, seed, exact=False):
 
     names = sorted(samples)
     first = samples[names[0]]
-    if any(type(s) is not StackRateSample or s.projections != first.projections or s.currency != first.currency
-           or s.target_q256 != tuple(targets) or type(s.reference_q256) is not int for s in samples.values()):
+    if any(type(s) is not StackRateSample or type(s.reference_q256) is not int for s in samples.values()):
         raise TypeError("not a uniform population of plain StackRateSample records")
+    if any(s.projections != first.projections or s.currency != first.currency or not set(targets).issubset(s.target_q256)
+           for s in samples.values()):
+        raise TesseraFormatError("the stacks disagree about currency, projections or target rungs")
     rng = random.Random(seed)
     # choices() over positions consumes the same stream as choices() over the experts themselves.
     resamples = [[rng.choices(range(n), k=n) for n in (len(samples[name].sampled_experts) for name in names)]
@@ -1767,8 +1772,6 @@ def production_stack_transfer_regret_gate(
             or population.keys() - problem.legal_formats.keys()):
         raise TesseraFormatError('Map each transfer cell once to an admitted unit.')
     eligible = {name for name, _, _ in cells}
-    if any(s.currency != problem.currency for s in samples.values()):
-        raise TesseraFormatError('Use one loss currency for the allocation and evidence.')
     if any(expert not in samples[name].experts or projection not in samples[name].projections
            for name, expert, projection in cells if name in samples):
         raise TesseraFormatError('Map only cells in the declared evidence census.')
@@ -1790,9 +1793,11 @@ def production_stack_transfer_regret_gate(
         budget_sha256=canonical_json_sha256(scope, where='transfer budget'),
         status='insufficient_evidence', passes=False, sensitivity={},
     )
-    if len(samples) < 2 or eligible - samples.keys():
-        return result
     try:
+        if any(s.currency != problem.currency for s in samples.values()):
+            raise TesseraFormatError('Use one loss currency for the allocation and evidence.')
+        if len(samples) < 2 or eligible - samples.keys():
+            return result
         reference, targets = _shared_transfer_rates(samples)
         if any(rate not in (reference, *targets) for menu in changed.values() for rate in menu.values()):
             return result

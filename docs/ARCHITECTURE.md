@@ -132,11 +132,12 @@ no root `rust/Cargo.toml`) that builds one binary. It reads one JSON request on 
 It computes: `predict` (the log2 chord of `TesseraRateSurface` and the second-moment interpolation of
 `SecondMomentRateSurface`, for every dense rung of every surface in one call), the greedy byte allocation, the
 `stack_transfer_regret_gate` hot path (pooled slope fit, resampled intercepts, per-draw totals, regret) and the
-per-unit score tables of `production_stack_transfer_regret_gate`. `fsum`, `log2` and `pow` repeat CPython's
-operations, so results equal the Python reference bit for bit. Python's int / int division is correctly rounded;
+per-unit score tables of `production_stack_transfer_regret_gate`. `fsum`, `log2` and `pow` match CPython's
+operations. Python's int / int division is correctly rounded;
 f64 division is the same only while both integers are at most 2**53, so the binary refuses a larger anchor span.
-Exit codes: 0 result, 2 a refusal of input the engine does not take (anything the reference raises on or computes
-from a non-finite value), 1 internal error, 3 stdout write failure, 101 panic. Every nonzero exit, unreadable reply, invalid index or over-budget assignment stops the request.
+Exit code 0 gives a result. Exit code 2 with a diagnostic raises `TesseraFormatError`.
+The production transfer gate reports domain refusals as `insufficient_evidence`.
+Other nonzero exits, unreadable replies, invalid indexes and over-budget assignments raise `RuntimeError`.
 Python retains canonical quality and B2 pricing, component diagnostics and the standalone stack law API.
 The bridge rejects unsupported subclasses and inconsistent stacks. Surface anchors are immutable snapshots.
 `PQ_RATE_SURFACE_RS` names the binary. Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build, the engines of an installed platform wheel (#5976) or the published fleet build, and a missing engine refuses. When
@@ -150,8 +151,8 @@ without `PQ_RATE_SURFACE_RS` raises. Each public call reads and verifies the fil
 before it exits 0; a failed write exits 3.
 `random.Random` still draws the resamples in Python, so the seed contract is unchanged. The `fit_stack_transfer_law`
 and `predict_stack_rates` public functions stay in Python: a lone call is dominated by a process spawn, and the gate
-fits its own laws inside the binary. The Python reference is the differential oracle
-(`tests/test_tessera_rate_surface.py`). Measurements: `docs/measurements/2026-12-02-pq-rate-surface-rs-benchmark.md`.
+fits its own laws inside the binary. `tests/test_tessera_rate_surface.py` checks exact agreement with its Python oracle.
+Measurements are in `docs/measurements/2026-12-02-pq-rate-surface-rs-benchmark.md`.
 
 Re-stamped 2026-11-20 for PQ #2900. Source: `tessera_campaign_table.py` (`StackExpertSample.reference_q256`, `_stack_rate_evidence`).
 
