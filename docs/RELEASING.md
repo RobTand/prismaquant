@@ -59,8 +59,8 @@ platform wheel each for Linux x86_64 and Linux aarch64. The pure
   written.
 - **Hosts without a platform wheel.** macOS, Windows, musl Linux, other CPU
   architectures and an older glibc get the sdist. That install has no engine.
-  All 13 Python bridges require their Rust engines. A bridge refuses the
-  operation if it cannot find its engine and names the required variable.
+  Supported installations require all 13 Rust engines used by Python.
+  `locate_engine` refuses a missing engine and names the required variable.
   An sdist install without built, pinned engines is unsupported.
 - **Size.** The 14 x86_64 engines of the fleet build (`31e4e516b`, and
   `pq-io-rs-5490b42a9ae0` for `pq-io-rs`) are 15.3 MB before compression,

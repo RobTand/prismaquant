@@ -599,7 +599,7 @@ finds this checkout's build, the engines of an installed platform wheel (#5976) 
 hashes on the pass that reads it and `seal` reuses that digest, `copy_extent` (and so
 `publish_copy`, `freeze_file` and the staged materializer) copies and hashes in Rust, and
 `_stable_shard` writes its header and tensor spans and hashes them in Rust. `_stable_shard`
-returns the shard's file record from the bytes as written, on both engines, so `_put_shard` no
+returns the shard's file record from the bytes Rust writes, so `_put_shard` no
 longer reads the shard back. The library takes descriptors and buffers only: every open,
 `O_NOFOLLOW`, stat fence and error text stays in Python. SHA-256 is `ring`'s (0.17.14, which
 `pq-shipcard-rs` also uses), compiled into the library (#5976), so the library needs no `libcrypto` of the
@@ -619,7 +619,7 @@ Source: `prismaquant/rust_engines.py` (`BUNDLED_MANIFEST_PATH`, `_bundled_doc`, 
 `py3-none-manylinux_<glibc>_x86_64` and `py3-none-manylinux_<glibc>_aarch64`. Each platform wheel is the pure
 wheel that the sdist builds, plus `prismaquant/_rust_engines/`: one file for each of the 14 `rust/crates`
 engines (`pq-graph-rs` included) and `engines.json`, a `prismaquant.rust_bins_manifest.v1` manifest whose
-`path` values are file names in that directory. `rust_engines.optional_engine` reads its sources in this order:
+`path` values are file names in that directory. `rust_engines.locate_engine` reads its sources in this order:
 the crate's own variables, this checkout's build (`rust/target/engines.json`), the engines of the installed
 platform wheel, then the published fleet build (`rust_bins_manifests.json`). When `prismaquant/_rust_engines/`
 is there, its manifest must list each known crate and no other, each `path` must be one file name, the manifest
@@ -638,8 +638,8 @@ both refuse a name outside its `ALLOWED_NEEDED`. A library file beside an engine
 `load_sealed_cdylib` loads from a sealed copy in memory, where `$ORIGIN` is not the package directory. The
 bundled manifest is read as an engine is, as a regular file with `O_NOFOLLOW` on each path part, and only the
 fleet build may be absent: a bundle that loses an engine after its manifest was read is an error. A host that is
-not Linux with glibc on x86_64 or aarch64 gets the sdist, which has no engine. There, the three bridges with a
-Python implementation (`allocator_core_rs`, `catalog_rs`, `io_rs.library`) use it, and each other bridge refuses. `release.yml` starts
+not Linux with glibc on x86_64 or aarch64 gets the sdist, which has no engine. An sdist install needs a separate engine build.
+Catalog and I/O operations refuse to run if the engine is missing. `release.yml` starts
 only on a `v*` tag, so no run of it is a record for this change. No pipeline default, format, export rule, ship
 gate or serving lane changes.
 
@@ -6527,10 +6527,10 @@ and refuses a point without a bootstrap, and the sweep replay stamps
 constants in `prefill_frontier.py` are removed. No default, stage, format,
 lane or ship gate changes. Gate: `tests/test_pact_frontier_intervals.py`.
 
-Opt-in Rust engine for the route-trace analysis (2026-12-03, #5662). The standalone crate
+Required Rust engine for route trace analysis (2026-12-03, #5662). The standalone crate
 `rust/crates/pq-frontier-trace-rs` has its own empty `[workspace]` table, no dependencies and a committed `Cargo.lock`.
 It replaces one pure-CPU computation: the parse, identity grade, served histogram and exact served modules of one rank's route trace
-(`tessera_route_trace_gate._compare_route_traces`). The Python code answers the traces the engine declines and is the differential oracle. Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build, the engines of an installed platform wheel (#5976) or the published fleet build, and a missing engine refuses.
+(`tessera_route_trace_gate._compare_route_traces`). Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build, the engines of an installed platform wheel (#5976) or the published fleet build, and a missing engine refuses.
 No pipeline default, stage, format, lane or ship gate changes.
 
 Two candidates stay in Python on purpose. `nondominated_flags`, `linear_grid` and the other frontier sweep helpers take 0.05 to 28 ms
@@ -6538,10 +6538,8 @@ Two candidates stay in Python on purpose. `nondominated_flags`, `linear_grid` an
 `measured_runtime_prices.bootstrap_sum`, is the hot spot of that module, and `pq-measured-prices-rs` (#5646) owns its engine, so
 `prefill_frontier` inherits that speed-up and this crate does not repeat it.
 
-`prismaquant/frontier_trace_rs.py` is the only bridge. It imports only the standard library and `digests` (itself standard-library only),
-so it adds no module to any import cycle. The hash is taken by `digests.chunks_sha256hex`, the repository's one SHA-256 owner.
-Two variables turn the engine on: `PQ_FRONTIER_TRACE_RS` (the absolute path of the release binary) and
-`PQ_FRONTIER_TRACE_RS_SHA256` (its hash). With both unset, `route_trace` returns `None` and the reference runs.
+`prismaquant/frontier_trace_rs.py` is the only bridge. It uses `digests.chunks_sha256hex` for SHA-256.
+`PQ_FRONTIER_TRACE_RS` (absolute binary path) and `PQ_FRONTIER_TRACE_RS_SHA256` (hash) override the engine.
 With either set, both must be valid, and every check runs on every call before the trace is looked at: an empty, space-padded, relative or bare path,
 a `//` prefix, an empty, `.` or `..` component, a symlink in any component (a descriptor walk with `O_DIRECTORY|O_NOFOLLOW`,
 then `O_NOFOLLOW|O_NONBLOCK` on the leaf), a non-regular file, a file the caller's effective user, group and supplementary groups may not execute,
@@ -6549,31 +6547,25 @@ an empty or malformed hash, and a hash mismatch all raise `FrontierTraceRsError`
 It checks the digest against the pin, and only then looks in the cache, which is keyed by the verified digest, under a lock; it creates and seals the `memfd` copy only on a cache miss.
 The sealed copy is what runs, so the hash binds the bytes that execute. A cached copy is never closed, so no thread loses a descriptor it uses.
 Every descriptor has an owner from the moment it exists, so an interrupt in the middle of a close leaks none, and an `OSError` from `fstat` or a read is a `FrontierTraceRsError`.
-Exit status 2 with empty stdout is the only engine decline; the reference then runs. A crash (a panic exits 101), any other status, a timeout and a reply that is
-not strict UTF-8, repeats a key, holds NaN, Infinity, any other non-finite number or a lone surrogate, has an unexpected key, a wrong type or a header whose fields
-are not exactly what `parse_trace_header` and `trace_identity` return for its grade (a `bool` rank, a string world size, an empty platform on an exact trace), or contradicts itself raise.
-Input outside the exact domain never reaches the engine: a payload that is not `bytes` or `str`, a `str` that cannot encode, and a size below `MIN_TRACE_BYTES` (3,000,000 bytes)
-return `None`.
+Exit status 2 with empty stdout raises `TraceDeclined`. The gate can only report a refusal or a missing observation
+in that case. A crash, timeout or malformed reply raises. The bridge checks the JSON types and fields, header,
+grade and module counts. It sends bytes, UTF-8 text or a JSON object to Rust regardless of trace size.
 
 The command line is `trace <max_str_digits>`, the caller's `sys.get_int_max_str_digits()` (0 means no limit), and the engine declines a shape whose M, N or K Python's `int()` would refuse on that limit.
-A non-UTF-8 argument exits 3, not with a panic. The engine answers only the success path. Every condition on which the reference raises is a decline, so Python rewords the refusal
-with its own text and exception type. The engine's JSON reader accepts only documents that `json.loads` reads to the same value.
+A non-UTF-8 argument exits 3, not with a panic. The engine's JSON reader accepts only documents that `json.loads` reads to the same value.
 It declines duplicate keys, lone surrogates, integers beyond 64 bits, NaN and Infinity tokens, a number that overflows to infinity, a BOM, deep nesting, and a shape
 with a trailing newline. Python re-derives the one invariant it can from the reply: for an exact trace, the count of
 each contract in `modules` equals the served histogram.
 
-`MIN_TRACE_BYTES` keeps small traces in Python, because an engine call costs a process start. `PQ_FRONTIER_TRACE_RS_ALWAYS=1` removes the floor for differential runs.
-Gates: `tests/test_frontier_trace_rs.py` and `rust/crates/pq-frontier-trace-rs/differential.py`, a randomized differential that fails (with `RuntimeError`, so it holds under `python -O`)
-on any engine answer that differs from Python and on any in-domain case the engine does not answer.
+The gates are `tests/test_frontier_trace_rs.py` and `tests/test_tessera_route_trace_gate.py`.
 [Measurements](measurements/2026-12-03-pq-frontier-trace-rs-benchmark.md)
 
-Re-stamped 2026-12-03 (PQ #5646): the `bootstrap_sum` draw loop can run in the
+Re-stamped 2026-12-03 (PQ #5646): the `bootstrap_sum` draw loop runs in the
 standalone crate `rust/crates/pq-measured-prices-rs` through
 `prismaquant/measured_prices_rs.py`. `PRISMAQUANT_MEASURED_PRICES_RS` (binary) and `PRISMAQUANT_MEASURED_PRICES_RS_SHA256`
 (pin of its bytes) name it, and a set but broken binary raises. Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build, the engines of an installed platform wheel (#5976) or the published fleet build, and a missing engine refuses. The kernel reproduces CPython 3.12's `random.Random(int)` stream, median and
-compensated `sum()` bit for bit, and declines what it cannot (int or empty rows,
-non-finite values, offsets or multiplicities above 2^53, older Python), which Python
-then answers. The pin binds the executed bytes (the binary is hashed from one descriptor
+compensated `sum()` bit for bit. The caller checks draws, finite samples,
+offsets and multiplicities. A decline raises. The pin binds the executed bytes (the binary is hashed from one descriptor
 and run from a sealed memfd), configuration is checked before the input, and
 every reply is validated. Measured 4.2-4.9x faster per call at 16 and 128 rows
 with a 15 ms fixed cost per call. Moving table parsing to Rust measured slower and was removed. Method,
@@ -17535,39 +17527,27 @@ a v2 preparation requires a fresh prepare. No format, default, wire or serving
 gate changes. Gate: `tests/test_tessera_joint_aura.py`,
 `tests/test_tessera_joint_allocation.py`.
 
-Re-stamped (2026-12-02, RobTand/prismaquant#5648) for an optional Rust engine under
+Re-stamped (2026-12-02, RobTand/prismaquant#5648) for the required Rust engine under
 the same consumer. `rust/crates/pq-resource-report-rs` (a self-contained crate: its
 own empty `[workspace]`, no dependencies, `forbid(unsafe_code)`, clippy denying
 `unwrap`/`expect`/`panic`/indexing/unchecked arithmetic) is the pure-CPU half of
 `full_engine_resource_report`: the strict v1/v2/v3 reader and the recomputation
 (`consume`). It opens no file: Python keeps `ArtifactReader`'s read and SHA-256
 check and hands the verified bytes over, so what the engine reads is exactly what
-Python would have parsed. The engine answers with a verdict, a refusal in Python's
-own words, or `defer` for whatever it cannot decide exactly as Python would (a
-parse error, duplicate keys, nonfinite numbers, integers outside `i64`, non-ASCII
-text it would have to `repr`, floats it would have to `repr`, BOM or UTF-16 input,
-lone surrogates, deep nesting, arithmetic overflow, a Python `TypeError` path).
+the digest covers. Rust returns the read result, a verdict or a refusal.
+The bridge rejects `defer` and any reply that does not match the operation.
 `prismaquant/resource_report_rs.py` is the only bridge: it runs the binary named
 by `PQ_RESOURCE_REPORT_RS` and pinned by `PQ_RESOURCE_REPORT_RS_SHA256` (Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build, the engines of an installed platform wheel (#5976) or the published fleet build, and a missing engine refuses. The pin alone raises). A set path is checked first and
 fails closed: a blank or relative path, a symlink, a non-regular file, a missing or
 malformed pin, or bytes that do not hash to the pin raise before the input is
-considered, and the verified bytes run from a sealed memfd. The bridge falls back to
-Python only for an unset variable, `defer`, or an `expected_run_identity` that JSON
-cannot carry exactly (surrogates, cycles, tuples, non-finite numbers); a crashing
-binary, a malformed reply, a reply of the wrong kind for the mode, or a reply with
-other or mistyped fields raises. The Python reader and recomputation stay in the module unchanged as
-the fallback and as the differential oracle, so the public API
-(`read_full_engine_resource_report`, `consume_full_engine_resource_report`,
-`ReportVerdict`) is unchanged. The bridge module imports no package module, so the
-import graph gains one leaf and no cycle edge. The Bazel gate does not build the
-crate, so the Rust path is proven in Flux runs only, by
-`tests/test_full_engine_resource_report_rs.py` (engine against oracle, skipped
-without `PQ_RESOURCE_REPORT_RS`) and by the existing report/runtime suites run
-with the engine on and off. Measured effect:
+considered, and the verified bytes run from a sealed memfd. The bridge rejects any `expected_run_identity` that JSON
+cannot carry exactly. `_engine_verdict` independently checks the schema and
+term shapes before constructing `ReportVerdict`. The public read and consume
+APIs are unchanged. `tests/test_full_engine_resource_report_rs.py` checks
+the engine against recorded verdicts and refusals. Measured effect:
 [docs/measurements/2026-12-02-pq-resource-report-rs-benchmark.md](measurements/2026-12-02-pq-resource-report-rs-benchmark.md).
-With the engine on, the reader's `record_fields.admit_fields` calls happen in
-Rust, so the spy test in `tests/test_tolerant_tessera_readers.py` runs with the
-engine off. No format, default, serving lane, pin or ship gate changes.
+`tests/test_tolerant_tessera_readers.py` checks additive and required fields through Rust.
+No format, default, serving lane, pin or ship gate changes.
 
 Re-stamped (2026-09-12, `pq/420-full-engine-report-consumer`) for the pure
 artifact consumer half of the fixed-resource admission design's "freeze and
@@ -33562,17 +33542,15 @@ three shipcard results: every requested `compute_model_sha` scope in one walk,
 so `accepted_model_shas()` reads each file once instead of three times (the
 weight-manifest sidecar is parsed and hashed from that one read); the
 `build_weight_content_manifest` digests; and the read loop of
-`verify_safetensors_content_once` (`_read_safetensors_containers`). Containers
+`verify_safetensors_content_once`. Containers
 and files hash in parallel, on at most as many workers as the process's CPU
 affinity allows. `rust_engines.locate_engine` finds the engine; `PQ_SHIPCARD_RS`
 (the binary's absolute path) and `PQ_SHIPCARD_RS_SHA256` (its SHA-256) override it
 (`docs/design/runtime_flags.md` §6). `prismaquant/shipcard_rs.py`
-is the bridge; it imports only the standard library, `contract_checks` (the
-strict JSON reader), `digests` and `io_buffers`. Each public entry point calls
-`shipcard_rs.shipcard_engine()` before it looks at its own input. On every call that
+is the bridge. Each path operation calls `shipcard_rs.shipcard_engine()`. The bridge
 checks both variables, a lowercase 64-digit pin, an absolute normalized path
 with no surrounding whitespace or NUL reached with no symlink, a regular file
-this process may execute by its effective IDs, and a known
+this process may execute by its effective IDs, and an empty or unset
 `PQ_SHIPCARD_RS_MODE`, then rereads and rehashes the opened file. Only bytes
 that match the pin are used: they are kept in a sealed memfd
 (`io_buffers.SealedBuffer`, cached by that digest) and that descriptor is
@@ -33597,14 +33575,10 @@ duplicate, subprocess, a `SealedBuffer`, `sealed_executable`) and finds no
 descriptor left open and none closed twice; a `close()` retried after an
 interrupt closes once, and an interrupt raised inside `setdefault` after
 publishing leaves the cached engine open. An interrupt between two
-bytecodes of one line is not covered. The Python code stays the reference and
-the refusal owner. The engine either returns a result or declines, and a
-decline runs the reference, which returns or raises its own error. The engine
-declines every input it cannot prove it answers byte for byte: a symlink in
-the root path or anywhere in the tree, a special file, a non-UTF-8 name, a
-JSON value that Python reads and Rust cannot hold (lone surrogates, an integer
-longer than the caller's `sys.get_int_max_str_digits()`, deep nesting), and
-every input the reference refuses. It walks the root path component by
+bytecodes of one line is not covered. The engine must answer each path request.
+A decline or a non-UTF-8 path raises `ValueError`. The publisher still binds
+held directory descriptors and frozen snapshots in Python because the engine
+only takes paths. The engine walks the root path component by
 component with `O_NOFOLLOW`, declines a trailing slash, and at the end of
 every operation walks the path again and declines when it names another
 directory. It opens files only beneath the root with
@@ -33616,16 +33590,13 @@ nonfinite constants, the exact keys and types of each operation's result, a
 non-empty string reason on a decline, the exact manifest `schema` and
 `algorithm`) raise `RuntimeError`, never the
 `OSError` or `ValueError` a caller reads as a refusal, and never fall back in
-silence. `PQ_SHIPCARD_RS_MODE=compare` runs both and raises when their JSON
-differs; `PQ_SHIPCARD_RS_PROFILE=1` forwards the engine's phase timings to
+silence. `PQ_SHIPCARD_RS_PROFILE=1` forwards the engine's phase timings to
 stderr. The engine takes no arguments, refuses a digit limit that does not fit
 its word size, and exits non-zero when it cannot write and flush its whole
-reply. The reference opens each weight container with `O_NONBLOCK`, so a
-FIFO is refused instead of blocking. The slot replay registry, card writing
+reply. The slot replay registry, card writing
 and locking, `git_provenance` and the D34 receipt validators stay in Python:
 they are plugin dispatch or cheap dictionary logic, not hot paths. Tests:
-`tests/test_shipcard_rs.py`; its randomized differential suite and the
-crate's own checks need a built engine and run in Flux.
+`tests/test_shipcard_rs.py` checks pinned execution and randomized path results.
 [Measurements](measurements/2026-12-02-pq-shipcard-rs-benchmark.md)
 
 **`tools/measure_served_gold.py` — the served lane's gold tool.** Both DSv4
