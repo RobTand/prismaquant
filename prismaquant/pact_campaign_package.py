@@ -27,7 +27,7 @@ from .pact_checkpoint_reuse import revision_reuse
 from .pact_checkpoint_files import (
     audit_wires, checked_tensor_header, frame_identity, frame_module_identity, frame_price_identity, freeze_file,
     operative_frame_scales, require_fixed_source_bytes, require_fixed_source_identity, require_sidecar_frames, tensor_parts,
-    verified_module_tensors,
+    TableUse, alphabet_inventory, authenticated_tables, require_priced_alphabets, require_used_tables, verified_module_tensors,
 )
 
 def _head_filename(fmt):
@@ -198,6 +198,7 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
         arms.append((checkpoint, binding, doc, groups, deployed_modules))
     embed_shards = {shard for (block, _), shard in extra_fixed.items() if optional_component(block) != "mtp"}
     mtp_wire_shards = {shard for (block, _), shard in extra_fixed.items() if optional_component(block) == "mtp"}
+    pool, refs = {}, {}
     for checkpoint, binding, doc, groups, deployed_modules in arms:
         with TemporaryDirectory(prefix=".arm-", dir=root) as scratch:
             frozen = Path(scratch)
@@ -207,12 +208,14 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
             each_on_io_pool(lambda row: freeze_file(checkpoint / row[0], frozen / row[0], row[1]), binding["files"].items())
             if digest := binding["body_index_sha256"]:
                 (frozen / WEIGHT_INDEX).write_bytes(pinned_bytes(checkpoint, dict(path=WEIGHT_INDEX, sha256=digest)))
+            tables = authenticated_tables(checkpoint, doc, binding=binding, freeze=frozen)
+            arm_refs = {}
             mapped = loader_inventory(frozen)
             require(mapped == binding["tensors"], "frozen arm tensor roster differs from export binding")
             # As in Stage 4, each sidecar's roles and frozen wire bytes must be the Stage 2 price: a CPU and a
             # CUDA export of one campaign cannot both pass unless they wrote the same bytes.
             if sidecars := {block: info for block, info in deployed_modules.items() if block in extra_blocks or block == lookup}:
-                require_sidecar_frames(priced, sidecars, audit_wires(frozen, sidecars, complete=False))
+                require_sidecar_frames(priced, sidecars, audit_wires(frozen, sidecars, complete=False, tables=tables))
             remainder, headers = set(mapped), {}
             pending = {}
             for block, info in deployed_modules.items():
@@ -220,12 +223,19 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
                 original = doc["modules"][native]
                 fmt = block_format_key(info["role_formats"])
                 (group, scheme), = ((key, row) for key, row in groups.items() if row["targets"] == [native])
-                parts = verified_module_tensors(native, original, scheme, frozen, mapped,
-                                                remainder, headers, head=is_output_head(info, plan))
+                use = TableUse(tables)
+                parts = verified_module_tensors(native, original, scheme, frozen, mapped, remainder, headers,
+                                                head=is_output_head(info, plan), tables=use,
+                                                stored=priced.get("stored_frames", {}).get(f"{info['format']}/{block}"))
+                if use.used:
+                    arm_refs[block] = sorted(use.used)
                 remainder.difference_update(parts)
                 if (block, fmt) in pruned:
                     continue
                 name = expected[block, fmt]
+                if use.used:
+                    require(refs.setdefault(name, arm_refs[block]) == arm_refs[block], "shared tables differ across arms")
+                    pool.update({k: tables[k] for k in use.used})
                 if name not in shards:
                     role_units = None
                     if len(set(info["role_formats"].values())) > 1:
@@ -235,6 +245,8 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
                                else plan["mtp_plan"]["runtime_modules"][block] if plan.get("mtp_plan") and block in plan["mtp_plan"]["runtime_modules"]
                                else plan["runtime_modules"][block])
                     pending[name] = (parts, {native: original}, {group: scheme}, role_units, runtime)
+            require_used_tables(tables, arm_refs)
+            require_priced_alphabets(priced, deployed_modules, doc, refs=arm_refs)
             require(all(not name.endswith((".wire", ".wire_bytes", ".input_global_scale", ".trellis_input_global_scale"))
                         for name in remainder), "unowned wire or scale in export")
             if lookup and lookup not in deployed_modules:
@@ -261,7 +273,7 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
                     fixed_floor, root, recipe, plan, parts, mapped, set(fixed.values()) | embed_shards,
                     mtp_wire_shards, config, residency)
     require(shards.keys() == set(expected.values()), "exports do not cover the complete wire inventory")
-    return shards | payloads, components, quantization, manifest, mtp_duplicate
+    return shards | payloads, components, quantization, manifest, mtp_duplicate, alphabet_inventory(pool, refs)
 
 
 def _components(fixed_floor, root, recipe, plan, shared, mapped, fixed, mtp_wire_shards, config, residency):
@@ -383,12 +395,11 @@ def _publish_revisions(output, catalog_root, catalog, recipe, choices, companion
         key = choice.shards, choice.vision, choice.mtp
         if key in loaders:
             source, generated = loaders[key]
-            for filename in LOADER_FILES:
+            for filename in generated:
                 (root / filename).hardlink_to(source / filename)
         else:
-            catalog.write_checkpoint(choice, recipe, root)
             generated = {}
-            for filename in LOADER_FILES:
+            for filename in catalog.write_checkpoint(choice, recipe, root):
                 path = root / filename
                 path.chmod(0o444)
                 generated[filename] = dict(bytes=path.stat().st_size, sha256=file_sha256hex(path))
@@ -507,7 +518,7 @@ def package_campaign(spec, base, output, *, shipcard=None):
     recipe = {}
     residency = _optional_residency(spec, base, priced, variants)
     with TemporaryDirectory(prefix=".mtp-", dir=catalog_root) as scratch:
-        shards, components, quant, manifest, mtp_duplicate = _arm_variants(
+        shards, components, quant, manifest, mtp_duplicate, alphabets = _arm_variants(
             spec, base, catalog_root, recipe, priced, plan, topology, expected | all_fixed, pruned, fixed, extra_fixed,
             fixed_floor, residency, fixed_source, config, Path(scratch))
     require(plan["quantizable_params"] == priced["quantizable_params"]
@@ -524,7 +535,7 @@ def package_campaign(spec, base, output, *, shipcard=None):
         assets[name] = freeze_file(source.path, catalog_root / name, source.sha256, ref.get("byte_count"))
     fixed_formats = {shard: fmt for (_, fmt), shard in all_fixed.items()}
     sensitivity = codec.encoded(dict(schema=SENSITIVITY_SCHEMA, loss_scale=scale, choice_width=width,
-                                     **encode_block_menus(blocks, shards), shards=shards,
+                                     **encode_block_menus(blocks, shards), shards=shards, **alphabets,
                                      mixed_formats=mixed_formats,
                                      fixed_formats=fixed_formats,
                                      frontiers=frontiers, components=components, assets=assets,

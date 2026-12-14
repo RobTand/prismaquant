@@ -5823,7 +5823,22 @@ projection, matching `tessera.export_serving` spans in CPU tests.
 
 Tessera 1.89.0 (#6370) includes each WINDOW table in the standalone unit and `wire_bytes`. Wire v2 members name tables by SHA-256 (schema minor 9).
 The writer stores each distinct table once. The manifest's `on_disk_bytes` counts the containers and `tessera_shared_alphabets.safetensors` once.
-PACT keeps the full embedding cache size in `blob_bytes` and prices the frame with `stored_blob_bytes`. Stage 2 still needs checkpoint-wide table accounting (#6372).
+PACT (#6372) keeps each complete cached unit in `blob_bytes`. It uses `stored_blob_bytes` for the stripped member.
+The dense frame adds one header. Each routed projection includes its own header in the exported role length.
+The export binding pins the shared file separately. The Hub weight content
+manifest includes its size and SHA-256. The loader index lists weight shards only.
+Stage 2 checks the regular file, its SHA-256, its exact table keys and lengths, and every unit reference.
+Tessera restores each member before PACT checks the cached SHA-256. The set of references must equal the set of tables.
+The census and Stage 3 compare the stored containers plus one shared file with
+`on_disk_bytes` at 0 B tolerance. Stage 3 checks the shared file against the selected
+prices even at TP1 without a topology pin. Pricing uses catalog table references
+for modeled choices only when Stage 2 recorded a shared file.
+
+The solver wire cap, uniform endpoints, replay and served selection use stored frame bytes.
+The cap includes pinned frames and any variable lookup. Static activation scales and fixed MTP and embedding frames retain separate accounts.
+Stage 3 adds the exact shared file for the selected frames to disk totals. It does not add it to measured resident storage.
+Each catalog revision uses Tessera to serialize only the tables its shards reference. The file contributes once to `checkpoint_bytes` and `on_disk_bytes`.
+Package verification repeats the reference and digest checks. QAD decodes with the verified tables and verifies the unchanged file before atomic publication.
 
 Re-stamped 2026-12-02 (PQ #5628). The campaign and selected-wire
 materialization pass the producer's projection `tensor` to both encoders.
@@ -26722,7 +26737,7 @@ uniform endpoints, the schedule `fixed_wire`, the frontier points and the
 served `artifact.wire_bytes` use one wire basis: the block frames and the
 pinned `fixed_wire_manifest` frames (`payload_accounting` in
 `pact_campaign_gold.py`). The fixed sidecar frames are outside `wire_bytes` and
-`quantizable_params`. The field `artifact.container_bytes` lists them.
+`quantizable_params`. The field `artifact.container_bytes` lists them. The shared WINDOW file has its own `shared_alphabet_bytes` charge (#6372).
 The 70–90% card windows use the approved decimal GB steps. The grid clips
 at the first feasible and first minimum-loss point, deduplicates assignments,
 and prunes gains below epsilon. The card aliases use the best retained

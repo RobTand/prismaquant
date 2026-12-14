@@ -2155,26 +2155,34 @@ if [[ "$EXPORT_CONTAINER" == "tessera" ]]; then
     echo "[pipeline] [4/4] Tessera plan exists, skipping"
   fi
 
-  # The priced expert wires, if this allocation selected any. The preflight
-  # above bundled exactly the rungs it selected into the campaign's own wire
-  # directory and wrote the manifest path into the build anchor; the exporter
-  # reuses those blobs instead of re-encoding the source, which is what makes
-  # the exported routed-expert bytes THE bytes the campaign priced. An
-  # allocation with no routed expert unit names no manifest and the array
-  # stays empty, so the encode is byte-identical to one built before this
-  # existed (PrismaQuant #183).
+  # Read the cache path, its pin and the producer mode from one build anchor.
   TESSERA_CACHED_UNIT_ARGS=()
-  TESSERA_CACHED_UNITS=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("cached_units", ""))' "$TESSERA_BUILD_JSON")
-  TESSERA_CACHED_EXPERT_UNITS=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("cached_expert_units", ""))' "$TESSERA_BUILD_JSON")
+  TESSERA_CACHE_FIELDS=$(python3 -c '
+import json, sys
+anchor = json.load(open(sys.argv[1]))
+for key, default in (("cached_units", ""), ("cached_units_sha256", ""),
+                     ("cached_expert_units", ""), ("cached_encoder_source_proof_mode", "strict")):
+    value = anchor.get(key, default)
+    if not isinstance(value, str) or "\n" in value or "\0" in value or (key == "cached_encoder_source_proof_mode" and not value):
+        sys.exit(f"Invalid {key} in the Tessera build anchor")
+    print(value)
+' "$TESSERA_BUILD_JSON") || exit 2
+  mapfile -t TESSERA_CACHE <<< "$TESSERA_CACHE_FIELDS"
+  TESSERA_CACHED_UNITS=${TESSERA_CACHE[0]}
+  TESSERA_CACHED_UNITS_SHA256=${TESSERA_CACHE[1]}
+  TESSERA_CACHED_EXPERT_UNITS=${TESSERA_CACHE[2]}
   if [[ -n "$TESSERA_CACHED_UNITS" ]]; then
+    if [[ ! "$TESSERA_CACHED_UNITS_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+      echo "[pipeline] Missing or invalid cached_units_sha256 in $TESSERA_BUILD_JSON" >&2
+      exit 2
+    fi
     TESSERA_CACHED_UNIT_ARGS+=(--cached-units "$TESSERA_CACHED_UNITS")
+    TESSERA_CACHED_UNIT_ARGS+=(--cached-units-sha256 "$TESSERA_CACHED_UNITS_SHA256")
   elif [[ -n "$TESSERA_CACHED_EXPERT_UNITS" ]]; then
     TESSERA_CACHED_UNIT_ARGS+=(--cached-expert-units "$TESSERA_CACHED_EXPERT_UNITS")
   fi
-  if [[ -n "$TESSERA_CACHED_UNITS" || -n "$TESSERA_CACHED_EXPERT_UNITS" ]]; then
-    # Preflight owns the producer's mode; the reader never reads our environment.
-    TESSERA_CACHED_PROOF_MODE=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("cached_encoder_source_proof_mode", "strict"))' "$TESSERA_BUILD_JSON")
-    TESSERA_CACHED_UNIT_ARGS+=(--cached-encoder-source-proof-mode "$TESSERA_CACHED_PROOF_MODE")
+  if ((${#TESSERA_CACHED_UNIT_ARGS[@]})); then
+    TESSERA_CACHED_UNIT_ARGS+=(--cached-encoder-source-proof-mode "${TESSERA_CACHE[3]}")
   fi
   if [[ -n "${TESSERA_SOURCE_DIGEST_CACHE:-}" ]]; then
     TESSERA_CACHED_UNIT_ARGS+=(--source-digest-cache "$TESSERA_SOURCE_DIGEST_CACHE")

@@ -12,6 +12,7 @@ from .pact_campaign_io import catalog_roles, require, role_digest
 from .pact_campaign_plan import assignment_tag, format_entry
 from .pact_embedding import lookup_bytes, lookup_wire_bytes, rank_bytes, stock_lookup_owners
 from .pact_v2_block import BlockOption, OperatorUse
+from .pact_wire_catalog import stored_bytes
 from .pact_campaign_roles import modeled_roles_digest, role_shape
 
 
@@ -42,7 +43,7 @@ def check_anchor_roles(info, choices, catalog, template):
         records = catalog_roles(catalog, fmt, unit)
         for role, record in zip(group, records, strict=True):
             header = frame_bytes((role["role"],)) if "source_layout" in info else 0
-            require(role["blob_bytes"] == header + record["blob_bytes"]
+            require(role["blob_bytes"] == header + stored_bytes(record)
                     and role["cached_blob_sha256"] == record["blob_sha256"],
                     f"catalog differs from measured wire role {unit}/{fmt}/{role['role']}")
 
@@ -87,7 +88,7 @@ def wire_cells(module, info, block, specs, catalog, costs, wire, blobs, *, direc
             require(len(parts) == len(group) and list(cost["shape"]) == [sum(r["rows"] for r in group), group[0]["cols"]]
                     and cost["wire_sha256"] == role_digest([r["source_wire_sha256"] for r in parts]),
                     f"catalog or B2 differs for {unit}/{fmt}")
-            blobs[unit, fmt] = sum(r["blob_bytes"] for r in parts)
+            blobs[unit, fmt] = sum(map(stored_bytes, parts))
             records.extend(parts)
         size = sum(headers) + sum(blobs[m, fmt] for m in members)
         if (module, fmt) in wire:
@@ -108,7 +109,7 @@ def wire_cells(module, info, block, specs, catalog, costs, wire, blobs, *, direc
         for i, (unit, group) in enumerate(zip(members, groups, strict=True)):
             parts = records[start:start+len(group)]
             rows = [role_shape(r) | dict(q256=int(fmt.partition("@")[0].rsplit("_R", 1)[1]),
-                                         cached_blob_sha256=v["blob_sha256"], blob_bytes=v["blob_bytes"])
+                                         cached_blob_sha256=v["blob_sha256"], blob_bytes=stored_bytes(v))
                     for r, v in zip(group, parts, strict=True)]
             if routed:
                 rows[0]["blob_bytes"] += headers[i]
@@ -176,7 +177,7 @@ def lookup_prices(emb, receipt, costs, catalog):
             frame = dict(container_bytes=lookup_wire_bytes(fmt, emb["shape"], None), source_sha256=receipt.scope.checkpoint_sha256)
         else:
             record, = catalog_roles(catalog, fmt, owner)
-            blobs[fmt] = record["stored_blob_bytes"]
+            blobs[fmt] = stored_bytes(record)
             frame = record["frame"]
             require(record["identity"]["unit"] == owner and record["identity"]["source"]["shape"] == emb["shape"]
                     and emb["entries"][fmt] == format_entry(fmt)

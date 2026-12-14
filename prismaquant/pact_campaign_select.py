@@ -199,7 +199,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             from .pact_campaign_gold import dispatch_labels, kl_head_module, workload_evidence, priced_workload, workload_phases
             from .pact_campaign_plan import deployed, dispatched_modules, sidecar_formats
             from .pact_campaign_prices import priced_frame_identities
-            from .pact_checkpoint_files import require_sidecar_frames
+            from .pact_checkpoint_files import require_priced_alphabets, require_sidecar_frames
             require(served.get("workload_dispatch_sha256"), f"{name}: missing served workload coverage")
             require(evidence["protocol"]["sha256"] == scope.protocol_sha256
                     and evidence["gate_ids"]["sha256"] == gate, f"{name}: workload inputs differ from scope")
@@ -210,6 +210,9 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             modules, measured = deployed(plan, read_pin(price_root, inputs["topology"]), manifest)
             require(all(info.get("container_bytes") == artifact["container_bytes"].get(m) for m, info in modules.items()
                         if "container_bytes" in info) and codec.sha256(measured) == artifact["assignment_sha256"], f"{name}: workload manifest differs")
+            shared = require_priced_alphabets(priced, modules, manifest, digests=artifact["wire_digests"])
+            require({k: artifact[k] for k in ("shared_alphabets", "shared_alphabet_bytes") if k in artifact} == shared,
+                    f"{name}: served shared alphabets differ")
             from .pact_embedding import verify_lookup_storage
             verify_lookup_storage(plan, measured, census["backings"])
             require_sidecar_frames(priced, {m: modules[m] for m in sidecar_formats(plan, modules)}, artifact["wire_digests"])

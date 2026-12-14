@@ -28,7 +28,7 @@ from .kl_fisher import forward_kl_per_token
 from .pact_campaign_io import loader_inventory, read_tensors
 from .pact_campaign_roles import validate_serving_targets
 from .pact_checkpoint_catalog import CONFIG, MANIFEST, SHIPCARD, WEIGHT_CONTENT, WEIGHT_INDEX, flat_filename
-from .pact_checkpoint_files import loader_json, tensor_parts, verified_module_tensors
+from .pact_checkpoint_files import TableUse, authenticated_tables, loader_json, tensor_parts, verified_module_tensors
 from .stage_a_chain_seed import tensor_payload_sha256
 from .tensor_digests import tensor_payload_buffer
 
@@ -284,7 +284,11 @@ def _stage_checkpoint(source, root):
     from .pact_checkpoint_files import checked_tensor_header, pinned_shard_identities
     from .pact_campaign_offload import each_on_io_pool
 
+    from tessera.shared_alphabet import SIDECAR_NAME
+
+    tables = authenticated_tables(source)
     content = shipcard.read_weight_content_manifest(source) or shipcard.build_weight_content_manifest(source)
+    require((SIDECAR_NAME in content["files"]) == bool(tables), "shared alphabet file inventory differs")
     identities = {}
 
     def copy_shard(name):
@@ -304,10 +308,12 @@ def _stage_checkpoint(source, root):
         else:
             shutil.copyfile(file, root / file.name)
     (root / WEIGHT_CONTENT).write_bytes(codec.encoded(content))
+    identities.pop(SIDECAR_NAME, None)
+    require(authenticated_tables(root) == tables, "staged shared alphabets differ")
     mapping = loader_inventory(root)
     require(sum(map(len, identities.values())) == len(mapping) and
             mapping == {key: file for file, rows in identities.items() for key in rows}, "shard inventory differs")
-    return mapping, {key: row[2] for rows in identities.values() for key, row in rows.items()}, content
+    return mapping, {key: row[2] for rows in identities.values() for key, row in rows.items()}, content, tables
 
 
 def _checkpoint_digest(root, content):
@@ -319,7 +325,8 @@ def _checkpoint_digest(root, content):
                              weights=identity["weight_content_sha256"]))
 
 
-def _wire_parts(root, mapping, config, modules, digests):
+def _wire_parts(root, mapping, config, modules, digests, tables=None):
+    use = TableUse(authenticated_tables(root) if tables is None else tables)
     quant = config["quantization_config"]
     require(quant["quant_method"] in TESSERA_QUANT_METHODS, "expected a Tessera checkpoint")
     validate_serving_targets(quant, modules, architectures=config.get("architectures"))
@@ -328,15 +335,16 @@ def _wire_parts(root, mapping, config, modules, digests):
         name, = group["targets"]
         module = modules[name]
         found = verified_module_tensors(name, module, group, root, mapping, remaining, headers,
-                                        head=name.rsplit(".", 1)[-1] == "lm_head", pinned_wires=digests)
+                                        head=name.rsplit(".", 1)[-1] == "lm_head", pinned_wires=digests, tables=use)
         parts.update(found)
         remaining.difference_update(found)
     require(parts and not any(k.endswith((".wire", ".wire_bytes", ".input_global_scale", ".trellis_input_global_scale"))
                               for k in remaining), "missing or unowned wire or scale")
+    require(use.keys() == use.used, "unreferenced shared alphabet table")
     return parts
 
 
-def _student_model(root, config, modules, mapping, wires, factory, device):
+def _student_model(root, config, modules, mapping, wires, factory, device, tables=None):
     """Load the stock skeleton or a caller's matching module. Decode frozen roles without a producer."""
     from safetensors import safe_open
     from tessera.fused_frame import parse_fused
@@ -382,7 +390,7 @@ def _student_model(root, config, modules, mapping, wires, factory, device):
                                  "even": slice(None, None, 2), "odd": slice(1, None, 2), "whole": slice(None)}[spec["selector"]]]
                 rows = role["rows"] - role.get("padding_rows", 0)
                 dest = dest.narrow(0, role.get("row_offset", 0), rows)
-                decoded = read_unit_artifact(member.blob, device=device)
+                decoded = read_unit_artifact(member.blob, device=device, shared_tables=tables)
                 require(decoded.shape == (role["rows"], role["cols"]) and dest.shape == decoded[:rows].shape
                         and dest.isnan().all(), f"invalid or overlapping role {key}")
                 dest.copy_(decoded[:rows])
@@ -423,19 +431,21 @@ def distill_checkpoint(checkpoint, output, train, held_out, config=QadConfig(), 
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent, prefix=".qad-") as tmp:
         root = Path(tmp)
-        mapping, digests, content = _stage_checkpoint(source, root)
+        mapping, digests, content, tables = _stage_checkpoint(source, root)
         base = _checkpoint_digest(root, content)
         cfg = loader_json((root / CONFIG).read_bytes())
         modules = loader_json((root / MANIFEST).read_bytes())["modules"]
-        wires = _wire_parts(root, mapping, cfg, modules, digests)
+        wires = _wire_parts(root, mapping, cfg, modules, digests, tables)
         before = {k: digests[k] for k in wires}
         torch.manual_seed(config.seed)
-        model = _student_model(root, cfg, modules, mapping, wires, model_factory, device)
+        model = _student_model(root, cfg, modules, mapping, wires, model_factory, device, tables)
         result = run_qad(model, train_rows, eval_rows, config, retained=mapping.keys() - wires.keys())
         updates = _write_updates(root, model, result.trainable_tensor_names, mapping, digests)
+        from tessera.shared_alphabet import SIDECAR_NAME
+        require(authenticated_tables(root) == tables, "shared alphabets changed during QAD")
         observed = shipcard.verify_safetensors_content_once(
-            root, expected_weight_manifest=None, expected_tensor_sha256=digests | updates,
-            expected_tensor_to_file=mapping, expected_files=content["files"])
+            root, expected_weight_manifest=None, expected_tensor_sha256=digests | updates | {k: k for k in tables},
+            expected_tensor_to_file=mapping | dict.fromkeys(tables, SIDECAR_NAME), expected_files=content["files"])
         after = {key: observed["files"][mapping[key]]["tensor_sha256"][key] for key in wires}
         verify_frozen_wires(before, after)
         content = shipcard.safetensors_content_receipt_manifest(observed)

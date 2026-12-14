@@ -442,7 +442,8 @@ class WireCatalog:
 
         path = self.directory / part["rel_path"]
         size, digest = part["blob_bytes"], part["blob_sha256"]
-        key = path, size, digest, table
+        from .pact_wire_catalog import stored_bytes
+        key = path, size, digest, table, stored_bytes(part)
         if key not in self.blobs:
             try:
                 with path.open("rb") as stream:
@@ -458,7 +459,7 @@ class WireCatalog:
                 if table:
                     from tessera.unit_codec import parse_unit_metadata, served_table_sha256
                     table_key = served_table_sha256(parse_unit_metadata(raw))
-                self.blobs[key] = size, table_key
+                self.blobs[key] = stored_bytes(part), table_key
         return self.blobs[key]
 
     def require_observed_identity(self, unit, fmt, digest):

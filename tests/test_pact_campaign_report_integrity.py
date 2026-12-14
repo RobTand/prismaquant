@@ -21,10 +21,48 @@ from prismaquant.pact_campaign_roles import block_format_key
 from prismaquant.pact_checkpoint_catalog import INDEX, SENSITIVITY, SERVING, verify_revision_trees
 from prismaquant.pact_checkpoint_files import tensor_parts, verify_catalog_shards
 from prismaquant.pact_v2_binder import BlockOption, OperatorUse
+from tests.pact_shared_fixtures import shared_unit
 from tests.pact_v2_fixtures import BF, D, FP4, P, QWEN4_IMAGE, census_row, one_block, op_row, price, receipt_fixture
 
 HEAD, EMB, NORM = "lm_head", "model.embed_tokens", "model.norm.weight"
 LOW, HIGH = FP4 + "_R896", BF + "_R1024"
+
+
+def test_realized_wire_formats_checks_tp1_shared_alphabets_without_topology(tmp_path):
+    from types import SimpleNamespace
+    from tessera.shared_alphabet import SIDECAR_NAME, checkpoint_sidecar
+    from prismaquant.commingling_receipt import EvidenceRef
+    from prismaquant.pact_checkpoint_files import alphabet_inventory, wire_census
+
+    unit, native = "proj", "model.proj"
+    tensor, wire = native + ".weight", native + ".wire_bytes"
+    blob, stored, key, table = shared_unit(HIGH, tensor)
+    frame = pack_fused([("weight", 32, stored)])
+    save_file({wire: np.frombuffer(frame, np.uint8)}, tmp_path / "model.safetensors")
+    data, record = checkpoint_sidecar({key: table})
+    write(tmp_path, SIDECAR_NAME, data)
+    info = dict(family="TESSERA_BF16", container_bytes=len(frame), roles=[dict(
+        tensor=tensor, role="weight", rows=32, cols=256, q256=1024, blob_bytes=len(stored),
+        cached_blob_sha256=bytes_sha256hex(blob))])
+    manifest = dict(modules={native: info}, shared_alphabets=record,
+                    totals=dict(on_disk_bytes=len(frame) + len(data), shared_alphabet_bytes=len(data)))
+    census = wire_census(tmp_path, {unit: dict(info, source_module=native)}, manifest, dict(shared_alphabets=record))
+    plan = dict(fixed_members={}, producer_modules={unit: native}, source_keys={unit: tensor}, expert_units={})
+    prices = dict(inputs={}, stock=[], fixed_frames={}, **alphabet_inventory({key: table}, {f"{HIGH}/{unit}": [key]}))
+    schedule = SimpleNamespace(fixed_owners=(), fixed_wire=0, blocks=((SimpleNamespace(assignment={unit: HIGH}),),))
+    receipt = SimpleNamespace(scope=SimpleNamespace(operators={}, tensor_parallel=1), evidence={})
+    for tag, data in (("manifest/shared", manifest), ("census/shared", census)):
+        receipt.evidence[tag] = EvidenceRef(**write(tmp_path, tag, codec.encoded(data)))
+    assert report._realized_wire_formats(prices, schedule, receipt, plan, tmp_path) == {HIGH}
+
+    unstripped = pack_fused([("weight", 32, blob)])
+    full = dict(info, container_bytes=len(unstripped), roles=[dict(info["roles"][0], blob_bytes=len(blob))])
+    legacy = dict(modules={native: full}, totals=dict(on_disk_bytes=len(unstripped)))
+    receipt.evidence["manifest/shared"] = EvidenceRef(**write(tmp_path, "legacy", codec.encoded(legacy)))
+    with pytest.raises(ValueError, match="checkpoint shared alphabets differ from prices"):
+        report._realized_wire_formats(prices, schedule, receipt, plan, tmp_path)
+    assert report._realized_wire_formats(prices | {"alphabet_refs": {f"{LOW}/{unit}": [key]}},
+                                         schedule, receipt, plan, tmp_path) == {HIGH}
 
 
 def _campaign(root, monkeypatch, *, mtp=False):
@@ -59,7 +97,7 @@ def _campaign(root, monkeypatch, *, mtp=False):
     for i, fmt in enumerate((LOW, HIGH)):
         dest = root / fmt
         modules, groups, tensors = {}, {}, fixed.copy()
-        for name, role, rows, blob in [(HEAD, "weight", 256, b"ab" + b"c" * i), (EMB, "embed_tokens", 512, bytes(16))]:
+        for name, role, rows, blob in [(HEAD, "weight", 256, shared_unit(fmt)[0]), (EMB, "embed_tokens", 512, shared_unit(LOW)[0])]:
             emb = name == EMB
             wire = pack_fused([(role, rows, blob)])
             tensors[name + ".wire_bytes"] = np.frombuffer(wire, np.uint8)
@@ -158,9 +196,11 @@ def test_original_spec_refuses_a_different_publication(tmp_path, monkeypatch, ch
             module["input_global_scale"] = 2.0
             data[begin:end] = pack("<f", 2.)
         else:
-            data[end - 1] ^= 1
+            blob = shared_unit(LOW, "swap")[0]
+            assert blob != shared_unit(LOW)[0] and len(blob) == len(shared_unit(LOW)[0])
+            data[end - len(blob):end] = blob
             if change == "role":
-                module["roles"][0]["cached_blob_sha256"] = bytes_sha256hex(data[end - 2:end])
+                module["roles"][0]["cached_blob_sha256"] = bytes_sha256hex(blob)
         catalog.shards[name]["sha256"] = replace(root / name, bytes(data))
         catalog.index.update(priced_frames_sha256=verify_catalog_shards(root, recipe, catalog),
                              sensitivity_sha256=replace(root / SENSITIVITY, codec.encoded(catalog.table)),
@@ -273,8 +313,8 @@ def test_disk_rate_counts_each_planned_frame_once(tmp_path, monkeypatch):
     refs = _campaign(tmp_path, monkeypatch, mtp=True)["variants"]
     summary = read_pin(tmp_path, refs["blackwell"]["summary"])["tracks"]["blackwell"]
     replay = report.compare_variant_frontiers(refs, tmp_path)["variants"]["blackwell"]
-    head = len(pack_fused([("weight", 256, b"ab")]))
-    disk = head + len(pack_fused([("embed_tokens", 512, bytes(16))])) + 53 + 8
+    head = len(pack_fused([("weight", 256, shared_unit(LOW)[0])]))
+    disk = head + len(pack_fused([("embed_tokens", 512, shared_unit(LOW)[0])])) + 53 + 8
     for track in (summary, replay):
         row = track["cases"]["full"]["pareto_curve"][0]
         assert row["wire_bytes"] == head and row["payload_bpp"] == 8 * head / 65536

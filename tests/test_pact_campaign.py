@@ -1191,7 +1191,9 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
     original_model = tmp_path / "source-model" if stage == "stage2" else checkpoint
     config = write(original_model, "config.json", codec.encoded(source_config))
     side = sidecar_wires() if change == "sidecars" else NO_SIDECARS
-    shard = write(checkpoint, "model.safetensors", save({"embed": torch.zeros(1)} | sidecar_tensors(side.frames)))
+    body = sidecar_wires()
+    frames = {"q": body.frames[MTP]} if stage == "stage2" else {}
+    shard = write(checkpoint, "model.safetensors", save({"embed": torch.zeros(1)} | sidecar_tensors(frames | side.frames)))
     fmt = BF + "_R1024"
     assignment = {"q": fmt} if stage == "stage2" else {}
     blocks = [dict(module="q", members=["q"], candidate_formats=[[fmt, fmt]])] if assignment else []
@@ -1236,7 +1238,7 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
             if request["action"] == "logits":
                 probe = SimpleNamespace(rank=0, hidden=logits.expand(2, -1), score_logits=lambda x: (x, {}))
                 return [runtime_reply(dict(request, rank=0), lambda: score_window(probe, **request["args"]))]
-            launches = {"q": dict(shape="M2:N1:K1", contract="bf16_unquantized", policy="TESSERA_BF16:resident",
+            launches = {"q": dict(shape="M2:N32:K256", contract="bf16_unquantized", policy="TESSERA_BF16:resident",
                                   symbol=BF16_LAUNCH[0], decoder=BF16_LAUNCH[1])} if assignment else {}
             result = {"open": 0, "finish": dict(records=launches, order=list(assignment), joined=0., whole=0.),
                       "extensions": {"tessera.so": "a"*64}, "inventory": {"rank": 0}}
@@ -1271,12 +1273,13 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
         name = "arm.json"
     else:
         monkeypatch.setattr("prismaquant.pact_campaign_offload.bind_export", lambda *a, **kw: [])
-        modules = {"q": dict(family="TESSERA_BF16", container_bytes=8, roles=[
-            dict(tensor="q.weight", q256=1024, rows=1, cols=1)])} | side.modules
+        modules = {"q": dict(family="TESSERA_BF16", container_bytes=body.bytes[MTP], roles=[
+            dict(body.modules[MTP]["roles"][0], tensor="q.weight")])} | side.modules
         config = write(checkpoint, "config.json", codec.encoded(source_config | {
             "quantization_config": {"config_groups": {name: {"targets": [name]} for name in modules}},
         }))
-        manifest = write(checkpoint, "tessera_serving_manifest.json", codec.encoded({"modules": modules}))
+        manifest = write(checkpoint, "tessera_serving_manifest.json", codec.encoded(dict(
+            modules=modules, totals=dict(on_disk_bytes=body.bytes[MTP] + sum(side.bytes.values())))))
         binding = put("binding", dict(plan_inputs_sha256=plan_pin["sha256"], source_files_sha256=source["sha256"],
                                       manifest_sha256=manifest["sha256"], config_sha256=config["sha256"],
                                       files={"model.safetensors": shard["sha256"]}))
@@ -1299,10 +1302,9 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
     assert opened["embedding"] == (EMB_RT if change == "sidecars" else None)
     if change == "sidecars":
         assert census["operators"].keys() == {fmt + "/q"}
-        assert census["wire_container_bytes"] == {"q": 8} | side.bytes
-    # The Stage 2 census binds the content of each sidecar frame. A plan without sidecars has no such row.
+        assert census["wire_container_bytes"] == {"q": body.bytes[MTP]} | side.bytes
     if stage == "stage2":
-        assert census.get("wire_digests") == (side.digests or None)
+        assert census["wire_digests"] == {"q.wire_bytes": body.digests[MTP + ".wire_bytes"]} | side.digests
         assert begins[0] == ("capture", {}) and len(begins) > 8 and {r for _, r in begins[1:]} == {None}
 
 
@@ -2477,23 +2479,16 @@ def test_heldout_window_reads_full_teacher_vocabulary(tmp_path):
 
 
 def test_gold_audits_an_exported_embedding_frame_by_its_recorded_size(tmp_path):
-    from tessera.fused_frame import pack_fused
-    from prismaquant.digests import bytes_sha256hex
     from prismaquant.pact_checkpoint_files import audit_wires
 
-    blobs = {"emb": ("embed_tokens", 512, bytes(range(16))), "q": ("o_proj", 256, b"\x02\x02\x02")}
-    frames = {name: pack_fused([row]) for name, row in blobs.items()}
-    save_file({name + ".wire_bytes": torch.frombuffer(bytearray(frame), dtype=torch.uint8) for name, frame in frames.items()},
-              tmp_path / "model.safetensors")
-    def modules(size):
-        (emb, rows, _), (q, q_rows, blob) = blobs["emb"], blobs["q"]
-        return {"emb": dict(structure="embedding_gather", source_module="emb", container_bytes=len(frames["emb"]),
-                            roles=[dict(role=emb, rows=rows, blob_bytes=size)]),
-                "q": dict(source_module="q", container_bytes=len(frames["q"]),
-                          roles=[dict(role=q, rows=q_rows, cached_blob_sha256=bytes_sha256hex(blob))])}
-    assert audit_wires(tmp_path, modules(16)).keys() == {"emb.wire_bytes", "q.wire_bytes"}
-    with pytest.raises(ValueError, match="invalid exported frame emb.wire_bytes"):
-        audit_wires(tmp_path, modules(17))
+    side = sidecar_wires()
+    save_file(sidecar_tensors(side.frames), tmp_path / "model.safetensors")
+    modules = {k: dict(v, source_module=k) for k, v in side.modules.items()}
+    assert audit_wires(tmp_path, modules) == side.digests
+    role, = modules[EMB]["roles"]
+    modules[EMB]["roles"] = [dict(role, blob_bytes=role["blob_bytes"] + 1)]
+    with pytest.raises(ValueError, match="invalid exported frame"):
+        audit_wires(tmp_path, modules)
 
 
 @pytest.fixture
@@ -4336,10 +4331,22 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
         v80.write_bytes(codec.encoded(campaign_json(snapshot.raw) | {"contract_version": 80}))
         monkeypatch.setattr("prismaquant.tessera_runtime_contract.contract_path", lambda: v80)
         assert installed_runtime_snapshot().sha256 != snapshot.sha256
+    shared = {}
     wire_digests = {"q":"c"*64} | side.digests
+    if static:
+        from prismaquant.pact_checkpoint_files import alphabet_record, wire_census
+        from prismaquant.pact_campaign_plan import deployed
+        from prismaquant.pact_campaign_prices import _capture_alphabets
+
+        modules, _ = deployed(plan_doc, read_pin(tmp_path, topology), physical)
+        census = wire_census(checkpoint, modules, physical, campaign_json((root / "export_binding.json").read_bytes()))
+        _capture_alphabets(census, physical, modules, shared)
+        wire_digests = census["wire_digests"]
     artifact = dict(manifest=manifest, container_bytes={"q":wire_bytes} | side.bytes, wire_bytes=wire_bytes, quantizable_params=params,
                     payload_bpp=bpp, assignment_sha256=codec.sha256(assignment), wire_digests=wire_digests,
                     exported_wire_sha256=codec.sha256(wire_digests), workload_dispatch=dispatch)
+    if static:
+        artifact.update(alphabet_record(physical))
     resident = put("resident", dict(resident_bytes=8, resident_delta_bytes=0,
                                     backings=[dict(rank=0, backing="q", byte_count=8)]))
     control = common | dict(kind="uniform", arm_name="control", artifact=artifact,
@@ -4357,6 +4364,7 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
                  uniform_endpoints={"uniform": {"format_by_block": assignment, "wire_bytes": wire_bytes, "resident_by_rank": [8]}},
                  cell_launch_agreement={key: {p: {"agreement": {"agrees": True}, "problems": [], "platform": "sm_121"}
                                               for p in phases} for key in scope["operators"]})
+    priced.update(shared)
     prices = put("prices", priced)
     spec = dict(scope=put("scope", scope), prices=prices, arms=[put("control", control)], teacher=teacher,
                 frontier_summary=put("solved", dict(inputs={"schedule":schedule})), mode="best-kl")
@@ -7031,6 +7039,12 @@ def serial_wire_files(plan, spec, root, block, formats, weights, activation):
                 filename = f"{i}-{j}-{fmt}.tessera"
                 ref = write(root, filename, blob)
                 record = make_unit_record(blob, identity, filename=filename)
+                if recipe.body.name == "WINDOW":
+                    from hashlib import sha256
+                    from tessera.shared_alphabet import strip_shared_alphabet
+                    stored, digest, _ = strip_shared_alphabet(blob)
+                    record.update(stored_blob_bytes=len(stored), stored_blob_sha256=sha256(stored).hexdigest(),
+                                  shared_alphabet_sha256=digest)
                 rank = dict(role=routed["projection"] if routed else part.role, tensor=tensor, rows=len(role),
                             source_rows=len(w), cols=w.shape[1], cached_blob_sha256=ref["sha256"])
                 sizes = producer_role_rank_sizes(plan, block["module"], name, rank, blob)
@@ -7946,6 +7960,8 @@ def test_verify_served_native_extensions_stage4_strict_and_observed_set():
 def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkeypatch):
     import shutil
     from safetensors.torch import save
+    from tessera.fused_frame import pack_fused
+    from prismaquant.digests import bytes_sha256hex
     from prismaquant.pact_campaign_plan import deployed
     from prismaquant.pact_campaign_prices import priced_frame_identities
     from prismaquant.pact_campaign_receipt import assemble_stage2, pool_boundary_observations
@@ -8004,7 +8020,7 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
             plan_doc.update(sidecar_plan(monkeypatch))
         if sidecars == "lookup":
             from prismaquant.pact_campaign_plan import _plan_embedding
-            plan_doc["embedding"] = _plan_embedding(dict(candidate_formats=dict(embedding=[STATIC_NVFP4, "BF16"])),
+            plan_doc["embedding"] = _plan_embedding(dict(candidate_formats=dict(embedding=[STATIC_NVFP4, fmt_hi, "BF16"])),
                 plan_doc | dict(tie_word_embeddings=False), {EMB + ".weight": dict(dtype="BF16", shape=list(EMB_SHAPE))}, [], 1)
         side, gather = (sidecar_wires(), [EMB_RT + ".gather"]) if sidecars else (NO_SIDECARS, [])
         extra, emb_resident = side.bytes, sum(side.resident) if sidecars else 0
@@ -8183,8 +8199,20 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
     lookup_catalog["catalog"][STATIC_NVFP4] = {EMB: dict(blob_sha256="b"*64, source_wire_sha256="b"*64,
         blob_bytes=size, stored_blob_bytes=size, frame=side.prices[f"{STATIC_NVFP4}/{EMB}"],
         identity=dict(unit=EMB, recipe=EMB_ENTRY, source=dict(shape=shape)))}
+    from prismaquant.pact_embedding import lookup_wire_bytes
+    from tests.pact_shared_fixtures import shared_unit
+
+    full, stored, table_key, _ = shared_unit(fmt_hi, EMB + ".weight")
+    window = write(tmp_path, "lookup-window.tessera", full)
+    emb_plan = read_pin(tmp_path, d_plan)["embedding"]
+    lookup_catalog["catalog"][fmt_hi][EMB] = dict(blob_sha256=window["sha256"], source_wire_sha256=window["sha256"],
+        blob_bytes=len(full), rel_path=window["path"], stored_blob_bytes=len(stored), stored_blob_sha256=bytes_sha256hex(stored),
+        shared_alphabet_sha256=table_key, identity=dict(unit=EMB, recipe=emb_plan["entries"][fmt_hi], source=dict(shape=shape)),
+        frame=dict(container_bytes=lookup_wire_bytes(fmt_hi, shape, len(stored)),
+                   wire_digests={EMB + ".wire_bytes": bytes_sha256hex(pack_fused([("embed_tokens", shape[0], stored)]))}))
     costs = read_pin(tmp_path, b2) | dict(plan_inputs_sha256=d_plan["sha256"])
     costs["per_unit"][EMB] = {STATIC_NVFP4: dict(b2=1., shape=shape, wire_sha256="b"*64),
+                              fmt_hi: dict(b2=2., shape=shape, wire_sha256=window["sha256"]),
                               "BF16": dict(b2=0., shape=shape, wire_sha256=None)}
     cap = 64 + side.resident[0] + 90 + 91 + 92 + 93
     continuous = dict(adaptive={}, platform="sm_121", reference_formats=dict.fromkeys(order, fmt_lo),
@@ -8197,13 +8225,16 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
                     lambda *a, **k: {"agreement": {"agrees": True}, "problems": [], "platform": "sm_121"}, lambda _info: None)
     schedule = campaign_json((dest / "schedule.json").read_bytes())
     dynamic = campaign_json((dest / "prices.json").read_bytes())
+    assert f"{fmt_hi}/{EMB}" in dynamic["frames"]
+    assert not {"alphabet_refs", "alphabet_tables"} & dynamic.keys()
     proposal, = read_pin(dest, dynamic["continuous_proposals"])["proposals"]
     assert proposal["assignment"] == dict.fromkeys(order, fmt_hi) and proposal["resident_bytes"] == cap
     assert schedule["embedding"]["owner"] == EMB and schedule["fixed_resident"] == [64]
     assert schedule["fixed_owners"] == [["stock", "norm"]]
     assert dynamic["quantizable_params"] == plain["quantizable_params"] + 96 * 64
     assert dynamic["uniform_endpoints"]["lo"]["wire_bytes"] == wire + side.bytes[EMB]
-    assert [o["resident_bytes"] for o in schedule["blocks"][-1]] == [side.resident, [128 * 64 * 2]]
+    assert [o["resident_bytes"] for o in schedule["blocks"][-1]] == [
+        side.resident, emb_plan["resident_bytes_by_rank"][fmt_hi], [128 * 64 * 2]]
     solved = solve_and_publish_v2(receipt=PinnedFile(stage / "commingling_penalties.json", file_sha256hex(stage / "commingling_penalties.json")),
         expected_scope=campaign_json((stage / "scope.json").read_bytes()),
         schedule=PinnedFile(dest / "schedule.json", dynamic["schedule"]["sha256"]),
@@ -9507,6 +9538,109 @@ def test_wire_producer_write_and_read(wire_campaign, tmp_path, monkeypatch, put,
         probed_wire_gpu_arch(bad_rocm)
 
 
+def test_real_dense_and_routed_census_binds_standalone_digests(tmp_path, monkeypatch):
+    from hashlib import sha256
+    from tessera import export_serving
+    from tessera.container import parse
+    from tessera.fused_frame import parse_fused, pack_fused
+    from tessera.shared_alphabet import SIDECAR_NAME
+    from prismaquant.pact_checkpoint_files import audit_wires, wire_census
+
+    src, out = tmp_path / "model", tmp_path / "checkpoint"
+    stack = "model.layers.1.mlp.experts"
+    dense = "model.layers.0.mlp.down_proj.weight"
+    weights = [dense, *(f"{stack}.0.{role}_proj.weight" for role in ("gate", "up", "down"))]
+    gen = torch.Generator().manual_seed(6372)
+    write(src, "config.json", codec.encoded(dict(architectures=["TestForCausalLM"], num_hidden_layers=2,
+          hidden_size=256, moe_intermediate_size=256, num_experts=1)))
+    save_file({k: torch.randn(256, 256, generator=gen).bfloat16() for k in weights}, src / "model.safetensors")
+    scales = tmp_path / "scales.safetensors"
+    save_file({k.removesuffix(".weight") + ".input_global_scale": torch.ones(1) for k in weights}, scales)
+    write(tmp_path, "plan", codec.encoded(dict.fromkeys([dense, stack], dict(grid="E2M1x2", q256=896))))
+    monkeypatch.setenv("TESSERA_GIT", installed_runtime_snapshot().require_exact_pin().commit)
+    monkeypatch.setattr(sys, "argv", ["export_serving", str(src), str(out), "--grid", "E2M1x2", "--q256", "896",
+                        "--device", "cpu", "--no-verify", "--input-scales", str(scales), "--plan-json", str(tmp_path / "plan"),
+                        "--allow-unrouted", "--allow-unserveable"])
+    standalone = {}
+    store = export_serving.stored_unit
+
+    def capture(blob, *args, **kwargs):
+        standalone[parse(blob).manifest.branch.unit_id] = sha256(blob).hexdigest()
+        return store(blob, *args, **kwargs)
+
+    monkeypatch.setattr(export_serving, "stored_unit", capture)
+    export_serving.main()
+    manifest = campaign_json((out / export_serving.WIRE_MANIFEST_NAME).read_bytes())
+    modules = manifest["modules"]
+    for name, info in modules.items():
+        info["source_module"] = name
+        for role in info["roles"]:
+            role["cached_blob_sha256"] = standalone[role["tensor"]]
+    census = wire_census(out, modules, manifest, dict(shared_alphabets=manifest["shared_alphabets"]))
+    assert len(census["alphabet_tables"]) == 1 and set(census["alphabet_refs"]) == set(modules)
+    assert sum(census["wire_container_bytes"].values()) + (out / SIDECAR_NAME).stat().st_size == manifest["totals"]["on_disk_bytes"]
+    file = out / "model.safetensors"
+    state = load_file(file)
+    target, _, substitute = modules[stack]["roles"]
+    member, = parse_fused(state[substitute["wire"]].numpy().tobytes())
+    assert parse(member.blob).manifest.schema_minor == 9
+    swapped = pack_fused([(target["role"], target["rows"], member.blob)])
+    assert len(swapped) == target["blob_bytes"]
+    state[target["wire"]] = torch.frombuffer(bytearray(swapped), dtype=torch.uint8)
+    save_file(state, file)
+    with pytest.raises(ValueError, match="invalid exported frame"):
+        audit_wires(out, modules)
+
+
+def _reject_shared_alphabet_damage(checkpoint, modules, manifest, census):
+    from hashlib import sha256
+    from tessera.shared_alphabet import SIDECAR_NAME, checkpoint_sidecar, parse_shared_tables
+    from prismaquant.pact_campaign_prices import _capture_alphabets
+    from prismaquant.pact_checkpoint_files import audit_wires, reconcile_wire_bytes
+
+    record = manifest["shared_alphabets"]
+    path = checkpoint / SIDECAR_NAME
+    data = path.read_bytes()
+    tables = parse_shared_tables(data, path)
+    bare = dict(totals={})
+    with pytest.raises(ValueError, match="undeclared"):
+        audit_wires(checkpoint, modules, manifest=bare)
+    original = path.rename(checkpoint / "original")
+    with pytest.raises(ValueError, match="missing"):
+        audit_wires(checkpoint, modules)
+    with pytest.raises(ValueError, match="shared_alphabet_sha256"):
+        audit_wires(checkpoint, modules, manifest=bare)
+    path.symlink_to(original)
+    with pytest.raises(ValueError, match="symlink"):
+        audit_wires(checkpoint, modules)
+    path.unlink()
+    damaged = data[:-1] + bytes([data[-1] ^ 1])
+    path.write_bytes(damaged)
+    with pytest.raises(ValueError, match="different"):
+        audit_wires(checkpoint, modules)
+    with pytest.raises(ValueError, match="corrupt or substituted"):
+        audit_wires(checkpoint, modules, manifest=dict(manifest, shared_alphabets=dict(record, sha256=sha256(damaged).hexdigest())))
+    extra = b"unpriced"
+    raw, more = checkpoint_sidecar(tables | {sha256(extra).hexdigest(): extra})
+    path.write_bytes(raw)
+    with pytest.raises(ValueError, match="unreferenced"):
+        audit_wires(checkpoint, modules, manifest=dict(manifest, shared_alphabets=more, totals=dict(shared_alphabet_bytes=len(raw))))
+    original.replace(path)
+    for bad in (dict(record, sha256="0"*64), dict(record, tables=dict.fromkeys(tables, 1)), dict(record, file="wrong")):
+        with pytest.raises(ValueError):
+            audit_wires(checkpoint, modules, manifest=dict(manifest, shared_alphabets=bad))
+    role, = modules[EMB]["roles"]
+    changed = dict(modules[EMB], roles=[dict(role, cached_blob_sha256="0"*64)])
+    with pytest.raises(ValueError, match="invalid exported frame"):
+        audit_wires(checkpoint, modules | {EMB: changed})
+    for key in ("on_disk_bytes", "shared_alphabet_bytes"):
+        bad = dict(manifest, totals=dict(manifest["totals"], **{key: manifest["totals"][key]+1}))
+        with pytest.raises(ValueError, match=key):
+            reconcile_wire_bytes(bad, census)
+        with pytest.raises(ValueError, match=key):
+            _capture_alphabets(census, bad, modules, {})
+
+
 def test_dynamic_embedding_menu_and_export(tmp_path, campaign_checkout, embedding_inputs, put, monkeypatch):
     from prismaquant.pact_campaign_plan import deployed, _plan_embedding
     from prismaquant.pact_campaign_offload import export_arm
@@ -9575,6 +9709,21 @@ def test_dynamic_embedding_menu_and_export(tmp_path, campaign_checkout, embeddin
         config = campaign_json((checkpoint / "config.json").read_bytes())
         assert (EMB in config["quantization_config"]["ignore"]) == (fmt == "BF16")
         binding = campaign_json((output / "export_binding.json").read_bytes())
+        from tessera.shared_alphabet import SIDECAR_NAME
+        from prismaquant.pact_checkpoint_files import wire_census
+        from prismaquant.pact_campaign_report import assignment_sidecar
+        from prismaquant.pact_campaign_prices import _capture_alphabets
+
+        assert binding["shared_alphabets"] == manifest["shared_alphabets"]
+        assert SIDECAR_NAME not in binding["files"] and SIDECAR_NAME not in binding["tensors"].values()
+        census = wire_census(checkpoint, modules, manifest, binding)
+        prices = dict(members={m: [m] for m in assignment})
+        shared = _capture_alphabets(census, manifest, modules, prices)
+        assert shared == (checkpoint / SIDECAR_NAME).stat().st_size
+        assert sum(census["wire_container_bytes"].values()) + shared == manifest["totals"]["on_disk_bytes"]
+        assert assignment_sidecar(prices, assignment)["shared_alphabets"] == manifest["shared_alphabets"]
+        if fmt == high:
+            _reject_shared_alphabet_damage(checkpoint, modules, manifest, census)
         if fmt == "BF16":
             assert EMB not in modules
             assert torch.equal(load_file(checkpoint / binding["tensors"][tensor])[tensor], source)
