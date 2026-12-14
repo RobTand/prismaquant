@@ -3,6 +3,7 @@
 from contextlib import closing
 from dataclasses import replace
 from graphlib import CycleError
+from hashlib import sha256
 import json
 import sqlite3
 from types import SimpleNamespace
@@ -12,14 +13,18 @@ import pytest
 from prismaquant import dag_reconciler as dag
 from prismaquant.dag_graph import CampaignGraph, Node
 from prismaquant.dag_protocol import (
-    ExclusiveLease, FailureClass, JobState, JobStatus, ResourceReq, SubmissionId, SubmissionRecord,
+    ExclusiveLease, FailureClass, HostCapacity, JobState, JobStatus, ResourceReq, SubmissionId, SubmissionRecord,
 )
 
 
 class FakeJobBackend:
     def __init__(self):
         self.records, self.jobs, self.events = {}, {}, []
+        self.capacities, self.specs = {}, []
         self.lose_ack = False
+
+    def host_capacity(self):
+        return self.capacities
 
     def reconcile(self, node_key):
         self.events.append(("lookup", node_key))
@@ -27,6 +32,7 @@ class FakeJobBackend:
 
     def submit(self, spec, *, after):
         key = spec.node_key
+        self.specs.append(spec)
         self.events.append(("submit", key, after))
         prior = self.records.get(key)
         history = (*prior.previous, prior.submission_id) if prior else ()
@@ -43,7 +49,8 @@ class FakeJobBackend:
         return {sid: self.jobs[sid] for sid in ids}
 
     def acquire_exclusive_lease(self, host_or_pool, owner, ttl_s):
-        return ExclusiveLease(host_or_pool, owner, 100 + ttl_s)
+        hosts = sorted(host_or_pool.hosts[:host_or_pool.nodes])
+        return ExclusiveLease(",".join(hosts) or str(host_or_pool), owner, 100 + ttl_s)
 
     def reclaim_expired_leases(self, *, protected, terminal):
         self.protected = protected
@@ -236,7 +243,8 @@ def test_single_arm_bootstrap_is_distinct_from_full_measurement():
 
 
 def test_infra_retry_cap_survives_ledger_loss_and_sibling_completes(backend, ledger, tmp_path):
-    graph = CampaignGraph({"a": ONE, "b": ONE, "c": replace(ONE, after=("b",))})
+    graph = CampaignGraph({"a": replace(ONE, resource_req=ResourceReq(walltime_s=1300)),
+                           "b": ONE, "c": replace(ONE, after=("b",))})
     run = dag.Reconciler(graph, backend, ledger, tmp_path, max_retries=1)
     run.reconcile()
     backend.jobs.update({"job-0": TRANSIENT, "job-1": DONE})
@@ -466,3 +474,163 @@ def test_recovery_charges_original_device_and_verifies_each_pin_once(tmp_path, l
         assert run.reconcile().accepted == accepted and ledger.reserved("pool") == 0
     receipt.write_bytes(b"tampered")
     assert dag.Reconciler(graph, backend, ledger, tmp_path).reconcile().halted
+
+
+@pytest.fixture
+def fleet(backend):
+    backend.capacities = {c.host: c for c in (
+        HostCapacity("cpu", "x86_64", "x86_64", 0, 32, 256),
+        HostCapacity("discrete", "x86_64-rocm", "x86_64", 1, 8, 64),
+        *(HostCapacity(h, "aarch64-cuda", "aarch64", 1, 20, 110, 4, ("gb10",)) for h in ("host_b", "host_a")),
+    )}
+    return backend
+
+
+def task(seconds=None, **resources):
+    return replace(ONE, resource_req=ResourceReq(estimated_duration_s=seconds, **resources))
+
+
+def test_critical_path_then_duration_scarcity_and_graph_order(tmp_path, ledger, fleet):
+    graph = CampaignGraph(dict(
+        short=task(60), heavy=task(600), narrow=task(600, placement="host:cpu"),
+        parent=task(10), left=replace(task(700), after=("parent",)), right=replace(task(5), after=("parent",)),
+        join=replace(task(20), after=("left", "right")), tail=task(walltime_s=60),
+        tied=task(30), child=replace(task(570), after=("tied",))))
+    result = dag.Reconciler(graph, fleet, ledger, tmp_path).reconcile()
+    assert list(result.records) == ["parent", "narrow", "heavy", "tied", "short", "tail"]
+    assert result.waiting["join"] == "waiting for left"
+
+
+def test_pack_every_host_and_charge_active_jobs_across_campaigns(tmp_path, ledger, fleet):
+    graph = CampaignGraph(dict(
+        large=task(900, placement="gpu", gpus=1, memory_gib=60, exclusive="gb10"),
+        small=task(600, placement="gpu", gpus=1, memory_gib=12),
+        other=task(300, placement="gpu", gpus=1, memory_gib=12),
+        overflow=task(60, placement="gpu", gpus=1),
+        a=task(50, cores=16, memory_gib=128), b=task(40, cores=8, memory_gib=64),
+        c=task(30, cores=8, memory_gib=64)))
+    result = dag.Reconciler(graph, fleet, ledger, tmp_path).reconcile()
+    assert result.waiting == {"overflow": "host capacity busy"}
+    assert [s.resource_req.placement for s in fleet.specs] == [
+        "host:host_a", "host:discrete", "host:host_b", "host:cpu", "host:cpu", "host:cpu"]
+    fleet.jobs.update({"job-0": JobStatus(JobState.UNKNOWN), "job-1": JobStatus(JobState.PENDING)})
+    other = CampaignGraph(dict(gpu=task(gpus=1), cpu=task(placement="host:cpu"),
+                               shared=task(placement="host:host_a")))
+    run = dag.Reconciler(other, fleet, ledger, tmp_path)
+    assert run.reconcile().waiting == dict.fromkeys(other.nodes, "host capacity busy")
+    fleet.jobs["job-1"] = DONE
+    assert list(run.reconcile().records) == ["gpu"]
+    assert fleet.specs[-1].resource_req.placement == "host:discrete"
+
+
+@pytest.mark.parametrize("cores,memory", [(1, 100), (15, 1)])
+def test_bin_limits_and_late_bound_placement_cap(tmp_path, ledger, fleet, cores, memory):
+    node = task(placement="cuda", cores=cores, memory_gib=memory)
+    graph = CampaignGraph(dict(a=node, b=node, c=node))
+    run = dag.Reconciler(graph, fleet, ledger, tmp_path, max_concurrent_per_placement={"cuda": 1})
+    assert list(run.reconcile().records) == ["a"]
+    assert run.reconcile().waiting["b"] == "concurrency limit on cuda"
+    status = dag.Reconciler(graph, fleet, ledger, tmp_path).reconcile()
+    assert status.waiting == {"c": "host capacity busy"}
+    assert [s.resource_req.placement for s in fleet.specs] == ["host:host_a", "host:host_b"]
+
+
+def test_reserve_draining_pair_but_backfill_unrelated_hosts(tmp_path, ledger, fleet):
+    start = CampaignGraph(dict(first=task(placement="host:host_a")))
+    dag.Reconciler(start, fleet, ledger, tmp_path).reconcile()
+    pair = task(900, gpus=1, nodes=2, exclusive="gb10")
+    graph = CampaignGraph(dict(pair=pair, short=task(30, placement="cuda", gpus=1),
+                               gpu=task(20, placement="gpu", gpus=1), cpu=task(10)))
+    run = dag.Reconciler(graph, fleet, ledger, tmp_path)
+    result = run.reconcile()
+    assert result.waiting == {"pair": "exclusive resource busy", "short": "host capacity busy"}
+    assert [s.resource_req.placement for s in fleet.specs] == ["host:host_a", "host:discrete", "host:cpu"]
+    fleet.jobs["job-0"] = DONE
+    record = run.reconcile().records["pair"]
+    assert record.lease.hosts == ("host_a", "host_b")
+    assert ledger.db.execute("SELECT resource FROM attempts WHERE node=?", (record.node_key,)).fetchone() == ("host_a,host_b",)
+    path = tmp_path / "intents" / f"{record.node_key}.1.json"
+    intent = json.loads(path.read_bytes())
+    assert intent["lease"]["hosts"] == intent["chosen_hosts"] == ["host_a", "host_b"]
+    assert run.reconcile().records["pair"] == record
+    for field in ("eligible_hosts", "estimated_duration_s"):
+        del intent["spec"]["resource_req"][field]
+    del intent["lease"]["hosts"], intent["chosen_hosts"], intent["placement"]
+    intent["spec"]["resource_req"]["placement"] = "portable"
+    path.write_text(json.dumps(intent))
+    assert dag.Reconciler(graph, fleet, ledger, tmp_path).reconcile().records["pair"] == record
+    assert fleet.protected == {record.node_key}
+    fleet.jobs[record.submission_id] = DONE
+    assert run.reconcile().jobs["short"].state == JobState.PENDING and not fleet.protected
+
+
+def test_legacy_unpinned_charge_and_explicit_producer_subset(tmp_path, ledger, fleet):
+    fleet.capacities, capacities = {}, fleet.capacities
+    graph = CampaignGraph(dict(old=task(placement="cuda", gpus=1)))
+    dag.Reconciler(graph, fleet, ledger, tmp_path).reconcile()
+    fleet.capacities = capacities
+    restricted = task(90, placement="gpu", eligible_hosts=("host_a",), gpus=1)
+    graph = CampaignGraph(dict(restricted=restricted, free=task(60, placement="cuda", gpus=1)))
+    status = dag.Reconciler(graph, fleet, ledger, tmp_path).reconcile()
+    assert status.waiting == {"restricted": "host capacity busy"}
+    assert fleet.specs[-1].resource_req.placement == "host:host_b"
+
+
+@pytest.mark.parametrize("resources", [
+    dict(memory_gib=1024), dict(cores=33), dict(gpus=2), dict(eligible_hosts=("host_a", "missing")),
+    dict(nodes=2, exclusive="gb10", eligible_hosts=("host_a",)),
+])
+def test_impossible_requests_fail_before_any_submission(tmp_path, ledger, fleet, resources):
+    graph = CampaignGraph(dict(valid=ONE, impossible=task(**resources)))
+    with pytest.raises(ValueError, match="capacity|eligible_hosts|no worker"):
+        dag.Reconciler(graph, fleet, ledger, tmp_path).reconcile()
+    assert not fleet.specs
+
+
+@pytest.mark.parametrize("abandon", [False, True])
+def test_attempt_request_and_key_survive_retry_on_another_producer(tmp_path, ledger, fleet, abandon):
+    def bind(request, hosts):
+        request["spec"]["producer"], = hosts
+        return request
+
+    def verify(bound, record, accept, *, install):
+        assert bound.request["spec"] == {"producer": "host_b"}
+        assert bound.digest == sha256((bound.root / "request-2.json").read_bytes()).hexdigest()
+        return {}
+
+    root = tmp_path / "objects"
+    node = replace(task(gpus=1, eligible_hosts=("host_a", "host_b")), bind_host=bind)
+    graph = CampaignGraph(dict(wire=node), root=root, prepare=lambda *_: {}, accept=lambda *_: {},
+                          store=SimpleNamespace(verify=verify))
+    key = graph.bind("wire", {}, {}).spec.node_key
+    run = dag.Reconciler(graph, fleet, ledger, tmp_path)
+    first = run.reconcile()
+    assert first.bound["wire"].request["spec"] == {}
+    original = (root / key / "request-1.json").read_bytes()
+    busy = CampaignGraph(dict(blocker=task(placement="host:host_a", gpus=1)))
+    fleet.jobs["job-0"] = TRANSIENT
+    dag.Reconciler(busy, fleet, ledger, tmp_path).reconcile()
+    retry = run.reconcile().records["wire"]
+    assert retry.node_key == key and retry.previous == ("job-0",)
+    for number, host in enumerate(("host_a", "host_b"), 1):
+        path = root / key / f"request-{number}.json"
+        intent = json.loads((tmp_path / "intents" / f"{key}.{number}.json").read_bytes())
+        assert intent["chosen_hosts"] == [host] and intent["spec"]["resource_req"]["placement"] == f"host:{host}"
+        assert json.loads(path.read_bytes())["spec"] == {"producer": host}
+        assert intent["spec"]["argv"][-3:] == [str(path), sha256(path.read_bytes()).hexdigest(), str(number)]
+        assert path.stat().st_mode & 0o222 == 0
+    assert (root / key / "request-1.json").read_bytes() == original
+    restarted = dag.Reconciler(graph, fleet, ledger, tmp_path)
+    if abandon:
+        fleet.jobs[retry.submission_id] = JobStatus(JobState.UNKNOWN)
+        saved = dict(key=key, id=retry.submission_id, attempt=2, state="UNKNOWN")
+        assert restarted.abandon("wire", saved, root).failure == FailureClass.UNCLASSIFIED
+        assert run.reconcile().halted
+    else:
+        fleet.jobs[retry.submission_id] = DONE
+        assert restarted.reconcile().accepted["wire"]["@result"] == {"sha256": key}
+        assert run.reconcile().jobs["wire"] == DONE
+    path.chmod(0o600)
+    path.write_bytes(original)
+    with pytest.raises(ValueError, match="digest"):
+        run.reconcile()

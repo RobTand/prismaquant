@@ -52,7 +52,7 @@ def test_dry_run_closes_dependencies_without_side_effects(tmp_path, monkeypatch,
     nodes = plan["nodes"]
     assert plan["limits"]["max_concurrent_per_placement"] == {"aarch64": 2, "host:celestia": 3}
     for stage in ("price", "solve", "select"):
-        req = ResourceReq(**nodes[stage]["resources"])
+        req = ResourceReq.from_dict(nodes[stage]["resources"])
         assert (req.placement, req.gpus, dag_flux_backend.worker_hosts(req)) == ("x86_64", 0, ("dl380g10",))
     assert set(nodes["wire"]["after"]) == {"plan", "wire[wire-a-0-1]", "wire[wire-b-0-1]"}
     assert set(nodes["stage1"]["after"]) == {"plan", "stage1[b2-a-0-1]", "stage1[b2-b-0-1]"}
@@ -240,7 +240,8 @@ def test_every_worker_is_checked_before_plan(tmp_path, monkeypatch, broken, port
         return f"{host} " + {"dl380g10": "/x/python", "sparky": "/spark/python"}[host]
 
     with pytest.raises(ValueError, match=broken):
-        controller.run_campaign(spec, out, until="wire", backend=SimpleNamespace(check_worker=probe),
+        controller.run_campaign(spec, out, until="wire", backend=SimpleNamespace(
+            check_worker=probe, host_capacity=dag_flux_backend._CAPACITY.copy),
                                 records=records, ledger=tmp_path / "ledger")
     assert seen["dl380g10"] == ("--check-worker", "host")
     assert seen[broken] == ("--check-worker", "host" if portable else "container")
@@ -300,7 +301,8 @@ def test_saved_status_and_replay_need_no_live_job_or_local_ledger(tmp_path, monk
 
     spec, out = recipe(tmp_path)
     db = tmp_path / "ledger"
-    backend = SimpleNamespace(jobs={}, records={}, reconcile=lambda key: backend.records.get(key),
+    backend = SimpleNamespace(jobs={}, records={}, host_capacity=dag_flux_backend._CAPACITY.copy,
+                              reconcile=lambda key: backend.records.get(key),
                               poll=lambda ids: backend.jobs, reclaim_expired_leases=lambda **kw: None)
     records = tmp_path / "domain"
 
@@ -521,10 +523,10 @@ def test_operator_resolves_only_unknown_attempt_and_can_revise(tmp_path, monkeyp
         submitted[job.node_key] = record
         return record
 
-    backend = SimpleNamespace(submit=submit, reconcile=submitted.get,
+    backend = SimpleNamespace(submit=submit, reconcile=submitted.get, host_capacity=dag_flux_backend._CAPACITY.copy,
         poll=lambda ids: {sid: JobStatus(state) for sid in ids},
         reclaim_expired_leases=lambda **kw: released.update(kw["terminal"]),
-        acquire_exclusive_lease=lambda host, owner, ttl: SimpleNamespace(resource_id="sparky", owner=owner, expires_at=123))
+        acquire_exclusive_lease=lambda host, owner, ttl: dag_flux_backend.ExclusiveLease("sparky", owner, 123))
     monkeypatch.setattr(controller, "time", SimpleNamespace(time=lambda: 33, sleep=lambda _: None))
     opts = dict(backend=backend, records=records, ledger=ledger)
     configure(spec, resources=dict(output_bytes=1, filesystem=str(tmp_path), exclusive="gb10"))

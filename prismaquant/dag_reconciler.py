@@ -12,7 +12,8 @@ import sqlite3
 
 from .dag_graph import CampaignGraph
 from .dag_protocol import (
-    DiskUsage, ExclusiveLease, FailureClass, JobBackend, JobSpec, JobState, JobStatus, ResourceReq, SubmissionRecord, check, placement_limits,
+    DiskUsage, ExclusiveLease, FailureClass, JobBackend, JobSpec, JobState, JobStatus, LeasePool, ResourceReq,
+    SubmissionRecord, check, eligible_hosts_for, placement_limits,
 )
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .mount_facts import descriptor_mount_id, find_mount
@@ -156,17 +157,110 @@ def _failed(exc):
 
 def _spec(doc):
     return JobSpec(**(doc | dict(argv=tuple(doc["argv"]), after_keys=tuple(doc["after_keys"]),
-                                 resource_req=ResourceReq(**doc["resource_req"]))))
+                                 resource_req=ResourceReq.from_dict(doc["resource_req"]))))
+
+
+def _request_file(spec):
+    path, digest, number = spec.argv[-3:]
+    path = Path(path)
+    check.require(number == str(spec.attempt) and path.parent.name == spec.node_key
+                  and path.name in ("request.json", f"request-{number}.json"), "wrong attempt request path")
+    raw, identity = read_document(path, 16 << 20)
+    check.require(bytes_sha256hex(raw) == digest, "saved request digest differs")
+    return path, identity, decode_document(raw)
+
+
+def _chosen_hosts(spec, lease, intent):
+    req = spec.resource_req
+    hosts = intent.get("chosen_hosts", [])
+    check.require(isinstance(hosts, list), "invalid chosen_hosts")
+    pins = tuple(req.placement[5:].split(",")) if req.placement.startswith("host:") else ()
+    chosen = lease.leased_hosts if lease else tuple(hosts) or pins
+    if hosts:
+        check.require(tuple(hosts) == chosen and len(set(hosts)) == len(hosts) == req.nodes
+                      and (not pins or pins == chosen) and (not req.eligible_hosts or set(hosts) <= set(req.eligible_hosts)),
+                      "conflicting chosen_hosts")
+    return chosen
+
+
+def _critical_path_weights(graph, durations):
+    weights = durations.copy()
+    for child in reversed(graph.nodes):
+        for parent in graph.parents[child]:
+            weights[parent] = max(weights[parent], durations[parent] + weights[child])
+    return weights
+
+
+class _Fleet:
+    """One tick of physical resource accounting across the controller's campaigns."""
+
+    def __init__(self, capacities, owners, saved):
+        self.capacities = capacities
+        self.owners = owners
+        self.reserved = set()
+        self.free = {h: (c.gpus, c.cores, c.memory_gib) for h, c in capacities.items()}
+        self.count = Counter()
+        self.active = Counter()
+        unpinned = []
+        for spec, record, job, intent in saved.values():
+            if not job.active:
+                continue
+            req = spec.resource_req
+            self.active[intent.get("placement", req.placement)] += 1
+            if not capacities:
+                continue
+            hosts = _chosen_hosts(spec, record.lease, intent)
+            if hosts:
+                self.charge(req, hosts, record.node_key)
+            else:
+                unpinned.append(spec)
+        # Place legacy pool attempts after all known assignments. Count each attempt once.
+        for spec in unpinned:
+            req = spec.resource_req
+            eligible = eligible_hosts_for(req, capacities)
+            fitting = self.fitting(req, eligible, spec.node_key)
+            self.charge(req, (fitting or eligible)[:req.nodes], spec.node_key)
+
+    def charge(self, req, hosts, key):
+        for h in hosts:
+            check.require(h in self.free, f"unknown active host {h}")
+            gpus, cores, memory = self.free[h]
+            self.free[h] = gpus - req.gpus, cores - req.cores, memory - req.memory_gib
+            self.count[h] += 1
+            if req.exclusive:
+                self.owners[h] = key
+
+    def fitting(self, req, eligible, key):
+        def fits(h):
+            if h in self.reserved or h in self.owners and (not req.exclusive or self.owners[h] != key):
+                return False
+            gpus, cores, memory = self.free[h]
+            return (not req.exclusive or not self.count[h]) and (
+                req.gpus <= gpus and req.cores <= cores and req.memory_gib <= memory)
+
+        def score(h):
+            cap = self.capacities[h]
+            gpus, cores, memory = self.free[h]
+            if not req.gpus:
+                return cap.gpus > 0, cap.memory_gib, -cores, self.count[h], h
+            return bool(cap.exclusive_pools), cap.memory_gib, -gpus, -memory, -cores, h
+
+        return tuple(sorted(filter(fits, eligible), key=score))
+
+    def reserve(self, req, eligible):
+        if req.exclusive or req.nodes > 1:
+            hosts = sorted(eligible, key=lambda h: (h in self.owners or self.count[h] > 0, h))
+            self.reserved.update(hosts[:req.nodes])
 
 
 class Reconciler:
     def __init__(self, graph: CampaignGraph, backend: JobBackend, ledger: ControllerLedger, pins: Path, *,
-                 max_concurrent=8, max_concurrent_per_placement=None, max_retries=2, ceiling=0.88, usage=filesystem_usage, gate=None):
+                 max_concurrent=None, max_concurrent_per_placement=None, max_retries=2, ceiling=0.88, usage=filesystem_usage, gate=None):
         self.gate = gate
         self.graph, self.backend, self.ledger = graph, backend, ledger
         self.pins = Path(pins).resolve()
         self.intents = self.pins / "intents"
-        self.max_concurrent = check.integer(max_concurrent, where="max_concurrent", minimum=1)
+        self.max_concurrent = None if max_concurrent is None else check.integer(max_concurrent, where="max_concurrent", minimum=1)
         self.caps = placement_limits({} if max_concurrent_per_placement is None else max_concurrent_per_placement)
         self.max_retries = check.integer(max_retries, where="max_retries", minimum=0)
         self.ceiling = Fraction(str(ceiling))
@@ -198,6 +292,7 @@ class Reconciler:
             spec = _spec(intent["spec"])
             key = spec.node_key
             lease = ExclusiveLease(**intent["lease"]) if intent["lease"] else None
+            _chosen_hosts(spec, lease, intent)
             previous = tuple(intent["previous"])
             record = SubmissionRecord(key, None, previous, lease)
             pin = self._pin(record)
@@ -232,6 +327,14 @@ class Reconciler:
                     check.require(not known or known == (None,), "lost saved submission")
                     check.require(((*observed.previous, observed.submission_id) if observed else ()) == previous,
                                   "lost submission history")
+                    if spec.operation and Path(spec.argv[-3]).name != "request.json":
+                        # Only a proven absent attempt can give up its private request name.
+                        try:
+                            request, signature, _ = _request_file(spec)
+                        except FileNotFoundError:
+                            pass
+                        else:
+                            unlink_owned(request, signature)
                     unlink_owned(path, identity)
                     self.ledger.db.execute("DELETE FROM claims WHERE node=? AND attempt=?", (key, spec.attempt))
                     self.ledger.db.execute("DELETE FROM attempts WHERE node=? AND attempt=?", (key, spec.attempt))
@@ -251,6 +354,8 @@ class Reconciler:
                     record = replace(record, submission_id=submitted)
                 job = _UNKNOWN
                 self.ledger.record(record, job, intent["claims"])
+            if spec.operation:
+                _request_file(spec)
             history[key, record.attempt] = (spec, record, job, intent)
         for row in self.ledger.db.execute("SELECT node,attempt FROM attempts"):
             check.require(row in history, "missing durable reservation")
@@ -280,7 +385,12 @@ class Reconciler:
         pin = self._pin(record)
         result.records[name] = record
         try:
-            expected = bound.attempt(record.attempt)
+            node = self.graph.nodes[name]
+            chosen = _chosen_hosts(spec, record.lease, intent)
+            check.require(not node.resource_req.eligible_hosts or chosen and set(chosen) <= set(node.resource_req.eligible_hosts),
+                          "saved host outside eligible_hosts")
+            attempt = bound.on_hosts(node, record.attempt, chosen)
+            expected = attempt.attempt(record.attempt)
             # A terminal pin authenticates the original intent, including its exact launcher.
             sealed = pin.exists() and bound.request is not None
             check.require((spec.argv == expected.argv or sealed and spec.argv[-3:] == expected.argv[-3:])
@@ -300,7 +410,7 @@ class Reconciler:
             if job.state == JobState.SUCCEEDED:
                 outputs = self.verified.get(digest)
                 if outputs is None:
-                    outputs = bound.verify(self.graph.nodes[name], record, self.graph.accept, install=raw is None)
+                    outputs = attempt.verify(node, record, self.graph.accept, install=raw is None)
             data = _terminal(record, job, intent) | dict(request=bound.digest, inputs=bound.inputs, outputs=outputs)
             if raw is not None:
                 check.require(codec.encoded(decode_document(raw)) == codec.encoded(data), f"conflicting pin for {name}")
@@ -342,10 +452,8 @@ class Reconciler:
             saved = self._owned_attempts()
             key = check.sha256(attempt["key"], where="node key")
             spec, record, job, intent = saved[key]
-            path = root / key / "request.json"
-            raw = read_document(path, 16 << 20)[0]
-            check.require(spec.argv[-3:] == (str(path), bytes_sha256hex(raw), str(record.attempt))
-                          and decode_document(raw)["name"] == name and record.attempt == attempt["attempt"]
+            path, _, request = _request_file(spec)
+            check.require(path.parent == root / key and request["name"] == name and record.attempt == attempt["attempt"]
                           and attempt["state"] == JobState.UNKNOWN and job.state == JobState.UNKNOWN
                           and record.submission_id == attempt["id"], "not the saved UNKNOWN attempt")
             _publish_attempt(self._pin(record), _terminal(record, _ABANDONED, intent))
@@ -377,27 +485,18 @@ class Reconciler:
             self._release(saved)
             if result.halted or result.coverage:
                 return result
-            active = Counter(saved[result.records[n].node_key][0].resource_req.placement
-                             for n, job in result.jobs.items() if job.active)
-            slots = self.max_concurrent - active.total()
-            # Interleave ready placements by queue depth. Keep graph order within each round.
-            depth, ready = active.copy(), {}
-            for name, bound in result.bound.items():
-                prior = result.records.get(name)
-                if prior and (result.jobs[name].failure != FailureClass.TRANSIENT_INFRA
-                              or prior.attempt > self.max_retries):
-                    continue
-                placement = bound.spec.resource_req.placement
-                ready[name] = depth[placement]
-                depth[placement] += 1
-            for name in sorted(ready, key=ready.get):
+            capacities = getattr(self.backend, "host_capacity", dict)()
+            owners = getattr(self.backend, "lease_owners", dict)()
+            fleet = _Fleet(capacities, owners, saved)
+            limit = self.max_concurrent or (None if capacities else 8)
+            slots = limit - fleet.active.total() if limit else len(result.bound)
+            for name, eligible in self._ready(result, capacities):
                 bound = result.bound[name]
-                prior = result.records.get(name)
                 key, req = bound.spec.node_key, bound.spec.resource_req
                 if slots <= 0:
                     result.waiting[name] = "concurrency limit"
                     continue
-                if active[req.placement] >= self.caps.get(req.placement, self.max_concurrent):
+                if req.placement in self.caps and fleet.active[req.placement] >= self.caps[req.placement]:
                     result.waiting[name] = f"concurrency limit on {req.placement}"
                     continue
                 claims, capacity = storage_claims(req, self.usage, self.ceiling)
@@ -407,37 +506,75 @@ class Reconciler:
                         result.waiting[name] = f"byte ceiling on {fs}: need {size}, available {free}"
                         break
                 else:
-                    free = None
-                if free is not None:
-                    continue
-                history = (*prior.previous, prior.submission_id) if prior else ()
-                if not prior:
-                    check.require(self.backend.reconcile(key) is None, "submission without durable intent")
-                lease = None
-                if req.exclusive:
-                    try:
-                        lease = self.backend.acquire_exclusive_lease(req.exclusive, key, req.ttl_s)
-                    except BlockingIOError:
-                        result.waiting[name] = "exclusive resource busy"
-                        result.waiting_for_lease = True
+                    fitting = fleet.fitting(req, eligible, key)
+                    if capacities and len(fitting) < req.nodes:
+                        fleet.reserve(req, eligible)
+                        result.waiting[name] = "exclusive resource busy" if req.exclusive else "host capacity busy"
+                        result.waiting_for_lease |= bool(req.exclusive)
                         continue
-                    lease = ExclusiveLease(lease.resource_id, lease.owner, lease.expires_at)
-                intent = SubmissionRecord(key, None, history, lease)
-                spec = bound.attempt(intent.attempt, write=True)
-                after = tuple(result.records[p].submission_id for p in self.graph.parents[name])
-                _publish_attempt(self.intents / self._pin(intent).name, dict(spec=asdict(spec), previous=history,
-                         lease=asdict(lease) if lease else None, claims=claims, after=after))
-                self.ledger.record(intent, _UNKNOWN, claims)
-                try:
-                    record = self.backend.submit(spec, after=after)
-                except (TimeoutError, ConnectionError):
-                    record = intent
-                check.require((record.node_key, record.previous) == (key, history), "wrong submission")
-                job = JobStatus(JobState.PENDING) if record.submission_id else _UNKNOWN
-                self._ack(record)
-                self.ledger.record(replace(record, lease=lease), job, claims)
-                result.records[name], result.jobs[name] = record, job
-                result.waiting.pop(name, None)
-                active[req.placement] += 1
-                slots -= 1
+                    prior = result.records.get(name)
+                    if not prior:
+                        check.require(self.backend.reconcile(key) is None, "submission without durable intent")
+                    lease = None
+                    chosen = fitting[:req.nodes]
+                    if req.exclusive:
+                        pool = LeasePool(str(req.exclusive), req.nodes, fitting)
+                        try:
+                            lease = self.backend.acquire_exclusive_lease(pool, key, req.ttl_s)
+                        except BlockingIOError:
+                            fleet.reserve(req, eligible)
+                            result.waiting[name] = "exclusive resource busy"
+                            result.waiting_for_lease = True
+                            continue
+                        chosen = lease.leased_hosts
+                    if capacities:
+                        check.require(len(chosen) == req.nodes and set(chosen) <= set(fitting), "lease outside eligible hosts")
+                        fleet.charge(req, chosen, key)
+                    self._submit(result, name, prior, claims, lease, chosen, bool(capacities))
+                    fleet.active[req.placement] += 1
+                    slots -= 1
             return result
+
+    def _ready(self, result, capacities):
+        durations = {name: node.resource_req.estimated_duration_s or node.resource_req.walltime_s
+                     for name, node in self.graph.nodes.items()}
+        weights = _critical_path_weights(self.graph, durations)
+        ready = {}
+        for index, (name, bound) in enumerate(result.bound.items()):
+            prior = result.records.get(name)
+            if prior and (result.jobs[name].failure != FailureClass.TRANSIENT_INFRA or prior.attempt > self.max_retries):
+                continue
+            req = bound.spec.resource_req
+            check.require(capacities or not req.eligible_hosts, "eligible_hosts requires host capacity")
+            hosts = eligible_hosts_for(req, capacities) if capacities else ()
+            ready[name] = (-weights[name], -durations[name], len(hosts), index), hosts
+        return ((name, ready[name][1]) for name in sorted(ready, key=ready.get))
+
+    def _submit(self, result, name, prior, claims, lease, chosen, pin_hosts):
+        bound = result.bound[name]
+        key, req = bound.spec.node_key, bound.spec.resource_req
+        history = (*prior.previous, prior.submission_id) if prior else ()
+        intent = SubmissionRecord(key, None, history, lease)
+        attempt = bound.on_hosts(self.graph.nodes[name], intent.attempt, chosen)
+        spec = attempt.attempt(intent.attempt)
+        if pin_hosts:
+            spec = replace(spec, resource_req=replace(req, placement="host:" + ",".join(chosen)))
+        after = tuple(result.records[p].submission_id for p in self.graph.parents[name])
+        _publish_attempt(self.intents / self._pin(intent).name, dict(
+            spec=asdict(spec), previous=history, lease=asdict(lease) if lease else None,
+            claims=claims, after=after, chosen_hosts=list(chosen), placement=req.placement))
+        attempt.attempt(intent.attempt, write=True)
+        self.ledger.record(intent, _UNKNOWN, claims)
+        try:
+            record = self.backend.submit(spec, after=after)
+        except (TimeoutError, ConnectionError):
+            record = intent
+        check.require((record.node_key, record.previous) == (key, history), "wrong submission")
+        if record.lease:
+            check.require(lease and record.lease.leased_hosts == chosen, "conflicting submitted lease")
+        record = replace(record, lease=lease)
+        job = JobStatus(JobState.PENDING) if record.submission_id else _UNKNOWN
+        self._ack(record)
+        self.ledger.record(record, job, claims)
+        result.records[name], result.jobs[name] = record, job
+        result.waiting.pop(name, None)

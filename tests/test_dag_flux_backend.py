@@ -7,7 +7,7 @@ import subprocess
 import pytest
 
 from prismaquant import dag_flux_backend as adapter, flux_jobs as flux
-from prismaquant.dag_protocol import FailureClass, JobSpec, JobState, LeasePool, ResourceReq
+from prismaquant.dag_protocol import FailureClass, JobSpec, JobState, LeasePool, ResourceReq, eligible_hosts_for
 from prismaquant.dag_graph import CampaignGraph, Node
 from prismaquant.dag_reconciler import ControllerLedger, Reconciler
 
@@ -676,3 +676,71 @@ def test_pair_survives_controller_restart_and_releases_on_terminal(native, spark
         spark.exit = 0
         assert run.reconcile().jobs["measure"].state == JobState.SUCCEEDED
     assert not spark.drains and not list(backend.leases.glob("*.json")) and len(calls) == 1
+
+
+@pytest.mark.parametrize("invalid", ["sparky", b"host", ["sparky"], ("",), ("a", "a"), (1,), (" a",)])
+def test_strict_producer_roster(invalid):
+    with pytest.raises(ValueError, match="eligible_hosts"):
+        ResourceReq(eligible_hosts=invalid)
+
+
+@pytest.mark.parametrize("invalid", [True, 0, -1, 1.5, "1"])
+def test_strict_duration(invalid):
+    with pytest.raises(ValueError, match="estimated_duration_s"):
+        ResourceReq(estimated_duration_s=invalid)
+
+
+def test_worker_policy_and_scheduler_agree(native):
+    backend, _ = native
+    capacities = backend.host_capacity()
+    pair = ("sparklina", "sparky")
+    for placement, gpus, hosts in (
+        ("portable", 0, ("dl380g10", *pair)), ("portable", 1, pair), ("gpu", 1, ("celestia", *pair)),
+        ("x86_64", 0, ("dl380g10",)), ("x86_64", 1, ("celestia",)), ("rocm", 0, ("celestia",)),
+        ("aarch64", 0, pair), ("cuda", 1, pair), ("host:sparky,sparklina", 1, pair),
+    ):
+        req = ResourceReq(placement=placement, gpus=gpus)
+        assert eligible_hosts_for(req, capacities) == hosts
+        assert tuple(sorted(adapter.worker_hosts(req, capacities))) == hosts
+    req = ResourceReq(placement="gpu", gpus=1, eligible_hosts=("celestia", "sparky"))
+    assert adapter.worker_hosts(req) == ("celestia", "sparky")
+    with pytest.raises(ValueError, match="capacity"):
+        eligible_hosts_for(replace(req, memory_gib=37), capacities)
+
+
+@pytest.mark.parametrize("host", ["dl380g10", "celestia", "sparky"])
+def test_concrete_launch_validates_on_restart(native, host):
+    backend, calls = native
+    req = ResourceReq(placement="host:" + host, gpus=int(host != "dl380g10"))
+    spec = replace(TASK, resource_req=req)
+    record = backend.submit(spec, after=())
+    restarted = adapter.FluxBackend(backend.checkout, backend.records)
+    restarted.validate_record(spec, record, ())
+    assert restarted.submit(spec, after=()) == record
+    args, = calls
+    assert f"--requires=host:{host}" in args
+    if host == "sparky":
+        with pytest.raises(ValueError, match="exclusive"):
+            backend.submit(replace(TASK, node_key="b" * 64, resource_req=replace(req, memory_gib=37)), after=())
+
+
+def test_drain_cannot_take_a_busy_or_disallowed_producer(native, spark, tmp_path):
+    from contextlib import closing
+
+    backend, calls = native
+    pins = backend.records / "pins"
+    nodes = dict(shared=Node(TASK.argv, resource_req=ResourceReq(placement="host:sparky", walltime_s=900)),
+                 drain=Node(TASK.argv, resource_req=ResourceReq(exclusive="gb10", eligible_hosts=("sparklina",))))
+    with closing(ControllerLedger(tmp_path / "db")) as db:
+        run = Reconciler(CampaignGraph(nodes), backend, db, pins)
+        lease = run.reconcile().records["drain"].lease
+        assert lease.leased_hosts == ("sparklina",) and set(spark.drains) == {"sparklina"}
+        assert "--requires=host:sparklina" in calls[1]
+        assert run.reconcile().jobs["drain"].state == JobState.RUNNING
+        spark.exit = 0
+        assert run.reconcile().jobs["drain"].state == JobState.SUCCEEDED
+        assert not spark.drains
+        backend.acquire_exclusive_lease("sparky", TASK.node_key, 10)
+        other = CampaignGraph(dict(other=Node(TASK.argv, resource_req=ResourceReq(placement="cuda"))))
+        Reconciler(other, backend, db, pins).reconcile()
+        assert "--requires=host:sparklina" in calls[2]

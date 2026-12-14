@@ -43,6 +43,8 @@ class HostCapacity:
     memory_gib: int
     shares_per_gpu: int = 1
     exclusive_pools: tuple[str, ...] = ()
+    host_only: bool = False
+    shared_memory_gib: int | None = None
 
     def __post_init__(self):
         for name in ("host", "platform", "arch"):
@@ -52,6 +54,9 @@ class HostCapacity:
         check.integer(self.gpus, where="gpus", minimum=0)
         for name in ("cores", "memory_gib", "shares_per_gpu"):
             check.integer(getattr(self, name), where=name, minimum=1)
+        check.require(type(self.host_only) is bool, "invalid host_only")
+        if self.shared_memory_gib is not None:
+            check.integer(self.shared_memory_gib, where="shared_memory_gib", minimum=1, maximum=self.memory_gib)
         pools = self.exclusive_pools
         check.require(isinstance(pools, tuple) and
                       len({check.string(p, where="exclusive pool") for p in pools}) == len(pools),
@@ -61,13 +66,14 @@ class HostCapacity:
 class LeasePool(str):
     """Carry the width through the controller's three-argument reservation call."""
 
-    def __new__(cls, pool, nodes):
+    def __new__(cls, pool, nodes, hosts=()):
         value = super().__new__(cls, check.string(pool, where="exclusive pool"))
         value.nodes = check.integer(nodes, where="lease count", minimum=1)
+        value.hosts = hosts
         return value
 
     def __getnewargs__(self):
-        return str(self), self.nodes
+        return str(self), self.nodes, self.hosts
 
 
 @dataclass(frozen=True)
@@ -83,6 +89,14 @@ class ResourceReq:
     ttl_s: int = 600
     extra_bytes: Mapping[str, int] = field(default_factory=dict)
     nodes: int = 1
+    eligible_hosts: tuple[str, ...] = ()
+    estimated_duration_s: int | None = None
+
+    @classmethod
+    def from_dict(cls, fields):
+        if isinstance(hosts := fields.get("eligible_hosts"), list):
+            fields = fields | dict(eligible_hosts=tuple(hosts))
+        return cls(**fields)
 
     def __post_init__(self):
         for name in ("cores", "memory_gib", "walltime_s", "ttl_s", "nodes"):
@@ -94,10 +108,54 @@ class ResourceReq:
             check.absolute_posix_path(path, where="storage pool")
             check.integer(size, where="extra_bytes", minimum=0)
         check.string(self.placement, where="placement")
+        hosts = self.eligible_hosts
+        check.require(isinstance(hosts, tuple) and
+                      len({check.string(h, where="eligible_hosts") for h in hosts}) == len(hosts),
+                      "expected a tuple of unique eligible_hosts")
+        if self.estimated_duration_s is not None:
+            check.integer(self.estimated_duration_s, where="estimated_duration_s", minimum=1)
         if self.exclusive is not None:
             pool = str(self.exclusive) if isinstance(self.exclusive, LeasePool) else self.exclusive
             check.string(pool, where="exclusive")
             object.__setattr__(self, "exclusive", LeasePool(pool, self.nodes) if self.nodes > 1 else pool)
+
+
+def placement_hosts_for(req: ResourceReq, capacities: Mapping[str, HostCapacity]) -> tuple[str, ...]:
+    """Resolve producer policy in inventory order, before scheduling CPU and memory."""
+    placement = req.placement
+    allowed = set(req.eligible_hosts)
+    check.require(allowed <= capacities.keys(), "unknown host in eligible_hosts")
+    pins = placement[5:].split(",") if placement.startswith("host:") else ()
+    check.require(len(set(pins)) == len(pins) and set(pins) <= capacities.keys(), "no worker for host placement")
+
+    def matches(cap):
+        if pins:
+            return cap.host in pins
+        if placement == "gpu":
+            return cap.gpus > 0
+        if placement == "portable":
+            return not cap.host_only
+        if placement == cap.arch:
+            return not cap.host_only or req.gpus > 0
+        if placement == "unified-memory":
+            return "gb10" in cap.exclusive_pools
+        return placement in (cap.platform, cap.platform.partition("-")[2], *cap.exclusive_pools)
+
+    hosts = tuple(h for h, c in capacities.items() if (not allowed or h in allowed) and matches(c)
+                  and c.gpus >= req.gpus and (not req.exclusive or req.exclusive == h or req.exclusive in c.exclusive_pools))
+    check.require(len(hosts) >= req.nodes, f"no worker for placement {placement} and lease {req.exclusive} ({req.nodes} nodes)")
+    return hosts
+
+
+def eligible_hosts_for(req: ResourceReq, capacities: Mapping[str, HostCapacity]) -> tuple[str, ...]:
+    """Reject a request that cannot fit even on an idle fleet."""
+    def fits(cap):
+        return (req.cores <= cap.cores and req.memory_gib <= cap.memory_gib
+                and (req.exclusive or cap.shared_memory_gib is None or req.memory_gib <= cap.shared_memory_gib))
+
+    hosts = tuple(sorted(h for h in placement_hosts_for(req, capacities) if fits(capacities[h])))
+    check.require(len(hosts) >= req.nodes, f"insufficient host capacity for {req.placement} ({req.nodes} nodes)")
+    return hosts
 
 
 @dataclass(frozen=True)
