@@ -1,20 +1,22 @@
 """Read the requested embedding rows from immutable safetensors files."""
-from bisect import bisect_right
-from collections import defaultdict
-from concurrent.futures import wait
-from contextlib import ExitStack
+from bisect import bisect_left
+from contextlib import ExitStack, contextmanager
 import os
 from pathlib import Path
 import stat
+from threading import Lock
 import weakref
 
 import torch
 from torch import nn
 
+from . import io_rs
 from .file_identity import file_stat_signature
+from .io_rs import pread_span as _pread_into
 from .mapped_weights import DescriptorShardReader
 from .ngram_source import table_modules, table_patterns, table_tensors, validate_table_headers
-from .residency_shard_reader import _pread_into
+
+_DRAW_BYTES = 2 << 30
 
 
 def _close_fd_quietly(fd: int) -> None:
@@ -67,6 +69,21 @@ def _open_bound_descriptor(path: Path) -> _BoundDescriptor:
     return _BoundDescriptor(path, fd, signature)
 
 
+def _plane_spans(groups, rows, plane, width):
+    previous = None
+    for first, planes, lo, hi in groups:
+        bound, base = planes[plane]
+        for i in range(lo, hi):
+            offset = base + (rows[i] - first) * width
+            if bound is previous and offset == start + i * width - begin:
+                continue
+            if previous is not None:
+                yield _pread_into((previous.fd, plane), range(begin, i * width), start)
+            previous, begin, start = bound, i * width, offset
+    if previous is not None:
+        yield _pread_into((previous.fd, plane), range(begin, len(rows) * width), start)
+
+
 class RowEmbedding(nn.Module):
     def __init__(self, shape, parts, *, device, dtype, handles=None, watched_metadata=(), scale_parts=None, submit_read=None):
         super().__init__()
@@ -78,7 +95,7 @@ class RowEmbedding(nn.Module):
         self.source_dtype = self.scale_dtype = self.block_size = None
         self.scale_cols = 0
         self.tensor_names = set()
-        self._submit_read = submit_read
+        self._draw_cache = None
         self._watched_metadata = tuple((Path(path), sig) for path, sig in watched_metadata)
         descriptors = []
         total = 0
@@ -156,58 +173,131 @@ class RowEmbedding(nn.Module):
         for bound in self._descriptors:
             bound.close()
 
+    def _table_identity(self):
+        files = tuple(sorted((bound.path, bound.signature) for bound in self._descriptors))
+        return (files, frozenset(self.tensor_names), self.num_embeddings, self.embedding_dim,
+                self.source_dtype, self.scale_dtype, self.scale_cols, self.block_size, self._watched_metadata)
+
+    def _read_rows(self, unique):
+        rows = unique.tolist()
+        buffers = [torch.empty((len(rows), self.embedding_dim), dtype=self.source_dtype, device="cpu")]
+        if self.scale_cols:
+            buffers.append(torch.empty((len(rows), self.scale_cols), dtype=self.scale_dtype, device="cpu"))
+        groups, touched = [], set()
+        lo = 0
+        for (first, planes), end in zip(self.parts, self.ends):
+            hi = bisect_left(rows, end, lo)
+            if hi > lo:
+                groups.append((first, planes, lo, hi))
+                touched.update(bound for bound, _ in planes)
+                lo = hi
+        for bound in touched or self._descriptors:
+            bound.require_unchanged(phase="after binding")
+        if groups:
+            spans = (span for plane, buf in enumerate(buffers)
+                     for span in _plane_spans(groups, rows, plane, buf.size(1) * buf.element_size()))
+            io_rs.pread_batch([buf.view(torch.uint8).numpy() for buf in buffers], spans)
+        for bound in touched:
+            bound.require_unchanged(phase="during lookup")
+        self._require_watched_metadata_unchanged(phase="during lookup")
+        return buffers
+
+    def _raw_rows(self, unique, *, prefetch=False):
+        if len(unique) and (unique[0] < 0 or unique[-1] >= self.num_embeddings):
+            row = unique[0] if unique[0] < 0 else unique[-1]
+            raise IndexError(f"embedding row {row} outside [0, {self.num_embeddings})")
+        cache = self._draw_cache
+        if cache is None or not len(unique):
+            return self._read_rows(unique)
+        return cache.lookup(self, unique, prefetch)
+
+    def draw_cache(self, *, max_bytes=_DRAW_BYTES):
+        return row_embedding_draw_cache(self, max_bytes=max_bytes)
+
+    def prefetch(self, ids):
+        """Gather a tensor or iterable of ID tensors once in the active draw."""
+        if self._draw_cache is None:
+            raise RuntimeError("embedding prefetch requires an active draw cache")
+        self._require_watched_metadata_unchanged(phase="after binding")
+        if not torch.is_tensor(ids):
+            parts = [part.detach().cpu().reshape(-1) for part in ids]
+            ids = torch.cat(parts) if parts else torch.empty(0, dtype=torch.long, device="cpu")
+        self._raw_rows(torch.unique(ids.detach().cpu(), sorted=True), prefetch=True)
+
     def forward(self, ids, *, submit_read=None):
+        """Accept the teacher's submit_read binding. Rust schedules every read."""
         self._require_watched_metadata_unchanged(phase="after binding")
         unique, inverse = torch.unique(ids.detach().cpu(), sorted=True, return_inverse=True)
-        rows = torch.empty((len(unique), self.embedding_dim), dtype=self.source_dtype, device="cpu")
-        submit_read = submit_read or self._submit_read
-        buffers = [rows]
-        if self.scale_cols:
-            buffers.append(torch.empty((len(unique), self.scale_cols), dtype=self.scale_dtype, device="cpu"))
-        widths = [buf.size(1) * buf.element_size() for buf in buffers]
-        reads = defaultdict(list)
-        for i, row in enumerate(unique.tolist()):
-            if not 0 <= row < self.num_embeddings:
-                raise IndexError(f"embedding row {row} outside [0, {self.num_embeddings})")
-            first, planes = self.parts[bisect_right(self.ends, row)]
-            for plane, (bound, start) in enumerate(planes):
-                spans = reads[bound, plane]
-                width = widths[plane]
-                offset = start + (row - first) * width
-                if spans and spans[-1][1] == i and spans[-1][2] + (i - spans[-1][0]) * width == offset:
-                    spans[-1] = (spans[-1][0], i + 1, spans[-1][2])
-                else:
-                    spans.append((i, i + 1, offset))
-
-        def read_shard(key, requests):
-            bound, plane = key
-            width = widths[plane]
-            payload = memoryview(buffers[plane].view(torch.uint8).numpy()).cast("B")
-            fd = bound.require_unchanged(phase="after binding")
-            for begin, end, offset in requests:
-                _pread_into(fd, payload[begin * width:end * width], offset)
-            bound.require_unchanged(phase="during lookup")
-
-        if not reads:
-            self.require_unchanged(phase="after binding")
-        elif len(reads) > 1 and submit_read is not None:
-            submitted = []
-            try:
-                for bound, requests in reads.items():
-                    submitted.append(submit_read(read_shard, bound, requests))
-            finally:
-                wait(submitted)
-            for job in submitted:
-                job.result()
-        else:
-            for bound, requests in reads.items():
-                read_shard(bound, requests)
-        self._require_watched_metadata_unchanged(phase="during lookup")
+        buffers = self._raw_rows(unique)
+        rows = buffers[0]
         if self.scale_cols:
             blocks = rows.to(ids.device).float().view(len(unique), self.scale_cols, self.block_size)
             blocks.mul_(buffers[1].to(ids.device).float().unsqueeze(-1))
             rows = blocks.view_as(rows)
-        return rows.to(ids.device, self.weight.dtype)[inverse.to(ids.device)]
+        result = rows.to(ids.device, self.weight.dtype)[inverse.to(ids.device).reshape(-1)]
+        return result.view(*ids.shape, self.embedding_dim)
+
+
+class _DrawCache:
+    """Keep sorted prefetch rows and exact replay batches under one byte limit."""
+
+    def __init__(self, tables, max_bytes):
+        if type(max_bytes) is not int or max_bytes < 0:
+            raise ValueError("max_bytes must be a nonnegative integer")
+        self.max_bytes = max_bytes
+        self.hits = self.misses = self.bytes_cached = 0
+        self._entries = {table: (table._table_identity(), {}) for table in tables}
+        self._lock = Lock()
+
+    def lookup(self, table, unique, prefetch):
+        identity, batches = self._entries[table]
+        if identity != table._table_identity():
+            raise RuntimeError("embedding table identity changed during draw")
+        draw = batches.get(None)
+        if draw is not None:
+            ids, buffers = draw
+            positions = torch.searchsorted(ids, unique)
+            if positions[-1] < len(ids) and torch.equal(ids[positions], unique):
+                table.require_unchanged(phase="during lookup")
+                self.hits += 1
+                if len(ids) == len(unique):
+                    return buffers
+                return [buf.view(torch.uint8).index_select(0, positions).view(buf.dtype) for buf in buffers]
+            if prefetch:
+                raise ValueError("a different draw is already prefetched for this table")
+        key = None if prefetch else (unique.dtype, unique.numpy().tobytes())
+        if key in batches:
+            table.require_unchanged(phase="during lookup")
+            self.hits += 1
+            return batches[key]
+        self.misses += 1
+        buffers = table._read_rows(unique)
+        size = unique.nbytes + sum(buf.nbytes for buf in buffers)
+        with self._lock:
+            if table._draw_cache is self and key not in batches and self.bytes_cached + size <= self.max_bytes:
+                batches[key] = (unique.clone(), buffers) if prefetch else buffers
+                self.bytes_cached += size
+        return buffers
+
+
+@contextmanager
+def row_embedding_draw_cache(model_or_tables, *, max_bytes=_DRAW_BYTES):
+    """Share one byte budget across the model's row tables for this draw."""
+    modules = model_or_tables.modules() if isinstance(model_or_tables, nn.Module) else model_or_tables
+    tables = {table for table in modules if isinstance(table, RowEmbedding)}
+    if any(table._draw_cache is not None for table in tables):
+        raise RuntimeError("embedding draw cache already active")
+    cache = _DrawCache(tables, max_bytes)
+    try:
+        for table in tables:
+            table._draw_cache = cache
+        yield cache
+    finally:
+        with cache._lock:
+            for table in tables:
+                table._draw_cache = None
+            cache._entries.clear()
+            cache.bytes_cached = 0
 
 
 def bind_row_embeddings(checkpoint, profile, model, weight_shard, weight_ckpt, device, dtype, *,

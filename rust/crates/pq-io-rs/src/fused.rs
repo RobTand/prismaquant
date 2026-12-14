@@ -1,4 +1,4 @@
-//! One pass over a byte range: read or copy it, and hash exactly what passed.
+//! Positional reads and single-pass hashing of reads and copies.
 #![forbid(unsafe_code)]
 
 use crate::Fault;
@@ -33,6 +33,41 @@ pub fn pread_full(fd: BorrowedFd<'_>, buf: &mut [u8], offset: u64) -> Result<usi
         }
     }
     Ok(done)
+}
+
+fn io_pool(workers: usize) -> Result<rayon::ThreadPool, Fault> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(workers.max(1))
+        .thread_name(|i| format!("pq-io-rs-{i}"))
+        .build()
+        .map_err(|_| Fault::Args)
+}
+
+pub(crate) struct Read<'a> {
+    pub fd: BorrowedFd<'a>,
+    pub offset: u64,
+    pub dst: &'a mut [u8],
+}
+
+impl Read<'_> {
+    fn run(&mut self) -> Result<(), Fault> {
+        if pread_full(self.fd, self.dst, self.offset)? != self.dst.len() {
+            return Err(Fault::Truncated);
+        }
+        Ok(())
+    }
+}
+
+/// Keep results in request order. No worker pool survives the call or crosses a fork.
+pub(crate) fn pread_batch(
+    reads: &mut [Read<'_>],
+    workers: usize,
+) -> Result<Vec<Result<(), Fault>>, Fault> {
+    let workers = workers.min(reads.len()).min(64);
+    if workers <= 1 {
+        return Ok(reads.iter_mut().map(Read::run).collect());
+    }
+    Ok(io_pool(workers)?.install(|| reads.par_iter_mut().map(Read::run).collect()))
 }
 
 /// Write all of `buf` at the descriptor's current position.
@@ -166,12 +201,7 @@ pub fn hash_many(
     files: &[(BorrowedFd<'_>, u64)],
     workers: usize,
 ) -> Result<Vec<Result<Sha, Fault>>, Fault> {
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(workers.max(1))
-        .thread_name(|i| format!("pq-io-rs-{i}"))
-        .build()
-        .map_err(|_| Fault::Args)?;
-    Ok(pool.install(|| {
+    Ok(io_pool(workers)?.install(|| {
         files
             .par_iter()
             .map(|&(fd, len)| hash_range(fd, 0, len, true))
@@ -205,6 +235,54 @@ mod tests {
         let mut hasher = Context::new(&SHA256);
         hasher.update(bytes);
         finish(hasher)
+    }
+
+    #[test]
+    fn batch_keeps_scattered_bytes_and_faults_in_request_order() {
+        let a = scratch("batch-a", b"abcdefgh");
+        let b = scratch("batch-b", b"01234567");
+        assert!(pread_batch(&mut [], 3).unwrap().is_empty());
+        let mut single = [0; 2];
+        let mut one = [Read {
+            fd: a.as_fd(),
+            offset: 4,
+            dst: &mut single,
+        }];
+        assert_eq!(pread_batch(&mut one, 64).unwrap(), [Ok(())]);
+        assert_eq!(&single, b"ef");
+        for workers in [0, 1, 3, usize::MAX] {
+            let mut out = [0; 6];
+            let (left, right) = out.split_at_mut(3);
+            let mut short = [0; 2];
+            let mut reads = [
+                Read {
+                    fd: b.as_fd(),
+                    offset: 5,
+                    dst: right,
+                },
+                Read {
+                    fd: a.as_fd(),
+                    offset: 7,
+                    dst: &mut short,
+                },
+                Read {
+                    fd: b.as_fd(),
+                    offset: u64::MAX,
+                    dst: &mut [],
+                },
+                Read {
+                    fd: a.as_fd(),
+                    offset: 2,
+                    dst: left,
+                },
+            ];
+            assert_eq!(
+                pread_batch(&mut reads, workers).unwrap(),
+                [Ok(()), Err(Fault::Truncated), Ok(()), Ok(())]
+            );
+            assert_eq!(&out, b"cde567");
+            assert_eq!(&short, b"h\0");
+        }
     }
 
     #[test]
