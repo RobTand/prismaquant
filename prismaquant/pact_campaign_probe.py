@@ -326,6 +326,7 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
     from .checkpoint_read_scope import require_single_checkpoint_config
     from .dev_mode import CERTIFIED_VALUE, DEV_MODE_ENV
     from .model_profiles import detect_profile
+    from .ngram_source import open_replica, table_patterns
     from .pact_campaign_io import INDEX, loader_inventory, readonly_files
     from .pact_campaign_offload import bind_shared_view
     from .pact_campaign_wire import campaign_source
@@ -369,13 +370,13 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
         config = owner.read_json(source / "config.json")
         require_single_checkpoint_config(config)
         profile = detect_profile(str(source), config=config)
+        patterns = table_patterns(plan.get("file_backed_tables"), config, profile)
         if shared := plan["shared_files"]:
-            patterns = plan.get("file_backed_tables") or getattr(profile, "file_backed_tables", None)
-            require(getattr(profile, "trust_remote_code", True) is False and (patterns or getattr(profile, "file_backed_embedding", None)),
+            require(getattr(profile, "trust_remote_code", True) is False
+                    and (patterns is not None or getattr(profile, "file_backed_embedding", None)),
                     "offloaded teacher requires a native-only profile with file-backed row loading")
             directories = {str(Path(row["source"]).parent) for row in shared["files"].values()}
             directory, = directories
-            from .ngram_source import open_replica
             replica = Path(directory)
             readonly_files([replica / "ngram.index.json", replica / "row-binding.json"])
             mapping, binding = open_replica(source, replica, source_authentication=owner, file_backed_tables=patterns)
@@ -392,7 +393,7 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
                 os.environ["PRISMAQUANT_NGRAM_DIR"] = directory
             model = load(str(source), device=target, dtype=torch.bfloat16,
                 offload_folder=str(output / "source"), resource_check=check,
-                source_authentication=owner,
+                source_authentication=owner, file_backed_tables=patterns,
                 replica_binding=shared["row_binding"] if shared else None,
                 attn_implementation="eager").eval().requires_grad_(False)
         # The expert backend is a campaign property: routes, Hessians and Stage 1 run the same forward.

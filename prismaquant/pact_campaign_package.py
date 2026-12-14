@@ -9,6 +9,7 @@ from . import io_rs
 from .ngram_source import table_tensors, validate_table_headers
 from .companion_ple import require_universal_ple, write_into as write_companion_ple
 from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, file_sha256hex
+from .file_identity import file_stat_signature
 from .pact_campaign_io import campaign_label, catalog_roles, loader_inventory, pin, pinned_bytes, priced_serving_image, read_pin, require_export_image, role_digest, write
 from .pact_campaign_report import (
     _campaign_prices, _catalog_curves, _catalog_parallelism, _catalog_source, _edition_prices as _edition_prices, _frontier_pairs,
@@ -180,9 +181,10 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
         for block, info in deployed_modules.items():
             fmt = block_format_key(info["role_formats"])
             if block == emb.get("owner"):
-                from .pact_embedding import rank_bytes
+                from .pact_embedding import lookup_bytes, rank_bytes
                 ranks = rank_bytes(emb, fmt)
-                require(info.get("resident_bytes_by_rank") == ranks and info.get("resident_bytes_resident_mode") == ranks[0],
+                whole, = lookup_bytes(fmt, emb["shape"], 1)
+                require(info.get("resident_bytes_by_rank") == ranks and info.get("resident_bytes_resident_mode") == whole,
                         f"export embedding resident bytes differ from plan at {block}/{fmt}")
                 continue
             if block in extra_blocks:
@@ -283,26 +285,36 @@ def _link_table(source, target, ref):
     """Use a private copy-on-write clone, or link an immutable local shard."""
     import errno
     import fcntl
+    import os
     import stat
 
     info = source.lstat()
     require(stat.S_ISREG(info.st_mode) and info.st_size == ref.get("bytes", info.st_size),
             f"invalid offload file at {source}")
-    try:
-        with source.open("rb") as src, target.open("xb") as dst:
-            fcntl.ioctl(dst, 0x40049409, src.fileno())  # FICLONE
-    except OSError as exc:
-        if exc.errno not in (errno.EOPNOTSUPP, errno.ENOTTY, errno.EINVAL, errno.ENOSYS):
-            raise
-        require(not info.st_mode & 0o222, "offload shard must be read-only when file cloning is unavailable")
-        target.unlink()
-        target.hardlink_to(source)
-        linked = target.lstat()
-        require((linked.st_dev, linked.st_ino, linked.st_mode) == (info.st_dev, info.st_ino, info.st_mode),
-                f"offload shard changed while linking {source.name}")
-    else:
-        target.chmod(0o444)
-    require(file_sha256hex(target) == ref["sha256"], f"file identity differs for {source.name}")
+    signature = file_stat_signature(info)[:4]
+    fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+    with os.fdopen(fd, "rb") as src, ExitStack() as cleanup:
+        require(file_stat_signature(os.fstat(fd))[:4] == signature, f"offload shard changed while opening {source.name}")
+        with target.open("xb") as dst:
+            cleanup.callback(target.unlink, missing_ok=True)
+            try:
+                fcntl.ioctl(dst, 0x40049409, src.fileno())  # FICLONE
+            except OSError as exc:
+                if exc.errno not in (errno.EOPNOTSUPP, errno.ENOTTY, errno.EINVAL, errno.ENOSYS):
+                    raise
+                require(not info.st_mode & 0o222, "offload shard must be read-only when file cloning is unavailable")
+                target.unlink()
+                cleanup.pop_all()
+                target.hardlink_to(source)
+                cleanup.callback(target.unlink, missing_ok=True)
+                linked = target.lstat()
+                require(file_stat_signature(linked)[:4] == signature and linked.st_mode == info.st_mode,
+                        f"offload shard changed while linking {source.name}")
+            else:
+                require(target.lstat().st_size == info.st_size, f"invalid cloned size for {source.name}")
+                os.fchmod(dst.fileno(), 0o444)
+        require(file_sha256hex(target) == ref["sha256"], f"file identity differs for {source.name}")
+        cleanup.pop_all()
     return dict(bytes=info.st_size, sha256=ref["sha256"])
 
 

@@ -6,7 +6,7 @@ from binascii import a2b_base64, b2a_base64
 from bisect import bisect_right
 from collections import namedtuple
 
-from .contract_checks import Contract, strict_json_loads
+from .contract_checks import Contract, exact_json_equals, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
 from .pact_campaign_roles import (
     EDITIONS, EMBEDDING_OWNERS, MTP_COUNTS, OPTIONAL_HEADS as HEADS, QWEN_VL, is_weight_only_embedding_format,
@@ -443,6 +443,8 @@ class CheckpointCatalog:
                     require(resident == 0 and "resident_receipt_sha256" not in record,
                             f"absent {name} cannot have a resident price")
             CHECK.integer(record["params"], where="component parameter count", minimum=0)
+        if "payload_bytes" in self.components["ple"]:
+            CHECK.integer(self.components["ple"]["payload_bytes"], where="PLE payload_bytes", minimum=0)
         require(codec.sha256(self.optional_residency) == self.index["optional_residency_sha256"],
                 "optional residency differs from the catalog pin")
         require(sum(row["params"] for row in self.components.values()) == self.table["total_unique_params"]
@@ -911,6 +913,7 @@ def _verify_catalog_revisions(roots, revisions, spec, reuse, shipcard):
     for i, (shards, _) in enumerate(backings):
         for shard in shards:
             by_shard[shard].add(i)
+    replayed = {}
     for edition, budgets in catalog.resident.items():
         named = catalog.table.get("release_rows", {}).get(edition, {})
         for budget, release in [*((b, None) for b in budgets), *((r[1], n) for n, r in named.items())]:
@@ -918,10 +921,11 @@ def _verify_catalog_revisions(roots, revisions, spec, reuse, shipcard):
             selected = set().union(*(by_shard[shard] for shard in choice.shards if shard in by_shard))
             ranks = [floor + sum(vectors[i][r] for i in selected) for r, floor in enumerate(floors)]
             if degree > 1:
-                require(catalog.table["resident_by_rank"].get(codec.sha256(choice.formats)) == ranks,
-                        f"{edition} resident rank vector differs from the replayed census")
+                replayed[codec.sha256(choice.formats)] = ranks
             require(budget == max(ranks),
                     f"{edition} frontier resident bytes differ from the replayed census")
+    require(exact_json_equals(catalog.table.get("resident_by_rank", {}), replayed),
+            "resident_by_rank differs from the replayed census")
     validate_loader_assets(root, assets, recipe["config"])
     loader_digests = {}
     for name, tier in (published | {"main": tiers[flagship]}).items():

@@ -13,7 +13,7 @@ from torch import nn
 
 from .file_identity import file_stat_signature
 from .mapped_weights import DescriptorShardReader
-from .ngram_source import table_modules, table_tensors, validate_table_headers
+from .ngram_source import table_modules, table_patterns, table_tensors, validate_table_headers
 from .residency_shard_reader import _pread_into
 
 
@@ -111,8 +111,8 @@ class RowEmbedding(nn.Module):
             for (path, name), scale in zip(parts, scales, strict=True):
                 bound, (start, _, source_dtype, dims, code) = span(path, name)
                 planes = [(bound, start)]
-                sibling = name.removesuffix("weight") + "scale"
-                if scale_parts is None and name.endswith("weight") and sibling in readers[Path(path)][0].keys():
+                sibling = name.removesuffix(".weight") + ".scale"
+                if scale_parts is None and name.endswith(".weight") and sibling in readers[Path(path)][0].keys():
                     scale = path, sibling
                 headers = {"table.weight": dict(dtype=code, shape=dims)}
                 if scale is not None:
@@ -211,12 +211,17 @@ class RowEmbedding(nn.Module):
 
 
 def bind_row_embeddings(checkpoint, profile, model, weight_shard, weight_ckpt, device, dtype, *,
-                        source_authentication, replica_binding=None, submit_read=None):
+                        source_authentication, replica_binding=None, submit_read=None, file_backed_tables=None, config=None):
     from .staged_tier_policy import policy_is_active
 
-    patterns = getattr(profile, "file_backed_tables", None) or getattr(getattr(model, "config", None), "file_backed_tables", None)
+    if config is None:
+        config = getattr(model, "config", None)
+    patterns = table_patterns(file_backed_tables, config, profile)
+    if patterns is None and not getattr(profile, "file_backed_embedding", None):
+        return frozenset()
     modules = dict(model.named_modules())
-    tables = table_modules(modules, patterns or [profile.file_backed_embedding], required=bool(patterns or replica_binding))
+    tables = table_modules(modules, [profile.file_backed_embedding] if patterns is None else patterns,
+                           required=patterns is not None or replica_binding is not None)
     if not tables:
         return frozenset()
     if any(not isinstance(modules[name], nn.Embedding) for name in tables):
@@ -275,7 +280,7 @@ def bind_row_embeddings(checkpoint, profile, model, weight_shard, weight_ckpt, d
         for table in sorted(tables):
             names = [table + ".weight"] if table + ".weight" in weight_shard else [
                 f"{table}.{suffix}" for suffix in getattr(profile, "embedding_shards", tuple)()]
-            scales = [key.removesuffix("weight") + "scale" for key in names]
+            scales = [key.removesuffix(".weight") + ".scale" for key in names]
             keys = {key for key in weight_shard if key.startswith(table + ".")}
             if not names or keys not in (set(names), set(names + scales)):
                 raise ValueError(f"incomplete or extra embedding shards for {table}")

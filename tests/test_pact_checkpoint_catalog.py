@@ -1548,6 +1548,15 @@ def test_platform_targets_refuse_unknown(tmp_path, capsys, target):
     assert "--platform" in capsys.readouterr().err
 
 
+def test_catalog_rejects_invalid_host_payload_bytes(packaged):
+    catalog = _open(packaged(tied=True))
+    for invalid in (True, -1, 1.0, "1", None):
+        catalog.components["ple"]["payload_bytes"] = invalid
+        raw = codec.encoded(catalog.table)
+        with pytest.raises(ValueError, match="PLE payload_bytes must be an integer"):
+            CheckpointCatalog(codec.encoded(catalog.index | {"sensitivity_sha256": bytes_sha256hex(raw)}), raw)
+
+
 def test_selector_rejects_invalid_pins_and_json(packaged, capsys):
     root = packaged(tied=True, pure_text=True)
     path = root / "catalog"
@@ -1888,6 +1897,13 @@ def test_catalog_verifies_frontier_resident_against_census(packaged, below_floor
             _open(root)
     with pytest.raises(ValueError, match="invalid a16 frontier" if below_floor else "resident bytes differ from the replayed census"):
         verify_revision_trees(root)
+
+
+def test_plan_rejects_empty_file_backed_tables(tmp_path):
+    _qwen_plan(tmp_path)
+    spec = dict(model="model", lane="tessera", tensor_parallel=1, candidate_formats={"dense": [FORMATS[-1]]})
+    with pytest.raises(ValueError, match="file_backed_tables must list"):
+        build_campaign_plan(spec | dict(file_backed_tables=[]), tmp_path, tmp_path / "empty")
 
 
 @pytest.mark.parametrize("rate", [2560, 3072, 3584, 3585, 4096])

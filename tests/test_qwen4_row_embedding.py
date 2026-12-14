@@ -217,3 +217,25 @@ def test_scaled_table_requires_exact_paired_shape(tmp_path, shape):
     save_file(tensors, tmp_path / "table")
     with pytest.raises(ValueError, match="table scale"):
         RowEmbedding((3, 32), [(tmp_path / "table", "x.weight")], device="cpu", dtype=torch.bfloat16)
+
+
+def test_boolean_scale_dimension_is_not_one():
+    from prismaquant.ngram_source import validate_table_headers
+
+    with pytest.raises(ValueError, match="table scale"):
+        validate_table_headers({"x.weight": dict(dtype="F8_E4M3", shape=[2, 32]),
+                                "x.scale": dict(dtype="F8_E8M0", shape=[2, True])})
+
+
+def test_empty_table_declaration_cannot_select_a_lower_priority_source():
+    from types import SimpleNamespace
+    from prismaquant.row_embedding import bind_row_embeddings
+
+    profile = SimpleNamespace(file_backed_tables=["fallback"])
+    model = torch.nn.Module()
+    model.config = SimpleNamespace(text_config=SimpleNamespace(file_backed_tables=[]))
+    for explicit, top in (([], ["top"]), (None, []), (None, None)):
+        model.config.file_backed_tables = top
+        with pytest.raises(ValueError, match="file_backed_tables must list"):
+            bind_row_embeddings(None, profile, model, {}, {}, "cpu", torch.float32,
+                                source_authentication=None, file_backed_tables=explicit)

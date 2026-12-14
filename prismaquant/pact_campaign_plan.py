@@ -554,10 +554,9 @@ def campaign_plan_documents(spec, base):
             if header[k]["dtype"] != "BF16" or sizes[k] != 2 * prod(dense[k]):
                 raise ValueError(f"expected a two-byte source tensor at {k}")
             fixed[k] = sizes[k]
-    from .ngram_source import table_tensors, validate_table_headers
-    configured_tables = config.get("file_backed_tables", (config.get("text_config") or {}).get("file_backed_tables"))
-    tables = spec.get("file_backed_tables", configured_tables or getattr(profile, "file_backed_tables", None))
-    if tables:
+    from .ngram_source import table_patterns, table_tensors, validate_table_headers
+    tables = table_patterns(spec.get("file_backed_tables"), config, profile)
+    if tables is not None:
         rows = table_tensors(header, tables)
         validate_table_headers(rows, offload=True)
         fixed.update({k: sizes[k] for k in rows})

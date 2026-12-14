@@ -12,6 +12,18 @@ from .safetensors_header import read_descriptor_header
 from .source_read_plan import tensor_span
 
 
+def table_patterns(explicit, config, profile=None):
+    """Keep empty declarations for table_modules to reject."""
+    def field(obj, key):
+        return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+
+    if explicit is not None:
+        return explicit
+    for source in (config, field(config, "text_config"), profile):
+        if (patterns := field(source, "file_backed_tables")) is not None:
+            return patterns
+
+
 def table_modules(names, patterns, *, required=True):
     """Match whole dotted module paths, with or without a checkpoint wrapper prefix."""
     if not isinstance(patterns, (list, tuple)) or not patterns:
@@ -52,7 +64,8 @@ def validate_table_headers(headers, *, offload=False):
         if not all(type(n) is int and n > 0 for n in (rows, cols)):
             raise ValueError(f"invalid table shape for {key}")
         if weight["dtype"] == "F8_E4M3":
-            if not scale or scale["dtype"] != "F8_E8M0" or cols % 32 or list(scale["shape"]) != [rows, cols // 32]:
+            if (not scale or scale["dtype"] != "F8_E8M0" or cols % 32
+                    or not all(type(n) is int for n in scale["shape"]) or list(scale["shape"]) != [rows, cols // 32]):
                 raise ValueError(f"missing or invalid block-32 table scale for {key}")
         elif scale or weight["dtype"] not in (("BF16",) if offload else ("BF16", "F16", "F32")):
             raise ValueError(f"invalid table dtype or scale for {key}")
@@ -70,7 +83,7 @@ def _patterns(checkpoint, patterns, owner=None):
     if owner is None and not path.exists():
         return None
     config = owner.read_json(path) if owner is not None else _read_checked_json(path)[0]
-    return config.get("file_backed_tables", (config.get("text_config") or {}).get("file_backed_tables"))
+    return table_patterns(None, config)
 
 
 def _shards_from_table(table, root, patterns):

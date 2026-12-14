@@ -27253,7 +27253,8 @@ The source recorder hashes the checkpoint shards through the descriptors used by
 Without an external owner, `native_teacher` (covering `capture-routes`, resident reloads via `reload=True` without duplicate `source_digest_receipt.json`, and Stage 1 `streamed_teacher` across sweeps) likewise binds `config.json` and shard reads to a certified descriptor-bound `CaptureSourceAuthentication.recording(..., closed_roster=True)` owner pinned strictly to the verified campaign inventory (including the recorded absence of `model.safetensors.index.json`), builds the streaming skeleton from those authenticated config bytes (refusing `configuration_files`), binds Qwen4 `RowEmbedding` directly to open verified descriptors (replica generation + `content_sha256` via `open_replica_descriptors` with stream attestation when `shared_files` is present, or checkpoint-backed authenticated descriptors via `dup_authenticated_descriptor` when `shared_files` is empty) (#5926).
 The resident loader can prefetch two layers when the capture guard admits both source windows.
 `file_backed_tables` lists dotted embedding module names or globs (#6378).
-Profiles without this list retain the PLE suffix and numeric shard order.
+The planner and loaders use the first non-null declaration in the spec or plan, checkpoint config, `text_config`, then profile.
+They reject an empty list. Without a declaration, the loader keeps the PLE suffix and numeric shard order.
 `RowEmbedding` reads each distinct requested row from the bound descriptors on the shared I/O pool.
 It reads BF16, F16 and F32 weights directly. For F8_E4M3 weights it also reads the matching F8_E8M0 scale row.
 Each exponent scales 32 columns in FP32 before the output cast. The lookup then restores token order.
@@ -27420,6 +27421,7 @@ read, refuses a read past that window, frees a discarded slot only after its rea
 reads that never started and joins only the reads that are running.
 NVMe is a campaign scratch tier only; it is never a decode streaming tier.
 The catalog checks the TP and EP sizes against the campaign plan and the export fit (#6378).
+If the plan omits `expert_parallel`, the EP size is one. For larger EP sizes, each fit must specify the same `ep_size`.
 Each catalog budget uses the largest resident byte count on any rank. Replay checks each rank against its census.
 The launch command uses the recorded TP size and enables expert parallelism when the EP size exceeds one.
 These checks do not qualify a new serving route.

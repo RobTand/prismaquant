@@ -1040,15 +1040,16 @@ def _catalog_parallelism(plan, topology, fit=None):
     """Bind the export fit to the plan and every declared topology dimension."""
     require(fit is None or isinstance(fit, dict) and "tp_size" in fit, "missing catalog tp_size")
     dimensions = {"tp_size": plan.get("tensor_parallel")}
-    ep = topology.get("expert_parallel", topology.get("ep_size", 1))
     if "expert_parallel" in plan or "expert_parallel" in topology or "ep_size" in topology or "ep_size" in (fit or {}):
-        dimensions["ep_size"] = plan.get("expert_parallel", ep)
+        dimensions["ep_size"] = plan.get("expert_parallel", 1)
     for field, key in (("tensor_parallel", "tp_size"), ("expert_parallel", "ep_size")):
         value = dimensions.get(key, 1)
         require(type(value) is int and value > 0, f"{field} must be a positive integer")
         for source, name in ((topology, field), (topology, key), (fit or {}, key)):
             if name in source:
                 require(type(source[name]) is int and source[name] == value, f"catalog {key} differs from plan")
+    if fit is not None and dimensions.get("ep_size", 1) > 1:
+        require("ep_size" in fit, "missing catalog ep_size")
     if "fixed_resident" in topology:
         require(len(topology["fixed_resident"]) == dimensions["tp_size"], "catalog topology rank count differs")
     if fit is not None and "ranks" in fit:
