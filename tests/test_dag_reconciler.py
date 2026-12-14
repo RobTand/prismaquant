@@ -523,6 +523,43 @@ def test_pack_every_host_and_charge_active_jobs_across_campaigns(tmp_path, ledge
     assert fleet.specs[-1].resource_req.placement == "host:discrete"
 
 
+@pytest.mark.parametrize("state", [JobState.RUNNING, JobState.PENDING, JobState.UNKNOWN])
+@pytest.mark.parametrize("limits,reason", [({}, "host capacity busy"),
+    ({"max_concurrent": 1}, "concurrency limit"),
+    ({"max_concurrent_per_placement": {"cuda": 1}}, "concurrency limit on cuda")])
+def test_cross_campaign_waits_only_for_live_attempts(tmp_path, ledger, fleet, state, limits, reason):
+    first = CampaignGraph(dict(pair=task(placement="cuda", nodes=2, gpus=1)))
+    record = dag.Reconciler(first, fleet, ledger, tmp_path).reconcile().records["pair"]
+    fleet.jobs[record.submission_id] = JobStatus(state)
+    other = CampaignGraph(dict(single=task(placement="cuda", gpus=1)))
+    run = dag.Reconciler(other, fleet, ledger, tmp_path, **limits)
+    status = run.reconcile()
+    assert status.waiting == {"single": reason} and not status.records
+    assert status.waiting_for_lease is (state != JobState.UNKNOWN)
+    if state != JobState.UNKNOWN:
+        fleet.jobs[record.submission_id] = DONE
+        assert run.reconcile().records["single"].submission_id != record.submission_id
+
+
+@pytest.mark.parametrize("unknown_owner", [False, True])
+def test_external_lease_wait_excludes_unknown_owners(tmp_path, ledger, fleet, monkeypatch, unknown_owner):
+    owner = "f" * 64
+    if unknown_owner:
+        first = CampaignGraph(dict(first=task(placement="host:host_b")))
+        record = dag.Reconciler(first, fleet, ledger, tmp_path).reconcile().records["first"]
+        fleet.jobs[record.submission_id] = JobStatus(JobState.UNKNOWN)
+        owner = record.node_key
+    owners = {"host_a": owner}
+    monkeypatch.setattr(fleet, "lease_owners", lambda: owners, raising=False)
+    other = CampaignGraph(dict(work=task(placement="host:host_a", gpus=1)))
+    run = dag.Reconciler(other, fleet, ledger, tmp_path)
+    status = run.reconcile()
+    assert status.waiting == {"work": "host capacity busy"} and not status.records
+    assert status.waiting_for_lease is not unknown_owner
+    owners.clear()
+    assert run.reconcile().records["work"].submission_id
+
+
 @pytest.mark.parametrize("cores,memory", [(1, 100), (15, 1)])
 def test_bin_limits_and_late_bound_placement_cap(tmp_path, ledger, fleet, cores, memory):
     node = task(placement="cuda", cores=cores, memory_gib=memory)
@@ -576,6 +613,49 @@ def test_legacy_unpinned_charge_and_explicit_producer_subset(tmp_path, ledger, f
     assert fleet.specs[-1].resource_req.placement == "host:host_b"
 
 
+@pytest.mark.parametrize("shares", [2, 4])
+def test_multi_node_gpu_assignment_uses_one_share_count(tmp_path, ledger, fleet, shares):
+    fleet.capacities["host_b"] = replace(fleet.capacities["host_b"], shares_per_gpu=shares)
+    graph = CampaignGraph(dict(pair=task(placement="gpu", nodes=2, gpus=1)))
+    run = dag.Reconciler(graph, fleet, ledger, tmp_path)
+    if shares == 4:
+        assert "pair" in run.reconcile().records
+        spec, = fleet.specs
+        assert spec.resource_req.placement == "host:host_a,host_b"
+    else:
+        with pytest.raises(ValueError, match="insufficient host capacity"):
+            run.reconcile()
+        assert not fleet.specs
+
+
+def test_free_gpus_in_two_cohorts_cannot_form_a_pair(tmp_path, ledger, fleet):
+    fleet.capacities["discrete-b"] = replace(fleet.capacities["discrete"], host="discrete-b")
+    first = CampaignGraph(dict(a=task(placement="host:discrete", gpus=1),
+                               b=task(placement="host:host_a", gpus=1)))
+    records = dag.Reconciler(first, fleet, ledger, tmp_path).reconcile().records
+    pair = CampaignGraph(dict(pair=task(placement="gpu", nodes=2, gpus=1)))
+    run = dag.Reconciler(pair, fleet, ledger, tmp_path)
+    assert run.reconcile().waiting == {"pair": "host capacity busy"}
+    fleet.jobs[records["b"].submission_id] = DONE
+    assert "pair" in run.reconcile().records
+    assert fleet.specs[-1].resource_req.placement == "host:host_a,host_b"
+
+
+def test_reserve_partly_used_host_that_fits_a_shared_pair(tmp_path, ledger, fleet):
+    fleet.capacities["host_c"] = replace(fleet.capacities["host_a"], host="host_c")
+    first = CampaignGraph({h: task(placement=f"host:{h}", cores=20 if h != "host_c" else 1)
+                           for h in ("host_a", "host_b", "host_c")})
+    records = dag.Reconciler(first, fleet, ledger, tmp_path).reconcile().records
+    other = CampaignGraph(dict(pair=task(900, placement="cuda", nodes=2, gpus=1),
+                               backfill=task(60, placement="host:host_c", gpus=1)))
+    run = dag.Reconciler(other, fleet, ledger, tmp_path)
+    status = run.reconcile()
+    assert status.waiting == dict.fromkeys(other.nodes, "host capacity busy") and not status.records
+    fleet.jobs[records["host_a"].submission_id] = DONE
+    assert "pair" in run.reconcile().records
+    assert fleet.specs[-1].resource_req.placement == "host:host_a,host_c"
+
+
 @pytest.mark.parametrize("resources", [
     dict(memory_gib=1024), dict(cores=33), dict(gpus=2), dict(eligible_hosts=("host_a", "missing")),
     dict(nodes=2, exclusive="gb10", eligible_hosts=("host_a",)),
@@ -585,6 +665,28 @@ def test_impossible_requests_fail_before_any_submission(tmp_path, ledger, fleet,
     with pytest.raises(ValueError, match="capacity|eligible_hosts|no worker"):
         dag.Reconciler(graph, fleet, ledger, tmp_path).reconcile()
     assert not fleet.specs
+
+
+@pytest.mark.parametrize("resources", [dict(placement="rocm", exclusive="celestia", gpus=1),
+    dict(placement="x86_64", exclusive="dl380g10"), dict(placement="host:celestia,sparky", nodes=2)])
+def test_reconciler_refuses_unsupported_lease_or_multi_host_pin(tmp_path, ledger, fleet, resources):
+    for host, source in (("celestia", "discrete"), ("sparky", "host_a"), ("dl380g10", "cpu")):
+        fleet.capacities[host] = replace(fleet.capacities[source], host=host, host_only=host == "celestia")
+    graph = CampaignGraph(dict(work=task(**resources)))
+    with pytest.raises(ValueError, match="no worker"):
+        dag.Reconciler(graph, fleet, ledger, tmp_path).reconcile()
+    assert not fleet.specs
+
+
+def test_recovery_rejects_non_string_chosen_host(tmp_path, ledger, fleet):
+    graph = CampaignGraph(dict(work=task(placement="host:host_a")))
+    run = dag.Reconciler(graph, fleet, ledger, tmp_path)
+    record = run.reconcile().records["work"]
+    path = tmp_path / "intents" / f"{record.node_key}.1.json"
+    intent = json.loads(path.read_bytes()) | {"chosen_hosts": [["host_a"]]}
+    path.write_text(json.dumps(intent))
+    with pytest.raises(ValueError, match="chosen_hosts must be a non-empty string"):
+        run.reconcile()
 
 
 @pytest.mark.parametrize("abandon", [False, True])

@@ -40,13 +40,13 @@ def _placement(req, capacities):
 
 
 def _pool_hosts(capacities, pool):
-    return tuple(h for h, c in capacities.items() if pool == h or pool in c.exclusive_pools)
+    return tuple(h for h, c in capacities.items() if c.exclusive_pools and (pool == h or pool in c.exclusive_pools))
 
 
 def worker_hosts(req, capacities=None):
-    check.require(req.nodes == 1 or req.exclusive or req.placement.startswith("host:"),
-                  "multiple nodes require an exclusive pool or pinned hosts")
     if capacities is None:
+        check.require(req.nodes == 1 or req.exclusive or req.placement.startswith("host:"),
+                      "multiple nodes require an exclusive pool or pinned hosts")
         # Standalone native launch translation has no controller admission budget.
         return placement_hosts_for(req, _CAPACITY)
     eligible = eligible_hosts_for(req, capacities)
@@ -270,7 +270,7 @@ class FluxBackend:
         return "pq-" + DIRECT_ASCII_STRICT.sha256([str(self.records), lease.resource_id, lease.owner, lease.prior_attempts])
 
     def _lease_files(self):
-        for path in sorted(self.leases.glob("*.json")):
+        for path in sorted(self.leases.glob("*.json"), key=lambda path: path.stem):
             try:
                 raw, identity = read_document(path, 4096)
             except FileNotFoundError:
@@ -278,7 +278,7 @@ class FluxBackend:
             lease = _DrainLease(**decode_document(raw))
             check.integer(lease.prior_attempts, where="prior attempts", minimum=0)
             check.integer(lease.count, where="lease count", minimum=1)
-            check.require(lease.resource_id == path.stem and _pool_hosts(self._capacities, path.stem),
+            check.require(lease.resource_id == path.stem and path.stem in _pool_hosts(self._capacities, path.stem),
                           "invalid lease host")
             yield path, lease, identity
 

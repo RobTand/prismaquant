@@ -13,7 +13,7 @@ import sqlite3
 from .dag_graph import CampaignGraph
 from .dag_protocol import (
     DiskUsage, ExclusiveLease, FailureClass, JobBackend, JobSpec, JobState, JobStatus, LeasePool, ResourceReq,
-    SubmissionRecord, check, eligible_hosts_for, placement_limits,
+    SubmissionRecord, check, eligible_hosts_for, host_cohorts, placement_limits,
 )
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .mount_facts import descriptor_mount_id, find_mount
@@ -174,6 +174,8 @@ def _chosen_hosts(spec, lease, intent):
     req = spec.resource_req
     hosts = intent.get("chosen_hosts", [])
     check.require(isinstance(hosts, list), "invalid chosen_hosts")
+    for host in hosts:
+        check.string(host, where="chosen_hosts")
     pins = tuple(req.placement[5:].split(",")) if req.placement.startswith("host:") else ()
     chosen = lease.leased_hosts if lease else tuple(hosts) or pins
     if "chosen_hosts" in intent and (hosts or req.eligible_hosts or lease):
@@ -218,8 +220,7 @@ class _Fleet:
         for spec in unpinned:
             req = spec.resource_req
             eligible = eligible_hosts_for(req, capacities)
-            fitting = self.fitting(req, eligible, spec.node_key)
-            hosts = fitting + tuple(h for h in eligible if h not in fitting)
+            _, hosts = self.candidates(req, eligible, spec.node_key)
             self.charge(req, hosts[:req.nodes], spec.node_key)
 
     def charge(self, req, hosts, key):
@@ -248,27 +249,38 @@ class _Fleet:
 
         return tuple(sorted(filter(fits, eligible), key=score))
 
+    def candidates(self, req, eligible, key):
+        fitting = self.fitting(req, eligible, key)
+        ranked = fitting + tuple(h for h in eligible if h not in fitting)
+        hosts = max(host_cohorts(req, self.capacities, ranked), default=(),
+                    key=lambda group: min(req.nodes, sum(h in fitting for h in group)))
+        return tuple(h for h in hosts if h in fitting), hosts
+
+    def reserve(self, nodes, hosts, fitting):
+        ranked = sorted(hosts, key=lambda h: (h not in fitting, h in self.owners or self.count[h] > 0, h))
+        self.reserved.update(ranked[:nodes])
+
     def assign(self, spec, eligible, backend, prior):
         key, req = spec.node_key, spec.resource_req
-        fitting = self.fitting(req, eligible, key)
-        if not self.capacities or len(fitting) >= req.nodes:
-            if not prior:
-                check.require(backend.reconcile(key) is None, "submission without durable intent")
-            if not req.exclusive:
-                return fitting[:req.nodes], None
-            pool = LeasePool(str(req.exclusive), req.nodes, fitting)
-            try:
-                lease = backend.acquire_exclusive_lease(pool, key, req.ttl_s)
-            except BlockingIOError:
-                pass
-            else:
-                chosen = lease.leased_hosts
-                check.require(len(chosen) == req.nodes and (not self.capacities or set(chosen) <= set(fitting)),
-                              "lease outside eligible hosts")
-                return chosen, lease
-        if req.exclusive or req.nodes > 1:
-            hosts = sorted(eligible, key=lambda h: (h in self.owners or self.count[h] > 0, h))
-            self.reserved.update(hosts[:req.nodes])
+        fitting, hosts = self.candidates(req, eligible, key)
+        if self.capacities and len(fitting) < req.nodes:
+            if req.exclusive or req.nodes > 1:
+                self.reserve(req.nodes, hosts, fitting)
+            return None
+        if not prior:
+            check.require(backend.reconcile(key) is None, "submission without durable intent")
+        if not req.exclusive:
+            return fitting[:req.nodes], None
+        pool = LeasePool(str(req.exclusive), req.nodes, fitting)
+        try:
+            lease = backend.acquire_exclusive_lease(pool, key, req.ttl_s)
+        except BlockingIOError:
+            self.reserve(req.nodes, hosts, fitting)
+            raise
+        chosen = lease.leased_hosts
+        check.require(len(chosen) == req.nodes and (not self.capacities or set(chosen) <= set(fitting)),
+                      "lease outside eligible hosts")
+        return chosen, lease
 
 
 class Reconciler:
@@ -505,6 +517,11 @@ class Reconciler:
                 return result
             capacities = getattr(self.backend, "host_capacity", dict)()
             owners = getattr(self.backend, "lease_owners", dict)()
+            own_keys = {record.node_key for record in result.records.values()}
+            external_active = any(job.state in (JobState.PENDING, JobState.RUNNING)
+                                  for key, (_, _, job, _) in saved.items() if key not in own_keys)
+            unknown_owners = {key for key, (_, _, job, _) in saved.items() if job.state == JobState.UNKNOWN}
+            external_wait = external_active or any(owner not in unknown_owners for owner in owners.values())
             fleet = _Fleet(capacities, owners, saved)
             limit = self.max_concurrent or (None if capacities else 8)
             slots = limit - fleet.active.total() if limit else len(result.bound)
@@ -513,18 +530,25 @@ class Reconciler:
                 key, req = bound.spec.node_key, bound.spec.resource_req
                 if slots <= 0:
                     result.waiting[name] = "concurrency limit"
+                    result.waiting_for_lease |= external_wait
                     continue
                 if req.placement in self.caps and fleet.active[req.placement] >= self.caps[req.placement]:
                     result.waiting[name] = f"concurrency limit on {req.placement}"
+                    result.waiting_for_lease |= external_wait
                     continue
                 claims = self._claims(req, result, name)
                 if claims is None:
                     continue
                 prior = result.records.get(name)
-                assignment = fleet.assign(bound.spec, eligible, self.backend, prior)
+                try:
+                    assignment = fleet.assign(bound.spec, eligible, self.backend, prior)
+                except BlockingIOError:
+                    result.waiting[name] = "exclusive resource busy"
+                    result.waiting_for_lease = True
+                    continue
                 if assignment is None:
                     result.waiting[name] = "exclusive resource busy" if req.exclusive else "host capacity busy"
-                    result.waiting_for_lease |= bool(req.exclusive)
+                    result.waiting_for_lease |= external_wait
                     continue
                 chosen, lease = assignment
                 if capacities:

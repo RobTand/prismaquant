@@ -26330,12 +26330,15 @@ The scheduler computes the critical path from each node to its most distant leaf
 It adds the node's `estimated_duration_s` or `walltime_s` to the longest remaining child path.
 It orders ready jobs by longest path, longest processing time, fewest eligible hosts and graph order.
 When capacity or a lease blocks a job, it checks the remaining jobs for backfill.
-For an exclusive or multi-host job, it reserves up to the requested host count for that tick, with idle hosts first.
+For an exclusive or multi-host job, it reserves up to the requested host count for that tick, with hosts that fit first.
 A byte limit does not reserve hosts. CPU jobs prefer CPU-only hosts. GPU jobs prefer hosts outside exclusive pools and smaller memory budgets.
+Live attempts from other campaigns and external leases can keep a blocked campaign polling.
+An unknown attempt keeps its charges and leases until resolution.
 
 The scheduler intersects placement, device, memory, core and lease requirements with the optional `ResourceReq.eligible_hosts` list.
 It refuses unknown producers and requests that cannot fit on an idle fleet.
-Flux keeps host-only producers outside its portable pool. Use `gpu` to consider all GPU hosts.
+Flux keeps host-only producers outside its portable pool and all multi-host jobs.
+Each multi-host GPU job uses hosts with the same share count per GPU. Only hosts in exclusive pools can take exclusive leases.
 The controller pins the selected hosts in the launch and saves `chosen_hosts` and the logical placement in the attempt intent.
 A node with `bind_host` writes its producer settings to an immutable `request-<attempt>.json`.
 Other nodes use `request.json`. Recovery and abandonment check the exact request SHA-256.

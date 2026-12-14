@@ -33,6 +33,11 @@ def placement_limits(limits):
             for name, cap in check.mapping(limits, where="max_concurrent_per_placement").items()}
 
 
+def _check_host(host):
+    check.string(host, where="host")
+    check.require(not set(host) & set(",/") and host not in (".", ".."), "invalid host")
+
+
 @dataclass(frozen=True)
 class HostCapacity:
     host: str
@@ -47,10 +52,10 @@ class HostCapacity:
     shared_memory_gib: int | None = None
 
     def __post_init__(self):
-        for name in ("host", "platform", "arch"):
+        for name in ("platform", "arch"):
             check.string(getattr(self, name), where=name)
         check.require(self.arch == self.platform.partition("-")[0], "architecture differs from platform")
-        check.require(not set(self.host) & set(",/") and self.host not in (".", ".."), "invalid host")
+        _check_host(self.host)
         check.integer(self.gpus, where="gpus", minimum=0)
         for name in ("cores", "memory_gib", "shares_per_gpu"):
             check.integer(getattr(self, name), where=name, minimum=1)
@@ -69,6 +74,9 @@ class LeasePool(str):
     def __new__(cls, pool, nodes, hosts=()):
         value = super().__new__(cls, check.string(pool, where="exclusive pool"))
         value.nodes = check.integer(nodes, where="lease count", minimum=1)
+        check.require(isinstance(hosts, tuple), "lease hosts must be a tuple")
+        for host in hosts:
+            _check_host(host)
         value.hosts = hosts
         return value
 
@@ -144,9 +152,20 @@ def placement_hosts_for(req: ResourceReq, capacities: Mapping[str, HostCapacity]
         return placement in (cap.platform, cap.platform.partition("-")[2], *cap.exclusive_pools)
 
     hosts = tuple(h for h, c in capacities.items() if (not allowed or h in allowed) and matches(c)
-                  and c.gpus >= req.gpus and (not req.exclusive or req.exclusive == h or req.exclusive in c.exclusive_pools))
+                  and c.gpus >= req.gpus and (req.nodes == 1 or not c.host_only)
+                  and (not req.exclusive or c.exclusive_pools and (req.exclusive == h or req.exclusive in c.exclusive_pools)))
     check.require(len(hosts) >= req.nodes, f"no worker for placement {placement} and lease {req.exclusive} ({req.nodes} nodes)")
     return hosts
+
+
+def host_cohorts(req, capacities, hosts):
+    """Group multi-node GPU hosts by the share count of one GPU."""
+    if req.nodes == 1 or not req.gpus:
+        return (hosts,)
+    cohorts = {}
+    for host in hosts:
+        cohorts.setdefault(capacities[host].shares_per_gpu, []).append(host)
+    return cohorts.values()
 
 
 def eligible_hosts_for(req: ResourceReq, capacities: Mapping[str, HostCapacity]) -> tuple[str, ...]:
@@ -155,7 +174,8 @@ def eligible_hosts_for(req: ResourceReq, capacities: Mapping[str, HostCapacity])
         return (req.cores <= cap.cores and req.memory_gib <= cap.memory_gib
                 and (req.exclusive or cap.shared_memory_gib is None or req.memory_gib <= cap.shared_memory_gib))
 
-    hosts = tuple(sorted(h for h in placement_hosts_for(req, capacities) if fits(capacities[h])))
+    candidates = tuple(h for h in placement_hosts_for(req, capacities) if fits(capacities[h]))
+    hosts = tuple(sorted(h for group in host_cohorts(req, capacities, candidates) if len(group) >= req.nodes for h in group))
     check.require(len(hosts) >= req.nodes, f"insufficient host capacity for {req.placement} ({req.nodes} nodes)")
     return hosts
 
@@ -190,6 +210,7 @@ class ExclusiveLease:
     def __post_init__(self):
         hosts = tuple(self.resource_id.split(","))
         check.require(all(hosts) and hosts == tuple(sorted(set(hosts)))
+                      and isinstance(self.hosts, (tuple, list))
                       and (not self.hosts or tuple(self.hosts) == hosts), "invalid exclusive host roster")
         object.__setattr__(self, "hosts", hosts)
 
