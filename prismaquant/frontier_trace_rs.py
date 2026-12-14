@@ -203,7 +203,7 @@ def route_trace(payload: bytes | str | dict) -> tuple[dict, str, dict, dict | No
         if not isinstance(payload, bytes):
             raise TypeError("expected bytes, text or a JSON object")
     except (TypeError, ValueError, RecursionError) as exc:
-        raise FrontierTraceRsError(f"cannot encode route trace: {exc}") from exc
+        raise TraceDeclined(f"cannot encode route trace: {exc}") from exc
     return _checked_trace(_ft_exchange(memfd, payload))
 
 
@@ -221,6 +221,16 @@ def _require_plain(value) -> None:
         for key, item in value.items():
             _require_plain(key)
             _require_plain(item)
+
+
+def decode_trace_json(payload: bytes | str):
+    """Read trace JSON with the engine's duplicate-key and Unicode checks."""
+    if isinstance(payload, bytes):
+        payload = payload.decode("utf-8")
+    doc = strict_json_loads(payload, duplicate=lambda key: ValueError(f"duplicate JSON key {key!r}"),
+                            constant=lambda name: ValueError(f"non-finite constant {name}"))
+    _require_plain(doc)
+    return doc
 
 
 def _count(value) -> bool:
@@ -252,9 +262,7 @@ def _is_text_list(value) -> bool:
 
 def _checked_trace(reply: bytes) -> tuple[dict, str, dict, dict | None]:
     try:
-        doc = strict_json_loads(reply.decode("utf-8"), duplicate=lambda _: ValueError("duplicate key"),
-                                constant=lambda name: ValueError(f"non-finite constant {name}"))
-        _require_plain(doc)
+        doc = decode_trace_json(reply)
         histogram, modules, header = doc["histogram"], doc["modules"], doc["header"]
         grade, tokens = doc["grade"], doc["token_counts"]
         exact = grade == "exact"

@@ -141,6 +141,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from collections import Counter
 from typing import Any, Mapping, Never, Sequence
 
@@ -184,6 +185,12 @@ _LABEL_RANK = re.compile(r"^rank([0-9]+)(?::|$)")
 #: together: the names, the objects that have no stable name, and the
 #: dispatches that arrived without one.
 _IDENTITY_ENTRY_FIELDS = ("module_names", "unnamed_modules", "dispatches_without_prefix")
+_COUNTER_FIELDS = ("policy", "shape", "symbol", "decoder", "contract", "kind")
+_TRACE_SHAPE = re.compile(r"M(\*|[0-9]+):N([0-9]+):K([0-9]+)")
+
+
+def _wire_int(value: Any, minimum: int = 0) -> bool:
+    return type(value) is int and minimum <= value < 2**63
 
 
 class TesseraRouteTraceError(ValueError):
@@ -198,17 +205,19 @@ def _key(family: str, kind: str, contract: str) -> str:
     return f"{family}/{kind}/{contract}"
 
 
-def _decode(payload: Any, *, where: str) -> Mapping[str, Any]:
+def _decode(payload: Any, *, where: str, strict: bool = False) -> Mapping[str, Any]:
     """JSON-decode and schema-check one trace file."""
     if isinstance(payload, (bytes, str)):
         try:
-            payload = json.loads(payload)
-        except ValueError as exc:
+            payload = frontier_trace_rs.decode_trace_json(payload) if strict else json.loads(payload)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise RouteTraceNotVerified(
                 f"{where}: not readable JSON ({exc}); a partial or truncated "
                 "trace is not an observation") from exc
+        except (ValueError, RecursionError) as exc:
+            raise TesseraRouteTraceError(f"{where}: malformed JSON ({exc})") from exc
     if not isinstance(payload, Mapping):
-        raise RouteTraceNotVerified(f"{where}: trace is not a JSON object")
+        raise TesseraRouteTraceError(f"{where}: trace is not a JSON object")
     if payload.get("schema") != ROUTE_TRACE_SCHEMA:
         raise RouteTraceNotVerified(
             f"{where}: schema {payload.get('schema')!r} is not "
@@ -218,58 +227,99 @@ def _decode(payload: Any, *, where: str) -> Mapping[str, Any]:
 
 def _explain_decline(payload: Any, *, where: str) -> Never:
     """Classify an engine refusal. No diagnostic can supply a served observation."""
-    doc = _decode(payload, where=where)
+    doc = _decode(payload, where=where, strict=True)
     entries = doc.get("entries")
-    if not isinstance(entries, list) or not entries:
-        raise RouteTraceNotVerified(f"{where}: trace records no served dispatch")
+    if not isinstance(entries, list):
+        raise TesseraRouteTraceError(f"{where}: entries must be a list")
     if doc.get("rank_conflict") is not None:
         raise TesseraRouteTraceError(f"{where}: the serve recorded a later disagreeing rank identity")
-    if doc.get("world_size") == 0:
-        raise TesseraRouteTraceError(f"{where}: header world_size must be a positive integer")
 
     version = doc.get("identity_version")
+    rank, world = doc.get("rank"), doc.get("world_size")
+    platform, source = doc.get("platform"), doc.get("rank_source")
+    if version is not None and not _wire_int(version, -(2**63)):
+        raise TesseraRouteTraceError(f"{where}: header identity_version must be an integer")
+    if rank is not None and not _wire_int(rank):
+        raise TesseraRouteTraceError(f"{where}: header rank must be a non-negative integer")
+    if world is not None and (not _wire_int(world, 1) or (rank is not None and rank >= world)):
+        raise TesseraRouteTraceError(f"{where}: header world_size must be a positive integer greater than rank")
+    if platform is not None and not isinstance(platform, str):
+        raise TesseraRouteTraceError(f"{where}: header platform must be a string")
+    if source is not None and not isinstance(source, str):
+        raise TesseraRouteTraceError(f"{where}: header rank_source must be a string")
+
+    compiled = incomplete = no_prefix = False
+    identity_fields = 0 if version is None else len(_IDENTITY_ENTRY_FIELDS)
+    counters: set[tuple[str, ...]] = set()
     witnesses: dict[int, set[str]] = {}
     totals: Counter = Counter()
+    max_digits = sys.get_int_max_str_digits()
     for entry in entries:
         if not isinstance(entry, Mapping):
             raise TesseraRouteTraceError(f"{where}: entry is not an object")
-        shape = entry.get("shape")
-        if isinstance(shape, str) and shape.startswith("M*:"):
-            raise RouteTraceNotVerified(f"{where}: compiled trace has no launch count")
-        if not isinstance(shape, str) or not re.fullmatch(r"M[0-9]+:N[0-9]+:K[0-9]+", shape):
+        for key in _COUNTER_FIELDS:
+            if not isinstance(entry.get(key), str) or not entry[key]:
+                raise TesseraRouteTraceError(f"{where}: invalid {key}")
+        counter = tuple(entry[key] for key in _COUNTER_FIELDS)
+        policy, shape, _, _, _, kind = counter
+        family, _, residency = policy.partition(":")
+        if not family or not residency:
+            raise TesseraRouteTraceError(f"{where}: invalid policy")
+        if kind not in ("dense", "moe"):
+            raise TesseraRouteTraceError(f"{where}: invalid kind")
+        if counter in counters:
+            raise TesseraRouteTraceError(f"{where}: duplicate counter key")
+        counters.add(counter)
+        match = _TRACE_SHAPE.fullmatch(shape)
+        if not match or (max_digits and any(len(digits) > max_digits for digits in match.groups())):
             raise TesseraRouteTraceError(f"{where}: invalid shape")
-        try:
-            tokens = int(shape.partition(":")[0][1:])
-        except ValueError as exc:
-            raise TesseraRouteTraceError(f"{where}: invalid token count") from exc
+        token_text = match[1]
+        tokens = None if token_text == "*" else int(token_text)
+        if tokens is not None and tokens >= 2**64:
+            raise TesseraRouteTraceError(f"{where}: invalid token count")
+        compiled |= tokens is None
+        if not _wire_int(entry.get("launches"), 1):
+            raise TesseraRouteTraceError(f"{where}: invalid launch count")
         modules = entry.get("modules")
-        if type(modules) is not int or modules <= 0:
+        if not _wire_int(modules, 1):
             raise TesseraRouteTraceError(f"{where}: invalid module count")
-        totals[tokens] += modules
         names, unnamed, prefixless = (entry.get(key) for key in _IDENTITY_ENTRY_FIELDS)
-        if version is None and names is unnamed is prefixless is None:
-            continue
-        if version != IDENTITY_VERSION or names is None or unnamed is None or prefixless is None:
-            raise RouteTraceNotVerified(f"{where}: entries must name their modules under identity_version 1")
-        if (not isinstance(names, list) or any(not isinstance(name, str) or not name for name in names)
-                or type(unnamed) is not int or unnamed < 0 or type(prefixless) is not int or prefixless < 0
-                or len(names) + unnamed != modules):
+        if ((names is not None and (not isinstance(names, list)
+                                     or any(not isinstance(name, str) or not name for name in names)))
+                or (unnamed is not None and not _wire_int(unnamed))
+                or (prefixless is not None and not _wire_int(prefixless))
+                or (names is not None and unnamed is not None and len(names) + unnamed != modules)):
             raise TesseraRouteTraceError(f"{where}: invalid identity for modules={modules}")
-        if unnamed or prefixless:
-            raise RouteTraceNotVerified(
-                f"{where}: the serve reports modules with no stable prefix and a count is not a name")
+        if names is not None and len(set(names)) != len(names):
+            raise TesseraRouteTraceError(f"{where}: repeated module name in one entry")
+        incomplete |= sum(value is not None for value in (names, unnamed, prefixless)) != identity_fields
+        no_prefix |= bool(unnamed or prefixless)
+        if tokens is None:
+            continue
+        totals[tokens] += modules
+        if names is None:
+            continue
         seen = witnesses.setdefault(tokens, set())
         for name in names:
             if name in seen:
                 raise TesseraRouteTraceError(f"{where}: module {name!r} dispatched under multiple entries at M={tokens}")
             seen.add(name)
 
+    if not entries:
+        raise RouteTraceNotVerified(f"{where}: trace records no served dispatch")
+    if compiled:
+        raise RouteTraceNotVerified(f"{where}: compiled trace has no launch count")
+    if incomplete or version not in (None, IDENTITY_VERSION):
+        raise RouteTraceNotVerified(f"{where}: entries must name their modules under identity_version 1")
+    if no_prefix:
+        raise RouteTraceNotVerified(
+            f"{where}: the serve reports modules with no stable prefix and a count is not a name")
     if version is not None:
-        if doc.get("rank") is None or doc.get("world_size") is None or doc.get("rank_source") != RANK_SOURCE:
+        if rank is None or world is None or source != RANK_SOURCE:
             raise RouteTraceNotVerified(f"{where}: rank, world_size or rank_source is unknown")
         if "rank_conflict" not in doc:
             raise RouteTraceNotVerified(f"{where}: the header carries no rank_conflict field")
-        if doc.get("platform") in (None, ""):
+        if platform in (None, ""):
             raise RouteTraceNotVerified(f"{where}: process never latched a platform")
     if len(set(totals.values())) > 1:
         raise TesseraRouteTraceError(f"{where}: module count differs between token counts")
@@ -656,7 +706,9 @@ def _compare_route_traces(
             where = f"trace[{label}]"
             try:
                 headers[label], grades[label], served_by_rank[label], modules = frontier_trace_rs.route_trace(payload)
-            except frontier_trace_rs.TraceDeclined:
+            except frontier_trace_rs.TraceDeclined as exc:
+                if exc.__cause__ is not None:
+                    raise TesseraRouteTraceError(f"{where}: {exc}") from exc
                 _explain_decline(payload, where=where)
             if grades[label] == EXACT:
                 served_modules[label] = modules

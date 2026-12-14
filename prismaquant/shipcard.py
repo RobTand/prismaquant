@@ -621,7 +621,7 @@ def compute_model_sha(
 def _model_shas(model_dir, scopes) -> list[str]:
     """Hash every requested scope in one Rust pass."""
     return shipcard_rs.run_shipcard(
-        shipcard_rs.shipcard_engine(), "identity", root=model_dir,
+        shipcard_rs.shipcard_engine(), "identity", root=Path(model_dir),
         scopes=[[bool(flag) for flag in scope] for scope in scopes])
 
 

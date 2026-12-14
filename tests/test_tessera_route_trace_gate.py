@@ -20,6 +20,7 @@ import copy
 import json
 import pathlib
 from functools import cache
+from types import MappingProxyType
 
 import pytest
 
@@ -171,6 +172,38 @@ def test_engine_decline_cannot_qualify_a_valid_serve(monkeypatch):
     assert verdict["status"] == gate.REFUSED
     assert verdict["exact_module_qualified"] is False
     assert verdict["served_by_rank"] == {} and verdict["served_modules"] is None
+
+
+def test_engine_failure_propagates(monkeypatch):
+    def fail(*args):
+        raise frontier_trace_rs.FrontierTraceRsError("engine exited 17")
+
+    monkeypatch.setattr(frontier_trace_rs, "_ft_exchange", fail)
+    with pytest.raises(frontier_trace_rs.FrontierTraceRsError, match="engine exited 17") as exc:
+        _compare_exact(_exact_traces())
+    assert type(exc.value) is frontier_trace_rs.FrontierTraceRsError
+
+
+@pytest.mark.parametrize("damage", [
+    pytest.param(lambda _: [], id="list"),
+    pytest.param(lambda _: 123, id="integer"),
+    pytest.param(lambda _: True, id="boolean"),
+    pytest.param(lambda doc: {**doc, "identity_version": float("nan")}, id="nan"),
+    pytest.param(lambda _: "\ud800", id="surrogate"),
+    pytest.param(MappingProxyType, id="mapping-proxy"),
+])
+def test_unencodable_trace_is_refused_on_compare_and_replay(tmp_path, contract, damage):
+    model_dir, path = _artifact(tmp_path)
+    card = shipcard.load_shipcard(path)
+    record = _producer_record(model_dir, path, _artifact_identity(model_dir))
+    trace = damage(record["route_traces"][0]["trace"])
+    verdict = _compare([("rank0", trace), _fixture_traces()[1]])
+    assert verdict["status"] == gate.REFUSED
+    assert "cannot encode route trace" in verdict["detail"]
+    record["route_traces"][0]["trace"] = trace
+    card["slots"]["route.trace"] = record
+    assert any(p.startswith("route.trace: REFUSED:") and "cannot encode route trace" in p
+               for p in shipcard.verify(card, model_dir=model_dir))
 
 
 def test_a_module_absent_at_one_token_count_is_refused():
@@ -720,6 +753,45 @@ def test_missing_identity_is_not_verified_and_never_read_as_v1(damage):
     assert verdict["status"] == gate.NOT_VERIFIED, verdict["detail"]
     assert verdict["detail"].startswith("NOT VERIFIED")
     assert verdict["exact_module_qualified"] is False
+
+
+@pytest.mark.parametrize("field,value", [
+    ("identity_version", "1"), ("identity_version", True), ("identity_version", []),
+    ("rank", -1), ("rank", "0"), ("rank", True), ("rank", 2),
+    ("world_size", -1), ("world_size", "2"), ("world_size", 0),
+    ("platform", 123), ("rank_source", 123),
+])
+def test_malformed_header_is_refused_before_missing_identity(field, value):
+    label, trace = _exact_traces()[0]
+    trace.pop("rank_conflict")
+    trace[field] = value
+    verdict = _compare_exact([(label, trace)], expected_ranks=1)
+    assert verdict["status"] == gate.REFUSED, verdict["detail"]
+    assert field in verdict["detail"]
+
+
+@pytest.mark.parametrize("damage,detail", [
+    (lambda entries: {}, "entries must be a list"),
+    (lambda entries: [*entries, 3], "entry is not an object"),
+    (lambda entries: [*entries, entries[0]], "duplicate counter key"),
+    (lambda entries: [{**entries[0], "modules": 2, "module_names": ["x", "x"]}],
+     "repeated module name"),
+    *[(lambda entries, field=field, value=value: [*entries[:-1], {**entries[-1], field: value}], detail)
+      for field, value, detail in (
+          ("policy", "tessera", "invalid policy"), ("kind", "routed", "invalid kind"),
+          ("launches", False, "invalid launch count"), ("modules", 0, "invalid module count"),
+          ("symbol", "", "invalid symbol"), ("decoder", [], "invalid decoder"),
+          ("contract", None, "invalid contract"), ("shape", "M*:garbage", "invalid shape"),
+      )],
+])
+@pytest.mark.parametrize("version", [None, 2])
+def test_malformed_entries_are_refused_before_missing_or_unknown_identity(damage, detail, version):
+    label, trace = _exact_traces()[0]
+    trace["identity_version"] = version
+    trace["entries"] = damage(trace["entries"])
+    verdict = _compare_exact([(label, trace)], expected_ranks=1)
+    assert verdict["status"] == gate.REFUSED, verdict["detail"]
+    assert detail in verdict["detail"]
 
 
 def test_identity_version_without_names_is_refused():

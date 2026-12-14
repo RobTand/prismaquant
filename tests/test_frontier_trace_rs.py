@@ -153,7 +153,7 @@ def test_clean_decline_is_an_error(engine):
 @pytest.mark.parametrize("payload", [{"a": float("nan")}, bytearray(b"{}"), "\ud800", None, 7])
 def test_unencodable_input_fails_closed(engine, payload):
     engine(code=17)
-    with pytest.raises(rs.FrontierTraceRsError, match="cannot encode"):
+    with pytest.raises(rs.TraceDeclined, match="cannot encode"):
         rs.route_trace(payload)
 
 
