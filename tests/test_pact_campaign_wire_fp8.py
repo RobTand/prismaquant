@@ -587,8 +587,10 @@ def _embedding_spec(tmp_path, **settings):
                   num_hidden_layers=1, tie_word_embeddings=False)
     cfg = wire.write(tmp_path, "config.json", wire.codec.encoded(config))
     weights = tmp_path / "model.safetensors"
-    save_file({name: torch.zeros(64, 256, dtype=torch.bfloat16) for name in (key, "lm_head.weight")}, weights)
+    table = torch.arange(64 * 256, dtype=torch.float32).sin().reshape(64, 256).bfloat16()
+    save_file({key: table, "lm_head.weight": table.flip(0)}, weights)
     topology = wire.write(tmp_path, "topology.json", b"{}")
+    # TP1 holds 131072 table bytes, 7680 body bytes, 704 scale bytes and 2304 column bytes.
     embedding = dict(tensor=key, owner="model.embed_tokens", shape=[64, 256], format="TESSERA_E2M1_K2_R896",
                      entry=dict(grid="E2M1x2", q256=896), resident_bytes_by_rank=[141760])
     plan = dict(model=str(tmp_path), tensor_parallel=1, config_sha256=cfg["sha256"], index_sha256=None,
@@ -830,6 +832,9 @@ def test_hout_subset_preserves_manifest_and_vector_checks(tmp_path, monkeypatch,
         refuse("unit roster")
     selected.clear()
     refuse("unit roster")
+    selected.update(vectors)
+    refuse("unit roster")
+    selected.clear()
     for vector in (torch.ones(2), torch.ones(3, dtype=torch.int32), torch.tensor([1., 2., float("nan")]),
                    torch.tensor([1., 0., 3.])):
         selected["z"] = vector
