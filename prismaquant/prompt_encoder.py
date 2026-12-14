@@ -44,6 +44,20 @@ def _member(root, name):
     return target
 
 
+def checkpoint_reference_impl_files(directory, config=None):
+    """Hash the declared reference files without importing checkpoint code."""
+    root = Path(directory).resolve(strict=True)
+    if config is None:
+        config = json.loads((root / "config.json").read_bytes())
+    files = {}
+    spec = model_structure_metadata.checkpoint_capabilities(config)
+    for name in spec.reference_impl_files:
+        path = _member(root, name)
+        _CHECK.require(path.is_file(), f"invalid reference implementation file {name!r}")
+        files[name] = bytes_sha256hex(path.read_bytes())
+    return files
+
+
 def _identity_files(root, names):
     """Keep the declared names, including aliases, but check every link before descent."""
     def visit(name, ancestors):

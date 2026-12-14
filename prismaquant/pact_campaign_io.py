@@ -568,6 +568,15 @@ def require_trace_pair(spec, base, *, plan=None, fit=None, gate=None, calibratio
             raise TraceDisjointnessError("tokenizer_sha256", "plan pin differs from the campaign model's tokenizer identity")
         if identity != fit_m["tokenizer_sha256"]:
             raise TraceDisjointnessError("tokenizer_sha256", "differs from the campaign model's tokenizer identity")
+        if not unmounted:
+            from .prompt_encoder import checkpoint_reference_impl_files
+            try:
+                references = checkpoint_reference_impl_files(plan["model"])
+            except (OSError, ValueError) as error:
+                raise TraceDisjointnessError("checkpoint", f"cannot read reference implementation: {error}") from error
+            extras = {k: v for k, v in files.items() if k not in ("config.json", INDEX) and not k.endswith(".safetensors")}
+            if references != extras:
+                raise TraceDisjointnessError("checkpoint", "reference implementation differs from sampled checkpoint")
     return fit_m, gate_m
 
 

@@ -2254,3 +2254,24 @@ def test_mla_fit_passes_match_native_grams_and_files(model_type, tmp_path):
         actual, records, entries = run(*case)
         assert actual.keys() == grams.keys() and all(torch.equal(actual[k], g) for k, g in grams.items())
         assert records == manifest and entries == files
+
+
+def test_verified_vendored_replay_refuses_unregistered_and_changed_code(monkeypatch):
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    stage.profile_from_config({"model_type": "deepseek_v41_text"})
+    cfg = AutoConfig.for_model("deepseek_v41_text", vocab_size=16, hidden_size=8, num_hidden_layers=1,
+                               head_dim=32, q_lora_rank=8, o_lora_rank=8, qk_rope_head_dim=8, num_attention_heads=1,
+                               o_groups=1, n_routed_experts=2, num_experts_per_tok=1, moe_intermediate_size=4)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(6379)
+        model = AutoModelForCausalLM.from_config(cfg).eval().requires_grad_(False)
+    assert stage._stock_replay_forwards(model)
+    stage.grouped_experts.use(model)
+    assert stage._replay_layers(model) is not None
+    with monkeypatch.context() as patch:
+        patch.delitem(AutoModelForCausalLM._model_mapping._extra_content, type(cfg))
+        assert not stage._stock_replay_forwards(model)
+    layer = model.model.layers[0]
+    monkeypatch.setattr(type(layer), "forward", lambda self, x: x)
+    assert not stage._stock_replay_forwards(model)

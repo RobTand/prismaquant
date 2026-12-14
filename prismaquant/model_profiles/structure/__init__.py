@@ -398,6 +398,9 @@ class ModelStructureSpec(CheckpointCapabilities):
     priority: int = SPEC_DEFAULT_PRIORITY
     supported_lanes: tuple[str, ...] = ()
     preferred_lane: str | None = None
+    file_backed_tables: tuple[str, ...] | None = None
+    checkpoint_to_live: tuple[NameRewriteRule, ...] = ()
+    scale_suffix: str | None = None
     live_to_recipe: tuple[NameRewriteRule, ...] = ()
     recipe_to_source: tuple[NameRewriteRule, ...] = ()
     recipe_to_vllm: tuple[NameRewriteRule, ...] = ()
@@ -416,6 +419,7 @@ class ModelStructureSpec(CheckpointCapabilities):
     passthrough_prefixes: tuple[str, ...] = ()
     pinned_names: tuple[str, ...] = ()
     stage_text_only_strip_keys: tuple[str, ...] | None = None
+    text_only_strip_suffixes: tuple[str, ...] = ()
     stage_text_only_promote_inner_model_type: bool | None = None
     body_layer_prefix: str | None = None
     mtp_layer_prefix: str | None = None
@@ -435,6 +439,18 @@ class ModelStructureSpec(CheckpointCapabilities):
         naming = payload.get("naming") or {}
         moe = payload.get("moe") or {}
         packed_payload = payload.get("packed_experts")
+        merges = tuple(ConcatMergeSpec.from_dict(entry) for entry in payload.get("concat_merges", ()))
+        if packed_payload and merges:
+            # A numbered expert merge belongs to the 3-D packer. Its sources
+            # must never enter the ordinary 1:1 dense dependency map.
+            splits = dict(packed_payload.get("projection_splits", {}))
+            for merge in merges:
+                if merge.target_suffix in packed_payload.get("param_names", ()):
+                    if merge.dim or merge.target_suffix in splits:
+                        raise ValueError("packed concat needs one row order on dimension zero")
+                    splits[merge.target_suffix] = [s.removesuffix(".weight") for s in merge.source_suffixes]
+            packed_payload = dict(packed_payload, projection_splits=splits)
+            merges = tuple(m for m in merges if m.target_suffix not in splits)
         runtime = payload.get("runtime_requirements") or {}
         probe = payload.get("probe") or {}
         staging = payload.get("staging") or {}
@@ -475,6 +491,9 @@ class ModelStructureSpec(CheckpointCapabilities):
             priority=int(payload.get("priority", SPEC_DEFAULT_PRIORITY)),
             supported_lanes=supported_lanes,
             preferred_lane=preferred_lane,
+            file_backed_tables=_optional_str_tuple(payload.get("file_backed_tables")),
+            checkpoint_to_live=_rules(naming.get("checkpoint_to_live")),
+            scale_suffix=_optional_str(naming.get("scale_suffix")),
             live_to_recipe=_rules(naming.get("live_to_recipe")),
             recipe_to_source=_rules(naming.get("recipe_to_source")),
             recipe_to_vllm=_rules(naming.get("recipe_to_vllm")),
@@ -486,10 +505,7 @@ class ModelStructureSpec(CheckpointCapabilities):
                 FusedGroupSpec.from_dict(entry)
                 for entry in payload.get("fused_groups", ())
             ),
-            concat_merges=tuple(
-                ConcatMergeSpec.from_dict(entry)
-                for entry in payload.get("concat_merges", ())
-            ),
+            concat_merges=merges,
             packed_experts=PackedExpertSpec.from_dict(
                 packed_payload or {},
                 declared=packed_payload is not None,
@@ -517,6 +533,7 @@ class ModelStructureSpec(CheckpointCapabilities):
                 str(v) for v in payload.get("passthrough_prefixes", ())
             ),
             pinned_names=tuple(str(v) for v in payload.get("pinned_names", ())),
+            text_only_strip_suffixes=_optional_str_tuple(staging.get("text_only_strip_suffixes")) or (),
             stage_text_only_strip_keys=_optional_str_tuple(
                 staging.get("text_only_strip_keys")
                 if "text_only_strip_keys" in staging else None

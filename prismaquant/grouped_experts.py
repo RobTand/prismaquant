@@ -11,6 +11,7 @@ count (expert-parallel sentinels) contribute nothing.
 rows, and returns two zero ``taps`` whose gradients are the gate/up and down outputs' cotangents.
 """
 from functools import cache
+import math
 
 
 def _gemm(a, b, *, offs, rows=None, scale=None):
@@ -48,21 +49,35 @@ def _function():
     import torch
     from torch.nn import functional as F
 
+    with torch.inference_mode(False), torch.enable_grad():
+        boundary = torch.tensor(1.0, device="cpu", dtype=torch.float32, requires_grad=True)
+        boundary.clamp(max=1.0).backward()
+    clipped = torch.gt if boundary.grad.item() else torch.ge
+
+    def branches(gate, up, limit, pre):
+        if limit:
+            return gate.float().clamp(max=limit), up.float().clamp(-limit, limit)
+        return (gate.float(), up.float()) if pre else (gate, up)
+
     class Experts(torch.autograd.Function):
         @staticmethod
-        def forward(up_w, down_w, hidden, ids, weights, record, *taps):
+        def forward(up_w, down_w, hidden, ids, weights, record, limit, pre, *taps):
             tokens, pairs, ends, inverse = expert_rows(ids, up_w.shape[0])
             gate, up = _gemm(hidden, up_w.transpose(-2, -1), offs=ends, rows=tokens).chunk(2, -1)
+            gate, up = branches(gate, up, limit, pre)
             mid = F.silu(gate) * up
+            routed = weights.reshape(-1)[pairs].unsqueeze(-1)
+            mid = (routed * mid if pre else mid).to(hidden.dtype)
             out = _gemm(mid, down_w.transpose(-2, -1), offs=ends)
             if record is not None:
                 record.update(rows=tokens, ends=ends, gate_up_proj=hidden[tokens], down_proj=mid)
-            weighted = out * weights.reshape(-1)[pairs].unsqueeze(-1).to(out.dtype)
-            return weighted[inverse].view(*ids.shape, -1).float().sum(-2).to(hidden.dtype)
+            weighted = out if pre else out * routed.to(out.dtype)
+            result = weighted[inverse].view(*ids.shape, -1).float().sum(-2)
+            return result if pre else result.to(hidden.dtype)
 
         @staticmethod
         def setup_context(ctx, inputs, output):
-            up_w, down_w, hidden, ids, weights, _, *taps = inputs
+            up_w, down_w, hidden, ids, weights, _, ctx.limit, ctx.pre, *taps = inputs
             ctx.taps = len(taps)
             ctx.save_for_backward(up_w, down_w, hidden, ids, weights)
 
@@ -71,22 +86,37 @@ def _function():
             up_w, down_w, hidden, ids, weights = ctx.saved_tensors
             tokens, pairs, ends, inverse = expert_rows(ids, up_w.shape[0])
             gate, up = _gemm(hidden, up_w.transpose(-2, -1), offs=ends, rows=tokens).chunk(2, -1)
-            act = F.silu(gate)
+            gate_c, up_c = branches(gate, up, ctx.limit, ctx.pre)
+            act = F.silu(gate_c)
             grad = grad.to(up_w.dtype)
-            routed = weights.reshape(-1)[pairs].to(grad.dtype)
-            # A tapped stack needs the down cotangent rows; otherwise the gather and the routing weight are fused.
-            down = grad[tokens] * routed.unsqueeze(-1) if ctx.taps else None
+            routed = weights.reshape(-1)[pairs]
+            scale = None if ctx.pre else routed.to(grad.dtype)
+            down = grad[tokens] if ctx.taps else None
+            if ctx.taps and scale is not None:
+                down = down * scale.unsqueeze(-1)
             mid = (_gemm(down, down_w, offs=ends) if ctx.taps
-                   else _gemm(grad, down_w, offs=ends, rows=tokens, scale=routed))
-            gate_up = torch.cat([torch.ops.aten.silu_backward(mid * up, gate), mid * act], -1)
+                   else _gemm(grad, down_w, offs=ends, rows=tokens, scale=scale))
+            if ctx.pre:
+                d_mid = mid.float()
+                mid = d_mid * routed.unsqueeze(-1)
+            dg = torch.ops.aten.silu_backward(mid * up_c, gate_c)
+            du = mid * act
+            if ctx.limit:
+                dg = dg.masked_fill(clipped(gate.float(), ctx.limit), 0)
+                du = du.masked_fill(clipped(up.float().abs(), ctx.limit), 0)
+            gate_up = torch.cat([dg, du], -1).to(up_w.dtype)
             d_hidden = d_weights = None
             if ctx.needs_input_grad[2]:
                 d_hidden = _gemm(gate_up, up_w, offs=ends)[inverse].view(*ids.shape, -1).float().sum(-2)
                 d_hidden = d_hidden.to(hidden.dtype)
             if ctx.needs_input_grad[4]:
-                out = _gemm(act * up, down_w.transpose(-2, -1), offs=ends)
-                d_weights = (out.float() * grad[tokens].float()).sum(-1)[inverse].view(ids.shape).to(weights.dtype)
-            return None, None, d_hidden, None, d_weights, None, *(gate_up, down)[:ctx.taps]
+                if ctx.pre:
+                    product = d_mid * (act * up_c)
+                else:
+                    out = _gemm((act * up_c).to(hidden.dtype), down_w.transpose(-2, -1), offs=ends)
+                    product = out.float() * grad[tokens].float()
+                d_weights = product.sum(-1)[inverse].view(ids.shape).to(weights.dtype)
+            return None, None, d_hidden, None, d_weights, None, None, None, *(gate_up, down)[:ctx.taps]
 
     return Experts
 
@@ -101,7 +131,8 @@ def experts(module, hidden, ids, weights, record=None):
         options = dict(device=hidden.device, dtype=hidden.dtype, requires_grad=True)
         taps = tuple(torch.zeros(ids.numel(), getattr(module, p).shape[-2], **options) for p in ("gate_up_proj", "down_proj"))
         record["taps"] = taps
-    return _function().apply(module.gate_up_proj, module.down_proj, hidden, ids, weights, record, *taps)
+    return _function().apply(module.gate_up_proj, module.down_proj, hidden, ids, weights, record,
+                             getattr(module, "swiglu_limit", None), bool(getattr(module, "pre_down_routing_weight", False)), *taps)
 
 
 def supports(module):
@@ -109,9 +140,14 @@ def supports(module):
     import torch
     from transformers.activations import SiLUActivation
     from transformers.integrations import moe
-    return (getattr(module, "has_gate", None) is True and not module.has_bias and not module.is_transposed
-            and module.is_concatenated and type(module)._apply_gate is moe._default_apply_gate
-            and isinstance(module.act_fn, (SiLUActivation, torch.nn.SiLU)))
+    limit = getattr(module, "swiglu_limit", None)
+    return (getattr(module, "has_gate", None) is True and getattr(module, "has_bias", None) is False
+            and getattr(module, "is_transposed", None) is False and getattr(module, "is_concatenated", None) is True
+            and getattr(type(module), "_apply_gate", None) is moe._default_apply_gate
+            and isinstance(getattr(module, "act_fn", None), (SiLUActivation, torch.nn.SiLU))
+            and (limit is None or type(limit) in (int, float) and 0 <= limit < math.inf)
+            and type(getattr(module, "pre_down_routing_weight", False)) is bool
+            and all(getattr(getattr(module, name, None), "ndim", None) == 3 for name in ("gate_up_proj", "down_proj")))
 
 
 IMPLEMENTATION = "prismaquant_grouped"

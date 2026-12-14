@@ -385,6 +385,9 @@ def _resolve(model_type: str, archs: list[str]) -> ModelProfile:
             continue
         # Outside the swallow, deliberately (see the docstring).
         _refuse_dead_vendored_override(model_type)
+        if isinstance(inst, SpecMatchProfile) and model_type not in inst.spec.match.model_type:
+            for alias in inst.spec.match.model_type:
+                _refuse_dead_vendored_override(alias)
         return inst
     fallback = DefaultProfile(architectures=archs)
     fallback.declare_config(model_type, archs)

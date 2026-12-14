@@ -3801,6 +3801,9 @@ pq_py_library(
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/base",
         ":prismaquant/model_profiles/structure/__init__",
+        ":prismaquant/vendored/__init__",
+        ":prismaquant/vendored/registration",
+        "@pq_pip//safetensors",
     ],
 )
 
@@ -5447,6 +5450,8 @@ pq_py_library(
     ],
     data = [
         ":files/prismaquant/vendored/transformers_deepseek_v4",
+        ":files/prismaquant/vendored/transformers_deepseek_v41",
+        ":files/prismaquant/vendored/transformers_qwen3",
         "prismaquant/vendored/__init__.py",
         "prismaquant/vendored/registration.py",
     ],
@@ -6511,6 +6516,8 @@ pq_py_library(
         ":prismaquant/staged_tier_policy",
         ":prismaquant/streaming_initialization",
         ":prismaquant/tessera_calibration_cache",
+        ":prismaquant/vendored/__init__",
+        ":prismaquant/vendored/registration",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
@@ -6565,6 +6572,24 @@ pq_py_library(
         ":prismaquant/__init__",
         "@pq_pip//pytest",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/vendored/transformers_deepseek_v41/modeling_deepseek_v41",
+    srcs = [
+        "prismaquant/vendored/transformers_deepseek_v41/modeling_deepseek_v41.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/vendored/__init__",
+        ":prismaquant/vendored/transformers_deepseek_v41/__init__",
+        ":prismaquant/vendored/transformers_deepseek_v41/configuration_deepseek_v41",
+        "@pq_pip//numpy",
+        "@pq_pip//sympy",
+        "@pq_pip//tokenizers",
+        "@pq_pip//torch",
+        "@pq_pip//transformers",
     ],
 )
 
@@ -9066,6 +9091,23 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/vendored/transformers_deepseek_v41/__init__",
+    srcs = [
+        "prismaquant/vendored/transformers_deepseek_v41/__init__.py",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/vendored/transformers_deepseek_v41/configuration_deepseek_v41",
+    srcs = [
+        "prismaquant/vendored/transformers_deepseek_v41/configuration_deepseek_v41.py",
+    ],
+    deps = [
+        "@pq_pip//transformers",
     ],
 )
 
@@ -11643,6 +11685,11 @@ pq_py_library(
 )
 
 filegroup(
+    name = "files/prismaquant/vendored/transformers_deepseek_v41",
+    srcs = glob(["prismaquant/vendored/transformers_deepseek_v41/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
+)
+
+filegroup(
     name = "files/prismaquant/model_profiles",
     srcs = glob(["prismaquant/model_profiles/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
 )
@@ -12507,6 +12554,11 @@ pq_py_library(
     ],
 )
 
+filegroup(
+    name = "files/prismaquant/vendored/transformers_qwen3",
+    srcs = glob(["prismaquant/vendored/transformers_qwen3/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
+)
+
 pq_py_library(
     name = "archive/l3_propagated_2026-07-30/tests/test_sensitivity_response",
     srcs = [
@@ -13036,6 +13088,7 @@ pq_py_library(
         ":prismaquant/pact_exact_v2",
         ":prismaquant/pact_v2_binder",
         ":prismaquant/pact_wire_catalog",
+        ":prismaquant/prompt_encoder",
         ":prismaquant/tensor_digests",
         ":prismaquant/tessera_runtime_contract",
         ":prismaquant/tessera_serving_runtime_pin",
