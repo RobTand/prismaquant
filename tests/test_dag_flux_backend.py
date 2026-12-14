@@ -7,7 +7,7 @@ import subprocess
 import pytest
 
 from prismaquant import dag_flux_backend as adapter, flux_jobs as flux
-from prismaquant.dag_protocol import FailureClass, JobSpec, JobState, ResourceReq
+from prismaquant.dag_protocol import FailureClass, JobSpec, JobState, LeasePool, ResourceReq
 from prismaquant.dag_graph import CampaignGraph, Node
 from prismaquant.dag_reconciler import ControllerLedger, Reconciler
 
@@ -397,7 +397,7 @@ def test_pool_skips_busy_or_unreachable_host_and_renews_same_drain(native, spark
     spark.now += 2
     backend.reclaim_expired_leases()
     assert spark.drains == {"sparklina": reason}
-    assert backend._owned_lease(TASK.node_key).expires_at == 19
+    assert backend._owned_lease(TASK.node_key, 0).expires_at == 19
     spark.now = 20
     backend.reclaim_expired_leases()
     assert not spark.drains
@@ -469,3 +469,210 @@ def test_cpu_only_worker_cannot_take_a_device_or_a_gpu_lease(native):
     with pytest.raises(ValueError, match="no worker"):
         adapter.worker_hosts(ResourceReq(placement="rocm", exclusive="gb10", gpus=1))
     assert not calls
+
+
+def test_capacity_inventory_and_override(native):
+    backend, calls = native
+    hosts = backend.host_capacity()
+    assert {h: (c.platform, c.gpus, c.shares_per_gpu, c.cores, c.memory_gib, c.exclusive_pools)
+            for h, c in hosts.items()} == {
+        "dl380g10": ("x86_64", 0, 1, 40, 128, ()), "celestia": ("x86_64-rocm", 1, 1, 6, 24, ()),
+        "sparky": ("aarch64-cuda", 1, 4, 10, 108, ("gb10",)),
+        "sparklina": ("aarch64-cuda", 1, 4, 10, 108, ("gb10",))}
+    for change in (dict(arch="x86_64"), dict(host=""), dict(gpus=True), dict(cores=0), dict(memory_gib=-1),
+                   dict(shares_per_gpu=False), dict(exclusive_pools=("x", "x")), dict(exclusive_pools=("",))):
+        with pytest.raises(ValueError):
+            replace(hosts["sparky"], **change)
+    del hosts["sparky"]
+    limited = adapter.FluxBackend(backend.checkout, backend.records, host_capacities=hosts)
+    assert "sparky" in backend.host_capacity()
+    with pytest.raises(ValueError, match="no worker"):
+        limited.submit(replace(TASK, resource_req=PAIR), after=())
+    for change in (dict(nodes=True), dict(nodes=3), dict(placement="host:sparky"), dict(exclusive=None)):
+        with pytest.raises(ValueError):
+            adapter.worker_hosts(replace(PAIR, **change))
+    assert not calls and not backend.leases.exists()
+
+
+PAIR = ResourceReq(gpus=1, exclusive="gb10", nodes=2, cores=5, memory_gib=60)
+
+
+def test_pair_stops_before_second_host_when_first_is_busy(native, spark, monkeypatch):
+    backend, _ = native
+    spark.drains["sparklina"] = "other owner"
+    invoke = adapter._fv1e
+
+    def fxe(host, *args):
+        assert host == "sparklina"
+        return invoke(host, *args)
+
+    monkeypatch.setattr(adapter, "_fv1e", fxe)
+    monkeypatch.setattr(adapter, "publish_staged_json", lambda *_: pytest.fail("wrote a lease"))
+    with pytest.raises(BlockingIOError, match="exclusive lease unavailable"):
+        backend.acquire_exclusive_lease(PAIR.exclusive, TASK.node_key, 5)
+    assert not (backend.leases / "sparky.json").exists()
+    assert spark.drains == {"sparklina": "other owner"}
+
+
+def test_lease_pool_refuses_invalid_width_or_inventory(native, monkeypatch):
+    backend, _ = native
+    for pool, count in (("gb10", 0), ("gb10", True), ("", 2), (None, 2)):
+        with pytest.raises(ValueError):
+            LeasePool(pool, count)
+    hosts = backend.host_capacity()
+    limited = adapter.FluxBackend(backend.checkout, backend.records, host_capacities={"sparklina": hosts["sparklina"]})
+    monkeypatch.setattr(adapter, "_fv1e", lambda *_: pytest.fail("touched a drain"))
+    with pytest.raises(ValueError, match="too few hosts"):
+        limited.acquire_exclusive_lease(LeasePool("gb10", 2), TASK.node_key, 5)
+    assert not limited.leases.exists()
+
+
+@pytest.mark.parametrize("busy", ["file", "foreign", "running", "raced"])
+def test_pair_rolls_back_only_its_own_drains(native, spark, monkeypatch, busy):
+    backend, calls = native
+    if busy == "file":
+        backend.acquire_exclusive_lease("sparky", "b" * 64, 5)
+    if busy == "foreign":
+        spark.drains["sparky"] = "other owner"
+    before = spark.drains.copy()
+    files = {p: p.read_bytes() for p in backend.leases.glob("*.json")}
+    invoke = adapter._fv1e
+    released = []
+
+    def fxe(host, *args):
+        if args[1] == "undrain":
+            released.append(host)
+        if host == "sparky" and args[0] == "jobs" and (busy == "running" or busy == "raced" and host in spark.drains):
+            return "busy"
+        return invoke(host, *args)
+
+    monkeypatch.setattr(adapter, "_fv1e", fxe)
+    with pytest.raises(BlockingIOError, match="exclusive lease unavailable"):
+        backend.submit(replace(TASK, resource_req=PAIR), after=())
+    assert "sparklina" in released and spark.drains == before and not calls
+    assert {p: p.read_bytes() for p in backend.leases.glob("*.json")} == files
+
+
+def test_pair_renewal_recovery_and_expiry(native, spark):
+    backend, _ = native
+    acquire = backend.acquire_exclusive_lease
+    lease = acquire("gb10", TASK.node_key, 5, count=2)
+    assert lease.resource_id == "sparklina,sparky" and lease.leased_hosts == ("sparklina", "sparky")
+    original = spark.drains.copy()
+    spark.now = 14
+    acquire("gb10", TASK.node_key, 6, count=2)
+    spark.now = 16
+    backend.reclaim_expired_leases()
+    assert spark.drains == original and set(original) == {"sparky", "sparklina"}
+    assert [json.loads(p.read_bytes())["expires_at"] for p in backend.leases.glob("*.json")] == [20, 20]
+    spark.now = 21
+    backend.reclaim_expired_leases()
+    assert not spark.drains and not list(backend.leases.glob("*.json"))
+
+
+def test_pair_recovers_first_host_left_by_interrupted_acquisition(native, spark, monkeypatch):
+    backend, _ = native
+    invoke = adapter._fv1e
+    fail = True
+    operations = []
+
+    def fxe(host, *args):
+        if args[:3] in (("resource", "undrain", "0"), ("resource", "drain", "0")):
+            operations.append((host, args[1]))
+        if fail and (host == "sparky" or args == ("resource", "undrain", "0")):
+            raise subprocess.TimeoutExpired("fxe", 30)
+        return invoke(host, *args)
+
+    monkeypatch.setattr(adapter, "_fv1e", fxe)
+    acquire = backend.acquire_exclusive_lease
+    with pytest.raises(BlockingIOError, match="unavailable"):
+        acquire(PAIR.exclusive, TASK.node_key, 5)
+    assert set(spark.drains) == {"sparklina"} and backend.reconcile(TASK.node_key) is None
+    assert [p.name for p in backend.leases.glob("*.json")] == ["sparklina.json"]
+    with pytest.raises(BlockingIOError, match="orphaned partial"):
+        acquire(PAIR.exclusive, TASK.node_key, 5)
+    fail = False
+    operations.clear()
+    assert acquire(PAIR.exclusive, TASK.node_key, 5).leased_hosts == ("sparklina", "sparky")
+    assert operations == [("sparklina", "undrain"), ("sparklina", "drain"), ("sparky", "drain")]
+
+
+def test_pair_partial_release_defers_controller_retry(native, spark, monkeypatch, tmp_path):
+    from contextlib import closing
+
+    backend, calls = native
+    invoke = adapter._fv1e
+    fail = True
+
+    def fxe(host, *args):
+        if fail and host == "sparklina" and args == ("resource", "undrain", "0"):
+            raise subprocess.TimeoutExpired("fxe", 30)
+        return invoke(host, *args)
+
+    monkeypatch.setattr(adapter, "_fv1e", fxe)
+    graph = CampaignGraph(dict(measure=Node(EXCLUSIVE.argv, resource_req=PAIR)))
+    with closing(ControllerLedger(tmp_path / "ledger")) as db:
+        run = Reconciler(graph, backend, db, backend.records / "pins")
+        first = run.reconcile().records["measure"]
+        key = first.node_key
+        assert backend.accounting_record(key) == first
+        directory = backend.records / key / "1"
+        (directory / "failure.json").write_text(json.dumps(
+            adapter.failure_record(directory, "101", "plan", 75, FailureClass.TRANSIENT_INFRA)))
+        spark.exit = 75
+        prior = backend.accounting_record(key)
+        backend.reclaim_expired_leases()
+        assert set(spark.drains) == {"sparklina"}
+        assert backend.accounting_record(key) == replace(prior, lease=None)
+        spark.exit = None
+        with pytest.raises(ValueError, match="partial or conflicting"):
+            backend.acquire_exclusive_lease(PAIR.exclusive, key, 5)
+        assert set(spark.drains) == {"sparklina"}
+        spark.exit = 75
+        status = run.reconcile()
+        assert status.waiting_for_lease and status.jobs["measure"].failure == FailureClass.TRANSIENT_INFRA
+        assert len(calls) == 1 and [p.name for p in backend.leases.glob("*.json")] == ["sparklina.json"]
+        fail = False
+        second = run.reconcile().records["measure"]
+        assert second.attempt == 2 and second.previous == (first.submission_id,)
+        assert second.lease.leased_hosts == ("sparklina", "sparky") and len(calls) == 2
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_pair_reclaims_expired_partial_groups(native, spark, mixed):
+    backend, _ = native
+    backend.acquire_exclusive_lease(PAIR.exclusive, TASK.node_key, 5)
+    second = backend.leases / "sparky.json"
+    if mixed:
+        lease = json.loads(second.read_bytes()) | {"prior_attempts": 1}
+        second.write_text(json.dumps(lease))
+        spark.drains["sparky"] = backend._reason(adapter._DrainLease(**lease))
+    else:
+        second.unlink()
+        del spark.drains["sparky"]
+    spark.now = 16
+    backend.reclaim_expired_leases()
+    assert not spark.drains and not list(backend.leases.glob("*.json"))
+
+
+def test_pair_survives_controller_restart_and_releases_on_terminal(native, spark, tmp_path):
+    from contextlib import closing
+
+    backend, calls = native
+    graph = CampaignGraph(dict(measure=Node(TASK.argv, resource_req=PAIR)))
+    with closing(ControllerLedger(tmp_path / "ledger")) as db:
+        run = Reconciler(graph, backend, db, backend.records / "pins")
+        record = run.reconcile().records["measure"]
+        assert record.lease.leased_hosts == ("sparklina", "sparky")
+        args, = calls
+        assert "--requires=host:sparklina,sparky" in args
+        assert "--resources-shape=node=2/socket/numanode/slot/[core=5;memory=60;gpu=4]" in args
+        assert "-N" not in args and "-n" not in args
+        spark.now += 1000
+        fresh = adapter.FluxBackend(backend.checkout, backend.records, clock=backend.clock)
+        run = Reconciler(graph, fresh, db, backend.records / "pins")
+        assert run.reconcile().jobs["measure"].state == JobState.RUNNING
+        assert fresh.reconcile(record.node_key) == record and len(spark.drains) == 2
+        spark.exit = 0
+        assert run.reconcile().jobs["measure"].state == JobState.SUCCEEDED
+    assert not spark.drains and not list(backend.leases.glob("*.json")) and len(calls) == 1

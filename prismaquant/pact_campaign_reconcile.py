@@ -9,7 +9,7 @@ options. Execution supplies common resources and per-stage overrides.
 
 import argparse
 from contextlib import closing
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from functools import lru_cache
 import os
 from pathlib import Path
@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 
+from . import pact_checkpoint_catalog
 from .artifact_store import ArtifactStore, SourceFence, publish_atomic, artifact_tree_sha256
 from .catalog_rs import rs_hash_files_parallel
 from .io_buffers import rename_new_at
@@ -105,13 +106,15 @@ def _resolve_pins(value, base):
 def _recipe(spec, until):
     raw = spec.read_bytes()
     recipe = campaign_json(raw)
-    require(isinstance(recipe, dict) and recipe["schema"] == SCHEMA and recipe.keys() <= {*SECTIONS, "schema"},
+    require(isinstance(recipe, dict) and recipe["schema"] == SCHEMA and recipe.keys() <= {*SECTIONS, "package_pin", "schema"},
             "unknown campaign schema or section")
+    if TARGETS.index(until) >= TARGETS.index("package"):
+        require(("package" in recipe) != ("package_pin" in recipe), "supply exactly one package or package_pin")
     docs = {}
     for name, first in SECTIONS.items():
         if TARGETS.index(first) > TARGETS.index(until):
             continue
-        ref = recipe[name]
+        ref = recipe["package_pin"] if name == "package" and "package_pin" in recipe else recipe[name]
         require(isinstance(ref, dict) and ref.keys() == {"path", "sha256"}, f"{name} must be a file pin")
         data = pinned_bytes(spec.parent, ref)
         parsed = campaign_solve_json(data) if name == "cases" else campaign_json(data)
@@ -126,7 +129,17 @@ def _recipe(spec, until):
             require("tensor_parallel" in parsed, "missing tensor_parallel")
             world_size(docs[name], parsed)
         if name == "package":
-            docs["package_pin"] = dict(ref, path=str(section_path))
+            complete = all("prices" in v and "summary" in v for v in parsed.get("variants", {}).values())
+            if "package_pin" in recipe or "variant" not in parsed and complete:
+                del docs["package"]
+                docs["package_pin"] = dict(ref, path=str(section_path))
+            else:
+                for arm in docs["package"].get("exports", ()):
+                    arm["checkpoint"] = str((base / arm["checkpoint"]).resolve())
+                if (mtp := docs["package"].get("mtp_source")) is not None:
+                    directory = mtp["directory"]
+                    require(isinstance(directory, str) and directory, "invalid MTP source directory")
+                    mtp["directory"] = str(base / directory)
     if "measurement" in docs:
         policy = docs["measurement"]
         world_size(docs["plan"], policy, *(policy.get(k, {}) for k in ("export", "measure", "join")))
@@ -154,7 +167,7 @@ def _time_limits(layer):
     return layer
 
 
-def _stage_resources(profile, name, placement=None, allowed_hosts=None):
+def _stage_resources(profile, name, placement=None, allowed_hosts=None, *, ep=1):
     stage = stage_of(name)
     overrides = profile.get("stages", {})
     common = _time_limits(profile["resources"])
@@ -178,6 +191,11 @@ def _stage_resources(profile, name, placement=None, allowed_hosts=None):
             values["placement"] = placement
     spark_hosts = SPARK_PLACEMENT["allowed_hosts"]
     host = values.get("placement")
+    if stage in ("measure", "stage4") and name not in JOINS and ep > 1:
+        require(ep <= len(spark_hosts) and not str(host).startswith("host:"),
+                f"{name} needs {ep} eligible Spark hosts")
+        require(values.setdefault("exclusive", "gb10") == "gb10" and values.setdefault("nodes", ep) == ep,
+                f"{name} needs an exclusive gb10 pool with {ep} nodes")
     if values.get("exclusive") == "gb10" and isinstance(host, str) and host.startswith("host:"):
         if host[5:] in spark_hosts:
             values["exclusive"] = host[5:]
@@ -265,10 +283,16 @@ def _prepare(docs, name, parents, row=None):
         teacher, = [v["arm"] for v in parents.values() if "teacher_logits" in v]
         return dict(teacher=teacher, arms=[v["arm"] for v in parents.values() if "arm" in v and "teacher_logits" not in v])
     if stage == "package":
-        return plan | dict(package=docs["package_pin"], selection=parents["select"]["selection"],
-                    report=parents["report"]["summary"])
+        require(("package_pin" in docs) != ("package" in docs), "supply exactly one package or package_pin")
+        request = plan | dict(selection=parents["select"]["selection"], report=parents["report"]["summary"])
+        if "package_pin" in docs:
+            return request | dict(package=docs["package_pin"])
+        return request | dict(template=docs["package"], prices=parents["price"]["prices"],
+                              solved=parents["solve"]["summary"], catalog=parents["stage1"]["catalog"])
     if stage == "verify":
-        return dict(package=docs["package_pin"], revisions=parents["package"]["tree"])
+        packaged = parents["package"]
+        package = packaged["package"] if "package" in packaged else docs["package_pin"]
+        return dict(package=package, revisions=packaged["tree"])
 
     draw = docs["draw"]
     common = _draw_inputs(draw)
@@ -356,15 +380,17 @@ def _preflight(graph, docs, backend, verified):
 
     paths = docs["execution"].get("python", sys.executable)
     gpu_export = docs.get("measurement", {}).get("export", {}).get("device") == "cuda"
+    capacities = backend.host_capacity() if hasattr(backend, "host_capacity") else None
     compute = {}
     for name, node in graph.nodes.items():
         stage = stage_of(name)
         container = (stage in GPU and name not in JOINS) or (stage == "export-arm" and gpu_export)
-        for host in worker_hosts(node.resource_req):
+        hosts = worker_hosts(node.resource_req, capacities) if capacities is not None else worker_hosts(node.resource_req)
+        for host in hosts:
             compute[host] = compute.get(host, False) or not container
     launcher = graph.nodes["plan"].argv[:-2]
     for host, host_compute in compute.items():
-        python = worker_python(paths, host, WORKER_ARCH[host])
+        python = worker_python(paths, host, capacities[host].arch if capacities is not None else WORKER_ARCH[host])
         scope = "host" if host_compute else "container"
         if verified.get((host, python)) in ("host", scope):
             continue
@@ -381,13 +407,15 @@ def _graph(docs, out, until, source):
     launcher = _worker_launcher(profile)
     revisions = check.mapping(profile.get("revisions", {}), where="execution.revisions")
     policy = docs.get("measurement", {})
-    rows, teacher, plan_digest = {}, None, None
+    rows, teacher, plan_digest, ep = {}, None, None, 1
     if TARGETS.index(until) >= TARGETS.index("wire"):
         from .pact_campaign_jobs import shard_rows
         from .pact_campaign_plan import campaign_plan_documents
         plan, topology = campaign_plan_documents(docs["plan"], Path("/"))
         plan = campaign_json(codec.encoded(plan))
         plan_digest = codec.sha256(plan)
+        if plan.get("stacks"):
+            ep = docs["plan"].get("expert_parallel", 1)
         for stage in ("wire", "stage1"):
             options = _draw_options(docs["draw"], stage)
             spec = dict(options, stage="wire-shard" if stage == "wire" else stage,
@@ -418,7 +446,7 @@ def _graph(docs, out, until, source):
         if stage == "select" and docs["selection"].get("select", {}).get("fill_control") is not None:
             location = SPARK_PLACEMENT
         return Node((*launcher, "--worker", stage),
-                    resource_req=_stage_resources(profile, name, location.get("placement"), location.get("allowed_hosts")),
+                    resource_req=_stage_resources(profile, name, location.get("placement"), location.get("allowed_hosts"), ep=ep),
                     revision=revisions.get(name),
                     input_pins=dict(code=codec.sha256(source), output_root=codec.sha256(str(out))))
 
@@ -445,9 +473,13 @@ def _graph(docs, out, until, source):
             require(refs["plan_inputs"]["sha256"] == plan_digest, "worker plan differs from preflight")
         return refs
 
+    contract = dict(root=out / "objects", prepare=prepare, accept=accept_planned, store=CampaignStore)
     graph = CampaignGraph.pact(tuple(policy.get("arms", {})), policy.get("canary"), build, until=until,
-                               routed="capture-routes" in docs.get("draw", {}), root=out / "objects",
-                               rows=rows, teacher=teacher, prepare=prepare, accept=accept_planned, store=CampaignStore)
+                               routed="capture-routes" in docs.get("draw", {}), rows=rows, teacher=teacher, **contract)
+    if "package" in graph.nodes and "package" in docs:
+        package = graph.nodes["package"]
+        package = replace(package, after=(*package.after, "price", "solve", "stage1"))
+        graph = CampaignGraph(graph.nodes | {"package": package}, **contract)
     unknown = revisions.keys() - graph.nodes.keys()
     require(not unknown, f"unknown execution.revisions nodes: {sorted(unknown)}")
     return graph
@@ -474,13 +506,25 @@ def coverage(spec):
 
 
 def _check_runtime(plan, runtime):
+    from .pact_campaign_report import campaign_rank_count
+
     ep = runtime.get("ep", runtime.get("ep_size", runtime.get("expert_parallel", 1)))
-    return world_size(plan, runtime, dict(tp_size=runtime["tp"], ep_size=ep))
+    degree = campaign_rank_count(plan, runtime, dict(tp_size=runtime["tp"], ep_size=ep))
+    if ep > 1 and plan.get("stacks"):
+        require("ep" in runtime and "world_size" in runtime, "missing EP runtime dimensions")
+    return degree
 
 
-def _bind_rank_census(plan, census, export, binding):
+def _bind_rank_census(plan, census, export, binding, rank):
+    from .pact_campaign_report import campaign_rank_count
+
     degree = _check_runtime(plan, census["runtime"])
-    world_size(plan, census, census["measurement"])
+    campaign_rank_count(plan, census, census["measurement"])
+    check.integer(census["rank"], where="rank", minimum=rank, maximum=rank)
+    if plan.get("expert_parallel", 1) > 1 and plan.get("stacks"):
+        ep_rank, tp_rank = divmod(rank, plan["tensor_parallel"])
+        for name, expected in (("world_rank", rank), ("tp_rank", tp_rank), ("ep_rank", ep_rank)):
+            check.integer(census.get(name), where=name, minimum=expected, maximum=expected)
     if degree > 1 or "stored_blobs" in binding or "export_binding_sha256" in census:
         require(census.get("export_binding_sha256") == export["sha256"], "census differs from export binding")
 
@@ -499,10 +543,14 @@ def _check_join(stage, request, output):
     receipt = load_commingling_penalties(output / ref["path"], expected_sha256=ref["sha256"],
                                          expected_scope=scope, evidence_root=output)
     plan = _doc(request["plan_inputs"])
-    degree = world_size(plan, scope)
+    degree = world_size(plan)
+    if plan.get("expert_parallel", 1) > 1:
+        from .pact_campaign_report import _verify_ep_receipt
+        _verify_ep_receipt(plan, read_pin(output, ref), output)
     require(receipt.scope.profile_sha256 == request["plan_inputs"]["sha256"]
-            and receipt.scope.tensor_parallel == plan["tensor_parallel"]
-            and len(receipt.scope.rank_ownership) == degree and receipt.inventory_basis == "resident_tensors"
+            and receipt.scope.tensor_parallel == degree
+            and tuple(receipt.scope.rank_ownership) == tuple(f"rank{r}" for r in range(degree))
+            and receipt.inventory_basis == "resident_tensors"
             and receipt.evidence["producer_catalog"].sha256 == request["catalog"]["sha256"]
             and receipt.scope.protocol_sha256 == _file(output / "protocol.json")["sha256"]
             == receipt.evidence["protocol"].sha256, "different Stage 2 scope or protocol")
@@ -521,8 +569,8 @@ def _check_join(stage, request, output):
                 require(receipt.evidence[f"{kind}/{arm}{suffix}"].sha256 == row[kind][rank]["sha256"],
                         f"different {kind} for {arm} rank {rank}")
             census, trials = (_doc(row[k][rank]) for k in ("census", "trials"))
-            _bind_rank_census(plan, census, export, binding)
-            require(census["rank"] == rank and census["arm"] == arm and trials["rows"]
+            _bind_rank_census(plan, census, export, binding, rank)
+            require(census["arm"] == arm and trials["rows"]
                     and trials["census_sha256"] == row["census"][rank]["sha256"]
                     and all(draw["order"] == order for draw in trials["rows"]), "wrong measured order or rank")
             stock = f"rank{rank}/stock" if rank else "stock"
@@ -562,7 +610,38 @@ def _order_proof(arms):
     return dict(manifest_sha256=row["manifest"]["sha256"], ranks=ranks)
 
 
-def _check_package_inputs(request):
+def _bound_package(request):
+    template = request["template"]
+    variant = campaign_label(template.get("variant", "blackwell"))
+    variants = template.get("variants", {})
+    edition = variants.get(variant, {})
+    require("campaign" not in template and not edition.keys() & {"summary", "prices"},
+            "package template overrides campaign pins")
+    edition = dict(edition, prices=request["prices"], summary=request["report"])
+    pins = _stage_pins(request, "plan_inputs", "topology", "catalog", "prices", "solved", "report", "selection")
+    return dict(template, variant=variant, variants=variants | {variant: edition}, campaign=pins)
+
+
+def _check_bound_pins(pins):
+    prices, report = _doc(pins["prices"]), _doc(pins["report"])
+    require(all(prices["inputs"][k] == pins[k] for k in ("plan_inputs", "topology", "catalog"))
+            and _doc(pins["plan_inputs"])["topology_sha256"] == pins["topology"]["sha256"]
+            and _doc(pins["catalog"])["plan_inputs"] == pins["plan_inputs"], "package belongs to another plan")
+    require(report["prices_sha256"] == pins["prices"]["sha256"]
+            and report["solved"]["sha256"] == pins["solved"]["sha256"], "different package report")
+    require(_doc(pins["selection"])["selected"], "empty package selection")
+    for key in ("topology", "solved"):
+        pinned_bytes(Path("/"), pins[key])
+
+
+def _check_package_inputs(request, output, *, publish=False):
+    if "template" in request:
+        bound = _bound_package(request)
+        digest = codec.sha256(bound)
+        if publish:
+            _check_bound_pins(bound["campaign"])
+            publish_atomic(output, codec.encoded(bound), name="package.json", sha256=digest)
+        return dict(path=str(output / "package.json"), sha256=digest)
     package = _doc(request["package"])
     path = Path(request["package"]["path"])
     prices = read_pin(path.parent, package["variants"]["blackwell"]["prices"])
@@ -570,7 +649,22 @@ def _check_package_inputs(request):
             "package belongs to another plan")
     require(any(v["summary"]["sha256"] == request["report"]["sha256"] for v in package["variants"].values()),
             "package does not include this report")
-    return path
+    return request["package"]
+
+
+def _verify_package(root, package):
+    from . import shipcard
+
+    path = Path(package["path"])
+    spec = _doc(package)
+    if path == root / "package.json":
+        _check_bound_pins(spec["campaign"])
+        root = root / "revisions"
+        index = campaign_json((root / "catalog" / pact_checkpoint_catalog.INDEX).read_bytes())
+        require(index.get("package_sha256") == package["sha256"], "catalog belongs to a different package")
+    pact_checkpoint_catalog.verify_revision_trees(root, spec=path, shipcard=shipcard)
+    _doc(package)
+    return root
 
 
 def accept(stage, request, output):
@@ -657,8 +751,8 @@ def accept(stage, request, output):
             for kind in ("census", "trials"):
                 refs[f"{kind}/{r}"] = _file(root / f"{kind}-rank-{r}.json")
             census, trials = (_doc(refs[f"{kind}/{r}"]) for kind in ("census", "trials"))
-            _bind_rank_census(plan, census, export, binding)
-            require(census["arm"] == arm and census["rank"] == r and trials["rows"]
+            _bind_rank_census(plan, census, export, binding, r)
+            require(census["arm"] == arm and trials["rows"]
                     and census["measurement"]["plan_inputs_sha256"] == request["plan_inputs"]["sha256"]
                     and trials["measurement"] == census["measurement"]
                     and census["placement"] == request["arms"][arm]["placement"]
@@ -757,12 +851,12 @@ def accept(stage, request, output):
         require(_doc(refs["selection"])["selected"] and _doc(refs["validation"])["results"], "no selection")
         return refs
     if stage == "package":
-        from . import shipcard
-        from .pact_checkpoint_catalog import verify_revision_trees
-        path = _check_package_inputs(request)
-        verify_revision_trees(output, spec=path, shipcard=shipcard)
-        _doc(request["package"])
-        return files(upload_plan="upload-plan.json")
+        package = _check_package_inputs(request, output)
+        root = _verify_package(output, package)
+        refs = dict(upload_plan=_file(root / pact_checkpoint_catalog.UPLOAD_PLAN))
+        if "template" in request:
+            refs["package"] = package
+        return refs
     require(stage == "verify" and campaign_json((output / "verified.json").read_bytes()) == request,
             "invalid verification record")
     return files(verified="verified.json")
@@ -792,9 +886,11 @@ def _measure(run_stage, stage, spec, output):
     planned = campaign_json((rows / "jobs.json").read_bytes())
     require(len(planned) == 1, "worker requires exactly one job row")
     row, = planned
-    require(row["hosts"] == 1 and world_size(row) == 1, "requires a multi-device plan")
+    degree = 1
     if stage in ("measure", "stage4"):
-        require(world_size(_doc(spec["plan_inputs"]), spec["measurement"]) == 1, "requires a multi-device plan")
+        degree = world_size(_doc(spec["plan_inputs"]), spec["measurement"])
+    require(row["hosts"] == degree == world_size(row) and degree == int(os.environ.get("FLUX_JOB_NNODES", 1)),
+            "requires a multi-device plan with one worker per serving rank")
     if selected:
         require(row["name"] == selected["name"] and row["placement"] == selected["placement"]["placement"],
                 "job differs from planned row")
@@ -818,17 +914,13 @@ def _execute(run_stage, stage, spec, output):
     elif stage in GPU or stage == "export-arm":
         _measure(run_stage, stage, spec, output)
     elif stage == "verify":
-        from . import shipcard
-        from .pact_checkpoint_catalog import verify_revision_trees
-
         root = Path(spec["revisions"]["path"])
         require(_campaign_tree(root) == spec["revisions"]["sha256"], "revision tree changed")
-        _doc(spec["package"])
-        verify_revision_trees(root, shipcard=shipcard, spec=Path(spec["package"]["path"]))
-        _doc(spec["package"])
+        _verify_package(root, spec["package"])
         write(output, "verified.json", codec.encoded(spec))
     elif stage == "package":
-        run_stage(["package", str(_check_package_inputs(spec)), str(output)])
+        package = _check_package_inputs(spec, output, publish=True)
+        run_stage(["package", package["path"], str(output / "revisions" if "template" in spec else output)])
     else:
         operation = {"uniform": "placements", "canary": "join-stage2", "stage2": "join-stage2"}.get(stage, stage)
         _direct(run_stage, operation, spec, output)
@@ -847,11 +939,20 @@ def run_worker(run_stage, stage, request_path, digest, attempt):
         require(native.parts[-2:] == directory.parts[-2:], "foreign attempt directory")
         request = _doc(dict(path=str(path), sha256=digest))
         require(request["schema"] == "prismaquant.pact_job.v1" and stage_of(request["name"]) == stage, "wrong request")
+        rank = int(os.environ.get("FLUX_TASK_RANK", 0))
+        nodes = int(os.environ.get("FLUX_JOB_NNODES", 1))
+        if nodes > 1 or rank:
+            require(stage in ("measure", "stage4") and 0 <= rank < nodes == int(os.environ["FLUX_JOB_SIZE"])
+                    and os.environ["FLUX_TASK_LOCAL_ID"] == "0"
+                    and world_size(_doc(request["spec"]["plan_inputs"])) == nodes, "wrong Flux rank layout")
+        if rank:
+            directory = directory.with_name(f"{attempt}-rank-{rank}")
         directory.mkdir()
         output = directory / ("result" if stage in PRIVATE else "stage")
         _execute(run_stage, stage, request["spec"], output)
-        publish_staged_json(directory / "completion.json", dict(key=path.parent.name, request=digest,
-                            attempt=int(attempt), tree=_campaign_tree(output, sync=True)))
+        if not rank:
+            publish_staged_json(directory / "completion.json", dict(key=path.parent.name, request=digest,
+                                attempt=int(attempt), tree=_campaign_tree(output, sync=True)))
         return 0
     except (SystemExit, ImportError, OSError, RuntimeError, ValueError, KeyError, TypeError, MemoryError,
             subprocess.CalledProcessError) as exc:
@@ -868,7 +969,8 @@ def run_worker(run_stage, stage, request_path, digest, attempt):
         else:
             failure = FailureClass.CONTRACT_FAILURE
         print(f"{stage} {failure}: {cause}", file=sys.stderr)
-        publish_staged_json(native / "failure.json", failure_record(native, os.environ["FLUX_JOB_ID"], stage, code, failure))
+        if os.environ.get("FLUX_TASK_RANK", "0") == "0":
+            publish_staged_json(native / "failure.json", failure_record(native, os.environ["FLUX_JOB_ID"], stage, code, failure))
         return code
 
 
@@ -968,9 +1070,9 @@ def run_campaign(spec, out, *, until="verify", dry_run=False, backend=None, ledg
     world = world_size(docs["plan"])
     if "measurement" in docs and world > 1:
         name = f"measure[{docs['measurement']['canary']}]"
-        if name in nodes:
+        if name in nodes and world > (available := graph.nodes[name].resource_req.nodes):
             return plan | dict(exit_code=3, reason="RESOURCE_REFUSAL", first_unmet=name,
-                               requested_ranks=world, available_ranks=1)
+                               requested_ranks=world, available_ranks=available)
     if dry_run:
         return _preview_campaign(graph, plan, saved.get("attempts", {}), gate)
     require_share(out)

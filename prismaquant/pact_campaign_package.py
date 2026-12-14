@@ -501,6 +501,16 @@ def package_campaign(spec, base, output, *, shipcard=None):
     require(required_assets <= spec["assets"].keys(), "missing required loader assets")
     priced, variants, menus, provenance, topology = _campaign_prices(spec, base)
     plan, config, fixed_source, producer = _catalog_source(spec, base, priced)
+    if "campaign" in spec:
+        pins = spec["campaign"]
+        edition = spec["variants"][spec["variant"]]
+        report = read_pin(base, pins["report"])
+        require(edition["prices"] == pins["prices"] and edition["summary"] == pins["report"]
+                and report["solved"]["sha256"] == pins["solved"]["sha256"]
+                and all(variants[spec["variant"]][0]["inputs"][k] == pins[k]
+                        for k in ("plan_inputs", "topology", "catalog"))
+                and read_pin(base, pins["selection"])["selected"], "different campaign package inputs")
+        pinned_bytes(base, pins["solved"])
     publication = publication_fields(spec, priced, plan, config)
     owners = block_owners(plan, topology, config=config)
     catalog_root = output / "catalog"
@@ -629,6 +639,8 @@ def package_campaign(spec, base, output, *, shipcard=None):
                  common_engine_args=common_args, engine_options=options, flagship=flagship, tiers={})
     if "parallelism" in manifest:
         index["parallelism"] = manifest["parallelism"]
+    if "campaign" in spec:
+        index["package_sha256"] = codec.sha256(spec)
     if "repo_id" in spec:
         index.update(**publication, weight_content_schema=shipcard.WEIGHT_CONTENT_MANIFEST_SCHEMA)
     if "flagship_engine_args" in spec:

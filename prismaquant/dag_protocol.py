@@ -34,6 +34,43 @@ def placement_limits(limits):
 
 
 @dataclass(frozen=True)
+class HostCapacity:
+    host: str
+    platform: str
+    arch: str
+    gpus: int
+    cores: int
+    memory_gib: int
+    shares_per_gpu: int = 1
+    exclusive_pools: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        for name in ("host", "platform", "arch"):
+            check.string(getattr(self, name), where=name)
+        check.require(self.arch == self.platform.partition("-")[0], "architecture differs from platform")
+        check.require(not set(self.host) & set(",/") and self.host not in (".", ".."), "invalid host")
+        check.integer(self.gpus, where="gpus", minimum=0)
+        for name in ("cores", "memory_gib", "shares_per_gpu"):
+            check.integer(getattr(self, name), where=name, minimum=1)
+        pools = self.exclusive_pools
+        check.require(isinstance(pools, tuple) and
+                      len({check.string(p, where="exclusive pool") for p in pools}) == len(pools),
+                      "expected unique exclusive pools")
+
+
+class LeasePool(str):
+    """Carry the width through the controller's three-argument reservation call."""
+
+    def __new__(cls, pool, nodes):
+        value = super().__new__(cls, check.string(pool, where="exclusive pool"))
+        value.nodes = check.integer(nodes, where="lease count", minimum=1)
+        return value
+
+    def __getnewargs__(self):
+        return str(self), self.nodes
+
+
+@dataclass(frozen=True)
 class ResourceReq:
     cores: int = 1
     memory_gib: int = 1
@@ -45,9 +82,10 @@ class ResourceReq:
     exclusive: str | None = None
     ttl_s: int = 600
     extra_bytes: Mapping[str, int] = field(default_factory=dict)
+    nodes: int = 1
 
     def __post_init__(self):
-        for name in ("cores", "memory_gib", "walltime_s", "ttl_s"):
+        for name in ("cores", "memory_gib", "walltime_s", "ttl_s", "nodes"):
             check.integer(getattr(self, name), where=name, minimum=1)
         check.integer(self.gpus, where="gpus", minimum=0)
         check.integer(self.output_bytes, where="output_bytes", minimum=0)
@@ -57,7 +95,9 @@ class ResourceReq:
             check.integer(size, where="extra_bytes", minimum=0)
         check.string(self.placement, where="placement")
         if self.exclusive is not None:
-            check.string(self.exclusive, where="exclusive")
+            pool = str(self.exclusive) if isinstance(self.exclusive, LeasePool) else self.exclusive
+            check.string(pool, where="exclusive")
+            object.__setattr__(self, "exclusive", LeasePool(pool, self.nodes) if self.nodes > 1 else pool)
 
 
 @dataclass(frozen=True)
@@ -85,6 +125,17 @@ class ExclusiveLease:
     resource_id: str
     owner: str
     expires_at: float
+    hosts: tuple[str, ...] = field(default=(), kw_only=True)
+
+    def __post_init__(self):
+        hosts = tuple(self.resource_id.split(","))
+        check.require(all(hosts) and hosts == tuple(sorted(set(hosts)))
+                      and (not self.hosts or tuple(self.hosts) == hosts), "invalid exclusive host roster")
+        object.__setattr__(self, "hosts", hosts)
+
+    @property
+    def leased_hosts(self) -> tuple[str, ...]:
+        return self.hosts
 
 
 @dataclass(frozen=True)
@@ -130,9 +181,10 @@ class JobBackend(Protocol):
     Raise BlockingIOError for a busy resource. Never reclaim a live owner's lease.
     """
 
+    def host_capacity(self) -> Mapping[str, HostCapacity]: ...
     def check_worker(self, host: str, argv: tuple[str, ...]) -> str: ...
     def submit(self, spec: JobSpec, *, after: Sequence[SubmissionId]) -> SubmissionRecord: ...
     def reconcile(self, node_key: str) -> SubmissionRecord | None: ...
     def poll(self, ids: Sequence[SubmissionId]) -> Mapping[SubmissionId, JobStatus]: ...
-    def acquire_exclusive_lease(self, host_or_pool: str, owner: str, ttl_s: int) -> ExclusiveLease: ...
+    def acquire_exclusive_lease(self, host_or_pool: str, owner: str, ttl_s: int, *, count: int = 1) -> ExclusiveLease: ...
     def reclaim_expired_leases(self, *, protected=frozenset(), terminal=frozenset()) -> None: ...

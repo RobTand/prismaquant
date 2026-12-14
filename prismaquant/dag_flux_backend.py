@@ -10,48 +10,59 @@ import time
 
 from . import flux_jobs as flux
 from .dag_protocol import (
-    ExclusiveLease, FailureClass, JobSpec, JobState, JobStatus, SubmissionId, SubmissionRecord, check,
+    ExclusiveLease, FailureClass, HostCapacity, JobSpec, JobState, JobStatus, LeasePool, SubmissionId, SubmissionRecord, check,
 )
 from .digests import DIRECT_ASCII_STRICT
 from .staged_manifest import decode_document, publish_staged_json, read_document, unlink_owned
 
-_SPARKS = ("sparky", "sparklina")
-_PLATFORM = {"dl380g10": "x86_64", "celestia": "x86_64-rocm", **dict.fromkeys(_SPARKS, "aarch64-cuda")}
-WORKER_ARCH = {host: platform.partition("-")[0] for host, platform in _PLATFORM.items()}
+_CAPACITY = {c.host: c for c in (
+    HostCapacity("dl380g10", "x86_64", "x86_64", 0, 40, 128),
+    HostCapacity("celestia", "x86_64-rocm", "x86_64", 1, 6, 24),
+    *(HostCapacity(h, "aarch64-cuda", "aarch64", 1, 10, 108, 4, ("gb10",)) for h in ("sparky", "sparklina")),
+)}
+_PLATFORM = {h: c.platform for h, c in _CAPACITY.items()}
+_SPARKS = tuple(h for h, c in _CAPACITY.items() if "gb10" in c.exclusive_pools)
+WORKER_ARCH = {h: c.arch for h, c in _CAPACITY.items()}
 _RUNTIME = {"XDG_RUNTIME_DIR": "/run/user/1000"}
 
 
-def _placement(req):
+def _placement(req, capacities):
     placement = req.placement
-    for host, platform in _PLATFORM.items():
-        arch, _, runtime = platform.partition("-")
-        if runtime and (placement in (platform, runtime) or req.gpus and placement == arch):
+    for host, cap in capacities.items():
+        arch, _, runtime = cap.platform.partition("-")
+        if runtime and (placement in (cap.platform, runtime) or req.gpus and placement == arch):
             # The architecture pool excludes host-only producers.
             return arch if host in flux._HOSTS else f"host:{host}"
     return "aarch64" if req.gpus and placement == "portable" else placement
 
 
-def worker_hosts(req):
-    check.require(req.gpus <= 1, "only one physical device per host is supported")
-    placement = _placement(req)
-    if placement == "portable":
-        hosts = tuple(flux._HOSTS)
-    elif placement.startswith("host:") and placement[5:] in WORKER_ARCH:
-        hosts = (placement[5:],)
+def _pool_hosts(capacities, pool):
+    return tuple(h for h, c in capacities.items() if c.exclusive_pools and (pool == h or pool in c.exclusive_pools))
+
+
+def worker_hosts(req, capacities=_CAPACITY):
+    placement = _placement(req, capacities)
+    check.require(req.nodes == 1 or req.exclusive, "multiple nodes require an exclusive pool")
+    if placement.startswith("host:"):
+        hosts = (placement[5:],) if placement[5:] in capacities else ()
     else:
         arch = "aarch64" if placement in {"gb10", "unified-memory"} else placement
-        hosts = tuple(host for host in flux._HOSTS if WORKER_ARCH[host] == arch)
-    if req.gpus:
-        hosts = tuple(h for h in hosts if _PLATFORM[h] != WORKER_ARCH[h])
+        hosts = tuple(h for h, c in capacities.items() if h in flux._HOSTS and arch in ("portable", c.arch))
     if req.exclusive:
-        hosts = tuple(h for h in hosts if h in _SPARKS and req.exclusive in ("gb10", h))
-    check.require(hosts, f"no worker for placement {placement} and lease {req.exclusive}")
+        pool = _pool_hosts(capacities, req.exclusive)
+        hosts = tuple(h for h in hosts if h in pool)
+    hosts = tuple(h for h in hosts if capacities[h].gpus >= req.gpus)
+    check.require(len(hosts) >= req.nodes, f"no worker for placement {placement} and lease {req.exclusive} ({req.nodes} nodes)")
     return hosts
 
 
 @dataclass(frozen=True)
-class _DrainLease(ExclusiveLease):
+class _DrainLease:
+    resource_id: str
+    owner: str
+    expires_at: float
     prior_attempts: int
+    count: int = 1
 
 
 def _fv1e(host, *args):
@@ -97,10 +108,16 @@ def _campaign_verdict(result, saved, argv):
 
 
 class FluxBackend:
-    def __init__(self, checkout: Path, records: Path, *, clock=time.time):
+    def __init__(self, checkout: Path, records: Path, *, clock=time.time, host_capacities=None):
         self.checkout, self.records = Path(checkout).resolve(), Path(records).resolve()
         self.clock = clock
         self.leases = self.records / "leases"
+        self._capacities = dict(_CAPACITY if host_capacities is None else host_capacities)
+        check.require(all(isinstance(c, HostCapacity) and c.host == h for h, c in self._capacities.items()),
+                      "invalid host capacity inventory")
+
+    def host_capacity(self) -> dict[str, HostCapacity]:
+        return self._capacities.copy()
 
     @cached_property
     def _source(self):
@@ -143,14 +160,13 @@ class FluxBackend:
         """Account for other checkouts without adopting their jobs."""
         return self._load_record(node_key, check_source=False)
 
-    def _load_record(self, node_key: str, *, check_source: bool) -> SubmissionRecord | None:
+    def _load_record(self, node_key: str, *, check_source: bool, with_lease=True) -> SubmissionRecord | None:
         root = self.records / check.sha256(node_key, where="node key")
         try:
             entries = {p.name for p in root.iterdir()}
         except FileNotFoundError:
             return None
         check.require(entries == {str(i + 1) for i in range(len(entries))}, "incomplete submission history")
-        lease = self._owned_lease(node_key)
         ids = []
         for i in range(1, len(entries) + 1):
             directory = root / str(i)
@@ -160,33 +176,39 @@ class FluxBackend:
                 saved = flux.load_submission(directory)
             except (flux.SubmissionUnknown, FileNotFoundError):
                 check.require(i == len(entries), "retry after an unknown attempt")
-                return SubmissionRecord(node_key, None, tuple(ids), lease)
+                ids.append(None)
+                break
             if check_source:
                 check.require(flux._saved_launch(saved)["source"] == self._source, "saved source differs from checkout")
             ids.append(SubmissionId(f"{node_key}/{i}/{saved.job_id}"))
-        return SubmissionRecord(node_key, ids[-1], tuple(ids[:-1]), lease) if ids else None
+        if ids:
+            lease = self._owned_lease(node_key, len(ids) - 1) if with_lease else None
+            return SubmissionRecord(node_key, ids[-1], tuple(ids[:-1]), lease)
 
-    def _settings(self, spec, dependencies, host_override):
+    def _settings(self, spec, dependencies, leased):
         req = spec.resource_req
-        hosts = worker_hosts(req)
-        argv, placement = spec.argv, _placement(req)
+        hosts = worker_hosts(req, self._capacities)
+        argv, placement = spec.argv, _placement(req, self._capacities)
         if req.exclusive:
-            check.require(host_override in hosts, "lease does not cover placement")
-            placement = f"host:{host_override}"
+            check.require(leased and len(leased) == req.nodes and set(leased) <= set(hosts),
+                          "lease does not cover placement")
+            hosts = leased
+            placement = "host:" + ",".join(hosts)
         elif req.memory_gib > 36:
-            check.require(set(hosts).isdisjoint(_SPARKS),
+            check.require(all("gb10" not in self._capacities[h].exclusive_pools for h in hosts),
                           "large Spark jobs need an exclusive host or gb10 lease")
-        shares = 4 * req.gpus if hosts[0] in _SPARKS else req.gpus
-        resources = flux.FluxResources(req.cores, req.memory_gib, shares, req.walltime_s, placement)
+        shares, = {self._capacities[h].shares_per_gpu * req.gpus for h in hosts}
+        resources = flux.FluxResources(req.cores, req.memory_gib, shares, req.walltime_s, placement, req.nodes)
         return dict(argv=argv, resources=resources, afterok=tuple(dep.job_id for dep in dependencies),
                     environment=_RUNTIME)
 
     def validate_record(self, spec, record, after):
         saved = self._saved(record.submission_id)
-        host = flux._saved_launch(saved)["resources"]["placement"].removeprefix("host:")
+        hosts = record.lease.leased_hosts if record.lease else tuple(
+            flux._saved_launch(saved)["resources"]["placement"].removeprefix("host:").split(","))
         # The controller has already accepted these artifacts. Only standalone jobs need native edges.
         dependencies = [] if spec.operation else [self._saved(sid) for sid in after]
-        flux.validate_launch(saved, source=self._source, **self._settings(spec, dependencies, host))
+        flux.validate_launch(saved, source=self._source, **self._settings(spec, dependencies, hosts))
 
     def submit(self, spec: JobSpec, *, after: Sequence[SubmissionId]) -> SubmissionRecord:
         key, req = spec.node_key, spec.resource_req
@@ -207,8 +229,9 @@ class FluxBackend:
         check.require(spec.attempt == len(history) + 1, "attempt sequence mismatch")
         for saved in dependencies:
             flux.validate_dependency(saved)
-        lease = self.acquire_exclusive_lease(req.exclusive, key, req.ttl_s) if req.exclusive else None
-        settings = self._settings(spec, dependencies, lease and lease.resource_id)
+        worker_hosts(req, self._capacities)
+        lease = self.acquire_exclusive_lease(req.exclusive, key, req.ttl_s, count=req.nodes) if req.exclusive else None
+        settings = self._settings(spec, dependencies, lease and lease.leased_hosts)
         directory = self.records / key / str(spec.attempt)
         if directory.exists() and self._unsubmitted(directory):
             # The owner holds the controller lock. Keep the interrupted launch for diagnosis.
@@ -236,74 +259,131 @@ class FluxBackend:
         return "pq-" + DIRECT_ASCII_STRICT.sha256([str(self.records), lease.resource_id, lease.owner, lease.prior_attempts])
 
     def _lease_files(self):
-        for path in self.leases.glob("*.json"):
-            raw, identity = read_document(path, 4096)
+        for path in sorted(self.leases.glob("*.json")):
+            try:
+                raw, identity = read_document(path, 4096)
+            except FileNotFoundError:
+                continue
             lease = _DrainLease(**decode_document(raw))
             check.integer(lease.prior_attempts, where="prior attempts", minimum=0)
-            check.require(lease.resource_id in _SPARKS and path.stem == lease.resource_id, "invalid lease host")
+            check.integer(lease.count, where="lease count", minimum=1)
+            check.require(lease.resource_id == path.stem and _pool_hosts(self._capacities, path.stem),
+                          "invalid lease host")
             yield path, lease, identity
 
-    def _owned_lease(self, owner):
-        matches = [lease for _, lease, _ in self._lease_files() if lease.owner == owner]
-        check.require(len(matches) <= 1, "conflicting exclusive leases")
-        return matches[0] if matches else None
+    def _owned_entries(self, owner):
+        return [entry for entry in self._lease_files() if entry[1].owner == owner]
 
-    def acquire_exclusive_lease(self, host_or_pool: str, owner: str, ttl_s: int) -> ExclusiveLease:
-        check.sha256(owner, where="lease owner")
-        check.integer(ttl_s, where="lease TTL", minimum=1)
-        hosts = _SPARKS if host_or_pool == "gb10" else (host_or_pool,)
-        self.leases.mkdir(parents=True, exist_ok=True)
-        held = self._owned_lease(owner)
-        if held:
-            check.require(held.resource_id in hosts, "owner already holds a different host")
-            hosts = (held.resource_id,)
-        for host in hosts:
-            check.require(host in _SPARKS, "unknown exclusive resource")
-            path = self.leases / f"{host}.json"
-            try:
-                if held:
-                    lease = replace(held, expires_at=max(held.expires_at, self.clock() + ttl_s))
-                    if held != lease:
-                        flux._publish_flux_json(path, asdict(lease))
-                else:
-                    if (path.exists() or _fv1e(host, "resource", "drain", "-no", "{reason}")
-                            or _fv1e(host, "jobs", "--filter=running", "-no", "{id}")):
-                        continue
-                    prior = self.reconcile(owner)
-                    lease = _DrainLease(host, owner, self.clock() + ttl_s, prior.attempt if prior else 0)
-                    try:
-                        publish_staged_json(path, asdict(lease))
-                    except FileExistsError:
-                        continue
-                reason = self._reason(lease)
-                current = _fv1e(host, "resource", "drain", "-no", "{reason}")
-                if not current:
-                    _fv1e(host, "resource", "drain", "0", reason)
-                    current = _fv1e(host, "resource", "drain", "-no", "{reason}")
-                if current == reason and not _fv1e(host, "jobs", "--filter=running", "-no", "{id}"):
-                    return lease
-            except subprocess.SubprocessError:
-                if not path.exists():
-                    continue
-            break
-        raise BlockingIOError("exclusive lease unavailable")
+    def _owned_lease(self, owner, prior):
+        held = [lease for _, lease, _ in self._owned_entries(owner) if lease.prior_attempts == prior]
+        if held and all(m.count == len(held) for m in held):
+            return ExclusiveLease(",".join(m.resource_id for m in held), owner, min(m.expires_at for m in held))
 
-    def reclaim_expired_leases(self, *, protected=frozenset(), terminal=frozenset()) -> None:
-        for path, lease, identity in self._lease_files():
-            if lease.owner in protected:
-                continue
-            host = lease.resource_id
-            if (lease.owner, lease.prior_attempts + 1) not in terminal:
-                record = self._load_record(lease.owner, check_source=False)
-                if record and record.attempt > lease.prior_attempts:
-                    sid = record.submission_id
-                    if sid is None or self.poll([sid])[sid].active:
-                        continue
-                elif lease.expires_at > self.clock():
-                    continue
+    def _active_attempt(self, record):
+        sid = record.submission_id
+        return sid is None or self.poll([sid])[sid].active
+
+    def _release_drains(self, entries):
+        for path, lease, identity in entries:
             try:
+                host = lease.resource_id
                 if _fv1e(host, "resource", "drain", "-no", "{reason}") == self._reason(lease):
                     _fv1e(host, "resource", "undrain", "0")
             except subprocess.SubprocessError:
                 continue
             unlink_owned(path, identity)
+
+    def acquire_exclusive_lease(self, host_or_pool: str, owner: str, ttl_s: int, *, count=1) -> ExclusiveLease:
+        check.sha256(owner, where="lease owner")
+        check.integer(ttl_s, where="lease TTL", minimum=1)
+        if isinstance(host_or_pool, LeasePool):
+            if type(count) is int and count == 1:
+                count = host_or_pool.nodes
+            check.require(count == host_or_pool.nodes, "different exclusive lease width")
+            host_or_pool = str(host_or_pool)
+        check.integer(count, where="lease count", minimum=1)
+        hosts = _pool_hosts(self._capacities, host_or_pool)
+        check.require(len(hosts) >= count, "exclusive pool has too few hosts")
+        self.leases.mkdir(parents=True, exist_ok=True)
+        entries = self._owned_entries(owner)
+        record = self._load_record(owner, check_source=False, with_lease=False)
+        prior = record.attempt if record else 0
+        held = [lease for _, lease, _ in entries]
+        if held:
+            conflict = "partial or conflicting exclusive leases"
+            oldest = min(m.prior_attempts for m in held)
+            check.require(len(held) <= count and all(m.prior_attempts <= prior for m in held), conflict)
+            live = oldest < prior and self._active_attempt(record)
+            expected = prior - 1 if live else prior
+            complete = len(held) == count and all(m.count == count and m.resource_id in hosts
+                                                  and m.prior_attempts == expected for m in held)
+            if not complete:
+                check.require(not live, conflict)
+                self._release_drains(entries)
+                if any(path.exists() for path, _, _ in entries):
+                    raise BlockingIOError("releasing orphaned partial exclusive lease")
+                held = []
+        expires = self.clock() + ttl_s
+        if held:
+            hosts = tuple(m.resource_id for m in held)
+            expires = max(expires, *(m.expires_at for m in held))
+        elif count > 1:
+            hosts = sorted(hosts)
+        created, ready = [], []
+        try:
+            for index, host in enumerate(hosts):
+                if not held and len(hosts) - index < count - len(ready):
+                    break
+                path = self.leases / f"{host}.json"
+                try:
+                    if held:
+                        lease = held[len(ready)]
+                    else:
+                        if (path.exists() or _fv1e(host, "resource", "drain", "-no", "{reason}")
+                                or _fv1e(host, "jobs", "--filter=running", "-no", "{id}")):
+                            continue
+                        lease = _DrainLease(host, owner, expires, prior, count)
+                        try:
+                            publish_staged_json(path, asdict(lease))
+                        except FileExistsError:
+                            continue
+                        created.append((path, lease, read_document(path, 4096)[1]))
+                    reason = self._reason(lease)
+                    current = _fv1e(host, "resource", "drain", "-no", "{reason}")
+                    if not current:
+                        _fv1e(host, "resource", "drain", "0", reason)
+                        current = _fv1e(host, "resource", "drain", "-no", "{reason}")
+                    if current != reason or _fv1e(host, "jobs", "--filter=running", "-no", "{id}"):
+                        break
+                except subprocess.SubprocessError:
+                    if not held and not path.exists():
+                        continue
+                    break
+                ready.append(host)
+                if len(ready) == count:
+                    for old in held:
+                        if old.expires_at != expires:
+                            flux._publish_flux_json(self.leases / f"{old.resource_id}.json",
+                                                    asdict(replace(old, expires_at=expires)))
+                    return ExclusiveLease(",".join(ready), owner, expires)
+            raise BlockingIOError("exclusive lease unavailable")
+        except BaseException:
+            self._release_drains(created)
+            raise
+
+    def reclaim_expired_leases(self, *, protected=frozenset(), terminal=frozenset()) -> None:
+        groups = {}
+        for entry in self._lease_files():
+            lease = entry[1]
+            groups.setdefault((lease.owner, lease.prior_attempts), []).append(entry)
+        for (owner, prior), entries in groups.items():
+            if owner in protected:
+                continue
+            if (owner, prior + 1) not in terminal:
+                record = self._load_record(owner, check_source=False, with_lease=False)
+                if record and record.attempt > prior:
+                    if self._active_attempt(record):
+                        continue
+                elif max(m.expires_at for _, m, _ in entries) > self.clock():
+                    continue
+            self._release_drains(entries)
