@@ -285,7 +285,7 @@ def test_fit_admission_precedes_teacher(tmp_path, monkeypatch, mtp, case, reason
                                 source_keys=plan["source_keys"])
     spec["plan_inputs"] = write(tmp_path, "wide.json", codec.encoded(plan))
     if case == "wide":
-        spec["moe_hessian_eps"] = 0.25
+        spec.update(moe_hessian_eps=0.25, moe_hessian_budget_bytes=1 << 30)
     if case == "queue":
         spec["hessian_write_budget_bytes"] = 1 << 20
     monkeypatch.setattr(stage, "disk_usage", lambda _: SimpleNamespace(free=0 if case == "disk" else 1 << 40))
@@ -517,12 +517,82 @@ def test_overlapping_fit_writes_keep_alignment(tmp_path, monkeypatch, clone_file
         assert payload["name"] == name and torch.all(payload["hessian"] == (int(name[0]) + 1)**2)
 
 
+@pytest.fixture
+def fit_preflight(tmp_path, monkeypatch):
+    header = {}
+    monkeypatch.setattr(stage, "read_artifact_header", lambda _: header)
+    monkeypatch.setattr(stage, "disk_usage", lambda _: SimpleNamespace(free=1 << 40))
+
+    def admit(shape, grid, rows, cols, *, transpose=False, dtype="I8", block=32, dense_grid=None, **spec):
+        config = dict(expert_dtype="mxfp4", weight_block_size=[block, block])
+        (tmp_path / "config.json").write_bytes(codec.encoded(dict(text_config=dict(quantization_config=config))))
+        name = "experts.0.w1"
+        tensor = name + ".weight"
+        header[tensor] = dict(dtype=dtype, shape=shape)
+        if grid is not None:
+            header[name + ".scale"] = dict(dtype="F8_E8M0", shape=grid)
+        unit = dict(tensor=tensor, source_tensor=tensor, source_slice=dict(transpose=transpose),
+                    rows=rows, cols=cols, group="w13")
+        header["dense.weight"] = dict(dtype="F8_E4M3", shape=[256, 384])
+        header["dense.scale"] = dict(dtype="F8_E8M0", shape=dense_grid or [256 // block, 384 // block])
+        plan = dict(expert_units={name: unit}, source_keys={"dense": "dense.weight"})
+        return stage._fit_preflight(tmp_path, plan, [[name, "dense"]], spec, tmp_path)[1]
+    return admit
+
+
+@pytest.mark.parametrize("shape,grid,rows,cols,transpose,dtype,block", [
+    ([2304, 2560], [2304, 160], 2304, 5120, False, "I8", 32),
+    ([5120, 1152], [5120, 72], 5120, 2304, False, "I8", 128),
+    ([2560, 2304], [2560, 144], 4608, 2560, True, "I8", 32),
+    ([5120, 1152], [5120, 72], 2304, 5120, True, "U8", 32),
+])
+def test_fit_preflight_logical_shapes(fit_preflight, shape, grid, rows, cols, transpose, dtype, block):
+    shapes = fit_preflight(shape, grid, rows, cols, transpose=transpose, dtype=dtype, block=block)
+    assert shapes == {"experts.0.w1": [rows, cols], "dense": [256, 384]}
+
+
+@pytest.mark.parametrize("width,grid,cols,error", [
+    (2560, [2304, 80], 5120, "1x32"),
+    (2561, [2304, 160], 5122, "1x32"),
+    (2560, None, 2560, "missing checkpoint tensor"),
+    (2560, [2304, 160], 2560, "source input width differs"),
+])
+def test_fit_preflight_invalid_source(fit_preflight, width, grid, cols, error):
+    with pytest.raises(ValueError, match=error):
+        fit_preflight([2304, width], grid, 2304, cols)
+
+
+def test_fit_preflight_checks_both_scale_grids(fit_preflight):
+    admit = partial(fit_preflight, [5120, 1152], [5120, 72], 2304, 5120, transpose=True)
+    with pytest.raises(ValueError, match="transposed scale grid"):
+        admit(dense_grid=[12, 8])
+    with pytest.raises(ValueError, match="packed I8/U8"):
+        admit(dtype="F8_E4M3")
+
+
+def test_fit_preflight_budget(fit_preflight):
+    admit = partial(fit_preflight, [32, 4096], [32, 256], 32, 8192, moe_hessian_eps=0.5)
+    assert admit()["experts.0.w1"] == [32, 8192]
+    for invalid in (True, None, 0, 36 * 8192**2 - 1):
+        with pytest.raises(ValueError, match="moe_hessian_budget_bytes"):
+            admit(moe_hessian_budget_bytes=invalid)
+
+
+def test_fit_preflight_config_must_be_an_object(tmp_path, monkeypatch):
+    monkeypatch.setattr(stage, "read_artifact_header", lambda _: {})
+    (tmp_path / "config.json").write_bytes(b"[]")
+    plan = dict(expert_units={}, source_keys={"dense": "dense.weight"})
+    with pytest.raises(ValueError, match="invalid checkpoint config.json"):
+        stage._fit_preflight(tmp_path, plan, [["dense"]], {}, tmp_path)
+
+
 def test_fit_disk_admission_requires_clone_support_for_shared_space(tmp_path, monkeypatch, clone_files):
     # Two 64 MiB Grams. Space covers one Gram, the largest temporary file and metadata.
     units = {f"expert.0.{role}_proj": dict(tensor=f"expert.0.{role}_proj.weight", rows=1, cols=4096,
              source_tensor="expert.gate_up_proj", source_slice=dict(transpose=False), expert=0, group="w13")
              for role in ("gate", "up")}
-    monkeypatch.setattr(stage, "read_artifact_header", lambda _: {"expert.gate_up_proj": dict(shape=[1, 2, 4096])})
+    write(tmp_path, "config.json", b"{}")
+    monkeypatch.setattr(stage, "read_artifact_header", lambda _: {"expert.gate_up_proj": dict(dtype="BF16", shape=[1, 2, 4096])})
     monkeypatch.setattr(stage, "disk_usage", lambda _: SimpleNamespace(free=200 << 20))
     admit = partial(stage._fit_preflight, tmp_path, dict(expert_units=units), [list(units)], {}, tmp_path)
     keys, _, _, required = admit()
@@ -1802,28 +1872,116 @@ def test_capture_mtp_hessians_collection_wire_mtp_and_export_arm(tmp_path, monke
             owner[key]
 
 
+@pytest.fixture
+def routed_budget_writes(tmp_path, monkeypatch):
+    from tests.native_source_contract_fixtures import producer_cpu_guard
+
+    producer_cpu_guard(tmp_path, monkeypatch, capacity=64 << 30)
+    monkeypatch.setattr(stage, "capability", lambda _: memory_management.Capability("cuda", True, 120 << 30))
+
+    def make(capacity, available=120):
+        monkeypatch.setattr(memory_management, "_host_memory_info", lambda: (available << 30, 128 << 30))
+        guard = memory_management.CaptureMemoryGuard("cuda", cgroup_root=tmp_path / "cgroup",
+            membership=tmp_path / "membership", device_bytes=capacity)
+        return stage._FitWrites(tmp_path, {}, guard, 1 << 30)
+    return make
+
+
+def _routed_budget_case(writes, *, experts=384, pin=None, inflight=None):
+    modules = {torch.nn.Module(): name for name in ("first", "second")}
+    for module in modules:
+        module.gate_up_proj = torch.empty(experts, 4608, 5120, device="meta")
+    spec = dict(moe_hessian_eps=0.5) if pin is None else dict(moe_hessian_eps=0.5, moe_hessian_budget_bytes=pin)
+    routed = stage._RoutedFit(spec, writes, modules, inflight=inflight)
+    budgets, stream_layer = [], routed.stream
+    def stream(batches, *, width, experts, budget_bytes, eps, **kwargs):
+        # Scale K and the square planes together. Tessera can run all 384 experts on CPU.
+        assert width == 5120
+        budgets.append(budget_bytes)
+        return stream_layer(lambda: ((x[:, :20], p) for x, p in batches()), width=20, experts=experts,
+                            eps=eps, budget_bytes=budget_bytes // 256**2, sink=lambda *_: None)
+    routed.stream = stream
+    rows = [(torch.ones(1, 5120), torch.zeros(1, 1, dtype=torch.long), torch.ones(1, 1))]
+    return routed, budgets, rows
+
+
+@pytest.mark.parametrize("capacity,available,experts,pin,expected", [
+    (120 << 30, 120, 384, None, (16 << 30, 78, 5)),
+    (120 << 30, 32, 384, None, (8 << 30, 37, 11)),
+    (2 << 30, 120, 384, None, (1 << 30, 1, 384)),
+    (120 << 30, 120, 8, None, (2411724800, 8, 1)),
+    (120 << 30, 120, 384, 900 << 20, (900 << 20, 1, 384)),
+    (2 << 30, 120, 384, 3 << 30, None), (899 << 20, 120, 384, None, None),
+])
+def test_routed_budget_admission(routed_budget_writes, capacity, available, experts, pin, expected):
+    writes = routed_budget_writes(capacity, available)
+    routed, budgets, rows = _routed_budget_case(writes, experts=experts, pin=pin)
+    capture = partial(routed.write_layer, next(iter(routed.names)), dict.fromkeys(range(experts)), rows, 1)
+    if expected is None:
+        with pytest.raises(stage.ResourceRefusal):
+            capture()
+        assert not budgets
+    else:
+        capture()
+        receipt = routed.receipts["first"]
+        budget, = budgets
+        assert (budget, receipt["chunk"], receipt["passes"]) == expected
+        assert writes.guard.last["future_device_allocation_bytes"] > budget
+        assert writes.guard.last["future_allocation_bytes"] >= writes.limit > 0
+
+
+@pytest.mark.parametrize("capacity,available,pending", [
+    (40 << 30, 120, (26 << 30, 0)), (120 << 30, 54, (0, 26 << 30)),
+])
+def test_routed_budget_recovers_after_prefetch(routed_budget_writes, capacity, available, pending):
+    writes = routed_budget_writes(capacity, available)
+    routed, budgets, rows = _routed_budget_case(writes, inflight=lambda: pending)
+    first, second = routed.names
+    groups = dict.fromkeys(range(384))
+    routed.write_layer(first, groups, rows, 1)
+    pending = (0, 0)
+    routed.write_layer(second, groups, rows, 1)
+    assert budgets == [8 << 30, 16 << 30]
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_routed_budget_releases_cuda_cache(routed_budget_writes, monkeypatch, fail):
+    writes = routed_budget_writes(17 << 30)
+    routed, budgets, rows = _routed_budget_case(writes)
+    cached = 16 << 30
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda x: x is rows[0][0]))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda *_: cached)
+    def empty_cache():
+        nonlocal cached
+        cached = 0
+    monkeypatch.setattr(torch.cuda, "empty_cache", empty_cache)
+    stream_layer = routed.stream
+    def stream(*args, **kwargs):
+        nonlocal cached
+        receipt = stream_layer(*args, **kwargs)
+        cached = kwargs["budget_bytes"]
+        if fail and len(budgets) == 2:
+            raise RuntimeError("replay failed")
+        return receipt
+    routed.stream = stream
+    first, second = routed.names
+    groups = dict.fromkeys(range(384))
+    routed.write_layer(first, groups, rows, 1)
+    assert cached == 0
+    if fail:
+        with pytest.raises(RuntimeError, match="replay failed"):
+            routed.write_layer(second, groups, rows, 1)
+    else:
+        routed.write_layer(second, groups, rows, 1)
+    assert cached == 0
+    assert budgets == [16 << 30, 16 << 30]
+    assert writes.reserve([1 << 20], budgets=(2 << 30,)) == 2 << 30
+
+
 def test_routed_input_hessians_replay_and_publish(tmp_path, monkeypatch):
-    import sys
-    from dataclasses import make_dataclass
     from prismaquant.pact_campaign_io import require_fit_calibration
 
     teacher, fit, _ = fit_fixture(tmp_path, monkeypatch, "", 2)
-    # CI with the previous producer still exercises the replay and sink contracts.
-    try:
-        from tessera import moe_hessian_streaming
-    except ImportError:
-        def stream_layer(batches, *, width, experts, sink, eps, budget_bytes, device):
-            assert width == experts == 2 and budget_bytes == 144
-            for expert in range(experts):
-                xs, ps = zip(*batches())
-                x, p = torch.cat(xs), torch.cat(ps)[:, expert]
-                shared = x.T @ x / len(x)
-                local = (x.T * p) @ x / p.sum()
-                sink(expert, (1 - eps) * local + eps * shared)
-            receipt = dict(tokens=len(x), experts=2, chunk=1, passes=2, routed_mass=(3., 3.),
-                           routed_tokens=(3, 3), zero_mass_experts=(), peak_bytes=144, peak_batch_bytes=0)
-            return make_dataclass("LayerReceipt", receipt)(**receipt)
-        monkeypatch.setitem(sys.modules, "tessera.moe_hessian_streaming", SimpleNamespace(stream_layer=stream_layer))
     spec = campaign_json((tmp_path / "spec.json").read_bytes())
     spec.update(moe_hessian_eps=0.5, moe_hessian_budget_bytes=144)
     out = tmp_path / "out"
@@ -1843,6 +2001,19 @@ def test_routed_input_hessians_replay_and_publish(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="routed Hessian"):
         require_fit_calibration({}, calibration, calibration | {"moe_hessian_eps": 1})
     assert teacher.calls == 2 * len(fit)  # The two layers fit one pass. The head needs a second pass.
+    multi = tmp_path / "multi"
+    multi.mkdir()
+    del spec["moe_hessian_budget_bytes"]
+    stage.capture_hessians(spec, tmp_path, multi, final_output=multi)
+    layers = campaign_json((multi / "census.json").read_bytes())["moe_hessian_layers"]
+    for name, single in census["moe_hessian_layers"].items():
+        assert (single["chunk"], single["passes"], layers[name]["chunk"], layers[name]["passes"]) == (1, 2, 2, 1)
+        assert single["calibration_sha256"] == layers[name]["calibration_sha256"]
+    entries = campaign_json((multi / "capture_manifest.json").read_bytes())["entries"]
+    for name, record in manifest["entries"].items():
+        before = torch.load(out / record["path"], weights_only=True)["hessian"]
+        after = torch.load(multi / entries[name]["path"], weights_only=True)["hessian"]
+        assert torch.equal(before.view(torch.int32), after.view(torch.int32))
 
 
 def test_requested_routed_hessians_require_streaming_producer(monkeypatch, tmp_path):

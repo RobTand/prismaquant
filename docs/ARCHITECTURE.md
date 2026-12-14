@@ -27008,7 +27008,12 @@ The shared term includes every layer token. An expert with zero routed mass rece
 MTP uses its own teacher-forced draft activations and router weights for the same calculation.
 The canonical gate/up entries count that full input population. The layer receipt records the selected token count and mass per expert.
 Down projections use the observed intermediate activations of each expert.
-The accumulator budget is `moe_hessian_budget_bytes` (1 GiB by default).
+Stage 0 selects the input axis from the logical source shape after it accounts for packing.
+An explicit `moe_hessian_budget_bytes` must fit one untiled expert (36 × input width² bytes).
+Otherwise Stage 0 plans at least 1 GiB and enough for one expert.
+On CUDA it tries 16, 8, 4 and 2 GiB above that floor, with each size capped at full-layer demand or the floor, whichever is higher.
+The guard includes the writer window, replay buffers and pending teacher prefetch. If no increase fits, Stage 0 uses the floor or refuses capture.
+On CUDA, Stage 0 releases unused allocator blocks before admission and after routed replay.
 The receipt records the chunk size, passes, zero-mass experts and peak bytes.
 Wire jobs must name the same blend fraction. Specs without it retain their original Gram capture.
 
