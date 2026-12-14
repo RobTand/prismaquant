@@ -1880,12 +1880,18 @@ def head_campaign(tmp_path):
     return config, body, tensors, spec, save_source
 
 
-def test_campaign_wire_scale_options(tmp_path, head_campaign):
-    """One CPU, 1 GiB. Only explicit settings change the plan bytes."""
+def test_campaign_wire_scale_options(tmp_path):
+    """One CPU, 256 MiB. Plan the decoder and its untied input vocabulary."""
     from prismaquant.pact_campaign_plan import campaign_plan_documents
 
-    *_, spec, save_source = head_campaign
-    save_source()
+    model = tmp_path / "model"
+    write(model, "config.json", codec.encoded(dict(model_type="qwen3", architectures=["Qwen3ForCausalLM"],
+        num_hidden_layers=1, hidden_size=64, vocab_size=64, tie_word_embeddings=False)))
+    save_file({n: torch.zeros(64, 64, dtype=torch.bfloat16) for n in
+               ("model.layers.0.self_attn.o_proj.weight", "model.embed_tokens.weight", "lm_head.weight")},
+              model / "model.safetensors")
+    spec = dict(model=str(model), lane="tessera", tensor_parallel=1,
+                candidate_formats={"dense": ["TESSERA_E4M3_K1_R1024"]})
     policy = dict(scale_refit=3, scale_grid="ue4m3", scale_group_k=64)
 
     def build(options):
@@ -1905,23 +1911,11 @@ def test_campaign_wire_scale_options(tmp_path, head_campaign):
         with pytest.raises(ValueError, match=key):
             build({key: bad})
 
-
-def test_campaign_refuses_an_embedding_group_size_outside_its_resident_plan(tmp_path):
-    """One CPU, 256 MiB. Plan the lookup against a checkpoint with an untied vocabulary."""
-    from prismaquant.pact_campaign_plan import campaign_plan_documents
-
-    model = tmp_path / "model"
-    write(model, "config.json", codec.encoded(dict(model_type="qwen3", architectures=["Qwen3ForCausalLM"],
-        num_hidden_layers=1, hidden_size=64, vocab_size=64, tie_word_embeddings=False)))
-    save_file({n: torch.zeros(64, 64, dtype=torch.bfloat16) for n in
-               ("model.layers.0.self_attn.o_proj.weight", "model.embed_tokens.weight", "lm_head.weight")},
-              model / "model.safetensors")
-    spec = dict(model=str(model), lane="tessera", tensor_parallel=1, embedding_format=STATIC_NVFP4,
-                candidate_formats={"dense": ["TESSERA_E4M3_K1_R1024"]})
-    plan, _ = campaign_plan_documents(spec | dict(scale_group_k=16), tmp_path)
-    assert plan["embedding"]["entry"]["grid"] == "E2M1x2"
+    spec["embedding_format"] = STATIC_NVFP4
+    lookup, _ = build(dict(scale_group_k=16))
+    assert campaign_json(lookup)["embedding"]["entry"]["grid"] == "E2M1x2"
     with pytest.raises(ValueError, match="E2M1x2 embedding requires scale_group_k=16"):
-        campaign_plan_documents(spec | dict(scale_group_k=32), tmp_path)
+        build(dict(scale_group_k=32))
 
 
 @pytest.mark.parametrize("key,value,override", [
