@@ -439,10 +439,11 @@ def coverage(spec):
 
 
 def _check_runtime(plan, runtime):
-    return world_size(plan, runtime, dict(tp_size=runtime["tp"], ep_size=runtime.get("ep", runtime.get("ep_size", 1))))
+    ep = runtime.get("ep", runtime.get("ep_size", runtime.get("expert_parallel", 1)))
+    return world_size(plan, runtime, dict(tp_size=runtime["tp"], ep_size=ep))
 
 
-def _check_census(plan, census, export, binding):
+def _bind_rank_census(plan, census, export, binding):
     degree = _check_runtime(plan, census["runtime"])
     world_size(plan, census, census["measurement"])
     if degree > 1 or "stored_blobs" in binding or "export_binding_sha256" in census:
@@ -485,7 +486,7 @@ def _check_join(stage, request, output):
                 require(receipt.evidence[f"{kind}/{arm}{suffix}"].sha256 == row[kind][rank]["sha256"],
                         f"different {kind} for {arm} rank {rank}")
             census, trials = (_doc(row[k][rank]) for k in ("census", "trials"))
-            _check_census(plan, census, export, binding)
+            _bind_rank_census(plan, census, export, binding)
             require(census["rank"] == rank and census["arm"] == arm and trials["rows"]
                     and trials["census_sha256"] == row["census"][rank]["sha256"]
                     and all(draw["order"] == order for draw in trials["rows"]), "wrong measured order or rank")
@@ -610,7 +611,7 @@ def accept(stage, request, output):
             for kind in ("census", "trials"):
                 refs[f"{kind}/{r}"] = _file(root / f"{kind}-rank-{r}.json")
             census, trials = (_doc(refs[f"{kind}/{r}"]) for kind in ("census", "trials"))
-            _check_census(plan, census, export, binding)
+            _bind_rank_census(plan, census, export, binding)
             require(census["arm"] == arm and census["rank"] == r and trials["rows"]
                     and census["measurement"]["plan_inputs_sha256"] == request["plan_inputs"]["sha256"]
                     and trials["measurement"] == census["measurement"]

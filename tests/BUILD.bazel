@@ -29978,6 +29978,9 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    data = [
+        "//:files/rust/crates",
+    ],
     timeout = "moderate",
 )
 
