@@ -119,8 +119,7 @@ def projection_taps(dense, packed, observe, *, capture_packed=None):
         yield
 
 
-def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima, *, deltas=None, rank_k=None):
-    import torch
+def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima, *, deltas=None, rank_k=None, groups=None):
     from .perturbed_x_cache import _activation_qdq
 
     dx = {} if deltas is None else deltas
@@ -132,6 +131,24 @@ def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima, *, 
             inputs = x.reshape(-1, rank_k) if rank_k is not None and rank_local_activation(spec) else x
             qx = _activation_qdq(inputs, spec, maxima if spec.static_activation_contract else {}, name, fp32=True)
             dx[key] = qx.reshape_as(rows).float() - rows
+    if groups is None:
+        return _tiled_scores(name, weight, g, rows, renders, contracts, dx)
+    # Apply activation quantization once. Sum signed group contributions before the per-probe square.
+    width = g.shape[-1]
+    require(x.shape[-2] == groups and groups * width == weight.shape[0], f"grouped projection differs for {name}")
+    totals = {}
+    for i in range(groups):
+        part = slice(i * width, (i + 1) * width)
+        views = {(name, fmt): renders[name, fmt][part] for _, formats in contracts.values() for fmt in formats}
+        scores = _tiled_scores(name, weight[part], g[..., i::groups, :], rows[i::groups], views, contracts,
+                               {k: dx[k][i::groups] for k in contracts if k is not None})
+        for fmt, score in scores.items():
+            totals[fmt] = totals.get(fmt, 0) + score
+    return totals
+
+
+def _tiled_scores(name, weight, g, rows, renders, contracts, dx):
+    import torch
     tile_budget = min(weight.numel(), max(weight.shape[1], STAGE1_TILE_ELEMENTS))
     single = g.ndim == 2
     grad_width = rows.shape[0] if single else g.shape[0] * rows.shape[0]
@@ -173,13 +190,15 @@ def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima, *, 
 
 
 def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozenset(), *,
-               structures=None, windows, early_stop_bounds=None, rank_k=None):
+               structures=None, windows, early_stop_bounds=None, rank_k=None, profile=None):
     """Accumulate half the squared joint W+A+WA projection per sequence and probe over tap ``windows``."""
     import torch
     from .format_registry import get_format
     from .joint_served_activation import format_activation_maxima
     from .perturbed_x_cache import _activation_max_abs_lookup
+    from .sensitivity_probe import grouped_linear_groups
 
+    grouped = {n: grouped_linear_groups(m, profile) for n, m in dense.items()}
     menus = formats if isinstance(formats, dict) else dict.fromkeys((name for name, _ in renders), formats)
     spec_for = cache(get_format)
     require(unrouted.isdisjoint(dense), "dense owner marked unrouted")
@@ -226,14 +245,15 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
                         totals[key] = totals.get(key, 0) + z.double().square().sum() / (2 * probes)
                 continue
             rows = x.reshape(-1, x.shape[-1]).float()
-            for name, w, g in zip(names, weights, gradient.split([w.shape[0] for w in weights], -1), strict=True):
+            parts = (gradient,) if grouped.get(names[0]) else gradient.split([w.shape[0] for w in weights], -1)
+            for name, w, g in zip(names, weights, parts, strict=True):
                 if name not in menus:  # Unrequested sibling of a packed projection.
                     continue
                 seen[name] = seen.get(name, 0) + g.any()
                 if not contracts[name]:
                     continue
                 scores = _projection_scores(name, w, g.squeeze(0), x, rows, renders, contracts[name],
-                                            maxima, deltas=deltas.setdefault(x, {}),
+                                            maxima, deltas=deltas.setdefault(x, {}), groups=grouped.get(name),
                                             rank_k=rank_k[name] if rank_k is not None else None)
                 for fmt, z in scores.items():
                     key = name, fmt
@@ -1027,7 +1047,7 @@ def _stage1(spec, base, output, device, lifetime):
                     del role_views
                     progress(f"layer {layer}: decoded {len(renders)} renders")
                     scores, counts = measure_b2(fit, dense_at, renders, menus, maxima, spec["k_probes"], unrouted,
-                                                structures=member_structures, windows=windows, rank_k=rank_k,
+                                                structures=member_structures, windows=windows, rank_k=rank_k, profile=profile,
                                                 early_stop_bounds={k: thresholds[k] for k in renders if k in thresholds} if thresholds else None)
                     progress(f"layer {layer}: scored wave, {len(waves)} waves left")
                     require(counts.keys() == menus.keys(), "incomplete Stage 1 gradient counts")

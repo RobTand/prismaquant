@@ -906,6 +906,7 @@ def _fit_fisher(model, fit, roster, traces, batch, guard, stream=None):
     import tempfile
     from .hardware_tiers import capability, planes, scratch_tiers
     from .layer_major import reverse_fisher_batch, verify_boundary
+    from .sensitivity_probe import grouped_linear_groups
 
     dense, packed = {}, {}
     for layer in roster.values():
@@ -919,6 +920,9 @@ def _fit_fisher(model, fit, roster, traces, batch, guard, stream=None):
     for module, (ids, _) in traces.items():
         fisher.record_routes(packed[module], ids, module.gate_up_proj.shape[0])
     model.requires_grad_(False)
+    config = getattr(model, "config", None)
+    profile = profile_from_config(getattr(config, "text_config", config))
+    grouped = {n: grouped_linear_groups(m, profile) for n, m in dense.items()}
     replay = _replay_layers(model)
     owners = {}
     if replay:
@@ -935,12 +939,11 @@ def _fit_fisher(model, fit, roster, traces, batch, guard, stream=None):
         declared = campaign_json(os.environ.get("PRISMAQUANT_SCRATCH_TIERS", "[]").encode())
         tiers = scratch_tiers(cap, declared or [dict(path=tempfile.gettempdir())], fits=fits)
     else:
-        config = getattr(model, "config", None)
-        require(not profile_from_config(getattr(config, "text_config", config)).supports_layer_replay(),
+        require(not profile.supports_layer_replay(),
                 "Fisher capture requires verified native decoder boundaries for this model")
 
     def observe(names, _x, _weights, out, rows=None, **_):
-        fisher.tap(names, out, rows)
+        fisher.tap(names, out, rows, groups=grouped.get(names[0]))
 
     batches = [range(i, min(i + batch, len(fit))) for i in range(0, len(fit), batch)]
     for sequence, b in enumerate(batches):

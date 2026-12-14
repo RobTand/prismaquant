@@ -2279,7 +2279,7 @@ def test_verified_vendored_replay_refuses_unregistered_and_changed_code(monkeypa
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_streamed_bundle_grams_and_output_fisher_match_native_model(tmp_path, monkeypatch, dtype):
-    from contextlib import contextmanager
+    from contextlib import ExitStack, contextmanager
     import json
     from prismaquant.pact_campaign_probe import capture_routes, projection_taps
     from tests.deepseek_v41_fixtures import boundary_draw
@@ -2324,14 +2324,27 @@ def test_streamed_bundle_grams_and_output_fisher_match_native_model(tmp_path, mo
     visited.clear()
     routes = traces(1)
     oracle = stage.OutputFisher()
+    shapes = {n: m.weight.shape for n, m in dense.items()}
+    for module, groups in stacks.values():
+        oracle.record_routes(groups, routes[module][0], 4)
+        for parent, experts in groups.items():
+            for e, names in experts.items():
+                parts = getattr(module, parent)[e].chunk(len(names), 0)
+                shapes.update((n, part.shape) for n, part in zip(names, parts, strict=True))
 
     def observe(names, x, w, out, rows=None, **_):
-        oracle.tap(names, out, rows)
+        if not names[0].endswith(".wo_a"):
+            oracle.tap(names, out, rows)
 
-    for s, ids in enumerate(fit):
-        packed = [(m, groups, lambda m=m: tuple(t[s] for t in routes[m])) for m, groups in stacks.values()]
-        with projection_taps(dense, packed, observe):
-            oracle.backward(model(ids[None]).logits, 1)
+    # The next projection sees the native channel order of all groups in a single axis.
+    with ExitStack() as hooks:
+        for i, layer in enumerate(model.model.layers):
+            hooks.enter_context(layer.attn.wo_b.register_forward_pre_hook(
+                lambda _, args, i=i: oracle.tap((f"model.layers.{i}.attn.wo_a",), args[0])))
+        for s, ids in enumerate(fit):
+            packed = [(m, groups, lambda m=m: tuple(t[s] for t in routes[m])) for m, groups in stacks.values()]
+            with projection_taps(dense, packed, observe):
+                oracle.backward(model(ids[None]).logits, 1)
 
     monkeypatch.setenv("PRISMAQUANT_SCRATCH_TIERS", json.dumps([dict(path=str(tmp_path))]))
     def fits(label, reserve_bytes, reserve_device_bytes):
@@ -2345,4 +2358,9 @@ def test_streamed_bundle_grams_and_output_fisher_match_native_model(tmp_path, mo
     assert all(fisher.sums[f"model.layers.{i}.attn.compressor.wkv"].any() for i in (1, 3))
     for k, v in oracle.sums.items():
         torch.testing.assert_close(fisher.sums[k], v, rtol=0, atol=0, msg=k)
-    print(f"A3 {dtype} exact_grams={len(actual)} exact_fisher={len(oracle.sums)} tokens={fisher.tokens}")
+    keys = {n: n for n in shapes}
+    diags = fisher.finish(keys, shapes, fit.numel())
+    expected = oracle.finish(keys, shapes, fit.numel())
+    for n, shape in shapes.items():
+        assert diags[n].shape == (shape[0],) and torch.equal(diags[n], expected[n]), n
+    print(f"A3 {dtype} exact_grams={len(actual)} exact_fisher_diags={len(diags)} tokens={fisher.tokens}")

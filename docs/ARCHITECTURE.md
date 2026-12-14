@@ -27416,6 +27416,8 @@ The memory guard charges the stream count, mix weights, compressed keys and sele
 
 Replay differentiates each floating input. A single backward adds the local gradient to each skip gradient from later layers.
 An overwritten key or an unused selection tensor can have no gradient. Each priced tap must have a gradient.
+For a grouped linear projection, Fisher keeps one diagonal entry per stored output row.
+Stage 1 sums the signed contributions from all groups before it squares the result for each probe.
 Stage 1 reuses auxiliary cotangent slots across layers. Tensor-only decoders with a fixed shape keep their two original planes.
 The forward sweep runs each layer once over every fit sequence and keeps only the layer inputs from the first scored layer on.
 The reverse sweep starts at the output head. It builds each probe's logit cotangent in closed form from the original

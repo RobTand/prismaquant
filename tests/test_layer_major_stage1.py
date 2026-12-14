@@ -898,6 +898,27 @@ def test_lookup_pullback_matches_full_qwen4_probe_with_repeated_ids():
     assert scores[name, fmt] == pytest.approx(expected, rel=1e-5)
 
 
+@pytest.mark.parametrize("probes", [1, 3])
+def test_grouped_projection_scores_sum_before_squaring(probes):
+    from prismaquant.model_profiles import profile_from_config
+    from tests.deepseek_v41_fixtures import boundary_draw
+
+    model, fit, dense, _ = boundary_draw()
+    name, fmt = "model.layers.0.attn.wo_a", "TESSERA_BF16_K1_R1024"
+    module = dense[name]
+    rng = torch.Generator().manual_seed(6379)
+    x = torch.randint(-2, 3, (1, 8, 2, 32), generator=rng).float()
+    g = torch.randint(-2, 3, (probes, 16, 16), generator=rng).float()
+    w = torch.zeros_like(module.weight)
+    rendered = torch.randint(-2, 3, w.shape, generator=rng).float()
+    delta = torch.func.functional_call(module, {"weight": rendered}, (x,))
+    z = (delta.reshape(16, 16) * g).sum((1, 2))
+    expected = z.double().square().sum().item() / (2 * probes)
+    scores, counts = measure_b2(fit[:1], {name: module}, {(name, fmt): rendered}, [fmt], {}, probes,
+                                windows=[[((name,), x, (w,), g)]], profile=profile_from_config(model.config.text_config))
+    assert counts == {name: 1} and scores[name, fmt] == expected > 0
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("use_grouped", [False, True])
 @pytest.mark.parametrize("first", [0, -1])
