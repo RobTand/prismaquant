@@ -160,19 +160,23 @@ def _realized_wire_formats(prices, schedule, receipt, plan, receipt_dir):
         require(manifests, "fixed frames require pinned producer manifest evidence")
         for name, ref in manifests.items():
             manifest = read_pin(receipt_dir, {"path": ref.path, "sha256": ref.sha256})
-            if not (fixed or degree > 1 or "shared_alphabets" in manifest):
+            shared = "shared_alphabets" in manifest
+            check_alphabets = shared or prices.get("alphabet_refs")
+            if not (fixed or degree > 1 or check_alphabets):
                 continue
-            mapped = deployed(plan, topology, manifest)[0] if plan and (topology is not None or degree > 1) else {}
-            if "shared_alphabets" in manifest:
-                arm = name.removeprefix("manifest/")
+            require(plan or not check_alphabets, f"{name}: shared alphabets require a pinned plan")
+            mapped = deployed(plan, topology, manifest)[0] if plan and (topology is not None or degree > 1 or check_alphabets) else {}
+            arm = name.removeprefix("manifest/")
+            if shared:
                 for rank in range(degree):
                     key = f"census/{arm}" + (f"/rank-{rank}" if degree > 1 else "")
                     source = receipt.evidence[key]
                     census = read_pin(receipt_dir, dict(path=source.path, sha256=source.sha256))
                     reconcile_wire_bytes(manifest, census)
                     require_priced_alphabets(prices, mapped, manifest, refs=census["alphabet_refs"], digests=census["wire_digests"])
+            elif check_alphabets:
+                require_priced_alphabets(prices, mapped, manifest)
             if degree > 1:
-                arm = name.removeprefix("manifest/")
                 export = receipt.evidence.get("export/" + arm)
                 require(export, f"{name}: missing producer rank frames")
                 producer = read_pin(receipt_dir, {"path": export.path, "sha256": export.sha256})

@@ -5825,10 +5825,14 @@ Tessera 1.89.0 (#6370) includes each WINDOW table in the standalone unit and `wi
 The writer stores each distinct table once. The manifest's `on_disk_bytes` counts the containers and `tessera_shared_alphabets.safetensors` once.
 PACT (#6372) keeps each complete cached unit in `blob_bytes`. It uses `stored_blob_bytes` for the stripped member.
 The dense frame adds one header. Each routed projection includes its own header in the exported role length.
-The export binding pins the shared file separately. The loader index lists weight shards only.
+The export binding pins the shared file separately. The Hub weight content
+manifest includes its size and SHA-256. The loader index lists weight shards only.
 Stage 2 checks the regular file, its SHA-256, its exact table keys and lengths, and every unit reference.
 Tessera restores each member before PACT checks the cached SHA-256. The set of references must equal the set of tables.
-The census and Stage 3 compare the stored containers plus one shared file with `on_disk_bytes` at 0 B tolerance.
+The census and Stage 3 compare the stored containers plus one shared file with
+`on_disk_bytes` at 0 B tolerance. Stage 3 checks the shared file against the selected
+prices even at TP1 without a topology pin. Pricing uses catalog table references
+for modeled choices only when Stage 2 recorded a shared file.
 
 The solver wire cap, uniform endpoints, replay and served selection use stored frame bytes.
 The cap includes pinned frames and any variable lookup. Static activation scales and fixed MTP and embedding frames retain separate accounts.

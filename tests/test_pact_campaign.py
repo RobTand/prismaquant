@@ -7960,6 +7960,8 @@ def test_verify_served_native_extensions_stage4_strict_and_observed_set():
 def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkeypatch):
     import shutil
     from safetensors.torch import save
+    from tessera.fused_frame import pack_fused
+    from prismaquant.digests import bytes_sha256hex
     from prismaquant.pact_campaign_plan import deployed
     from prismaquant.pact_campaign_prices import priced_frame_identities
     from prismaquant.pact_campaign_receipt import assemble_stage2, pool_boundary_observations
@@ -8018,7 +8020,7 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
             plan_doc.update(sidecar_plan(monkeypatch))
         if sidecars == "lookup":
             from prismaquant.pact_campaign_plan import _plan_embedding
-            plan_doc["embedding"] = _plan_embedding(dict(candidate_formats=dict(embedding=[STATIC_NVFP4, "BF16"])),
+            plan_doc["embedding"] = _plan_embedding(dict(candidate_formats=dict(embedding=[STATIC_NVFP4, fmt_hi, "BF16"])),
                 plan_doc | dict(tie_word_embeddings=False), {EMB + ".weight": dict(dtype="BF16", shape=list(EMB_SHAPE))}, [], 1)
         side, gather = (sidecar_wires(), [EMB_RT + ".gather"]) if sidecars else (NO_SIDECARS, [])
         extra, emb_resident = side.bytes, sum(side.resident) if sidecars else 0
@@ -8197,8 +8199,20 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
     lookup_catalog["catalog"][STATIC_NVFP4] = {EMB: dict(blob_sha256="b"*64, source_wire_sha256="b"*64,
         blob_bytes=size, stored_blob_bytes=size, frame=side.prices[f"{STATIC_NVFP4}/{EMB}"],
         identity=dict(unit=EMB, recipe=EMB_ENTRY, source=dict(shape=shape)))}
+    from prismaquant.pact_embedding import lookup_wire_bytes
+    from tests.pact_shared_fixtures import shared_unit
+
+    full, stored, table_key, _ = shared_unit(fmt_hi, EMB + ".weight")
+    window = write(tmp_path, "lookup-window.tessera", full)
+    emb_plan = read_pin(tmp_path, d_plan)["embedding"]
+    lookup_catalog["catalog"][fmt_hi][EMB] = dict(blob_sha256=window["sha256"], source_wire_sha256=window["sha256"],
+        blob_bytes=len(full), rel_path=window["path"], stored_blob_bytes=len(stored), stored_blob_sha256=bytes_sha256hex(stored),
+        shared_alphabet_sha256=table_key, identity=dict(unit=EMB, recipe=emb_plan["entries"][fmt_hi], source=dict(shape=shape)),
+        frame=dict(container_bytes=lookup_wire_bytes(fmt_hi, shape, len(stored)),
+                   wire_digests={EMB + ".wire_bytes": bytes_sha256hex(pack_fused([("embed_tokens", shape[0], stored)]))}))
     costs = read_pin(tmp_path, b2) | dict(plan_inputs_sha256=d_plan["sha256"])
     costs["per_unit"][EMB] = {STATIC_NVFP4: dict(b2=1., shape=shape, wire_sha256="b"*64),
+                              fmt_hi: dict(b2=2., shape=shape, wire_sha256=window["sha256"]),
                               "BF16": dict(b2=0., shape=shape, wire_sha256=None)}
     cap = 64 + side.resident[0] + 90 + 91 + 92 + 93
     continuous = dict(adaptive={}, platform="sm_121", reference_formats=dict.fromkeys(order, fmt_lo),
@@ -8211,13 +8225,16 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
                     lambda *a, **k: {"agreement": {"agrees": True}, "problems": [], "platform": "sm_121"}, lambda _info: None)
     schedule = campaign_json((dest / "schedule.json").read_bytes())
     dynamic = campaign_json((dest / "prices.json").read_bytes())
+    assert f"{fmt_hi}/{EMB}" in dynamic["frames"]
+    assert not {"alphabet_refs", "alphabet_tables"} & dynamic.keys()
     proposal, = read_pin(dest, dynamic["continuous_proposals"])["proposals"]
     assert proposal["assignment"] == dict.fromkeys(order, fmt_hi) and proposal["resident_bytes"] == cap
     assert schedule["embedding"]["owner"] == EMB and schedule["fixed_resident"] == [64]
     assert schedule["fixed_owners"] == [["stock", "norm"]]
     assert dynamic["quantizable_params"] == plain["quantizable_params"] + 96 * 64
     assert dynamic["uniform_endpoints"]["lo"]["wire_bytes"] == wire + side.bytes[EMB]
-    assert [o["resident_bytes"] for o in schedule["blocks"][-1]] == [side.resident, [128 * 64 * 2]]
+    assert [o["resident_bytes"] for o in schedule["blocks"][-1]] == [
+        side.resident, emb_plan["resident_bytes_by_rank"][fmt_hi], [128 * 64 * 2]]
     solved = solve_and_publish_v2(receipt=PinnedFile(stage / "commingling_penalties.json", file_sha256hex(stage / "commingling_penalties.json")),
         expected_scope=campaign_json((stage / "scope.json").read_bytes()),
         schedule=PinnedFile(dest / "schedule.json", dynamic["schedule"]["sha256"]),

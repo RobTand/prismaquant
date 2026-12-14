@@ -28,6 +28,43 @@ HEAD, EMB, NORM = "lm_head", "model.embed_tokens", "model.norm.weight"
 LOW, HIGH = FP4 + "_R896", BF + "_R1024"
 
 
+def test_realized_wire_formats_checks_tp1_shared_alphabets_without_topology(tmp_path):
+    from types import SimpleNamespace
+    from tessera.shared_alphabet import SIDECAR_NAME, checkpoint_sidecar
+    from prismaquant.commingling_receipt import EvidenceRef
+    from prismaquant.pact_checkpoint_files import alphabet_inventory, wire_census
+
+    unit, native = "proj", "model.proj"
+    tensor, wire = native + ".weight", native + ".wire_bytes"
+    blob, stored, key, table = shared_unit(HIGH, tensor)
+    frame = pack_fused([("weight", 32, stored)])
+    save_file({wire: np.frombuffer(frame, np.uint8)}, tmp_path / "model.safetensors")
+    data, record = checkpoint_sidecar({key: table})
+    write(tmp_path, SIDECAR_NAME, data)
+    info = dict(family="TESSERA_BF16", container_bytes=len(frame), roles=[dict(
+        tensor=tensor, role="weight", rows=32, cols=256, q256=1024, blob_bytes=len(stored),
+        cached_blob_sha256=bytes_sha256hex(blob))])
+    manifest = dict(modules={native: info}, shared_alphabets=record,
+                    totals=dict(on_disk_bytes=len(frame) + len(data), shared_alphabet_bytes=len(data)))
+    census = wire_census(tmp_path, {unit: dict(info, source_module=native)}, manifest, dict(shared_alphabets=record))
+    plan = dict(fixed_members={}, producer_modules={unit: native}, source_keys={unit: tensor}, expert_units={})
+    prices = dict(inputs={}, stock=[], fixed_frames={}, **alphabet_inventory({key: table}, {f"{HIGH}/{unit}": [key]}))
+    schedule = SimpleNamespace(fixed_owners=(), fixed_wire=0, blocks=((SimpleNamespace(assignment={unit: HIGH}),),))
+    receipt = SimpleNamespace(scope=SimpleNamespace(operators={}, tensor_parallel=1), evidence={})
+    for tag, data in (("manifest/shared", manifest), ("census/shared", census)):
+        receipt.evidence[tag] = EvidenceRef(**write(tmp_path, tag, codec.encoded(data)))
+    assert report._realized_wire_formats(prices, schedule, receipt, plan, tmp_path) == {HIGH}
+
+    unstripped = pack_fused([("weight", 32, blob)])
+    full = dict(info, container_bytes=len(unstripped), roles=[dict(info["roles"][0], blob_bytes=len(blob))])
+    legacy = dict(modules={native: full}, totals=dict(on_disk_bytes=len(unstripped)))
+    receipt.evidence["manifest/shared"] = EvidenceRef(**write(tmp_path, "legacy", codec.encoded(legacy)))
+    with pytest.raises(ValueError, match="checkpoint shared alphabets differ from prices"):
+        report._realized_wire_formats(prices, schedule, receipt, plan, tmp_path)
+    assert report._realized_wire_formats(prices | {"alphabet_refs": {f"{LOW}/{unit}": [key]}},
+                                         schedule, receipt, plan, tmp_path) == {HIGH}
+
+
 def _campaign(root, monkeypatch, *, mtp=False):
     def put(name, doc):
         return write(root, name, codec.encoded(doc))

@@ -472,7 +472,8 @@ def _encode_module(plan, spec, base, output, device, module, members, formats, a
                     publish_wire(output / filename, row["blob_bytes"], row["blob_sha256"],
                                  lambda dest: copyfile(path, dest), source=path)
                     physical[key] = dict(row, file=filename, rel_path=filename)
-                    if "stored_blob_bytes" not in row and identity["recipe"]["body"] == "window":
+                    if (identity["recipe"]["body"] == "window"
+                            and not {"stored_blob_bytes", "stored_blob_sha256", "shared_alphabet_sha256"} <= row.keys()):
                         _record_storage((output / filename).read_bytes(), physical[key])
                     if producer is not None:
                         physical[key]["copied_by"] = producer

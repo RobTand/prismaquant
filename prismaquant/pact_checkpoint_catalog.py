@@ -730,8 +730,11 @@ class CheckpointCatalog:
             template = Path(__file__).resolve().parents[1] / "licenses" / "PRISMAQUANT-WEIGHTS-LICENSE-1.0.md"
             license_text = template.read_text(encoding="utf-8").replace("<repository>", repo.split("/")[1])
             files[LICENSE_FILE] = license_text.encode()
-            files[WEIGHT_CONTENT] = codec.encoded(dict(schema=self.index["weight_content_schema"], algorithm="sha256",
-                                                       files={s: self.shards[s] for s in choice.shards}))
+            weights = {s: self.shards[s] for s in choice.shards}
+            data, record = self.sidecar(choice)
+            if record is not None:
+                weights[record["file"]] = dict(bytes=len(data), sha256=record["sha256"])
+            files[WEIGHT_CONTENT] = codec.encoded(dict(schema=self.index["weight_content_schema"], algorithm="sha256", files=weights))
             summary = license_text[license_text.index("> **TL;DR.**"):].split("\n\n", 1)[0]
             terms = license_text.split("Each release states these values in its model card:\n\n", 1)[1].split("\n\n", 1)[0]
             header = (f"---\nbase_model: {codec.text(self.index['base_model'])}\nlibrary_name: vllm\n"

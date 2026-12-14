@@ -283,6 +283,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
     affine_grids = {}
     times = defaultdict(list)
     head_plan = {"output_head_tensor": "lm_head.weight"} if historical else inputs
+    has_shared = False
     for (arm, rank), census_key in sorted(wanted.items()):
         census = evidence(census_key)
         checks = census.get("price_checks")
@@ -317,6 +318,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                     and census["rank_wire_bytes"] == {m:sum(f["bytes"] for f in by_key.values())
                                                        for m,by_key in frames.items()}, "different producer rank frames")
         shared_bytes = _capture_alphabets(census, manifest, modules, alphabets)
+        has_shared |= bool(shared_bytes)
         arm_formats = {}
         for key, operator in census["operators"].items():
             op = receipt.scope.operators[key]
@@ -556,7 +558,8 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         proofs.update(frames)
         for key, frame in frames.items():
             rank_wire[key] = dict.fromkeys(range(degree), frame["container_bytes"])
-            _catalog_alphabets(alphabets, catalog, directory, key, {name: key.split("/", 1)[0]})
+            if not historical and has_shared:
+                _catalog_alphabets(alphabets, catalog, directory, key, {name: key.split("/", 1)[0]})
         fixed_owners = [o for o in fixed_owners if o not in slots]
         floor = receipt.resident_bytes_by_rank(phase=phases[0], selected=fixed_owners)
         require(tuple(a + b for a, b in zip(floor, rank_bytes(emb, fmt), strict=True)) == live_fixed,
@@ -616,7 +619,8 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                 require(all(frame.get(k) == v for k, v in proofs[label].items())
                         and list(local) == [rank_wire[label][r] for r in range(degree)],
                         "modeled frame differs from exact capture")
-            _catalog_alphabets(alphabets, catalog, directory, label, option.assignment)
+            if not historical and has_shared:
+                _catalog_alphabets(alphabets, catalog, directory, label, option.assignment)
             proofs[label] = frame
             rank_wire[label] = dict(enumerate(local))
     if continuous is not None:

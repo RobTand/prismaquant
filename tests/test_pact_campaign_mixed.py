@@ -238,7 +238,8 @@ def test_qkvz_wire_roles_match_tessera_partition_members():
     assert [(r["tensor"], r["role"]) for r in modules[QKVZ]["roles"]] == [(p.tensor, p.role) for p in parts]
 
 
-def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch):
+@pytest.mark.parametrize("shared", [True, False], ids=["shared", "unstripped"])
+def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch, shared):
     from dataclasses import replace
     from safetensors.torch import save
     import torch
@@ -326,10 +327,12 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
                     blob, stored, key, _ = encoded[q]
                     digest = bytes_sha256hex(blob)
                     records.append(dict(blob_bytes=len(blob), blob_sha256=digest, source_wire_sha256=digest,
-                                        stored_blob_bytes=len(stored), stored_blob_sha256=bytes_sha256hex(stored),
                                         shared_alphabet_sha256=key, rel_path=write(tmp_path, f"blobs/{u}-{role}-{q}", blob)["path"]))
+                    if shared:
+                        records[-1].update(stored_blob_bytes=len(stored), stored_blob_sha256=bytes_sha256hex(stored))
                     rows.append(dict(role=role, rows=height, cols=256, q256=q, tensor=units[u], row_offset=offset,
-                                     source_rows=shapes[u][0], padding_rows=0, cached_blob_sha256=digest, blob_bytes=len(stored)))
+                                     source_rows=shapes[u][0], padding_rows=0, cached_blob_sha256=digest,
+                                     blob_bytes=len(stored if shared else blob)))
                     offset += height
                 catalog.setdefault(fmt(q), {})[u] = records
                 role_rows[u,q] = rows
@@ -358,18 +361,19 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
                 continue
             frame = pack_fused([(r["role"], r["rows"], bytes(r["blob_bytes"])) for r in rows])
             result[plan["runtime_modules"][head] if name == head else name] = dict(family="TESSERA_BF16", roles=rows, container_bytes=len(frame))
-        data, record = checkpoint_sidecar({encoded[q][2]: encoded[q][3] for q in mapping.values()})
+        data, record = checkpoint_sidecar({encoded[q][2]: encoded[q][3] for q in mapping.values()} if shared else {})
         if output:
             frames = {}
             for name, info in result.items():
                 groups = ({r["wire"]: [r] for r in info["roles"]} if "source_layout" in info
                           else {name + ".wire_bytes": info["roles"]})
                 for key, roles in groups.items():
-                    frame = pack_fused([(r["role"], r["rows"], encoded[r["q256"]][1]) for r in roles])
+                    frame = pack_fused([(r["role"], r["rows"], encoded[r["q256"]][int(shared)]) for r in roles])
                     frames[key] = torch.frombuffer(bytearray(frame), dtype=torch.uint8)
             write(output, "model.safetensors", save(frames))
-            write(output, SIDECAR_NAME, data)
-        return dict(modules=result, shared_alphabets=record, totals=dict(shared_alphabet_bytes=len(data),
+            if shared:
+                write(output, SIDECAR_NAME, data)
+        return dict(modules=result, **({"shared_alphabets": record} if shared else {}), totals=dict(shared_alphabet_bytes=len(data),
                     on_disk_bytes=sum(v["container_bytes"] for v in result.values()) + len(data)))
 
     def head_bytes(q):
@@ -383,7 +387,7 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
             assigned.update({u:768 for u in projections if not u.endswith("down_proj")})
         manifest = manifest_at(assigned, tmp_path/arm)
         wires = wire_census(tmp_path/arm, deployed(plan, topo, manifest)[0], manifest,
-                            dict(shared_alphabets=manifest["shared_alphabets"]))
+                            dict(shared_alphabets=manifest.get("shared_alphabets")))
         ref = put("manifest-"+arm, manifest)
         ops, backings, launches = {}, [], {}
         def own(key, module, name, size):
@@ -506,6 +510,11 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
     def capture_contract(*args, **kwargs):
         return dict(agreement={"agrees":True}, problems=[], platform="sm_121")
     assemble_prices(request, tmp_path, prices_dir, capture_contract, lambda info: None)
+    if not shared:
+        prices = codec_json(prices_dir/"prices.json")
+        assert any("reference_operators" in frame for frame in prices["frames"].values())
+        assert not {"alphabet_refs", "alphabet_tables"} & prices.keys()
+        return
     from copy import deepcopy
     changed = deepcopy(catalog)
     changed[fmt(2560)][head][0]["blob_bytes"] += 1000

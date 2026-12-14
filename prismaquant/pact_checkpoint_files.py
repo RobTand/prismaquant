@@ -10,7 +10,7 @@ from stat import S_ISREG
 from struct import unpack
 
 from .contract_checks import Contract, strict_json_loads
-from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_range_sha256hex, file_sha256hex
+from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_range_sha256hex, file_sha256hex, is_sha256hex
 from .pact_campaign_roles import (
     block_format_key, censused_embedding_owner, censused_head_owner, modeled_roles_digest, module_role_formats,
     is_embedding_weight, optional_component, require_distinct_block_owners, routed_rungs, tie_word_embeddings_flags,
@@ -115,8 +115,8 @@ def alphabet_record(manifest):
         return {}
     from tessera.shared_alphabet import SIDECAR_NAME
     record = manifest["shared_alphabets"]
-    require(isinstance(record, dict) and record.get("file") == SIDECAR_NAME and size > 0
-            and record.get("tables"), "invalid shared_alphabets record")
+    require(isinstance(record, dict) and record.keys() == {"file", "sha256", "tables"} and record["file"] == SIDECAR_NAME
+            and is_sha256hex(record["sha256"]) and size > 0 and record["tables"], "invalid shared_alphabets record")
     return dict(shared_alphabets=record, shared_alphabet_bytes=size)
 
 

@@ -2163,7 +2163,7 @@ anchor = json.load(open(sys.argv[1]))
 for key, default in (("cached_units", ""), ("cached_units_sha256", ""),
                      ("cached_expert_units", ""), ("cached_encoder_source_proof_mode", "strict")):
     value = anchor.get(key, default)
-    if not isinstance(value, str) or "\n" in value or "\0" in value:
+    if not isinstance(value, str) or "\n" in value or "\0" in value or (key == "cached_encoder_source_proof_mode" and not value):
         sys.exit(f"Invalid {key} in the Tessera build anchor")
     print(value)
 ' "$TESSERA_BUILD_JSON") || exit 2

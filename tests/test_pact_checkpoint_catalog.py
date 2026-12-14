@@ -3310,6 +3310,27 @@ def test_shared_alphabets_follow_selected_body_embedding_and_mtp(tmp_path, monke
         verify_revision_trees(root)
 
 
+def test_hub_package_shipcard_binds_shared_alphabets(tmp_path, monkeypatch):
+    from tessera.shared_alphabet import SIDECAR_NAME
+    from prismaquant import shipcard
+    from tests.pact_shared_fixtures import shared_unit
+
+    encoded = {fmt: shared_unit(fmt) for fmt in FORMATS}
+    spec = _make_campaign(tmp_path, monkeypatch, encoded=encoded, pure_text=True)
+    spec.update(repo_id="rdtand/fixture", base_model="org/base",
+                public_serving_image="ghcr.io/owner/test@" + QWEN4_IMAGE.split("@")[1])
+    root = _package(tmp_path, spec)
+    verify_revision_trees(root, spec=tmp_path / "hf.json")
+    revision = root / "main"
+    sidecar = revision / SIDECAR_NAME
+    card = _json(revision / "shipcard.json")
+    weights = _json(revision / "weight_content_manifest.json")["files"]
+    assert weights[SIDECAR_NAME] == dict(bytes=sidecar.stat().st_size, sha256=file_sha256hex(sidecar))
+    assert weights.keys() == {p.name for p in revision.glob("*.safetensors")}
+    assert card["artifact_bytes"] == sum(p.stat().st_size for p in revision.glob("*.safetensors"))
+    assert shipcard.verify(card, model_dir=revision, required=()) == []
+
+
 def test_embedding_frontier_packages_each_budget_and_authenticates_raw_bytes(tmp_path, monkeypatch):
     from prismaquant.pact_campaign_report import compare_variant_frontiers
 
