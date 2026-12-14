@@ -1549,7 +1549,7 @@ def test_admission_counts_ride_the_owner_views_gap(tmp_path):
     """While the owner_views classification gap stands, count differences are
     that same gap, not a second contradiction."""
     report = _v2_with_admission(supplied())
-    report["observations"]["owner_views"] = {"views": {"rules": []}}
+    report["observations"]["owner_views"] = {"schema": "synthetic", "views": {"rules": []}}
     report["partition"]["membership"][0]["bytes"] += 1
     report["derived"]["admission"].update(unclassified_allocation_count=3, uncharged_allocation_count=1)
     verdict = consume(tmp_path, report)

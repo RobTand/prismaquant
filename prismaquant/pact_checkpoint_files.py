@@ -770,14 +770,15 @@ def _render_chat(loader, messages):
 
 def freeze_file(source, destination, digest, size=None):
     """Copy one stream into private package storage and verify the written bytes."""
-    from .io_buffers import copy_extent
+    from . import io_rs
 
+    io_rs.library()  # Resolve before creating the destination.
     with source.open("rb") as src, destination.open("xb") as dst:
         observed = fstat(src.fileno())
         require(S_ISREG(observed.st_mode), f"expected a regular file at {source}")
         count = observed.st_size
         require((size is None or size == count)
-                and copy_extent(src.fileno(), dst.fileno(), 0, count) == digest
+                and io_rs.copy_hash(src.fileno(), dst.fileno(), 0, count) == digest
                 and fstat(src.fileno()).st_size == count, f"file identity differs for {source.name}")
     destination.chmod(0o444)
     return dict(bytes=count, sha256=digest)

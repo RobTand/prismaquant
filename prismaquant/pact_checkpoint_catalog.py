@@ -5,7 +5,6 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections import namedtuple
 
-from .catalog_rs import rs_decode_choices, rs_encode_choices as encode_choices, rs_hash_files_parallel
 from .contract_checks import Contract, exact_json_equals, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .model_structure_metadata import checkpoint_capabilities
@@ -70,6 +69,11 @@ def gb_bytes(value):
     size, remainder = divmod(numerator * GB, denominator)
     require(size >= 0 and remainder == 0, "GB must represent a nonnegative whole byte count")
     return size
+
+
+def encode_choices(indices, width):
+    from .catalog_rs import rs_encode_choices
+    return rs_encode_choices(indices, width)
 
 
 def encode_block_menus(blocks, shards):
@@ -137,6 +141,7 @@ def verify_revision_trees(output, *, spec=None, shipcard=None, freeze_revision=N
                 unique_inodes[inode] = str(path)
             verified_paths.append((path, inode, record["sha256"]))
     if unique_inodes:
+        from .catalog_rs import rs_hash_files_parallel
         entries = [(path, dev, ino, size) for (dev, ino, size, _, _), path in unique_inodes.items()]
         digests = dict(zip(unique_inodes, rs_hash_files_parallel(entries), strict=True))
     for path, inode, expected_sha in verified_paths:
@@ -578,6 +583,7 @@ class CheckpointCatalog:
         else:
             bound, resident, loss, indices = self.table["release_rows"][edition][release]
             require(resident + extra <= min(bound, cap), "named release exceeds its resident cap")
+        from .catalog_rs import rs_decode_choices
         decoded_choices = rs_decode_choices(indices, len(self.menus), self.choice_width)
         formats, shards, wire, assigned_loss = [], [], 0, 0
         allowed = self.allowed[edition]

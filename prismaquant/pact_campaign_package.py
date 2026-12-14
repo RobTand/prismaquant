@@ -60,6 +60,7 @@ def _stable_shard(destination, parts):
     raw += b" " * (-len(raw) % 8)
     head = len(raw).to_bytes(8, "little") + raw
     spans = [parts[name][1] for name in sorted(parts)]
+    io_rs.library()  # Resolve before creating the destination.
     with ExitStack() as stack:
         fds = {path: stack.enter_context(open(path, "rb")).fileno()
                for path in dict.fromkeys(path for path, _, _ in spans)}
