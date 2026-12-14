@@ -318,8 +318,8 @@ def _prefetch_chunks(chunks, prepare, device):
     """Queue one input on the I/O worker. Join it before closing the source."""
     import torch
 
-    # Use the caller's stream for every device operation, including native decode
-    # and LDL. The encoder only reads completed inputs and never calls the reader.
+    # Use the caller's stream for transfers and LDL. The worker alone reads
+    # the checkpoint and activation state. Native decode and hashing run on CPU.
     stream = torch.cuda.current_stream(device) if torch.device(device).type == "cuda" else None
 
     def load(chunk):
@@ -358,6 +358,36 @@ def _expert_metrics(units, activation):
     return metrics
 
 
+def _expert_identity(activation):
+    """Let Tessera verify its first Hessian commitment without hashing the source twice."""
+    from tessera.cached_unit import CachedUnitIdentity
+    from tessera.export_serving import cached_input_identity
+
+    # For its witness Tessera requests the same projection with and without
+    # calibration. It reconstructs calibration from the commitment and compares
+    # it to the full identity. Only reuse source fields within that one call.
+    base = None
+
+    def derive(*args, activation):
+        nonlocal base
+        if base is None:
+            base = cached_input_identity(None, *args, activation=activation)
+            return base
+        require(activation is None, "unexpected second calibrated identity")
+        return dict(base, calibration=None)
+
+    committed = CachedUnitIdentity(derive, activation)
+
+    def identity(*args):
+        nonlocal base
+        try:
+            return committed(*args)
+        finally:
+            base = None
+
+    return identity
+
+
 def _weighted_slice(activation, tensor, part, parent_rows, encoding_identity):
     """Only a producer that prices the same rows can attest their cache identity."""
     from inspect import signature
@@ -378,6 +408,7 @@ def _weighted_slice(activation, tensor, part, parent_rows, encoding_identity):
 
 def _prepare_chunk(chunk, read, device, recipes, planes, activation, partitions, scales, requested,
                    *, metrics=None, derive=None):
+    from copy import deepcopy
     from .tessera_serving_runtime_pin import TESSERA_SERVING_RUNTIME_PINNED_PRODUCER_COMMIT
     from tessera.cached_unit import dense_role_input_identity, dense_role_name, encoding_input_identity
     from tessera.export_serving import cached_input_identity
@@ -388,7 +419,7 @@ def _prepare_chunk(chunk, read, device, recipes, planes, activation, partitions,
     prepared, shared = [], {}
     for i, tensor, routed in chunk:
         weight, binding = read(tensor, routed)
-        weight = weight.to(device).contiguous()
+        weight = weight.contiguous()
         rows, cols = weight.shape
         whole_settings = None
         if metrics is not None and metrics[i] in shared:
@@ -413,9 +444,9 @@ def _prepare_chunk(chunk, read, device, recipes, planes, activation, partitions,
                 extras = whole_settings
             role = weight.narrow(0, part.row_offset, part.source_rows) if sliced else weight
             name = dense_role_name(part, rows) if sliced else tensor
-            fp32 = role.float()
             rank_role = dict(role=routed["projection"] if routed else part.role, tensor=tensor,
                              rows=len(role), source_rows=rows, cols=cols)
+            base = None
             for group in aliases.values():
                 fmt = group[0][1]
                 if requested is not None:
@@ -423,19 +454,23 @@ def _prepare_chunk(chunk, read, device, recipes, planes, activation, partitions,
                     if not group:
                         continue
                 grid, rate, recipe = recipes[fmt]
-                if sliced:
-                    inputs = encoding_input_identity(role, tensor, grid, rate, activation=activation, **settings)
-                elif derive:
-                    inputs = derive(role, tensor, routed, grid, rate)
-                    require(inputs["calibration"]["hessian"]["sha256"] == metrics[i],
-                            f"{tensor}: Hessian changed after wire planning")
-                else:
-                    inputs = cached_input_identity(None, role, tensor, routed, grid, rate, activation=activation)
+                if base is None:
+                    if derive:
+                        base = derive(role, tensor, routed, grid, rate)
+                        require(base["calibration"]["hessian"]["sha256"] == metrics[i],
+                                f"{tensor}: Hessian changed after wire planning")
+                    else:
+                        base = cached_input_identity(None, role, tensor, routed, grid, rate,
+                                                     activation=activation, **settings)
+                    fp32 = role.to(device).float()
+                config = recipe.to_config()
                 for f, alias in group:
+                    inputs = deepcopy(base)
+                    inputs["recipe"] = dict(grid=grid.name, q256=rate, **config)
                     identity = (dense_role_input_identity(inputs, part, rows, input_global_scale=scales.get(alias))
                                 if sliced else inputs)
                     wire_key = codec.sha256(dict(producer=TESSERA_SERVING_RUNTIME_PINNED_PRODUCER_COMMIT,
-                        name=name, recipe=recipe.to_config(), grid=grid.name, q256=rate, inputs=physical_identity(identity),
+                        name=name, recipe=config, grid=grid.name, q256=rate, inputs=physical_identity(identity),
                         **binding))
                     slot = ((i, f, j), rank_role, identity, binding)
                     prepared.append((fmt, (wire_key, name, identity), fp32, extras[recipe.scale_plane], slot))
@@ -555,6 +590,7 @@ def _encode_module(plan, spec, base, output, device, module, members, formats, a
     for fmt in formats:
         entry = entries[fmt]
         grid, rate = grid_for(entry["grid"]), entry["q256"]
+        require(type(rate) is int and rate > 0, "cached unit rung must be a positive integer")
         recipes[fmt] = grid, rate, served_recipe(grid, rate, kind)
     require(len(recipes) == len(formats), "duplicate wire format")
     planes = tuple(dict.fromkeys(recipe.scale_plane for _, _, recipe in recipes.values()))
@@ -622,7 +658,7 @@ def _encode_module(plan, spec, base, output, device, module, members, formats, a
 
     with _wire_writer(output, physical) as submit:
         if kind == "dense":
-            with _wire_sources(source, checkpoint, device) as (read, shape):
+            with _wire_sources(source, checkpoint, "cpu") as (read, shape):
                 shapes = {key: shape(key) for key in geometry}
                 owner = module if mtp else plan["producer_modules"][module]
                 parts, scales = _dense_roles(plan, spec, base, owner, owners["runtime_modules"][module], shapes, checkpoint[0], entries)
@@ -634,18 +670,14 @@ def _encode_module(plan, spec, base, output, device, module, members, formats, a
                 if len(units) == 1 and units[0][2]["source_layout"] == MOE_SOURCE_UNPACKED:
                     unpacked.extend(units)
                     continue
-                with _wire_sources(source, checkpoint, device) as (read, _):
+                with _wire_sources(source, checkpoint, "cpu") as (read, _):
                     packed, binding = read(key)
                     try:
                         encode(units, lambda _, unit: (packed_expert_weight(packed, unit), binding))
                     finally:
                         del packed
             if unpacked:
-                from functools import partial
-                from tessera.cached_unit import CachedUnitIdentity
-                from tessera.export_serving import cached_input_identity
-
-                with _wire_sources(source, checkpoint, device) as (read, _):
+                with _wire_sources(source, checkpoint, "cpu") as (read, _):
                     def read_expert(_, unit):
                         weight, binding = read(unit["source_tensor"])
                         return packed_expert_weight(weight, unit), binding
@@ -653,10 +685,9 @@ def _encode_module(plan, spec, base, output, device, module, members, formats, a
                     if spec.get("moe_batch_cap") == 1:
                         encode(unpacked, read_expert)
                     else:
-                        derive = CachedUnitIdentity(partial(cached_input_identity, None), activation)
                         metrics = _expert_metrics(unpacked, activation)
                         unpacked.sort(key=lambda u: (u[2]["rows"], u[2]["cols"], u[2]["group"], u[2]["expert"], metrics[u[0]]))
-                        encode(unpacked, read_expert, metrics=metrics, derive=derive)
+                        encode(unpacked, read_expert, metrics=metrics, derive=_expert_identity(activation))
 
     if not mtp and plan["tensor_parallel"] > 1:
         pending = []

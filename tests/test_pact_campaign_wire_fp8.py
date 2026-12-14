@@ -239,6 +239,11 @@ def test_expert_wire_bytes_and_order(tmp_path, monkeypatch, packed):
     reference = run(1, serial)
     opens = Mock(wraps=wire._wire_sources)
     monkeypatch.setattr(wire, "_wire_sources", opens)
+    prepare = wire._prepare_chunk
+    def observe_chunk(chunk, *args, **kwargs):
+        assert len({(u["rows"], u["cols"]) for _, _, u in chunk}) == 1
+        return prepare(chunk, *args, **kwargs)
+    monkeypatch.setattr(wire, "_prepare_chunk", observe_chunk)
     encode, batches, ranks = export.encode_linears_planes, [], []
     capture = wire._capture_rank_sizes
 
@@ -265,6 +270,7 @@ def test_expert_wire_bytes_and_order(tmp_path, monkeypatch, packed):
     if not packed:
         for expert in range(3):
             assert [f"{STACK}.{expert}.w1", f"{STACK}.{expert}.w3"] in batches
+        assert [f"{STACK}.{expert}.w2" for expert in range(3)] in batches
         assert all("native_mxfp4" in row for row in actual[FMT].values())
     assert wire.codec.encoded(actual) == wire.codec.encoded(reference)
     assert len(list(serial.glob("*.tessera"))) == len(units)
@@ -359,3 +365,66 @@ def test_wire_prefetch_overlap_and_release(tmp_path, monkeypatch, failure):
         handle.keys()
     assert len(buffers) == (1 if failure in ("read", "both") else 3)
     assert all(buffer() is None for buffer in buffers)
+
+
+@pytest.mark.parametrize("layout", ["sliced", "unpacked", "packed"])
+def test_six_recipe_identities_hash_each_cpu_role_once(tmp_path, monkeypatch, layout):
+    """Two CPUs, 4 GiB. Compare all wire keys with independent Tessera derivations."""
+    from tessera import tensor_digest
+    from tessera.cached_unit import dense_role_input_identity, dense_role_name, encoding_input_identity
+    from tessera.export_serving import cached_input_identity, grid_for
+    from tessera.wire_recipes import served_recipe
+
+    sliced, packed = layout == "sliced", layout == "packed"
+    name = "model.layers.0.fused" if sliced else STACK + ".0.w1"
+    tensor = name + ".weight"
+    source = STACK + ".w1" if packed else tensor
+    weight = torch.randn(64, 32, generator=torch.Generator().manual_seed(6389)).bfloat16()
+    save_file({source: weight.T.contiguous()[None] if packed else weight}, tmp_path / "w.safetensors")
+    unit = dict(tensor=tensor, source_tensor=source, source_layout="packed" if packed else MOE_SOURCE_UNPACKED,
+                source_slice=dict(expert=0, selector="whole", transpose=True) if packed else None,
+                projection="w1", group="in", expert=0, rows=64, cols=32)
+    entries = {f"{grid}-{rate}": dict(grid=grid, q256=rate)
+               for grid in ("BF16", "E4M3", "E2M1x2") for rate in (768, 896)}
+    entries["alias"] = entries["E2M1x2-896"]
+    plan = dict(model=str(tmp_path), tensor_parallel=1, format_entries=entries, source_keys={name: tensor},
+                producer_modules={name: name}, runtime_modules={name: name}, stacks={} if sliced else {STACK: {}},
+                expert_units={} if sliced else {name: unit})
+    parts = partition_members(name, [tensor], {tensor: 64}, [32, 32]) if sliced else [None]
+    scales = {"E2M1x2-896": 0.25, "alias": 0.5}
+    monkeypatch.setattr(wire, "_dense_roles", lambda *args: ({tensor: parts}, scales))
+    activation = ActivationSource({name: torch.eye(32)}, dict(text_sha256="a"*64, fit_tokens=2, fit_ids_sha256="b"*64),
+                                  hout_diags={name: torch.arange(1, 65).float()})
+    digests = []
+    def observe(value):
+        if value.dtype == torch.bfloat16:
+            assert value.device.type == "cpu"
+            digests.append(tensor_identity(value))
+            return digests[-1]
+        return tensor_identity(value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tensor_digest, "tensor_identity", observe)
+        catalog = wire._encode_module(plan, {}, tmp_path, tmp_path, "cpu", name if sliced else STACK, [name],
+                                      list(entries), activation, ({}, {source: "w.safetensors"}))
+    roles = weight.chunk(2) if sliced else [weight]
+    assert digests == [tensor_identity(role) for role in roles]
+    producer = wire.expected_wire_producer({}, dict(image="test"))["tessera_commit"]
+    for fmt, entry in entries.items():
+        grid, rate = grid_for(entry["grid"]), entry["q256"]
+        recipe = served_recipe(grid, rate, "dense" if sliced else "routed_moe")
+        for record, role, part in zip(wire.wire_roles(catalog[fmt][name]), roles, parts, strict=True):
+            if sliced:
+                inputs = encoding_input_identity(role, tensor, grid, rate, activation=activation,
+                                                 row_slice=(part.row_offset, 32), parent_rows=64)
+                identity = dense_role_input_identity(inputs, part, 64, input_global_scale=scales.get(fmt))
+                key = dense_role_name(part, 64)
+            else:
+                identity = cached_input_identity(None, role, tensor, unit, grid, rate, activation=activation)
+                key = tensor
+            assert record["identity"] == identity
+            assert record["weight_wire_key"] == wire.codec.sha256(dict(producer=producer, name=key, grid=grid.name,
+                q256=rate, recipe=recipe.to_config(), inputs=wire.physical_identity(identity)))
+    first, alias = (wire.wire_roles(catalog[fmt][name])[0] for fmt in ("E2M1x2-896", "alias"))
+    first["identity"]["source"].clear()
+    assert alias["identity"]["source"] == tensor_identity(roles[0])

@@ -27203,6 +27203,8 @@ It budgets one sixth of free device memory, up to 4 GiB. The CPU and devices wit
 A single large unit runs alone. Packed experts share one source tensor until its last chunk finishes.
 Unpacked experts share one reader per module. The encoder groups equal shapes and keeps sibling projections together when both limits permit.
 It charges each weight separately. Siblings with the same verified Hessian share one metric and factor per plane and keep their own output weights.
+The reader decodes native weights on the CPU and hashes each logical projection or dense slice once before transfer.
+Each format gets a separate input identity with its served recipe and any slice scale.
 One I/O worker prepares the next routed chunk while the caller encodes the current chunk. A cap of one selects serial execution.
 The caller publishes rank sizes and catalog entries in plan order.
 
