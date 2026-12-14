@@ -58,6 +58,7 @@ def test_saved_worker_boots_with_flux_environment(tmp_path, campaign_checkout, m
     import subprocess
     import tessera
     from prismaquant import campaign_container_spec, flux_jobs as flux, pact_campaign, pact_campaign_reconcile as controller
+    from prismaquant.rust_engines import DEFAULT_MANIFESTS_PATH, locate_engine
     from prismaquant.tessera_producer_tree import write_source_manifest
 
     checkout, commit = campaign_checkout
@@ -67,6 +68,15 @@ def test_saved_worker_boots_with_flux_environment(tmp_path, campaign_checkout, m
     shutil.copyfile(root / launcher, checkout / launcher)
     copy = dict(dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copytree(root / "prismaquant", checkout / "prismaquant", **copy)
+    # The isolated worker inherits no engine overrides. Give its checkout the
+    # same pinned catalog and I/O libraries that Bazel supplied to the parent.
+    index = checkout / "prismaquant" / DEFAULT_MANIFESTS_PATH.name
+    manifest = json.loads(index.read_bytes())
+    build = manifest["architectures"][platform.machine()]
+    build["crates"] = {name: build["crates"][name] for name in ("pq-catalog-rs", "pq-io-rs")}
+    for name, entry in build["crates"].items():
+        entry["path"], entry["sha256"] = locate_engine(name)
+    index.write_bytes(codec.encoded(manifest))
     pins = campaign_container_spec.TESSERA_PINS_ROOT
     producer, = pins.iterdir()
     shutil.copytree(Path(tessera.__file__).parent, producer / "src/tessera", **copy)
