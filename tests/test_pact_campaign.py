@@ -9346,17 +9346,17 @@ def test_wire_producer_dispatch(tmp_path, campaign_checkout, put, sparse):
     model.mkdir()
     fmt = BF + "_R1024"
     topology = put("topology", {"blocks": [dict(module=k, members=[k], candidate_formats=[[fmt, fmt]]) for k in ("a", "b")]})
-    request = dict(wire_speeds={"celestia": 1.0})
+    request = {}
     if sparse:
         request.update(unit_formats={}, wire_formats={u: [fmt] for u in ("a", "b")})
     plan = dict(model=str(model), topology_sha256=topology["sha256"], stacks={}, fixed_members={},
                 architectures=[QWEN4_ARCH], shared_files={})
 
-    def dispatch(name, environment):
+    def dispatch(name, environment, **options):
         target = tmp_path / name
         jobs(dict(stage="wire-shard", image=QWEN4_IMAGE, topology=topology, work_dir=str(tmp_path / "work"),
                   plan_inputs=put(name + "-plan", plan | dict(environment=environment)),
-                  experts_per_shard=1, measurement={}, **request), tmp_path, target, target)
+                  experts_per_shard=1, measurement={}, **request, **options), tmp_path, target, target)
         return [(r, read_pin(target, r["spec"]), json.loads(r["argv"][4]))
                 for r in json.loads((target / "jobs.json").read_bytes())]
 
@@ -9368,7 +9368,7 @@ def test_wire_producer_dispatch(tmp_path, campaign_checkout, put, sparse):
         with pytest.raises(ValueError, match="producer"):
             dispatch(f"invalid-{index}", env | {"producers": invalid})
     pins = env | {"producers": images}
-    rows = dispatch("mixed", pins)
+    rows = dispatch("mixed", pins, wire_speeds={"celestia": 1.0})
     assert len(rows) == 2
     for (row, payload, launch), (platform, image), placement in zip(rows, images.items(), ("aarch64", "host:celestia"), strict=True):
         assert row["placement"] == placement and row["flux_submit_args"] == ["--requires=" + placement]
