@@ -127,7 +127,7 @@ files.
 Re-stamped 2026-12-02 for PQ #5643. Source: `rust/crates/pq-rate-surface-rs`, `prismaquant/tessera_rate_surface.py`
 (`_rs_call`, `_rs_predict`, `_rs_transfer_gate`, `_rs_scores`, `_greedy_allocate`, `allocation_regret`,
 `densify_rate_surface`, `stack_transfer_regret_gate`, `production_stack_transfer_regret_gate`).
-The rate surface uses one Rust engine for batch operations, a standalone crate (own empty `[workspace]`, own `Cargo.lock`,
+The rate surface uses a standalone Rust crate for batch operations (own empty `[workspace]`, own `Cargo.lock`,
 no root `rust/Cargo.toml`) that builds one binary. It reads one JSON request on stdin and writes one JSON result.
 It computes: `predict` (the log2 chord of `TesseraRateSurface` and the second-moment interpolation of
 `SecondMomentRateSurface`, for every dense rung of every surface in one call), the greedy byte allocation, the
@@ -24866,7 +24866,7 @@ seam defect from a campaign convention into a checked plugin contract.
 
 As of: 2026-12-08, mandatory Rust engine, PQ #5647 and #5975.
 Source: `rust/crates/pq-anchored-cost-rs`, `prismaquant/anchored_cost_rs.py` and
-`prismaquant/anchored_cost.py` (`fit_centered_log_shape`, `_dex_differences`). The crate holds the
+`prismaquant/anchored_fit.py` and `prismaquant/anchored_cost.py`. The crate holds the
 centered log-shape fit (with `rank_and_solve`) and the weight-MSE residual diagnostic. It ports
 `math.fsum` and calls the C library's `log10`, so every result matches the Python reference bit for bit.
 Receipts, hashing, plugin calls, validation and pricing stay in Python. Set `PQ_ANCHORED_COST_RS_LIB` (an explicit

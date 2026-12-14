@@ -20,89 +20,46 @@ import numpy as np
 import pytest
 
 from prismaquant import allocator_core_rs as rs, rust_engines
-from prismaquant.allocator_solver import Candidate, _dp_options, solve_allocation
+from prismaquant.allocator_solver import Candidate, solve_allocation
 
 
 GOOD_PIN = "0" * 64
 
 
 def _reference(stats, candidates, target_bits, bit_precision):
-    names = list(candidates.keys())
-    total_params = sum(stats[n]["n_params"] for n in names)
-    if total_params == 0:
-        return {}
-
-    baselines = {n: min(cs, key=lambda c: c.bits_per_param)
-                 for n, cs in candidates.items()}
-    min_bits = sum(baselines[n].bits_per_param * stats[n]["n_params"]
-                   for n in names) / total_params
-
-    if target_bits < min_bits - 1e-6:
+    # Keep the original NumPy recurrence and strict first-winner tie rule.
+    total = sum(stats[n]["n_params"] for n in candidates)
+    bases = {n: min(cs, key=lambda c: c.bits_per_param) for n, cs in candidates.items()}
+    floor = sum(b.bits_per_param * stats[n]["n_params"] for n, b in bases.items()) / total
+    if target_bits < floor - 1e-6:
         return None
-
-    excess = max(target_bits - min_bits, 0.0)
-    n_bins = int(round(excess / bit_precision)) + 2
-    INF_NEG = -1e30
-    dp = np.full(n_bins, INF_NEG, dtype=np.float64)
+    bins = round(max(target_bits - floor, 0.0) / bit_precision) + 2
+    dp = np.full(bins, -1e30)
     dp[0] = 0.0
-    choice = []
-
-    for name in names:
-        baseline = baselines[name]
-        cs = candidates[name]
-        params = stats[name]["n_params"]
-        options = _dp_options(baseline, cs, params / total_params, n_bins, bit_precision)
-
-        opt_dbins = np.asarray([o[0] for o in options], dtype=np.int32)
-        opt_dgain = np.asarray([o[1] for o in options], dtype=np.float64)
-        opt_idx = np.asarray([o[2] for o in options], dtype=np.int32)
-
-        new_dp = np.full(n_bins, INF_NEG, dtype=np.float64)
-        new_choice = np.full(n_bins, -1, dtype=np.int32)
-
-        for db, dg, idx in zip(opt_dbins, opt_dgain, opt_idx):
-            if db == 0:
-                candidate_vals = dp + dg
-                target_slice = new_dp
-                mask = candidate_vals > target_slice
-                new_dp = np.where(mask, candidate_vals, new_dp)
-                new_choice = np.where(mask, idx, new_choice)
-            else:
-                candidate_vals = dp[:-db] + dg
-                target_slice = new_dp[db:]
-                mask = candidate_vals > target_slice
-                target_slice[:] = np.where(mask, candidate_vals, target_slice)
-                new_choice[db:] = np.where(mask, idx, new_choice[db:])
-        dp = new_dp
-        choice.append(new_choice)
-
-    if not np.isfinite(dp).any() or dp.max() == INF_NEG:
+    rows = []
+    for name, cs in candidates.items():
+        base = bases[name]
+        share = stats[name]["n_params"] / total
+        deltas = [(c.bits_per_param - base.bits_per_param) * share for c in cs]
+        costs = [max(1, round(d / bit_precision)) if d > 0 else 0 for d in deltas]
+        best, picks = np.full_like(dp, -1e30), np.zeros(bins, dtype=np.int32)
+        for i, (c, cost) in enumerate(zip(cs, costs)):
+            if cost >= bins:
+                continue
+            values = dp[:bins-cost] + float(base.predicted_dloss - c.predicted_dloss)
+            wins = values > best[cost:]
+            picks[cost:][wins] = i
+            best[cost:][wins] = values[wins]
+        dp = best
+        rows.append((name, picks, costs))
+    if not np.isfinite(dp).any() or dp.max() == -1e30:
         return None
-    best_b = int(np.argmax(dp))
-
-    assignment: dict[str, str] = {}
-    chosen_cands: dict[str, Candidate] = {}
-    cur = best_b
-    for layer_idx in range(len(names) - 1, -1, -1):
-        idx_chosen = int(choice[layer_idx][cur])
-        name = names[layer_idx]
-        cs = candidates[name]
-        if idx_chosen < 0:
-            idx_chosen = 0
-        chosen = cs[idx_chosen]
-        assignment[name] = chosen.fmt
-        chosen_cands[name] = chosen
-        baseline = baselines[name]
-        params = stats[name]["n_params"]
-        fraction = params / total_params
-        d_avg_bits = (chosen.bits_per_param
-                      - baseline.bits_per_param) * fraction
-        # Must mirror the forward charge exactly, or the backtrack walks the
-        # wrong DP column for the remaining units.
-        cur -= _charged_bins(d_avg_bits, bit_precision)
-        if cur < 0:
-            cur = 0
-    return assignment, chosen_cands
+    cur, chosen = int(np.argmax(dp)), {}
+    for name, picks, costs in reversed(rows):
+        idx = int(picks[cur])
+        chosen[name] = candidates[name][idx]
+        cur = max(0, cur - costs[idx])
+    return {n: c.fmt for n, c in chosen.items()}, chosen
 
 
 @pytest.fixture

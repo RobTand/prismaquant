@@ -11,9 +11,12 @@ import pytest
 
 from prismaquant import pact_solve_rs as adapter
 from prismaquant.digests import DIRECT_ASCII_STRICT, bytes_sha256hex
-from prismaquant.pact_exact_v2 import Caps, Limits, PactV2Problem, PlacementRule, PricedBlockOption, PricedExecutionPlan, solve_pact_v2
+from prismaquant.pact_exact_v2 import (
+    Caps, EdgeFactor, FrontierPoint, Limits, PactV2Problem, PlacementRule, PricedBlockOption,
+    PricedExecutionPlan, price_assignment, solve_pact_v2,
+)
 from tests.pact_v2_fixtures import historical_frontier_inputs
-from prismaquant.pact_v2_binder import replay_pareto_v2, solve_and_publish_v2
+from prismaquant.pact_v2_binder import _verify_witnesses, replay_pareto_v2, solve_and_publish_v2
 from rust.benchmark import read_frontier
 
 
@@ -137,6 +140,25 @@ def test_independent_python_proof_rejects_consistent_wrong_answers(tmp_path, mon
     install_reply(tmp_path, monkeypatch, choices)
     with pytest.raises(ValueError, match="independent Python"):
         solve_and_publish_v2(**inputs, backend="rust")
+
+
+def test_large_product_checks_minima_and_rejects_dominated_points(problem):
+    # The two aligned assignments are both worse than the alternating minima.
+    base = problem.plan.blocks[0][0]
+    blocks = tuple(tuple(replace(base, assignment=((f"x{i}", str(j)),), loss=(i+j) % 2,
+                                 block_ticks=(0,), wire=0) for j in range(2)) for i in range(17))
+    edges = tuple(EdgeFactor(0, str(i), i, i+1, {}, equivalent_zero=True) for i in range(16))
+    problem = replace(problem, plan=replace(problem.plan, blocks=blocks, edges=edges))
+    result = solve(problem)
+    best, = result.points
+    assert best.totals.loss == 0
+    _verify_witnesses(problem, result, "optimum", Limits(max_transitions=5))
+    chosen = tuple(sorted(menu[0].assignment[0] for menu in blocks))
+    worse = FrontierPoint(chosen, price_assignment(problem.plan, chosen))
+    with pytest.raises(ValueError, match="uncovered feasible witness"):
+        _verify_witnesses(problem, replace(result, points=(worse,)), "optimum", Limits())
+    with pytest.raises(ValueError, match="dominated native point"):
+        _verify_witnesses(problem, replace(result, points=(best, worse)), "frontier", Limits())
 
 
 def test_infeasible_publication_replays_and_records_exact_binary(tmp_path, monkeypatch):

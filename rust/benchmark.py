@@ -50,10 +50,6 @@ def measure(name, inputs, backend, out, witness=None):
         inputs = dict(inputs, backend=backend)
         doc = binder.solve_and_publish_v2(**inputs)
         raw = codec.encoded(doc)
-        # The Rust publication path already replays all points in one fresh solve.
-        if backend == "python":
-            for point in doc["points"]:
-                binder.replay_pareto_v2(doc, raw, codec.sha256(doc), point_id=point["point_id"], **inputs)
     finally:
         signal.setitimer(signal.ITIMER_PROF, 0)
         binder.solve_pact_v2 = original
@@ -170,7 +166,7 @@ def compare_receipts(python_full, python_synthetic, native, independent):
                     "workload_sha256", "loss_scale", "ticks_per_ms"):
             assert docs[0][key] == docs[1][key], (name, key)
         assert docs[1]["status"] == "complete"
-        assert stats[1]["solve_backends"] == ["rust", "rust", "python"] and len(stats[1]["solve_calls"]) == 3
+        assert stats[1]["solve_backends"] == ["rust", "rust"] and len(stats[1]["solve_calls"]) == 2
         oracle = docs[0]
         if oracle["status"] == "search_limit":
             assert name == "prefill_m512_tight_ram_fast_slo" and not oracle["points"]

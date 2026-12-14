@@ -1660,6 +1660,18 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/anchored_fit",
+    srcs = [
+        "prismaquant/anchored_fit.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/anchored_cost_rs",
+        ":prismaquant/anchored_shape",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/pact_campaign_receipt",
     srcs = [
         "prismaquant/pact_campaign_receipt.py",
@@ -1918,6 +1930,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/anchored_cost_rs",
+        ":prismaquant/anchored_fit",
         ":prismaquant/anchored_shape",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/digests",
@@ -8351,8 +8364,6 @@ pq_py_library(
         "prismaquant/anchored_shape.py",
     ],
     deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/anchored_cost_rs",
         "@pq_pip//numpy",
     ],
 )
@@ -15232,6 +15243,7 @@ pq_py_library(
     deps = [
         ":experiments/sparse_rate_models",
         ":prismaquant/__init__",
+        ":prismaquant/anchored_fit",
         ":prismaquant/anchored_shape",
         "@pq_pip//numpy",
     ],

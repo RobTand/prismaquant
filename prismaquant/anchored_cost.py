@@ -29,10 +29,10 @@ from prismaquant.priced_cell import (
     SOURCE_PASSTHROUGH_COST_SOURCE,
 )
 from prismaquant import anchored_cost_rs
+from prismaquant.anchored_fit import fit_centered_log_shape
 from prismaquant.anchored_shape import (
     AnchoredShapeError,
     LogShapeObservation,
-    fit_centered_log_shape,
 )
 from prismaquant.cost_stage_checkpoint import (
     atomic_write_bytes,

@@ -122,6 +122,7 @@ def _pact_solve_exchange(request):
 def solve(problem, goal, limits, baseline, reprice):
     request, position = _wire(problem, goal, limits, baseline)
     doc, digest = _pact_solve_exchange(request)
+    _response.require(is_sha256hex(digest), "solver binary digest")
     _response.require(type(doc) is dict and doc.keys() == {"schema", "status", "first_refusal", "points", "counters"}
                       and doc["schema"] == RESULT, "schema")
     status, refusal, points, counters = (doc[k] for k in ("status", "first_refusal", "points", "counters"))
