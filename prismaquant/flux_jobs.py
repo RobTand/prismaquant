@@ -7,7 +7,7 @@ versioned binding. Native publication and pilot authority remain unqualified.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import InitVar, asdict, dataclass, replace
 import json
 import math
 import os
@@ -45,15 +45,28 @@ class FluxResources:
     gpus: int
     walltime_s: int
     placement: str = 'portable'
+    nodes: InitVar[int] = 1
 
-    def __post_init__(self):
+    def __post_init__(self, nodes):
+        object.__setattr__(self, 'nodes', nodes)
         for name, low in (('cores', 1), ('memory_gib', 1),
-                          ('gpus', 0), ('walltime_s', 1)):
+                          ('gpus', 0), ('walltime_s', 1), ('nodes', 1)):
             value = getattr(self, name)
             if type(value) is not int or value < low:
                 raise ValueError(f'{name} must be an integer >= {low}')
-        if self.placement not in {'portable', *_PROPERTIES, 'host:celestia', *(f'host:{h}' for h in _HOSTS)}:
+        if nodes > 1:
+            kind, _, names = self.placement.partition(':')
+            hosts = names.split(',')
+            if (kind not in ('host', 'hosts') or len(hosts) != nodes or len(set(hosts)) != nodes
+                    or not set(hosts) <= _HOSTS.keys()):
+                raise ValueError('multiple nodes require a distinct known host per node')
+            object.__setattr__(self, 'placement', 'host:' + names)
+        elif self.placement not in {'portable', *_PROPERTIES, 'host:celestia', *(f'host:{h}' for h in _HOSTS)}:
             raise ValueError('unsupported placement; host placement requires caller data/runtime justification')
+
+    def launch_fields(self):
+        # Keep the original one-node wire format, including callers that use asdict.
+        return asdict(self) | ({'nodes': self.nodes} if self.nodes > 1 else {})
 
 
 @dataclass(frozen=True)
@@ -175,7 +188,7 @@ def _eligible_ranks(model, resources, uri):
         raise ValueError('live Flux R host/rank mapping is ambiguous')
     placement = resources.placement
     if placement.startswith('host:'):
-        return {rank for rank, host in zip(ranks, hosts) if host == placement[5:]}
+        return {rank for rank, host in zip(ranks, hosts) if host in placement[5:].split(',')}
     supported = {rank for rank, host in zip(ranks, hosts) if host in _HOSTS}
     if placement == 'portable':
         return supported
@@ -200,6 +213,8 @@ def _profile_identity(resources=None):
         raise ValueError('online ranks differ from live Flux R')
     if eligible is not None and not eligible & online:
         raise ValueError('no eligible rank in live Flux R is online')
+    if eligible is not None and len(eligible & online) < resources.nodes:
+        raise ValueError('too few eligible ranks in live Flux R are online')
     overlay = _checked(['overlay', 'status', '--no-pretty', '--color=never'], uri=uri)
     states = {}
     for line in overlay.splitlines():
@@ -339,7 +354,8 @@ def validate_job(*, checkout: Path, resources: FluxResources, environment=None, 
 
 
 def _shape(resources):
-    return (f'slot/[core={resources.cores};memory={resources.memory_gib}'
+    slots = 'slot' if resources.nodes == 1 else f'slot={resources.nodes}'
+    return (f'{slots}/[core={resources.cores};memory={resources.memory_gib}'
             + (f';gpu={resources.gpus}]' if resources.gpus else ']'))
 
 
@@ -503,6 +519,11 @@ def _native_arguments(argv, source, resources, record_dir, dependencies, environ
         args.append(f'--requires={placement}')
     args.extend(f'--dependency=afterok:{value}' for value in dependencies)
     payload = _PAYLOAD
+    if resources.nodes > 1:
+        if profile != _PROFILE:
+            raise ValueError('multi-host jobs require the current Flux profile')
+        args.extend(['-N', str(resources.nodes), '-n', str(resources.nodes)])
+        payload = _payload(f"roots = {_HOSTS!r}\nout = out / host\nout.mkdir()")
     if resources.placement == 'host:celestia':
         payload = _payload("roots = {'celestia': ('/tmp', 'tmpfs')}")
         if resources.gpus:
@@ -541,7 +562,7 @@ def submit_job(argv, *, checkout: Path, resources: FluxResources, record_dir: Pa
     args = _native_arguments(argv, {**source, 'checkout': str(checkout)}, resources,
                              record_dir, dependencies, env, staged_input)
     intent = {'schema': 'pq.flux.launch.v1', 'source': source, 'profile': profile,
-              'resources': asdict(resources), 'afterok': dependencies, 'argv': list(argv),
+              'resources': resources.launch_fields(), 'afterok': dependencies, 'argv': list(argv),
               'native_argv': args, 'record_dir': str(record_dir),
               'qualification': 'cpu-executor-only; finite-staged-v1; publication/pilots unqualified'}
     if staged_input is not None:
@@ -685,7 +706,7 @@ def validate_launch(submission: FluxSubmission, *, argv, source, resources,
         elif profile == _PREVIOUS_PROFILE:
             raise ValueError('saved execution differs from previous Flux wrapper')
     if (launch['argv'] != list(argv) or launch['source'] != source
-            or launch['resources'] != asdict(resources)
+            or launch['resources'] != resources.launch_fields()
             or launch['native_argv'] != expected):
         raise ValueError('saved execution differs from application intent')
     return launch
@@ -739,27 +760,28 @@ def _allocation_ids(value):
 def _require_allocation(allocation, resources, ranks):
     """Bind admitted counts and physical CPU identity without reading core class."""
     execution = allocation['execution']
-    if (allocation['version'] != 1 or len(execution['R_lite']) != 1 or
-            execution['nodelist'] != [socket.gethostname().split('.')[0]]):
+    local = socket.gethostname().split('.')[0]
+    hosts = [host for group in execution['nodelist'] for host in group.split(',')]
+    if (len(hosts) != resources.nodes or local not in hosts or len(set(hosts)) != len(hosts)
+            or resources.nodes > 1 and set(hosts) != set(resources.placement[5:].split(','))):
         raise ValueError('current native allocation host/rank differs')
-    row = execution['R_lite'][0]
-    rank = int(row['rank'])
-    if str(rank) != row['rank'] or rank not in ranks:
+    allocated = _instance_ranks(allocation)
+    if len(allocated) != len(hosts) or not allocated <= ranks:
         raise ValueError('current native allocation rank differs')
     nodes = [node['metadata'] for node in allocation['scheduling']['graph']['nodes']]
-    leaves = {kind: [node for node in nodes if node['type'] == kind]
-              for kind in ('core', 'memory', 'gpu')}
-    if any(len(leaves[kind]) != expected for kind, expected in
-           (('core', resources.cores),
-            ('memory', resources.memory_gib), ('gpu', resources.gpus))):
-        raise ValueError('current native allocation differs from admitted resources')
-    if any(node['rank'] != rank for members in leaves.values() for node in members):
+    counts = dict(core=resources.cores, memory=resources.memory_gib, gpu=resources.gpus)
+    if any(n['rank'] not in allocated for n in nodes if n['type'] in counts):
         raise ValueError('current native resource leaves span ranks')
-    core_ids = {node['id'] for node in leaves['core']}
-    pus = set().union(*(_allocation_ids(node['properties']['os-pus']) for node in leaves['core']))
-    if (len(core_ids) != resources.cores or core_ids != _allocation_ids(row['children']['core'])
-            or pus != set(os.sched_getaffinity(0))):
-        raise ValueError('current native allocation/affinity differs')
+    rows = ((rank, row) for row in execution['R_lite'] for rank in sorted(_allocation_ids(row['rank'])))
+    for host, (rank, row) in zip(hosts, rows, strict=True):
+        leaves = {kind: [n for n in nodes if n['type'] == kind and n['rank'] == rank] for kind in counts}
+        if any(len(leaves[k]) != count for k, count in counts.items()):
+            raise ValueError('current native allocation differs from admitted resources')
+        core_ids = {node['id'] for node in leaves['core']}
+        pus = set().union(*(_allocation_ids(node['properties']['os-pus']) for node in leaves['core']))
+        if (len(core_ids) != resources.cores or core_ids != _allocation_ids(row['children']['core'])
+                or host == local and pus != set(os.sched_getaffinity(0))):
+            raise ValueError('current native allocation/affinity differs')
 
 
 def verify_current_job(*, job_id, record_dir, source):
@@ -878,7 +900,7 @@ def collect_job(submission: FluxSubmission, *, wait: bool = True) -> ExecutionRe
         errors.append(f'previous observation: {type(exc).__name__}')
     identity_ok = False
     try:
-        _validate_submission(submission)
+        launch = _validate_submission(submission)
         identity_ok = True
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         errors.append(f'identity: {type(exc).__name__}: {exc}')
@@ -958,13 +980,17 @@ def collect_job(submission: FluxSubmission, *, wait: bool = True) -> ExecutionRe
         if 'start' in names and 'clean' in names:
             try:
                 from .staged_manifest import read_document
-                scratch = _native_document(read_document(submission.record_dir / 'scratch.json', 1 << 20)[0])
-                cleanup = _native_document(read_document(submission.record_dir / 'cleanup.json', 1 << 20)[0])
-                if (job_id_number(scratch['job_id']) != job_id_number(submission.job_id) or
-                        job_id_number(cleanup['job_id']) != job_id_number(submission.job_id) or
-                        cleanup['path'] != scratch['path'] or cleanup['removed'] is not True or
-                        cleanup['process_group_empty'] is not True):
-                    raise ValueError('scratch cleanup unverified')
+                resources = FluxResources(**launch['resources'])
+                for host in resources.placement[5:].split(',') if resources.nodes > 1 else ['']:
+                    directory = submission.record_dir / host
+                    scratch = _native_document(read_document(directory / 'scratch.json', 1 << 20)[0])
+                    cleanup = _native_document(read_document(directory / 'cleanup.json', 1 << 20)[0])
+                    if (host and scratch['host'] != host or
+                            job_id_number(scratch['job_id']) != job_id_number(submission.job_id) or
+                            job_id_number(cleanup['job_id']) != job_id_number(submission.job_id) or
+                            cleanup['path'] != scratch['path'] or cleanup['removed'] is not True or
+                            cleanup['process_group_empty'] is not True):
+                        raise ValueError('scratch cleanup unverified')
             except (OSError, ValueError, KeyError, TypeError):
                 cleanup_errors.append('scratch: cleanup unverified; reconcile owned descendants and path')
     for name in ('stdout', 'stderr'):

@@ -140,6 +140,43 @@ class FluxJobsTests(unittest.TestCase):
             with self.subTest(placement=placement), self.assertRaises(ValueError):
                 jobs.FluxResources(1, 1, 0, 30, placement)
 
+    def test_single_node_receipt_preserves_original_bytes(self):
+        saved, run = self.submit_fixture(resources=jobs.FluxResources(2, 3, 0, 60, nodes=1))
+        argv = run.call_args.args[0]
+        self.assertFalse(any(arg in ('-N', '-n') for arg in argv))
+        self.assertIn(jobs._PAYLOAD, argv)
+        expected = dict(schema='pq.flux.launch.v1', source=self.source, profile=self.profile,
+                        resources=dict(cores=2, memory_gib=3, gpus=0, walltime_s=60, placement='portable'),
+                        afterok=[], argv=['/bin/echo', 'known'], native_argv=argv, record_dir=str(self.record),
+                        qualification='cpu-executor-only; finite-staged-v1; publication/pilots unqualified')
+        raw = (json.dumps(expected, sort_keys=True, separators=(',', ':'), ensure_ascii=False) + '\n').encode()
+        self.assertEqual((self.record / 'launch.json').read_bytes(), raw)
+        self.assertEqual(saved.launch_sha256, hashlib.sha256(raw).hexdigest())
+
+    def test_two_node_submission_and_resume(self):
+        for placement in ('host:sparky', 'host:sparky,sparky', 'host:sparky,unknown', 'gb10'):
+            with self.assertRaises(ValueError):
+                jobs.FluxResources(5, 60, 4, 600, placement, nodes=2)
+        resources = jobs.FluxResources(5, 60, 4, 600, 'hosts:sparklina,sparky', nodes=2)
+        self.live_instance()
+        with self.mock_instance():
+            self.online = '0-1'
+            with self.assertRaisesRegex(ValueError, 'eligible ranks'):
+                jobs._profile_identity(resources)
+            self.online = '1,4'
+            profile = jobs._profile_identity(resources)
+            self.assertEqual([r['rank'] for r in profile['rank_health'] if r['eligible']], [1, 4])
+        saved, run = self.submit_fixture(resources=resources)
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[argv.index('-N') + 1], '2')
+        self.assertIn('--requires=host:sparklina,sparky', argv)
+        self.assertIn('--resources-shape=slot=2/[core=5;memory=60;gpu=4]', argv)
+        launch = jobs.validate_launch(saved, source=self.source, argv=['/bin/echo', 'known'], resources=resources)
+        self.assertEqual(launch['resources']['nodes'], 2)
+        with self.assertRaisesRegex(ValueError, 'application intent'):
+            jobs.validate_launch(saved, source=self.source, argv=['/bin/echo', 'known'],
+                                 resources=jobs.FluxResources(5, 60, 4, 600, 'host:sparky'))
+
     def test_bounds_do_not_silently_round_or_allow_missing_walltime(self):
         for args in ((0, 1, 0, 1), (True, 1, 0, 1), (1, 1, -1, 1),
                      (1, 1, 0, 0), (1, 1, 0, None), (1, 1.5, 0, 1)):
