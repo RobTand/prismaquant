@@ -680,7 +680,15 @@ def gpu_attachment(admission: dict, environ, producer_platform=None) -> tuple:
     """
     _require_admission(admission)
     if producer_platform is not None:
-        if admission["gpus"] != 1 or os.uname().machine != producer_platform.split("-")[0]:
+        grant = admission["gpus"]
+        expected = 1
+        if producer_platform == "aarch64-cuda" and "FLUX_GPU_SHARES" in environ:
+            # The Flux shell saves the virtual IDs before it maps them to one CUDA device.
+            if environ["FLUX_GPU_SHARES"] not in ("0,1,2,3", "0-3"):
+                raise RuntimeError("CUDA producer requires all native GPU shares")
+            expected = 4
+        if (type(grant) is not int or grant != expected
+                or os.uname().machine != producer_platform.split("-")[0]):
             raise RuntimeError("worker architecture or native GPU grant differs from the producer platform")
         if producer_platform == "x86_64-rocm":
             if not Path("/dev/kfd").is_char_device() or not Path("/dev/dri").is_dir():
