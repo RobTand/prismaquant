@@ -16,12 +16,6 @@ _ENGINE = ta._engine
 REFUSAL = json.dumps({"schema": "prismaquant.tessera_allocator_rs.error.v1", "kind": "domain", "error": "x"})
 
 
-@pytest.fixture(autouse=True)
-def engine_env(monkeypatch):
-    monkeypatch.delenv(ta.TESSERA_ALLOCATOR_RS_ENV, raising=False)
-    monkeypatch.delenv("PQ_TESSERA_ALLOCATOR_RS_SHA256", raising=False)
-
-
 @pytest.fixture(scope="module")
 def menu():
     return [ta.build_tessera_allocator_candidate(
@@ -43,6 +37,7 @@ def script(tmp_path, body, executable=True):
 
 
 def engine(monkeypatch, path):
+    monkeypatch.delenv("PQ_TESSERA_ALLOCATOR_RS_SHA256", raising=False)
     monkeypatch.setenv(ta.TESSERA_ALLOCATOR_RS_ENV, str(path))
 
 
@@ -85,7 +80,7 @@ def test_a_pinned_engine_runs_one_snapshot_per_public_call(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("points", [10**30, 10**4300], ids=["beyond-u64", "beyond-decimal-limit"])
-def test_an_integer_outside_the_wire_subset_declines_before_the_engine(tmp_path, monkeypatch, menu, points):
+def test_an_integer_outside_the_wire_subset_declines_before_the_engine(menu, points):
     with pytest.raises(ta.TesseraEngineError, match="64-bit"):
         ta.adaptive_trellis_rate_surface(FAMILY, menu, max_new_points=points)
 
@@ -114,7 +109,7 @@ def decimals(segments):
 
 
 def reply(op, menu):
-    """The reference's own answer, spelled as the engine would send it."""
+    """Reconstruct the engine reply from the verified public result before tampering."""
     frontier = ta.tessera_pareto_frontier(menu)
     where = {id(record): position for position, record in enumerate(menu)}
     if op == "frontier":
@@ -144,7 +139,7 @@ def drop_vertex(answer, menu):
     answer["marginals"] = [[str(x) for m in (e, e) for x in (m.numerator, m.denominator)] for e in exact]
 
 
-def serve(monkeypatch, tmp_path, op, answer):
+def serve(monkeypatch, op, answer):
     real = ta._rust
     monkeypatch.setattr(ta, "_rust", lambda asked, engine, **body:
                         answer if asked == op else real(asked, engine, **body))
@@ -172,10 +167,10 @@ def test_candidate_digest_belongs_to_the_frozen_snapshot(menu, monkeypatch):
     ("refine", lambda r, m: r["pending"].pop()),
     ("refine", lambda r, m: r["pending"].append(r["selected"].pop())),
 ])
-def test_a_wrong_engine_answer_raises(tmp_path, monkeypatch, menu, op, lie):
+def test_a_wrong_engine_answer_raises(monkeypatch, menu, op, lie):
     answer = reply(op, menu)
     lie(answer, menu)
-    serve(monkeypatch, tmp_path, op, answer)
+    serve(monkeypatch, op, answer)
     with pytest.raises(RuntimeError):
         outcomes(menu)
 
@@ -195,7 +190,7 @@ def test_engine_path_is_validated_before_wire_eligibility(tmp_path, monkeypatch,
         ta.tessera_pareto_frontier([huge])
     for bad in ("", "  ", "engine", "./engine", str(root / "link"), str(root / "dir" / "engine"),
                 str(root / "fifo"), str(root), str(root / "missing"), script(tmp_path, "pass", executable=False)):
-        monkeypatch.setenv(ta.TESSERA_ALLOCATOR_RS_ENV, bad)
+        engine(monkeypatch, bad)
         for records in (menu, [huge]):
             with pytest.raises(ta.TesseraEngineError):
                 ta.tessera_pareto_frontier(records)

@@ -71,6 +71,8 @@ def _panel(rng: random.Random):
 
 
 def _reference(observations, features, reference):
+    if any(not math.isfinite(v) for row in features.values() for v in row):
+        raise AnchoredShapeError("shape feature must be finite")
     width = len(features[reference])
     by_unit: dict[str, list[tuple[tuple[float, ...], float]]] = defaultdict(list)
     seen: set[tuple[str, str]] = set()
