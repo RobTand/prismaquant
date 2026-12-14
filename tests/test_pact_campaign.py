@@ -1882,13 +1882,15 @@ def head_campaign(tmp_path):
 
 def test_campaign_wire_scale_options(tmp_path, head_campaign):
     """One CPU, 1 GiB. Only explicit settings change the plan bytes."""
+    from prismaquant.pact_campaign_plan import campaign_plan_documents
+
     *_, spec, save_source = head_campaign
     save_source()
     policy = dict(scale_refit=3, scale_grid="ue4m3", scale_group_k=64)
 
     def build(options):
-        build_campaign_plan(spec | options, tmp_path, tmp_path)
-        return (tmp_path / "plan_inputs.json").read_bytes(), (tmp_path / "topology.json").read_bytes()
+        plan, topology = campaign_plan_documents(spec | options, tmp_path)
+        return codec.encoded(plan), codec.encoded(topology)
 
     original, topology = build({})
     assert not policy.keys() & campaign_json(original).keys()
