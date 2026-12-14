@@ -1,7 +1,8 @@
 """Price native teacher projections against the exact Tessera wires they export."""
 from collections import defaultdict
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from functools import cache, partial
+from itertools import batched
 from math import inf, isfinite, nextafter
 from pathlib import Path
 from unittest.mock import patch
@@ -70,11 +71,42 @@ def _packed_forward_tap(module, groups, observe, routes):
     return patch.object(module, "forward", forward)
 
 
+class _GroupRoutes:
+    """Bind the live route check and the row plan to the same CPU trace."""
+
+    def __init__(self, trace, sequences, experts, device):
+        import torch
+        from .grouped_experts import expert_rows
+
+        ids, weights = _stage1_route_at(trace, sequences)
+        require(bool(((ids >= 0) & (ids < experts)).all()), "a tapped stack received sentinel expert ids")
+        self.expected = ids.to(device), weights.to(device) if weights is not None else None
+        tokens, pairs, ends, _ = expert_rows(ids, experts)
+        self.starts = [0, *ends.tolist()]
+        self.batch = len(sequences)
+        if self.batch > 1:
+            # Stable grouping keeps slot then token order, even across disjoint runs of one sequence.
+            expert = ids.flatten()[pairs].long()
+            owners = expert * self.batch + tokens // trace["topk_ids"].shape[1]
+            counts = torch.bincount(owners, minlength=experts * self.batch)
+            self.offsets = [0, *counts.cumsum(0).tolist()]
+            self.indices = (owners.argsort(stable=True) - torch.tensor(self.starts)[expert]).to(device)
+
+    def __call__(self):
+        return self.expected
+
+    def positions(self, expert):
+        if self.batch == 1:
+            return None
+        base = expert * self.batch
+        offsets = self.offsets[base:base + self.batch + 1]
+        return {b: self.indices[i:j] for b, (i, j) in enumerate(zip(offsets, offsets[1:])) if i < j}
+
+
 def _grouped_expert_tap(module, groups, observe, routes):
     """Tap a ``prismaquant.grouped_experts`` stack: one zero tap per projection over its sorted rows.
 
-    ``observe(names, x, weights, tap, rows=(start, end), tokens=...)`` receives each routed tapped expert,
-    with the batch-flat token of each of its rows.
+    Supply the planned positions per sequence or the live token of each row.
     """
     from . import grouped_experts
 
@@ -88,14 +120,17 @@ def _grouped_expert_tap(module, groups, observe, routes):
             return native(hidden_states, top_k_index, top_k_weights)
         record = {}
         out = grouped_experts.experts(module, hidden_states, top_k_index, top_k_weights, record)
-        starts = [0, *record["ends"].tolist()]
-        require(starts[-1] == top_k_index.numel(), "a tapped stack received sentinel expert ids")
+        plan = routes if isinstance(routes, _GroupRoutes) else None
+        starts = plan.starts if plan else [0, *record["ends"].tolist()]
+        require(starts[-1] == top_k_index.numel() and (plan is not None or not (top_k_index < 0).any()),
+                "a tapped stack received sentinel expert ids")
         for parent, tap in zip(parents, record["taps"]):
             for expert, names in sorted(groups.get(parent, {}).items()):
                 start, end = starts[expert], starts[expert + 1]
                 if end > start:
+                    split = dict(positions=plan.positions(expert)) if plan else dict(tokens=record["rows"][start:end])
                     observe(names, record[parent][start:end], getattr(module, parent)[expert].chunk(len(names), 0),
-                            tap, rows=(start, end), tokens=record["rows"][start:end])
+                            tap, rows=(start, end), **split)
         return out
 
     return patch.object(module, "forward", forward)
@@ -120,77 +155,100 @@ def projection_taps(dense, packed, observe, *, capture_packed=None):
 
 
 def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima, *, deltas=None, rank_k=None, groups=None):
+    sample = g, x, rows, {} if deltas is None else deltas
+    return _projection_batch(name, weight, [sample], renders, contracts, maxima, rank_k, groups)[0]
+
+
+def _projection_batch(name, weight, samples, renders, contracts, maxima, rank_k, groups):
     from .perturbed_x_cache import _activation_qdq
 
-    dx = {} if deltas is None else deltas
-    if rank_k is not None:
-        require(type(rank_k) is int and rank_k > 0 and x.shape[-1] % rank_k == 0, f"invalid rank K for {name}")
-        dx = dx.setdefault(rank_k, {})
-    for key, (spec, _) in contracts.items():
-        if key is not None and key not in dx:
-            inputs = x.reshape(-1, rank_k) if rank_k is not None and rank_local_activation(spec) else x
-            qx = _activation_qdq(inputs, spec, maxima if spec.static_activation_contract else {}, name, fp32=True)
-            dx[key] = qx.reshape_as(rows).float() - rows
+    visits = []
+    for g, x, rows, dx in samples:
+        if rank_k is not None:
+            require(type(rank_k) is int and rank_k > 0 and x.shape[-1] % rank_k == 0, f"invalid rank K for {name}")
+            dx = dx.setdefault(rank_k, {})
+        for key, (spec, _) in contracts.items():
+            if key is not None and key not in dx:
+                inputs = x.reshape(-1, rank_k) if rank_k is not None and rank_local_activation(spec) else x
+                qx = _activation_qdq(inputs, spec, maxima if spec.static_activation_contract else {}, name, fp32=True)
+                dx[key] = qx.reshape_as(rows).float() - rows
+        if groups is not None:
+            width = g.shape[-1]
+            require(x.shape[-2] == groups and groups * width == weight.shape[0], f"grouped projection differs for {name}")
+        visits.append((g, rows, dx))
     if groups is None:
-        return _tiled_scores(name, weight, g, rows, renders, contracts, dx)
+        return _tiled_scores(name, weight, visits, renders, contracts)
     # Apply activation quantization once. Sum signed group contributions before the per-probe square.
-    width = g.shape[-1]
-    require(x.shape[-2] == groups and groups * width == weight.shape[0], f"grouped projection differs for {name}")
-    totals = {}
+    totals = [{} for _ in visits]
     for i in range(groups):
         part = slice(i * width, (i + 1) * width)
         views = {(name, fmt): renders[name, fmt][part] for _, formats in contracts.values() for fmt in formats}
-        scores = _tiled_scores(name, weight[part], g[..., i::groups, :], rows[i::groups], views, contracts,
-                               {k: dx[k][i::groups] for k in contracts if k is not None})
-        for fmt, score in scores.items():
-            totals[fmt] = totals.get(fmt, 0) + score
+        sliced = [(g[..., i::groups, :], rows[i::groups], {k: dx[k][i::groups] for k in contracts if k is not None})
+                  for g, rows, dx in visits]
+        scores = _tiled_scores(name, weight[part], sliced, views, contracts)
+        for total, values in zip(totals, scores, strict=True):
+            for fmt, score in values.items():
+                total[fmt] = total.get(fmt, 0) + score
     return totals
 
 
-def _tiled_scores(name, weight, g, rows, renders, contracts, dx):
+def _tiled_scores(name, weight, visits, renders, contracts):
     import torch
-    tile_budget = min(weight.numel(), max(weight.shape[1], STAGE1_TILE_ELEMENTS))
-    single = g.ndim == 2
-    grad_width = rows.shape[0] if single else g.shape[0] * rows.shape[0]
-    step = max(1, tile_budget // max(weight.shape[1], grad_width))
-    probe_step = 1 if single else max(1, tile_budget // max(1, rows.shape[0] * step))
-    w_sum, a_sum = {}, {}
-    for start in range(0, weight.shape[0], step):
-        tile = slice(start, start + step)
+
+    budget = min(weight.numel(), max(weight.shape[1], STAGE1_TILE_ELEMENTS))
+    single = visits[0][0].ndim == 2
+    sums = [({}, {}) for _ in visits]
+    layouts = defaultdict(list)
+    for (g, rows, dx), (w_sum, a_sum) in zip(visits, sums, strict=True):
+        # A different routed row count can change the original reduction boundaries.
+        width = g.numel() // g.shape[-1]
+        step = max(1, budget // max(weight.shape[1], width))
+        layouts[step].append((g, rows, dx, w_sum, a_sum))
+
+    def project(g, tile, inputs, work, step):
+        flat = (inputs @ work.T).reshape(-1)
+        chunk = max(1, budget // max(1, len(inputs) * step))
+        if chunk >= len(g):
+            return g[..., tile].float().reshape(len(g), -1) @ flat
+        return torch.cat([g[p:p + chunk, :, tile].float().reshape(-1, flat.numel()) @ flat
+                          for p in range(0, len(g), chunk)])
+
+    def score_tile(batch, tile, step):
         source = weight[tile].detach()
-        # One probe shares its outer product across formats. Multiple probes
-        # share the projected perturbation across cotangents without a 3D product.
         if single:
-            grad = g[..., tile].float()
-            gw = grad.T @ rows
-        elif probe_step >= g.shape[0]:
-            grad_flat = g[..., tile].float().reshape(g.shape[0], -1)
-
-        def dot_probes(projected):
-            flat = projected.reshape(-1)
-            if probe_step >= g.shape[0]:
-                return grad_flat @ flat
-            return torch.cat([g[p:p + probe_step, :, tile].float().reshape(-1, flat.numel()) @ flat
-                              for p in range(0, g.shape[0], probe_step)])
-
+            grads = [g[..., tile].float() for g, *_ in batch]
+            gw = [grad.T @ sample[1] for grad, sample in zip(grads, batch)]
         for key, (_, formats) in contracts.items():
             if single and key is not None:
-                ga = grad.T @ dx[key]
+                ga = [grad.T @ sample[2][key] for grad, sample in zip(grads, batch)]
             for fmt in formats:
                 rendered = renders[name, fmt][tile].detach()
                 require(rendered.dtype == source.dtype, f"render dtype differs from source for {name}")
-                work = torch.empty_like(rendered, dtype=torch.float32)  # The render's layout, as .float() kept it.
-                dw = torch.sub(rendered, source, out=work)  # Rounds as (r.float() - s.float()).to(s.dtype).
-                w = (gw * dw).sum() if single else dot_probes(rows @ dw.T)
-                w_sum[fmt] = w_sum[fmt] + w if fmt in w_sum else w
+                work = torch.empty_like(rendered, dtype=torch.float32)
+                torch.sub(rendered, source, out=work)
+                for i, (g, rows, _, w_sum, _) in enumerate(batch):
+                    w = (gw[i] * work).sum() if single else project(g, tile, rows, work, step)
+                    w_sum[fmt] = w_sum[fmt] + w if fmt in w_sum else w
                 if key is not None:
-                    a = (ga * rendered).sum() if single else dot_probes(dx[key] @ work.copy_(rendered).T)
-                    a_sum[fmt] = a_sum[fmt] + a if fmt in a_sum else a
-    return {fmt: w_sum[fmt] + a_sum[fmt] if fmt in a_sum else w_sum[fmt] for fmt in w_sum}
+                    if not single:
+                        work.copy_(rendered)
+                    for i, (g, _, dx, _, a_sum) in enumerate(batch):
+                        a = (ga[i] * rendered).sum() if single else project(g, tile, dx[key], work, step)
+                        a_sum[fmt] = a_sum[fmt] + a if fmt in a_sum else a
+                del work
+            if single and key is not None:
+                del ga
+
+    for step, compatible in layouts.items():
+        # Two sets of grad, gw, ga plus work and one product fit the eight FP32 tiles in stage1_space.
+        for batch in batched(compatible, 2 if single else len(compatible)):
+            for start in range(0, weight.shape[0], step):
+                score_tile(batch, slice(start, start + step), step)
+    return [{fmt: w[fmt] + a[fmt] if fmt in a else w[fmt] for fmt in w} for w, a in sums]
 
 
 def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozenset(), *,
-               structures=None, windows, early_stop_bounds=None, rank_k=None, profile=None):
+               structures=None, windows, early_stop_bounds=None, rank_k=None, profile=None, batch=1):
     """Accumulate half the squared joint W+A+WA projection per sequence and probe over tap ``windows``."""
     import torch
     from .format_registry import get_format
@@ -204,7 +262,7 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
     require(unrouted.isdisjoint(dense), "dense owner marked unrouted")
     contracts = {}
     for name, menu in menus.items():
-        if structures and structures[name] == "embedding":
+        if name in unrouted or structures and structures[name] == "embedding":
             continue
         groups = {}
         for fmt in dict.fromkeys(menu):
@@ -219,53 +277,65 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
     require(probes > 0 and fit_ids.ndim == 2 and fit_ids.numel() > 0, "empty B2 calibration")
 
     thresholds = dict(early_stop_bounds or {})
-    require(thresholds.keys() <= renders.keys() and all(type(v) in (int, float) and isfinite(v) and v >= 0
+    require(all(key in renders or key[0] in unrouted and key[1] in menus.get(key[0], ()) for key in thresholds)
+            and all(type(v) in (int, float) and isfinite(v) and v >= 0
             for v in thresholds.values()), "invalid Stage 1 early-stop threshold")
     stopped = {}
 
-    def accumulate(window):
-        deltas, uses = {}, defaultdict(int)
-        for _, x, _, _ in window:
-            uses[x] += 1
-        for names, x, weights, gradient in window:
-            if len(names) == 1 and structures and structures.get(names[0]) == "embedding":
-                name, = names
-                weight, = weights
-                ids = x.reshape(-1)
-                seen[name] = seen.get(name, 0) + gradient.any()
-                grad = gradient.float().reshape(probes, -1)
-                source = weight.index_select(0, ids).float()
-                for fmt in menus[name]:
-                    key = name, fmt
-                    if fmt == "BF16":
-                        totals[key] = grad.new_zeros(())
-                    else:
-                        delta = renders[key].index_select(0, ids).float() - source
-                        z = grad @ delta.flatten()
-                        totals[key] = totals.get(key, 0) + z.double().square().sum() / (2 * probes)
-                continue
-            rows = x.reshape(-1, x.shape[-1]).float()
-            parts = (gradient,) if grouped.get(names[0]) else gradient.split([w.shape[0] for w in weights], -1)
-            for name, w, g in zip(names, weights, parts, strict=True):
-                if name not in menus:  # Unrequested sibling of a packed projection.
+    def accumulate(windows):
+        deltas, uses, visits = {}, defaultdict(int), defaultdict(list)
+        for window in windows:
+            for names, x, weights, gradient in window:
+                if len(names) == 1 and structures and structures.get(names[0]) == "embedding":
+                    name, = names
+                    weight, = weights
+                    ids = x.reshape(-1)
+                    seen[name] = seen.get(name, 0) + gradient.any()
+                    grad = gradient.float().reshape(probes, -1)
+                    source = weight.index_select(0, ids).float()
+                    for fmt in menus[name]:
+                        key = name, fmt
+                        if fmt == "BF16":
+                            totals[key] = grad.new_zeros(())
+                        else:
+                            delta = renders[key].index_select(0, ids).float() - source
+                            z = grad @ delta.flatten()
+                            totals[key] = totals.get(key, 0) + z.double().square().sum() / (2 * probes)
                     continue
-                seen[name] = seen.get(name, 0) + g.any()
-                if not contracts[name]:
-                    continue
-                scores = _projection_scores(name, w, g.squeeze(0), x, rows, renders, contracts[name],
-                                            maxima, deltas=deltas.setdefault(x, {}), groups=grouped.get(name),
-                                            rank_k=rank_k[name] if rank_k is not None else None)
-                for fmt, z in scores.items():
+                parts = (gradient,) if grouped.get(names[0]) else gradient.split([w.shape[0] for w in weights], -1)
+                for name, w, g in zip(names, weights, parts, strict=True):
+                    if name not in menus:  # Unrequested sibling of a packed projection.
+                        continue
+                    require(name not in unrouted, "trace-unrouted owner received a gradient")
+                    seen[name] = seen.get(name, 0) + g.any()
+                    if contracts[name]:
+                        visits[name, w].append((g.squeeze(0), x))
+                        uses[x] += 1
+
+        for (name, weight), active in visits.items():
+            samples = [(g, x, x.reshape(-1, x.shape[-1]).float(), deltas.setdefault(x, {})) for g, x in active]
+            k = rank_k[name] if rank_k is not None else None
+            if len(samples) == 1:
+                g, x, rows, dx = samples[0]
+                scores = [_projection_scores(name, weight, g, x, rows, renders, contracts[name], maxima,
+                                             deltas=dx, groups=grouped.get(name), rank_k=k)]
+            else:
+                scores = _projection_batch(name, weight, samples, renders, contracts[name], maxima, k, grouped.get(name))
+            for (_, x), values in zip(active, scores, strict=True):
+                for fmt, z in values.items():
                     key = name, fmt
                     totals[key] = totals.get(key, 0) + z.double().square().sum() / (2 * probes)
-            uses[x] -= 1
-            if not uses[x]:
-                deltas.pop(x, None)
+                uses[x] -= 1
+                if not uses[x]:
+                    del deltas[x]
+            del samples
 
     completed = 0
-    for completed, window in enumerate(windows, 1):
-        accumulate(window)
-        del window
+    # Do not score past a possible stopping boundary or read into the next reverse call.
+    for group in batched(windows, 1 if thresholds else batch):
+        accumulate(group)
+        completed += len(group)
+        del group
         if thresholds and completed < len(fit_ids):
             keys = [key for key in thresholds if key in totals]
             partial = torch.stack([totals[key] for key in keys]).tolist() if keys else ()
@@ -551,24 +621,30 @@ def streamed_gate(plan, spec, base, output, gate_ids, *, device):
                 config._experts_implementation = backend
             require((getattr(config, "_experts_implementation", None) or "eager") == backend,
                     "different streamed teacher expert backend")
-        groups = gate_ids.to(device).split(batch)
+        groups = gate_ids.to(device=device, dtype=torch.long).split(batch)
         hidden = _stream_decoder(model, groups, stream)
         head = model.get_submodule(profile.live_output_head_name())
         project = head.forward
         config = getattr(model.config, "text_config", model.config)
-        for tokens, state in zip(groups, hidden, strict=True):
-            inputs = []
+        from .memory_management import reserve_allocation
+        def reserve(size):
+            return reserve_allocation(guard.reservation_probe(), "streamed teacher head cast", device_bytes=size)
 
-            def sample(x):
-                inputs.append(x)
-                return project(x[:, -1:])
+        cache = getattr(head, "fp32_weight_cache", None)
+        with cache(reserve=reserve) if cache else nullcontext():
+            for tokens, state in zip(groups, hidden, strict=True):
+                inputs = []
 
-            with patch.object(head, "forward", sample):
-                logits = tail_logits(model, tokens, state)
-            require(len(inputs) == 1 and inputs[0].shape[:2] == tokens.shape
-                    and logits.shape == (len(tokens), 1, config.vocab_size), "invalid native teacher head")
-            for x, last in zip(inputs[0], logits[:, 0], strict=True):
-                yield x, project, last
+                def sample(x):
+                    inputs.append(x)
+                    return project(x[:, -1:])
+
+                with patch.object(head, "forward", sample):
+                    logits = tail_logits(model, tokens, state)
+                require(len(inputs) == 1 and inputs[0].shape[:2] == tokens.shape
+                        and logits.shape == (len(tokens), 1, config.vocab_size), "invalid native teacher head")
+                for x, last in zip(inputs[0], logits[:, 0], strict=True):
+                    yield x, project, last
 
 
 def capture_routes(model, stacks, splits, *, batch=1, stream=None):
@@ -662,7 +738,7 @@ def _stage1_routes(plan, spec, base, output, fit, layers):
             keys = set(handle.keys())
             for layer in layers:
                 prefix = f"fit.layers.{layer}."
-                trace = {k: handle.get_tensor(prefix + k).to(fit.device)
+                trace = {k: handle.get_tensor(prefix + k)
                          for k in ("topk_ids", "topk_weights") if prefix + k in keys}
                 require(trace["topk_ids"].shape[:2] == fit.shape, "routing trace shape differs")
                 traces[layer] = trace
@@ -674,6 +750,23 @@ def _stage1_route_at(trace, sequences):
     sequences = slice(sequences.start, sequences.stop) if isinstance(sequences, range) else sequences
     ids = trace["topk_ids"][sequences].reshape(-1, trace["topk_ids"].shape[-1])
     return ids, trace["topk_weights"][sequences].reshape(ids.shape) if "topk_weights" in trace else None
+
+
+def _stage1_taps(dense, stacks, traces, batches, device):
+    """Keep one layer's verified route inputs and split indices across its reverse waves."""
+    from .grouped_experts import active
+
+    packed = defaultdict(list)
+    for module, groups, layer in stacks:
+        trace = traces[layer]
+        grouped = active(module)
+        if not grouped:
+            trace = {key: value.to(device) for key, value in trace.items()}
+        for sequences in batches:
+            routes = (_GroupRoutes(trace, sequences, len(module.gate_up_proj), device) if grouped
+                      else partial(_stage1_route_at, trace, sequences))
+            packed[sequences].append((module, groups, routes))
+    return lambda sequences, observe: projection_taps(dense, packed[sequences], observe)
 
 
 def _stage1_saved_activations(config, first_layer, tokens, streams):
@@ -764,6 +857,40 @@ def _trace_unrouted(stacks, traces):
             for expert in experts.keys() - present:
                 absent.update(experts[expert])
     return frozenset(absent)
+
+
+def _unrouted_cells(weights, aliases, root, catalog, identities):
+    """Verify the single producer role of each absent expert without reconstructing its weight."""
+    from tessera.tensor_digest import tensor_identity
+    from tessera.unit_artifact import parse_unit_metadata
+    from .io_engine import load_file
+    from .pact_campaign_io import wire_roles
+    from .pact_campaign_wire import _prefetch_chunks
+
+    def read(name):
+        role, = wire_roles(catalog[aliases[0]][name])
+        def geometry(raw, receipt, staged):
+            require(len(raw) == role["blob_bytes"] and receipt["sha256"] == role["blob_sha256"],
+                    f"wire differs from native source or cache for {name}")
+            return parse_unit_metadata(raw).manifest.geometry, None
+        shape, _ = load_file(root / role["file"], role["blob_bytes"], binding=role["blob_sha256"], decode=geometry)
+        return name, role, shape
+
+    cells = {}
+    with closing(_prefetch_chunks(weights, read, "cpu")) as records:
+        for name, role, geometry in records:
+            weight = weights[name]
+            if name not in identities:
+                identities[name] = tensor_identity(weight)
+            require(role["identity"]["source"] == identities[name], f"wire differs from native source or cache for {name}")
+            require((geometry.rows, geometry.columns) == tuple(weight.shape), "wire geometry differs from native weight")
+            path = str(root / role["file"])
+            cells[name] = {}
+            for fmt in aliases:
+                copy, = wire_roles(catalog[fmt][name])
+                copy.update(file=path, rel_path=path)
+                cells[name][fmt] = dict(shape=list(weight.shape), wire_sha256=role["blob_sha256"])
+    return cells
 
 
 def stage1_fit_draw(spec, base, device, plan):
@@ -932,6 +1059,9 @@ def _stage1(spec, base, output, device, lifetime):
     _require_tappable_experts(stacks)
     traces = _stage1_routes(plan, spec, base, output, fit, dict.fromkeys(layer for _, _, layer in stacks.values())) if stacks else {}
     unrouted = _trace_unrouted(stacks, traces)
+    # Only a grouped forward binds every tapped row to the verified expert IDs.
+    from .grouped_experts import active
+    absent = unrouted if all(active(module) for module, _, _ in stacks.values()) else frozenset()
     taps_at = defaultdict(lambda: ({}, []))
     for (_, block, members, _), layer in zip(rosters, layer_of, strict=True):
         if block["module"] not in fixed:
@@ -952,9 +1082,10 @@ def _stage1(spec, base, output, device, lifetime):
     gpu_unpack = fit.device.type == "cuda" and find_spec("triton") is not None
     def space(i, aliases, names):
         fixed_block = rosters[i][1]["module"] in fixed
-        return stage1_space({n: weights_by_shard[i][n] for n in names}, wires[i][1][aliases[0]],
-                            cuda=fit.device.type != "cpu", sigma_bytes=sigma, gpu_unpack=gpu_unpack,
-                            graph_bytes=0 if fixed_block else layer_bytes(layer_of[i]))
+        weights = {n: weights_by_shard[i][n] for n in names}
+        charge = stage1_space(weights, wires[i][1][aliases[0]], cuda=fit.device.type != "cpu", sigma_bytes=sigma,
+                              gpu_unpack=gpu_unpack, graph_bytes=0 if fixed_block else layer_bytes(layer_of[i]))
+        return charge._replace(renders=charge.renders - sum(weights[n].nbytes for n in absent.intersection(weights)))
 
     def partition(work, device_bytes, cpu_bytes):
         """Split only a refused routed group. Keep each expert's projections and all wire aliases together."""
@@ -1009,6 +1140,12 @@ def _stage1(spec, base, output, device, lifetime):
         _, block, _, _ = rosters[i]
         root, catalog = wires[i]
         selected = block_projections(plan, block, names, modules, profile, sparse=True)[0]
+        if not absent.isdisjoint(selected):
+            skipped = {n: selected.pop(n) for n in names if n in absent}
+            for member, candidates in _unrouted_cells(skipped, aliases, root, catalog, identities[i]).items():
+                cells_by_shard[i][member].update(candidates)
+            if not selected:
+                return {}
         rendered, cells = scored_wires(selected, aliases, root, catalog, plan["source_keys"], identities[i], role_views)
         for member, candidates in cells.items():
             cells_by_shard[i][member].update(candidates)
@@ -1063,9 +1200,7 @@ def _stage1(spec, base, output, device, lifetime):
             sweep.forward()
             for layer in sweep.reverse():
                 dense_at, stacks_at = taps_at.get(layer, ({}, []))
-                def taps(sequences, observe, dense_at=dense_at, stacks_at=stacks_at):
-                    return projection_taps(dense_at, [(module, groups, partial(_stage1_route_at, traces[at], sequences))
-                                                      for module, groups, at in stacks_at], observe)
+                taps = _stage1_taps(dense_at, stacks_at, traces, sweep.groups(layer), fit.device)
                 # The next layer's prefetch is not in the guard's reading until it lands: charge it to every wave.
                 pending, host = inflight()
                 reserve_allocation(guard.check, "Stage 1 layer recompute", cpu_bytes=host, device_bytes=recompute[layer] + pending)
@@ -1118,7 +1253,9 @@ def _stage1(spec, base, output, device, lifetime):
                     progress(f"layer {layer}: decoded {len(renders)} renders")
                     scores, counts = measure_b2(fit, dense_at, renders, menus, maxima, spec["k_probes"], unrouted,
                                                 structures=member_structures, windows=windows, rank_k=rank_k, profile=profile,
-                                                early_stop_bounds={k: thresholds[k] for k in renders if k in thresholds} if thresholds else None)
+                                                batch=call_batch(layer, sweep.count, batch),
+                                                early_stop_bounds={k: v for k, v in thresholds.items()
+                                                                   if k[1] in menus.get(k[0], ())} if thresholds else None)
                     progress(f"layer {layer}: scored wave, {len(waves)} waves left")
                     require(counts.keys() == menus.keys(), "incomplete Stage 1 gradient counts")
                     require(counts_at is None or counts_at == counts, "gradient counts differ across Stage 1 waves")
