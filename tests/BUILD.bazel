@@ -1891,7 +1891,6 @@ pq_py_library(
         "//:prismaquant/native_operator_panel",
         "//:prismaquant/native_receipt_table",
         "//:prismaquant/record_fields",
-        "//:prismaquant/resource_report_rs",
         "//:prismaquant/tessera_runtime_contract",
         ":lane_table_fixtures",
         ":test_full_engine_resource_report_lib",
