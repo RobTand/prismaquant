@@ -405,6 +405,8 @@ def _graph(docs, out, until, source):
         refs = accept(stage, request, output)
         if stage == "plan" and plan_digest:
             require(refs["plan_inputs"]["sha256"] == plan_digest, "worker plan differs from preflight")
+        if stage == "stage4" and "arm" in refs:
+            _check_runtime(plan, _doc(refs["arm"])["runtime"])
         return refs
 
     graph = CampaignGraph.pact(tuple(policy.get("arms", {})), policy.get("canary"), build, until=until,
@@ -435,12 +437,13 @@ def coverage(spec):
     return failures
 
 
+def _check_runtime(plan, runtime):
+    return world_size(plan, runtime, dict(tp_size=runtime["tp"], ep_size=runtime.get("ep", runtime.get("ep_size", 1))))
+
+
 def _check_census(plan, census, export, binding):
-    runtime = census.get("runtime", {})
-    degree = world_size(plan, census, runtime, census["measurement"])
-    require(runtime.get("tp") == plan["tensor_parallel"]
-            and runtime.get("ep", runtime.get("ep_size", 1)) == plan.get("expert_parallel", 1),
-            "different measured parallelism")
+    degree = _check_runtime(plan, census["runtime"])
+    world_size(plan, census, census["measurement"])
     if degree > 1 or "stored_blobs" in binding or "export_binding_sha256" in census:
         require(census.get("export_binding_sha256") == export["sha256"], "census differs from export binding")
 
@@ -624,6 +627,8 @@ def accept(stage, request, output):
         with open_hessian_reference(Path(ref["path"])) as owner:
             identity = owner.canonical_manifest()["identity"]
             outputs = dict(hessian_reference=ref)
+            require(not request["measurement"].get("capture_hout_diag") or identity.get("hout_diag_sha256"),
+                    "missing captured hout_diags")
             if digest := identity.get("hout_diag_sha256"):
                 outputs["hout_diags"] = _file(root / "hout_diags.safetensors")
                 require(outputs["hout_diags"]["sha256"] == digest, "different captured hout_diags")
@@ -727,8 +732,10 @@ def _measure(run_stage, stage, spec, output):
     stage2_arm = None
     if stage == "measure":
         stage2_arm, = request.pop("arms").items()
-    if stage == "export-arm":
-        request["measurement"] = dict(spec["measurement"], source_digest_cache=str(output.parent / "cache"))
+    if stage in ("wire", "stage1", "export-arm"):
+        request["measurement"] = dict(source_digest_cache=str(output.parent / "cache")) | spec["measurement"]
+    if stage in ("measure", "stage4"):
+        require(world_size(_doc(spec["plan_inputs"]), spec["measurement"]) == 1, "requires a multi-device plan")
     jobs(request, output, rows, rows, shard_row=selected, stage2_arm=stage2_arm, host_python=sys.executable)
     planned = campaign_json((rows / "jobs.json").read_bytes())
     require(len(planned) == 1, "worker requires exactly one job row")

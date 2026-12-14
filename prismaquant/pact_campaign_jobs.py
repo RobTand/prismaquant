@@ -813,6 +813,8 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
         return catalogs[ref["sha256"]]
 
     def add(name, inputs, ranks, *, platform="aarch64-cuda", placement=SPARK_PLACEMENT):
+        if serving:
+            world_size(plan, common, inputs)
         require(not inputs.keys() & {"producer_platform", "image", "environment", "plan_inputs", "topology", "device", "cached_producer_commit"}, "arm overrides campaign identity")
         directories = {published.resolve()}
         fields = common | inputs
