@@ -96,7 +96,8 @@ def publish_atomic(directory: Path, data: bytes | Iterable[bytes], *, name: str 
                 except FileExistsError:
                     with regular_file(name, directory=parent) as winner:
                         fcntl.flock(winner, fcntl.LOCK_SH)
-                        if SourceFence.from_stream(name, winner, directory=parent).sha256 != actual:
+                        if (os.fstat(winner.fileno()).st_mode & 0o222
+                                or SourceFence.from_stream(name, winner, directory=parent).sha256 != actual):
                             raise ValueError(f"conflicting artifact at {name}")
             finally:
                 if os.path.samestat(os.fstat(fd), os.lstat(temporary, dir_fd=parent)):
@@ -114,7 +115,9 @@ def _artifact_directory(root):
 
 
 def artifact_tree_sha256(root: Path, *, sync=False, seal=False, hash_files=None) -> str:
-    """Include empty directories. Reject links, special files and changes during a read."""
+    """Hash each physical file once. Fence every name, including aliases in other revisions."""
+    physical = {}
+
     def protect(fd):
         mode = os.fstat(fd).st_mode
         if mode & 0o222:
@@ -124,13 +127,13 @@ def artifact_tree_sha256(root: Path, *, sync=False, seal=False, hash_files=None)
         if seal:
             protect(directory)
         before = _signature(os.fstat(directory))
-        entries, files, physical = {}, {}, {}
+        entries = {}
         for name in sorted(os.listdir(directory)):
             info = os.lstat(name, dir_fd=directory)
             if stat.S_ISDIR(info.st_mode):
                 child = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
                 try:
-                    entries[name] = ("directory", visit(child, path / name))
+                    entries[name] = visit(child, path / name)
                     if not os.path.samestat(info, os.lstat(name, dir_fd=directory)):
                         raise ValueError(f"changed directory: {name}")
                 finally:
@@ -147,30 +150,38 @@ def artifact_tree_sha256(root: Path, *, sync=False, seal=False, hash_files=None)
                         info = os.fstat(stream.fileno())
                     if sync:
                         os.fsync(stream.fileno())
-            files[name] = identity = _signature(info)
-            physical.setdefault(identity, name)
-        hashes = None
-        if physical and hash_files:
-            hashes = hash_files([(str(path / name), *sig[:3]) for sig, name in physical.items()])
-        if hashes is None:
-            hashes = []
-            for name in physical.values():
-                with regular_file(name, directory=directory) as stream:
-                    hashes.append(SourceFence.from_stream(name, stream, directory=directory).sha256)
-        digests = dict(zip(physical, hashes, strict=True))
-        for name, identity in files.items():
-            if identity != _signature(os.lstat(name, dir_fd=directory)):
-                raise ValueError(f"changed entry: {name}")
-            entries[name] = ("file", digests[identity])
-        if before != _signature(os.fstat(directory)):
-            raise ValueError("tree changed during verification")
+            identity = _signature(info)
+            entries[name] = identity, None
+            physical.setdefault(identity, path / name)
         if sync:
             os.fsync(directory)
+        return before, entries
+
+    def finish(directory, before, entries):
+        for name, (identity, children) in entries.items():
+            if children is not None:
+                child = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                try:
+                    entries[name] = ("directory", finish(child, identity, children))
+                finally:
+                    os.close(child)
+            else:
+                if identity not in digests:
+                    with regular_file(name, directory=directory) as stream:
+                        digests[identity] = SourceFence.from_stream(name, stream, directory=directory).sha256
+                entries[name] = ("file", digests[identity])
+            if identity != _signature(os.lstat(name, dir_fd=directory)):
+                raise ValueError(f"changed entry: {name}")
+        if before != _signature(os.fstat(directory)):
+            raise ValueError("tree changed during verification")
         return codec.sha256(entries)
 
     fd = _artifact_directory(root)
     try:
-        digest = visit(fd, root)
+        tree = visit(fd, root)
+        hashes = hash_files([(str(path), *sig[:3]) for sig, path in physical.items()]) if physical and hash_files else None
+        digests = {} if hashes is None else dict(zip(physical, hashes, strict=True))
+        digest = finish(fd, *tree)
         if not os.path.samestat(os.fstat(fd), root.lstat()):
             raise ValueError("output directory changed")
         return digest

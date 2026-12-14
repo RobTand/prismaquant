@@ -510,7 +510,9 @@ def test_stage4_binds_teacher_logits_and_joins_only_accepted_arms(tmp_path):
 
     arms = dict(base=dict(kind="teacher"), control=dict(kind="uniform"), candidate=dict(kind="pact"))
     docs = dict(draw={}, selection=dict(stage4=dict(arms=arms), select={}))
-    parents = dict(plan=dict(plan_inputs={}, topology={}), price=dict(prices={}), stage2=dict(scope={}, receipt={}))
+    plan = controller.write(tmp_path, "plan_inputs.json", b'{"tensor_parallel":1,"expert_parallel":1}')
+    parents = dict(plan=dict(plan_inputs=dict(plan, path=str(tmp_path / plan["path"])), topology={}),
+                   price=dict(prices={}), stage2=dict(scope={}, receipt={}))
     accepted = {}
     for name, arm in arms.items():
         node = f"stage4[{name}]"
@@ -524,7 +526,7 @@ def test_stage4_binds_teacher_logits_and_joins_only_accepted_arms(tmp_path):
             logits = request["arms"][name]["teacher_logits"]
             assert controller._doc(logits) == {"windows": [1, 2]}
         controller.write(path, "arm.json", json.dumps(dict(
-            arm_name=name, **arm, verdict="pass", teacher_logits=logits)).encode())
+            arm_name=name, **arm, verdict="pass", runtime=dict(tp=1, ep=1), teacher_logits=logits)).encode())
         accepted[node] = controller.accept("stage4", request, output)
     request = controller._prepare(docs, "stage4", accepted)
     out = tmp_path / "joined"

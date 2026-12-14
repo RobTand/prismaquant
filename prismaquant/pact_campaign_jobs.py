@@ -23,13 +23,27 @@ from .pact_planning_contracts import NumericClass, expected_numeric_class
 from .pact_wire_catalog import check_wire_origins, physical_role, physical_wire_copies
 
 
+def world_size(plan, *declarations):
+    world = 1
+    for field, alias in (("tensor_parallel", "tp_size"), ("expert_parallel", "ep_size")):
+        degree = plan.get(field, 1)
+        require(type(degree) is int and degree > 0, f"{field} must be a positive integer")
+        for doc in (plan, *declarations):
+            for key in (field, alias):
+                if key in doc:
+                    require(type(doc[key]) is int and doc[key] == degree, f"{key} differs from plan")
+        world *= degree
+    return world
+
+
 def execution_order(spec, base, roster):
     ref = spec["execution_order"]
     proof = read_pin(base, ref)
     root = pin(base, ref).path.parent
     plan = read_pin(base, spec["plan_inputs"])
     ranks = proof["ranks"]
-    require(plan["topology_sha256"] == spec["topology"]["sha256"] and len(ranks) == plan["tensor_parallel"] > 0,
+    require(plan["topology_sha256"] == spec["topology"]["sha256"]
+            and len(ranks) == world_size(plan),
             "execution order has different topology or rank count")
     order = None
     measurement = None
@@ -684,9 +698,9 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
     topology = read_pin(base, spec["topology"])
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "job topology differs")
     tessera_mount = contract = None
+    tessera_pin = load_tessera_serving_runtime_pin()
+    require_exact_tessera_runtime_pin(tessera_pin, installed_contract_sha256=tessera_pin.contract_sha256)
     if stage != "capture-routes":
-        tessera_pin = load_tessera_serving_runtime_pin()
-        require_exact_tessera_runtime_pin(tessera_pin, installed_contract_sha256=tessera_pin.contract_sha256)
         tessera_mount = pact_tessera_mount(stage, tessera_pin.producer_commit, tessera_pin.contract_sha256)
     # Only export-arm, Stage 2 and Stage 4 can serve an audited upgrade of the plan image (#6184). The audit reads
     # the contract of the provisioned tree, and not the contract of the Tessera that this process installs.
@@ -799,6 +813,8 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
         return catalogs[ref["sha256"]]
 
     def add(name, inputs, ranks, *, platform="aarch64-cuda", placement=SPARK_PLACEMENT):
+        if serving:
+            world_size(plan, common, inputs)
         require(not inputs.keys() & {"producer_platform", "image", "environment", "plan_inputs", "topology", "device", "cached_producer_commit"}, "arm overrides campaign identity")
         directories = {published.resolve()}
         fields = common | inputs
@@ -863,18 +879,37 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
             config = Path(plan["model"]) / "config.json"
             mount(config.resolve(strict=True), config)
         mount("/etc/hostname", SPARK_HOST_FILE)
-        rust = fleet_root(platform.split("-")[0])
-        mount(rust, rust)  # The Rust engines are mandatory (cac2c364e).
+        from tessera import native_wire
+
+        arch = platform.partition("-")[0]
+        rust = fleet_root(arch)
+        mount(rust, rust)
         for tier in tiers or ():
             mount(tier["path"], tier["path"], readonly=False)
         writable = {results}
         if "source_digest_cache" in payload:
             writable.add(Path(payload["source_digest_cache"]))
-        writable_paths = writable | {path.resolve() for path in writable}
+        writable_paths = writable | {Path(t["path"]) for t in tiers or ()}
+        writable_paths |= {path.resolve() for path in writable_paths}
+        pinned = [lib for lib in tessera_pin.serving_native_libraries
+                  if lib.name == native_wire.MEMFD_NAME and arch in lib.sha256]
+        if pinned or arch in native_wire.PINNED:
+            wire = native_wire.PINNED.get(arch)
+            require(isinstance(wire, tuple) and len(wire) == 2
+                    and all(isinstance(value, str) and value for value in wire),
+                    f"missing or invalid Tessera native wire pin for {arch}")
+            library, digest = wire
+            require(any(lib.abi_version == native_wire.ABI_VERSION and lib.sha256[arch] == digest for lib in pinned),
+                    "Tessera native wire library differs from the runtime pin")
+            wire_dir = Path(library).parent
+            require(wire_dir.is_absolute(), "Tessera native wire directory must be absolute")
+            wire_paths = (wire_dir, wire_dir.resolve())
+            require(not any(mount_paths_overlap(path, candidate) for path in writable_paths for candidate in wire_paths),
+                    "writable campaign directory overlaps the Tessera native wire library")
+            mount(wire_dir, wire_dir)
         if "route_capture" in payload and stage in ("capture-hessians", "capture-mtp-hessians", "stage1", "stage2"):
             prior = route_capture_input_dirs(plan, payload, base, verified=verified_routes)
-            blocked = {*protected, *writable_paths, root, root.resolve(),
-                       *(p for t in tiers or () for p in (Path(t["path"]), Path(t["path"]).resolve()))}
+            blocked = {*protected, *writable_paths, root, root.resolve()}
             require(not any(mount_paths_overlap(path, target) for path in prior for target in blocked),
                     "route capture overlaps a writable, protected or work directory")
             for path in sorted(prior):
@@ -947,6 +982,8 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
                     "Use fewer layers per shard or move the wires to a safe shared directory.")
         job = write(output, f"{name}.json", codec.encoded(payload))
         row = job_row(name, job, results, placement=placement, image=row_image, tensor_parallel=ranks)
+        if serving and "expert_parallel" in plan:
+            row["expert_parallel"] = plan["expert_parallel"]
         if producer_platforms:
             row["gpus"] = 1
         if stage == "stage2":  # This row uses SPARK_PLACEMENT. Each GB10 L3 serves five performance cores.

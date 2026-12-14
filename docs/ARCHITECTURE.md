@@ -26249,12 +26249,36 @@ The joins of GPU rows inherit common resources and the stage placement. They req
 Stage 4 measures the teacher before the control and candidate arms.
 The joins require all rows. Stage 1 refuses a mix of observed and absent numeric classes.
 
+The controller checks each GPU row against its eligible hosts before submission.
+An x86 GPU request selects the ROCm producer. A CPU request for the same architecture selects the storage pool.
+Portable GPU requests use the CUDA pool. The wire planner assigns work across pinned producer platforms.
+Workers can share work within one platform. A retry keeps its platform, image and batch limit.
+Container rows mount the PrismaQuant engines and the pinned Tessera native wire directory read-only
+for the worker architecture. The wire library digest and ABI must match the campaign runtime pin.
+The controller refuses missing wire pins and checks both directory paths before and after symlink resolution.
+Stage 1 uses the capture platform. Its measured score times must cover the requested format menu.
+The canonical capture reader checks shared Gram inputs. The controller requires output diagonals to match
+the capture request and passes their pin to the wire, Stage 1 and export jobs when requested.
+
+Use `plan.tensor_parallel` and optional `plan.expert_parallel` (default 1).
+The controller accepts `ep_size` as an alias and refuses conflicting declarations.
+The serving world size is their product. The export fit still has one entry per tensor rank.
+For a world size above one, use `--until stage1`. A target that needs measurement returns
+`RESOURCE_REFUSAL` before submission. The Flux worker can launch one serving rank.
+The current Stage 2 receipt also requires one owner per tensor rank.
+For file-backed tables, prepare the body source and shared proof before export.
+The controller checks the weight and scale inventory, composed index and read-only table mounts.
+Stage 2 binds each shared-alphabet census to its export and producer catalog.
+Stage 4 acceptance checks the arm's tensor and expert parallel degrees against the plan.
+Package execution and acceptance check the price inputs against the plan and topology and verify the report digest.
+
 `dag_identity.py` and `dag_protocol.py` define node keys and job states.
 `dag_reconciler.py` locks one local SQLite ledger for all campaigns in the records directory.
 The owner pin `records/pins/controller.json` binds the controller host and ledger path.
 The controller recovers byte claims and leases from shared intents before admission.
 `dag_flux_backend.py` checks native Flux results and owns the exclusive drains.
-`artifact_store.py` seals accepted trees read-only. Each controller verifies each accepted pin once per process.
+`artifact_store.py` seals accepted trees read-only. It hashes each physical file once per tree
+and verifies each name, including hard links across revisions. Each controller verifies each accepted pin once per process.
 
 Only a confirmed infrastructure failure permits an automatic retry.
 A verified terminal failure without a matching classification releases the claim and lease as `UNCLASSIFIED`.
@@ -27176,8 +27200,17 @@ It estimates peak bytes per unit as `36 × rows × cols + 16 × cols²` from ful
 It uses expert metadata, reverses tensor parallel splits or reads checkpoint headers for missing dense shapes.
 For a routed job, the planner divides 55% of the smallest usable discrete VRAM budget by the largest unit peak.
 It rounds down to at least one unit and records `moe_batch_cap`. The remaining budget covers the runtime and workspace.
-The encoder also keeps the 16-unit and 512 MiB chunk limits. UMA jobs keep those limits alone.
 If no configured platform fits a job, planning stops before it writes any job files.
+
+**Stage 1 wire batches.** The encoder limits chunks to 16 units and applies any smaller `moe_batch_cap` to routed units.
+It budgets one sixth of free device memory, up to 4 GiB. The CPU and devices without memory data use 512 MiB.
+A single large unit runs alone. Packed experts share one source tensor until its last chunk finishes.
+Unpacked experts share one reader per module. The encoder groups equal shapes and keeps sibling projections together when both limits permit.
+It charges each weight separately. Siblings with the same verified Hessian share one metric and factor per plane and keep their own output weights.
+The reader decodes native weights on the CPU and hashes each logical projection or dense slice once before transfer.
+Each format gets a separate input identity with its served recipe and any slice scale.
+One I/O worker prepares the next routed chunk while the caller encodes the current chunk. A cap of one selects serial execution.
+The caller publishes rank sizes and catalog entries in plan order.
 
 The planner assigns jobs with only one eligible platform first. It then places the remaining jobs in order of decreasing estimated work.
 Work counts tensor elements per distinct weight recipe. Activation variants share a recipe. Sparse jobs count only the requested units and formats.

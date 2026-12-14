@@ -122,3 +122,62 @@ def test_parallel_tree_digest_matches_reference_and_fences_mutation(tmp_path):
     assert artifact_tree_sha256(tmp_path, hash_files=batch) == expected and calls == [["a", "b"]]
     with pytest.raises(ValueError, match="changed entry"):
         artifact_tree_sha256(tmp_path, hash_files=batch)
+
+
+def test_revision_aliases_share_one_digest_and_keep_independent_names(tmp_path):
+    from pathlib import Path
+    from prismaquant.artifact_store import artifact_tree_sha256
+
+    catalog, revision = tmp_path / "catalog", tmp_path / "release"
+    catalog.mkdir()
+    revision.mkdir()
+    (revision / "empty").mkdir()
+    publish_atomic(catalog, b"weights", name="rows")
+    alias = revision / "rows"
+    alias.hardlink_to(catalog / "rows")
+    reference = artifact_tree_sha256(tmp_path)
+    seen = []
+
+    def batch(entries):
+        seen.extend(path for path, *_ in entries)
+        return [digest(Path(path).read_bytes()) for path, *_ in entries]
+
+    assert artifact_tree_sha256(tmp_path, hash_files=batch) == reference
+    assert seen == [str(catalog / "rows")]
+    (revision / "empty").rmdir()
+    assert artifact_tree_sha256(tmp_path) != reference
+
+    def substitute(entries):
+        hashes = batch(entries)
+        alias.unlink()
+        alias.write_bytes(b"changed")
+        return hashes
+
+    with pytest.raises(ValueError, match="changed"):
+        artifact_tree_sha256(tmp_path, hash_files=substitute)
+    alias.unlink()
+    alias.symlink_to(catalog / "rows")
+    with pytest.raises(ValueError, match="regular"):
+        artifact_tree_sha256(tmp_path)
+
+
+def test_sealing_does_not_change_a_writable_shared_source(tmp_path):
+    from prismaquant.artifact_store import artifact_tree_sha256
+
+    output = tmp_path / "private"
+    output.mkdir()
+    source = tmp_path / "source"
+    source.write_bytes(b"same")
+    source.chmod(0o644)
+    (output / "rows").hardlink_to(source)
+    with pytest.raises(ValueError, match="conflicting"):
+        publish_atomic(output, b"same", name="rows")
+    try:
+        with pytest.raises(ValueError, match="writable hard link"):
+            artifact_tree_sha256(output, seal=True)
+        assert source.stat().st_mode & 0o200
+        source.chmod(0o444)
+        expected = digest(b'{"rows":["file","' + digest(b"same").encode() + b'"]}')
+        assert artifact_tree_sha256(output, sync=True, seal=True) == expected
+    finally:
+        output.chmod(0o755)
