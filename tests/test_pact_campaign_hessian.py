@@ -517,12 +517,66 @@ def test_overlapping_fit_writes_keep_alignment(tmp_path, monkeypatch, clone_file
         assert payload["name"] == name and torch.all(payload["hessian"] == (int(name[0]) + 1)**2)
 
 
+@pytest.fixture
+def fit_preflight(tmp_path, monkeypatch):
+    header = {}
+    monkeypatch.setattr(stage, "read_artifact_header", lambda _: header)
+    monkeypatch.setattr(stage, "disk_usage", lambda _: SimpleNamespace(free=1 << 40))
+
+    def admit(shape, grid, rows, cols, *, transpose=False, dtype="I8", block=32, **spec):
+        config = dict(expert_dtype="mxfp4", weight_block_size=[block, block])
+        (tmp_path / "config.json").write_bytes(codec.encoded(dict(text_config=dict(quantization_config=config))))
+        name = "experts.0.w1"
+        tensor = name + ".weight"
+        header[tensor] = dict(dtype=dtype, shape=shape)
+        if grid is not None:
+            header[name + ".scale"] = dict(dtype="F8_E8M0", shape=grid)
+        unit = dict(tensor=tensor, source_tensor=tensor, source_slice=dict(transpose=transpose),
+                    rows=rows, cols=cols, group="w13")
+        header["dense.weight"] = dict(dtype="F8_E4M3", shape=[256, 384])
+        header["dense.scale"] = dict(dtype="F8_E8M0", shape=[256 // block, 384 // block])
+        plan = dict(expert_units={name: unit}, source_keys={"dense": "dense.weight"})
+        return stage._fit_preflight(tmp_path, plan, [[name, "dense"]], spec, tmp_path)[1]
+    return admit
+
+
+@pytest.mark.parametrize("shape,grid,rows,cols,transpose,dtype,block", [
+    ([2304, 2560], [2304, 160], 2304, 5120, False, "I8", 32),
+    ([5120, 1152], [5120, 72], 5120, 2304, False, "I8", 128),
+    ([2560, 2304], [2560, 144], 4608, 2560, True, "I8", 32),
+    ([5120, 1152], [5120, 72], 2304, 5120, True, "U8", 32),
+])
+def test_fit_preflight_logical_shapes(fit_preflight, shape, grid, rows, cols, transpose, dtype, block):
+    shapes = fit_preflight(shape, grid, rows, cols, transpose=transpose, dtype=dtype, block=block)
+    assert shapes == {"experts.0.w1": [rows, cols], "dense": [256, 384]}
+
+
+@pytest.mark.parametrize("width,grid,cols,error", [
+    (2560, [2304, 80], 5120, "1x32"),
+    (2561, [2304, 160], 5122, "1x32"),
+    (2560, None, 2560, "missing checkpoint tensor"),
+    (2560, [2304, 160], 2560, "source input width differs"),
+])
+def test_fit_preflight_invalid_source(fit_preflight, width, grid, cols, error):
+    with pytest.raises(ValueError, match=error):
+        fit_preflight([2304, width], grid, 2304, cols)
+
+
+def test_fit_preflight_budget(fit_preflight):
+    admit = partial(fit_preflight, [32, 4096], [32, 256], 32, 8192, moe_hessian_eps=0.5)
+    assert admit()["experts.0.w1"] == [32, 8192]
+    for invalid in (True, None, 0, 36 * 8192**2 - 1):
+        with pytest.raises(ValueError, match="moe_hessian_budget_bytes"):
+            admit(moe_hessian_budget_bytes=invalid)
+
+
 def test_fit_disk_admission_requires_clone_support_for_shared_space(tmp_path, monkeypatch, clone_files):
     # Two 64 MiB Grams. Space covers one Gram, the largest temporary file and metadata.
     units = {f"expert.0.{role}_proj": dict(tensor=f"expert.0.{role}_proj.weight", rows=1, cols=4096,
              source_tensor="expert.gate_up_proj", source_slice=dict(transpose=False), expert=0, group="w13")
              for role in ("gate", "up")}
-    monkeypatch.setattr(stage, "read_artifact_header", lambda _: {"expert.gate_up_proj": dict(shape=[1, 2, 4096])})
+    write(tmp_path, "config.json", b"{}")
+    monkeypatch.setattr(stage, "read_artifact_header", lambda _: {"expert.gate_up_proj": dict(dtype="BF16", shape=[1, 2, 4096])})
     monkeypatch.setattr(stage, "disk_usage", lambda _: SimpleNamespace(free=200 << 20))
     admit = partial(stage._fit_preflight, tmp_path, dict(expert_units=units), [list(units)], {}, tmp_path)
     keys, _, _, required = admit()
