@@ -566,11 +566,12 @@ def _measure_arm(stage, spec, base, output):
                 **wires)
             if plan.get("mixed_specs") or spec.get("mixed_specs"):
                 census["price_checks"] = capture_price_checks(contract, census, modules, plan, spec["image"])
+            if degree > 1 or "stored_blobs" in binding:
+                census["export_binding_sha256"] = spec["export_binding"]["sha256"]
             if degree > 1:
                 frames = rank_frames[r]
                 census["rank_frames_sha256"] = codec.sha256(frames)
                 require(frames.keys() == wires["wire_container_bytes"].keys(), "incomplete producer rank frame roster")
-                census["export_binding_sha256"] = spec["export_binding"]["sha256"]
                 census["rank_wire_bytes"] = {m:sum(f["bytes"] for f in table.values()) for m,table in frames.items()}
             census_ref = write(output,f"census-rank-{r}.json",codec.encoded(census))
             trial_ref = write(output,f"trials-rank-{r}.json",codec.encoded(dict(census_sha256=census_ref["sha256"],measurement=measurement,prime_cycles=spec["isolated_stream_prime_cycles"],rows=trials[r])))

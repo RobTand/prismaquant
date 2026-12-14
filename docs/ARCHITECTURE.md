@@ -5853,7 +5853,12 @@ The dense frame adds one header. Each routed projection includes its own header 
 The export binding pins the shared file separately. The Hub weight content
 manifest includes its size and SHA-256. The loader index lists weight shards only.
 Stage 2 checks the regular file, its SHA-256, its exact table keys and lengths, and every unit reference.
-Tessera restores each member before PACT checks the cached SHA-256. The set of references must equal the set of tables.
+The export binding maps each cached SHA-256 to the producer's stored size, stored SHA-256 and table SHA-256 in `stored_blobs`.
+Stage 2 pins this binding in the census, including at TP1. The join and pricing check each pin against the Stage 1 catalog.
+Stage 4 reads the producer catalog from the Stage 2 receipt. Packaging and verification with a campaign spec read the catalog independently.
+PACT checks the complete minor-9 header, stored bytes and table without rebuilding the standalone member.
+Without a producer pin, PACT restores the member and checks the cached SHA-256. Rank slicing always restores it.
+The set of references must equal the set of tables.
 The census and Stage 3 compare the stored containers plus one shared file with
 `on_disk_bytes` at 0 B tolerance. Stage 3 checks the shared file against the selected
 prices even at TP1 without a topology pin. Pricing uses catalog table references
