@@ -27,6 +27,7 @@ from prismaquant import quality_prefill_population as population
 from prismaquant import tessera_legal_domain as domain
 from prismaquant.lane_eligibility import LaneEligibilityError
 from prismaquant.tessera_formats import (
+    TesseraFormatError,
     family_q256_bounds,
     get_tessera_family,
     tessera_wire_recipe,
@@ -472,6 +473,27 @@ def test_byte_account_agrees_with_the_shape_free_accountant():
             account = domain.byte_account(family, rate, shape)
             other = tessera_exact_bits_for_shape(family, rate, shape)
             assert Fraction(account.total_bytes * 8) == other
+
+
+@pytest.mark.parametrize("shape", [(2304, 5120), (5120, 2304)])
+def test_dsv41_lut_byte_account(shape):
+    baseline = domain.byte_account(E2, 896, shape)
+    assert baseline.scale_plane == "lut16"
+    for k, expected in ((16, 368640), (32, 184320), (64, 92160), (128, 46080), (256, 23040)):
+        account = domain.byte_account(E2, 896, shape, scale_group_k=k)
+        assert account.scale_bytes == expected
+        assert account.body_bytes == baseline.body_bytes
+        assert account.total_bytes == baseline.total_bytes - 368640 + expected
+        assert account.total_bytes == sum(account.components().values())
+        assert account.exact_bits_per_weight == Fraction(account.total_bytes * 8, 11_796_480)
+
+
+@pytest.mark.parametrize("k,refusal", [
+    (256, "does not divide columns"), (512, "unsupported LUT"), (True, "unsupported LUT"),
+])
+def test_lut_byte_account_refuses_invalid_rank_scale(k, refusal):
+    with pytest.raises(TesseraFormatError, match=refusal):
+        domain.byte_account(E2, 896, (5120, 1152), scale_group_k=k)
 
 
 # ---------------------------------------------------------------------------

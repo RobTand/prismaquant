@@ -76,7 +76,9 @@ __all__ = [
     "FUSED_MODULE_SHAPE_FIELDS",
     "SCALE_PLANE_BITS_Q256",
     "SCALE_LUT_BITS_Q256",
+    "LUT_SCALE_GROUP_K",
     "lut_scale_bits_q256",
+    "lut_scale_bytes",
     "SCALE_PLANE_NAMES",
     "TesseraServingRoute",
     "family_q256_bounds",
@@ -163,16 +165,34 @@ SUPERBLOCK_WEIGHTS = 256
 #: refinement per half of 16.  A flat 0.5 bits per position on top of the body.
 #: Priced here so the allocator never has to know the layout.
 SCALE_PLANE_BITS_Q256 = Q256_UNIT // 2
+LUT_SCALE_GROUP_K = (16, 32, 64, 128, 256)
 
 
 def lut_scale_bits_q256(scale_group_k: int = 16) -> int:
     """One four-bit LUT index per scale group."""
-    if type(scale_group_k) is not int or scale_group_k not in (16, 32, 64):
+    if type(scale_group_k) is not int or scale_group_k not in LUT_SCALE_GROUP_K:
         raise TesseraFormatError(f"unsupported LUT scale_group_k={scale_group_k!r}")
     return 4 * Q256_UNIT // scale_group_k
 
 
 SCALE_LUT_BITS_Q256 = lut_scale_bits_q256()
+
+
+def _lut_scale_bits_for_columns(columns: int, scale_group_k: int) -> int:
+    bits = lut_scale_bits_q256(scale_group_k)
+    if columns % scale_group_k:
+        raise TesseraFormatError(f"scale_group_k={scale_group_k} does not divide columns ({columns})")
+    return bits
+
+
+def lut_scale_bytes(rows: int, columns: int, scale_group_k: int = 16) -> int:
+    """Count bytes for paired rows of four-bit LUT indices."""
+    if any(type(v) is not int or v <= 0 for v in (rows, columns)):
+        raise TesseraFormatError("LUT scale rows and columns must be positive integers")
+    _lut_scale_bits_for_columns(columns, scale_group_k)
+    if rows % 2:
+        raise TesseraFormatError(f"LUT scale rows must be even, got {rows}")
+    return rows * (columns // scale_group_k) // 2
 
 
 #: The wire's spelling of a scale plane, in the vocabulary this module and
@@ -801,9 +821,6 @@ def wire_overhead_q256(
         total += Fraction((wire.span - 1) * Q256_UNIT, wire.span * spec.arity)
     if plane == "s6b":
         total += SCALE_PLANE_BITS_Q256
-    elif plane == "lut16":
-        total += lut_scale_bits_q256(scale_group_k)
-
     if shape is None:
         raise TesseraFormatError(
             f"{spec.name}: this wire charges per unit, not per position "
@@ -816,7 +833,9 @@ def wire_overhead_q256(
             f"shape must be two positive integers, got {tuple(shape)}"
         )
     rows, columns = dims
-    if plane == "channel":
+    if plane == "lut16":
+        total += _lut_scale_bits_for_columns(columns, scale_group_k)
+    elif plane == "channel":
         # DIAG_SV: one fp16 per output row (``layout._counts_for``), over the
         # unit's positions.  Weight rows, not code rows -- the scale is per
         # output channel and a tuple code covers ``arity`` of them.
