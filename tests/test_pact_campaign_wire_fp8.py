@@ -583,17 +583,18 @@ def test_pinned_tessera_batch_wrapper_refuses_unsupported_scale_policy(policy):
 
 def _embedding_spec(tmp_path, **settings):
     key = "model.embed_tokens.weight"
+    source = tmp_path / "source"
     config = dict(model_type="qwen3", architectures=["Qwen3ForCausalLM"], vocab_size=64, hidden_size=256,
                   num_hidden_layers=1, tie_word_embeddings=False)
-    cfg = wire.write(tmp_path, "config.json", wire.codec.encoded(config))
-    weights = tmp_path / "model.safetensors"
+    cfg = wire.write(source, "config.json", wire.codec.encoded(config))
+    weights = source / "model.safetensors"
     table = torch.arange(64 * 256, dtype=torch.float32).sin().reshape(64, 256).bfloat16()
     save_file({key: table, "lm_head.weight": table.flip(0)}, weights)
     topology = wire.write(tmp_path, "topology.json", b"{}")
     # TP1 holds 131072 table bytes, 7680 body bytes, 704 scale bytes and 2304 column bytes.
     embedding = dict(tensor=key, owner="model.embed_tokens", shape=[64, 256], format="TESSERA_E2M1_K2_R896",
                      entry=dict(grid="E2M1x2", q256=896), resident_bytes_by_rank=[141760])
-    plan = dict(model=str(tmp_path), tensor_parallel=1, config_sha256=cfg["sha256"], index_sha256=None,
+    plan = dict(model=str(source), tensor_parallel=1, config_sha256=cfg["sha256"], index_sha256=None,
                 topology_sha256=topology["sha256"], embedding=embedding, **settings)
     spec = dict(plan_inputs=wire.write(tmp_path, "plan_inputs.json", wire.codec.encoded(plan)), topology=topology,
                 source_files=wire.write(tmp_path, "source_files.json", wire.codec.encoded({weights.name: wire.file_sha256hex(weights)})),
