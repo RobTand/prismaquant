@@ -187,7 +187,8 @@ def test_dag_rows_preserve_platform_and_planned_bundle_host(tmp_path, campaign_c
     profile = pinned("profile", dict(plan_inputs_sha256=plan["sha256"], boundary_slot_bytes=1,
         layers=[dict(forward_s=1, reverse_s=2, score_s=3)] * 2,
         hosts=[dict(name=host, device_bytes=128_000_000_000) for host in ("sparklina", "sparky")]))
-    draw = dict(wire=dict(experts_per_shard=1), stage1=dict(experts_per_shard=1, stage1_planning=profile))
+    draw = dict(wire=dict(experts_per_shard=1, wire_speeds={"celestia": 1.0}),
+                stage1=dict(experts_per_shard=1, stage1_planning=profile))
     docs = dict(plan={}, draw=draw, execution=dict(resources=dict(output_bytes=10),
         stages={"wire[wire-layers.1.dense-0-1]": dict(walltime_s=912)}))
     planned = dict(plan_inputs=plan, topology=topo)
@@ -305,6 +306,79 @@ def test_wire_library_pin_covers_the_container_path_and_refuses_drift(tmp_path, 
 def absolute_pin(root, name, doc):
     ref = write(root, name, codec.encoded(doc))
     return dict(path=str(root / name), sha256=ref["sha256"])
+
+
+def test_canary_reuses_its_trials_in_the_full_affine_fit(tmp_path, campaign_checkout):
+    """One CPU, 1 GiB. Assemble and accept both receipts from three uniform measurements."""
+    from struct import pack
+    from prismaquant import pact_campaign, pact_campaign_reconcile as controller
+    from tests.pact_v2_fixtures import BF, BF16_LAUNCH, QWEN4_CODE, census_row, op_row
+
+    def pinned(name, value):
+        return absolute_pin(tmp_path, name, value)
+
+    def tokens(name, start):
+        header = b'{"input_ids":{"dtype":"I32","shape":[2,1],"data_offsets":[0,8]}}'
+        write(tmp_path, name, pack("<Q", len(header)) + header + pack("<ii", start, start+1))
+        return controller._file(tmp_path / name)
+
+    seeds = {"lo": 512, "mid": 768, "hi": 1024}
+    formats = [f"{BF}_R{r}" for r in seeds.values()]
+    block = dict(module="qkv", members=["qkv"], layer_index=0, input_alias="input", group_name="qkv",
+                 operator_suffix="qkv", candidate_formats=[[f, f] for f in formats])
+    topo = pinned("topology", dict(blocks=[block], fixed_wire_manifest={}, edges=[], fixed_wire=0))
+    plan = pinned("plan", dict(tensor_parallel=1, topology_sha256=topo["sha256"], stacks={}, fixed_members={},
+        source_keys=dict(qkv="qkv.weight"), producer_modules=dict(qkv="qkv"), runtime_modules=dict(qkv="qkv"),
+        expert_units={}, rank_shapes=dict(qkv=[1024, 1024]), architectures=[QWEN4_ARCH],
+        environment=dict(serving=dict(image=QWEN4_IMAGE))))
+    draw = dict(fit_ids=tokens("fit", 17), gate_ids=tokens("gate", 23), source_files=pinned("files", {"w": "1"*64}))
+    contract = "bf16_unquantized"
+    fit = dict(module="qkv", phase="decode", family=BF, activation_contract=contract,
+               arms=list(seeds), abs_tol_ms=.01, rel_tol=0., ci_scale=0.)
+    docs = dict(draw=draw, measurement=dict(canary="lo", arms=dict.fromkeys(seeds, dict(layout="uniform")),
+                join=dict(image=QWEN4_IMAGE, scope=dict(checkpoint_kind="checkpoint"), affine_latency=[fit])))
+    metadata = dict(source_files_sha256=draw["source_files"]["sha256"], split="fit", ids_sha256=draw["fit_ids"]["sha256"],
+                    routing_sha256=None, plan_inputs_sha256=plan["sha256"], reps=8,
+                    phases=dict(decode=dict(windows=[0], context_length=1)))
+    runtime_pin, = (tmp_path / "pins").glob("*/src/tessera/serving/runtime_contract.json")
+    runtime = dict(QWEN4_CODE, tp=1, packages={"torch": "2.14.0+cu130"}, flags={}, execution_mode="eager",
+                   decode_once="0", contract_sha256=controller._file(runtime_pin)["sha256"], image_digest=QWEN4_IMAGE.split("@")[1])
+    parents = dict(plan=dict(plan_inputs=plan, topology=topo))
+    catalog = {}
+    for arm, rate in seeds.items():
+        fmt = f"{BF}_R{rate}"
+        key = f"{fmt}/qkv"
+        blob = codec.sha256(arm)
+        catalog[fmt] = dict(qkv=dict(blob_bytes=81, blob_sha256=blob, source_wire_sha256=blob))
+        role = dict(tensor="qkv.weight", rows=1024, cols=1024, q256=rate, cached_blob_sha256=blob)
+        module = dict(family="TESSERA_BF16", activation_contract=contract, container_bytes=81, roles=[role])
+        manifest = pinned(arm, dict(modules=dict(qkv=module), totals=dict(on_disk_bytes=81)))
+        parents[f"export-arm[{arm}]"] = dict(manifest=manifest, export_binding=pinned(arm+"-export", {}))
+        op = dict(op_row(BF, "qkv", ["qkv"], [rate]), quantizer=contract, activation_contract=contract,
+                  launches=dict(decode=BF16_LAUNCH))
+        census = pinned(arm+"-census", dict(arm=arm, rank=0, operators={key: op}, measurement=metadata, runtime=runtime,
+            fixed_modules=["norm"], native_extensions={"tessera_routed_fused_value.so": "1"*64},
+            checkpoint_manifest_sha256=manifest["sha256"], placement=dict(layout="uniform"), isolated_stream_prime_cycles=2000,
+            isolated_cpu_placement=[dict(cpus=list(range(5)), core_siblings=[[i] for i in range(5)], l3_shared=[list(range(5))]*5)],
+            backings=[census_row(0, "s0", 64, [("stock", "norm", "weight")]), census_row(0, "s1", 81, [(key, "qkv", "wire")])],
+            resident_cuda_bytes=145, wire_container_bytes={"qkv": 81}))
+        trial = dict(isolated=dict(qkv=rate/512), left={}, right={}, joined={}, whole=rate/512)
+        trials = pinned(arm+"-trials", dict(census_sha256=census["sha256"], prime_cycles=2000, measurement=metadata,
+            rows=[dict(phase="decode", rep=i, order=["qkv"], A=trial, B=trial) for i in range(8)]))
+        parents[f"measure[{arm}]"] = {"census/0": census, "trials/0": trials}
+    parents["stage1"] = dict(catalog=pinned("catalog", dict(plan_inputs=plan, catalog=catalog)))
+    measured = parents["measure[lo]"]
+    measured["execution_order"] = pinned("order", dict(manifest_sha256=parents["export-arm[lo]"]["manifest"]["sha256"],
+        ranks=[dict(census=measured["census/0"], trials=measured["trials/0"])]))
+    for stage in ("canary", "stage2"):
+        request = controller._prepare(docs, stage, parents)
+        controller._execute(pact_campaign.main, stage, request, tmp_path / stage)
+        parents[stage] = controller.accept(stage, request, tmp_path / stage)
+    assert not (tmp_path / "canary/affine_latency.json").exists()
+    result, = json.loads((tmp_path / "stage2/affine_latency.json").read_bytes())
+    assert {a: r["ms"] for a, r in result["anchors"].items()} == {"lo": 1., "mid": 1.5, "hi": 2.}
+    assert result["anchors"]["lo"]["trials_sha256"] == [measured["trials/0"]["sha256"]]
+    assert result["max_held_out_residual_ms"] == 0
 
 
 def test_wire_speeds_and_discrete_shape_admission(tmp_path):

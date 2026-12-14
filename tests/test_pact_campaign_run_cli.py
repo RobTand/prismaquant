@@ -366,41 +366,22 @@ def test_canary_proof_uses_only_joined_evidence(tmp_path, degree):
     from prismaquant import pact_campaign_reconcile as controller
 
     output = tmp_path / "result"
-    seeds = ["base", "middle", "high"]
-    fit = dict(module="qkv", phase="decode", arms=seeds, abs_tol_ms=.01, rel_tol=0., ci_scale=0.)
-    docs = dict(draw={}, measurement=dict(canary="base", arms=dict.fromkeys(seeds),
-                join=dict(affine_latency=[fit], scope=dict(checkpoint_kind="checkpoint"))))
-    plan = tmp_path / "plan"
-    plan.write_text(json.dumps(dict(tensor_parallel=degree)))
-    parents = dict(plan=dict(plan_inputs=controller._file(plan), topology={}), stage1=dict(catalog={}))
-    for arm in seeds:
-        parents[f"export-arm[{arm}]"] = dict(manifest={"sha256": "e" * 64}, export_binding={})
-        parents[f"measure[{arm}]"] = dict(execution_order={"path": f"/{arm}/order"})
+    row = dict(manifest={"sha256": "e" * 64}, census=[], trials=[])
     expected = {}
     for rank in range(degree):
         for kind in ("census", "trials"):
             raw = f"{kind}-{rank}".encode()
-            for arm in seeds:
-                parents[f"measure[{arm}]"][f"{kind}/{rank}"] = dict(
-                    path=f"/unmounted/{arm}/{kind}-{rank}.json", sha256=sha256(raw).hexdigest())
+            row[kind].append(dict(path=f"/unmounted/measure/{kind}-{rank}.json", sha256=sha256(raw).hexdigest()))
             name = f"base/rank-{rank}.data" if degree == 2 else "base.data"
             expected[output / kind / name] = raw
 
     def join(argv):
         assert argv[0] == "join-stage2" and Path(argv[2]) == output
-        spec = json.loads(Path(argv[1]).read_bytes())
-        assert set(spec["arms"]) == {"base"} and "affine_latency" not in spec
-        assert spec["scope"] == {"checkpoint_kind": "checkpoint"}
         for dest, raw in expected.items():
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(raw)
 
-    canary = controller._prepare(docs, "canary", parents)
-    controller._execute(join, "canary", canary, output)
-    final = controller._prepare(docs, "stage2", parents)
-    assert final["affine_latency"] == [fit] and list(final["arms"]) == seeds
-    assert final["arms"]["base"] == canary["arms"]["base"] | {"purpose": "stage2"}
-    assert final["execution_order"] == {"path": "/base/order"}
+    controller._execute(join, "canary", dict(arms={"base": row}), output)
     proof = json.loads((output / "execution_order.json").read_bytes())
     assert proof["manifest_sha256"] == "e" * 64 and len(proof["ranks"]) == degree
     for rank, refs in enumerate(proof["ranks"]):
