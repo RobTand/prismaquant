@@ -3388,8 +3388,9 @@ def _minor9_prices(root, degree, *, swap=False, legacy=False):
         request["catalog"] = put("forged", catalog)
     assemble_stage2(request, root, stage)
     receipt = _json(stage / "commingling_penalties.json")
-    if not legacy:
-        assert read_pin(stage, receipt["evidence"]["export/body"]) == binding
+    assert read_pin(stage, receipt["evidence"]["export/body"]) == binding
+    if legacy:
+        del receipt["evidence"]["export/body"]
     if swap:
         receipt["evidence"]["producer_catalog"] = write(stage, "authentic", (root / "catalog").read_bytes())
     b2 = put("b2", dict(plan_inputs_sha256=plan_ref["sha256"], weights_sha256="1"*64, routing_traces_sha256=None,
@@ -3401,6 +3402,20 @@ def _minor9_prices(root, degree, *, swap=False, legacy=False):
     def qualify(*args, **kwargs):
         return dict(agreement=dict(agrees=True), problems=[], platform="sm_121")
     assemble_prices(spec, root, root / "prices", qualify, lambda info: None)
+    if legacy:
+        # A TP1 protocol can name a stored map even when the receipt lacks export evidence.
+        _, other = _minor9_export(root, swap=True)
+        evidence = receipt["evidence"]
+        protocol = read_pin(stage, evidence["protocol"])
+        protocol["arms"]["body"]["export_binding"] = put("swapped-binding", binding | other)
+        evidence["protocol"] = write(stage, "swapped-protocol", codec.encoded(protocol))
+        receipt["scope"]["protocol_sha256"] = evidence["protocol"]["sha256"]
+        backings = read_pin(stage, evidence["resident_tensors"])
+        backings["scope_sha256"] = ComminglingScope.parse(receipt["scope"]).digest()
+        evidence["resident_tensors"] = write(stage, "swapped-backings", codec.encoded(backings))
+        forged = dict(spec, scope=put("swapped-scope", receipt["scope"]), receipt=put("stage2/swapped", receipt))
+        with pytest.raises(ValueError, match="census omits export binding"):
+            assemble_prices(forged, root, root / "refused", qualify, lambda info: None)
     return spec, modules, census
 
 

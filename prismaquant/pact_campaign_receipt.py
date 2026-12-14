@@ -700,6 +700,10 @@ def assemble_stage2(spec, base, output):
                     parts = catalog_roles(catalog["catalog"], info["role_formats"][unit], unit)
                     require(role_digest([p["blob_sha256"] for p in parts]) == role["cached_blob_sha256"],
                             f"{unit}: Stage 2 manifest differs from producer catalog")
+        producer = campaign_json(copy(f"export/{arm}", records["export_binding"])) if "export_binding" in records else {}
+        if "stored_blobs" in producer:
+            require("catalog" in spec, "export stored_blobs require the producer catalog")
+            require_stored_blobs(producer, stored_blobs)
         rank_trials = []
         placements = []
         affine_rank_ops = []
@@ -710,18 +714,14 @@ def assemble_stage2(spec, base, output):
             census = campaign_json(copy(f"census/{arm}{suffix}",records["census"][r]))
             trials = campaign_json(copy(f"trials/{arm}{suffix}",records["trials"][r]))
             require(trials["census_sha256"] == records["census"][r]["sha256"], "trial census differs")
-            if len(ranks) > 1 or "export_binding_sha256" in census:
+            if len(ranks) > 1 or "export_binding_sha256" in census or "stored_blobs" in producer:
                 require("export_binding" in records and census.get("export_binding_sha256") == records["export_binding"]["sha256"],
                         "census differs from export binding")
                 if r == 0:
-                    producer = campaign_json(copy(f"export/{arm}", records["export_binding"]))
                     require(producer["manifest_sha256"] == records["manifest"]["sha256"]
                             and producer["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
                             and producer["source_files_sha256"] == spec["source_files"]["sha256"]
                             and (len(ranks) == 1 or len(producer["rank_frames"]) == len(ranks)), "different producer rank manifest")
-                    require_stored_blobs(producer, stored_blobs)
-            elif "export_binding" in records:
-                require("stored_blobs" not in read_pin(base, records["export_binding"]), "census omits export binding")
             if len(ranks) > 1:
                 expected = {m:sum(f["bytes"] for f in table.values()) for m,table in producer["rank_frames"][r].items()}
                 require(census["rank_frames_sha256"] == codec.sha256(producer["rank_frames"][r])

@@ -299,10 +299,12 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         require(census["arm"] == arm and census["checkpoint_manifest_sha256"] == ev[f"manifest/{arm}"].sha256
                 and census["isolated_stream_prime_cycles"] == cycles
                 and set(modules) == set(order) | pinned.keys() | sidecars.keys(), f"manifest or census differs for {arm}")
+        export = f"export/{arm}"
         if not historical:
             trials_key = f"trials/{arm}" + (f"/rank-{rank}" if degree > 1 else "")
             require(trials_key in ev, f"missing Stage 2 trials evidence for {arm}")
-            protocol_trials = protocol.get("arms", {}).get(arm, {}).get("trials")
+            records = protocol.get("arms", {}).get(arm, {})
+            protocol_trials = records.get("trials")
             require(isinstance(protocol_trials, list) and rank < len(protocol_trials)
                     and protocol_trials[rank].get("sha256") == ev[trials_key].sha256,
                     f"Stage 2 trials evidence differs from sealed protocol for {arm}")
@@ -311,19 +313,25 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                     and trials_doc.get("rows")
                     and all(row.get("order") == order for row in trials_doc["rows"]),
                     f"measured trace order differs from Stage 2 trials for {arm}")
-        export = f"export/{arm}"
-        if degree > 1 or "export_binding_sha256" in census or export in ev:
+            if "export_binding" in records:
+                if export in ev:
+                    require(records["export_binding"]["sha256"] == ev[export].sha256, "protocol differs from export binding")
+                elif degree == 1 and "shared_alphabets" in census and "export_binding_sha256" not in census:
+                    # Older TP1 receipts kept only the original export pin in the protocol.
+                    require("stored_blobs" not in read_pin(base, records["export_binding"]), "census omits export binding")
+        if rank == 0:
+            producer = evidence(export) if export in ev else {}
+            if "stored_blobs" in producer:
+                require_producer_catalog(receipt, spec["catalog"])
+                if stored_blobs is None:
+                    stored_blobs = catalog_stored_blobs(catalog)
+                require_stored_blobs(producer, stored_blobs)
+        if degree > 1 or "export_binding_sha256" in census or "stored_blobs" in producer:
             require(export in ev and census.get("export_binding_sha256") == ev[export].sha256,
                     "census differs from export binding")
             if rank == 0:
-                producer = evidence(export)
                 require(producer["manifest_sha256"] == ev[f"manifest/{arm}"].sha256
                         and producer["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"], "different producer rank frames")
-                if "stored_blobs" in producer:
-                    require_producer_catalog(receipt, spec["catalog"])
-                    if stored_blobs is None:
-                        stored_blobs = catalog_stored_blobs(catalog)
-                    require_stored_blobs(producer, stored_blobs)
         if degree > 1:
             frames = producer["rank_frames"][rank]
             require(census["rank_frames_sha256"] == codec.sha256(frames) and frames.keys() == modules.keys()
