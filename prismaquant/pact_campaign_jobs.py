@@ -628,20 +628,20 @@ def shard_rows(spec, base, plan, topology):
     assigned = {}
     if platforms:
         if any(not h.uma for p in platforms for h in WIRE_HOSTS[p]):
-            for block in blocks:
-                if block["module"] in plan["stacks"]:
-                    for name in block["members"]:
-                        unit = plan.get("expert_units", {}).get(name, {})
-                        require(all(type(unit.get(k)) is int and unit[k] > 0 for k in ("rows", "cols")),
-                                f"missing or invalid wire shape for {name}")
+            experts = plan.get("expert_units", {})
+            for name in (u for b in blocks if b["module"] in plan["stacks"] for u in b["members"]):
+                unit = experts.get(name, {})
+                require(all(type(unit.get(k)) is int and unit[k] > 0 for k in ("rows", "cols")),
+                        f"missing or invalid wire shape for {name}")
         groups = list(groups)
         assigned = _wire_platforms(groups, platforms, plan, {b["module"]: b for b in blocks}, spec.get("wire_speeds", {}))
     for i, (name, inputs, host) in enumerate(groups):
         platform, peak = assigned[i] if platforms else ("aarch64-cuda", 0)
-        if peak and any(s["block"] in plan["stacks"] for s in inputs.get("shards", [inputs])):
+        if platforms and any(s["block"] in plan["stacks"] for s in inputs.get("shards", [inputs])):
             # Leave 45% of usable discrete VRAM for the runtime, source and working buffers.
             discrete = [h.device_bytes for h in WIRE_HOSTS[platform] if not h.uma]
             if discrete:
+                require(peak > 0, f"{name}: missing wire peak for a discrete producer")
                 inputs["moe_batch_cap"] = max(1, min(discrete) * 55 // (100 * peak))
         placement = WIRE_PLACEMENT[platform]
         if host is not None:
@@ -853,11 +853,17 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
         payload = job_pins(fields, base, directories=directories)
         if shards is not None:
             payload["shards"] = job_pins(shards, base, directories=wires)
-        if "early_stop_bounds" in payload and stage == "stage1":
-            selected = {n: set(fs) for part in (shards or [inputs]) for n, fs in part.get("unit_formats", {}).items()}
-            if selected:
-                payload["early_stop_bounds"] = {n: {f: v for f, v in menu.items() if f in selected[n]}
-                                                for n, menu in payload["early_stop_bounds"].items() if n in selected}
+        if stage == "stage1" and (bounds := payload.get("early_stop_bounds")):
+            selected = {}
+            for part in shards or [inputs]:
+                if "unit_formats" in part:
+                    for n, menu in part["unit_formats"].items():
+                        if n in bounds:
+                            selected[n] = {f: bounds[n][f] for f in menu if f in bounds[n]}
+                else:
+                    members = score_members.get(part["block"], ())[part["start"]:part["end"]]
+                    selected.update((n, bounds[n]) for n in members if n in bounds)
+            payload["early_stop_bounds"] = selected
         mounts = {}
         def mount(source, target, readonly=True):
             mounts[str(target)] = dict(source=str(source), target=str(target), readonly=readonly)
@@ -1004,6 +1010,7 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
             require(plan.get("mtp_plan"), f"{stage} requires mtp_plan in plan_inputs")
         add(stage, {}, 1)
     elif stage in ("stage1", "wire-shard"):
+        score_members = {b["module"]: b["members"] for b in topology["blocks"]}
         common.pop("unit_formats", None)
         common.pop("wire_formats", None)
         bundled_wires = _bundled_wire_pins(root) if stage == "stage1" and shard_row is None else {}

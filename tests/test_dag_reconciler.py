@@ -118,6 +118,14 @@ def test_terminal_ticks_do_not_write_and_recovery_repairs_ledger(tmp_path, ledge
     before = db.total_changes
     assert run.reconcile().accepted == accepted
     assert db.total_changes == before + 1
+    owner = tmp_path / "controller.json"
+    owner.write_bytes(owner.read_bytes() + b"\n")
+    before = db.total_changes
+    assert run.reconcile().accepted == accepted
+    assert db.total_changes == before + 2
+    (tmp_path / "intents" / pin.name).unlink()
+    with pytest.raises(ValueError, match="missing durable reservation"):
+        run.reconcile()
 
 
 def test_identity_wires_only_dependencies_and_rejects_bad_graphs():

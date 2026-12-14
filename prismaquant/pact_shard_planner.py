@@ -18,8 +18,8 @@ class HostEnvelope:
     speed: float = 1.0
     startup_s: float = 0.0
 
-    def relative_speed(self, overrides):
-        speed = overrides.get(self.name, self.speed)
+    def relative_speed(self, overrides=None):
+        speed = self.speed if overrides is None else overrides.get(self.name, self.speed)
         if type(speed) not in (float, int) or not isfinite(speed) or speed <= 0:
             raise ValueError(f"invalid speed for {self.name}")
         return speed
@@ -93,9 +93,9 @@ def plan_shards(
     for host in hosts:
         if not isinstance(host.name, str) or not host.name.strip() or type(host.uma) is not bool:
             raise ValueError("invalid Stage 1 host")
-        host.relative_speed({})
         sizes.extend((host.device_bytes, host.host_bytes))
         times.append(host.startup_s)
+    speeds = [host.relative_speed() for host in hosts]
     if len({host.name for host in hosts}) != len(hosts):
         raise ValueError("duplicate Stage 1 host")
     if any(type(b) is not int or b < 0 for b in sizes) or not boundary_slot_bytes:
@@ -158,7 +158,7 @@ def plan_shards(
                 if loads[i] is None or state in equivalent:
                     continue
                 equivalent.add(state)
-                cost = h.startup_s + work / h.speed
+                cost = h.startup_s + work / speeds[i]
                 total = loads[i] + cost
                 if not isfinite(total):
                     raise ValueError("Stage 1 time overflow")

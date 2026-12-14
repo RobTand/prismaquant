@@ -217,9 +217,9 @@ class Reconciler:
                 else:
                     check.require(not job.active and record.submission_id, "unconfirmed terminal pin")
                 check.require(submitted == record.submission_id, "terminal pin differs from acknowledgement")
-                identity = key, spec.attempt
-                digest = terminal[identity] = bytes_sha256hex(raw)
-                if self.terminal.get(identity) != digest or self.ledger.row(record, job) not in persisted:
+                attempt_key = key, spec.attempt
+                digest = terminal[attempt_key] = bytes_sha256hex(raw)
+                if self.terminal.get(attempt_key) != digest or self.ledger.row(record, job) not in persisted:
                     self.ledger.record(record, job, {})
             else:
                 observed = lookup(key)
@@ -252,7 +252,7 @@ class Reconciler:
                 job = _UNKNOWN
                 self.ledger.record(record, job, intent["claims"])
             history[key, record.attempt] = (spec, record, job, intent)
-        for row in self.ledger.db.execute("SELECT node,attempt FROM attempts WHERE state IN ('PENDING','RUNNING','UNKNOWN')"):
+        for row in self.ledger.db.execute("SELECT node,attempt FROM attempts"):
             check.require(row in history, "missing durable reservation")
         if hasattr(self.backend, "attempts"):
             check.require(self.backend.attempts() <= history.keys(), "native attempt without durable intent")

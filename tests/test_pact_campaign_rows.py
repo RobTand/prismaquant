@@ -408,7 +408,8 @@ def test_wire_speeds_and_discrete_shape_admission(tmp_path):
         split()
 
 
-def test_b2_spans_use_original_wire_bounds_and_slice_sparse_cells(tmp_path, campaign_checkout, monkeypatch):
+@pytest.mark.parametrize("sparse", [True, False])
+def test_b2_spans_use_original_wire_bounds_and_slice_cells(tmp_path, campaign_checkout, monkeypatch, sparse):
     """One CPU and 8 MiB. Materialize the two planned Stage 1 jobs."""
     from prismaquant import pact_campaign_jobs as jobs
 
@@ -423,8 +424,10 @@ def test_b2_spans_use_original_wire_bounds_and_slice_sparse_cells(tmp_path, camp
     profile = absolute_pin(tmp_path, "profile", dict(plan_inputs_sha256=plan["sha256"], max_span_layers=20,
         layers=[dict(forward_s=1, reverse_s=0, score_s=1)] * 40, boundary_slot_bytes=1,
         hosts=[dict(name=h, device_bytes=1 << 30) for h in ("sparky", "sparklina")]))
-    options = dict(image=QWEN4_IMAGE, stage1_planning=profile, unit_formats={u: ["a"] for u in units},
+    options = dict(image=QWEN4_IMAGE, stage1_planning=profile,
                    measurement=dict(early_stop_bounds={u: dict(a=i, b=99) for i, u in enumerate(units)}))
+    if sparse:
+        options["unit_formats"] = {u: ["a"] for u in units}
     docs = dict(plan={}, execution=dict(resources=dict(output_bytes=1)),
                 draw=dict(wire=dict(experts_per_shard=1, layers_per_shard=1), stage1=options))
     refs = dict(plan_inputs=plan, topology=topology)
@@ -443,13 +446,19 @@ def test_b2_spans_use_original_wire_bounds_and_slice_sparse_cells(tmp_path, camp
     for start, name in zip((0, 40), spans, strict=True):
         request = graph.prepare(name, parents)
         out = tmp_path / name
-        jobs.jobs(dict(request, stage="stage1", work_dir=str(tmp_path / "work")), tmp_path, out, out,
-                  shard_row=request.pop("row"))
+        row = request.pop("row")
+        jobs.jobs(dict(request, stage="stage1", work_dir=str(tmp_path / "work")), tmp_path, out, out, shard_row=row)
         job, = json.loads((out / "jobs.json").read_bytes())
         payload = read_pin(out, job["spec"])
-        assert payload["early_stop_bounds"] == {f"u{i}": {"a": i} for i in range(start, start + 40)}
-        assert payload["shards"] == [dict(block=f"m{i//2}", start=i%2, end=i%2+1, unit_formats={f"u{i}": ["a"]},
-            wire_shard=wires[f"m{i//2}-{i%2}-{i%2+1}"]) for i in range(start, start + 40)]
+        expected = {}
+        for i, part in zip(range(start, start + 40), payload["shards"], strict=True):
+            u, block, j = f"u{i}", f"m{i // 2}", i % 2
+            expected[u] = dict(a=i) if sparse else dict(a=i, b=99)
+            shard = dict(block=block, start=j, end=j+1, wire_shard=wires[f"{block}-{j}-{j+1}"])
+            if sparse:
+                shard["unit_formats"] = {u: ["a"]}
+            assert part == shard
+        assert payload["early_stop_bounds"] == expected
 
 
 @pytest.mark.parametrize("grouped", [False, True])
