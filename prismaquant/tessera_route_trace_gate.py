@@ -256,7 +256,8 @@ def _explain_decline(payload: Any, *, where: str) -> Never:
                 or len(names) + unnamed != modules):
             raise TesseraRouteTraceError(f"{where}: invalid identity for modules={modules}")
         if unnamed or prefixless:
-            raise RouteTraceNotVerified(f"{where}: the serve reports modules with no stable prefix")
+            raise RouteTraceNotVerified(
+                f"{where}: the serve reports modules with no stable prefix and a count is not a name")
         seen = witnesses.setdefault(tokens, set())
         for name in names:
             if name in seen:
