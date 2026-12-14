@@ -13,22 +13,38 @@ from .dag_protocol import (
     ExclusiveLease, FailureClass, JobSpec, JobState, JobStatus, SubmissionId, SubmissionRecord, check,
 )
 from .digests import DIRECT_ASCII_STRICT
+from .pact_campaign_io import SPARK_PLACEMENT, WIRE_PLACEMENT, X86_PLACEMENT
 from .staged_manifest import decode_document, publish_staged_json, read_document, unlink_owned
 
-_SPARKS = ("sparky", "sparklina")
-WORKER_ARCH = {"dl380g10": "x86_64", "celestia": "x86_64", **dict.fromkeys(_SPARKS, "aarch64")}
+_SPARKS = tuple(SPARK_PLACEMENT["allowed_hosts"])
+_GPU = {host: platform for platform, pool in WIRE_PLACEMENT.items() for host in pool["allowed_hosts"]}
+WORKER_ARCH = dict.fromkeys(flux._HOSTS, X86_PLACEMENT["placement"]) | {
+    host: platform.partition("-")[0] for host, platform in _GPU.items()}
 _RUNTIME = {"XDG_RUNTIME_DIR": "/run/user/1000"}
 
 
-def worker_hosts(req):
+def _placement(req):
     placement = req.placement
+    # Flux excludes host-only producers from its portable and architecture pools.
+    for platform, pool in WIRE_PLACEMENT.items():
+        arch, _, runtime = platform.partition("-")
+        if placement in (platform, runtime) or req.gpus and placement == arch:
+            return pool["placement"]
+    return SPARK_PLACEMENT["placement"] if req.gpus and placement == "portable" else placement
+
+
+def worker_hosts(req):
+    check.require(req.gpus <= 1, "only one physical device per host is supported")
+    placement = _placement(req)
     if placement == "portable":
         hosts = tuple(flux._HOSTS)
     elif placement.startswith("host:") and placement[5:] in WORKER_ARCH:
         hosts = (placement[5:],)
     else:
-        arch = "aarch64" if placement in {"gb10", "unified-memory"} else placement
+        arch = SPARK_PLACEMENT["placement"] if placement in {"gb10", "unified-memory"} else placement
         hosts = tuple(host for host in flux._HOSTS if WORKER_ARCH[host] == arch)
+    if req.gpus:
+        hosts = tuple(h for h in hosts if h in _GPU)
     if req.exclusive:
         hosts = tuple(h for h in hosts if h in _SPARKS and req.exclusive in ("gb10", h))
     check.require(hosts, f"no worker for placement {placement} and lease {req.exclusive}")
@@ -154,15 +170,15 @@ class FluxBackend:
 
     def _settings(self, spec, dependencies, host_override):
         req = spec.resource_req
-        argv, placement = spec.argv, req.placement
+        hosts = worker_hosts(req)
+        argv, placement = spec.argv, _placement(req)
         if req.exclusive:
-            check.require(host_override in worker_hosts(req), "lease does not cover placement")
+            check.require(host_override in hosts, "lease does not cover placement")
             placement = f"host:{host_override}"
         elif req.memory_gib > 36:
-            check.require(placement in {"x86_64", "host:dl380g10", "host:celestia"},
+            check.require(set(hosts).isdisjoint(_SPARKS),
                           "large Spark jobs need an exclusive host or gb10 lease")
-        check.require(req.gpus <= 1, "only one physical device per host is supported")
-        shares = req.gpus if placement == "host:celestia" else 4 * req.gpus
+        shares = 4 * req.gpus if hosts[0] in _SPARKS else req.gpus
         resources = flux.FluxResources(req.cores, req.memory_gib, shares, req.walltime_s, placement)
         return dict(argv=argv, resources=resources, afterok=tuple(dep.job_id for dep in dependencies),
                     environment=_RUNTIME)
