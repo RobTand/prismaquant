@@ -167,8 +167,8 @@ def _sc_result_ok(op: str, request: dict, result) -> bool:
     return _sc_value_ok(result) and (_sc_manifest_ok(result) if op == "weight_manifest" else _sc_receipt_ok(result))
 
 
-def run(sealed: SealedBuffer, op: str, *, root: os.PathLike | str,
-        exact: dict | None = None, **request: Any) -> Any:
+def run_shipcard(sealed: SealedBuffer, op: str, *, root: os.PathLike | str,
+                 exact: dict | None = None, **request: Any) -> Any:
     """Check the reply against the operation and any required field values."""
     request = {"op": op, "root": os.fspath(root), "threads": _sc_threads(),
                "int_max_str_digits": sys.get_int_max_str_digits(), **request}

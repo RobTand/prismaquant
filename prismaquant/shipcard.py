@@ -620,7 +620,7 @@ def compute_model_sha(
 
 def _model_shas(model_dir, scopes) -> list[str]:
     """Hash every requested scope in one Rust pass."""
-    return shipcard_rs.run(
+    return shipcard_rs.run_shipcard(
         shipcard_rs.shipcard_engine(), "identity", root=model_dir,
         scopes=[[bool(flag) for flag in scope] for scope in scopes])
 
@@ -1450,7 +1450,7 @@ def build_weight_content_manifest(model_dir: str | os.PathLike) -> dict[str, Any
     root = Path(model_dir)
     if not any(root.glob("*.safetensors")):
         raise FileNotFoundError(f"no safetensors weights to attest under {root}")
-    return shipcard_rs.run(
+    return shipcard_rs.run_shipcard(
         engine, "weight_manifest", root=root,
         exact={"schema": WEIGHT_CONTENT_MANIFEST_SCHEMA, "algorithm": "sha256"})
 
@@ -1796,7 +1796,7 @@ def verify_safetensors_content_once(
     expected_tensors = _closed_tensor_digest_ledger(
         expected_tensor_sha256, where=root
     )
-    root_identity, files, content_bytes_read, read_calls = shipcard_rs.run(
+    root_identity, files, content_bytes_read, read_calls = shipcard_rs.run_shipcard(
         engine, "verify_safetensors", root=root, names=expected_names)
 
     observed_manifest = {

@@ -63,7 +63,7 @@ def test_bridge_contract(tmp_path, monkeypatch, op, reply, code, mode, expected)
     _engine(tmp_path, monkeypatch, reply, code)
     monkeypatch.setenv("PQ_SHIPCARD_RS_MODE", mode)
     def run():
-        return shipcard_rs.run(shipcard_rs.shipcard_engine(), op, root=tmp_path, scopes=[[False] * 3],
+        return shipcard_rs.run_shipcard(shipcard_rs.shipcard_engine(), op, root=tmp_path, scopes=[[False] * 3],
                                exact={"schema": "s", "algorithm": "sha256"} if "manifest" in op else None)
 
     if expected == "fast":
