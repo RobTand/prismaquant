@@ -887,6 +887,8 @@ def expected_native_library_status(found: Sequence[str]) -> list[dict[str, Any]]
             "filename_glob": entry["filename_glob"],
             "match": entry["match"],
             "resident": any(fnmatch.fnmatch(name, str(entry["filename_glob"])) for name in names),
+            "abi_version": entry["abi_version"],
+            "sha256": dict(entry["sha256"]),
             "when_unavailable": dict(entry["when_unavailable"]),
         }
         for entry in _tessera_pin_rows("serving_native_libraries")
@@ -894,7 +896,10 @@ def expected_native_library_status(found: Sequence[str]) -> list[dict[str, Any]]
 
 
 def _replay_native_library_status(manifest: Mapping[str, Any]) -> str | None:
-    """Replay ``native_library_status`` when carried; a manifest written before it (#6050) has no key."""
+    """Replay ``native_library_status`` when carried; a manifest written before it (#6050) has no key.
+
+    The rows carry the pin's ``abi_version`` and per-architecture ``sha256`` or, in an older manifest, neither.
+    """
     if "native_library_status" not in manifest:
         return None
     carried = manifest["native_library_status"]
@@ -905,9 +910,13 @@ def _replay_native_library_status(manifest: Mapping[str, Any]) -> str | None:
         expected = expected_native_library_status([str(name) for name in (raw_exts or ())])
     except Exception as exc:
         return f"native_library_status cannot be replayed: {exc}"
-    # `resident` is the one non-string leaf: 1/0 must not stand in for true/false.
-    if (not isinstance(carried, list) or carried != expected
-            or any(type(row.get("resident")) is not bool for row in carried)):
+    # A manifest written before the pin kept `abi_version` and `sha256` carries rows without both.
+    legacy = [{k: v for k, v in row.items() if k not in ("abi_version", "sha256")} for row in expected]
+    # `resident` and `abi_version` are the non-string leaves: 1/0 must not stand in for
+    # true/false, and 3.0 must not stand in for 3.
+    if (not isinstance(carried, list) or carried not in (expected, legacy)
+            or any(type(row.get("resident")) is not bool or type(row.get("abi_version", 0)) is not int
+                   for row in carried)):
         return "native_library_status disagrees with resident_extensions and the pinned library rows"
     return None
 

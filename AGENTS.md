@@ -70,11 +70,14 @@ Do not create a bookkeeping issue just to deliver a slice.
    `.in_proj_qkv.`, `.in_proj_z.`, `.in_proj_b.`, and `.in_proj_a.`.
    Each Qwen4 cell must declare `runtime.exact_image_only: true` with
    `must_understand: ["exact_image_only"]` and name the reviewed image.
-   Contract v88 names `sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799`
+   Contract v89 names `sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799`
    and its derivatives `sha256:a9f987fdbd3e4493973ca4715eeb707620ef7d4fb3c8c391a0a9b7d730fbb70d`
    (Tessera `16ac8ab3fa37`) and `sha256:bb9a79c4709c1d2aed234b486b17175bac662764ac40e210b53794b63532259d`
-   (Tessera `980c6d76b353`). All carry the same patched file
-   (SHA-256 `26bc836a98a0707cbefcebb90c93ef0d6f1ea31a3e1bcc262eeb64fe94fae3d6`). Each cell requires its full image reference.
+   (Tessera `980c6d76b353`). These three images carry the same patched file
+   (SHA-256 `26bc836a98a0707cbefcebb90c93ef0d6f1ea31a3e1bcc262eeb64fe94fae3d6`).
+   The Qwen4 body and MTP draft now use `192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:008bfe7b637722ea22255f2149c19755faee6a14bac58c1e2f9f9d9c1db8e61e`
+   (Tessera `46de4f36c438`). Its 16 cells cover eager, resident TP1 routes only.
+   Each cell requires its full image reference.
    Admission is pinned to an **exact Tessera commit plus the SHA-256 of the
    `runtime_contract.json` that commit packages** (pin schema
    `prismaquant.tessera_serving_runtime_pin.v2`, 2026-09-04: Rob retired the

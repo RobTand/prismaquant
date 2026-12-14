@@ -26,9 +26,8 @@ contract-only gate reports "already the reviewed bytes" for a re-pin whose
 entire content is new encoder code, and leaves the old encoder installed.  What
 is compared now is a digest over the installed ``tessera`` package's own files
 as well, taken under ``-I`` so it is the installed distribution answering and
-not a checkout that happens to be on ``PYTHONPATH``.  The version string is no
-check at all: the pin's version is static ``0.1.0`` and so was the stale
-install's.
+not a checkout that happens to be on ``PYTHONPATH``.  The earlier pin and the stale
+installation both declared version ``0.1.0``.
 
 Usage::
 

@@ -9,7 +9,7 @@ from collections import namedtuple
 from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
 from .pact_campaign_roles import (
-    EDITIONS, MTP_COUNTS, OPTIONAL_HEADS as HEADS, QWEN_VL, is_weight_only_embedding_format,
+    EDITIONS, EMBEDDING_OWNERS, MTP_COUNTS, OPTIONAL_HEADS as HEADS, QWEN_VL, is_weight_only_embedding_format,
     qwen4_mtp_shares_vocab, resolve_platform_tier, tessera_supports_qwen4_mtp_wires, tie_word_embeddings_flags,
     tier_admits,
 )
@@ -165,7 +165,7 @@ def verify_revision_trees(output, *, spec=None, shipcard=None, freeze_revision=N
                 f"file identity differs for {path}",
             )
         require(digests[inode] == expected_sha, f"file identity differs for {path}")
-    _verify_catalog_revisions(output, roots, revisions, spec, receipt.get("reuse"), shipcard)
+    _verify_catalog_revisions(roots, revisions, spec, receipt.get("reuse"), shipcard)
     return revisions
 
 
@@ -252,6 +252,15 @@ def serve_command(model, args, revision=None):
         "vllm", "serve", *target, "--dtype", "bfloat16", "--tensor-parallel-size", "1", "--enforce-eager", *args])
 
 
+def _pinned_platform_contract():
+    """Return the installed platform contract only when it is the exact pinned Tessera runtime."""
+    from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_exact_tessera_runtime_pin
+
+    contract = platform_contract()
+    require_exact_tessera_runtime_pin(load_tessera_serving_runtime_pin(), installed_contract_sha256=bytes_sha256hex(contract[0]))
+    return contract
+
+
 def _card_image(index):
     from ipaddress import ip_address
     import re
@@ -263,13 +272,13 @@ def _card_image(index):
     require(re.fullmatch(r"sha256:[0-9a-f]{64}", digest) and priced.partition("@")[2] == digest,
             "public_serving_image must match the priced serving_image digest")
     parsed = urlsplit("//" + ref)
-    host = (parsed.hostname or "").rstrip(".")
+    host = (parsed.hostname or "").removesuffix(".")
     require(re.fullmatch(r"(?:[a-zA-Z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]+)?/[a-zA-Z0-9_./:-]+", ref)
             and parsed.port != 0, "public_serving_image needs a registry and image path")
     try:
         address = ip_address(host)
     except ValueError:
-        public = ("." in host and not host.endswith((".localhost", ".local", ".lan", ".internal"))
+        public = ("." in host and not ("." + host).endswith((".localhost", ".local", ".lan", ".internal", ".home.arpa", ".localdomain"))
                   and host.split(".")[-1].isalpha() and all(host.split(".")))
     else:
         public = address.is_global and not address.is_multicast
@@ -370,7 +379,7 @@ class CheckpointCatalog:
         representatives = set(role_formats.values())
         self.allowed = {}
         for edition in EDITIONS:
-            admitted = {role for role in representatives if tier_admits(edition, role)}
+            admitted = {role for role in representatives if tier_admits(edition, role, fixed=role == "BF16")}
             self.allowed[edition] = {fmt for fmt, role in role_formats.items() if role in admitted}
         require(self.allowed["blackwell"] == role_formats.keys(), "unknown catalog format")
         self.formats, self.names = formats, names
@@ -436,7 +445,7 @@ class CheckpointCatalog:
         require("--engram-config" not in self.common_args or self.components["ple"]["shards"],
                 "Engram disk offload requires PLE shards")
         format_count, shard_count = len(formats), len(names)
-        for menu in self.menus:
+        for block, menu in blocks.items():
             require(0 < len(menu) <= 65536, "invalid block menu")
             previous = -1
             for fmt, shard, wire, resident, loss in menu:
@@ -445,6 +454,9 @@ class CheckpointCatalog:
                     raise ValueError("invalid block menu indexes")
                 if not (type(wire) is type(resident) is type(loss) is int and wire >= 0 and resident >= 0 and loss >= 0):
                     raise ValueError("invalid block price")
+                if formats[fmt] == "BF16":
+                    require(block in EMBEDDING_OWNERS and loss == 0 and names[shard] == "embed-tokens-bf16.safetensors",
+                            "raw BF16 is only a zero-loss embedding choice")
                 refs.append(names[shard])
                 previous = fmt
         require(len(refs) == len(self.shards) and set(refs) == self.shards.keys(), "invalid shard ownership")
@@ -457,7 +469,8 @@ class CheckpointCatalog:
             digests.append(digest)
         require(not "".join(files).strip(_FILE_CHARACTERS) and not "".join(digests).strip(_HEX_CHARACTERS),
                 "invalid file identity")
-        require(self.shards.keys().isdisjoint(assets), "loader asset collides with a shard")
+        from tessera.shared_alphabet import SIDECAR_NAME
+        require(self.shards.keys().isdisjoint(assets) and SIDECAR_NAME not in files, "loader asset collides with a shard")
         require({"tokenizer_config.json", "tokenizer.json"} <= assets.keys(),
                 "loader assets need a tokenizer config and vocabulary")
         self.resident = {}
@@ -589,6 +602,8 @@ class CheckpointCatalog:
         choice = CheckpointChoice(edition, tuple(formats), tuple(sorted(shards)), resident + extra, loss,
                                   wire, cap, kv_reserve_bytes, vision, mtp, self.engine_args(vision, mtp))
         device = device_platform(target)
+        if device:
+            _pinned_platform_contract()
         if device and (problem := self._device_problem(device, choice)):
             for name, tier in self.index["tiers"].items():
                 if (tier["native_revision"] == name and tier["resident_bytes"] <= cap
@@ -610,8 +625,13 @@ class CheckpointCatalog:
             if shard in self.fixed_formats and (problem := operator_problem(device, self.fixed_formats[shard])):
                 return f"{shard}: {problem}"
 
+    def sidecar(self, choice):
+        from .pact_checkpoint_files import selected_sidecar
+        return selected_sidecar(self.table, choice.shards)
+
     def describe(self, choice, *, card_bytes=None):
-        disk = sum(self.shards[name]["bytes"] for name in choice.shards)
+        data, record = self.sidecar(choice)
+        disk = sum(self.shards[name]["bytes"] for name in choice.shards) + len(data)
         whole = self.table["total_unique_params"]
         resident_params = self.components["base"]["params"] + sum(
             row["params"] for row in self._heads(choice.vision, choice.mtp))
@@ -632,17 +652,18 @@ class CheckpointCatalog:
                     payload_bpp=8 * choice.wire_bytes / self.table["quantizable_params"],
                     whole_model_resident_bpp=8 * choice.resident_bytes / resident_params,
                     whole_model_disk_bpp=8 * disk / whole,
-                    shards=list(choice.shards))
+                    shards=list(choice.shards), **(dict(shared_alphabet_bytes=len(data)) if record else {}))
 
     def tier_diff(self, before, after):
         def selected(name):
             row = self.index["tiers"][self.index["flagship"] if name == "main" else name]
-            return set(self.select(row["resident_bytes"], row["edition"], vision=row["vision"], mtp=row["mtp"], release=row.get("release")).shards)
+            choice = self.select(row["resident_bytes"], row["edition"], vision=row["vision"], mtp=row["mtp"], release=row.get("release"))
+            return set(choice.shards), len(self.sidecar(choice)[0])
 
-        left, right = selected(before), selected(after)
+        (left, old), (right, new) = selected(before), selected(after)
         added, removed = sorted(right - left), sorted(left - right)
         return dict(added=added, removed=removed, reused=sorted(left & right),
-                    byte_delta=sum(self.shards[n]["bytes"] for n in added)
+                    byte_delta=new - old + sum(self.shards[n]["bytes"] for n in added)
                     - sum(self.shards[n]["bytes"] for n in removed))
 
     def matching_tier(self, choice, release):
@@ -709,8 +730,11 @@ class CheckpointCatalog:
             template = Path(__file__).resolve().parents[1] / "licenses" / "PRISMAQUANT-WEIGHTS-LICENSE-1.0.md"
             license_text = template.read_text(encoding="utf-8").replace("<repository>", repo.split("/")[1])
             files[LICENSE_FILE] = license_text.encode()
-            files[WEIGHT_CONTENT] = codec.encoded(dict(schema=self.index["weight_content_schema"], algorithm="sha256",
-                                                       files={s: self.shards[s] for s in choice.shards}))
+            weights = {s: self.shards[s] for s in choice.shards}
+            data, record = self.sidecar(choice)
+            if record is not None:
+                weights[record["file"]] = dict(bytes=len(data), sha256=record["sha256"])
+            files[WEIGHT_CONTENT] = codec.encoded(dict(schema=self.index["weight_content_schema"], algorithm="sha256", files=weights))
             summary = license_text[license_text.index("> **TL;DR.**"):].split("\n\n", 1)[0]
             terms = license_text.split("Each release states these values in its model card:\n\n", 1)[1].split("\n\n", 1)[0]
             header = (f"---\nbase_model: {codec.text(self.index['base_model'])}\nlibrary_name: vllm\n"
@@ -755,18 +779,25 @@ class CheckpointCatalog:
         return files | {REVISION_README: text.encode()}
 
     def write_checkpoint(self, choice, recipe, output):
-        for name, doc in self._checkpoint_documents(choice, recipe).items():
+        data, record = self.sidecar(choice)
+        docs = self._checkpoint_documents(choice, recipe, sidecar=(data, record))
+        for name, doc in docs.items():
             with (output / name).open("xb") as handle:
                 handle.write(codec.encoded(doc))
 
-    def _checkpoint_documents(self, choice, recipe):
+        if record:
+            with (output / record["file"]).open("xb") as handle:
+                handle.write(data)
+        return (*docs, record["file"]) if record else tuple(docs)
+
+    def _checkpoint_documents(self, choice, recipe, *, sidecar=None):
         from .pact_checkpoint_files import checkpoint_documents
 
         config = component_config(recipe["config"], vision=choice.vision, mtp=choice.mtp)
         args = self.common_args + required_engine_args(config, choice.vision, choice.mtp)
         counts, _, _ = _mtp_fields(config)
         layers = counts[0][0][counts[0][1]] if counts else 0
-        documents = checkpoint_documents(self, choice, recipe, config, args, layers)
+        documents = checkpoint_documents(self, choice, recipe, config, args, layers, sidecar or self.sidecar(choice))
         if choice.mtp:
             require(not self.components["mtp"].get("shared_vocab") or qwen4_mtp_shares_vocab(config), MTP_HEAD_ERROR)
             if (set(config.get("architectures") or ()) & QWEN_VL
@@ -802,7 +833,7 @@ def revision_shipcard(raw, root, shipcard):
     return card
 
 
-def _verify_catalog_revisions(output, roots, revisions, spec, reuse, shipcard):
+def _verify_catalog_revisions(roots, revisions, spec, reuse, shipcard):
     from .pact_checkpoint_reuse import revision_reuse
     from .companion_ple import FILENAME as COMPANION_PLE, verify_published as verify_companion_ple
     from .pact_checkpoint_files import validate_loader_assets, verify_catalog_shards
@@ -881,6 +912,9 @@ def _verify_catalog_revisions(output, roots, revisions, spec, reuse, shipcard):
         choice = catalog.select(tier["resident_bytes"], tier["edition"], vision=tier["vision"], mtp=tier["mtp"], release=tier.get("release"))
         actual = revisions[name]
         expected = catalog.selected_files(choice)
+        data, record = catalog.sidecar(choice)
+        if record:
+            expected[record["file"]] = dict(bytes=len(data), sha256=record["sha256"])
         if name == "main":
             expected.update({key: revisions["catalog"][key] for key in (INDEX, SENSITIVITY)})
         if "common_engine_args" in catalog.index:
@@ -892,7 +926,7 @@ def _verify_catalog_revisions(output, roots, revisions, spec, reuse, shipcard):
             from .shipcard_evidence import route_census_evidence_name
 
             require(SHIPCARD in actual, f"missing shipcard in revision {name}")
-            card = revision_shipcard((roots[name] / SHIPCARD).read_bytes(), output / name, shipcard)
+            card = revision_shipcard((roots[name] / SHIPCARD).read_bytes(), roots[name], shipcard)
             expected[SHIPCARD] = actual[SHIPCARD]
             evidence = None
             if (census := card["slots"].get("route.census")) is not None:
@@ -903,14 +937,14 @@ def _verify_catalog_revisions(output, roots, revisions, spec, reuse, shipcard):
                 expected[evidence] = actual[evidence]
             model = {k: v for k, v in actual.items() if k not in (SHIPCARD, evidence)}
             require(card["build"]["revision"] == name and card["build"]["files_sha256"] == codec.sha256(model)
-                    and card["artifact_bytes"] == sum(catalog.shards[s]["bytes"] for s in choice.shards),
+                    and card["artifact_bytes"] == sum(catalog.shards[s]["bytes"] for s in choice.shards) + len(data),
                     f"shipcard differs in revision {name}")
         require(expected == {key: value for key, value in actual.items() if key not in LOADER_FILES},
                 f"shard or asset roster differs in revision {name}")
         identity = (choice.edition, choice.shards, choice.vision, choice.mtp)
         if identity not in loader_digests:
             loader_digests[identity] = {file: codec.sha256(doc)
-                                        for file, doc in catalog._checkpoint_documents(choice, recipe).items()}
+                                        for file, doc in catalog._checkpoint_documents(choice, recipe, sidecar=(data, record)).items()}
         for file, digest in loader_digests[identity].items():
             require(actual[file]["sha256"] == digest, f"loader document {file} differs in revision {name}")
     if reuse is not None or "release_rows" in catalog.table:
@@ -1018,7 +1052,7 @@ def _selection_budget(flags):
 
 def main(argv=None):
     from getopt import GetoptError, gnu_getopt
-    from .tessera_serving_pin_core import tessera_install_command
+    from .tessera_serving_pin_core import load_tessera_serving_runtime_pin, tessera_install_command
     from pathlib import Path
     import sys
 
@@ -1070,10 +1104,7 @@ A named shared release can spend its configured B2 allowance to reduce repositor
                     resolve_platform_tier(tier)
                 except ValueError as exc:
                     raise ValueError(f"--platform: {exc}") from exc
-        from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_exact_tessera_runtime_pin
-
-        raw, supported = platform_contract()
-        require_exact_tessera_runtime_pin(load_tessera_serving_runtime_pin(), installed_contract_sha256=bytes_sha256hex(raw))
+        _, supported = _pinned_platform_contract()
         if command == "verify":
             from pkgutil import resolve_name
 
@@ -1138,7 +1169,7 @@ A named shared release can spend its configured B2 allowance to reduce repositor
             else:
                 files = catalog.selected_files(choice)
                 download, disk = fetch.estimate(files) if hub else (0, sum(r["bytes"] for r in files.values()))
-                result.update(download_bytes=download, additional_disk_bytes=disk)
+                result.update(download_bytes=download, additional_disk_bytes=disk + result.get("shared_alphabet_bytes", 0))
             if apple:
                 result.update(serve_command=None, message="Tessera has no Apple Silicon serve runtime yet. "
                               "python -m tessera.metal_pull is transport only.")
@@ -1146,11 +1177,10 @@ A named shared release can spend its configured B2 allowance to reduce repositor
             result["catalog_commit"] = fetch.revision
         print(codec.text(result))
     except (GetoptError, ImportError, KeyError, TypeError, ValueError, OSError) as exc:
-        message = str(exc)
+        message = f"unknown name {exc}" if isinstance(exc, KeyError) else str(exc)
         if isinstance(exc, ImportError) and (not exc.name or exc.name.split(".")[0] == "tessera"):
-            message = f"Tessera is required. Run {tessera_install_command()}"
-        elif isinstance(exc, KeyError):
-            message = f"unknown name {exc}"
+            pin = load_tessera_serving_runtime_pin()
+            message = f"Tessera commit {pin.commit} is required. Run {tessera_install_command(pin)}"
         print(f"{sys.argv[0]}: {message}", file=sys.stderr)
         raise SystemExit(2) from None
 

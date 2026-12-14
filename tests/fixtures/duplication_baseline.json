@@ -130,17 +130,9 @@
    "prismaquant/tessera_hessian.py",
    "prismaquant/tessera_route_trace_gate.py"
   ],
-  "_io_counters": [
-   "prismaquant/joint_cost_quantum.py",
-   "prismaquant/joint_cost_stage_a.py",
-   "prismaquant/tessera_joint_aura.py"
-  ],
   "_json": [
    "prismaquant/measured_runtime_prices.py",
-   "prismaquant/native_receipt_table.py",
-   "prismaquant/tessera_calibration_cache.py",
-   "prismaquant/tessera_joint_aura.py",
-   "prismaquant/tessera_materialization.py"
+   "prismaquant/native_receipt_table.py"
   ],
   "_label": [
    "prismaquant/anchored_shape.py",

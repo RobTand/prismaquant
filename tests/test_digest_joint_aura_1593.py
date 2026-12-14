@@ -20,7 +20,7 @@ from prismaquant.digests import (
 )
 from prismaquant.tessera_joint_aura import (
     QUALIFICATION_CELLS_SCHEMA,
-    _json,
+    atomic_write_json,
     _qualification_cells_sha256,
     _qualification_file_sha,
 )
@@ -70,7 +70,7 @@ def test_the_pretty_bank_file_matches_the_old_indent2_spelling(tmp_path):
     value = inputs["json_file_value"]
     assert indent2_json_file_bytes(value).hex() == rows["pretty_file_hex"]
     target = tmp_path / "bank.json"
-    _json(target, value)
+    atomic_write_json(target, value)
     assert target.read_bytes().hex() == rows["pretty_file_hex"]
     # old spelling, verbatim: json.dumps(indent=2, sort_keys=True,
     # allow_nan=False) + "\n", encoded with the default UTF-8

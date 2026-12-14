@@ -7,6 +7,9 @@ from types import SimpleNamespace
 
 from prismaquant import cost_stage_checkpoint as journal
 from prismaquant import tessera_campaign as campaign
+import subprocess
+import sys
+from pathlib import Path
 
 
 def test_partition_journal_union_matches_actual_whole_unit_identity(tmp_path, monkeypatch):
@@ -84,3 +87,19 @@ def test_checkpoint_wire_refuses_size_that_differs_from_the_anchor(tmp_path, mon
         "checkpoint cached wire identity refused for layer.proj TESSERA_E4M3_K1_R1024: "
         "cached wire length differs from the measured anchor"
     )
+
+
+# --- moved from test_campaign_partition_row_paths.py -------------------------------
+# The existing PB readset owner recognizes strict partition row filenames.
+
+def test_shared_selection_metadata_imports_without_site_packages():
+    path = Path(__file__).resolve().parents[1] / "prismaquant/tessera_campaign_selection.py"
+    script = ("import importlib.util,sys; "
+              "spec=importlib.util.spec_from_file_location('selection',sys.argv[1]); "
+              "owner=importlib.util.module_from_spec(spec); spec.loader.exec_module(owner); "
+              "owner.validate_unit_selection({'schema':owner.UNITS_SCHEMA,'groups':"
+              "[{'key':'u:a','members':['a']}]}); "
+              "assert 'torch' not in sys.modules")
+    completed = subprocess.run([sys.executable, "-S", "-c", script, str(path)],
+                               capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr

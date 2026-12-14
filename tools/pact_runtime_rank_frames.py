@@ -44,18 +44,14 @@ def _rank_roles(plan, module, units, roles, blobs):
         yield local_roles
 
 
-def _embedding_rank_frames(degree, info, member, parent):
+def _embedding_rank_frames(degree, role, blob, parent):
     """Each rank reads the whole embedding frame and gathers the rows of its vocabulary partition."""
     from tessera.vocab_geometry import embedding_partition
-    from prismaquant.pact_checkpoint_files import role_blob_evidence
-
-    field, read = role_blob_evidence(info)
-    require(read(member.blob) == info["roles"][0][field], "producer frame blob differs")
     digest = bytes_sha256hex(parent)
     for rank in range(degree):
-        _, start, stop = embedding_partition(member.rows, degree, rank)
+        _, start, stop = embedding_partition(role["rows"], degree, rank)
         yield dict(bytes=len(parent), sha256=digest, parent_sha256=digest,
-                   roles=[[member.name, stop - start, bytes_sha256hex(member.blob)]])
+                   roles=[[role["role"], stop - start, bytes_sha256hex(blob)]])
 
 
 def producer_role_rank_sizes(plan, module, unit, role, blob):
@@ -73,11 +69,13 @@ def _role_rank_sizes(request):
 def producer_rank_frames(plan, modules, checkpoint):
     """Cut each exported frame with the Tessera loader and attest the framed rank bytes."""
     from safetensors import safe_open
-    from tessera.checkpoint_identity import source_inventory
-    from tessera.fused_frame import pack_fused, parse_fused
+    from tessera.fused_frame import pack_fused
+    from prismaquant.pact_campaign_io import loader_inventory
+    from prismaquant.pact_checkpoint_files import authenticated_tables, restored_members
+    tables = authenticated_tables(checkpoint)
     degree = plan["tensor_parallel"]
     by_rank = [{} for _ in range(degree)]
-    inventory = source_inventory(checkpoint)
+    inventory = loader_inventory(checkpoint)
     for module, info in modules.items():
         units = {r["tensor"]:name for r,name in zip(info["source_roles"], info["member_order"], strict=True)}
         frames = defaultdict(list)
@@ -86,15 +84,13 @@ def producer_rank_frames(plan, modules, checkpoint):
         for key, roles in frames.items():
             with safe_open(checkpoint/inventory[key], framework="pt", device="cpu") as reader:
                 parent = reader.get_tensor(key).numpy().tobytes()
-            members = parse_fused(parent)
-            require([(v.name, v.rows) for v in members] == [(r["role"], r["rows"]) for r in roles],
-                    f"producer frame role differs at {key}")
+            blobs = list(restored_members(parent, info, roles, tables, f"producer frame role differs at {key}"))
             if info.get("structure") == "embedding_gather":
-                rows = _embedding_rank_frames(degree, info, *members, parent)
+                rows = _embedding_rank_frames(degree, *roles, *blobs, parent)
             else:
                 rows = (dict(bytes=len(frame), sha256=bytes_sha256hex(frame), parent_sha256=bytes_sha256hex(parent),
                              roles=[[n,r,bytes_sha256hex(b)] for n,r,b in local_roles])
-                        for local_roles in _rank_roles(plan, module, units, roles, [v.blob for v in members])
+                        for local_roles in _rank_roles(plan, module, units, roles, blobs)
                         for frame in [pack_fused(local_roles)])
             for rank, row in enumerate(rows):
                 by_rank[rank].setdefault(module,{})[key] = row

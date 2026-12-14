@@ -6,12 +6,14 @@ from functools import lru_cache
 from itertools import groupby
 from math import prod
 from os.path import commonprefix
+from pathlib import Path
 import re
 
 from .activation_operators import candidate_activation, candidate_format, grid_activation_contract, grid_family
 from .source_read_plan import read_artifact_header
 from .lane_declarations import load_lane_spec
 from .model_runtime import registered_model_buffers as _registered_model_buffers
+from .pact_embedding import _embedding_resident_bytes as _embedding_resident_bytes, lookup_bytes, reference_format, selected_format, rank_bytes, embedding_entries
 from .pact_platform_tiers import allowed_formats_for_tier
 from .output_head import independent_output_head, output_head_aliases
 from .pact_v2_schedule_builder import BlockTopology, build_sequential_topology
@@ -70,6 +72,25 @@ def legal_rank_shape(fmt, shape, degree, axis, structure):
     return shard_shape(shape, degree, axis)
 
 
+def wire_unit_shapes(plan):
+    """Recover full encoder dimensions from the plan or checkpoint headers."""
+    shapes = {name: (int(u["rows"]), int(u["cols"])) for name, u in plan.get("expert_units", {}).items()}
+    degree = plan.get("tensor_parallel", 1)
+    axes = plan.get("tp_axes", {})
+    for name, (rows, cols) in plan.get("rank_shapes", {}).items():
+        axis = axes.get(name)
+        shapes.setdefault(name, (rows * degree if axis == "column" else rows,
+                                 cols * degree if axis == "row" else cols))
+    keys = plan.get("source_keys", {})
+    missing = keys.keys() - shapes.keys()
+    if missing and plan.get("model"):
+        model = Path(plan["model"])
+        if (model / "model.safetensors.index.json").is_file() or (model / "model.safetensors").is_file():
+            header = read_artifact_header(model)
+            shapes.update((name, tuple(header[keys[name]]["shape"])) for name in missing)
+    return shapes
+
+
 def requested_formats(block, members, unit_formats=None):
     """Select legal evaluation cells in topology order."""
     menu = [fmt for _, fmt in block["candidate_formats"]]
@@ -107,6 +128,17 @@ def refinement_domain(spec, base, topology, *, plan=None, serving_image=None):
     return domain
 
 
+def require_group_name(block, module):
+    group = block.get("group_name")
+    require(isinstance(group, str) and group and "->" not in group,
+            f"invalid or missing topology group_name for {module}")
+    return group
+
+
+def structural_edge_id(blocks, left, right):
+    return f"{require_group_name(blocks[left], left)}->{require_group_name(blocks[right], right)}"
+
+
 def assignment_menus(block, domain):
     seed = {fmt for _, fmt in block["candidate_formats"]}
     return {u: seed.union(domain[u]) if domain else seed for u in block["members"]}
@@ -131,7 +163,6 @@ def producer_blocks(plan, topology):
 
 def shared_files(spec, base, expected):
     """Bind dedicated shards to the checkpoint's exact BF16 names and shapes."""
-    from pathlib import Path
     import stat
     from .source_read_plan import read_tensor_header
 
@@ -259,55 +290,17 @@ def _mtp_layer_count(config):
     return next(iter(values), 0)
 
 
-def _embedding_resident_bytes(grid_name, q256, rows, cols, degree):
-    """Exact EmbeddingLayout resident bytes per rank without importing torch or tessera.serving."""
-    from fractions import Fraction
-    from tessera.alphabet import grid_for_name
-    from tessera.grammar import bresenham_rate_schedule
-    from tessera.manifest import BodyKind, ScalePlaneKind, body_rate_cap
-    from tessera.vocab_geometry import embedding_partition
-    from tessera.wire_recipes import served_recipe
-
-    grid = grid_for_name(grid_name)
-    recipe = served_recipe(grid, q256)
-    require(recipe.body == BodyKind.WINDOW and 1 <= recipe.window_bits <= 16,
-            f"unsupported embedding recipe for {grid_name}@{q256}")
-    rates = bresenham_rate_schedule(Fraction(q256 * grid.arity, 256), cols, cap=body_rate_cap(BodyKind.WINDOW, grid))
-    out = []
-    for rank in range(degree):
-        _, start, stop = embedding_partition(rows, degree, rank)
-        if start == stop:
-            out.append(0)
-            continue
-        col = body = 0
-        for rate in rates:
-            begin = col + start // grid.arity * rate
-            end = col + (-(-stop // grid.arity)) * rate
-            body += 2 + (end + 7) // 8 - begin // 8
-            col += rows // grid.arity * rate
-        table = 4 * grid.arity * (1 << recipe.window_bits)
-        if recipe.scale_plane == ScalePlaneKind.LUT:
-            groups = cols // 16
-            first, last = start * groups, stop * groups
-            scales = (last + 1) // 2 - first // 2 + 4 * 16 + 8 * groups
-        else:
-            scales = 4 * (stop - start)
-        out.append(body + table + scales + 9 * cols)
-    return out
-
-
 def _plan_embedding(spec, config, header, fixed_patterns, degree):
-    if "embedding_format" not in spec:
+    menus = spec.get("candidate_formats", {})
+    if "embedding" in menus:
+        require("embedding_format" not in spec, "cannot combine embedding_format and candidate_formats.embedding")
+        formats = menus["embedding"]
+    elif "embedding_format" in spec:
+        formats = [spec["embedding_format"]]
+    else:
         return None
-    from tessera.grammar import require_column_groups
-    from tessera.vocab_geometry import embedding_partition
-
-    require(tessera_supports_embedding_cached_export(),
-            "installed Tessera does not support embedding_gather with --cached-units/--partition")
-    fmt = candidate_format(spec["embedding_format"])
-    require(candidate_activation(fmt) is None, "embedding_format cannot declare an activation contract")
-    format_lane(fmt)
-    entry = format_entry(fmt)
+    require(isinstance(formats, list) and formats and all(isinstance(f, str) for f in formats)
+            and len(formats) == len(set(formats)), "expected a nonempty, unique embedding format list")
     ties = tie_word_embeddings_flags(config)
     require(bool(ties) and all(v is False for v in ties),
             "embedding_format requires tie_word_embeddings explicitly false")
@@ -327,16 +320,20 @@ def _plan_embedding(spec, config, header, fixed_patterns, degree):
         require(tuple(header["lm_head.weight"]["shape"]) == shape,
                 f"lm_head.weight shape differs from embedding shape {shape}")
     owner, runtime = censused_embedding_owner(tuple(config["architectures"]), tensor)
-    grid = entry["grid"]
-    require(grid in ("BF16", "E4M3", "E2M1x2"), f"{tensor}: unsupported embedding grid {grid}")
-    if grid == "E2M1x2":
-        require(shape[0] % 2 == 0, f"{tensor}: incomplete E2M1x2 tuple in {shape[0]} rows")
-        require_column_groups(shape[1], 16)
-    embedding_partition(shape[0], degree, 0)
-    resident_by_rank = _embedding_resident_bytes(grid, entry["q256"], shape[0], shape[1], degree)
-    return dict(tensor=tensor, owner=owner, runtime_module=runtime, format=fmt,
-                entry={"grid": grid, "q256": entry["q256"]}, shape=list(shape),
-                resident_bytes_by_rank=resident_by_rank)
+    require("BF16" not in formats or row["dtype"] == "BF16", "raw BF16 requires a BF16 embedding source")
+    sizes = {fmt: lookup_bytes(fmt, shape, degree) for fmt in formats}
+    if "platform_tier" in spec:
+        formats = list(allowed_formats_for_tier(spec["platform_tier"], formats))
+        require(formats, "platform tier excludes all embedding formats")
+    entries = {fmt: format_entry(fmt) for fmt in formats if fmt != "BF16"}
+    require(not entries or tessera_supports_embedding_cached_export(),
+            "installed Tessera does not support embedding_gather with --cached-units/--partition")
+    common = dict(tensor=tensor, owner=owner, runtime_module=runtime, shape=list(shape))
+    if len(formats) == 1 and entries:
+        fmt, = formats
+        return dict(common, format=fmt, entry=entries[fmt], resident_bytes_by_rank=sizes[fmt])
+    return dict(common, formats=formats, entries=entries, reference_format=next(iter(entries), "BF16"),
+                resident_bytes_by_rank={fmt: sizes[fmt] for fmt in formats})
 
 
 def _plan_mtp_modules(spec, config, profile, structure, surface, header, degree, *, placement=None):
@@ -483,7 +480,7 @@ def campaign_plan_documents(spec, base):
     count = profile.pact_layer_count(config)
     require(count is not None, "PACT requires the decoder layer count")
     layer_prefix = profile.live_to_recipe_name(profile.body_layer_prefix() + ".")
-    menus = spec["candidate_formats"]
+    menus = {k: v for k, v in spec["candidate_formats"].items() if k != "embedding"}
     manifest = spec.get("fixed_wire_manifest", {})
     if "platform_tier" in spec:
         tier = spec["platform_tier"]
@@ -726,9 +723,11 @@ def campaign_plan_documents(spec, base):
             optional_params[component] += n
     unique_params = sum(parameters.values())
     quantizable_params = sum(sum(weights.values()) for name, weights in groups.items() if name not in manifest)
+    if embedding_plan and "formats" in embedding_plan:
+        quantizable_params += prod(embedding_plan["shape"])
     require(unique_params >= quantizable_params, "quantizable parameters exceed the checkpoint inventory")
     # Headers give a source estimate. Pricing replaces it with unique live storage on each rank.
-    emb_resident = embedding_plan["resident_bytes_by_rank"][0] if embedding_plan is not None else 0
+    emb_resident = rank_bytes(embedding_plan, reference_format(embedding_plan))[0] if embedding_plan else 0
     resident = (sum(fixed_source.values()) - shared.get("payload_bytes", 0) + emb_resident,) if degree == 1 else tuple(read_pin(base, spec["fixed_resident_by_rank"]))
     require(len(resident) == degree and all(type(n) is int and n >= 0 for n in resident), "invalid rank placement")
     fixed_wire = spec.get("fixed_wire", None if manifest else 0)
@@ -755,7 +754,9 @@ def campaign_plan_documents(spec, base):
         lane=lane.id, architectures=config["architectures"], model_type=config.get("model_type"), engine_options=spec.get("engine_options", {}), environment=spec.get("environment"), model=str(model.resolve()), tensor_parallel=degree, rank_shapes=rank_shapes,
         **{k: spec[k] for k in ("platform_tier", "mixed_specs", "execution_mode", "graph_mode") if k in spec},
         experts=spec.get("experts", NEW_CAMPAIGN_EXPERTS),
-        **({"tp_activation_k": verdicts} if placement else {}),
+        # The producer states the TP axis of each unit, for the rank-local shape check of the writer (tessera#2406).
+        **({"tp_activation_k": verdicts, "tp_axes": {unit: placement.kind_for(unit) for unit in rank_shapes}}
+           if placement else {}),
         shared_files=shared, format_entries=entries, fixed_members=fixed_members, fixed_entries=fixed_entries, passthrough=passthrough, fixed_source_bytes=fixed_source,
         source_keys=source_keys, expert_units=expert_units, stacks=layouts, quantizable_params=quantizable_params,
         total_unique_params=unique_params, unquantizable_unique_params=unique_params - quantizable_params,
@@ -811,6 +812,8 @@ def export_plan(spec, base, output):
     entries.update({tensor: _checked_export_entry(inputs["fixed_entries"][tensor], fmt, tensor)
                     for tensor, fmt in fixed.items()})
     expected = {unit for block in topology["blocks"] for unit in block["members"]}
+    if (emb := inputs.get("embedding")) and "formats" in emb:
+        expected.add(emb["owner"])
     require(assignment.keys() == expected, "export assignment differs from planned members")
     domain = refinement_domain(spec, base, topology, plan=inputs, serving_image=spec.get("image"))
     for index, block in enumerate(topology["blocks"]):
@@ -870,7 +873,10 @@ def export_plan(spec, base, output):
         else:
             entries.update({inputs["source_keys"][unit]: entry for unit, entry in selected.items()})
     if emb := inputs.get("embedding"):
-        entries[emb["tensor"]] = dict(emb["entry"])
+        fmt = selected_format(emb, assignment)
+        require("formats" not in emb or tier_admits(edition, fmt, fixed=True), f"{edition} excludes embedding format {fmt}")
+        if fmt != "BF16":
+            entries[emb["tensor"]] = _checked_export_entry(embedding_entries(emb)[fmt], fmt, emb["tensor"])
     if mtp := inputs.get("mtp_plan"):
         for mod, fmt in mtp["formats"].items():
             require(tier_admits(edition, fmt, fixed=True), f"{edition} excludes MTP format {fmt} at {mod}")
@@ -1016,20 +1022,26 @@ def block_owners(plan, topology, *, config=None, contract=None):
     return owners
 
 
-def sidecar_formats(plan):
+def sidecar_formats(plan, modules=None):
     """Return the fixed formats of the input embedding and the MTP modules.
 
     These frames are outside the block roster. No measured forward dispatches them through a block operator:
     the embedding dispatches its own gather, and a serve without a draft model does not build the MTP modules.
     """
     emb, mtp = plan.get("embedding"), plan.get("mtp_plan")
-    return ({emb["owner"]: emb["format"]} if emb else {}) | (mtp["formats"] if mtp else {})
+    result = dict(mtp["formats"]) if mtp else {}
+    if emb and "format" in emb:
+        result[emb["owner"]] = emb["format"]
+    elif emb and modules is not None and emb["owner"] in modules:
+        result[emb["owner"]] = modules[emb["owner"]]["format"]
+    return result
 
 
 def dispatched_modules(plan, modules):
     """Remove the embedding and MTP sidecars from a mapping that has module names as keys."""
     sidecars = sidecar_formats(plan)
-    return {name: value for name, value in modules.items() if name not in sidecars}
+    owner = plan.get("embedding", {}).get("owner")
+    return {name: value for name, value in modules.items() if name not in sidecars and name != owner}
 
 
 def deployed(plan, topo, manifest, *, config=None, files=None, contract=None):
@@ -1056,6 +1068,9 @@ def deployed(plan, topo, manifest, *, config=None, files=None, contract=None):
     fixed = {m: fmt for m, fmt in topo["fixed_wire_manifest"].items()
              if fmt not in ("BF16", "PASSTHROUGH")} if topo is not None else {}
     extra_fixed = sidecar_formats(plan)
+    emb = plan.get("embedding")
+    if emb and "formats" in emb and emb["owner"] in manifest["modules"]:
+        expected[emb["owner"]] = [emb["owner"]]
     by_roster = {tuple(members): m for m, members in (
         expected
         | {m: plan["fixed_members"][m] for m in fixed}
@@ -1134,6 +1149,14 @@ def deployed(plan, topo, manifest, *, config=None, files=None, contract=None):
         else:
             expected_fmt = (fixed | extra_fixed)[module]
             require(fmt == expected_fmt, f"wrong fixed format for {module}")
+    if emb and "formats" in emb:
+        name = emb["owner"]
+        fmt = assignment.setdefault(name, "BF16")
+        selected_format(emb, assignment)
+        if fmt != "BF16":
+            info = modules[name]
+            require(info["structure"] == "embedding_gather" and [info["rows"], info["cols"]] == emb["shape"],
+                    "embedding structure or shape differs from plan")
     if topo is not None:
         require(modules.keys() == expected.keys() | fixed.keys() | extra_fixed.keys(), "incomplete export roster")
     return modules, assignment

@@ -79,8 +79,16 @@ def _wire_formats(formats):
     return by_weight
 
 
+def stored_bytes(role):
+    size = role.get("stored_blob_bytes", role["blob_bytes"])
+    if type(size) is not int or size <= 0:
+        raise ValueError("invalid stored blob size")
+    return size
+
+
 def physical_role(role):
     return (role["blob_bytes"], role["blob_sha256"], role["source_wire_sha256"],
+            stored_bytes(role), role.get("stored_blob_sha256"), role.get("shared_alphabet_sha256"),
             role.get("rank_blob_bytes"), physical_identity(role.get("identity", {})))
 
 

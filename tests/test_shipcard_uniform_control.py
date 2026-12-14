@@ -1806,9 +1806,18 @@ def test_arm_manifest_native_library_status_is_replayed_when_carried():
     found = ["tessera.so", "memfd:tessera-wire-rs.so"]
     assert problems(_signed_serve_manifest(
         "lib-found", resident_extensions=found, native_library_status=[{**row, "resident": True}])) == []
+    # `row` is the block as written before the pin kept abi_version and sha256; a new manifest carries both.
+    digests = {"aarch64": "03aa49847d8a7eec56695204d9516e6ef5c8a2792698ee4c0e30396fae8eb870",
+               "x86_64": "02d61b7a2d4083b98b0ca71bf293ecb516f13735ffda3e869c94b473781d2325"}
+    full = {**absent[0], "abi_version": 3, "sha256": digests}
+    assert problems(_signed_serve_manifest("lib-full", native_library_status=[full])) == []
     for bad in ([{**row, "resident": True}],
                 [{**row, "resident": False, "when_unavailable": {"status": "substituted", "decoder": None}}],
-                [], absent * 2, {"tessera-wire-rs.so": absent[0]}):
+                [], absent * 2, {"tessera-wire-rs.so": absent[0]},
+                *([{**full, "abi_version": value}] for value in (3.0, 4, True, "3", None)),
+                *([{**full, "sha256": value}] for value in (
+                    {**digests, "x86_64": "0" * 64}, {"aarch64": digests["aarch64"]}, {}, None)),
+                [{**absent[0], "abi_version": 3}], [{**absent[0], "sha256": digests}]):
         assert problems(_signed_serve_manifest("lib-bad", native_library_status=bad)), bad
     # Neon R1 (#6059): an explicit null is not a legacy manifest, and 0/1 are not false/true.
     signed_absent = _signed_serve_manifest("lib-absent", native_library_status=absent)

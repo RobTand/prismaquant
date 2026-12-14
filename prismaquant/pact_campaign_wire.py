@@ -355,7 +355,18 @@ def _write_role(output, filename, blob, identity):
     return _publish_role(output, blob, make_unit_record(blob, identity, filename=filename))
 
 
+def _record_storage(blob, record):
+    from tessera.shared_alphabet import strip_shared_alphabet
+    from .digests import bytes_sha256hex
+
+    if record["identity"]["recipe"]["body"] == "window":
+        stored, digest, _ = strip_shared_alphabet(blob)
+        record.update(stored_blob_bytes=len(stored), stored_blob_sha256=bytes_sha256hex(stored),
+                      shared_alphabet_sha256=digest)
+
+
 def _publish_role(output, blob, record):
+    _record_storage(blob, record)
     filename = record["file"]
     publish_wire(output / filename, record["blob_bytes"], record["blob_sha256"],
                  lambda path: write(path.parent, path.name, blob))
@@ -461,6 +472,9 @@ def _encode_module(plan, spec, base, output, device, module, members, formats, a
                     publish_wire(output / filename, row["blob_bytes"], row["blob_sha256"],
                                  lambda dest: copyfile(path, dest), source=path)
                     physical[key] = dict(row, file=filename, rel_path=filename)
+                    if (identity["recipe"]["body"] == "window"
+                            and not {"stored_blob_bytes", "stored_blob_sha256", "shared_alphabet_sha256"} <= row.keys()):
+                        _record_storage((output / filename).read_bytes(), physical[key])
                     if producer is not None:
                         physical[key]["copied_by"] = producer
                     return True
@@ -507,7 +521,7 @@ def wire_embedding(spec, base, output, *, device="cuda"):
     """Encode the planned input vocabulary once, without activation calibration."""
     from safetensors import safe_open
     from tessera.cached_unit import make_unit_record, verify_cached_unit
-    from tessera.embedding_export import plan_embedding
+    from tessera.embedding_export import plan_embedding, pack_embedding
     from tessera.embedding_layout import EmbeddingLayout
     from tessera.export import encode_linear
     from tessera.export_serving import cached_input_identity
@@ -535,26 +549,48 @@ def wire_embedding(spec, base, output, *, device="cuda"):
         plan, spec, base, body="body_source" in spec, container=container)
     if proof:
         read_pin(base, spec["source_files"])
-    key, fmt, tp = emb["tensor"], emb["format"], plan["tensor_parallel"]
+    from .pact_embedding import embedding_entries, lookup_bytes, rank_bytes
+    from .pact_checkpoint_files import sidecar_frame_identity
+    from .digests import bytes_sha256hex
+
+    key, tp = emb["tensor"], plan["tensor_parallel"]
     shards = defaultdict(list)
     for name, filename in identity["tensors"].items():
         shards[filename].append(name)
-    embedding = plan_embedding(source, shards, config, emb["entry"], tp, weight_name=key)
-    require(embedding.structure == "embedding_gather" and embedding.owner == emb["owner"] and emb["entry"] == format_entry(fmt),
-            "embedding owner or format differs from plan")
+    catalog = {}
     with safe_open(source / identity["tensors"][key], framework="pt", device="cpu") as handle:
         weight = handle.get_tensor(key)
         require(list(weight.shape) == emb["shape"], "embedding shape differs from plan")
-        inputs = cached_input_identity(None, weight, key, None, embedding.grid, embedding.q256)
-        blob = encode_linear(weight.to(device).float(), name=key, grid=embedding.grid, q256=embedding.q256,
-                             verify=True, **vars(embedding.recipe)).blob
+        entries = embedding_entries(emb)
+        if "formats" in emb:
+            require(entries.keys() == set(emb["formats"]) - {"BF16"} and
+                    all(rank_bytes(emb, f) == lookup_bytes(f, emb["shape"], tp) for f in emb["formats"]),
+                    "embedding formats or resident bytes differ from plan")
+        for fmt, entry in entries.items():
+            embedding = plan_embedding(source, shards, config, entry, tp, weight_name=key)
+            require(embedding.structure == "embedding_gather" and embedding.owner == emb["owner"] and entry == format_entry(fmt),
+                    "embedding owner or format differs from plan")
+            inputs = cached_input_identity(None, weight, key, None, embedding.grid, embedding.q256)
+            exported = encode_linear(weight.to(device).float(), name=key, grid=embedding.grid, q256=embedding.q256,
+                                     verify=True, **vars(embedding.recipe))
+            blob = exported.blob
+            filename = f"embedding-{fmt}.tessera" if "formats" in emb else "embedding.tessera"
+            record = make_unit_record(blob, inputs, filename=filename)
+            verify_cached_unit(blob, record, inputs)
+            meta = parse_unit_metadata(blob)
+            sizes = [EmbeddingLayout(meta, *embedding_partition(meta.rows, tp, r)[1:]).resident_bytes() for r in range(tp)]
+            require(sizes == rank_bytes(emb, fmt), "embedding resident bytes differ from plan")
+            if "formats" in emb:
+                frame, _, info, _ = pack_embedding(exported, embedding, fit_tp=tp, stock_twin=False, shared_tables={})
+                record["stored_blob_bytes"] = info["roles"][0]["blob_bytes"]
+                info["roles"][0]["cached_blob_sha256"] = record["blob_sha256"]
+                digest = bytes_sha256hex(memoryview(frame.numpy()))
+                record["frame"] = sidecar_frame_identity(info | dict(source_module=emb["owner"]),
+                                                          {emb["owner"] + ".wire_bytes": digest})
+                del frame
+            catalog[fmt] = {emb["owner"]: _publish_role(output, blob, record)}
+            del blob, exported
     snapshot.require_unchanged()
-    record = make_unit_record(blob, inputs, filename="embedding.tessera")
-    verify_cached_unit(blob, record, inputs)
-    meta = parse_unit_metadata(blob)
-    sizes = [EmbeddingLayout(meta, *embedding_partition(meta.rows, tp, r)[1:]).resident_bytes() for r in range(tp)]
-    require(sizes == emb["resident_bytes_by_rank"], "embedding resident bytes differ from plan")
-    catalog = {fmt: {emb["owner"]: _publish_role(output, blob, record)}}
     if cache is not None:
         write(output, "source_digest_receipt.json", codec.encoded(cache.receipt()))
     result = write(output, "wire-embedding.json", codec.encoded(dict(inputs=spec, catalog=catalog)))
@@ -637,7 +673,9 @@ def _decode_role(raw, weight, recipe):
     from tessera.unit_artifact import parse_unit_artifact, read_unit_artifact, reconstruct_unit
 
     if weight.numel() <= STAGE1_TILE_ELEMENTS or recipe.get("body") != "window":
-        return read_unit_artifact(raw, device=weight.device).to(weight.dtype)
+        decoded = read_unit_artifact(raw, device=weight.device)
+        require(decoded.shape == weight.shape, "wire geometry differs from native weight")
+        return decoded.to(weight.dtype)
     from tessera.slicing import shard_granularity, slice_unit
 
     parsed = parse_unit_artifact(raw, device=weight.device)
@@ -658,34 +696,39 @@ def _decode_role(raw, weight, recipe):
 STAGE1_WIRE_READ_AHEAD = 256 << 20
 
 
+def _role_file(root, part):
+    return root / part["file"], part["blob_sha256"], part["blob_bytes"]
+
+
 def render_groups(catalog, formats, name, root):
     """Formats that read the same ordered files can share one native projection."""
     groups = defaultdict(list)
     for fmt in formats:
         parts = catalog_roles(catalog, fmt, name)
-        files = tuple((root / p["file"], p["blob_sha256"], p["blob_bytes"]) for p in parts)
+        files = tuple(_role_file(root, p) for p in parts)
         groups[weight_format(fmt), files].append((fmt, parts))
     return groups.values()
 
 
-def scored_wires(weights, formats, root, catalog, source_keys, identities):
-    """Decode each pinned wire in order while the IO engine reads and hashes the next ones."""
+def scored_wires(weights, formats, root, catalog, source_keys, identities, role_views=None):
+    """Read and decode each verified role once in the current wave, in first-use order."""
     import torch
     from tessera.tensor_digest import tensor_identity
     from .io_engine import FixedBudget, ReadEntry, read_stream
-    entries, roles = [], []
+    views = {} if role_views is None else role_views
+    entries, groups = {}, []
     for name, weight in weights.items():
         if name not in identities:
             identities[name] = tensor_identity(weight)
         for group in render_groups(catalog, formats, name, root):
             aliases, variants = zip(*group)
-            parts = variants[0]
+            parts = []
             offset = 0
             for copies in zip(*variants, strict=True):
                 record = copies[0]
                 identity = record["identity"]
                 role_weight, actual = weight, identities[name]
-                if len(parts) > 1:
+                if len(variants[0]) > 1:
                     section = identity["dense_slice"]
                     count = section["source_rows"]
                     require(section["row_offset"] == offset and section["padding_rows"] == 0
@@ -699,32 +742,42 @@ def scored_wires(weights, formats, root, catalog, source_keys, identities):
                     offset += count
                 require(identity["source"] == actual,
                         f"wire differs from native source or cache for {name}")
-                i, size = len(roles), record["blob_bytes"]
-                roles.append((name, aliases, len(parts), copies, role_weight))
-                entries.append(ReadEntry(key=(name, aliases[0], i), path=str(root / record["file"]), size=size,
-                    limit=size, held_bytes=size, expected_sha256=record["blob_sha256"], group=i,
-                    decoder=lambda raw, receipt, staged: ((bytes(raw), receipt["sha256"]), None)))
+                path, digest, size = _role_file(root, record)
+                recipe = identity.get("recipe", {})
+                key = path, digest, size, role_weight.shape, weight.dtype, weight.device, recipe.get("body")
+                parts.append((key, copies, role_weight))
+                if key not in views and key not in entries:
+                    entries[key] = ReadEntry(key=(name, aliases[0], len(entries)), path=str(path), size=size,
+                        limit=size, held_bytes=size, expected_sha256=digest, group=len(entries),
+                        decoder=lambda raw, receipt, staged: (bytes(raw), None))
             require(len(parts) == 1 or offset == weight.shape[0], f"incomplete wire slices for {name}")
-    renders, cells, decoded, digests = {}, defaultdict(dict), [], []
-    largest = max((entry.size for entry in entries), default=0)
+            groups.append((name, aliases, parts))
+    renders, cells = {}, defaultdict(dict)
+    largest = max((entry.size for entry in entries.values()), default=0)
     budget = FixedBudget(buffer_bytes=max(STAGE1_WIRE_READ_AHEAD, largest), headroom=STAGE1_WIRE_READ_AHEAD)
-    with read_stream(entries, budget=budget) as stream:
-        for i, (name, aliases, count, copies, role_weight) in enumerate(roles):
-            record = copies[0]
-            (delivered,) = stream.take(i)
-            raw, digest = delivered.value
-            require(len(raw) == record["blob_bytes"], f"wire differs from native source or cache for {name}")
-            decoded.append(_decode_role(raw, role_weight, record["identity"].get("recipe", {})))
-            del raw, delivered
-            stream.release()
-            digests.append(digest)
-            path = str(root / record["file"])
-            for copy in copies:
-                copy.update(file=path, rel_path=path)
-            if len(decoded) == count:
-                render = decoded[0] if count == 1 else torch.cat(decoded)
-                for fmt in aliases:
-                    renders[name, fmt] = render
-                    cells[name][fmt] = dict(shape=list(weights[name].shape), wire_sha256=role_digest(digests))
-                decoded, digests = [], []
+    with ExitStack() as stack:
+        if entries:
+            stream = stack.enter_context(read_stream(entries.values(), budget=budget))
+        for name, aliases, parts in groups:
+            keys = []
+            for key, copies, role_weight in parts:
+                path, digest, size = key[:3]
+                if key not in views:
+                    delivered, = stream.take(entries[key].group)
+                    require(len(delivered.value) == size, f"wire differs from native source or cache for {name}")
+                    views[key] = _decode_role(delivered.value, role_weight, copies[0]["identity"].get("recipe", {}))
+                    del delivered
+                    stream.release()
+                keys.append(key)
+                for copy in copies:
+                    copy.update(file=str(path), rel_path=str(path))
+            render = views[keys[0]]
+            if len(parts) > 1:
+                render = torch.cat([views[k] for k in keys])
+                # Keep only views of the charged render. Release the per-role decode buffers now.
+                views.update(zip(keys, render.split([len(w) for _, _, w in parts]), strict=True))
+            wire_sha = role_digest([k[1] for k in keys])
+            for fmt in aliases:
+                renders[name, fmt] = render
+                cells[name][fmt] = dict(shape=list(weights[name].shape), wire_sha256=wire_sha)
     return renders, cells

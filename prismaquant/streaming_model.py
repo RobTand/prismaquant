@@ -37,7 +37,7 @@ from .source_read_plan import (
     declared_fp4_expert_dtype,
 )
 from .layer_streaming import (
-    _build_fp8_scale_inv_map,
+    _build_fp8_scale_inv_map, _DECODE_CHUNK,
     LayerCache,
     _build_concat_merger,
     _model_tensor_dtypes,
@@ -487,6 +487,7 @@ class _ResidentSourceDemand(NamedTuple):
     tensor_dtypes: dict[str, torch.dtype]
     window_cpu_bytes: dict[str, int] | None = None
     window_device_bytes: dict[str, int] | None = None
+    expert_reads: dict | None = None
 
     def _window_transients(self, windows):
         if windows is None or not self.window_cpu_bytes or not self.window_device_bytes:
@@ -538,7 +539,7 @@ class _ResidentSourceDemand(NamedTuple):
 
 def _resident_source_demand(model, *, dtype, heads, layers_prefix, num_layers,
                             weight_shard, weight_ckpt, fp8_scale_inv_map,
-                            pack_experts, merge_concat):
+                            pack_experts, merge_concat, resource_probe=None, device=None):
     """Bound final state and one serialized head/layer source window.
 
     R is its raw payload, S its scale payload, and X its logical bytes at
@@ -588,6 +589,12 @@ def _resident_source_demand(model, *, dtype, heads, layers_prefix, num_layers,
             total += end - begin
         return total
 
+    def transients(raw, width, scale):
+        host = 2 * (raw + width + scale)
+        return host, host + 3 * width
+
+    expert_reads = {}
+    fits = resource_probe() if resource_probe and pack_experts else None
     cpu_peak = device_peak = 0
     window_cpu = {}
     window_device = {}
@@ -599,9 +606,14 @@ def _resident_source_demand(model, *, dtype, heads, layers_prefix, num_layers,
                   for name, _ in pairs if name in fp8_scale_inv_map]
         raw, scale = payload_bytes(weights), payload_bytes(scales)
         geometry = source_geometry(selected, headers)
+        win_cpu, win_dev = transients(raw, expanded[window], scale)
+        destinations = {}
         if window != "head":
             if pack_experts is not None:
-                pack_experts(geometry)
+                if fits:
+                    pack_experts(geometry, destinations=destinations)
+                else:
+                    pack_experts(geometry)
             if merge_concat is not None:
                 merge_concat(geometry)
         for name, tensor in geometry.items():
@@ -609,15 +621,49 @@ def _resident_source_demand(model, *, dtype, heads, layers_prefix, num_layers,
             if tuple(tensor.shape) != expected:
                 raise ValueError(
                     f"{name}: source shape {tuple(tensor.shape)} != configured shape {expected}")
+        if destinations:
+            def admits(cpu, dev):
+                demand = _ResidentSourceDemand(final, cpu, dev, plan)
+                return demand.admit(fits, device, final["head"] + final[window], "source expert window")
+
+            if not admits(win_cpu, win_dev):
+                # The native forward needs every source expert. Only the read and decode buffers are transient.
+                groups, dense = {}, []
+                for pairs in selected.values():
+                    for name, _ in pairs:
+                        if name in destinations:
+                            groups.setdefault(destinations[name][2], []).append(name)
+                        else:
+                            dense.append(name)
+                per_expert = {k: geometry[k][0].numel() * max(2, plan[k].itemsize)
+                              for k in {d[0] for d in destinations.values()}}
+                expanded_experts = sum(size * len(geometry[k]) for k, size in per_expert.items())
+                def charge(names, width):
+                    return transients(payload_bytes((weight_shard[n], weight_ckpt[n]) for n in names), width,
+                                      payload_bytes(fp8_scale_inv_map[n] for n in names if n in fp8_scale_inv_map))
+
+                win_cpu, win_dev = charge(dense, expanded[window] - expanded_experts)
+                chunks = []
+                def split(experts):
+                    nonlocal win_cpu, win_dev
+                    names = [n for group in experts for n in group]
+                    width = sum(per_expert[k] for k, _ in {(destinations[n][0], destinations[n][2]) for n in names})
+                    cpu, dev = charge(names, width)
+                    if len(experts) > 1 and (len(experts) > _DECODE_CHUNK or not admits(cpu, dev)):
+                        mid = len(experts) // 2
+                        split(experts[:mid])
+                        split(experts[mid:])
+                    else:
+                        chunks.append(names)
+                        win_cpu, win_dev = max(win_cpu, cpu), max(win_dev, dev)
+                split(list(groups.values()))
+                expert_reads[int(window)] = dense, chunks, destinations
         del geometry
-        width = expanded[window]
-        win_cpu = 2 * raw + 2 * width + 2 * scale
-        win_dev = 2 * raw + 5 * width + 2 * scale
         window_cpu[window] = win_cpu
         window_device[window] = win_dev
         cpu_peak = max(cpu_peak, win_cpu)
         device_peak = max(device_peak, win_dev)
-    return _ResidentSourceDemand(final, cpu_peak, device_peak, plan, window_cpu, window_device)
+    return _ResidentSourceDemand(final, cpu_peak, device_peak, plan, window_cpu, window_device, expert_reads)
 
 
 def _cast_resident_source_tensors(tensors, tensor_dtypes, dtype):
@@ -890,6 +936,37 @@ class StreamingContext:
         self.layer_cache.configure_pressure_threshold(floor)
         return floor
 
+    def _read_layer(self, layer):
+        def read(shards, pack, merge):
+            return _read_layer_to_device(
+                f"{self.layers_prefix}{layer}.", shards, self.weight_ckpt, self.dtype,
+                self.device, fp8_scale_inv_map=self.fp8_scale_inv_map,
+                pack_experts=pack, merge_concat=merge, buffer_dtypes=self.buffer_dtypes,
+                cancel=getattr(self, "_staged_wait_cancel", None),
+                **({"source_authentication": self.source_authentication} if self.source_authentication is not None else {}))
+
+        demand = getattr(self, "_resident_source_demand", None)
+        if not demand or not demand.expert_reads or layer not in demand.expert_reads:
+            return read(self.weight_shard, self.expert_packer, self.concat_merger)
+
+        dense, chunks, destinations = demand.expert_reads[layer]
+        def shards(names):
+            return {n: self.weight_shard[n] for n in names}
+        result = read(shards(dense), None, self.concat_merger) if dense else {}
+        for names in chunks:
+            values = read(shards(names), None, None)
+            for name in names:
+                target, shape, expert, offset = destinations[name]
+                value = values.pop(name)
+                if target not in result:
+                    result[target] = value.new_empty(shape)
+                packed = result[target]
+                if value.dtype != packed.dtype or value.device != packed.device:
+                    raise ValueError(f"per-expert pack: {target} source dtype/device differs")
+                packed[expert].narrow(0, offset, len(value)).copy_(value)
+                del value
+        return result
+
     def _prefetch_worker(self, L: int):
         if getattr(self, 'source_snapshot_only', False) and not getattr(self, '_snapshot_source_keys', None):
             raise RuntimeError('snapshot source must be configured before prefetch')
@@ -914,16 +991,7 @@ class StreamingContext:
             except Exception:
                 pass
         self.layer_cache.prepare_for_load(self.estimated_layer_bytes)
-        prefix = f"{self.layers_prefix}{L}."
-        tensors = _read_layer_to_device(
-            prefix, self.weight_shard, self.weight_ckpt, self.dtype,
-            self.device, fp8_scale_inv_map=self.fp8_scale_inv_map,
-            pack_experts=self.expert_packer,
-            merge_concat=self.concat_merger,
-            buffer_dtypes=self.buffer_dtypes,
-            cancel=getattr(self, "_staged_wait_cancel", None),
-            **({'source_authentication': self.source_authentication}
-               if self.source_authentication is not None else {}))
+        tensors = self._read_layer(L)
         # The cache may still decline to RETAIN the layer under its dynamic
         # budget (or evict it as `pinned_until_read` before the consumer
         # arrives). That is a retention decision, not a delivery decision:
@@ -1176,16 +1244,7 @@ class StreamingContext:
         # prepare_for_load best-efforts; if effective_max < layer size,
         # the cache still inserts (correctness > budget for cold).
         self.layer_cache.prepare_for_load(self.estimated_layer_bytes)
-        prefix = f"{self.layers_prefix}{L}."
-        tensors = _read_layer_to_device(
-            prefix, self.weight_shard, self.weight_ckpt, self.dtype,
-            self.device, fp8_scale_inv_map=self.fp8_scale_inv_map,
-            pack_experts=self.expert_packer,
-            merge_concat=self.concat_merger,
-            buffer_dtypes=self.buffer_dtypes,
-            cancel=getattr(self, "_staged_wait_cancel", None),
-            **({'source_authentication': self.source_authentication}
-               if self.source_authentication is not None else {}))
+        tensors = self._read_layer(L)
         self.layer_cache.put(L, tensors)
         return tensors, "cold"
 
@@ -1924,7 +1983,7 @@ def _build_streaming_context(model_path: str, *,
             layers_prefix=layers_prefix, num_layers=num_layers,
             weight_shard=weight_shard, weight_ckpt=weight_ckpt,
             fp8_scale_inv_map=fp8_scale_inv_map or {},
-            pack_experts=expert_packer, merge_concat=concat_merger)
+            pack_experts=expert_packer, merge_concat=concat_merger, resource_probe=resource_probe, device=device)
         window = resident_demand.admit_payload(resident_resource_check, device, num_layers,
                                                 "resident_source:before_payload", resource_probe)
         if window is not None and not window.prefetch:
@@ -2268,8 +2327,8 @@ def streamed_source_model(model_path: str, *, device: torch.device, dtype: torch
     unloads it. ``window`` gives the device and host bytes of the admitted layers
     and their largest decode transients. ``attest()`` refuses when a source
     file changed since the model opened, and returns the initialization contract
-    once a walk has installed every layer. ``inflight()`` is the device bytes of a
-    prefetch not yet delivered: the guard's reading does not hold them yet.
+    once a walk has installed every layer. ``inflight()`` gives the device and
+    host charges for a pending prefetch, including its decode workspace.
     """
     from .file_identity import file_stat_signature
 
@@ -2288,7 +2347,11 @@ def streamed_source_model(model_path: str, *, device: torch.device, dtype: torch
         def inflight():
             with context._inflight_lock:
                 future = context._inflight.get(ahead_of[0]) if ahead_of else None
-            return demand.final_bytes[str(ahead_of[0])] if future is not None and not future.done() else 0
+            if future is None or future.done():
+                return 0, 0
+            key = str(ahead_of[0])
+            cpu, dev = demand._window_transients((key,))
+            return demand.final_bytes[key] + dev, cpu
 
         def install(layer, ahead=None):
             admit(layer, f"streamed_source:before_layer:{layer}")

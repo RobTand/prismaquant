@@ -11,7 +11,7 @@ from prismaquant.activation_operators import FP8_T2, NVFP4_T2, candidate_format,
 from prismaquant.pact_continuous_surface import (
     B2Curve, Choice, continuous_domain, pact_rate_domain, plan_ondemand_wire_targets, sparse_pact_anchors, water_fill,
 )
-from prismaquant.pact_expert_classes import RoutedStorage, partition_experts
+from prismaquant.pact_expert_classes import RoutedStorage, _routed_rates, partition_experts
 from prismaquant.pact_stage2_affine import AffineLatency, affine_observation, replay_affine_prices
 from prismaquant.tessera_runtime_contract import installed_runtime_snapshot
 
@@ -130,8 +130,7 @@ def test_class_dp_matches_exhaustive_partition_and_producer(k):
         groups["w13"].append([gate,up])
         groups["w2"].append([down])
     assert normalize_expert_metadata(ids,metadata["expert_classes"],groups) == metadata
-    # Exhaust all cuts and all rung pairs. Independently count BF16 packed words,
-    # weight scales, init, has_init, descriptor tensors, table, inverse and counters.
+    # Exhaust all cuts and rung pairs. The inverse map is independent of class count.
     from tessera.resident_pricing import lut_stack_resident_bytes
     from tessera.table_plan import routed_table_plan
     samples = [512,528,544]
@@ -139,7 +138,7 @@ def test_class_dp_matches_exhaustive_partition_and_producer(k):
         layouts = [dict(rows=512,cols=512,rates=(q//256,)*(512-(q%256)*2)+(q//256+1,)*((q%256)*2),
                         projection=p,expert=e,window_bits=14,table_sha256="a"*64)
                    for e,(a,b) in enumerate(profiles) for p,q in zip(("gate_proj","up_proj","down_proj"),(a,a,b))]
-        return sum(lut_stack_resident_bytes("TESSERA_BF16",4,layouts,class_count=len(set(profiles)),
+        return sum(lut_stack_resident_bytes("TESSERA_BF16",4,layouts,
                                             tile_rows=512,table_element_bytes=2,table_plan=routed_table_plan))
     chosen = [(fmt_q(e,"up_proj"),fmt_q(e,"down_proj")) for e in range(4)]
     assert selected.choice.resident_bytes == native_size(chosen)
@@ -152,7 +151,7 @@ def test_class_dp_matches_exhaustive_partition_and_producer(k):
                 for a,b,pair in zip((0,*cuts),(*cuts,4),pairs):
                     for e in (1,3,0,2)[a:b]:
                         profiles[e] = pair
-                size = base + sum((2*(a-512)+b-512)*128 for a,b in profiles)+8*(len(set(profiles))-1)
+                size = base + sum((2*(a-512)+b-512)*128 for a,b in profiles)
                 loss = sum(w*(1.7*2**(-(a-512)/16)+.35*2**(-(b-512)/16))
                            for w,(a,b) in zip((8.,1.,16.,2.),profiles))
                 best = min(best,loss+price*size)
@@ -431,6 +430,14 @@ def test_native_rank_and_role_grids_follow_the_kernel():
     assert not replace(bf,tp_size=8).legal_rates("down_proj")
 
 
+@pytest.mark.parametrize("projection", ["gate_proj", "up_proj", "down_proj"])
+def test_fp8_mma_routed_rates_cover_the_full_window_domain(projection):
+    shape = (2048, 512, 1, 0, projection)
+    assert (_routed_rates(FP8, "fp8_per_token_dynamic", "sm_121", "e4m3mma", *shape)
+            == _routed_rates(BF, "bf16_unquantized", "sm_121", "value", *shape)
+            == tuple(range(256, 2049, 16)))
+
+
 def test_missing_role_wires_keep_frame_pending_and_real_parts_count_once(tmp_path):
     from hashlib import sha256
     from prismaquant.pact_continuous_campaign import price_target_frames
@@ -672,7 +679,8 @@ def window_encoding(q, code):
                        scale_plane=ScalePlaneKind.CHANNEL,scale_rows=torch.ones(512,dtype=torch.float16),completion_limit=0)
 
 
-def test_routed_winner_reprices_distinct_tables_and_requests_absent_wire(tmp_path):
+@pytest.mark.parametrize("library, table_entry_bytes", [("e4m3", 2), ("e4m3mma", 1)])
+def test_routed_winner_reprices_distinct_tables_and_requests_absent_wire(tmp_path, library, table_entry_bytes):
     from dataclasses import replace
     from types import SimpleNamespace
     from tessera.alphabet import E4M3_GRID
@@ -690,7 +698,7 @@ def test_routed_winner_reprices_distinct_tables_and_requests_absent_wire(tmp_pat
     receipt = SimpleNamespace(scope_digest="a"*64,scope=SimpleNamespace(tensor_parallel=1,operators={key:op}))
     roles = [dict(tensor=u,rows=512,cols=512,role=p) for u,p in zip(units,("w1","w3","w2"))]
     template = dict(member_order=units,source_roles=roles,roles=roles,format=fmt(low),contract=act,experts=1,
-                    native_library="e4m3",hidden_size=512,intermediate_size=512)
+                    native_library=library,hidden_size=512,intermediate_size=512)
     costs = {u:{} for u in units}
     catalog = {}
     for q,code in ((low,32),(high,40)):
@@ -702,10 +710,10 @@ def test_routed_winner_reprices_distinct_tables_and_requests_absent_wire(tmp_pat
             catalog[fmt(q)][u] = record
             costs[u][fmt(q)] = dict(shape=[512,512],wire_sha256=record["blob_sha256"],
                                     b2=(100. if u == units[2] else 1.) if q == low else .25)
-    storage = RoutedStorage(FP8,act,"sm_121","e4m3",512,512,(("a"*64,)*3,))
+    storage = RoutedStorage(FP8,act,"sm_121",library,512,512,(("a"*64,)*3,))
     base = storage.parts([(low,low)])[0]
     shared = storage.parts([(low,high)])[0]
-    exact = shared + 2*(1 << 14)  # The e4m3 value library materializes 16-bit table entries.
+    exact = shared + table_entry_bytes*(1 << 14)
     block = [dict(operators=[dict(module=module)],assignment=dict.fromkeys(units,fmt(low)),resident_bytes=[base])]
     request = dict(platform="sm_121",reference_formats={module:fmt(low)},max_classes=1,
                    budgets=[dict(resident_bytes=b) for b in (shared,exact)])
@@ -780,6 +788,66 @@ def test_layer_held_out_decision_selects_correction(gate_truth, expected):
         assert (exact.center, exact.lower, exact.upper, exact.interval_type) == (raw, raw, raw, "exact")
 
 
+def test_fallback_routes_use_the_capture_for_ranking_and_intervals(tmp_path):
+    from prismaquant.digests import DIRECT_ASCII_STRICT as codec
+    from prismaquant.pact_campaign_io import write
+    from prismaquant.pact_frontier_acquisition import propose
+
+    def put(name, doc):
+        return write(tmp_path, name, codec.encoded(doc))
+    low, mid, high = formats = [f"{BF}_R{q}" for q in (512, 640, 768)]
+    counts = dict(hot=2, cold=0, active=2, first=2, second=2)
+    legal = {u: dict(layer=i, structure="routed_moe", choices=[dict(assignment={u: f}) for f in formats])
+             for i, u in enumerate(counts)}
+    observations = {n: {f: dict(b2=1., shape=[1, 1]) for f in formats} for n in counts}
+    for n in ("hot", "cold", "active"):
+        del observations[n][mid]
+    pilot = dict(recipes=dict.fromkeys(formats, "window"), policy=dict(min_samples=2), alternatives=[
+        dict(unit=n, format=mid, anchors=[low, high], split="calibrate", resident_bytes=1, decision=n, option=mid)
+        for n in ("first", "second")])
+    calibration = dict(fit_ids_file_sha256="a"*64, moe_hessian_mode="routing_weighted_gate_up", moe_hessian_eps=.01)
+    plan = dict(expert_units={n: dict(tensor=n+".weight", expert=0) for n in counts})
+    provenance = dict(unrouted_fallback_units=["cold"], zero_grad_fallback_units=["hot"])
+    inputs = dict(fit_ids=dict(sha256="a"*64), moe_hessian_eps=.01, hout_diags=dict(sha256="b"*64))
+    def bind(**changes):
+        identity = dict(units=dict.fromkeys(counts, [1, 1]), calibration=calibration,
+                        hout_diag_sha256="b"*64, hout_diag_provenance=provenance,
+                        moe_hessian_layers={n: dict(routed_tokens=[c]) for n, c in counts.items()})
+        capture = put("capture-" + codec.sha256(changes), dict(identity=identity | changes))
+        inputs["hessian_reference"] = put("ref-" + capture["sha256"], dict(canonical_capture=capture,
+            counts=dict.fromkeys(counts, 4), provenance=dict(calibration, hessian_role="fit")))
+        return capture["sha256"]
+    digest = bind()
+    coverage = {n: dict(route_count=count, fallback_diagonal=True, capture_identity=digest,
+                        normalization="per_token", route_weight_included=False, route_second_moment=.25,
+                        output_fisher_mass=1.) for n, count in (("cold", 0), ("hot", 2))}
+    budgets, wires = [dict(resident_bytes=10)], set(product(counts, formats))
+    def acquire(rows):
+        return propose(observations, legal, budgets, wires, features=rows, scope="draw", pilot=pilot,
+                       fit_capture=(plan, inputs, tmp_path))
+    initial = acquire(coverage)
+    assert initial["features"] == coverage
+    assert {b["layer_bundle"]: b["expected_benefit"] for b in initial["next_batches"]} == {0: .625, 1: 0., 2: 2.5}
+    estimates = acquire({})["estimates"]
+    assert estimates["active"][mid]["interval_type"] == "log"
+    for n in ("hot", "cold"):
+        assert estimates[n][mid]["interval_type"] == "uncalibrated" and estimates[n][mid]["upper"] is None
+        assert estimates[n][low]["interval_type"] == "exact"
+    for change in (dict(route_count=0), dict(route_count=True), dict(capture_identity="wrong"), dict(normalization="sum"),
+                   dict(route_weight_included=True), dict(fallback_diagonal=False), dict(route_weight_included=0)):
+        with pytest.raises(ValueError, match="fit capture"):
+            acquire(coverage | {"hot": coverage["hot"] | change})
+    with pytest.raises(ValueError, match="pinned fit capture"):
+        propose(observations, legal, budgets, wires, features=coverage, scope="draw")
+    for claim in (dict(route_weight_included=False), dict(normalization="sum"), dict(zero_grad_fallback_units=["cold"])):
+        bind(hout_diag_provenance=provenance | claim)
+        with pytest.raises(ValueError, match="Fisher normalization or fallback"):
+            acquire({})
+    bind(moe_hessian_layers={})
+    with pytest.raises(ValueError, match="routed Hessian receipt"):
+        acquire({})
+
+
 def test_multi_cap_refinement_replays_measured_optima_and_forced_bounds():
     from prismaquant.pact_continuous_campaign import propose
     from prismaquant.pact_frontier_acquisition import snap_anchors
@@ -792,12 +860,9 @@ def test_multi_cap_refinement_replays_measured_optima_and_forced_bounds():
     legal = {u: dict(layer=i, structure="head", choices=[
         dict(assignment={u: f}, resident_bytes=size) for f, size in zip(fmts, (1, 2, 3, 4))])
         for i, u in enumerate(truth)}
-    coverage = {"cold": dict(route_count=0, fallback_diagonal=False, capture_identity="fit", normalization="per_token"),
-                "hot": dict(route_count=2, fallback_diagonal=True, capture_identity="fit", normalization="per_token")}
     budgets = [dict(resident_bytes=n) for n in (4, 5, 8)]
     wires, observations = set(), {n: {} for n in truth}
-    initial = propose(observations, legal, budgets, wires, features=coverage)
-    assert initial["features"] == coverage
+    initial = propose(observations, legal, budgets, wires)
     assert all(r["incumbent"] is None and r["lower"] == 0 for r in initial["releases"])
     assert initial["next_batches"][0]["seed"]
     results = []
@@ -965,9 +1030,19 @@ def test_shared_table_incumbent_replays_six_bytes_and_keeps_unseeded_challenger(
     def run():
         return continuous_proposals(request, templates, {n:[n] for n in costs}, costs, receipt,
             dict(fixed_resident=[0], blocks=rows), catalog, [], serving_rates=dict.fromkeys(templates, {512,640}),
-            blob_directory=tmp_path)
+            blob_directory=tmp_path, layer_indices={"a": 7, "b": 7}, fit_identity="draw")
     held = costs["b"].pop(high)
+    request["adaptive"]["fit_identity"] = "wrong"
+    with pytest.raises(ValueError, match="fit identity"):
+        run()
+    request["adaptive"]["fit_identity"] = "draw"
+    for layers in ({"a": 7, "b": 8}, {"a": 7.}, {"unknown": 7}):
+        request["adaptive"]["layers"] = layers
+        with pytest.raises(ValueError, match="topology layer_index"):
+            run()
+    request["adaptive"]["layers"] = {"a": 7}
     open_gap = run()
+    assert open_gap["next_batches"][0]["layer_bundle"] == 7
     assert high in open_gap["qualified_formats"]["b"]
     assert open_gap["acquisition"]["releases"][0]["dual_lower"] == 0.
     assert open_gap["acquisition"]["releases"][0]["incumbent"] == 1.
@@ -1008,14 +1083,15 @@ def test_mixed_profile_request_uses_physical_member_floors():
     assert doc["missing_censuses"] == [dict(block="block", assignment={"a":hi, "b":lo}, profile="mixed")]
 
 
-def test_reopen_nonadjacent_profile_at_no_charge():
+@pytest.mark.parametrize("cost,last", [(4096,512), (4098,544)])
+def test_reopen_or_add_a_profile_at_no_charge(cost, last):
     storage = RoutedStorage(BF, resolve_activation_contract(BF), "sm_121", "value", 512, 512, (("a"*64,)*3,)*4)
-    costs = [(4097,2149,101)]*2 + [(4197,2049,101), (4098,2149,1)]
+    costs = [(4097,2149,101)]*2 + [(4197,2049,101), (cost,2149,1)]
     curves = {u: curve(u, dict(zip((512,528,544), costs[e] if u.endswith("down_proj") else (1,1,1))),
                        structure="routed_moe") for i,u in enumerate(experts()) for e in [i//3]}
     result = partition_experts(curves, storage, max_classes=3, byte_price=1).choice
     assert [result.assignments[f"a.experts.{e}.down_proj"] for e in range(4)] == [
-        f"{BF}_R{q}" for q in (512,512,528,512)]
+        f"{BF}_R{q}" for q in (512,512,528,last)]
 
 
 def test_verified_latency_excludes_challenger_before_bounds():
@@ -1055,8 +1131,8 @@ def test_routed_requests_obey_class_and_assignment_byte_limits():
     assert result["releases"][0]["lower"] <= 10
 
 
-@pytest.mark.parametrize("count,extra,case,winners", [(4,0,"shared",()), (4,0,"distinct",()), (8,65536,"shared",()),
-    (8,65544,"shared",(7,)), (8,65544,"reverse",(0,)), (8,131080,"shared",(6,7))])
+@pytest.mark.parametrize("count,extra,case,winners", [(4,0,"shared",()), (4,0,"distinct",()), (8,65535,"shared",()),
+    (8,65536,"shared",(7,)), (8,65536,"reverse",(0,)), (8,131072,"shared",(6,7))])
 def test_grouped_routed_acquisition_at_tight_caps(tmp_path, count, extra, case, winners):
     from tessera.alphabet import BF16_GRID
     from tessera.unit_artifact import build_unit_artifact
@@ -1084,7 +1160,6 @@ def test_grouped_routed_acquisition_at_tight_caps(tmp_path, count, extra, case, 
         for i, u in enumerate(units):
             target = max(0,2-i//6) if case == "reverse" else min(2,i//6)
             costs[u][fmt] = dict(b2=abs(j-target) if u.endswith("w2") else j, wire_sha256=catalog[fmt][u]["blob_sha256"])
-    # Each 512 x 512 down projection adds two bits per weight. The second class adds 8 bytes.
     cap = backings[0][0] + extra
     request = dict(platform="sm_121", reference_formats={"m":lo}, max_classes=limit, adaptive={}, budgets=[dict(resident_bytes=cap)])
     result = adaptive_proposals(request, {ref:info}, {"m":units}, costs, acquisition_receipt(ops, backings),

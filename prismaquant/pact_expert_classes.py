@@ -87,7 +87,7 @@ def _routed_rates(family, activation, platform, library, hidden, intermediate, t
     from tessera.errors import GrammarError
     from tessera.fragment_geometry import require_routed_stack
     from tessera.grammar import Q256_UNIT
-    from tessera.metadata import ROUTES, TESSERA_NVFP4, routed_native_library
+    from tessera.metadata import ROUTES, TESSERA_BF16, TESSERA_NVFP4, routed_native_library
     from tessera.serving_plan import family_for
     from tessera.export_serving import routed_unit_rank_cut
     from tessera.routed_fused import fused_routed_unit_shape_refusal
@@ -95,7 +95,8 @@ def _routed_rates(family, activation, platform, library, hidden, intermediate, t
     if projection not in PROJECTIONS or type(tp) is not int or tp < 1 or not 0 <= rank < tp:
         raise ValueError("invalid routed projection or rank")
     native = family_for(get_tessera_family(family).payload_grid())
-    library = routed_native_library(native, {"native_library":library, "activation_contract":activation}, projection)
+    routed_native_library(native, {"native_library":library, "activation_contract":activation}, projection)
+    window_family = "value" if native == TESSERA_BF16 else "e4m3"
     down = projection == "down_proj"
     rows, cols = (hidden, intermediate) if down else (intermediate, hidden)
     if intermediate % tp:
@@ -118,7 +119,7 @@ def _routed_rates(family, activation, platform, library, hidden, intermediate, t
                 if cut["cols"] < 256 or cut["cols"] % col_mult or cut["rows"] <= 0 or cut["rows"] % row_mult:
                     continue
             elif platform.startswith("sm_"):
-                if fused_routed_unit_shape_refusal(library,projection.removesuffix("_proj"),rows=cut["rows"],
+                if fused_routed_unit_shape_refusal(window_family,projection.removesuffix("_proj"),rows=cut["rows"],
                         cols=cut["cols"],rates=cut["rates"],window_bits=cut["window_bits"]):
                     continue
         except GrammarError:

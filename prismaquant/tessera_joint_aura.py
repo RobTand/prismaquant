@@ -27,7 +27,8 @@ import time
 from types import SimpleNamespace
 
 from .cost_stage_checkpoint import (
-    MANIFEST_SCHEMA, MAX_UNIT_IO_WORKERS, _load_unit, atomic_write_bytes, canonical_json_sha256,
+    MANIFEST_SCHEMA, MAX_UNIT_IO_WORKERS, _load_unit, atomic_write_bytes, atomic_write_json,
+    canonical_json_sha256,
     canonical_json_sha256_normalized,
     prepare_journal, unit_path, write_unit,
     _drive_ordered_units as _drive_ordered_walk,
@@ -45,10 +46,11 @@ from .residency_map import (
 )
 from .digests import (
     DIRECT_UTF8_STRICT, INSERTION_ASCII_SPACED_LAX, bytes_sha256hex, file_digest_sha256hex,
-    file_sha256hex, indent2_json_file_bytes, newline_utf8_sha256,
+    file_sha256hex, newline_utf8_sha256,
     length_framed_bytes_sha256,
 )
 from .file_identity import file_stat_signature
+from .io_spans import read_proc_io
 from .joint_run_progress import log_progress
 from .stage_inputs import (
     bound as _bound, read_bound as _read_bound, require as _require, same as _same,
@@ -162,10 +164,6 @@ def _read_wire_bytes(wire, size):
     _same(_stat_signature(wire.lstat()), _stat_signature(before),
           f"{wire}: wire changed during its content read")
     return blob
-
-
-def _json(path, value):
-    atomic_write_bytes(Path(path), indent2_json_file_bytes(value))
 
 
 def _require_sha256(value, where):
@@ -514,7 +512,7 @@ def _synthesize_render_from_wire(render, *, wire, record, name, fmt, shape, read
              f"{name}@{fmt}: decoded wire is not the census BF16 render")
     marker = _render_origin_marker_path(render)
     Path(render).parent.mkdir(parents=True, exist_ok=True)
-    _json(marker, {"schema": RENDER_ORIGIN_SCHEMA, "render_origin": "synthesized_from_wire",
+    atomic_write_json(marker, {"schema": RENDER_ORIGIN_SCHEMA, "render_origin": "synthesized_from_wire",
                    "unit": name, "format_name": fmt, "wire_sha256": record["blob_sha256"],
                    "wire_file": Path(wire).name})
     _store_rendered_weight_entry(weights={}, cache_dir_path=Path(render).parent,
@@ -1585,10 +1583,14 @@ def _live_targets(runner, names):
 
 def _prepare_file_read_bound(data, *, max_render_bytes):
     """Refuse an oversized later donor before any layer allocates read buffers."""
-    # Render shards are shared by many cells. Keep first-seen path order, but
-    # re-read each distinct size on every call rather than caching file state.
-    render_paths = dict.fromkeys(cell["render"] for cell in data.cells.values())
-    maximum = max(Path(render).stat().st_size for render in render_paths)
+    # Render shards are shared by many cells. Re-read each distinct size on every
+    # call, one IO pool width at a time, and take the results in first-seen order.
+    renders = list(dict.fromkeys(cell["render"] for cell in data.cells.values()))
+    engine, sizes = io_engine.ENGINE, []
+    for start in range(0, len(renders), engine.width):
+        futures = [engine.submit(Path(render).stat) for render in renders[start:start + engine.width]]
+        sizes += [future.result().st_size for future in futures]
+    maximum = max(sizes)
     _require(0 < maximum <= max_render_bytes,
              "original render shard exceeds the declared PWC read buffer budget")
     return maximum
@@ -2453,12 +2455,6 @@ def load_joint_anchor_plan(path, digest, *, projection_runtime=True, defer_pool_
     return config
 
 
-def _io_counters():
-    from .io_spans import read_proc_io
-
-    return read_proc_io()
-
-
 ACTIVATION_SCALE_ENV = "PRISMAQUANT_PROD_ACT_SCALES"
 
 
@@ -2529,9 +2525,9 @@ def build_source_digest_cache(model, out):
     """
     from .streamed_model_identity import build_source_checkpoint_identity
 
-    before = _io_counters()
+    before = read_proc_io()
     identity = build_source_checkpoint_identity(model, digest_cache_path=out)
-    after = _io_counters()
+    after = read_proc_io()
     _require(Path(out).is_file(), f"source digest cache was not written to {out}")
     return {"out": str(out), "sha256": _sha(Path(out)),
             "shards": len(identity["shards"]),
@@ -2848,7 +2844,7 @@ def execute(command, config, *, plan_sha256, prepared=None, resume=False,
                                       "sha256": bytes_sha256hex(session_bytes)}
     runner = source_authentication = qualification_guard = None
     completion_path = completion = output = payload = None
-    started, before_io = time.time(), _io_counters()
+    started, before_io = time.time(), read_proc_io()
     if profiler is not None:
         profiler.enable()
     try:
@@ -3181,7 +3177,7 @@ def execute(command, config, *, plan_sha256, prepared=None, resume=False,
             source_authentication.close()
             source_authentication = None
         if command == "prepare":
-            _json(completion_path, completion)
+            atomic_write_json(completion_path, completion)
             result["prepared"] = {"path": str(completion_path), "sha256": _sha(completion_path)}
         else:
             atomic_write_bytes(output, pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL))
@@ -3197,7 +3193,7 @@ def execute(command, config, *, plan_sha256, prepared=None, resume=False,
         result["env"]["finished_epoch"] = time.time()
         result["phases"].append({"phase": command, "kind": "profile", "start_epoch": started,
                                  "end_epoch": result["env"]["finished_epoch"]})
-        result["io_before"], result["io_after"] = before_io, _io_counters()
+        result["io_before"], result["io_after"] = before_io, read_proc_io()
         # What PrismaBuild's tiers actually served, beside the process's own
         # read counters: the stage's bytes and, on a map of the ram-overlay
         # generation, the tmpfs's own. A stage with no reader is a copy nobody
@@ -3208,7 +3204,7 @@ def execute(command, config, *, plan_sha256, prepared=None, resume=False,
         residency = residency_report()
         if residency is not None:
             result["residency"] = residency
-        _json(root / "results.json", result)
+        atomic_write_json(root / "results.json", result)
         try:
             if runner is not None:
                 runner.shutdown()
@@ -3276,7 +3272,7 @@ def synthesize_renders(config, *, plan_sha256, units=None, device="cpu", log_eve
     if compare:
         record["comparison"] = _compare_mirrored_renders(data)
     if receipt is not None:
-        _json(receipt, record)
+        atomic_write_json(receipt, record)
     return record
 
 

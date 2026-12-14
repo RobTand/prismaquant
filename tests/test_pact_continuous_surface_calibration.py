@@ -12,8 +12,8 @@ SCOPE = FitScope(BF, resolve_activation_contract(BF), "dense", "up", "draw", "wi
 CONFORMAL = "group_split_conformal"
 
 
-def curve(unit="target", left=1., right=1., lo=512):
-    rows = {f"{BF}_R{q}": dict(b2=y, shape=[512, 512]) for q, y in [(lo, left), (lo+128, right)]}
+def curve(unit="target", left=1., right=1., lo=512, gap=128):
+    rows = {f"{BF}_R{q}": dict(b2=y, shape=[512, 512]) for q, y in [(lo, left), (lo+gap, right)]}
     return B2Curve.fit(unit, BF, "dense", SCOPE.activation_contract, rows)
 
 
@@ -73,14 +73,21 @@ def test_hinge_refuses_a_shifted_target_inside_its_own_endpoints():
     assert unknown.extrapolation and unknown.role_layers == 0 and unknown.upper == inf
 
 
-def test_zero_samples_do_not_extend_the_positive_lattice_for_a_role_or_pool():
-    rows = [r for layer in range(2) for r in (sample(layer), sample(layer, "zero", 0., 528, level=0.))]
+@pytest.mark.parametrize("log_offset,additive_offset", [(128, 16), (16, 128)])
+def test_gap_lattices_use_only_their_own_residuals_for_a_role_or_pool(log_offset, additive_offset):
+    log_curve, zero = curve(gap=256), curve("zero", 0., 0., gap=256)
+    rows = [r for i in range(2) for r in (
+        replace(sample(i, loss=3.), curve=log_curve, q=512+log_offset),
+        replace(sample(i, loss=1e-14), curve=zero, q=512+additive_offset))]
     model = PilotCalibration(rows, min_samples=2)
-    assert model.estimate(curve(), 576, SCOPE, 2).interval_type == "log"
-    assert model.estimate(curve(left=0., right=0.), 528, SCOPE, 2).interval_type == "additive"
     for role in ("up", "down"):
-        band = model.estimate(curve(), 528, replace(SCOPE, role=role), 2)
-        assert (band.lower, band.upper) == (0., inf)
+        for c, step, kind, scale in [(log_curve, log_offset, "log", log(3.)), (zero, additive_offset, "additive", 1e-14)]:
+            for offset in range(16, 256, 16):
+                band = model.estimate(c, 512+offset, replace(SCOPE, role=role), 2)
+                if step == 128 and offset != 128:
+                    assert (band.lower, band.upper, band.evidence_count) == (0., inf, 0)
+                else:
+                    assert (band.interval_type, band.scale, band.evidence_count) == (kind, scale, 2)
 
 
 def test_relabelled_copies_do_not_meet_the_evidence_threshold():

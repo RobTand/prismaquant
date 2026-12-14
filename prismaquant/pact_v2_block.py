@@ -30,7 +30,7 @@ class SlicedOperatorUse(OperatorUse):
 
 
 def _check_fused_timing(source, sites):
-    coverage.require(source in ("measured_whole_tuple", "lane_additive_fused_v1", "routed_class_additive_v1", "rate_bracket_v1"), f"unknown fused timing source {source!r}")
+    coverage.require(source in ("embedding_lookup_v1", "measured_whole_tuple", "lane_additive_fused_v1", "routed_class_additive_v1", "rate_bracket_v1"), f"unknown fused timing source {source!r}")
     coverage.require(not sites, f"{source} includes the site effect. Only isolated split-reader times can declare sites")
 
 

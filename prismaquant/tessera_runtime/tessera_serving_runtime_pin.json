@@ -1,10 +1,10 @@
 {
   "schema": "prismaquant.tessera_serving_runtime_pin.v2",
   "repository": "https://github.com/RobTand/tessera.git",
-  "commit": "8c6fa26cd7fe84701ea90897f3bf75d143217799",
-  "version": "0.1.0",
-  "version_is_release": false,
-  "contract_sha256": "dbca0f83ef2f5e0050c6125bb18d69c28596aa70ed41a669ecec895e14faa6f1",
+  "commit": "d5fab08085aa2551cfaa8a69d392cc5c262f7fb9",
+  "version": "1.89.0",
+  "version_is_release": true,
+  "contract_sha256": "5884ee14d92bb99e795b2795fa428df68aa50be722a9f69efba2c80d727565f7",
   "runtime_contract_schema": "tessera.runtime-contract.v1",
   "plugin_entry_point": "tessera = tessera.serving:register",
   "serving_residency_env": "TESSERA_SERVE_MODE",
@@ -197,6 +197,11 @@
       "name": "tessera-wire-rs.so",
       "filename_glob": "memfd:tessera-wire-rs.so*",
       "match": "basename_fnmatch",
+      "abi_version": 3,
+      "sha256": {
+        "aarch64": "03aa49847d8a7eec56695204d9516e6ef5c8a2792698ee4c0e30396fae8eb870",
+        "x86_64": "02d61b7a2d4083b98b0ca71bf293ecb516f13735ffda3e869c94b473781d2325"
+      },
       "when_unavailable": {
         "status": "substituted",
         "decoder": "python_reference"

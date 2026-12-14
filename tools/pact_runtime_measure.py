@@ -381,6 +381,9 @@ def _measure_arm(stage, spec, base, output):
         require(codec.encoded(config) == codec.encoded(source_model_config(plan)),
                 "export changed the source configuration")
         modules, assignment = deployed(plan, topo, manifest, config=config, files=binding["files"], contract=contract)
+        emb = plan.get("embedding", {})
+        if "formats" in emb and assignment[emb["owner"]] == "BF16":
+            require(emb["owner"] in quantization["ignore"], "stock embedding missing from ignore")
         # The embedding and MTP sidecars have no block operator, so they have no label, launch record or scale here.
         dispatched = dispatched_modules(plan, modules)
         validate_serving_targets(
@@ -391,7 +394,10 @@ def _measure_arm(stage, spec, base, output):
 
             _, expected_order = stage2_placement(spec, base, topo, assignment, spec.get("arm", "Stage 2"))
         if stage == "stage4" and kind == "uniform":
-            require(len(set(assignment.values()) | {info["format"] for info in dispatched.values()}) == 1, "uniform control requires one exact format")
+            formats = {f for n, f in assignment.items() if n != emb.get("owner")}
+            require(len(formats | {info["format"] for info in dispatched.values()}) == 1
+                    and ("formats" not in emb or assignment[emb["owner"]] == emb["reference_format"]),
+                    "uniform control requires one exact format and the reference lookup")
         rank_frames = bind_export(checkpoint, plan, binding, modules=modules, campaign=spec)
         if stage == "stage4" and rank_frames:
             prices = read_pin(base, spec["prices"])
@@ -407,7 +413,7 @@ def _measure_arm(stage, spec, base, output):
         info["fixed"] = name in topo["fixed_wire_manifest"]
         info["local_role_rows"], info["local_shape"] = local_geometry(info, plan)
     names = {name: plan["runtime_modules"][name] for name in dispatched}
-    gather = None if is_teacher else plan.get("embedding", {}).get("runtime_module")
+    gather = None if is_teacher or emb.get("owner") not in modules else emb["runtime_module"]
     snapshot.require_unchanged()
     from vllm import LLM, SamplingParams
 
@@ -541,12 +547,8 @@ def _measure_arm(stage, spec, base, output):
         extensions = call("extensions")
         if bank_sha256 is not None:
             _verify_loaded_bank_records(bank_sha256, expected_bank_so, extensions)
-        wire = {m:info["container_bytes"] for m,info in modules.items()}
-        sidecars = {m: info for m, info in modules.items() if m not in dispatched}
-        if sidecars:
-            from prismaquant.pact_checkpoint_files import audit_wires
-            # No operator measures a sidecar. Stage 4 and the selection compare its served bytes with these digests.
-            sidecars = dict(wire_digests=audit_wires(checkpoint, sidecars, complete=False))
+        from prismaquant.pact_checkpoint_files import wire_census
+        wires = wire_census(checkpoint, modules, manifest, binding)
         rank_files = []
         for r in ranks:
             operators = {}
@@ -560,14 +562,14 @@ def _measure_arm(stage, spec, base, output):
                     launches={ph:[rr[m]["symbol"],rr[m]["decoder"]] for ph,rr in records[r].items()})
             census = dict(**inventories[r], native_extensions=extensions[r], measurement=measurement, operators=operators, arm=spec["arm"], checkpoint_manifest_sha256=manifest_ref["sha256"],
                 isolated_stream_prime_cycles=spec["isolated_stream_prime_cycles"], placement=spec["placement"],
-                wire_container_bytes=wire, operative_scales=scales, isolated=times[r], launch_records=records[r], runtime=runtime,
-                **sidecars)
+                operative_scales=scales, isolated=times[r], launch_records=records[r], runtime=runtime,
+                **wires)
             if plan.get("mixed_specs") or spec.get("mixed_specs"):
                 census["price_checks"] = capture_price_checks(contract, census, modules, plan, spec["image"])
             if degree > 1:
                 frames = rank_frames[r]
                 census["rank_frames_sha256"] = codec.sha256(frames)
-                require(frames.keys() == wire.keys(), "incomplete producer rank frame roster")
+                require(frames.keys() == wires["wire_container_bytes"].keys(), "incomplete producer rank frame roster")
                 census["export_binding_sha256"] = spec["export_binding"]["sha256"]
                 census["rank_wire_bytes"] = {m:sum(f["bytes"] for f in table.values()) for m,table in frames.items()}
             census_ref = write(output,f"census-rank-{r}.json",codec.encoded(census))
@@ -584,7 +586,7 @@ def route_capture_job(spec, base, output):
     require_spark_host()
     from safetensors.torch import save_file
     from prismaquant.pact_campaign_io import campaign_experts, verify_route_populations
-    from prismaquant.pact_campaign_probe import capture_routes, native_teacher, read_tensors
+    from prismaquant.pact_campaign_probe import capture_routes, capture_teacher, campaign_capture_guard, read_tensors
     from prismaquant.digests import file_sha256hex
 
     plan = read_pin(base, spec["plan_inputs"])
@@ -592,16 +594,16 @@ def route_capture_job(spec, base, output):
     topo = read_pin(base, spec["topology"])
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "different route topology")
     require(spec["image"].endswith("@"+os.environ["PACT_IMAGE_DIGEST"]), "different route capture image")
-    model, profile, _ = native_teacher(plan, spec, base, output)
-    modules = {profile.live_to_recipe_name(n): m for n, m in model.named_modules()}
-    stacks = {layout["layer"]: modules[name] for name, layout in plan["stacks"].items()}
-    require(len(stacks) == len(plan["stacks"]) > 0, "route capture needs one expert stack per routed layer")
     splits = {k: read_tensors(base, spec[k+"_ids"])["input_ids"] for k in ("fit", "gate")}
     inputs = verify_route_populations(spec, base, plan, splits)
     splits = {k: ids.long().cuda() for k, ids in splits.items()}
     path = output / "routing_traces.safetensors"
-    # The batch is a campaign property: Stage 1 checks these routes against forwards of the same batch.
-    save_file(capture_routes(model, stacks, splits, batch=campaign_experts(plan)[1]), path)
+    with capture_teacher(plan, spec, base, output, campaign_capture_guard("cuda")) as (model, profile, stream):
+        modules = {profile.live_to_recipe_name(n): m for n, m in model.named_modules()}
+        stacks = {layout["layer"]: modules[name] for name, layout in plan["stacks"].items()}
+        require(len(stacks) == len(plan["stacks"]) > 0, "route capture needs one expert stack per routed layer")
+        traces = capture_routes(model, stacks, splits, batch=campaign_experts(plan)[1], stream=stream)
+    save_file(traces, path)
     write(output, "routes.json", codec.encoded(dict(inputs=inputs, routing_traces={
         "path": path.name, "sha256": file_sha256hex(path), "byte_count": path.stat().st_size})))
 

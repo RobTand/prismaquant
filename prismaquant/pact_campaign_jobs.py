@@ -1,6 +1,7 @@
 """Write measurement job inputs without opening a CUDA device or starting vLLM."""
 from collections import Counter, defaultdict
-from itertools import groupby
+from itertools import groupby, pairwise, permutations, product
+from math import ceil, inf
 from os.path import commonpath
 from pathlib import Path
 import re
@@ -12,10 +13,11 @@ from .wire_producer_contract import wire_producer_images
 from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
 from .io_engine import DigestVerifyPool
 from .rust_engines import fleet_root
-from .pact_campaign_plan import assignment_menus, candidate_format, output_head_tensor, refinement_blocks, refinement_domain
+from .pact_campaign_plan import assignment_menus, candidate_format, output_head_tensor, refinement_blocks, refinement_domain, structural_edge_id, wire_unit_shapes
 from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, WIRE_PLACEMENT, X86_PLACEMENT, catalog_roles, lane_bound, placement_feasible, placement_layout, require_plan_serving_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, recorded_trace_digests, trace_digests, trace_pins, write
 from .pact_campaign_io import expected_wire_producer, require_wire_producer_receipt, sensitivity_shards_digest
+from .pact_campaign_io import Stage2TokenWindows, stage2_split, owns_lookup, route_capture_input_dirs
 from .pact_shard_planner import HostEnvelope, LayerCostProfile, ShardPlan, plan_shards
 from .pact_planning_contracts import NumericClass, expected_numeric_class
 from .pact_wire_catalog import check_wire_origins, physical_role, physical_wire_copies
@@ -54,12 +56,12 @@ def execution_order(spec, base, roster):
 
 
 def plan_placements(spec, base, output):
-    """Expand cyclic runs of menu choices into complete Stage 2 assignments."""
+    """Expand explicit patterns and synthesize matched Stage 2 placements."""
     topology = read_pin(base, spec["topology"])
     blocks = placement_blocks(spec, base, topology)
     domain = refinement_domain(spec, base, topology, serving_image=spec.get("image"))
-    assignments, placements = {}, []
-    for name, policy in spec["arms"].items():
+    assignments, placements = {}, _Placements()
+    for name, policy in spec.get("arms", {}).items():
         campaign_label(name)
         pattern = policy["pattern"]
         width = policy["run_length"]
@@ -87,12 +89,23 @@ def plan_placements(spec, base, output):
                         fmt = None
                 require(fmt is not None, f"placement choice outside {block['module']}")
             assignment.update(dict.fromkeys(block["members"], fmt))
-        placements.append(require_placement(blocks, topology, layout, assignment, name, domain=domain))
         assignments[name] = layout, assignment
+    for prefix, policy in spec.get("synthesize", {}).items():
+        campaign_label(prefix)
+        require("execution_order" in spec, "mixed placement layout needs the measured execution order")
+        for suffix, layout, assignment in _synthesize(blocks, domain, topology, **policy):
+            name = f"{prefix}-{suffix}"
+            require(name not in assignments, f"duplicate placement {name}")
+            assignments[name] = layout, assignment
     require(assignments, "empty placement set")
-    require_submitted_pairs(placements)
+    for name, (layout, assignment) in assignments.items():
+        require_placement(blocks, topology, layout, assignment, name, domain=domain, placements=placements)
+    placements.require_submitted_pairs(len(assignments))
+    emb = read_pin(base, spec["plan_inputs"]).get("embedding") if "plan_inputs" in spec else None
     arms = {}
     for name, (layout, assignment) in assignments.items():
+        if emb and "formats" in emb:
+            assignment[emb["owner"]] = emb["reference_format"]
         arms[name] = dict(placement=dict(layout=layout), assignment=write(output, f"{name}.json", codec.encoded(assignment)))
         if domain:
             arms[name]["refinement_domain"] = job_pins(spec["refinement_domain"], base)
@@ -111,7 +124,201 @@ def _placement_lane(fmt):
     return fmt.split("_R")[0], fmt.partition("@")[2]
 
 
-def require_placement(blocks, topology, layout, assignment, name, *, domain=None):
+def _fixed_counts(topology):
+    from .pact_platform_tiers import format_family
+
+    return Counter(format_family(fmt) if fmt == "BF16" else fmt.split("_R")[0]
+                   for fmt in topology.get("fixed_wire_manifest", {}).values() if fmt != "PASSTHROUGH")
+
+
+def _shared_lanes(per_unit):
+    return set.intersection(*({_placement_lane(f) for f in menu} for menu in per_unit.values()))
+
+
+def _edges(blocks):
+    by_name = {b["module"]: b for b in blocks}
+    return [structural_edge_id(by_name, a, b) for a, b in pairwise(by_name)]
+
+
+def _crossings(edges, menus):
+    return {(edge, a, b) for edge, (left, right) in zip(edges, pairwise(menus), strict=True)
+            for a in left for b in right if a != b}
+
+
+def _observed_crossings(edges, path):
+    return {(e, a, b) for e, (a, b) in zip(edges, pairwise(path), strict=True) if a != b}
+
+
+def _cycle_cover(edges, families, required, size, minimum):
+    """Try to attain the arm lower bound with one repeat on a common edge per arm."""
+    n = len(edges) + 1
+    frequency = Counter(edges)
+    held = tuple(families[i % len(families)] for i in range(n))
+    counts = Counter(held)
+    candidates = {}
+    for cycle in permutations(families):
+        path = tuple(cycle[i % len(cycle)] for i in range(n))
+        for i, edge in enumerate(edges):
+            if frequency[edge] == 1:
+                continue
+            fit = path[:i+1] + path[i:-1]
+            if n % len(cycle) == 2 and Counter(fit) != counts:
+                # Replace one family instead of shifting the whole suffix.
+                fit = path[:i+1] + path[i:i+1] + path[i+2:]
+            if Counter(fit) == counts:
+                candidates[fit] = _observed_crossings(edges, fit)
+    need = Counter(dict.fromkeys(required, minimum))
+    arms = []
+    for _ in range(size):
+        if not candidates:
+            return
+        def score(path):
+            hits = candidates[path] & need.keys()
+            return sum(frequency[e] == 1 for e, _, _ in hits), len(hits)
+        best = max(candidates, key=score)
+        need -= Counter(candidates.pop(best))
+        arms.append(best)
+    if not need:
+        return [held, *arms]
+
+
+def _path_cover(edges, menus, required, size, minimum):
+    """Select one path per arm through the legal menus. Arm zero has no repeats."""
+    from scipy.optimize import Bounds, LinearConstraint, milp
+    from scipy.sparse import coo_matrix
+
+    costs, integer, entries, lower, upper = [], [], [], [], []
+    def variable(cost=0, *, binary=False):
+        costs.append(cost)
+        integer.append(int(binary))
+        return len(costs) - 1
+
+    def constrain(positive, negative=(), lo=0, hi=0):
+        entries.extend((len(lower), j, 1) for j in positive)
+        entries.extend((len(lower), j, -1) for j in negative)
+        lower.append(lo)
+        upper.append(hi)
+
+    frequency = Counter(edges)
+    paths, witnesses = [], defaultdict(list)
+    for arm in range(size + 1):
+        positions = [{f: variable(binary=True) for f in menu} for menu in menus]
+        for position in positions:
+            constrain(position.values(), lo=1, hi=1)
+        for family in sorted(set().union(*menus)):
+            used = [p[family] for p in positions if family in p]
+            if arm:
+                constrain(used, [p[family] for p in paths[0] if family in p])
+            else:
+                constrain(used, lo=1, hi=inf)
+        paths.append(positions)
+        repeats, hits = [], defaultdict(list)
+        for edge, (left, right) in zip(edges, pairwise(positions), strict=True):
+            # Each arc carries the choice at both endpoints. Minimize repeats first,
+            # then the number of repeats on edges that occur only once.
+            arcs = {}
+            for a, b in product(left, right):
+                if a != b:
+                    arcs[a, b] = variable()
+                    hits[edge, a, b].append(arcs[a, b])
+                elif arm:
+                    arcs[a, b] = variable(size * len(edges) + 1 + (frequency[edge] == 1))
+                    repeats.append(arcs[a, b])
+            for side, position in enumerate((left, right)):
+                for f, choice in position.items():
+                    constrain([j for pair, j in arcs.items() if pair[side] == f], [choice])
+        if arm:
+            constrain(repeats, lo=1, hi=inf)
+            for key in sorted(required):
+                seen = variable()
+                constrain(hits[key], [seen], hi=inf)
+                witnesses[key].append(seen)
+    for seen in witnesses.values():
+        constrain(seen, lo=minimum, hi=inf)
+    rows, columns, data = zip(*entries)
+    matrix = coo_matrix((data, (rows, columns)), shape=(len(lower), len(costs)))
+    result = milp(costs, integrality=integer, bounds=Bounds(0, 1), constraints=LinearConstraint(matrix, lower, upper),
+                  options={"mip_rel_gap": 0.})
+    if result.status == 2:
+        return
+    require(result.success, f"Stage 2 placement optimization failed: {result.message}")
+    return [tuple(next(f for f, j in p.items() if result.x[j] > .5) for p in path) for path in paths]
+
+
+def _synthesize(blocks, domain, topology, families, min_edge_arms=1, min_arms=1):
+    require(isinstance(families, list) and all(isinstance(f, str) and f for f in families)
+            and len(set(families)) == len(families) >= 2, "specify distinct active families")
+    require(all(type(n) is int and n > 0 for n in (min_arms, min_edge_arms)), "invalid placement arm minimum")
+    choices = []
+    for block in blocks:
+        units = assignment_menus(block, domain)
+        table = {}
+        for lane in sorted(_shared_lanes(units)):
+            if lane[0] in families:
+                table.setdefault(lane[0], {u: min(f for f in menu if _placement_lane(f) == lane)
+                                           for u, menu in units.items()})
+        require(table, f"no active family at {block['module']}")
+        choices.append(table)
+    menus = [tuple(table) for table in choices]
+    active = sorted(set().union(*menus))
+    require(set(active) | _fixed_counts(topology).keys() == set(families) and len(active) >= 2,
+            "active families differ from the variable menus and fixed frames")
+    edges = _edges(blocks)
+    required = _crossings(edges, menus)
+    frequency = Counter(edges)
+    demand = Counter(edge for edge, _, _ in required)
+    require(required and len(edges) >= 2, "no mixed blocked placement")
+    lower = max(min_arms, min_edge_arms, ceil(len(required) * min_edge_arms / (len(edges) - 1)),
+                *(ceil(n * min_edge_arms / frequency[e]) for e, n in demand.items()))
+    paths = None
+    if len(active) <= 3 and all(len(menu) == len(active) for menu in menus):
+        paths = _cycle_cover(edges, active, required, lower, min_edge_arms)
+    if not paths:
+        for size in range(lower, max(min_arms, len(required) * min_edge_arms) + 1):
+            paths = _path_cover(edges, menus, required, size, min_edge_arms)
+            if paths:
+                break
+    require(paths, f"no matched blocked coverage for {sorted(required)}")
+    covered = Counter(key for path in paths[1:] for key in _observed_crossings(edges, path))
+    require(all(covered[key] >= min_edge_arms for key in required)
+            and all(Counter(path) == Counter(paths[0]) for path in paths), "invalid synthesized placement cover")
+    for i, path in enumerate(paths):
+        assignment = {u: fmt for table, f in zip(choices, path, strict=True) for u, fmt in table[f].items()}
+        yield (f"fit-{i}" if i else "gate"), ("blocked" if i else "alternating"), assignment
+
+
+class _Placements:
+    def __init__(self):
+        self.fit = defaultdict(list)
+        self.held = {}
+        self.required = set()
+        self.covered = set()
+        self.feasible = set()
+
+    def add(self, blocks, menus, families, counts, layout):
+        edges = _edges(blocks)
+        active = frozenset(counts)
+        self.required.update(_crossings(edges, [menu & active for menu in menus]))
+        if layout == "blocked":
+            self.fit[active].append(counts)
+            self.covered.update(_observed_crossings(edges, families))
+        else:
+            require(active not in self.held, f"duplicate alternating placement for {sorted(active)}")
+            self.held[active] = counts
+
+    def require_submitted_pairs(self, arm_count):
+        for active, counts in self.held.items():
+            partners = self.fit.get(active)
+            if partners:
+                require(counts in partners, "held-out family counts differ from submitted fit")
+        missing = self.required - self.covered
+        # A lone gate arm is a separate held-out measurement. It never supplies fit evidence.
+        if missing and (self.fit or arm_count > 1):
+            raise ValueError(f"missing {len(missing)}/{len(self.required)} Stage 2 cross-family edges in fit arms. "
+                             f"Add blocked placements for {sorted(missing)}")
+
+
+def require_placement(blocks, topology, layout, assignment, name, *, domain=None, placements=None):
     require(assignment.keys() == {unit for block in blocks for unit in block["members"]},
             f"{name}: placement assignment differs from the topology roster")
     menus, families = [], []
@@ -121,26 +328,26 @@ def require_placement(blocks, topology, layout, assignment, name, *, domain=None
         require(len(contracts) == 1 and all(assignment[u] in menu for u, menu in per_unit.items()),
                 f"{name}: assignment outside {block['module']}")
         if layout != "uniform":
-            shared = set.intersection(*({_placement_lane(f) for f in menu} for menu in per_unit.values()))
-            menus.append({family for family, _ in shared})
+            menus.append(frozenset(family for family, _ in _shared_lanes(per_unit)))
         families.append(contracts.pop()[0])
     require(placement_layout(families) == layout, f"{name}: layout differs from the selected families")
     counts = Counter(families)
-    from .pact_platform_tiers import format_family
-
-    fixed = Counter(format_family(fmt) if fmt == "BF16" else fmt.split("_R")[0]
-                    for fmt in topology.get("fixed_wire_manifest", {}).values()
-                    if fmt != "PASSTHROUGH")
+    fixed = _fixed_counts(topology)
     if layout == "uniform":
         require(len(counts.keys() | fixed.keys()) == 1,
                 f"{name}: fixed frames differ from the uniform bootstrap family")
     else:
-        require(placement_feasible(menus, counts=counts),
-                f"{name}: no blocked and alternating placements with equal family counts in the measured order")
+        key = tuple(menus), frozenset(counts.items())
+        if placements is None or key not in placements.feasible:
+            require(placement_feasible(menus, counts=counts),
+                    f"{name}: no blocked and alternating placements with equal family counts in the measured order")
+        if placements is not None:
+            placements.feasible.add(key)
+            placements.add(blocks, menus, families, counts + fixed, layout)
     return layout, counts + fixed
 
 
-def stage2_placement(spec, base, topology, assignment, name):
+def stage2_placement(spec, base, topology, assignment, name, *, placements=None):
     placement = spec.get("placement")
     require(isinstance(placement, dict) and "layout" in placement, f"{name}: missing Stage 2 placement")
     layout = placement["layout"]
@@ -148,19 +355,27 @@ def stage2_placement(spec, base, topology, assignment, name):
     require(layout == "uniform" or ordered, "mixed measurement needs the bootstrap execution order")
     blocks = placement_blocks(spec | placement, base, topology)
     domain = refinement_domain(spec, base, topology, serving_image=spec.get("image"))
-    result = require_placement(blocks, topology, layout, assignment, name, domain=domain)
+    if "plan_inputs" in spec and (emb := read_pin(base, spec["plan_inputs"]).get("embedding")) and "formats" in emb:
+        assignment = dict(assignment)
+        require(assignment.pop(emb["owner"], None) == emb["reference_format"], "different Stage 2 embedding reference")
+    result = require_placement(blocks, topology, layout, assignment, name, domain=domain, placements=placements)
     return result, tuple(block["module"] for block in blocks) if ordered else None
 
 
-def require_submitted_pairs(placements):
-    fit = defaultdict(list)
-    for layout, counts in placements:
-        if layout == "blocked":
-            fit[frozenset(counts)].append(counts)
-    for layout, counts in placements:
-        partners = fit.get(frozenset(counts))
-        if layout == "alternating" and partners:
-            require(counts in partners, "held-out family counts differ from submitted fit")
+def _check_stage2_windows(base, common, requests):
+    keys = {"fit_ids", "gate_ids"}
+    if not any((keys | {"phases"}) & request.keys() for request in requests):
+        return
+    require(all(keys <= request.keys() for request in requests), "Stage 2 requires fit_ids and gate_ids pins")
+    refs = {split: requests[0][f"{split}_ids"] for split in ("fit", "gate")}
+    require(all(request[f"{split}_ids"] == ref for request in requests for split, ref in refs.items()),
+            "Stage 2 arms use different fit_ids or gate_ids pins")
+    windows = Stage2TokenWindows.from_pins(base, refs)
+    for request in requests:
+        windows.add(stage2_split(request["placement"]["layout"]), request.get("phases"))
+    if "phases" in common:
+        for split in refs.keys() - windows.coordinates.keys():
+            windows.add(split, common["phases"])
 
 
 def job_pins(value, base, *, directories=None):
@@ -286,7 +501,7 @@ def _wire_mount_roots(wires, blocked):
     return {Path(commonpath(paths)) for paths in branches.values()}
 
 
-def _shard_groups(spec, base, plan, topology, common):
+def _shard_groups(spec, base, plan, blocks, common):
     from .pact_campaign_plan import requested_formats
     stage = spec["stage"]
     planned = "stage1_planning" in spec
@@ -304,7 +519,6 @@ def _shard_groups(spec, base, plan, topology, common):
         sparse = wire_formats
     if stage == "stage1" and sparse == {} and wire_formats:
         return
-    blocks = refinement_blocks(plan, topology, common, base)
     if sparse is not None:
         require(isinstance(sparse, dict) and sparse and sparse.keys() <= {u for b in blocks for u in b["members"]},
                 "unknown sparse job members")
@@ -336,12 +550,71 @@ def _shard_groups(spec, base, plan, topology, common):
             yield name, dict(shards=bundle), None
 
 
+WIRE_HOSTS = {
+    "aarch64-cuda": [HostEnvelope(h, 120 << 30) for h in WIRE_PLACEMENT["aarch64-cuda"]["allowed_hosts"]],
+    "x86_64-rocm": [HostEnvelope(h, 12 << 30, host_bytes=61 << 30, uma=False)
+                    for h in WIRE_PLACEMENT["x86_64-rocm"]["allowed_hosts"]],
+}
+
+
+def _wire_estimate(inputs, blocks, shapes, recipes):
+    work = count = peak = 0
+    complete = True
+    for sub in inputs.get("shards", [inputs]):
+        block = blocks[sub["block"]]
+        selected = sub.get("unit_formats")
+        if selected is None:
+            menu = [fmt for _, fmt in block.get("candidate_formats", ())]
+            selected = dict.fromkeys(block["members"][sub["start"]:sub["end"]], menu)
+        for name, formats in selected.items():
+            n = max(1, len({recipes.get(fmt, fmt) for fmt in formats}))
+            count += n
+            if name not in shapes:
+                complete = False
+                continue
+            rows, cols = shapes[name]
+            work += rows * cols * n
+            # Tessera #2964/#3067 encoder workspace plus Hessian and LDL planes.
+            peak = max(peak, 36 * rows * cols + 16 * cols * cols)
+    return work if complete else None, max(1, count), peak
+
+
+def _wire_platforms(groups, platforms, plan, blocks):
+    shapes = wire_unit_shapes(plan)
+    recipes = {fmt: (entry["grid"], entry["q256"]) for fmt, entry in plan.get("format_entries", {}).items()}
+    capacity = {p: sum(h.speed for h in WIRE_HOSTS[p]) for p in platforms}
+    load = Counter()
+    estimates = [_wire_estimate(inputs, blocks, shapes, recipes) for _, inputs, _ in groups]
+    # Keep all jobs in the same work units when a plan lacks shape metadata.
+    complete = all(work is not None for work, _, _ in estimates)
+    pending = []
+    for i, (work, count, peak) in enumerate(estimates):
+        eligible = [p for p in platforms if all(h.admits(peak, 0) for h in WIRE_HOSTS[p])]
+        require(eligible, f"{groups[i][0]}: estimated wire peak VRAM ({peak} bytes) exceeds all "
+                f"configured wire producers ({', '.join(platforms)})")
+        pending.append((len(eligible), -(work if complete else count), i, eligible))
+    # Credit constrained jobs first, then place the longest remaining jobs first.
+    assigned = {}
+    for _, negative_cost, i, eligible in sorted(pending):
+        cost = -negative_cost
+        p = min(eligible, key=lambda p: ((load[p] + cost) / capacity[p], load[p] / capacity[p], p))
+        assigned[i] = p
+        load[p] += cost
+    return assigned
+
+
 def shard_rows(spec, base, plan, topology):
     """Plan the same row names, bounds and placement before any wire files exist."""
     common = spec["measurement"] | {k: spec[k] for k in ("plan_inputs", "topology", "refinement_domain") if k in spec}
     platforms = sorted((plan.get("environment") or {}).get("producers", {})) if spec["stage"] == "wire-shard" else []
-    for i, (name, inputs, host) in enumerate(_shard_groups(spec, base, plan, topology, common)):
-        platform = platforms[i % len(platforms)] if platforms else "aarch64-cuda"
+    blocks = refinement_blocks(plan, topology, common, base)
+    groups = _shard_groups(spec, base, plan, blocks, common)
+    assigned = {}
+    if platforms:
+        groups = list(groups)
+        assigned = _wire_platforms(groups, platforms, plan, {b["module"]: b for b in blocks})
+    for i, (name, inputs, host) in enumerate(groups):
+        platform = assigned[i] if platforms else "aarch64-cuda"
         placement = WIRE_PLACEMENT[platform]
         if host is not None:
             placement = placement | dict(placement=f"host:{host}", allowed_hosts=[host],
@@ -349,8 +622,11 @@ def shard_rows(spec, base, plan, topology):
         yield dict(name=name, inputs=inputs, platform=platform, placement=placement)
 
 
-def jobs(spec, base, output, published, *, shard_row=None, host_python="python3"):
+def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host_python="python3"):
     stage = spec["stage"]
+    if stage2_arm is not None:
+        require(stage == "stage2" and "arms" not in spec, "expected one planned Stage 2 arm")
+        spec = spec | {"arms": dict([stage2_arm])}
     capture_only = stage in ("capture-routes", "capture-hessians", "capture-mtp-hessians")
     capture = stage in PACT_CAPTURE_STAGES
     serving = stage in PACT_SERVING_STAGES
@@ -502,7 +778,8 @@ def jobs(spec, base, output, published, *, shard_row=None, host_python="python3"
             launcher = str(Path(checkout["source"]) / "tools/pact_host_stage.py")
             return row | dict(argv=[host_python, "-I", "-B", launcher, *row["argv"][3:]])
 
-    catalogs = {}
+    catalogs, verified_routes = {}, {}
+    protected = (*PACT_PROTECTED_TARGETS, SPARK_HOST_FILE.parent, Path(checkout["source"]))
 
     def catalog_wires(ref):
         """The directories of the cached wires and input scales that a catalog pin names. One read per catalog."""
@@ -521,7 +798,14 @@ def jobs(spec, base, output, published, *, shard_row=None, host_python="python3"
         directories = {published.resolve()}
         fields = common | inputs
         if "embedding_wire" in fields:
-            require(stage == "export-arm" and plan.get("embedding"), "embedding_wire requires export-arm with a planned embedding")
+            require(stage in ("stage1", "export-arm") and plan.get("embedding"), "embedding_wire requires a planned embedding")
+        if stage == "stage1" and "formats" in plan.get("embedding", {}):
+            primary = [s for s in inputs.get("shards", [inputs]) if owns_lookup(topology, s)]
+            if primary:
+                # An incremental join already holds the lookup from the original draw.
+                require("embedding_wire" in fields or "unit_formats" in primary[0], "Stage 1 requires the embedding wire pin")
+            else:
+                fields.pop("embedding_wire", None)
         if host := host_row(name, fields):
             rows.append(host)
             return
@@ -581,19 +865,28 @@ def jobs(spec, base, output, published, *, shard_row=None, host_python="python3"
         writable = {results}
         if "source_digest_cache" in payload:
             writable.add(Path(payload["source_digest_cache"]))
-        if stage == "export-arm" and "embedding_wire" in payload:
+        writable_paths = writable | {path.resolve() for path in writable}
+        if "route_capture" in payload and stage in ("capture-hessians", "capture-mtp-hessians", "stage1", "stage2"):
+            prior = route_capture_input_dirs(plan, payload, base, verified=verified_routes)
+            blocked = {*protected, *writable_paths, root, root.resolve(),
+                       *(p for t in tiers or () for p in (Path(t["path"]), Path(t["path"]).resolve()))}
+            require(not any(mount_paths_overlap(path, target) for path in prior for target in blocked),
+                    "route capture overlaps a writable, protected or work directory")
+            for path in sorted(prior):
+                mount(path, path)
+        if "embedding_wire" in payload:
             directory = Path(payload["embedding_wire"]["path"]).parent
             require(not any(path.resolve().is_relative_to(directory) for path in writable),
                     "embedding wire requires a separate read-only input directory")
-            mount(directory, directory)
+            # For export, catalog_wires and job_pins already cover this read-only directory.
+            if stage == "stage1":
+                mount(directory, directory)
         if shards is not None:
             mount(root, root)
             external = {path for path in wires if not path.is_relative_to(root)}
-            writable_paths = writable | {path.resolve() for path in writable}
             require(not any(mount_paths_overlap(path, target) for path in wires for target in writable_paths)
                     and not any(root.is_relative_to(path) for path in external),
                     "wire shard overlaps a writable directory or the work directory")
-            protected = (*PACT_PROTECTED_TARGETS, SPARK_HOST_FILE.parent, Path(checkout["source"]))
             require(not any(mount_paths_overlap(path, target) for path in wires for target in protected),
                     "wire shard overlaps a protected directory")
             roots = _wire_mount_roots(external, {*protected, *writable_paths, root})
@@ -603,8 +896,7 @@ def jobs(spec, base, output, published, *, shard_row=None, host_python="python3"
                                         or any(path.is_relative_to(directory) for directory in writable))}
         if stage == "export-arm" or "prior_catalog" in fields:
             # Both consumers read cached wires at the paths in the joined catalog.
-            blocked = {*PACT_PROTECTED_TARGETS, SPARK_HOST_FILE.parent, Path(checkout["source"]),
-                       *writable, *(path.resolve() for path in writable), *map(Path, mounts)}
+            blocked = {*protected, *writable_paths, *map(Path, mounts)}
             wires = catalog_wires(fields["catalog"] if stage == "export-arm" else fields["prior_catalog"])
             require(not any(mount_paths_overlap(path, other) for path in wires for other in blocked),
                     "cached wire directory overlaps a writable, protected or mounted directory")
@@ -687,15 +979,18 @@ def jobs(spec, base, output, published, *, shard_row=None, host_python="python3"
             return
     elif serving or stage == "export-arm":
         if stage == "stage2":
-            placements, orders = [], []
-            for name, arm in spec["arms"].items():
-                request = common | arm
-                result, order = stage2_placement(request, base, topology, read_pin(base, request["assignment"]), name)
-                placements.append(result)
+            # The campaign DAG sends one arm per worker after it checks the full placement roster.
+            placements, orders = _Placements() if stage2_arm is None else None, []
+            requests = {name: common | arm for name, arm in spec["arms"].items()}
+            for name, request in requests.items():
+                result, order = stage2_placement(request, base, topology, read_pin(base, request["assignment"]), name,
+                                                 placements=placements)
                 if result[0] != "uniform":
                     orders.append(order)
             require(len(set(orders)) <= 1, "submitted mixed arms use different execution orders")
-            require_submitted_pairs(placements)
+            if placements is not None:
+                placements.require_submitted_pairs(len(spec["arms"]))
+            _check_stage2_windows(base, common, list(requests.values()))
         for name, arm in spec["arms"].items():
             add(f"{stage}-{campaign_label(name)}", dict(arm=name, **arm), plan["tensor_parallel"] if serving else 1)
     require(rows, "empty measurement job set")
@@ -738,11 +1033,17 @@ def join_stage1(spec, base, output, *, final_output=None):
     from .pact_continuous_surface import observation_lower, require_b2_measurement, measurement_protocol
     from .pact_campaign_io import role_digest
 
+    emb = plan.get("embedding", {})
+    lookup = emb.get("owner") if "formats" in emb else None
+    if lookup:
+        units[lookup] = set(emb["formats"])
     sparse = spec.get("unit_formats")
     wire_refs = spec.get("wire_shards", [])
     previous = spec.get("previous")
     require(not wire_refs or previous and sparse is not None, "wire repair requires an incremental join")
     menus = {n: b.get("qualified_formats", {}).get(n, units[n]) for b in blocks for n in b["members"]}
+    if lookup:
+        menus[lookup] = units[lookup]
     expected = {(n, f) for n, menu in (units if sparse is None else sparse).items() for f in menu}
     require(expected and (sparse is None or all(n in menus and f in menus[n] for n, f in expected))
             and (sparse is None or all(isinstance(fs, list) and fs and len(fs) == len(set(fs)) for fs in sparse.values())),
@@ -808,10 +1109,14 @@ def join_stage1(spec, base, output, *, final_output=None):
                     require_b2_measurement(row)
                 lower = observation_lower(row)
                 require(row.get("total_windows", seqs) == seqs, "wrong partial B2 window count")
-                require(n not in fixed and n in catalog.get(f, {}), f"{n}/{f}: B2 row without a variable wire")
-                roles = catalog_roles(catalog, f, n)
-                require(row.get("wire_sha256") == role_digest([r["source_wire_sha256"] for r in roles]),
-                        f"{n}/{f}: B2 wire differs from catalog")
+                if n == lookup and f == "BF16":
+                    require(row["b2"] == 0 and row["wire_sha256"] is None and row["shape"] == emb["shape"],
+                            "raw BF16 embedding must have zero B2 and no wire")
+                else:
+                    require(n not in fixed and n in catalog.get(f, {}), f"{n}/{f}: B2 row without a variable wire")
+                    roles = catalog_roles(catalog, f, n)
+                    require(row.get("wire_sha256") == role_digest([r["source_wire_sha256"] for r in roles]),
+                            f"{n}/{f}: B2 wire differs from catalog")
                 key = n, f
                 if key in owners:
                     old = docs[owners[key]][2][n][f]
@@ -896,10 +1201,19 @@ def join_stage1(spec, base, output, *, final_output=None):
             if sparse is None and "unit_formats" in inputs:
                 require(selected.keys() == set(block["members"][start:end]) and
                         all(set(menu) == units[n] for n, menu in selected.items()), "incomplete B2 format menu")
+            if lookup and not repair and "embedding_wire" in inputs and owns_lookup(topology, shard):
+                from .pact_campaign_io import embedding_catalog
+                emb_root, records = embedding_catalog(plan, inputs, base)
+                for f, group in records.items():
+                    row = group[lookup]
+                    path = str(emb_root / row["file"])
+                    require(table[f][lookup] == dict(row, file=path, rel_path=path), "embedding cache differs from wire pin")
+                selected[lookup] = emb["formats"]
+                expected.update((lookup, f) for f in emb["formats"])
             roster = {(n, f) for n, menu in selected.items() for f in menu}
             require(roster <= expected and (sparse is not None or roster.isdisjoint(seen)), "wrong B2 shard roster")
             seen.update(roster)
-            require(set(table) == {f for _, f in roster}, "wrong wire shard formats")
+            require(set(table) == {f for n, f in roster if (n, f) != (lookup, "BF16")}, "wrong wire shard formats")
             for fmt, group in table.items():
                 require(group.keys() == {n for n, menu in selected.items() if fmt in menu}, "wrong wire shard roster")
                 checks = []
@@ -923,6 +1237,7 @@ def join_stage1(spec, base, output, *, final_output=None):
                 add_cost(dict(shard["sensitivity"], path=str(pin(root, shard["sensitivity"]).path.resolve())), cost)
 
     require(seen == expected, "incomplete Stage 1 measurements")
+    require(not lookup or all((lookup, f) in owners for f in emb["formats"]), "incomplete embedding B2 menu")
     for ref, doc, keep in docs:
         keep = {n: menu for n, menu in keep.items() if menu}
         if not keep:
@@ -966,11 +1281,12 @@ def join_stage1(spec, base, output, *, final_output=None):
             for n in members:
                 for f in sorted(menus[n]):
                     lanes[format_lane(f)[:2]][n].append(f)
-            legal[name] = dict(layer=b.get("layer_index", -1), choices=choices,
+            legal[name] = dict(layer=b["layer_index"], choices=choices,
                                structure="routed_moe" if name in plan["stacks"] else "dense",
                                relaxed_formats=[d for d in lanes.values() if len(d) == len(members) > 1])
         # Stage 1 has no resident census. Stage 3 binds the verified fixed and variable owners.
-        report = propose(observations, legal, inventory=WireCatalog(catalog, output), scope=draw, **request)
+        report = propose(observations, legal, inventory=WireCatalog(catalog, output), scope=draw,
+                         fit_capture=(plan, draw_inputs, base), **request)
         write(output, "acquisition.json", codec.encoded(report))
     write(output, "catalog.json", codec.encoded(dict(catalog=catalog, stage1_draw_sha256=draw,
         sensitivity_shards_sha256=sensitivity_shards_digest(sensitivity), **metadata)))

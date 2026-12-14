@@ -3487,6 +3487,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_campaign_prices",
         ":prismaquant/pact_checkpoint_files",
+        ":prismaquant/pact_embedding",
         ":prismaquant/pact_v2_promotion",
         ":prismaquant/select_validated_frontier",
     ],
@@ -4168,8 +4169,14 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/allocator_core_rs",
+        ":prismaquant/anchored_cost_rs",
+        ":prismaquant/catalog_rs",
         ":prismaquant/gguf_iq_formats",
+        ":prismaquant/io_rs",
+        ":prismaquant/joint_quanta_rs",
         ":prismaquant/lane_declarations",
+        ":prismaquant/rust_engines",
         ":prismaquant/serving_profiles",
     ],
 )
@@ -4414,9 +4421,39 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_operators",
         ":prismaquant/digests",
+        ":prismaquant/pact_embedding",
         ":prismaquant/pact_platform_tiers",
         ":prismaquant/tessera_formats",
         "@pq_pip//tessera_quant",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/pact_qad",
+    srcs = [
+        "prismaquant/pact_qad.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_operators",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+        ":prismaquant/io_buffers",
+        ":prismaquant/io_engine",
+        ":prismaquant/kl_fisher",
+        ":prismaquant/pact_campaign_gold",
+        ":prismaquant/pact_campaign_io",
+        ":prismaquant/pact_campaign_offload",
+        ":prismaquant/pact_campaign_roles",
+        ":prismaquant/pact_checkpoint_catalog",
+        ":prismaquant/pact_checkpoint_files",
+        ":prismaquant/shipcard",
+        ":prismaquant/stage_a_chain_seed",
+        ":prismaquant/streaming_skeleton",
+        ":prismaquant/tensor_digests",
+        "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//torch",
     ],
 )
 
@@ -6144,6 +6181,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_prices",
         ":prismaquant/pact_campaign_probe",
         ":prismaquant/pact_checkpoint_files",
+        ":prismaquant/pact_embedding",
         ":prismaquant/staged_manifest",
         ":prismaquant/tessera_serving_scope",
         "@pq_pip//numpy",
@@ -6329,6 +6367,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_campaign_roles",
         ":prismaquant/pact_checkpoint_files",
+        ":prismaquant/pact_embedding",
         ":prismaquant/source_read_plan",
         ":prismaquant/staged_manifest",
         ":prismaquant/streamed_model_identity",
@@ -8516,12 +8555,14 @@ pq_py_library(
         ":prismaquant/pact_checkpoint_files",
         ":prismaquant/pact_continuous_campaign",
         ":prismaquant/pact_continuous_surface",
+        ":prismaquant/pact_embedding",
         ":prismaquant/pact_platform_tiers",
         ":prismaquant/pact_release_schedule",
         ":prismaquant/pact_stage2_affine",
         ":prismaquant/pact_v2_block",
         ":prismaquant/pact_v2_mixed_domain",
         ":prismaquant/pact_v2_schedule_builder",
+        "@pq_pip//tessera_quant",
     ],
 )
 
@@ -9440,6 +9481,13 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "examples/spark-vllm-docker/mods/tessera-qwen4/patch_vllm",
+    srcs = [
+        "examples/spark-vllm-docker/mods/tessera-qwen4/patch_vllm.py",
+    ],
+)
+
 filegroup(
     name = "files/docs/measurements",
     srcs = glob(["docs/measurements/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
@@ -9874,6 +9922,7 @@ pq_py_library(
         ":prismaquant/rust_engines",
         ":prismaquant/tessera_serving_runtime_pin",
         ":prismaquant/wire_producer_contract",
+        "@pq_pip//scipy",
     ],
 )
 
@@ -10375,6 +10424,18 @@ pq_py_library(
     name = "prismaquant/produced_stager",
     srcs = [
         "prismaquant/produced_stager.py",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/pact_embedding",
+    srcs = [
+        "prismaquant/pact_embedding.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_operators",
+        "@pq_pip//tessera_quant",
     ],
 )
 
@@ -11233,6 +11294,23 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/moe_imatrix",
         "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
+    name = "tools/build_platform_wheel",
+    srcs = [
+        "tools/build_platform_wheel.py",
+    ],
+    data = [
+        ".github/scripts/check_dist.py",
+        "tools/build_platform_wheel.py",
+    ],
+    deps = [
+        ":.github/scripts/check_dist",
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/rust_engines",
     ],
 )
 
@@ -12219,6 +12297,11 @@ pq_py_library(
     ],
 )
 
+filegroup(
+    name = "files/examples/spark-vllm-docker",
+    srcs = glob(["examples/spark-vllm-docker/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
+)
+
 pq_py_library(
     name = "prismaquant/measurement_fidelity",
     srcs = [
@@ -12393,6 +12476,7 @@ pq_py_library(
         ":prismaquant/output_head",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_roles",
+        ":prismaquant/pact_embedding",
         ":prismaquant/pact_platform_tiers",
         ":prismaquant/pact_v2_mixed_domain",
         ":prismaquant/pact_v2_schedule_builder",
@@ -12932,6 +13016,7 @@ pq_py_library(
         ":prismaquant/on_policy_prompts",
         ":prismaquant/on_policy_verify",
         ":prismaquant/pact_campaign_roles",
+        ":prismaquant/pact_embedding",
         ":prismaquant/pact_exact_v2",
         ":prismaquant/pact_v2_binder",
         ":prismaquant/pact_wire_catalog",
@@ -15171,7 +15256,10 @@ pq_py_library(
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_campaign_roles",
+        ":prismaquant/pact_embedding",
+        ":prismaquant/pact_v2_block",
         ":prismaquant/pact_v2_mixed_domain",
+        ":prismaquant/pact_wire_catalog",
         "@pq_pip//tessera_quant",
     ],
 )
@@ -16491,6 +16579,8 @@ pq_py_library(
         ":prismaquant/pact_campaign_fisher",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_plan",
+        ":prismaquant/pact_checkpoint_files",
+        ":prismaquant/pact_embedding",
         ":prismaquant/pact_wire_catalog",
         ":prismaquant/tessera_reuse_authority",
         ":prismaquant/tessera_serving_runtime_pin",
@@ -17438,6 +17528,8 @@ pq_py_library(
         ":prismaquant/pact_campaign_jobs",
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_checkpoint_catalog",
+        ":prismaquant/pact_checkpoint_files",
+        ":prismaquant/pact_embedding",
         ":prismaquant/pact_v2_binder",
         ":prismaquant/shipcard",
         ":prismaquant/staged_manifest",
@@ -18304,6 +18396,20 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_mtp",
+    srcs = [
+        "prismaquant/pact_mtp.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/commingling_receipt",
+        ":prismaquant/contract_checks",
+        ":prismaquant/pact_campaign_roles",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "experiments/alloc_lead_asd/cpu_check_crosscheck_finite",
     srcs = [
         "experiments/alloc_lead_asd/cpu_check_crosscheck_finite.py",
@@ -18634,6 +18740,7 @@ pq_py_library(
         ":prismaquant/activation_operators",
         ":prismaquant/commingling_receipt",
         ":prismaquant/digests",
+        ":prismaquant/io_engine",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_mixed",
         ":prismaquant/pact_campaign_offload",
@@ -18641,6 +18748,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_receipt",
         ":prismaquant/pact_campaign_roles",
         ":prismaquant/pact_checkpoint_files",
+        ":prismaquant/pact_mtp",
         ":prismaquant/pact_platform_tiers",
         ":prismaquant/pact_release_schedule",
         ":prismaquant/pact_v2_binder",
@@ -18737,6 +18845,7 @@ pq_py_library(
         ":prismaquant/commingling_receipt",
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
+        ":prismaquant/pact_embedding",
         ":prismaquant/pact_exact_v2",
         ":prismaquant/pact_v2_block",
         ":prismaquant/pact_v2_mixed_domain",
@@ -19878,6 +19987,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_operators",
+        ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_roles",
         ":prismaquant/pact_continuous_surface",
     ],
@@ -19974,6 +20084,7 @@ pq_py_library(
         ":prismaquant/pact_checkpoint_catalog",
         ":prismaquant/pact_checkpoint_files",
         ":prismaquant/pact_checkpoint_reuse",
+        ":prismaquant/pact_embedding",
         "@pq_pip//tessera_quant",
     ],
 )

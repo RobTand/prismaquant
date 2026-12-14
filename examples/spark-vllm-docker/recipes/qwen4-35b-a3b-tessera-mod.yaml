@@ -1,0 +1,28 @@
+recipe_version: "1"
+name: Qwen4-35B-A3B PrismaQuant Tessera (vllm-node + mod, text)
+description: Single-Spark text-only Tessera serving
+model: rdtand/Qwen4-35B-A3B-PrismaQuant-Universal
+container: vllm-node
+solo_only: true
+mods:
+  - mods/tessera-qwen4
+defaults:
+  model: rdtand/Qwen4-35B-A3B-PrismaQuant-Universal
+  host: "0.0.0.0"
+  port: 8000
+env:
+  TESSERA_SERVE_MODE: "resident"
+  VLLM_PLUGINS: "tessera"
+command: |
+  vllm serve {model} \
+    --host {host} \
+    --port {port} \
+    --dtype bfloat16 \
+    --tensor-parallel-size 1 \
+    --enforce-eager \
+    --tokenizer-mode hf \
+    --engram-config '{{"disk_offload":true}}' \
+    --moe-backend triton \
+    --load-format safetensors \
+    --safetensors-load-strategy lazy \
+    --language-model-only

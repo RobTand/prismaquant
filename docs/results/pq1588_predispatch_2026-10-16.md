@@ -169,3 +169,9 @@ The producer and serving pin is `8c6fa26cd7fe84701ea90897f3bf75d143217799`.
 The contract SHA-256 is unchanged at `dbca0f83ef2f5e0050c6125bb18d69c28596aa70ed41a669ecec895e14faa6f1`.
 The grammar SHA-256 is unchanged at `87e5b33b8e8c11c5f3e2b97c5e5055ecef5d83dd6ec2ae248df4564b454891e4`.
 The exporter digest moves for destination/name validation (`e4f8cb92f`) and the producer pulls in `#2977`/`#2905`/`#3003`/`#3004`; the 14 GLM rows and their October estimates are unchanged.
+
+## Contract v89 pin update, 2026-12-14
+
+The producer and serving pin is Tessera 1.89.0 at `d5fab08085aa2551cfaa8a69d392cc5c262f7fb9`.
+The contract SHA-256 is `5884ee14d92bb99e795b2795fa428df68aa50be722a9f69efba2c80d727565f7`.
+`export.py`, `wire_recipes.py` and `grammar.py` match `8c6fa26cd7fe`. The 14 GLM rows and their October estimates stay the same.

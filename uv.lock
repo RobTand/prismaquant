@@ -3521,7 +3521,7 @@ wheels = [
 
 [[package]]
 name = "prismaquant"
-version = "0.16.2"
+version = "1.0.0"
 source = { editable = "." }
 dependencies = [
     { name = "accelerate" },
