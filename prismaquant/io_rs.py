@@ -15,14 +15,17 @@ path, so every no-follow open, stat fence and error text stays in Python.
   returns the digest of all of it (``pact_campaign_package._stable_shard``).
 * :func:`hash_files` hashes whole files on a pool of ``workers`` threads,
   by default the process's CPU affinity.
+* :func:`pread_batch` reads independent spans into disjoint buffer ranges.
 * :func:`check_safetensors_header` applies the strict safetensors rules.
 * :class:`SpillRing` queues reads and writes on caller buffers, with
   ``O_DIRECT`` where the file system takes it.
 """
 from __future__ import annotations
 
+from array import array
 from collections import Counter
 import ctypes
+from operator import index
 import os
 import threading
 
@@ -30,7 +33,7 @@ from .digests import is_sha256hex
 from .rust_engines import load_sealed_cdylib, locate_engine
 
 LIB_ENV, SHA_ENV = "PQ_IO_RS", "PQ_IO_RS_SHA256"
-ABI_VERSION = 1
+ABI_VERSION = 2
 calls: Counter = Counter()
 TRUNCATED, LONGER, SHORT_WRITE = 1, 2, 3
 _HEADER_FAULTS = ("too short", "length out of range", "not JSON", "not an object", "metadata not str->str",
@@ -42,6 +45,7 @@ _SIGNATURES = {
     "copy_hash": [_I32, _I32, _U64, _U64, _P],
     "write_concat": [_I32, _P, _U64, _U64, _P, _P, _P, _P, _P],
     "hash_files": [_U64, _P, _P, ctypes.c_uint32, _P, _P],
+    "pread_batch": [_U64, _P, _P, _P, _P, ctypes.c_uint32, _P],
     "check_header": [_I32, _U64, _U64, _P, _P],
     "ring_new": [_I32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, _U64, _P],
     "ring_submit": [_P, ctypes.c_uint32, _P, _U64, _U64, _P],
@@ -168,6 +172,50 @@ def write_concat(dst: int, head: bytes, spans) -> tuple[str, int] | None:
         dst, head, len(head), len(spans), fds, _u64s([b for _, b, _ in spans]),
         _u64s([e for _, _, e in spans]), out, ctypes.byref(total)), "write_concat", (TRUNCATED,))
     return None if code else (bytes(out).hex(), total.value)
+
+
+def pread_span(target, destination: range, offset: int):
+    """Plan a batch read for an (fd, buffer index) pair and a byte range."""
+    if destination.step != 1:
+        raise ValueError("pread_batch needs a contiguous destination")
+    fd, plane = target
+    return fd, offset, plane, destination.start, len(destination)
+
+
+def pread_batch(buffers, spans, *, workers: int | None = None) -> None:
+    """Read (fd, file offset, buffer index, destination offset, length) byte spans.
+
+    Keep descriptors open and buffers exclusive until return. On any error,
+    discard the outputs. Other reads can finish before a failure is reported.
+    """
+    workers = min(16, len(os.sched_getaffinity(0))) if workers is None else index(workers)
+    if not 0 <= workers < 2**32:
+        raise ValueError("invalid pread_batch worker count")
+    fds, offsets, lengths = array("i"), array("Q"), array("Q")
+    addresses = array("Q" if ctypes.sizeof(_P) == 8 else "I")
+    owners = [_io_rs_view(buf, True) for buf in buffers]
+    try:
+        for span in spans:
+            fd, offset, plane, start, length = map(index, span)
+            if not (0 <= fd < 2**31 and 0 <= offset < 2**64 and 0 <= plane < len(owners)
+                    and start >= 0 and 0 <= length <= owners[plane][2] - start):
+                raise ValueError(f"invalid pread_batch span {len(fds)}")
+            fds.append(fd)
+            offsets.append(offset)
+            lengths.append(length)
+            addresses.append(owners[plane][1] + start)
+        n = len(fds)
+        codes = (_I32 * n)()
+        _check(library().pqio_pread_batch(
+            n, fds.buffer_info()[0], offsets.buffer_info()[0], lengths.buffer_info()[0],
+            addresses.buffer_info()[0], workers, codes), "pread_batch")
+    finally:
+        del owners
+    for i, code in enumerate(codes):
+        if code == TRUNCATED:
+            raise EOFError(f"pread_batch span {i} truncated")
+        if code:
+            _check(code, f"pread_batch span {i}")
 
 
 def hash_files(files, workers: int | None = None) -> list[str | BaseException]:

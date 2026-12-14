@@ -1,6 +1,7 @@
 """Check Rust I/O against known bytes, digests, records and errors."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import mmap
@@ -133,6 +134,88 @@ def test_strict_header_refusals(tmp_path, body, payload, match):
     path.write_bytes((1 << 40).to_bytes(8, "little"))
     with open(path, "rb") as handle, pytest.raises(ValueError, match="length out of range"):
         io_rs.check_safetensors_header(handle.fileno())
+
+
+def test_pread_batch_requires_abi_two(monkeypatch):
+    assert io_rs.ABI_VERSION == io_rs.library().pqio_abi_version() == 2
+    monkeypatch.setattr(io_rs, "_cache", {})
+    monkeypatch.setattr(io_rs, "ABI_VERSION", 1)
+    with pytest.raises(io_rs.IoRsError, match="ABI version differs"):
+        io_rs.pread_batch([], [])
+
+
+@pytest.mark.parametrize("workers", [0, 1, 3])
+def test_pread_batch_disjoint_ranges_and_empty_destinations(tmp_path, workers):
+    # At most three readers and 1 MiB of data per worker.
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.write_bytes(b"abcdefgh")
+    b.write_bytes(b"01234567")
+    with a.open("rb") as first, b.open("rb") as second:
+        x, y = first.fileno(), second.fileno()
+        buffers = [bytearray(b"......"), bytearray(b"....."), bytearray()]
+        spans = [(x, 4, 1, 1, 3), (y, 2, 0, 3, 3), (x, 1, 0, 0, 3), (y, 99, 2, 0, 0)]
+        before = io_rs.calls["pread_batch"]
+        io_rs.pread_batch(buffers, iter(spans), workers=workers)
+        assert io_rs.calls["pread_batch"] == before + 1
+        assert buffers == [b"bcd234", b".efg.", b""]
+        assert first.tell() == second.tell() == 0
+        buffers[0].extend(b"!")  # the export ended
+
+
+def test_pread_batch_large_permutation(tmp_path):
+    # Four readers and less than 32 MiB of batch data, including native arrays.
+    n = 200_000
+    path = tmp_path / "many"
+    data = _data(n)
+    path.write_bytes(data)
+    out = bytearray(n)
+    with path.open("rb") as file:
+        fd = file.fileno()
+        spans = ((fd, i, 0, (i % 2) * (n // 2) + i // 2, 1) for i in range(n))
+        io_rs.pread_batch([out], spans, workers=4)
+    assert out == data[::2] + data[1::2]
+
+
+def test_pread_batch_rejects_bad_spans_and_releases_exports(tmp_path):
+    path = tmp_path / "source"
+    path.write_bytes(b"abc")
+    buf = bytearray(b"....")
+    with path.open("rb") as f, (tmp_path / "out").open("wb") as out:
+        fd = f.fileno()
+        with pytest.raises(io_rs.IoRsError, match="status 4"):
+            io_rs.pread_batch([buf, memoryview(buf)[1:]], [(fd, 0, 1, 0, 2), (fd, 1, 0, 0, 2)])
+        with pytest.raises(io_rs.IoRsError, match="status 4"):
+            io_rs.pread_batch([buf], [(fd, 2**64 - 1, 0, 0, 1)])
+        for span in [(-1, 0, 0, 0, 1), (2**32 + fd, 0, 0, 0, 1), (fd, -1, 0, 0, 1),
+                     (fd, 0, -1, 0, 1), (fd, 0, 0, -1, 1), (fd, 0, 0, 2, 3), (fd, 0, 0, 0, -1)]:
+            with pytest.raises(ValueError):
+                io_rs.pread_batch([buf], [span])
+        assert buf == b"...."
+        errors = [(fd, 2, 0, 0, 2), (out.fileno(), 0, 0, 2, 1)]
+        with pytest.raises(EOFError, match="span 0 truncated"):
+            io_rs.pread_batch([buf], errors, workers=2)
+        with pytest.raises(OSError, match="span 0") as failure:
+            io_rs.pread_batch([buf], reversed(errors), workers=2)
+        assert failure.value.errno == errno.EBADF
+        buf.extend(b"!")
+
+
+def test_pread_batch_after_parent_used_workers(tmp_path):
+    path = tmp_path / "source"
+    path.write_bytes(b"ab")
+    with path.open("rb") as f:
+        spans = [(f.fileno(), i, 0, 1 - i, 1) for i in range(2)]
+        io_rs.pread_batch([bytearray(2)], spans, workers=2)
+        pid = os.fork()
+        if not pid:
+            signal.alarm(30)
+            try:
+                buf = bytearray(2)
+                io_rs.pread_batch([buf], spans, workers=2)
+                os._exit(int(buf != b"ba"))
+            finally:
+                os._exit(2)
+        assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
 
 
 def test_hash_files_matches_hashlib_and_reports_each_failure(tmp_path):

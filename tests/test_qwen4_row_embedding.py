@@ -1,11 +1,11 @@
 import os
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
 
 import pytest
 import torch
 from safetensors.torch import save_file
 
+from prismaquant import io_rs
 from prismaquant.row_embedding import RowEmbedding
 
 
@@ -18,20 +18,19 @@ def test_requested_rows_cross_shards_and_restore_order(tmp_path, monkeypatch, pa
     save_file({"shard_1": table[2:5], "shard_2": table[5:]}, a)
     parts = [(z, "shard_0"), (a, "shard_1"), (a, "shard_2")]
     embedding = RowEmbedding(table.shape, parts, device="cpu", dtype=torch.float64)
-    reads = []
-    preadv = os.preadv
+    reads, batch = [], io_rs.pread_batch
 
-    def observe(fd, buffers, offset):
-        size = preadv(fd, buffers, offset)
-        reads.append(size)
-        return size
+    def observe(buffers, spans):
+        spans = list(spans)
+        reads.append(sorted(length for *_, length in spans))
+        batch(buffers, spans, workers=2)
 
-    monkeypatch.setattr(os, "preadv", observe)
+    monkeypatch.setattr(io_rs, "pread_batch", observe)
     ids = torch.tensor([[6, 0, 6], [2, 5, 0]])
     with ThreadPoolExecutor(max_workers=2) as pool:
         actual = embedding(ids, submit_read=pool.submit if parallel else None)
     torch.testing.assert_close(actual, table[ids].double(), rtol=0, atol=0)
-    assert sorted(reads) == [16, 16, 32]
+    assert reads == [[16, 16, 32]]
     assert embedding.weight.untyped_storage().nbytes() == 0
     assert embedding(ids[:, :0]).shape == (2, 0, 4)
     with pytest.raises(IndexError):
@@ -41,42 +40,25 @@ def test_requested_rows_cross_shards_and_restore_order(tmp_path, monkeypatch, pa
         embedding(torch.tensor([0]))
 
 
-def test_parallel_submission_failure_drains_started_shard(tmp_path, monkeypatch):
-    from prismaquant import row_embedding
-
+def test_failed_batch_finishes_other_shards_before_raising(tmp_path, monkeypatch):
     parts = [(tmp_path / name, "weight") for name in ("a", "b")]
     for i, (path, key) in enumerate(parts):
         save_file({key: torch.full((2, 4), float(i))}, path)
     embedding = RowEmbedding((4, 4), parts, device="cpu", dtype=torch.float32)
-    ids = torch.tensor([1, 3, 1])
-    started, release = Event(), Event()
-    futures = []
-    wait = row_embedding.wait
+    batch = io_rs.pread_batch
 
-    def drain(pending):
-        assert list(pending) == futures and all(job.running() for job in futures)
-        release.set()
-        return wait(pending)
+    def short_first(buffers, spans):
+        (fd, _, plane, start, length), second = spans
+        first = (fd, os.fstat(fd).st_size, plane, start, length)
+        buffers[0].fill(0)
+        with pytest.raises(EOFError, match="span 0 truncated") as failure:
+            batch(buffers, [first, second], workers=2)
+        assert bytes(buffers[0][1]) == torch.ones(4).numpy().tobytes()
+        raise failure.value
 
-    def read(fn, args):
-        started.set()
-        assert release.wait(20)
-        return fn(*args)
-
-    monkeypatch.setattr(row_embedding, "wait", drain)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        def submit(fn, *args):
-            if futures:
-                assert started.wait(20)
-                raise RuntimeError("shard submission failed")
-            futures.append(pool.submit(read, fn, args))
-            return futures[-1]
-        try:
-            with pytest.raises(RuntimeError, match="shard submission failed"):
-                embedding(ids, submit_read=submit)
-            assert len(futures) == 1 and futures[0].done() and futures[0].exception() is None
-        finally:
-            release.set()
+    monkeypatch.setattr(io_rs, "pread_batch", short_first)
+    with pytest.raises(EOFError, match="span 0 truncated"):
+        embedding(torch.tensor([1, 3, 1]))
 
 
 def test_replica_binding_rejects_wrong_bytes_and_stale_files(tmp_path):
@@ -133,19 +115,19 @@ def test_scaled_rows_read_only_unique_weight_and_scale_blocks(tmp_path, monkeypa
                          device="cpu", dtype=torch.bfloat16)
     assert (table.source_dtype, table.scale_dtype, table.scale_cols, table.block_size) == (
         torch.float8_e4m3fn, torch.float8_e8m0fnu, 2, 32)
-    reads, preadv = [], os.preadv
+    reads, batch = [], io_rs.pread_batch
 
-    def observe(fd, buffers, offset):
-        count = preadv(fd, buffers, offset)
-        reads.append((os.fstat(fd).st_size - offset, count))
-        return count
+    def observe(buffers, spans):
+        spans = list(spans)
+        reads.append(sorted((os.fstat(fd).st_size - offset, count) for fd, offset, _, _, count in spans))
+        batch(buffers, spans, workers=2)
 
-    monkeypatch.setattr(os, "preadv", observe)
+    monkeypatch.setattr(io_rs, "pread_batch", observe)
     with ThreadPoolExecutor(max_workers=2) as pool:
         result = table(torch.tensor([[3, 0], [1, 3]]), submit_read=pool.submit)
     expected = torch.tensor([[[2., 8.], [2.**-127, float("nan")]], [[3., .75], [2., 8.]]], dtype=torch.bfloat16)
     torch.testing.assert_close(result, expected.repeat_interleave(32, dim=-1), atol=0, rtol=0, equal_nan=True)
-    assert sorted(reads) == [(2, 2), (8, 4), (64, 64), (256, 128)]
+    assert reads == [[(2, 2), (8, 4), (64, 64), (256, 128)]]
     assert table(torch.empty((1, 0), dtype=torch.long)).shape == (1, 0, 64)
     scale.rename(tmp_path / "old")
     scale.write_bytes((tmp_path / "old").read_bytes())
