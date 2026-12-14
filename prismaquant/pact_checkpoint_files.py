@@ -889,6 +889,16 @@ class HubFiles:
                 pass
 
 
+def parallel_rank_count(parallelism, *, routed=True):
+    """Dense operator fixtures without an explicit world count only TP workers."""
+    require({"tp_size"} <= parallelism.keys() <= {"tp_size", "ep_size", "world_size"}
+            and all(type(n) is int and n > 0 for n in parallelism.values()), "invalid catalog parallelism")
+    tp = parallelism["tp_size"]
+    world = tp * parallelism.get("ep_size", 1)
+    require(parallelism.get("world_size", world) == world, "catalog world_size differs from tp_size * ep_size")
+    return world if routed or tp == 1 or "world_size" in parallelism else tp
+
+
 def checkpoint_documents(catalog, choice, recipe, config, args, draft_layers, sidecar):
     from tessera.metadata import fp4_predicate_record, module_activation_contract, requires_input_global_scale
 
@@ -929,8 +939,9 @@ def checkpoint_documents(catalog, choice, recipe, config, args, draft_layers, si
     moe = evidence["routed_moe"]
     roles = [role for row in routed.values() for role in row["roles"]]
     parallel = evidence.get("parallelism", {"tp_size": 1})
-    if parallel["tp_size"] > 1:
-        sizes = [0] * parallel["tp_size"]
+    degree = parallel_rank_count(parallel, routed=bool(routed or moe.get("modules")))
+    if degree > 1:
+        sizes = [0] * degree
         for shards, row in recipe["resident_backings"]:
             if not shards or selected.intersection(shards):
                 sizes = [a + b for a, b in zip(sizes, row, strict=True)]

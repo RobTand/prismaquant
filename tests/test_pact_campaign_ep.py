@@ -211,7 +211,7 @@ def test_report_accepts_profile_topology_with_tp_header_estimates(tmp_path):
     plan = dict(_ep_plan(), profile="fixture", fixed_members={}, source_keys={}, expert_units=units,
                 runtime_modules={"router": "router"})
     fit = dict(tp_size=1, ep_size=2, ranks=[dict(rank=0), dict(rank=1)])
-    assert _catalog_parallelism(plan, topology, fit) == {"tp_size": 1, "ep_size": 2}
+    assert _catalog_parallelism(plan, topology, fit) == {"tp_size": 1, "ep_size": 2, "world_size": 2}
     with pytest.raises(ValueError, match="fit ranks"):
         _catalog_parallelism(plan, topology, dict(fit, ranks=fit["ranks"][:1]))
     with pytest.raises(ValueError, match="rank count"):
