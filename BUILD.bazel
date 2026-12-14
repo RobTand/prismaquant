@@ -44,6 +44,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
+        ":prismaquant/prompt_encoder",
     ],
 )
 
@@ -15859,6 +15860,20 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/prompt_encoder",
+    srcs = [
+        "prismaquant/prompt_encoder.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+        ":prismaquant/file_identity",
+        ":prismaquant/model_structure_metadata",
+    ],
+)
+
+pq_py_library(
     name = "tools/g3job/g3_progress_launch",
     srcs = [
         "tools/g3job/g3_progress_launch.py",
@@ -17981,6 +17996,7 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/model_runtime",
         ":prismaquant/on_policy_verify",
+        ":prismaquant/prompt_encoder",
         ":prismaquant/tokenizer_files",
         "@pq_pip//torch",
         "@pq_pip//transformers",

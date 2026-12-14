@@ -26957,6 +26957,13 @@ The receipt records the chunk size, passes, zero-mass experts and peak bytes.
 Wire jobs must name the same blend fraction. Specs without it retain their original Gram capture.
 
 Generate disjoint trace pairs via `python3 -m prismaquant.on_policy_traces generate`.
+The matched checkpoint profile can declare a `prompt_encoder` (#6379).
+The tokenizer identity includes its `identity_paths`. Identity checks do not execute checkpoint code.
+For trusted checkpoints, `module_tokenize_prompt` passes each local prompt directly to the declared tokenizer function.
+This preserves control token boundaries in user text and tool results. Only the reasoning domain enables thinking.
+When `require_completions_backend` is true, use `--backend completions` for server requests.
+The server receives token IDs. The generator refuses the chat endpoint before it sends a request.
+Other profiles keep the Hugging Face chat template and the same tokenizer identity.
 The chat and completions backends accept `--concurrency N` for both splits. Each window holds at most N requests.
 The generator seeds each request by prompt index and consumes answers in that order until the token rows are full.
 With deterministic responses per seed, all published files match a sequential run. The default is 1. The local HF backend requires 1.
