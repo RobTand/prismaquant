@@ -263,7 +263,8 @@ class _Name(str):
 
 
 class _OrderedWeights(dict):
-    pass
+    def __getitem__(self, key):
+        raise AssertionError("the draw must use the weights it validated")
 
 
 class _DriftingSeed(int):
@@ -307,6 +308,11 @@ def test_values_that_can_change_between_reads_never_reach_the_engine(real, name)
         else:
             with pytest.raises(RuntimeError, match="declined"):
                 _ineligible()[name]()
+
+
+def test_unrepresentable_integer_weight_is_refused_before_a_census(real):
+    with pytest.raises(RuntimeError, match="size weights must be finite"):
+        tct.draw_stack_sample({"a": 10**400}, 1, seed=7, stack="s")
 
 
 def test_rust_mode_raises_on_a_decline_and_answers_what_it_proves(real):

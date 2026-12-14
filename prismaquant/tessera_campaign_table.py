@@ -1199,6 +1199,7 @@ def draw_stack_sample(weights: "Mapping[str, float]", n: int, *,
     ``random_draws`` and ``method``.
     """
     native = joint_quanta_rs.joint_quanta_engine()
+    weights = dict(weights.items())  # Validate and price the same snapshot, including for custom mappings.
     if (type(n) is not int or type(seed) is not int or type(stack) is not str
             or any(type(k) is not str or (type(v) is not float and type(v) is not int)
                    for k, v in weights.items())):
@@ -1206,20 +1207,23 @@ def draw_stack_sample(weights: "Mapping[str, float]", n: int, *,
     names = sorted(weights)
     if not names:
         raise RuntimeError(f"stack {stack}: no unit to sample")
-    sizes = {name: float(weights[name]) for name in names}
+    try:
+        sizes = {name: float(weights[name]) for name in names}
+    except OverflowError as exc:
+        raise RuntimeError(f"stack {stack}: size weights must be finite") from exc
     if any(not math.isfinite(value) for value in sizes.values()):
         raise RuntimeError(f"stack {stack}: size weights must be finite")
     if any(value < 0.0 for value in sizes.values()):
         raise RuntimeError(f"stack {stack}: a size weight is negative")
     digest = text_sha256hex("|".join(f"{name}={sizes[name]!r}" for name in names))
-    want = int(n)
+    want = n
     if want < 1:
         raise RuntimeError(f"stack {stack}: --stack-sample must be at least 1")
 
     frame = [name for name in names if sizes[name] > 0.0]
     zero = [name for name in names if sizes[name] <= 0.0]
-    common = {"size": sizes, "size_sha256": digest, "seed": int(seed),
-              "stack": str(stack), "frame_size": len(frame),
+    common = {"size": sizes, "size_sha256": digest, "seed": seed,
+              "stack": stack, "frame_size": len(frame),
               "zero_size": zero}
     if want >= len(frame):
         return {**common, "units": list(frame), "method": "census",

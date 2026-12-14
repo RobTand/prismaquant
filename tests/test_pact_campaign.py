@@ -7731,7 +7731,9 @@ def test_join_stage1_hashes_wires_in_parallel_with_deterministic_errors(tmp_path
     ]
     with pytest.raises(ValueError, match="corrupt Stage 1 wire"):
         jobs.join_stage1(run.spec | {"shards": prec_refs}, tmp_path, tmp_path / "joined-prec")
-def test_campaign_case_inputs_omits_backend_so_replay_honors_frontier_backend(tmp_path, monkeypatch):
+
+
+def test_campaign_replay_requires_rust_even_for_historical_frontiers(tmp_path, monkeypatch):
     from dataclasses import asdict
     from prismaquant.digests import DIRECT_ASCII_STRICT, bytes_sha256hex
     from prismaquant.pact_campaign_io import campaign_case_inputs
@@ -7743,7 +7745,8 @@ def test_campaign_case_inputs_omits_backend_so_replay_honors_frontier_backend(tm
                replay_backend=None, independent_python_verified=False)
     raw = DIRECT_ASCII_STRICT.encoded(doc)
     digest = bytes_sha256hex(raw)
-    # Simulate a Rust-default host replaying a Python-solved frontier whose spec omitted "backend".
+    checks = replay_pareto_v2(doc, raw, digest, point_id=None, **inputs)
+    assert [check.assignment_sha256 for check in checks] == [p["assignment_sha256"] for p in doc["points"]]
     monkeypatch.setenv("PACT_SOLVE_RS", "/nonexistent/pact-solve-rs")
     monkeypatch.setenv("PACT_SOLVE_RS_SHA256", "a" * 64)
     case_inputs = campaign_case_inputs(

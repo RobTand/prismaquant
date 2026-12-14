@@ -832,9 +832,9 @@ def solve_and_publish_v2(*, backend=None, **inputs) -> dict:
     if backend is None:
         backend = "rust"
     document = _solve_document(backend=backend, **inputs)[0]
-    native_proof = document["complete"]
-    document.update(replay_backend=backend if native_proof else None, independent_python_verified=native_proof)
-    if native_proof:
+    complete = document["complete"]
+    document.update(replay_backend=backend if complete else None, independent_python_verified=complete)
+    if complete:
         raw = DIRECT_ASCII_STRICT.encoded(document)
         replay_pareto_v2(document, raw, bytes_sha256hex(raw), point_id=None, backend=backend, **inputs)
     return document
@@ -856,7 +856,7 @@ def _verify_witnesses(problem, result, goal, limits):
         return all(x <= y for x, y in zip(left, right))
 
     def refuse(reason):
-        raise ValueError(f"frontier replay differs from independent Python proof: {reason}")
+        raise ValueError(f"frontier replay differs from independent Python verification: {reason}")
 
     # The adapter has already repriced every point and checked caps and strict vector order.
     for i, (vector, _) in enumerate(points):

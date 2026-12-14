@@ -135,7 +135,7 @@ def install_reply(tmp_path, monkeypatch, choices, transitions=2):
 
 
 @pytest.mark.parametrize("goal,choices", [("optimum", [1]), ("frontier", [0]), ("frontier", [])])
-def test_independent_python_proof_rejects_consistent_wrong_answers(tmp_path, monkeypatch, goal, choices):
+def test_independent_witness_check_rejects_consistent_wrong_answers(tmp_path, monkeypatch, goal, choices):
     inputs = historical_frontier_inputs(tmp_path) | {"goal": goal}
     install_reply(tmp_path, monkeypatch, choices)
     with pytest.raises(ValueError, match="independent Python"):
@@ -172,10 +172,10 @@ def test_infeasible_publication_replays_and_records_exact_binary(tmp_path, monke
             doc["replay_backend"]) == ("rust", pin, True, "rust")
 
 
-def test_unfinished_python_proof_cannot_publish(tmp_path, monkeypatch):
+def test_unfinished_witness_check_cannot_publish(tmp_path, monkeypatch):
     inputs = historical_frontier_inputs(tmp_path) | {"limits": Limits(max_transitions=1)}
     install_reply(tmp_path, monkeypatch, [0, 1], transitions=1)
-    with pytest.raises(ValueError, match="independent Python proof: max_transitions"):
+    with pytest.raises(ValueError, match="independent Python verification: max_transitions"):
         solve_and_publish_v2(**inputs, backend="rust")
 
 
