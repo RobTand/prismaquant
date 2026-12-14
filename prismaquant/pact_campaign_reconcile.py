@@ -19,7 +19,7 @@ import subprocess
 import sys
 import time
 
-from . import pact_checkpoint_catalog
+from . import dag_flux_backend, pact_checkpoint_catalog
 from .artifact_store import ArtifactStore, SourceFence, publish_atomic, artifact_tree_sha256
 from .catalog_rs import rs_hash_files_parallel
 from .io_buffers import rename_new_at
@@ -30,24 +30,27 @@ from .dag_reconciler import ControllerLedger, Reconciler, require_share, storage
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .pact_campaign_io import (
     INDEX, RESOURCE_EXIT, SPARK_PLACEMENT, WIRE_PLACEMENT, campaign_json, campaign_label, campaign_solve_json, pin, pinned_bytes, read_pin, require,
-    resource_refusal, shard_suffix, write,
+    owns_lookup, resource_refusal, shard_suffix, write,
 )
-from .pact_campaign_jobs import world_size
-from .staged_manifest import publish_staged_json, read_document
+from .pact_campaign_jobs import distributed_options, join_wire_catalog, wire_catalog_records, world_size
+from .staged_manifest import decode_document, publish_staged_json, read_document
 
 SCHEMA = "prismaquant.pact_campaign.v1"
 SECTIONS = dict(plan="plan", draw="capture", measurement="canary", cases="price",
                 selection="stage4", package="package", execution="plan")
 RECORDS = Path("/mnt/shared/prismaquant/campaigns")
 LEDGER = Path.home() / ".local/state/prismaquant/controller.sqlite3"
-GPU = {"capture-routes", "capture", "wire", "stage1", "measure", "stage4"}
+GPU = {"capture-routes", "capture", "capture-mtp", "wire-mtp", "wire", "stage1", "measure", "stage4"}
+EXPORT = {"wire-embedding", "export-arm"}
+OPERATIONS = {"measure": "stage2", "capture": "capture-hessians", "capture-mtp": "capture-mtp-hessians", "wire": "wire-shard"}
 JOINS = {"wire", "stage1", "stage2", "stage4"}
-STAGE_HOURS = {"capture-routes": 6, "capture": 24, "wire": 6, "stage1": 24, "export-arm": 6,
+STAGE_HOURS = {"capture-routes": 6, "capture": 24, "capture-mtp": 6, "wire-mtp": 6, "wire-embedding": 6,
+               "wire": 6, "stage1": 24, "export-arm": 6,
                "measure": 6, "stage4": 12, "price": 2, "solve": 6, "select": 2, "package": 6, "verify": 6}
 
 
 # These stages write absolute references. Keep their private version paths stable.
-PRIVATE = {"capture-routes", "capture", "wire", "stage1", "export-arm", "stage4"}
+PRIVATE = (GPU - {"measure"}) | EXPORT
 
 
 def _campaign_tree(root, **options):
@@ -167,13 +170,14 @@ def _time_limits(layer):
     return layer
 
 
-def _stage_resources(profile, name, placement=None, allowed_hosts=None, *, ep=1):
+def _stage_resources(profile, name, placement=None, allowed_hosts=None, *, ep=1, duration=None):
     stage = stage_of(name)
     overrides = profile.get("stages", {})
     common = _time_limits(profile["resources"])
     if stage == "select" and placement is not None:
         common = common | {"placement": placement}
-    values = common | _time_limits(overrides.get(stage, {})) | _time_limits(overrides.get(name, {}))
+    specific = _time_limits(overrides.get(stage, {})) | _time_limits(overrides.get(name, {}))
+    values = common | specific
     if name in JOINS:
         if stage in GPU:
             # Only placement carries over from a GPU row to its CPU join.
@@ -187,7 +191,16 @@ def _stage_resources(profile, name, placement=None, allowed_hosts=None, *, ep=1)
     elif stage in GPU or placement:
         values.setdefault("gpus", 1)
         require(values["gpus"] == 1, f"{stage} requires one device")
-        if placement:
+        if placement == "gpu":
+            requested = values.get("eligible_hosts") or allowed_hosts
+            hosts = tuple(h for h in requested if h in allowed_hosts)
+            require(hosts, "no eligible wire producer")
+            values.update(eligible_hosts=hosts, placement=specific.get("placement", placement))
+            if str(common.get("placement")).startswith("host:") and "placement" not in specific:
+                values["placement"] = common["placement"]
+            if "exclusive" not in specific and values.get("exclusive") == "gb10":
+                values["exclusive"] = None
+        elif placement:
             values["placement"] = placement
     spark_hosts = SPARK_PLACEMENT["allowed_hosts"]
     host = values.get("placement")
@@ -199,7 +212,7 @@ def _stage_resources(profile, name, placement=None, allowed_hosts=None, *, ep=1)
     if values.get("exclusive") == "gb10" and isinstance(host, str) and host.startswith("host:"):
         if host[5:] in spark_hosts:
             values["exclusive"] = host[5:]
-        elif stage == "wire" and placement:
+        elif stage == "wire" and placement and placement != "gpu":
             # The GB10 lease applies only to Spark wire producers.
             values["exclusive"] = None
     if values.get("gpus"):
@@ -207,18 +220,21 @@ def _stage_resources(profile, name, placement=None, allowed_hosts=None, *, ep=1)
     if stage == "measure":
         values.setdefault("cores", 5)
         require(values["cores"] == 5, "Stage 2 requires five cores")
-    if stage == "export-arm":
+    if stage in EXPORT:
         values.setdefault("placement", "x86_64")
     seconds = 3600 if name in JOINS else 3600 * STAGE_HOURS.get(stage, 1)
     values.setdefault("walltime_s", seconds)
     values.setdefault("ttl_s", seconds)
-    req = ResourceReq(**values)
+    values.setdefault("estimated_duration_s", duration or seconds)
+    require(values["estimated_duration_s"] is not None, "missing estimated_duration_s")
+    req = ResourceReq.from_dict(values)
     if req.gpus and allowed_hosts is None and stage != "wire":
         allowed_hosts = spark_hosts
     if req.gpus or req.exclusive or allowed_hosts is not None:
-        from .dag_flux_backend import worker_hosts
-        hosts = worker_hosts(req)
+        hosts = dag_flux_backend.worker_hosts(req)
         require(allowed_hosts is None or set(hosts) <= set(allowed_hosts), f"{stage} placement differs from eligible workers")
+        if placement == "gpu":
+            req = replace(req, eligible_hosts=hosts)
     require(req.output_bytes > 0, f"missing byte claim for {stage}")
     return req
 
@@ -233,14 +249,33 @@ def _solve_spec(cases, accepted):
 
 
 def _draw_inputs(draw):
-    return {k: v for k, v in draw.items() if k not in ("capture", "wire", "stage1", "capture-routes")}
+    return {k: v for k, v in draw.items() if k not in GPU | {"wire-embedding"}}
 
 
 def _draw_options(draw, stage):
     options = draw.get(stage, {})
     if stage == "stage1":
-        return {"experts_per_shard": draw["wire"]["experts_per_shard"]} | options
+        return {k: draw["wire"][k] for k in ("experts_per_shard", "tail_experts_per_shard") if k in draw["wire"]} | options
     return options
+
+
+def _shard_pins(parents):
+    shards = {}
+    for refs in parents.values():
+        for role, ref in refs.items():
+            if role.startswith("shard/"):
+                suffix = role[6:]
+                require(suffix not in shards, f"duplicate shard {suffix}")
+                shards[suffix] = ref
+    require(shards, "empty shard roster")
+    return shards
+
+
+def _serving_request(docs, request):
+    if "distributed" in docs.get("execution", {}):
+        request["distributed"] = distributed_options(docs["execution"]["distributed"],
+                                                     docs["plan"].get("expert_parallel", 1))
+    return request
 
 
 def _prepare(docs, name, parents, row=None):
@@ -268,16 +303,11 @@ def _prepare(docs, name, parents, row=None):
         return docs["selection"]["select"] | dict(scope=parents["stage2"]["scope"], prices=parents["price"]["prices"],
             frontier_summary=parents["solve"]["summary"]) | _doc(parents["stage4"]["roster"])
     if name in ("wire", "stage1"):
-        shards = {}
-        for parent, refs in parents.items():
-            if parent == "plan":
-                continue
-            for role, ref in refs.items():
-                if role.startswith("shard/"):
-                    suffix = role[6:]
-                    require(suffix not in shards, "duplicate shard")
-                    shards[suffix] = ref
-        require(shards, "empty shard roster")
+        shards = _shard_pins(parents)
+        if "wire-embedding" in parents:
+            plan["embedding_wire"] = parents["wire-embedding"]["embedding_wire"]
+        if "source_files" in docs["draw"]:
+            plan["source_files"] = docs["draw"]["source_files"]
         return plan | dict(shards=shards if name == "wire" else list(shards.values()))
     if name == "stage4":
         teacher, = [v["arm"] for v in parents.values() if "teacher_logits" in v]
@@ -311,16 +341,26 @@ def _prepare(docs, name, parents, row=None):
         if stage == "canary":
             join.pop("affine_latency", None)
         return join | plan | dict(
-            catalog=parents["stage1"]["catalog"], arms=arms, execution_order=parents[f"measure[{canary}]"]["execution_order"])
+            catalog=parents["wire" if stage == "canary" else "stage1"]["catalog"], arms=arms,
+            execution_order=parents[f"measure[{canary}]"]["execution_order"])
     if stage == "stage4":
         options = docs["selection"]["stage4"]
         item = options["arms"][arm]
+        fields = options.get("measurement", {}) | common | _stage_pins(parents["stage2"], "scope", "receipt")
+        require("prices" not in fields and "prices" not in item, "Stage 4 prices come from the price node")
         if item["kind"] != "teacher":
             logits, = [v["teacher_logits"] for v in parents.values() if "teacher_logits" in v]
             require(item.get("teacher_logits", logits) == logits, "different Stage 4 teacher")
             item = item | dict(teacher_logits=logits)
-        return options | plan | dict(arms={arm: item}, measurement=options.get("measurement", {}) | common |
-            _stage_pins(parents["stage2"], "scope", "receipt") | _stage_pins(parents["price"], "prices"))
+            fields["prices"] = parents["price"]["prices"]
+        return _serving_request(docs, options | plan | dict(arms={arm: item}, measurement=fields))
+    if stage in ("wire-mtp", "export-arm") and "capture-mtp" in parents:
+        mtp = parents["capture-mtp"]
+        common.update({k: mtp[k] for k in ("mtp_hessian_reference", "mtp_hout_diags") if k in mtp})
+        if stage == "export-arm":
+            common["mtp_wires"] = parents["wire-mtp"]["mtp_wires"]
+    if stage == "stage1" and "wire-embedding" in parents:
+        common["embedding_wire"] = parents["wire-embedding"]["embedding_wire"]
     if stage in ("wire", "stage1", "export-arm"):
         capture = parents["capture"]
         common["hessian_reference"] = capture["hessian_reference"]
@@ -331,7 +371,7 @@ def _prepare(docs, name, parents, row=None):
         item = _doc(placements)[arm]
         assignment = dict(item["assignment"], path=str(Path(placements["path"]).parent / item["assignment"]["path"]))
         if stage == "export-arm":
-            common.update(catalog=parents["stage1"]["catalog"])
+            common.update(catalog=parents["wire"]["catalog"])
             item = {}
         else:
             export = parents[f"export-arm[{arm}]"]
@@ -346,6 +386,7 @@ def _prepare(docs, name, parents, row=None):
             if "checkpoint_mounts" in export:
                 item = request["arms"][arm]
                 item["checkpoint_mounts"] = export["checkpoint_mounts"]
+            return _serving_request(docs, request)
         return request
     options = _draw_options(draw, stage)
     if row:
@@ -354,14 +395,12 @@ def _prepare(docs, name, parents, row=None):
 
 
 def _worker_launcher(profile):
-    from .dag_flux_backend import WORKER_ARCH
-
     paths = profile.get("python", sys.executable)
     launcher = ("-I", "-B", str(Path(__file__).resolve().parents[1] / "tools/pact_host_stage.py"), "run")
     if isinstance(paths, str):
         return check.absolute_posix_path(paths, where="execution.python"), *launcher
     paths = check.mapping(paths, where="execution.python")
-    require(paths and paths.keys() <= {*WORKER_ARCH, *WORKER_ARCH.values(), "default"},
+    require(paths and paths.keys() <= {*dag_flux_backend.WORKER_ARCH, *dag_flux_backend.WORKER_ARCH.values(), "default"},
             "execution.python needs a nonempty map of hosts, architectures or default")
     for name, path in paths.items():
         check.absolute_posix_path(path, where=f"execution.python.{name}")
@@ -376,21 +415,19 @@ def _worker_checks(checkout, commit, producer_manifest):
 
 def _preflight(graph, docs, backend, verified):
     from .campaign_container_spec import worker_python
-    from .dag_flux_backend import WORKER_ARCH, worker_hosts
 
     paths = docs["execution"].get("python", sys.executable)
-    gpu_export = docs.get("measurement", {}).get("export", {}).get("device") == "cuda"
     capacities = backend.host_capacity() if hasattr(backend, "host_capacity") else None
     compute = {}
     for name, node in graph.nodes.items():
         stage = stage_of(name)
-        container = (stage in GPU and name not in JOINS) or (stage == "export-arm" and gpu_export)
-        hosts = worker_hosts(node.resource_req, capacities) if capacities is not None else worker_hosts(node.resource_req)
+        container = stage in GPU | EXPORT and name not in JOINS and node.resource_req.gpus
+        hosts = dag_flux_backend.worker_hosts(node.resource_req, capacities)
         for host in hosts:
             compute[host] = compute.get(host, False) or not container
     launcher = graph.nodes["plan"].argv[:-2]
     for host, host_compute in compute.items():
-        python = worker_python(paths, host, capacities[host].arch if capacities is not None else WORKER_ARCH[host])
+        python = worker_python(paths, host, capacities[host].arch if capacities is not None else dag_flux_backend.WORKER_ARCH[host])
         scope = "host" if host_compute else "container"
         if verified.get((host, python)) in ("host", scope):
             continue
@@ -407,62 +444,96 @@ def _graph(docs, out, until, source):
     launcher = _worker_launcher(profile)
     revisions = check.mapping(profile.get("revisions", {}), where="execution.revisions")
     policy = docs.get("measurement", {})
-    rows, teacher, plan_digest, ep = {}, None, None, 1
+    draw = docs.get("draw", {})
+    routed = "capture-routes" in draw
+    rows, row_parents, durations, dispatch, kinds = {}, {}, {}, {}, {}
+    plan_digest, ep, embedding, mtp = None, 1, False, False
     if TARGETS.index(until) >= TARGETS.index("wire"):
-        from .pact_campaign_jobs import shard_rows
+        from .pact_campaign_jobs import shard_rows, wire_dispatch
         from .pact_campaign_plan import campaign_plan_documents
         plan, topology = campaign_plan_documents(docs["plan"], Path("/"))
         plan = campaign_json(codec.encoded(plan))
         plan_digest = codec.sha256(plan)
-        if plan.get("stacks"):
-            ep = docs["plan"].get("expert_parallel", 1)
+        if plan.get("stacks") and plan.get("expert_parallel", 1) > 1:
+            ep = world_size(plan)
+        embedding = "wire-embedding" in draw
+        mtp = "capture-mtp" in draw
+        require(not embedding or "formats" in plan.get("embedding", {}), "wire-embedding needs a dynamic embedding")
+        require(mtp == ("wire-mtp" in draw) and (not mtp or plan.get("mtp_plan")), "incomplete MTP draw or plan")
+        if "distributed" in profile:
+            distributed_options(profile["distributed"], plan.get("expert_parallel", 1))
+        wire_rows = {}
         for stage in ("wire", "stage1"):
-            options = _draw_options(docs["draw"], stage)
+            options = _draw_options(draw, stage)
             spec = dict(options, stage="wire-shard" if stage == "wire" else stage,
                         plan_inputs=dict(sha256=plan_digest), topology=dict(sha256=plan["topology_sha256"]),
-                        measurement=options.get("measurement", {}) | _draw_inputs(docs["draw"]))
-            rows[stage] = {}
-            for row in shard_rows(spec, Path("/"), plan, topology):
+                        measurement=options.get("measurement", {}) | _draw_inputs(draw))
+            rows[stage], work = {}, {}
+            for row in shard_rows(spec, Path("/"), plan, topology, scheduled=True):
                 name = f"{stage}[{row['name']}]"
                 require(name not in rows[stage], "duplicate job row")
+                if "duration" in row:
+                    durations[name] = row.pop("duration")
+                else:
+                    work[name] = row.pop("work")
+                inputs = row["inputs"]
+                parts = inputs.get("shards", [inputs])
+                suffixes = [shard_suffix(s) for s in parts]
+                if stage == "wire":
+                    for suffix in suffixes:
+                        require(suffix not in wire_rows, f"duplicate wire suffix {suffix}")
+                        wire_rows[suffix] = name
+                    if "eligible" in row:
+                        eligible = row.pop("eligible")
+                        dispatch[name] = wire_dispatch(eligible, row.pop("moe_peak"))
+                        row["placement"] = dict(placement="gpu", allowed_hosts=[h for group in eligible.values() for h in group])
+                else:
+                    require(set(suffixes) <= wire_rows.keys(), f"{name} missing wire suffix")
+                    deps = ["plan", "capture-routes", "capture"] if routed else ["plan", "capture"]
+                    deps.extend(dict.fromkeys(wire_rows[s] for s in suffixes))
+                    if embedding and any(owns_lookup(topology, part) for part in parts):
+                        deps.append("wire-embedding")
+                    row_parents[name] = tuple(deps)
                 rows[stage][name] = row
             require(rows[stage], f"empty {stage} roster")
-            if until == stage:
+            total = sum(work.values())
+            for name, cost in work.items():
+                durations[name] = (3600 * STAGE_HOURS[stage] * cost + total - 1) // total
+            if until in ("wire", "canary"):
                 break
     if TARGETS.index(until) >= TARGETS.index("stage4"):
         arms = docs["selection"]["stage4"]["arms"]
         teachers = [n for n, arm in arms.items() if arm["kind"] == "teacher"]
         require(len(teachers) == 1 and {arm["kind"] for arm in arms.values()} == {"teacher", "uniform", "pact"},
                 "need teacher, control and candidate")
-        teacher = f"stage4[{teachers[0]}]"
-        rows["stage4"] = {f"stage4[{campaign_label(n)}]": None for n in arms}
+        kinds = {f"stage4[{campaign_label(n)}]": arm["kind"] for n, arm in arms.items()}
+        rows["stage4"] = dict.fromkeys(kinds)
 
     def build(name):
         stage = stage_of(name)
         row = rows.get(stage, {}).get(name)
         location = row["placement"] if row else {}
-        if stage == "export-arm" and policy.get("export", {}).get("device") == "cuda":
+        if (stage == "export-arm" and policy.get("export", {}).get("device") == "cuda"
+                or stage == "wire-embedding" and draw[stage].get("measurement", {}).get("device", "cuda") == "cuda"):
             location = SPARK_PLACEMENT
         if stage == "select" and docs["selection"].get("select", {}).get("fill_control") is not None:
             location = SPARK_PLACEMENT
-        return Node((*launcher, "--worker", stage),
-                    resource_req=_stage_resources(profile, name, location.get("placement"), location.get("allowed_hosts"), ep=ep),
+        req = _stage_resources(profile, name, location.get("placement"), location.get("allowed_hosts"),
+                               ep=ep, duration=durations.get(name))
+        return Node((*launcher, "--worker", stage), resource_req=req, bind_host=dispatch.get(name),
                     revision=revisions.get(name),
                     input_pins=dict(code=codec.sha256(source), output_root=codec.sha256(str(out))))
-
-    @lru_cache(maxsize=1)
-    def wire_roster(path, digest):
-        return _doc(dict(path=path, sha256=digest))
 
     def prepare(name, parents):
         stage = stage_of(name)
         row = rows.get(stage, {}).get(name)
         if row and stage == "stage1":
-            ref = parents["wire"]["roster"]
-            wires = wire_roster(ref["path"], ref["sha256"])
+            wires = _shard_pins(parents)
             inputs = row["inputs"]
             def bind_wire(shard):
-                return shard | dict(wire_shard=wires[shard_suffix(shard)])
+                suffix = shard_suffix(shard)
+                require(suffix in wires, f"missing wire suffix {suffix}")
+                return shard | dict(wire_shard=wires[suffix])
             inputs = inputs | dict(shards=[bind_wire(s) for s in inputs["shards"]]) if "shards" in inputs else bind_wire(inputs)
             row = row | dict(inputs=inputs)
         return _prepare(docs, name, parents, row)
@@ -475,7 +546,8 @@ def _graph(docs, out, until, source):
 
     contract = dict(root=out / "objects", prepare=prepare, accept=accept_planned, store=CampaignStore)
     graph = CampaignGraph.pact(tuple(policy.get("arms", {})), policy.get("canary"), build, until=until,
-                               routed="capture-routes" in docs.get("draw", {}), rows=rows, teacher=teacher, **contract)
+                               routed=routed, rows=rows, row_parents=row_parents, stage4_kinds=kinds,
+                               wire_embedding=embedding, mtp=mtp, **contract)
     if "package" in graph.nodes and "package" in docs:
         package = graph.nodes["package"]
         package = replace(package, after=(*package.after, "price", "solve", "stage1"))
@@ -765,8 +837,8 @@ def accept(stage, request, output):
         root = output / "work/capture-routes"
         ref = _file(root / "routes.json")
         return dict(route_capture=ref, routing_traces=_resolve_pins(_doc(ref)["routing_traces"], root))
-    if stage == "capture":
-        root = output / "work/capture-hessians"
+    if stage in ("capture", "capture-mtp"):
+        root = output / "work" / OPERATIONS[stage]
         ref = _resolve_pins(campaign_json((root / "hessian_capture.pin.json").read_bytes()), root)
         require(ref["path"] == str(root / "hessian_capture.references.json"), "wrong Hessian reference")
         from .tessera_calibration_cache import open_hessian_reference
@@ -779,7 +851,24 @@ def accept(stage, request, output):
             if digest:
                 outputs["hout_diags"] = _file(root / "hout_diags.safetensors")
                 require(outputs["hout_diags"]["sha256"] == digest, "different captured hout_diags")
-            return outputs
+            return {"mtp_" + k: v for k, v in outputs.items()} if stage == "capture-mtp" else outputs
+    if stage in ("wire-mtp", "wire-embedding"):
+        from .pact_campaign_io import embedding_catalog, read_wire_receipt
+        root = output / "work" / stage
+        name = "wire-shard" if stage == "wire-mtp" else stage
+        ref = _resolve_pins(campaign_json((root / f"{name}.pin.json").read_bytes()), root)
+        require(ref["path"] == str(root / f"{name}.json"), "wrong sidecar wire receipt")
+        plan = _doc(request["plan_inputs"])
+        spec = request["measurement"] | _stage_pins(request, "plan_inputs", "topology")
+        spec["environment"] = _doc(request["environment"]) if "environment" in request else plan.get("environment")
+        spec["image"] = request.get("image") or (spec["environment"] or {}).get("serving", {}).get("image")
+        if stage == "wire-embedding":
+            embedding_catalog(plan, spec | dict(embedding_wire=ref), Path("/"))
+            return dict(embedding_wire=ref)
+        _, shard = read_wire_receipt(plan, spec | dict(mtp_wires=ref), Path("/"), "mtp_wires", "MTP",
+                                     "mtp_hessian_reference")
+        require(shard["inputs"].get("mtp_hout_diags") == spec.get("mtp_hout_diags"), "different MTP output diagonals")
+        return dict(mtp_wires=ref)
     if stage in ("wire", "stage1") and "row" in request:
         row = request["row"]
         root = output / "work"
@@ -805,6 +894,10 @@ def accept(stage, request, output):
     if stage == "wire" or stage == "stage4" and "teacher" in request:
         refs = files(roster="roster.json")
         require(_doc(refs["roster"]) == (request["shards"] if stage == "wire" else request), "different roster")
+        if stage == "wire":
+            refs.update(files(catalog="catalog.json"))
+            require(refs["catalog"]["sha256"] == codec.sha256(wire_catalog_records(request, Path("/"))),
+                    "wire catalog differs from receipts")
         return refs
     if stage == "stage1":
         refs = files(catalog="joined/catalog.json", sensitivity="joined/sensitivity.json")
@@ -868,35 +961,68 @@ def _direct(run_stage, stage, spec, output):
     run_stage([stage, str(path), str(output)])
 
 
+def _distributed_launch(plan, degree, options):
+    flux = dag_flux_backend.flux
+    native = Path(os.environ["OUT"])
+    allocation = native / "active-allocation.json"
+    # The first native admission retains the allocation. The container verifies it again.
+    if not allocation.exists():
+        flux.verify_current_job(job_id=os.environ["FLUX_JOB_ID"], record_dir=native, source=flux._source_identity(Path.cwd()))
+    active = decode_document(read_document(allocation, 16 << 20)[0])
+    hosts = flux.allocation_hosts(active["execution"])
+    rank = int(os.environ["FLUX_TASK_RANK"])
+    local = int(os.environ["FLUX_TASK_LOCAL_ID"])
+    require(len(hosts) == degree == int(os.environ["FLUX_JOB_NNODES"]) and 0 <= rank < degree
+            and hosts[rank] == socket.gethostname().split(".")[0] and local == 0
+            and os.environ.get("FLUX_JOB_SIZE", str(degree)) == str(degree), "wrong Flux serving allocation")
+    ep = plan.get("expert_parallel", 1)
+    config = distributed_options(options, ep)
+    record = native / hosts[rank]
+    require(not record.is_symlink() and record.resolve() == record, "invalid container record directory")
+    record.mkdir(exist_ok=True)
+    return dict(master_addr=hosts[0], ep_size=ep, nodes=degree, hosts=hosts, rank=rank,
+                world_size=degree, local_rank=local) | config, os.environ | {"PACT_CONTAINER_RECORD_DIR": str(record)}
+
+
 def _measure(run_stage, stage, spec, output):
     """Materialize the existing checked job rows only inside an admitted worker."""
     from .pact_campaign_jobs import jobs
 
     work = output / "work"
     rows = output / "jobs"
-    operation = {"measure": "stage2", "capture": "capture-hessians", "wire": "wire-shard"}.get(stage, stage)
+    operation = OPERATIONS.get(stage, stage)
     request = dict(spec, stage=operation, work_dir=str(work))
     selected = request.pop("row", None)
     stage2_arm = None
     if stage == "measure":
         stage2_arm, = request.pop("arms").items()
-    if stage in ("wire", "stage1", "export-arm"):
+    if stage in ("wire", "stage1", "wire-mtp", "wire-embedding", "export-arm"):
         request["measurement"] = dict(source_digest_cache=str(output.parent / "cache")) | spec["measurement"]
-    jobs(request, output, rows, rows, shard_row=selected, stage2_arm=stage2_arm, host_python=sys.executable)
+    nodes = int(os.environ.get("FLUX_JOB_NNODES", 1))
+    distributed, run_options = None, {}
+    if nodes > 1:
+        require(stage in ("measure", "stage4"), "multi-device serving stage required")
+        plan = _doc(request["plan_inputs"])
+        degree = world_size(plan, spec["measurement"])
+        require(plan.get("expert_parallel", 1) > 1 and degree == nodes, "wrong multi-device plan")
+        distributed, run_options["env"] = _distributed_launch(plan, degree, request.pop("distributed", {}))
+    require("distributed" not in request, "distributed launch requires multi-device serving")
+    jobs(request, output, rows, rows, shard_row=selected, stage2_arm=stage2_arm, host_python=sys.executable,
+         distributed=distributed)
     planned = campaign_json((rows / "jobs.json").read_bytes())
     require(len(planned) == 1, "worker requires exactly one job row")
     row, = planned
     degree = 1
     if stage in ("measure", "stage4"):
         degree = world_size(_doc(spec["plan_inputs"]), spec["measurement"])
-    require(row["hosts"] == degree == world_size(row) and degree == int(os.environ.get("FLUX_JOB_NNODES", 1)),
+    require(row["hosts"] == degree == world_size(row) == nodes,
             "requires a multi-device plan with one worker per serving rank")
     if selected:
         require(row["name"] == selected["name"] and row["placement"] == selected["placement"]["placement"],
                 "job differs from planned row")
     dest = Path(row["argv"][-1])
     require(dest.is_relative_to(work) and dest.name == row["name"], "wrong job destination")
-    subprocess.run(row["argv"], check=True)
+    subprocess.run(row["argv"], check=True, **run_options)
     if stage == "export-arm" and "shared_proof" in request["measurement"]:
         arm, = request["arms"]
         root = work / f"export-arm-{arm}"
@@ -906,12 +1032,12 @@ def _measure(run_stage, stage, spec, output):
 
 def _execute(run_stage, stage, spec, output):
     if stage == "wire" and "shards" in spec:
-        write(output, "roster.json", codec.encoded(spec["shards"]))
+        join_wire_catalog(spec, Path("/"), output)
     elif stage == "stage4" and "teacher" in spec:
         write(output, "roster.json", codec.encoded(spec))
     elif stage == "stage1" and "shards" in spec:
         _direct(run_stage, "join-stage1", spec, output / "joined")
-    elif stage in GPU or stage == "export-arm":
+    elif stage in GPU | EXPORT:
         _measure(run_stage, stage, spec, output)
     elif stage == "verify":
         root = Path(spec["revisions"]["path"])
@@ -930,8 +1056,6 @@ def _execute(run_stage, stage, spec, output):
 
 def run_worker(run_stage, stage, request_path, digest, attempt):
     """Run a single authenticated request. The native job ID comes from Flux."""
-    from .dag_flux_backend import failure_record
-
     path = Path(request_path)
     directory = path.parent / attempt
     native = Path(os.environ["OUT"])
@@ -970,7 +1094,7 @@ def run_worker(run_stage, stage, request_path, digest, attempt):
             failure = FailureClass.CONTRACT_FAILURE
         print(f"{stage} {failure}: {cause}", file=sys.stderr)
         if os.environ.get("FLUX_TASK_RANK", "0") == "0":
-            publish_staged_json(native / "failure.json", failure_record(native, os.environ["FLUX_JOB_ID"], stage, code, failure))
+            publish_staged_json(native / "failure.json", dag_flux_backend.failure_record(native, os.environ["FLUX_JOB_ID"], stage, code, failure))
         return code
 
 
@@ -1022,7 +1146,16 @@ def _preview_campaign(graph, plan, saved, gate):
             if attempt.get("key") == job.spec.node_key and attempt.get("pin"):
                 receipt = _doc(attempt["pin"])
                 record = SubmissionRecord(attempt["key"], attempt["id"], tuple(receipt["previous"]))
-                outputs = job.verify(node, record, graph.accept, install=False)
+                dispatch = job
+                if node.bind_host is not None:
+                    path = Path(attempt["pin"]["path"])
+                    intent = decode_document(read_document(path.parent / "intents" / path.name, 16 << 20)[0])
+                    require(receipt["intent"] == codec.sha256(intent), "saved intent differs from terminal pin")
+                    chosen = tuple(intent["chosen_hosts"])
+                    dispatch = job.on_hosts(node, record.attempt, chosen)
+                    require(intent["spec"]["argv"][-3:] == list(dispatch.attempt(record.attempt).argv[-3:]),
+                            "saved host request differs")
+                outputs = dispatch.verify(node, record, graph.accept, install=False)
                 require(receipt["state"] == JobState.SUCCEEDED and receipt["node_key"] == record.node_key
                         and receipt["submission_id"] == record.submission_id and receipt["attempt"] == record.attempt
                         and receipt["inputs"] == job.inputs and receipt["request"] == job.digest
@@ -1050,14 +1183,13 @@ def run_campaign(spec, out, *, until="verify", dry_run=False, backend=None, ledg
                   max_concurrent_per_placement=caps | placement_limits(profile.get("max_concurrent_per_placement", {})),
                   max_retries=check.integer(profile.get("max_retries", 2), where="max_retries", minimum=0))
     saved = campaign_status(out) if dry_run and (out / "status.json").exists() else {}
-    from .dag_flux_backend import FluxBackend, flux
     checkout = Path(__file__).resolve().parents[1]
     native = not dry_run and backend is None
     if native:
-        backend = FluxBackend(checkout, records)
+        backend = dag_flux_backend.FluxBackend(checkout, records)
         source = backend._source["commit"]
     else:
-        source = flux._source_git(checkout, "rev-parse", "--verify", "HEAD^{commit}")
+        source = dag_flux_backend.flux._source_git(checkout, "rev-parse", "--verify", "HEAD^{commit}")
     require(profile.get("commit", source) == source, "different source checkout")
     graph = _graph(docs, out, until, source)
     nodes = {n: dict(after=node.after, resources=asdict(node.resource_req)) for n, node in graph.nodes.items()}
@@ -1106,10 +1238,9 @@ def run_campaign(spec, out, *, until="verify", dry_run=False, backend=None, ledg
 
 
 def resolve_campaign(out, node, *, backend=None, ledger=LEDGER, records=RECORDS):
-    from .dag_flux_backend import FluxBackend
     out = Path(out).resolve()
     if backend is None:
-        backend = FluxBackend(Path(__file__).resolve().parents[1], records)
+        backend = dag_flux_backend.FluxBackend(Path(__file__).resolve().parents[1], records)
     with closing(ControllerLedger(ledger)) as db:
         saved = campaign_status(out)
         attempt = saved["attempts"][node]

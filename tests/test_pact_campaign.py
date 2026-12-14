@@ -7459,6 +7459,7 @@ def test_wire_writer_cancels_queued_writes_and_waits_for_running_write(tmp_path,
 
 def test_wire_layer_bundle_matches_single_jobs(wire_campaign, campaign_checkout, tmp_path, monkeypatch):
     from prismaquant import pact_campaign_wire as wire
+    from prismaquant.pact_campaign_jobs import join_wire_catalog
     from prismaquant.campaign_container_spec import validate_container, validate_pact_mounts
     from tessera.export import ActivationSource
 
@@ -7526,6 +7527,20 @@ def test_wire_layer_bundle_matches_single_jobs(wire_campaign, campaign_checkout,
         roots = [wire.stage1_wire_catalog({k: v for k, v in s.items() if k != "shards"} | sub, tmp, plan)[0]
                  for s, _, _ in stage1 for sub in s.get("shards", [{}])]
         assert set(roots) == {(bundle[1]/p["path"]).parent for p in pins} | {out for _, out, _ in separate}
+    shards = {wire.shard_suffix(read_pin(root, file_pin(root / "wire-shard.json"))["inputs"]):
+              file_pin(root / "wire-shard.json") for root in roots}
+    join = dict(plan_inputs=bundle[0]["plan_inputs"], topology=bundle[0]["topology"], shards=shards)
+    join_wire_catalog(join, tmp, tmp / "physical")
+    catalog = campaign_json((tmp / "physical/catalog.json").read_bytes())
+    assert catalog["hessian_reference"] == bundle[0]["hessian_reference"]
+    assert catalog["source_files"] == bundle[0]["source_files"] and catalog["input_scales"] is None
+    for root in roots:
+        for fmt, group in read_pin(root, file_pin(root / "wire-shard.json"))["catalog"].items():
+            for name, records in group.items():
+                assert wire_roles(catalog["catalog"][fmt][name]) == [
+                    dict(r, rel_path=str(root / r["file"])) for r in wire_roles(records)]
+    with pytest.raises(ValueError, match="incomplete wire catalog"):
+        join_wire_catalog(join | dict(shards=dict(list(shards.items())[:-1])), tmp, tmp / "incomplete")
     with pytest.raises(ValueError, match="single shard fields"):
         plan_jobs(bundle_spec | dict(measurement=spec["measurement"] | dict(start=0)), "bad")
     with pytest.raises(ValueError, match="single shard fields"):

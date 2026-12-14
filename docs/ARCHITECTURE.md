@@ -26254,10 +26254,25 @@ The controller refuses a worker plan that differs from the plan used for these c
 Each row has its own placement, walltime, retry history and output tree.
 Set CPU placement and claims in `execution.stages` under `join-wire`, `join-stage1`, `join-stage2` or `join-stage4`.
 The joins of GPU rows inherit common resources and the stage placement. They request no GPU or exclusive lease.
-Stage 4 measures the teacher before the control and candidate arms.
 The joins require all rows. Stage 1 refuses a mix of observed and absent numeric classes.
+Each Stage 1 bundle reads the exact wire shard pins for its blocks and bounds.
+It can start before the last wire row finishes. A missing or duplicate suffix stops the job.
+For a dynamic lookup, set `draw.wire-embedding`. The weights-only job starts after `plan`.
+Only the first decoder shard reads that pin for scoring. Both wire and Stage 1 joins also bind it.
+For a plan with MTP, set `draw.capture-mtp` and `draw.wire-mtp` together.
+MTP capture and body capture need the plan and, for routed draws, the route capture.
+The MTP wire job needs only its own capture and the plan.
+Each export uses the MTP wire pin, Hessian reference and any output diagonals.
+
+The wire join writes `roster.json` and `catalog.json`. It checks the producer receipts, origin, format coverage and physical bytes.
+Export and the canary use this catalog. All arm exports and measurements can overlap Stage 1 scoring.
+The final Stage 2 join waits for Stage 1. It checks each manifest and stored blob against the Stage 1 catalog.
+Pricing requires that same catalog SHA-256 in the receipt.
 The canary joins one uniform arm to establish execution order. Only the full Stage 2 join uses
 `measurement.join.affine_latency`. It reuses the canary census and trials with their original pins.
+Stage 4 starts the teacher after Stage 2. The teacher needs no prices.
+The uniform control waits for prices and teacher logits. A PACT candidate also waits for solve.
+The report can run independently of Stage 4. Packaging still requires it.
 The controller defaults `price`, `solve` and `select` to `x86_64` with zero GPUs.
 Selection with `fill_control` uses the Spark pool. Its stage placement can select a worker in that pool.
 Set `execution.stages.<stage>.exclusive` to request a Spark lease for a CPU stage.
@@ -26271,12 +26286,19 @@ CPU joins and other stages get one hour. An expired lease does not prove that th
 
 The controller checks each GPU row against its eligible hosts before submission.
 An x86 GPU request selects the ROCm producer. A CPU request for the same architecture selects the storage pool.
-Portable GPU requests use the CUDA pool. The wire planner assigns work across pinned producer platforms.
-Workers can share work within one platform. A retry keeps its platform, image and batch limit.
-The wire planner sums relative host speeds for each eligible platform. The defaults are 1 per CUDA host
+Portable GPU requests use the CUDA pool. Set `draw.wire.producer_platforms` to select a subset of the pinned producer platforms.
+The DAG uses `placement="gpu"` and `eligible_hosts` for multiple platforms.
+It checks each host against the estimated peak and any explicit host or lease restriction.
+At dispatch, `bind_host` sets the platform, host placement and discrete MoE batch limit in the attempt request.
+A retry can use a different eligible platform. UMA workers have no discrete batch limit.
+Standalone job generation sums relative host speeds for each eligible platform. The defaults are 1 per CUDA host
 and 0.88 per ROCm host. Set `draw.wire.wire_speeds` to a map of eligible host names and positive relative speeds.
 When any producer has discrete VRAM, each routed unit needs positive integer rows and columns for the batch limit.
 Stage 1 inherits `draw.wire.experts_per_shard` if its own width is absent. It keeps each wire shard's exact bounds.
+Optional `tail_experts_per_shard` splits the last expert window of each stack. Use an integer from one through the shard width.
+Stage 1 inherits the wire tail width. The two sets of bounds must match.
+The scheduler apportions stage time by wire matrix work or unit count. Profiled Stage 1 spans use their planned seconds.
+Set a positive integer `estimated_duration_s` in common resources or a stage or row override to supply a measured estimate.
 Set `draw.stage1.stage1_planning` to a pinned profile with `plan_inputs_sha256`, layer costs, host budgets and
 `boundary_slot_bytes`. The optional positive integer `max_span_layers` in that profile bounds each contiguous span.
 The planner accounts for the entire sweep and boundary plane. It uses distinct hosts when feasible.
@@ -26294,12 +26316,15 @@ The serving world size is their product. Each export fit must cover every world 
 For routed TP=1 and EP=2, the graph reserves both Sparks for each Stage 2 and Stage 4 arm, including the teacher.
 Each host supplies one GPU. A single-host pin or a request above the pool size fails before submission.
 Each Flux task checks its rank and writes to a separate directory. Only rank zero publishes completion.
-Live two-host serving still requires a distributed launch contract. The current job builder declares one host
-and the container has no network. The worker refuses a row that does not cover every serving rank.
-See `prismaquant/pact_campaign_jobs.py:685` and `tools/tessera_campaign_container.py:842`.
+For EP above one, each serving worker reads the active Flux allocation in rank order.
+It checks the host and rank and sets `PACT_CONTAINER_RECORD_DIR` to the host directory under the native attempt.
+The container checks the distributed launch against that allocation before it enables host networking.
+The default rendezvous uses the first host and port 29500. Set `execution.distributed` to override
+`master_addr`, `master_port`, permitted fabric variables in `env` or `rdma_devices` under `/dev/infiniband`.
+Single-host launches keep `--network=none`. A serving row must cover every rank.
 CPU joins use one node. The Stage 2 receipt counts storage owners in `tensor_parallel`.
 The controller checks every world rank and the runtime TP and EP dimensions against the plan.
-See `prismaquant/pact_campaign_reconcile.py:170` and `prismaquant/pact_campaign_reconcile.py:508`.
+See `prismaquant/pact_campaign_reconcile.py:173` and `prismaquant/pact_campaign_reconcile.py:590`.
 For file-backed tables, prepare the body source and shared proof before export.
 The controller checks the weight and scale inventory, composed index and read-only table mounts.
 Stage 2 binds each shared-alphabet census to its export and producer catalog.
@@ -26312,7 +26337,7 @@ with the accepted plan, topology, Stage 1 catalog, prices, solve, report and sel
 The catalog index records its SHA-256. Verification checks that file and the same sealed revision tree.
 Revision verification still counts only TP ranks in the resident census (`prismaquant/pact_checkpoint_catalog.py:903`).
 It cannot admit a TP=1, EP=2 resident vector until it checks the full world size.
-See `prismaquant/pact_campaign_reconcile.py:106`, `prismaquant/pact_campaign_reconcile.py:637`
+See `prismaquant/pact_campaign_reconcile.py:109`, `prismaquant/pact_campaign_reconcile.py:727`
 and `prismaquant/pact_campaign_package.py:495`.
 
 `dag_identity.py` and `dag_protocol.py` define node keys and job states.
