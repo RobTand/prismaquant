@@ -307,6 +307,77 @@ def absolute_pin(root, name, doc):
     return dict(path=str(root / name), sha256=ref["sha256"])
 
 
+def test_wire_speeds_and_discrete_shape_admission(tmp_path):
+    """One CPU and 4 MiB of metadata for 480 independent expert slices."""
+    from collections import Counter
+    from prismaquant.pact_campaign_jobs import shard_rows
+
+    units = {f"u{i}": dict(expert=i, rows=2304, cols=5120) for i in range(480)}
+    topology = dict(blocks=[dict(module="stack", members=list(units))])
+    plan = dict(stacks={"stack": {}}, expert_units=units, fixed_members={},
+                environment=dict(producers={"aarch64-cuda": "cuda", "x86_64-rocm": "rocm"}))
+
+    def split(**options):
+        spec = dict(stage="wire-shard", experts_per_shard=1, measurement={}, **options)
+        rows = list(shard_rows(spec, tmp_path, plan, topology))
+        assert [(r["inputs"]["start"], r["inputs"]["end"]) for r in rows] == [(i, i+1) for i in range(480)]
+        assert {r["inputs"]["moe_batch_cap"] for r in rows if r["platform"] == "x86_64-rocm"} == {8}
+        return Counter(r["platform"] for r in rows)
+
+    assert split() == {"aarch64-cuda": 334, "x86_64-rocm": 146}
+    assert split(wire_speeds={"celestia": 1}) == {"aarch64-cuda": 320, "x86_64-rocm": 160}
+    for invalid in ({"celestia": True}, {"celestia": 0}, {"celestia": float("inf")}, {"unknown": 1}):
+        with pytest.raises(ValueError, match="speed"):
+            split(wire_speeds=invalid)
+    del units["u123"]["cols"]
+    with pytest.raises(ValueError, match="shape for u123"):
+        split()
+
+
+def test_b2_spans_use_original_wire_bounds_and_slice_sparse_cells(tmp_path, campaign_checkout, monkeypatch):
+    """One CPU and 8 MiB. Materialize the two planned Stage 1 jobs."""
+    from prismaquant import pact_campaign_jobs as jobs
+
+    units = {f"u{i}": dict(expert=i % 2, rows=512, cols=1024) for i in range(80)}
+    blocks = [dict(module=f"m{i}", layer_index=i, members=[f"u{2*i}", f"u{2*i+1}"],
+                   candidate_formats=[["a", "a"], ["b", "b"]]) for i in range(40)]
+    topology = absolute_pin(tmp_path, "topology", dict(blocks=blocks))
+    model = tmp_path / "model"
+    model.mkdir()
+    plan = absolute_pin(tmp_path, "plan", dict(model=str(model), topology_sha256=topology["sha256"], expert_units=units,
+        stacks={b["module"]: dict(layer=b["layer_index"]) for b in blocks}, fixed_members={}, shared_files={}))
+    profile = absolute_pin(tmp_path, "profile", dict(plan_inputs_sha256=plan["sha256"], max_span_layers=20,
+        layers=[dict(forward_s=1, reverse_s=0, score_s=1)] * 40, boundary_slot_bytes=1,
+        hosts=[dict(name=h, device_bytes=1 << 30) for h in ("sparky", "sparklina")]))
+    options = dict(image=QWEN4_IMAGE, stage1_planning=profile, unit_formats={u: ["a"] for u in units},
+                   measurement=dict(early_stop_bounds={u: dict(a=i, b=99) for i, u in enumerate(units)}))
+    docs = dict(plan={}, execution=dict(resources=dict(output_bytes=1)),
+                draw=dict(wire=dict(experts_per_shard=1, layers_per_shard=1), stage1=options))
+    refs = dict(plan_inputs=plan, topology=topology)
+    graph = plan_graph(monkeypatch, docs, tmp_path, "stage1", "commit", refs)
+    wires = {}
+    parents = dict(plan=refs, capture=dict(hessian_reference=absolute_pin(tmp_path, "hessian", {})))
+    for i in range(40):
+        for j in range(2):
+            suffix = f"m{i}-{j}-{j+1}"
+            row = graph.prepare(f"wire[wire-{suffix}]", parents)["row"]
+            assert row["inputs"] == dict(block=f"m{i}", start=j, end=j+1)
+            wires[suffix] = absolute_pin(tmp_path / "wires", suffix, dict(inputs=row["inputs"]))
+    parents["wire"] = dict(roster=absolute_pin(tmp_path, "roster", wires))
+    spans = [n for n in graph.nodes if n.startswith("stage1[")]
+    assert spans == ["stage1[b2-chunk-0-l0-19]", "stage1[b2-chunk-1-l20-39]"]
+    for start, name in zip((0, 40), spans, strict=True):
+        request = graph.prepare(name, parents)
+        out = tmp_path / name
+        jobs.jobs(dict(request, stage="stage1", work_dir=str(tmp_path / "work")), tmp_path, out, out,
+                  shard_row=request.pop("row"))
+        job, = json.loads((out / "jobs.json").read_bytes())
+        payload = read_pin(out, job["spec"])
+        assert payload["early_stop_bounds"] == {f"u{i}": {"a": i} for i in range(start, start + 40)}
+        assert payload["shards"] == [dict(block=f"m{i//2}", start=i%2, end=i%2+1, unit_formats={f"u{i}": ["a"]},
+            wire_shard=wires[f"m{i//2}-{i%2}-{i%2+1}"]) for i in range(start, start + 40)]
+
+
 @pytest.mark.parametrize("grouped", [False, True])
 def test_moe_cap_reaches_every_encoder_and_receipt(tmp_path, campaign_checkout, monkeypatch, grouped):
     """One CPU and 2 MiB of metadata. Substitute only the device and source operations."""

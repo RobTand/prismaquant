@@ -28,6 +28,11 @@ class FailureClass(StrEnum):
     TRANSIENT_INFRA = "TRANSIENT_INFRA"
 
 
+def placement_limits(limits):
+    return {check.string(name, where="placement"): check.integer(cap, where=f"slot cap for {name}", minimum=1)
+            for name, cap in check.mapping(limits, where="max_concurrent_per_placement").items()}
+
+
 @dataclass(frozen=True)
 class ResourceReq:
     cores: int = 1

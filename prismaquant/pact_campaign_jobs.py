@@ -565,8 +565,8 @@ def _shard_groups(spec, base, plan, blocks, common):
 
 
 WIRE_HOSTS = {
-    "aarch64-cuda": [HostEnvelope(h, 120 << 30) for h in WIRE_PLACEMENT["aarch64-cuda"]["allowed_hosts"]],
-    "x86_64-rocm": [HostEnvelope(h, 12 << 30, host_bytes=61 << 30, uma=False)
+    "aarch64-cuda": [HostEnvelope(h, 120 << 30, speed=1.0) for h in WIRE_PLACEMENT["aarch64-cuda"]["allowed_hosts"]],
+    "x86_64-rocm": [HostEnvelope(h, 12 << 30, host_bytes=61 << 30, uma=False, speed=0.88)
                     for h in WIRE_PLACEMENT["x86_64-rocm"]["allowed_hosts"]],
 }
 
@@ -593,10 +593,12 @@ def _wire_estimate(inputs, blocks, shapes, recipes):
     return work if complete else None, max(1, count), peak
 
 
-def _wire_platforms(groups, platforms, plan, blocks):
+def _wire_platforms(groups, platforms, plan, blocks, speeds):
     shapes = wire_unit_shapes(plan)
     recipes = {fmt: (entry["grid"], entry["q256"]) for fmt, entry in plan.get("format_entries", {}).items()}
-    capacity = {p: sum(h.speed for h in WIRE_HOSTS[p]) for p in platforms}
+    require(isinstance(speeds, dict) and speeds.keys() <= {h.name for p in platforms for h in WIRE_HOSTS[p]},
+            "wire_speeds must name eligible hosts")
+    capacity = {p: sum(h.relative_speed(speeds) for h in WIRE_HOSTS[p]) for p in platforms}
     load = Counter()
     estimates = [_wire_estimate(inputs, blocks, shapes, recipes) for _, inputs, _ in groups]
     # Keep all jobs in the same work units when a plan lacks shape metadata.
@@ -625,8 +627,15 @@ def shard_rows(spec, base, plan, topology):
     groups = _shard_groups(spec, base, plan, blocks, common)
     assigned = {}
     if platforms:
+        if any(not h.uma for p in platforms for h in WIRE_HOSTS[p]):
+            for block in blocks:
+                if block["module"] in plan["stacks"]:
+                    for name in block["members"]:
+                        unit = plan.get("expert_units", {}).get(name, {})
+                        require(all(type(unit.get(k)) is int and unit[k] > 0 for k in ("rows", "cols")),
+                                f"missing or invalid wire shape for {name}")
         groups = list(groups)
-        assigned = _wire_platforms(groups, platforms, plan, {b["module"]: b for b in blocks})
+        assigned = _wire_platforms(groups, platforms, plan, {b["module"]: b for b in blocks}, spec.get("wire_speeds", {}))
     for i, (name, inputs, host) in enumerate(groups):
         platform, peak = assigned[i] if platforms else ("aarch64-cuda", 0)
         if peak and any(s["block"] in plan["stacks"] for s in inputs.get("shards", [inputs])):

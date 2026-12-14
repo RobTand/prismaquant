@@ -39,7 +39,8 @@ def recipe(root, **execution):
 
 def test_dry_run_closes_dependencies_without_side_effects(tmp_path, monkeypatch, capsys):
     from prismaquant import pact_campaign_plan
-    args = recipe(tmp_path)
+    from prismaquant.dag_protocol import ResourceReq
+    args = recipe(tmp_path, max_concurrent_per_placement={"host:celestia": 3})
     topology = dict(blocks=[dict(module=x, members=[x]) for x in ("a", "b")])
     plan_inputs = dict(fixed_members={}, stacks={}, topology_sha256="a" * 64)
     monkeypatch.setattr(pact_campaign_plan, "campaign_plan_documents", lambda *_: (plan_inputs, topology))
@@ -49,6 +50,10 @@ def test_dry_run_closes_dependencies_without_side_effects(tmp_path, monkeypatch,
     plan = json.loads(capsys.readouterr().out)
     assert plan["target"] == "verify" and plan["deferred"]
     nodes = plan["nodes"]
+    assert plan["limits"]["max_concurrent_per_placement"] == {"aarch64": 2, "host:celestia": 3}
+    for stage in ("price", "solve", "select"):
+        req = ResourceReq(**nodes[stage]["resources"])
+        assert (req.placement, req.gpus, dag_flux_backend.worker_hosts(req)) == ("x86_64", 0, ("dl380g10",))
     assert set(nodes["wire"]["after"]) == {"plan", "wire[wire-a-0-1]", "wire[wire-b-0-1]"}
     assert set(nodes["stage1"]["after"]) == {"plan", "stage1[b2-a-0-1]", "stage1[b2-b-0-1]"}
     assert set(nodes["stage4"]["after"]) == {"plan", "stage4[teacher]", "stage4[uniform]", "stage4[pact]"}
@@ -63,6 +68,30 @@ def test_dry_run_closes_dependencies_without_side_effects(tmp_path, monkeypatch,
     assert pact_campaign.main(["run", *args, "--dry-run"]) == 2
     assert "SHA-256" in capsys.readouterr().out
     assert not (tmp_path / "out").exists()
+
+
+def test_row_time_limits_and_cpu_overrides():
+    from prismaquant.pact_campaign_reconcile import _stage_resources
+
+    profile = dict(resources=dict(output_bytes=1), stages={})
+    for name in ("capture-routes", "capture", "wire[x]", "stage1[x]", "measure[x]", "stage4[x]"):
+        req = _stage_resources(profile, name)
+        assert req.ttl_s == req.walltime_s > 11582
+    profile["stages"] = {"wire": dict(ttl_s=14400), "wire[x]": dict(ttl_s=22000),
+                         "join-wire": dict(walltime_s=900)}
+    for name, seconds in (("wire[x]", 22000), ("wire[y]", 14400), ("wire", 900)):
+        req = _stage_resources(profile, name)
+        assert req.ttl_s == req.walltime_s == seconds
+    for value in (0, -1, False, 2.5, "900"):
+        profile["stages"]["wire[x]"]["ttl_s"] = value
+        with pytest.raises(ValueError, match="ttl_s|walltime_s"):
+            _stage_resources(profile, "wire[x]")
+    for stage in ("price", "solve", "select"):
+        for placement in ("aarch64", "host:sparky"):
+            profile["stages"][stage] = dict(placement=placement)
+            req = _stage_resources(profile, stage)
+            assert (req.placement, req.gpus) == (placement, 0)
+            assert "sparky" in dag_flux_backend.worker_hosts(req)
 
 
 @pytest.mark.parametrize("name", ["wire", "stage1", "stage2", "stage4"])
@@ -337,22 +366,41 @@ def test_canary_proof_uses_only_joined_evidence(tmp_path, degree):
     from prismaquant import pact_campaign_reconcile as controller
 
     output = tmp_path / "result"
-    row = dict(manifest={"sha256": "e" * 64}, census=[], trials=[])
+    seeds = ["base", "middle", "high"]
+    fit = dict(module="qkv", phase="decode", arms=seeds, abs_tol_ms=.01, rel_tol=0., ci_scale=0.)
+    docs = dict(draw={}, measurement=dict(canary="base", arms=dict.fromkeys(seeds),
+                join=dict(affine_latency=[fit], scope=dict(checkpoint_kind="checkpoint"))))
+    plan = tmp_path / "plan"
+    plan.write_text(json.dumps(dict(tensor_parallel=degree)))
+    parents = dict(plan=dict(plan_inputs=controller._file(plan), topology={}), stage1=dict(catalog={}))
+    for arm in seeds:
+        parents[f"export-arm[{arm}]"] = dict(manifest={"sha256": "e" * 64}, export_binding={})
+        parents[f"measure[{arm}]"] = dict(execution_order={"path": f"/{arm}/order"})
     expected = {}
     for rank in range(degree):
         for kind in ("census", "trials"):
             raw = f"{kind}-{rank}".encode()
-            row[kind].append(dict(path=f"/unmounted/measure/{kind}-{rank}.json", sha256=sha256(raw).hexdigest()))
+            for arm in seeds:
+                parents[f"measure[{arm}]"][f"{kind}/{rank}"] = dict(
+                    path=f"/unmounted/{arm}/{kind}-{rank}.json", sha256=sha256(raw).hexdigest())
             name = f"base/rank-{rank}.data" if degree == 2 else "base.data"
             expected[output / kind / name] = raw
 
     def join(argv):
         assert argv[0] == "join-stage2" and Path(argv[2]) == output
+        spec = json.loads(Path(argv[1]).read_bytes())
+        assert set(spec["arms"]) == {"base"} and "affine_latency" not in spec
+        assert spec["scope"] == {"checkpoint_kind": "checkpoint"}
         for dest, raw in expected.items():
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(raw)
 
-    controller._execute(join, "canary", dict(arms={"base": row}), output)
+    canary = controller._prepare(docs, "canary", parents)
+    controller._execute(join, "canary", canary, output)
+    final = controller._prepare(docs, "stage2", parents)
+    assert final["affine_latency"] == [fit] and list(final["arms"]) == seeds
+    assert final["arms"]["base"] == canary["arms"]["base"] | {"purpose": "stage2"}
+    assert final["execution_order"] == {"path": "/base/order"}
     proof = json.loads((output / "execution_order.json").read_bytes())
     assert proof["manifest_sha256"] == "e" * 64 and len(proof["ranks"]) == degree
     for rank, refs in enumerate(proof["ranks"]):
