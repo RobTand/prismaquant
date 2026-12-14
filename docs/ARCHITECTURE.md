@@ -5821,9 +5821,9 @@ accounting charges one 4-byte F32 `trellis_input_global_scale` per dense fused
 module (and unfused dense unit) and one `input_global_scale` per routed expert
 projection, matching `tessera.export_serving` spans in CPU tests.
 
-Tessera 1.89.0 (#6370) counts each WINDOW table in the standalone unit price and the manifest's `wire_bytes`.
-Wire v2 members name tables by SHA-256 (schema minor 9). The writer stores each distinct table once.
-The manifest's `on_disk_bytes` counts the stored containers and `tessera_shared_alphabets.safetensors` once.
+Tessera 1.89.0 (#6370) includes each WINDOW table in the standalone unit and `wire_bytes`. Wire v2 members name tables by SHA-256 (schema minor 9).
+The writer stores each distinct table once. The manifest's `on_disk_bytes` counts the containers and `tessera_shared_alphabets.safetensors` once.
+PACT keeps the full embedding cache size in `blob_bytes` and prices the frame with `stored_blob_bytes`. Stage 2 still needs checkpoint-wide table accounting (#6372).
 
 Re-stamped 2026-12-02 (PQ #5628). The campaign and selected-wire
 materialization pass the producer's projection `tensor` to both encoders.
