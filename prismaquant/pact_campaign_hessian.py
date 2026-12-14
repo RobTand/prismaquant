@@ -36,7 +36,7 @@ from .file_identity import file_stat_signature
 from .exact_activation_contract import activation_cache_filename
 from .io_engine import ENGINE
 from .layer_streaming import _get_layer_list
-from .memory_management import capability, reserve_allocation
+from .memory_management import ResourceRefusal, capability, reserve_allocation
 from .pact_campaign_io import INDEX, campaign_experts, campaign_fit_draw, campaign_json, require_hessian_source, require_spark_host, captured_trace, measured_environment, pin, pinned_snapshot, read_pin, require, write
 from .pact_campaign_fisher import OutputFisher
 from .pact_campaign_plan import producer_blocks
@@ -252,8 +252,9 @@ class _DenseStreams:
     def _extend(self, size):
         self.extra += size
         if self.fits:
-            require(reserve_allocation(self.fits, "separate sibling Grams", cpu_bytes=self.charge["cpu_bytes"],
-                    device_bytes=self.charge["device_bytes"] + self.extra), "insufficient memory for separate sibling Grams")
+            if not reserve_allocation(self.fits, "separate sibling Grams", cpu_bytes=self.charge["cpu_bytes"],
+                                      device_bytes=self.charge["device_bytes"] + self.extra):
+                raise ResourceRefusal("insufficient memory for separate sibling Grams")
         else:
             reserve_allocation(self.check, "separate sibling Grams", device_bytes=size)
 

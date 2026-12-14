@@ -15,7 +15,7 @@ from safetensors.torch import save
 
 from prismaquant import memory_management, pact_campaign, pact_campaign_hessian as stage
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
-from prismaquant.pact_campaign_io import campaign_json, read_pin, write
+from prismaquant.pact_campaign_io import campaign_json, read_pin, resource_refusal, write
 from prismaquant.tensor_digests import token_ids_int32_sha256
 
 
@@ -386,8 +386,9 @@ def test_unpacked_siblings_share_storage_until_inputs_differ(budget):
     streams.observe(a, fit[1:], grams, 1)
     other = torch.tensor([[0., 5.]])
     if budget == 127:
-        with pytest.raises(ValueError, match="insufficient memory for separate sibling Grams"):
+        with pytest.raises(memory_management.ResourceRefusal, match="insufficient memory for separate sibling Grams") as exc_info:
             streams.observe(b, other, grams, 1)
+        assert resource_refusal(exc_info.value)
         return
     streams.observe(b, other, grams, 1)
     separate = streams.combine(grams)
