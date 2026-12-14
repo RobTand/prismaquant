@@ -66,6 +66,7 @@
   },
   "staging": {
     "text_only_strip_keys": ["vision_config", "image_token_id"],
+    "text_only_strip_suffixes": [".ffn.gate.bias_vl"],
     "promote_inner_model_type": true,
     "bypass_hf_fp8_module_rewrite": true
   },

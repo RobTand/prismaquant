@@ -5,10 +5,10 @@ from tokenizers import Tokenizer, models
 from transformers import AutoConfig, AutoModelForCausalLM
 
 from prismaquant import grouped_experts
-from prismaquant.layer_streaming import _build_expert_packer
+from prismaquant.layer_streaming import _build_expert_packer, _model_tensor_dtypes
 from prismaquant.model_profiles import profile_from_model
 from prismaquant.ngram_source import table_modules, table_patterns
-from prismaquant.row_embedding import RowEmbedding
+from prismaquant.row_embedding import RowEmbedding, bind_row_embeddings
 from prismaquant.vendored import register_deepseek_v41
 from prismaquant.vendored.transformers_deepseek_v41.modeling_deepseek_v41 import (
     DeepseekV41ForCausalLM, LayerState, _qdq, select_candidate_blocks,
@@ -97,7 +97,8 @@ def test_wo_a_receives_k32_e4m3_with_rounded_power_of_two_scales():
     assert seen[0].abs().amax() > 0 and torch.equal(seen[0], _qdq(seen[0]))
 
 
-def test_reference_engram_hashes_and_scaled_row_replacement(tmp_path):
+def test_reference_engram_hashes_and_scaled_row_replacement(tmp_path, monkeypatch):
+    monkeypatch.delenv("PRISMAQUANT_NGRAM_DIR", raising=False)
     model = tiny_model()
     ids = torch.tensor([[3, 7, 9, 3]])
     # 1214 NgramHashState, identity token map, primes 11, 13, 17, 19.
@@ -113,11 +114,39 @@ def test_reference_engram_hashes_and_scaled_row_replacement(tmp_path):
     names = {key, "model." + key}
     assert table_modules(names, table_patterns(None, model.config.to_dict(), profile_from_model(model))) == names
     save_file({key + ".weight": values, key + ".scale": (exponents + 127).byte().view(torch.float8_e8m0fnu)}, path)
-    owner.embed = RowEmbedding((60, 32), [(path, key + ".weight")], device="cpu", dtype=torch.float32)
+    profile = profile_from_model(model)
+    keys = {profile.checkpoint_to_live_name(name): name for name in (key + ".weight", key + ".scale")}
+    shards = dict.fromkeys(keys, str(path))
+    bind_row_embeddings(tmp_path, profile, model, shards, keys, "cpu", torch.float32, source_authentication=None)
     try:
+        assert isinstance(owner.embed, RowEmbedding) and not keys and not shards
         assert torch.equal(model(ids).logits, want)
     finally:
         owner.embed.close()
+
+
+def test_streaming_precision_and_text_only_router(tmp_path):
+    model = tiny_model()
+    plan = _model_tensor_dtypes(model, torch.bfloat16)
+    prefix = "model.layers.1."
+    for name in ("attn.attn_sink", "attn.compressor.wkv.weight", "attn.compressor.wgate.weight",
+                 "hc_attn_fn", "hc_ffn_scale", "ffn.gate.bias", "ffn.gate.bias_vl"):
+        assert plan[prefix + name] == torch.float32
+    for name in ("model.layers.3.attn.compressor.wkv.weight", prefix + "ffn.gate.weight", prefix + "attn.wkv.weight"):
+        assert name not in plan
+    profile = profile_from_model(model)
+    bias = "layers.1.ffn.gate.bias_vl"
+    assert profile.checkpoint_to_live_name(bias) is None
+    assert profile.checkpoint_to_live_name(bias, multimodal=True) == "model." + bias
+    model.config.text_config.save_pretrained(tmp_path)
+    Tokenizer(models.WordLevel({str(i): i for i in range(32)})).save(str(tmp_path / "tokenizer.json"))
+    cfg = AutoConfig.from_pretrained(tmp_path, local_files_only=True)
+    with torch.device("meta"):
+        staged = AutoModelForCausalLM.from_config(cfg)
+    assert staged.model.layers[1].ffn.gate.bias_vl is None
+    assert staged.model.layers[1].ffn.experts.gate_up_proj.is_meta
+    ids = torch.tensor([[3, 7, 9, 3]])
+    assert torch.equal(staged.model.engram_hash(ids), model.model.engram_hash(ids))
 
 
 def test_loader_packs_numbered_experts_in_gate_up_order():

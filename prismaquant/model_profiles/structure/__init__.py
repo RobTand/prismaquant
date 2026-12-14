@@ -419,6 +419,7 @@ class ModelStructureSpec(CheckpointCapabilities):
     passthrough_prefixes: tuple[str, ...] = ()
     pinned_names: tuple[str, ...] = ()
     stage_text_only_strip_keys: tuple[str, ...] | None = None
+    text_only_strip_suffixes: tuple[str, ...] = ()
     stage_text_only_promote_inner_model_type: bool | None = None
     body_layer_prefix: str | None = None
     mtp_layer_prefix: str | None = None
@@ -532,6 +533,7 @@ class ModelStructureSpec(CheckpointCapabilities):
                 str(v) for v in payload.get("passthrough_prefixes", ())
             ),
             pinned_names=tuple(str(v) for v in payload.get("pinned_names", ())),
+            text_only_strip_suffixes=_optional_str_tuple(staging.get("text_only_strip_suffixes")) or (),
             stage_text_only_strip_keys=_optional_str_tuple(
                 staging.get("text_only_strip_keys")
                 if "text_only_strip_keys" in staging else None

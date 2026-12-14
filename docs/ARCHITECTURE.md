@@ -33871,6 +33871,8 @@ a serving lane, a draft decoder or a kernel.
 `naming.checkpoint_to_live` maps `embed`, `layers`, `norm` and `head` to the Transformers tree.
 The recipe keeps the checkpoint names. The expert packer concatenates `w1` and `w3` in that order.
 It installs `w2` as the down projection. The router stays pinned.
+Text staging omits the image routing bias. The loader keeps routing biases, attention sinks,
+hyper-connection parameters and pooled compressor projections in FP32.
 The loader pairs linear weights with `.scale` and leaves both Engram planes available to `RowEmbedding`.
 
 Each block carries four streams, the next pre-mix and the shared attention state through its hidden output.

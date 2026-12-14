@@ -69,6 +69,8 @@ class NgramHash(nn.Module):
         self.register_buffer("token_map", torch.tensor(ids, device="cpu"), persistent=False)
 
     def forward(self, input_ids, mask=None):
+        if self.token_map.device != input_ids.device:
+            self.to(input_ids.device)
         tokens = self.token_map[input_ids]
         if mask is not None:
             tokens = tokens.masked_fill(~mask, -1)
@@ -140,8 +142,10 @@ class DeepseekV41Experts(nn.Module):
         super().__init__()
         e, i, h = config.n_routed_experts, config.moe_intermediate_size, config.hidden_size
         self.num_experts = e
-        self.gate_up_proj = nn.Parameter(torch.empty(e, 2 * i, h).normal_(std=config.initializer_range))
-        self.down_proj = nn.Parameter(torch.empty(e, h, i).normal_(std=config.initializer_range))
+        self.gate_up_proj = nn.Parameter(torch.empty(e, 2 * i, h))
+        self.down_proj = nn.Parameter(torch.empty(e, h, i))
+        nn.init.normal_(self.gate_up_proj, std=config.initializer_range)
+        nn.init.normal_(self.down_proj, std=config.initializer_range)
         self.swiglu_limit = config.swiglu_limit
         self.pre_down_routing_weight = True
         self.act_fn = nn.SiLU()
@@ -471,6 +475,10 @@ class DeepseekV41ForCausalLM(PreTrainedModel):
         c._experts_implementation = "eager"
         self.model = DeepseekV41Model(config, tokenizer)
         self.lm_head = OutputHead(c.hidden_size, c.vocab_size, bias=False)
+        self._keep_in_fp32_modules_strict = {
+            "hc_attn_*", "hc_ffn_*", "attn_sink", "ffn.gate.bias*",
+            *(f"layers.{i}.attn.compressor.w*" for i in c.kv_source_layer_ids if c.compress_ratios[i] > 1),
+        }
         self.post_init()
 
     def forward(self, input_ids, use_cache=False, token_types=None, logits_to_keep=0):

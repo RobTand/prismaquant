@@ -68,7 +68,8 @@ class SpecMatchProfile(ModelProfile):
     def checkpoint_to_live_name(self, ckpt_key: str, *, multimodal: bool = False) -> str | None:
         if self._spec.mtp_source_prefix and ckpt_key.startswith(self._spec.mtp_source_prefix):
             return None
-        if not multimodal and any(ckpt_key.startswith(prefixes) for _, prefixes in self._spec.optional_components or ()):
+        if not multimodal and (ckpt_key.endswith(self._spec.text_only_strip_suffixes)
+                               or any(ckpt_key.startswith(prefixes) for _, prefixes in self._spec.optional_components or ())):
             return None
         name = super().checkpoint_to_live_name(ckpt_key, multimodal=multimodal)
         if name is None:
