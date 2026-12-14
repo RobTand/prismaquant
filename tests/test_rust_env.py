@@ -370,8 +370,6 @@ def test_a_damaged_platform_wheel_never_selects_the_published_build(tmp_path, mo
     rust_env, _, _ = _bundle(tmp_path, monkeypatch, damage, published=published)
     with pytest.raises(RustEnvError, match=reason):
         rust_env.locate_engine("pq-io-rs", {})
-    with pytest.raises(RustEnvError, match=reason):
-        rust_env.optional_engine("pq-io-rs", {})
 
 
 def test_a_platform_wheel_that_goes_after_its_manifest_was_read_never_selects_the_published_build(tmp_path, monkeypatch):
@@ -383,7 +381,7 @@ def test_a_platform_wheel_that_goes_after_its_manifest_was_read_never_selects_th
     read = rust_env._bundled_doc
     monkeypatch.setattr(rust_env, "_bundled_doc", lambda: (read(), shutil.rmtree(paths["pq-io-rs"].parent))[0])
     with pytest.raises(RustEnvError, match="'pq-io-rs' artifact cannot be opened"):
-        rust_env.optional_engine("pq-io-rs", {})
+        rust_env.locate_engine("pq-io-rs", {})
     assert published_paths["pq-io-rs"].is_file()  # the valid engine that the resolver must not reach
 
 

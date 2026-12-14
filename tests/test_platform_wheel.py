@@ -139,6 +139,12 @@ def test_platform_wheel_passes_the_release_gate_and_the_resolver_finds_each_engi
     monkeypatch.setattr(rust_engines, "LOCAL_MANIFEST_PATH", tmp_path / "absent.json")
     monkeypatch.setattr(rust_engines, "DEFAULT_MANIFESTS_PATH", tmp_path / "absent-index.json")
     monkeypatch.setattr(rust_engines, "BUNDLED_MANIFEST_PATH", site / MANIFEST)
+    monkeypatch.setattr(rust_engines, "CRATES_ROOT", source / "rust" / "crates")
+    with monkeypatch.context() as sdist:
+        sdist.setattr(rust_engines, "BUNDLED_MANIFEST_PATH", source / MANIFEST)
+        for crate in rust_engines.KNOWN_CRATES:
+            with pytest.raises(rust_engines.RustEnvError, match=f"no {crate} engine.*platform wheel"):
+                rust_engines.locate_engine(crate, {})
     assert len(rust_engines.KNOWN_CRATES) == 14
     for crate in rust_engines.KNOWN_CRATES:
         path, pin = rust_engines.locate_engine(crate, {})
@@ -168,7 +174,7 @@ def test_built_engines_pass_the_release_gate_and_load_from_the_wheel(release, tm
     monkeypatch.setattr(rust_engines, "BUNDLED_MANIFEST_PATH", site / MANIFEST)
     bundled = site / BUNDLE / "pq-io-rs"
     assert rust_engines.locate_engine("pq-io-rs")[0] == str(bundled) != built["pq-io-rs"]
-    assert io_rs.library() is not None  # loaded from the bundle; its SHA-256 is its own code
+    assert isinstance(io_rs.library(), ctypes.CDLL)
     with open(bundled, "rb") as handle:
         assert io_rs.hash_files([(handle.fileno(), bundled.stat().st_size)], workers=1) == [
             hashlib.sha256(bundled.read_bytes()).hexdigest()]

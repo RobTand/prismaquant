@@ -46,25 +46,27 @@ def test_select_without_catalog_engine():
                                serving_sha256="b" * 64, optional_residency_sha256=codec.sha256({}),
                                text_only_engine_args=[], tiers={}))
     catalog = CheckpointCatalog(index, table)
-    assert catalog.select(7, "a16").formats == (low,)
-    choice = catalog.select(8, "a16")
-    assert choice.formats == (high,) and choice.shards == ("b",)
-    assert encode_choices([1, 0, 1], 1) == "BQ=="
+    with pytest.raises(rust_engines.RustEnvError, match="no pq-catalog-rs engine"):
+        catalog.select(7, "a16")
+    with pytest.raises(rust_engines.RustEnvError, match="no pq-catalog-rs engine"):
+        encode_choices([1, 0, 1], 1)
 
 
 def test_freeze_without_io_engine(tmp_path):
     source, target = tmp_path / "source", tmp_path / "target"
     source.write_bytes(b"payload")
     pin = hashlib.sha256(b"payload").hexdigest()
-    assert freeze_file(source, target, pin) == dict(bytes=7, sha256=pin)
-    assert target.read_bytes() == b"payload"
-    with pytest.raises(ValueError, match="file identity differs"):
-        freeze_file(source, tmp_path / "bad", "0" * 64)
+    with pytest.raises(rust_engines.RustEnvError, match="no pq-io-rs engine"):
+        freeze_file(source, target, pin)
+    assert not target.exists()
+    with pytest.raises(rust_engines.RustEnvError, match="no pq-io-rs engine"):
+        io_rs.SpillRing(0, workers=1)
 
 
 def test_solve_without_allocator_engine():
     low, high = Candidate("NVFP4", 4, 4, 2.0), Candidate("FP8", 8, 8, 0.5)
-    assert solve_allocation({"x": {"n_params": 8}}, {"x": [low, high]}, 8) == ({"x": "FP8"}, {"x": high})
+    with pytest.raises(rust_engines.RustEnvError, match="no pq-allocator-core-rs engine"):
+        solve_allocation({"x": {"n_params": 8}}, {"x": [low, high]}, 8)
 
 
 @pytest.mark.parametrize("bridge,resolve,error", [

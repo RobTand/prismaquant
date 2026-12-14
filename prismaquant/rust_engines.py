@@ -1,7 +1,6 @@
 """Resolve Rust engines from explicit settings, the checkout, a platform wheel, then the fleet.
 
-Only callers with a Python implementation use optional_engine. A configured
-or mounted engine must pass the same checks in every installation.
+Every installation requires the engine for each requested operation.
 load_sealed_cdylib is the one loader of the ctypes bridges, and seal_engine
 makes the sealed copy that a bridge executes as a program.
 """
@@ -268,7 +267,7 @@ def crate_source_sha256(crate: str) -> str:
 
 
 def _absent(path: Path) -> bool:
-    """Only ENOENT means absent. A symlink or an access error must not select Python."""
+    """Only ENOENT means absent. Symlinks and access errors must fail the check."""
     try:
         path.lstat()
     except FileNotFoundError:
@@ -347,15 +346,7 @@ def _missing_engine(crate: str) -> RustEnvError:
 
 def locate_engine(crate: str, environ: Mapping[str, str] | None = None) -> tuple[str, str | None]:
     """Require an engine even in an installation without native libraries."""
-    engine = optional_engine(crate, environ)
-    if engine is None:
-        raise _missing_engine(crate)
-    return engine
-
-
-def optional_engine(crate: str, environ: Mapping[str, str] | None = None) -> tuple[str, str | None] | None:
-    """Return None only outside a checkout, without an override, a platform wheel or a fleet mount."""
-    path_env, pin, mode = KNOWN_CRATES[crate]
+    path_env, pin, _ = KNOWN_CRATES[crate]
     sha_env = pin or PIN_EXPORTS.get(crate)
     environ = os.environ if environ is None else environ
     if path_env in environ:
@@ -364,29 +355,26 @@ def optional_engine(crate: str, environ: Mapping[str, str] | None = None) -> tup
         raise RustEnvError(f"{sha_env} is set without {path_env}")
     if crate in _engines:
         return _engines[crate]
-    required = (pin is None or (mode is not None and mode[0] in environ)
-                or not _absent(CRATES_ROOT) or not _absent(CRATES_ROOT.parent / "Cargo.toml"))
     for kind, source, doc in _manifest_docs():
         crates = doc.get("crates") if isinstance(doc, dict) else None
         entry = crates.get(crate) if isinstance(crates, dict) else None
         if kind == "local":
-            required = True
             if not isinstance(entry, dict) or entry.get("source_sha256") != crate_source_sha256(crate):
                 continue
         elif kind == "fleet" and isinstance(entry, dict):  # only the fleet mount may be absent: a bundle is whole
             directory = Path(_validate_normalized_abs_path(entry.get("path"), crate)).parent
             if _absent(directory):
-                required = required or not _absent(Path(_fleet_root(crates, platform.machine())))
-                if not required:
-                    # Check the published pin and environment contract even without a mount.
+                if pin is not None:
                     _load_rust_env_doc(doc, source=source, crates=[crate], verify_files=False, verify_sha256=False)
                 continue
         env = _load_rust_env_doc(doc, source=source, crates=[crate])
         _engines[crate] = env[path_env], entry["sha256"]
         return _engines[crate]
-    if required:
-        raise _missing_engine(crate)
-    return None
+    raise _missing_engine(crate)
+
+
+# Remove this name when A5a switches allocator_core_rs to locate_engine.
+optional_engine = locate_engine
 
 
 _MFD, _MFD_EXEC = 1 | 2, 0x10  # MFD_CLOEXEC | MFD_ALLOW_SEALING; MFD_EXEC, which a kernel before 6.3 refuses

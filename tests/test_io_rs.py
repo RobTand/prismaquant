@@ -1,10 +1,4 @@
-"""pq-io-rs bridge: fail-closed configuration and byte-exact engine parity.
-
-Each parity test runs the Python reference with ``io_rs.library`` patched
-to ``None``, and the Rust engine that ``rust_engines.locate_engine`` finds,
-on the same inputs, and compares bytes, digests, records and exceptions. The
-``calls`` counters prove which engine answered.
-"""
+"""Check Rust I/O against known bytes, digests, records and errors."""
 from __future__ import annotations
 
 import hashlib
@@ -22,19 +16,7 @@ from prismaquant.io_buffers import SealedBuffer, copy_extent
 from prismaquant.io_engine import read_file
 from prismaquant.pact_campaign_package import _stable_shard
 
-ENGINES = ["python", "rust"]
 GOOD_PIN = "0" * 64
-
-
-@pytest.fixture(params=ENGINES)
-def engine(request, monkeypatch):
-    """Select an engine; yield its name; prove afterwards which one answered."""
-    if request.param == "python":
-        monkeypatch.setattr(io_rs, "library", lambda: None)
-    before = sum(io_rs.calls.values())
-    yield request.param
-    answered = sum(io_rs.calls.values()) - before
-    assert (answered > 0) == (request.param == "rust"), (request.param, answered)
 
 
 def _data(n: int, seed: int = 7) -> bytes:
@@ -77,7 +59,7 @@ def test_symlinks_fifos_and_wrong_bytes_are_refused(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("size", [0, 1, 4095, (8 << 20) + 17])
-def test_sealed_read_parity(engine, tmp_path, size):
+def test_sealed_read_parity(tmp_path, size):
     path = tmp_path / "f.bin"
     path.write_bytes(_data(size))
     raw, receipt, signature = read_file(path, size, sealed=True)
@@ -98,7 +80,7 @@ def test_sealed_read_parity(engine, tmp_path, size):
                 buffer.close()
 
 
-def test_copy_extent_parity(engine, tmp_path):
+def test_copy_extent_parity(tmp_path):
     source = tmp_path / "s"
     source.write_bytes(_data(3 << 20))
     with open(source, "rb") as src, open(tmp_path / "d", "wb") as dst:
@@ -118,7 +100,7 @@ def _shard_parts(tmp_path):
             "w.e": ({"dtype": "F32", "shape": [0]}, (str(a), 0, 0))}
 
 
-def test_stable_shard_parity_and_strict_header(engine, tmp_path, monkeypatch):
+def test_stable_shard_parity_and_strict_header(tmp_path, monkeypatch):
     parts = _shard_parts(tmp_path)
     out = tmp_path / "out.safetensors"
     payload, record = _stable_shard(out, parts)
@@ -127,9 +109,8 @@ def test_stable_shard_parity_and_strict_header(engine, tmp_path, monkeypatch):
     length = int.from_bytes(raw[:8], "little")
     assert json.loads(raw[8:8 + length])["w.a"]["data_offsets"] == [0, 7]
     assert raw[8 + length:] == _data(5000, 1)[3:10] + _data(9000, 2)[1000:3000]
-    if engine == "rust":
-        with open(out, "rb") as handle:
-            assert io_rs.check_safetensors_header(handle.fileno()) == (8 + length, 3)
+    with open(out, "rb") as handle:
+        assert io_rs.check_safetensors_header(handle.fileno()) == (8 + length, 3)
     with pytest.raises(FileExistsError):
         _stable_shard(out, parts)
     parts["w.z"] = (parts["w.z"][0], (str(tmp_path / "b.bin"), 8000, 10000))
@@ -180,7 +161,7 @@ def test_hash_files_matches_hashlib_and_reports_each_failure(tmp_path):
 
 @pytest.mark.parametrize("where", ["tmp", "shm"])
 @pytest.mark.parametrize("unaligned", [False, True])
-def test_spill_ring_round_trip_and_fallback(engine, tmp_path, where, unaligned):
+def test_spill_ring_round_trip_and_fallback(tmp_path, where, unaligned):
     root = tmp_path if where == "tmp" else Path("/dev/shm")
     fd = os.open(root, os.O_RDWR | os.O_TMPFILE, 0o600)
     size = 3 * 4096 + (7 if unaligned else 0)
@@ -203,14 +184,14 @@ def test_spill_ring_round_trip_and_fallback(engine, tmp_path, where, unaligned):
         os.close(fd)
     assert counters["bytes_written"] == counters["bytes_read"] == 6 * size
     assert counters["direct_ops"] + counters["buffered_ops"] == 12
-    if engine == "rust" and unaligned:
+    if unaligned:
         assert counters["direct_ops"] == 0 and counters["direct_fallbacks"] == 1
-    elif engine == "rust":  # direct on every op, or a file system that refused the flag once
+    else:  # direct on every op, or a file system that refused the flag once
         assert (counters["direct_ops"], counters["direct_fallbacks"]) in ((12, 0), (0, 1)), counters
         print(f"spill {where}: {counters}")
 
 
-def test_spill_ring_close_drains_before_the_first_error(engine, tmp_path):
+def test_spill_ring_close_drains_before_the_first_error(tmp_path):
     path = tmp_path / "ro"
     path.write_bytes(b"")
     fd = os.open(path, os.O_RDONLY)
@@ -226,7 +207,7 @@ def test_spill_ring_close_drains_before_the_first_error(engine, tmp_path):
         os.close(fd)
 
 
-def test_spill_ring_concurrent_submitters(engine, tmp_path):
+def test_spill_ring_concurrent_submitters(tmp_path):
     fd = os.open(tmp_path, os.O_RDWR | os.O_TMPFILE, 0o600)
     errors = []
     try:
@@ -248,7 +229,7 @@ def test_spill_ring_concurrent_submitters(engine, tmp_path):
     assert not errors and all(data[i * 8192] == i // 8 for i in range(48))
 
 
-def test_failed_refill_leaves_no_digest(engine, tmp_path):
+def test_failed_refill_leaves_no_digest(tmp_path):
     (tmp_path / "full").write_bytes(_data(8192))
     (tmp_path / "short").write_bytes(_data(8191, 3))
     buffer = SealedBuffer(8192)
@@ -262,7 +243,7 @@ def test_failed_refill_leaves_no_digest(engine, tmp_path):
         buffer.close()
 
 
-def test_stable_shard_opens_each_source_once(engine, tmp_path, monkeypatch):
+def test_stable_shard_opens_each_source_once(tmp_path, monkeypatch):
     source = tmp_path / "s.bin"
     source.write_bytes(_data(4096))
     parts = {f"t{i}": ({"dtype": "U8", "shape": [100]}, (str(source), i * 100, i * 100 + 100)) for i in range(20)}
@@ -274,7 +255,7 @@ def test_stable_shard_opens_each_source_once(engine, tmp_path, monkeypatch):
 
     monkeypatch.setattr("builtins.open", counting)
     _stable_shard(tmp_path / "out.safetensors", parts)
-    assert opened.count(str(source)) == (1 if engine == "rust" else 20)
+    assert opened.count(str(source)) == 1
 
 
 def test_close_waits_for_native_calls_and_refuses_later_ones(tmp_path):
@@ -341,7 +322,7 @@ def test_a_refused_wait_keeps_the_buffer_export_until_close(tmp_path):
         os.close(fd)
 
 
-def test_a_forked_child_is_refused_before_it_takes_the_gate(engine, tmp_path):
+def test_a_forked_child_is_refused_before_it_takes_the_gate(tmp_path):
     fd = os.open(tmp_path, os.O_RDWR | os.O_TMPFILE, 0o600)
     try:
         with io_rs.SpillRing(fd) as ring:

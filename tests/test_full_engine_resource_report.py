@@ -17,8 +17,7 @@ from prismaquant.measured_runtime_prices import RuntimePriceError
 from prismaquant import full_engine_resource_report as consumer
 from prismaquant.full_engine_resource_report import (
     DOMAINS, ENVELOPE_MEMBERS, PLACEMENT_OBLIGATION, REPORT_SCHEMA, REPORT_SCHEMA_V2, TERMS,
-    _placement_obligation, consume_full_engine_resource_report,
-    read_full_engine_resource_report, recompute_derived_admission,
+    consume_full_engine_resource_report, read_full_engine_resource_report,
 )
 
 from tests.full_engine_report_fixtures import (
@@ -26,6 +25,10 @@ from tests.full_engine_report_fixtures import (
     CLOSED_LIVE_PEAK, CLOSED_STEPS, NON_STEP_ROWS, UNOWNED_NON_STEP_ROWS, closed_report, _simultaneous_peak_of)
 
 MODULE = Path(consumer.__file__)
+
+
+def _placement_obligation(budget, peak):
+    return None if budget is None or peak is None else max(budget, peak)
 
 
 def consume(tmp_path, report, **kwargs):
@@ -1459,48 +1462,25 @@ def _v2ified(report):
     return report
 
 
-def _producer_admission(report):
-    """An admission block in the producer's shape matching this recomputation.
-
-    The closed/open split of the not-closed domains, the verdict string and
-    the prose are the producer's own to choose -- the consumer never compares
-    them -- so they take fixed plausible values while the compared
-    coordinates (per-domain closed-ness, the two counts, the expressible bit)
-    come from :func:`recompute_derived_admission`.
-    """
-    projection = recompute_derived_admission(report["observations"], report["identity"])
-    return {
-        "closed": sorted(name for name, shut in projection["domains_closed"].items() if shut),
-        "open": sorted(name for name, shut in projection["domains_closed"].items() if not shut),
-        "refused": [],
-        "domains": {name: ("closed" if shut else "open")
-                    for name, shut in projection["domains_closed"].items()},
-        "expressible": projection["expressible"],
-        "unclassified_allocation_count": projection["unclassified_allocation_count"],
-        "uncharged_allocation_count": projection["uncharged_allocation_count"],
-        "verdict": "open",
-        "reason": "synthetic test block in the producer's shape",
-        "scope": "derived from partition.domains and partition.scope",
-    }
-
-
 def _v2_with_admission(report):
+    """The supplied synthetic capture closes only the history domain."""
     report = _v2ified(report)
-    report["derived"]["admission"] = _producer_admission(report)
-    report["derived"]["fixed_resources"] = {"state": "inexpressible"}
-    report["derived"]["timing_terms"] = None
+    report["derived"].update(
+        admission=dict(closed=["history_join"], open=[name for name in DOMAINS if name != "history_join"],
+                       refused=[], domains={name: "closed" if name == "history_join" else "open" for name in DOMAINS},
+                       expressible=False, unclassified_allocation_count=1, uncharged_allocation_count=0,
+                       verdict="open", reason="synthetic", scope="partition.domains and partition.scope"),
+        fixed_resources={"state": "inexpressible"}, timing_terms=None)
     return report
 
 
-def test_recompute_derived_admission_is_a_checkable_projection_of_the_observations():
-    report = supplied()
-    projection = recompute_derived_admission(report["observations"], report["identity"])
-    assert projection["domains_closed"] == {
-        "worker_startup": False, "history_join": True, "external_closure": False,
-        "provenance_admission": False, "cache_capacity": False, "timing_partition": False}
-    assert projection["unclassified_allocation_count"] == 1
-    assert projection["uncharged_allocation_count"] == 0
-    assert projection["expressible"] is False
+def test_recomputed_admission_matches_the_observations(tmp_path):
+    verdict = consume(tmp_path, _v2_with_admission(supplied()))
+    assert verdict.open_domains == ("worker_startup", "external_closure", "provenance_admission",
+                                    "cache_capacity", "timing_partition")
+    assert verdict.unclassified_allocations == ("0:4608:1",)
+    assert verdict.recomputed_scalar_budget_bytes is None
+    assert verdict.disagreements == ()
 
 
 def test_a_v2_report_with_a_matching_admission_agrees(tmp_path):
@@ -1568,17 +1548,13 @@ def test_a_producer_closed_noncheckable_domain_is_a_gap_never_a_pass(tmp_path):
 def test_admission_counts_ride_the_owner_views_gap(tmp_path):
     """While the owner_views classification gap stands, count differences are
     that same gap, not a second contradiction."""
-    disagreements, gaps = consumer._admission_disagreements(
-        {"domains": {name: "open" for name in DOMAINS},
-         "expressible": False,
-         "unclassified_allocation_count": 0,
-         "uncharged_allocation_count": 0},
-        {"domains_closed": {name: False for name in DOMAINS},
-         "expressible": False,
-         "unclassified_allocation_count": 3,
-         "uncharged_allocation_count": 1},
-        schema=REPORT_SCHEMA_V2, owner_views_gap=True)
-    assert disagreements == []
+    report = _v2_with_admission(supplied())
+    report["observations"]["owner_views"] = {"views": {"rules": []}}
+    report["partition"]["membership"][0]["bytes"] += 1
+    report["derived"]["admission"].update(unclassified_allocation_count=3, uncharged_allocation_count=1)
+    verdict = consume(tmp_path, report)
+    assert not any("derived admission claims" in reason for reason in verdict.disagreements)
+    gaps = [reason for reason in verdict.blocking if "derived admission claims" in reason]
     assert len(gaps) == 2 and all("owner_views" in reason for reason in gaps)
 
 
