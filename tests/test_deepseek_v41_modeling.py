@@ -7,6 +7,7 @@ from transformers import AutoConfig, AutoModelForCausalLM
 from prismaquant import grouped_experts
 from prismaquant.layer_streaming import _build_expert_packer
 from prismaquant.model_profiles import profile_from_model
+from prismaquant.ngram_source import table_modules, table_patterns
 from prismaquant.row_embedding import RowEmbedding
 from prismaquant.vendored import register_deepseek_v41
 from prismaquant.vendored.transformers_deepseek_v41.modeling_deepseek_v41 import (
@@ -109,6 +110,8 @@ def test_reference_engram_hashes_and_scaled_row_replacement(tmp_path):
     want = model(ids).logits
     path = tmp_path / "model.safetensors"
     key = "layers.1.engram.embed"
+    names = {key, "model." + key}
+    assert table_modules(names, table_patterns(None, model.config.to_dict(), profile_from_model(model))) == names
     save_file({key + ".weight": values, key + ".scale": (exponents + 127).byte().view(torch.float8_e8m0fnu)}, path)
     owner.embed = RowEmbedding((60, 32), [(path, key + ".weight")], device="cpu", dtype=torch.float32)
     try:

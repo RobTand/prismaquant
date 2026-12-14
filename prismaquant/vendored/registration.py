@@ -18,8 +18,11 @@ _VERIFIED: dict[str, tuple[type, Path]] = {}
 
 def registered_vendored_roots() -> frozenset[Path]:
     """Return only the packages whose verified auto mapping still resolves."""
-    return frozenset(root for name, (cls, root) in _VERIFIED.items()
-                     if name not in OVERRIDE_ERRORS and _resolve_auto_causal_lm(name) is cls)
+    roots = {root for _, root in _VERIFIED.values()}
+    for name, (cls, root) in _VERIFIED.items():
+        if name in OVERRIDE_ERRORS or _resolve_auto_causal_lm(name) is not cls:
+            roots.discard(root)
+    return frozenset(roots)
 
 
 #: model_type -> failure message, for any override whose verification failed.
@@ -305,10 +308,10 @@ def register_deepseek_v4() -> None:
 def register_deepseek_v41() -> None:
     """Verify the checkpoint wrapper and the staged text model independently."""
     from transformers import AutoConfig
-    from .transformers_deepseek_v41.modeling_deepseek_v41 import DeepseekV41ForCausalLM, DeepseekV41TextForCausalLM
 
     root = (_VENDOR_DIR / "transformers_deepseek_v41").resolve()
-    for cls in (DeepseekV41ForCausalLM, DeepseekV41TextForCausalLM):
+    package = importlib.import_module(f".{root.name}.modeling_deepseek_v41", __package__)
+    for cls in (package.DeepseekV41ForCausalLM, package.DeepseekV41TextForCausalLM):
         config = cls.config_class
         name = config.model_type
         if _VERIFIED.get(name) == (cls, root) and _resolve_auto_causal_lm(name) is cls:

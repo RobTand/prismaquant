@@ -185,8 +185,6 @@ class MoE(nn.Module):
 
 def _qdq(x, *, fp4=False, block=32):
     """1214 activation round trip. Use a straight-through gradient for the discrete cast."""
-    from ...format_grids import _e2m1_positive_table, nvfp4_e2m1_magnitude_index
-
     groups = F.pad(x.detach().float(), (0, -x.size(-1) % block)).unflatten(-1, (-1, block))
     amax = groups.abs().amax(-1, keepdim=True)
     if block == 16:
@@ -197,8 +195,10 @@ def _qdq(x, *, fp4=False, block=32):
         scale = torch.ldexp(torch.ones_like(raw), exponent - (mantissa == 0.5).int())
     values = groups / scale
     if fp4:
-        indices = nvfp4_e2m1_magnitude_index(values)
-        rounded = torch.copysign(_e2m1_positive_table(x.device)[indices], values)
+        # E2M1 spacing is 0.5, 1 and 2 in successive binades. Round ties to even.
+        magnitude = values.abs()
+        step = torch.where(magnitude < 2, 0.5, torch.where(magnitude < 4, 1., 2.))
+        rounded = ((values / step).round() * step).clamp(-6, 6)
     else:
         rounded = values.clamp(-448, 448).to(torch.float8_e4m3fn).float()
     y = (rounded * scale).flatten(-2)[..., :x.size(-1)].to(x.dtype)

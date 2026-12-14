@@ -89,11 +89,14 @@ class SpecMatchProfile(ModelProfile):
         if not suffix:
             return None
         if raw_weight_map is None:
-            from ..source_read_plan import read_tensor_header
             index = Path(model_path) / "model.safetensors.index.json"
             single = Path(model_path) / "model.safetensors"
-            raw_weight_map = (json.loads(index.read_bytes())["weight_map"] if index.exists() else
-                              dict.fromkeys(read_tensor_header(single), single.name))
+            if index.exists():
+                raw_weight_map = json.loads(index.read_bytes())["weight_map"]
+            else:
+                from safetensors import safe_open
+                with safe_open(single, framework="pt", device="cpu") as reader:
+                    raw_weight_map = dict.fromkeys(reader.keys(), single.name)
         pairs = {}
         for key, shard in raw_weight_map.items():
             if key.endswith(suffix) and not self._file_backed(stem := key.removesuffix(suffix)):

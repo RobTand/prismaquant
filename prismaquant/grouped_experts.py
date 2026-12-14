@@ -49,6 +49,9 @@ def _function():
     import torch
     from torch.nn import functional as F
 
+    # Scalar clamp changed its derivative at equality in PyTorch 2.14.
+    clipped = torch.ge if torch.__version__ >= (2, 14) else torch.gt
+
     def branches(gate, up, limit, pre):
         if limit:
             return gate.float().clamp(max=limit), up.float().clamp(-limit, limit)
@@ -98,8 +101,8 @@ def _function():
             dg = torch.ops.aten.silu_backward(mid * up_c, gate_c)
             du = mid * act
             if ctx.limit:
-                dg = dg.masked_fill(gate.float() > ctx.limit, 0)
-                du = du.masked_fill(up.float().abs() > ctx.limit, 0)
+                dg = dg.masked_fill(clipped(gate.float(), ctx.limit), 0)
+                du = du.masked_fill(clipped(up.float().abs(), ctx.limit), 0)
             gate_up = torch.cat([dg, du], -1).to(up_w.dtype)
             d_hidden = d_weights = None
             if ctx.needs_input_grad[2]:

@@ -45,6 +45,7 @@ from .pact_campaign_probe import block_projections, campaign_capture_guard, capt
 from .source_read_plan import read_artifact_header
 from .streaming_initialization import _prefix_layer_index
 from .staged_tier_policy import policy_is_active
+from .vendored import registered_vendored_roots
 
 FINITE_SCRATCH_BYTES = 1 << 20
 MOE_HESSIAN_BUDGET = 1 << 30
@@ -645,8 +646,6 @@ def _stock_replay_forwards(model):
     from transformers import __path__ as transformers_paths
     from transformers.modeling_layers import GradientCheckpointingLayer
     from .row_embedding import RowEmbedding
-
-    from .vendored.registration import registered_vendored_roots
 
     vendored = registered_vendored_roots()
     kernels_paths = getattr(sys.modules.get("kernels"), "__path__", None) or ()

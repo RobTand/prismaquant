@@ -27348,7 +27348,7 @@ time. `native_teacher` installs
 the eager loop's (expert, slot, token) row order, on CUDA through `prismaquant.kernels.triton_grouped` (tile tables on
 the device, no host synchronization; `torch.nn.functional.grouped_mm` copies its offsets to the host on sm121).
 An expert stack can declare a positive `swiglu_limit`. The gate has only an upper limit.
-The up projection has both limits. The backward pass keeps the derivative at each exact limit.
+The up projection has both limits. The derivative at each exact limit follows the installed PyTorch clamp rule.
 With `pre_down_routing_weight`, the stack multiplies the FP32 activation by the route weight before the down projection.
 The down tap then records the weighted input and receives the unscaled output gradient.
 Stacks without these options keep the original SiLU and post-projection routing order.

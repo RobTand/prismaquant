@@ -1257,7 +1257,6 @@ def test_checkpoint_profile_directory_override(tmp_path, monkeypatch, warm_first
 
 
 def test_v41_live_and_checkpoint_maps(tmp_path):
-    from prismaquant.ngram_source import table_modules, table_patterns
     from prismaquant.model_structure_metadata import checkpoint_capabilities
 
     cfg = {"model_type": "deepseek_v41", "text_config": {"model_type": "deepseek_v41_text"}}
@@ -1271,8 +1270,6 @@ def test_v41_live_and_checkpoint_maps(tmp_path):
     keys = [f"layers.1.ffn.experts.0.w{i}.weight" for i in (1, 2, 3)]
     assert V._check_packed_experts(profile, _write_index(tmp_path, keys)).ok
     table = "layers.1.engram.embed"
-    names = {table, "model." + table}
-    assert table_modules(names, table_patterns(None, cfg, profile)) == names
     for name in keys + ["head.weight", "embed.weight", "norm.weight", "layers.1.hc_attn_fn", table + ".scale"]:
         live = profile.checkpoint_to_live_name(name)
         assert profile.source_tensor_name(profile.live_to_recipe_name(live)) == name

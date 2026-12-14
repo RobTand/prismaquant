@@ -3800,7 +3800,7 @@ pq_py_library(
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/base",
         ":prismaquant/model_profiles/structure/__init__",
-        ":prismaquant/source_read_plan",
+        "@pq_pip//safetensors",
     ],
 )
 
@@ -5457,8 +5457,6 @@ pq_py_library(
         ":prismaquant/vendored/dsv4_probe_experts",
         ":prismaquant/vendored/transformers_deepseek_v4/__init__",
         ":prismaquant/vendored/transformers_deepseek_v4/modeling_deepseek_v4",
-        ":prismaquant/vendored/transformers_deepseek_v41/__init__",
-        ":prismaquant/vendored/transformers_deepseek_v41/modeling_deepseek_v41",
         ":prismaquant/vendored/transformers_qwen3/__init__",
         ":prismaquant/vendored/transformers_qwen3/modeling_qwen3",
         "@pq_pip//torch",
@@ -6580,7 +6578,6 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/format_grids",
         ":prismaquant/vendored/__init__",
         ":prismaquant/vendored/transformers_deepseek_v41/__init__",
         ":prismaquant/vendored/transformers_deepseek_v41/configuration_deepseek_v41",

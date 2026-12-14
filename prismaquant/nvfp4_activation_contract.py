@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from sys import modules as _modules
 from .digests import IncrementalSha256, is_sha256hex
-from .format_grids import FP4_E2M1_MAX, FP8_E4M3_MAX, _E2M1_POSITIVE, _e2m1_positive_table, nvfp4_e2m1_magnitude_index
+from .format_grids import FP4_E2M1_MAX, FP8_E4M3_MAX, _E2M1_POSITIVE, _e2m1_positive_table
 from .native_render_policies import (
     FULL_E4M3_INPUT_GLOBAL_SCALE_POLICY, LEGACY_INPUT_GLOBAL_SCALE_POLICY,
     MSE_GRID_INPUT_GLOBAL_SCALE_POLICY, NVFP4_INPUT_GLOBAL_SCALE_POLICIES,
@@ -1439,6 +1439,37 @@ def nvfp4_e2m1_normalize(
     the normalisation its own way would attest its own rounding, not PQ's.
     """
     return (values / used_scale).clamp(-FP4_E2M1_MAX, FP4_E2M1_MAX)
+
+
+def nvfp4_e2m1_magnitude_index(normalized: _this.torch.Tensor) -> _this.torch.Tensor:
+    """The positive-E2M1 index 0..7 a normalised value rounds to.
+
+    THE tie-break, in one place.  Positive E2M1 encodings are indices 0..7; on
+    an exact midpoint round-to-nearest-even selects the candidate whose encoded
+    index has an even least-significant bit, rather than always selecting the
+    lower magnitude -- which is what makes this rule, and not merely this
+    arithmetic, the thing a runtime attestation has to confirm.  Both
+    :func:`nvfp4_activation_qdq_served` and
+    :func:`prismaquant.tessera_runtime_contract.require_activation_quantizer_attested`
+    call it, so an attested rule and a priced rule cannot be two objects
+    (principle 8).
+    """
+    positive = _e2m1_positive_table(normalized.device)
+    magnitude = normalized.abs().contiguous()
+    torch = _this.torch
+    upper_index = torch.bucketize(magnitude, positive).clamp_max(
+        positive.numel() - 1
+    )
+    lower_index = (upper_index - 1).clamp_min(0)
+    lower = positive[lower_index]
+    upper = positive[upper_index]
+    lower_distance = (magnitude - lower).abs()
+    upper_distance = (upper - magnitude).abs()
+    tie = upper_distance == lower_distance
+    choose_upper = (upper_distance < lower_distance) | (
+        tie & ((upper_index & 1) == 0)
+    )
+    return torch.where(choose_upper, upper_index, lower_index)
 
 
 #: How a published code decomposes: bit 3 is the sign (1 = negative) and bits
