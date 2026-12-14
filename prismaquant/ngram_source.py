@@ -1,26 +1,96 @@
 """Bind a row-only safetensors replica to its original checkpoint on the staging host."""
 from contextlib import ExitStack
+from fnmatch import fnmatchcase
 import json
 import os
 from pathlib import Path
 import stat
 
-from .digests import DIRECT_ASCII_SPACED_STRICT, IncrementalSha256, is_sha256hex
+from .digests import DIRECT_ASCII_SPACED_STRICT, IncrementalSha256, chunks_sha256hex, is_sha256hex
 from .file_identity import file_stat_signature
 from .safetensors_header import read_descriptor_header
-from .source_read_plan import read_safetensors_header, tensor_span
+from .source_read_plan import tensor_span
 
 
-def _shards_from_table(table, root):
-    files = {key: name for key, name in table.items() if ".ple_embedding.ngram_embedding." in key}
+def table_patterns(explicit, config, profile=None):
+    """Keep empty declarations for table_modules to reject."""
+    def field(obj, key):
+        return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+
+    if explicit is not None:
+        return explicit
+    for source in (config, field(config, "text_config"), profile):
+        if (patterns := field(source, "file_backed_tables")) is not None:
+            return patterns
+
+
+def table_modules(names, patterns, *, required=True):
+    """Match whole dotted module paths, with or without a checkpoint wrapper prefix."""
+    if not isinstance(patterns, (list, tuple)) or not patterns:
+        raise ValueError("file_backed_tables must list module names or globs")
+    selected = set()
+    for pattern in patterns:
+        if not isinstance(pattern, str) or not pattern.strip("."):
+            raise ValueError("invalid file_backed_tables pattern")
+        pattern = pattern.lstrip(".")
+        matches = {name for name in names if fnmatchcase(name, pattern) or fnmatchcase(name, "*." + pattern)}
+        if required and not matches:
+            raise ValueError(f"missing file-backed table {pattern}")
+        selected.update(matches)
+    return selected
+
+
+def table_tensors(table, patterns=None, *, required=True):
+    modules = {}
+    for key in table:
+        name, _, leaf = key.rpartition(".")
+        if leaf in ("weight", "scale"):
+            stem, _, part = name.rpartition(".")
+            modules[key] = stem if part.startswith("shard_") and part[6:].isdigit() else name
+    selected = table_modules(set(modules.values()), ("ngram_embedding",) if patterns is None else patterns,
+                             required=required)
+    return {key: table[key] for key, name in modules.items() if name in selected}
+
+
+def validate_table_headers(headers, *, offload=False):
+    """Validate the whole roster, including scale siblings stored in other shards."""
+    for key, row in headers.items():
+        stem, _, leaf = key.rpartition(".")
+        weight = headers.get(stem + ".weight")
+        scale = headers.get(stem + ".scale")
+        if leaf not in ("weight", "scale") or not weight or len(weight["shape"]) != 2:
+            raise ValueError(f"invalid table weight for {key}")
+        rows, cols = weight["shape"]
+        if not all(type(n) is int and n > 0 for n in (rows, cols)):
+            raise ValueError(f"invalid table shape for {key}")
+        if weight["dtype"] == "F8_E4M3":
+            if (not scale or scale["dtype"] != "F8_E8M0" or cols % 32
+                    or not all(type(n) is int for n in scale["shape"]) or list(scale["shape"]) != [rows, cols // 32]):
+                raise ValueError(f"missing or invalid block-32 table scale for {key}")
+        elif scale or weight["dtype"] not in (("BF16",) if offload else ("BF16", "F16", "F32")):
+            raise ValueError(f"invalid table dtype or scale for {key}")
+        if "data_offsets" in row:
+            start, end = row["data_offsets"]
+            width = {"BF16": 2, "F16": 2, "F32": 4}.get(row["dtype"], 1)
+            if end - start != rows * row["shape"][1] * width:
+                raise ValueError(f"invalid table payload for {key}")
+
+
+def _patterns(checkpoint, patterns, owner=None):
+    path = checkpoint / "config.json"
+    if patterns is not None:
+        return patterns
+    if owner is None and not path.exists():
+        return None
+    config = owner.read_json(path) if owner is not None else _read_checked_json(path)[0]
+    return table_patterns(None, config)
+
+
+def _shards_from_table(table, root, patterns):
+    files = table_tensors(table, ("ple_embedding.ngram_embedding",) if patterns is None else patterns)
     if not files or any(Path(name).name != name or not name.endswith(".safetensors") for name in files.values()):
         raise ValueError(f"invalid n-gram index in {root}")
     return files
-
-
-def _shards(root, index):
-    table = json.loads((root / index).read_bytes())["weight_map"]
-    return _shards_from_table(table, root)
 
 
 def _open_regular_fd(path: Path):
@@ -63,9 +133,9 @@ def _file_generations(root, files):
     return {name: list(file_stat_signature((root / name).stat())[1:]) for name in set(files.values())}
 
 
-def _ngram_layout(checkpoint, directory):
-    source = _shards(checkpoint, "model.safetensors.index.json")
-    replica = _shards(directory, "ngram.index.json")
+def _ngram_layout(checkpoint, directory, patterns):
+    source, replica = (_shards_from_table(_read_checked_json(root / index)[0]["weight_map"], root, patterns)
+                       for root, index in ((checkpoint, "model.safetensors.index.json"), (directory, "ngram.index.json")))
     if source.keys() != replica.keys():
         raise ValueError("n-gram replica tensor names differ from the checkpoint")
     identity = {str(i): {"map": files, "stat": _file_generations(root, files)}
@@ -74,19 +144,24 @@ def _ngram_layout(checkpoint, directory):
     return source, replica, digest
 
 
-def _verify_replica_content_on_fds(replica, directory, fds, expected_sha256, *, source_authentication=None):
+def _verify_replica_content_on_fds(replica, directory, fds, receipt, *, source_authentication=None):
     resource_check = getattr(source_authentication, "resource_check", None)
     release_pages = bool(getattr(source_authentication, "release_read_pages", False))
     page = os.sysconf("SC_PAGE_SIZE") if release_pages else 0
+    hashes = receipt.get("shard_sha256")
     headers = {}
     content = IncrementalSha256()
-    for key in sorted(replica):
-        path = directory / replica[key]
+    for key in sorted(hashes if hashes else replica):
+        path = directory / (key if hashes else replica[key])
         fd, signature = fds[path]
-        if path not in headers:
-            headers[path] = read_descriptor_header(fd)
-        _, start, end = tensor_span(*headers[path], path, key)
-        content.update(key.encode() + b"\0")
+        if hashes:
+            start, end = 0, signature[2]
+            content = IncrementalSha256()
+        else:
+            if path not in headers:
+                headers[path] = read_descriptor_header(fd)
+            _, start, end = tensor_span(*headers[path], path, key)
+            content.update(key.encode() + b"\0")
         offset = start
         advised = (start + page - 1) // page * page if release_pages else 0
         while offset < end:
@@ -108,13 +183,18 @@ def _verify_replica_content_on_fds(replica, directory, fds, expected_sha256, *, 
         if (file_stat_signature(os.fstat(fd)) != signature
                 or file_stat_signature(path.stat()) != signature):
             raise ValueError(f"n-gram replica changed during verification: {path}")
-    if content.hexdigest() != expected_sha256:
+        if hashes and content.hexdigest() != hashes[key]:
+            raise ValueError(f"n-gram replica shard digest differs at {key}")
+    if not hashes and content.hexdigest() != receipt["content_sha256"]:
         raise ValueError("n-gram binding differs from replica content")
 
 
-def verify_replica(checkpoint, directory):
+def verify_replica(checkpoint, directory, *, file_backed_tables=None):
     """Compare every tensor once before publishing the read-only NFS export."""
-    source, replica, layout = _ngram_layout(checkpoint, directory)
+    patterns = _patterns(checkpoint, file_backed_tables)
+    source, replica, layout = _ngram_layout(checkpoint, directory, patterns)
+    hashes = {}
+    headers = {}
     content = IncrementalSha256()
     with ExitStack() as stack:
         opened = {}
@@ -123,7 +203,8 @@ def verify_replica(checkpoint, directory):
             for root, files in ((checkpoint, source), (directory, replica)):
                 path = root / files[key]
                 if path not in opened:
-                    opened[path] = (stack.enter_context(path.open("rb")), read_safetensors_header(str(path)))
+                    stream = stack.enter_context(path.open("rb"))
+                    opened[path] = (stream, read_descriptor_header(stream.fileno()))
                 stream, (header, base, size) = opened[path]
                 _, start, end = tensor_span(header, base, size, path, key)
                 stream.seek(start)
@@ -131,6 +212,9 @@ def verify_replica(checkpoint, directory):
             (left, size, *geometry), (right, other_size, *other_geometry) = pieces
             if (size, geometry) != (other_size, other_geometry):
                 raise ValueError(f"n-gram replica geometry differs for {key}")
+            headers[key] = header[key]
+            if patterns:
+                continue
             content.update(key.encode() + b"\0")
             while size:
                 count = min(size, 4 << 20)
@@ -139,22 +223,41 @@ def verify_replica(checkpoint, directory):
                     raise ValueError(f"n-gram replica bytes differ for {key}")
                 content.update(data)
                 size -= count
-    if _ngram_layout(checkpoint, directory)[2] != layout:
+        validate_table_headers(headers)
+        if patterns:
+            def digest(path):
+                stream = opened[path][0]
+                stream.seek(0)
+                return chunks_sha256hex(iter(lambda: stream.read(4 << 20), b""))
+
+            for name in sorted(set(replica.values())):
+                keys = {k for k, shard in replica.items() if shard == name}
+                originals = {source[k] for k in keys}
+                path = directory / name
+                if len(originals) != 1 or opened[path][1][0].keys() - {"__metadata__"} != keys:
+                    raise ValueError(f"expected a dedicated source shard at {name}")
+                hashes[name] = digest(path)
+                if digest(checkpoint / originals.pop()) != hashes[name]:
+                    raise ValueError(f"n-gram replica bytes differ for {name}")
+    if _ngram_layout(checkpoint, directory, patterns)[2] != layout:
         raise ValueError("n-gram files changed during verification")
+    if hashes:
+        return dict(layout_sha256=layout, content_sha256=DIRECT_ASCII_SPACED_STRICT.sha256(hashes), shard_sha256=hashes)
     return {"layout_sha256": layout, "content_sha256": content.hexdigest()}
 
 
 def open_replica_descriptors(checkpoint, directory, *, source_authentication=None,
-                             expected_binding=None, verify_content=False):
+                             expected_binding=None, verify_content=False, file_backed_tables=None):
     """Open replica shard descriptors and verify layout/binding on those exact held FDs."""
     checkpoint, directory = Path(checkpoint), Path(directory)
     if source_authentication is not None:
         source_table = source_authentication.read_json(checkpoint / "model.safetensors.index.json")["weight_map"]
     else:
         source_table = _read_checked_json(checkpoint / "model.safetensors.index.json")[0]["weight_map"]
-    source = _shards_from_table(source_table, checkpoint)
+    patterns = _patterns(checkpoint, file_backed_tables, source_authentication)
+    source = _shards_from_table(source_table, checkpoint, patterns)
     replica_doc, index_sig = _read_checked_json(directory / "ngram.index.json")
-    replica = _shards_from_table(replica_doc["weight_map"], directory)
+    replica = _shards_from_table(replica_doc["weight_map"], directory, patterns)
     receipt, binding_sig = _read_checked_json(directory / "row-binding.json")
     if source.keys() != replica.keys():
         raise ValueError("n-gram replica tensor names differ from the checkpoint")
@@ -182,8 +285,17 @@ def open_replica_descriptors(checkpoint, directory, *, source_authentication=Non
             raise ValueError("n-gram binding differs from the checkpoint or replica; verify the staged files again")
         if expected_binding is not None and expected_binding != receipt:
             raise ValueError("row replica differs from authenticated campaign binding")
+        if bool(patterns) != ("shard_sha256" in receipt):
+            raise ValueError("row binding and file-backed table declarations differ")
+        if patterns:
+            hashes = receipt["shard_sha256"]
+            if (hashes.keys() != replica_generations.keys() or not all(map(is_sha256hex, hashes.values()))
+                    or DIRECT_ASCII_SPACED_STRICT.sha256(hashes) != receipt["content_sha256"]):
+                raise ValueError("invalid file-backed table shard hashes")
+            headers = {path.name: read_descriptor_header(fd)[0] for path, (fd, _) in fds.items()}
+            validate_table_headers({k: headers[name][k] for k, name in replica.items()})
         if verify_content:
-            _verify_replica_content_on_fds(replica, directory, fds, receipt["content_sha256"],
+            _verify_replica_content_on_fds(replica, directory, fds, receipt,
                                            source_authentication=source_authentication)
         for path, (fd, signature) in fds.items():
             if (file_stat_signature(os.fstat(fd)) != signature
@@ -198,9 +310,9 @@ def open_replica_descriptors(checkpoint, directory, *, source_authentication=Non
         return replica, receipt, fds, watched
 
 
-def open_replica(checkpoint, directory, *, source_authentication=None):
+def open_replica(checkpoint, directory, *, source_authentication=None, file_backed_tables=None):
     files, receipt, fds, _ = open_replica_descriptors(
-        checkpoint, directory, source_authentication=source_authentication)
+        checkpoint, directory, source_authentication=source_authentication, file_backed_tables=file_backed_tables)
     for fd, _ in fds.values():
         os.close(fd)
     return files, receipt
@@ -212,5 +324,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--file-backed-table", action="append", help="Dotted module name or glob. Repeat for each table.")
     args = parser.parse_args()
-    print(json.dumps(verify_replica(args.checkpoint, args.directory)))
+    print(json.dumps(verify_replica(args.checkpoint, args.directory, file_backed_tables=args.file_backed_table)))

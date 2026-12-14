@@ -1778,7 +1778,7 @@ def _build_streaming_context(model_path: str, *,
                              sealed_head_tensors=None,
                              planned_source_window_bytes: int | None = None,
                              source_scope: str | None = None,
-                             resident_resource_check=None, replica_binding=None,
+                             resident_resource_check=None, replica_binding=None, file_backed_tables=None,
                              observe_source_read=nullcontext, resource_probe=None,
                              ) -> StreamingContext:
     """One-time setup: AutoConfig + empty skeleton, then manually
@@ -1967,11 +1967,14 @@ def _build_streaming_context(model_path: str, *,
             model_path, **({'config': active_config}
                            if (original_material or source_authentication is not None) else {}))
     row_files = frozenset()
-    if profile.file_backed_embedding and not source_snapshot_only:
+    if not source_snapshot_only:
+        from .io_engine import ENGINE
         from .row_embedding import bind_row_embeddings
         row_files = bind_row_embeddings(
             model_path, profile, model, weight_shard, weight_ckpt, device, dtype,
-            source_authentication=source_authentication, replica_binding=replica_binding)
+            config=active_config if active_config is not None else getattr(profile, "_declared_config", None),
+            file_backed_tables=file_backed_tables,
+            source_authentication=source_authentication, replica_binding=replica_binding, submit_read=ENGINE.submit)
     expert_packer = _build_expert_packer(model, weight_ckpt)
     concat_merger = _build_concat_merger(model, weight_ckpt)
     resident_demand = window = None
@@ -2215,7 +2218,7 @@ def _build_streaming_context(model_path: str, *,
 
 @contextmanager
 def _source_context(model_path, *, device, dtype, offload_folder, resource_check, attn_implementation,
-                    source_authentication, replica_binding, lookahead, resource_probe=None):
+                    source_authentication, replica_binding, lookahead, resource_probe=None, file_backed_tables=None):
     """Build the source context with its head resident and its initialization audit begun.
 
     The context shuts down on exit. On a failure its installed state is released.
@@ -2232,7 +2235,7 @@ def _source_context(model_path, *, device, dtype, offload_folder, resource_check
             cache_headroom_gb=0, layers_per_shard=1, max_cache_slots=1 + lookahead, prefetch_workers=lookahead,
             prefetch_min_available_gb=0, attn_implementation=attn_implementation,
             resident_resource_check=resource_check, source_authentication=source_authentication,
-            replica_binding=replica_binding, resource_probe=resource_probe)
+            replica_binding=replica_binding, resource_probe=resource_probe, file_backed_tables=file_backed_tables)
         demand = context._resident_source_demand
         model = context.model
         heads = _head_prefixes(model, _resolve_base_prefix(model, context.base_model))
@@ -2274,7 +2277,7 @@ def load_resident_source_model(model_path: str, *, device: torch.device,
                                dtype: torch.dtype, offload_folder: str,
                                resource_check, attn_implementation: str | None = None,
                                requires_grad: bool = False, source_authentication=None, replica_binding=None,
-                               prefetch_headroom=None):
+                               prefetch_headroom=None, file_backed_tables=None):
     """Load one admitted resident text model through the source decoder.
 
     ``resource_check`` is the existing memory guard's required callback.
@@ -2285,7 +2288,7 @@ def load_resident_source_model(model_path: str, *, device: torch.device,
     with _source_context(model_path, device=device, dtype=dtype, offload_folder=offload_folder,
                          resource_check=resource_check, attn_implementation=attn_implementation,
                          source_authentication=source_authentication, replica_binding=replica_binding,
-                         lookahead=lookahead) as (context, demand):
+                         lookahead=lookahead, file_backed_tables=file_backed_tables) as (context, demand):
         device = torch.device(device)
         model = context.model
         remaining = sum(demand.final_bytes.values()) - demand.final_bytes["head"]
@@ -2317,7 +2320,7 @@ def load_resident_source_model(model_path: str, *, device: torch.device,
 @contextmanager
 def streamed_source_model(model_path: str, *, device: torch.device, dtype: torch.dtype, offload_folder: str,
                           resource_check, resource_probe, attn_implementation: str | None = None,
-                          source_authentication=None, replica_binding=None):
+                          source_authentication=None, replica_binding=None, file_backed_tables=None):
     """The source model with its head resident and one decoder layer installed at a time.
 
     Yields ``(model, install, release, attest, window, inflight)``. The guard admits
@@ -2335,7 +2338,7 @@ def streamed_source_model(model_path: str, *, device: torch.device, dtype: torch
     with _source_context(model_path, device=device, dtype=dtype, offload_folder=offload_folder,
                          resource_check=resource_check, attn_implementation=attn_implementation,
                          source_authentication=source_authentication, replica_binding=replica_binding,
-                         lookahead=1, resource_probe=resource_probe) as (context, demand):
+                         lookahead=1, resource_probe=resource_probe, file_backed_tables=file_backed_tables) as (context, demand):
         window = context._layer_window
 
         def admit(layer, label, check=resource_check):

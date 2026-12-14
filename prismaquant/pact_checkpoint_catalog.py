@@ -6,7 +6,7 @@ from binascii import a2b_base64, b2a_base64
 from bisect import bisect_right
 from collections import namedtuple
 
-from .contract_checks import Contract, strict_json_loads
+from .contract_checks import Contract, exact_json_equals, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
 from .pact_campaign_roles import (
     EDITIONS, EMBEDDING_OWNERS, MTP_COUNTS, OPTIONAL_HEADS as HEADS, QWEN_VL, is_weight_only_embedding_format,
@@ -244,12 +244,15 @@ def option_args(options):
     return tuple(args)
 
 
-def serve_command(model, args, revision=None):
+def serve_command(model, args, revision=None, *, tp_size=1, ep_size=1):
     from shlex import join
 
+    CHECK.integer(tp_size, where="tp_size", minimum=1)
+    CHECK.integer(ep_size, where="ep_size", minimum=1)
     target = [model] if revision is None else [model, "--revision", revision]
     return "TESSERA_SERVE_MODE=resident " + join([
-        "vllm", "serve", *target, "--dtype", "bfloat16", "--tensor-parallel-size", "1", "--enforce-eager", *args])
+        "vllm", "serve", *target, "--dtype", "bfloat16", "--tensor-parallel-size", str(tp_size),
+        *(["--enable-expert-parallel"] if ep_size > 1 else []), "--enforce-eager", *args])
 
 
 def _pinned_platform_contract():
@@ -386,6 +389,9 @@ class CheckpointCatalog:
         self.menus = tuple(blocks[block] for block in sorted(blocks))
         self.choice_width = self.table["choice_width"]
         self.components = self.table["components"]
+        self.parallelism = CHECK.mapping(self.index.get("parallelism", {"tp_size": 1}), where="parallelism")
+        require({"tp_size"} <= self.parallelism.keys() <= {"tp_size", "ep_size"}
+                and all(type(n) is int and n > 0 for n in self.parallelism.values()), "invalid catalog parallelism")
         self.fixed_formats = CHECK.mapping(self.table.get("fixed_formats"), where="fixed frame formats")
         self.text_engine_args = tuple(self.index["text_only_engine_args"])
         if "repo_id" in self.index:
@@ -437,6 +443,8 @@ class CheckpointCatalog:
                     require(resident == 0 and "resident_receipt_sha256" not in record,
                             f"absent {name} cannot have a resident price")
             CHECK.integer(record["params"], where="component parameter count", minimum=0)
+        if "payload_bytes" in self.components["ple"]:
+            CHECK.integer(self.components["ple"]["payload_bytes"], where="PLE payload_bytes", minimum=0)
         require(codec.sha256(self.optional_residency) == self.index["optional_residency_sha256"],
                 "optional residency differs from the catalog pin")
         require(sum(row["params"] for row in self.components.values()) == self.table["total_unique_params"]
@@ -508,6 +516,8 @@ class CheckpointCatalog:
     def _serving_recipe(self, raw):
         recipe = _checked_json(raw, self.index["serving_sha256"], "serving")
         config = recipe["config"]
+        require(recipe["manifest"].get("parallelism", {"tp_size": 1}) == self.parallelism,
+                "catalog parallelism differs from the serving recipe")
         require("quantization_config" not in config and codec.sha256(config) == recipe["config_sha256"],
                 "serving recipe config differs from the source config digest")
         require(codec.sha256(recipe["optional_residency"]) == self.index["optional_residency_sha256"],
@@ -636,7 +646,7 @@ class CheckpointCatalog:
         resident_params = self.components["base"]["params"] + sum(
             row["params"] for row in self._heads(choice.vision, choice.mtp))
         ple = self.components["ple"]
-        host = 2 * ple["params"]
+        host = ple.get("payload_bytes", 2 * ple["params"])
         operators = {format_operator(self.mixed_formats.get(fmt, fmt))[1] for fmt in choice.formats}
         operators.update(format_operator(self.fixed_formats[s])[1] for s in choice.shards if s in self.fixed_formats)
         return dict(edition=choice.edition, vision=choice.vision, mtp=choice.mtp, budget_bytes=choice.budget_bytes,
@@ -750,10 +760,10 @@ class CheckpointCatalog:
                 f"The default tier is `{self.index['flagship']}`. Install Tessera in the vLLM environment.\n\n"
                 f"```sh\n{tessera_install_command()}\n```\n\n"
                 "The first start can compile CUDA extensions. Install `nvcc`, `ninja` and a C++ compiler. "
-                "Include `tessera` in any `VLLM_PLUGINS` list. Use one GPU without expert parallelism.\n\n")
+                "Include `tessera` in any `VLLM_PLUGINS` list. Use the parallel settings in the command.\n\n")
         if repo:
             text += f"Use only this serving image for this checkpoint `{_card_image(self.index)}`.\n\n"
-        text += ("```sh\n" + serve_command(repo or "./main", choice.required_engine_args, name if repo else None)
+        text += ("```sh\n" + serve_command(repo or "./main", choice.required_engine_args, name if repo else None, **self.parallelism)
                  + "\n```\n\n"
                  f"GPU weights use {choice.resident_bytes} B. This excludes KV cache and workspace. "
                  f"Activation operators: {', '.join(info['activation_operators'])}.\n\n")
@@ -764,14 +774,14 @@ class CheckpointCatalog:
                      f"-d '{codec.text(request)}'\n```\n\n")
         if info["ple_storage_bytes"]:
             text += (f"PLE n-gram files use {info['ple_storage_bytes']} B on disk. CPU offload needs "
-                     f"{info['ple_host_bytes']} B of host RAM for BF16 tables. On UMA, this shares GPU memory. "
+                     f"{info['ple_host_bytes']} B of host RAM for the source tables. On UMA, this shares GPU memory. "
                      f"CUDA disk offload uses `{join(DISK_ENGINE_ARGS)}`. Peak RAM and GPU memory are unmeasured.\n\n")
         text += ("Use `native_revision` from `manifests/index.json` for the Hub revision. For a null revision, "
                  "materialize from `catalog` with `--acknowledge-engine-args`. "
                  "Pass the manifest's `required_engine_args` to vLLM.\n")
         if self.text_engine_args:
             text += ("\nText-only launch after materialization to `./checkpoint`\n\n```sh\n"
-                     + serve_command("./checkpoint", self.engine_args(False, False)) + "\n```\n")
+                     + serve_command("./checkpoint", self.engine_args(False, False), **self.parallelism) + "\n```\n")
         if "mtp" in self.optional_residency:
             text += f"\nFor MTP, also pass `{join(MTP_ENGINE_ARGS)}`.\n"
         elif refusal := self.components["mtp"]["refusal"]:
@@ -882,8 +892,8 @@ def _verify_catalog_revisions(roots, revisions, spec, reuse, shipcard):
             catalog.index["priced_frames_sha256"],
             "verified frame identities differ from priced frames")
     ple = catalog.components["ple"]
-    require(sum(recipe["shards"][s]["payload_bytes"] for s in ple["shards"]) == 2 * ple["params"],
-            "PLE host bytes differ from the BF16 payload")
+    require(sum(recipe["shards"][s]["payload_bytes"] for s in ple["shards"]) == ple.get("payload_bytes", 2 * ple["params"]),
+            "PLE host bytes differ from the source payload")
     for component, record in catalog.optional_residency.items():
         payload = sum(recipe["shards"][name]["payload_bytes"] for name in catalog.components[component]["shards"])
         require(record["bytes"] >= payload > 0, f"{component} resident receipt is below its passthrough payload")
@@ -891,21 +901,31 @@ def _verify_catalog_revisions(roots, revisions, spec, reuse, shipcard):
     require(codec.sha256(backings) == catalog.index["resident_backings_sha256"],
             "resident backings differ from the replayed census")
     fixed = catalog.components["base"]["resident_bytes"]
-    require(sum(size for shards, size in backings if not shards) == fixed, "fixed floor differs from the resident census")
+    degree = catalog.parallelism["tp_size"]
+    vectors = [[size] if degree == 1 else size for _, size in backings]
     variable = catalog.frame_formats.keys() - catalog.fixed_formats.keys()
-    require(all(type(size) is int and size > 0 and set(shards) <= variable for shards, size in backings),
-            "invalid resident census backing")
+    require(all(isinstance(row, list) and len(row) == degree and any(row)
+                and all(type(n) is int and n >= 0 for n in row) and set(shards) <= variable
+                for (shards, _), row in zip(backings, vectors)), "invalid resident census backing")
+    floors = [sum(row[r] for (shards, _), row in zip(backings, vectors) if not shards) for r in range(degree)]
+    require(max(floors) == fixed, "fixed floor differs from the resident census")
     by_shard = {shard: set() for shard in variable}
     for i, (shards, _) in enumerate(backings):
         for shard in shards:
             by_shard[shard].add(i)
+    replayed = {}
     for edition, budgets in catalog.resident.items():
         named = catalog.table.get("release_rows", {}).get(edition, {})
         for budget, release in [*((b, None) for b in budgets), *((r[1], n) for n, r in named.items())]:
             choice = catalog.select(budget, edition, release=release)
             selected = set().union(*(by_shard[shard] for shard in choice.shards if shard in by_shard))
-            require(budget == fixed + sum(backings[i][1] for i in selected),
+            ranks = [floor + sum(vectors[i][r] for i in selected) for r, floor in enumerate(floors)]
+            if degree > 1:
+                replayed[codec.sha256(choice.formats)] = ranks
+            require(budget == max(ranks),
                     f"{edition} frontier resident bytes differ from the replayed census")
+    require(exact_json_equals(catalog.table.get("resident_by_rank", {}), replayed),
+            "resident_by_rank differs from the replayed census")
     validate_loader_assets(root, assets, recipe["config"])
     loader_digests = {}
     for name, tier in (published | {"main": tiers[flagship]}).items():
@@ -1153,7 +1173,7 @@ A named shared release can spend its configured B2 allowance to reduce repositor
                 revision = catalog.index["tiers"][name]["native_revision"]
                 result.update(tier=name, native_revision=revision)
                 if not apple and revision and (repo := catalog.index.get("repo_id")):
-                    result["serve_command"] = serve_command(repo, choice.required_engine_args, revision)
+                    result["serve_command"] = serve_command(repo, choice.required_engine_args, revision, **catalog.parallelism)
             if result["ple_host_bytes"] and not apple:
                 result["ple_guidance"] = ("CPU offload uses host RAM. On UMA, CPU and GPU share RAM. "
                                           """CUDA disk offload: --engram-config '{"disk_offload":true}'""")
@@ -1165,7 +1185,7 @@ A named shared release can spend its configured B2 allowance to reduce repositor
                 if not apple:
                     if "serve_command" in result:
                         result["hub_serve_command"] = result["serve_command"]
-                    result["serve_command"] = serve_command(str(dest.resolve()), choice.required_engine_args)
+                    result["serve_command"] = serve_command(str(dest.resolve()), choice.required_engine_args, **catalog.parallelism)
             else:
                 files = catalog.selected_files(choice)
                 download, disk = fetch.estimate(files) if hub else (0, sum(r["bytes"] for r in files.values()))

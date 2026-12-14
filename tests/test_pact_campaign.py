@@ -1319,6 +1319,23 @@ def test_vllm_apply_model_serialization_restores_previous_env_on_error(monkeypat
     assert os.environ.get("VLLM_ALLOW_INSECURE_SERIALIZATION") == "0"
 
 
+def test_offload_validates_native_scale_in_a_separate_shard(tmp_path):
+    weight, scale = "layers.14.lookup.weight", "layers.14.lookup.scale"
+    mapping = {weight: "47.safetensors", scale: "48.safetensors"}
+    save_file({weight: torch.ones(2, 256).to(torch.float8_e4m3fn)}, tmp_path / mapping[weight])
+    path = tmp_path / mapping[scale]
+    save_file({scale: torch.full((2, 8), 127, dtype=torch.uint8).view(torch.float8_e8m0fnu)}, path)
+    hashes = {name: file_sha256hex(tmp_path / name) for name in mapping.values()}
+    spec = dict(index=write(tmp_path, "index", codec.encoded(dict(weight_map=mapping))),
+                sha256sums=write(tmp_path, "sums", codec.encoded(hashes)))
+    expected = {weight: dict(shape=[2, 256], dtype="F8_E4M3"), scale: dict(shape=[2, 8], dtype="F8_E8M0")}
+    names, files = shared_files(spec, tmp_path, expected)
+    assert names == mapping and {k: v["sha256"] for k, v in files.items()} == hashes
+    save_file({scale: torch.zeros(2, 8, dtype=torch.uint8)}, path)
+    with pytest.raises(ValueError, match="wrong shared shard roster"):
+        shared_files(spec, tmp_path, expected)
+
+
 def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
     src, shared, body, view = [tmp_path / k for k in ("src", "shared", "body", "view")]
     for d in (src, shared, body, view):

@@ -13,6 +13,7 @@ from torch import nn
 
 from .file_identity import file_stat_signature
 from .mapped_weights import DescriptorShardReader
+from .ngram_source import table_modules, table_patterns, table_tensors, validate_table_headers
 from .residency_shard_reader import _pread_into
 
 
@@ -67,20 +68,24 @@ def _open_bound_descriptor(path: Path) -> _BoundDescriptor:
 
 
 class RowEmbedding(nn.Module):
-    def __init__(self, shape, parts, *, device, dtype, handles=None, watched_metadata=()):
+    def __init__(self, shape, parts, *, device, dtype, handles=None, watched_metadata=(), scale_parts=None, submit_read=None):
         super().__init__()
         self.num_embeddings, self.embedding_dim = shape
         # HF uses weight.device to place its hash IDs. The table has no resident storage.
         self.register_buffer("weight", torch.empty(0, dtype=dtype, device=device), persistent=False)
         self.ends = []
         self.parts = []
-        self.source_dtype = None
+        self.source_dtype = self.scale_dtype = self.block_size = None
+        self.scale_cols = 0
+        self.tensor_names = set()
+        self._submit_read = submit_read
         self._watched_metadata = tuple((Path(path), sig) for path, sig in watched_metadata)
         descriptors = []
         total = 0
         with ExitStack() as owned:
             readers = {}
-            for raw_path, name in parts:
+
+            def span(raw_path, name):
                 path = Path(raw_path)
                 if path not in readers:
                     if handles is not None:
@@ -98,13 +103,33 @@ class RowEmbedding(nn.Module):
                     readers[path] = (reader, bound)
                     descriptors.append(bound)
                 reader, bound = readers[path]
-                start, _, source_dtype, dims, _ = reader.tensor_span(name)
-                if (len(dims) != 2 or dims[1] != self.embedding_dim or dims[0] < 1
-                        or source_dtype not in (torch.bfloat16, torch.float16, torch.float32)
-                        or self.source_dtype not in (None, source_dtype)):
+                self.tensor_names.add(name)
+                return bound, reader.tensor_span(name)
+
+            parts = tuple(parts)
+            scales = scale_parts if scale_parts is not None else [None] * len(parts)
+            for (path, name), scale in zip(parts, scales, strict=True):
+                bound, (start, _, source_dtype, dims, code) = span(path, name)
+                planes = [(bound, start)]
+                sibling = name.removesuffix(".weight") + ".scale"
+                if scale_parts is None and name.endswith(".weight") and sibling in readers[Path(path)][0].keys():
+                    scale = path, sibling
+                headers = {"table.weight": dict(dtype=code, shape=dims)}
+                if scale is not None:
+                    if scale[1] != sibling:
+                        raise ValueError(f"wrong scale sibling for {name}")
+                    scale_bound, (offset, _, _, shape, scale_code) = span(*scale)
+                    headers["table.scale"] = dict(dtype=scale_code, shape=shape)
+                    planes.append((scale_bound, offset))
+                validate_table_headers(headers)
+                if dims[1] != self.embedding_dim or self.source_dtype not in (None, source_dtype):
                     raise ValueError(f"invalid embedding shard {name}: {dims}, {source_dtype}")
                 self.source_dtype = source_dtype
-                self.parts.append((bound, start, total))
+                if scale is not None:
+                    self.scale_dtype = torch.float8_e8m0fnu
+                    self.scale_cols = shape[1]
+                    self.block_size = self.embedding_dim // self.scale_cols
+                self.parts.append((total, planes))
                 total += dims[0]
                 self.ends.append(total)
             if total != self.num_embeddings:
@@ -135,24 +160,32 @@ class RowEmbedding(nn.Module):
         self._require_watched_metadata_unchanged(phase="after binding")
         unique, inverse = torch.unique(ids.detach().cpu(), sorted=True, return_inverse=True)
         rows = torch.empty((len(unique), self.embedding_dim), dtype=self.source_dtype, device="cpu")
-        payload = memoryview(rows.view(torch.uint8).numpy()).cast("B") if rows.numel() else None
-        row_bytes = self.embedding_dim * rows.element_size()
+        submit_read = submit_read or self._submit_read
+        buffers = [rows]
+        if self.scale_cols:
+            buffers.append(torch.empty((len(unique), self.scale_cols), dtype=self.scale_dtype, device="cpu"))
+        widths = [buf.size(1) * buf.element_size() for buf in buffers]
         reads = defaultdict(list)
         for i, row in enumerate(unique.tolist()):
             if not 0 <= row < self.num_embeddings:
                 raise IndexError(f"embedding row {row} outside [0, {self.num_embeddings})")
-            bound, start, first = self.parts[bisect_right(self.ends, row)]
-            spans = reads[bound]
-            offset = start + (row - first) * row_bytes
-            if spans and spans[-1][1] == i and spans[-1][2] + (i - spans[-1][0]) * row_bytes == offset:
-                spans[-1] = (spans[-1][0], i + 1, spans[-1][2])
-            else:
-                spans.append((i, i + 1, offset))
+            first, planes = self.parts[bisect_right(self.ends, row)]
+            for plane, (bound, start) in enumerate(planes):
+                spans = reads[bound, plane]
+                width = widths[plane]
+                offset = start + (row - first) * width
+                if spans and spans[-1][1] == i and spans[-1][2] + (i - spans[-1][0]) * width == offset:
+                    spans[-1] = (spans[-1][0], i + 1, spans[-1][2])
+                else:
+                    spans.append((i, i + 1, offset))
 
-        def read_shard(bound, requests):
+        def read_shard(key, requests):
+            bound, plane = key
+            width = widths[plane]
+            payload = memoryview(buffers[plane].view(torch.uint8).numpy()).cast("B")
             fd = bound.require_unchanged(phase="after binding")
             for begin, end, offset in requests:
-                _pread_into(fd, payload[begin * row_bytes:end * row_bytes], offset)
+                _pread_into(fd, payload[begin * width:end * width], offset)
             bound.require_unchanged(phase="during lookup")
 
         if not reads:
@@ -170,21 +203,34 @@ class RowEmbedding(nn.Module):
             for bound, requests in reads.items():
                 read_shard(bound, requests)
         self._require_watched_metadata_unchanged(phase="during lookup")
+        if self.scale_cols:
+            blocks = rows.to(ids.device).float().view(len(unique), self.scale_cols, self.block_size)
+            blocks.mul_(buffers[1].to(ids.device).float().unsqueeze(-1))
+            rows = blocks.view_as(rows)
         return rows.to(ids.device, self.weight.dtype)[inverse.to(ids.device)]
 
 
-def bind_row_embeddings(checkpoint, profile, model, weight_shard, weight_ckpt, device, dtype, *, source_authentication, replica_binding=None):
+def bind_row_embeddings(checkpoint, profile, model, weight_shard, weight_ckpt, device, dtype, *,
+                        source_authentication, replica_binding=None, submit_read=None, file_backed_tables=None, config=None):
     from .staged_tier_policy import policy_is_active
 
-    tables = [(name, module) for name, module in model.named_modules()
-              if name.endswith(profile.file_backed_embedding) and isinstance(module, nn.Embedding)]
+    if config is None:
+        config = getattr(model, "config", None)
+    patterns = table_patterns(file_backed_tables, config, profile)
+    if patterns is None and not getattr(profile, "file_backed_embedding", None):
+        return frozenset()
+    modules = dict(model.named_modules())
+    tables = table_modules(modules, [profile.file_backed_embedding] if patterns is None else patterns,
+                           required=patterns is not None or replica_binding is not None)
     if not tables:
         return frozenset()
+    if any(not isinstance(modules[name], nn.Embedding) for name in tables):
+        raise ValueError("expected an embedding for each file-backed table")
     directory = os.environ.get("PRISMAQUANT_NGRAM_DIR")
     if policy_is_active() or (source_authentication is not None and (
             not source_authentication.is_recording
             or (bool(directory) and replica_binding is None))):
-        raise ValueError("Qwen4 embedding row reads require a file-backed checkpoint outside a sealed source window")
+        raise ValueError("embedding row reads require a file-backed checkpoint outside a sealed source window")
     if replica_binding is not None and not directory:
         raise ValueError("row replica binding requires PRISMAQUANT_NGRAM_DIR")
     excluded = set()
@@ -197,7 +243,7 @@ def bind_row_embeddings(checkpoint, profile, model, weight_shard, weight_ckpt, d
             external, binding, raw_fds, watched_metadata = open_replica_descriptors(
                 Path(checkpoint), directory,
                 source_authentication=source_authentication,
-                expected_binding=replica_binding,
+                expected_binding=replica_binding, file_backed_tables=patterns,
                 verify_content=(source_authentication is not None or replica_binding is not None))
             handles = {}
             try:
@@ -210,41 +256,49 @@ def bind_row_embeddings(checkpoint, profile, model, weight_shard, weight_ckpt, d
                     if rep_path not in handles:
                         _close_fd_quietly(fd)
                 raise
-            model._prismaquant_ngram_source = {**binding, "directory": str(directory)}
         elif source_authentication is not None:
             handles = {}
-        bound_tables = []
-        for table, embedding in tables:
+        bound_tables = {}
+        consumed = set()
+
+        def part(key):
+            name, path = weight_ckpt[key], weight_shard[key]
+            consumed.add(key)
+            excluded.add(path)
+            if directory:
+                replica_path = directory / external[name]
+                excluded.add(str(replica_path))
+                return replica_path, name
+            shard_path = Path(path)
+            if source_authentication is not None and shard_path not in handles:
+                dup_fd, sig = source_authentication.dup_authenticated_descriptor(shard_path)
+                bound = _BoundDescriptor(shard_path, dup_fd, sig)
+                owned.callback(bound.close)
+                handles[shard_path] = bound
+            return shard_path, name
+
+        for table in sorted(tables):
             names = [table + ".weight"] if table + ".weight" in weight_shard else [
-                f"{table}.{suffix}" for suffix in profile.embedding_shards()]
-            if set(names) != {key for key in weight_shard if key.startswith(table + ".")}:
+                f"{table}.{suffix}" for suffix in getattr(profile, "embedding_shards", tuple)()]
+            scales = [key.removesuffix(".weight") + ".scale" for key in names]
+            keys = {key for key in weight_shard if key.startswith(table + ".")}
+            if not names or keys not in (set(names), set(names + scales)):
                 raise ValueError(f"incomplete or extra embedding shards for {table}")
-            parts = []
-            for key in names:
-                name = weight_ckpt.pop(key)
-                path = weight_shard.pop(key)
-                excluded.add(path)
-                if directory:
-                    replica_path = directory / external[name]
-                    excluded.add(str(replica_path))
-                    parts.append((replica_path, name))
-                else:
-                    shard_path = Path(path)
-                    if source_authentication is not None and shard_path not in handles:
-                        dup_fd, sig = source_authentication.dup_authenticated_descriptor(shard_path)
-                        bound = _BoundDescriptor(shard_path, dup_fd, sig)
-                        owned.callback(bound.close)
-                        handles[shard_path] = bound
-                    parts.append((shard_path, name))
             row_table = RowEmbedding(
-                embedding.weight.shape, parts, device=device, dtype=dtype,
-                handles=handles, watched_metadata=watched_metadata)
+                modules[table].weight.shape, [part(key) for key in names], device=device, dtype=dtype,
+                scale_parts=[part(key) if key in keys else None for key in scales],
+                handles=handles, watched_metadata=watched_metadata, submit_read=submit_read)
+            owned.callback(row_table.close)
+            bound_tables[table] = row_table
+        if patterns and consumed != table_tensors(weight_shard, patterns).keys():
+            raise ValueError("file-backed checkpoint tables differ from the model")
+        if directory:
+            if {weight_ckpt[key] for key in consumed} != external.keys():
+                raise ValueError("file-backed tables differ from the replica")
+            model._prismaquant_ngram_source = {**binding, "directory": str(directory)}
+        for table, row_table in bound_tables.items():
             model.set_submodule(table, row_table)
-            bound_tables.append(row_table)
-        if handles is not None:
-            used = {bound for row_table in bound_tables for bound in row_table._descriptors}
-            for bound in handles.values():
-                if bound not in used:
-                    bound.close()
+        for key in consumed:
+            del weight_ckpt[key], weight_shard[key]
         owned.pop_all()
     return frozenset(excluded)

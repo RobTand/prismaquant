@@ -155,11 +155,16 @@ def _realized_wire_formats(prices, schedule, receipt, plan, receipt_dir):
                 "price topology differs from plan")
         topology = topology | {"fixed_wire_manifest": fixed}
     degree = receipt.scope.tensor_parallel
+    if "tensor_parallel" in plan:
+        require(plan["tensor_parallel"] == degree, "catalog tp_size differs from the receipt")
+        _catalog_parallelism(plan, topology or {})
     manifests = {k: ref for k, ref in receipt.evidence.items() if k.startswith("manifest/")}
     if fixed or degree > 1 or manifests:
         require(manifests, "fixed frames require pinned producer manifest evidence")
         for name, ref in manifests.items():
             manifest = read_pin(receipt_dir, {"path": ref.path, "sha256": ref.sha256})
+            if "tensor_parallel" in plan and (fit := manifest.get("totals", {}).get("per_rank")) is not None:
+                _catalog_parallelism(plan, topology or {}, fit)
             shared = "shared_alphabets" in manifest
             check_alphabets = shared or prices.get("alphabet_refs")
             if not (fixed or degree > 1 or check_alphabets):
@@ -760,22 +765,28 @@ def _optimum_curve(solved, schedule, receipt, modules):
     scales = {f["loss_scale"] for f in solved}
     require(len(scales) == 1, "catalog cases have different loss scales")
     _require_block_local_prices(receipt, modules)
-    blocks = [[(Fraction(row["loss"]), row["resident_bytes"][0]) for row in block] for block in schedule["blocks"]]
-    fixed, = schedule["fixed_resident"]
-    floor = fixed + sum(min(resident for _, resident in block) for block in blocks)
-    # The solver breaks a loss tie on wire bytes before resident bytes, so an uncapped solve can be above this point.
-    loss, saturation = map(sum, zip(*map(min, blocks)))
+    fixed = schedule["fixed_resident"]
+    blocks = schedule["blocks"]
+    losses = [min(Fraction(row["loss"]) for row in block) for block in blocks]
+
+    def lower_bound(optimal):
+        return max(base + sum(min(row["resident_bytes"][rank] for row in block
+                                  if not optimal or Fraction(row["loss"]) == best)
+                              for block, best in zip(blocks, losses))
+                   for rank, base in enumerate(fixed))
+
     points = sorted({p["point_id"]: p for f in solved for p in f["points"]}.values(),
-                    key=lambda p: (p["resident_by_rank"], p["loss"]))
-    require(points[0]["resident_by_rank"] == [floor], "catalog cases must reach the minimum resident bytes")
+                    key=lambda p: (max(p["resident_by_rank"]), p["loss"]))
+    require(max(points[0]["resident_by_rank"]) == lower_bound(False), "catalog cases must reach the minimum resident bytes")
     scale = scales.pop()
-    require(any(p["resident_by_rank"] == [fixed + saturation] and Fraction(p["loss"], scale) == loss for p in points),
+    saturation = lower_bound(True)
+    require(any(max(p["resident_by_rank"]) == saturation and Fraction(p["loss"], scale) == sum(losses) for p in points),
             "catalog cases must reach the minimum loss at its smallest resident bytes")
     return dict(loss_scale=scale, points=points)
 
 
 def catalog_frontier(base, refs):
-    """Replay a complete single-card frontier, or resident-capped optimum cases, and verify the resident census."""
+    """Replay a complete frontier, or resident-capped optimum cases, and verify the resident census."""
     priced = read_pin(base, refs["prices"])
     report = read_pin(base, refs["summary"])
     root = pin(base, refs["summary"]).path.parent
@@ -792,12 +803,13 @@ def catalog_frontier(base, refs):
     price_dir = pin(base, refs["prices"]).path.parent
     sources = _replay_sources(priced, price_dir)
     receipt, combined, catalog_doc = _report_inputs(priced, sources)
-    require(receipt["scope"]["tensor_parallel"] == 1 and receipt["inventory_basis"] == "resident_tensors",
-            "catalog requires a single-card resident tensor census")
+    require(receipt["inventory_basis"] == "resident_tensors", "catalog requires a resident tensor census")
     if "release_sharing" in refs or "release_sharing" in priced:
         _require_block_local_prices(receipt, priced["members"])
     solve = campaign_solve_json(pinned_bytes(root, report["solved"]), stage="solved")["inputs"]
-    _, physical, realized, _ = _stage3_inputs(priced, price_dir, sources, combined, solve, catalog_doc)
+    _, physical, realized, plan = _stage3_inputs(priced, price_dir, sources, combined, solve, catalog_doc)
+    _catalog_parallelism(plan, receipt["scope"])
+    require(len(schedule["fixed_resident"]) == plan["tensor_parallel"], "catalog schedule rank count differs")
     allowed = _verified_variant_formats(priced, realized)
     require(track["allowed_formats"] == allowed, "catalog edition formats differ")
     owner_index = _replay_owner_index(receipt, physical)
@@ -839,7 +851,7 @@ def _edition_prices(prices, schedule, edition):
             require(all(tier_admits(edition, fmt, fixed=module in EMBEDDING_OWNERS) for fmt in formats.values()),
                     f"{edition} excludes a candidate format at {module}")
             fmt = block_format_key(formats)
-            resident, = row["resident_bytes"]
+            resident = max(row["resident_bytes"])
             require(fmt not in menus[module], "duplicate catalog block choice")
             require(prices["frames"][f"{fmt}/{module}"]["container_bytes"] == row["wire_bytes"],
                     f"schedule wire differs from the priced frame at {module}/{fmt}")
@@ -849,14 +861,15 @@ def _edition_prices(prices, schedule, edition):
 
 
 def _catalog_curves(priced, variants, menus):
-    """Return the loss scale and, for each edition, the monotone (resident bytes, loss ticks, block formats) rows."""
+    """Return the loss scale, per-card frontier and replayed rank vectors for each retained assignment."""
     members = dict(sorted(priced["members"].items()))
     full = menus["blackwell"]
     scale = lcm(*(row[2].denominator for menu in full.values() for row in menu.values()))
     units = {unit for row in members.values() for unit in row}
-    curves = {}
+    curves, vectors = {}, {}
     for edition, (_, _, frontier, _) in variants.items():
         candidates = []
+        ranks = dict(frontier.get("release_ranks", {}))
         if "release_rows" in frontier:
             candidates.extend((resident, int(Fraction(loss) * scale), formats)
                               for _, _, resident, loss, formats in frontier["release_rows"])
@@ -870,13 +883,17 @@ def _catalog_curves(priced, variants, menus):
             require(wire + sum(priced["fixed_frames"].values()) == point["wire_bytes"]
                     and loss == Fraction(point["loss"], frontier["loss_scale"]),
                     "catalog prices differ from replayed frontier point")
-            resident, = point["resident_by_rank"]
-            candidates.append((resident, int(loss * scale), formats))
+            ranks[formats] = point["resident_by_rank"]
+            candidates.append((max(ranks[formats]), int(loss * scale), formats))
         curves[edition] = rows = []
         for row in sorted(candidates):
             if not rows or row[1] < rows[-1][1]:
                 rows.append(row)
-    return scale, curves
+        for _, _, formats in candidates if "release_rows" in frontier else rows:
+            vector = ranks[formats]
+            if len(vector) > 1:
+                require(vectors.setdefault(codec.sha256(formats), vector) == vector, "edition rank census differs")
+    return scale, curves, vectors
 
 
 def _release_rows(variants, scale):
@@ -955,8 +972,10 @@ def _campaign_prices(spec, base):
         report = (read_pin(base, sharing) if "release_sharing" in refs
                   else read_pin(pin(base, refs["prices"]).path.parent, sharing))
         catalog = read_pin(root, inputs["catalog"])["catalog"]
-        frontier["release_rows"] = verified_release_rows(policy, report, schedule, catalog, plan,
-                                                         members=prices["members"], frames=prices["frames"])
+        rows = verified_release_rows(policy, report, schedule, catalog, plan, members=prices["members"], frames=prices["frames"])
+        frontier["release_rows"] = [(name, max(r["cap_by_rank"]), max(r["resident_by_rank"]), loss, formats)
+                                    for (name, _, _, loss, formats), r in zip(rows, report["releases"], strict=True)]
+        frontier["release_ranks"] = {row[-1]: r["resident_by_rank"] for row, r in zip(rows, report["releases"], strict=True)}
     return black, variants, menus, provenance, topology
 
 
@@ -966,51 +985,78 @@ def _measured_embedding_resident_bytes(priced, runtime_module):
     receipt = exact_receipt_json(pinned_bytes(source, priced["inputs"]["receipt"]))
     fixed = set(map(tuple, priced["stock"]))
     targets = {runtime_module, runtime_module + ".gather"}
-    total = 0
+    totals = [0] * receipt["scope"]["tensor_parallel"]
     for row in receipt["resident_inventory"]:
         owners = {(owner["operator"], owner["module"]) for owner in row["owners"]}
-        if owners & fixed and any(module in targets for _, module in owners & fixed):
-            total += row["byte_count"]
-    return total
+        if any(module in targets for _, module in owners & fixed):
+            totals[row["rank"]] += row["byte_count"]
+    return totals
 
 
 def _resident_backings(priced, prices_path, shards):
-    """Project the replayed TP1 census onto the published frame shards."""
+    """Project each rank of the replayed census onto the published frame shards."""
     source = Path(priced["input_directory"])
     receipt = exact_receipt_json(pinned_bytes(source, priced["inputs"]["receipt"]))
     schedule = PhysicalSchedule.read(pin(prices_path.parent, priced["schedule"]))
     index = _replay_owner_index(receipt, schedule)
+    scope = receipt["scope"]
+    degree = scope["tensor_parallel"]
     by_owner, modeled = defaultdict(set), defaultdict(set)
     private = {}
     for (block, fmt), shard in shards.items():
         key = f"{fmt}/{block}"
         if "lookup_resident" in priced["frames"][key]:
-            private[shard], = priced["frames"][key]["lookup_resident"]
+            for rank, size in enumerate(priced["frames"][key]["lookup_resident"]):
+                private[shard, rank] = size
         for owner, size in _frame_owners(priced["frames"][key], key, block, index):
             if size is None:
                 by_owner[owner].add(shard)
             else:
                 modeled[owner].add(shard)
-                private[shard] = size
+                private[shard, scope["operators"][owner[0]]["rank"]] = size
     fixed = set(map(tuple, priced["stock"]))
-    backings = defaultdict(int)
+    backings = defaultdict(lambda: [0] * degree)
     for row in receipt["resident_inventory"]:
+        rank = row["rank"]
         owners = {(owner["operator"], owner["module"]) for owner in row["owners"]}
         # A modeled choice inherits only the anchor's shared backings, including any in the fixed floor.
         shared = set().union(*(modeled[o] for o in owners)) if len(owners) > 1 else set()
         for shard in shared:
-            private[shard] -= row["byte_count"]
+            private[shard, rank] -= row["byte_count"]
         if owners & fixed:
-            backings[()] += row["byte_count"]
+            backings[()][rank] += row["byte_count"]
         else:
             selected = tuple(sorted(shared.union(*(by_owner[owner] for owner in owners))))
             if selected:
-                backings[selected] += row["byte_count"]
-    for shard, size in private.items():
+                backings[selected][rank] += row["byte_count"]
+    for (shard, rank), size in private.items():
         require(size >= 0, f"modeled resident bytes below shared backings for {shard}")
         if size:
-            backings[shard,] += size
-    return [[list(shards), size] for shards, size in sorted(backings.items())]
+            backings[shard,][rank] += size
+    return [[list(names), sizes[0] if degree == 1 else sizes] for names, sizes in sorted(backings.items())]
+
+
+def _catalog_parallelism(plan, topology, fit=None):
+    """Bind the export fit to the plan and every declared topology dimension."""
+    require(fit is None or isinstance(fit, dict) and "tp_size" in fit, "missing catalog tp_size")
+    dimensions = {"tp_size": plan.get("tensor_parallel")}
+    if "expert_parallel" in plan or "expert_parallel" in topology or "ep_size" in topology or "ep_size" in (fit or {}):
+        dimensions["ep_size"] = plan.get("expert_parallel", 1)
+    for field, key in (("tensor_parallel", "tp_size"), ("expert_parallel", "ep_size")):
+        value = dimensions.get(key, 1)
+        require(type(value) is int and value > 0, f"{field} must be a positive integer")
+        for source, name in ((topology, field), (topology, key), (fit or {}, key)):
+            if name in source:
+                require(type(source[name]) is int and source[name] == value, f"catalog {key} differs from plan")
+    if fit is not None and dimensions.get("ep_size", 1) > 1:
+        require("ep_size" in fit, "missing catalog ep_size")
+    if "fixed_resident" in topology:
+        require(len(topology["fixed_resident"]) == dimensions["tp_size"], "catalog topology rank count differs")
+    if fit is not None and "ranks" in fit:
+        ranks = fit["ranks"]
+        require(isinstance(ranks, list) and all(isinstance(row, dict) and type(row.get("rank")) is int for row in ranks)
+                and sorted(row["rank"] for row in ranks) == list(range(dimensions["tp_size"])), "incomplete catalog fit ranks")
+    return dimensions
 
 
 def _catalog_source(spec, spec_base, priced):
@@ -1019,15 +1065,20 @@ def _catalog_source(spec, spec_base, priced):
     base = Path(priced["input_directory"])
     inputs = priced["inputs"]
     plan = read_pin(base, inputs["plan_inputs"])
+    _catalog_parallelism(plan, read_pin(base, inputs["topology"]))
     require(plan["topology_sha256"] == inputs["topology"]["sha256"]
-            and plan["tensor_parallel"] == 1 and plan["engine_options"].get("language_model_only") is True
-            and not plan["engine_options"].get("speculative_config"), "catalog requires a text-only TP1 Stage 3 baseline")
+            and plan["engine_options"].get("language_model_only") is True
+            and not plan["engine_options"].get("speculative_config"), "catalog requires a text-only Stage 3 baseline")
     catalog = read_pin(base, inputs["catalog"])
     require(catalog["plan_inputs"]["sha256"] == inputs["plan_inputs"]["sha256"], "wire catalog plan differs")
     source_files = read_pin(base, catalog["source_files"])
     identities, config = authenticated_fixed_source(plan, source_files)
     fixed = dict(bytes=plan["fixed_source_bytes"], tensors=identities,
                  ple_weight_map=plan["shared_files"].get("weight_map", {}))
+    if plan.get("file_backed_tables") and fixed["ple_weight_map"]:
+        hashes = {k: row["sha256"] for k, row in plan["shared_files"]["files"].items()}
+        require(set(hashes.values()) <= set(source_files.values()), "offloaded shard differs from source SHA-256")
+        fixed["ple_shards"] = hashes
     if "BF16" in (emb := plan.get("embedding", {})).get("formats", ()):
         fixed["lookup_source"] = identities.pop(emb["tensor"])
     if (override := spec.get("mtp_source")) is not None:
@@ -1132,7 +1183,8 @@ def authenticate_catalog_recipe(spec_path, catalog, recipe):
                 f"loader asset differs from the spec at {name}")
     priced, variants, menus, provenance, topology = _campaign_prices(spec, base)
     require(catalog.index["stage0_2"] == provenance, "Stage 0–2 provenance differs from the spec")
-    scale, curves = _catalog_curves(priced, variants, menus)
+    scale, curves, vectors = _catalog_curves(priced, variants, menus)
+    require(vectors == catalog.table.get("resident_by_rank", {}), "catalog rank vectors differ from replay")
     shards = {(block, catalog.formats[fmt]): catalog.names[shard]
               for block, menu in catalog.table["blocks"].items() for fmt, shard, *_ in menu}
     releases = _release_rows(variants, scale)
@@ -1168,6 +1220,8 @@ def authenticate_catalog_recipe(spec_path, catalog, recipe):
             require(catalog.index.get("release_ladders", {}).get(ladder, []) == expected,
                     "native release order differs from the release policy")
     plan, config, fixed = _catalog_source(spec, base, priced)
+    parallel = _catalog_parallelism(plan, topology, catalog.parallelism)
+    require(parallel == catalog.parallelism, "catalog parallelism differs from the plan")
     require(codec.encoded(recipe["fixed_source"]) == codec.encoded(fixed),
             "fixed source inventory differs from the spec")
     require(codec.sha256(config) == recipe["config_sha256"], "source config differs from the spec")

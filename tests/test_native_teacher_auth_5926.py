@@ -45,6 +45,48 @@ def _two_shard_campaign(tmp_path, monkeypatch):
                            head_shard=root / head_shard, body_shard=root / body_shard)
 
 
+@pytest.mark.parametrize("source", ["config", "text_config", "resident", "streamed"])
+def test_file_backed_tables_without_profile_declaration(tmp_path, monkeypatch, source):
+    """Use one prefetch worker and the 4 GiB CPU guard."""
+    from prismaquant.row_embedding import RowEmbedding
+
+    env = _two_shard_campaign(tmp_path, monkeypatch)
+    declaration = dict(file_backed_tables=["model.embed_tokens"])
+    out = tmp_path / "out"
+    with ExitStack() as scope:
+        if source in ("config", "text_config"):
+            path = env.root / "config.json"
+            config = json.loads(path.read_bytes())
+            if source == "config":
+                config.update(declaration, text_config=dict(file_backed_tables=["wrong"]))
+            else:
+                config["text_config"] = declaration
+            path.write_text(json.dumps(config))
+            files = json.loads((env.base / "source_files.json").read_bytes())
+            owner = scope.enter_context(CaptureSourceAuthentication.recording(env.root, dict(
+                files=files, config_sha256=file_sha256hex(path), auxiliary_sha256={INDEX: env.plan["index_sha256"]}),
+                resource_check=env.guard.check, closed_roster=True))
+            context = streaming_model._build_streaming_context(
+                str(env.root), device=torch.device("cpu"), dtype=torch.bfloat16, offload_folder=str(out),
+                source_authentication=owner, layers_per_shard=1, max_cache_slots=2, prefetch_workers=1,
+                cache_headroom_gb=0, prefetch_min_available_gb=0, attn_implementation="eager")
+            scope.callback(context.shutdown)
+            assert "model.embed_tokens.weight" not in context.weight_shard
+            model = context.model
+        else:
+            args = env.plan | declaration, env.spec, env.base, out
+            if source == "resident":
+                model, *_ = native_teacher(*args, device="cpu", resource_check=env.guard.check)
+            else:
+                model, *_ = streamed_teacher(*args, scope, device="cpu", resource_check=env.guard.check,
+                                             resource_probe=env.guard.reservation_probe)
+        table = model.get_input_embeddings()
+        assert isinstance(table, RowEmbedding) and table.weight.untyped_storage().nbytes() == 0
+        scope.callback(table.close)
+        ids = torch.tensor([2, 0, 2])
+        assert torch.equal(table(ids), env.expected["model.embed_tokens.weight"][ids])
+
+
 def _mutate_tensor_in_place(shard: Path, tensor_name: str):
     tensors = load_file(str(shard))
     tensors[tensor_name] = tensors[tensor_name] + 1.0
