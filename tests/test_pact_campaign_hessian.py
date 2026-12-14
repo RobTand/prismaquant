@@ -2643,3 +2643,51 @@ def test_fisher_scratch_refuses_a_partial_group_and_incomplete_routes(tmp_path, 
     monkeypatch.setattr(stage, "projection_taps", lambda *_: stage.nullcontext())
     with pytest.raises(ValueError, match="missed a routed stack"):
         stage._fit_fisher(model, fit, roster, trace, 2, guard)
+
+
+def test_head_sweep_owns_one_cast_and_preserves_chunk_hooks(monkeypatch):
+    from weakref import ref
+    from tests.deepseek_v41_fixtures import boundary_draw
+    from prismaquant import pact_campaign_fisher as fisher
+
+    model, _, _, _ = boundary_draw(torch.bfloat16)
+    head = model.lm_head
+    monkeypatch.setattr(fisher, "HEAD_CHUNK", 3)
+    inputs = torch.randn(3, 8, 32, generator=torch.Generator().manual_seed(6403)).bfloat16()
+    casts, charges = [], []
+    cast = head.weight.float
+    def counted():
+        casts.append(1)
+        return cast()
+    monkeypatch.setattr(head.weight, "float", counted)
+
+    def collect(admit):
+        casts.clear()
+        capture, chunks = fisher.OutputFisher(), []
+        def hook(module, args, out):
+            chunks.append(out.detach())
+            capture.tap(("head",), out)
+
+        with head.register_forward_hook(hook), head.fp32_weight_cache(reserve=lambda size: charges.append(size) or admit):
+            gradients = [capture.pull_head(x, head) for x in inputs.split(2)]
+            if admit:
+                held = ref(head._cached_fp32_weight)
+                assert held().dtype == torch.float32 and held().nbytes == 4096
+        assert head._cached_fp32_weight is None
+        if admit:
+            assert held() is None
+        assert len(casts) == (1 if admit else 9)
+        assert [x.shape[1] for x in chunks] == [3, 3, 2] * 3
+        return torch.cat(chunks, 1), torch.cat(gradients), capture.sums["head"], capture.generator.get_state()
+
+    for cached, uncached in zip(collect(True), collect(False), strict=True):
+        torch.testing.assert_close(cached, uncached, atol=0, rtol=0)
+    assert charges == [4096, 4096]
+    casts.clear()
+    fisher.OutputFisher().pull_head(inputs, head)
+    assert len(casts) == 1 and head._cached_fp32_weight is None
+    with pytest.raises(RuntimeError, match="abort"):
+        with head.fp32_weight_cache():
+            assert head._cached_fp32_weight is not None
+            raise RuntimeError("abort")
+    assert head._cached_fp32_weight is None and list(head.state_dict()) == ["weight"]

@@ -33450,7 +33450,6 @@ pq_py_library(
         "//:prismaquant/model_profiles/__init__",
         "//:prismaquant/model_profiles/registry",
         "//:prismaquant/ngram_source",
-        "//:prismaquant/pact_campaign_fisher",
         "//:prismaquant/row_embedding",
         "//:prismaquant/sensitivity_probe",
         "//:prismaquant/vendored/__init__",
