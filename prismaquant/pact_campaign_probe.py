@@ -90,7 +90,7 @@ class _GroupRoutes:
             owners = expert * self.batch + tokens // trace["topk_ids"].shape[1]
             counts = torch.bincount(owners, minlength=experts * self.batch)
             self.offsets = [0, *counts.cumsum(0).tolist()]
-            self.indices = (owners.argsort(stable=True) - torch.tensor(self.starts, device="cpu")[expert]).to(device)
+            self.indices = (owners.argsort(stable=True) - torch.tensor(self.starts, device=expert.device)[expert]).to(device)
 
     def __call__(self):
         return self.expected

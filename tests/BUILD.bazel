@@ -41424,6 +41424,7 @@ pq_py_library(
         "//:prismaquant/pact_campaign_io",
         "//:prismaquant/pact_campaign_probe",
         "//:prismaquant/pact_campaign_wire",
+        "//:prismaquant/pact_campaign_workspace",
         "//:prismaquant/tensor_digests",
         "//:prismaquant/tessera_formats",
         ":deepseek_v41_fixtures",

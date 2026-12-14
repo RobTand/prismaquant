@@ -12,6 +12,7 @@ import torch
 from prismaquant import pact_campaign_probe as probe
 from prismaquant.format_registry import get_format
 from prismaquant.layer_major import LayerMajor
+from prismaquant.pact_campaign_workspace import Stage1Space, stage1_waves
 from tests.deepseek_v41_fixtures import boundary_draw
 from tests.priced_model_screen import priced_model_screen  # noqa: F401
 from tests.pact_campaign_checkout import put  # noqa: F401
@@ -182,6 +183,38 @@ def test_unrouted_owner_needs_no_contract_or_render():
         measure({"idle": None}, [])
     with pytest.raises(ValueError, match="trace-unrouted owner received a gradient"):
         measure({}, [(("idle",), x, (x,), x[None])])
+
+
+@pytest.mark.parametrize(("idle_limit", "wave_count"), [(19, 2), (18, 3)])
+def test_unrouted_groups_in_exact_wave_search(idle_limit, wave_count):
+    budget = 21
+    def fits(label, *, reserve_bytes):
+        return reserve_bytes <= budget
+
+    # First fit leaves 18, 18 and 3 bytes. Two waves need loads of 20 and 19.
+    spaces = dict(enumerate(Stage1Space(size, score=1) for size in (12, 10, 6, 4, 4, 3)))
+    spaces.update(dict.fromkeys((6, 7), Stage1Space(decode=1, score=budget - idle_limit)))
+    guard = SimpleNamespace(reservation_probe=lambda: fits, check=fits)
+    waves = stage1_waves(spaces, guard)
+    assert len(waves) == wave_count
+    assert sorted(key for wave in waves for key in wave) == list(spaces)
+    for wave in waves:
+        resident = 0
+        for key in wave:
+            space = spaces[key]
+            resident += space.renders
+            assert resident + space.decode <= budget
+        assert resident + max(spaces[key].score for key in wave) <= budget
+
+
+@pytest.mark.parametrize("score", [0, 1])
+def test_wave_with_only_unrouted_groups(score):
+    def fits(label, *, reserve_bytes):
+        return reserve_bytes <= 1
+
+    guard = SimpleNamespace(reservation_probe=lambda: fits, check=fits)
+    spaces = dict.fromkeys(("up", "down"), Stage1Space(decode=1, score=score))
+    assert stage1_waves(spaces, guard) == [["up", "down"]]
 
 
 def test_streamed_gate_integer_ids_and_cast_lifetime(monkeypatch):
