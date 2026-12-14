@@ -1913,7 +1913,7 @@ def test_campaign_wire_scale_options(tmp_path):
 
     spec["embedding_format"] = STATIC_NVFP4
     lookup, _ = build(dict(scale_group_k=16))
-    assert campaign_json(lookup)["embedding"]["entry"]["grid"] == "E2M1x2"
+    assert campaign_json(lookup)["embedding"]["format"] == STATIC_NVFP4
     with pytest.raises(ValueError, match="E2M1x2 embedding requires scale_group_k=16"):
         build(dict(scale_group_k=32))
 
