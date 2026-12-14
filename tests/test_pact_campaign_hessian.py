@@ -285,7 +285,7 @@ def test_fit_admission_precedes_teacher(tmp_path, monkeypatch, mtp, case, reason
                                 source_keys=plan["source_keys"])
     spec["plan_inputs"] = write(tmp_path, "wide.json", codec.encoded(plan))
     if case == "wide":
-        spec["moe_hessian_eps"] = 0.25
+        spec.update(moe_hessian_eps=0.25, moe_hessian_budget_bytes=1 << 30)
     if case == "queue":
         spec["hessian_write_budget_bytes"] = 1 << 20
     monkeypatch.setattr(stage, "disk_usage", lambda _: SimpleNamespace(free=0 if case == "disk" else 1 << 40))
@@ -1856,28 +1856,48 @@ def test_capture_mtp_hessians_collection_wire_mtp_and_export_arm(tmp_path, monke
             owner[key]
 
 
-def test_routed_input_hessians_replay_and_publish(tmp_path, monkeypatch):
-    import sys
+@pytest.mark.parametrize("capacity,available,pin,expected", [
+    (120 << 30, 120, None, 16 << 30), (120 << 30, 32, None, 8 << 30), (2 << 30, 120, None, 1 << 30),
+    (120 << 30, 120, 900 << 20, 900 << 20), (2 << 30, 120, 3 << 30, None), (899 << 20, 120, None, None),
+])
+def test_routed_budget_admission(tmp_path, monkeypatch, capacity, available, pin, expected):
     from dataclasses import make_dataclass
+    from tests.native_source_contract_fixtures import producer_cpu_guard
+
+    producer_cpu_guard(tmp_path, monkeypatch)
+    guard = memory_management.CaptureMemoryGuard("cuda", cgroup_root=tmp_path / "cgroup",
+        membership=tmp_path / "membership", device_bytes=capacity)
+    monkeypatch.setattr(memory_management, "_host_memory_info", lambda: (available << 30, 128 << 30))
+    monkeypatch.setattr(stage, "capability", lambda _: memory_management.Capability("cuda", True, 120 << 30))
+    writes = stage._FitWrites(tmp_path, {}, guard, 1 << 30)
+    module = torch.nn.Module()
+    module.gate_up_proj = torch.empty(384, 4608, 5120, device="meta")
+    spec = dict(moe_hessian_eps=0.5)
+    if pin is not None:
+        spec["moe_hessian_budget_bytes"] = pin
+    routed = stage._RoutedFit(spec, writes, {module: "layer"})
+    budgets = []
+    def stream(*args, budget_bytes, **kwargs):
+        budgets.append(budget_bytes)
+        return make_dataclass("Receipt", [])()
+    routed.stream = stream
+    rows = [(torch.ones(1, 5120), torch.zeros(1, 1, dtype=torch.long), torch.ones(1, 1))]
+    capture = partial(routed.write_layer, module, dict.fromkeys(range(384)), rows, 1)
+    if expected is None:
+        with pytest.raises(stage.ResourceRefusal):
+            capture()
+        assert not budgets
+    else:
+        capture()
+        assert budgets == [expected]
+        assert guard.last["future_device_allocation_bytes"] >= expected
+        assert guard.last["future_allocation_bytes"] >= writes.limit > 0
+
+
+def test_routed_input_hessians_replay_and_publish(tmp_path, monkeypatch):
     from prismaquant.pact_campaign_io import require_fit_calibration
 
     teacher, fit, _ = fit_fixture(tmp_path, monkeypatch, "", 2)
-    # CI with the previous producer still exercises the replay and sink contracts.
-    try:
-        from tessera import moe_hessian_streaming
-    except ImportError:
-        def stream_layer(batches, *, width, experts, sink, eps, budget_bytes, device):
-            assert width == experts == 2 and budget_bytes == 144
-            for expert in range(experts):
-                xs, ps = zip(*batches())
-                x, p = torch.cat(xs), torch.cat(ps)[:, expert]
-                shared = x.T @ x / len(x)
-                local = (x.T * p) @ x / p.sum()
-                sink(expert, (1 - eps) * local + eps * shared)
-            receipt = dict(tokens=len(x), experts=2, chunk=1, passes=2, routed_mass=(3., 3.),
-                           routed_tokens=(3, 3), zero_mass_experts=(), peak_bytes=144, peak_batch_bytes=0)
-            return make_dataclass("LayerReceipt", receipt)(**receipt)
-        monkeypatch.setitem(sys.modules, "tessera.moe_hessian_streaming", SimpleNamespace(stream_layer=stream_layer))
     spec = campaign_json((tmp_path / "spec.json").read_bytes())
     spec.update(moe_hessian_eps=0.5, moe_hessian_budget_bytes=144)
     out = tmp_path / "out"
@@ -1897,6 +1917,19 @@ def test_routed_input_hessians_replay_and_publish(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="routed Hessian"):
         require_fit_calibration({}, calibration, calibration | {"moe_hessian_eps": 1})
     assert teacher.calls == 2 * len(fit)  # The two layers fit one pass. The head needs a second pass.
+    multi = tmp_path / "multi"
+    multi.mkdir()
+    del spec["moe_hessian_budget_bytes"]
+    stage.capture_hessians(spec, tmp_path, multi, final_output=multi)
+    layers = campaign_json((multi / "census.json").read_bytes())["moe_hessian_layers"]
+    for name, single in census["moe_hessian_layers"].items():
+        assert (single["chunk"], single["passes"], layers[name]["chunk"], layers[name]["passes"]) == (1, 2, 2, 1)
+        assert single["calibration_sha256"] == layers[name]["calibration_sha256"]
+    entries = campaign_json((multi / "capture_manifest.json").read_bytes())["entries"]
+    for name, record in manifest["entries"].items():
+        before = torch.load(out / record["path"], weights_only=True)["hessian"]
+        after = torch.load(multi / entries[name]["path"], weights_only=True)["hessian"]
+        assert torch.equal(before.view(torch.int32), after.view(torch.int32))
 
 
 def test_requested_routed_hessians_require_streaming_producer(monkeypatch, tmp_path):
