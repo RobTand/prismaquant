@@ -523,7 +523,7 @@ def fit_preflight(tmp_path, monkeypatch):
     monkeypatch.setattr(stage, "read_artifact_header", lambda _: header)
     monkeypatch.setattr(stage, "disk_usage", lambda _: SimpleNamespace(free=1 << 40))
 
-    def admit(shape, grid, rows, cols, *, transpose=False, dtype="I8", block=32, **spec):
+    def admit(shape, grid, rows, cols, *, transpose=False, dtype="I8", block=32, dense_grid=None, **spec):
         config = dict(expert_dtype="mxfp4", weight_block_size=[block, block])
         (tmp_path / "config.json").write_bytes(codec.encoded(dict(text_config=dict(quantization_config=config))))
         name = "experts.0.w1"
@@ -534,7 +534,7 @@ def fit_preflight(tmp_path, monkeypatch):
         unit = dict(tensor=tensor, source_tensor=tensor, source_slice=dict(transpose=transpose),
                     rows=rows, cols=cols, group="w13")
         header["dense.weight"] = dict(dtype="F8_E4M3", shape=[256, 384])
-        header["dense.scale"] = dict(dtype="F8_E8M0", shape=[256 // block, 384 // block])
+        header["dense.scale"] = dict(dtype="F8_E8M0", shape=dense_grid or [256 // block, 384 // block])
         plan = dict(expert_units={name: unit}, source_keys={"dense": "dense.weight"})
         return stage._fit_preflight(tmp_path, plan, [[name, "dense"]], spec, tmp_path)[1]
     return admit
@@ -560,6 +560,14 @@ def test_fit_preflight_logical_shapes(fit_preflight, shape, grid, rows, cols, tr
 def test_fit_preflight_invalid_source(fit_preflight, width, grid, cols, error):
     with pytest.raises(ValueError, match=error):
         fit_preflight([2304, width], grid, 2304, cols)
+
+
+def test_fit_preflight_checks_both_scale_grids(fit_preflight):
+    admit = partial(fit_preflight, [5120, 1152], [5120, 72], 2304, 5120, transpose=True)
+    with pytest.raises(ValueError, match="transposed scale grid"):
+        admit(dense_grid=[12, 8])
+    with pytest.raises(ValueError, match="packed I8/U8"):
+        admit(dtype="F8_E4M3")
 
 
 def test_fit_preflight_budget(fit_preflight):

@@ -43,7 +43,7 @@ from .pact_campaign_io import INDEX, campaign_experts, campaign_fit_draw, campai
 from .pact_campaign_fisher import OutputFisher
 from .pact_campaign_plan import producer_blocks
 from .pact_campaign_probe import block_projections, campaign_capture_guard, capture_teacher, native_teacher, projection_taps, require_fit_routes
-from .source_read_plan import read_artifact_header
+from .source_read_plan import read_artifact_header, source_descriptor
 from .streaming_initialization import _prefix_layer_index
 from .staged_tier_policy import policy_is_active
 from .vendored import registered_vendored_roots
@@ -99,9 +99,22 @@ def _fit_disk(output, required, keys, units, shapes=None):
     raise ValueError(f"insufficient disk space for fit Hessians: need {full} bytes or {required} with shared Grams")
 
 
+def _moe_hessian_budget(spec, width):
+    # One untiled expert needs four FP64 planes and one FP32 result.
+    minimum = 36 * width**2
+    budget = spec.get("moe_hessian_budget_bytes", max(MOE_HESSIAN_BUDGET, minimum))
+    require(type(budget) is int and budget > 0 and budget >= minimum,
+            f"moe_hessian_budget_bytes at width {width} needs {minimum} bytes")
+    return budget
+
+
 def _fit_preflight(source, plan, groups, spec, output):
     """Size the selected producer units from the pinned plan and checkpoint headers."""
     header = read_artifact_header(source)
+    config = campaign_json((Path(source) / "config.json").read_bytes())
+    def logical_shape(tensor):
+        return list(source_descriptor(tensor, header, config).logical_shape)
+
     keys, shapes, filenames = {}, {}, set()
     routed = 0
     for members in groups:
@@ -110,14 +123,14 @@ def _fit_preflight(source, plan, groups, spec, output):
             tensor = unit["tensor"] if unit else plan["source_keys"][member]
             key = tensor.removesuffix(".weight")
             filename = activation_cache_filename(key)
-            shape = [unit["rows"], unit["cols"]] if unit else header[tensor]["shape"]
+            shape = [unit["rows"], unit["cols"]] if unit else logical_shape(tensor)
             require(len(shape) == 2 and all(type(n) is int and n > 0 for n in shape),
                     f"invalid Hessian projection shape for {key}")
             if unit:
                 if "source_tensor" in unit:
-                    physical = header[unit["source_tensor"]]["shape"]
+                    logical = logical_shape(unit["source_tensor"])
                     axis = -2 if unit["source_slice"]["transpose"] else -1
-                    require(physical[axis] == shape[1], f"source input width differs for {key}")
+                    require(len(logical) >= 2 and logical[axis] == shape[1], f"source input width differs for {key}")
                 if unit.get("group") == "w13" or _SIBLING_ROLES.get(member.rpartition(".")[2]) in _GATE_UP:
                     routed = max(routed, shape[1])
             require(member not in keys and key not in shapes and filename not in filenames,
@@ -126,11 +139,7 @@ def _fit_preflight(source, plan, groups, spec, output):
             filenames.add(filename)
     require(keys, "empty Hessian unit roster")
     if "moe_hessian_eps" in spec:
-        # Tessera keeps four FP64 planes and one FP32 result for the smallest chunk.
-        minimum = 36 * routed**2
-        budget = spec.get("moe_hessian_budget_bytes", MOE_HESSIAN_BUDGET)
-        require(type(budget) is int and budget > 0 and budget >= minimum,
-                f"moe_hessian_budget_bytes at width {routed} needs {minimum} bytes")
+        _moe_hessian_budget(spec, routed)
     rows = spec.get("max_act_rows", 1)
     sizes = [_fit_entry_bytes(cols, rows) for _, cols in shapes.values()]
     largest = _write_bytes(max(cols for _, cols in shapes.values()), rows)
@@ -488,9 +497,13 @@ class _RoutedFit:
             raise ValueError("moe_hessian_eps requires Tessera moe_hessian_streaming") from error
         self.stream = stream_layer
         self.eps = spec["moe_hessian_eps"]
-        self.budget = spec.get("moe_hessian_budget_bytes", MOE_HESSIAN_BUDGET)
+        self.spec = spec
         self.writes, self.names = writes, module_names
         self.receipts = {}
+
+    def workspace(self, modules, tokens):
+        widths = [module.gate_up_proj.shape[-1] for module in modules]
+        return _moe_hessian_budget(self.spec, max(widths)) + 4 * tokens * sum(widths)
 
     def write_layer(self, module, groups, observations, max_rows):
         experts, _, width = module.gate_up_proj.shape
@@ -507,7 +520,15 @@ class _RoutedFit:
         # The gate/up input population contains every layer token, including zero-weight observations.
         count = sum(len(x) for x, _, _ in observations)
         charge = _write_bytes(width, min(max_rows, count))
-        self.writes.reserve([charge] * experts)
+        # The teacher, input history and down Grams are now resident. Admit growth
+        # with the writer window, the CPU digest and Tessera's FP64 batch copies.
+        floor = _moe_hessian_budget(self.spec, width)
+        budgets = [floor]
+        if "moe_hessian_budget_bytes" not in self.spec and self.writes.capability.kind == "cuda":
+            budgets = [n << 30 for n in (16, 8, 4, 2) if n << 30 > floor] + budgets
+        batch = max(len(x) for x, _, _ in observations)
+        budget = self.writes.reserve([charge] * experts, budgets=budgets,
+            cpu_bytes=8 * batch * max(width, experts), device_bytes=8 * batch * (3 * width + 2 * experts + 2))
         prefix = []
         room = max_rows
         for x, _, _ in observations:
@@ -520,7 +541,7 @@ class _RoutedFit:
         def sink(expert, hessian):
             self.writes.submit(groups[expert], count, charge, lambda: (hessian.cpu(), inputs, maximum))
         receipt = self.stream(replay, width=width, experts=experts, sink=sink, eps=self.eps,
-                              budget_bytes=self.budget, device=observations[0][0].device)
+                              budget_bytes=budget, device=observations[0][0].device)
         self.receipts[name] = asdict(receipt)
 
 
@@ -553,7 +574,7 @@ def _fit_plan(model, fit, chunk, traces, max_rows, batches, routed, replay):
     prefix_bytes = sum(4 * cols * max_rows for cols in widths.values())
     workspace_bytes = 4 * widest * (2 * widest + tokens) + forward_workspace
     if streamed:
-        workspace_bytes += routed.budget + sum(fit.numel() * module.gate_up_proj.shape[-1] * 4 for module in streamed)
+        workspace_bytes += routed.workspace(streamed, fit.numel())
     row_cpu_bytes, row_device_bytes = _row_lookup_workspace_bytes(model, text_config, tokens)
     charge = dict(cpu_bytes=prefix_bytes + row_cpu_bytes, device_bytes=hessian_bytes + workspace_bytes + row_device_bytes)
     return dense, packed, streamed, widths, streams, charge
@@ -1096,7 +1117,7 @@ class _FitWrites:
     def __init__(self, output, keys, guard, budget, required_clones=()):
         self.output, self.keys, self.guard, self.budget = output, keys, guard, budget
         self.required_clones = required_clones
-        self.unified = capability(getattr(guard, "device", "cpu")).unified
+        self.capability = capability(getattr(guard, "device", "cpu"))
         self.limit = budget
         self.workers = max(1, min(4, ENGINE.width - 1))
         self.pending = {}
@@ -1115,16 +1136,24 @@ class _FitWrites:
         while self.pending:
             self.collect(next(iter(self.pending)))
 
-    def reserve(self, charges):
+    def reserve(self, charges, *, budgets=(0,), cpu_bytes=0, device_bytes=0):
+        """Admit the writer window with the largest device budget that fits, largest first."""
         self.drain()
         largest = sorted(charges, reverse=True)[:self.workers]
         self.limit = min(sum(largest), self.budget)
+        budget = budgets[-1]
         if largest and hasattr(self.guard, "reservation_probe"):
-            fits = self.guard.reservation_probe()
-            while len(largest) > 1 and not fits("fit writer window", reserve_bytes=self.limit):
+            probe = self.guard.reservation_probe()
+            def fits(size):
+                return reserve_allocation(probe, "fit writer window", cpu_bytes=cpu_bytes + self.limit,
+                                          device_bytes=device_bytes + size)
+            while len(largest) > 1 and not fits(budget):
                 largest.pop()
                 self.limit = min(sum(largest), self.budget)
-        self.guard.check("before fit Hessian writes", reserve_bytes=self.limit)
+            budget = next((size for size in budgets[:-1] if fits(size)), budget)
+        reserve_allocation(self.guard.check, "before fit Hessian writes", cpu_bytes=cpu_bytes + self.limit,
+                           device_bytes=device_bytes + budget)
+        return budget
 
     def submit(self, names, count, charge, stage):
         require(charge <= self.budget, f"hessian_write_budget_bytes needs {charge} bytes")
@@ -1141,7 +1170,7 @@ class _FitWrites:
                 for job in tuple(self.pending):
                     if job.done():
                         self.collect(job)
-                if self.pending and (self.unified or sum(self.pending.values()) >= self.budget
+                if self.pending and (self.capability.unified or sum(self.pending.values()) >= self.budget
                         or not self.guard.reservation_probe()("fit writer overlap", reserve_bytes=self.budget)):
                     self.drain()
                 grams = next(layers, None)
@@ -1459,8 +1488,8 @@ def _fit_mtp_pass(model, profile, mtp_wrapper, fit, batches, inputs, dense, pack
     tokens = max(map(len, batches)) * (fit.shape[1] - 1)
     scratch = 8 * max(widths.values(), default=0)**2
     streams.reserve(guard, "before MTP Hessian pass", dict(cpu_bytes=4 * max_rows * sum(widths.values()),
-        device_bytes=streams.gram_bytes(widths, tokens) + scratch + (routed.budget if observations else 0)
-        + sum(4 * expected_tokens * m.gate_up_proj.shape[-1] for m in observations)))
+        device_bytes=streams.gram_bytes(widths, tokens) + scratch
+        + (routed.workspace(observations, expected_tokens) if observations else 0)))
     mtp_params = inspect.signature(mtp_wrapper.mtp.forward).parameters
     needs_pos_mask = "position_embeddings" in mtp_params and "causal_mask" in mtp_params
     with torch.set_grad_enabled(fisher is not None), ExitStack() as scope:
