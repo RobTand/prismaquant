@@ -59,8 +59,7 @@ def _on_policy_stage_fixture(tmp_path):
     (model / "config.json").write_bytes(cfg)
     (model / "tokenizer.json").write_bytes(tok)
     (model / "model.safetensors").write_bytes(weights)
-    files = {"config.json": bytes_sha256hex(cfg), "tokenizer.json": bytes_sha256hex(tok),
-             "model.safetensors": bytes_sha256hex(weights)}
+    files = {"config.json": bytes_sha256hex(cfg), "model.safetensors": bytes_sha256hex(weights)}
     checkpoint = {"files": files, "sha256": codec.sha256(files)}
     tok_sha = build_tokenizer_identity(model)["content_sha256"]
     out = tmp_path / "pair"
