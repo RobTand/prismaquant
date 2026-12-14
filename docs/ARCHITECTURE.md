@@ -26987,8 +26987,9 @@ Down projections use the observed intermediate activations of each expert.
 Stage 0 selects the input axis from the logical source shape after it accounts for packing.
 An explicit `moe_hessian_budget_bytes` must fit one untiled expert (36 × input width² bytes).
 Otherwise Stage 0 plans at least 1 GiB and enough for one expert.
-On CUDA it selects the largest power of two above that floor through 16 GiB that the capture guard admits.
-The guard includes the writer window and replay buffers. If no increase fits, Stage 0 uses the floor or refuses capture.
+On CUDA it tries 16, 8, 4 and 2 GiB above that floor, with each size capped at full-layer demand or the floor, whichever is higher.
+The guard includes the writer window, replay buffers and pending teacher prefetch. If no increase fits, Stage 0 uses the floor or refuses capture.
+On CUDA, Stage 0 releases unused allocator blocks before admission and after routed replay.
 The receipt records the chunk size, passes, zero-mass experts and peak bytes.
 Wire jobs must name the same blend fraction. Specs without it retain their original Gram capture.
 

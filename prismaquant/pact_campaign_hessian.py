@@ -112,6 +112,7 @@ def _fit_preflight(source, plan, groups, spec, output):
     """Size the selected producer units from the pinned plan and checkpoint headers."""
     header = read_artifact_header(source)
     config = campaign_json((Path(source) / "config.json").read_bytes())
+    require(isinstance(config, dict), "invalid checkpoint config.json")
     def logical_shape(tensor):
         return list(source_descriptor(tensor, header, config).logical_shape)
 
@@ -490,7 +491,7 @@ def _native_packed_fit_rows(module, forward, backend, expected_impl, groups, gra
 class _RoutedFit:
     """Stream each layer's gate/up Hessians to the canonical entry writer."""
 
-    def __init__(self, spec, writes, module_names):
+    def __init__(self, spec, writes, module_names, *, inflight=None):
         try:
             from tessera.moe_hessian_streaming import stream_layer
         except ImportError as error:
@@ -499,6 +500,7 @@ class _RoutedFit:
         self.eps = spec["moe_hessian_eps"]
         self.spec = spec
         self.writes, self.names = writes, module_names
+        self.inflight = inflight if inflight is not None else lambda: (0, 0)
         self.receipts = {}
 
     def workspace(self, modules, tokens):
@@ -525,10 +527,16 @@ class _RoutedFit:
         floor = _moe_hessian_budget(self.spec, width)
         budgets = [floor]
         if "moe_hessian_budget_bytes" not in self.spec and self.writes.capability.kind == "cuda":
-            budgets = [n << 30 for n in (16, 8, 4, 2) if n << 30 > floor] + budgets
+            full = max(floor, (28 + 8 * experts) * width**2)
+            budgets = sorted({floor, *(min(n << 30, full) for n in (16, 8, 4, 2) if n << 30 > floor)}, reverse=True)
         batch = max(len(x) for x, _, _ in observations)
+        cuda = observations[0][0].is_cuda
+        if cuda:
+            torch.cuda.empty_cache()
+        pending_device, pending_cpu = self.inflight()
         budget = self.writes.reserve([charge] * experts, budgets=budgets,
-            cpu_bytes=8 * batch * max(width, experts), device_bytes=8 * batch * (3 * width + 2 * experts + 2))
+            cpu_bytes=pending_cpu + 8 * batch * max(width, experts),
+            device_bytes=pending_device + 8 * batch * (3 * width + 2 * experts + 2))
         prefix = []
         room = max_rows
         for x, _, _ in observations:
@@ -540,8 +548,12 @@ class _RoutedFit:
         maximum = float(torch.stack([x.abs().amax() for x, _, _ in observations]).max())
         def sink(expert, hessian):
             self.writes.submit(groups[expert], count, charge, lambda: (hessian.cpu(), inputs, maximum))
-        receipt = self.stream(replay, width=width, experts=experts, sink=sink, eps=self.eps,
-                              budget_bytes=budget, device=observations[0][0].device)
+        try:
+            receipt = self.stream(replay, width=width, experts=experts, sink=sink, eps=self.eps,
+                                  budget_bytes=budget, device=observations[0][0].device)
+        finally:
+            if cuda:
+                torch.cuda.empty_cache()
         self.receipts[name] = asdict(receipt)
 
 
@@ -1277,7 +1289,8 @@ def capture_hessians(spec, base, output, *, final_output, device="cuda"):
         layers = _capture_roster(plan, blocks, profile, modules, keys, shapes)
         traces = _fit_route_tensors(plan, spec, base, output, fit, modules)
         writes = _FitWrites(output, keys, guard, limit, required_clones)
-        routed = (_RoutedFit(spec, writes, {modules[n]: n for n in plan["stacks"]})
+        routed = (_RoutedFit(spec, writes, {modules[n]: n for n in plan["stacks"]},
+                             inflight=getattr(stream, "inflight", None))
                   if "moe_hessian_eps" in spec else None)
         passes = _fit_layers(model, profile, fit, layers, traces, max_rows, guard, width,
                              batch=campaign_experts(plan)[1], routed=routed, stream=stream, writes=writes)

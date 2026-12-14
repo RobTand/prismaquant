@@ -578,6 +578,14 @@ def test_fit_preflight_budget(fit_preflight):
             admit(moe_hessian_budget_bytes=invalid)
 
 
+def test_fit_preflight_config_must_be_an_object(tmp_path, monkeypatch):
+    monkeypatch.setattr(stage, "read_artifact_header", lambda _: {})
+    (tmp_path / "config.json").write_bytes(b"[]")
+    plan = dict(expert_units={}, source_keys={"dense": "dense.weight"})
+    with pytest.raises(ValueError, match="invalid checkpoint config.json"):
+        stage._fit_preflight(tmp_path, plan, [["dense"]], {}, tmp_path)
+
+
 def test_fit_disk_admission_requires_clone_support_for_shared_space(tmp_path, monkeypatch, clone_files):
     # Two 64 MiB Grams. Space covers one Gram, the largest temporary file and metadata.
     units = {f"expert.0.{role}_proj": dict(tensor=f"expert.0.{role}_proj.weight", rows=1, cols=4096,
@@ -1864,28 +1872,27 @@ def test_capture_mtp_hessians_collection_wire_mtp_and_export_arm(tmp_path, monke
             owner[key]
 
 
-@pytest.mark.parametrize("capacity,available,pin,expected", [
-    (120 << 30, 120, None, (16 << 30, 78, 5)),
-    (120 << 30, 32, None, (8 << 30, 37, 11)),
-    (2 << 30, 120, None, (1 << 30, 1, 384)),
-    (120 << 30, 120, 900 << 20, (900 << 20, 1, 384)),
-    (2 << 30, 120, 3 << 30, None), (899 << 20, 120, None, None),
-])
-def test_routed_budget_admission(tmp_path, monkeypatch, capacity, available, pin, expected):
+@pytest.fixture
+def routed_budget_writes(tmp_path, monkeypatch):
     from tests.native_source_contract_fixtures import producer_cpu_guard
 
-    producer_cpu_guard(tmp_path, monkeypatch)
-    guard = memory_management.CaptureMemoryGuard("cuda", cgroup_root=tmp_path / "cgroup",
-        membership=tmp_path / "membership", device_bytes=capacity)
-    monkeypatch.setattr(memory_management, "_host_memory_info", lambda: (available << 30, 128 << 30))
+    producer_cpu_guard(tmp_path, monkeypatch, capacity=64 << 30)
     monkeypatch.setattr(stage, "capability", lambda _: memory_management.Capability("cuda", True, 120 << 30))
-    writes = stage._FitWrites(tmp_path, {}, guard, 1 << 30)
-    module = torch.nn.Module()
-    module.gate_up_proj = torch.empty(384, 4608, 5120, device="meta")
-    spec = dict(moe_hessian_eps=0.5)
-    if pin is not None:
-        spec["moe_hessian_budget_bytes"] = pin
-    routed = stage._RoutedFit(spec, writes, {module: "layer"})
+
+    def make(capacity, available=120):
+        monkeypatch.setattr(memory_management, "_host_memory_info", lambda: (available << 30, 128 << 30))
+        guard = memory_management.CaptureMemoryGuard("cuda", cgroup_root=tmp_path / "cgroup",
+            membership=tmp_path / "membership", device_bytes=capacity)
+        return stage._FitWrites(tmp_path, {}, guard, 1 << 30)
+    return make
+
+
+def _routed_budget_case(writes, *, experts=384, pin=None, inflight=None):
+    modules = {torch.nn.Module(): name for name in ("first", "second")}
+    for module in modules:
+        module.gate_up_proj = torch.empty(experts, 4608, 5120, device="meta")
+    spec = dict(moe_hessian_eps=0.5) if pin is None else dict(moe_hessian_eps=0.5, moe_hessian_budget_bytes=pin)
+    routed = stage._RoutedFit(spec, writes, modules, inflight=inflight)
     budgets, stream_layer = [], routed.stream
     def stream(batches, *, width, experts, budget_bytes, eps, **kwargs):
         # Scale K and the square planes together. Tessera can run all 384 experts on CPU.
@@ -1895,18 +1902,80 @@ def test_routed_budget_admission(tmp_path, monkeypatch, capacity, available, pin
                             eps=eps, budget_bytes=budget_bytes // 256**2, sink=lambda *_: None)
     routed.stream = stream
     rows = [(torch.ones(1, 5120), torch.zeros(1, 1, dtype=torch.long), torch.ones(1, 1))]
-    capture = partial(routed.write_layer, module, dict.fromkeys(range(384)), rows, 1)
+    return routed, budgets, rows
+
+
+@pytest.mark.parametrize("capacity,available,experts,pin,expected", [
+    (120 << 30, 120, 384, None, (16 << 30, 78, 5)),
+    (120 << 30, 32, 384, None, (8 << 30, 37, 11)),
+    (2 << 30, 120, 384, None, (1 << 30, 1, 384)),
+    (120 << 30, 120, 8, None, (2411724800, 8, 1)),
+    (120 << 30, 120, 384, 900 << 20, (900 << 20, 1, 384)),
+    (2 << 30, 120, 384, 3 << 30, None), (899 << 20, 120, 384, None, None),
+])
+def test_routed_budget_admission(routed_budget_writes, capacity, available, experts, pin, expected):
+    writes = routed_budget_writes(capacity, available)
+    routed, budgets, rows = _routed_budget_case(writes, experts=experts, pin=pin)
+    capture = partial(routed.write_layer, next(iter(routed.names)), dict.fromkeys(range(experts)), rows, 1)
     if expected is None:
         with pytest.raises(stage.ResourceRefusal):
             capture()
         assert not budgets
     else:
         capture()
-        receipt = routed.receipts["layer"]
+        receipt = routed.receipts["first"]
         budget, = budgets
         assert (budget, receipt["chunk"], receipt["passes"]) == expected
-        assert guard.last["future_device_allocation_bytes"] > budget
-        assert guard.last["future_allocation_bytes"] >= writes.limit > 0
+        assert writes.guard.last["future_device_allocation_bytes"] > budget
+        assert writes.guard.last["future_allocation_bytes"] >= writes.limit > 0
+
+
+@pytest.mark.parametrize("capacity,available,pending", [
+    (40 << 30, 120, (26 << 30, 0)), (120 << 30, 54, (0, 26 << 30)),
+])
+def test_routed_budget_recovers_after_prefetch(routed_budget_writes, capacity, available, pending):
+    writes = routed_budget_writes(capacity, available)
+    routed, budgets, rows = _routed_budget_case(writes, inflight=lambda: pending)
+    first, second = routed.names
+    groups = dict.fromkeys(range(384))
+    routed.write_layer(first, groups, rows, 1)
+    pending = (0, 0)
+    routed.write_layer(second, groups, rows, 1)
+    assert budgets == [8 << 30, 16 << 30]
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_routed_budget_releases_cuda_cache(routed_budget_writes, monkeypatch, fail):
+    writes = routed_budget_writes(17 << 30)
+    routed, budgets, rows = _routed_budget_case(writes)
+    cached = 16 << 30
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda x: x is rows[0][0]))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda *_: cached)
+    def empty_cache():
+        nonlocal cached
+        cached = 0
+    monkeypatch.setattr(torch.cuda, "empty_cache", empty_cache)
+    stream_layer = routed.stream
+    def stream(*args, **kwargs):
+        nonlocal cached
+        receipt = stream_layer(*args, **kwargs)
+        cached = kwargs["budget_bytes"]
+        if fail and len(budgets) == 2:
+            raise RuntimeError("replay failed")
+        return receipt
+    routed.stream = stream
+    first, second = routed.names
+    groups = dict.fromkeys(range(384))
+    routed.write_layer(first, groups, rows, 1)
+    assert cached == 0
+    if fail:
+        with pytest.raises(RuntimeError, match="replay failed"):
+            routed.write_layer(second, groups, rows, 1)
+    else:
+        routed.write_layer(second, groups, rows, 1)
+    assert cached == 0
+    assert budgets == [16 << 30, 16 << 30]
+    assert writes.reserve([1 << 20], budgets=(2 << 30,)) == 2 << 30
 
 
 def test_routed_input_hessians_replay_and_publish(tmp_path, monkeypatch):

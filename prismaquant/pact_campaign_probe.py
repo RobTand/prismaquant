@@ -468,7 +468,7 @@ def capture_teacher(plan, spec, base, output, guard, *, source_authentication=No
         return
 
     with ExitStack() as scope:
-        model, profile, _, install, release, attest, window, _ = streamed_teacher(
+        model, profile, _, install, release, attest, window, inflight = streamed_teacher(
             plan, spec, base, output, scope, **options, resource_probe=guard.reservation_probe)
 
         @contextmanager
@@ -485,6 +485,7 @@ def capture_teacher(plan, spec, base, output, guard, *, source_authentication=No
                 release(index)
                 release_streamed_anchor_allocator_cache(guard.device)
 
+        stream.inflight = inflight
         yield model, profile, stream
         model._prismaquant_resident_source_initialization = attest()
 
