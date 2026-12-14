@@ -461,6 +461,19 @@ def _plan_mtp_modules(spec, config, profile, structure, surface, header, degree,
                 quantized_sources=sorted(q_sources), rank_shapes=rank_shapes)
 
 
+def wire_scale_policy(*sources):
+    """Keep absent options out of the plan. A wire request cannot change a planned value."""
+    policy = {}
+    for source in sources:
+        for key, choices in (("scale_refit", (2, 3, 4)), ("scale_grid", ("po2", "ue4m3")),
+                             ("scale_group_k", (16, 32, 64))):
+            value = source.get(key)
+            if value is not None:
+                require(type(value) is type(choices[0]) and value in choices, f"invalid {key}")
+                require(policy.setdefault(key, value) == value, f"conflicting {key}")
+    return policy
+
+
 def build_campaign_plan(spec, base, output):
     plan, topology = campaign_plan_documents(spec, base)
     write(output, "topology.json", codec.encoded(topology))
@@ -470,6 +483,7 @@ def build_campaign_plan(spec, base, output):
 def campaign_plan_documents(spec, base):
     from .model_profiles import detect_profile
 
+    plan_extra = wire_scale_policy(spec)
     degree = spec["tensor_parallel"]
     require(type(degree) is int and degree > 0, "tensor_parallel must be a positive integer")
     campaign_experts({"experts": spec.get("experts", NEW_CAMPAIGN_EXPERTS)})
@@ -765,7 +779,6 @@ def campaign_plan_documents(spec, base):
     topology_doc = asdict(topology)
     runtime_modules = {module: head_runtime if module == head_recipe else profile.to_vllm_internal_name(module)
                        for module in groups}
-    plan_extra = {}
     if embedding_plan is not None:
         plan_extra["embedding"] = embedding_plan
     if mtp_plan is not None:

@@ -1880,6 +1880,26 @@ def head_campaign(tmp_path):
     return config, body, tensors, spec, save_source
 
 
+def test_campaign_wire_scale_options(tmp_path, head_campaign):
+    """One CPU, 1 GiB. Only explicit settings change the plan bytes."""
+    *_, spec, save_source = head_campaign
+    save_source()
+    policy = dict(scale_refit=3, scale_grid="ue4m3", scale_group_k=64)
+
+    def build(options):
+        build_campaign_plan(spec | options, tmp_path, tmp_path)
+        return (tmp_path / "plan_inputs.json").read_bytes(), (tmp_path / "topology.json").read_bytes()
+
+    original, topology = build({})
+    assert not policy.keys() & campaign_json(original).keys()
+    assert build(dict.fromkeys(policy)) == (original, topology)
+    assert build(policy) == (codec.encoded(campaign_json(original) | policy), topology)
+    for key, bad in (("scale_refit", True), ("scale_refit", 1), ("scale_refit", 3.0), ("scale_grid", "other"),
+                     ("scale_group_k", False), ("scale_group_k", 128)):
+        with pytest.raises(ValueError, match=key):
+            build({key: bad})
+
+
 @pytest.mark.parametrize(("mode", "refusal"), [
     *((mode, None) for mode in ("selected", "fixed", "auto", "tp", "default_activation", "fixed_default_activation")),
     *((mode, None) for mode in ("qwen_bf16", "qwen_fp8", "qwen_fp8_evidence", "qwen_nvfp4", "qwen_prefixed")),

@@ -2,6 +2,7 @@
 from collections import defaultdict
 from concurrent.futures import FIRST_COMPLETED, wait
 from contextlib import ExitStack, closing, contextmanager
+from inspect import Parameter, signature
 from itertools import batched, groupby
 from pathlib import Path
 import os
@@ -11,7 +12,7 @@ from .wire_producer_contract import PRODUCER_IMAGE_ENV, TESSERA_PRODUCER_TARGET,
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from .io_engine import ENGINE, ordered_io_windows
 from .pact_campaign_io import bind_source, campaign_fit_draw, campaign_json, require_fit_calibration, shard_suffix, require_hessian_source, measured_environment, pin, read_pin, require, write, require_spark_host
-from .pact_campaign_plan import output_head_tensor, refinement_blocks, requested_formats
+from .pact_campaign_plan import output_head_tensor, refinement_blocks, requested_formats, wire_scale_policy
 from .pact_wire_catalog import allowed_producers, check_origin, check_wire_origins, physical_identity, physical_wire_copies, producer_ref
 from .pact_campaign_io import WIRE_PLACEMENT, catalog_roles, expected_wire_producer, require_wire_producer_receipt, publish_wire, qualified_image, require_worker_host, role_digest, wire_roles
 
@@ -360,6 +361,7 @@ def _expert_metrics(units, activation):
 
 def _expert_identity(activation):
     """Let Tessera verify its first Hessian commitment without hashing the source twice."""
+    from functools import wraps
     from tessera.cached_unit import CachedUnitIdentity
     from tessera.export_serving import cached_input_identity
 
@@ -368,29 +370,54 @@ def _expert_identity(activation):
     # it to the full identity. Only reuse source fields within that one call.
     base = None
 
-    def derive(*args, activation):
+    def derive(*args, activation, **options):
         nonlocal base
         if base is None:
-            base = cached_input_identity(None, *args, activation=activation)
+            base = cached_input_identity(None, *args, activation=activation, **options)
             return base
         require(activation is None, "unexpected second calibrated identity")
         return dict(base, calibration=None)
 
     committed = CachedUnitIdentity(derive, activation)
 
-    def identity(*args):
+    @wraps(committed)
+    def identity(*args, **options):
         nonlocal base
         try:
-            return committed(*args)
+            return committed(*args, **options)
         finally:
             base = None
 
     return identity
 
 
+def _accepts_option(fn, key):
+    return any(p.kind == Parameter.VAR_KEYWORD or (p.name == key and p.kind != Parameter.POSITIONAL_ONLY)
+               for p in signature(fn).parameters.values())
+
+
+def _require_options(fn, policy):
+    for key in policy:
+        require(_accepts_option(fn, key), f"Tessera does not support {key} on {fn}")
+
+
+def _source_option(weight, *factories):
+    from tessera.tensor_digest import tensor_identity
+
+    if all(_accepts_option(fn, "source_identity") for fn in factories):
+        return dict(source_identity=tensor_identity(weight))
+    return {}
+
+
+def _check_recipe(inputs, policy):
+    # Tessera leaves the default four refits implicit and resolves grid and group together.
+    for key, value in policy.items():
+        require(inputs["recipe"].get(key, 4 if key == "scale_refit" else None) == value,
+                f"Tessera identity does not bind {key}")
+
+
 def _weighted_slice(activation, tensor, part, parent_rows, encoding_identity):
     """Only a producer that prices the same rows can attest their cache identity."""
-    from inspect import signature
     from tessera.tensor_digest import tensor_identity
 
     if getattr(activation, "hout_diags", None) is None:
@@ -407,12 +434,16 @@ def _weighted_slice(activation, tensor, part, parent_rows, encoding_identity):
 
 
 def _prepare_chunk(chunk, read, device, recipes, planes, activation, partitions, scales, requested,
-                   *, metrics=None, derive=None):
+                   *, metrics=None, derive=None, **policy):
     from copy import deepcopy
+    import torch
     from .tessera_serving_runtime_pin import TESSERA_SERVING_RUNTIME_PINNED_PRODUCER_COMMIT
     from tessera.cached_unit import dense_role_input_identity, dense_role_name, encoding_input_identity
     from tessera.export_serving import cached_input_identity
 
+    factories = (cached_input_identity, derive) if derive else (cached_input_identity,)
+    for fn in factories:
+        _require_options(fn, policy)
     aliases = defaultdict(list)
     for f, (fmt, (grid, rate, recipe)) in enumerate(recipes.items()):
         aliases[grid.name, rate, recipe].append((f, fmt))
@@ -446,6 +477,7 @@ def _prepare_chunk(chunk, read, device, recipes, planes, activation, partitions,
             name = dense_role_name(part, rows) if sliced else tensor
             rank_role = dict(role=routed["projection"] if routed else part.role, tensor=tensor,
                              rows=len(role), source_rows=rows, cols=cols)
+            source = _source_option(role, *factories)
             base = None
             for group in aliases.values():
                 fmt = group[0][1]
@@ -455,18 +487,24 @@ def _prepare_chunk(chunk, read, device, recipes, planes, activation, partitions,
                         continue
                 grid, rate, recipe = recipes[fmt]
                 if base is None:
+                    fp32 = role.to(device).float()
+                    if fp32.is_inference():
+                        with torch.inference_mode(False):
+                            fp32 = fp32.clone()
+                if base is None or source or policy:
                     if derive:
-                        base = derive(role, tensor, routed, grid, rate)
+                        base = derive(role, tensor, routed, grid, rate, **source, **policy)
                         require(base["calibration"]["hessian"]["sha256"] == metrics[i],
                                 f"{tensor}: Hessian changed after wire planning")
                     else:
                         base = cached_input_identity(None, role, tensor, routed, grid, rate,
-                                                     activation=activation, **settings)
-                    fp32 = role.to(device).float()
+                                                     activation=activation, **settings, **source, **policy)
+                    _check_recipe(base, policy)
                 config = recipe.to_config()
                 for f, alias in group:
                     inputs = deepcopy(base)
-                    inputs["recipe"] = dict(grid=grid.name, q256=rate, **config)
+                    if not (source or policy):
+                        inputs["recipe"] = dict(grid=grid.name, q256=rate, **config)
                     identity = (dense_role_input_identity(inputs, part, rows, input_global_scale=scales.get(alias))
                                 if sliced else inputs)
                     wire_key = codec.sha256(dict(producer=TESSERA_SERVING_RUNTIME_PINNED_PRODUCER_COMMIT,
@@ -477,28 +515,47 @@ def _prepare_chunk(chunk, read, device, recipes, planes, activation, partitions,
     return prepared
 
 
-def _encode_chunk(inputs, recipes, slots, submit, reuse):
-    from tessera.export import encode_linears_planes
+def _encode_chunk(inputs, recipes, slots, submit, reuse, **policy):
+    from tessera import export
     from tessera.export_serving import split_by_shared_schedule
+    from tessera.manifest import ScalePlaneKind
 
+    encode = export.encode_linears_planes
+    _require_options(encode, policy)
+    prepare = getattr(export, "prepare_initial_lut_scales", None)
+    fit = prepare and _accepts_option(encode, "initial_lut_scales")
+    starts = {}
     prepared = defaultdict(lambda: defaultdict(list))
     for fmt, item, fp32, extra, slot in inputs:
         key, _, identity = item
         i, _, j = slot[0]
         if key not in slots and not (reuse and reuse(key, i, fmt, j, identity)):
-            prepared[fmt][fp32.shape].append((item, fp32, extra))
+            transform = {}
+            if fit and recipes[fmt][2].scale_plane == ScalePlaneKind.LUT:
+                extra = dict(extra)
+                transform = {k: extra.pop(k) for k in ("half", "scale_headroom", "rotation") if k in extra}
+                transform["with_diagonals"] = extra.get("diagonals") is not None
+            prepared[fmt][fp32.shape, tuple(transform.items())].append((item, fp32, extra))
         slots[key].append(slot)
     for fmt in recipes:
         grid, rate, recipe = recipes[fmt]
-        for group in prepared[fmt].values():
+        for (_, transform), group in prepared[fmt].items():
             for schedule in split_by_shared_schedule(group):
                 for indices in batched(schedule, 16):
                     items, weights, extras = zip(*(group[k] for k in indices))
-                    encoded = encode_linears_planes(weights, names=[item[1] for item in items],
-                        per_unit=[dict(extra) for extra in extras], grid=grid, q256=rate, body=recipe.body,
-                        span=recipe.span, scale_plane=recipe.scale_plane, window_bits=recipe.window_bits,
-                        window_seed=recipe.window_seed, window_sigma=recipe.window_sigma,
-                        channel_sigma=recipe.channel_sigma, verify=True)
+                    options = vars(recipe) | policy | dict(transform)
+                    if transform:
+                        binding = {k: options[k] for k in ("half", "scale_grid", "scale_group_k", "scale_headroom",
+                                                          "rotation", "with_diagonals") if k in options}
+                        keys = [(id(w), grid, tuple(binding.items())) for w in weights]
+                        missing = {k: w for k, w in zip(keys, weights) if k not in starts}
+                        if missing:
+                            _require_options(prepare, binding)
+                            planes = prepare(tuple(missing.values()), grid=grid, **binding)
+                            starts.update(zip(missing, planes, strict=True))
+                        options["initial_lut_scales"] = [starts[k] for k in keys]
+                    encoded = encode(weights, names=[item[1] for item in items],
+                        per_unit=[dict(extra) for extra in extras], grid=grid, q256=rate, verify=True, **options)
                     for (key, _, identity), frame in zip(items, encoded, strict=True):
                         submit(key, frame[0].blob, identity)
                     del encoded, frame
@@ -584,6 +641,7 @@ def _encode_module(plan, spec, base, output, device, module, members, formats, a
     from .pact_campaign_plan import format_entry
 
     owners = plan["mtp_plan"] if mtp else plan
+    policy = wire_scale_policy(plan, spec)
     entries = {fmt: plan["format_entries"][fmt] if not mtp and fmt in plan["format_entries"] else format_entry(fmt) for fmt in formats}
     kind = "routed_moe" if module in owners["stacks"] else "dense"
     recipes = {}
@@ -640,19 +698,19 @@ def _encode_module(plan, spec, base, output, device, module, members, formats, a
     def encode(units, read, *, shapes=None, parts=None, scales=None, metrics=None, derive=None):
         def prepare(chunk):
             return _prepare_chunk(chunk, read, device, recipes, planes, activation, parts or {}, scales or {},
-                                  requested, metrics=metrics, derive=derive)
+                                  requested, metrics=metrics, derive=derive, **policy)
 
         cap = spec.get("moe_batch_cap") if kind == "routed_moe" else None
         chunks = _wire_chunks(units, shapes, len(planes), batch_cap=cap, budget_bytes=budget,
                               hessian_key=(lambda unit: metrics[unit[0]]) if metrics is not None else None)
         if kind == "dense" or cap == 1:
             for chunk in chunks:
-                _encode_chunk(prepare(chunk), recipes, slots, submit, reuse)
+                _encode_chunk(prepare(chunk), recipes, slots, submit, reuse, **policy)
             return
         with closing(_prefetch_chunks(chunks, prepare, device)) as ready:
             for inputs in ready:
                 try:
-                    _encode_chunk(inputs, recipes, slots, submit, reuse)
+                    _encode_chunk(inputs, recipes, slots, submit, reuse, **policy)
                 finally:
                     del inputs
 
@@ -758,13 +816,19 @@ def wire_embedding(spec, base, output, *, device="cuda"):
             require(entries.keys() == set(emb["formats"]) - {"BF16"} and
                     all(rank_bytes(emb, f) == lookup_bytes(f, emb["shape"], tp) for f in emb["formats"]),
                     "embedding formats or resident bytes differ from plan")
+        policy = wire_scale_policy(plan, spec)
+        _require_options(cached_input_identity, policy)
+        _require_options(encode_linear, policy)
+        source_option = _source_option(weight, cached_input_identity)
         for fmt, entry in entries.items():
             embedding = plan_embedding(source, shards, config, entry, tp, weight_name=key)
             require(embedding.structure == "embedding_gather" and embedding.owner == emb["owner"] and entry == format_entry(fmt),
                     "embedding owner or format differs from plan")
-            inputs = cached_input_identity(None, weight, key, None, embedding.grid, embedding.q256)
+            inputs = cached_input_identity(None, weight, key, None, embedding.grid, embedding.q256,
+                                           **source_option, **policy)
+            _check_recipe(inputs, policy)
             exported = encode_linear(weight.to(device).float(), name=key, grid=embedding.grid, q256=embedding.q256,
-                                     verify=True, **vars(embedding.recipe))
+                                     verify=True, **vars(embedding.recipe), **policy)
             blob = exported.blob
             filename = f"embedding-{fmt}.tessera" if "formats" in emb else "embedding.tessera"
             record = make_unit_record(blob, inputs, filename=filename)
