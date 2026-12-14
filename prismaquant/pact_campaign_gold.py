@@ -1,5 +1,5 @@
 """Measure full-vocabulary teacher KL and admit only reconciled vLLM rank censuses."""
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from io import BytesIO
 import os
 import stat
@@ -7,13 +7,13 @@ from math import exp, isclose, isfinite, sqrt
 from pathlib import Path
 from statistics import mean, stdev
 
-from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256
+from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, is_sha256hex
 from .pact_checkpoint_files import (
-    audit_wires, authenticated_tables, catalog_stored_blobs, require_priced_alphabets, require_sidecar_frames,
+    audit_wires, authenticated_tables, catalog_stored_blobs, checkpoint_capabilities, require_priced_alphabets, require_sidecar_frames,
 )
 from .pact_campaign_io import (
-    cell_attests_launch, campaign_json, campaign_label, pin, read_pin, require, require_campaign_runtime,
-    receipt_trace_digests, require_plan_serving_image, verify_served_native_extensions, write,
+    cell_attests_launch, campaign_experts, campaign_json, campaign_label, pin, read_pin, require, require_campaign_runtime,
+    receipt_trace_digests, recorded_trace_digests, require_plan_serving_image, verify_served_native_extensions, write,
 )
 
 
@@ -31,15 +31,46 @@ def kl_chunk_rows(token_count):
     return [*(min(16, token_count - 1 - i) for i in range(0, token_count - 1, 16)), 1]
 
 
+def _expert_parallel(scope, plan=None):
+    tp = scope.tensor_parallel
+    ep = getattr(scope, "expert_parallel", None)
+    owners = getattr(scope, "rank_ownership", None)
+    if ep is None:
+        ep = len(owners) // tp if owners is not None else 1
+    require(type(ep) is int and ep > 0 and (owners is None or len(owners) == tp * ep),
+            "invalid expert parallel rank ownership")
+    if plan is not None:
+        require(plan.get("tensor_parallel") == tp, "Gold plan differs from tensor parallel degree")
+        declared = plan.get("expert_parallel", 1)
+        require(type(declared) is int and declared == ep, "Gold plan differs from expert parallel degree")
+    if ep > 1 and plan is not None:
+        require({op.rank for op in scope.operators.values()} == set(range(tp * ep)),
+                "incomplete expert parallel operators")
+    return ep
+
+
+def _check_rank(row, rank, tp):
+    ep_rank, tp_rank = divmod(rank, tp)
+    for key, expected in (("rank", rank), ("tp_rank", tp_rank), ("ep_rank", ep_rank)):
+        if key == "rank" or key in row:
+            require(type(row.get(key)) is int and row[key] == expected, f"wrong {key} at world rank {rank}")
+
+
+def _check_ranks(rows, scope, label):
+    require(len(rows) == scope.tensor_parallel * _expert_parallel(scope), f"incomplete {label} ranks")
+    for rank, row in enumerate(rows):
+        _check_rank(row, rank, scope.tensor_parallel)
+
+
 def kl_dispatch_counts(ranks, head, token_count, scope, launches, *, image, table):
     from .pact_campaign_plan import require_launch_geometry
 
     expected = {head[0]} if head else set()
     sizes = kl_chunk_rows(token_count)
-    degree = scope.tensor_parallel
-    require([row["rank"] for row in ranks] == list(range(degree)), "incomplete KL head ranks")
+    _check_ranks(ranks, scope, "KL head")
     if head:
-        labels = dispatch_labels({head[0]: head[1]["format"]}, degree)
+        labels = dispatch_labels({head[0]: head[1]["format"]}, scope.tensor_parallel,
+                                 expert_parallel=_expert_parallel(scope))
     native = fallback = 0
     for rank, row in enumerate(ranks):
         for chunk, m in zip(row["dispatch"], sizes, strict=True):
@@ -72,6 +103,8 @@ def kl_dispatch_counts(ranks, head, token_count, scope, launches, *, image, tabl
 
 
 LOGIT_SCHEMA = "prismaquant.pact_teacher_logits.v2"
+TEACHER_REFERENCE_RESIDENT = "resident_vllm"
+TEACHER_REFERENCE_STREAMED = "streamed_native"
 # NumPy has no native BF16. Store its bits without a numerical conversion.
 LOGIT_DTYPES = {"bfloat16": "uint16", "float16": "float16", "float32": "float32"}
 
@@ -115,24 +148,48 @@ def _check_window(stream, record, shape):
     return raw
 
 
+def _reference_chunks(stream, teacher, sizes, digest):
+    from .pact_campaign_probe import prefetch_teacher_chunks
+
+    shape = teacher.get("shape")
+    if shape is None:
+        import numpy as np
+        require(np.lib.format.read_magic(stream) == (1, 0), "invalid teacher window header")
+        shape = list(np.lib.format.read_array_header_1_0(stream)[0])
+        stream.seek(0)
+    require(len(shape) == 2 and shape[0] == sum(sizes) - 1 and type(shape[1]) is int and shape[1] > 0,
+            "invalid teacher window shape")
+    header = _check_window(stream, teacher, shape)
+    return prefetch_teacher_chunks(stream, teacher, shape, sizes, header, digest)
+
+
 def score_window(probe, tokens, destination, teacher):
     import torch
     from .kl_fisher import forward_kl_per_token
 
-    hidden = probe.hidden
+    hidden, probe.hidden = probe.hidden, None
     require(hidden.ndim == 2 and len(hidden) == len(tokens) > 1, "invalid served hidden states")
-    losses, divergence, dispatch = [], [], []
+    losses, divergence, dispatch, finite = [], [], [], []
+    sizes = kl_chunk_rows(len(tokens))
+    chunks = None
     with ExitStack() as scope, torch.inference_mode():
         if not probe.rank:
             digest = IncrementalSha256()
             stream = scope.enter_context(_open_window(destination, "wb") if teacher is None
                                          else _open_window(teacher["path"], "rb"))
+            if teacher is not None:
+                chunks = scope.enter_context(closing(_reference_chunks(stream, teacher, sizes, digest)))
         first = 0
-        for size in kl_chunk_rows(len(tokens)):
+        for size in sizes:
             start, first = first, first + size
+            if chunks is not None:
+                ref = next(chunks, None)
             logits, record = probe.score_logits(hidden[start:first])
             dispatch.append(record)
             if first == len(tokens):
+                if not probe.rank:
+                    require(logits.shape == (1, vocab_size) and (teacher or logits.dtype == storage)
+                            and logits.isfinite().all() and torch.stack(finite).all(), "invalid logits")
                 break
             if probe.rank:
                 del logits
@@ -145,52 +202,107 @@ def score_window(probe, tokens, destination, teacher):
                     dtype = str(logits.dtype).removeprefix("torch.")
                     header, byte_count = _window_layout(shape, dtype)
                     stream.write(header)
+                    digest.update(header)
                 else:
                     dtype = teacher.get("dtype", "float64")
-                    header = _check_window(stream, teacher, shape)
+                    require(ref.shape[1] == vocab_size, "teacher and served vocabulary differ")
                 storage = getattr(torch, dtype)
-                digest.update(header)
             require(logits.shape == (size, vocab_size), "teacher and served vocabulary differ")
             logp = logits.double().log_softmax(-1)
+            finite.append(logp.isfinite().all())
             if teacher is None:
                 require(logits.dtype == storage, "teacher window dtype changed")
                 # Only legacy FP64 windows contain log probabilities.
                 raw = (logp if dtype == "float64" else logits).contiguous().cpu().view(torch.uint8).numpy().data
                 stream.write(raw)
                 digest.update(raw)
+                del raw
             else:
-                ref = torch.empty(logp.shape, dtype=storage, device="cpu")
-                raw = ref.view(torch.uint8).numpy().data
-                require(stream.readinto(raw) == raw.nbytes, "short teacher window")
-                digest.update(raw)
+                if "shape" not in teacher:
+                    stream.seek(ref.nbytes, os.SEEK_CUR)
                 ref = ref.to(logp.device)
                 if dtype != "float64":
                     ref = ref.double().log_softmax(-1)
                 divergence.extend(forward_kl_per_token(logp, ref).tolist())
                 del ref
-            del logits, raw
+            del logits
             targets = torch.tensor(tokens[start+1:first+1], device=logp.device)[:, None]
             losses.extend((-logp.gather(-1, targets)).flatten().tolist())
             del logp
         if not probe.rank and teacher is not None:
             require(not stream.read(1) and digest.hexdigest() == teacher["sha256"], "teacher window digest differs")
-    probe.hidden = None
     evidence = dict(rank=probe.rank, dispatch=dispatch)
     if probe.rank:
         return evidence
     if teacher is None:
         evidence["window"] = dict(shape=shape, dtype=dtype, byte_count=byte_count, sha256=digest.hexdigest())
+    elif teacher.get("reference_mode") == TEACHER_REFERENCE_STREAMED:
+        evidence["teacher_window_sha256"] = digest.hexdigest()
     require(all(isfinite(x) for x in losses) and all(isfinite(x) and x >= -1e-12 for x in divergence), "invalid logits")
     head = logits[0].float().log_softmax(-1)
     return dict(**evidence, nll=mean(losses), kl=max(0.,mean(divergence)) if teacher else None,
                 token=int(head.argmax()), logp=float(head.max()), vocab_size=vocab_size)
 
 
-def teacher_index(gold, scope, gate, ids):
+def _reference_mode(plan, spec):
+    mode = spec.get("teacher_reference_mode", plan.get("teacher_reference_mode", TEACHER_REFERENCE_RESIDENT))
+    require(mode in (TEACHER_REFERENCE_RESIDENT, TEACHER_REFERENCE_STREAMED)
+            and plan.get("teacher_reference_mode", mode) == mode, "invalid or conflicting teacher reference mode")
+    return mode
+
+
+def _streamed_identity(plan, receipt_sha256):
+    require(isinstance(plan.get("model"), str) and plan["model"] and is_sha256hex(plan.get("config_sha256"))
+            and "index_sha256" in plan and (plan["index_sha256"] is None or is_sha256hex(plan["index_sha256"]))
+            and is_sha256hex(receipt_sha256), "missing streamed teacher identity")
+    implementation, batch = campaign_experts(plan)
+    identity = dict(reference_mode=TEACHER_REFERENCE_STREAMED, stage2_receipt_sha256=receipt_sha256,
+                    model=plan["model"], model_dtype="bfloat16", config_sha256=plan["config_sha256"],
+                    index_sha256=plan["index_sha256"], experts_implementation=implementation, sequence_batch=batch)
+    files = plan.get("reference_impl_files", {})
+    declared = checkpoint_capabilities(plan).reference_impl_files
+    require(isinstance(files, dict) and (not declared or set(declared) == files.keys()) and all(
+        isinstance(name, str) and name and not Path(name).is_absolute() and ".." not in Path(name).parts
+        and is_sha256hex(digest) for name, digest in files.items()), "invalid reference_impl_files")
+    if files:
+        identity["reference_impl_sha256"] = codec.sha256(files)
+    if shared := plan.get("shared_files"):
+        binding = shared.get("row_binding")
+        require(isinstance(binding, dict) and binding, "missing streamed teacher row_binding")
+        identity["row_binding_sha256"] = codec.sha256(binding)
+    return identity
+
+
+def teacher_index(gold, scope, gate, ids, *, plan=None, spec=None, teacher_reference_mode=None):
     """Refuse a ``teacher_logits.json`` index of another gate or with malformed window metadata."""
     teacher_windows(gold, gate, ids)
     require(gold.get("scope_digest") == scope.digest() and gold.get("model_sha256") == scope.checkpoint_sha256,
             "wrong held-out teacher")
+    plan, spec = plan or {}, spec or {}
+    mode = _reference_mode(plan, spec)
+    if teacher_reference_mode is not None:
+        require("teacher_reference_mode" not in spec or mode == teacher_reference_mode, "conflicting teacher reference mode")
+        mode = _reference_mode(plan, {"teacher_reference_mode": teacher_reference_mode})
+    require(gold.get("reference_mode", TEACHER_REFERENCE_RESIDENT) == mode, "different teacher reference mode")
+    if mode == TEACHER_REFERENCE_RESIDENT:
+        require(not {"stage2_receipt_sha256", "reference_impl_sha256", "row_binding_sha256",
+                     "experts_implementation"} & gold.keys(), "missing streamed teacher reference mode")
+        return
+    from .pact_campaign_io import trace_digests
+
+    expected = _streamed_identity(plan, spec.get("receipt", {}).get("sha256"))
+    for field in expected.keys() | {"reference_impl_sha256", "row_binding_sha256"}:
+        require((field in gold) == (field in expected) and type(gold.get(field)) is type(expected.get(field))
+                and gold.get(field) == expected.get(field),
+                f"streamed teacher {field} differs")
+    require(recorded_trace_digests(gold) == trace_digests(spec), "streamed teacher traces differ")
+    vocab = gold["vocab_size"]
+    require(gold.get("schema") == LOGIT_SCHEMA and all(len(row) == len(ids[0]) and all(
+        type(t) is int and 0 <= t < vocab for t in row) for row in ids), "invalid streamed teacher vocabulary")
+    _, size = _window_layout([len(ids[0]) - 1, vocab], gold["stored_dtype"])
+    require(all(w["path"] == f"window-{i}.npy" and is_sha256hex(w["sha256"])
+                and type(w["byte_count"]) is int and w["byte_count"] == size
+                for i, w in enumerate(gold["windows"])), "invalid streamed teacher window metadata")
 
 
 def teacher_windows(gold, gate, ids):
@@ -219,17 +331,117 @@ def payload_accounting(plan, priced, containers):
     return wire, 8 * (wire - sum(priced["fixed_frames"].values())) / priced["quantizable_params"]
 
 
-def stage4_scope(spec, base):
+def stage4_scope(spec, base, *, stage2=None):
     from .commingling_receipt import ComminglingScope
 
     scope = ComminglingScope.parse(read_pin(base, spec["scope"]))
     require(scope.tessera_serve_mode == "resident", "Stage 4 requires a resident Stage 2 scope")
     require(scope.profile_sha256 == spec["plan_inputs"]["sha256"], "Stage 4 plan differs from Stage 2 scope")
-    stage2 = read_pin(base, spec["receipt"])
+    if stage2 is None:
+        stage2 = read_pin(base, spec["receipt"])
     require(ComminglingScope.parse(stage2["scope"]).digest() == scope.digest()
             and spec["gate_ids"]["sha256"] == stage2["evidence"]["gate_ids"]["sha256"],
             "gate windows or receipt differ from Stage 2")
     return scope
+
+
+def _stage4_gate(spec, base, plan, scope=None):
+    import torch
+    from .pact_campaign_io import read_tensors
+
+    gate_ids = read_tensors(base, spec["gate_ids"])["input_ids"]
+    require(gate_ids.ndim == 2 and gate_ids.shape[0] >= 2 and gate_ids.shape[1] > 1, "need at least two gate windows")
+    require(gate_ids.dtype in (torch.int32, torch.int64) and int(gate_ids.min()) >= 0,
+            "invalid teacher gate_ids dtype or negative token")
+    receipt_pin = spec["receipt"]
+    stage2 = read_pin(base, receipt_pin)
+    receipt_dir = pin(base, receipt_pin).path.parent
+    if _reference_mode(plan, spec) == TEACHER_REFERENCE_STREAMED:
+        pinned = stage4_scope(spec, base, stage2=stage2)
+        require((scope is None or scope.digest() == pinned.digest()) and read_pin(base, spec["plan_inputs"]) == plan,
+                "streamed teacher plan or scope differs")
+        scope = pinned
+    binding = receipt_trace_digests(spec, base, stage2["evidence"], receipt_dir, plan, gate=gate_ids)
+    protocol_ref = stage2["evidence"]["protocol"]
+    require(protocol_ref["sha256"] == scope.protocol_sha256, "different Stage 2 protocol")
+    protocol = read_pin(receipt_dir, protocol_ref)
+    source = read_pin(base, spec["source_files"])
+    require(isinstance(source, dict) and source and all(map(is_sha256hex, source.values()))
+            and (next(iter(source.values())) if len(source) == 1 else codec.sha256(source)) == scope.checkpoint_sha256,
+            "served source differs from Stage 2")
+    return gate_ids, binding, stage2, protocol, receipt_dir, scope
+
+
+def _record_window(windows, path, tokens, value):
+    window = value["window"]
+    shape = [len(tokens) - 1, value["vocab_size"]]
+    with _open_window(path, "rb") as stream:
+        _check_window(stream, window, shape)
+    require(not windows or (windows[0]["shape"], windows[0]["dtype"]) == (shape, window["dtype"]),
+            "invalid teacher window shape or dtype")
+    windows.append(dict(window, path=path.name))
+
+
+def _write_teacher(output, scope, gate_ids, gate, windows, identity):
+    positions, vocab = windows[0]["shape"]
+    dtype = windows[0]["dtype"]
+    require(int(gate_ids.max()) < vocab, "teacher gate_ids token outside vocabulary")
+    return write(output, "teacher_logits.json", codec.encoded(dict(
+        windows=windows, gate_ids_sha256=gate, scope_digest=scope.digest(), model_sha256=scope.checkpoint_sha256,
+        shape=[len(windows), positions, vocab], vocab_size=vocab, stored_dtype=dtype,
+        **({"schema": LOGIT_SCHEMA} if dtype in LOGIT_DTYPES else {}), **identity)))
+
+
+def _gold_arm(spec, scope, runtime, binding, teacher_ref, losses, mode):
+    reference = {"teacher_reference_mode": mode} if mode == TEACHER_REFERENCE_STREAMED else {}
+    metrics = dict(**binding, **reference, eval_window_count=len(losses), teacher_logits_sha256=teacher_ref["sha256"],
+                   gate_ids_sha256=spec["gate_ids"]["sha256"], ppl=exp(mean(losses)), nll_per_sample=losses)
+    return dict(arm_name=campaign_label(spec["arm"]), kind=spec["kind"], stage2_scope_digest=scope.digest(),
+                runtime=runtime, teacher_logits=teacher_ref, model_sha256=scope.checkpoint_sha256, metrics=metrics,
+                verdict="pass", **reference)
+
+
+def streamed_teacher_arm(spec, base, output, *, device="cuda"):
+    """Produce a native reference. Only the student runs in the Stage 2 serving runtime."""
+    from types import SimpleNamespace
+    from .pact_campaign_io import source_model_config, pinned_bytes, readonly_files
+    from .pact_campaign_probe import streamed_gate
+
+    plan = read_pin(base, spec["plan_inputs"])
+    mode = _reference_mode(plan, spec)
+    require(spec["kind"] == "teacher" and mode == TEACHER_REFERENCE_STREAMED, "expected streamed teacher reference mode")
+    gate_ids, binding, _, _, _, scope = _stage4_gate(spec, base, plan)
+    _expert_parallel(scope, plan)
+    identity = _streamed_identity(plan, spec["receipt"]["sha256"])
+    config = source_model_config(plan)
+    vocab = config.get("text_config", config)["vocab_size"]
+    require(type(vocab) is int and int(gate_ids.max()) < vocab, "teacher gate_ids token outside vocabulary")
+    files = plan.get("reference_impl_files", {})
+    declared = checkpoint_capabilities(config).reference_impl_files
+    require(not declared or set(declared) == files.keys(), "checkpoint reference_impl_files differ from plan")
+    root = Path(plan["model"]).resolve(strict=True)
+    for name, digest in files.items():
+        require((root / name).resolve(strict=True).is_relative_to(root), "reference file outside model")
+        readonly_files([root / name])
+        pinned_bytes(root, dict(path=name, sha256=digest))
+    windows, losses, samples = [], [], []
+    with closing(streamed_gate(plan, spec, base, output, gate_ids, device=device)) as draws:
+        for i, (tokens, (hidden, project, last)) in enumerate(zip(gate_ids.tolist(), draws, strict=True)):
+            path = output / f"window-{i}.npy"
+            probe = SimpleNamespace(rank=0, hidden=hidden, score_logits=lambda x: (project(x), {}))
+            value = score_window(probe, tokens, path, None)
+            sample = last.float().log_softmax(-1)
+            token = int(last.argmax())
+            require(value["window"]["dtype"] in LOGIT_DTYPES and value["vocab_size"] == vocab
+                    and value["token"] == token and isclose(float(sample[token]), value["logp"], abs_tol=2e-4),
+                    "native sampler differs from full-vocabulary head")
+            _record_window(windows, path, tokens, value)
+            losses.append(value["nll"])
+            samples.append(dict(token=token, logp=float(sample[token])))
+    ref = _write_teacher(output, scope, gate_ids, spec["gate_ids"]["sha256"], windows, identity | binding)
+    arm = _gold_arm(spec, scope, dict(device=str(device), **identity), binding, ref, losses, mode)
+    arm["metrics"]["greedy"] = samples
+    write(output, "arm.json", codec.encoded(arm))
 
 
 def workload_phases(frontier, scope):
@@ -240,9 +452,10 @@ def workload_phases(frontier, scope):
     return phases
 
 
-def dispatch_labels(formats, degree):
+def dispatch_labels(formats, degree, *, expert_parallel=1):
+    require(type(expert_parallel) is int and expert_parallel > 0, "invalid expert parallel degree")
     return [{name: (f"rank{r}/" if r else "") + f"{fmt}/{name}" for name, fmt in formats.items()}
-            for r in range(degree)]
+            for r in range(degree * expert_parallel)]
 
 
 def launch_identity(record):
@@ -271,6 +484,7 @@ def priced_workload(scope, priced, modules, labels, table, image, head):
     """Check the scheduled lane at each deployed rate against the pinned cells."""
     from dataclasses import replace
 
+    require(len(labels) == scope.tensor_parallel * _expert_parallel(scope), "incomplete workload ranks")
     launches = workload_launches(scope, priced["cell_launch_agreement"], table, image, head=head)
     operators = dict(scope.operators)
     for name, info in modules.items():
@@ -278,7 +492,7 @@ def priced_workload(scope, priced, modules, labels, table, image, head):
         if "reference_operators" not in frame:
             continue
         rungs = tuple(r["q256"] for r in info["source_roles"])
-        require(len(frame["reference_operators"]) == scope.tensor_parallel, "incomplete modeled dispatch ranks")
+        require(len(frame["reference_operators"]) == len(labels), "incomplete modeled dispatch ranks")
         for rank, key in enumerate(frame["reference_operators"]):
             op = scope.operators[key]
             require(op.modules == (name,) and op.rank == rank and tuple(info["member_order"]) == op.role_order,
@@ -299,11 +513,12 @@ def priced_workload(scope, priced, modules, labels, table, image, head):
 def workload_evidence(phases, gate_coords, scope, modules, labels, launches, *, head=None):
     from .pact_campaign_plan import assignment_tag
 
-    require(len(labels) == scope.tensor_parallel and all(labels), "incomplete workload ranks")
+    require(len(labels) == scope.tensor_parallel * _expert_parallel(scope) and all(labels), "incomplete workload ranks")
     structures = {name: manifest_structure(info) for name, info in modules.items()}
     for rank, owners in enumerate(labels):
         require(owners.keys() == structures.keys(), "incomplete workload modules")
         for name, operator in owners.items():
+            require(operator in scope.operators, f"unqualified workload operator {operator}")
             op = scope.operators[operator]
             info = modules[name]
             rungs = set(op.reference_rungs)
@@ -339,9 +554,10 @@ def run_workload(phases, gate_coords, ids, scope, modules, labels, launches, for
         windows, length = coords["windows"], coords["context_length"]
         require(all(i < len(ids) and length <= len(ids[i]) for i in windows), "workload exceeds gate windows")
         rows, _ = forward([ids[i][:length] for i in windows], mode="whole", routes={})
+        _check_ranks(rows, scope, "workload")
         ranks = []
-        for rank, (row, owners) in enumerate(zip(rows, labels, strict=True)):
-            require(row["rank"] == rank and row["records"].keys() == owners.keys(), "incomplete workload dispatch")
+        for row, owners in zip(rows, labels, strict=True):
+            require(row["records"].keys() == owners.keys(), "incomplete workload dispatch")
             records = {owners[n]: ([r.get("kind")] if n == head else []) + launch_identity(r)
                        for n, r in row["records"].items()}
             ranks.append(records)
@@ -363,18 +579,65 @@ def campaign_export_metadata(scope, *, image, platform, modules, assignment, man
                            graph_mode=getattr(scope, "graph_mode", "none"))
     contexts = {unit: target.context(manifest_structure(info))
                 for info in modules.values() for unit in info["member_order"] if unit in assignment}
-    return {"tessera_serving_scope": scope_provenance(target, contexts, tp_degree=scope.tensor_parallel),
+    serving = scope_provenance(target, contexts, tp_degree=scope.tensor_parallel)
+    if (ep := _expert_parallel(scope)) > 1:
+        serving.update(ep_degree=ep, world_size=ep * scope.tensor_parallel)
+    return {"tessera_serving_scope": serving,
             **({"tessera_hessian": manifest["tessera_hessian"]} if manifest.get("tessera_hessian") else {})}
 
 
 def matches_serving_scope(runtime, scope):
-    return (runtime["contract_sha256"] == scope.contract_sha256 and runtime["tp"] == scope.tensor_parallel
+    return (type(runtime.get("ep", 1)) is int and runtime.get("ep", 1) == _expert_parallel(scope)
+            and runtime["contract_sha256"] == scope.contract_sha256 and runtime["tp"] == scope.tensor_parallel
             and runtime["image_digest"] == scope.runtime_image_digest and runtime["tessera_commit"] == scope.tessera_commit
             and runtime.get("serving_source_sha256") == scope.serving_source_sha256
             and runtime["execution_mode"] == scope.execution_mode
             and runtime.get("graph_mode", "none") == scope.graph_mode
             and bool(runtime.get("forward_compiled", False)) == scope.forward_compiled
             and runtime["decode_once"] == scope.tessera_e4m3_decode_once)
+
+
+def _resident_inventory(rows, scope, labels, plan, assignment):
+    from .pact_embedding import verify_lookup_storage
+
+    tp = scope.tensor_parallel
+    ep = _expert_parallel(scope)
+    require(len(rows) == len(labels) == tp * ep, "incomplete inventory ranks")
+    resident, backings = [], []
+    for rank, row in enumerate(rows):
+        # Old TP inventories give the rank on each backing only.
+        if ep > 1 or "rank" in row:
+            _check_rank(row, rank, tp)
+        sizes, observed = {}, set()
+        stock = f"rank{rank}/stock" if rank else "stock"
+        for item in row["backings"]:
+            _check_rank(item, rank, tp)
+            name, size = item.get("backing"), item.get("byte_count")
+            require(isinstance(name, str) and name and name not in sizes and type(size) is int and size > 0,
+                    "invalid resident backing")
+            sizes[name] = size
+            if ep > 1:
+                require(item.get("owners"), "missing resident owners")
+                for owner in item["owners"]:
+                    module = owner["module"]
+                    require(owner["operator"] == labels[rank].get(module, stock), "wrong resident operator")
+                    observed.add(owner["operator"])
+            backings.append(item)
+        require(ep == 1 or set(labels[rank].values()) <= observed, "incomplete resident operators")
+        total = row.get("resident_cuda_bytes")
+        require(type(total) is int and total == sum(sizes.values()) > 0, "resident bytes differ from backings")
+        resident.append(total)
+    if "formats" in plan.get("embedding", {}):
+        # The lookup is TP-sharded and replicated across EP groups.
+        for start in range(0, len(rows), tp):
+            group = []
+            for local, row in enumerate(rows[start:start + tp]):
+                for item in row["backings"]:
+                    owners = [dict(o, operator="stock" if not local else f"rank{local}/stock")
+                              if o["operator"] == f"rank{start + local}/stock" else o for o in item["owners"]]
+                    group.append(dict(item, rank=local, owners=owners))
+            verify_lookup_storage(plan, assignment, group)
+    return resident, backings
 
 
 def served_arm(spec, base, output, plan, modules, assignment, runtime, call, forward, labels, manifest_ref, scope, scales,
@@ -405,30 +668,17 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     arm gets the same assignment under the two receipts. A uniform arm does not use a frontier. Selection reads
     one receipt, so it continues to join arms on one ``gate_ids_sha256``.
     """
-    import torch
-
     from .kl_measurement import summarize_per_sequence_kl
     from .layer_config import PACT_V2_SERVED_VALIDATION_SCHEMA
-    from .pact_campaign_probe import read_tensors
 
     require(scope.tessera_serve_mode == "resident", "Gold requires a resident Stage 2 scope")
-    require(plan.get("tensor_parallel") == scope.tensor_parallel, "Gold plan differs from tensor parallel degree")
+    ep = _expert_parallel(scope, plan)
     require(matches_serving_scope(runtime, scope) and runtime["flags"] == scope.runtime_flags, "different Stage 2 runtime")
     teacher = spec["kind"] == "teacher"
-    gate_ids = read_tensors(base, spec["gate_ids"])["input_ids"]
-    require(gate_ids.ndim == 2 and gate_ids.shape[0] >= 2 and gate_ids.shape[1] > 1, "need at least two gate windows")
-    if teacher:
-        require(gate_ids.dtype in (torch.int32, torch.int64) and int(gate_ids.min()) >= 0,
-                "invalid teacher gate_ids dtype or negative token")
-    ids = gate_ids.tolist()
-    gate = spec["gate_ids"]["sha256"]
-    receipt_pin = spec["receipt"]
-    stage2 = read_pin(base, receipt_pin)
-    receipt_dir = pin(base, receipt_pin).path.parent
-    binding = receipt_trace_digests(spec, base, stage2["evidence"], receipt_dir, plan, gate=gate_ids)
-    protocol_ref = stage2["evidence"]["protocol"]
-    require(protocol_ref["sha256"] == scope.protocol_sha256, "different Stage 2 protocol")
-    protocol = read_pin(receipt_dir, protocol_ref)
+    mode = _reference_mode(plan, spec)
+    require(not teacher or mode == TEACHER_REFERENCE_RESIDENT, "use streamed_teacher_arm for a streamed teacher")
+    gate_ids, binding, stage2, protocol, receipt_dir, scope = _stage4_gate(spec, base, plan, scope)
+    ids, gate = gate_ids.tolist(), spec["gate_ids"]["sha256"]
     require(runtime.get("built_extensions_sha256") == protocol.get("built_extensions_sha256"),
             "served built extension bank differs from Stage 2")
     if teacher:
@@ -437,21 +687,15 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         options = campaign_json(runtime["flags"].get("engine_options", "{}"))
         model_dtype = options.get("dtype") if isinstance(options, dict) else None
         require(model_dtype in ("bfloat16", "bf16"), "expected BF16 teacher dtype")
-        source = read_pin(base, spec["source_files"])
-        require((next(iter(source.values())) if len(source) == 1 else codec.sha256(source)) == scope.checkpoint_sha256,
-                "teacher differs from Stage 2 source")
     else:
         from .pact_campaign_plan import dispatched_modules, sidecar_formats
         from .pact_campaign_prices import frame_identity, priced_frame_identities
 
-        files = read_pin(base, spec["source_files"])
-        require((next(iter(files.values())) if len(files)==1 else codec.sha256(files)) == scope.checkpoint_sha256,
-                "served source differs from Stage 2")
         priced = read_pin(base,spec["prices"])
         require(priced["scope_digest"] == scope.digest(), "different price scope")
         gold = read_pin(base,spec["teacher_logits"])
         gold_dir = pin(base,spec["teacher_logits"]).path.parent
-        teacher_index(gold, scope, gate, ids)
+        teacher_index(gold, scope, gate, ids, plan=plan, spec=spec)
     windows, losses, kl = [], [], []
     native = fallback = 0
     if not teacher:
@@ -484,16 +728,16 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     graph_replay_ms = None
     if scope.graph_mode == "full_replay":
         graph_rows, _ = forward([ids[0][:1]], mode="graph_whole", routes={})
-        require(len(graph_rows) == scope.tensor_parallel
-                and all(type(row.get("rank")) is int and row["rank"] == r
-                        and type(row.get("graph_replays")) is int and row["graph_replays"] == 1
+        _check_ranks(graph_rows, scope, "graph replay")
+        require(all(type(row.get("graph_replays")) is int and row["graph_replays"] == 1
                         and type(row.get("whole")) in (int, float) and isfinite(row["whole"]) and row["whole"] > 0
-                        for r, row in enumerate(graph_rows)),
+                        for row in graph_rows),
                 "Stage 4 full_replay arm did not replay a FULL CUDA graph")
         graph_replay_ms = max(row["whole"] for row in graph_rows)
     for i,tokens in enumerate(ids):
         rows,generations = forward([tokens], mode="logits", routes={})
         if not teacher:
+            _check_ranks(rows, scope, "KL dispatch")
             matches = [p for p,c in scope.phases.items() if (c.batch_size,c.context_length) == (1,len(tokens))]
             require(matches, "no Stage 2 phase for KL window")
             for row, owners in zip(rows, labels, strict=True):
@@ -506,45 +750,33 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
             native += sum(len(row["records"]) for row in rows)
         path = output / f"window-{i}.npy"
         ref = None if teacher else dict(gold["windows"][i],path=str(pin(gold_dir,gold["windows"][i]).path))
+        if mode == TEACHER_REFERENCE_STREAMED:
+            ref["reference_mode"] = mode
         scores = call("logits",tokens=tokens,destination=str(path),teacher=ref)
         if not teacher:
-            ranks = [{k: v[k] for k in ("rank", "dispatch")} for v in scores]
+            ranks = [{k: v[k] for k in ("rank", "dispatch", "tp_rank", "ep_rank") if k in v} for v in scores]
             observed, substituted = kl_dispatch_counts(ranks, head, len(tokens), dispatch_scope, launches, image=image, table=table)
             native += observed
             fallback += substituted
             if head:
                 head_dispatches.append(ranks)
         value = scores[0]
+        if mode == TEACHER_REFERENCE_STREAMED:
+            require(value.get("teacher_window_sha256") == ref["sha256"] and value.get("vocab_size") == gold["vocab_size"],
+                    "missing or different streamed teacher window evidence")
         generated, = generations[0].outputs
         token, = generated.token_ids
         require(value["token"] == token and isclose(generated.logprobs[0][token].logprob,value["logp"],abs_tol=2e-4),
                 "served sampler differs from full-vocabulary head")
         losses.append(value["nll"])
         if teacher:
-            window = value["window"]
-            shape = [len(tokens) - 1, value["vocab_size"]]
-            with _open_window(path, "rb") as stream:
-                _check_window(stream, window, shape)
-            require(not windows or (windows[0]["shape"], windows[0]["dtype"]) == (shape, window["dtype"]),
-                    "invalid teacher window shape or dtype")
-            windows.append(dict(window, path=path.name))
+            _record_window(windows, path, tokens, value)
         else:
             kl.append(value["kl"])
-    if teacher:
-        positions, vocab = windows[0]["shape"]
-        dtype = windows[0]["dtype"]
-        require(int(gate_ids.max()) < vocab, "teacher gate_ids token outside vocabulary")
-        teacher_ref = write(output, "teacher_logits.json", codec.encoded(dict(
-            windows=windows, gate_ids_sha256=gate, scope_digest=scope.digest(), model_sha256=scope.checkpoint_sha256,
-            shape=[len(windows), positions, vocab], vocab_size=vocab, stored_dtype=dtype,
-            **({"schema": LOGIT_SCHEMA} if dtype in LOGIT_DTYPES else {}),
-            model=model, model_dtype=model_dtype)))
-    else:
-        teacher_ref = spec["teacher_logits"]
-    metrics = dict(**binding, eval_window_count=len(ids), teacher_logits_sha256=teacher_ref["sha256"], gate_ids_sha256=gate,
-                   ppl=exp(mean(losses)), nll_per_sample=losses)
-    arm = dict(arm_name=campaign_label(spec["arm"]), kind=spec["kind"],stage2_scope_digest=scope.digest(),runtime=runtime,
-        teacher_logits=teacher_ref, model_sha256=scope.checkpoint_sha256, metrics=metrics,verdict="pass")
+    teacher_ref = (_write_teacher(output, scope, gate_ids, gate, windows, dict(model=model, model_dtype=model_dtype))
+                   if teacher else spec["teacher_logits"])
+    arm = _gold_arm(spec, scope, runtime, binding, teacher_ref, losses, mode)
+    metrics = arm["metrics"]
     if graph_replay_ms is not None:
         arm["graph_replay_ms"] = graph_replay_ms
     if teacher:
@@ -555,10 +787,12 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     binaries = protocol["native_extensions"]
     require(codec.sha256(dict(packages=runtime["packages"], native_extensions=binaries)) == scope.kernel_build_sha256,
             "serving toolchain differs from Stage 2")
-    verify_served_native_extensions(call("extensions"), binaries, runtime, scope, contract=contract,
+    extensions = call("extensions")
+    require(len(extensions) == scope.tensor_parallel * ep, "incomplete extension ranks")
+    verify_served_native_extensions(extensions, binaries, runtime, scope, contract=contract,
                                     expected_bank_sha256=protocol.get("built_extensions_sha256"))
     rows = call("inventory",labels=labels)
-    resident = [row["resident_cuda_bytes"] for row in rows]
+    resident, backings = _resident_inventory(rows, scope, labels, plan, assignment)
     containers = {n:v["container_bytes"] for n,v in modules.items()}
     checkpoint = Path(spec["checkpoint"])
     manifest = read_pin(output, manifest_ref)
@@ -595,6 +829,8 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
             kl_tail={k:metrics[k] for k in ("kl_p95","kl_p99","kl_max")},live_resident_bytes=resident,
             solver_resident_by_rank=point["resident_by_rank"],resident_cap_bytes=frontier["caps"]["resident"],
             workload_dispatch_sha256=codec.sha256(dispatch),native_dispatches=native,fallback_dispatches=fallback,verdict="pass")
+        if mode == TEACHER_REFERENCE_STREAMED:
+            receipt["teacher_reference_mode"] = mode
         proposal = read_pin(base,spec["proposal"])
         require(proposal["__prismaquant__"]["prefill_frontier_replay"]["point_id"] == point["point_id"], "different replay")
         platform, = platforms
@@ -611,9 +847,6 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         endpoint = priced["uniform_endpoints"][spec["uniform_endpoint"]]
         require(arm["kind"] == "uniform" and endpoint["resident_by_rank"] == resident and endpoint["wire_bytes"] == wire
                 and all(modules.get(n, {}).get("format", assignment.get(n)) == f for n,f in endpoint["format_by_block"].items()), "uniform census differs")
-    from .pact_embedding import verify_lookup_storage
-    backings = [b for row in rows for b in row["backings"]]
-    verify_lookup_storage(plan, assignment, backings)
     require(native > 0 and all(resident), "empty live measurement")
     arm.update(artifact=artifact,assignment=write(output,"assignment.json",codec.encoded(assignment)),native_dispatches=native,
         fallback_dispatches=fallback,unmatched_or_missing_native_dispatches=0,resident_bytes=sum(resident),resident_delta_bytes=0,

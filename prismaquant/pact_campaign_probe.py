@@ -455,13 +455,13 @@ def streamed_teacher(plan, spec, base, output, scope, *, device, resource_check,
 
 
 @contextmanager
-def capture_teacher(plan, spec, base, output, guard, *, source_authentication=None):
+def capture_teacher(plan, spec, base, output, guard, *, source_authentication=None, force_streamed=False):
     """Use the Stage 1 source window when the BF16 teacher already exceeds the capture budget."""
     from .memory_management import reserve_allocation, release_streamed_anchor_allocator_cache
 
     options = dict(device=guard.device, source_authentication=source_authentication, resource_check=guard.check)
     size = 2 * plan.get("total_unique_params", 0)
-    if not size or reserve_allocation(guard.reservation_probe(), "resident teacher", device_bytes=size):
+    if not force_streamed and (not size or reserve_allocation(guard.reservation_probe(), "resident teacher", device_bytes=size)):
         model, profile, _ = native_teacher(plan, spec, base, output, **options, prefetch_headroom=(
             lambda: min(guard.headroom_bytes(), guard.device_headroom_bytes())) if guard.device.type == "cuda" else None)
         yield model, profile, None
@@ -488,6 +488,78 @@ def capture_teacher(plan, spec, base, output, guard, *, source_authentication=No
         stream.inflight = inflight
         yield model, profile, stream
         model._prismaquant_resident_source_initialization = attest()
+
+
+def _stream_decoder(model, groups, stream, observe=None):
+    """Run the native decoder once per group. Keep one layer installed across the gate."""
+    from .layer_major import layer_calls, verify_boundary
+    from .layer_streaming import _get_layer_list
+
+    verify_boundary(model, groups[0][0])
+    hidden, calls = zip(*(layer_calls(model, tokens) for tokens in groups), strict=True)
+    hidden = list(hidden)
+    layers = _get_layer_list(model)[1]
+    for i, layer in enumerate(layers):
+        with stream(i, i + 1 if i + 1 < len(layers) else None):
+            for j, tokens in enumerate(groups):
+                args, kwargs = calls[j][i]
+                hidden[j] = decoder_output(layer, hidden[j], args, kwargs, len(tokens))
+                calls[j][i] = None
+                if observe:
+                    observe(tokens, i)
+    return hidden
+
+
+def prefetch_teacher_chunks(stream, teacher, shape, sizes, header, digest):
+    """Read and hash one teacher chunk ahead on the wire reader's single worker."""
+    import os
+    import torch
+    from .pact_campaign_wire import _prefetch_chunks
+
+    digest.update(header)
+    offset = len(header)
+    dtype = getattr(torch, teacher.get("dtype", "float64"))
+
+    def read(size):
+        nonlocal offset
+        ref = torch.empty((size, shape[1]), dtype=dtype, device="cpu")
+        raw = ref.view(torch.uint8).numpy().data
+        # A bare FP64 pin exposes the consumed position even while the next read runs.
+        count = stream.readinto(raw) if "shape" in teacher else os.preadv(stream.fileno(), [raw], offset)
+        require(count == raw.nbytes, "short teacher window")
+        digest.update(raw)
+        offset += count
+        return ref
+
+    return _prefetch_chunks(sizes[:-1], read, "cpu")
+
+
+def streamed_gate(plan, spec, base, output, gate_ids, *, device):
+    """Yield the native head inputs, projection and separate greedy draw in gate order."""
+    import torch
+    from .layer_major import tail_logits
+    from .pact_campaign_io import campaign_experts
+
+    guard = campaign_capture_guard(device)
+    with capture_teacher(plan, spec, base, output, guard, force_streamed=True) as (model, profile, stream), torch.no_grad():
+        groups = gate_ids.to(device).split(campaign_experts(plan)[1])
+        hidden = _stream_decoder(model, groups, stream)
+        head = model.get_submodule(profile.live_output_head_name())
+        project = head.forward
+        config = getattr(model.config, "text_config", model.config)
+        for tokens, state in zip(groups, hidden, strict=True):
+            inputs = []
+
+            def sample(x):
+                inputs.append(x)
+                return project(x[:, -1:])
+
+            with patch.object(head, "forward", sample):
+                logits = tail_logits(model, tokens, state)
+            require(len(inputs) == 1 and inputs[0].shape[:2] == tokens.shape
+                    and logits.shape == (len(tokens), 1, config.vocab_size), "invalid native teacher head")
+            for x, last in zip(inputs[0], logits[:, 0], strict=True):
+                yield x, project, last
 
 
 def capture_routes(model, stacks, splits, *, batch=1, stream=None):
@@ -527,19 +599,7 @@ def capture_routes(model, stacks, splits, *, batch=1, stream=None):
                     model(input_ids=tokens, use_cache=False)
                     collect(tokens, stacks.keys())
             else:
-                from .layer_major import layer_calls, verify_boundary
-                from .layer_streaming import _get_layer_list
-                verify_boundary(model, windows[0])
-                hidden, calls = zip(*(layer_calls(model, tokens) for tokens in groups), strict=True)
-                hidden = list(hidden)
-                layers = _get_layer_list(model)[1]
-                for i, layer in enumerate(layers):
-                    with stream(i, i + 1 if i + 1 < len(layers) else None):
-                        for j, tokens in enumerate(groups):
-                            args, kwargs = calls[j][i]
-                            hidden[j] = decoder_output(layer, hidden[j], args, kwargs, len(tokens))
-                            collect(tokens, {i} if i in stacks else set())
-                del hidden, calls
+                _stream_decoder(model, groups, stream, lambda tokens, i: collect(tokens, {i} if i in stacks else set()))
             packed.update({key: torch.stack(rows) for key, rows in draws.items()})
     return packed
 
