@@ -1886,8 +1886,8 @@ def test_campaign_wire_scale_options(tmp_path):
 
     model = tmp_path / "model"
     write(model, "config.json", codec.encoded(dict(model_type="qwen3", architectures=["Qwen3ForCausalLM"],
-        num_hidden_layers=1, hidden_size=64, vocab_size=64, tie_word_embeddings=False)))
-    save_file({n: torch.zeros(64, 64, dtype=torch.bfloat16) for n in
+        num_hidden_layers=1, hidden_size=256, vocab_size=64, tie_word_embeddings=False)))
+    save_file({n: torch.zeros(64, 256, dtype=torch.bfloat16) for n in
                ("model.layers.0.self_attn.o_proj.weight", "model.embed_tokens.weight", "lm_head.weight")},
               model / "model.safetensors")
     spec = dict(model=str(model), lane="tessera", tensor_parallel=1,
@@ -1906,20 +1906,87 @@ def test_campaign_wire_scale_options(tmp_path):
     assert not policy.keys() & campaign_json(original).keys()
     assert build(dict.fromkeys(policy)) == (original, topology)
     assert build(policy) == (codec.encoded(campaign_json(original) | policy), topology)
+    for k in (128, 256):
+        planned = policy | dict(scale_group_k=k)
+        assert build(planned) == (codec.encoded(campaign_json(original) | planned), topology)
     for key, bad in (("scale_refit", True), ("scale_refit", 1), ("scale_refit", 3.0), ("scale_grid", "other"),
-                     ("scale_group_k", False), ("scale_group_k", 128)):
+                     ("scale_group_k", False), ("scale_group_k", True), ("scale_group_k", 512),
+                     ("scale_group_k", 0), ("scale_group_k", 24), ("scale_group_k", 128.0)):
         with pytest.raises(ValueError, match=key):
             build({key: bad})
 
     spec["embedding_format"] = STATIC_NVFP4
     lookup, _ = build(dict(scale_group_k=16))
     assert campaign_json(lookup)["embedding"]["format"] == STATIC_NVFP4
-    with pytest.raises(ValueError, match="E2M1x2 embedding requires scale_group_k=16"):
-        build(dict(scale_group_k=32))
+    for k in (32, 64, 128, 256):
+        with pytest.raises(ValueError, match="E2M1x2 embedding requires scale_group_k=16"):
+            build(dict(scale_group_k=k))
+
+
+def test_campaign_lut_scale_checks_rank_shape(tmp_path, monkeypatch):
+    """One CPU, 256 MiB. Check the scale policy on both sides of a TP cut."""
+    from prismaquant import pact_campaign_plan as planner
+    from prismaquant.tessera_menu import shard_shape
+
+    model = tmp_path / "model"
+    unit = "model.layers.0.self_attn.o_proj"
+    write(model, "config.json", codec.encoded(dict(model_type="qwen3", architectures=["Qwen3ForCausalLM"],
+        num_hidden_layers=1, hidden_size=2304)))
+    save_file({unit + ".weight": torch.zeros(64, 2304, dtype=torch.bfloat16)}, model / "model.safetensors")
+    spec = dict(model="model", lane="tessera", tensor_parallel=1, scale_group_k=256,
+                candidate_formats={"dense": [STATIC_NVFP4]})
+    plan, _ = planner.campaign_plan_documents(spec, tmp_path)
+    assert plan["scale_group_k"] == 256
+
+    placement = SimpleNamespace(world_size=2, kind_for=lambda _: "row")
+    monkeypatch.setattr("prismaquant.serving_profile_data.load_serving_profile_metadata",
+                        lambda _: SimpleNamespace(tensor_parallel=placement))
+    monkeypatch.setattr(planner, "legal_rank_shape", lambda fmt, shape, degree, axis, structure:
+                        shard_shape(shape, degree, axis))
+    monkeypatch.setattr(planner, "activation_k_verdicts",
+                        lambda formats, _: dict.fromkeys(formats, dict(full_k=None, sharded_k=None)))
+    spec.update(tensor_parallel=2, serving_profile="fixture",
+                fixed_resident_by_rank=write(tmp_path, "resident.json", b"[0,0]"))
+    plan, _ = planner.campaign_plan_documents(spec | dict(scale_group_k=128), tmp_path)
+    assert plan["rank_shapes"][unit] == (64, 1152)
+    assert plan["scale_group_k"] == 128
+    with pytest.raises(ValueError, match=r"scale_group_k=256 does not divide columns \(1152\) for .*o_proj"):
+        planner.campaign_plan_documents(spec, tmp_path)
+
+
+def test_campaign_lut_role_geometry_and_digest():
+    from prismaquant.pact_checkpoint_files import frame_identity, verify_manifest_formats
+
+    role = dict(tensor="down.weight", role="down_proj", rows=5120, cols=2304, q256=896)
+    module = dict(family="TESSERA_NVFP4", roles=[role])
+
+    def verify(info):
+        return verify_manifest_formats("down", dict(modules={"down": info}), STATIC_NVFP4, {}, {})
+
+    legacy = frame_identity(module, None, modeled=True)["roles_sha256"]
+    assert legacy == codec.sha256([role])
+    assert verify(module) == {}
+    for k in (16, 32, 64, 128, 256):
+        rated = role | dict(scale_group_k=k)
+        with_role = module | dict(roles=[rated])
+        assert frame_identity(with_role, None, modeled=True)["roles_sha256"] == codec.sha256([rated]) != legacy
+        assert verify(with_role) == {}
+        assert verify(module | dict(scale_group_k=k)) == {}
+    for k in (512, True):
+        with pytest.raises(ValueError, match="unsupported LUT scale_group_k"):
+            verify(module | dict(scale_group_k=k))
+        with pytest.raises(ValueError, match="unsupported LUT scale_group_k"):
+            verify(module | dict(roles=[role | dict(scale_group_k=k)]))
+    for dims, refusal in ((dict(cols=1152), "does not divide columns"), (dict(rows=5119), "rows must be even")):
+        with pytest.raises(ValueError, match=refusal):
+            verify(module | dict(roles=[role | dims], scale_group_k=256))
+    with pytest.raises(ValueError, match="changes scale_group_k"):
+        verify(module | dict(roles=[role | dict(scale_group_k=128)], scale_group_k=256))
 
 
 @pytest.mark.parametrize("key,value,override", [
     ("scale_refit", 3, 4), ("scale_grid", "po2", "ue4m3"), ("scale_group_k", 32, 16),
+    ("scale_group_k", 128, 256), ("scale_group_k", 256, 128),
 ])
 def test_wire_request_can_only_echo_the_planned_scale_policy(key, value, override):
     from prismaquant.pact_campaign_plan import wire_scale_policy

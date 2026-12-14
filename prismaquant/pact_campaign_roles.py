@@ -464,7 +464,7 @@ def validate_role_formats(role_formats, *, matrix=None):
 
 
 _ROLE_FIELDS = ("tensor", "role", "rows", "cols", "row_offset", "source_rows", "padding_rows",
-                "expert", "group", "source_tensor", "source_slice", "source_layout")
+                "expert", "group", "source_tensor", "source_slice", "source_layout", "scale_group_k")
 
 
 def role_shape(role):
@@ -479,16 +479,30 @@ def modeled_roles_digest(roles):
 def module_role_formats(module, unit_by_tensor):
     """Bind manifest roles to their canonical assignment units."""
     from tessera.metadata import ROUTES, module_activation_contract
+    from .tessera_formats import TesseraFormatError, lut_scale_bits_q256, lut_scale_bytes
 
     family = module["family"]
     contract = module_activation_contract(family, module, "catalog frame")
     grid, = ROUTES[family]["grids"]
     weight = grid_family(grid)
+    if "scale_group_k" in module:
+        lut_scale_bits_q256(module["scale_group_k"])
     formats = {}
     for role in module["roles"]:
         unit = unit_by_tensor[role["tensor"]]
         if role.get("family", family) != family or role.get("grid", grid) != grid or role.get("activation_contract", contract) != contract:
             raise ValueError(f"manifest role changes the lane at {unit}")
+        if "scale_group_k" in role or "scale_group_k" in module:
+            scale_group_k = role.get("scale_group_k", module.get("scale_group_k"))
+            try:
+                if weight == "TESSERA_E2M1_K2":
+                    lut_scale_bytes(role.get("rows"), role.get("cols"), scale_group_k)
+                else:
+                    lut_scale_bits_q256(scale_group_k)
+            except TesseraFormatError as exc:
+                raise ValueError(f"{exc} at {unit}") from exc
+            if module.get("scale_group_k", scale_group_k) != scale_group_k:
+                raise ValueError(f"manifest role changes scale_group_k at {unit}")
         q256 = role["q256"]
         if type(q256) is not int or q256 <= 0:
             raise ValueError(f"invalid manifest q256 at {unit}")

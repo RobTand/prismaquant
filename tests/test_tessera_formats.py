@@ -18,6 +18,7 @@ from prismaquant.tessera_formats import (
     ANCHOR_BUDGET_BITS,
     LANE_KERNEL,
     LANE_STOCK,
+    LUT_SCALE_GROUP_K,
     SCALE_LUT_BITS_Q256,
     SCALE_PLANE_BITS_Q256,
     Q256_UNIT,
@@ -31,6 +32,8 @@ from prismaquant.tessera_formats import (
     family_q256_bounds,
     family_rate_cap,
     get_tessera_family,
+    lut_scale_bits_q256,
+    lut_scale_bytes,
     parse_tessera_format_name,
     realisable_rungs,
     recipe_from_wire_names,
@@ -2006,10 +2009,62 @@ def test_lut_group_price_includes_each_index_once():
     spec = get_tessera_family("TESSERA_E2M1_K2")
     wire = recipe_from_wire_names(1, "lut16")
     forest = _forest_bpp(spec, 512, REFERENCE_SHAPE, wire)
-    for k, price in [(16, Fraction(1, 4)), (32, Fraction(1, 8)), (64, Fraction(1, 16))]:
+    assert LUT_SCALE_GROUP_K == (16, 32, 64, 128, 256)
+    for k, q256 in zip(LUT_SCALE_GROUP_K, (64, 32, 16, 8, 4), strict=True):
+        price = Fraction(q256, Q256_UNIT)
         options = dict(recipe=wire, shape=REFERENCE_SHAPE, scale_group_k=k)
-        assert wire_overhead_q256(spec, rung=512, **options) == (forest + price) * 256
+        assert lut_scale_bits_q256(k) == q256
+        assert wire_overhead_q256(spec, rung=512, **options) == forest * Q256_UNIT + q256
         assert artifact_bpp(spec, 512, **options) == 2 + forest + price
-    for invalid in (0, 8, 24, 128, 32., True):
+    for invalid in (0, 8, 24, 512, 32., True, False):
         with pytest.raises(TesseraFormatError, match="scale_group_k"):
-            artifact_bpp(spec, 512, recipe=wire, shape=REFERENCE_SHAPE, scale_group_k=invalid)
+            lut_scale_bits_q256(invalid)
+        with pytest.raises(TesseraFormatError, match="scale_group_k"):
+            lut_scale_bytes(*REFERENCE_SHAPE, invalid)
+
+
+@pytest.mark.parametrize("k,expected_bytes", [(16, 368640), (32, 184320), (64, 92160), (128, 46080), (256, 23040)])
+def test_dsv41_lut_scale_bytes_match_both_prices(k, expected_bytes):
+    spec = get_tessera_family("TESSERA_E2M1_K2")
+    wire = recipe_from_wire_names(1, "lut16")
+    for rows, cols in ((2304, 5120), (5120, 2304)):
+        shape = (rows, cols)
+        forest = _forest_bpp(spec, 512, shape, wire)
+        options = dict(recipe=wire, shape=shape, scale_group_k=k)
+        overhead = wire_overhead_q256(spec, rung=512, **options) / Q256_UNIT
+        bpp = artifact_bpp(spec, 512, **options)
+        assert (lut_scale_bytes(rows, cols, k)
+                == Fraction(rows * cols * lut_scale_bits_q256(k), 8 * Q256_UNIT)
+                == (overhead - forest) * rows * cols / 8
+                == (bpp - 2 - forest) * rows * cols / 8
+                == expected_bytes)
+    total = lut_scale_bytes(rows, cols, k) * 46_080
+    assert Fraction(total, 2**30) == Fraction(2025, 8 * k)
+
+
+def test_lut_group_must_fit_rank_columns():
+    spec = get_tessera_family("TESSERA_E2M1_K2")
+    wire = recipe_from_wire_names(1, "lut16")
+    shape = (5120, 1152)
+    forest = _forest_bpp(spec, 512, shape, wire)
+    for k, expected in ((16, 184320), (32, 92160), (64, 46080), (128, 23040)):
+        options = dict(recipe=wire, shape=shape, scale_group_k=k)
+        assert lut_scale_bytes(*shape, k) == expected
+        assert wire_overhead_q256(spec, rung=512, **options) == (
+            forest + Fraction(8 * expected, shape[0] * shape[1])) * Q256_UNIT
+    options = dict(recipe=wire, shape=shape, scale_group_k=256)
+    with pytest.raises(TesseraFormatError, match="scale_group_k=256 does not divide columns"):
+        lut_scale_bytes(*shape, 256)
+    with pytest.raises(TesseraFormatError, match="scale_group_k=256 does not divide columns"):
+        wire_overhead_q256(spec, rung=512, **options)
+    with pytest.raises(TesseraFormatError, match="scale_group_k=256 does not divide columns"):
+        artifact_bpp(spec, 512, **options)
+
+
+@pytest.mark.parametrize("rows,cols,refusal", [
+    (3, 256, "rows must be even"), (0, 256, "positive integers"), (False, 256, "positive integers"),
+    (2, 256., "positive integers"), (2, -256, "positive integers"),
+])
+def test_lut_scale_bytes_requires_positive_integer_dimensions_and_paired_rows(rows, cols, refusal):
+    with pytest.raises(TesseraFormatError, match=refusal):
+        lut_scale_bytes(rows, cols, 256)

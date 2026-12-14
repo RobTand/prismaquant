@@ -54,6 +54,8 @@ from .tessera_formats import (
     TesseraFormatError,
     family_q256_bounds,
     get_tessera_family,
+    lut_scale_bits_q256,
+    lut_scale_bytes,
     scale_plane_name,
     tessera_wire_recipe,
 )
@@ -1118,24 +1120,23 @@ class ByteAccount:
 
 def byte_account(
     family: "str | TesseraFamily", rate_q256: int, shape: Sequence[int],
-    *, structure: "str | None" = None,
+    *, structure: "str | None" = None, scale_group_k: int = 16,
 ) -> ByteAccount:
-    """Exact serialized bytes for one candidate at one shape, by component.
+    """Price the serialized components of one candidate at one shape.
 
-    Delegates to ``tessera_footprint.tessera_tensor_payload_breakdown`` and
-    re-labels its planes; it computes no size of its own. ``structure`` selects
-    the existing served recipe; ``None`` preserves research accounting.
-    A second accountant
-    is the defect PrismaQuant #126 was, so this one only reads.
+    ``structure`` selects the served recipe. The footprint supplies the default
+    layout and its container cost. For a different LUT group size, replace
+    the scale plane bytes and keep the footprint's container cost.
     """
     from .tessera_footprint import tessera_tensor_payload_breakdown
 
     spec = get_tessera_family(family)
-    rows, columns = int(shape[0]), int(shape[1])
+    lut_scale_bits_q256(scale_group_k)
     payload = tessera_tensor_payload_breakdown(
-        (rows, columns), family=spec.name, body_rate_q256=int(rate_q256),
+        shape, family=spec.name, body_rate_q256=int(rate_q256),
         structure=structure,
     )
+    rows, columns = shape
     table = int(payload["alphabet_bytes"])
     descendant = int(payload["descendant_bytes"])
     # The sidecar header and the container side bytes (manifest, container
@@ -1150,7 +1151,8 @@ def byte_account(
     # what is left.  Deriving the pair by subtraction rather than by a second
     # formula is deliberate: the total is the exporter's, and any component
     # this module invented could disagree with it.
-    scale = _scale_plane_bytes(spec, payload, rows, columns)
+    plane = str(payload["scale_contract"])
+    scale = _scale_plane_bytes(plane, rows, columns)
     body = total - table - descendant - header - scale
     if body < 0:
         raise TesseraFormatError(
@@ -1158,31 +1160,28 @@ def byte_account(
             f"{table + descendant + header + scale} exceeds the exporter's "
             f"total {total}; the plane labelling is wrong, not the total"
         )
+    if plane == "lut16" and scale_group_k != 16:
+        new_scale = lut_scale_bytes(rows, columns, scale_group_k)
+        total += new_scale - scale
+        scale = new_scale
     return ByteAccount(
         family=spec.name, rate_q256=int(rate_q256), rows=rows, columns=columns,
         body_kind=str(payload["body_kind"]),
-        scale_plane=str(payload["scale_contract"]),
+        scale_plane=plane,
         table_width_bits=int(payload["window_bits"]),
         body_bytes=body, table_bytes=table, descendant_bytes=descendant,
         scale_bytes=scale, alignment_and_header_bytes=header,
         total_bytes=total,
-        exact_bits_per_weight=Fraction(*payload["exact_bpw_rational"]),
+        exact_bits_per_weight=Fraction(total * 8, rows * columns),
     )
 
 
-def _scale_plane_bytes(
-    spec: TesseraFamily, payload: Mapping[str, object], rows: int, columns: int,
-) -> int:
-    """Bytes the resolved scale plane charges this unit.
-
-    CHANNEL is one fp16 per output row (``tessera.layout._counts_for``).  The
-    block planes charge per position and are already inside the body figure the
-    payload reports, so they contribute nothing separable here and are zero
-    rather than double-counted.
-    """
-    plane = str(payload["scale_contract"])
+def _scale_plane_bytes(plane: str, rows: int, columns: int) -> int:
+    """Split out the CHANNEL and LUT planes from the default footprint."""
     if plane == "channel":
         return 2 * rows
+    if plane == "lut16":
+        return lut_scale_bytes(rows, columns)
     return 0
 
 

@@ -349,7 +349,17 @@ def _plan_embedding(spec, config, header, fixed_patterns, degree):
                 resident_bytes_by_rank={fmt: sizes[fmt] for fmt in formats})
 
 
-def _plan_mtp_modules(spec, config, profile, structure, surface, header, degree, *, placement=None):
+def _check_lut_shapes(members, source_shapes, rank_shapes, scale_group_k):
+    from .tessera_formats import TesseraFormatError, lut_scale_bytes
+
+    for unit in members:
+        try:
+            lut_scale_bytes(*rank_shapes.get(unit, source_shapes[unit]), scale_group_k)
+        except TesseraFormatError as exc:
+            raise ValueError(f"{exc} for {unit}") from exc
+
+
+def _plan_mtp_modules(spec, config, profile, structure, surface, header, degree, *, placement=None, scale_group_k=None):
     if "mtp_formats" not in spec:
         return None
     from .commingling_receipt import admit_family_rungs
@@ -438,6 +448,8 @@ def _plan_mtp_modules(spec, config, profile, structure, surface, header, degree,
             for unit in members:
                 rank_shapes[unit] = rank_shape(fmt, source_shapes[unit], degree, placement.kind_for(unit), category,
                                                verdicts=verdicts)
+        if scale_group_k is not None and family == "TESSERA_E2M1_K2":
+            _check_lut_shapes(members, source_shapes, rank_shapes, scale_group_k)
         entry = dict(mtp_entries_by_fmt[fmt])
         formats_out[group] = fmt
         members_out[group] = list(members)
@@ -463,9 +475,11 @@ def _plan_mtp_modules(spec, config, profile, structure, surface, header, degree,
 
 def wire_scale_policy(plan, *requests):
     """Read the scale policy from the plan. Requests can echo planned values."""
+    from .tessera_formats import LUT_SCALE_GROUP_K
+
     policy = {}
     for key, choices in (("scale_refit", (2, 3, 4)), ("scale_grid", ("po2", "ue4m3")),
-                         ("scale_group_k", (16, 32, 64))):
+                         ("scale_group_k", LUT_SCALE_GROUP_K)):
         value = plan.get(key)
         if value is not None:
             require(type(value) is type(choices[0]) and value in choices, f"invalid {key}")
@@ -487,6 +501,7 @@ def campaign_plan_documents(spec, base):
     from .model_profiles import detect_profile
 
     plan_extra = wire_scale_policy(spec)
+    scale_group_k = plan_extra.get("scale_group_k")
     degree = spec["tensor_parallel"]
     require(type(degree) is int and degree > 0, "tensor_parallel must be a positive integer")
     campaign_experts({"experts": spec.get("experts", NEW_CAMPAIGN_EXPERTS)})
@@ -718,6 +733,8 @@ def campaign_plan_documents(spec, base):
                 shape, = set(allowed.values())
                 local[unit] = shape
             rank_shapes.update(local)
+        if scale_group_k is not None and any(entries[fmt]["grid"] == "E2M1x2" for fmt in formats):
+            _check_lut_shapes(members, source_shapes, rank_shapes, scale_group_k)
         if group in manifest:
             fixed_members[group] = list(members)
             entry = entries[manifest[group]]
@@ -746,10 +763,11 @@ def campaign_plan_documents(spec, base):
         require(set.intersection(*choices, *({fmt} for fmt in manifest.values())),
                 "output head requires one exact format for a uniform control")
     embedding_plan = _plan_embedding(spec, config, header, fixed_patterns, degree)
-    mtp_plan = _plan_mtp_modules(spec, config, profile, structure, surface, header, degree, placement=placement)
+    mtp_plan = _plan_mtp_modules(spec, config, profile, structure, surface, header, degree,
+                                placement=placement, scale_group_k=scale_group_k)
     if {"scale_grid", "scale_group_k"} & plan_extra.keys():
         lookup = embedding_entries(embedding_plan) if embedding_plan else {}
-        if plan_extra.get("scale_group_k") in (32, 64):
+        if scale_group_k not in (None, 16):
             require(all(entry["grid"] != "E2M1x2" for entry in lookup.values()),
                     "E2M1x2 embedding requires scale_group_k=16")
         planned = chain(lookup.values(), fixed_entries.values(), (mtp_plan or {}).get("entries", {}).values(),
