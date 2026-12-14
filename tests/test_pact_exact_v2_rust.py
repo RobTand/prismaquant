@@ -152,7 +152,7 @@ def test_publication_replays_when_cartesian_product_exceeds_transition_limit(tmp
             key = f"{name}/{rung}"
             register(wire, key, op_row(BF, name, ("x",), (rung,)))
             menu.append(BlockOption({name: f"{BF}_R{rung}"}, loss, 1, {D: 0},
-                                    (OperatorUse(key, name, ("x",)),), (0,), (0,), (0,)))
+                                    (OperatorUse(key, name, (name,)),), (0,), (0,), (0,)))
         blocks.append(tuple(menu))
     edges = tuple(TraceEdge(f"edge-{i}", i, i + 1) for i in range(len(blocks) - 1))
     lane = wire["scope"]["operators"]["x0/1024"]["launches"][D]
@@ -162,8 +162,9 @@ def test_publication_replays_when_cartesian_product_exceeds_transition_limit(tmp
     limits = Limits(max_transitions=100)
     inputs = case.inputs(limits=limits)
     doc = solve_and_publish_v2(**inputs)
+    assert doc["status"] == "complete", doc["first_refusal"]
     point, = doc["points"]
-    assert doc["status"] == "complete" and point["assignment"] == dict.fromkeys(names, f"{BF}_R1024")
+    assert point["assignment"] == dict.fromkeys(names, f"{BF}_R1024")
     assert 20 <= doc["counters"]["transitions"] <= limits.max_transitions < 2**len(blocks)
     raw = DIRECT_ASCII_STRICT.encoded(doc)
     assert replay_pareto_v2(doc, raw, bytes_sha256hex(raw), point_id=point["point_id"], **inputs).point_id == point["point_id"]
