@@ -804,6 +804,10 @@ def catalog_frontier(base, refs):
     solve = campaign_solve_json(pinned_bytes(root, report["solved"]), stage="solved")["inputs"]
     _, physical, realized, plan = _stage3_inputs(priced, price_dir, sources, combined, solve, catalog_doc)
     _catalog_parallelism(plan, receipt["scope"])
+    for key, ref in receipt["evidence"].items():
+        if key.startswith("manifest/"):
+            manifest = read_pin(sources["receipt"].path.parent, ref)
+            _catalog_parallelism(plan, receipt["scope"], manifest.get("totals", {}).get("per_rank"))
     require(len(schedule["fixed_resident"]) == plan["tensor_parallel"], "catalog schedule rank count differs")
     allowed = _verified_variant_formats(priced, realized)
     require(track["allowed_formats"] == allowed, "catalog edition formats differ")
@@ -856,14 +860,15 @@ def _edition_prices(prices, schedule, edition):
 
 
 def _catalog_curves(priced, variants, menus):
-    """Return the loss scale and, for each edition, the monotone (resident bytes, loss ticks, block formats) rows."""
+    """Return the loss scale, per-card frontier and replayed rank vectors for each retained assignment."""
     members = dict(sorted(priced["members"].items()))
     full = menus["blackwell"]
     scale = lcm(*(row[2].denominator for menu in full.values() for row in menu.values()))
     units = {unit for row in members.values() for unit in row}
-    curves = {}
+    curves, vectors = {}, {}
     for edition, (_, _, frontier, _) in variants.items():
         candidates = []
+        ranks = dict(frontier.get("release_ranks", {}))
         if "release_rows" in frontier:
             candidates.extend((resident, int(Fraction(loss) * scale), formats)
                               for _, _, resident, loss, formats in frontier["release_rows"])
@@ -877,13 +882,17 @@ def _catalog_curves(priced, variants, menus):
             require(wire + sum(priced["fixed_frames"].values()) == point["wire_bytes"]
                     and loss == Fraction(point["loss"], frontier["loss_scale"]),
                     "catalog prices differ from replayed frontier point")
-            resident = max(point["resident_by_rank"])
-            candidates.append((resident, int(loss * scale), formats))
+            ranks[formats] = point["resident_by_rank"]
+            candidates.append((max(ranks[formats]), int(loss * scale), formats))
         curves[edition] = rows = []
         for row in sorted(candidates):
             if not rows or row[1] < rows[-1][1]:
                 rows.append(row)
-    return scale, curves
+        for _, _, formats in candidates if "release_rows" in frontier else rows:
+            vector = ranks[formats]
+            if len(vector) > 1:
+                require(vectors.setdefault(codec.sha256(formats), vector) == vector, "edition rank census differs")
+    return scale, curves, vectors
 
 
 def _release_rows(variants, scale):
@@ -965,6 +974,7 @@ def _campaign_prices(spec, base):
         rows = verified_release_rows(policy, report, schedule, catalog, plan, members=prices["members"], frames=prices["frames"])
         frontier["release_rows"] = [(name, max(r["cap_by_rank"]), max(r["resident_by_rank"]), loss, formats)
                                     for (name, _, _, loss, formats), r in zip(rows, report["releases"], strict=True)]
+        frontier["release_ranks"] = {row[-1]: r["resident_by_rank"] for row, r in zip(rows, report["releases"], strict=True)}
     return black, variants, menus, provenance, topology
 
 
@@ -1027,7 +1037,7 @@ def _resident_backings(priced, prices_path, shards):
 
 def _catalog_parallelism(plan, topology, fit=None):
     """Bind the export fit to the plan and every declared topology dimension."""
-    require(fit is None or "tp_size" in fit, "missing catalog tp_size")
+    require(fit is None or isinstance(fit, dict) and "tp_size" in fit, "missing catalog tp_size")
     dimensions = {"tp_size": plan.get("tensor_parallel")}
     ep = topology.get("expert_parallel", topology.get("ep_size", 1))
     if "expert_parallel" in plan or "expert_parallel" in topology or "ep_size" in topology or "ep_size" in (fit or {}):
@@ -1167,7 +1177,8 @@ def authenticate_catalog_recipe(spec_path, catalog, recipe):
                 f"loader asset differs from the spec at {name}")
     priced, variants, menus, provenance, topology = _campaign_prices(spec, base)
     require(catalog.index["stage0_2"] == provenance, "Stage 0–2 provenance differs from the spec")
-    scale, curves = _catalog_curves(priced, variants, menus)
+    scale, curves, vectors = _catalog_curves(priced, variants, menus)
+    require(vectors == catalog.table.get("resident_by_rank", {}), "catalog rank vectors differ from replay")
     shards = {(block, catalog.formats[fmt]): catalog.names[shard]
               for block, menu in catalog.table["blocks"].items() for fmt, shard, *_ in menu}
     releases = _release_rows(variants, scale)

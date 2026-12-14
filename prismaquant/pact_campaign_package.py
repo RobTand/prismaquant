@@ -127,11 +127,12 @@ def _producer_evidence(doc, plan, topology):
         ranks = fit["ranks"]
         require(isinstance(ranks, list) and all(isinstance(row, dict) and type(row.get("rank")) is int for row in ranks)
                 and sorted(row["rank"] for row in ranks) == list(range(parallel["tp_size"])), "incomplete catalog fit ranks")
+    fitted = fit is not None or parallel != {"tp_size": 1}
     moe = doc["routed_moe"]
     return dict(source=doc["source"], git=doc["git"], serving_gate=gate, requires_lanes=lanes,
                 routed_moe={key: moe[key] for key in ("reason", "packed_source_tensors", "unpacked_source_tensors", "modules")},
-                fp4_attested=doc["vllm_fp4_predicate"]["attested"], per_rank=fit is not None or parallel != {"tp_size": 1},
-                **({"parallelism": parallel} if parallel != {"tp_size": 1} else {}),
+                fp4_attested=doc["vllm_fp4_predicate"]["attested"], per_rank=fitted,
+                **({"parallelism": parallel} if fitted else {}),
                 pricing_backend=platform if is_rdna_pricing_backend(platform) else "cuda")
 
 
@@ -502,7 +503,7 @@ def package_campaign(spec, base, output, *, shipcard=None):
     catalog_root.mkdir()
     members = dict(sorted(priced["members"].items()))
     full = menus["blackwell"]
-    scale, curves = _catalog_curves(priced, variants, menus)
+    scale, curves, vectors = _catalog_curves(priced, variants, menus)
     releases = _release_rows(variants, scale)
     used_pairs = _frontier_pairs(members, _packaged_curves(curves, releases))
     used_menus = {block: {fmt: row for fmt, row in menu.items() if (block, fmt) in used_pairs}
@@ -585,6 +586,7 @@ def package_campaign(spec, base, output, *, shipcard=None):
                                      mixed_formats=mixed_formats,
                                      fixed_formats=fixed_formats,
                                      frontiers=frontiers, components=components, assets=assets,
+                                     **({"resident_by_rank": vectors} if vectors else {}),
                                      **({"release_rows": release_rows} if releases else {}),
                                      quantizable_params=priced["quantizable_params"], total_unique_params=plan["total_unique_params"]))
     sref = write(catalog_root, SENSITIVITY, sensitivity)

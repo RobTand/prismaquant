@@ -389,7 +389,7 @@ class CheckpointCatalog:
         self.menus = tuple(blocks[block] for block in sorted(blocks))
         self.choice_width = self.table["choice_width"]
         self.components = self.table["components"]
-        self.parallelism = self.index.get("parallelism", {"tp_size": 1})
+        self.parallelism = CHECK.mapping(self.index.get("parallelism", {"tp_size": 1}), where="parallelism")
         require({"tp_size"} <= self.parallelism.keys() <= {"tp_size", "ep_size"}
                 and all(type(n) is int and n > 0 for n in self.parallelism.values()), "invalid catalog parallelism")
         self.fixed_formats = CHECK.mapping(self.table.get("fixed_formats"), where="fixed frame formats")
@@ -917,6 +917,9 @@ def _verify_catalog_revisions(roots, revisions, spec, reuse, shipcard):
             choice = catalog.select(budget, edition, release=release)
             selected = set().union(*(by_shard[shard] for shard in choice.shards if shard in by_shard))
             ranks = [floor + sum(vectors[i][r] for i in selected) for r, floor in enumerate(floors)]
+            if degree > 1:
+                require(catalog.table["resident_by_rank"].get(codec.sha256(choice.formats)) == ranks,
+                        f"{edition} resident rank vector differs from the replayed census")
             require(budget == max(ranks),
                     f"{edition} frontier resident bytes differ from the replayed census")
     validate_loader_assets(root, assets, recipe["config"])

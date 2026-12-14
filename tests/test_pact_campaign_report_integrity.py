@@ -475,7 +475,10 @@ def test_asymmetric_rank_census_and_frontier_use_largest_rank(tmp_path):
     menus = dict(blackwell=report._edition_prices(priced, schedule, "blackwell"))
     frontier = dict(loss_scale=1, points=[dict(assignment={"m": HIGH}, resident_by_rank=[45, 32], loss=1, wire_bytes=123)])
     variants = dict(blackwell=(priced, schedule, frontier, {}))
-    assert report._catalog_curves(priced, variants, menus) == (1, {"blackwell": [(45, 1, (HIGH,))]})
+    scale, curves, vectors = report._catalog_curves(priced, variants, menus)
+    assert (scale, curves) == (1, {"blackwell": [(45, 1, (HIGH,))]})
+    assert list(vectors.values()) == [[45, 32]]
+
 
 def test_scaled_tables_round_trip_through_distributed_catalog(tmp_path, monkeypatch):
     spec = _campaign(tmp_path, monkeypatch, distributed=True)
@@ -494,3 +497,4 @@ def test_scaled_tables_round_trip_through_distributed_catalog(tmp_path, monkeypa
     assert (fit["tp_size"], fit["ep_size"]) == (2, 2)
     assert [(row["rank"], row["total_bytes"]) for row in fit["ranks"]] == [(0, 1108), (1, 1109)]
     assert sensitivity["frontiers"]["blackwell"][0][0] == 1109
+    assert sorted(sensitivity["resident_by_rank"].values()) == [[1108, 1109], [1109, 1110]]

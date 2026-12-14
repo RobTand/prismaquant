@@ -311,5 +311,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--file-backed-table", action="append", help="Dotted module name or glob. Repeat for each table.")
     args = parser.parse_args()
-    print(json.dumps(verify_replica(args.checkpoint, args.directory)))
+    print(json.dumps(verify_replica(args.checkpoint, args.directory, file_backed_tables=args.file_backed_table)))

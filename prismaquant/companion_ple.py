@@ -1,6 +1,6 @@
 """Opt-in companion PLE manifest. The universal release keeps ``0 %`` of the PLE quantized.
 
-``main`` ships the host PLE as BF16 and prices it at ``0 B`` resident (``pact_campaign_package``).
+File-backed tables retain their source dtypes and use ``0 B`` of resident GPU storage. The default PLE is BF16.
 That stays the only default: mode ``none`` writes nothing, so a default export is byte-identical to
 one made without this module. A companion is a separate, explicit request that adds one manifest,
 ``companion-ple.json``, inside the catalog revision, where the revision verifier hashes it:
