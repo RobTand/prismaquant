@@ -2282,7 +2282,7 @@ def test_streamed_bundle_grams_and_output_fisher_match_native_model(tmp_path, mo
     from contextlib import contextmanager
     import json
     from prismaquant.pact_campaign_probe import capture_routes, projection_taps
-    from tests.test_deepseek_v41_modeling import boundary_draw
+    from tests.deepseek_v41_fixtures import boundary_draw
 
     model, fit, dense, stacks = boundary_draw(dtype)
     assert stage._replay_layers(model) is not None

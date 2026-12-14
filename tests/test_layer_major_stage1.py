@@ -907,7 +907,7 @@ def test_cross_layer_taps_match_whole_model_and_include_skip_consumers(tmp_path,
     import json
     import os
     from prismaquant.layer_major import probe_draws
-    from tests.test_deepseek_v41_modeling import boundary_draw
+    from tests.deepseek_v41_fixtures import boundary_draw
 
     model, fit, dense, stacks = boundary_draw(dtype, use_grouped)
     routes = capture_routes(model, {i: m for i, (m, _) in stacks.items()}, {"fit": fit}, batch=2)
@@ -994,7 +994,7 @@ def test_cross_layer_taps_match_whole_model_and_include_skip_consumers(tmp_path,
     assert sorted(n for n, _, _ in stored if n.startswith("cotangent.")) == [
         "cotangent.attention.compress_kv", "cotangent.pre_mix"]
     errors = {key: (g.float() - reference[key].float()).abs().max().item() for key, g in actual.items()}
-    assert max(errors.values()) < 1e-5, max(errors, key=errors.get)
+    assert max(errors.values()) == 0, max(errors, key=errors.get)
     deltas = []
     for i in (1, 3):
         name = (f"model.layers.{i}.attn.compressor.wkv",)
@@ -1033,7 +1033,7 @@ def test_boundary_bundle_rejects_state_mutation_invalid_leaves_and_missing_tap()
                 x.h.add_(1)
             extra = x.extra[1] if self.leak else None
             x = self.model.layers[1](x, extra) if self.leak else self.model.layers[1](x)
-            return SimpleNamespace(logits=x.h + x.extra[1])
+            return SimpleNamespace(logits=torch.stack((x.h, x.extra[1]), -1))
 
     fit = torch.tensor([[1, 2], [3, 4]])
     teacher = Teacher()
@@ -1042,7 +1042,7 @@ def test_boundary_bundle_rejects_state_mutation_invalid_leaves_and_missing_tap()
         teacher.wrap = wrap
         with pytest.raises(ValueError, match="decoder boundary"):
             verify_boundary(teacher, fit[0])
-    teacher.wrap = lambda h: Frozen(h, (None, h + 1, h.long()))
+    teacher.wrap = lambda h: Frozen(h, (None, h + 1, h.long(), h[:, :0]))
     teacher.mutate = True
     with pytest.raises(ValueError, match="changed the decoder boundary"):
         verify_boundary(teacher, fit[0])

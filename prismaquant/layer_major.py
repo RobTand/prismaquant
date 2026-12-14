@@ -99,27 +99,25 @@ def _active(out, incoming, aux, batch):
     pairs = [(leaves[k], g) for k, g in {"": incoming, **aux}.items() if leaves[k].requires_grad]
     if not pairs:
         raise ValueError("decoder has no differentiable output")
-    return zip(*pairs, strict=True)
+    return tuple(zip(*pairs, strict=True))
 
 
-def _versions(hidden, batch):
+def _boundary_versions(hidden, batch):
     import torch
-    tensors = (hidden,) if isinstance(hidden, torch.Tensor) else _flatten(hidden, batch)[1].values()
-    return tuple(t._version for t in tensors if not t.is_inference())
+    if isinstance(hidden, torch.Tensor):
+        if not hidden.ndim or hidden.size(0) != batch or not hidden.is_floating_point():
+            raise ValueError("decoder boundary requires a batched floating primary tensor")
+        return None if hidden.is_inference() else hidden._version
+    return tuple(t._version for t in _flatten(hidden, batch)[1].values() if not t.is_inference())
 
 
 def decoder_output(layer, h, args, kwargs, batch):
     """Run a native decoder. Only its return value can carry information to the next layer."""
-    import torch
-    versions = _versions(h, batch)
+    versions = _boundary_versions(h, batch)
     out = layer(h, *args, **kwargs)
-    if versions != _versions(h, batch):
+    if versions != _boundary_versions(h, batch):
         raise ValueError("decoder mutated its input boundary")
-    if isinstance(out, torch.Tensor):
-        if not out.ndim or out.size(0) != batch:
-            raise ValueError("decoder boundary batch differs")
-    else:
-        _flatten(out, batch)
+    _boundary_versions(out, batch)
     return out
 
 
@@ -157,9 +155,9 @@ def layer_calls(model, ids, *, last=None, moved=False):
         if i != len(calls):
             raise ValueError("the model must call each decoder layer once in order")
         if i == 0:
-            _flatten(hidden, batch)
+            _boundary_versions(hidden, batch)
             first.append(hidden)
-        elif hidden is not previous or versions != _versions(hidden, batch):
+        elif hidden is not previous or versions != _boundary_versions(hidden, batch):
             raise ValueError("model changed the decoder boundary between layers")
         call = _arguments(args, kwargs)
         # The embedding lookup stops at layer zero and retains no arguments.
@@ -167,11 +165,13 @@ def layer_calls(model, ids, *, last=None, moved=False):
         if i == last:
             raise _Stop
         # A sign flip, or one for a zero, changes every element even in BF16.
-        if moved:
+        if moved and isinstance(hidden, torch.Tensor):
+            hidden = torch.where(hidden == 0, torch.ones_like(hidden), -hidden)
+        elif moved:
             recipe, leaves = _flatten(hidden, batch)
             hidden = _restore(recipe, {k: torch.where(t == 0, torch.ones_like(t), -t) if t.is_floating_point() else t
                                        for k, t in leaves.items()})
-        previous, versions = hidden, _versions(hidden, batch)
+        previous, versions = hidden, _boundary_versions(hidden, batch)
         return hidden
 
     try:
@@ -360,38 +360,42 @@ class _Bundles:
 
     def __init__(self, place, io, rows):
         self.place, self.io, self.rows = place, io, rows
-        self.recipes, self.widths, self.grad_planes = {}, {}, {}
+        self.recipes, self.widths, self.grad_planes, self.live = {}, {}, {}, {}
 
     def save(self, index, group, batch, h, out):
         recipe, leaves = _flatten(out, batch)
         primary = leaves.pop("")
         previous = self.recipes.get(index - 1)
         inputs = _flatten(h, batch)[1] if previous else {}
-        _, planes = self.recipes.setdefault(index, (recipe, {}))
-        if recipe != self.recipes[index][0]:
+        expected, planes = self.recipes.setdefault(index, (recipe, {}))
+        if recipe != expected:
             raise ValueError("decoder boundary structure changed between batches")
         for j, (key, tensor) in enumerate(leaves.items()):
             shape = (batch // len(group), *tensor.shape[1:])
             if tensor.is_floating_point():
                 slot = j, tensor.dtype
                 self.widths[slot] = max(self.widths.get(slot, 0), tensor[0].numel())
+            if not tensor.numel():
+                # A short sequence can have no compressed rows. Its shape completely specifies the leaf.
+                planes.setdefault(key, (None, index, shape, tensor.dtype))
             shared = key in inputs and _same_view(inputs[key], tensor)
             if key not in planes:
                 planes[key] = previous[1][key] if shared else (
                     self.place(f"boundary{key}", shape, tensor.dtype, [(index, s) for s in self.rows]),
                     index, shape, tensor.dtype)
             plane, producer, size, dtype = planes[key]
-            if (size, dtype) != (shape, tensor.dtype) or shared != (producer != index):
+            if (size, dtype) != (shape, tensor.dtype) or (plane is not None and shared != (producer != index)):
                 raise ValueError(f"decoder boundary layout changed at {key}")
-            if not shared:
+            if plane is not None and not shared:
                 self.io.put(plane, {(index, s): t for s, t in zip(group, tensor.chunk(len(group)), strict=True)})
         return primary
 
     def ahead(self, index, group):
         if index in self.recipes:
             for plane, producer, *_ in self.recipes[index][1].values():
-                for s in group:
-                    self.io.ahead(plane, (producer, s))
+                if plane is not None:
+                    for s in group:
+                        self.io.ahead(plane, (producer, s))
 
     def load(self, index, group, primary):
         import torch
@@ -399,19 +403,29 @@ class _Bundles:
             return primary
         recipe, planes = self.recipes[index]
         leaves = {"": primary}
-        for key, (plane, producer, *_) in planes.items():
+        for key, (plane, producer, shape, dtype) in planes.items():
+            if plane is None:
+                leaves[key] = primary.new_empty((len(primary), *shape[1:]), dtype=dtype)
+                continue
             rows = [self.io.get(plane, (producer, s)) for s in group]
             leaves[key] = rows[0] if len(rows) == 1 else torch.cat(rows)
         return _restore(recipe, leaves)
 
-    def put_grads(self, index, group, gradients):
+    def put_grads(self, index, group, diff, below):
         import torch
+        if not diff:
+            self.live.update(dict.fromkeys(group, {}))
+            return below
+        gradients = dict(zip(diff, zip(*below, strict=True), strict=True))
         # Reuse a single row per floating leaf position and dtype, even when its length changes.
         live = {}
         for j, key in enumerate(self.recipes[index][1]):
             if (parts := gradients.get(key)) is None or parts[0] is None:
                 continue
             g = torch.stack(parts)
+            if not g.numel():
+                live[key] = None, g.shape[2:]
+                continue
             slot = j, g.dtype
             width = self.widths[slot]
             if slot not in self.grad_planes:
@@ -419,11 +433,12 @@ class _Bundles:
                                                     [(0, s) for s in self.rows])
             plane = self.grad_planes[slot]
             live[key] = plane, g.shape[2:]
-            flat = g.flatten(2)
+            flat = g.reshape(len(parts), len(group), -1)
             if flat.size(2) < width:
                 flat = torch.nn.functional.pad(flat, (0, width - flat.size(2)))
             self.io.put(plane, {(0, s): flat[:, b:b + 1] for b, s in enumerate(group)})
-        return live
+        self.live.update(dict.fromkeys(group, live))
+        return gradients[""]
 
 
 def reverse_fisher_batch(model, ids, layers, taps, place, pull_head, *, stream=None):
@@ -484,6 +499,8 @@ def reverse_fisher_batch(model, ids, layers, taps, place, pull_head, *, stream=N
         tail = last.pop()
         grads = torch.autograd.grad(head_input, tuple(tail.values()), head_grad, allow_unused=True)
         incoming = {k: g for k, g in zip(tail, grads, strict=True) if g is not None}
+        if "" not in incoming:
+            raise ValueError("Fisher replay lost the head input cotangent")
         del head_grad, head_input, tail, grads
         for i in reversed(range(len(layers))):
             h = io.get(boundary, (i, 0))
@@ -548,7 +565,7 @@ class LayerMajor:
         print(f"[scratch] resident decoder prelude: {self.prelude_bytes} bytes", flush=True)
         self.io, self.holds, self._active = _Overlap(fit.device, batch), None, WeakValueDictionary()
         self.place, self.shape, self.dtype = place, shape, dtype
-        self.bundles = self.head = self.live = None
+        self.bundles = self.head = None
         # The hot cotangent plane takes the fastest tier first. One slot per sequence serves every layer (``windows``).
         self.grads = place("cotangent", (probes, *shape), dtype, [(0, s) for s in rows])
         capacity = layer_major_slot_count(self.count, 0 if first == -1 else first)
@@ -576,7 +593,7 @@ class LayerMajor:
             error.add_note(f"sweep cleanup failed: {failure}")
         finally:
             self._active.clear()
-            self.holds = self.hidden = self.grads = self.head = self.bundles = self.live = None
+            self.holds = self.hidden = self.grads = self.head = self.bundles = None
             self._calls.clear()
 
     def _require_open(self):
@@ -618,9 +635,10 @@ class LayerMajor:
             plane = self._planes(layer + 1)[2]
             for s in group:
                 self.io.ahead(plane, (0, s))
-                if self.live:
-                    for aux, _ in self.live[s].values():
-                        self.io.ahead(aux, (0, s))
+                if self.bundles:
+                    for aux, _ in self.bundles.live[s].values():
+                        if aux is not None:
+                            self.io.ahead(aux, (0, s))
 
     def _save(self, index, group, h, out):
         import torch
@@ -673,10 +691,14 @@ class LayerMajor:
 
     def _incoming(self, layer, group):
         primary = self._gather(self._planes(layer + 1)[2], 0, group, dim=1)
-        if not self.live:
+        if not self.bundles:
             return primary, None
         aux = {}
-        for key, (plane, shape) in self.live[group.start].items():
+        for key, (plane, shape) in self.bundles.live[group.start].items():
+            if plane is None:
+                dtype = self.bundles.recipes[layer + 1][1][key][3]
+                aux[key] = primary.new_empty((self.probes, len(group), *shape), dtype=dtype)
+                continue
             flat = self._gather(plane, 0, group, dim=1)
             aux[key] = flat[..., :shape.numel()].view(self.probes, len(group), *shape)
         return primary, aux
@@ -731,7 +753,9 @@ class LayerMajor:
             # The head draws one logit cotangent at a time, never all probes at once.
             draws = probe_draws(out, self.probes, self.seed, group.start, self.fit.numel()) if head else None
             outputs = list(dict.fromkeys(o for o, *_ in captured))
-            inputs = outputs if h is None else [*outputs, *diff.values()] if diff else [*outputs, h]
+            inputs = outputs if h is None else [*outputs, h]
+            if diff:
+                inputs = [*outputs, *diff.values()]
             if head:
                 active = out
             else:
@@ -751,15 +775,7 @@ class LayerMajor:
             cotangents = {o: torch.stack([probe[o] for probe in pulled]) for o in outputs}
             if propagate:
                 if self.bundles:
-                    if self.live is None:
-                        self.live = {}
-                    live = {}
-                    if diff:
-                        gradients = dict(zip(diff, zip(*below, strict=True), strict=True))
-                        below = gradients.pop("")
-                        live = self.bundles.put_grads(layer, group, gradients)
-                        del gradients
-                    self.live.update(dict.fromkeys(group, live))
+                    below = self.bundles.put_grads(layer, group, diff, below)
                 below = torch.stack(below)
                 self.io.put(self._planes(layer)[2], {(0, s): below[:, b:b + 1] for b, s in enumerate(group)})
             # Release this group's graph before scoring its windows.
