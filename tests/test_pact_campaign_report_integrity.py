@@ -65,7 +65,7 @@ def test_realized_wire_formats_checks_tp1_shared_alphabets_without_topology(tmp_
                                          schedule, receipt, plan, tmp_path) == {HIGH}
 
 
-def _campaign(root, monkeypatch, *, mtp=False):
+def _campaign(root, monkeypatch, *, mtp=False, distributed=False):
     def put(name, doc):
         return write(root, name, codec.encoded(doc))
 
@@ -75,23 +75,47 @@ def _campaign(root, monkeypatch, *, mtp=False):
     conf = put("source/config.json", config)
     fixed, model = {NORM: np.ones(4, np.float16)}, "model.safetensors"
     save_file(fixed, root / "source" / model)
-    source = put("source.json", {model: file_sha256hex(root / "source" / model)})
+    files = {model: file_sha256hex(root / "source" / model)}
+    sizes, shared, extra, index = {NORM: 8}, {}, {}, None
+    degree = 2 if distributed else 1
+    if distributed:
+        extra = dict(expert_parallel=2, file_backed_tables=["layers.*.lookup"])
+        shared = dict(files={}, weight_map={}, payload_bytes=132)
+        for layer in (1, 14):
+            weight, scale = (f"layers.{layer}.lookup.{leaf}" for leaf in ("weight", "scale"))
+            shard = f"rows-{layer}.safetensors"
+            header = codec.encoded({weight: dict(dtype="F8_E4M3", shape=[2, 32], data_offsets=[0, 64]),
+                                    scale: dict(dtype="F8_E8M0", shape=[2, 1], data_offsets=[64, 66])})
+            raw = pack("<Q", len(header)) + header + bytes([layer] * 64 + [127, 128])
+            path = root / "source" / shard
+            path.write_bytes(raw)
+            path.chmod(0o444)
+            files[shard] = bytes_sha256hex(raw)
+            shared["files"][shard] = dict(source=str(path), sha256=files[shard])
+            shared["weight_map"].update({weight: shard, scale: shard})
+            sizes.update({weight: 64, scale: 2})
+        index = put("source/model.safetensors.index.json", dict(weight_map={NORM: model} | shared["weight_map"]))["sha256"]
+    source = put("source.json", files)
     block = dict(module=HEAD, members=[HEAD], candidate_formats=[[LOW, LOW], [HIGH, HIGH]])
     topology = put("topology.json", dict(blocks=[block], fixed_wire_manifest={}))
-    embedding = dict(tensor=EMB + ".weight", owner=EMB, runtime_module=EMB, format=LOW, resident_bytes_by_rank=[1000],
+    embedding = dict(tensor=EMB + ".weight", owner=EMB, runtime_module=EMB, format=LOW, resident_bytes_by_rank=[1000] * degree,
                      entry=dict(grid="E2M1x2", q256=896), shape=[512, 256])
-    plan = put("plan.json", dict(model=str(root / "source"), config_sha256=conf["sha256"], index_sha256=None,
-        topology_sha256=topology["sha256"], tensor_parallel=1, engine_options=dict(language_model_only=True),
-        architectures=config["architectures"], shared_files={}, fixed_members={}, stacks={}, expert_units={},
+    plan = put("plan.json", dict(model=str(root / "source"), config_sha256=conf["sha256"], index_sha256=index, **extra,
+        topology_sha256=topology["sha256"], tensor_parallel=degree, engine_options=dict(language_model_only=True),
+        architectures=config["architectures"], shared_files=shared, fixed_members={}, stacks={}, expert_units={},
         producer_modules={HEAD: HEAD}, runtime_modules={HEAD: HEAD}, source_keys={HEAD: HEAD + ".weight"},
-        output_head_tensor=HEAD + ".weight", embedding=embedding, fixed_source_bytes={NORM: 8},
+        output_head_tensor=HEAD + ".weight", embedding=embedding, fixed_source_bytes=sizes,
         quantizable_params=65536, total_unique_params=196612, unquantizable_unique_params=131076,
         mtp_plan=dict(formats={"mtp.proj": HIGH}) if mtp else None))
-    receipt = receipt_fixture(root)
+    receipt = receipt_fixture(root, ranks=degree)
     scope, stock = receipt["scope"], [NORM, EMB + ".gather"]
     scope.update(profile_sha256=plan["sha256"], tessera_e4m3_decode_once="0")
-    scope["operators"]["stock"] = op_row("stock", NORM, stock, [1024, 1024]) | dict(modules=stock)
-    records = [census_row(0, m, n, [("stock", m, "weight")]) for m, n in zip(stock, [8, 1000])]
+    records, stock_owners, rank_bytes = [], [], {}
+    for r in range(degree):
+        key = f"rank{r}/stock"
+        scope["operators"][key] = op_row("stock", NORM, stock, [1024, 1024], rank=r) | dict(modules=stock)
+        records.extend(census_row(r, m, n, [(key, m, "weight")]) for m, n in zip(stock, [8, 1000]))
+        stock_owners.extend([[key, m] for m in stock])
     frames = {HIGH + "/mtp.proj": dict(container_bytes=53)} if mtp else {}
     arms, wires, b2, options = [], {}, {}, []
     for i, fmt in enumerate((LOW, HIGH)):
@@ -113,7 +137,7 @@ def _campaign(root, monkeypatch, *, mtp=False):
             frame = dict(container_bytes=len(wire), roles_sha256=codec.sha256(roles), operative_scales=None)
             frames[(LOW if emb else fmt) + "/" + name] = frame
             if emb:
-                modules[name].update(resident_bytes_by_rank=[1000])
+                modules[name].update(resident_bytes_by_rank=[1000] * degree)
                 frame.update(wire_digests={name + ".wire_bytes": bytes_sha256hex(wire)})
                 continue
             frame.update(projections={})
@@ -124,17 +148,26 @@ def _campaign(root, monkeypatch, *, mtp=False):
             wires[fmt] = {HEAD: dict(blob_sha256=digest, source_wire_sha256=digest, blob_bytes=len(blob))}
             b2[fmt] = dict(b2=1 - i, wire_sha256=digest)
             key = fmt + "/" + HEAD
-            scope["operators"][key] = op_row((FP4, BF)[i], HEAD, [HEAD], [q])
-            records.append(census_row(0, key, 100 + i, [(key, HEAD, "weight")]))
-            options.append(BlockOption({HEAD: fmt}, 1 - i, len(wire), {D: 1, P: 1},
-                                       (OperatorUse(key, HEAD, (HEAD,)),), (100 + i,), (0,), (0,)))
+            uses = []
+            for r in range(degree):
+                op = f"rank{r}/{key}" if distributed else key
+                scope["operators"][op] = op_row((FP4, BF)[i], HEAD, [HEAD], [q], rank=r)
+                records.append(census_row(r, op, 100 + i + r, [(op, HEAD, "weight")]))
+                uses.append(OperatorUse(op, HEAD, (HEAD,)))
+            options.append(BlockOption({HEAD: fmt}, 1 - i, len(wire), {D: 1, P: 1}, tuple(uses),
+                                       tuple(100 + i + r for r in range(degree)), (0,) * degree, (0,) * degree))
         quant = dict(quant_method="tessera", format="mixed-precision", config_groups=groups, ignore=[])
         cfg = put(fmt + "/config.json", config | dict(quantization_config=quant))
         save_file(tensors, dest / model)
         gate = dict(allow_unserveable=False, allow_unrouted=False, unserveable_overrides=[], unrouted=[], research_selected_decoder_only=[])
         manifest = put(fmt + "/" + package.MANIFEST, dict(modules=modules, source="fixture", git="a" * 40, serving_gate=gate,
-            requires_lanes=[], target_platform="sm_100", vllm_fp4_predicate=dict(attested={}), totals={},
+            requires_lanes=[], target_platform="sm_100", vllm_fp4_predicate=dict(attested={}), totals=dict(per_rank=dict(tp_size=2, ep_size=2)) if distributed else {},
             routed_moe=dict(reason="dense", modules=[], packed_source_tensors=0, unpacked_source_tensors=0)))
+        if distributed:
+            receipt["evidence"]["manifest/" + fmt] = manifest
+            ranks = [{m: {m: dict(bytes=40 + r)} for m in modules} for r in range(degree)]
+            receipt["evidence"]["export/" + fmt] = put(fmt + "/export", dict(manifest_sha256=manifest["sha256"], rank_frames=ranks))
+            rank_bytes.update({f"{fmt}/{HEAD}": {"0": 40, "1": 41}, f"{LOW}/{EMB}": {"0": 40, "1": 41}})
         arms.append(dict(checkpoint=fmt, binding=put(fmt + "/binding", dict(config_sha256=cfg["sha256"],
             plan_inputs_sha256=plan["sha256"], source_files_sha256=source["sha256"], manifest_sha256=manifest["sha256"],
             tensors=dict.fromkeys(tensors, model), files={model: file_sha256hex(dest / model)}, body_index_sha256=None))))
@@ -155,12 +188,12 @@ def _campaign(root, monkeypatch, *, mtp=False):
     variants = {}
     for edition in ("blackwell", "a16"):
         dest = root / edition
-        schedule = one_block(root, receipt, options[1], fixed_resident=(1008,),
+        schedule = one_block(root, receipt, options[1], fixed_resident=(1008,) * degree,
                              blocks=(tuple(options) if edition == "blackwell" else (options[1],),)).schedule
         ref = put(str(dest / "schedule"), asdict(schedule))
         prices = put(edition + "/prices", dict(inputs=inputs, input_directory=str(root), scope_digest=scope_id,
             schedule=ref, members={HEAD: [HEAD]}, quantizable_params=65536, fixed_frames={}, frames=frames,
-            stock=[["stock", m] for m in stock], shared_bf16_bytes=0, uniform_endpoints={}, cell_launch_agreement={}, decode_once="0"))
+            stock=stock_owners, rank_wire_bytes=rank_bytes, shared_bf16_bytes=0, uniform_endpoints={}, cell_launch_agreement={}, decode_once="0"))
         pact_campaign.solve_campaign(dict(scope=inputs["scope"], receipt=inputs["receipt"], schedule=ref,
                                           cases={"full": case}, goal="frontier", limits={}), root, dest)
         summary = "stage3_frontier_summary.json"
@@ -443,3 +476,21 @@ def test_asymmetric_rank_census_and_frontier_use_largest_rank(tmp_path):
     frontier = dict(loss_scale=1, points=[dict(assignment={"m": HIGH}, resident_by_rank=[45, 32], loss=1, wire_bytes=123)])
     variants = dict(blackwell=(priced, schedule, frontier, {}))
     assert report._catalog_curves(priced, variants, menus) == (1, {"blackwell": [(45, 1, (HIGH,))]})
+
+def test_scaled_tables_round_trip_through_distributed_catalog(tmp_path, monkeypatch):
+    spec = _campaign(tmp_path, monkeypatch, distributed=True)
+    path, root = tmp_path / "hf.json", tmp_path / "package"
+    path.write_bytes(codec.encoded(spec))
+    pact_campaign.main(["package", str(path), str(root)])
+    verify_revision_trees(root, spec=path)
+    sensitivity = campaign_json((root / "catalog" / SENSITIVITY).read_bytes())
+    ple = sensitivity["components"]["ple"]
+    assert (ple["resident_bytes"], ple["params"], ple["payload_bytes"]) == (0, 128, 132)
+    for name in ("rows-1.safetensors", "rows-14.safetensors"):
+        assert (root / "main" / name).read_bytes() == (tmp_path / "source" / name).read_bytes()
+        assert sensitivity["shards"][name]["sha256"] == file_sha256hex(tmp_path / "source" / name)
+    manifest = campaign_json((root / "main" / package.MANIFEST).read_bytes())
+    fit = manifest["totals"]["per_rank"]
+    assert (fit["tp_size"], fit["ep_size"]) == (2, 2)
+    assert [(row["rank"], row["total_bytes"]) for row in fit["ranks"]] == [(0, 1108), (1, 1109)]
+    assert sensitivity["frontiers"]["blackwell"][0][0] == 1109
