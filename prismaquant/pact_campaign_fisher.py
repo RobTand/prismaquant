@@ -19,10 +19,14 @@ class OutputFisher:
                                unrouted_fallback_units=[], zero_grad_fallback_units=[], floored_zero_rows={})
         self.generator = torch.Generator(device="cpu").manual_seed(1)
 
-    def tap(self, names, output, rows=None):
+    def tap(self, names, output, rows=None, *, groups=None):
         def accumulate(grad):
             if rows is not None:
                 grad = grad[rows[0]:rows[1]]
+            if groups is not None:
+                if grad.size(-2) != groups:
+                    raise ValueError(f"grouped Fisher output differs for {names}")
+                grad = grad.flatten(-2)
             vector = grad.detach().reshape(-1, grad.shape[-1]).float().square().sum(0)
             for name, part in zip(names, vector.chunk(len(names)), strict=True):
                 if name in self.sums:

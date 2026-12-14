@@ -1,4 +1,6 @@
 """CPU text prefill. Each case uses one worker and less than 4 MiB of model weights."""
+from contextlib import ExitStack
+
 import pytest
 import torch
 from safetensors.torch import save_file
@@ -11,35 +13,26 @@ from prismaquant.model_profiles import DeadVendoredOverrideError, detect_profile
 from prismaquant.ngram_source import table_modules, table_patterns
 from prismaquant.row_embedding import RowEmbedding, bind_row_embeddings
 from prismaquant.sensitivity_probe import grouped_linear_groups
-from prismaquant.vendored import register_deepseek_v41, registration
+from prismaquant.vendored import registration
 from prismaquant.vendored.transformers_deepseek_v41.modeling_deepseek_v41 import (
-    DeepseekV41ForCausalLM, LayerState, _qdq, select_candidate_blocks,
+    LayerState, _qdq, select_candidate_blocks,
 )
+from tests.deepseek_v41_fixtures import boundary_draw, tiny_model
 
 
-def tiny_model():
-    register_deepseek_v41()
-    text = dict(model_type="deepseek_v41_text", vocab_size=32, hidden_size=32, num_hidden_layers=5,
-                moe_intermediate_size=32, num_attention_heads=2, n_routed_experts=4, num_experts_per_tok=2,
-                head_dim=32, qk_rope_head_dim=16, q_lora_rank=32, o_lora_rank=16, o_groups=2,
-                sliding_window=3, compress_ratios=[0, 2, 2, 1, 1], kv_source_layer_ids=[1, 3],
-                index_source_layer_ids=[1, 3, 4], candidate_source_layer_id=3, candidate_topk_blocks=1,
-                candidate_block_size=2, index_topk=2, index_n_heads=2, index_head_dim=32,
-                hc_mult=4, hc_sinkhorn_iters=3, engram_layer_ids=[1], engram_num_embeddings=[60],
-                engram_head_dim=32, engram_n_heads=2, engram_max_ngram_size=3, engram_vocab_size=11,
-                engram_compressed_vocab_size=32, num_nextn_predict_layers=3, dspark_block_size=5,
-                rope_scaling=dict(rope_type="yarn", factor=16, original_max_position_embeddings=32))
-    config = AutoConfig.for_model("deepseek_v41", text_config=text, vision_config={"hidden_size": 8},
-                                  quantization_config={"quant_method": "fp8", "weight_block_size": [32, 32]})
-    tokenizer = Tokenizer(models.WordLevel({str(i): i for i in range(32)}))
-    with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(6379)
-        model = AutoModelForCausalLM.from_config(config, tokenizer=tokenizer)
-    assert type(model) is DeepseekV41ForCausalLM
-    assert model.config.text_config.rope_scaling == text["rope_scaling"]
-    assert model.config.text_config.dspark_block_size == 5 and model.config.vision_config["hidden_size"] == 8
-    assert model.config.quantization_config["weight_block_size"] == [32, 32]
-    return model.eval().requires_grad_(False)
+def test_native_skip_lifetimes_and_collapse():
+    model, fit, _, _ = boundary_draw()
+    outputs = []
+    with ExitStack() as scope:
+        for layer in model.model.layers:
+            scope.enter_context(layer.register_forward_hook(lambda m, a, out: outputs.append(out)))
+        model(fit[:2])
+    assert all(o.streams.shape == (2, 8, 4, 32) and o.pre_mix.shape == (2, 8, 4) for o in outputs[:-1])
+    assert outputs[-1].shape == (2, 8, 32)
+    keys = [o.attention.compress_kv for o in outputs[:-1]]
+    assert keys[0] is None and keys[1] is keys[2] and keys[3] is keys[4]
+    assert keys[1].shape == (2, 4, 32) and keys[3].shape == (2, 8, 32)
+    assert outputs[3].attention.candidates is outputs[4].attention.candidates
 
 
 @pytest.mark.parametrize("config,model_type", [

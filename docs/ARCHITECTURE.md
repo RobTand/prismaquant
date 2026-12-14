@@ -27407,6 +27407,18 @@ installed, because the decode reads the live source weight.
 The model's own forward supplies every decoder layer argument, so each layer call is the call of the full model.
 A layer that receives state other than its hidden input refuses: two recorder passes, which differ only in what each
 layer returns, must give every other layer argument bitwise equal, so no argument comes from an earlier layer.
+The hidden input can be one tensor or a nested tuple or frozen dataclass of tensors and optional fields (#6379).
+All tensors must have the same batch size. Stage 1 and output Fisher keep the first tensor in the primary plane.
+They store each new auxiliary tensor on the same scratch tiers. An unchanged view uses its producer's slot.
+Stage 1 uses separate head planes when the last layer collapses the residual streams.
+Route and Hessian capture pass the entire input to each layer and use the native tail for the head Gram.
+The memory guard charges the stream count, mix weights, compressed keys and selection state from the text configuration.
+
+Replay differentiates each floating input. A single backward adds the local gradient to each skip gradient from later layers.
+An overwritten key or an unused selection tensor can have no gradient. Each priced tap must have a gradient.
+For a grouped linear projection, Fisher keeps one diagonal entry per stored output row.
+Stage 1 sums the signed contributions from all groups before it squares the result for each probe.
+Stage 1 reuses auxiliary cotangent slots across layers. Tensor-only decoders with a fixed shape keep their two original planes.
 The forward sweep runs each layer once over every fit sequence and keeps only the layer inputs from the first scored layer on.
 The reverse sweep starts at the output head. It builds each probe's logit cotangent in closed form from the original
 row seeds, bit for bit the autograd gradient of `fisher_probe_scalar`, and starts the backward at the logits.

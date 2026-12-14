@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from .digests import DIRECT_ASCII_STRICT as codec
-from .layer_major import LayerMajor, call_batch
+from .layer_major import LayerMajor, auxiliary_bytes, call_batch, decoder_output
 from .pact_campaign_wire import STAGE1_TILE_ELEMENTS, rank_local_activation
 from .pact_campaign_io import shard_suffix, captured_trace, read_tensors, measured_environment, pin, pinned_snapshot, read_pin, require, require_trace_pair, trace_digests, write
 
@@ -119,8 +119,7 @@ def projection_taps(dense, packed, observe, *, capture_packed=None):
         yield
 
 
-def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima, *, deltas=None, rank_k=None):
-    import torch
+def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima, *, deltas=None, rank_k=None, groups=None):
     from .perturbed_x_cache import _activation_qdq
 
     dx = {} if deltas is None else deltas
@@ -132,6 +131,24 @@ def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima, *, 
             inputs = x.reshape(-1, rank_k) if rank_k is not None and rank_local_activation(spec) else x
             qx = _activation_qdq(inputs, spec, maxima if spec.static_activation_contract else {}, name, fp32=True)
             dx[key] = qx.reshape_as(rows).float() - rows
+    if groups is None:
+        return _tiled_scores(name, weight, g, rows, renders, contracts, dx)
+    # Apply activation quantization once. Sum signed group contributions before the per-probe square.
+    width = g.shape[-1]
+    require(x.shape[-2] == groups and groups * width == weight.shape[0], f"grouped projection differs for {name}")
+    totals = {}
+    for i in range(groups):
+        part = slice(i * width, (i + 1) * width)
+        views = {(name, fmt): renders[name, fmt][part] for _, formats in contracts.values() for fmt in formats}
+        scores = _tiled_scores(name, weight[part], g[..., i::groups, :], rows[i::groups], views, contracts,
+                               {k: dx[k][i::groups] for k in contracts if k is not None})
+        for fmt, score in scores.items():
+            totals[fmt] = totals.get(fmt, 0) + score
+    return totals
+
+
+def _tiled_scores(name, weight, g, rows, renders, contracts, dx):
+    import torch
     tile_budget = min(weight.numel(), max(weight.shape[1], STAGE1_TILE_ELEMENTS))
     single = g.ndim == 2
     grad_width = rows.shape[0] if single else g.shape[0] * rows.shape[0]
@@ -173,13 +190,15 @@ def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima, *, 
 
 
 def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozenset(), *,
-               structures=None, windows, early_stop_bounds=None, rank_k=None):
+               structures=None, windows, early_stop_bounds=None, rank_k=None, profile=None):
     """Accumulate half the squared joint W+A+WA projection per sequence and probe over tap ``windows``."""
     import torch
     from .format_registry import get_format
     from .joint_served_activation import format_activation_maxima
     from .perturbed_x_cache import _activation_max_abs_lookup
+    from .sensitivity_probe import grouped_linear_groups
 
+    grouped = {n: grouped_linear_groups(m, profile) for n, m in dense.items()}
     menus = formats if isinstance(formats, dict) else dict.fromkeys((name for name, _ in renders), formats)
     spec_for = cache(get_format)
     require(unrouted.isdisjoint(dense), "dense owner marked unrouted")
@@ -226,14 +245,15 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
                         totals[key] = totals.get(key, 0) + z.double().square().sum() / (2 * probes)
                 continue
             rows = x.reshape(-1, x.shape[-1]).float()
-            for name, w, g in zip(names, weights, gradient.split([w.shape[0] for w in weights], -1), strict=True):
+            parts = (gradient,) if grouped.get(names[0]) else gradient.split([w.shape[0] for w in weights], -1)
+            for name, w, g in zip(names, weights, parts, strict=True):
                 if name not in menus:  # Unrequested sibling of a packed projection.
                     continue
                 seen[name] = seen.get(name, 0) + g.any()
                 if not contracts[name]:
                     continue
                 scores = _projection_scores(name, w, g.squeeze(0), x, rows, renders, contracts[name],
-                                            maxima, deltas=deltas.setdefault(x, {}),
+                                            maxima, deltas=deltas.setdefault(x, {}), groups=grouped.get(name),
                                             rank_k=rank_k[name] if rank_k is not None else None)
                 for fmt, z in scores.items():
                     key = name, fmt
@@ -516,8 +536,7 @@ def capture_routes(model, stacks, splits, *, batch=1, stream=None):
                     with stream(i, i + 1 if i + 1 < len(layers) else None):
                         for j, tokens in enumerate(groups):
                             args, kwargs = calls[j][i]
-                            out = layer(hidden[j], *args, **kwargs)
-                            hidden[j] = out[0] if isinstance(out, tuple) else out
+                            hidden[j] = decoder_output(layer, hidden[j], args, kwargs, len(tokens))
                             collect(tokens, {i} if i in stacks else set())
                 del hidden, calls
             packed.update({key: torch.stack(rows) for key, rows in draws.items()})
@@ -617,7 +636,7 @@ def _stage1_saved_activations(config, first_layer, tokens, streams):
     branches = streams if streams > 1 else 0
     hyper = (2 * depth + 1) * tokens * branches * (2 * hidden + 4)
     hyper += (2 * depth + 1) * tokens * getattr(config, "hc_lowrank", 0)
-    return 4 * (block + attention + hyper)
+    return 4 * (block + attention + hyper) + depth * sum(auxiliary_bytes(config, tokens, streams))
 
 
 def _stage1_layer_bytes(config, layer, tokens, width, dense, stacks, traces, probes, boundary, batch=1, streams=None):
@@ -633,11 +652,13 @@ def _stage1_layer_bytes(config, layer, tokens, width, dense, stacks, traces, pro
         from .model_profiles import profile_from_config
         streams = profile_from_config(config).hidden_streams(config)
     saved = _stage1_saved_activations(config, layer, tokens, streams) - _stage1_saved_activations(config, layer + 1, tokens, streams)
+    diff, selection = auxiliary_bytes(config, tokens, streams) if not head else (0, 0)
     # Logits and Fisher buffers at the head, input QDQ and deltas, tapped outputs and their cotangents.
     # Rows: the input, its gradient, the cotangents above and below, and one read ahead and one write behind.
     # A call over a batch holds every term once per sequence: attention is quadratic only within a sequence.
     return call_batch(layer, config.num_hidden_layers, batch) * (
-        4 * tokens * (head + 12 * width + (1 + probes) * tapped + 4) + saved + (4 * probes + 3) * boundary)
+        4 * tokens * (head + 12 * width + (1 + probes) * tapped + 4) + saved
+        + (4 * probes + 3) * (boundary + diff) + 3 * selection)
 
 
 def _stage1_sweep_bytes(config, tokens, boundary, batch, recompute, streams=None):
@@ -964,8 +985,9 @@ def _stage1(spec, base, output, device, lifetime):
                                   beside=(peak, host), binder=lambda tier: hca_binder(tier.get("hca")))
             # Entered after its planes, so its exit joins all plane I/O before they close. A plane keeps a staging
             # buffer for each call that the sweep has in flight (a group of reads ahead, a direct read, a write): 3 or more.
+            storage = scope.enter_context(ExitStack())  # Lazy planes must also outlive the sweep's I/O.
             sweep = scope.enter_context(LayerMajor(model, fit, first, spec["k_probes"], spec["seed_base"],
-                                                   planes(tiers, scope, fit.device, stages=max(3, batch + 2)),
+                                                   planes(tiers, storage, fit.device, stages=max(3, batch + 2)),
                                                    install=install, release=release, batch=batch))
             progress(f"forward sweep: {sweep.count} layers, {len(fit)} sequences, first scored layer {first}")
             sweep.forward()
@@ -1025,7 +1047,7 @@ def _stage1(spec, base, output, device, lifetime):
                     del role_views
                     progress(f"layer {layer}: decoded {len(renders)} renders")
                     scores, counts = measure_b2(fit, dense_at, renders, menus, maxima, spec["k_probes"], unrouted,
-                                                structures=member_structures, windows=windows, rank_k=rank_k,
+                                                structures=member_structures, windows=windows, rank_k=rank_k, profile=profile,
                                                 early_stop_bounds={k: thresholds[k] for k in renders if k in thresholds} if thresholds else None)
                     progress(f"layer {layer}: scored wave, {len(waves)} waves left")
                     require(counts.keys() == menus.keys(), "incomplete Stage 1 gradient counts")
