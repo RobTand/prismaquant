@@ -300,8 +300,9 @@ def teacher_index(gold, scope, gate, ids, *, plan=None, spec=None, teacher_refer
     require(gold.get("schema") == LOGIT_SCHEMA and all(len(row) == len(ids[0]) and all(
         type(t) is int and 0 <= t < vocab for t in row) for row in ids), "invalid streamed teacher vocabulary")
     _, size = _window_layout([len(ids[0]) - 1, vocab], gold["stored_dtype"])
-    require(all(w["path"] == f"window-{i}.npy" and is_sha256hex(w["sha256"])
-                and type(w["byte_count"]) is int and w["byte_count"] == size
+    require(all(type(d) is int for d in gold["shape"]) and all(
+                w["path"] == f"window-{i}.npy" and is_sha256hex(w["sha256"])
+                and all(type(d) is int for d in w["shape"]) and type(w["byte_count"]) is int and w["byte_count"] == size
                 for i, w in enumerate(gold["windows"])), "invalid streamed teacher window metadata")
 
 
@@ -332,19 +333,20 @@ def payload_accounting(plan, priced, containers):
 
 
 def stage4_scope(spec, base):
-    return _receipt_scope(spec, base, read_pin(base, spec["receipt"]))
+    return _receipt_scope(spec, base)[0]
 
 
-def _receipt_scope(spec, base, stage2):
+def _receipt_scope(spec, base):
     from .commingling_receipt import ComminglingScope
 
     scope = ComminglingScope.parse(read_pin(base, spec["scope"]))
     require(scope.tessera_serve_mode == "resident", "Stage 4 requires a resident Stage 2 scope")
     require(scope.profile_sha256 == spec["plan_inputs"]["sha256"], "Stage 4 plan differs from Stage 2 scope")
+    stage2 = read_pin(base, spec["receipt"])
     require(ComminglingScope.parse(stage2["scope"]).digest() == scope.digest()
             and spec["gate_ids"]["sha256"] == stage2["evidence"]["gate_ids"]["sha256"],
             "gate windows or receipt differ from Stage 2")
-    return scope
+    return scope, stage2
 
 
 def _stage4_gate(spec, base, plan, scope=None):
@@ -355,14 +357,14 @@ def _stage4_gate(spec, base, plan, scope=None):
     require(gate_ids.ndim == 2 and gate_ids.shape[0] >= 2 and gate_ids.shape[1] > 1, "need at least two gate windows")
     require(gate_ids.dtype in (torch.int32, torch.int64) and int(gate_ids.min()) >= 0,
             "invalid teacher gate_ids dtype or negative token")
-    receipt_pin = spec["receipt"]
-    stage2 = read_pin(base, receipt_pin)
-    receipt_dir = pin(base, receipt_pin).path.parent
     if _reference_mode(plan, spec) == TEACHER_REFERENCE_STREAMED:
-        pinned = _receipt_scope(spec, base, stage2)
+        pinned, stage2 = _receipt_scope(spec, base)
         require((scope is None or scope.digest() == pinned.digest()) and read_pin(base, spec["plan_inputs"]) == plan,
                 "streamed teacher plan or scope differs")
         scope = pinned
+    else:
+        stage2 = read_pin(base, spec["receipt"])
+    receipt_dir = pin(base, spec["receipt"]).path.parent
     binding = receipt_trace_digests(spec, base, stage2["evidence"], receipt_dir, plan, gate=gate_ids)
     protocol_ref = stage2["evidence"]["protocol"]
     require(protocol_ref["sha256"] == scope.protocol_sha256, "different Stage 2 protocol")
@@ -608,7 +610,7 @@ def _gold_inventory(rows, scope, labels, plan, assignment):
     resident, backings = [], []
     for rank, row in enumerate(rows):
         # Old TP inventories give the rank on each backing only.
-        if ep > 1 or "rank" in row:
+        if ep > 1 or {"rank", "tp_rank", "ep_rank"} & row.keys():
             _check_rank(row, rank, tp)
         sizes, observed = {}, set()
         stock = f"rank{rank}/stock" if rank else "stock"

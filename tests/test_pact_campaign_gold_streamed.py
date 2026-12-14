@@ -140,8 +140,15 @@ def test_native_stream_matches_full_causal_lm_and_binds_the_receipt(tmp_path, mo
         src, dest = (p / record["path"] for p in (resident, streamed))
         assert src.read_bytes() == dest.read_bytes() and file_sha256hex(dest) == record["sha256"]
         assert torch.equal(torch.from_numpy(np.load(dest)).view(row.dtype), row[:-1])
+
         def kl(path, student):
-            return gold.score_window(_probe(student), tokens, None, dict(record, path=path))["kl"]
+            ref = dict(record, path=path)
+            if path == dest:
+                ref["reference_mode"] = STREAMED
+            scored = gold.score_window(_probe(student), tokens, None, ref)
+            assert scored.get("teacher_window_sha256") == (record["sha256"] if path == dest else None)
+            return scored["kl"]
+
         assert kl(src, row) == kl(dest, row) == 0.
         assert kl(src, -row) == kl(dest, -row) > 0.
 
@@ -168,6 +175,10 @@ def test_native_stream_matches_full_causal_lm_and_binds_the_receipt(tmp_path, mo
                 verify(changed)
     with pytest.raises(ValueError, match="window metadata"):
         verify(dict(index, windows=index["windows"][::-1]))
+    for field, wrong in (("byte_count", 0), ("sha256", None), ("shape", [17., 32]), ("dtype", "float32")):
+        changed = index["windows"][0] | {field: wrong}
+        with pytest.raises(ValueError, match="window metadata"):
+            verify(dict(index, windows=[changed, index["windows"][1]]))
     with pytest.raises(ValueError, match="reference mode"):
         gold.streamed_teacher_arm(spec, root, tmp_path / "implicit", device="cpu")
     with pytest.raises(ValueError, match="gate windows"):
@@ -331,6 +342,8 @@ def test_world_rank_ownership_and_dispatch(tmp_path, tp, ep):
     with pytest.raises(ValueError, match="rank"):
         inventory([*rows[:-1], dict(rows[-1], backings=[dict(backing, rank=9)])])
     if ep == 2:
+        with pytest.raises(ValueError, match="rank"):
+            inventory([{k: v for k, v in row.items() if k != "rank"} for row in rows])
         with pytest.raises(ValueError, match="operator"):
             inventory([*rows[:-1], dict(rows[-1], backings=[dict(backing, owners=[dict(module="proj", operator=names[0])])])])
     head = "proj", dict(module, family=BF, local_shape=(1024, 1024))
