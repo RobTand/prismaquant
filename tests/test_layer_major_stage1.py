@@ -896,3 +896,167 @@ def test_lookup_pullback_matches_full_qwen4_probe_with_repeated_ids():
     assert seen == {name: len(fit)}
     assert scores[name, "BF16"] == 0 and expected > 0
     assert scores[name, fmt] == pytest.approx(expected, rel=1e-5)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("use_grouped", [False, True])
+@pytest.mark.parametrize("first", [0, -1])
+def test_cross_layer_taps_match_whole_model_and_include_skip_consumers(tmp_path, monkeypatch, dtype, use_grouped, first):
+    """One worker, four eight-token sequences. Compare every probe on the same two-sequence decoder calls."""
+    from dataclasses import replace
+    import json
+    import os
+    from prismaquant.layer_major import probe_draws
+    from tests.test_deepseek_v41_modeling import boundary_draw
+
+    model, fit, dense, stacks = boundary_draw(dtype, use_grouped)
+    routes = capture_routes(model, {i: m for i, (m, _) in stacks.items()}, {"fit": fit}, batch=2)
+    if first == -1:
+        dense["model.embed_tokens"] = model.model.embed_tokens
+    owners = {n: -1 if n == "model.embed_tokens" else layer_of(n, 6) for n in dense}
+
+    def taps(group, observe, layer=None):
+        selected = {n: m for n, m in dense.items() if layer is None or owners[n] == layer}
+        packed, eager_rows = [], {}
+        for i, (module, groups) in stacks.items():
+            if layer is not None and i != layer:
+                continue
+            ids, weights = (routes[f"fit.layers.{i}.{k}"][group.start:group.stop].reshape(-1, 2)
+                            for k in ("topk_ids", "topk_weights"))
+            packed.append((module, groups, lambda ids=ids, weights=weights: (ids, weights)))
+            if not use_grouped:
+                # The native loop visits slot then token. Supply its row owners explicitly for this B2 oracle.
+                for units in groups.values():
+                    for e, names in units.items():
+                        eager_rows[names] = torch.where(ids.T == e)[1]
+
+        def indexed(names, x, w, out, **kw):
+            if names in eager_rows:
+                kw = dict(rows=(0, len(x)), tokens=eager_rows[names])
+            observe(names, x, w, out, **kw)
+        return projection_taps(selected, packed, indexed)
+
+    def direct(truncate=False):
+        result = {}
+        for start in (0, 2):
+            group = range(start, start + 2)
+            records = []
+
+            def collect(names, x, w, out, rows=None, tokens=None):
+                records.append((names, out.requires_grad_(), rows, tokens))
+
+            def cut(_, args, out):
+                return replace(out, attention=replace(out.attention, compress_kv=out.attention.compress_kv.detach()))
+
+            with ExitStack() as scope:
+                if truncate:
+                    for i in (1, 3):
+                        scope.enter_context(model.model.layers[i].register_forward_hook(cut))
+                scope.enter_context(taps(group, collect))
+                logits = model(fit[start:start + 2]).logits
+            outputs = list(dict.fromkeys(t for _, t, *_ in records))
+            draws = [probe_draws(row[None], PROBES, SEED, s, fit.numel()) for row, s in zip(logits, group, strict=True)]
+            grads = [torch.autograd.grad(logits, outputs, torch.cat([next(draw) for draw in draws]),
+                                         retain_graph=p + 1 < PROBES) for p in range(PROBES)]
+            by_output = dict(zip(outputs, map(torch.stack, zip(*grads, strict=True)), strict=True))
+            for names, t, rows, tokens in records:
+                g = by_output[t]
+                for b, s in enumerate(group):
+                    if rows is None:
+                        result[s, names] = g.reshape(PROBES, 2, -1, t.size(-1))[:, b]
+                    elif (keep := tokens // fit.size(1) == b).any():
+                        result[s, names] = g[:, slice(*rows)][:, keep]
+        return result
+
+    reference, cut = direct(), direct(True)
+    monkeypatch.setenv("PRISMAQUANT_SCRATCH_TIERS", json.dumps([dict(path=str(tmp_path))]))
+    tiers = scratch_tiers(Capability("cpu", True, 0), json.loads(os.environ["PRISMAQUANT_SCRATCH_TIERS"]),
+                          fits=lambda cpu_bytes, device_bytes: not device_bytes)
+    actual, stored = {}, []
+    with ExitStack() as scope:
+        allocate = planes(tiers, scope, "cpu", stages=4)
+
+        def place(name, shape, dtype, keys):
+            stored.append((name, shape, tuple(keys)))
+            return allocate(name, shape, dtype, keys)
+
+        with LayerMajor(model, fit, first, PROBES, SEED, place, batch=2) as sweep:
+            sweep.forward()
+            for layer in sweep.reverse():
+                required = {n for n in dense if owners[n] == layer}
+                windows = sweep.windows(layer, partial(taps, layer=layer), expected=required, propagate=layer > first)
+                for s, window in enumerate(windows):
+                    actual.update(((s, names), g) for names, _, _, g in window)
+    assert actual.keys() == reference.keys() and len(actual) > 4 * len(dense)
+    assert [shape for name, shape, _ in stored if name == "head boundary"] == [(1, 8, 32)]
+    assert [keys for name, _, keys in stored if name == "boundary.attention.compress_kv"] == [
+        tuple((i, s) for s in range(4)) for i in (2, 4)]
+    assert sorted(n for n, _, _ in stored if n.startswith("cotangent.")) == [
+        "cotangent.attention.compress_kv", "cotangent.pre_mix"]
+    errors = {key: (g.float() - reference[key].float()).abs().max().item() for key, g in actual.items()}
+    assert max(errors.values()) < 1e-5, max(errors, key=errors.get)
+    deltas = []
+    for i in (1, 3):
+        name = (f"model.layers.{i}.attn.compressor.wkv",)
+        delta = max((actual[s, name].float() - cut[s, name].float()).abs().max().item() for s in range(4))
+        assert delta > 1e-5
+        deltas.append(delta)
+    print(f"A3 {dtype} grouped={use_grouped} first={first} windows={len(actual)} max_error={max(errors.values())} "
+          f"skip_deltas={deltas}")
+
+
+def test_boundary_bundle_rejects_state_mutation_invalid_leaves_and_missing_tap():
+    from contextlib import nullcontext
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+    from prismaquant.layer_major import verify_boundary
+
+    @dataclass
+    class Mutable:
+        h: torch.Tensor
+
+    @dataclass(frozen=True)
+    class Frozen:
+        h: torch.Tensor
+        extra: tuple
+
+    class Teacher(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.layers = torch.nn.ModuleList([torch.nn.Identity(), torch.nn.Identity()])
+
+        def forward(self, input_ids, use_cache):
+            x = self.wrap(input_ids.float())
+            x = self.model.layers[0](x)
+            if self.mutate:
+                x.h.add_(1)
+            extra = x.extra[1] if self.leak else None
+            x = self.model.layers[1](x, extra) if self.leak else self.model.layers[1](x)
+            return SimpleNamespace(logits=x.h + x.extra[1])
+
+    fit = torch.tensor([[1, 2], [3, 4]])
+    teacher = Teacher()
+    teacher.mutate = teacher.leak = False
+    for wrap in (Mutable, lambda h: Frozen(h, (object(),)), lambda h: Frozen(h, (h.repeat(2, 1),))):
+        teacher.wrap = wrap
+        with pytest.raises(ValueError, match="decoder boundary"):
+            verify_boundary(teacher, fit[0])
+    teacher.wrap = lambda h: Frozen(h, (None, h + 1, h.long()))
+    teacher.mutate = True
+    with pytest.raises(ValueError, match="changed the decoder boundary"):
+        verify_boundary(teacher, fit[0])
+    teacher.mutate, teacher.leak = False, True
+    with pytest.raises(ValueError, match="earlier layer computes"):
+        verify_boundary(teacher, fit[0])
+    teacher.leak = False
+    with LayerMajor(teacher, fit, 0, 1, SEED, lambda *_: {}) as sweep:
+        sweep.forward()
+        list(sweep.windows(2, lambda *_: nullcontext(), propagate=True))
+
+        def missing(group, observe):
+            observe(("unused",), fit, (), torch.ones(1))
+            return nullcontext()
+
+        with pytest.raises(ValueError, match="priced projection has no gradient"):
+            list(sweep.windows(1, missing, propagate=True))

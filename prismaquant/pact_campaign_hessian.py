@@ -35,6 +35,7 @@ from .dev_mode import CERTIFIED_VALUE, DEV_MODE_ENV
 from .file_identity import file_stat_signature
 from .exact_activation_contract import activation_cache_filename
 from .io_engine import ENGINE
+from .layer_major import auxiliary_bytes, decoder_output, tail_logits
 from .layer_streaming import _get_layer_list
 from .memory_management import ResourceRefusal, capability, reserve_allocation
 from .model_profiles import profile_from_config
@@ -779,12 +780,14 @@ def _decoder_inputs(model, fit, batches, config, guard, label):
     from .layer_major import layer_calls, verify_boundary
 
     count, length = fit.shape
-    expanded = config.hidden_size * profile_from_config(config).hidden_streams(config)
+    streams = profile_from_config(config).hidden_streams(config)
+    expanded = config.hidden_size * streams
+    aux = sum(auxiliary_bytes(config, length, streams, itemsize=4))
     head_dim = getattr(config, "head_dim", None) or config.hidden_size
     mask_rope = 4 * length * (2 * length + 8 * head_dim)
     row_cpu, row_device = _row_lookup_workspace_bytes(model, config, max(map(len, batches)) * length)
     reserve_allocation(guard.check, label, cpu_bytes=row_cpu,
-                       device_bytes=count * (4 * length * expanded + mask_rope) + row_device)
+                       device_bytes=count * (4 * length * expanded + aux + mask_rope) + row_device)
     verify_boundary(model, fit[0])
     hidden, calls = zip(*(layer_calls(model, fit[b.start:b.stop]) for b in batches), strict=True)
     return list(hidden), calls, (mask_rope, row_cpu, row_device)
@@ -839,8 +842,7 @@ def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, width, ba
             h = hidden[sequence]
             for i in indices:
                 args, kwargs = calls[sequence][i]
-                out = layers[i](h, *args, **kwargs)
-                h = out[0] if isinstance(out, tuple) else out
+                h = decoder_output(layers[i], h, args, kwargs, len(batches[sequence]))
             if final:
                 hidden[sequence] = h
 
@@ -892,13 +894,9 @@ def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, width, ba
         gram = _FitGram(cols)
 
         # Run the native tail with the finished residual. The decoder stubs do no layer work.
-        with torch.no_grad(), ExitStack() as stack:
-            for layer in layers[:-1]:
-                stack.enter_context(patch.object(layer, "forward", lambda hidden_states, *a, **kw: hidden_states))
-            stack.enter_context(patch.object(layers[-1], "forward", lambda *a, **kw: hidden[sequence]))
-            stack.enter_context(patch.object(head, "forward", partial(gram.capture_head, max_rows)))
+        with torch.no_grad(), patch.object(head, "forward", partial(gram.capture_head, max_rows)):
             for sequence, b in enumerate(batches):
-                model(input_ids=fit[b.start:b.stop], use_cache=False)
+                tail_logits(model, fit[b.start:b.stop], hidden[sequence])
                 require(gram.visits == sequence + 1, f"native forward must visit {name} once per fit forward")
         require(gram.visits == len(batches) and gram.count == fit.numel(), f"no fit rows for {name}")
         yield {(name,): gram}
@@ -1389,9 +1387,8 @@ def _collect_mtp_body_hidden(model, profile, fit, traces, guard, batches):
                     seen = set()
                     with projection_taps({}, _route_checks_for(layer_routes, batches, sequence, seen),
                                          lambda *a, **k: None):
-                        out = layer(hidden[sequence], *args, **kwargs)
+                        hidden[sequence] = decoder_output(layer, hidden[sequence], args, kwargs, len(batches[sequence]))
                     require(seen == layer_routes.keys(), "native forward missed a routed stack")
-                    hidden[sequence] = out[0] if isinstance(out, tuple) else out
                     call[i] = None
         residuals = hidden
         head_inputs = None

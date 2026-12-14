@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from .digests import DIRECT_ASCII_STRICT as codec
-from .layer_major import LayerMajor, call_batch
+from .layer_major import LayerMajor, auxiliary_bytes, call_batch, decoder_output
 from .pact_campaign_wire import STAGE1_TILE_ELEMENTS, rank_local_activation
 from .pact_campaign_io import shard_suffix, captured_trace, read_tensors, measured_environment, pin, pinned_snapshot, read_pin, require, require_trace_pair, trace_digests, write
 
@@ -516,8 +516,7 @@ def capture_routes(model, stacks, splits, *, batch=1, stream=None):
                     with stream(i, i + 1 if i + 1 < len(layers) else None):
                         for j, tokens in enumerate(groups):
                             args, kwargs = calls[j][i]
-                            out = layer(hidden[j], *args, **kwargs)
-                            hidden[j] = out[0] if isinstance(out, tuple) else out
+                            hidden[j] = decoder_output(layer, hidden[j], args, kwargs, len(tokens))
                             collect(tokens, {i} if i in stacks else set())
                 del hidden, calls
             packed.update({key: torch.stack(rows) for key, rows in draws.items()})
@@ -617,7 +616,7 @@ def _stage1_saved_activations(config, first_layer, tokens, streams):
     branches = streams if streams > 1 else 0
     hyper = (2 * depth + 1) * tokens * branches * (2 * hidden + 4)
     hyper += (2 * depth + 1) * tokens * getattr(config, "hc_lowrank", 0)
-    return 4 * (block + attention + hyper)
+    return 4 * (block + attention + hyper) + depth * sum(auxiliary_bytes(config, tokens, streams))
 
 
 def _stage1_layer_bytes(config, layer, tokens, width, dense, stacks, traces, probes, boundary, batch=1, streams=None):
@@ -633,11 +632,13 @@ def _stage1_layer_bytes(config, layer, tokens, width, dense, stacks, traces, pro
         from .model_profiles import profile_from_config
         streams = profile_from_config(config).hidden_streams(config)
     saved = _stage1_saved_activations(config, layer, tokens, streams) - _stage1_saved_activations(config, layer + 1, tokens, streams)
+    diff, selection = auxiliary_bytes(config, tokens, streams) if not head else (0, 0)
     # Logits and Fisher buffers at the head, input QDQ and deltas, tapped outputs and their cotangents.
     # Rows: the input, its gradient, the cotangents above and below, and one read ahead and one write behind.
     # A call over a batch holds every term once per sequence: attention is quadratic only within a sequence.
     return call_batch(layer, config.num_hidden_layers, batch) * (
-        4 * tokens * (head + 12 * width + (1 + probes) * tapped + 4) + saved + (4 * probes + 3) * boundary)
+        4 * tokens * (head + 12 * width + (1 + probes) * tapped + 4) + saved
+        + (4 * probes + 3) * (boundary + diff) + 3 * selection)
 
 
 def _stage1_sweep_bytes(config, tokens, boundary, batch, recompute, streams=None):
@@ -964,8 +965,9 @@ def _stage1(spec, base, output, device, lifetime):
                                   beside=(peak, host), binder=lambda tier: hca_binder(tier.get("hca")))
             # Entered after its planes, so its exit joins all plane I/O before they close. A plane keeps a staging
             # buffer for each call that the sweep has in flight (a group of reads ahead, a direct read, a write): 3 or more.
+            storage = scope.enter_context(ExitStack())  # Lazy planes must also outlive the sweep's I/O.
             sweep = scope.enter_context(LayerMajor(model, fit, first, spec["k_probes"], spec["seed_base"],
-                                                   planes(tiers, scope, fit.device, stages=max(3, batch + 2)),
+                                                   planes(tiers, storage, fit.device, stages=max(3, batch + 2)),
                                                    install=install, release=release, batch=batch))
             progress(f"forward sweep: {sweep.count} layers, {len(fit)} sequences, first scored layer {first}")
             sweep.forward()

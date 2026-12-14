@@ -1,4 +1,6 @@
 """CPU text prefill. Each case uses one worker and less than 4 MiB of model weights."""
+from contextlib import ExitStack
+
 import pytest
 import torch
 from safetensors.torch import save_file
@@ -17,7 +19,7 @@ from prismaquant.vendored.transformers_deepseek_v41.modeling_deepseek_v41 import
 )
 
 
-def tiny_model():
+def tiny_model(**changes):
     register_deepseek_v41()
     text = dict(model_type="deepseek_v41_text", vocab_size=32, hidden_size=32, num_hidden_layers=5,
                 moe_intermediate_size=32, num_attention_heads=2, n_routed_experts=4, num_experts_per_tok=2,
@@ -29,6 +31,7 @@ def tiny_model():
                 engram_head_dim=32, engram_n_heads=2, engram_max_ngram_size=3, engram_vocab_size=11,
                 engram_compressed_vocab_size=32, num_nextn_predict_layers=3, dspark_block_size=5,
                 rope_scaling=dict(rope_type="yarn", factor=16, original_max_position_embeddings=32))
+    text.update(changes)
     config = AutoConfig.for_model("deepseek_v41", text_config=text, vision_config={"hidden_size": 8},
                                   quantization_config={"quant_method": "fp8", "weight_block_size": [32, 32]})
     tokenizer = Tokenizer(models.WordLevel({str(i): i for i in range(32)}))
@@ -40,6 +43,59 @@ def tiny_model():
     assert model.config.text_config.dspark_block_size == 5 and model.config.vision_config["hidden_size"] == 8
     assert model.config.quantization_config["weight_block_size"] == [32, 32]
     return model.eval().requires_grad_(False)
+
+
+def boundary_draw(dtype=torch.float32, grouped=True):
+    """Four sequences, one CPU worker, less than 4 MiB of weights and 32 MiB of replay tensors."""
+    from prismaquant.model_runtime import genuine_weight_initialization
+
+    with genuine_weight_initialization():
+        model = tiny_model(num_hidden_layers=6, compress_ratios=[0, 2, 2, 1, 1, 1],
+                           index_source_layer_ids=[1, 3, 5], swiglu_limit=10.0)
+    if dtype != torch.float32:
+        plan = _model_tensor_dtypes(model, dtype)
+        for name, p in model.named_parameters():
+            p.data = p.detach().to(plan.get(name, dtype))
+    if grouped:
+        grouped_experts.use(model)
+    fit = torch.randint(0, 32, (4, 8), generator=torch.Generator().manual_seed(6379))
+    dense = {n: m for n, m in model.named_modules() if isinstance(m, torch.nn.Linear) and ".indexer." not in n}
+    stacks = {i: (layer.ffn.experts, {
+        parent: {e: tuple(f"{i}.{e}.{role}" for role in roles) for e in range(4)}
+        for parent, roles in (("gate_up_proj", ("gate", "up")), ("down_proj", ("down",)))})
+              for i, layer in enumerate(model.model.layers)}
+    return model, fit, dense, stacks
+
+
+def test_streamed_routes_and_collapsed_head_match_native_prefill():
+    from contextlib import contextmanager
+    from prismaquant.layer_major import prelude_hidden, tail_logits, verify_boundary
+    from prismaquant.pact_campaign_probe import capture_routes
+
+    model, fit, _, stacks = boundary_draw()
+    experts = {i: m for i, (m, _) in stacks.items()}
+    verify_boundary(model, fit[0])
+    ids = fit[:2]
+    h = prelude_hidden(model, ids)
+    assert h.shape == (2, 8, 4, 32)
+    saved = []
+    with model.model.layers[-1].register_forward_hook(lambda m, a, out: saved.append(out)):
+        expected = model(ids).logits
+    assert saved[0].shape == (2, 8, 32)
+    assert torch.equal(tail_logits(model, ids, saved[0]), expected)
+    native = capture_routes(model, experts, {"fit": fit}, batch=2)
+
+    @contextmanager
+    def stream(i, ahead):
+        with ExitStack() as scope:
+            for j, module in experts.items():
+                if i != j:
+                    scope.enter_context(module.register_forward_pre_hook(lambda *_: pytest.fail("unloaded layer")))
+            yield
+
+    actual = capture_routes(model, experts, {"fit": fit}, batch=2, stream=stream)
+    assert len(native) == 12 and actual.keys() == native.keys()
+    assert all(torch.equal(actual[k], v) for k, v in native.items())
 
 
 @pytest.mark.parametrize("config,model_type", [
