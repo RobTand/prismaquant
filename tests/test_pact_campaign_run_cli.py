@@ -111,13 +111,89 @@ def test_cpu_join_has_its_own_placement_and_claims(name):
     assert join.gpus == 0 and join.exclusive is None
 
 
-def configure(spec, **settings):
+@pytest.mark.parametrize("name,limits", [
+    ("stage1[0]", (86400, 86400)),
+    ("wire[0]", (28800, 28800)),
+    ("wire[1]", (3600, 7200)),
+    ("wire", (900, 900)),
+    ("stage2", (1200, 1200)),
+])
+def test_time_limits_follow_the_most_specific_scope(name, limits):
+    from prismaquant.pact_campaign_reconcile import _stage_resources
+
+    profile = dict(resources=dict(output_bytes=1, walltime_s=1800), stages={
+        "stage1": dict(ttl_s=86400), "wire": dict(ttl_s=14400),
+        "wire[0]": dict(walltime_s=28800), "wire[1]": dict(walltime_s=3600, ttl_s=7200),
+        "join-wire": dict(ttl_s=900), "stage2": dict(ttl_s=3600), "join-stage2": dict(walltime_s=1200)})
+    req = _stage_resources(profile, name)
+    assert (req.walltime_s, req.ttl_s) == limits
+
+
+def configure(spec, *, section="execution", **settings):
     path = Path(spec)
-    config = path.parent / "execution"
+    config = path.parent / section
     config.write_text(json.dumps(json.loads(config.read_bytes()) | settings))
     doc = json.loads(path.read_bytes())
-    doc["execution"]["sha256"] = sha256(config.read_bytes()).hexdigest()
+    doc[section]["sha256"] = sha256(config.read_bytes()).hexdigest()
     path.write_text(json.dumps(doc))
+
+
+@pytest.fixture
+def dry_stage3(tmp_path, monkeypatch, capsys):
+    from prismaquant import pact_campaign_plan
+
+    topology = dict(blocks=[dict(module="a", members=["a"])])
+    plan = dict(fixed_members={}, stacks={}, topology_sha256="a" * 64)
+    monkeypatch.setattr(pact_campaign_plan, "campaign_plan_documents", lambda *_: (plan, topology))
+    monkeypatch.setattr(dag_flux_backend, "FluxBackend", lambda *a: pytest.fail("opened backend"))
+    args = recipe(tmp_path)
+
+    def preview(stage, *, error=None, **overrides):
+        configure(args[0], **overrides)
+        assert pact_campaign.main(["run", *args, "--until", stage, "--dry-run"]) == (2 if error else 0)
+        output = capsys.readouterr().out
+        assert not Path(args[1]).exists()
+        if error:
+            assert error in output
+        else:
+            return json.loads(output)["nodes"][stage]["resources"]
+
+    return args[0], preview
+
+
+@pytest.mark.parametrize("common,override,expected", [
+    ({}, {}, "aarch64"),
+    (dict(placement="x86_64"), {}, "aarch64"),
+    (dict(placement="portable"), dict(placement="host:sparky"), "host:sparky"),
+    ({}, dict(placement="x86_64"), None),
+])
+def test_fill_control_select_requires_a_spark(dry_stage3, tmp_path, common, override, expected):
+    spec, preview = dry_stage3
+    configure(spec, section="selection", select=dict(fill_control={}))
+    gpu_stages = {name: dict(placement="aarch64") for name in ("capture", "stage1", "measure", "stage4")}
+    config = dict(resources=dict(output_bytes=1, filesystem=str(tmp_path), **common),
+                  stages=gpu_stages | {"select": override})
+    if expected is None:
+        preview("select", error="select placement differs from eligible workers", **config)
+    else:
+        req = preview("select", **config)
+        assert (req["placement"], req["gpus"]) == (expected, 0)
+
+
+@pytest.mark.parametrize("placement,lease", [("aarch64", "gb10"), ("host:sparky", "sparky")])
+def test_large_cpu_solve_keeps_its_lease(dry_stage3, placement, lease):
+    _, preview = dry_stage3
+    req = preview("solve", stages=dict(solve=dict(placement=placement, memory_gib=64, exclusive="gb10")))
+    assert (req["placement"], req["memory_gib"], req["gpus"], req["exclusive"]) == (placement, 64, 0, lease)
+
+
+@pytest.mark.parametrize("stage,override,error", [
+    ("price", dict(gpus=1), "price does not use a GPU"),
+    ("solve", dict(placement="x86_64", exclusive="gb10"), "no worker for placement x86_64 and lease gb10"),
+])
+def test_stage3_rejects_invalid_resources(dry_stage3, stage, override, error):
+    _, preview = dry_stage3
+    preview(stage, stages={stage: override}, error=error)
 
 
 @pytest.mark.parametrize("python", ["python3", "non-executable", "/bin/true", {}, {"default": "python3"},

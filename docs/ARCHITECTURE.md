@@ -26271,10 +26271,12 @@ The joins require all rows. Stage 1 refuses a mix of observed and absent numeric
 The canary joins one uniform arm to establish execution order. Only the full Stage 2 join uses
 `measurement.join.affine_latency`. It reuses the canary census and trials with their original pins.
 The controller defaults `price`, `solve` and `select` to `x86_64` with zero GPUs.
-Selection with `fill_control` still needs a Spark. Set `execution.stages.<stage>.placement` to override the default.
+Selection with `fill_control` uses the Spark pool. Its stage placement can select a worker in that pool.
+Set `execution.stages.<stage>.exclusive` to request a Spark lease for a CPU stage.
 
 Set positive integer `walltime_s` and `ttl_s` in `execution.resources` or `execution.stages` by stage or exact row name.
-Flux enforces the wall time. The exclusive lease uses the TTL. If only one limit is present, it sets both.
+Flux enforces the wall time. The exclusive lease uses the TTL.
+At each scope, one limit sets both values. Set both limits at the same scope to give them different values.
 The defaults are 24 hours for capture and Stage 1, 12 for Stage 4 and six for route capture,
 wire, export, measurement, solve, package and verification. Price and selection get two hours.
 CPU joins and other stages get one hour. An expired lease does not prove that the worker stopped.

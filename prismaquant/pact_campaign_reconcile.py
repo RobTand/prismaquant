@@ -146,27 +146,44 @@ def _recipe(spec, until):
     return raw, docs
 
 
+def _time_limits(layer):
+    if "walltime_s" in layer and "ttl_s" not in layer:
+        return layer | {"ttl_s": layer["walltime_s"]}
+    if "ttl_s" in layer and "walltime_s" not in layer:
+        return layer | {"walltime_s": layer["ttl_s"]}
+    return layer
+
+
 def _stage_resources(profile, name, placement=None, allowed_hosts=None):
     stage = stage_of(name)
     overrides = profile.get("stages", {})
-    values = profile["resources"] | overrides.get(stage, {}) | overrides.get(name, {})
+    common = _time_limits(profile["resources"])
+    if stage == "select" and placement is not None:
+        common = common | {"placement": placement}
+    values = common | _time_limits(overrides.get(stage, {})) | _time_limits(overrides.get(name, {}))
     if name in JOINS:
         if stage in GPU:
             # Only placement carries over from a GPU row to its CPU join.
-            values = dict(profile["resources"], placement=values.get("placement", "portable"))
-        values.update(overrides.get(f"join-{name}", {}))
+            values = dict(common, placement=values.get("placement", "portable"))
+        values.update(_time_limits(overrides.get(f"join-{name}", {})))
         values.update(gpus=0, exclusive=None)
     elif stage in {"price", "solve", "select"}:
-        values.update(gpus=0, exclusive=None)
-        values.setdefault("placement", placement or "x86_64")
+        values.setdefault("gpus", 0)
+        require(values["gpus"] == 0, f"{stage} does not use a GPU")
+        values.setdefault("placement", "x86_64")
     elif stage in GPU or placement:
         values.setdefault("gpus", 1)
         require(values["gpus"] == 1, f"{stage} requires one device")
         if placement:
             values["placement"] = placement
-        host = values.get("placement", "")
-        if host.startswith("host:") and values.get("exclusive") == "gb10":
-            values["exclusive"] = host[5:] if host[5:] in SPARK_PLACEMENT["allowed_hosts"] else None
+    spark_hosts = SPARK_PLACEMENT["allowed_hosts"]
+    host = values.get("placement")
+    if values.get("exclusive") == "gb10" and isinstance(host, str) and host.startswith("host:"):
+        if host[5:] in spark_hosts:
+            values["exclusive"] = host[5:]
+        elif stage == "wire" and placement:
+            # The GB10 lease applies only to Spark wire producers.
+            values["exclusive"] = None
     if values.get("gpus"):
         values.setdefault("placement", "aarch64")
     if stage == "measure":
@@ -175,14 +192,14 @@ def _stage_resources(profile, name, placement=None, allowed_hosts=None):
     if stage == "export-arm":
         values.setdefault("placement", "x86_64")
     seconds = 3600 if name in JOINS else 3600 * STAGE_HOURS.get(stage, 1)
-    values.setdefault("walltime_s", values.get("ttl_s", seconds))
-    values.setdefault("ttl_s", values["walltime_s"])
+    values.setdefault("walltime_s", seconds)
+    values.setdefault("ttl_s", seconds)
     req = ResourceReq(**values)
-    if req.gpus:
+    if req.gpus and allowed_hosts is None and stage != "wire":
+        allowed_hosts = spark_hosts
+    if req.gpus or req.exclusive or allowed_hosts is not None:
         from .dag_flux_backend import worker_hosts
         hosts = worker_hosts(req)
-        if allowed_hosts is None and stage != "wire":
-            allowed_hosts = SPARK_PLACEMENT["allowed_hosts"]
         require(allowed_hosts is None or set(hosts) <= set(allowed_hosts), f"{stage} placement differs from eligible workers")
     require(req.output_bytes > 0, f"missing byte claim for {stage}")
     return req
@@ -395,13 +412,13 @@ def _graph(docs, out, until, source):
     def build(name):
         stage = stage_of(name)
         row = rows.get(stage, {}).get(name)
-        placement = row and row["placement"]["placement"]
+        location = row["placement"] if row else {}
         if stage == "export-arm" and policy.get("export", {}).get("device") == "cuda":
-            placement = "aarch64"
+            location = SPARK_PLACEMENT
         if stage == "select" and docs["selection"].get("select", {}).get("fill_control") is not None:
-            placement = "aarch64"
+            location = SPARK_PLACEMENT
         return Node((*launcher, "--worker", stage),
-                    resource_req=_stage_resources(profile, name, placement, row and row["placement"]["allowed_hosts"]),
+                    resource_req=_stage_resources(profile, name, location.get("placement"), location.get("allowed_hosts")),
                     revision=revisions.get(name),
                     input_pins=dict(code=codec.sha256(source), output_root=codec.sha256(str(out))))
 

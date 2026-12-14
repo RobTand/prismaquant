@@ -400,12 +400,29 @@ def test_wire_speeds_and_discrete_shape_admission(tmp_path):
 
     assert split() == {"aarch64-cuda": 334, "x86_64-rocm": 146}
     assert split(wire_speeds={"celestia": 1}) == {"aarch64-cuda": 320, "x86_64-rocm": 160}
-    for invalid in ({"celestia": True}, {"celestia": 0}, {"celestia": float("inf")}, {"unknown": 1}):
+    for invalid in ({"celestia": True}, {"celestia": 0}, {"celestia": float("inf")}, {"unknown": 1},
+                    dict.fromkeys(("sparky", "sparklina"), 1e308)):
         with pytest.raises(ValueError, match="speed"):
             split(wire_speeds=invalid)
     del units["u123"]["cols"]
     with pytest.raises(ValueError, match="shape for u123"):
         split()
+
+
+@pytest.mark.parametrize("stage,options,error", [
+    ("stage1", dict(stage1_planning={}, layers_per_shard=1), "stage1_planning requires Stage 1 without layers_per_shard"),
+    ("wire-shard", dict(stage1_planning={}), "stage1_planning requires Stage 1 without layers_per_shard"),
+    ("wire-shard", dict(wire_speeds=[]), "wire_speeds must name eligible hosts"),
+    ("wire-shard", dict(wire_speeds={"sparky": 1}), "wire_speeds must name eligible hosts"),
+])
+def test_shard_planner_rejects_invalid_options(tmp_path, stage, options, error):
+    from prismaquant.pact_campaign_jobs import shard_rows
+
+    plan = dict(stacks={}, fixed_members={})
+    topology = dict(blocks=[dict(module="a", members=["a"])])
+    spec = dict(stage=stage, experts_per_shard=1, measurement={}, **options)
+    with pytest.raises(ValueError, match=error):
+        list(shard_rows(spec, tmp_path, plan, topology))
 
 
 @pytest.mark.parametrize("sparse", [True, False])
@@ -447,7 +464,12 @@ def test_b2_spans_use_original_wire_bounds_and_slice_cells(tmp_path, campaign_ch
         request = graph.prepare(name, parents)
         out = tmp_path / name
         row = request.pop("row")
-        jobs.jobs(dict(request, stage="stage1", work_dir=str(tmp_path / "work")), tmp_path, out, out, shard_row=row)
+        spec = dict(request, stage="stage1", work_dir=str(tmp_path / "work"))
+        if start == 0:
+            invalid = dict(spec, measurement=spec["measurement"] | {"early_stop_bounds": []})
+            with pytest.raises(ValueError, match="early_stop_bounds must be an object"):
+                jobs.jobs(invalid, tmp_path, out, out, shard_row=row)
+        jobs.jobs(spec, tmp_path, out, out, shard_row=row)
         job, = json.loads((out / "jobs.json").read_bytes())
         payload = read_pin(out, job["spec"])
         expected = {}

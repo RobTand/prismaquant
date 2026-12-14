@@ -1,7 +1,7 @@
 """Write measurement job inputs without opening a CUDA device or starting vLLM."""
 from collections import Counter, defaultdict
 from itertools import groupby, pairwise, permutations, product
-from math import ceil, inf
+from math import ceil, inf, isfinite
 from os.path import commonpath
 from pathlib import Path
 import re
@@ -519,6 +519,8 @@ def _shard_groups(spec, base, plan, blocks, common):
     from .pact_campaign_plan import requested_formats
     stage = spec["stage"]
     planned = "stage1_planning" in spec
+    require(not planned or (stage == "stage1" and "layers_per_shard" not in spec),
+            "stage1_planning requires Stage 1 without layers_per_shard")
     layer_width = spec.get("layers_per_shard")
     bundled = planned or "layers_per_shard" in spec
     prefix = "wire" if stage == "wire-shard" else "b2"
@@ -596,9 +598,9 @@ def _wire_estimate(inputs, blocks, shapes, recipes):
 def _wire_platforms(groups, platforms, plan, blocks, speeds):
     shapes = wire_unit_shapes(plan)
     recipes = {fmt: (entry["grid"], entry["q256"]) for fmt, entry in plan.get("format_entries", {}).items()}
-    require(isinstance(speeds, dict) and speeds.keys() <= {h.name for p in platforms for h in WIRE_HOSTS[p]},
-            "wire_speeds must name eligible hosts")
-    capacity = {p: sum(h.relative_speed(speeds) for h in WIRE_HOSTS[p]) for p in platforms}
+    capacity = {p: sum((h.relative_speed(speeds) for h in WIRE_HOSTS[p]), 0.0) for p in platforms}
+    for p, cap in capacity.items():
+        require(isfinite(cap) and cap > 0, f"invalid wire speed capacity for {p}")
     load = Counter()
     estimates = [_wire_estimate(inputs, blocks, shapes, recipes) for _, inputs, _ in groups]
     # Keep all jobs in the same work units when a plan lacks shape metadata.
@@ -623,6 +625,9 @@ def shard_rows(spec, base, plan, topology):
     """Plan the same row names, bounds and placement before any wire files exist."""
     common = spec["measurement"] | {k: spec[k] for k in ("plan_inputs", "topology", "refinement_domain") if k in spec}
     platforms = sorted((plan.get("environment") or {}).get("producers", {})) if spec["stage"] == "wire-shard" else []
+    speeds = spec.get("wire_speeds", {})
+    require(isinstance(speeds, dict) and speeds.keys() <= {h.name for p in platforms for h in WIRE_HOSTS[p]},
+            "wire_speeds must name eligible hosts")
     blocks = refinement_blocks(plan, topology, common, base)
     groups = _shard_groups(spec, base, plan, blocks, common)
     assigned = {}
@@ -634,7 +639,7 @@ def shard_rows(spec, base, plan, topology):
                 require(all(type(unit.get(k)) is int and unit[k] > 0 for k in ("rows", "cols")),
                         f"missing or invalid wire shape for {name}")
         groups = list(groups)
-        assigned = _wire_platforms(groups, platforms, plan, {b["module"]: b for b in blocks}, spec.get("wire_speeds", {}))
+        assigned = _wire_platforms(groups, platforms, plan, {b["module"]: b for b in blocks}, speeds)
     for i, (name, inputs, host) in enumerate(groups):
         platform, peak = assigned[i] if platforms else ("aarch64-cuda", 0)
         if platforms and any(s["block"] in plan["stacks"] for s in inputs.get("shards", [inputs])):
@@ -853,7 +858,9 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
         payload = job_pins(fields, base, directories=directories)
         if shards is not None:
             payload["shards"] = job_pins(shards, base, directories=wires)
-        if stage == "stage1" and (bounds := payload.get("early_stop_bounds")):
+        if stage == "stage1" and "early_stop_bounds" in payload:
+            bounds = payload["early_stop_bounds"]
+            require(isinstance(bounds, dict), "early_stop_bounds must be an object")
             selected = {}
             for part in shards or [inputs]:
                 if "unit_formats" in part:
