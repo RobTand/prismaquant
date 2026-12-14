@@ -542,7 +542,16 @@ def streamed_gate(plan, spec, base, output, gate_ids, *, device):
 
     guard = campaign_capture_guard(device)
     with capture_teacher(plan, spec, base, output, guard, force_streamed=True) as (model, profile, stream), torch.no_grad():
-        groups = gate_ids.to(device).split(campaign_experts(plan)[1])
+        backend, batch = campaign_experts(plan)
+        modules = {profile.live_to_recipe_name(k): m for k, m in model.named_modules()}
+        stacks = set(plan.get("stacks", ())) | {k for k, m in modules.items() if getattr(m, "has_gate", None) is not None}
+        for name in stacks:
+            config = getattr(modules[name], "config", None)
+            if backend == "eager" and getattr(config, "_experts_implementation", None):
+                config._experts_implementation = backend
+            require((getattr(config, "_experts_implementation", None) or "eager") == backend,
+                    "different streamed teacher expert backend")
+        groups = gate_ids.to(device).split(batch)
         hidden = _stream_decoder(model, groups, stream)
         head = model.get_submodule(profile.live_output_head_name())
         project = head.forward

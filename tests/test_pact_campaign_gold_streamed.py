@@ -76,14 +76,14 @@ def _teacher_checkpoint(root, monkeypatch):
     plan = dict(model=str(source), index_sha256=index["sha256"], config_sha256=cfg["sha256"],
                 tensor_parallel=1, shared_files=shared)
     spec = dict(source_digest_cache=str(root / "cache"), source_files=write(root, "files", codec.encoded(shards)))
-    return source, model, plan, spec
+    return source, plan, spec
 
 
 def test_native_stream_matches_full_causal_lm_and_binds_the_receipt(tmp_path, monkeypatch):
-    from prismaquant.model_profiles import profile_from_model
+    from prismaquant.row_embedding import RowEmbedding
 
     root = tmp_path
-    source, model, plan, inputs = _teacher_checkpoint(root, monkeypatch)
+    source, plan, inputs = _teacher_checkpoint(root, monkeypatch)
     ids = torch.randint(3, 32, (2, 18), generator=torch.Generator().manual_seed(6404))
     gate = write(root, "ids", save(dict(input_ids=ids)))
     files = {f"reference-{i}.py": write(source, f"reference-{i}.py", str(i).encode())["sha256"] for i in range(5)}
@@ -102,9 +102,17 @@ def test_native_stream_matches_full_causal_lm_and_binds_the_receipt(tmp_path, mo
     scope = gold.stage4_scope(spec, root)
     resident, streamed = tmp_path / "resident", tmp_path / "streamed"
     resident.mkdir()
-    profile_from_model(model).prepare_teacher_model(model)
-    with torch.no_grad():
-        full = [model(input_ids=row[None], use_cache=False).logits[0] for row in ids]
+    # Reload both paths from the checkpoint so strict FP32 slots and rotary buffers follow the loader policy.
+    model, _, _ = probe.native_teacher(plan, spec, root, resident, device="cpu",
+                                       resource_check=probe.campaign_capture_guard("cpu").check)
+    model.config._experts_implementation = "eager"
+    try:
+        with torch.no_grad():
+            full = [model(input_ids=row[None], use_cache=False).logits[0] for row in ids]
+    finally:
+        for module in model.modules():
+            if isinstance(module, RowEmbedding):
+                module.close()
     expected = [dict(token=int(x[-1].argmax()), logp=float(x[-1].float().log_softmax(-1).max())) for x in full]
     samples, logits = iter(expected), iter(full)
 

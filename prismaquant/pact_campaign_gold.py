@@ -331,14 +331,16 @@ def payload_accounting(plan, priced, containers):
     return wire, 8 * (wire - sum(priced["fixed_frames"].values())) / priced["quantizable_params"]
 
 
-def stage4_scope(spec, base, *, stage2=None):
+def stage4_scope(spec, base):
+    return _receipt_scope(spec, base, read_pin(base, spec["receipt"]))
+
+
+def _receipt_scope(spec, base, stage2):
     from .commingling_receipt import ComminglingScope
 
     scope = ComminglingScope.parse(read_pin(base, spec["scope"]))
     require(scope.tessera_serve_mode == "resident", "Stage 4 requires a resident Stage 2 scope")
     require(scope.profile_sha256 == spec["plan_inputs"]["sha256"], "Stage 4 plan differs from Stage 2 scope")
-    if stage2 is None:
-        stage2 = read_pin(base, spec["receipt"])
     require(ComminglingScope.parse(stage2["scope"]).digest() == scope.digest()
             and spec["gate_ids"]["sha256"] == stage2["evidence"]["gate_ids"]["sha256"],
             "gate windows or receipt differ from Stage 2")
@@ -357,7 +359,7 @@ def _stage4_gate(spec, base, plan, scope=None):
     stage2 = read_pin(base, receipt_pin)
     receipt_dir = pin(base, receipt_pin).path.parent
     if _reference_mode(plan, spec) == TEACHER_REFERENCE_STREAMED:
-        pinned = stage4_scope(spec, base, stage2=stage2)
+        pinned = _receipt_scope(spec, base, stage2)
         require((scope is None or scope.digest() == pinned.digest()) and read_pin(base, spec["plan_inputs"]) == plan,
                 "streamed teacher plan or scope differs")
         scope = pinned
