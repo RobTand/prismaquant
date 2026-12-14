@@ -162,6 +162,20 @@ def test_pread_batch_disjoint_ranges_and_empty_destinations(tmp_path, workers):
         buffers[0].extend(b"!")  # the export ended
 
 
+def test_pread_batch_large_permutation(tmp_path):
+    # Four readers and less than 32 MiB of batch data, including native arrays.
+    n = 200_000
+    path = tmp_path / "many"
+    data = _data(n)
+    path.write_bytes(data)
+    out = bytearray(n)
+    with path.open("rb") as file:
+        fd = file.fileno()
+        spans = ((fd, i, 0, (i % 2) * (n // 2) + i // 2, 1) for i in range(n))
+        io_rs.pread_batch([out], spans, workers=4)
+    assert out == data[::2] + data[1::2]
+
+
 def test_pread_batch_rejects_bad_spans_and_releases_exports(tmp_path):
     path = tmp_path / "source"
     path.write_bytes(b"abc")

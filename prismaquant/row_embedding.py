@@ -178,34 +178,42 @@ class RowEmbedding(nn.Module):
         return (files, frozenset(self.tensor_names), self.num_embeddings, self.embedding_dim,
                 self.source_dtype, self.scale_dtype, self.scale_cols, self.block_size, self._watched_metadata)
 
+    def _row_layout(self):
+        yield self.embedding_dim, self.source_dtype
+        if self.scale_cols:
+            yield self.scale_cols, self.scale_dtype
+
     def _read_rows(self, unique):
         rows = unique.tolist()
-        buffers = [torch.empty((len(rows), self.embedding_dim), dtype=self.source_dtype, device="cpu")]
-        if self.scale_cols:
-            buffers.append(torch.empty((len(rows), self.scale_cols), dtype=self.scale_dtype, device="cpu"))
-        groups, touched = [], set()
+        buffers = [torch.empty((len(rows), cols), dtype=dtype, device="cpu") for cols, dtype in self._row_layout()]
+        groups = []
         lo = 0
         for (first, planes), end in zip(self.parts, self.ends):
             hi = bisect_left(rows, end, lo)
             if hi > lo:
                 groups.append((first, planes, lo, hi))
-                touched.update(bound for bound, _ in planes)
                 lo = hi
+        touched = dict.fromkeys(bound for _, planes, _, _ in groups for bound, _ in planes)
         for bound in touched or self._descriptors:
             bound.require_unchanged(phase="after binding")
-        if groups:
-            spans = (span for plane, buf in enumerate(buffers)
-                     for span in _plane_spans(groups, rows, plane, buf.size(1) * buf.element_size()))
-            io_rs.pread_batch([buf.view(torch.uint8).numpy() for buf in buffers], spans)
-        for bound in touched:
-            bound.require_unchanged(phase="during lookup")
-        self._require_watched_metadata_unchanged(phase="during lookup")
+        try:
+            if groups:
+                spans = (span for plane, buf in enumerate(buffers)
+                         for span in _plane_spans(groups, rows, plane, buf.size(1) * buf.element_size()))
+                io_rs.pread_batch([buf.view(torch.uint8).numpy() for buf in buffers], spans)
+        finally:
+            for bound in touched:
+                bound.require_unchanged(phase="during lookup")
+            self._require_watched_metadata_unchanged(phase="during lookup")
         return buffers
 
     def _raw_rows(self, unique, *, prefetch=False):
-        if len(unique) and (unique[0] < 0 or unique[-1] >= self.num_embeddings):
-            row = unique[0] if unique[0] < 0 else unique[-1]
-            raise IndexError(f"embedding row {row} outside [0, {self.num_embeddings})")
+        if unique.is_floating_point() or unique.is_complex() or unique.dtype == torch.bool:
+            raise TypeError("embedding row IDs must be integers")
+        if len(unique):
+            for row in (unique[0].item(), unique[-1].item()):
+                if not 0 <= row < self.num_embeddings:
+                    raise IndexError(f"embedding row {row} outside [0, {self.num_embeddings})")
         cache = self._draw_cache
         if cache is None or not len(unique):
             return self._read_rows(unique)
@@ -215,14 +223,14 @@ class RowEmbedding(nn.Module):
         return row_embedding_draw_cache(self, max_bytes=max_bytes)
 
     def prefetch(self, ids):
-        """Gather a tensor or iterable of ID tensors once in the active draw."""
+        """Gather a tensor or iterable of ID tensors. Return False if the draw cannot fit."""
         if self._draw_cache is None:
             raise RuntimeError("embedding prefetch requires an active draw cache")
         self._require_watched_metadata_unchanged(phase="after binding")
         if not torch.is_tensor(ids):
             parts = [part.detach().cpu().reshape(-1) for part in ids]
             ids = torch.cat(parts) if parts else torch.empty(0, dtype=torch.long, device="cpu")
-        self._raw_rows(torch.unique(ids.detach().cpu(), sorted=True), prefetch=True)
+        return self._raw_rows(torch.unique(ids.detach().cpu(), sorted=True), prefetch=True) is not None
 
     def forward(self, ids, *, submit_read=None):
         """Accept the teacher's submit_read binding. Rust schedules every read."""
@@ -271,12 +279,17 @@ class _DrawCache:
             self.hits += 1
             return batches[key]
         self.misses += 1
+        size = unique.nbytes + len(unique) * sum(cols * dtype.itemsize for cols, dtype in table._row_layout())
+        if prefetch and self.bytes_cached + size > self.max_bytes:
+            table.require_unchanged()
+            return None
         buffers = table._read_rows(unique)
-        size = unique.nbytes + sum(buf.nbytes for buf in buffers)
         with self._lock:
             if table._draw_cache is self and key not in batches and self.bytes_cached + size <= self.max_bytes:
                 batches[key] = (unique.clone(), buffers) if prefetch else buffers
                 self.bytes_cached += size
+            elif prefetch:
+                return None
         return buffers
 
 

@@ -52,13 +52,28 @@ def test_one_batch_across_shards_and_prefetched_subsets(make_table, source, outp
     assert io_rs.calls["pread_batch"] == before + 1
     budget = 5 * (8 + 64 * source.itemsize + (2 if source == torch.float8_e4m3fn else 0))
     with table.draw_cache(max_bytes=budget) as cache:
-        table.prefetch(iter(ids))
+        assert table.prefetch(iter(ids))
         assert cache.bytes_cached == budget
         for subset in (ids[1], ids[:, ::2], ids.flip(0), ids[0, 2]):
             assert torch.equal(table(subset).view(torch.uint8), expected[subset].view(torch.uint8))
         assert (cache.hits, cache.misses) == (4, 1)
         assert io_rs.calls["pread_batch"] == before + 2
     assert cache.bytes_cached == 0
+
+
+def test_prefetch_checks_ids_and_budget_before_reading(make_table):
+    table, expected = make_table()
+    ids = torch.tensor([0, 3, 4])
+    before = io_rs.calls["pread_batch"]
+    with table.draw_cache(max_bytes=3 * (64 * 4 + 8) - 1) as cache:
+        assert not table.prefetch(ids)
+        for bad in (torch.tensor([float("nan")]), ids.float()):
+            with pytest.raises(TypeError, match="integers"):
+                table(bad)
+        assert io_rs.calls["pread_batch"] == before
+        assert torch.equal(table(ids), expected[ids])
+        assert cache.bytes_cached == 0
+        assert io_rs.calls["pread_batch"] == before + 1
 
 
 def test_automatic_replay_of_interleaved_batches(make_table):
