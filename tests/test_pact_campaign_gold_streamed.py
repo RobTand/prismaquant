@@ -1,5 +1,6 @@
 """Stage 4 CPU contracts. One math thread, one read worker and a 4 GiB capture budget per test."""
 from dataclasses import replace
+import os
 from statistics import mean
 from threading import Event, current_thread
 from types import SimpleNamespace
@@ -7,7 +8,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from safetensors.torch import save
+from safetensors.torch import save, save_file
 
 from prismaquant import pact_campaign_gold as gold, pact_campaign_probe as probe
 from prismaquant.commingling_receipt import ComminglingScope
@@ -24,38 +25,86 @@ def _probe(logits, score=lambda x: (x, {})):
 
 def _runtime(scope):
     return dict(tp=scope.tensor_parallel, contract_sha256=scope.contract_sha256, image_digest=scope.runtime_image_digest,
-                tessera_commit=scope.tessera_commit, execution_mode=scope.execution_mode, flags=scope.runtime_flags,
+                tessera_commit=scope.tessera_commit, execution_mode=scope.execution_mode, flags=dict(scope.runtime_flags),
                 decode_once=scope.tessera_e4m3_decode_once)
 
 
+def _teacher_checkpoint(root, monkeypatch):
+    from prismaquant.model_runtime import genuine_weight_initialization, initialize_model_runtime
+    from prismaquant.ngram_source import verify_replica
+    from prismaquant.pact_campaign_io import INDEX
+    from tests.native_source_contract_fixtures import producer_cpu_guard
+
+    initialize_model_runtime()
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForCausalLM
+
+    config = Qwen4ExpTextConfig(
+        vocab_size=32, hidden_size=16, num_hidden_layers=2, hc_count=2, hc_lowrank=4,
+        moe_intermediate_size=16, shared_expert_intermediate_size=16, num_attention_heads=2,
+        num_key_value_heads=1, head_dim=8, linear_conv_kernel_dim=4, linear_key_head_dim=8,
+        linear_value_head_dim=8, linear_num_key_heads=2, linear_num_value_heads=2,
+        num_experts=2, num_experts_per_tok=1, layer_types=["linear_attention", "full_attention"],
+        indexer_n_heads=2, indexer_kv_heads=1, indexer_head_dim=8, indexer_budget=4,
+        indexer_compress_ratio=2, ple_layer_ids=[1], ngram_size=2, heads_per_ngram=2,
+        ngram_vocab_size_base=11, make_ngram_vocab_size_divisible_by=2, eos_token_id=2,
+        rope_parameters=dict(rope_type="default", rope_theta=10000.0, mrope_section=[1, 1, 2]),
+        attn_implementation="eager", experts_implementation="eager")
+    config.architectures = ["Qwen4ExpForCausalLM"]
+    with torch.random.fork_rng(devices=[]), genuine_weight_initialization():
+        torch.manual_seed(6404)
+        model = Qwen4ExpForCausalLM(config).eval().bfloat16()
+    source, replica = root / "source", root / "replica"
+    cfg = write(source, "config.json", codec.encoded(config.to_dict()))
+    weights = model.state_dict()
+    rows, = (name for name in weights if name.endswith("ngram_embedding.weight"))
+    row_map = {rows: "rows.safetensors"}
+    write(replica, "ngram.index.json", codec.encoded(dict(weight_map=row_map)))
+    save_file({rows: weights.pop(rows)}, source / "rows.safetensors")
+    save_file(weights, source / "body.safetensors")
+    table = dict.fromkeys(weights, "body.safetensors") | row_map
+    index = write(source, INDEX, codec.encoded(dict(weight_map=table)))
+    shards = {name: file_sha256hex(source / name) for name in set(table.values())}
+    row_pin = write(replica, "rows.safetensors", (source / "rows.safetensors").read_bytes())
+    binding = verify_replica(source, replica)
+    write(replica, "row-binding.json", codec.encoded(binding))
+    shared = dict(files={row_pin["path"]: dict(source=str(replica / row_pin["path"]), sha256=row_pin["sha256"])},
+                  weight_map=row_map, row_binding=binding)
+    guard = producer_cpu_guard(root, monkeypatch)
+    monkeypatch.setattr(probe, "campaign_capture_guard", lambda device: guard)
+    monkeypatch.setattr(os, "statvfs", lambda _: SimpleNamespace(f_flag=os.ST_RDONLY))
+    plan = dict(model=str(source), index_sha256=index["sha256"], config_sha256=cfg["sha256"],
+                tensor_parallel=1, shared_files=shared)
+    spec = dict(source_digest_cache=str(root / "cache"), source_files=write(root, "files", codec.encoded(shards)))
+    return source, model, plan, spec
+
+
 def test_native_stream_matches_full_causal_lm_and_binds_the_receipt(tmp_path, monkeypatch):
-    from tests.test_native_teacher_auth_5926 import _qwen4_campaign
     from prismaquant.model_profiles import profile_from_model
 
-    env = _qwen4_campaign(tmp_path, monkeypatch, with_replica=True)
-    monkeypatch.setattr(probe, "campaign_capture_guard", lambda device: env.guard)
-    root = env.base
+    root = tmp_path
+    source, model, plan, inputs = _teacher_checkpoint(root, monkeypatch)
     ids = torch.randint(3, 32, (2, 18), generator=torch.Generator().manual_seed(6404))
     gate = write(root, "ids", save(dict(input_ids=ids)))
-    files = {f"reference-{i}.py": write(env.source, f"reference-{i}.py", str(i).encode())["sha256"] for i in range(5)}
-    plan = dict(env.plan, tensor_parallel=1, reference_impl_files=files)
+    files = {f"reference-{i}.py": write(source, f"reference-{i}.py", str(i).encode())["sha256"] for i in range(5)}
+    plan["reference_impl_files"] = files
     plan_pin = write(root, "plan", codec.encoded(plan))
     receipt = receipt_fixture(root)
     protocol = write(root, "protocol", b"{}")
     receipt["evidence"].update(protocol=protocol, gate_ids=gate)
     receipt["scope"].update(profile_sha256=plan_pin["sha256"], protocol_sha256=protocol["sha256"],
-        checkpoint_sha256=codec.sha256(read_pin(root, env.spec["source_files"])),
+        checkpoint_sha256=codec.sha256(read_pin(root, inputs["source_files"])),
         runtime_flags={"engine_options": codec.text(dict(dtype="bfloat16"))},
         operators={"proj": op_row(BF, "proj", ["proj"], [1024])})
-    spec = dict(env.spec, gate_ids=gate, kind="teacher", arm="teacher", plan_inputs=plan_pin,
+    spec = dict(inputs, gate_ids=gate, kind="teacher", arm="teacher", plan_inputs=plan_pin,
                 scope=write(root, "scope", codec.encoded(receipt["scope"])),
                 receipt=write(root, "receipt", codec.encoded(receipt)))
     scope = gold.stage4_scope(spec, root)
     resident, streamed = tmp_path / "resident", tmp_path / "streamed"
     resident.mkdir()
-    profile_from_model(env.ref).prepare_teacher_model(env.ref)
+    profile_from_model(model).prepare_teacher_model(model)
     with torch.no_grad():
-        full = [env.ref(input_ids=row[None], use_cache=False).logits[0] for row in ids]
+        full = [model(input_ids=row[None], use_cache=False).logits[0] for row in ids]
     expected = [dict(token=int(x[-1].argmax()), logp=float(x[-1].float().log_softmax(-1).max())) for x in full]
     samples, logits = iter(expected), iter(full)
 
@@ -75,7 +124,7 @@ def test_native_stream_matches_full_causal_lm_and_binds_the_receipt(tmp_path, mo
     assert "reference_mode" not in legacy and "teacher_reference_mode" not in a
     assert index["reference_mode"] == b["teacher_reference_mode"] == b["metrics"]["teacher_reference_mode"] == STREAMED
     assert index["reference_impl_sha256"] == codec.sha256(files)
-    assert index["row_binding_sha256"] == codec.sha256(env.binding)
+    assert index["row_binding_sha256"] == codec.sha256(plan["shared_files"]["row_binding"])
     assert index["stage2_receipt_sha256"] == spec["receipt"]["sha256"]
     assert index["windows"] == legacy["windows"] and b["metrics"]["greedy"] == expected
     assert a["metrics"]["nll_per_sample"] == b["metrics"]["nll_per_sample"]
@@ -94,6 +143,12 @@ def test_native_stream_matches_full_causal_lm_and_binds_the_receipt(tmp_path, mo
     verify(index)
     verify(legacy, spec)
     verify(dict(legacy, reference_mode="resident_vllm"), spec)
+    prices = write(root, "prices", codec.encoded(dict(scope_digest=scope.digest())))
+    for request, path, ref in ((spec, streamed, b["teacher_logits"]), (native, resident, a["teacher_logits"])):
+        student = dict(request, kind="uniform", prices=prices, teacher_logits=dict(ref, path=str(path / ref["path"])))
+        with pytest.raises(ValueError, match="reference mode"):
+            gold.served_arm(student, root, tmp_path / "refused", plan, {}, {}, _runtime(scope),
+                            None, None, [], None, scope, {}, contract_raw=None)
     for doc, request in ((index, spec), (legacy, native), (dict(index, reference_mode="unknown"), spec)):
         with pytest.raises(ValueError, match="reference mode"):
             verify(doc, request)
@@ -110,7 +165,7 @@ def test_native_stream_matches_full_causal_lm_and_binds_the_receipt(tmp_path, mo
     with pytest.raises(ValueError, match="gate windows"):
         gold.streamed_teacher_arm(dict(native, gate_ids=write(root, "swap", save(dict(input_ids=ids.flip(0))))),
                                   root, tmp_path / "bad-gate", device="cpu")
-    ref = env.source / "reference-3.py"
+    ref = source / "reference-3.py"
     ref.write_bytes(b"changed")
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         gold.streamed_teacher_arm(native, root, tmp_path / "changed", device="cpu")
@@ -249,7 +304,7 @@ def test_world_rank_ownership_and_dispatch(tmp_path, tp, ep):
                                  lambda *a, **k: (batch, None))[0][phase]["ranks"]
 
     def inventory(batch):
-        return gold._resident_inventory(batch, scope, labels, plan, {})[0]
+        return gold._gold_inventory(batch, scope, labels, plan, {})[0]
 
     def chunks(batch):
         return gold.kl_dispatch_counts(batch, None, 2, scope, launches, image=QWEN4_IMAGE, table=None)
@@ -267,3 +322,12 @@ def test_world_rank_ownership_and_dispatch(tmp_path, tp, ep):
         inventory([*rows[:-1], dict(rows[-1], resident_cuda_bytes=1)])
     with pytest.raises(ValueError, match="rank"):
         inventory([*rows[:-1], dict(rows[-1], backings=[dict(backing, rank=9)])])
+    if ep == 2:
+        with pytest.raises(ValueError, match="operator"):
+            inventory([*rows[:-1], dict(rows[-1], backings=[dict(backing, owners=[dict(module="proj", operator=names[0])])])])
+    head = "proj", dict(module, family=BF, local_shape=(1024, 1024))
+    record = dict(rec, shape="M1:N1024:K1024", policy=BF+":resident", kind="dense", state="served", reason=None)
+    dispatch = [dict(records={"proj": record}, fallback_dispatches=0)]*2
+    qualified = {(k, p): launch for k in names for p in scope.phases}
+    assert gold.kl_dispatch_counts([dict(row, dispatch=dispatch) for row in rows], head, 2, scope, qualified,
+                                   image=QWEN4_IMAGE, table=None) == (2*world, 0)

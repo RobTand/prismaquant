@@ -597,7 +597,7 @@ def matches_serving_scope(runtime, scope):
             and runtime["decode_once"] == scope.tessera_e4m3_decode_once)
 
 
-def _resident_inventory(rows, scope, labels, plan, assignment):
+def _gold_inventory(rows, scope, labels, plan, assignment):
     from .pact_embedding import verify_lookup_storage
 
     tp = scope.tensor_parallel
@@ -792,7 +792,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     verify_served_native_extensions(extensions, binaries, runtime, scope, contract=contract,
                                     expected_bank_sha256=protocol.get("built_extensions_sha256"))
     rows = call("inventory",labels=labels)
-    resident, backings = _resident_inventory(rows, scope, labels, plan, assignment)
+    resident, backings = _gold_inventory(rows, scope, labels, plan, assignment)
     containers = {n:v["container_bytes"] for n,v in modules.items()}
     checkpoint = Path(spec["checkpoint"])
     manifest = read_pin(output, manifest_ref)
