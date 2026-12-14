@@ -178,8 +178,8 @@ def build_parser(*, replay: bool = False) -> argparse.ArgumentParser:
         parser.add_argument(f"--pact-{name}", dest=dest, type=Path, required=True, metavar="PATH")
         parser.add_argument(f"--pact-{name}-sha256", dest=dest + "_sha256", type=sha256_pin, required=True, metavar="SHA256")
     parser.add_argument("--pact-objective", choices=("decode_ms", "prefill_ms", "workload_ms"), required=True)
-    parser.add_argument("--pact-backend", choices=("python", "rust"), default=None if replay else "rust",
-                        help="Use python to solve without pact-solve-rs. Replay defaults to the recorded backend.")
+    parser.add_argument("--pact-backend", choices=("rust",), default=None if replay else "rust",
+                        help="Use the pinned pact-solve-rs engine for solve and replay.")
     parser.add_argument("--pact-goal", choices=("optimum", "frontier"), default="optimum")
     parser.add_argument("--pact-latency-cap-ms", type=_nonnegative_fraction, required=True)
     parser.add_argument("--pact-max-loss-rel", type=_nonnegative_fraction,

@@ -1,8 +1,4 @@
-"""The opt-in Rust engine may change speed, never an outcome.
-
-With the engine unset or an explicit domain refusal, the Python reference runs. Any other engine
-fault, and any answer Python cannot prove, raises: a configured engine never silently degrades.
-"""
+"""The Rust allocator must return an answer that Python can verify."""
 import dataclasses
 import hashlib
 import json
@@ -10,7 +6,6 @@ import os
 import shutil
 import struct
 import sys
-from types import MappingProxyType
 
 import pytest
 
@@ -22,12 +17,9 @@ REFUSAL = json.dumps({"schema": "prismaquant.tessera_allocator_rs.error.v1", "ki
 
 
 @pytest.fixture(autouse=True)
-def engine_off(monkeypatch):
-    """The Python reference, unless a test names an engine in PQ_TESSERA_ALLOCATOR_RS."""
+def engine_env(monkeypatch):
     monkeypatch.delenv(ta.TESSERA_ALLOCATOR_RS_ENV, raising=False)
     monkeypatch.delenv("PQ_TESSERA_ALLOCATOR_RS_SHA256", raising=False)
-    named = ta._engine
-    monkeypatch.setattr(ta, "_engine", lambda: named() if ta.TESSERA_ALLOCATOR_RS_ENV in os.environ else None)
 
 
 @pytest.fixture(scope="module")
@@ -65,44 +57,48 @@ def test_a_configured_engine_fault_raises(tmp_path, monkeypatch, menu, body):
         ta.tessera_pareto_frontier(menu)
 
 
-def test_an_explicit_domain_refusal_runs_the_reference(tmp_path, monkeypatch, menu):
-    expected = outcomes(menu)
+def test_an_explicit_domain_refusal_fails_closed(tmp_path, monkeypatch, menu):
     engine(monkeypatch, script(tmp_path, f"sys.stderr.write({REFUSAL!r}); sys.exit(2)"))
-    assert outcomes(menu) == expected
+    with pytest.raises(ta.TesseraEngineError, match="exited 2"):
+        ta.tessera_pareto_frontier(menu)
 
 
-def test_a_pinned_engine_runs_a_sealed_copy_of_its_verified_bytes(tmp_path, monkeypatch, menu):
-    expected = outcomes(menu)
-    path = script(tmp_path, f"sys.stderr.write({REFUSAL!r}); sys.exit(2)")
-    pin = hashlib.sha256(open(path, "rb").read()).hexdigest()
-    monkeypatch.setattr(ta, "_engine", _ENGINE)
-    monkeypatch.setattr(ta, "locate_engine", lambda crate: (path, pin))
-    ran = []
-    real = ta.subprocess.run
-    monkeypatch.setattr(ta.subprocess, "run", lambda argv, **kw: ran.append(argv) or real(argv, **kw))
-    assert outcomes(menu) == expected
-    assert ran and all(argv[0].startswith("/proc/self/fd/") for argv in ran)
-    monkeypatch.setattr(ta, "locate_engine", lambda crate: (path, "0" * 64))
+def test_a_pinned_engine_runs_one_snapshot_per_public_call(tmp_path, monkeypatch, menu):
+    expected = ta.adaptive_trellis_rate_surface(FAMILY, menu, max_new_points=3).as_dict()
+    path = tmp_path / "allocator"
+    shutil.copy(_ENGINE()[0], path)
+    pin = hashlib.sha256(path.read_bytes()).hexdigest()
+    monkeypatch.setattr(ta, "locate_engine", lambda crate: (str(path), pin))
+    ran, real = [], ta.subprocess.run
+
+    def replace_after_first_op(argv, **kw):
+        ran.append(argv[0])
+        if len(ran) == 1:
+            path.write_bytes(b"changed")
+        return real(argv, **kw)
+
+    monkeypatch.setattr(ta.subprocess, "run", replace_after_first_op)
+    assert ta.adaptive_trellis_rate_surface(FAMILY, menu, max_new_points=3).as_dict() == expected
+    assert len(ran) == 3 and all(name.startswith("/proc/self/fd/") for name in ran)
     with pytest.raises(ta.TesseraEngineError, match="does not hash to its pin"):
         ta.tessera_pareto_frontier(menu)
 
 
 @pytest.mark.parametrize("points", [10**30, 10**4300], ids=["beyond-u64", "beyond-decimal-limit"])
 def test_an_integer_outside_the_wire_subset_declines_before_the_engine(tmp_path, monkeypatch, menu, points):
-    expected = ta.adaptive_trellis_rate_surface(FAMILY, menu, max_new_points=points).as_dict()
-    engine(monkeypatch, script(tmp_path, f"""
-if request['op'] != 'refine':
-    sys.stderr.write({REFUSAL!r}); sys.exit(2)
-sys.exit(17)"""))
-    assert ta.adaptive_trellis_rate_surface(FAMILY, menu, max_new_points=points).as_dict() == expected
+    with pytest.raises(ta.TesseraEngineError, match="64-bit"):
+        ta.adaptive_trellis_rate_surface(FAMILY, menu, max_new_points=points)
 
 
-def test_requests_carry_binary64_bit_patterns_and_exact_fields(tmp_path, monkeypatch, menu):
-    log = tmp_path / "log"
-    engine(monkeypatch, script(tmp_path, (
-        f"open({str(log)!r}, 'a').write(json.dumps(request) + '\\n'); sys.stderr.write({REFUSAL!r}); sys.exit(2)")))
+def test_requests_carry_binary64_bit_patterns_and_exact_fields(monkeypatch, menu):
+    sent, real = [], ta.subprocess.run
+
+    def record(argv, **kwargs):
+        sent.append(json.loads(kwargs["input"]))
+        return real(argv, **kwargs)
+
+    monkeypatch.setattr(ta.subprocess, "run", record)
     outcomes(menu)
-    sent = [json.loads(line) for line in log.read_text().splitlines()]
     assert [request["op"] for request in sent] == ["frontier", "frontier", "hull", "frontier", "hull", "refine"]
     first = sent[0]["candidates"][0]
     assert first["objective"] == struct.unpack("<Q", struct.pack("<d", 9.0))[0] == first["mean"]
@@ -149,18 +145,19 @@ def drop_vertex(answer, menu):
 
 
 def serve(monkeypatch, tmp_path, op, answer):
-    engine(monkeypatch, script(tmp_path, "pass"))
-    monkeypatch.setattr(ta, "_rust", lambda asked, **body: answer if asked == op else None)
+    real = ta._rust
+    monkeypatch.setattr(ta, "_rust", lambda asked, engine, **body:
+                        answer if asked == op else real(asked, engine, **body))
 
 
-def test_checked_engine_answers_replace_the_reference(tmp_path, monkeypatch, menu):
-    expected = outcomes(menu)
-    answers = {op: reply(op, menu) for op in ("frontier", "hull", "refine")}
-    engine(monkeypatch, script(tmp_path, "pass"))
-    monkeypatch.setattr(ta, "_rust", lambda op, **body: answers[op])
-    monkeypatch.setattr(ta, "_candidate_order_key", lambda record: pytest.fail("reference sort ran"))
-    monkeypatch.setattr(ta, "_refine_reference", lambda *args: pytest.fail("reference refinement ran"))
-    assert outcomes(menu) == expected
+def test_candidate_digest_belongs_to_the_frozen_snapshot(menu, monkeypatch):
+    candidate = menu[0]
+    changed = dataclasses.replace(candidate, predicted_dloss_mean=8.0)
+    assert changed.identity_sha256 != candidate.identity_sha256
+    body = changed.as_dict()
+    assert body.pop("identity_sha256") == ta._canonical_sha256(body)
+    monkeypatch.setattr(ta.TesseraAllocatorCandidate, "_identity_body", lambda self: pytest.fail("rebuilt"))
+    assert changed.identity_sha256 == ta._canonical_sha256(body)
 
 
 @pytest.mark.parametrize("op,lie", [
@@ -194,6 +191,8 @@ def test_engine_path_is_validated_before_wire_eligibility(tmp_path, monkeypatch,
     huge = ta.build_tessera_allocator_candidate(
         "u", (256, 256), family=FAMILY, body_rate_q256=256, layout="tight", schedule=None,
         alphabets=None, predicted_dloss=1.0, target_profile="research", sidecar_header_bytes=1 << 64)
+    with pytest.raises(ta.TesseraEngineError, match="64-bit byte counts"):
+        ta.tessera_pareto_frontier([huge])
     for bad in ("", "  ", "engine", "./engine", str(root / "link"), str(root / "dir" / "engine"),
                 str(root / "fifo"), str(root), str(root / "missing"), script(tmp_path, "pass", executable=False)):
         monkeypatch.setenv(ta.TESSERA_ALLOCATOR_RS_ENV, bad)
@@ -260,13 +259,8 @@ def test_an_execute_only_binary_is_accepted_by_the_path_check(tmp_path, monkeypa
         ta.tessera_pareto_frontier(menu)
 
 
-def test_a_denied_record_with_nan_metadata_still_fails_the_identity_digest(menu):
-    stub = object.__new__(ta.TesseraAllocatorCandidate)
-    for field in dataclasses.fields(menu[0]):
-        object.__setattr__(stub, field.name, getattr(menu[0], field.name))
-    footprint = {**menu[0].footprint, "body_rate_q256": 3000, "note": float("nan")}
-    object.__setattr__(stub, "footprint", MappingProxyType(footprint))
-    object.__setattr__(stub, "body_rate_q256", 3000)
-    object.__setattr__(stub, "servability", dataclasses.replace(menu[0].servability, capability_legal=False))
+def test_a_denied_record_with_nan_metadata_still_fails_the_identity_digest(menu, monkeypatch):
+    monkeypatch.setattr(ta, "validate_tessera_tensor_payload_breakdown",
+                        lambda footprint: {**footprint, "note": float("nan")})
     with pytest.raises(ValueError):
-        ta.tessera_pareto_frontier([*menu, stub])
+        dataclasses.replace(menu[0], servability=dataclasses.replace(menu[0].servability, capability_legal=False))

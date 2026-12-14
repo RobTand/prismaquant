@@ -19,6 +19,8 @@ from dataclasses import dataclass
 import math
 from types import MappingProxyType
 
+from . import anchored_cost_rs
+
 
 class AnchoredShapeError(ValueError):
     """Invalid or unrepresentable numerical shape input."""
@@ -497,48 +499,21 @@ def fit_centered_log_shape(
     widths = {len(row) for row in features.values()}
     if len(widths) != 1 or not next(iter(widths)):
         raise AnchoredShapeError("shape feature width is invalid")
-    width = next(iter(widths))
     reference = min(features) if reference_key is None else reference_key
     if reference not in features:
         raise AnchoredShapeError("unknown shape reference key")
-    by_unit: dict[str, list[tuple[tuple[float, ...], float]]] = defaultdict(list)
-    seen: set[tuple[str, str]] = set()
-    duplicate = False
     for observation in observations:
         if not isinstance(observation, LogShapeObservation):
             raise AnchoredShapeError("shape observation type is invalid")
-        pair = observation.unit, observation.key
-        if pair in seen:
-            duplicate = True
-        seen.add(pair)
         if observation.key not in features:
             raise AnchoredShapeError("unknown shape observation key")
-        by_unit[observation.unit].append((features[observation.key], math.log10(observation.value)))
-    x_rows: list[tuple[float, ...]] = []
-    y_rows: list[float] = []
     try:
-        for unit, rows in sorted(by_unit.items()):
-            if len(rows) < 2:
-                raise AnchoredShapeError(f"panel unit {unit!r} has fewer than two rungs")
-            feature_means = tuple(math.fsum(row[index] for row, _ in rows) / len(rows)
-                                  for index in range(width))
-            value_mean = math.fsum(value for _, value in rows) / len(rows)
-            for row, value in rows:
-                x_rows.append(tuple(row[index] - feature_means[index] for index in range(width)))
-                y_rows.append(value - value_mean)
-        rank, coefficients = rank_and_solve(x_rows, y_rows)
-        if rank != width:
-            raise AnchoredShapeError(f"panel design rank is {rank} of {width}")
-        if duplicate:
-            raise AnchoredShapeError("duplicate unit/key shape observation")
-        log_shape = {
-            key: math.fsum(coefficient * (feature - features[reference][index])
-                           for index, (coefficient, feature) in enumerate(zip(coefficients, row)))
-            for key, row in features.items()
-        }
-    except (OverflowError, ZeroDivisionError) as exc:
-        raise AnchoredShapeError("shape design arithmetic is not representable") from exc
-    return SharedLogShape(coefficients, reference, log_shape, rank, len(by_unit), len(observations))
+        coefficients, log_shape, rank, n_units = anchored_cost_rs.fit_shape(
+            anchored_cost_rs.engine(), [o.unit for o in observations], [o.key for o in observations],
+            [o.value for o in observations], features, reference)
+    except ValueError as exc:
+        raise AnchoredShapeError(str(exc)) from exc
+    return SharedLogShape(coefficients, reference, log_shape, rank, n_units, len(observations))
 
 
 def fit_anchor_correction(

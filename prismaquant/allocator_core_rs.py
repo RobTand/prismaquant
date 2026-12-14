@@ -6,10 +6,7 @@ that were hashed are the bytes that run (copied once into a sealed memfd, then
 loaded from that descriptor). The configuration is checked on every call, before
 any input is read, and a bad configuration raises.
 
-A kernel answers only inputs it reproduces exactly; it returns ``DECLINED`` for
-every other input, and the caller runs its Python reference, which also words every
-error. An internal kernel error or an invalid reply raises: a silent fallback would
-leave no way to say which engine produced a number.
+The kernel returns an assignment or reports infeasibility. A decline raises.
 """
 from __future__ import annotations
 
@@ -19,13 +16,11 @@ import os
 import threading
 
 from .digests import is_sha256hex
-from .rust_engines import load_sealed_cdylib, optional_engine
+from .rust_engines import load_sealed_cdylib, locate_engine
 
 ENGINE_ENV, LIB_ENV, SHA_ENV = "PQ_ALLOCATOR_CORE_ENGINE", "PQ_ALLOCATOR_CORE_RS_LIB", "PQ_ALLOCATOR_CORE_RS_SHA256"
 ABI_VERSION = 2
-DECLINED = object()
 calls = {"dp": 0}  # kernel answers: proof the engine ran
-declines = {"dp": 0}
 _P, _S = ctypes.c_void_p, ctypes.c_size_t
 _SIGNATURES = {"dp": [_S, _S, _P, _S, _P, _P, _P, _P, ctypes.c_uint32, _P]}
 # numpy floating-point events the kernel reports (lib.rs OVERFLOW, INVALID).
@@ -45,13 +40,10 @@ def _check_path(path: str) -> None:
         raise AllocatorCoreError(f"{LIB_ENV} must be a normalized absolute path, not {path!r}")
 
 
-def allocator_core_engine() -> ctypes.CDLL | None:
+def allocator_core_engine() -> ctypes.CDLL:
     if (mode := os.environ.get(ENGINE_ENV, "rust")) != "rust":
         raise AllocatorCoreError(f"{ENGINE_ENV} must be rust, not {mode!r}")
-    engine = optional_engine("pq-allocator-core-rs")
-    if engine is None:
-        return None
-    path, pin = engine
+    path, pin = locate_engine("pq-allocator-core-rs")
     if not is_sha256hex(pin):
         raise AllocatorCoreError(f"{LIB_ENV} requires its lowercase SHA-256 in {SHA_ENV}")
     _check_path(path)
@@ -66,27 +58,15 @@ def _alloc_core_addr(values: array) -> int:
     return values.buffer_info()[0]
 
 
-def _status(kernel: str, code: int) -> bool:
-    """True for an answer, False for a decline; anything else raises."""
-    if code == 2:
-        declines[kernel] += 1
-        return False
-    if code not in (0, 1):
-        raise AllocatorCoreError(f"pq-allocator-core-rs {kernel} failed with status {code}")
-    calls[kernel] += 1
-    return True
-
-
 def dp(lib, n_bins: int, units, fallback: list[int], sizes: list[int], errstate: dict):
-    """Chosen candidate index per unit, None (infeasible) or DECLINED.
+    """Chosen candidate index per unit, None (infeasible) or an exception.
 
     ``units`` holds each unit's ``(dbins, gain, idx)`` options; ``sizes`` its menu length.
     ``errstate`` is ``numpy.geterr()``: the kernel declines on any event numpy would report.
     """
     traps = sum(bit for name, bit in TRAPS.items() if errstate[name] != "ignore")
     if not 0 < n_bins < 2**62 or not all(b >= 0 for b in fallback):
-        declines["dp"] += 1
-        return DECLINED
+        raise AllocatorCoreError("invalid pq-allocator-core-rs bin count")
     offsets = array("Q", [0])
     for opts in units:
         offsets.append(offsets[-1] + len(opts))
@@ -96,8 +76,11 @@ def dp(lib, n_bins: int, units, fallback: list[int], sizes: list[int], errstate:
     addr = _alloc_core_addr
     code = lib.pqalloc_dp(len(units), n_bins, addr(offsets), len(flat), addr(dbins), addr(gain), addr(idx),
                           addr(fb), traps, addr(out))
-    if not _status("dp", code):
-        return DECLINED
+    if code == 2:
+        raise AllocatorCoreError("pq-allocator-core-rs declined the DP table or a floating-point event")
+    if code not in (0, 1):
+        raise AllocatorCoreError(f"pq-allocator-core-rs dp failed with status {code}")
+    calls["dp"] += 1
     if code == 1:
         return None
     if not all(0 <= i < n for i, n in zip(out, sizes)):

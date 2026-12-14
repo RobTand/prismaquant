@@ -7739,7 +7739,8 @@ def test_campaign_case_inputs_omits_backend_so_replay_honors_frontier_backend(tm
     from tests.pact_v2_fixtures import historical_frontier_inputs
 
     inputs = historical_frontier_inputs(tmp_path)
-    doc = solve_and_publish_v2(**inputs, backend="python")
+    doc = dict(solve_and_publish_v2(**inputs), solver_backend="python", solver_binary_sha256=None,
+               replay_backend=None, independent_python_verified=False)
     raw = DIRECT_ASCII_STRICT.encoded(doc)
     digest = bytes_sha256hex(raw)
     # Simulate a Rust-default host replaying a Python-solved frontier whose spec omitted "backend".
@@ -7757,9 +7758,8 @@ def test_campaign_case_inputs_omits_backend_so_replay_honors_frontier_backend(tm
         scope={"execution_mode": "eager"},
     )
     assert "backend" not in case_inputs
-    # replay_pareto_v2 honors doc["solver_backend"] == "python" without touching the Rust binary.
-    checks = replay_pareto_v2(doc, raw, digest, point_id=None, **inputs)
-    assert checks
+    with pytest.raises(FileNotFoundError):
+        replay_pareto_v2(doc, raw, digest, point_id=None, **inputs)
 
     # Also verify _replay_campaign_frontier honors a Rust frontier's recorded backend on a host with no engine.
     from prismaquant.pact_campaign_report import _replay_campaign_frontier

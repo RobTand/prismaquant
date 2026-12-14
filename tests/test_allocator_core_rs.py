@@ -15,7 +15,6 @@ import random
 import struct
 import sys
 import threading
-import warnings
 
 import numpy as np
 import pytest
@@ -25,12 +24,85 @@ from prismaquant.allocator_solver import Candidate, _dp_options, solve_allocatio
 
 
 GOOD_PIN = "0" * 64
-_RUST_ENGINE = rs.allocator_core_engine
 
 
-def _use(monkeypatch, engine):
-    """Select the Python reference (``python``) or the configured Rust engine."""
-    monkeypatch.setattr(rs, "allocator_core_engine", (lambda: None) if engine == "python" else _RUST_ENGINE)
+def _reference(stats, candidates, target_bits, bit_precision):
+    names = list(candidates.keys())
+    total_params = sum(stats[n]["n_params"] for n in names)
+    if total_params == 0:
+        return {}
+
+    baselines = {n: min(cs, key=lambda c: c.bits_per_param)
+                 for n, cs in candidates.items()}
+    min_bits = sum(baselines[n].bits_per_param * stats[n]["n_params"]
+                   for n in names) / total_params
+
+    if target_bits < min_bits - 1e-6:
+        return None
+
+    excess = max(target_bits - min_bits, 0.0)
+    n_bins = int(round(excess / bit_precision)) + 2
+    INF_NEG = -1e30
+    dp = np.full(n_bins, INF_NEG, dtype=np.float64)
+    dp[0] = 0.0
+    choice = []
+
+    for name in names:
+        baseline = baselines[name]
+        cs = candidates[name]
+        params = stats[name]["n_params"]
+        options = _dp_options(baseline, cs, params / total_params, n_bins, bit_precision)
+
+        opt_dbins = np.asarray([o[0] for o in options], dtype=np.int32)
+        opt_dgain = np.asarray([o[1] for o in options], dtype=np.float64)
+        opt_idx = np.asarray([o[2] for o in options], dtype=np.int32)
+
+        new_dp = np.full(n_bins, INF_NEG, dtype=np.float64)
+        new_choice = np.full(n_bins, -1, dtype=np.int32)
+
+        for db, dg, idx in zip(opt_dbins, opt_dgain, opt_idx):
+            if db == 0:
+                candidate_vals = dp + dg
+                target_slice = new_dp
+                mask = candidate_vals > target_slice
+                new_dp = np.where(mask, candidate_vals, new_dp)
+                new_choice = np.where(mask, idx, new_choice)
+            else:
+                candidate_vals = dp[:-db] + dg
+                target_slice = new_dp[db:]
+                mask = candidate_vals > target_slice
+                target_slice[:] = np.where(mask, candidate_vals, target_slice)
+                new_choice[db:] = np.where(mask, idx, new_choice[db:])
+        dp = new_dp
+        choice.append(new_choice)
+
+    if not np.isfinite(dp).any() or dp.max() == INF_NEG:
+        return None
+    best_b = int(np.argmax(dp))
+
+    assignment: dict[str, str] = {}
+    chosen_cands: dict[str, Candidate] = {}
+    cur = best_b
+    for layer_idx in range(len(names) - 1, -1, -1):
+        idx_chosen = int(choice[layer_idx][cur])
+        name = names[layer_idx]
+        cs = candidates[name]
+        if idx_chosen < 0:
+            idx_chosen = 0
+        chosen = cs[idx_chosen]
+        assignment[name] = chosen.fmt
+        chosen_cands[name] = chosen
+        baseline = baselines[name]
+        params = stats[name]["n_params"]
+        fraction = params / total_params
+        d_avg_bits = (chosen.bits_per_param
+                      - baseline.bits_per_param) * fraction
+        # Must mirror the forward charge exactly, or the backtrack walks the
+        # wrong DP column for the remaining units.
+        cur -= _charged_bins(d_avg_bits, bit_precision)
+        if cur < 0:
+            cur = 0
+    return assignment, chosen_cands
 
 
 @pytest.fixture
@@ -119,12 +191,9 @@ def test_internal_errors_and_invalid_replies_raise(monkeypatch, code, value):
 
 
 def test_answers_and_declines_are_taken_as_given(clean_env):
-    _use(clean_env, "python")  # the reference answers until a stub stands in for the kernel
-    want = solve_allocation(*_toy(), 6.0)
     clean_env.setattr(rs, "allocator_core_engine", lambda: _Stub(2))
-    before = dict(rs.declines)
-    assert repr(solve_allocation(*_toy(), 6.0)) == repr(want)  # a decline runs the reference
-    assert rs.declines["dp"] == before["dp"] + 1
+    with pytest.raises(rs.AllocatorCoreError, match="declined"):
+        solve_allocation(*_toy(), 6.0)
     clean_env.setattr(rs, "allocator_core_engine", lambda: _Stub(1))
     assert solve_allocation(*_toy(), 6.0) is None
     clean_env.setattr(rs, "allocator_core_engine", lambda: _Stub(0, 1))
@@ -132,19 +201,16 @@ def test_answers_and_declines_are_taken_as_given(clean_env):
 
 
 def test_float_subclasses_decline_and_numpy_traps_reach_the_kernel(clean_env):
-    _use(clean_env, "python")  # the reference answers until a stub stands in for the kernel
     class Loss(float):  # its own arithmetic: the gain it yields is a Loss, not a float
         def __rsub__(self, other):
             return Loss(float(other) - float(self))
     stats, cands = _toy()
-    want = solve_allocation(stats, cands, 6.0)
     stub = _Stub(0, 1)
     clean_env.setattr(rs, "allocator_core_engine", lambda: stub)
     for cs in cands.values():
         cs[1].predicted_dloss = Loss(0.5)
-    before = rs.declines["dp"]
-    assert repr(solve_allocation(stats, cands, 6.0)) == repr(want)
-    assert rs.declines["dp"] == before + 1
+    with pytest.raises(ValueError, match="finite losses"):
+        solve_allocation(stats, cands, 6.0)
     for errstate, traps in [({}, 3), ({"all": "ignore"}, 0), ({"all": "ignore", "invalid": "raise"}, 2)]:
         with np.errstate(**errstate):
             solve_allocation(*_toy(), 6.0)
@@ -158,15 +224,13 @@ def _overflow_case():
 
 
 @pytest.mark.parametrize("over", ["raise", "warn", "ignore"])
-def test_numpy_overflow_reporting_matches_the_reference(monkeypatch, over):
-    outcomes, before, case = [], rs.calls["dp"], _overflow_case()
-    for engine in ("rust", "python"):
-        _use(monkeypatch, engine)
-        with np.errstate(over=over), pytest.warns(RuntimeWarning) if over == "warn" else contextlib.nullcontext():
-            outcomes.append(_outcome(solve_allocation, *case))
-    assert _same(*outcomes)
-    assert outcomes[0][0] == ("raise" if over == "raise" else [("u1", "F1"), ("u0", "F1")])
-    assert rs.calls["dp"] - before == (over == "ignore")  # a reported event declines
+def test_numpy_overflow_traps_refuse_without_a_second_sweep(over):
+    with np.errstate(over=over):
+        if over == "ignore":
+            assert list(solve_allocation(*_overflow_case())[0].items()) == [("u1", "F1"), ("u0", "F1")]
+        else:
+            with pytest.raises(rs.AllocatorCoreError, match="declined"):
+                solve_allocation(*_overflow_case())
 
 
 def test_concurrent_first_calls_load_the_library_once(clean_env):
@@ -204,22 +268,15 @@ def test_concurrent_first_calls_load_the_library_once(clean_env):
     assert len(loads) == 1 and len(results) == 2 and results[0] is results[1]
 
 
-def test_a_numpy_scalar_operand_warns_once(clean_env):
+def test_a_numpy_scalar_operand_refuses_before_arithmetic(clean_env):
     big = np.float64(sys.float_info.max)
-    stats = {"u0": {"n_params": 1000}}
-    counts = []
-    for engine in (None, _Stub(3)):  # the stub raises if it is ever called
-        clean_env.setattr(rs, "allocator_core_engine", lambda: engine)
-        cands = {"u0": [Candidate("F0", 4.5, 562, big), Candidate("F1", 8.25, 1031, -big)]}
-        with warnings.catch_warnings(record=True) as seen, np.errstate(over="warn"):
-            warnings.simplefilter("always")
-            solve_allocation(stats, cands, 9.0, 0.01)
-        counts.append(sum(issubclass(w.category, RuntimeWarning) for w in seen))
-    assert counts == [1, 1]
+    clean_env.setattr(rs, "allocator_core_engine", lambda: _Stub(3))
+    cands = {"u0": [Candidate("F0", 4.5, 562, big), Candidate("F1", 8.25, 1031, -big)]}
+    with np.errstate(over="raise"), pytest.raises(ValueError, match="finite losses"):
+        solve_allocation({"u0": {"n_params": 1000}}, cands, 9.0, 0.01)
 
 
 def test_a_rate_type_that_compares_equal_to_float_declines(clean_env):
-    _use(clean_env, "python")  # the reference answers until a stub stands in for the kernel
     class Lying(type):
         __hash__ = type.__hash__
 
@@ -232,9 +289,9 @@ def test_a_rate_type_that_compares_equal_to_float_declines(clean_env):
     stats, cands = _toy()
     for cs in cands.values():
         cs[1].bits_per_param = Rate(cs[1].bits_per_param)
-    want = solve_allocation(stats, cands, 6.0)
     clean_env.setattr(rs, "allocator_core_engine", lambda: _Stub(3))  # the stub raises if it is ever called
-    assert repr(solve_allocation(stats, cands, 6.0)) == repr(want)
+    with pytest.raises(ValueError, match="finite rates"):
+        solve_allocation(stats, cands, 6.0)
 
 
 def test_a_signaling_nan_gain_raises_invalid_as_numpy_does():
@@ -249,8 +306,8 @@ def test_a_signaling_nan_gain_raises_invalid_as_numpy_does():
             numpy_raises = True
         assert numpy_raises == (gain is snan)
         for invalid in ("raise", "ignore"):
-            got = rs.dp(lib, 2, [[(0, gain, 0)]], [0], [1], {"over": "ignore", "invalid": invalid})
-            assert got is (rs.DECLINED if numpy_raises and invalid == "raise" else None)
+            with pytest.raises(rs.AllocatorCoreError, match="declined") if numpy_raises and invalid == "raise" else contextlib.nullcontext():
+                assert rs.dp(lib, 2, [[(0, gain, 0)]], [0], [1], {"over": "ignore", "invalid": invalid}) is None
 
 
 def test_an_interrupt_after_the_leaf_open_closes_the_leaf(clean_env, tmp_path):
@@ -312,7 +369,7 @@ def _loss(rng):
         return rng.uniform(0.0, 10.0)
     if pick < 0.9:
         return rng.choice(_LOSSES)
-    return rng.choice([1, True, 10**4300, 2**53 + 1, -(2**63)])  # ineligible: the reference runs
+    return rng.choice([1, True, 10**4300, 2**53 + 1, -(2**63)])
 
 
 def _case(rng):
@@ -340,45 +397,21 @@ def _same(a, b):
     return a == b or repr(a) == repr(b)
 
 
-def _dp_in_domain(stats, candidates, target, precision):
-    """True when the reference reaches the DP, every loss is a float, and numpy reports no event."""
-    try:
-        total = sum(s["n_params"] for s in stats.values())
-        baselines = {n: min(cs, key=lambda c: c.bits_per_param) for n, cs in candidates.items()}
-        floor = sum(baselines[n].bits_per_param * stats[n]["n_params"] for n in candidates) / total
-        n_bins = int(round((target - floor) / precision)) + 2
-        for n, cs in candidates.items():
-            _dp_options(baselines[n], cs, stats[n]["n_params"] / total, n_bins, precision)
-        with np.errstate(over="raise", invalid="raise"):
-            solve_allocation(stats, candidates, target, precision)  # numpy would report an event
-    except Exception:  # noqa: BLE001 - the reference raises before or inside the DP
-        return False
-    return target >= floor - 1e-6 and all(type(c.predicted_dloss) is float for cs in candidates.values() for c in cs)
+def test_nonfinite_baseline_cannot_enter_the_dp():
+    stats, candidates = _toy()
+    candidates["u0"][0].predicted_dloss = math.inf
+    with pytest.raises(ValueError, match="finite losses"):
+        solve_allocation(stats, candidates, 7.0)
 
 
-def _inf_baseline_case():
-    """Gain inf - inf = NaN is never written, so bin 0 stays unreached and the backtrack falls back."""
-    stats = {"u0": {"n_params": 1000}, "u1": {"n_params": 1000}}
-    return stats, {"u0": [Candidate("F0", 4.5, 562, math.inf)],
-                   "u1": [Candidate("F0", 4.5, 562, 1e300), Candidate("F1", 8.25, 1031, 0.0)]}, 7.0, 0.01
-
-
-def test_an_inf_baseline_takes_the_fallback_backtrack():
-    assignment, _ = solve_allocation(*_inf_baseline_case())
-    assert list(assignment.items()) == [("u1", "F1"), ("u0", "F0")]
-
-
-@pytest.mark.parametrize("engine", ["rust", "python"])
-def test_a_target_inside_the_floor_tolerance_solves_at_the_floor(monkeypatch, engine):
-    """#6093: the floor check admits ``min_bits - 1e-6``, so the bin count must not go below 2."""
-    _use(monkeypatch, engine)
+def test_a_target_inside_the_floor_tolerance_solves_at_the_floor():
     stats, candidates = _toy()  # the floor is exactly 4.5 bits
     for below, unclamped_bins in ((9e-7, -1), (6e-7, 0)):
         assert int(round((4.5 - below - 4.5) / 3e-7)) + 2 == unclamped_bins
         before = rs.calls["dp"]
         assignment, _ = solve_allocation(stats, candidates, 4.5 - below, 3e-7)
         assert set(assignment.values()) == {"NVFP4"}
-        assert rs.calls["dp"] - before == (engine == "rust"), "a decline is not a Rust answer"
+        assert rs.calls["dp"] - before == 1, "a decline is not a Rust answer"
     assert solve_allocation(stats, candidates, 4.5 - 2e-6, 3e-7) is None
 
 
@@ -390,21 +423,29 @@ def _large_case(seed, units):
                        for j, (b, w) in enumerate(menu)] for n, s in stats.items()}, 4.9, 1e-4
 
 
-def test_engine_parity_differential(monkeypatch):
+def test_engine_parity_differential():
     rng = random.Random(5660)
     answered = in_domain = cases = 0
-    fixed = [_inf_baseline_case(), _large_case(1, 300), _large_case(2, 700)]
+    fixed = [_large_case(1, 300), _large_case(2, 700)]
     for k in range(6000 + len(fixed)):
         stats, candidates, target, precision = fixed[k - 6000] if k >= 6000 else _case(rng)
-        before = rs.calls["dp"]
-        got = _outcome(solve_allocation, stats, candidates, target, precision)
-        answered += rs.calls["dp"] - before
-        _use(monkeypatch, "python")
-        want = _outcome(solve_allocation, stats, candidates, target, precision)
-        in_domain += _dp_in_domain(stats, candidates, target, precision)
-        _use(monkeypatch, "rust")
-        assert _same(got, want), (stats, candidates, target, precision)
         cases += 1
-    print("allocator-core-rs differential", {"cases": cases, "answered": answered, "in_domain": in_domain})
-    assert in_domain > cases // 3
-    assert answered == in_domain
+        if any(type(c.predicted_dloss) is bool or not isinstance(c.predicted_dloss, float)
+               and abs(c.predicted_dloss) > sys.float_info.max or not math.isfinite(c.predicted_dloss)
+               for cs in candidates.values() for c in cs):
+            with pytest.raises((ValueError, OverflowError)):
+                solve_allocation(stats, candidates, target, precision)
+            continue
+        args = stats, candidates, target, precision
+        with np.errstate(over="raise", invalid="raise"):
+            want = _outcome(_reference, *args)
+            if want and want[0] == "raise" and want[1] is FloatingPointError:
+                with pytest.raises(rs.AllocatorCoreError, match="declined"):
+                    solve_allocation(*args)
+                continue
+            before = rs.calls["dp"]
+            got = _outcome(solve_allocation, *args)
+            assert _same(got, want), args
+            answered += rs.calls["dp"] - before
+            in_domain += want is not None
+    assert answered == in_domain > cases // 3

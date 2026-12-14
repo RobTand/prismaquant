@@ -1,6 +1,7 @@
 """Rust anchored-cost engine (#5647); the kernel tests run the engine that ``locate_engine`` finds."""
 from __future__ import annotations
 
+from collections import defaultdict
 import errno
 import math
 import os
@@ -12,7 +13,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from prismaquant import anchored_cost_rs as rs, rust_engines
-from prismaquant.anchored_shape import LogShapeObservation, fit_centered_log_shape
+from prismaquant.anchored_shape import AnchoredShapeError, LogShapeObservation, SharedLogShape, rank_and_solve
 from prismaquant.digests import bytes_sha256hex
 
 CASES = int(os.environ.get("PQ_ANCHORED_COST_PARITY_CASES", "4000"))
@@ -69,18 +70,61 @@ def _panel(rng: random.Random):
     return observations, features
 
 
+def _reference(observations, features, reference):
+    width = len(features[reference])
+    by_unit: dict[str, list[tuple[tuple[float, ...], float]]] = defaultdict(list)
+    seen: set[tuple[str, str]] = set()
+    duplicate = False
+    for observation in observations:
+        if not isinstance(observation, LogShapeObservation):
+            raise AnchoredShapeError("shape observation type is invalid")
+        pair = observation.unit, observation.key
+        if pair in seen:
+            duplicate = True
+        seen.add(pair)
+        if observation.key not in features:
+            raise AnchoredShapeError("unknown shape observation key")
+        by_unit[observation.unit].append((features[observation.key], math.log10(observation.value)))
+    x_rows: list[tuple[float, ...]] = []
+    y_rows: list[float] = []
+    try:
+        for unit, rows in sorted(by_unit.items()):
+            if len(rows) < 2:
+                raise AnchoredShapeError(f"panel unit {unit!r} has fewer than two rungs")
+            feature_means = tuple(math.fsum(row[index] for row, _ in rows) / len(rows)
+                                  for index in range(width))
+            value_mean = math.fsum(value for _, value in rows) / len(rows)
+            for row, value in rows:
+                x_rows.append(tuple(row[index] - feature_means[index] for index in range(width)))
+                y_rows.append(value - value_mean)
+        rank, coefficients = rank_and_solve(x_rows, y_rows)
+        if rank != width:
+            raise AnchoredShapeError(f"panel design rank is {rank} of {width}")
+        if duplicate:
+            raise AnchoredShapeError("duplicate unit/key shape observation")
+        log_shape = {
+            key: math.fsum(coefficient * (feature - features[reference][index])
+                           for index, (coefficient, feature) in enumerate(zip(coefficients, row)))
+            for key, row in features.items()
+        }
+    except (OverflowError, ZeroDivisionError) as exc:
+        raise AnchoredShapeError("shape design arithmetic is not representable") from exc
+    return SharedLogShape(coefficients, reference, log_shape, rank, len(by_unit), len(observations))
+
+
 def test_fit_kernel_matches_python_bit_for_bit_and_refuses_together(lib):
     rng, accepted, before = random.Random(5647), 0, rs.calls["fit"]
     for _ in range(CASES):
         observations, features = _panel(rng)
         reference = rng.choice(sorted(features))
-        fast = rs.fit_shape(lib, [o.unit for o in observations], [o.key for o in observations],
-                            [o.value for o in observations], features, reference)
+        args = lib, [o.unit for o in observations], [o.key for o in observations], [o.value for o in observations], features, reference
         try:
-            fit = fit_centered_log_shape(observations, features, reference_key=reference)
-        except Exception:
-            assert fast is None
+            fit = _reference(observations, features, reference)
+        except AnchoredShapeError:
+            with pytest.raises(ValueError):
+                rs.fit_shape(*args)
             continue
+        fast = rs.fit_shape(*args)
         accepted += 1
         assert fast is not None
         coefficients, log_shape, rank, n_units = fast
@@ -101,14 +145,15 @@ def test_dex_kernel_matches_the_reference_diagnostic(lib):
     for _ in range(CASES):
         n = rng.randint(1, 6)
         aura, weight = _floats(rng, n), _floats(rng, n)
-        fast = rs.dex(lib, aura, weight)
         try:
             diff = [math.log10(a / w) for a, w in zip(aura, weight)]
             rms = math.sqrt(math.fsum(d * d for d in diff) / len(diff))
             worst = max(abs(d) for d in diff)
         except (ZeroDivisionError, ValueError, OverflowError):
-            assert fast is None
+            with pytest.raises(ValueError):
+                rs.dex(lib, aura, weight)
             continue
+        fast = rs.dex(lib, aura, weight)
         accepted += 1
         assert fast is not None and _bits(*fast[0], fast[1], fast[2]) == _bits(*diff, rms, worst)
     assert rs.calls["dex"] - before == accepted > CASES // 10

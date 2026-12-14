@@ -71,7 +71,7 @@ def _encode_solver_request(request):
     payload = DIRECT_ASCII_STRICT.encoded(request)
     if len(payload) > MAX_REQUEST_BYTES:
         raise ValueError(f"pact-solve-rs {request['schema']} needs {len(payload)} bytes, limit {MAX_REQUEST_BYTES}. "
-                         "Reduce the block menus or use the Python backend.")
+                         "Reduce the block menus.")
     return payload
 
 

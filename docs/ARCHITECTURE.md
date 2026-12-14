@@ -127,7 +127,7 @@ files.
 Re-stamped 2026-12-02 for PQ #5643. Source: `rust/crates/pq-rate-surface-rs`, `prismaquant/tessera_rate_surface.py`
 (`_rs_call`, `_rs_predict`, `_rs_transfer_gate`, `_rs_scores`, `_greedy_allocate`, `allocation_regret`,
 `densify_rate_surface`, `stack_transfer_regret_gate`, `production_stack_transfer_regret_gate`).
-The CPU core of the rate surface has a Rust twin: a standalone crate (own empty `[workspace]`, own `Cargo.lock`,
+The rate surface uses one Rust engine for batch operations, a standalone crate (own empty `[workspace]`, own `Cargo.lock`,
 no root `rust/Cargo.toml`) that builds one binary. It reads one JSON request on stdin and writes one JSON result.
 It computes: `predict` (the log2 chord of `TesseraRateSurface` and the second-moment interpolation of
 `SecondMomentRateSurface`, for every dense rung of every surface in one call), the greedy byte allocation, the
@@ -136,13 +136,9 @@ per-unit score tables of `production_stack_transfer_regret_gate`. `fsum`, `log2`
 operations, so results equal the Python reference bit for bit. Python's int / int division is correctly rounded;
 f64 division is the same only while both integers are at most 2**53, so the binary refuses a larger anchor span.
 Exit codes: 0 result, 2 a refusal of input the engine does not take (anything the reference raises on or computes
-from a non-finite value), 1 internal error, 3 stdout write failure, 101 panic. Only 2 sends the caller to its Python
-reference, which owns every exception. Any other exit status, an unreadable reply, or a reply that does not fit its
-request raises `RuntimeError`: `null`, wrong lengths, out-of-range indices, wrong types, duplicate keys, `NaN`/`Infinity`,
-keys other than the op's own, invalid UTF-8, or an assignment over the requested byte budget. A `StackRateSample`
-subclass, stacks that disagree on projections, currency or target rungs, list-backed surface anchors (a schedule callback
-may edit them while rungs are priced) and, for the production gate, reference values that are not plain `int`/`float`
-(it multiplies them without `float()`) stay in Python.
+from a non-finite value), 1 internal error, 3 stdout write failure, 101 panic. Every nonzero exit, unreadable reply, invalid index or over-budget assignment stops the request.
+Python retains canonical quality and B2 pricing, component diagnostics and the standalone stack law API.
+The bridge rejects unsupported subclasses and inconsistent stacks. Surface anchors are immutable snapshots.
 `PQ_RATE_SURFACE_RS` names the binary. Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build, the engines of an installed platform wheel (#5976) or the published fleet build, and a missing engine refuses. When
 the variable is present at all, every public entry validates it first, before it judges its input: a normalized
 absolute path (empty, relative or `..` values fail) walked one directory descriptor at a time with `O_NOFOLLOW`, so no
@@ -2826,13 +2822,9 @@ hand a later load the earlier library. Every other descriptor is owned by an `Ex
 callback registered before the syscall runs, so an interrupt at any line neither leaks
 nor double-closes one.
 
-The engine answers or declines. In `auto` a decline runs the Python reference, which
-stays the oracle and raises every refusal itself; in `rust` a decline raises. A fault
-code or a reply that breaks the kernel's invariants (including a single random draw,
-which the reference refuses) raises in both. Only exact built-in values reach the
-engine: `dict` weights, `str` expert ids, `float` weights and `int` count and seed,
-checked on the caller's own values before any conversion and compared by type identity,
-because a subclass can answer differently each time Python reads it. The engine answers
+Both modes reject a decline, a fault or an invalid result. Python checks names, weights, count and seed.
+It converts numeric weights to floats and returns the census directly when the sample covers the positive frame.
+The engine answers
 only inputs it proves it answers bit for bit, including the compensated builtin `sum`
 of CPython 3.12. Everything else in the three modules stays Python by measurement:
 `validate_stack_sample` ran no faster through the engine than in Python once its inputs
@@ -16447,8 +16439,7 @@ pipeline default or shipping gate.
 Opt-in Rust engine for the research allocator (2026-12-02, #5642). The standalone crate
 `rust/crates/pq-tessera-allocator-rs` has its own empty `[workspace]` table and committed `Cargo.lock`.
 It replaces three computations of `tessera_allocator.py`: the exact-byte Pareto frontier, the lower convex hull,
-and the heap and bisection ordering of `adaptive_trellis_rate_surface`. The Python code answers what the engine
-declines and is the differential oracle. `PQ_TESSERA_ALLOCATOR_RS` names the release binary. Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build, the engines of an installed platform wheel (#5976) or the published fleet build, and a missing engine refuses. No pipeline default, ship gate or serving lane changes.
+and the heap and bisection ordering of `adaptive_trellis_rate_surface`. Python checks each result and rejects any decline. `PQ_TESSERA_ALLOCATOR_RS` names the release binary. Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build, the engines of an installed platform wheel (#5976) or the published fleet build, and a missing engine refuses. No pipeline default, ship gate or serving lane changes.
 
 The engine reads one JSON request on stdin and writes one JSON reply on stdout. The `op` field is `frontier`, `hull` or `refine`.
 Binary64 values cross the boundary as bit patterns, so no decimal text rounds them. Every integer is range checked.
@@ -16459,14 +16450,11 @@ It writes a `domain` diagnostic on stderr and nothing on stdout. Every other fai
 NaN, infinity, a negative loss, a wrong JSON type, a duplicate or unknown field, trailing bytes and a foreign schema.
 `-0.0` is accepted, as Python accepts it.
 
-`_rust` in `tessera_allocator.py` is the only bridge, and it fails closed. With the variable absent from the environment it returns `None` and the reference runs.
-A variable that is present, even empty, is checked first, before any wire eligibility test, on every call (`_engine`).
+`_rust` in `tessera_allocator.py` is the only bridge, and it fails closed. Each public call checks the path once and reuses the verified executable for all operations.
 It must be an absolute normalized path with no symlink in any component, opened component by component with `O_NOFOLLOW`,
 to a regular file that the kernel lets the caller execute. The leaf opens with `O_PATH`, so an execute-only binary passes,
 and the execute decision is `faccessat2` with effective ids and `AT_SYMLINK_NOFOLLOW`, which honors ACLs. Anything else raises `TesseraEngineError`.
-With a valid path, the reference also runs when the engine exits 2 with a `domain` diagnostic and empty stdout,
-and when a request holds an integer outside the wire subset (beyond 64 bits, or beyond Python's decimal-text limit).
-A decline counts only if the last stderr line is strict JSON with exactly the keys `schema`, `kind` and `error`, `kind` equal to `domain` and a nonempty string `error`.
+A domain refusal or a number outside the wire range raises `TesseraEngineError`.
 A missing or unrunnable binary, any other exit status, and a reply that is not strict UTF-8 JSON raise `TesseraEngineError`.
 Strict JSON rejects a duplicate key at any depth, `NaN` or `Infinity`, and a lone surrogate (an escaped `\ud800`) in any string or key. A reply must carry exactly the keys of its op,
 with arrays (never objects or strings) in every array field, and the schema of the engine.
@@ -16478,8 +16466,7 @@ A refinement answer must be the complete bracket set: the observed-boundary root
 It must select the cap or leave nothing pending, and its priorities must rise strictly through the selections and then through the pending rows.
 The segment, hull and surface validators of the reference still run on the engine's output.
 `choice_at_lambda` stays in Python: it has no caller outside the module and costs one bisection.
-Most of a whole call is outside the engine. `identity_sha256` of each candidate (`as_dict` plus a canonical hash)
-is uncached, and the engine cannot replace it. The engine speeds up only the largest menus.
+Each frozen candidate computes `identity_sha256` once from its complete canonical payload.
 [Measurements](measurements/2026-12-02-pq-tessera-allocator-rs-benchmark.md)
 
 Re-stamped (2026-09-13, `integrate/pq503-release-20260913`) to enforce the
@@ -24879,20 +24866,14 @@ seam defect from a campaign convention into a checked plugin contract.
 
 As of: 2026-12-08, mandatory Rust engine, PQ #5647 and #5975.
 Source: `rust/crates/pq-anchored-cost-rs`, `prismaquant/anchored_cost_rs.py` and
-`prismaquant/anchored_cost.py` (`_fit_shape`, `_dex_differences`). The crate holds the
+`prismaquant/anchored_cost.py` (`fit_centered_log_shape`, `_dex_differences`). The crate holds the
 centered log-shape fit (with `rank_and_solve`) and the weight-MSE residual diagnostic. It ports
 `math.fsum` and calls the C library's `log10`, so every result matches the Python reference bit for bit.
 Receipts, hashing, plugin calls, validation and pricing stay in Python. Set `PQ_ANCHORED_COST_RS_LIB` (an explicit
 path to a regular file, never a link) and its `PQ_ANCHORED_COST_RS_SHA256` to select Rust
 (`PQ_ANCHORED_COST_ENGINE`, when set, must be `rust`; #6074 removed `python` and the old spelling `auto`). Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build, the engines of an installed platform wheel (#5976) or the published fleet build, and a missing engine refuses. The loader (`rust_engines.load_sealed_cdylib`) takes a normalized absolute path with no link in any part, hashes the bytes it read and `dlopen`s a sealed in-memory copy of exactly those bytes.
-The kernel reads raw buffers, so only exact built-in inputs reach it: `CandidateSpec` itself (not a subclass), `str`
-labels that are not blank, and plain `float` values. A validated spec already holds `float` features (an `int` is
-normalized to `float` first), and observation values go through `float()` before the check, so plain `int` inputs
-dispatch to Rust as floats. Anything else (a `CandidateSpec` subclass, a `str` or `float` subclass, a blank label)
-takes the Python reference, which judges it and keeps `origin/main`'s errors and row order. For a `CandidateSpec`
-subclass the fit runs in Python, and the residual diagnostic still runs in Rust on the resulting floats.
-The Rust kernels never word an error: when one refuses, Python re-runs
-its reference, which raises the native error; a refusal the reference accepts raises `AnchoredCostError`. The FFI
+The shared shape API validates labels, widths and finite values before the fit.
+The bridge maps native refusal codes to errors. The FFI
 checks pointer alignment, size bounds, null pointers and output overlap before it reads any buffer. The Rust price path
 was measured no faster than Python and is not wired. See the
 [parity and benchmark report](measurements/2026-12-02-pq-anchored-cost-rs-benchmark.md).
@@ -25540,9 +25521,8 @@ integers and doubles. Set `PQ_ALLOCATOR_CORE_RS_LIB` (an absolute path to a regu
 `rust`; #6074 removed `python` and the old spelling `auto`). Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build, the engines of an installed platform wheel (#5976) or the published fleet build, and a missing engine refuses. The configuration is checked on every call, before
 any input is read; the path must be normalized and absolute. The bridge opens the file one path
 component at a time with `O_NOFOLLOW` (`O_NONBLOCK` on the file), hashes the bytes once, and loads
-them from a sealed memfd under a lock. The bridge declines a gain whose type is not exactly `float`.
-The kernel declines a table it cannot allocate, and an add that raises a numpy event (`over`,
-`invalid`) that `numpy.geterr()` does not ignore; the reference then runs and reports the event. A bad configuration, a file that does
+them from a sealed memfd under a lock. Python checks parameter counts, rates and losses before the sweep.
+An allocation failure or a floating-point event that NumPy would report stops the solve. A bad configuration, a file that does
 not load, an internal kernel error or an index outside a menu raises `AllocatorCoreError`. `solve_scalar` and `refine_knee_golden` orchestrate callbacks and stay in
 Python; they reach the kernel through `solve_allocation`. Kneedle (11 points by default) and
 `prune_dominated` were measured slower or equal through ctypes at their production sizes and stay
@@ -25965,7 +25945,7 @@ Frontier search filters all terminal buckets together. Equal published vectors u
 
 For latency-aware selection (#5792), the frontier retains nondominated points in integer loss, wire bytes, workload ticks, and resident and placement bytes per rank.
 Use `--pact-goal frontier --pact-max-loss-rel R` to select the lowest workload ticks within `abs(optimum_loss) × R` of the pure-loss optimum under the same caps.
-The rule breaks latency ties by the canonical optimum order. Both solver backends use this rule after the exact search.
+The rule breaks latency ties by the canonical optimum order. The selector applies this rule after the Rust search.
 The frontier's `latency_selection` records the rational budget, both point IDs, and the changes in loss ticks, workload ticks, and wire bytes.
 Replay uses the original budget and verifies the complete frontier bytes. A stopped search supplies no selection.
 GB10 served A/B qualification remains pending for #5792. No measured speed improvement is claimed.
@@ -25986,11 +25966,9 @@ This exact four-dimensional skyline takes O(N log² N) work for N rows.
 The dominance budget counts each four-dimensional prefix query and each pair in a generic skyline scan, including terminal scans.
 Lower-dimensional sweeps retain the zero comparison count of the original three-dimensional Fenwick path for byte-identical replay.
 
-The default solver is Python. Select `--pact-backend rust` or pass `backend="rust"` to use
-`rust/crates/pact-solve-rs` (#5609). Set `PACT_SOLVE_RS_SHA256` to the trusted SHA-256 of the release binary.
-Set `PACT_SOLVE_RS` to its path, or install `pact-solve-rs` on `PATH`. With neither variable set,
-`rust_engines.locate_engine` finds this checkout's build, the engines of an installed platform wheel (#5976) or the published fleet build (#5975), and the solver
-backend defaults to `rust`; replay still re-solves in Python as the independent proof.
+The only solver is `rust/crates/pact-solve-rs` (#5609). The resolver finds the pinned build.
+Set `PACT_SOLVE_RS` and `PACT_SOLVE_RS_SHA256` together to select a trusted executable.
+A pin alone selects the matching executable on `PATH`.
 On Linux, the adapter copies the executable into a memfd and seals it against writes and size changes.
 It hashes the sealed bytes and executes that descriptor only when the digest matches.
 
@@ -26004,19 +25982,19 @@ The `prismaquant.pact_solve.result.v1` response contains whole-block choices, ex
 
 Checked signed integers promote to arbitrary precision on overflow. Dual prices use exact rational arithmetic.
 Bitsets track first-use identities. Run-collapsed mixed-radix assignment codes resolve ties in logical name order.
-With uniform peaks, the four-dimensional skyline queries each nonempty left half in the same order of recursive cuts as Python.
-With varying peaks or more dimensions, both implementations count comparisons against retained predecessors.
+With uniform peaks, the four-dimensional skyline queries each nonempty left half in recursive cut order.
+With varying peaks or more dimensions, the solver counts comparisons against retained predecessors.
 Native bounds include the incoming exit class in each dual suffix. The solver reprices every proposed incumbent before pruning.
 
 Python reprices each native assignment with `price_assignment`. Before publication, `replay_pareto_v2` repeats the native solve from pinned inputs.
-The Python reference also solves the complete problem with the original goal and limits. For an optimum it uses the native assignment as an incumbent.
-Frontier and infeasibility proofs use no incumbent. A disagreement or an exhausted Python budget stops publication.
 Replay compares the complete canonical document, including every point, search counters and executable identity.
+Python rejects dominated points and checks feasible witnesses against the returned points, including ties.
+It checks the full product when it fits the witness budget. Larger menus use aligned choices and per-block minima.
+Rust owns the exact search. The bounded Python check cannot establish completeness on large menus.
 
-New frontier receipts identify `solver_backend`, `solver_binary_sha256`, `replay_backend` and `independent_python_verified`.
-A completed native receipt records the sealed binary digest, Rust replay and a successful independent Python proof, including for `infeasible`.
-Python-only receipts and incomplete searches record no independent proof. The promotion gate checks native proof provenance.
-Replay selects the recorded backend by default. Original v2 receipts without provenance replay against Python with their historical bytes.
+Completed receipts record `solver_backend`, `solver_binary_sha256`, `replay_backend` and `independent_python_verified`.
+The last field records independent repricing and witness checks. Incomplete searches carry no verification.
+Historical receipts retain their original provenance. Replay still requires Rust and matching recorded fields.
 The CPU benchmark records the solver timings and the separate cost of publication. Its native receipt comparison requires the trusted release digest in `PACT_SOLVE_RS_SHA256`. [Measurements](measurements/2026-12-02-pact-solve-rs-benchmark.md)
 
 `prismaquant/pact_v2_binder.py` joins scoped quality prices and expanded fused tuples to a commingling receipt.
@@ -28968,13 +28946,8 @@ sends the member menus as JSON on stdin. The reply is a JSON header line, then
 native-endian byte, cost and pick columns; the bridge checks every count,
 refusal and cost in it and maps the picks back to format names. The Rust fold
 uses the pair order, sort keys, float sums, tie rule and
-`_GROUP_FOLD_MAX_PAIRS` guard of the Python fold, so both return the same rows
-in the same order. Inputs outside its domain (bytes outside `i64`, costs that
-are not finite `float`s, non-ASCII formats, totals that overflow) run the
-Python fold, which gives its own result or exception. A configuration error,
-an invalid request or a malformed reply raises; there is no fallback. Unset,
-the Python fold runs; it stays the reference, and
-`tests/test_alloc_candidates_rs.py` compares the two engines on random and overflow menus.
+`_GROUP_FOLD_MAX_PAIRS` guard. A cost or byte overflow, an invalid menu or a bad reply stops the fold.
+`tests/test_alloc_candidates_rs.py` checks random menus against its reference and checks overflow refusals.
 The bounded-quality path (`compose_tuples`) does not use this fold. See the
 [parity and benchmark report](measurements/2026-12-02-pq-alloc-candidates-rs-benchmark.md).
 

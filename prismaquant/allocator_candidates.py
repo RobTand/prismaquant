@@ -2266,25 +2266,6 @@ def _member_serving_lane(
 _FUSED_SIBLING_MARKER = ".__siblings__."
 
 
-def _pareto_frontier(rows):
-    """``rows`` -> the Pareto set on (bytes ascending, cost descending).
-
-    Dominance only: a point is dropped when another is no larger in BYTES and
-    no larger in COST. This is exact for any knapsack whatsoever, and it is
-    explicitly NOT a convex hull -- the budget is discrete, so a point strictly
-    inside the hull can still be the optimum at one particular remaining
-    capacity, and hull pruning drops exactly those points.
-    """
-    ordered = sorted(rows, key=lambda r: (r[0], r[1]))
-    out = []
-    best = None
-    for row in ordered:
-        if best is None or row[1] < best:
-            out.append(row)
-            best = row[1]
-    return out
-
-
 #: Guard on the intermediate cross product of one fold step. A group whose
 #: members carry thousands of reduced rungs each would otherwise build a
 #: multi-gigabyte intermediate; refusing is right because the exact answer is
@@ -2418,36 +2399,11 @@ def _fold_guard_error(label, frontier, member):
 
 
 def _legacy_fused_frontier(menus, pareto, label):
-    """Fold member menus into the group frontier: Pareto, or every row sorted.
-
-    ``PQ_ALLOC_CANDIDATES_RS`` runs the fold in Rust (``alloc_candidates_rs``);
-    this Python fold is the reference it must match row for row, and it runs
-    whenever the Rust fold declines an input outside its domain.
-    """
-    native = alloc_candidates_rs.program()
-    reply = native and alloc_candidates_rs.fold(native, menus, pareto, _GROUP_FOLD_MAX_PAIRS, label)
-    if reply:
-        frontier, sizes, refused = reply
-        if refused is not None:
-            raise _fold_guard_error(label, *refused)
-        return frontier, sizes
-    reduce_rows = _pareto_frontier if pareto else (
-        lambda rows: sorted(rows, key=lambda row: (row[0], row[1], row[2])))
-    frontier = [
-        (bytes_, cost, (fmt,))
-        for bytes_, cost, fmt in reduce_rows(menus[0])
-    ]
-    sizes = [len(frontier)]
-    for menu in menus[1:]:
-        member_rows = reduce_rows(menu)
-        if len(frontier) * len(member_rows) > _GROUP_FOLD_MAX_PAIRS:
-            raise _fold_guard_error(label, len(frontier), len(member_rows))
-        frontier = reduce_rows([
-            (a_bytes + b_bytes, a_cost + b_cost, a_fmts + (b_fmt,))
-            for a_bytes, a_cost, a_fmts in frontier
-            for b_bytes, b_cost, b_fmt in member_rows
-        ])
-        sizes.append(len(frontier))
+    """Fold the member menus in Rust. Reject a fold that exceeds the pair limit."""
+    frontier, sizes, refused = alloc_candidates_rs.fold(
+        alloc_candidates_rs.program(), menus, pareto, _GROUP_FOLD_MAX_PAIRS, label)
+    if refused is not None:
+        raise _fold_guard_error(label, *refused)
     return frontier, sizes
 
 

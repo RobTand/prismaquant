@@ -1,15 +1,7 @@
 """Bridge to the ``rust/crates/pq-alloc-candidates-rs`` fused-group fold (PQ #5644).
 
-``allocator_candidates._legacy_fused_frontier`` is the reference. The binary
-runs only when ``PQ_ALLOC_CANDIDATES_RS`` names it by absolute path and
-``PQ_ALLOC_CANDIDATES_RS_SHA256`` pins its bytes. The bridge reads the file
-once, hashes it, and executes those sealed bytes from a memfd.
-
-The binary's domain is ``int`` bytes inside ``i64``, finite ``float`` costs,
-ASCII ``str`` formats, and totals that stay inside both. Outside it the fold is
-declined: :func:`fold` returns None and the caller runs the Python fold, which
-gives its own result or exception. Any other refusal or a malformed reply
-raises ``ValueError``.
+The bridge checks the pin and executes the sealed bytes. It rejects rows or
+totals outside the signed 64-bit byte and finite binary64 cost domain.
 """
 from __future__ import annotations
 
@@ -84,7 +76,7 @@ def _in_domain(menus) -> bool:
 
 
 def fold(native, menus, pareto, max_pairs, label):
-    """``(frontier, sizes, refused)``, or None to run the Python fold.
+    """``(frontier, sizes, refused)``.
 
     ``native`` is :func:`program`'s pair. The binary is read and verified
     before the input is checked, so a bad pin refuses every input. ``refused``
@@ -93,7 +85,7 @@ def fold(native, menus, pareto, max_pairs, label):
     binary = _sealed(*native)
     try:
         if not _in_domain(menus):
-            return None
+            raise ValueError(f"{label}: expected i64 bytes, finite float costs and ASCII format names")
         request = json.dumps({"schema": REQUEST, "pareto": pareto, "max_pairs": max_pairs,
                               "menus": [[list(row) for row in menu] for menu in menus]},
                              allow_nan=False, separators=(",", ":"))
@@ -158,7 +150,7 @@ def _decode_reply(stdout: bytes, menus, pareto, max_pairs, where):
         if declined is not None:
             if type(declined) is not str or not declined:
                 raise bad(f"decline {declined!r}")
-            return None
+            raise ValueError(f"{where} declined the fold: {declined}")
         if not (type(refused) is list and len(refused) == 2 and counts(refused) and refused[0] == sizes[-1]
                 and refused[1] == reduced[step] and refused[0] * refused[1] > max_pairs):
             raise bad(f"refusal {refused!r} for sizes {sizes}")

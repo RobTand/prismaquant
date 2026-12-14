@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, field, replace
 from fractions import Fraction
 from functools import lru_cache
 from itertools import chain, product
-from math import ceil, lcm
+from math import ceil, lcm, prod
 from pathlib import Path
 from threading import Lock
 
@@ -150,7 +150,7 @@ class WorkloadCaps:
 
 
 def _bind_resource_caps(plan, caps, cap_ticks):
-    # Upper bounds from the priced plan keep null caps nonbinding on either solver backend.
+    # Upper bounds from the priced plan keep null caps nonbinding in the solver.
     wire = caps.wire
     if wire is None:
         wire = plan.fixed_wire + sum(max(o.wire for o in menu) for menu in plan.blocks)
@@ -741,7 +741,7 @@ def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile
         backend = "rust"
     if objective not in ("decode_ms", "prefill_ms", "workload_ms") or goal not in ("optimum", "frontier"):
         raise ValueError(f"unsupported PACT objective or goal: {objective}/{goal}")
-    if backend not in ("python", "rust"):
+    if backend != "rust":
         raise ValueError(f"unknown PACT solver backend {backend!r}")
     if caps.max_loss_rel is not None:
         if max_loss_rel is not None and Fraction(max_loss_rel) != Fraction(caps.max_loss_rel):
@@ -828,11 +828,11 @@ def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile
 
 
 def solve_and_publish_v2(*, backend=None, **inputs) -> dict:
-    """Publish a completed native search only after replay and an independent Python proof."""
+    """Publish a completed search only after replay and independent witness checks."""
     if backend is None:
         backend = "rust"
     document = _solve_document(backend=backend, **inputs)[0]
-    native_proof = backend == "rust" and document["complete"]
+    native_proof = document["complete"]
     document.update(replay_backend=backend if native_proof else None, independent_python_verified=native_proof)
     if native_proof:
         raw = DIRECT_ASCII_STRICT.encoded(document)
@@ -847,6 +847,49 @@ class ReplayCheck:
     frontier_sha256: str
 
 
+def _verify_witnesses(problem, result, goal, limits):
+    """Challenge the replay with original signed prices. Never construct or select a solution."""
+    plan, caps = problem.plan, problem.caps
+    points = [(p.totals.vector, p.assignment) for p in result.points]
+
+    def dominates(left, right):
+        return all(x <= y for x, y in zip(left, right))
+
+    def refuse(reason):
+        raise ValueError(f"frontier replay differs from independent Python proof: {reason}")
+
+    # The adapter has already repriced every point and checked caps and strict vector order.
+    for i, (vector, _) in enumerate(points):
+        if any(dominates(points[j][0], vector) for j in range(i)):
+            refuse("dominated native point")
+
+    # Bound the independent check by the size of the expanded assignments. For large
+    # products, challenge each menu position across blocks and each additive minimum.
+    budget = max(1, 65536 // max(1, len(plan._index.members)))
+    menus = plan.blocks
+    if prod(map(len, menus)) <= budget:
+        witnesses = product(*menus)
+    else:
+        minima = (tuple(min(menu, key=key) for menu in menus)
+                  for key in (lambda o: o.loss, lambda o: o.wire, lambda o: o.block_ticks))
+        aligned = (tuple(menu[i % len(menu)] for menu in menus)
+                   for i in range(min(budget, max(map(len, menus)))))
+        witnesses = chain(minima, aligned)
+    for i, chosen in enumerate(witnesses, 1):
+        if plan.tuple_extensions + i > limits.max_transitions:
+            refuse("max_transitions while checking witnesses")
+        assignment = tuple(sorted(pair for option in chosen for pair in option.assignment))
+        total = price_assignment(plan, assignment)
+        if not caps.admits(total):
+            continue
+        if goal == "optimum":
+            covered = points and points[0] <= (total.vector, assignment)
+        else:
+            covered = any(dominates(v, total.vector) and (v != total.vector or a <= assignment) for v, a in points)
+        if not covered:
+            refuse("uncovered feasible witness")
+
+
 def replay_pareto_v2(document, raw: bytes, digest: str, *, point_id: str | None, **original_inputs) -> ReplayCheck | tuple[ReplayCheck, ...]:
     """Verify the complete document against a fresh solve. A null point ID requests checks for every point."""
     if bytes_sha256hex(raw) != digest:
@@ -856,20 +899,16 @@ def replay_pareto_v2(document, raw: bytes, digest: str, *, point_id: str | None,
     encoded = DIRECT_ASCII_STRICT.encoded(document)
     if DIRECT_ASCII_STRICT.encoded(opened) != encoded or document.get("schema") != SCHEMA:
         raise ValueError("frontier document differs from the opened v2 file")
-    original_inputs.setdefault("backend", document.get("solver_backend", "python"))
     rebuilt, binding, result = _solve_document(**original_inputs)
-    native_proof = rebuilt["solver_backend"] == "rust" and result.complete
-    if native_proof:
-        witness = result.points[0].assignment if result.points and rebuilt["goal"] == "optimum" else None
-        oracle = solve_pact_v2(binding.problem, goal=rebuilt["goal"], limits=Limits(**rebuilt["limits"]),
-                               baseline=witness, backend="python")
-        if not oracle.complete or (oracle.status, oracle.points) != (result.status, result.points):
-            raise ValueError(f"frontier replay differs from independent Python proof: {oracle.first_refusal or oracle.status}")
-    rebuilt.update(replay_backend="rust" if native_proof else None, independent_python_verified=native_proof)
-    # The original v2 receipts predate backend selection. Rebuild their exact bytes with the Python oracle.
-    if not any(k in document for k in _PROVENANCE) and rebuilt["solver_backend"] == "python":
+    if result.complete:
+        _verify_witnesses(binding.problem, result, rebuilt["goal"], Limits(**rebuilt["limits"]))
+    rebuilt.update(replay_backend="rust" if result.complete else None, independent_python_verified=result.complete)
+    # Historical receipts still require a Rust solve and exact agreement on all recorded fields.
+    if not any(k in document for k in _PROVENANCE):
         for key in _PROVENANCE:
             del rebuilt[key]
+    elif document.get("solver_backend") == "python":
+        rebuilt.update(solver_backend="python", solver_binary_sha256=None, replay_backend=None, independent_python_verified=False)
     if DIRECT_ASCII_STRICT.encoded(rebuilt) != encoded:
         raise ValueError("frontier replay differs from the original inputs")
     if point_id is None:

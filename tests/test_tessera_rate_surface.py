@@ -394,20 +394,89 @@ def _outcome(call):
         return type(exc).__name__, str(exc)
 
 
-_RS_READ = rates._rs_read
+def _predict(pairs, data):
+    def loss(surface, rate):
+        if isinstance(surface, rates.SecondMomentRateSurface):
+            return surface.predict_components(rate)["predicted_dloss"]
+        lo, hi, fraction = rates._anchor_bracket(surface.anchor_q256, rate)
+        if lo == hi:
+            return surface.anchor_dloss[lo]
+        left, right = map(math.log2, (surface.anchor_dloss[lo], surface.anchor_dloss[hi]))
+        return 2.0 ** (left + (right - left) * fraction)
+    return [{r: loss(s, r) for r in rungs} for s, rungs in pairs]
 
 
-def _engine_env(monkeypatch, path):
-    """Point PQ_RATE_SURFACE_RS (and its pin, if the run has one) at ``path``; None selects the Python reference."""
-    for name, value in (("PQ_RATE_SURFACE_RS", path), ("PQ_RATE_SURFACE_RS_SHA256", path and PIN)):
-        monkeypatch.setenv(name, value) if value is not None else monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(rates, "_rs_read", _RS_READ if path is not None else lambda: None)
+def _greedy(score, sizes, budget, **kwargs):
+    menus = {n: sorted(rates._distinct_prices(score[n], sizes[n])) for n in sorted(score)}
+    chosen = {n: menu[0] for n, menu in menus.items()}
+    spent = sum(sizes[n][q] for n, q in chosen.items())
+    rates._check_floor(spent, budget)
+    while True:
+        best = 0
+        for n, q in chosen.items():
+            for r in menus[n]:
+                step = sizes[n][r] - sizes[n][q]
+                if r > q and 0 < step <= budget - spent:
+                    benefit = (score[n][q] - score[n][r]) / step
+                    if benefit > best:
+                        best, choice = benefit, (n, r, step)
+        if not best:
+            return chosen
+        n, chosen_rate, step = choice
+        chosen[n] = chosen_rate
+        spent += step
+
+
+def _draws(samples, draws, seed):
+    rng = random.Random(seed)
+    laws = {n: rates.fit_stack_transfer_law(samples, hold_out=n) for n in samples}
+    for i in range(draws + 1):
+        table = {}
+        for n in sorted(samples):
+            sample = samples[n]
+            if i:
+                ids = sample.sampled_experts
+                sample = dataclasses.replace(sample, sampled_experts=tuple(rng.choices(ids, k=len(ids))))
+            table[n] = rates.predict_stack_rates(sample, laws[n])
+        yield table
+
+
+def _transfer(samples, sizes, draws, seed, reference, targets, budgets, data):
+    def totals(table):
+        return {n: {reference: samples[n].reference_total(), **row["predicted"]} for n, row in table.items()}
+    base, *truths = map(totals, _draws(samples, draws, seed))
+    curves = []
+    for budget in budgets:
+        selected = _greedy(base, sizes, budget)
+        values = []
+        for truth in truths:
+            def loss(assignment):
+                return math.fsum(truth[n][r] for n, r in assignment.items())
+            values.append((loss(selected) / loss(_greedy(truth, sizes, budget)) - 1.0) * 100.0)
+        curves.append(sorted(values))
+    return curves, _greedy(base, sizes, budgets[0])
+
+
+def _scores(samples, draws, seed, population, changed, reference, targets, data):
+    def scores(table):
+        def value(n, e, p, r):
+            x = samples[n].reference_mse[e][p]
+            if r != reference:
+                x = 2.0 ** (table[n]["intercept"][r][p] + table[n]["slope"][r][p] * math.log2(x))
+            return samples[n].weight(e) * x
+        return {u: {f: math.fsum(value(n, e, p, r) for n, e, p in population[u]) for f, r in menu.items()}
+                for u, menu in changed.items()}
+    base, *truths = map(scores, _draws(samples, draws, seed))
+    return base, truths
 
 
 def _both(monkeypatch, call):
-    _engine_env(monkeypatch, None)
-    want = _outcome(call)
-    _engine_env(monkeypatch, RS)
+    with monkeypatch.context() as reference:
+        reference.setattr(rates, "_rs_predict", _predict)
+        reference.setattr(rates, "_greedy_allocate", _greedy)
+        reference.setattr(rates, "_rs_transfer", _transfer)
+        reference.setattr(rates, "_rs_scores", _scores)
+        want = _outcome(call)
     return want, _outcome(call)
 
 
@@ -423,14 +492,6 @@ def served(monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", spy)
     return calls
-
-
-def test_python_reference_never_spawns_the_rust_core(monkeypatch):
-    _engine_env(monkeypatch, None)
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("spawned"))
-    records, kwargs = _gate_case(1)
-    assert _outcome(lambda: rates.stack_transfer_regret_gate(records, **kwargs))[0] in {"ok", "TesseraFormatError"}
-    assert rates._greedy_allocate({"a": {1: 2.0, 2: 1.0}}, {"a": {1: 1, 2: 2}}, 2) == {"a": 2}
 
 
 _GREEDY = ({"a": {1: 2.0, 2: 1.0}, "b": {1: 2.0, 2: 1.0}}, {"a": {1: 1, 2: 2}, "b": {1: 1, 2: 2}}, 4)
@@ -457,7 +518,7 @@ def _stub(monkeypatch, code, out=b""):
     (0, b'{"chosen": [0, 1], "chosen": [1, 1]}'), (0, b'{"chosen": [0, 1], "extra": 1}'), (0, b'{"chosen": [0, 1], "x": NaN}'),
     (0, b'{"chosen": [0, 1], "x": Infinity}'), (0, b'\xff\xfe'), (0, b'{"chosen": [0, 1]}\xff'),
     (1, b""), (3, b""), (101, b""), (-9, b"")])
-def test_bridge_fails_closed_on_a_bad_reply_with_the_engine_off_by_default(monkeypatch, engine, code, reply):
+def test_bridge_fails_closed_on_a_bad_reply(monkeypatch, engine, code, reply):
     _stub(monkeypatch, code, reply)
     with pytest.raises(RuntimeError, match="pq-rate-surface-rs"):
         rates._greedy_allocate(*_GREEDY)
@@ -479,18 +540,18 @@ def test_a_reply_over_the_byte_budget_is_refused(monkeypatch, engine):
         rates._greedy_allocate(*_GREEDY[:2], 3)
 
 
-def test_only_a_refusal_runs_the_reference_and_a_good_reply_is_used(monkeypatch, engine):
+def test_refusal_raises_and_a_good_reply_is_used(monkeypatch, engine):
     monkeypatch.setenv("PQ_RATE_SURFACE_RS_SHA256", hashlib.sha256(engine.read_bytes()).hexdigest())
     _stub(monkeypatch, 2)
-    assert rates._greedy_allocate(*_GREEDY) == {"a": 2, "b": 2}
+    with pytest.raises(RuntimeError, match="exit 2"):
+        rates._greedy_allocate(*_GREEDY)
     _stub(monkeypatch, 0, b'{"chosen": [0, 1]}')
     assert rates._greedy_allocate(*_GREEDY) == {"a": 1, "b": 2}
 
 
-def test_one_public_call_reads_and_verifies_the_engine_once(monkeypatch, engine):
+def test_one_public_call_reads_and_verifies_the_engine_once(monkeypatch):
     reads, read = [], rates._rs_read
     monkeypatch.setattr(rates, "_rs_read", lambda: reads.append(1) or read())
-    _stub(monkeypatch, 2)  # the engine refuses everything, so the reference runs its inner allocations
     surfaces, truth, sizes, _ = _surfaces_case(3)
     rates.allocation_regret(surfaces, truth, unit_bytes=sizes, byte_budget=sum(max(row.values()) for row in sizes.values()))
     assert len(reads) == 1
@@ -560,9 +621,7 @@ def test_the_executed_bytes_are_the_verified_bytes_even_if_the_file_changes_afte
     assert seen == [original]
 
 
-@pytest.mark.parametrize("engine", ["", RS])
-def test_an_infeasible_primary_budget_is_refused_before_a_huge_sensitivity_factor_overflows(monkeypatch, engine):
-    _engine_env(monkeypatch, engine or None)
+def test_an_infeasible_primary_budget_is_refused_before_a_huge_sensitivity_factor_overflows():
     records, kwargs = _gate_case(1)
     with pytest.raises(TesseraFormatError, match="cheapest assignment"):
         rates.stack_transfer_regret_gate(records, **{**kwargs, "byte_budget": 2, "budget_sensitivity": (1e308,)})
@@ -573,13 +632,16 @@ def test_transfer_gate_runs_in_rust_and_matches_python_bit_for_bit(monkeypatch, 
     for seed in range(120):
         records, kwargs = _gate_case(seed)
         want, got = _both(monkeypatch, lambda: rates.stack_transfer_regret_gate(records, **kwargs))
-        assert got == want, seed
+        if want[0] == "ok":
+            assert got == want, seed
+        else:
+            assert got[0] == "TesseraFormatError" or (got[0] == "RuntimeError" and "exit 2" in got[1]), seed
         outcomes.append(want[0])
     assert outcomes.count("ok") > 60 and len(set(outcomes)) > 1  # parity holds on passes and on refusals
     assert served.count(("transfer_regret", 0)) > 60 and ("transfer_regret", 2) in served
 
 
-def test_a_subclass_that_overrides_the_reference_total_is_left_to_python(monkeypatch, served):
+def test_a_subclass_that_overrides_the_reference_total_is_refused(monkeypatch, served):
     class Doubled(rates.StackRateSample):
         def reference_total(self):
             return 2.0 * super().reference_total()
@@ -587,9 +649,9 @@ def test_a_subclass_that_overrides_the_reference_total_is_left_to_python(monkeyp
     records, _ = _population(random.Random(0))
     kwargs = dict(unit_bytes={n: {640: 700, 768: 800, 960: 1000} for n in records}, byte_budget=2400, draws=50, seed=3)
     records = {n: Doubled(**{f.name: getattr(r, f.name) for f in dataclasses.fields(r)}) for n, r in records.items()}
-    want, got = _both(monkeypatch, lambda: rates.stack_transfer_regret_gate(records, **kwargs))
-    assert got == want and want[0] == "ok"
-    assert {op for op, _ in served} == {"greedy"}  # the reference ran; only its inner allocations used Rust
+    with pytest.raises(TypeError, match="uniform population"):
+        rates.stack_transfer_regret_gate(records, **kwargs)
+    assert not served
 
 
 def _surfaces_case(seed):
@@ -633,8 +695,13 @@ def _moment(**kw):
     (_moment(), (768, 800, 1024, 1100, 1280), "moment"),
     (_moment(activation_energy=0.0, anchor_cross_moment=(0.0, 0.0, 0.0)), (900, 1280), "moment")])
 def test_dense_rung_prices_match_python_exactly_and_wide_spans_are_refused(monkeypatch, served, surface, rungs, ran):
-    want, got = _both(monkeypatch, lambda: rates._rs_predict([(surface, rungs)], rates._rs_read()) or [{r: surface.predict(r) for r in rungs}])
-    assert got == want and want[0] == "ok"
+    call = lambda: rates._rs_predict([(surface, rungs)], rates._rs_read())
+    if ran == "refused":
+        with pytest.raises(RuntimeError, match="anchor span"):
+            call()
+    else:
+        want, got = _both(monkeypatch, call)
+        assert got == want and want[0] == "ok"
     assert served == [("predict", 2 if ran == "refused" else 0)]
 
 
@@ -693,24 +760,25 @@ def test_a_string_reference_mse_is_never_coerced_for_the_engine(monkeypatch, ser
     records["s0"].reference_mse[0]["down"] = "1.5"  # passes construction; the production gate multiplies it unconverted
     call = lambda: rates.production_stack_transfer_regret_gate(
         records, problem=_Problem(), population=population, format_rates={"A": 960, "B": 640}, byte_budget=240, draws=50, seed=1)
-    want, got = _both(monkeypatch, call)
-    assert got == want and want[0] == "TypeError"
+    with pytest.raises(TypeError, match="plain numbers"):
+        call()
     assert "transfer_scores" not in {op for op, _ in served}
 
 
-def test_a_schedule_callback_that_edits_list_backed_anchors_is_priced_by_python(monkeypatch, served):
+def test_schedule_callbacks_cannot_change_the_priced_snapshot(served):
     def densify():
         surface = rates.TesseraRateSurface("u", "TESSERA_E2M1_K1", "tight", "c", [256, 512, 768], [4.0, 2.0, 1.0], [0.1] * 3)
 
         def schedule_for(columns, rate):
-            surface.anchor_dloss[:] = [16.0, 8.0, 4.0]
+            with pytest.raises(TypeError):
+                surface.anchor_dloss[:] = [16.0, 8.0, 4.0]
             return rates.uniform_column_schedule(columns, rate, family="TESSERA_E2M1_K1")
 
         return [c.predicted_dloss_mean for c in rates.densify_rate_surface(
             surface, (96, 256), q256_values=[384, 640], alphabets={1: [0] * 4, 2: [0] * 8, 3: [0] * 16}, schedule_for=schedule_for)]
 
-    want, got = _both(monkeypatch, densify)
-    assert got == want and want[0] == "ok" and want[1][0] > 4.0 and not served
+    assert densify() == pytest.approx([math.sqrt(8), math.sqrt(2)])
+    assert served == [("predict", 0)]
 
 
 def test_the_engine_never_panics_on_extremes_and_exit_codes_are_distinct():
@@ -735,7 +803,6 @@ def test_near_cancellation_at_interior_rung_matches_decimal_in_both_engines(monk
         expected = float((amplitude-residual)**2 / 2)
     a = float(amplitude)
     surface = _from_probes((a,a), {512:(-a-1,)*2,768:(-a+1,)*2})
-    _engine_env(monkeypatch, RS)
     actual, = rates._rs_predict([(surface,[512,576,768])],rates._rs_read())
     assert served == [("predict",0)]
     assert actual[512] == actual[768] == .5

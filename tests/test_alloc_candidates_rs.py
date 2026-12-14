@@ -159,9 +159,31 @@ def test_an_interrupted_parent_close_leaks_no_descriptor(tmp_path, monkeypatch):
     _each_released_once(opened, closed)
 
 
-def _outcome(menus, pareto=True):
+def _reference(menus, pareto, label):
+    def reduce(rows):
+        if not pareto:
+            return sorted(rows)
+        best, result = math.inf, []
+        for row in sorted(rows, key=lambda r: r[:2]):
+            if row[1] < best:
+                best = row[1]
+                result.append(row)
+        return result
+
+    rows, sizes = reduce([(b, c, (f,)) for b, c, f in menus[0]]), []
+    sizes.append(len(rows))
+    for menu in menus[1:]:
+        options = reduce(menu)
+        if len(rows) * len(options) > ac._GROUP_FOLD_MAX_PAIRS:
+            raise ac._fold_guard_error(label, len(rows), len(options))
+        rows = reduce([(a + b, x + y, fs + (f,)) for a, x, fs in rows for b, y, f in options])
+        sizes.append(len(rows))
+    return rows, sizes
+
+
+def _outcome(menus, pareto=True, fold=ac._legacy_fused_frontier):
     try:
-        result = ac._legacy_fused_frontier(menus, pareto, "group")
+        result = fold(menus, pareto, "group")
     except Exception as error:
         return f"{type(error).__name__}: {error}"
     return marshal.dumps(result, 2)  # version 2: no object references, floats as 8 IEEE bytes
@@ -171,10 +193,10 @@ def _outcome(menus, pareto=True):
     [(1 << 63, 0.5, "a")], [(-(1 << 63) - 1, 0.5, "a")], [(10 ** 400, 0.5, "a")], [(True, 0.5, "a")],
     [(1, 1, "a")], [(1, True, "a")], [(1, math.nan, "a")], [(1, math.inf, "a")], [(1, 0.5, "é")],
     [(1, 0.5, 7)], [[1, 0.5, "a"]])] + [[]])
-def test_inputs_outside_the_domain_run_the_python_fold(tmp_path, monkeypatch, menus):
-    expected = _outcome(menus)
+def test_inputs_outside_the_domain_refuse_before_launch(tmp_path, monkeypatch, menus):
     _stub(tmp_path, monkeypatch, code=3)
-    assert _outcome(menus) == expected
+    with pytest.raises(ValueError, match="expected i64"):
+        _fold(menus)
 
 
 def _menu(rng):
@@ -196,9 +218,11 @@ def test_rust_fold_matches_python_on_random_menus(monkeypatch):
         menus = overflow[case - cases] if case >= cases else [_menu(rng) for _ in range(rng.randrange(1, 5))]
         pareto = rng.random() < 0.5
         monkeypatch.setattr(ac, "_GROUP_FOLD_MAX_PAIRS", rng.choice((50, 400, 8_000_000)))
-        with monkeypatch.context() as reference:
-            reference.setattr(ac.alloc_candidates_rs, "program", lambda: None)
-            expected = _outcome(menus, pareto)
+        if case >= cases:
+            with pytest.raises(ValueError, match="declined the fold"):
+                ac._legacy_fused_frontier(menus, pareto, "group")
+            continue
+        expected = _outcome(menus, pareto, _reference)
         assert _outcome(menus, pareto) == expected, (case, menus, pareto)
         refused += isinstance(expected, str) and expected.startswith("AssertionError")
     print(f"parity: {cases} random + {len(overflow)} overflow cases, {refused} guard refusals, all identical")

@@ -32,7 +32,6 @@ from prismaquant import anchored_cost_rs
 from prismaquant.anchored_shape import (
     AnchoredShapeError,
     LogShapeObservation,
-    SharedLogShape,
     fit_centered_log_shape,
 )
 from prismaquant.cost_stage_checkpoint import (
@@ -950,82 +949,16 @@ def anchors_from_results(
     return anchors
 
 
-def _engine_disagreement(what: str) -> AnchoredCostError:
-    return AnchoredCostError(
-        f"anchored cost engines disagree on {what}: Rust refused an input the "
-        "Python reference accepts"
-    )
-
-
-def _exact_fit_inputs(
-    rows: Sequence[tuple[str, str, float]], features: Mapping[str, Sequence[float]],
-) -> bool:
-    """Only plain built-in labels and floats may cross into Rust; the rest takes the reference.
-
-    The kernel reads raw buffers, so a subclass or ``bool`` that the reference reads through its own
-    ``__float__``, ``strip`` or domain checks must be judged by that reference instead.
-    """
-    return all(
-        type(unit) is str and type(key) is str and key.strip() and type(value) is float
-        for unit, key, value in rows
-    ) and all(
-        type(key) is str and key.strip() and all(type(x) is float for x in row)
-        for key, row in features.items()
-    )
-
-
-def _fit_shape(
-    rows: Sequence[tuple[str, str, float]],
-    features: Mapping[str, Sequence[float]],
-    reference_key: str,
-    *,
-    exact: bool,
-) -> SharedLogShape:
-    """Rust fit for exact built-in inputs. A refusal re-runs the reference, which raises."""
-    lib = anchored_cost_rs.engine()
-    if lib is not None and not (rows and exact and _exact_fit_inputs(rows, features)):
-        lib = None
-    if lib is not None:
-        units, keys, values = zip(*rows)
-        fast = anchored_cost_rs.fit_shape(lib, units, keys, values, features, reference_key)
-        if fast is not None:
-            coefficients, log_shape, rank, n_units = fast
-            return SharedLogShape(
-                coefficients, reference_key, log_shape, rank, n_units, len(rows),
-            )
-    fit = fit_centered_log_shape(
-        [LogShapeObservation(*row) for row in rows], features,
-        reference_key=reference_key,
-    )
-    if lib is not None:
-        raise _engine_disagreement("the shape fit")
-    return fit
-
-
 def _dex_differences(
     aura_g: Mapping[str, float], weight_g: Mapping[str, float],
 ) -> tuple[dict[str, float], float, float]:
     """Per-format ``log10(aura / weight)``, its RMS and its largest magnitude."""
-    lib = anchored_cost_rs.engine()
-    if lib is not None:
-        fast = anchored_cost_rs.dex(
-            lib, list(aura_g.values()), [weight_g[name] for name in aura_g],
-        )
-        if fast is not None:
-            return dict(zip(aura_g, fast[0])), fast[1], fast[2]
-    differences = {
-        name: math.log10(aura_g[name] / weight_g[name]) for name in aura_g
-    }
-    if lib is not None:
-        raise _engine_disagreement("the weight-MSE diagnostic")
-    return (
-        differences,
-        math.sqrt(
-            math.fsum(value * value for value in differences.values())
-            / len(differences)
-        ),
-        max(abs(value) for value in differences.values()),
-    )
+    try:
+        differences, rms, worst = anchored_cost_rs.dex(
+            anchored_cost_rs.engine(), list(aura_g.values()), [weight_g[name] for name in aura_g])
+    except ValueError as exc:
+        raise AnchoredCostError(str(exc)) from exc
+    return dict(zip(aura_g, differences)), rms, worst
 
 
 def _fit_currency(
@@ -1039,7 +972,7 @@ def _fit_currency(
     widths = {len(candidate.shape_features) for candidate in candidates}
     if len(widths) != 1:
         raise AnchoredCostError("segment candidates use mixed shape bases")
-    panel: list[tuple[str, str, float]] = []
+    panel: list[LogShapeObservation] = []
     for observation in observations:
         if observation.format_name not in by_format:
             raise AnchoredCostError(
@@ -1053,22 +986,15 @@ def _fit_currency(
             raise AnchoredCostError(
                 f"{currency_name} fit requires positive finite cells"
             )
-        if not all(
-            isinstance(label, str) and label.strip()
-            for label in (observation.qname, observation.format_name)
-        ):
-            # The shared observation type owns the label refusal and its timing.
-            LogShapeObservation(observation.qname, observation.format_name, value)
-        panel.append((observation.qname, observation.format_name, value))
+        panel.append(LogShapeObservation(observation.qname, observation.format_name, value))
     reference = min(candidates, key=lambda item: (
         item.bits, item.coordinate, item.format_name,
     ))
     try:
-        fit = _fit_shape(
+        fit = fit_centered_log_shape(
             panel,
             {candidate.format_name: candidate.shape_features for candidate in candidates},
-            reference.format_name,
-            exact=all(type(candidate) is CandidateSpec for candidate in candidates),
+            reference_key=reference.format_name,
         )
     except AnchoredShapeError as exc:
         raise AnchoredCostError(f"{currency_name} {exc}") from exc

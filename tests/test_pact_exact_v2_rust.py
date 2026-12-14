@@ -61,7 +61,8 @@ print({json.dumps(reply(problem))!r})
     program.unlink()
     with pytest.raises(FileNotFoundError):
         solve(problem)
-    assert solve_pact_v2(problem, goal="optimum", limits=Limits(), backend="python").points == (point,)
+    with pytest.raises(ValueError, match="unknown PACT solver backend"):
+        solve_pact_v2(problem, goal="optimum", limits=Limits(), backend="python")
 
 
 @pytest.mark.parametrize("target,key,value", [
@@ -162,10 +163,8 @@ def test_replay_binds_the_binary_even_when_points_match(tmp_path, monkeypatch):
     doc = solve_and_publish_v2(**inputs, backend="rust")
     raw = DIRECT_ASCII_STRICT.encoded(doc)
     assert doc["solver_binary_sha256"] == pin
-    reference = solve_and_publish_v2(**inputs, backend="python")
-    assert doc["points"] == reference["points"]
-    assert (reference["solver_backend"], reference["solver_binary_sha256"],
-            reference["independent_python_verified"], reference["replay_backend"]) == ("python", None, False, None)
+    with pytest.raises(ValueError, match="unknown PACT solver backend"):
+        solve_and_publish_v2(**inputs, backend="python")
     program = tmp_path / "native"
     program.write_bytes(program.read_bytes() + b"\n")
     monkeypatch.setenv("PACT_SOLVE_RS_SHA256", bytes_sha256hex(program.read_bytes()))

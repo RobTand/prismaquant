@@ -279,7 +279,7 @@ def test_shared_replay_matches_serial_files_comparisons_and_catalog(tmp_path, mo
     case = spec["cases"]["full"]
     cases = {f"c{i}": case | dict(caps=case["caps"] | dict(resident=[TP1_MIN + i], latency_ms=latency))
              for i, latency in enumerate([None, None, None, None, "1.5", "4/3"])}
-    pact_campaign.solve_campaign(spec | dict(goal="optimum", backend="python", cases=cases), tmp_path, tmp_path / "solve")
+    pact_campaign.solve_campaign(spec | dict(goal="optimum", cases=cases), tmp_path, tmp_path / "solve")
     request = dict(track="blackwell", summary_schema="fixture", prices=ref["prices"],
                    solved=report.file_ref(tmp_path / "solve" / summary))
 
