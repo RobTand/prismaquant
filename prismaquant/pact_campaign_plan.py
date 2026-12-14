@@ -162,7 +162,7 @@ def producer_blocks(plan, topology):
 
 
 def shared_files(spec, base, expected):
-    """Bind dedicated shards to the checkpoint's exact BF16 names and shapes."""
+    """Bind dedicated shards to the checkpoint tensor names, dtypes and shapes."""
     import stat
     from .source_read_plan import read_tensor_header
 
@@ -170,17 +170,20 @@ def shared_files(spec, base, expected):
     hashes = read_pin(base, spec["sha256sums"])
     root = (base / spec["sha256sums"]["path"]).resolve().parent
     require(index.keys() == expected.keys() and set(index.values()) == hashes.keys(),
-            "shared-file index differs from fixed BF16 tensors")
+            "shared-file index differs from fixed source tensors")
     by_file = defaultdict(set)
     for tensor, name in index.items():
         require(Path(name).name == name and name.endswith(".safetensors"), f"invalid shared shard {name}")
         by_file[name].add(tensor)
+    from .ngram_source import validate_table_headers
+    if any(row.get("dtype", "BF16") != "BF16" for row in expected.values()):
+        validate_table_headers(expected)
     mounts = {}
     for name, tensors in by_file.items():
         path = root / name
         require(stat.S_ISREG(path.lstat().st_mode), f"expected a regular shared shard at {path}")
         header = read_tensor_header(path)
-        require(header.keys() == tensors and all(header[k]["dtype"] == "BF16" and
+        require(header.keys() == tensors and all(header[k]["dtype"] == expected[k].get("dtype", "BF16") and
                 header[k]["shape"] == expected[k]["shape"] for k in tensors), f"wrong shared shard roster at {path}")
         mounts[name] = dict(source=str(path), sha256=hashes[name])
     return index, mounts
@@ -551,12 +554,21 @@ def campaign_plan_documents(spec, base):
             if header[k]["dtype"] != "BF16" or sizes[k] != 2 * prod(dense[k]):
                 raise ValueError(f"expected a two-byte source tensor at {k}")
             fixed[k] = sizes[k]
+    from .ngram_source import table_tensors, validate_table_headers
+    tables = spec.get("file_backed_tables", config.get("file_backed_tables", getattr(profile, "file_backed_tables", None)))
+    if tables:
+        rows = table_tensors(header, tables)
+        validate_table_headers(rows)
+        fixed.update({k: sizes[k] for k in rows})
     shared = {}
     if offload := spec.get("disk_offload"):
-        index, files = shared_files(offload, base, {k: header[k] for k in fixed})
+        index, files = shared_files(offload, base, rows if tables else {k: header[k] for k in fixed})
         shared = dict(weight_map=index, files=files, payload_bytes=sum(fixed[k] for k in index))
         if "row_binding" in offload:
             shared["row_binding"] = read_pin(base, offload["row_binding"])
+            if tables:
+                require(shared["row_binding"].get("shard_sha256") == {k: v["sha256"] for k, v in files.items()},
+                        "file-backed shard hashes differ from the row binding")
     entries = {fmt: format_entry(fmt) for formats in menus.values() for fmt in formats}
     if head_recipe in manifest:
         fmt = manifest[head_recipe]
@@ -747,6 +759,12 @@ def campaign_plan_documents(spec, base):
                       fixed_members=fixed_members, source_keys=source_keys, output_head_tensor=head_tensor,
                       **plan_extra),
                  topology_doc, config=config)
+    if tables:
+        plan_extra["file_backed_tables"] = tables
+    if "expert_parallel" in spec:
+        ep = spec["expert_parallel"]
+        require(type(ep) is int and ep > 0, "expert_parallel must be a positive integer")
+        plan_extra["expert_parallel"] = ep
     return dict(profile=profile.name, pact=asdict(structure.pact), topology_sha256=codec.sha256(topology_doc),
         config_sha256=bytes_sha256hex(config_bytes), index_sha256=file_sha256hex(source_index) if source_index.exists() else None,
         producer_modules=producer_modules, output_head_tensor=head_tensor,

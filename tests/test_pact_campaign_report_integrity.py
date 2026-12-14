@@ -400,3 +400,46 @@ def test_mixed_shard_owns_its_private_bytes_and_shares_the_lut(tmp_path, private
                                                                    ("n", HIGH): "second"})
     for selected, expected in [({"base"}, 117), ({"mixed"}, private + 17), ({"mixed", "second"}, private + 57)]:
         assert sum(size for shards, size in rows if not shards or selected.intersection(shards)) == expected
+
+
+@pytest.mark.parametrize("tp,ep", [(1, 1), (2, 1), (2, 2), (4, 8)])
+def test_catalog_parallel_fit_and_launch(tp, ep):
+    from prismaquant.pact_checkpoint_catalog import serve_command
+
+    plan = dict(tensor_parallel=tp, expert_parallel=ep)
+    fit = dict(tp_size=tp, ep_size=ep)
+    assert report._catalog_parallelism(plan, {}, fit) == fit
+    command = serve_command("local", [], **fit)
+    expected = f"TESSERA_SERVE_MODE=resident vllm serve local --dtype bfloat16 --tensor-parallel-size {tp}"
+    assert command == expected + (" --enable-expert-parallel" if ep > 1 else "") + " --enforce-eager"
+    if (tp, ep) == (1, 1):
+        assert serve_command("local", []) == command
+    for field in ("tp_size", "ep_size"):
+        for invalid in (True, 0, -1, 1.0, "2", fit[field] + 1):
+            with pytest.raises(ValueError, match=field):
+                report._catalog_parallelism(plan, {}, fit | {field: invalid})
+    with pytest.raises(ValueError, match="ep_size"):
+        report._catalog_parallelism(plan, {"expert_parallel": ep + 1}, fit)
+
+
+def test_asymmetric_rank_census_and_frontier_use_largest_rank(tmp_path):
+    key = HIGH + "/m"
+    receipt = receipt_fixture(tmp_path, ranks=2)
+    receipt["scope"]["operators"] = {f"rank{r}/{key}": op_row(BF, "m", ["m"], [1024], rank=r) for r in range(2)}
+    receipt["resident_inventory"] = [
+        census_row(0, "floor", 15, [("stock", "fixed", "weight")]),
+        census_row(1, "floor", 20, [("stock", "fixed", "weight")]),
+        census_row(0, "body", 30, [("rank0/" + key, "m", "words")]),
+        census_row(1, "body", 12, [("rank1/" + key, "m", "words")])]
+    option = BlockOption({"m": HIGH}, 1, 123, {D: 1},
+                         tuple(OperatorUse(f"rank{r}/{key}", "m", ("m",)) for r in range(2)), (30, 12), (0, 0), (0, 0))
+    schedule = asdict(one_block(tmp_path, receipt, option, fixed_resident=(15, 20)).schedule)
+    priced = dict(input_directory=str(tmp_path), inputs=dict(receipt=write(tmp_path, "receipt", codec.encoded(receipt))),
+                  stock=[["stock", "fixed"]], schedule=write(tmp_path, "schedule", codec.encoded(schedule)),
+                  frames={key: dict(container_bytes=123)}, members={"m": ["m"]}, fixed_frames={})
+    rows = report._resident_backings(priced, tmp_path / "prices", {("m", HIGH): "body"})
+    assert rows == [[[], [15, 20]], [["body"], [30, 12]]]
+    menus = dict(blackwell=report._edition_prices(priced, schedule, "blackwell"))
+    frontier = dict(loss_scale=1, points=[dict(assignment={"m": HIGH}, resident_by_rank=[45, 32], loss=1, wire_bytes=123)])
+    variants = dict(blackwell=(priced, schedule, frontier, {}))
+    assert report._catalog_curves(priced, variants, menus) == (1, {"blackwell": [(45, 1, (HIGH,))]})

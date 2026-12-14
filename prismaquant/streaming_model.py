@@ -1967,7 +1967,7 @@ def _build_streaming_context(model_path: str, *,
             model_path, **({'config': active_config}
                            if (original_material or source_authentication is not None) else {}))
     row_files = frozenset()
-    if profile.file_backed_embedding and not source_snapshot_only:
+    if (getattr(profile, "file_backed_tables", None) or profile.file_backed_embedding) and not source_snapshot_only:
         from .row_embedding import bind_row_embeddings
         row_files = bind_row_embeddings(
             model_path, profile, model, weight_shard, weight_ckpt, device, dtype,

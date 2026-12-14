@@ -370,14 +370,15 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
         require_single_checkpoint_config(config)
         profile = detect_profile(str(source), config=config)
         if shared := plan["shared_files"]:
-            require(getattr(profile, "trust_remote_code", True) is False and getattr(profile, "file_backed_embedding", None),
+            patterns = plan.get("file_backed_tables") or getattr(profile, "file_backed_tables", None)
+            require(getattr(profile, "trust_remote_code", True) is False and (patterns or getattr(profile, "file_backed_embedding", None)),
                     "offloaded teacher requires a native-only profile with file-backed row loading")
             directories = {str(Path(row["source"]).parent) for row in shared["files"].values()}
             directory, = directories
             from .ngram_source import open_replica
             replica = Path(directory)
             readonly_files([replica / "ngram.index.json", replica / "row-binding.json"])
-            mapping, binding = open_replica(source, replica, source_authentication=owner)
+            mapping, binding = open_replica(source, replica, source_authentication=owner, file_backed_tables=patterns)
             require(binding == shared["row_binding"] and mapping == shared["weight_map"],
                     "native replica differs from authenticated index or binding")
             bind_shared_view(shared, replica, mapping)
@@ -407,8 +408,9 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
                 if isinstance(table, RowEmbedding):
                     table.forward = partial(table.forward, submit_read=ENGINE.submit)
         if shared:
-            table, = [m for name, m in model.named_modules() if name.endswith(profile.file_backed_embedding)]
-            require(isinstance(table, RowEmbedding) and table.weight.untyped_storage().nbytes() == 0
+            tables = [table for table in model.modules() if isinstance(table, RowEmbedding)]
+            require(tables and all(table.weight.untyped_storage().nbytes() == 0 for table in tables)
+                    and set().union(*(table.tensor_names for table in tables)) == shared["weight_map"].keys()
                     and model._prismaquant_ngram_source["content_sha256"] == shared["row_binding"]["content_sha256"],
                     "native teacher did not load the pinned file-backed table")
         from .model_profiles.qwen4_exp import select_visible_keys

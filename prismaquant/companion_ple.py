@@ -13,6 +13,7 @@ one made without this module. A companion is a separate, explicit request that a
   (principle 14), never written.
 """
 import json
+from math import prod
 from pathlib import Path
 
 from .digests import DIRECT_ASCII_STRICT as codec
@@ -35,23 +36,26 @@ def parse_mode(value):
     return mode
 
 
-def quantized_fraction(headers):
-    """The share of PLE elements whose dtype is not BF16; ``headers`` maps tensor name to ``{dtype, shape}``."""
-    sizes = {name: _elements(row["shape"]) for name, row in headers.items()}
-    total = sum(sizes.values())
-    return sum(size for name, size in sizes.items() if headers[name]["dtype"] != UNIVERSAL_DTYPE) / total if total else 0.0
+def _changed(headers, source_dtypes):
+    if source_dtypes is None:
+        source_dtypes = dict.fromkeys(headers, UNIVERSAL_DTYPE)
+    if headers.keys() != source_dtypes.keys():
+        raise CompanionPleRefused("host table roster differs from the source")
+    return {name for name, row in headers.items() if row["dtype"] != source_dtypes[name]}
 
 
-def _elements(shape):
-    count = 1
-    for dim in shape:
-        count *= dim
-    return count
+def quantized_fraction(headers, source_dtypes=None):
+    """Count elements whose dtype differs from the source. The default source is BF16."""
+    changed = _changed(headers, source_dtypes)
+    total = sum(prod(row["shape"]) for row in headers.values())
+    return sum(prod(headers[name]["shape"]) for name in changed) / total if total else 0.0
 
 
-def require_universal_ple(headers, where=""):
-    """Refuse a PLE that is not entirely BF16: the universal release quantizes none of it."""
-    if any(row["dtype"] != UNIVERSAL_DTYPE for row in headers.values()):  # a zero-element tensor counts too
+def require_universal_ple(headers, where="", *, source_dtypes=None):
+    """Reject dtype changes even in zero-element tensors."""
+    if _changed(headers, source_dtypes):
+        if source_dtypes is not None:
+            raise CompanionPleRefused(f"host table dtype differs from the source{where}")
         raise CompanionPleRefused(f"host PLE must be BF16 in the universal release{where}")
 
 
@@ -63,6 +67,8 @@ def manifest(mode, ple):
     if mode == "compressed_companion":
         raise CompanionPleRefused(
             "compressed_companion needs a serving route that the pinned runtime contract publishes; none does")
+    if "payload_bytes" in ple:
+        raise CompanionPleRefused("host_pinned_bf16 requires BF16 tables")
     if ple.get("resident_bytes") != 0 or not ple.get("shards"):
         raise CompanionPleRefused("a companion needs a host PLE with shards and 0 B of GPU resident bytes")
     return dict(schema=SCHEMA, mode=mode, dtype=UNIVERSAL_DTYPE, quantized_fraction=0, resident_bytes=0,

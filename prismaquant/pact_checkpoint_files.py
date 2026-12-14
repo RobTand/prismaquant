@@ -552,7 +552,13 @@ def verify_catalog_shards(root, recipe, catalog):
             require(component == ("ple" if name in ple else optional_component(name) or "base"),
                     f"wrong checkpoint component for fixed source tensor {name}")
             if component == "ple":
-                require(header[name]["dtype"] == "BF16", f"host PLE tensor must be BF16 at {name}")
+                native = fixed_source.get("ple_shards")
+                if native:
+                    require(native.get(filename) == catalog.shards[filename]["sha256"]
+                            and header[name]["dtype"] == fixed_source["tensors"][name][0],
+                            f"offloaded table differs from source at {name}")
+                else:
+                    require(header[name]["dtype"] == "BF16", f"host PLE tensor must be BF16 at {name}")
                 offloaded[name] = filename
             embedding = is_embedding_weight(name)
             if embedding or name.removesuffix(".weight") in head_names:
@@ -849,7 +855,16 @@ def checkpoint_documents(catalog, choice, recipe, config, args, draft_layers, si
     routed = {name: row for name, row in modules.items() if row.get("structure") == "routed_moe"}
     moe = evidence["routed_moe"]
     roles = [role for row in routed.values() for role in row["roles"]]
-    if evidence["per_rank"]:
+    parallel = evidence.get("parallelism", {"tp_size": 1})
+    if parallel["tp_size"] > 1:
+        sizes = [0] * parallel["tp_size"]
+        for shards, row in recipe["resident_backings"]:
+            if not shards or selected.intersection(shards):
+                sizes = [a + b for a, b in zip(sizes, row, strict=True)]
+        totals["per_rank"] = dict(**parallel, mtp_draft_layers=draft_layers,
+            ranks=[dict(rank=i, items=dict(resident_tensors_bytes=n), total_bytes=n) for i, n in enumerate(sizes)],
+            note="The census covers the text model and excludes optional heads.")
+    elif evidence["per_rank"]:
         items = dict(
             routed_moe_resident_mode_bytes=sum(row["resident_bytes_resident_mode"] for row in routed.values()),
             dense_static_input_scale_bytes=4 * sum(
@@ -859,7 +874,7 @@ def checkpoint_documents(catalog, choice, recipe, config, args, draft_layers, si
             mtp_draft_embed_head_duplicate_bytes=recipe["mtp_duplicate_bytes"] if choice.mtp else 0)
         if emb_mods := [row for row in modules.values() if row.get("structure") == "embedding_gather"]:
             items["embedding_gather_bytes"] = sum(row["resident_bytes_resident_mode"] for row in emb_mods)
-        totals["per_rank"] = dict(tp_size=1, mtp_draft_layers=draft_layers,
+        totals["per_rank"] = dict(**parallel, mtp_draft_layers=draft_layers,
                                   ranks=[dict(rank=0, items=items, total_bytes=sum(items.values()))],
                                   note="These line items exclude other dense tensors and passthrough tensors.")
     manifest = {key: evidence[key] for key in ("git", "source", "serving_gate", "requires_lanes")}

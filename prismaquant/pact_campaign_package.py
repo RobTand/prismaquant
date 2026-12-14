@@ -6,11 +6,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from . import io_rs
+from .ngram_source import table_tensors, validate_table_headers
 from .companion_ple import require_universal_ple, write_into as write_companion_ple
 from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, file_sha256hex
 from .pact_campaign_io import campaign_label, catalog_roles, loader_inventory, pin, pinned_bytes, priced_serving_image, read_pin, require_export_image, role_digest, write
 from .pact_campaign_report import (
-    _campaign_prices, _catalog_curves, _catalog_source, _edition_prices as _edition_prices, _frontier_pairs,
+    _campaign_prices, _catalog_curves, _catalog_parallelism, _catalog_source, _edition_prices as _edition_prices, _frontier_pairs,
     _measured_embedding_resident_bytes, _optional_residency, _packaged_curves, _release_rows, _resident_backings,
 )
 from .pact_campaign_roles import (
@@ -102,7 +103,7 @@ def _put_shard(root, recipe, name, parts, *, modules=None, groups=None, frozen=N
     return frozen
 
 
-def _producer_evidence(doc):
+def _producer_evidence(doc, plan, topology):
     from tessera.resident_pricing import is_rdna_pricing_backend
 
     gate = doc["serving_gate"]
@@ -120,11 +121,17 @@ def _producer_evidence(doc):
                 and lanes == list(dict.fromkeys(required or [])) and platform == options.get("target_platform"),
                 "producer lane or platform options differ from manifest")
     fit = doc["totals"].get("per_rank")
-    require(fit is None or fit["tp_size"] == 1, "catalog per-rank fit must use TP1")
+    require(fit is None or isinstance(fit, dict), "invalid catalog per-rank fit")
+    parallel = _catalog_parallelism(plan, topology, fit)
+    if fit is not None and "ranks" in fit:
+        ranks = fit["ranks"]
+        require(isinstance(ranks, list) and all(isinstance(row, dict) and type(row.get("rank")) is int for row in ranks)
+                and sorted(row["rank"] for row in ranks) == list(range(parallel["tp_size"])), "incomplete catalog fit ranks")
     moe = doc["routed_moe"]
     return dict(source=doc["source"], git=doc["git"], serving_gate=gate, requires_lanes=lanes,
                 routed_moe={key: moe[key] for key in ("reason", "packed_source_tensors", "unpacked_source_tensors", "modules")},
-                fp4_attested=doc["vllm_fp4_predicate"]["attested"], per_rank=fit is not None,
+                fp4_attested=doc["vllm_fp4_predicate"]["attested"], per_rank=fit is not None or parallel != {"tp_size": 1},
+                **({"parallelism": parallel} if parallel != {"tp_size": 1} else {}),
                 pricing_backend=platform if is_rdna_pricing_backend(platform) else "cuda")
 
 
@@ -170,7 +177,7 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
         if lookup and lookup not in deployed_modules:
             require(lookup in quant["ignore"], "missing raw embedding ignore target")
             quant["ignore"].remove(lookup)
-        common = _producer_evidence(doc)
+        common = _producer_evidence(doc, plan, topology)
         require(quantization in (None, quant) and manifest in (None, common),
                 "export quantization or serving admission differs across arms")
         quantization, manifest = quant, common
@@ -271,12 +278,36 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
             if components is None:
                 payloads, components, mtp_duplicate = _components(
                     fixed_floor, root, recipe, plan, parts, mapped, set(fixed.values()) | embed_shards,
-                    mtp_wire_shards, config, residency)
+                    mtp_wire_shards, config, residency, fixed_source["tensors"])
     require(shards.keys() == set(expected.values()), "exports do not cover the complete wire inventory")
     return shards | payloads, components, quantization, manifest, mtp_duplicate, alphabet_inventory(pool, refs)
 
 
-def _components(fixed_floor, root, recipe, plan, shared, mapped, fixed, mtp_wire_shards, config, residency):
+def _link_table(source, target, ref):
+    """Use a private copy-on-write clone, or link an immutable local shard."""
+    import errno
+    import fcntl
+    import stat
+
+    info = source.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_size == ref.get("bytes", info.st_size),
+            f"invalid offload file at {source}")
+    try:
+        with source.open("rb") as src, target.open("xb") as dst:
+            fcntl.ioctl(dst, 0x40049409, src)  # FICLONE
+    except OSError as exc:
+        if exc.errno not in (errno.EOPNOTSUPP, errno.ENOTTY, errno.EINVAL, errno.ENOSYS):
+            raise
+        require(not info.st_mode & 0o222, "offload shard must be read-only when file cloning is unavailable")
+        target.unlink()
+        target.hardlink_to(source)
+    else:
+        target.chmod(0o444)
+    require(file_sha256hex(target) == ref["sha256"], f"file identity differs for {source.name}")
+    return dict(bytes=info.st_size, sha256=ref["sha256"])
+
+
+def _components(fixed_floor, root, recipe, plan, shared, mapped, fixed, mtp_wire_shards, config, residency, identities):
     from tessera.grammar import vocab_parallel_rows
 
     from .pact_campaign_plan import checkpoint_parameter_counts, output_head_tensor
@@ -286,9 +317,12 @@ def _components(fixed_floor, root, recipe, plan, shared, mapped, fixed, mtp_wire
     ple = plan["shared_files"]
     ple_map = ple.get("weight_map", {})
     expected = plan["fixed_source_bytes"]
+    patterns = plan.get("file_backed_tables")
     require(ple_map.keys() <= expected.keys(), "host PLE roster differs from the source plan")
+    if ple:
+        require(table_tensors(expected, patterns).keys() == ple_map.keys(), "offload shard contains a non-PLE tensor")
+    require(not table_tensors(shared, patterns, required=False), "host PLE leaked into the body export")
     for name, row in shared.items():
-        require("ngram_embedding" not in name, "host PLE leaked into the body export")
         component = optional_component(name)
         filename = (f"{component}-00001.safetensors" if component else
                     "lm-head-bf16.safetensors" if name == head_tensor else "base-fixed.safetensors")
@@ -296,32 +330,41 @@ def _components(fixed_floor, root, recipe, plan, shared, mapped, fixed, mtp_wire
     require("base-fixed.safetensors" in groups, "missing fixed base tensors")
     for name, parts in groups.items():
         shards[name] = _put_shard(root, recipe, name, parts)
-    ple_names, ple_params = [], 0
+    ple_names, ple_headers = [], {}
     by_file = defaultdict(set)
     if ple:
         for name, shard in ple_map.items():
-            require("ngram_embedding" in name, "offload shard contains a non-PLE tensor")
             by_file[shard].add(name)
         require(by_file.keys() == ple["files"].keys(), "host PLE shard inventory differs")
         for name, ref in sorted(ple["files"].items()):
             require(flat_filename(name) and name.endswith(".safetensors") and name not in shards,
                     "invalid or conflicting PLE shard name")
             frozen = root / name
-            record = freeze_file(Path(ref["source"]), frozen, ref["sha256"], ref.get("bytes"))
+            source = Path(ref["source"])
+            record = (_link_table(source, frozen, ref) if patterns else
+                      freeze_file(source, frozen, ref["sha256"], ref.get("bytes")))
             names = by_file[name]
             checked = checked_tensor_header(str(frozen))
             headers = {key: row for key, row in checked[0].items() if key != "__metadata__"}
             require(headers.keys() == names, f"host PLE shard roster differs at {name}")
-            require_universal_ple(headers, f" at {name}")
+            source_dtypes = {key: identities[key][0] for key in names} if patterns else None
+            require_universal_ple(headers, f" at {name}", source_dtypes=source_dtypes)
+            require(all(headers[key]["shape"] == identities[key][1] for key in names),
+                    f"offloaded table shape differs at {name}")
+            ple_headers.update(headers)
             parts = tensor_parts(root, dict.fromkeys(names, name), names, {str(frozen): checked})
             require_fixed_source_bytes({tensor: expected[tensor] for tensor in names},
                                        {tensor: end - begin for tensor, (_, (_, begin, end)) in parts.items()})
             shards[name] = _put_shard(root, recipe, name, parts, frozen=record)
-            ple_params += sum(checkpoint_parameter_counts(headers).values())
             ple_names.append(name)
+    if patterns:
+        validate_table_headers(ple_headers)
+    ple_params = sum(checkpoint_parameter_counts({k: v for k, v in ple_headers.items() if not k.endswith(".scale")}).values())
     components = dict(base=dict(shards=sorted(fixed | {name for name in groups if name.startswith(("base-", "lm-head-"))}),
                                 resident_bytes=fixed_floor),
                       ple=dict(shards=ple_names, resident_bytes=0, params=ple_params))
+    if any(row["dtype"] != "BF16" for row in ple_headers.values()):
+        components["ple"]["payload_bytes"] = sum(recipe[name]["payload_bytes"] for name in ple_names)
     has_mtp = available_heads(config)[1]
     shared_vocab = has_mtp and qwen4_mtp_shares_vocab(config)
     refusal = mtp_head_error(config, mapped) if has_mtp else None
@@ -507,13 +550,14 @@ def package_campaign(spec, base, output, *, shipcard=None):
     release_rows = {edition: {campaign_label(n): [cap, *packed(row)] for n, cap, row in rows}
                     for edition, rows in releases.items()}
     require(all(len(release_rows[e]) == len(rows) for e, rows in releases.items()), "duplicate release name")
-    fixed_floor, = variants["blackwell"][1]["fixed_resident"]
-    require(all([fixed_floor] == schedule["fixed_resident"] for _, schedule, _, _ in variants.values()),
+    floors = variants["blackwell"][1]["fixed_resident"]
+    fixed_floor = max(floors)
+    require(all(floors == schedule["fixed_resident"] for _, schedule, _, _ in variants.values()),
             "fixed resident floors differ")
     if "format" in emb:
-        expected_emb = emb["resident_bytes_by_rank"][0]
+        expected_emb = emb["resident_bytes_by_rank"]
         measured_emb = _measured_embedding_resident_bytes(priced, emb["runtime_module"])
-        require(measured_emb == expected_emb and fixed_floor >= expected_emb,
+        require(measured_emb == expected_emb and all(f >= e for f, e in zip(floors, expected_emb, strict=True)),
                 f"Stage 2 fixed floor embedding resident bytes {measured_emb} differ from EmbeddingShard {expected_emb}")
     recipe = {}
     residency = _optional_residency(spec, base, priced, variants)
@@ -574,6 +618,8 @@ def package_campaign(spec, base, output, *, shipcard=None):
                  optional_residency_sha256=codec.sha256(residency),
                  serving_sha256=mref["sha256"], stage0_2=provenance, text_only_engine_args=text_args,
                  common_engine_args=common_args, engine_options=options, flagship=flagship, tiers={})
+    if "parallelism" in manifest:
+        index["parallelism"] = manifest["parallelism"]
     if "repo_id" in spec:
         index.update(**publication, weight_content_schema=shipcard.WEIGHT_CONTENT_MANIFEST_SCHEMA)
     if "flagship_engine_args" in spec:

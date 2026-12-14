@@ -27252,7 +27252,12 @@ When the plan exceeds that budget, route and Hessian capture use the Stage 1 sou
 The source recorder hashes the checkpoint shards through the descriptors used by the resident loader; `AutoConfig` bootstrap and `RowEmbedding` lookups rely on `ST_RDONLY` container mounts and stat fences while #2010 remains open (`tessera_campaign.py` keeps its automatic-capture refusal intact).
 Without an external owner, `native_teacher` (covering `capture-routes`, resident reloads via `reload=True` without duplicate `source_digest_receipt.json`, and Stage 1 `streamed_teacher` across sweeps) likewise binds `config.json` and shard reads to a certified descriptor-bound `CaptureSourceAuthentication.recording(..., closed_roster=True)` owner pinned strictly to the verified campaign inventory (including the recorded absence of `model.safetensors.index.json`), builds the streaming skeleton from those authenticated config bytes (refusing `configuration_files`), binds Qwen4 `RowEmbedding` directly to open verified descriptors (replica generation + `content_sha256` via `open_replica_descriptors` with stream attestation when `shared_files` is present, or checkpoint-backed authenticated descriptors via `dup_authenticated_descriptor` when `shared_files` is empty) (#5926).
 The resident loader can prefetch two layers when the capture guard admits both source windows.
-`RowEmbedding` reads independent shards on the shared I/O pool and restores the original row order.
+`file_backed_tables` lists dotted embedding module names or globs (#6378).
+Profiles without this list retain the PLE suffix and numeric shard order.
+`RowEmbedding` reads each distinct requested row from the bound descriptors on the shared I/O pool.
+It reads BF16, F16 and F32 weights directly. For F8_E4M3 weights it also reads the matching F8_E8M0 scale row.
+Each exponent scales 32 columns in FP32 before the output cast. The lookup then restores token order.
+The verifier checks the shape and dtype of both tensors. It binds declared replicas to whole source shard SHA-256 values and file generations.
 The stage checks the pinned row replica through the final layer. It checks every routed stack against the fit indices and weights.
 Stock replay checks the decoder boundary and records the native masks, positions and rotary embeddings.
 It accepts Qwen4, Qwen3, LFM2, Llama, DeepSeek V3, Kimi K2 and compatible DeepSeek V4 decoders without forward hooks.
@@ -27414,8 +27419,14 @@ one sequence group of reads ahead of the compute that uses the previous group, t
 read, refuses a read past that window, frees a discarded slot only after its read has ended, and on close cancels the
 reads that never started and joins only the reads that are running.
 NVMe is a campaign scratch tier only; it is never a decode streaming tier.
-`companion_ple.py` is the opt-in companion PLE manifest: mode `none` (the default) writes nothing, so the universal
-release keeps `0 %` of the PLE quantized (BF16, `0 B` resident). `host_pinned_bf16` makes `package_campaign` write
+The catalog checks the TP and EP sizes against the campaign plan and the export fit (#6378).
+Each catalog budget uses the largest resident byte count on any rank. Replay checks each rank against its census.
+The launch command uses the recorded TP size and enables expert parallelism when the EP size exceeds one.
+These checks do not qualify a new serving route.
+Declared file-backed tables retain the source shard hashes, dtypes and payload bytes with `0 B` on the GPU.
+The package clones each shard or links a read-only local file. The default PLE remains BF16.
+`companion_ple.py` measures dtype changes against the source. The universal release permits `0 %` re-quantization.
+Mode `none` (the default) writes nothing. `host_pinned_bf16` makes `package_campaign` write
 `companion-ple.json` (`prismaquant.companion_ple.v1`) into the `catalog` revision when the stage spec sets
 `companion_ple_mode`. The upload plan records its size and SHA-256, and `verify_revision_trees` refuses the revision
 when the file differs from the plan or from the manifest that the catalog's host PLE component states.

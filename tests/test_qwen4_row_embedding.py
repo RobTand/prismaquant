@@ -120,3 +120,99 @@ def test_tokenizer_uses_the_native_compat_files(tmp_path):
     profile = profile_from_config({"model_type": "qwen4_moe"})
     assert not profile.trust_remote_code
     assert load_calibration_tokenizer(tmp_path, profile).encode("Paris") == [1]
+
+
+def test_scaled_rows_read_only_unique_weight_and_scale_blocks(tmp_path, monkeypatch):
+    # Two I/O jobs, under 1 MiB. Codes 0 and 255 are the two E8M0 edge cases.
+    weight, scale = tmp_path / "weight", tmp_path / "scale"
+    values = torch.tensor([1., 3., -2., 4.])[:, None].expand(4, 64).to(torch.float8_e4m3fn).contiguous()
+    codes = torch.tensor([[0, 255], [127, 125], [120, 120], [126, 128]], dtype=torch.uint8)
+    save_file({"x.weight": values}, weight)
+    save_file({"x.scale": codes.view(torch.float8_e8m0fnu)}, scale)
+    table = RowEmbedding((4, 64), [(weight, "x.weight")], scale_parts=[(scale, "x.scale")],
+                         device="cpu", dtype=torch.bfloat16)
+    assert (table.source_dtype, table.scale_dtype, table.scale_cols, table.block_size) == (
+        torch.float8_e4m3fn, torch.float8_e8m0fnu, 2, 32)
+    reads, preadv = [], os.preadv
+
+    def observe(fd, buffers, offset):
+        count = preadv(fd, buffers, offset)
+        reads.append((os.fstat(fd).st_size - offset, count))
+        return count
+
+    monkeypatch.setattr(os, "preadv", observe)
+    result = table(torch.tensor([[3, 0], [1, 3]]))
+    expected = torch.tensor([[[2., 8.], [2.**-127, float("nan")]], [[3., .75], [2., 8.]]], dtype=torch.bfloat16)
+    torch.testing.assert_close(result, expected.repeat_interleave(32, dim=-1), atol=0, rtol=0, equal_nan=True)
+    assert sorted(reads) == [(2, 2), (8, 4), (64, 64), (256, 128)]
+    assert table(torch.empty((1, 0), dtype=torch.long)).shape == (1, 0, 64)
+    scale.rename(tmp_path / "old")
+    scale.write_bytes((tmp_path / "old").read_bytes())
+    with pytest.raises(RuntimeError, match="shard changed"):
+        table(torch.tensor([0]))
+
+
+@pytest.mark.parametrize("replica", [False, True])
+def test_bind_two_native_tables_and_verify_whole_shard_identity(tmp_path, monkeypatch, replica):
+    import hashlib
+    import json
+    from types import SimpleNamespace
+
+    from prismaquant.ngram_source import open_replica, verify_replica
+    from prismaquant.row_embedding import bind_row_embeddings
+
+    # At most two small read jobs per lookup. All tensors use less than 1 MiB.
+    monkeypatch.delenv("PRISMAQUANT_NGRAM_DIR", raising=False)
+    target = tmp_path / "replica"
+    target.mkdir()
+    profile = SimpleNamespace(file_backed_tables=["layers.*.lookup"])
+    (tmp_path / "config.json").write_text(json.dumps(vars(profile)))
+    model = torch.nn.Module()
+    model.layers = torch.nn.ModuleDict()
+    index, paths, hashes = {}, {}, {}
+    for layer in ("1", "14"):
+        block = model.layers[layer] = torch.nn.Module()
+        block.lookup = torch.nn.Embedding(3, 32, device="meta")
+        name = f"layers.{layer}.lookup"
+        path = tmp_path / f"{layer}.safetensors"
+        tensors = {name + ".weight": torch.full((3, 32), float(layer)).to(torch.float8_e4m3fn),
+                   name + ".scale": torch.tensor([[127], [128], [126]], dtype=torch.uint8).view(torch.float8_e8m0fnu)}
+        save_file(tensors, path)
+        (target / path.name).write_bytes(path.read_bytes())
+        hashes[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        index.update(dict.fromkeys(tensors, path.name))
+        paths.update(dict.fromkeys(tensors, str(path)))
+    for path in (tmp_path / "model.safetensors.index.json", target / "ngram.index.json"):
+        path.write_text(json.dumps(dict(weight_map=index)))
+    binding = None
+    if replica:
+        binding = verify_replica(tmp_path, target)
+        assert binding["shard_sha256"] == hashes
+        (target / "row-binding.json").write_text(json.dumps(binding))
+        monkeypatch.setenv("PRISMAQUANT_NGRAM_DIR", str(target))
+    keys = {k: k for k in paths}
+    excluded = bind_row_embeddings(tmp_path, profile, model, paths, keys, "cpu", torch.float32,
+                                   source_authentication=None, replica_binding=binding)
+    assert not paths and not keys and {str(tmp_path / name) for name in hashes} <= excluded
+    for layer, expected in (("1", 2.), ("14", 28.)):
+        table = model.layers[layer].lookup
+        assert table.weight.untyped_storage().nbytes() == 0
+        assert torch.equal(table(torch.tensor([1])), torch.full((1, 32), expected))
+    if replica:
+        shard = target / "14.safetensors"
+        shard.rename(target / "old")
+        shard.write_bytes((target / "old").read_bytes()[:-1] + b"\x02")
+        with pytest.raises(ValueError, match="binding differs"):
+            open_replica(tmp_path, target)
+        with pytest.raises(ValueError, match="bytes differ"):
+            verify_replica(tmp_path, target)
+
+
+@pytest.mark.parametrize("shape", [None, (2, 1), (3, 2), (3, 0)])
+def test_scaled_table_requires_exact_paired_shape(tmp_path, shape):
+    tensors = {"x.weight": torch.ones(3, 32).to(torch.float8_e4m3fn)}
+    if shape:
+        tensors["x.scale"] = torch.zeros(shape, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    save_file(tensors, tmp_path / "table")
+    with pytest.raises(ValueError, match="table scale"):
+        RowEmbedding((3, 32), [(tmp_path / "table", "x.weight")], device="cpu", dtype=torch.bfloat16)
