@@ -210,11 +210,14 @@ def image_indexer(tokens):
 @pytest.mark.parametrize("tokens", [3, 4, 5, 9])
 def test_key_selection_without_the_loop_equals_the_models_own_loop(tokens):
     """Up to the token budget (4 here), the indexer's per-query loop selects the visible mask; past it, the loop runs."""
-    from prismaquant.model_profiles.qwen4_exp import select_visible_keys
+    from prismaquant.model_profiles import profile_from_config
 
     model, indexer, Image, args, mask, stock = image_indexer(tokens)
     image, past = Image(), tokens > indexer.token_budget
-    select_visible_keys(image)
+    profile_from_config({"model_type": "deepseek_v41"}).prepare_teacher_model(image)
+    assert "_select_tokens" not in vars(image)
+    profile = profile_from_config({"model_type": "qwen4_exp"})
+    profile.prepare_teacher_model(image)
     assert stock.any() and not stock.all()
     selected = image._select_tokens(*args, mask)
     assert selected.dtype == torch.bool and torch.equal(selected, stock) and image.loops == past
@@ -224,7 +227,7 @@ def test_key_selection_without_the_loop_equals_the_models_own_loop(tokens):
     visible = (mask == 0).expand(-1, 3, -1, -1).contiguous()
     selected = image._select_tokens(*args, visible)
     assert torch.equal(selected, stock) and selected.data_ptr() != visible.data_ptr() and image.loops == 3 * past
-    select_visible_keys(model)  # this build has its loop in forward: nothing to replace
+    profile.prepare_teacher_model(model)  # this build has its loop in forward: nothing to replace
     assert "_select_tokens" not in vars(indexer)
 
 

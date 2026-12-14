@@ -8,11 +8,13 @@ from collections import namedtuple
 
 from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
+from .model_structure_metadata import checkpoint_capabilities
 from .pact_campaign_roles import (
-    EDITIONS, EMBEDDING_OWNERS, MTP_COUNTS, OPTIONAL_HEADS as HEADS, QWEN_VL, is_weight_only_embedding_format,
+    EDITIONS, EMBEDDING_OWNERS, MTP_COUNTS, OPTIONAL_HEADS as HEADS, is_weight_only_embedding_format,
     qwen4_mtp_shares_vocab, resolve_platform_tier, tessera_supports_qwen4_mtp_wires, tie_word_embeddings_flags,
-    tier_admits,
+    requires_mtp_wire_lookup, tier_admits,
 )
+from .pact_embedding import embedding_owners
 from .pact_platform_tiers import device_platform, format_operator, operator_problem, platform_contract
 
 GB = 10**9
@@ -30,7 +32,6 @@ WEIGHT_CONTENT = "weight_content_manifest.json"
 UPLOAD_PLAN = "upload-plan.json"
 SNAPSHOT_PREFIX = ".prismaquant-publish-snapshot-"
 MTP_HEAD_ERROR = "The pinned MTP draft loader needs passthrough lm_head.weight or tied embeddings. Tessera wire heads need draft-loader support."
-MTP_ENGINE_ARGS = ("--speculative-config", '{"method":"mtp","num_speculative_tokens":1}')
 HF_ENGINE_ARGS = ("--tokenizer-mode", "hf")
 DISK_ENGINE_ARGS = ("--engram-config", '{"disk_offload":true}')
 TEXT_ENGINE_ARGS = ("--language-model-only",)
@@ -188,23 +189,37 @@ def available_heads(config):
     return "vision_config" in config, _mtp_fields(config)[2]
 
 
+def _mtp_engine_args(tokens):
+    CHECK.integer(tokens, where="mtp_speculative_tokens", minimum=1)
+    return ("--speculative-config", codec.text(dict(method="mtp", num_speculative_tokens=tokens)))
+
+
+MTP_ENGINE_ARGS = _mtp_engine_args(1)
+
+
 def required_engine_args(config, vision, mtp=False):
     architectures = set(config["architectures"])
-    speculative = MTP_ENGINE_ARGS if mtp else ()
-    if architectures & QWEN_VL or "vision_config" in config:
+    spec = checkpoint_capabilities(config)
+    # A wrapper can use a different native tokenizer config. The loader follows its architecture.
+    loader = checkpoint_capabilities({"architectures": config["architectures"]}).serving
+    wrapper = bool(architectures) and architectures <= set(loader.vision_architectures)
+    serving = loader if wrapper else spec.serving
+    speculative = _mtp_engine_args(serving.mtp_speculative_tokens) if mtp else ()
+    if wrapper or "vision_config" in config:
         require(available_heads(config)[0], "vision architecture has no vision_config")
-        require(vision or architectures and architectures <= QWEN_VL,
+        require(vision or architectures and serving.text_only_engine_args is not None
+                and (wrapper or not serving.vision_architectures),
                 "text-only loading has no verified engine argument for this vision architecture")
-        return speculative if vision else TEXT_ENGINE_ARGS + speculative
+        return speculative if vision else serving.text_only_engine_args + speculative
     require(architectures and all(name.endswith("ForCausalLM") for name in architectures),
             "checkpoint architecture has no verified text-only loader")
     return speculative
 
 
 def _launch_requirements(config, ple, backend, published):
-    qwen = config.get("model_type") in ("qwen4_exp", "qwen4_moe")
+    serving = checkpoint_capabilities(config).serving
     cuda_ple = bool(ple["shards"]) and backend == "cuda"
-    return qwen, cuda_ple, cuda_ple and (qwen or published)
+    return serving.require_tokenizer_mode_hf, cuda_ple, cuda_ple and (serving.require_engram_disk_offload_on_cuda or published)
 
 
 def launch_args(spec, config, ple, backend):
@@ -212,10 +227,10 @@ def launch_args(spec, config, ple, backend):
     from pathlib import Path
 
     compat = any("tokenizer-compat" in Path(ref["path"]).parts for ref in spec["assets"].values())
-    qwen, cuda_ple, required = _launch_requirements(config, ple, backend, "repo_id" in spec)
-    mode = spec.get("tokenizer_mode", "hf" if compat or qwen else "auto")
-    require(mode in ("auto", "hf") and (not (compat or qwen) or mode == "hf"),
-            "Qwen4 and compatibility assets require --tokenizer-mode hf")
+    hf, cuda_ple, required = _launch_requirements(config, ple, backend, "repo_id" in spec)
+    mode = spec.get("tokenizer_mode", "hf" if compat or hf else "auto")
+    require(mode in ("auto", "hf") and (not (compat or hf) or mode == "hf"),
+            "The profile or compatibility assets require --tokenizer-mode hf")
     disk = spec.get("engram_disk_offload", required)
     require(type(disk) is bool and (not disk or cuda_ple), "Engram disk offload requires CUDA and PLE shards")
     require(not required or disk, "CUDA PLE launch requires Engram disk offload")
@@ -312,8 +327,11 @@ def _has_dedicated_mtp_embedding(tensors):
 def mtp_head_error(config, tensors):
     tied = any(tie_word_embeddings_flags(config))
     shares_vocab = qwen4_mtp_shares_vocab(config)
-    has_tessera_head = any(name.endswith((".wire_bytes", ".wire")) and name.split(".")[-2] == "lm_head" for name in tensors)
-    has_bf16_head = "lm_head.weight" in tensors
+    head = checkpoint_capabilities(config).lm_head_name or "lm_head"
+    has_tessera_head = any(name.endswith((".wire_bytes", ".wire")) and
+                           ("." + name.rsplit(".", 1)[0]).endswith("." + head) for name in tensors)
+    has_bf16_head = head + ".weight" in tensors
+    embeddings = embedding_owners(config)
     if shares_vocab:
         if _has_dedicated_mtp_embedding(tensors):
             return "Qwen4 MTP shared vocabulary refuses dedicated draft embedding tensors."
@@ -321,12 +339,12 @@ def mtp_head_error(config, tensors):
             return "MTP checkpoint declares both passthrough and Tessera lm_head tensors."
         if not (has_bf16_head or has_tessera_head):
             return MTP_HEAD_ERROR
-        if not any(name.endswith((".embed_tokens.weight", ".embed_tokens.wire_bytes")) for name in tensors):
+        if not any(owner + suffix in tensors for owner in embeddings for suffix in (".weight", ".wire_bytes")):
             return "Qwen4 MTP shared vocabulary requires target embed_tokens weights or Tessera wire."
         return None
     if has_tessera_head:
         return MTP_HEAD_ERROR
-    if tied and not any(name.endswith(".embed_tokens.weight") for name in tensors):
+    if tied and not any(owner + ".weight" in tensors for owner in embeddings):
         return "The pinned MTP draft loader needs passthrough tied embeddings."
     if not tied and not has_bf16_head:
         return MTP_HEAD_ERROR
@@ -388,6 +406,7 @@ class CheckpointCatalog:
         self.components = self.table["components"]
         self.fixed_formats = CHECK.mapping(self.table.get("fixed_formats"), where="fixed frame formats")
         self.text_engine_args = tuple(self.index["text_only_engine_args"])
+        self.mtp_engine_args = _mtp_engine_args(self.index.get("mtp_speculative_tokens", 1))
         if "repo_id" in self.index:
             import re
 
@@ -513,18 +532,19 @@ class CheckpointCatalog:
         require(codec.sha256(recipe["optional_residency"]) == self.index["optional_residency_sha256"],
                 "optional residency differs from the serving recipe")
         if "common_engine_args" in self.index:
-            qwen, cuda_ple, required = _launch_requirements(
+            hf, cuda_ple, required = _launch_requirements(
                 config, self.components["ple"], recipe["manifest"]["pricing_backend"], "repo_id" in self.index)
             disk = "--engram-config" in self.common_args
-            require((not qwen or "--tokenizer-mode" in self.common_args)
+            require((not hf or "--tokenizer-mode" in self.common_args)
                     and (not disk or cuda_ple) and (not required or disk), "missing or incompatible launch flags")
         require(self.text_engine_args == required_engine_args(config, False)
+                and self.text_engine_args + self.mtp_engine_args == required_engine_args(config, False, True)
                 and tuple(recipe.get("common_engine_args", ())) == self.common_args,
                 "serving recipe engine arguments differ")
         return recipe
 
     def engine_args(self, vision, mtp):
-        return self.common_args + (() if vision else self.text_engine_args) + (MTP_ENGINE_ARGS if mtp else ())
+        return self.common_args + (() if vision else self.text_engine_args) + (self.mtp_engine_args if mtp else ())
 
     def native_revision(self, name, vision, mtp):
         declared = name == self.index.get("flagship") and self.index.get("flagship_engine_args") == list(self.engine_args(vision, mtp))
@@ -773,7 +793,7 @@ class CheckpointCatalog:
             text += ("\nText-only launch after materialization to `./checkpoint`\n\n```sh\n"
                      + serve_command("./checkpoint", self.engine_args(False, False)) + "\n```\n")
         if "mtp" in self.optional_residency:
-            text += f"\nFor MTP, also pass `{join(MTP_ENGINE_ARGS)}`.\n"
+            text += f"\nFor MTP, also pass `{join(self.mtp_engine_args)}`.\n"
         elif refusal := self.components["mtp"]["refusal"]:
             text += f"\n{refusal}\n"
         return files | {REVISION_README: text.encode()}
@@ -800,7 +820,7 @@ class CheckpointCatalog:
         documents = checkpoint_documents(self, choice, recipe, config, args, layers, sidecar or self.sidecar(choice))
         if choice.mtp:
             require(not self.components["mtp"].get("shared_vocab") or qwen4_mtp_shares_vocab(config), MTP_HEAD_ERROR)
-            if (set(config.get("architectures") or ()) & QWEN_VL
+            if (requires_mtp_wire_lookup(config)
                     and any(s in self.fixed_formats for s in self.components["mtp"]["shards"])):
                 require(tessera_supports_qwen4_mtp_wires(),
                         "installed Tessera does not serve quantized Qwen4 MTP mtp.layers.* wires")

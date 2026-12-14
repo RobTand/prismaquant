@@ -5563,7 +5563,7 @@ def stage1_bundle(tmp_path, monkeypatch, put, request):
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(5774)
         model = Teacher().requires_grad_(False)
-    profile = SimpleNamespace(live_to_recipe_name=lambda name: name.removeprefix("model."),
+    profile = SimpleNamespace(live_to_recipe_name=lambda name: name.removeprefix("model."), hidden_streams=lambda _: 1,
                               packed_expert_parent_for_projection=lambda role: "gate_up",
                               packed_expert_projection_names=lambda parent: ("gate", "up"))
     menus = [BF + "_R2560", FP8 + "_R2048@e4m3_per_row_unfloored_t2",
@@ -9086,7 +9086,7 @@ def _measure_refinement(wire_campaign, tmp_path, monkeypatch, menu, *, legacy=Fa
 
     files = read_pin(tmp_path, spec["source_files"])
     teacher = Teacher()
-    monkeypatch.setattr(probe, "streamed_teacher", lambda *a, **kw: (teacher, SimpleNamespace(live_to_recipe_name=str),
+    monkeypatch.setattr(probe, "streamed_teacher", lambda *a, **kw: (teacher, SimpleNamespace(live_to_recipe_name=str, hidden_streams=lambda _: 1),
                         files, lambda *_:None, lambda _:None, lambda:dict(status="completed"), (0,0), lambda:(0,0)))
     def reserve(label, *, reserve_bytes=0):
         assert reserve_bytes <= 16 << 20

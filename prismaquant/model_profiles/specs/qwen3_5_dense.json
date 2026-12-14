@@ -17,8 +17,9 @@
       }
     ]
   },
+  "pact": {"supports_layer_replay": true},
   "match": {
-    "model_type": ["qwen3_5", "qwen3_6"],
+    "model_type": ["qwen3_5", "qwen3_5_text", "qwen3_6"],
     "architectures": ["Qwen3_5For*", "Qwen3.5For*", "Qwen3_6For*", "Qwen3.6For*"],
     "architectures_exclude": ["*Moe*"]
   },

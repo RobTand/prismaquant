@@ -17,6 +17,7 @@
       }
     ]
   },
+  "pact": {"supports_layer_replay": true},
   "match": {
     "model_type": [
       "qwen3_5_moe",

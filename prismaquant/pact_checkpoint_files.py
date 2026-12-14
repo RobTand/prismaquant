@@ -11,6 +11,7 @@ from struct import unpack
 
 from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_range_sha256hex, file_sha256hex, is_sha256hex
+from .model_structure_metadata import checkpoint_capabilities
 from .pact_campaign_roles import (
     block_format_key, censused_embedding_owner, censused_head_owner, modeled_roles_digest, module_role_formats,
     is_embedding_weight, optional_component, require_distinct_block_owners, routed_rungs, tie_word_embeddings_flags,
@@ -400,10 +401,10 @@ def verified_module_tensors(name, module, group, checkpoint, mapped, remainder, 
     return parts
 
 
-def verify_manifest_formats(filename, row, expected, mixed_formats):
+def verify_manifest_formats(filename, row, expected, mixed_formats, config):
     if expected == "BF16":
         require(not row["modules"] and not row["groups"] and len(row["tensors"]) == 1
-                and is_embedding_weight(row["tensors"][0]) and row["passthrough_bytes"] == row["payload_bytes"],
+                and is_embedding_weight(row["tensors"][0], config) and row["passthrough_bytes"] == row["payload_bytes"],
                 "invalid raw embedding shard")
         return {}
     require(bool(row["modules"]) == (expected is not None), f"frame roster differs in shard {filename}")
@@ -507,7 +508,7 @@ def verify_catalog_shards(root, recipe, catalog):
         headers = {path: (header, start, size)}
         remaining = set(tensors)
         require(len(row["groups"]) == len(row["modules"]), f"config groups differ in catalog shard {filename}")
-        format_binding = verify_manifest_formats(filename, row, catalog.frame_formats.get(filename), catalog.mixed_formats)
+        format_binding = verify_manifest_formats(filename, row, catalog.frame_formats.get(filename), catalog.mixed_formats, config)
         if catalog.frame_formats.get(filename) == "BF16":
             tensor, = remaining
             owner, runtime = censused_embedding_owner(tuple(config["architectures"]), tensor)
@@ -549,12 +550,12 @@ def verify_catalog_shards(root, recipe, catalog):
         for name in remaining:
             require(name not in passthrough, f"duplicate fixed source tensor {name}")
             component = components.get(filename)
-            require(component == ("ple" if name in ple else optional_component(name) or "base"),
+            require(component == ("ple" if name in ple else optional_component(name, config) or "base"),
                     f"wrong checkpoint component for fixed source tensor {name}")
             if component == "ple":
                 require(header[name]["dtype"] == "BF16", f"host PLE tensor must be BF16 at {name}")
                 offloaded[name] = filename
-            embedding = is_embedding_weight(name)
+            embedding = is_embedding_weight(name, config)
             if embedding or name.removesuffix(".weight") in head_names:
                 shape = header[name]["shape"]
                 require(len(shape) == 2, f"expected a vocabulary matrix at {name}")
@@ -654,14 +655,15 @@ def _validate_tokenizer(root, assets, config, rows):
 
 def validate_loader_assets(root, assets, config):
     """Check the processor after the shard pass checks the tokenizer against the weights."""
-    if "vision_config" in config:
+    spec = checkpoint_capabilities(config)
+    if "vision_config" in config and spec.loader_assets.require_native_processor:
         from transformers import AutoProcessor
         from transformers.image_processing_base import ImageProcessingMixin
         from transformers.processing_utils import ProcessorMixin
 
         _native_class(root, assets, "preprocessor_config.json", "image_processor_type")
         processor_class = _native_class(root, assets, "processor_config.json", "processor_class")
-        if config.get("model_type") in {"qwen4_exp", "qwen4_moe"} or "video_preprocessor_config.json" in assets:
+        if spec.loader_assets.require_video_preprocessor or "video_preprocessor_config.json" in assets:
             _native_class(root, assets, "video_preprocessor_config.json", "video_processor_type")
         try:
             processor = AutoProcessor.from_pretrained(root, config=_native_config(config),
@@ -830,7 +832,7 @@ def checkpoint_documents(catalog, choice, recipe, config, args, draft_layers, si
                     (shard in catalog.components["base"]["shards"] and shard.startswith("embed-tokens-"))
                     or tier_admits(choice.edition, fmt, fixed=True))),
                 f"{choice.edition} checkpoint contains an excluded format")
-        verify_manifest_formats(shard, row, fmt, catalog.mixed_formats)
+        verify_manifest_formats(shard, row, fmt, catalog.mixed_formats, config)
     method = checkpoint_method(module_activation_contract(g["scheme"]["family"], g["scheme"], name)
                                for name, g in groups.items())
     quant = recipe["quantization"]

@@ -1,0 +1,5 @@
+{
+  "schema": "prismaquant.model_structure.v1",
+  "id": "llama",
+  "pact": {"supports_layer_replay": true}
+}

@@ -2,14 +2,15 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from fnmatch import fnmatchcase
+from functools import cache, lru_cache
 import json
 from pathlib import Path
 import re
 from typing import Any
 
-from .contract_checks import _optional_str
+from .contract_checks import Contract, _optional_str
 
 _SPEC_DIR = Path(__file__).resolve().parent / "model_profiles/specs"
 
@@ -28,6 +29,7 @@ def structure_spec_ids() -> tuple[str, ...]:
 
 MATCH_KEYS = frozenset({
     "model_type",             # exact strings
+    "model_type_exclude",
     "architectures",          # fnmatch globs (an exact name is a valid glob)
     "architectures_exclude",  # fnmatch globs; any hit vetoes the whole match
 })
@@ -40,11 +42,20 @@ MATCH_KEYS = frozenset({
 SPEC_DEFAULT_PRIORITY = 1000
 
 
+@cache
+def _documents():
+    docs = (json.loads(read_structure_document(name)) for name in structure_spec_ids())
+    return tuple((SpecMatch.from_dict(doc.get("match")), doc)
+                 for doc in sorted(docs, key=lambda value: value.get("priority", SPEC_DEFAULT_PRIORITY)))
+
+
+def structure_match(profile_name):
+    return next(match for match, doc in _documents() if doc["id"] == profile_name)
+
+
 def checkpoint_structure_document(config, text):
     """Select a profile document using only the authenticated config."""
-    docs = (json.loads(read_structure_document(name)) for name in structure_spec_ids())
-    for doc in sorted(docs, key=lambda value: value.get("priority", SPEC_DEFAULT_PRIORITY)):
-        match = SpecMatch.from_dict(doc.get("match"))
+    for match, doc in _documents():
         if not match.claims(config.get("model_type"), config.get("architectures")):
             continue
         if all(
@@ -52,7 +63,8 @@ def checkpoint_structure_document(config, text):
             and all(match.claims(None, (arch,)) for arch in value.get("architectures") or ())
             for value in (config, text)
         ):
-            return doc
+            from copy import deepcopy
+            return deepcopy(doc)
         break
     return None
 
@@ -69,6 +81,7 @@ class SpecMatch:
     model_type: tuple[str, ...] = ()
     architectures: tuple[str, ...] = ()
     architectures_exclude: tuple[str, ...] = ()
+    model_type_exclude: tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any] | None) -> "SpecMatch":
@@ -81,6 +94,7 @@ class SpecMatch:
             )
         return cls(
             model_type=tuple(str(v) for v in payload.get("model_type", ())),
+            model_type_exclude=tuple(payload.get("model_type_exclude", ())),
             architectures=tuple(str(v) for v in payload.get("architectures", ())),
             architectures_exclude=tuple(
                 str(v) for v in payload.get("architectures_exclude", ())
@@ -97,6 +111,8 @@ class SpecMatch:
         architectures: Iterable[str] | None,
     ) -> bool:
         archs = [str(a) for a in (architectures or ())]
+        if any(fnmatchcase(model_type or "", pattern) for pattern in self.model_type_exclude):
+            return False
         for pattern in self.architectures_exclude:
             if any(fnmatchcase(arch, pattern) for arch in archs):
                 return False
@@ -106,6 +122,89 @@ class SpecMatch:
             if any(fnmatchcase(arch, pattern) for arch in archs):
                 return True
         return False
+
+
+@dataclass(frozen=True)
+class ServingSpec:
+    text_only_engine_args: tuple[str, ...] | None = None
+    vision_architectures: tuple[str, ...] = ()
+    mtp_speculative_tokens: int = 1
+    require_tokenizer_mode_hf: bool = False
+    require_engram_disk_offload_on_cuda: bool = False
+    require_mtp_wire_lookup: bool = False
+
+
+@dataclass(frozen=True)
+class LoaderAssetsSpec:
+    require_native_processor: bool = True
+    require_video_preprocessor: bool = False
+
+
+def _capability_block(cls, payload, key):
+    check = Contract(prefix=f"{key}.")
+    values = dict(check.mapping(payload.get(key, {}), where=key))
+    check.require(values.keys() <= {f.name for f in fields(cls)}, f"unsupported {key} keys")
+    for name, value in values.items():
+        if name == "mtp_speculative_tokens":
+            check.integer(value, where=name, minimum=1)
+        elif name in ("text_only_engine_args", "vision_architectures"):
+            check.require(isinstance(value, list), f"{name} must be a list")
+            values[name] = tuple(check.string(v, where=name) for v in value)
+        else:
+            check.require(type(value) is bool, f"{name} must be a boolean")
+    return cls(**values)
+
+
+@dataclass(frozen=True, kw_only=True)
+class CheckpointCapabilities:
+    """The subset of the structure spec that the catalog can read without torch."""
+
+    serving: ServingSpec = ServingSpec()
+    loader_assets: LoaderAssetsSpec = LoaderAssetsSpec()
+    optional_components: tuple[tuple[str, tuple[str, ...]], ...] | None = None
+    lm_head_name: str | None = None
+    embedding_name: str | None = None
+
+    @classmethod
+    def from_dict(cls, payload):
+        check = Contract()
+        shards = payload.get("shard_regexes", {})
+        components = None
+        if "optional_components" in shards:
+            groups = check.mapping(shards["optional_components"], where="optional_components")
+            check.require(groups.keys() <= {"vision", "mtp"}, "unknown optional_components")
+            seen = []
+            for name, prefixes in groups.items():
+                check.require(isinstance(prefixes, list) and prefixes, f"invalid optional_components.{name}")
+                for prefix in prefixes:
+                    check.string(prefix, where=name)
+                    check.require(not any(p.startswith(prefix) or prefix.startswith(p) for p in seen),
+                                  "overlapping optional_components")
+                    seen.append(prefix)
+            components = tuple((name, tuple(prefixes)) for name, prefixes in groups.items())
+        return cls(serving=_capability_block(ServingSpec, payload, "serving"),
+                   loader_assets=_capability_block(LoaderAssetsSpec, payload, "loader_assets"),
+                   optional_components=components, lm_head_name=_optional_str(shards.get("lm_head_name")),
+                   embedding_name=_optional_str(shards.get("embedding_name")))
+
+
+def checkpoint_capabilities(config):
+    """Resolve once per checkpoint identity, including when callers classify individual tensors."""
+    text = config.get("text_config", config)
+    return _capabilities(config.get("model_type"), tuple(config.get("architectures") or ()),
+                         text.get("model_type"), tuple(text.get("architectures") or ()))
+
+
+@lru_cache(maxsize=128)
+def _capabilities(model_type, architectures, text_type, text_architectures):
+    doc = checkpoint_structure_document(dict(model_type=model_type, architectures=architectures),
+                                        dict(model_type=text_type, architectures=text_architectures))
+    return CheckpointCapabilities.from_dict(doc or {})
+
+
+@cache
+def declared_checkpoint_capabilities():
+    return tuple(CheckpointCapabilities.from_dict(doc) for _, doc in _documents())
 
 
 @dataclass(frozen=True)

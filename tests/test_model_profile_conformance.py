@@ -1120,3 +1120,94 @@ def test_fleet_conformance_record():
     assert "tests/test_model_profile_conformance.py" in record
     assert "Glm5NextProfile" in record
     assert "not integration and not slow" in record
+
+
+def test_deepseek_v41_checkpoint_scope(tmp_path):
+    from prismaquant.model_profiles.deepseek_v4 import DeepseekV4Profile
+    from prismaquant.model_profiles.spec_profile import SpecMatchProfile
+
+    text = dict(model_type="deepseek_v41_text", num_hidden_layers=40, num_nextn_predict_layers=3,
+                hidden_size=5120, vocab_size=129280, hc_mult=4)
+    config = dict(model_type="deepseek_v41", architectures=["DeepseekV41ForCausalLM"],
+                  text_config=text, vision_config=dict(num_hidden_layers=32), image_token_id=129264)
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    profile = _registry.detect_profile(str(tmp_path))
+    assert isinstance(profile, SpecMatchProfile) and (profile.name, profile.priority) == ("deepseek_v41", 165)
+    assert V._check_matches(profile, config).ok
+    for identity in (text, {"architectures": config["architectures"]}, {"model_type": "deepseek_v41"}):
+        assert _registry.profile_from_config(identity).name == "deepseek_v41"
+    for arch in ["DeepSeek-V4.1-Flash", "DeepseekV41ForCausalLM"]:
+        assert not DeepseekV4Profile.matches("deepseek_v4", [arch])
+    assert not DeepseekV4Profile.matches("deepseek_v41_text", ["DeepseekV4ForCausalLM"])
+    assert isinstance(_registry.profile_from_config(dict(model_type="deepseek_v4", architectures=["DeepseekV4ForCausalLM"])),
+                      DeepseekV4Profile)
+    assert profile.pact_layer_count() == 40 and profile.pact_dense_layer_end() == 0
+    assert profile.hidden_streams({"hc_count": 2}) == 4 and profile.supports_layer_replay()
+    assert [profile.pact_tp_splits_for_role(k) for k in ("wo_b", "w2", "down_proj")] == [2, 2, 2]
+    assert (profile.embedding_name(), profile.lm_head_name(), profile.body_layer_prefix()) == ("embed", "head", "layers")
+    assert profile.stage_text_only_strip_keys() == ("vision_config", "image_token_id")
+    assert profile.stage_text_only_promote_inner_model_type()
+    assert profile.visual_root_prefixes() == ("vision", "aligner")
+    assert profile.mtp_layer_count(config) == 3 and profile.mtp_source_prefix() == "mtp."
+    assert not profile.has_mtp()
+    keys = ["mtp.2.markov_head.head.weight", "vision.blocks.31.attn.wo.weight", "aligner.w2.bias",
+            "image_start", "image_end", "image_newline", "norm.weight", "layers.14.engram.embed.scale",
+            "layers.39.hc_ffn_fn", "layers.0.attn.attn_sink", "layers.2.attn.compressor.wkv.weight",
+            "layers.20.attn.indexer.wq_b.scale"]
+    _write_index(tmp_path, keys)
+    assert V._check_source_passthrough(profile, str(tmp_path)).ok
+    prefixes = profile.source_passthrough_prefixes()
+    assert all(k.startswith(prefixes) for k in keys)
+    assert not "layers.39.attn.wo_b.weight".startswith(prefixes)
+    assert all(profile.checkpoint_to_live_name(k) is None for k in keys[:6])
+    assert profile.checkpoint_to_live_name(keys[1], multimodal=True) == keys[1]
+    assert profile.checkpoint_to_live_name(keys[0], multimodal=True) is None
+    for depth in (0, -1, True, 1.5):
+        with pytest.raises(ValueError, match="num_nextn_predict_layers"):
+            _registry.profile_from_config(dict(text, num_nextn_predict_layers=depth))
+    with pytest.raises(ValueError, match="num_nextn_predict_layers"):
+        _registry.profile_from_config(dict(model_type="deepseek_v3", num_hidden_layers=61, num_nextn_predict_layers=3))
+
+
+def test_replay_profiles_and_residual_stream_fallback():
+    from types import SimpleNamespace
+
+    for model_type in ("deepseek_v3", "kimi_k2", "deepseek_v4", "deepseek-v4", "lfm2", "lfm2_moe", "llama",
+                       "qwen3", "qwen3_moe", "qwen3_5", "qwen3_5_moe", "qwen3_5_text", "qwen3_5_moe_text",
+                       "qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"):
+        profile = _registry.profile_from_config(SimpleNamespace(model_type=model_type))
+        assert profile.supports_layer_replay(), model_type
+        if model_type in ("llama", "lfm2"):
+            assert isinstance(profile, DefaultProfile) and not profile.pact_scope_declared()
+    profile = _registry.profile_from_config({"model_type": "unknown", "text_config": {"hc_mult": 3}})
+    assert not profile.supports_layer_replay() and profile.hidden_streams() == 3
+    assert profile.hidden_streams(SimpleNamespace(hc_count=6)) == 6
+    assert profile.hidden_streams({"text_config": {"hc_mult": 2}}) == 2
+    assert DefaultProfile().hidden_streams() == 1
+
+
+def test_prompt_encoder_contract():
+    encoder = _registry.profile_from_config({"model_type": "deepseek_v41"}).prompt_encoder_spec()
+    assert encoder == STRUCT.PromptEncoderSpec("module_tokenize_prompt", "encoding/encoding.py",
+        "encode_messages", "tokenize_prompt", ("encoding/encoding.py",), "chat", "thinking", 75, True)
+    assert DefaultProfile().prompt_encoder_spec() is None
+    data = dict(dataclasses.asdict(encoder), identity_paths=list(encoder.identity_paths))
+    for invalid in [None, {}, dict(data, typo=True), dict(data, kind="unknown"), dict(data, module_path="other.py"),
+                    dict(data, encode_function="x.y"), dict(data, tokenize_function=""), dict(data, identity_paths=[]),
+                    dict(data, identity_paths=[encoder.module_path, "../file"]), dict(data, identity_paths=encoder.module_path),
+                    dict(data, identity_paths=[encoder.module_path] * 2), dict(data, require_completions_backend=1),
+                    dict(data, default_thinking_mode="unknown"), dict(data, enabled_thinking_mode="chat"),
+                    *(dict(data, default_reasoning_effort=n) for n in (True, 0, 101, 75.0))]:
+        with pytest.raises(ValueError, match="prompt_encoder"):
+            STRUCT.ModelStructureSpec.from_dict(dict(id="test", prompt_encoder=invalid))
+
+
+@pytest.mark.parametrize("bad", [
+    {"serving": {"mtp_speculative_tokens": True}}, {"serving": {"unverified": True}},
+    {"loader_assets": {"require_native_processor": "false"}},
+    {"shard_regexes": {"optional_components": {"vision": "v."}}},
+    {"shard_regexes": {"optional_components": {"vision": ["v."], "mtp": ["v.m."]}}},
+])
+def test_invalid_checkpoint_capabilities(bad):
+    with pytest.raises(ValueError):
+        STRUCT.ModelStructureSpec.from_dict(dict(id="test", **bad))
