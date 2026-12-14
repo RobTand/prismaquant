@@ -20,7 +20,7 @@ from .pact_campaign_io import (
     require_plan_serving_image, stage2_split, validate_native_extensions,
 )
 from .pact_campaign_plan import require_group_name, structural_edge_id
-from .pact_campaign_ranks import producer_parallelism, require_expert_ranks, world_size
+from .pact_campaign_ranks import producer_parallelism, require_expert_ranks, worker_count
 from .pact_checkpoint_files import bind_stored_blob, require_stored_blobs
 from .pact_v2_schedule_builder import assemble_commingling_receipt
 from .student_t import student_t_upper_tail
@@ -573,10 +573,12 @@ def ep_arm_evidence(plan, rows, producer, manifest, combined):
     require(exact_json_equals(producer.get("parallelism"), producer_parallelism(plan, frames)),
             "different EP producer inventory")
     modules = manifest["modules"]
-    resident, peaks, fixed = [], [], []
+    resident, peaks, fixed, workers = [], [], [], []
     for rank, (row, local) in enumerate(zip(rows, frames, strict=True)):
         runtime = row["runtime"]
-        require(world_size(plan, runtime, row, row["measurement"]) == len(rows)
+        require(worker_count(plan, runtime, row, row["measurement"]) == len(rows)
+                and exact_json_equals(runtime, rows[0]["runtime"])
+                and exact_json_equals(row["measurement"], rows[0]["measurement"])
                 and exact_json_equals(row.get("rank"), rank) and exact_json_equals(runtime.get("tp"), row["tp_size"])
                 and exact_json_equals(runtime.get("ep_size"), row["ep_size"])
                 and exact_json_equals(runtime.get("world_size"), len(rows))
@@ -585,10 +587,23 @@ def ep_arm_evidence(plan, rows, producer, manifest, combined):
                 and all(exact_json_equals(b["rank"], rank) for b in row["backings"]), "different EP backing rank")
         routed = {m for op in row["operators"].values() if op["structure"] == "routed_moe" for m in op["modules"]}
         require(routed == plan["stacks"].keys(), "unattested expert owner")
+        stock = f"rank{rank}/stock" if rank else "stock"
+        owners = {key: set(op["modules"]) for key, op in row["operators"].items()}
+        require(set.union(*owners.values()) <= local.keys(), "missing EP module frames")
+        owners[stock] = set(row["fixed_modules"])
+        module_bytes = Counter()
+        for backing in row["backings"]:
+            require(all(o["module"] in owners.get(o["operator"], ()) for o in backing["owners"]),
+                    "unattested EP module owner")
+            for name in {o["module"] for o in backing["owners"]}:
+                module_bytes[name] += backing["byte_count"]
+        require(set.union(*owners.values()) == module_bytes.keys(), "missing EP module storage")
         for module, ids in row["local_expert_ids"].items():
             roles = modules[plan["stacks"][module]["source"]]["roles"]
             wires = {role["wire"] for role in roles if role["expert"] in ids}
-            require({role["expert"] for role in roles} == set(row["global_expert_order"][module])
+            require(all(type(role["expert"]) is int for role in roles)
+                    and {role["expert"] for role in roles} == set(row["global_expert_order"][module])
+                    and wires.isdisjoint(role["wire"] for role in roles if role["expert"] not in ids)
                     and local.get(module, {}).keys() == wires, "unattested expert frame")
         require(row["rank_frames_sha256"] == codec.sha256(local)
                 and exact_json_equals(row["rank_wire_bytes"], {
@@ -597,12 +612,17 @@ def ep_arm_evidence(plan, rows, producer, manifest, combined):
                         for table in local.values()), "different EP frame bytes")
         size, peak = row["resident_cuda_bytes"], row.get("peak_memory_bytes")
         require(type(peak) is int and type(size) is int and peak >= size > 0, "invalid EP peak memory")
+        if "collective_bytes" in row:
+            require(type(row["collective_bytes"]) is int and row["collective_bytes"] >= 0, "invalid EP traffic")
+        workers.append(dict(resident_module_bytes=dict(module_bytes), **{k: row[k] for k in (
+            "world_rank", "tp_rank", "ep_rank", "host", "local_expert_map_sha256", "rank_wire_bytes",
+            "graph_mode", "collective_bytes") if k in row}))
         resident.append(size)
         peaks.append(peak)
         fixed.append(sum(b["byte_count"] for b in row["backings"] if any(
             o["module"] in row["fixed_modules"] or o["module"] in plan.get("fixed_members", {})
             for o in b["owners"])))
-    return dict(resident_by_rank=resident, fixed_resident=fixed, peak_memory_by_rank=peaks,
+    return dict(workers=workers, resident_by_rank=resident, fixed_resident=fixed, peak_memory_by_rank=peaks,
                 max_resident_bytes=max(resident), peak_memory_bytes=max(peaks),
                 paired_ms=[dict(phase=r["phase"], rep=r["rep"], A=r["A"]["whole"], B=r["B"]["whole"])
                            for r in combined])
@@ -716,7 +736,7 @@ def assemble_stage2(spec, base, output):
     require_trace_pair(spec, base, plan=plan, **populations)
     check_source_spans(populations, spans)
     coordinates, synchronous = windows.coordinates, {}
-    ranks = range(world_size(plan, topo, spec))
+    ranks = range(worker_count(plan, topo, spec))
     ep_arms = {}
     observed_binaries = {str(r): {} for r in ranks}
     censuses = defaultdict(list)
@@ -796,7 +816,7 @@ def assemble_stage2(spec, base, output):
             for filename, digest in validate_native_extensions(census.get("native_extensions")).items():
                 observed_binaries[str(r)].setdefault(filename, set()).add(digest)
             require(exact_json_equals(runtime["tp"], plan["tensor_parallel"])
-                    and world_size(plan, runtime, census, inputs) == len(ranks), "measured world size differs from topology")
+                    and worker_count(plan, runtime, census, inputs) == len(ranks), "measured world size differs from topology")
             require(_matches_prime(prime, trials) and exact_json_equals(trials["measurement"], inputs),
                     "different trial calibration or stream prime")
             phase_shapes = windows.add(split, inputs["phases"])
@@ -923,9 +943,10 @@ def assemble_stage2(spec, base, output):
         measured["runtime_image"] = image
     expected = spec["scope"]
     if ep_arms:
-        world_size(plan, expected)
+        worker_count(plan, expected)
         # The closed commingling schema calls the number of storage owners tensor_parallel.
-        expected = {k: v for k, v in expected.items() if k not in ("tensor_parallel", "expert_parallel", "tp_size", "ep_size")}
+        expected = {k: v for k, v in expected.items()
+                    if k not in ("tensor_parallel", "expert_parallel", "tp_size", "ep_size", "world_size")}
     require(expected.get("graph_mode", "none") == graph_mode, "requested graph_mode differs from measurement")
     if "serving_source_sha256" in runtime:
         measured["serving_source_sha256"] = runtime["serving_source_sha256"]
@@ -1007,6 +1028,9 @@ def assemble_stage2(spec, base, output):
             evidence[key] = write(output, f"{key}.json", codec.encoded(doc))
         seen_audit = set()
         for pin_root, kind, ref in audit_pins:
+            if ep_arms and kind in ("census", "trials"):
+                require(any(p["sha256"] == ref["sha256"] for arm in spec["arms"].values() for p in arm[kind]),
+                        "routed fit lacks attested EP worker evidence")
             dedup = (kind, ref["sha256"])
             if dedup in seen_audit:
                 continue

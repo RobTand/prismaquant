@@ -4,23 +4,24 @@ from .digests import DIRECT_ASCII_STRICT as codec
 from .pact_campaign_io import require
 
 
-def world_size(plan, *declarations):
+def worker_count(plan, *declarations):
     """Check the physical dimensions and any explicit claims about the worker count."""
-    tp, ep = plan["tensor_parallel"], plan.get("expert_parallel", 1)
+    tp, ep = plan.get("tensor_parallel"), plan.get("expert_parallel", 1)
     require(type(tp) is int and tp > 0 and type(ep) is int and ep > 0,
             "tensor_parallel and expert_parallel must be positive integers")
     for doc in (plan, *declarations):
         for key, n in (("tensor_parallel", tp), ("tp_size", tp), ("expert_parallel", ep),
                        ("ep_size", ep), ("world_size", tp * ep)):
             if key in doc:
-                require(type(doc[key]) is int and doc[key] == n, f"{key} differs from plan")
+                dimension = {"tensor_parallel": "tp_size", "expert_parallel": "ep_size"}.get(key, key)
+                require(type(doc[key]) is int and doc[key] == n, f"{dimension} differs from plan")
     return tp * ep
 
 
 def expert_ranks(plan):
     """Map each world rank to the producer's ordered local expert IDs, per stack."""
     tp, ep = plan["tensor_parallel"], plan["expert_parallel"]
-    ranks = [{} for _ in range(world_size(plan))]
+    ranks = [{} for _ in range(worker_count(plan))]
     strategy = plan.get("engine_options", {}).get("expert_placement_strategy", "linear")
     require(strategy in ("linear", "round_robin"), "invalid EP placement")
     for module, layout in plan["stacks"].items():

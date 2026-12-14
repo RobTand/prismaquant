@@ -64,6 +64,37 @@ def test_collect_external_workers_and_reject_unattested_experts(monkeypatch):
         _worker_replies(llm, _ep_plan(), request, group)
 
 
+def test_live_tp_copies_have_the_same_round_robin_partition(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    import torch
+    from tools.pact_runtime_measure import _expert_inventory, require_expert_ranks
+
+    plan = dict(_ep_plan(), tensor_parallel=2)
+    plan["engine_options"]["expert_placement_strategy"] = "round_robin"
+    world = SimpleNamespace(world_size=4)
+    tp, ep = (SimpleNamespace(world_size=2) for _ in range(2))
+    groups = SimpleNamespace(get_world_group=lambda: world, get_tp_group=lambda: tp, get_dp_group=lambda: ep)
+    monkeypatch.setitem(sys.modules, "vllm.distributed", groups)
+    module = SimpleNamespace(global_num_experts=4)
+    probe = SimpleNamespace(live={"router": module})
+    rows = []
+    for rank in range(4):
+        world.rank = rank
+        ep.rank_in_group, tp.rank_in_group = divmod(rank, 2)
+        module.expert_map = torch.tensor([0, -1, 1, -1] if rank < 2 else [-1, 0, -1, 1])
+        rows.append(_expert_inventory(probe, plan["stacks"]))
+    require_expert_ranks(plan, rows)
+    assert [r["local_expert_ids"]["router"] for r in rows] == [[0, 2], [0, 2], [1, 3], [1, 3]]
+    module.expert_map = torch.tensor([-1, 0, 1, -1])
+    rows[-1] = _expert_inventory(probe, plan["stacks"])
+    with pytest.raises(ValueError, match="partition"):
+        require_expert_ranks(plan, rows)
+    module.expert_map = torch.tensor([0, 0, -1, -1])
+    with pytest.raises(ValueError, match="slots"):
+        _expert_inventory(probe, plan["stacks"])
+
+
 def _ep_stage2(root, change=None):
     import torch
     from safetensors.torch import save
@@ -109,7 +140,7 @@ def _ep_stage2(root, change=None):
                    operators={label: op}, fixed_modules=["norm"], backings=backings, resident_cuda_bytes=15 + rank,
                    export_binding_sha256=export["sha256"], checkpoint_manifest_sha256=manifest["sha256"],
                    rank_frames_sha256=codec.sha256(frames[rank]), rank_wire_bytes={"router": [9, 13][rank]},
-                   native_extensions={"fixture.so": "b"*64})
+                   native_extensions={"fixture.so": "b"*64}, collective_bytes=64 * rank)
         if rank and change:
             doc.update(change)
         census = put(f"worker-{rank}", doc)
@@ -138,12 +169,19 @@ def test_ep_join_and_report_replay_each_rank(tmp_path):
     summary = _verify_ep_receipt(plan, receipt, out)["arms"]["fit"]
     assert (summary["resident_by_rank"], summary["fixed_resident"], summary["max_resident_bytes"]) == ([15, 16], [5, 5], 16)
     assert summary["peak_memory_by_rank"] == [20, 24] and summary["peak_memory_bytes"] == 24
+    second = summary["workers"][1]
+    assert second["resident_module_bytes"] == {"norm": 5, "router": 11}
+    assert (second["host"], second["collective_bytes"], second["rank_wire_bytes"]) == ("worker-1", 64, {"router": 13})
     assert [r["A"] for r in summary["paired_ms"]] == [5, 7] * 4
     assert read_pin(out, receipt["evidence"]["synchronous_isolated"]) == {"fit": {"decode": {"router": 6}}}
     fit = dict(tp_size=1, ep_size=2, ranks=[dict(rank=0), dict(rank=1)])
     _catalog_parallelism(plan, dict(fixed_resident=[5, 5]), fit)
     with pytest.raises(ValueError, match="fit ranks"):
         _catalog_parallelism(plan, {}, dict(fit, ranks=[dict(rank=0)]))
+    with pytest.raises(ValueError, match="fit ranks"):
+        _catalog_parallelism(plan, {}, dict(fit, ranks=[dict(rank=0), dict(rank=1, ep_rank=0)]))
+    with pytest.raises(ValueError, match="world_size"):
+        _catalog_parallelism(plan, {}, dict(fit, world_size=1))
     with pytest.raises(ValueError, match="rank count"):
         _catalog_parallelism(plan, dict(fixed_resident=[5]), fit)
     del receipt["evidence"]["census/fit/rank-1"]
@@ -155,12 +193,39 @@ def test_ep_join_and_report_replay_each_rank(tmp_path):
 
 
 @pytest.mark.parametrize("change", [dict(local_expert_ids={}), dict(ep_size=1), dict(peak_memory_bytes=None),
+                                    dict(collective_bytes=-1), dict(fixed_modules=[]),
                                     dict(world_rank=0), dict(global_expert_order={"router": [0, 1, 2]})])
 def test_ep_join_rejects_unattested_rank(tmp_path, change):
     from prismaquant.pact_campaign_receipt import assemble_stage2
     _, spec = _ep_stage2(tmp_path, change)
     with pytest.raises(ValueError, match="expert|EP|ep_size"):
         assemble_stage2(spec, tmp_path, tmp_path / "stage2")
+
+
+@pytest.mark.parametrize("field", ["paired_ms", "peak_memory_bytes", "resident_by_rank"])
+def test_report_rejects_resigned_admission_values(tmp_path, field):
+    from prismaquant.digests import DIRECT_ASCII_STRICT as codec
+    from prismaquant.pact_campaign_io import campaign_json, read_pin, write
+    from prismaquant.pact_campaign_receipt import assemble_stage2
+    from prismaquant.pact_campaign_report import _verify_ep_receipt
+
+    plan, spec = _ep_stage2(tmp_path)
+    out = tmp_path / "stage2"
+    assemble_stage2(spec, tmp_path, out)
+    receipt = read_pin(out, campaign_json((out / "receipt.pin.json").read_bytes()))
+    protocol = read_pin(out, receipt["evidence"]["protocol"])
+    summary = protocol["parallelism"]["arms"]["fit"]
+    if field == "paired_ms":
+        summary[field][0]["A"] = 3
+    elif field == "peak_memory_bytes":
+        summary[field] = 20
+    else:
+        summary[field][1] = 15
+    ref = write(out, "changed", codec.encoded(protocol))
+    receipt["evidence"]["protocol"] = ref
+    receipt["scope"]["protocol_sha256"] = ref["sha256"]
+    with pytest.raises(ValueError, match="admission evidence"):
+        _verify_ep_receipt(plan, receipt, out)
 
 
 def _table_checkpoint(root, mixed):
@@ -193,6 +258,9 @@ def test_raw_table_split_and_shared_lease(tmp_path, monkeypatch):
     original = _table_checkpoint(tmp_path / "raw", True)
     root = tmp_path / "prepared"
     request = offload.prepare_table_shards(original.parent, root)
+    with monkeypatch.context() as once:
+        once.setattr(offload, "_split_planes", lambda *args: pytest.fail("split a sealed checkpoint again"))
+        assert offload.prepare_table_shards(original.parent, root) == request
     mapping, proof = open_replica(root, root)
     assert set(mapping) == {"lookup.weight", "lookup.scale"}
     table = root / mapping["lookup.weight"]
@@ -230,6 +298,9 @@ def test_raw_table_split_and_shared_lease(tmp_path, monkeypatch):
     for arm in ("one", "two"):
         offload.arm_view(view, tmp_path, tmp_path / arm)
         assert campaign_json((tmp_path / arm / "mounts.json").read_bytes())[table.name]["source"] == str(table)
+    original.write_bytes(original.read_bytes() + b"x")
+    with pytest.raises(ValueError, match="stale"):
+        offload.prepare_table_shards(original.parent, root)
 
 
 def test_dedicated_table_is_not_rewritten_and_mutation_cannot_publish(tmp_path, monkeypatch):
@@ -338,3 +409,23 @@ def test_ep_export_binds_replicated_tp1_frames(tmp_path, monkeypatch):
     a, b = binding["rank_frames"]
     assert a == b and set(a) == {"lm_head"}
     assert [(r["tp_rank"], r["ep_rank"]) for r in binding["parallelism"]["ranks"]] == [(0, 0), (0, 1)]
+
+
+def test_tp_slicer_frames_follow_each_ep_owner(tmp_path, monkeypatch):
+    from prismaquant import pact_campaign_io
+    from prismaquant.pact_campaign_offload import read_rank_frame_receipt
+
+    def slice_frames(argv, request):
+        return [dict(router={f"w{i}": dict(bytes=10 * tp + i + 1) for i in range(4)},
+                     dense={"d": dict(bytes=5 + tp)}) for tp in range(request["plan"]["tensor_parallel"])]
+
+    monkeypatch.setattr(pact_campaign_io, "runtime_command", slice_frames)
+    roles = [dict(expert=i, wire=f"w{i}") for i in range(4)]
+    modules = dict(router=dict(roles=roles), dense={})
+    plan = dict(_ep_plan(), tensor_parallel=2)
+    frames = read_rank_frame_receipt(plan, modules, tmp_path, {})
+    assert [sorted(r["router"]) for r in frames] == [["w0", "w1"], ["w0", "w1"], ["w2", "w3"], ["w2", "w3"]]
+    assert [sum(f["bytes"] for table in r.values() for f in table.values()) for r in frames] == [8, 29, 12, 33]
+    roles.append(dict(expert=0, wire="w2"))
+    with pytest.raises(ValueError, match="ambiguous EP"):
+        read_rank_frame_receipt(plan, modules, tmp_path, {})

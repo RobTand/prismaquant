@@ -22,7 +22,7 @@ from prismaquant.pact_campaign_io import require_spark_host, runtime_result, ser
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
 from prismaquant.pact_campaign_io import measured_environment, campaign_label, pin, read_pin, require, source_model_config, write
 from prismaquant.pact_campaign_roles import validate_serving_targets
-from prismaquant.pact_campaign_ranks import require_expert_ranks, world_size
+from prismaquant.pact_campaign_ranks import require_expert_ranks, worker_count
 from tools.pact_runtime_live import TraceIndex, live_probe_worker, worker_action
 
 
@@ -156,7 +156,7 @@ def serving_options(plan, spec):
     options = pinned | spec.get("engine_options", {})
     require(all(options[k] == v for k, v in pinned.items()), "engine option differs from the plan")
     require(options.setdefault("load_format", "safetensors") == "safetensors", "campaign requires the safetensors loader")
-    degree = world_size(plan, spec)
+    degree = worker_count(plan, spec)
     ep = plan.get("expert_parallel", 1)
     executor = "mp" if degree > 1 else "uni"
     parallel = set()
@@ -217,6 +217,8 @@ def _ep_worker(model, request, stacks):
             probe = model._prismaquant_pact_probe
             probe.rank = world.rank
             return _expert_inventory(probe, stacks)
+        if action == "close" and not hasattr(model, "_prismaquant_pact_probe"):
+            return
         result = worker_action(model, action, args)
         if action == "inventory":
             probe = model._prismaquant_pact_probe
@@ -230,7 +232,7 @@ def _ep_worker(model, request, stacks):
 
 def _worker_replies(llm, plan, request, group=None):
     """External launchers return one local result each. Bind the gather to this exact call."""
-    degree = world_size(plan)
+    degree = worker_count(plan)
     worker = live_probe_worker
     if group is not None:
         import torch.distributed as dist
@@ -414,7 +416,7 @@ def _measure_arm(stage, spec, base, output):
     from importlib.metadata import version
     runtime = dict(**identity, packages={k:version(k) for k in ("vllm", "torch", "transformers")}, flags=flags, tp=plan["tensor_parallel"],
         execution_mode=execution_mode, decode_once=decode_once)
-    degree = world_size(plan, topo)
+    degree = worker_count(plan, topo)
     ep = plan.get("expert_parallel", 1)
     if ep > 1:
         runtime.update(ep_size=ep, world_size=degree)
@@ -517,7 +519,7 @@ def _measure_arm(stage, spec, base, output):
     from prismaquant.pact_campaign_gold import dispatch_labels
     labels = dispatch_labels({m:v["format"] for m,v in dispatched.items()}, degree)
     sequence = 0
-    campaign = codec.sha256(dict(stage=stage, spec=spec, base=str(base), output=str(output)))
+    campaign = codec.sha256(dict(stage=stage, spec=spec, base=str(base), output=str(output), runtime=runtime))
     extension_patterns = [row["filename_glob"] for row in contract["native_extensions"]]
     def call(action, **args):
         nonlocal sequence
@@ -587,7 +589,7 @@ def _measure_arm(stage, spec, base, output):
             captured, _ = forward(prompts, mode="capture", routes=routes)
             order = captured[0]["order"]
             require(expected_order in (None, tuple(order)) and all(row["order"] == order for row in captured),
-                    "execution order differs from bootstrap or across TP ranks")
+                    "execution order differs from bootstrap or across workers")
             trace_index = TraceIndex(order)
             rng = Random(f"{spec['seed']}/{spec['arm']}/{phase}")
             draws = [defaultdict(list) for _ in ranks]

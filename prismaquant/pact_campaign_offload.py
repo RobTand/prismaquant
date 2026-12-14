@@ -13,7 +13,7 @@ from .digests import DIRECT_ASCII_SPACED_STRICT, FILE_BLOCK_BYTES, IncrementalSh
 from .ngram_source import _ngram_layout, table_patterns, table_tensors, validate_table_headers
 from .safetensors_header import read_descriptor_header
 from .staged_manifest import open_regular
-from .pact_campaign_ranks import expert_ranks, producer_parallelism, world_size
+from .pact_campaign_ranks import expert_ranks, producer_parallelism, worker_count
 from .pact_campaign_io import bind_source, campaign_json, pin, read_pin, require, source_model_config, write
 from .pact_campaign_roles import validate_serving_targets
 from .pact_embedding import selected_format
@@ -68,7 +68,7 @@ def _split_planes(path, directory, names, tables):
             head = len(raw).to_bytes(8, "little") + raw
             target = stack.enter_context((directory / filename).open("xb"))
             digest = IncrementalSha256()
-            target.write(head)
+            require(target.write(head) == len(head), "short split header write")
             digest.update(head)
             outputs[filename] = target, digest
             for key, row in layout.items():
@@ -89,6 +89,7 @@ def _split_planes(path, directory, names, tables):
                 whole.update(chunk)
                 digest.update(chunk)
                 span.update(chunk)
+            # The exact write and the source read share this byte span.
             plane.update(source_range=[start, end], bytes=end-start, source_sha256=span.hexdigest(),
                          split_sha256=span.hexdigest())
         require(cursor == size, "source payload size differs")
@@ -103,7 +104,8 @@ def _split_planes(path, directory, names, tables):
 def prepare_table_shards(model, output, *, file_backed_tables=None):
     """Publish one checkpoint view and its disk_offload pins before campaign planning."""
     model, output = Path(model).absolute(), Path(output).absolute()
-    patterns = table_patterns(file_backed_tables, campaign_json((model / "config.json").read_bytes()))
+    config = (model / "config.json").read_bytes()
+    patterns = table_patterns(file_backed_tables, campaign_json(config))
     require(patterns, "missing file_backed_tables")
     mapping = loader_inventory(model)
     tables = table_tensors(mapping, patterns)
@@ -111,6 +113,22 @@ def prepare_table_shards(model, output, *, file_backed_tables=None):
     for key, name in mapping.items():
         require(Path(name).name == name, "source shard name must be flat")
         by_file[name].add(key)
+    origin = dict(model=str(model), config_sha256=bytes_sha256hex(config), index_sha256=codec.sha256(mapping),
+                  file_backed_tables=list(patterns))
+    def generations(root):
+        return {p.name: list(file_stat_signature(p.lstat())) for p in root.iterdir()
+                if p.name != "table-preparation.json" and p.is_file()}
+
+    if output.exists():
+        marker = output / "table-preparation.json"
+        require(stat.S_ISDIR(output.lstat().st_mode) and marker.exists()
+                and stat.S_ISREG(marker.lstat().st_mode) and not marker.lstat().st_mode & 0o222,
+                "missing sealed table preparation")
+        saved = campaign_json(marker.read_bytes())
+        require(saved["origin"] == origin and saved["request"]["model"] == str(output)
+                and saved["source"] == generations(model) and saved["view"] == generations(output),
+                "stale table preparation")
+        return saved["request"]
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent) as pending:
         root = Path(pending)
@@ -146,11 +164,17 @@ def prepare_table_shards(model, output, *, file_backed_tables=None):
         _, _, layout = _ngram_layout(root, root, patterns)
         binding = seal("row-binding.json", dict(layout_sha256=layout, shard_sha256=hashes,
                        content_sha256=DIRECT_ASCII_SPACED_STRICT.sha256(hashes), split_sources=splits))
+        request = dict(model=str(output), file_backed_tables=list(patterns),
+                       disk_offload=dict(index=index, sha256sums=sums, row_binding=binding))
+        source, view = generations(model), generations(root)
         for name, split in splits.items():
-            require(file_stat_signature((model / name).lstat()) == split["generation"], "source changed during split")
+            require(source[name] == list(split["generation"]) and all(
+                view[k] == list(v["generation"]) for k, v in split["files"].items()), "source changed during split")
+        require((model / "config.json").read_bytes() == config and codec.sha256(loader_inventory(model)) == origin["index_sha256"],
+                "checkpoint changed during split")
+        seal("table-preparation.json", dict(request=request, origin=origin, source=source, view=view))
         root.rename(output)
-    return dict(model=str(output), file_backed_tables=patterns,
-                disk_offload=dict(index=index, sha256sums=sums, row_binding=binding))
+    return request
 
 
 def verify_shared_source(model, src, shared):
@@ -344,7 +368,7 @@ def bind_export(checkpoint, plan, binding, *, composed=True, modules=None, campa
             "served body or configuration differs from export")
     if shared:
         bind_shared_view(shared, checkpoint, mapping)
-    if composed and world_size(plan) > 1:
+    if composed and worker_count(plan) > 1:
         require(campaign is not None, "missing rank-frame campaign inputs")
         observed = read_rank_frame_receipt(plan, modules, checkpoint, campaign)
         require(observed == binding["rank_frames"], "served rank frames or roles differ from producer")
@@ -783,11 +807,11 @@ def export_arm(spec, base, output, *, cached_producer=None):
     require(passthrough_identity(checkpoint, exported["tensors"], passthrough) == passthrough,
             "export changed a passthrough tensor")
     rank_frames = []
-    if world_size(plan, spec) > 1:
+    if worker_count(plan, spec) > 1:
         from .pact_campaign_plan import deployed
         modules, _ = deployed(plan, topology, manifest, config=config, files=exported["files"])
         rank_frames = read_rank_frame_receipt(plan, modules, checkpoint, spec)
-        require(len(rank_frames) == world_size(plan), "incomplete producer rank frames")
+        require(len(rank_frames) == worker_count(plan), "incomplete producer rank frames")
     placement = {}
     if plan.get("expert_parallel", 1) > 1:
         placement["parallelism"] = producer_parallelism(plan, rank_frames)

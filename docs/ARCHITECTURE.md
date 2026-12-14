@@ -3748,11 +3748,12 @@ See `prismaquant/pact_campaign_receipt.py:548` and `prismaquant/pact_campaign_re
 Before planning, run `python -m prismaquant.pact_campaign_offload MODEL OUTPUT` on the checkpoint file system.
 Use the returned model path and disk offload pins together.
 The command reads `file_backed_tables` from the configuration or `--file-backed-tables`.
+Repeated calls reuse the published view only while the source and output file generations match.
 It separates mixed shards into read-only table and body files. It links unchanged shards.
 The row binding records byte ranges, shapes, source and output hashes, and file generations.
 The pinned body proof permits digest reuse only for an unchanged, read-only, regular file.
 Each arm checks the open descriptor and the path. A changed generation or writable file requires a full hash.
-See `prismaquant/pact_campaign_offload.py:34` and `prismaquant/pact_campaign_offload.py:104`.
+See `prismaquant/pact_campaign_offload.py:33` and `prismaquant/pact_campaign_offload.py:104`.
 
 ## Campaign checkpoint, stream journal and wire reader
 

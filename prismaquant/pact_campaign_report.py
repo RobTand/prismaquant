@@ -16,7 +16,7 @@ from .pact_campaign_io import (
 )
 from .pact_campaign_mixed import require_producer_catalog, frame_key, modeled_frame, wire_cells
 from .pact_campaign_plan import block_owners, deployed, manifest_format, sidecar_formats
-from .pact_campaign_ranks import world_size
+from .pact_campaign_ranks import worker_count
 from .pact_campaign_receipt import combined_backings, compiled_decode_phase_names, ep_arm_evidence, slowest_rank_trials
 from .pact_campaign_roles import EMBEDDING_OWNERS, EDITIONS, OPTIONAL_HEADS, block_format_key, tier_admits, validate_role_formats
 from .pact_checkpoint_files import catalog_stored_blobs, reconcile_wire_bytes, require_priced_alphabets, sidecar_price
@@ -130,8 +130,8 @@ def _verify_ep_receipt(plan, receipt, root):
     from statistics import mean
 
     scope, evidence = receipt["scope"], receipt["evidence"]
-    degree = world_size(plan)
-    require(scope["tensor_parallel"] == degree and len(scope["rank_ownership"]) == degree
+    degree = worker_count(plan)
+    require(scope["tensor_parallel"] == degree and scope["rank_ownership"] == [f"rank{r}" for r in range(degree)]
             and evidence.get("protocol", {}).get("sha256") == scope["protocol_sha256"], "different EP scope")
 
     def read(key, ref=None):
@@ -147,6 +147,9 @@ def _verify_ep_receipt(plan, receipt, root):
     censuses, summaries, isolated = defaultdict(list), {}, {}
     for arm, refs in arms.items():
         manifest = read("manifest/" + arm, refs["manifest"])
+        if (fit := manifest.get("totals", {}).get("per_rank")) is not None:
+            require("ranks" in fit, "missing EP fit ranks")
+            _catalog_parallelism(plan, {}, fit)
         producer = read("export/" + arm, refs["export_binding"])
         require(producer["manifest_sha256"] == refs["manifest"]["sha256"]
                 and producer["plan_inputs_sha256"] == scope["profile_sha256"]
@@ -158,8 +161,12 @@ def _verify_ep_receipt(plan, receipt, root):
             trial = read("trials/" + suffix, refs["trials"][r])
             require(census["arm"] == arm and census["checkpoint_manifest_sha256"] == refs["manifest"]["sha256"]
                     and census["export_binding_sha256"] == refs["export_binding"]["sha256"]
+                    and census["measurement"]["plan_inputs_sha256"] == scope["profile_sha256"]
+                    and census["measurement"]["source_files_sha256"] == producer["source_files_sha256"]
+                    and census["graph_mode"] == scope.get("graph_mode", "none")
                     and trial["census_sha256"] == refs["census"][r]["sha256"]
-                    and trial["measurement"] == census["measurement"], "different EP census or trial")
+                    and codec.encoded(trial["measurement"]) == codec.encoded(census["measurement"]),
+                    "different EP census or trial")
             rows.append(census)
             censuses[r].append(census)
             trials.append(trial["rows"])
@@ -170,11 +177,13 @@ def _verify_ep_receipt(plan, receipt, root):
     parallel = dict(tp_size=plan["tensor_parallel"], ep_size=plan["expert_parallel"], world_size=degree, arms=summaries)
     require(codec.encoded(parallel) == codec.encoded(protocol.get("parallelism"))
             and codec.encoded(isolated) == codec.encoded(read("synchronous_isolated")), "different EP admission evidence")
-    backings = []
+    backings, operators = [], {}
     for r in range(degree):
-        _, inventory = combined_backings(censuses[r], scope["phases"], r)
+        ops, inventory = combined_backings(censuses[r], scope["phases"], r)
+        operators.update(ops)
         backings.extend(dict(row, evidence="resident_tensors") for row in inventory)
-    require(codec.encoded(backings) == codec.encoded(receipt["resident_inventory"]), "different EP resident inventory")
+    require(codec.encoded(operators) == codec.encoded(scope["operators"])
+            and codec.encoded(backings) == codec.encoded(receipt["resident_inventory"]), "different EP resident inventory")
     return parallel
 
 
@@ -183,7 +192,7 @@ def _receipt_degree(plan, scope):
     if (plan.get("expert_parallel", 1) > 1 and not plan.get("stacks")
             and scope.checkpoint_kind == "operator_fixture" and scope.structure == "dense"):
         return plan["tensor_parallel"]
-    return world_size(plan)
+    return worker_count(plan)
 
 
 def _realized_wire_formats(prices, schedule, receipt, plan, receipt_dir):
@@ -402,7 +411,7 @@ def _stage3_inputs(priced, price_dir, sources, combined, solve, catalog_doc=None
                                                       plan_quantizable_params=plan.get("quantizable_params"),
                                                       sidecar_bytes=sum(sizes))
     if plan.get("expert_parallel", 1) > 1 and _receipt_degree(plan, bound.scope) > plan["tensor_parallel"]:
-        require(len(schedule.fixed_resident) == world_size(plan), "catalog schedule rank count differs")
+        require(len(schedule.fixed_resident) == worker_count(plan), "catalog schedule rank count differs")
         accounting["parallelism"] = _verify_ep_receipt(plan, cache.document, sources["receipt"].path.parent)
     formats = _realized_wire_formats(priced, schedule, bound, plan, sources["receipt"].path.parent)
     return accounting, schedule, formats, plan
@@ -720,7 +729,8 @@ def _matched_resident_budgets(source, target):
     for point in source["pareto_curve"]:
         budget = point["resident_by_rank"]
         match = next((p for p in targets if all(n <= cap for n, cap in zip(p["resident_by_rank"], budget))), None)
-        rows.append(dict(point_id=point["point_id"], resident_budget_bytes=sum(budget), resident_budget_by_rank=budget,
+        cap = max(budget) if "max_resident_bytes" in point else sum(budget)
+        rows.append(dict(point_id=point["point_id"], resident_budget_bytes=cap, resident_budget_by_rank=budget,
                          matched_point_id=match["point_id"] if match is not None else None,
                          delta_surrogate_loss=str(loss(match, target) - loss(point, source)) if match is not None else None,
                          delta_workload_latency_ms=str(latency(match, target) - latency(point, source)) if match is not None else None))
@@ -1110,19 +1120,14 @@ def _catalog_parallelism(plan, topology, fit=None):
     dimensions = {"tp_size": plan.get("tensor_parallel")}
     if "expert_parallel" in plan or "expert_parallel" in topology or "ep_size" in topology or "ep_size" in (fit or {}):
         dimensions["ep_size"] = plan.get("expert_parallel", 1)
-    for field, key in (("tensor_parallel", "tp_size"), ("expert_parallel", "ep_size")):
-        value = dimensions.get(key, 1)
-        require(type(value) is int and value > 0, f"{field} must be a positive integer")
-        for source, name in ((topology, field), (topology, key), (fit or {}, key)):
-            if name in source:
-                require(type(source[name]) is int and source[name] == value, f"catalog {key} differs from plan")
     if fit is not None and dimensions.get("ep_size", 1) > 1:
         require("ep_size" in fit, "missing catalog ep_size")
-    degree = world_size(plan, topology, fit or {})
+    degree = worker_count(plan, topology, fit or {})
     if "fixed_resident" in topology:
         # The header-only plan has TP estimates until the routed owners are known.
         count = len(topology["fixed_resident"])
-        require(count == degree or (fit is None and not plan.get("stacks") and count == dimensions["tp_size"]),
+        estimate = fit is None and "world_size" not in topology and ("profile" in plan or not plan.get("stacks"))
+        require(count == degree or (estimate and count == dimensions["tp_size"]),
                 "catalog topology rank count differs")
     if fit is not None and "ranks" in fit:
         ranks = fit["ranks"]
