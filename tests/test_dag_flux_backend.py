@@ -536,7 +536,7 @@ def test_host_without_exclusive_pool_cannot_get_or_recover_a_lease(native, monke
         backend.submit(replace(TASK, resource_req=req), after=())
     with pytest.raises(ValueError, match="too few hosts"):
         backend.acquire_exclusive_lease(host, TASK.node_key, 5)
-    backend.leases.mkdir()
+    backend.leases.mkdir(parents=True)
     (backend.leases / f"{host}.json").write_text(json.dumps(dict(
         resource_id=host, owner=TASK.node_key, expires_at=100, prior_attempts=0)))
     with pytest.raises(ValueError, match="invalid lease host"):
@@ -546,7 +546,7 @@ def test_host_without_exclusive_pool_cannot_get_or_recover_a_lease(native, monke
 
 def test_lease_recovery_sorts_host_names_before_file_suffix(native):
     backend, _ = native
-    backend.leases.mkdir()
+    backend.leases.mkdir(parents=True)
     hosts = ("gpu", "gpu-1")
     spark = backend.host_capacity()["sparky"]
     backend = adapter.FluxBackend(backend.checkout, backend.records, host_capacities={
