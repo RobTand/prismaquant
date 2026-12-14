@@ -724,8 +724,9 @@ def test_stock_lookup_releases_only_the_declared_private_backing():
     receipt = ComminglingReceipt("fixture", scope, 1, {}, (), (), (), (), "resident_tensors", (row,))
     lookup = dict(owner="embed", runtime_module="embed", shape=[129280, 5120], reference_format="BF16")
     assert stock_lookup_owners(receipt, lookup, _flash_config()) == [("stock", "embed")]
-    with pytest.raises(ValueError, match="invalid embedding owner"):
-        stock_lookup_owners(receipt, dict(lookup, runtime_module="head"))
+    for other in ("head", "layers.14.engram.embed"):
+        with pytest.raises(ValueError, match="invalid embedding owner"):
+            stock_lookup_owners(receipt, dict(lookup, runtime_module=other))
     row.owners.append(SimpleNamespace(operator="stock", module="head"))
     with pytest.raises(ValueError, match="shares a backing"):
         stock_lookup_owners(receipt, lookup)

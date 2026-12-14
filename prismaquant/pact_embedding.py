@@ -110,7 +110,8 @@ def stock_lookup_owners(receipt, lookup, config=None):
     """Release only the private stock backings of the verified reference lookup."""
     runtime = lookup["runtime_module"]
     owner = lookup["owner"]
-    if owner not in embedding_owners(config) or not (runtime == owner or runtime.endswith("." + owner.rsplit(".", 1)[-1])):
+    if owner not in embedding_owners(config) or not (
+            runtime == owner or "." in owner and runtime.endswith("." + owner.rsplit(".", 1)[-1])):
         raise ValueError("invalid embedding owner")
     if len(lookup["shape"]) != 2 or any(type(x) is not int or x <= 0 for x in lookup["shape"]):
         raise ValueError("invalid embedding shape")
