@@ -160,10 +160,10 @@ class RowEmbedding(nn.Module):
         self._require_watched_metadata_unchanged(phase="after binding")
         unique, inverse = torch.unique(ids.detach().cpu(), sorted=True, return_inverse=True)
         rows = torch.empty((len(unique), self.embedding_dim), dtype=self.source_dtype, device="cpu")
+        submit_read = submit_read or self._submit_read
         buffers = [rows]
         if self.scale_cols:
             buffers.append(torch.empty((len(unique), self.scale_cols), dtype=self.scale_dtype, device="cpu"))
-            submit_read = submit_read or self._submit_read
         widths = [buf.size(1) * buf.element_size() for buf in buffers]
         reads = defaultdict(list)
         for i, row in enumerate(unique.tolist()):

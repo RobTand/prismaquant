@@ -121,12 +121,7 @@ def _producer_evidence(doc, plan, topology):
                 and lanes == list(dict.fromkeys(required or [])) and platform == options.get("target_platform"),
                 "producer lane or platform options differ from manifest")
     fit = doc["totals"].get("per_rank")
-    require(fit is None or isinstance(fit, dict), "invalid catalog per-rank fit")
     parallel = _catalog_parallelism(plan, topology, fit)
-    if fit is not None and "ranks" in fit:
-        ranks = fit["ranks"]
-        require(isinstance(ranks, list) and all(isinstance(row, dict) and type(row.get("rank")) is int for row in ranks)
-                and sorted(row["rank"] for row in ranks) == list(range(parallel["tp_size"])), "incomplete catalog fit ranks")
     fitted = fit is not None or parallel != {"tp_size": 1}
     moe = doc["routed_moe"]
     return dict(source=doc["source"], git=doc["git"], serving_gate=gate, requires_lanes=lanes,
@@ -302,6 +297,9 @@ def _link_table(source, target, ref):
         require(not info.st_mode & 0o222, "offload shard must be read-only when file cloning is unavailable")
         target.unlink()
         target.hardlink_to(source)
+        linked = target.lstat()
+        require((linked.st_dev, linked.st_ino, linked.st_mode) == (info.st_dev, info.st_ino, info.st_mode),
+                f"offload shard changed while linking {source.name}")
     else:
         target.chmod(0o444)
     require(file_sha256hex(target) == ref["sha256"], f"file identity differs for {source.name}")
@@ -336,16 +334,24 @@ def _components(fixed_floor, root, recipe, plan, shared, mapped, fixed, mtp_wire
     ple_names, ple_headers = [], {}
     by_file = defaultdict(set)
     if ple:
+        from .pact_campaign_offload import each_on_io_pool
+
         for name, shard in ple_map.items():
             by_file[shard].add(name)
         require(by_file.keys() == ple["files"].keys(), "host PLE shard inventory differs")
-        for name, ref in sorted(ple["files"].items()):
+        records = {}
+
+        def stage_table(name):
             require(flat_filename(name) and name.endswith(".safetensors") and name not in shards,
                     "invalid or conflicting PLE shard name")
-            frozen = root / name
+            ref = ple["files"][name]
             source = Path(ref["source"])
-            record = (_link_table(source, frozen, ref) if patterns else
-                      freeze_file(source, frozen, ref["sha256"], ref.get("bytes")))
+            records[name] = (_link_table(source, root / name, ref) if patterns else
+                             freeze_file(source, root / name, ref["sha256"], ref.get("bytes")))
+
+        each_on_io_pool(stage_table, sorted(by_file))
+        for name, record in sorted(records.items()):
+            frozen = root / name
             names = by_file[name]
             checked = checked_tensor_header(str(frozen))
             headers = {key: row for key, row in checked[0].items() if key != "__metadata__"}

@@ -63,6 +63,10 @@ def test_realized_wire_formats_checks_tp1_shared_alphabets_without_topology(tmp_
         report._realized_wire_formats(prices, schedule, receipt, plan, tmp_path)
     assert report._realized_wire_formats(prices | {"alphabet_refs": {f"{LOW}/{unit}": [key]}},
                                          schedule, receipt, plan, tmp_path) == {HIGH}
+    legacy["totals"]["per_rank"] = dict(tp_size=1, ep_size=2)
+    receipt.evidence["manifest/shared"] = EvidenceRef(**write(tmp_path, "wrong-fit", codec.encoded(legacy)))
+    with pytest.raises(ValueError, match="ep_size"):
+        report._realized_wire_formats(prices, schedule, receipt, plan | dict(tensor_parallel=1), tmp_path)
 
 
 def _campaign(root, monkeypatch, *, mtp=False, distributed=False):
@@ -453,6 +457,10 @@ def test_catalog_parallel_fit_and_launch(tp, ep):
                 report._catalog_parallelism(plan, {}, fit | {field: invalid})
     with pytest.raises(ValueError, match="ep_size"):
         report._catalog_parallelism(plan, {"expert_parallel": ep + 1}, fit)
+    with pytest.raises(ValueError, match="tp_size"):
+        report._catalog_parallelism(plan, {}, {"ep_size": ep})
+    with pytest.raises(ValueError, match="fit ranks"):
+        report._catalog_parallelism(plan, {}, fit | {"ranks": [{"rank": 1}]})
 
 
 def test_asymmetric_rank_census_and_frontier_use_largest_rank(tmp_path):

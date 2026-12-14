@@ -155,11 +155,16 @@ def _realized_wire_formats(prices, schedule, receipt, plan, receipt_dir):
                 "price topology differs from plan")
         topology = topology | {"fixed_wire_manifest": fixed}
     degree = receipt.scope.tensor_parallel
+    if "tensor_parallel" in plan:
+        require(plan["tensor_parallel"] == degree, "catalog tp_size differs from the receipt")
+        _catalog_parallelism(plan, topology or {})
     manifests = {k: ref for k, ref in receipt.evidence.items() if k.startswith("manifest/")}
     if fixed or degree > 1 or manifests:
         require(manifests, "fixed frames require pinned producer manifest evidence")
         for name, ref in manifests.items():
             manifest = read_pin(receipt_dir, {"path": ref.path, "sha256": ref.sha256})
+            if "tensor_parallel" in plan and (fit := manifest.get("totals", {}).get("per_rank")) is not None:
+                _catalog_parallelism(plan, topology or {}, fit)
             shared = "shared_alphabets" in manifest
             check_alphabets = shared or prices.get("alphabet_refs")
             if not (fixed or degree > 1 or check_alphabets):
@@ -804,10 +809,6 @@ def catalog_frontier(base, refs):
     solve = campaign_solve_json(pinned_bytes(root, report["solved"]), stage="solved")["inputs"]
     _, physical, realized, plan = _stage3_inputs(priced, price_dir, sources, combined, solve, catalog_doc)
     _catalog_parallelism(plan, receipt["scope"])
-    for key, ref in receipt["evidence"].items():
-        if key.startswith("manifest/"):
-            manifest = read_pin(sources["receipt"].path.parent, ref)
-            _catalog_parallelism(plan, receipt["scope"], manifest.get("totals", {}).get("per_rank"))
     require(len(schedule["fixed_resident"]) == plan["tensor_parallel"], "catalog schedule rank count differs")
     allowed = _verified_variant_formats(priced, realized)
     require(track["allowed_formats"] == allowed, "catalog edition formats differ")
@@ -1050,6 +1051,10 @@ def _catalog_parallelism(plan, topology, fit=None):
                 require(type(source[name]) is int and source[name] == value, f"catalog {key} differs from plan")
     if "fixed_resident" in topology:
         require(len(topology["fixed_resident"]) == dimensions["tp_size"], "catalog topology rank count differs")
+    if fit is not None and "ranks" in fit:
+        ranks = fit["ranks"]
+        require(isinstance(ranks, list) and all(isinstance(row, dict) and type(row.get("rank")) is int for row in ranks)
+                and sorted(row["rank"] for row in ranks) == list(range(dimensions["tp_size"])), "incomplete catalog fit ranks")
     return dimensions
 
 

@@ -141,7 +141,8 @@ def test_scaled_rows_read_only_unique_weight_and_scale_blocks(tmp_path, monkeypa
         return count
 
     monkeypatch.setattr(os, "preadv", observe)
-    result = table(torch.tensor([[3, 0], [1, 3]]))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        result = table(torch.tensor([[3, 0], [1, 3]]), submit_read=pool.submit)
     expected = torch.tensor([[[2., 8.], [2.**-127, float("nan")]], [[3., .75], [2., 8.]]], dtype=torch.bfloat16)
     torch.testing.assert_close(result, expected.repeat_interleave(32, dim=-1), atol=0, rtol=0, equal_nan=True)
     assert sorted(reads) == [(2, 2), (8, 4), (64, 64), (256, 128)]
