@@ -90,7 +90,7 @@ class _GroupRoutes:
             owners = expert * self.batch + tokens // trace["topk_ids"].shape[1]
             counts = torch.bincount(owners, minlength=experts * self.batch)
             self.offsets = [0, *counts.cumsum(0).tolist()]
-            self.indices = (owners.argsort(stable=True) - torch.tensor(self.starts)[expert]).to(device)
+            self.indices = (owners.argsort(stable=True) - torch.tensor(self.starts, device="cpu")[expert]).to(device)
 
     def __call__(self):
         return self.expected
@@ -205,35 +205,40 @@ def _tiled_scores(name, weight, visits, renders, contracts):
         step = max(1, budget // max(weight.shape[1], width))
         layouts[step].append((g, rows, dx, w_sum, a_sum))
 
-    def project(g, tile, inputs, work, step):
-        flat = (inputs @ work.T).reshape(-1)
-        chunk = max(1, budget // max(1, len(inputs) * step))
-        if chunk >= len(g):
-            return g[..., tile].float().reshape(len(g), -1) @ flat
-        return torch.cat([g[p:p + chunk, :, tile].float().reshape(-1, flat.numel()) @ flat
-                          for p in range(0, len(g), chunk)])
-
     def score_tile(batch, tile, step):
         source = weight[tile].detach()
         if single:
             grads = [g[..., tile].float() for g, *_ in batch]
-            gw = [grad.T @ sample[1] for grad, sample in zip(grads, batch)]
+            gw = [grad.T @ rows for grad, (_, rows, *_) in zip(grads, batch)]
+        else:
+            # Keep the shared FP32 cotangents within half the tile workspace.
+            grads = [g[..., tile].float().reshape(len(g), -1) if len(g) * len(rows) * step <= budget else None
+                     for g, rows, *_ in batch]
+
+        def project(i, g, inputs):
+            flat = (inputs @ work.T).reshape(-1)
+            if grads[i] is not None:
+                return grads[i] @ flat
+            chunk = max(1, budget // max(1, len(inputs) * step))
+            return torch.cat([g[p:p + chunk, :, tile].float().reshape(-1, flat.numel()) @ flat
+                              for p in range(0, len(g), chunk)])
+
         for key, (_, formats) in contracts.items():
             if single and key is not None:
-                ga = [grad.T @ sample[2][key] for grad, sample in zip(grads, batch)]
+                ga = [grad.T @ dx[key] for grad, (_, _, dx, *_) in zip(grads, batch)]
             for fmt in formats:
                 rendered = renders[name, fmt][tile].detach()
                 require(rendered.dtype == source.dtype, f"render dtype differs from source for {name}")
                 work = torch.empty_like(rendered, dtype=torch.float32)
                 torch.sub(rendered, source, out=work)
                 for i, (g, rows, _, w_sum, _) in enumerate(batch):
-                    w = (gw[i] * work).sum() if single else project(g, tile, rows, work, step)
+                    w = (gw[i] * work).sum() if single else project(i, g, rows)
                     w_sum[fmt] = w_sum[fmt] + w if fmt in w_sum else w
                 if key is not None:
                     if not single:
                         work.copy_(rendered)
                     for i, (g, _, dx, _, a_sum) in enumerate(batch):
-                        a = (ga[i] * rendered).sum() if single else project(g, tile, dx[key], work, step)
+                        a = (ga[i] * rendered).sum() if single else project(i, g, dx[key])
                         a_sum[fmt] = a_sum[fmt] + a if fmt in a_sum else a
                 del work
             if single and key is not None:
@@ -241,7 +246,9 @@ def _tiled_scores(name, weight, visits, renders, contracts):
 
     for step, compatible in layouts.items():
         # Two sets of grad, gw, ga plus work and one product fit the eight FP32 tiles in stage1_space.
-        for batch in batched(compatible, 2 if single else len(compatible)):
+        largest = max(g.numel() // g.shape[-1] for g, *_ in compatible) * step
+        limit = 2 if single else max(1, 4 * budget // max(1, largest))
+        for batch in batched(compatible, min(len(compatible), limit)):
             for start in range(0, weight.shape[0], step):
                 score_tile(batch, slice(start, start + step), step)
     return [{fmt: w[fmt] + a[fmt] if fmt in a else w[fmt] for fmt in w} for w, a in sums]
@@ -277,9 +284,9 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
     require(probes > 0 and fit_ids.ndim == 2 and fit_ids.numel() > 0, "empty B2 calibration")
 
     thresholds = dict(early_stop_bounds or {})
-    require(all(key in renders or key[0] in unrouted and key[1] in menus.get(key[0], ()) for key in thresholds)
-            and all(type(v) in (int, float) and isfinite(v) and v >= 0
-            for v in thresholds.values()), "invalid Stage 1 early-stop threshold")
+    require(all(n in unrouted and f in menus.get(n, ()) for n, f in thresholds.keys() - renders.keys())
+            and all(type(v) in (int, float) and isfinite(v) and v >= 0 for v in thresholds.values()),
+            "invalid Stage 1 early-stop threshold")
     stopped = {}
 
     def accumulate(windows):
@@ -319,6 +326,7 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
                 g, x, rows, dx = samples[0]
                 scores = [_projection_scores(name, weight, g, x, rows, renders, contracts[name], maxima,
                                              deltas=dx, groups=grouped.get(name), rank_k=k)]
+                del rows, dx
             else:
                 scores = _projection_batch(name, weight, samples, renders, contracts[name], maxima, k, grouped.get(name))
             for (_, x), values in zip(active, scores, strict=True):
@@ -608,6 +616,7 @@ def streamed_gate(plan, spec, base, output, gate_ids, *, device):
     """Yield the native head inputs, projection and separate greedy draw in gate order."""
     import torch
     from .layer_major import tail_logits
+    from .memory_management import reserve_allocation
     from .pact_campaign_io import campaign_experts
 
     guard = campaign_capture_guard(device)
@@ -626,7 +635,7 @@ def streamed_gate(plan, spec, base, output, gate_ids, *, device):
         head = model.get_submodule(profile.live_output_head_name())
         project = head.forward
         config = getattr(model.config, "text_config", model.config)
-        from .memory_management import reserve_allocation
+
         def reserve(size):
             return reserve_allocation(guard.reservation_probe(), "streamed teacher head cast", device_bytes=size)
 
@@ -756,7 +765,7 @@ def _stage1_taps(dense, stacks, traces, batches, device):
     """Keep one layer's verified route inputs and split indices across its reverse waves."""
     from .grouped_experts import active
 
-    packed = defaultdict(list)
+    packed = {group: [] for group in batches}
     for module, groups, layer in stacks:
         trace = traces[layer]
         grouped = active(module)
