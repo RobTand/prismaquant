@@ -245,11 +245,11 @@ def option_args(options):
     return tuple(args)
 
 
-def serve_command(model, args, revision=None, *, tp_size=1, ep_size=1):
+def serve_command(model, args, revision=None, *, tp_size=1, ep_size=1, **dimensions):
     from shlex import join
+    from .pact_checkpoint_files import parallel_rank_count
 
-    CHECK.integer(tp_size, where="tp_size", minimum=1)
-    CHECK.integer(ep_size, where="ep_size", minimum=1)
+    parallel_rank_count(dict(tp_size=tp_size, ep_size=ep_size, **dimensions))
     target = [model] if revision is None else [model, "--revision", revision]
     return "TESSERA_SERVE_MODE=resident " + join([
         "vllm", "serve", *target, "--dtype", "bfloat16", "--tensor-parallel-size", str(tp_size),
@@ -370,6 +370,8 @@ class CheckpointCatalog:
     """Check a pinned catalog and find an exact budget optimum."""
 
     def __init__(self, index_raw, sensitivity_raw, *, index_sha256=None):
+        from .pact_checkpoint_files import parallel_rank_count
+
         self.index = _checked_json(index_raw, index_sha256, "index")
         CHECK.sha256(self.index.get("serving_sha256"), where="serving")
         self.table = _checked_json(sensitivity_raw, self.index["sensitivity_sha256"], "sensitivity")
@@ -394,8 +396,7 @@ class CheckpointCatalog:
         self.choice_width = self.table["choice_width"]
         self.components = self.table["components"]
         self.parallelism = CHECK.mapping(self.index.get("parallelism", {"tp_size": 1}), where="parallelism")
-        require({"tp_size"} <= self.parallelism.keys() <= {"tp_size", "ep_size"}
-                and all(type(n) is int and n > 0 for n in self.parallelism.values()), "invalid catalog parallelism")
+        parallel_rank_count(self.parallelism)
         self.fixed_formats = CHECK.mapping(self.table.get("fixed_formats"), where="fixed frame formats")
         self.text_engine_args = tuple(self.index["text_only_engine_args"])
         self.mtp_engine_args = _mtp_engine_args(self.index.get("mtp_speculative_tokens", 1))
@@ -521,7 +522,7 @@ class CheckpointCatalog:
     def _serving_recipe(self, raw):
         recipe = _checked_json(raw, self.index["serving_sha256"], "serving")
         config = recipe["config"]
-        require(recipe["manifest"].get("parallelism", {"tp_size": 1}) == self.parallelism,
+        require(exact_json_equals(recipe["manifest"].get("parallelism", {"tp_size": 1}), self.parallelism),
                 "catalog parallelism differs from the serving recipe")
         require("quantization_config" not in config and codec.sha256(config) == recipe["config_sha256"],
                 "serving recipe config differs from the source config digest")
@@ -845,7 +846,7 @@ def revision_shipcard(raw, root, shipcard, *, frozen_files=None):
 def _verify_catalog_revisions(roots, frozen, revisions, spec, reuse, shipcard, stored_blobs):
     from .pact_checkpoint_reuse import revision_reuse
     from .companion_ple import FILENAME as COMPANION_PLE, verify_published as verify_companion_ple
-    from .pact_checkpoint_files import validate_loader_assets, verify_catalog_shards
+    from .pact_checkpoint_files import parallel_rank_count, validate_loader_assets, verify_catalog_shards
 
     root = roots["catalog"]
     catalog = CheckpointCatalog((root / INDEX).read_bytes(), (root / SENSITIVITY).read_bytes())
@@ -900,7 +901,9 @@ def _verify_catalog_revisions(roots, frozen, revisions, spec, reuse, shipcard, s
     require(codec.sha256(backings) == catalog.index["resident_backings_sha256"],
             "resident backings differ from the replayed census")
     fixed = catalog.components["base"]["resident_bytes"]
-    degree = catalog.parallelism["tp_size"]
+    routed = recipe["manifest"]["routed_moe"].get("modules") or any(
+        row.get("structure") == "routed_moe" for shard in recipe["shards"].values() for row in shard["modules"].values())
+    degree = parallel_rank_count(catalog.parallelism, routed=bool(routed))
     vectors = [[size] if degree == 1 else size for _, size in backings]
     variable = catalog.frame_formats.keys() - catalog.fixed_formats.keys()
     require(all(isinstance(row, list) and len(row) == degree and any(row)

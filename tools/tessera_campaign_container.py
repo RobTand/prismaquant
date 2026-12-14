@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
 import time
@@ -615,7 +616,8 @@ EXIT_CLEANUP_FAILED = 91
 EXIT_CREATE_FAILED = 92
 #: The only ambient names this adapter reads. Nothing else crosses from the
 #: launching process into the container; a spec's own ``env`` is application data.
-AMBIENT_SETTINGS = ("FLUX_JOB_ID", "OUT", "TMPDIR", *STAGED_ENV,
+AMBIENT_SETTINGS = ("FLUX_JOB_ID", "OUT", "TMPDIR", "PACT_CONTAINER_RECORD_DIR",
+                    "FLUX_JOB_NNODES", "FLUX_TASK_RANK", "FLUX_TASK_LOCAL_ID", "FLUX_JOB_SIZE", *STAGED_ENV,
                     *COTANGENT_SCRATCH_ENV, *STAGE_B_SPILL_ENV,
                     *CONTAINER_CACHE_SCRATCH_ENV, SCRATCH_TIERS_ENV)
 _CID = re.compile(r"[0-9a-f]{64}")
@@ -642,9 +644,23 @@ def native_admission(environ) -> dict:
         raise RuntimeError("the saved native launch changed during admission")
     saved_profile = json.loads(raw)["profile"]
     resources = context["resources"]
+    directory = Path(out)
+    allocation = {}
+    if (nodes := resources.get("nodes", 1)) > 1:
+        from prismaquant.staged_manifest import decode_document, read_document
+        # verify_current_job authenticated and retained this job's R. Placement order can differ.
+        active = decode_document(read_document(directory / "active-allocation.json", 16 << 20)[0])
+        hosts = native_results.flux_jobs.allocation_hosts(active["execution"])
+        host = socket.gethostname().split(".")[0]
+        directory /= host
+        if (len(hosts) != nodes or set(hosts) != set(resources["placement"].removeprefix("host:").split(","))
+                or host not in hosts or environ.get("PACT_CONTAINER_RECORD_DIR") != str(directory)
+                or directory.is_symlink() or not directory.is_dir()):
+            raise RuntimeError("container directory or hosts differ from the native allocation")
+        allocation["hosts"] = tuple(hosts)
     return {"schema": ADMISSION_SCHEMA, "job_id": context["job_id"],
             "launch_sha256": context["launch_sha256"], "source": context["source"],
-            "record_dir": context["record_dir"],
+            "record_dir": str(directory), **allocation,
             "affinity": sorted(os.sched_getaffinity(0)),
             "cores": resources["cores"], "memory_gib": resources["memory_gib"],
             "gpus": resources["gpus"], "walltime_s": resources["walltime_s"],
@@ -655,7 +671,7 @@ def native_admission(environ) -> dict:
 def _require_admission(admission: dict) -> None:
     fields = {"schema", "job_id", "launch_sha256", "source", "record_dir", "affinity",
               "cores", "memory_gib", "gpus", "walltime_s", "profile"}
-    if (not isinstance(admission, dict) or set(admission) != fields
+    if (not isinstance(admission, dict) or set(admission) - {"hosts"} != fields
             or admission["schema"] != ADMISSION_SCHEMA
             or not isinstance(admission["affinity"], list) or not admission["affinity"]
             or any(type(cpu) is not int or cpu < 0 for cpu in admission["affinity"])
@@ -834,6 +850,55 @@ def _cleanup_pact_kernel_cache(cache_dir: Path | None, record: dict) -> None:
         record["cleanup_errors"].append(f"pact-kernel-cache: {exc}")
 
 
+_RENDEZVOUS = ("master_addr", "master_port", "rank", "world_size", "local_rank")
+_FABRIC_ENV = {"NCCL_IB_DISABLE", "NCCL_SOCKET_IFNAME", "NCCL_IB_HCA", "GLOO_SOCKET_IFNAME", "UCX_NET_DEVICES"}
+_IB = Path("/dev/infiniband")
+
+
+def _serving_network(spec, stage, admission, environ):
+    """Authorize one external launcher rank per Flux host. Never copy ambient tuning."""
+    if ("network" in spec or "rdma_devices" in spec
+            or spec.get("env", {}).keys() & (_FABRIC_ENV | {key.upper() for key in _RENDEZVOUS})):
+        raise RuntimeError("network settings require a distributed serving declaration")
+    if "distributed" not in spec:
+        return {}, ()
+    config = spec["distributed"]
+    required = {"ep_size", "nodes", "hosts", *_RENDEZVOUS}
+    if (stage not in _spec_contract["PACT_SERVING_STAGES"] or type(admission["gpus"]) is not int or admission["gpus"] < 1
+            or not isinstance(config, dict) or not required <= config.keys() <= required | {"env", "rdma_devices"}):
+        raise RuntimeError("distributed networking requires an admitted EP serving stage")
+
+    def clean(value):
+        return isinstance(value, str) and value.isprintable() and re.fullmatch(r"\S+", value)
+
+    nodes, hosts, rank = config["nodes"], config["hosts"], config["rank"]
+    if (any(type(config[k]) is not int for k in ("ep_size", "nodes", "master_port", "rank", "world_size", "local_rank"))
+            or not 1 < config["ep_size"] <= nodes == config["world_size"] or nodes % config["ep_size"]
+            or not 0 <= rank < nodes or config["local_rank"] < 0 or not 1024 <= config["master_port"] <= 65535
+            or not clean(config["master_addr"])):
+        raise RuntimeError("invalid distributed serving dimensions or rendezvous")
+    if (not isinstance(hosts, (list, tuple)) or len(hosts) != nodes or not all(map(clean, hosts))
+            or len(set(hosts)) != nodes or tuple(hosts) != admission.get("hosts")
+            or hosts[rank] != socket.gethostname().split(".")[0]
+            or environ.get("FLUX_JOB_NNODES") != str(nodes) or environ.get("FLUX_TASK_RANK") != str(rank)
+            or environ.get("FLUX_JOB_SIZE", str(nodes)) != str(nodes)
+            or environ.get("FLUX_TASK_LOCAL_ID", str(config["local_rank"])) != str(config["local_rank"])):
+        raise RuntimeError("distributed serving hosts or rank differ from the Flux allocation")
+    tuning = config.get("env", {})
+    if not isinstance(tuning, dict) or not tuning.keys() <= _FABRIC_ENV or not all(map(clean, tuning.values())):
+        raise RuntimeError("invalid distributed serving environment")
+    devices = config.get("rdma_devices", [])
+    if not isinstance(devices, list):
+        raise RuntimeError("rdma_devices must be a list")
+    for name in devices:
+        if canonical_absolute(name) is None:
+            raise RuntimeError("invalid RDMA device path")
+        path = Path(name)
+        if not (path == _IB and path.is_dir() or path.parent == _IB and path.is_char_device()) or path.resolve() != path:
+            raise RuntimeError("missing or unapproved RDMA device")
+    return tuning | {key.upper(): str(config[key]) for key in _RENDEZVOUS}, devices
+
+
 def podman_command(spec: dict, command: list[str], *, cwd: str, image_id: str,
                    admission: dict, cidfile, content_sha256=None, environ=None,
                    bounded=False, checkout_commit=None, pact_kernel_cache_dir=None,
@@ -841,13 +906,16 @@ def podman_command(spec: dict, command: list[str], *, cwd: str, image_id: str,
     validate_container(spec, bounded=bounded)
     environ = environ if environ is not None else {}
     attached, device = gpu_attachment(admission, environ, spec.get("producer_platform"))
+    stage = _spec_contract["pact_container_stage"](spec, command)
+    network_env, devices = _serving_network(spec, stage, admission, environ)
     budget_gb = container_memory_budget_gb(spec)
     if budget_gb is not None and budget_gb > admission["memory_gib"]:
         raise RuntimeError(
             f"the container memory cap {budget_gb:g} GiB exceeds the admitted "
             f"{admission['memory_gib']} GiB; refusing rather than running a larger cap than was reserved")
     argv = [PODMAN, "create", "--pull=never", "--cidfile", str(cidfile),
-            "--cgroups=disabled", "--network=none", "--env-host=false",
+            "--cgroups=disabled", "--network=host" if network_env else "--network=none", "--env-host=false",
+            *(f"--device={path}" for path in devices),
             "--cpuset-cpus", ",".join(map(str, admission["affinity"])),
             "--entrypoint", "", "--workdir", "/workspace"]
     device_env = {}
@@ -861,7 +929,6 @@ def podman_command(spec: dict, command: list[str], *, cwd: str, image_id: str,
     else:
         argv += ["--user=0:0"]
     workspace = dict(source=cwd, target="/workspace", readonly=True)
-    stage = _spec_contract["pact_container_stage"](spec, command)
     if stage and "checkout_mount" not in spec:
         raise RuntimeError("PACT campaign requires the admitted checkout mount")
     if "checkout_mount" in spec:
@@ -914,7 +981,7 @@ def podman_command(spec: dict, command: list[str], *, cwd: str, image_id: str,
     cache_defaults, _pinned = container_cache_environment(spec, scratch)
     publication = {key: environ[key] for key in ("FLUX_JOB_ID", "OUT") if key in environ}
     forwarded = {SAFE_PATH_ENV: "1", **cache_defaults, **pact_cache_env, **spec.get("env", {}),
-                 **bounded_defaults, **staged_env, **scratch, **publication, **device_env}
+                 **bounded_defaults, **staged_env, **scratch, **publication, **device_env, **network_env}
     if stage == "wire-shard":
         forwarded[_spec_contract["PRODUCER_IMAGE_ENV"]] = spec["container"]["image"]
     for key, value in sorted(forwarded.items()):
@@ -984,6 +1051,8 @@ def run_owned_container(spec: dict, command: list[str], *, cwd: str, image_id: s
     """Create, run and reap one container owned by captured CID (the G01 controls)."""
     _require_admission(admission)
     record_dir = Path(record_dir)
+    if "hosts" in admission and record_dir != Path(admission["record_dir"]):
+        raise RuntimeError("container record directory differs from the per-host admission")
     cidfile, path = record_dir / "container.cid", record_dir / "container.json"
     if path.exists() or path.is_symlink() or cidfile.exists() or cidfile.is_symlink():
         raise RuntimeError("container record already exists; refusing to reuse an owned handle")
@@ -1023,6 +1092,9 @@ def run_owned_container(spec: dict, command: list[str], *, cwd: str, image_id: s
                               bounded=bounded, checkout_commit=checkout_commit,
                               pact_kernel_cache_dir=pact_cache_dir,
                               pact_built_bank_dir=pact_built_dir)
+        if "distributed" in spec:
+            record.update(network="host", **spec["distributed"])
+            _save_record(path, record)
         create_started = True
         made = subprocess.run(argv, capture_output=True, text=True, timeout=120)
         record["creation_returncode"] = made.returncode
@@ -1042,11 +1114,18 @@ def run_owned_container(spec: dict, command: list[str], *, cwd: str, image_id: s
         record["inspection"] = {"Id": actual["Id"], "Image": actual["Image"],
                                 "CpusetCpus": host["CpusetCpus"],
                                 "Devices": host.get("Devices") or []}
+        if host.get("NetworkMode", "none") != record.get("network", "none"):
+            raise RuntimeError("actual container network differs from admission")
+        allowed = record.get("rdma_devices", ())
+        for entry in record["inspection"]["Devices"]:
+            name = entry.get("PathOnHost") if isinstance(entry, dict) else None
+            if (canonical_absolute(name) is None or entry.get("PathInContainer") != name
+                    or not (name in allowed or str(_IB) in allowed and Path(name).parent == _IB)):
+                raise RuntimeError("actual container devices differ from admission")
         if (actual["Id"] != cid
                 or actual["Image"].removeprefix("sha256:") != image_id.removeprefix("sha256:")
-                or host["CpusetCpus"] != ",".join(map(str, admission["affinity"]))
-                or record["inspection"]["Devices"]):
-            raise RuntimeError("actual container id, image, cpuset or devices differ from admission")
+                or host["CpusetCpus"] != ",".join(map(str, admission["affinity"]))):
+            raise RuntimeError("actual container id, image or cpuset differs from admission")
         if spec.get("producer_platform") == "x86_64-rocm":
             record["inspection"]["GroupAdd"] = host.get("GroupAdd")
             if record["inspection"]["GroupAdd"] != [argv[argv.index("--group-add") + 1]]:

@@ -90,6 +90,111 @@ def test_native_publication_identity_crosses_the_explicit_container_environment(
     assert "API_TOKEN" not in forwarded
 
 
+EP = dict(ep_size=2, nodes=2, hosts=["worker0", "worker1"], master_addr="worker0", master_port=29501,
+          rank=1, world_size=2, local_rank=0)
+
+
+@pytest.fixture
+def ep_launch(monkeypatch, tmp_path):
+    runner = _runner()
+    source = ADMISSION["source"]
+    directory = tmp_path / "worker1"
+    directory.mkdir()
+    monkeypatch.setattr(runner.socket, "gethostname", lambda: "worker1.example")
+    monkeypatch.setitem(runner._spec_contract, "validate_pact_mounts", lambda *a, **kw: None)
+    monkeypatch.setattr(runner, "_select_pact_local_cache_parent", lambda: str(tmp_path))
+    mount = dict(source=source["checkout"], commit=source["commit"], target="/workspace", readonly=True)
+    env = dict(FLUX_JOB_NNODES="2", FLUX_TASK_RANK="1", FLUX_TASK_LOCAL_ID="0", CUDA_VISIBLE_DEVICES="0",
+               MASTER_PORT="1234", NCCL_DEBUG="INFO", API_TOKEN="private")
+
+    def launch(stage="stage2", *, single=False, owned=False, environment=None, **fields):
+        request = dict(pact_stage=stage, container=dict(image="fixture"), checkout_mount=mount,
+                       env=runner._spec_contract["pact_container_environment"](stage, "fixture"), **fields)
+        command = ["python3", "-m", runner._spec_contract["PACT_MODULE"], stage, "/job", "/result"]
+        admission = with_admission(gpus=1, record_dir=str(directory))
+        if not single:
+            admission["hosts"] = ("worker0", "worker1")
+        kwargs = dict(cwd=source["checkout"], image_id="sha256:" + "b" * 64,
+                      admission=admission, environ=env | (environment or {}))
+        if owned:
+            return runner.run_owned_container(request, command, record_dir=directory, content_sha256=None, **kwargs)
+        return runner.podman_command(request, command, cidfile=CIDFILE, **kwargs)
+    return launch
+
+
+def test_network_is_off_without_multi_host_serving_admission(ep_launch):
+    for stage in sorted(_runner()._spec_contract["PACT_CONTAINER_STAGES"]):
+        serving = stage in ("stage2", "stage4")
+        argv = ep_launch(stage, single=serving)
+        assert "--network=none" in argv and "--env-host=false" in argv and "--network=host" not in argv
+        assert not any(arg.startswith(("MASTER_", "NCCL_", "RANK=", "WORLD_SIZE=")) for arg in argv)
+        with pytest.raises(RuntimeError, match="distributed"):
+            ep_launch(stage, single=serving, distributed=EP)
+    with pytest.raises(RuntimeError, match="network"):
+        ep_launch(network="host")
+
+
+def test_ep_network_rejects_foreign_or_malformed_requests(ep_launch, monkeypatch):
+    for change in (dict(ep_size=1), dict(ep_size=True), dict(nodes=1), dict(world_size=3), dict(rank=True),
+                   dict(rank=0), dict(local_rank=-1), dict(hosts=["worker0", "other"]), dict(hosts=["worker1"] * 2),
+                   dict(master_addr="bad host"), dict(master_addr="a\0b"), dict(env={"LD_PRELOAD": "bad"}),
+                   dict(env={"NCCL_IB_HCA": "a\nB=x"}), dict(env={"RANK": "0"}), dict(extra=True),
+                   *(dict(master_port=p) for p in (True, 0, 1023, 65536, 70000, "1024"))):
+        with pytest.raises(RuntimeError, match="distributed"):
+            ep_launch(distributed=EP | change)
+    for change in (dict(FLUX_JOB_NNODES="1"), dict(FLUX_TASK_RANK="0"), dict(FLUX_TASK_LOCAL_ID="1")):
+        with pytest.raises(RuntimeError, match="Flux"):
+            ep_launch(distributed=EP, environment=change)
+    for path in ("/dev/kfd", "/dev/infiniband/../kfd", "/dev/infiniband/absent"):
+        with pytest.raises(RuntimeError, match="RDMA"):
+            ep_launch(distributed=dict(EP, rdma_devices=[path]))
+    monkeypatch.setattr(_runner().socket, "gethostname", lambda: "worker0")
+    with pytest.raises(RuntimeError, match="Flux"):
+        ep_launch(distributed=EP)
+
+
+@pytest.mark.parametrize("stage,mode,device", [("stage2", "host", "/dev/infiniband"), ("stage4", "host", "/dev/infiniband/uverbs0"),
+                                                ("stage4", "none", "/dev/infiniband"), ("stage2", "host", "/dev/kfd")])
+def test_ep_network_is_explicit_and_recorded_before_create(ep_launch, monkeypatch, tmp_path, stage, mode, device):
+    from types import SimpleNamespace
+
+    ib, cid = "/dev/infiniband", "a" * 64
+    tuning = dict(NCCL_IB_DISABLE="0", NCCL_SOCKET_IFNAME="=eth0", NCCL_IB_HCA="mlx5_0",
+                  GLOO_SOCKET_IFNAME="eth0", UCX_NET_DEVICES="mlx5_0:1")
+    config = dict(EP, env=tuning, rdma_devices=[ib])
+    is_dir = Path.is_dir
+    monkeypatch.setattr(Path, "is_dir", lambda p: str(p) == ib or is_dir(p))
+    directory = tmp_path / "worker1"
+    record = directory / "container.json"
+
+    def podman(argv, **kwargs):
+        if argv[1] == "create":
+            assert json.loads(record.read_bytes())["network"] == "host"
+            assert {"--network=host", "--env-host=false", "--cgroups=disabled", "--device=" + ib} <= set(argv)
+            assert "--network=none" not in argv
+            forwarded = [argv[i + 1] for i, arg in enumerate(argv) if arg == "--env"]
+            distributed = [v for v in forwarded if v.startswith(("MASTER_", "RANK=", "WORLD_SIZE=", "LOCAL_RANK=",
+                                                                 "NCCL_", "GLOO_", "UCX_", "API_TOKEN="))]
+            assert sorted(distributed) == sorted(["MASTER_ADDR=worker0", "MASTER_PORT=29501", "RANK=1",
+                                                  "WORLD_SIZE=2", "LOCAL_RANK=0", *(f"{k}={v}" for k, v in tuning.items())])
+            Path(argv[argv.index("--cidfile") + 1]).write_text(cid)
+        host = dict(NetworkMode=mode, CpusetCpus="21,22,23,30", Devices=[dict(PathOnHost=device, PathInContainer=device)])
+        return subprocess.CompletedProcess(argv, int(argv[1] == "container"),
+                                           json.dumps([dict(Id=cid, Image="b" * 64, HostConfig=host)]), "")
+
+    monkeypatch.setattr(subprocess, "run", podman)
+    allowed = mode == "host" and device != "/dev/kfd"
+    def start(argv):
+        assert allowed and argv[1] == "start"
+        return SimpleNamespace(wait=lambda: 0, poll=lambda: 0)
+    monkeypatch.setattr(subprocess, "Popen", start)
+    code = ep_launch(stage, owned=True, distributed=config)
+    assert code == (0 if allowed else _runner().EXIT_CREATE_FAILED)
+    saved = json.loads(record.read_bytes())
+    assert saved["removed"] and saved["cidfile"] == str(directory / "container.cid")
+    assert {k: saved[k] for k in EP} == EP and saved["network"] == "host"
+
+
 def test_native_admission_refuses_before_namespace_directories_are_created(monkeypatch):
     runner = importlib.import_module("tools.tessera_campaign_container")
     touched = []

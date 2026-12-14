@@ -174,16 +174,23 @@ def _instance_ranks(model):
     return ranks
 
 
+def allocation_hosts(execution, *, uri=None):
+    """Keep Flux task order when expanding an RFC 29 hostlist."""
+    nodelist = execution.get('nodelist')
+    if not isinstance(nodelist, list) or not nodelist or any(
+            not isinstance(hosts, str) or not hosts for hosts in nodelist):
+        raise ValueError('live Flux R requires a nonempty nodelist')
+    names = ','.join(nodelist)
+    if uri is not None or '[' in names or ']' in names:
+        return _checked(['hostlist', '--expand', names], uri=uri).split()
+    return names.split(',')
+
+
 def _eligible_ranks(model, resources, uri):
     _instance_ranks(model)
     ranks = [rank for row in model['execution']['R_lite']
              for rank in sorted(_allocation_ids(row['rank']))]
-    nodelist = model['execution'].get('nodelist')
-    if not isinstance(nodelist, list) or not nodelist or any(
-            not isinstance(hosts, str) or not hosts for hosts in nodelist):
-        raise ValueError('live Flux R requires a nonempty nodelist')
-    hosts = _checked(['hostlist', '--expand',
-                      ','.join(nodelist)], uri=uri).split()
+    hosts = allocation_hosts(model['execution'], uri=uri)
     if len(hosts) != len(ranks) or len(set(hosts)) != len(hosts):
         raise ValueError('live Flux R host/rank mapping is ambiguous')
     placement = resources.placement
@@ -522,7 +529,8 @@ def _native_arguments(argv, source, resources, record_dir, dependencies, environ
     if resources.nodes > 1:
         if profile != _PROFILE:
             raise ValueError('multi-host jobs require the current Flux profile')
-        payload = _payload(f"roots = {_HOSTS!r}\nout = out / host\nout.mkdir()")
+        payload = _payload(f"roots = {_HOSTS!r}\nout = out / host\nout.mkdir()\n"
+                           "os.environ['PACT_CONTAINER_RECORD_DIR'] = str(out)")
     if resources.placement == 'host:celestia':
         payload = _payload("roots = {'celestia': ('/tmp', 'tmpfs')}")
         if resources.gpus:
@@ -760,10 +768,13 @@ def _require_allocation(allocation, resources, ranks):
     """Bind admitted counts and physical CPU identity without reading core class."""
     execution = allocation['execution']
     local = socket.gethostname().split('.')[0]
-    hosts = [host for group in execution['nodelist'] for host in group.split(',')]
+    hosts = allocation_hosts(execution)
     if (len(hosts) != resources.nodes or local not in hosts or len(set(hosts)) != len(hosts)
             or resources.nodes > 1 and set(hosts) != set(resources.placement[5:].split(','))):
         raise ValueError('current native allocation host/rank differs')
+    if resources.nodes > 1 and (os.environ.get('FLUX_JOB_NNODES') != str(resources.nodes)
+                                or os.environ.get('FLUX_TASK_RANK') != str(hosts.index(local))):
+        raise ValueError('Flux task rank differs from the live hostlist')
     allocated = _instance_ranks(allocation)
     if len(allocated) != len(hosts) or not allocated <= ranks:
         raise ValueError('current native allocation rank differs')
@@ -981,7 +992,14 @@ def collect_job(submission: FluxSubmission, *, wait: bool = True) -> ExecutionRe
             try:
                 from .staged_manifest import read_document
                 resources = FluxResources(**launch['resources'])
-                for host in resources.placement[5:].split(',') if resources.nodes > 1 else ['']:
+                hosts = resources.placement[5:].split(',') if resources.nodes > 1 else ['']
+                containers = False
+                if resources.nodes > 1:
+                    handles = ('container.json', 'container.cid')
+                    if any((submission.record_dir / name).exists() for name in handles):
+                        raise ValueError('shared container handle in a multi-node job')
+                    containers = any((submission.record_dir / host / name).exists() for host in hosts for name in handles)
+                for host in hosts:
                     directory = submission.record_dir / host
                     scratch = _native_document(read_document(directory / 'scratch.json', 1 << 20)[0])
                     cleanup = _native_document(read_document(directory / 'cleanup.json', 1 << 20)[0])
@@ -991,6 +1009,12 @@ def collect_job(submission: FluxSubmission, *, wait: bool = True) -> ExecutionRe
                             cleanup['path'] != scratch['path'] or cleanup['removed'] is not True or
                             cleanup['process_group_empty'] is not True):
                         raise ValueError('scratch cleanup unverified')
+                    if containers:
+                        record = _native_document(read_document(directory / 'container.json', 1 << 20)[0])
+                        if (job_id_number(record['job_id']) != job_id_number(submission.job_id)
+                                or record['launch_sha256'] != submission.launch_sha256
+                                or record['cidfile'] != str(directory / 'container.cid') or record['removed'] is not True):
+                            raise ValueError('container cleanup unverified')
             except (OSError, ValueError, KeyError, TypeError):
                 cleanup_errors.append('scratch: cleanup unverified; reconcile owned descendants and path')
     for name in ('stdout', 'stderr'):

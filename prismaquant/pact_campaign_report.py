@@ -1126,6 +1126,8 @@ def _catalog_parallelism(plan, topology, fit=None):
     if fit is not None and dimensions.get("ep_size", 1) > 1:
         require("ep_size" in fit, "missing catalog ep_size")
     degree = campaign_rank_count(plan, topology, fit or {})
+    if dimensions.get("ep_size", 1) > 1 and plan.get("stacks"):
+        dimensions["world_size"] = degree
     if "fixed_resident" in topology:
         # The header-only plan has TP estimates until the routed owners are known.
         count = len(topology["fixed_resident"])

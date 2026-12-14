@@ -1766,9 +1766,10 @@ def test_package_and_verify_refuse_invalid_frames(tmp_path, monkeypatch, capsys,
         verify_revision_trees(root)
 
 
-def _repin_catalog_recipe(root, recipe, shard=None):
+def _repin_catalog_recipe(root, recipe, shard=None, *, opened=None):
     catalog = root / "catalog"
-    upload, sensitivity, index = _json(root / UPLOAD_PLAN), _json(catalog / SENSITIVITY), _json(catalog / INDEX)
+    upload = _json(root / UPLOAD_PLAN)
+    sensitivity, index = (opened.table, opened.index) if opened else (_json(catalog / SENSITIVITY), _json(catalog / INDEX))
     files = upload["revisions"]["catalog"]
     if shard is not None:
         table = sensitivity["assets" if shard in sensitivity["assets"] else "shards"]
@@ -1781,6 +1782,68 @@ def _repin_catalog_recipe(root, recipe, shard=None):
         if key is not None:
             index[key] = ref["sha256"]
     _replace(root, UPLOAD_PLAN, upload)
+
+
+def test_catalog_parallel_dimensions_are_exact_integers(packaged):
+    root = packaged()
+    catalog = _open(root)
+    assert catalog.parallelism == {"tp_size": 1}
+    raw = (root / "catalog" / SENSITIVITY).read_bytes()
+    for key, value in product(("tp_size", "ep_size", "world_size"), (True, False, -1, 0, 1.0, "1")):
+        with pytest.raises(ValueError, match="parallelism"):
+            CheckpointCatalog(codec.encoded(catalog.index | dict(parallelism={"tp_size": 1, key: value})), raw)
+    for world in (1, 3):
+        parallel = dict(tp_size=1, ep_size=2, world_size=world)
+        with pytest.raises(ValueError, match="world_size"):
+            CheckpointCatalog(codec.encoded(catalog.index | dict(parallelism=parallel)), raw)
+
+
+@pytest.mark.parametrize("tp,explicit", [(1, False), (1, True), (2, False), (2, True)])
+def test_routed_catalog_replays_every_expert_rank(packaged, tmp_path, tp, explicit):
+    from prismaquant.pact_campaign_package import _publish_revisions
+    from prismaquant.pact_checkpoint_catalog import catalog_tiers
+
+    root = packaged()
+    catalog = _open(root)
+    recipe = _json(root / "catalog" / SERVING)
+    offsets = [17, 0] if tp == 1 else [17, 0, 3, 8]
+    parallel = dict(tp_size=tp, ep_size=2)
+    if explicit:
+        parallel["world_size"] = len(offsets)
+    catalog.index["parallelism"] = recipe["manifest"]["parallelism"] = parallel
+    backings = recipe["resident_backings"]
+    for row in backings:
+        row[1] = [row[1] - delta if not row[0] else row[1] for delta in offsets]
+    vectors = catalog.table["resident_by_rank"] = {
+        codec.sha256(catalog.select(budget, edition).formats): [budget - d for d in offsets]
+        for edition, budgets in catalog.resident.items() for budget in budgets}
+    catalog.index["resident_backings_sha256"] = codec.sha256(backings)
+    _repin_catalog_recipe(root, recipe, opened=catalog)
+    catalog = _open(root)
+    directory = tmp_path / "catalog"
+    _copy_linked(root / "catalog", directory)
+    _, choices, _ = catalog_tiers(catalog, {}, {})
+    native = {k: choices[k] for k, tier in catalog.index["tiers"].items() if tier["native_revision"]}
+    native["main"] = choices[catalog.index["flagship"]]
+    _publish_revisions(tmp_path, directory, catalog, recipe, native, {}, root, {}, None)
+    assert verify_revision_trees(tmp_path) == _json(tmp_path / UPLOAD_PLAN)["revisions"]
+    fit = _json(tmp_path / "main" / MANIFEST)["totals"]["per_rank"]
+    assert [r["total_bytes"] for r in fit["ranks"]] == [18_000_000_000 - d for d in offsets]
+    assert f"--tensor-parallel-size {tp} --enable-expert-parallel" in (tmp_path / "main" / REVISION_README).read_text()
+
+    if tp == 1 and not explicit:
+        variable = next(row for shards, row in backings if shards)
+        floor = next(row for shards, row in backings if not shards)
+        for row, change, error in [(variable, [], "invalid resident census backing"), (floor, [floor[1] + 1], "fixed floor"),
+                                   (variable, [variable[1] + 1], "frontier resident bytes"),
+                                   (next(iter(vectors.values())), [1], "resident_by_rank")]:
+            old, row[1:] = row[1:], change
+            catalog.index["resident_backings_sha256"] = codec.sha256(backings)
+            catalog.table["resident_by_rank"] = vectors
+            _repin_catalog_recipe(tmp_path, recipe, opened=catalog)
+            with pytest.raises(ValueError, match=error):
+                verify_revision_trees(tmp_path)
+            row[1:] = old
 
 
 @pytest.mark.parametrize("damage", ["missing", "wrong-size", "wrong-type", "reshape", "values"])
