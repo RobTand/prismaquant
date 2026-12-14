@@ -10,15 +10,18 @@ import time
 
 from . import flux_jobs as flux
 from .dag_protocol import (
-    ExclusiveLease, FailureClass, HostCapacity, JobSpec, JobState, JobStatus, LeasePool, SubmissionId, SubmissionRecord, check,
+    ExclusiveLease, FailureClass, HostCapacity, JobSpec, JobState, JobStatus, LeasePool, SubmissionId, SubmissionRecord,
+    check, eligible_hosts_for, placement_hosts_for,
 )
 from .digests import DIRECT_ASCII_STRICT
 from .staged_manifest import decode_document, publish_staged_json, read_document, unlink_owned
 
+_SPARK_SHARED_GIB = 36
 _CAPACITY = {c.host: c for c in (
     HostCapacity("dl380g10", "x86_64", "x86_64", 0, 40, 128),
-    HostCapacity("celestia", "x86_64-rocm", "x86_64", 1, 6, 24),
-    *(HostCapacity(h, "aarch64-cuda", "aarch64", 1, 10, 108, 4, ("gb10",)) for h in ("sparky", "sparklina")),
+    HostCapacity("celestia", "x86_64-rocm", "x86_64", 1, 6, 24, host_only=True),
+    *(HostCapacity(h, "aarch64-cuda", "aarch64", 1, 10, 108, 4, ("gb10",), shared_memory_gib=_SPARK_SHARED_GIB)
+      for h in ("sparky", "sparklina")),
 )}
 _PLATFORM = {h: c.platform for h, c in _CAPACITY.items()}
 _SPARKS = tuple(h for h, c in _CAPACITY.items() if "gb10" in c.exclusive_pools)
@@ -40,20 +43,14 @@ def _pool_hosts(capacities, pool):
     return tuple(h for h, c in capacities.items() if c.exclusive_pools and (pool == h or pool in c.exclusive_pools))
 
 
-def worker_hosts(req, capacities=_CAPACITY):
-    placement = _placement(req, capacities)
-    check.require(req.nodes == 1 or req.exclusive, "multiple nodes require an exclusive pool")
-    if placement.startswith("host:"):
-        hosts = (placement[5:],) if placement[5:] in capacities else ()
-    else:
-        arch = "aarch64" if placement in {"gb10", "unified-memory"} else placement
-        hosts = tuple(h for h, c in capacities.items() if h in flux._HOSTS and arch in ("portable", c.arch))
-    if req.exclusive:
-        pool = _pool_hosts(capacities, req.exclusive)
-        hosts = tuple(h for h in hosts if h in pool)
-    hosts = tuple(h for h in hosts if capacities[h].gpus >= req.gpus)
-    check.require(len(hosts) >= req.nodes, f"no worker for placement {placement} and lease {req.exclusive} ({req.nodes} nodes)")
-    return hosts
+def worker_hosts(req, capacities=None):
+    if capacities is None:
+        check.require(req.nodes == 1 or req.exclusive or req.placement.startswith("host:"),
+                      "multiple nodes require an exclusive pool or pinned hosts")
+        # Standalone native launch translation has no controller admission budget.
+        return placement_hosts_for(req, _CAPACITY)
+    eligible = eligible_hosts_for(req, capacities)
+    return tuple(h for h in capacities if h in eligible)
 
 
 @dataclass(frozen=True)
@@ -115,9 +112,15 @@ class FluxBackend:
         self._capacities = dict(_CAPACITY if host_capacities is None else host_capacities)
         check.require(all(isinstance(c, HostCapacity) and c.host == h for h, c in self._capacities.items()),
                       "invalid host capacity inventory")
+        for h, cap in self._capacities.items():
+            if "gb10" in cap.exclusive_pools and (cap.shared_memory_gib or cap.memory_gib) > _SPARK_SHARED_GIB:
+                self._capacities[h] = replace(cap, shared_memory_gib=_SPARK_SHARED_GIB)
 
     def host_capacity(self) -> dict[str, HostCapacity]:
         return self._capacities.copy()
+
+    def lease_owners(self):
+        return {lease.resource_id: lease.owner for _, lease, _ in self._lease_files()}
 
     @cached_property
     def _source(self):
@@ -187,15 +190,21 @@ class FluxBackend:
 
     def _settings(self, spec, dependencies, leased):
         req = spec.resource_req
-        hosts = worker_hosts(req, self._capacities)
+        hosts = placement_hosts_for(req, self._capacities)
         argv, placement = spec.argv, _placement(req, self._capacities)
         if req.exclusive:
             check.require(leased and len(leased) == req.nodes and set(leased) <= set(hosts),
                           "lease does not cover placement")
             hosts = leased
             placement = "host:" + ",".join(hosts)
-        elif req.memory_gib > 36:
-            check.require(all("gb10" not in self._capacities[h].exclusive_pools for h in hosts),
+        elif req.nodes > 1:
+            check.require(placement.startswith("host:") and len(hosts) == req.nodes, "multiple nodes require pinned hosts")
+        elif req.eligible_hosts or placement == "gpu" or placement.startswith("host:") and len(hosts) > 1:
+            hosts = sorted(worker_hosts(req, self._capacities))[:req.nodes]
+            placement = "host:" + ",".join(hosts)
+        if not req.exclusive:
+            check.require(all(c.shared_memory_gib is None or req.memory_gib <= c.shared_memory_gib
+                              for c in (self._capacities[h] for h in hosts)),
                           "large Spark jobs need an exclusive host or gb10 lease")
         shares, = {self._capacities[h].shares_per_gpu * req.gpus for h in hosts}
         resources = flux.FluxResources(req.cores, req.memory_gib, shares, req.walltime_s, placement, req.nodes)
@@ -229,8 +238,10 @@ class FluxBackend:
         check.require(spec.attempt == len(history) + 1, "attempt sequence mismatch")
         for saved in dependencies:
             flux.validate_dependency(saved)
-        worker_hosts(req, self._capacities)
-        lease = self.acquire_exclusive_lease(req.exclusive, key, req.ttl_s, count=req.nodes) if req.exclusive else None
+        lease = None
+        if req.exclusive:
+            hosts = worker_hosts(req, self._capacities)
+            lease = self.acquire_exclusive_lease(LeasePool(str(req.exclusive), req.nodes, hosts), key, req.ttl_s)
         settings = self._settings(spec, dependencies, lease and lease.leased_hosts)
         directory = self.records / key / str(spec.attempt)
         if directory.exists() and self._unsubmitted(directory):
@@ -259,7 +270,7 @@ class FluxBackend:
         return "pq-" + DIRECT_ASCII_STRICT.sha256([str(self.records), lease.resource_id, lease.owner, lease.prior_attempts])
 
     def _lease_files(self):
-        for path in sorted(self.leases.glob("*.json")):
+        for path in sorted(self.leases.glob("*.json"), key=lambda path: path.stem):
             try:
                 raw, identity = read_document(path, 4096)
             except FileNotFoundError:
@@ -267,7 +278,7 @@ class FluxBackend:
             lease = _DrainLease(**decode_document(raw))
             check.integer(lease.prior_attempts, where="prior attempts", minimum=0)
             check.integer(lease.count, where="lease count", minimum=1)
-            check.require(lease.resource_id == path.stem and _pool_hosts(self._capacities, path.stem),
+            check.require(lease.resource_id == path.stem and path.stem in _pool_hosts(self._capacities, path.stem),
                           "invalid lease host")
             yield path, lease, identity
 
@@ -296,13 +307,14 @@ class FluxBackend:
     def acquire_exclusive_lease(self, host_or_pool: str, owner: str, ttl_s: int, *, count=1) -> ExclusiveLease:
         check.sha256(owner, where="lease owner")
         check.integer(ttl_s, where="lease TTL", minimum=1)
+        hosts = _pool_hosts(self._capacities, host_or_pool)
         if isinstance(host_or_pool, LeasePool):
             if type(count) is int and count == 1:
                 count = host_or_pool.nodes
             check.require(count == host_or_pool.nodes, "different exclusive lease width")
-            host_or_pool = str(host_or_pool)
+            if host_or_pool.hosts:
+                hosts = tuple(h for h in hosts if h in host_or_pool.hosts)
         check.integer(count, where="lease count", minimum=1)
-        hosts = _pool_hosts(self._capacities, host_or_pool)
         check.require(len(hosts) >= count, "exclusive pool has too few hosts")
         self.leases.mkdir(parents=True, exist_ok=True)
         entries = self._owned_entries(owner)

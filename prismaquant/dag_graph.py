@@ -1,6 +1,7 @@
 """Bind a job only after its inputs have passed acceptance."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from graphlib import TopologicalSorter
 from pathlib import Path
@@ -8,7 +9,7 @@ import re
 
 from .dag_protocol import JobSpec, ResourceReq, check, compute_node_key
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
-from .staged_manifest import read_document
+from .staged_manifest import publish_staged_json, read_document
 
 TARGETS = ("plan", "capture", "wire", "stage1", "canary", "stage2", "price", "solve",
            "report", "stage4", "select", "package", "verify")
@@ -22,6 +23,7 @@ class Node:
     input_pins: Mapping[str, str] = field(default_factory=dict)
     receipt: str | None = None
     revision: str | int | None = None
+    bind_host: Callable[[dict, tuple[str, ...]], dict] | None = None
 
 
 def stage_of(name):
@@ -67,18 +69,41 @@ class BoundJob:
     request: dict | None
     root: Path | None
     store: object
+    request_name: str = "request.json"
 
     def accepted(self, outputs):
         # Preserve provenance even when two requests produce the same bytes.
         return outputs | {"@result": dict(sha256=self.spec.node_key)}
+
+    def on_hosts(self, node, number, chosen):
+        if node.bind_host is None:
+            return self
+        check.require(self.request is not None and len(chosen) == node.resource_req.nodes,
+                      "host binding requires a request and selected hosts")
+        request = node.bind_host(deepcopy(self.request), chosen)
+        check.require(isinstance(request, dict) and request.get("name") == self.request["name"],
+                      "host binding changed the node name")
+        digest = bytes_sha256hex(codec.encoded(request) + b"\n")
+        return replace(self, request=request, digest=digest, request_name=f"request-{number}.json")
+
+    def publish_request(self):
+        if self.root is None:
+            return
+        if self.request_name == "request.json":
+            self.store.publish_request(self.root, self.request, self.digest)
+        else:
+            path = self.root / self.request_name
+            self.root.mkdir(parents=True, exist_ok=True)
+            check.require(publish_staged_json(path, self.request) == self.digest, "attempt request digest differs")
+            path.chmod(0o444)
 
     def attempt(self, number, *, write=False):
         spec = replace(self.spec, attempt=number)
         if self.root is None:
             return spec
         if write:
-            self.store.publish_request(self.root, self.request, self.digest)
-        return replace(spec, argv=(*spec.argv, str(self.root / "request.json"), self.digest, str(number)))
+            self.publish_request()
+        return replace(spec, argv=(*spec.argv, str(self.root / self.request_name), self.digest, str(number)))
 
     def verify(self, node, record, accept, *, install):
         if self.root is None:

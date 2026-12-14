@@ -26319,18 +26319,39 @@ and `prismaquant/pact_campaign_package.py:495`.
 `dag_reconciler.py` locks one local SQLite ledger for all campaigns in the records directory.
 The owner pin `records/pins/controller.json` binds the controller host and ledger path.
 The controller recovers byte claims and leases from shared intents before admission.
-It interleaves placements by queue depth and preserves graph order within each round.
-`execution.max_concurrent` defaults to eight. `execution.max_concurrent_per_placement` sets positive slot limits
-by placement. Each wire pool defaults to one slot per eligible host. Pending and unknown jobs retain their slots.
+Each tick accounts for pending, running and unknown attempts across all campaigns in the ledger.
+The controller subtracts physical GPUs, cores and GiB of memory on each assigned host.
+It charges a legacy attempt without a host pin once, after it accounts for known assignments.
+It charges each new submission before it selects the next job. An exclusive lease blocks all other work on that host.
+`execution.max_concurrent` defaults to eight in the campaign CLI. `execution.max_concurrent_per_placement` sets positive limits
+on logical placements. Each wire pool defaults to one slot per eligible host.
+
+The scheduler computes the critical path from each node to its most distant leaf.
+It adds the node's `estimated_duration_s` or `walltime_s` to the longest remaining child path.
+It orders ready jobs by longest path, longest processing time, fewest eligible hosts and graph order.
+When capacity or a lease blocks a job, it checks the remaining jobs for backfill.
+For an exclusive or multi-host job, it reserves up to the requested host count for that tick, with hosts that fit first.
+A byte limit does not reserve hosts. CPU jobs prefer CPU-only hosts. GPU jobs prefer hosts outside exclusive pools and smaller memory budgets.
+Live attempts from other campaigns and external leases can keep a blocked campaign polling.
+An unknown attempt keeps its charges and leases until resolution.
+
+The scheduler intersects placement, device, memory, core and lease requirements with the optional `ResourceReq.eligible_hosts` list.
+It refuses unknown producers and requests that cannot fit on an idle fleet.
+Flux keeps host-only producers outside its portable pool and all multi-host jobs.
+Each multi-host GPU job uses hosts with the same share count per GPU. Only hosts in exclusive pools can take exclusive leases.
+The controller pins the selected hosts in the launch and saves `chosen_hosts` and the logical placement in the attempt intent.
+A node with `bind_host` writes its producer settings to an immutable `request-<attempt>.json`.
+Other nodes use `request.json`. Recovery and abandonment check the exact request SHA-256.
+Retries can select another eligible host. The logical node key and dependency pins stay the same.
 The controller checks every intent on each tick. It skips a terminal write only when the pin digest and ledger row
 still match and no claim remains. A new controller or owner pin triggers a full rebuild.
 `JobBackend.host_capacity()` returns one `HostCapacity` per host. The inventory separates physical GPUs
 from scheduler shares and lists the CPU cores, memory and exclusive pools that each host offers.
-For `nodes > 1`, the backend acquires leases in sorted host order. The Flux resource shape requests one slot
+For exclusive jobs with `nodes > 1`, the backend acquires leases in sorted host order. The Flux resource shape requests one slot
 on each node. If too few hosts remain, the backend releases the drains and files that it just acquired.
 It reclaims drains by owner and attempt and keeps the drains for active or unknown submissions.
-See `prismaquant/dag_protocol.py:37`, `prismaquant/flux_jobs.py:356`, `prismaquant/dag_flux_backend.py:296`
-and `prismaquant/dag_flux_backend.py:374`.
+See `eligible_hosts_for` in `prismaquant/dag_protocol.py`, `_shape` in `prismaquant/flux_jobs.py`
+and `FluxBackend.acquire_exclusive_lease` in `prismaquant/dag_flux_backend.py`.
 `artifact_store.py` seals accepted trees read-only. It hashes each physical file once per tree
 and verifies each name, including hard links across revisions. Each controller verifies each accepted pin once per process.
 
