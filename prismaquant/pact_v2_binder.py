@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
 from fractions import Fraction
 from functools import lru_cache
-from itertools import chain, product
+from itertools import chain, islice, product
 from math import ceil, lcm, prod
 from pathlib import Path
 from threading import Lock
@@ -858,6 +858,13 @@ def _verify_witnesses(problem, result, goal, limits):
     def refuse(reason):
         raise ValueError(f"frontier replay differs from independent Python verification: {reason}")
 
+    menus = plan.blocks
+    minimum = sum(map(len, menus)) if result.status == "complete" else (len(menus[0]) if menus else 0)
+    if plan.tuple_extensions + minimum > limits.max_transitions:
+        refuse("max_transitions is below the DP lower bound")
+    if result.transitions < minimum:
+        refuse("reported transitions are below the DP lower bound")
+
     # The adapter has already repriced every point and checked caps and strict vector order.
     for i, (vector, _) in enumerate(points):
         if any(dominates(points[j][0], vector) for j in range(i)):
@@ -866,18 +873,15 @@ def _verify_witnesses(problem, result, goal, limits):
     # Bound the independent check by the size of the expanded assignments. For large
     # products, challenge each menu position across blocks and each additive minimum.
     budget = max(1, 65536 // max(1, len(plan._index.members)))
-    menus = plan.blocks
     if prod(map(len, menus)) <= budget:
         witnesses = product(*menus)
     else:
         minima = (tuple(min(menu, key=key) for menu in menus)
                   for key in (lambda o: o.loss, lambda o: o.wire, lambda o: o.block_ticks))
         aligned = (tuple(menu[i % len(menu)] for menu in menus)
-                   for i in range(min(budget, max(map(len, menus)))))
-        witnesses = chain(minima, aligned)
-    for i, chosen in enumerate(witnesses, 1):
-        if plan.tuple_extensions + i > limits.max_transitions:
-            refuse("max_transitions while checking witnesses")
+                   for i in range(max(map(len, menus))))
+        witnesses = islice(chain(minima, aligned), budget)
+    for chosen in witnesses:
         assignment = tuple(sorted(pair for option in chosen for pair in option.assignment))
         total = price_assignment(plan, assignment)
         if not caps.admits(total):
