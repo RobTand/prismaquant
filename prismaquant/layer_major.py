@@ -488,14 +488,13 @@ class LayerMajor:
             h0, calls = layer_calls(self.model, self.fit[group.start:group.stop])
             self._calls.update(((group, i), call) for i, call in enumerate(calls))
             primary = h0 if isinstance(h0, torch.Tensor) else _flatten(h0, len(group))[1][""]
-            if self.keep_prelude:
-                if self.hidden is None:
-                    self.shape, self.dtype = (1, *primary.shape[1:]), primary.dtype
-                    self.hidden = self.place("Fisher boundaries", self.shape, self.dtype,
-                                             [(self._slot(i), s) for i in range(self.count) for s in rows])
-                self._save(0, group, None, h0)
-            else:
+            if self.hidden is None:
                 self.shape, self.dtype = (1, *primary.shape[1:]), primary.dtype
+                if self.keep_prelude:
+                    self.hidden = self.place("Fisher boundaries", self.shape, self.dtype,
+                                             [(i, s) for i in range(self.count) for s in rows])
+            if self.keep_prelude:
+                self._save(0, group, None, h0)
             del h0, primary
         self.prelude_bytes = sum(s.nbytes() for s in {t.untyped_storage() for t in tree_iter(self._calls)
                                                        if isinstance(t, torch.Tensor)})
@@ -592,6 +591,8 @@ class LayerMajor:
         self.io.put(plane, {(slot, s): out[b:b + 1] for b, s in enumerate(group)})
 
     def _slot(self, layer):
+        if self.keep_prelude:
+            return layer
         # Inputs below the first scored layer roll through two slots.
         return layer - self.first + 2 if layer >= self.first else layer % 2
 
@@ -611,8 +612,11 @@ class LayerMajor:
         turn = self.count - 1 if self.first < self.count and not self.keep_prelude else None
         for layer in range(self.count):
             ahead = layer + 1 if layer + 1 < self.count else turn
+            groups = self.groups(layer)
+            if self.keep_prelude:
+                self._ahead(layer, groups[0])
             with (stream or self._installed)(layer, ahead), torch.no_grad():
-                for i, group in enumerate(groups := self.groups(layer)):
+                for i, group in enumerate(groups):
                     h = self._input(layer, group)
                     if (layer or self.keep_prelude) and i + 1 < len(groups):
                         self._ahead(layer, groups[i + 1])
@@ -779,7 +783,7 @@ def _fisher_stream(stream, workspace):
     raise TypeError("invalid Fisher layer stream")
 
 
-def _fisher_head(model, ids, h, inputs, taps, pull_head):
+def _fisher_head(model, ids, h, inputs, head_taps, pull_head):
     """Run the native tail once, then pull the ordered head chunks through it."""
     import torch
 
@@ -793,7 +797,7 @@ def _fisher_head(model, ids, h, inputs, taps, pull_head):
         hidden = tail_logits(model, ids, h)
     if len(seen) != 1 or hidden is not seen.pop():
         raise ValueError("Fisher replay requires a native decoder followed by an unmodified logit head")
-    with taps(None):
+    with head_taps:
         head_grad = pull_head(hidden, model.lm_head)
     return torch.autograd.grad(hidden, inputs, head_grad, allow_unused=True)
 
@@ -818,13 +822,14 @@ def reverse_fisher_sweep(model, fit, layers, taps, place, pull_head, *, batch, s
             if j + 1 < len(groups):
                 sweep._ahead(layer, groups[j + 1], reverse=True)
             if layer == head:
-                grads = _fisher_head(model, fit[group.start:group.stop], h, inputs,
-                                     lambda i: taps(i, j), pull_head)
+                grads = _fisher_head(model, fit[group.start:group.stop], h, inputs, taps(None, j), pull_head)
             else:
                 with taps(layer, j):
                     out = sweep._decoder(layer, group, h)
-                    # backward also publishes the grouped expert tap gradients.
-                    torch.autograd.backward(*_active(out, primary[0], {k: g[0] for k, g in (aux or {}).items()}, len(group)))
+                    # Backward also publishes the grouped expert tap gradients.
+                    incoming = {k: g[0] for k, g in (aux or {}).items()}
+                    torch.autograd.backward(*_active(out, primary[0], incoming, len(group)))
+                del sweep._calls[group, layer]
                 grads = tuple(t.grad for t in inputs)
             if grads[0] is None:
                 origin = "head" if layer == head else "decoder"
@@ -833,12 +838,13 @@ def reverse_fisher_sweep(model, fit, layers, taps, place, pull_head, *, batch, s
                 sweep._put_grads(layer, group, diff, [grads if diff else grads[0]])
 
         cache = getattr(model.lm_head, "fp32_weight_cache", None)
+        head_scope = cache(reserve=reserve) if cache else nullcontext()
         for i in range(head, -1, -1):
-            scope = (cache(reserve=reserve) if cache else nullcontext()) if i == head else install(i, i - 1 if i else None)
-            with scope, torch.enable_grad():
+            sweep._ahead(i, groups[0], reverse=True)
+            with head_scope if i == head else install(i, i - 1 if i else None), torch.enable_grad():
                 for j, group in enumerate(groups):
                     pull(i, j, group)
-            sweep.io.drain()
+        sweep.io.drain()
 
 
 def reverse_fisher_batch(model, ids, layers, taps, place, pull_head, *, stream=None):

@@ -2594,7 +2594,7 @@ def test_streamed_bundle_grams_and_output_fisher_match_native_model(tmp_path, mo
             budget //= 2
         results[tag] = stage._fit_fisher(model, fit, roster, routes, batch, guard, stream, sweep_budget_bytes=budget)
         assert visited == (forward + reverse) * sweeps
-        assert casts == [6] if sweeps == 1 else casts == [6, 18]
+        assert casts == ([6] if sweeps == 1 else [6, 18])
 
     assert dense.keys() <= oracle.sums.keys()
     assert all(oracle.sums[f"model.layers.{i}.attn.compressor.wkv"].any() for i in (1, 3))
@@ -2626,6 +2626,12 @@ def test_fisher_scratch_refuses_a_partial_group_and_incomplete_routes(tmp_path, 
     batches = [range(2), range(2, 4), range(4, 5)]
     tiers = [Tier("device", 1, lambda size: size <= 300)]
     assert list(stage._fisher_slices(batches, tiers, 100, 500)) == [(0, slice(0, 2)), (1, slice(2, 5))]
+    stripe = [Tier(path, 2, lambda size: size <= 300) for path in ("first", "second")]
+    assert list(stage._fisher_slices(batches, stripe, 100, 500)) == [(0, slice(0, 5))]
+    place = stage._fisher_planes(lambda *_: {}, 16)
+    place("hidden", (1, 4), torch.bfloat16, [(0, 0), (0, 1)])
+    with pytest.raises(ValueError, match="tail exceeds"):
+        place("tail", (1, 1), torch.float32, [(0, 0)])
     for size in (0, -1, True, 199):
         with pytest.raises(ValueError, match="sweep budget|one Fisher group"):
             list(stage._fisher_slices(batches, tiers, 100, size))

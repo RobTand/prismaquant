@@ -9,7 +9,7 @@ import fcntl
 from functools import partial
 from importlib.metadata import version
 from itertools import batched
-from math import isfinite
+from math import isfinite, prod
 import os
 from pathlib import Path
 from shutil import disk_usage
@@ -971,6 +971,16 @@ def _reserve_head(guard, nbytes):
     return reserve_allocation(guard.reservation_probe(), "Fisher head cast", device_bytes=nbytes)
 
 
+def _fisher_planes(place, budget):
+    """Charge the actual layouts too. A new decoder can carry more leaves than its config declares."""
+    def allocate(name, shape, dtype, keys):
+        nonlocal budget
+        budget -= prod(shape) * dtype.itemsize * len(keys)
+        require(budget >= 0, f"{name} exceeds the Fisher sweep budget")
+        return place(name, shape, dtype, keys)
+    return allocate
+
+
 def _fit_fisher(model, fit, roster, traces, batch, guard, stream=None, *, sweep_budget_bytes=None):
     import tempfile
     from .hardware_tiers import planes, scratch_tiers
@@ -1042,22 +1052,25 @@ def _fit_fisher(model, fit, roster, traces, batch, guard, stream=None, *, sweep_
         sweep_budget_bytes = 64 << 30 if stream else row_bytes * len(fit)
     batch = min(batch, len(fit))
     row_cpu, row_device = _row_lookup_workspace_bytes(model, config, batch * length)
-    workspace = dict(cpu_bytes=row_cpu, device_bytes=row_device + max(
+    graph = max(
         _stage1_layer_bytes(config, i, length, 0, projections[i], [(m, packed[m], m) for m in routes[i]],
                             {m: {"topk_ids": ids} for m, (ids, _) in routes[i].items()}, 1, primary, batch, streams)
-        for i in range(len(layers))))
+        for i in range(len(layers)))
+    workspace = dict(cpu_bytes=row_cpu, device_bytes=row_device + graph)
     cap = capability(fit.device)
+    device_work = workspace["device_bytes"] if fit.is_cuda else 0
+    host_work = row_cpu + workspace["device_bytes"] - device_work
 
     def fits(cpu_bytes, device_bytes):
         return (not cap.unified or device_bytes <= 256 << 20) and reserve_allocation(
-            guard.reservation_probe(), "Fisher boundary placement", cpu_bytes=cpu_bytes + row_cpu,
-            device_bytes=device_bytes + (workspace["device_bytes"] if fit.is_cuda else 0))
+            guard.reservation_probe(), "Fisher boundary placement", cpu_bytes=cpu_bytes + host_work,
+            device_bytes=device_bytes + device_work)
 
     declared = campaign_json(os.environ.get("PRISMAQUANT_SCRATCH_TIERS", "[]").encode())
     tiers = scratch_tiers(cap, declared or [dict(path=tempfile.gettempdir())], fits=fits)
     for first, rows in _fisher_slices(batches, tiers, row_bytes, sweep_budget_bytes):
         with ExitStack() as scope:
-            place = planes(tiers, scope, fit.device, stages=batch + 2)
+            place = _fisher_planes(planes(tiers, scope, fit.device, stages=batch + 2), sweep_budget_bytes)
             reverse_fisher_sweep(model, fit[rows], layers, lambda i, j: taps(i, first + j), place,
                                  fisher.pull_head_chunks, batch=batch, stream=stream, workspace=workspace,
                                  reserve=partial(_reserve_head, guard))
