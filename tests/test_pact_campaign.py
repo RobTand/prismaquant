@@ -4591,7 +4591,8 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
     teacher_index = put("teacher_logits", dict(scope_digest=digest, gate_ids_sha256=gate["sha256"],
         model_sha256=scope["checkpoint_sha256"], stored_dtype="float64", shape=[2, 17, 3], vocab_size=3,
         windows=[dict(path="window.npy", sha256="a"*64, shape=[17, 3], dtype="float64", byte_count=536)] * 2))
-    metrics = dict(eval_window_count=2, teacher_logits_sha256=teacher_index["sha256"], gate_ids_sha256=gate["sha256"])
+    metrics = dict(eval_window_count=2, teacher_logits_sha256=teacher_index["sha256"], gate_ids_sha256=gate["sha256"],
+                   nll_per_sample=[0., 0.], ppl=1.)
     common = dict(verdict="pass", runtime=runtime, stage2_scope_digest=digest)
     # Selection reads the pinned teacher_logits.json beside the teacher arm and checks the two together.
     teacher = put("teacher", common | dict(kind="teacher", model_sha256=scope["checkpoint_sha256"],
@@ -6317,6 +6318,76 @@ def test_stage1_publishes_verified_trace_pair_in_costs_and_catalog(tmp_path, sta
     costs = [read_pin(joined, ref) for ref in campaign_json((joined / "sensitivity.json").read_bytes())]
     assert costs and all(binding.items() <= cost.items() for cost in costs)
     assert any(cell["b2"] > 0 for cost in costs for menu in cost["per_unit"].values() for cell in menu.values())
+
+
+def test_stage1_prices_completion_logits_and_the_join_requires_the_same_scope(tmp_path, monkeypatch, stage1_bundle):
+    """#6450: a fit file with ``completion_mask`` prices B2 over completion logits; ``token_scope: all`` opts out."""
+    from prismaquant import pact_campaign_io as io, pact_campaign_probe as probe
+    from prismaquant.pact_campaign_jobs import join_stage1
+
+    run, reader = stage1_bundle, io.read_tensors
+    completion = torch.tensor([[False, True, True], [False, False, True]])  # Logits [[0, 1], [1]] are priced.
+    assert completion.shape == reader(tmp_path, run.spec["fit_ids"])["input_ids"].shape
+
+    def masked(base, ref):  # The fit file of an on-policy trace carries its completion mask.
+        tensors = reader(base, ref)
+        return tensors | {"completion_mask": completion} if ref["sha256"] == run.spec["fit_ids"]["sha256"] else tensors
+
+    def stage(name, **request):
+        out = tmp_path / name
+        out.mkdir()
+        run.stage(run.spec | request | {"shards": run.parts}, tmp_path, out, device="cpu")
+        refs = read_pin(out, campaign_json((out / "bundle.pin.json").read_bytes()))["shards"]
+        costs = [read_pin(out / Path(ref["path"]).parent, shard["sensitivity"])
+                 for ref in refs if "sensitivity" in (shard := read_pin(out, ref))]
+        return costs, [ref | {"path": str(out / ref["path"])} for ref in refs]
+
+    def mask_reads(on):
+        for module in (probe, io):
+            monkeypatch.setattr(module, "read_tensors", masked if on else reader)
+
+    unmasked, plain_shards = stage("all")
+    join_stage1(run.spec | {"shards": plain_shards}, tmp_path, tmp_path / "joined-plain")
+    mask_reads(True)
+    scored, shards = stage("completion")
+    opted_out, opted_shards = stage("opt-out", token_scope="all")
+    assert {c["token_scope"] for c in unmasked} == {c["token_scope"] for c in opted_out} == {"all"}
+    assert {(c["token_scope"], c["completion_tokens"]) for c in scored} == {("completion", 3)}
+    assert [c["per_unit"] for c in opted_out] == [c["per_unit"] for c in unmasked]
+    assert [c["per_unit"] for c in scored] != [c["per_unit"] for c in unmasked]
+    join_stage1(run.spec | {"shards": shards}, tmp_path, tmp_path / "joined")
+    join_stage1(run.spec | {"shards": opted_shards}, tmp_path, tmp_path / "joined-all")
+    # Each scope of a masked draw is a draw of its own; the explicit opt-out persists for incremental joins.
+    joins = {name: campaign_json((tmp_path / name / "catalog.json").read_bytes()) for name in ("joined-plain", "joined", "joined-all")}
+    assert len({doc["stage1_draw_sha256"] for doc in joins.values()}) == 3
+    assert joins["joined-all"]["stage1_inputs"]["token_scope"] == "all" and "token_scope" not in joins["joined"]["stage1_inputs"]
+    first = run.parts[0]["block"]
+    menu = {first: list(scored[0]["per_unit"][first])}
+    for previous, extra, refusal in (("joined", shards, None), ("joined-all", opted_shards, None),
+                                     ("joined", opted_shards, "different calibration or source"),
+                                     ("joined-all", shards, "different calibration or source")):
+        request = run.spec | dict(previous={k: file_pin(tmp_path / previous / (k + ".json")) for k in ("catalog", "sensitivity")},
+                                  unit_formats=menu, shards=extra[:1])
+        output = tmp_path / f"incremental-{previous}-{len(extra)}-{refusal is None}"
+        if refusal is None:
+            join_stage1(request, tmp_path, output)
+        else:
+            with pytest.raises(ValueError, match=refusal):
+                join_stage1(request, tmp_path, output)
+    for i, (request, refusal) in enumerate((
+            (dict(token_scope="completion", shards=opted_shards), "join token_scope differs"),
+            (dict(shards=shards[:1] + opted_shards[1:]), "shards used different Stage 1 token_scope"))):
+        with pytest.raises(ValueError, match=refusal):
+            join_stage1(run.spec | request, tmp_path, tmp_path / f"scope-refused-{i}")
+    completion = torch.tensor([[False, True, True], [False, True, True]])  # The fit file now prices four logits.
+    with pytest.raises(ValueError, match="wrong B2 measurement scope or protocol"):
+        join_stage1(run.spec | {"shards": shards}, tmp_path, tmp_path / "count-refused")
+    mask_reads(False)
+    with pytest.raises(ValueError, match="wrong B2 measurement scope or protocol"):  # The draw has no mask now.
+        join_stage1(run.spec | {"shards": shards}, tmp_path, tmp_path / "joined-refused")
+    for bad in ("completion", "last"):
+        with pytest.raises(ValueError, match="invalid Stage 1 token_scope"):
+            stage(f"refused-{bad}", token_scope=bad)
 
 
 def test_stage1_reads_only_the_installed_layer(tmp_path, stage1_bundle):

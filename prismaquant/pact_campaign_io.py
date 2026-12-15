@@ -14,7 +14,7 @@ from .commingling_receipt import exact_receipt_json
 from .contract_checks import exact_json_equals, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex, is_sha256hex
 from .on_policy_prompts import SPLITS
-from .on_policy_verify import SPEC_KEYS, TraceDisjointnessError, verify_disjoint
+from .on_policy_verify import SPEC_KEYS, UNREAD, TraceDisjointnessError, verify_disjoint
 from .tokenizer_files import build_tokenizer_identity
 from .pact_embedding import embedding_entries
 from .pact_wire_catalog import Wave2CRecords, catalog_record, catalog_roles, role_digest, wire_roles
@@ -502,12 +502,13 @@ def campaign_fit_draw(plan, spec, base):
     calibration = read_pin(base, spec["calibration"])
     require(set(HESSIAN_IDENTITY) <= calibration.keys() and calibration.pop("hessian_role", "fit") == "fit",
             "missing Hessian calibration identity or conflicting hessian_role")
-    fit = read_tensors(base, spec["fit_ids"])["input_ids"]
+    tensors = read_tensors(base, spec["fit_ids"])
+    fit = tensors["input_ids"]
     require(fit.ndim == 2 and fit.numel() and fit.dtype in (torch.int32, torch.int64)
             and is_sha256hex(calibration["text_sha256"]) and type(calibration["fit_tokens"]) is int
             and calibration["fit_ids_sha256"] == token_ids_int32_sha256(fit)
             and calibration["fit_tokens"] == fit.numel(), "Hessian calibration differs from fit IDs")
-    require_trace_pair(spec, base, plan=plan, fit=fit, calibration=calibration)
+    require_trace_pair(spec, base, plan=plan, fit=fit, fit_mask=tensors.get("completion_mask"), calibration=calibration)
     bindings = dict(seqlen=fit.shape[1], fit_shape=list(fit.shape), fit_ids_file_sha256=spec["fit_ids"]["sha256"],
                     source_files_sha256=spec["source_files"]["sha256"], config_sha256=plan["config_sha256"],
                     index_sha256=plan["index_sha256"])
@@ -564,8 +565,9 @@ def verify_route_populations(spec, base, plan, splits):
     return spec | {"route_gate_population": mode} if pair else spec
 
 
-def receipt_trace_digests(spec, base, evidence, receipt_root, plan, *, gate=None):
-    """Verify the manifests and token files that Stage 2 actually published."""
+def receipt_trace_digests(spec, base, evidence, receipt_root, plan, *, gate=None, gate_mask=UNREAD):
+    """Verify the manifests and token files that Stage 2 actually published. ``gate``/``gate_mask`` are the gate
+    tensors the caller read from ``spec["gate_ids"]``."""
     binding = trace_digests(evidence)
     requested = trace_digests(spec)
     require((not requested and gate is None) or requested == binding, "trace pair differs from Stage 2 evidence")
@@ -576,16 +578,23 @@ def receipt_trace_digests(spec, base, evidence, receipt_root, plan, *, gate=None
         verified = dict(evidence)
         if "source_files" in spec:
             verified["source_files"] = dict(spec["source_files"], path=str(pin(base, spec["source_files"]).path.resolve()))
-        require_trace_pair(verified, receipt_root, plan=plan, fit=read_tensors(receipt_root, evidence["fit_ids"])["input_ids"],
-                           gate=gate if gate is not None else read_tensors(receipt_root, evidence["gate_ids"])["input_ids"])
+        fit = read_tensors(receipt_root, evidence["fit_ids"])
+        if gate is None:
+            held_out = read_tensors(receipt_root, evidence["gate_ids"])
+            gate, gate_mask = held_out["input_ids"], held_out.get("completion_mask")
+        require_trace_pair(verified, receipt_root, plan=plan, fit=fit["input_ids"], fit_mask=fit.get("completion_mask"),
+                           gate=gate, gate_mask=gate_mask)
     return binding
 
 
-def require_trace_pair(spec, base, *, plan=None, fit=None, gate=None, calibration=None, fit_pin=None):
+def require_trace_pair(spec, base, *, plan=None, fit=None, gate=None, fit_mask=UNREAD, gate_mask=UNREAD,
+                       calibration=None, fit_pin=None):
     """Verify a PACT spec's on-policy traces at a stage entry; return their manifests, or ``None`` for a spec without them.
 
     ``fit``/``gate`` are the token tensors the stage has read (``fit_pin`` is the authenticated pin the fit
     tensor came from when it is not ``spec["fit_ids"]``, as at Stage 4, where it is the Stage 2 receipt's),
+    ``fit_mask``/``gate_mask`` the ``completion_mask`` of the same file read (None when it holds none; ``UNREAD``
+    reads it here, so no stage binds ids without their mask),
     ``calibration`` its identity record, ``plan`` the campaign plan. Each tensor is bound to its manifest and
     pinned file, and the pair must be disjoint. With a plan, the traces must also have been sampled from this
     campaign's own checkpoint (config, index and every pinned source shard) and tokenizer, read from the plan's
@@ -602,13 +611,17 @@ def require_trace_pair(spec, base, *, plan=None, fit=None, gate=None, calibratio
         return None
     fit_m, gate_m = (read_pin(base, spec[SPEC_KEYS[s]]) for s in SPLITS)
     pins = {"fit_ids": fit_pin or spec.get("fit_ids"), "gate_ids": spec.get("gate_ids")}
+    masks = {"fit_ids": fit_mask, "gate_ids": gate_mask}
     for manifest, key, tensor in ((fit_m, "fit_ids", fit), (gate_m, "gate_ids", gate)):
         if tensor is not None and (pins[key] is None or manifest.get("ids_file_sha256") != pins[key]["sha256"]):
             raise TraceDisjointnessError(key, "pinned file is not the one the trace manifest names")
+        if tensor is not None and masks[key] is UNREAD:
+            masks[key] = read_tensors(base, pins[key]).get("completion_mask")
     if calibration is not None and (calibration.get("text_sha256") != fit_m.get("text_sha256")
                                     or calibration.get("fit_ids_sha256") != fit_m.get("packed_ids_sha256")):
         raise TraceDisjointnessError("calibration", "identity differs from the calibration trace manifest")
-    verify_disjoint(fit_m, gate_m, calibration_ids=fit, held_out_ids=gate)
+    verify_disjoint(fit_m, gate_m, calibration_ids=fit, held_out_ids=gate, calibration_mask=masks["fit_ids"],
+                    held_out_mask=masks["gate_ids"])
     if plan is not None:
         files = fit_m["checkpoint"]["files"]
         if plan.get("config_sha256") != files["config.json"] or plan.get("index_sha256") != files.get(INDEX):

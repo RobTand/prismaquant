@@ -19,6 +19,14 @@ PUBLISHED_FILES = {"ids": "ids.safetensors", "calibration": "calibration.json", 
 IMAGE_REFERENCE = re.compile(r"[^\s@]+@sha256:[0-9a-f]{64}")
 #: The ``serving.backend`` that each ``generate --backend`` records. A manifest carries both names.
 SERVING_BACKENDS = {"hf": "hf", "completions": "/v1/completions", "chat": "/v1/chat/completions"}
+#: The manifest fields of a trace whose ids file carries ``completion_mask``: all three or none.
+COMPLETION_FIELDS = ("completion_mask_sha256", "completion_tokens", "prompt_tokens")
+#: The metrics of a Stage 4 record scored on a completion-masked gate; a record on an unmasked gate has none of them.
+COMPLETION_METRICS = frozenset(("eval_mask_scope", "completion_tokens_per_sample", "scored_window_count",
+                                "completion_token_count", "prompt_token_count", "prompt_token_fraction", "all_token_ppl",
+                                "prompt_nll_mean", "all_token_kl_mean", "prompt_kl_mean", "prompt_share_of_kl"))
+#: A ``completion_mask`` argument for ids whose file was not read for one: the ids are bound alone.
+UNREAD = object()
 
 
 class TraceDisjointnessError(ValueError):
@@ -35,9 +43,18 @@ def _row_shas(ids):
     return [token_ids_int32_sha256([row]) for row in ids]
 
 
-def bind_ids(manifest, ids):
+def completion_mask_sha256(mask):
+    """SHA-256 of a completion mask as row-major uint8 bytes; the manifest's ``rows`` and ``seq_len`` bind its shape."""
+    import torch
+
+    return bytes_sha256hex(mask.contiguous().cpu().to(torch.uint8).numpy().tobytes())
+
+
+def bind_ids(manifest, ids, *, completion_mask=UNREAD):
     """Refuse token ids that are not the ones the manifest was written for: integer dtype and token range
-    first, then shape, every row digest and the packed digest."""
+    first, then shape, every row digest and the packed digest. ``completion_mask`` is what the same ids file holds
+    under that name (``True`` where ``ids`` holds a sampled completion token), or None when it holds none: the file
+    and the manifest record a mask or neither does, and a recorded mask is the manifest's. ``UNREAD`` binds the ids alone."""
     import torch
 
     from .tensor_digests import token_ids_int32_sha256
@@ -54,6 +71,19 @@ def bind_ids(manifest, ids):
         raise TraceDisjointnessError("row_sha256", "token rows differ from the manifest's rows")
     if token_ids_int32_sha256(ids) != manifest["packed_ids_sha256"]:
         raise TraceDisjointnessError("packed_ids_sha256", "differs from the digest of the token ids")
+    if completion_mask is UNREAD:
+        return
+    if (completion_mask is None) != ("completion_mask_sha256" not in manifest):
+        raise TraceDisjointnessError("completion_mask", "the ids file and the manifest must both record it or neither")
+    if completion_mask is None:
+        return
+    mask = completion_mask.cpu()
+    if mask.ndim != 2 or mask.dtype != torch.bool or mask.shape != ids.shape or not bool(mask[:, 1:].any()):
+        raise TraceDisjointnessError("completion_mask", "must be a 2-D bool tensor shaped like the ids with a completion target")
+    completion = int(mask.sum())
+    if (completion_mask_sha256(mask) != manifest.get("completion_mask_sha256")
+            or [completion, mask.numel() - completion] != [manifest.get("completion_tokens"), manifest.get("prompt_tokens")]):
+        raise TraceDisjointnessError("completion_mask_sha256", "the mask or its counts differ from the manifest")
 
 
 def _manifest_fields(manifest, role, split):
@@ -71,6 +101,11 @@ def _manifest_fields(manifest, role, split):
             or not isinstance(shas, list) or len(shas) != rows or not all(map(is_sha256hex, shas))
             or not is_sha256hex(manifest["packed_ids_sha256"]) or not is_sha256hex(manifest["tokenizer_sha256"])):
         raise TraceDisjointnessError(f"{role}.rows", "rows, seq_len and digests are malformed")
+    if any(k in manifest for k in COMPLETION_FIELDS):
+        digest, completion, prompt = (manifest.get(k) for k in COMPLETION_FIELDS)
+        if (not is_sha256hex(digest) or type(completion) is not int or type(prompt) is not int or completion < 1
+                or prompt < 0 or completion + prompt != rows * manifest["seq_len"]):
+            raise TraceDisjointnessError(f"{role}.completion_mask", f"needs all of {COMPLETION_FIELDS}, counting every position")
     checkpoint = manifest["checkpoint"]
     if (not isinstance(checkpoint, dict) or not isinstance(checkpoint.get("files"), dict)
             or "config.json" not in checkpoint["files"] or checkpoint.get("sha256") != codec.sha256(checkpoint["files"])):
@@ -102,10 +137,12 @@ def _manifest_fields(manifest, role, split):
     return pack
 
 
-def verify_disjoint(calibration, held_out, *, calibration_ids=None, held_out_ids=None):
+def verify_disjoint(calibration, held_out, *, calibration_ids=None, held_out_ids=None, calibration_mask=UNREAD,
+                    held_out_mask=UNREAD):
     """Zero overlap between a calibration manifest and a held-out evaluation manifest, or a named refusal.
 
-    Tokens are checked when supplied: the ids must be the manifest's own rows. Completion tokens are not
+    Tokens are checked when supplied: the ids must be the manifest's own rows, and a mask read from their file
+    (``bind_ids``) the manifest's own mask. Completion tokens are not
     n-gram checked, because the chat template, ``<think>`` and tool-call tokens repeat in every sample;
     prompts are, at the pinned ``NGRAM_N`` words, and packed rows are compared exactly. Each manifest must also equal
     its split's versioned prompt bank, so a manifest cannot weaken the comparison it is checked by.
@@ -131,9 +168,9 @@ def verify_disjoint(calibration, held_out, *, calibration_ids=None, held_out_ids
         hit = grams & prompt_ngrams(text, n)
         if hit:
             raise TraceDisjointnessError("prompt_ngram", f"{n}-word overlap {' '.join(sorted(hit)[0])!r}")
-    for manifest, ids in ((calibration, calibration_ids), (held_out, held_out_ids)):
+    for manifest, ids, mask in ((calibration, calibration_ids, calibration_mask), (held_out, held_out_ids, held_out_mask)):
         if ids is not None:
-            bind_ids(manifest, ids)
+            bind_ids(manifest, ids, completion_mask=mask)
     if set(calibration["row_sha256"]) & set(held_out["row_sha256"]):
         raise TraceDisjointnessError("row_sha256", "an identical packed token row appears in both traces")
 
@@ -154,8 +191,9 @@ def load_trace(root: Path):
     raw = (root / "ids.safetensors").read_bytes()
     if bytes_sha256hex(raw) != manifest["ids_file_sha256"]:
         raise TraceDisjointnessError("ids_file_sha256", f"{root}/ids.safetensors is not the file the manifest names")
-    ids = load(raw)["input_ids"]
-    bind_ids(manifest, ids)
+    tensors = load(raw)
+    ids = tensors["input_ids"]
+    bind_ids(manifest, ids, completion_mask=tensors.get("completion_mask"))
     expected = dict(text_sha256=manifest["text_sha256"], fit_tokens=ids.numel(), fit_ids_sha256=manifest["packed_ids_sha256"])
     if json.loads((root / "calibration.json").read_bytes()) != expected:
         raise TraceDisjointnessError("calibration.json", "differs from the identity of the manifest's tokens")
@@ -189,6 +227,37 @@ def verify_published_traces(root: Path):
     (cal, cal_ids), (held, held_ids) = (loaded[s] for s in SPLITS)
     verify_disjoint(cal, held, calibration_ids=cal_ids, held_out_ids=held_ids)
     return cal, held
+
+
+def completion_scope(gate_ids, mask):
+    """The scope fields of every Stage 4 record scored on the gate windows ``gate_ids`` with ``completion_mask``
+    ``mask``, or None for an unmasked gate. The mask needs one bool per gate token and completion targets in two
+    windows, so that the per-window KL has a standard error."""
+    import torch
+
+    if mask is None:
+        return None
+    if (not isinstance(mask, torch.Tensor) or mask.dtype != torch.bool or mask.ndim != 2 or mask.shape != gate_ids.shape
+            or mask.shape[1] < 2 or int(mask[:, 1:].any(1).sum()) < 2):
+        raise ValueError("gate completion_mask needs one bool per gate token and completion targets in two windows")
+    counts = [int(row[1:].sum()) for row in mask]
+    targets = mask.shape[0] * (mask.shape[1] - 1)
+    return dict(eval_mask_scope="completion", completion_tokens_per_sample=counts, completion_token_count=sum(counts),
+                scored_window_count=sum(map(bool, counts)), prompt_token_count=targets - sum(counts),
+                prompt_token_fraction=(targets - sum(counts)) / targets)
+
+
+def window_weights(metrics, scope, name):
+    """Each scored window's weight in a record's held-out means: its completion targets on a masked gate, else 1.
+    The record carries exactly the gate's ``scope`` (``completion_scope``) with the same JSON types, or, on an
+    unmasked gate, no completion metric."""
+    if scope is None:
+        if COMPLETION_METRICS & metrics.keys():
+            raise ValueError(f"{name}: completion-scoped metrics on an unmasked gate")
+        return [1] * metrics["eval_window_count"]
+    if codec.text({k: metrics.get(k) for k in scope}) != codec.text(scope):  # JSON text: True is not 1
+        raise ValueError(f"{name}: completion scope differs from the gate's completion_mask")
+    return [c for c in scope["completion_tokens_per_sample"] if c]
 
 
 def source_checkpoint_sha256(checkpoint) -> str:

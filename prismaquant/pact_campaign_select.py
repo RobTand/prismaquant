@@ -1,13 +1,13 @@
 """Promote served arms and select a measured PACT frontier."""
 from collections import Counter
 from contextlib import chdir
-from math import exp, isclose, sqrt
+from math import exp, fsum, isclose, log
 from pathlib import Path
-from statistics import mean, stdev
 
 from .commingling_receipt import ComminglingScope
 from .digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_STRICT as codec
 from .footprint import assignment_serialization_sha256
+from .on_policy_verify import completion_scope, window_weights
 from .pact_v2_promotion import PACT_V2_PAYLOAD_BPP_SCOPE, admit_served_pact_v2_proposal, build_validated_frontier_row
 from .select_validated_frontier import main as select_frontier, parse_tail_eta
 
@@ -58,8 +58,41 @@ def unit_structures(operators, members, embedding=None):
     return roles
 
 
-def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
+def held_out_metrics(metrics, weights, scope, name, *, student=True):
+    """Recompute a record's held-out metrics from its per-window values, each window weighted by ``weights``
+    (``window_weights``): the NLL metrics of every record and the KL metrics of a student. On a completion-masked gate
+    (``scope``) the prompt diagnostics also add up, ``all * T == completion * C + prompt * P`` in NLL and in KL."""
     from .kl_measurement import summarize_per_sequence_kl
+    from .pact_campaign_gold import weighted_kl_stderr
+    from .pact_campaign_io import require
+
+    weighted = lambda values: fsum(v * c for v, c in zip(values, weights, strict=True)) / sum(weights)  # noqa: E731
+    nll = metrics["nll_per_sample"]
+    require(isinstance(nll, list) and len(nll) == len(weights) and isclose(metrics["ppl"], exp(weighted(nll)), rel_tol=1e-12),
+            f"{name}: inconsistent held-out sequence NLL")
+    completion, prompt = (scope["completion_token_count"], scope["prompt_token_count"]) if scope else (0, 0)
+    require(scope is None or (metrics["prompt_nll_mean"] is None) == (prompt == 0) and isclose(
+        log(metrics["all_token_ppl"]) * (completion + prompt), log(metrics["ppl"]) * completion
+        + (metrics["prompt_nll_mean"] or 0.) * prompt, rel_tol=1e-12, abs_tol=1e-12), f"{name}: inconsistent completion and prompt NLL")
+    if not student:
+        return
+    samples = metrics["kl_per_sample"]
+    tails, kl_mean = summarize_per_sequence_kl(samples), weighted(samples)
+    derived = dict(kl_mean=kl_mean, kl_stderr=weighted_kl_stderr(samples, weights, kl_mean),
+                   **{k: tails[k] for k in ("kl_p95", "kl_p99", "kl_max")})
+    require(len(samples) == len(weights) and all(s >= 0 for s in samples)
+            and all(isclose(metrics[k], v, rel_tol=1e-12, abs_tol=1e-12) for k,v in derived.items()),
+            f"{name}: inconsistent held-out sequence metrics")
+    if scope is not None:
+        every, part = metrics["all_token_kl_mean"] * (completion + prompt), (metrics["prompt_kl_mean"] or 0.) * prompt
+        share = metrics["prompt_share_of_kl"]
+        require((metrics["prompt_kl_mean"] is None) == (prompt == 0) and min(every, part) >= 0 and 0. <= share <= 1.
+                and (every > 0 or share == 0.) and isclose(every, metrics["kl_mean"] * completion + part, rel_tol=1e-12, abs_tol=1e-12)
+                and isclose(share * every, part, rel_tol=1e-12, abs_tol=1e-12),
+                f"{name}: inconsistent completion and prompt KL diagnostics")
+
+
+def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     from .pact_campaign_gold import campaign_export_metadata, matches_serving_scope, payload_accounting, serving_ranks, verify_teacher
     from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_bytes, read_pin, read_tensors, require, receipt_trace_digests, recorded_trace_digests, write
 
@@ -119,7 +152,11 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     if not historical:
         require(evidence["protocol"]["sha256"] == scope.protocol_sha256, "workload inputs differ from scope")
         protocol = read_pin(receipt_root, evidence["protocol"])
-    gate_ids = read_tensors(receipt_root, evidence["gate_ids"])["input_ids"]
+    gate_tensors = read_tensors(receipt_root, evidence["gate_ids"])
+    gate_ids = gate_tensors["input_ids"]
+    gate_scope = completion_scope(gate_ids, gate_tensors.get("completion_mask"))
+    held_out_metrics(teacher["metrics"], window_weights(teacher["metrics"], gate_scope, "teacher"), gate_scope, "teacher",
+                     student=False)
     # The arm and its pinned teacher_logits.json index, against this scope, as each Stage 4 student checks them.
     verify_teacher(teacher, read_pin(pin(base, spec["teacher"]).path.parent, teacher["teacher_logits"]), scope, gate,
                    gate_ids.tolist(), plan=plan, spec=evidence | {"receipt": receipt_ref}, protocol=protocol)
@@ -137,21 +174,17 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
         priced, solved, stage3 = tiers[arm_tiers.get(name)]
         arms[name] = arm
         metrics = arm["metrics"]
+        weights = window_weights(metrics, gate_scope, name)
         require(arm["stage2_scope_digest"] == scope.digest()
                 and matches_serving_scope(arm["runtime"], scope, plan or None)
                 and recorded_trace_digests(metrics) == binding
                 and metrics["gate_ids_sha256"] == gate and metrics["teacher_logits_sha256"] == teacher_sha
                 and metrics["kl_tail_domain"] == "sequence" and metrics["kl_max"] == max(metrics["kl_per_sample"])
-                and len(metrics["kl_per_sample"]) == metrics["eval_window_count"] == teacher["metrics"]["eval_window_count"]
+                and len(metrics["kl_per_sample"]) == len(weights)
+                and metrics["eval_window_count"] == teacher["metrics"]["eval_window_count"]
                 and arm["native_dispatches"] > 0 and arm["fallback_dispatches"] == 0,
                 f"{name}: runtime, dispatch or held-out sequence KL differs")
-        samples = metrics["kl_per_sample"]
-        tails = summarize_per_sequence_kl(samples)
-        derived = dict(kl_mean=mean(samples), kl_stderr=stdev(samples) / sqrt(len(samples)),
-                       ppl=exp(mean(metrics["nll_per_sample"])), **{k: tails[k] for k in ("kl_p95", "kl_p99", "kl_max")})
-        require(len(samples) == len(metrics["nll_per_sample"]) and all(s >= 0 for s in samples)
-                and all(isclose(metrics[k], v, rel_tol=1e-12, abs_tol=1e-12) for k,v in derived.items()),
-                f"{name}: inconsistent held-out sequence metrics")
+        held_out_metrics(metrics, weights, gate_scope, name)
         census = read_pin(arm_dir, arm["resident"])
         unique = set()
         totals = Counter()
@@ -242,7 +275,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             dispatch_scope, launches = priced_workload(scope, priced, modules, labels, table, image, head_name)
             expected = workload_evidence(phases, protocol["gate_phases"], dispatch_scope, dispatched, labels, launches, head=head_name)
             token_count = gate_ids.shape[1] if head else None
-            verify_workload_dispatch(served, artifact, gate, expected, labels, len(samples), head=head,
+            verify_workload_dispatch(served, artifact, gate, expected, labels, metrics["eval_window_count"], head=head,
                                      frames_sha256=codec.sha256(priced_frame_identities(priced, modules)),
                                      token_count=token_count, scope=dispatch_scope, launches=launches, image=image, table=table,
                                      plan=plan)

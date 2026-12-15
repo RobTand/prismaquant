@@ -373,7 +373,9 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
     plan, topo = read_pin(tmp_path,inputs), read_pin(tmp_path,topology)
     assert {b["module"]:tuple(b["members"]) for b in topo["blocks"]} == {m:tuple(v) for m,v in members.items()}
     weights = put("source", {shard["path"]:shard["sha256"]})
-    tokens = {k: write(tmp_path, k, save({"input_ids": torch.tensor([[n,n], [n+1,n+1]])}))
+    # #6450: the gate is completion-masked, so Stage 4 scores, selects and admits on one completion target per window.
+    masks = {"gate_ids": {"completion_mask": torch.tensor([[False, True]] * 2)}, "fit_ids": {}}
+    tokens = {k: write(tmp_path, k, save({"input_ids": torch.tensor([[n,n], [n+1,n+1]])} | masks[k]))
               for k, n in (("fit_ids", 1), ("gate_ids", 3))}
     route = write(tmp_path, "routes", save({"fit.layers.0.topk_ids":torch.tensor([[[0],[1]],[[0],[1]]])}))
     capture = put("route-capture", dict(inputs=dict(**tokens, plan_inputs=inputs, topology=topology,
@@ -857,6 +859,7 @@ def exercise_stage4(root, monkeypatch, request, prices_dir, table, scope, point,
             arm = codec_json(out/"arm.json")
             expected = (teacher.exp() * (teacher - logits.double().log_softmax(-1))).sum().item()
             assert arm["metrics"]["kl_per_sample"] == [expected, expected]
+            assert arm["metrics"]["eval_mask_scope"] == "completion" and arm["metrics"]["completion_tokens_per_sample"] == [1, 1]
             assert arm["resident_delta_bytes"] == 0
             assert arm["artifact"]["shared_alphabets"] == manifest["shared_alphabets"]
             assert arm["artifact"]["wire_bytes"] + arm["artifact"]["shared_alphabet_bytes"] == manifest["totals"]["on_disk_bytes"]

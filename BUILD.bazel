@@ -3497,6 +3497,7 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/footprint",
         ":prismaquant/kl_measurement",
+        ":prismaquant/on_policy_verify",
         ":prismaquant/pact_campaign_control",
         ":prismaquant/pact_campaign_gold",
         ":prismaquant/pact_campaign_io",
@@ -5664,6 +5665,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/contract_checks",
+        "@pq_pip//torch",
     ],
 )
 
@@ -6201,6 +6203,7 @@ pq_py_library(
         ":prismaquant/kl_fisher",
         ":prismaquant/kl_measurement",
         ":prismaquant/layer_config",
+        ":prismaquant/on_policy_verify",
         ":prismaquant/pact_campaign_control",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_plan",

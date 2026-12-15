@@ -3,7 +3,7 @@ from contextlib import ExitStack, closing
 from io import BytesIO
 import os
 import stat
-from math import exp, isclose, isfinite, sqrt
+from math import exp, fsum, isclose, isfinite, sqrt
 from pathlib import Path
 from statistics import mean, stdev
 
@@ -161,10 +161,20 @@ def _reference_chunks(stream, teacher, sizes, digest):
     return prefetch_teacher_chunks(stream, teacher, shape, sizes, header, digest)
 
 
-def score_window(probe, tokens, destination, teacher):
+def score_window(probe, tokens, destination, teacher, *, completion_mask=None):
+    """Score one gate window. Rank 0 writes (``teacher`` None) or reads the teacher window of all ``len(tokens) - 1``
+    targets. ``completion_mask[t]`` is True iff ``tokens[t]`` is a sampled completion token. With it, ``nll`` and
+    ``kl`` are means over the completion targets (None without one) and the result also carries the exact completion
+    and prompt sums and counts. Without it the result is the all-target score."""
     import torch
     from .kl_fisher import forward_kl_per_token
 
+    if completion_mask is not None:
+        require(len(completion_mask) == len(tokens) and (
+            completion_mask.ndim == 1 and completion_mask.dtype == torch.bool if isinstance(completion_mask, torch.Tensor)
+            else isinstance(completion_mask, (list, tuple)) and all(type(x) is bool for x in completion_mask)),
+            "completion_mask must be one bool per gate token")
+        is_completion = [bool(x) for x in completion_mask[1:]]  # one per target, as losses
     hidden, probe.hidden = probe.hidden, None
     require(hidden.ndim == 2 and len(hidden) == len(tokens) > 1, "invalid served hidden states")
     losses, divergence, dispatch, finite = [], [], [], []
@@ -238,8 +248,58 @@ def score_window(probe, tokens, destination, teacher):
         evidence["teacher_window_sha256"] = digest.hexdigest()
     require(all(isfinite(x) for x in losses) and all(isfinite(x) and x >= -1e-12 for x in divergence), "invalid logits")
     head = logits[0].float().log_softmax(-1)
-    return dict(**evidence, nll=mean(losses), kl=max(0.,mean(divergence)) if teacher else None,
-                token=int(head.argmax()), logp=float(head.max()), vocab_size=vocab_size)
+    sample = dict(token=int(head.argmax()), logp=float(head.max()), vocab_size=vocab_size)
+    if completion_mask is None:
+        return dict(**evidence, nll=mean(losses), kl=max(0.,mean(divergence)) if teacher else None, **sample)
+    count, sums = sum(is_completion), {}
+    # Roundoff is clamped once per target, so every KL sum and the prompt share below are in range.
+    for name, values in (("nll", losses), ("kl", [max(0., x) for x in divergence] if teacher else None)):
+        if values is not None:
+            completion = fsum(v for v, m in zip(values, is_completion, strict=True) if m)
+            prompt = fsum(v for v, m in zip(values, is_completion, strict=True) if not m)
+            sums.update({f"completion_{name}_sum": completion, f"prompt_{name}_sum": prompt,
+                         f"all_token_{name}_sum": completion + prompt})
+    return dict(**evidence, **sample, **sums, completion_count=count, prompt_count=len(is_completion) - count,
+                nll=sums["completion_nll_sum"] / count if count else None,
+                kl=sums["completion_kl_sum"] / count if teacher and count else None)
+
+
+def weighted_kl_stderr(samples, weights, mean_value):
+    """Standard error of the weighted window mean ``mean_value == sum(w * y) / sum(w)``: the window-cluster
+    (Taylor-linearized ratio) estimator. With equal weights it is ``stdev(samples) / sqrt(n)``."""
+    n = len(samples)
+    return sqrt(n / (n - 1) * fsum((w * (y - mean_value)) ** 2 for y, w in zip(samples, weights, strict=True))) / sum(weights)
+
+
+def completion_metrics(windows, *, student):
+    """Stage 4 metrics of one arm on a completion-masked gate, from each window's ``score_window`` sums.
+
+    The primary metrics count completion targets only: token-weighted ``ppl`` and ``kl_mean``, and one
+    per-window value for each scored window (a window with a completion target). The prompt targets are reported
+    beside them, and ``all_token_kl_mean * T == kl_mean * C + prompt_kl_mean * P`` for ``C + P == T`` targets.
+    """
+    from .kl_measurement import summarize_per_sequence_kl
+
+    counts = [w["completion_count"] for w in windows]
+    scored = [w for w in windows if w["completion_count"]]
+    completion, prompt = sum(counts), sum(w["prompt_count"] for w in windows)
+    total = completion + prompt
+    nll = {k: fsum(w[f"{k}_nll_sum"] for w in windows) for k in ("completion", "prompt")}
+    metrics = dict(eval_mask_scope="completion", scored_window_count=len(scored), completion_token_count=completion,
+                   completion_tokens_per_sample=counts, prompt_token_count=prompt, prompt_token_fraction=prompt / total,
+                   nll_per_sample=[w["nll"] for w in scored], ppl=exp(nll["completion"] / completion),
+                   all_token_ppl=exp((nll["completion"] + nll["prompt"]) / total),
+                   prompt_nll_mean=nll["prompt"] / prompt if prompt else None)
+    if student:
+        kl = {k: fsum(w[f"{k}_kl_sum"] for w in windows) for k in ("completion", "prompt")}
+        every = kl["completion"] + kl["prompt"]
+        samples, kl_mean = [w["kl"] for w in scored], kl["completion"] / completion
+        metrics.update(kl_per_sample=samples, kl_tail_domain="sequence", kl_mean=kl_mean,
+                       kl_stderr=weighted_kl_stderr(samples, [c for c in counts if c], kl_mean), all_token_kl_mean=every / total,
+                       prompt_kl_mean=kl["prompt"] / prompt if prompt else None,
+                       prompt_share_of_kl=kl["prompt"] / every if every > 0 else 0.,
+                       **{k: v for k, v in summarize_per_sequence_kl(samples).items() if k in ("kl_p95", "kl_p99", "kl_max")})
+    return metrics
 
 
 def _reference_mode(plan, spec):
@@ -411,25 +471,30 @@ def _source_sha256(spec, base):
 
 
 def _stage4_gate(spec, base, plan, scope=None):
-    """Return the gate, trace binding, Stage 2 receipt, protocol, receipt directory, scope and source digest.
+    """Return the gate ids and their completion mask (None for an unmasked gate), trace binding, Stage 2 receipt,
+    protocol, receipt directory, scope and source digest.
 
     A plan-bound teacher has no receipt, protocol or scope. It verifies its traces against the plan here.
     Each consumer then binds its plan, source, traces and runtime to that consumer's Stage 2 scope.
     """
     import torch
+    from .on_policy_verify import completion_scope
     from .pact_campaign_io import read_tensors, require_trace_pair, trace_digests
 
-    gate_ids = read_tensors(base, spec["gate_ids"])["input_ids"]
+    gate = read_tensors(base, spec["gate_ids"])
+    gate_ids, mask = gate["input_ids"], gate.get("completion_mask")
     require(gate_ids.ndim == 2 and gate_ids.shape[0] >= 2 and gate_ids.shape[1] > 1, "need at least two gate windows")
     require(gate_ids.dtype in (torch.int32, torch.int64) and int(gate_ids.min()) >= 0,
             "invalid teacher gate_ids dtype or negative token")
+    completion_scope(gate_ids, mask)
     if plan_bound_spec(spec):
         binding = trace_digests(spec)
         require(not binding or "fit_ids" in spec, "on-policy traces need fit_ids")
-        require_trace_pair(spec, base, plan=plan, gate=gate_ids,
-                           fit=read_tensors(base, spec["fit_ids"])["input_ids"] if binding else None)
+        fit = read_tensors(base, spec["fit_ids"]) if binding else {}
+        require_trace_pair(spec, base, plan=plan, gate=gate_ids, gate_mask=mask, fit=fit.get("input_ids"),
+                           fit_mask=fit.get("completion_mask"))
         require(read_pin(base, spec["plan_inputs"]) == plan, "teacher plan differs")
-        return gate_ids, binding, None, None, None, None, _source_sha256(spec, base)
+        return (gate_ids, mask), binding, None, None, None, None, _source_sha256(spec, base)
     if _reference_mode(plan, spec) == TEACHER_REFERENCE_STREAMED:
         pinned, stage2 = _receipt_scope(spec, base)
         require((scope is None or scope.digest() == pinned.digest()) and read_pin(base, spec["plan_inputs"]) == plan,
@@ -438,12 +503,12 @@ def _stage4_gate(spec, base, plan, scope=None):
     else:
         stage2 = read_pin(base, spec["receipt"])
     receipt_dir = pin(base, spec["receipt"]).path.parent
-    binding = receipt_trace_digests(spec, base, stage2["evidence"], receipt_dir, plan, gate=gate_ids)
+    binding = receipt_trace_digests(spec, base, stage2["evidence"], receipt_dir, plan, gate=gate_ids, gate_mask=mask)
     protocol_ref = stage2["evidence"]["protocol"]
     require(protocol_ref["sha256"] == scope.protocol_sha256, "different Stage 2 protocol")
     protocol = read_pin(receipt_dir, protocol_ref)
     require(_source_sha256(spec, base) == scope.checkpoint_sha256, "served source differs from Stage 2")
-    return gate_ids, binding, stage2, protocol, receipt_dir, scope, scope.checkpoint_sha256
+    return (gate_ids, mask), binding, stage2, protocol, receipt_dir, scope, scope.checkpoint_sha256
 
 
 def _record_window(windows, path, tokens, value):
@@ -472,10 +537,12 @@ def _write_teacher(output, bound, gate_ids, gate, windows, identity):
         stored_dtype=dtype, **({"schema": LOGIT_SCHEMA} if dtype in LOGIT_DTYPES else {}), **identity)))
 
 
-def _gold_arm(spec, bound, runtime, binding, teacher_ref, losses, mode):
+def _gold_arm(spec, bound, runtime, binding, teacher_ref, losses, mode, masked=None):
+    """``masked`` is the ``completion_metrics`` of a completion-masked gate; ``losses`` then only counts windows."""
     reference = {"teacher_reference_mode": mode} if mode == TEACHER_REFERENCE_STREAMED else {}
     metrics = dict(**binding, **reference, eval_window_count=len(losses), teacher_logits_sha256=teacher_ref["sha256"],
-                   gate_ids_sha256=spec["gate_ids"]["sha256"], ppl=exp(mean(losses)), nll_per_sample=losses)
+                   gate_ids_sha256=spec["gate_ids"]["sha256"],
+                   **(dict(ppl=exp(mean(losses)), nll_per_sample=losses) if masked is None else masked))
     names = {"scope_digest": "stage2_scope_digest"}
     return dict(arm_name=campaign_label(spec["arm"]), kind=spec["kind"], runtime=runtime, teacher_logits=teacher_ref,
                 metrics=metrics, verdict="pass", **{names.get(k, k): v for k, v in bound.items()}, **reference)
@@ -490,7 +557,7 @@ def streamed_teacher_arm(spec, base, output, *, device="cuda"):
     plan = read_pin(base, spec["plan_inputs"])
     mode = _reference_mode(plan, spec)
     require(spec["kind"] == "teacher" and mode == TEACHER_REFERENCE_STREAMED, "expected streamed teacher reference mode")
-    gate_ids, binding, _, _, _, scope, model = _stage4_gate(spec, base, plan)
+    (gate_ids, mask), binding, _, _, _, scope, model = _stage4_gate(spec, base, plan)
     serving_ranks(scope, plan)
     identity = _streamed_identity(plan, None if scope is None else spec["receipt"]["sha256"])
     config = source_model_config(plan)
@@ -504,12 +571,14 @@ def streamed_teacher_arm(spec, base, output, *, device="cuda"):
         require((root / name).resolve(strict=True).is_relative_to(root), "reference file outside model")
         readonly_files([root / name])
         pinned_bytes(root, dict(path=name, sha256=digest))
-    windows, losses, samples = [], [], []
+    windows, losses, samples, values = [], [], [], []
+    mask_rows = None if mask is None else mask.tolist()
     with closing(streamed_gate(plan, spec, base, output, gate_ids, device=device)) as draws:
         for i, (tokens, (hidden, project, last)) in enumerate(zip(gate_ids.tolist(), draws, strict=True)):
             path = output / f"window-{i}.npy"
             probe = SimpleNamespace(rank=0, hidden=hidden, score_logits=lambda x: (project(x), {}))
-            value = score_window(probe, tokens, path, None)
+            value = score_window(probe, tokens, path, None,
+                                 **({} if mask_rows is None else {"completion_mask": mask_rows[i]}))
             sample = last.float().log_softmax(-1)
             token = int(last.argmax())
             require(value["window"]["dtype"] in LOGIT_DTYPES and value["vocab_size"] == vocab
@@ -517,10 +586,12 @@ def streamed_teacher_arm(spec, base, output, *, device="cuda"):
                     "native sampler differs from full-vocabulary head")
             _record_window(windows, path, tokens, value)
             losses.append(value["nll"])
+            values.append(value)
             samples.append(dict(token=token, logp=float(sample[token])))
     bound = _teacher_binding(spec, scope, model)
     ref = _write_teacher(output, bound, gate_ids, spec["gate_ids"]["sha256"], windows, identity | binding)
-    arm = _gold_arm(spec, bound, dict(device=str(device), **identity), binding, ref, losses, mode)
+    arm = _gold_arm(spec, bound, dict(device=str(device), **identity), binding, ref, losses, mode,
+                    None if mask is None else completion_metrics(values, student=False))
     arm["metrics"]["greedy"] = samples
     write(output, "arm.json", codec.encoded(arm))
 
@@ -760,8 +831,9 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     teacher = spec["kind"] == "teacher"
     mode = _reference_mode(plan, spec)
     require(not teacher or mode == TEACHER_REFERENCE_RESIDENT, "use streamed_teacher_arm for a streamed teacher")
-    gate_ids, binding, stage2, protocol, receipt_dir, scope, source_sha = _stage4_gate(spec, base, plan, scope)
+    (gate_ids, mask), binding, stage2, protocol, receipt_dir, scope, source_sha = _stage4_gate(spec, base, plan, scope)
     ids, gate = gate_ids.tolist(), spec["gate_ids"]["sha256"]
+    mask_rows = None if mask is None else mask.tolist()
     require(protocol is None or runtime.get("built_extensions_sha256") == protocol.get("built_extensions_sha256"),
             "served built extension bank differs from Stage 2")
     if teacher:
@@ -781,7 +853,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         teacher_index(gold, scope, gate, ids, plan=plan, spec=spec)
         require("runtime" not in gold or gold["runtime"].get("built_extensions_sha256")
                 == protocol.get("built_extensions_sha256"), "teacher built extension bank differs from Stage 2")
-    windows, losses, kl = [], [], []
+    windows, losses, kl, values = [], [], [], []
     native = fallback = 0
     if not teacher:
         phases = tuple(scope.phases)
@@ -837,7 +909,8 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         ref = None if teacher else dict(gold["windows"][i],path=str(pin(gold_dir,gold["windows"][i]).path))
         if mode == TEACHER_REFERENCE_STREAMED:
             ref["reference_mode"] = mode
-        scores = call("logits",tokens=tokens,destination=str(path),teacher=ref)
+        scores = call("logits",tokens=tokens,destination=str(path),teacher=ref,
+                      **({} if mask_rows is None else {"completion_mask": mask_rows[i]}))
         if not teacher:
             ranks = [{k: v[k] for k in ("rank", "dispatch", "tp_rank", "ep_rank") if k in v} for v in scores]
             observed, substituted = kl_dispatch_counts(ranks, head, len(tokens), dispatch_scope, launches, plan=plan,
@@ -855,6 +928,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         require(value["token"] == token and isclose(generated.logprobs[0][token].logprob,value["logp"],abs_tol=2e-4),
                 "served sampler differs from full-vocabulary head")
         losses.append(value["nll"])
+        values.append(value)
         if teacher:
             _record_window(windows, path, tokens, value)
         else:
@@ -867,15 +941,17 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         teacher_ref = _write_teacher(output, bound, gate_ids, gate, windows, identity)
     else:
         teacher_ref = spec["teacher_logits"]
-    arm = _gold_arm(spec, bound, runtime, binding, teacher_ref, losses, mode)
+    masked = None if mask is None else completion_metrics(values, student=not teacher)
+    arm = _gold_arm(spec, bound, runtime, binding, teacher_ref, losses, mode, masked)
     metrics = arm["metrics"]
     if graph_replay_ms is not None:
         arm["graph_replay_ms"] = graph_replay_ms
     if teacher:
         write(output,"arm.json",codec.encoded(arm))
         return
-    metrics.update(kl_per_sample=kl,kl_tail_domain="sequence",kl_mean=mean(kl),kl_stderr=stdev(kl)/sqrt(len(kl)),
-                   **{k:v for k,v in summarize_per_sequence_kl(kl).items() if k in ("kl_p95","kl_p99","kl_max")})
+    if masked is None:
+        metrics.update(kl_per_sample=kl,kl_tail_domain="sequence",kl_mean=mean(kl),kl_stderr=stdev(kl)/sqrt(len(kl)),
+                       **{k:v for k,v in summarize_per_sequence_kl(kl).items() if k in ("kl_p95","kl_p99","kl_max")})
     binaries = protocol["native_extensions"]
     require(codec.sha256(dict(packages=runtime["packages"], native_extensions=binaries)) == scope.kernel_build_sha256,
             "serving toolchain differs from Stage 2")

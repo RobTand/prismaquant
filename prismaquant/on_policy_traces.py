@@ -33,8 +33,8 @@ from .on_policy_sampling import (ChatSampler, CompletionsSampler, Request, Reque
                                  require_concurrent_sampler, submit_completion)
 from .on_policy_verify import (IMAGE_REFERENCE, PUBLISHED_FILES, SCHEMA, SERVING_BACKENDS, SPAN_SPLITS,
                                SPEC_KEYS, TraceDisjointnessError, _manifest_fields, _row_shas, _spans,
-                               bind_ids, load_trace, source_checkpoint_sha256, verify_disjoint,
-                               verify_published_traces)
+                               bind_ids, completion_mask_sha256, completion_scope, load_trace,
+                               source_checkpoint_sha256, verify_disjoint, verify_published_traces, window_weights)
 
 DUAL_SCHEMA = "prismaquant.on_policy_dual_eval.v1"
 
@@ -63,6 +63,8 @@ class Trace:
     ids: "torch.Tensor"
     manifest: dict
     calibration: dict
+    #: ``True`` where ``ids`` holds a sampled completion token; ``None`` for a trace written before the mask.
+    completion_mask: "torch.Tensor | None" = None
 
 
 def _trace_requests(model, bank, seed):
@@ -77,7 +79,12 @@ def _trace_requests(model, bank, seed):
 
 
 def generate_trace(model, sampler, split, config: TraceConfig, *, backend: str) -> Trace:
-    """Sample until ``target_tokens // seq_len`` full rows exist; the unfilled remainder is dropped and counted."""
+    """Sample until ``target_tokens // seq_len`` full rows exist; the unfilled remainder is dropped and counted.
+
+    ``completion_mask[w, t]`` is ``True`` iff ``ids[w, t]`` is a sampled completion token, so logit ``t`` predicts a
+    completion target iff ``completion_mask[w, t + 1]``. Each request's ``prompt_ids`` (system, user and tool text and
+    the template's assistant header) are ``False``, whatever the model and its template.
+    """
     config.check_backend(backend, model, sampler)
     import torch
 
@@ -100,18 +107,20 @@ def generate_trace(model, sampler, split, config: TraceConfig, *, backend: str) 
             return submit_completion(pool, sampler, request, config.sampling, seed)
 
         samples = ordered_io_windows(requests, submit, config.concurrency)
-    stream, segments, texts, used = [], [], [], set()
+    stream, mask_stream, segments, texts, used = [], [], [], [], set()
     kept = rows * config.seq_len
     with closing(samples):
         for (prompt, request, _), completion in samples:
             sequence = list(request.prompt_ids) + list(completion)
             stream += sequence
+            mask_stream += [False] * len(request.prompt_ids) + [True] * (len(sequence) - len(request.prompt_ids))
             segments.append((prompt["domain"], len(sequence)))
             texts.append(model.decode(sequence))
             used.add(prompt["prompt_id"])
             if len(stream) >= kept:
                 break
     ids = torch.tensor(stream[:kept], dtype=torch.int64).reshape(rows, config.seq_len)
+    completion_mask = torch.tensor(mask_stream[:kept], dtype=torch.bool).reshape(rows, config.seq_len)
     counts, left = dict.fromkeys(DOMAINS, 0), kept
     for domain, length in segments:
         counts[domain] += min(length, left)
@@ -127,9 +136,10 @@ def generate_trace(model, sampler, split, config: TraceConfig, *, backend: str) 
         prompt_pack=dict(id=f"on_policy_v{PACK_VERSION}/{split}", sha256=prompt_pack_sha256(bank),
                          ngram_n=NGRAM_N, prompts=bank),
         used_prompt_ids=sorted(used), domain_tokens=counts, text_sha256=text_sha256hex("\n\n".join(texts)),
-        packed_ids_sha256=packed, row_sha256=_row_shas(ids))
+        packed_ids_sha256=packed, row_sha256=_row_shas(ids), completion_mask_sha256=completion_mask_sha256(completion_mask),
+        completion_tokens=int(completion_mask.sum()), prompt_tokens=int((~completion_mask).sum()))
     calibration = dict(text_sha256=manifest["text_sha256"], fit_tokens=ids.numel(), fit_ids_sha256=packed)
-    return Trace(ids, manifest, calibration)
+    return Trace(ids, manifest, calibration, completion_mask)
 
 
 def _publish(root: Path, name, raw):
@@ -145,7 +155,10 @@ def write_trace(trace: Trace, root: Path):
     from safetensors.torch import save
 
     spans = _spans(trace.manifest)
-    raw = save({"input_ids": trace.ids}, metadata={"source_token_spans": codec.text(spans)})
+    if trace.completion_mask is not None and not bool(trace.completion_mask[:, 1:].any()):
+        raise ValueError("on-policy trace has no completion target to score")
+    tensors = {"input_ids": trace.ids} | ({} if trace.completion_mask is None else {"completion_mask": trace.completion_mask})
+    raw = save(tensors, metadata={"source_token_spans": codec.text(spans)})
     ids = _publish(root, "ids.safetensors", raw)
     manifest = dict(trace.manifest, ids_file_sha256=ids["sha256"])
     return dict(ids=ids, calibration=_publish(root, "calibration.json", codec.encoded(trace.calibration)),
@@ -173,8 +186,9 @@ def generate_pair(model, sampler, config, out: Path, *, backend, eval_target_tok
         return pins
 
 
-def _gate_set(label, gate, *, expected_gate_sha256, expected_windows, source_model_sha256):
-    """One gate's teacher and quantized arms, each a passing served record on that gate, joined per arm name."""
+def _gate_set(label, gate, *, expected_gate_sha256, expected_windows, source_model_sha256, scope=None):
+    """One gate's teacher and quantized arms, each a passing served record on that gate, joined per arm name. Each
+    record carries exactly the gate's completion ``scope`` (``completion_scope``), or none on an unmasked gate."""
     teacher, arms = gate["teacher"], gate["arms"]
     if not arms:
         raise ValueError(f"dual eval {label}: no arms")
@@ -183,6 +197,7 @@ def _gate_set(label, gate, *, expected_gate_sha256, expected_windows, source_mod
         raise ValueError(f"dual eval {label}: teacher is not a passing teacher for gate {expected_gate_sha256}")
     if teacher.get("model_sha256") != source_model_sha256:
         raise ValueError(f"dual eval {label}: teacher is not the pair's source checkpoint")
+    window_weights(teacher["metrics"], scope, f"dual eval {label}: teacher")
     logits = teacher["metrics"]["teacher_logits_sha256"]
     out = {}
     for name, arm in sorted(arms.items()):
@@ -197,9 +212,9 @@ def _gate_set(label, gate, *, expected_gate_sha256, expected_windows, source_mod
         if (metrics["gate_ids_sha256"] != expected_gate_sha256 or metrics["teacher_logits_sha256"] != logits
                 or arm["teacher_logits"]["sha256"] != logits or arm["model_sha256"] != teacher["model_sha256"]):
             raise ValueError(f"dual eval {label}: {name} was not scored on this gate against this teacher")
-        if (not isinstance(values, list) or len(values) != metrics["eval_window_count"]
+        if (not isinstance(values, list) or len(values) != len(window_weights(metrics, scope, f"dual eval {label}: {name}"))
                 or metrics["eval_window_count"] != teacher["metrics"]["eval_window_count"]
-                or (expected_windows is not None and len(values) != expected_windows) or not values
+                or (expected_windows is not None and metrics["eval_window_count"] != expected_windows) or not values
                 or any(type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in values)):
             raise ValueError(f"dual eval {label}: {name} has empty, miscounted or non-finite per-window KL")
         out[name] = arm
@@ -217,8 +232,12 @@ def dual_kl_report(text, on_policy, *, pair, text_gate_ids_sha256):
     """
     from .kl_measurement import summarize_per_sequence_kl
 
+    from safetensors.torch import load
+
     _, held_out_manifest = verify_published_traces(Path(pair))
     policy_sha = held_out_manifest["ids_file_sha256"]
+    held_out = load((Path(pair) / "held_out_eval" / "ids.safetensors").read_bytes())
+    scopes = dict(text=None, on_policy=completion_scope(held_out["input_ids"], held_out.get("completion_mask")))
     if text_gate_ids_sha256 == policy_sha:
         raise ValueError("dual eval needs two different gates")
     gates = {}
@@ -226,7 +245,8 @@ def dual_kl_report(text, on_policy, *, pair, text_gate_ids_sha256):
     gates["text"], text_arms = _gate_set("text", text, expected_gate_sha256=text_gate_ids_sha256, expected_windows=None,
                                          source_model_sha256=source)
     gates["on_policy"], policy_arms = _gate_set("on_policy", on_policy, expected_gate_sha256=policy_sha,
-                                                expected_windows=held_out_manifest["rows"], source_model_sha256=source)
+                                                expected_windows=held_out_manifest["rows"], source_model_sha256=source,
+                                                scope=scopes["on_policy"])
     if text_arms.keys() != policy_arms.keys():
         raise ValueError("dual eval needs the same arm names on both gates")
     keep = ("kl_p95", "kl_p99", "kl_max")
@@ -241,7 +261,10 @@ def dual_kl_report(text, on_policy, *, pair, text_gate_ids_sha256):
         for label, arm in (("text", a), ("on_policy", b)):
             values = arm["metrics"]["kl_per_sample"]
             summary = summarize_per_sequence_kl(values)
-            row[label] = dict(windows=len(values), kl_mean=sum(values) / len(values), **{k: summary[k] for k in keep})
+            # A completion-scored arm weights each scored window by the gate's completion targets.
+            weights = window_weights(arm["metrics"], scopes[label], f"dual eval {label}: {name}")
+            row[label] = dict(windows=len(values), kl_mean=sum(v * c for v, c in zip(values, weights, strict=True)) / sum(weights),
+                              **{k: summary[k] for k in keep})
         row["on_policy_minus_text_kl_mean"] = row["on_policy"]["kl_mean"] - row["text"]["kl_mean"]
         arms[name] = row
     return dict(schema=DUAL_SCHEMA, gates=gates, arms=arms)

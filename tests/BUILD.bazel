@@ -12416,6 +12416,31 @@ pq_py_test(
 )
 
 pq_py_library(
+    name = "test_completion_eval_mask_lib",
+    srcs = [
+        "test_completion_eval_mask.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/kl_fisher",
+        "//:prismaquant/on_policy_prompts",
+        "//:prismaquant/on_policy_sampling",
+        "//:prismaquant/on_policy_traces",
+        "//:prismaquant/on_policy_verify",
+        "//:prismaquant/pact_campaign_gold",
+        "//:prismaquant/pact_campaign_select",
+        "//:prismaquant/pact_continuous_surface",
+        "//:prismaquant/pact_planning_contracts",
+        "//:prismaquant/pact_v2_promotion",
+        "//:prismaquant/tokenizer_identity",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "test_digest_profiles_1301_lib",
     srcs = [
         "test_digest_profiles_1301.py",
@@ -14998,6 +15023,24 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/pipeline",
     ],
+)
+
+pq_py_test(
+    name = "test_completion_eval_mask",
+    path = "tests/test_completion_eval_mask.py",
+    library = ":test_completion_eval_mask_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_test(
@@ -29959,6 +30002,7 @@ pq_py_library(
         "//:prismaquant/on_policy_prompts",
         "//:prismaquant/on_policy_sampling",
         "//:prismaquant/on_policy_traces",
+        "//:prismaquant/on_policy_verify",
         "//:prismaquant/pact_campaign_gold",
         "//:prismaquant/pact_campaign_io",
         "//:prismaquant/pact_campaign_probe",
@@ -32206,6 +32250,7 @@ pq_py_library(
         "//:prismaquant/cost_streaming",
         "//:prismaquant/grouped_experts",
         "//:prismaquant/hardware_tiers",
+        "//:prismaquant/kl_fisher",
         "//:prismaquant/layer_major",
         "//:prismaquant/layer_streaming",
         "//:prismaquant/model_profiles/__init__",

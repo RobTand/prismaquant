@@ -102,9 +102,14 @@ def require_b2_measurement(row):
 
 
 def measurement_protocol(doc):
+    """The probe protocol that B2 shards of one draw share. A completion-scoped draw adds its priced logit count."""
     require_b2_measurement(doc)
-    return tuple(doc[k] for k in ("total_seqs", "k_probes", "seed_base", "seq_len",
-                                  "token_scope", "probe_distribution", "temperature", "components"))
+    completion = doc["token_scope"] == "completion"
+    count = doc.get("completion_tokens")
+    if ("completion_tokens" in doc) != completion or completion and (type(count) is not int or count < 1):
+        raise ValueError("a completion-scoped B2 draw, and only one, records a positive completion_tokens")
+    return tuple(doc[k] for k in ("total_seqs", "k_probes", "seed_base", "seq_len", "token_scope", "probe_distribution",
+                                  "temperature", "components", *(("completion_tokens",) if completion else ())))
 
 
 def observation_lower(row):
