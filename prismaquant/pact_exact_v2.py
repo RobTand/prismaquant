@@ -549,6 +549,22 @@ def solve_pact_v2(problem: PactV2Problem, *, goal: Literal["optimum", "frontier"
     return solve_pact_v2_batch(((problem, goal, limits, baseline),), backend=backend)[0]
 
 
+def validate_problem(problem: PactV2Problem) -> None:
+    """Check the integer scales, the full rank width of each cap, and all prices. Raise CoverageError."""
+    plan, caps = problem.plan, problem.caps
+    _check_integer_price(problem.loss_scale, "loss scale", minimum=1)
+    _check_integer_price(problem.ticks_per_ms, "ticks per ms", minimum=1)
+    _check_integer_price(caps.latency, "latency cap")
+    _check_integer_price(caps.wire, "wire cap", minimum=0)
+    for cap in (caps.resident, caps.placement):
+        if cap is not None:
+            _vector(cap, len(plan.fixed_resident), "rank cap", minimum=0)
+    plan._index  # Validate all prices before search.
+
+
+check_counters = pact_solve_rs.check_counters
+
+
 def solve_pact_v2_batch(items, *, backend: Literal["rust"] | None = None) -> list[SolveResult]:
     """solve_pact_v2 for each (problem, goal, limits, baseline). Items of one plan share one engine run."""
     results, groups = {}, {}
@@ -557,21 +573,14 @@ def solve_pact_v2_batch(items, *, backend: Literal["rust"] | None = None) -> lis
         return SolveResult("coverage_error", False, (), 0, 0, plan.tuple_extensions, 0, str(exc), 0, 0)
 
     for i, (problem, goal, limits, baseline) in enumerate(items):
-        plan, caps = problem.plan, problem.caps
+        plan = problem.plan
         if (goal not in ("optimum", "frontier") or type(limits.use_lagrangian) is not bool
                 or any(type(n) is not int or n < 1 for n in (limits.max_states, limits.max_transitions, limits.max_dominance_checks))):
             raise ValueError("invalid PACT goal or search limits")
         if backend not in (None, "rust"):
             raise ValueError(f"unknown PACT solver backend {backend!r}")
         try:
-            _check_integer_price(problem.loss_scale, "loss scale", minimum=1)
-            _check_integer_price(problem.ticks_per_ms, "ticks per ms", minimum=1)
-            _check_integer_price(caps.latency, "latency cap")
-            _check_integer_price(caps.wire, "wire cap", minimum=0)
-            for cap in (caps.resident, caps.placement):
-                if cap is not None:
-                    _vector(cap, len(plan.fixed_resident), "rank cap", minimum=0)
-            plan._index  # Validate all prices before search.
+            validate_problem(problem)
             if plan.tuple_extensions > limits.max_transitions:
                 results[i] = SolveResult("search_limit", False, (), 0, 0, plan.tuple_extensions, 0,
                                          "max_transitions during block menu construction", 0, 0)

@@ -248,6 +248,19 @@ fn inline(single: &Value, case: &Value) -> Value {
     req
 }
 
+// A batch reply is the single reply plus the index of the case that it solves.
+fn indexed(replies: &[Value]) -> Value {
+    replies
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let mut r = r.clone();
+            r["case_index"] = json!(i);
+            r
+        })
+        .collect()
+}
+
 fn heterogeneous_cases(single: &Value) -> Vec<Value> {
     let base: Value = CASE_KEYS
         .iter()
@@ -294,7 +307,9 @@ fn batch_replies_equal_single_replies_for_any_thread_count() {
     for (threads, env) in [
         (Some(1), None),
         (Some(4), None),
+        (Some(999_999), None),
         (None, Some("8")),
+        (None, Some("999999")),
         (None, None),
     ] {
         let mut req = batch(&single, &cases);
@@ -309,7 +324,7 @@ fn batch_replies_equal_single_replies_for_any_thread_count() {
         );
         let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(doc["schema"], "prismaquant.pact_solve.batch_result.v1");
-        assert_eq!(doc["results"], json!(expected));
+        assert_eq!(doc["results"], indexed(&expected));
         outputs.push(out.stdout);
     }
     assert!(outputs.windows(2).all(|w| w[0] == w[1]));
@@ -328,7 +343,7 @@ fn batch_coverage_errors_equal_single_replies() {
         .collect();
     assert!(expected.iter().any(|r| r["status"] == "coverage_error"));
     let doc = response(&batch(&single, &cases));
-    assert_eq!(doc["results"], json!(expected));
+    assert_eq!(doc["results"], indexed(&expected));
 }
 
 #[test]

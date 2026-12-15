@@ -21,8 +21,9 @@ from tessera.errors import GrammarError
 from .pact_v2_block import BlockOption, OperatorUse, _check_fused_timing, coverage
 from .pact_exact_v2 import (
     Assignment, BalancedSelectionPolicy, Caps, CoverageError, EdgeFactor, Limits, Number, PactV2Problem, PlacementRule, PricedBlockOption,
-    FrontierPoint, PricedExecutionPlan, RankBytes, SolveResult, exact_column, price_assignment,
+    FrontierPoint, PricedExecutionPlan, RankBytes, SolveResult, check_counters, exact_column, price_assignment,
     select_balanced_workload_point, select_latency_aware_frontier_point, solve_pact_v2, solve_pact_v2_batch,
+    validate_problem,
 )
 from .activation_operators import (
     candidate_activation, candidate_scale_group_k, resolve_activation_contract, validate_pact_rate, validate_routed_formats,
@@ -33,6 +34,7 @@ SCHEMA = "prismaquant.pact_frontier.v2"
 _PROVENANCE = ("solver_backend", "solver_binary_sha256", "replay_backend", "independent_python_verified")
 # Which engine binary ran and how much work it did are provenance. A faster engine may change both (Rob, 2026-12-15).
 _ENGINE_RECORD = ("solver_binary_sha256", "counters")
+_search = Contract(ValueError, "frontier is not a complete search of its inputs: ")
 
 
 @dataclass(frozen=True)
@@ -900,7 +902,8 @@ def _published(document, binding, result):
     complete = document["complete"]
     if complete:
         _verify_witnesses(binding.problem, result, document["goal"], Limits(**document["limits"]))
-    document.update(replay_backend=document["solver_backend"] if complete else None, independent_python_verified=complete)
+    # One engine search, no second replay. Python repriced each point and checked the witnesses.
+    document.update(replay_backend=None, independent_python_verified=complete)
     raw = DIRECT_ASCII_STRICT.encoded(document)
     opened = strict_json_loads(raw, duplicate=lambda key: ValueError(f"duplicate frontier field {key}"),
                                constant=lambda token: ValueError(f"invalid frontier number {token}"))
@@ -973,10 +976,17 @@ def _opened(document, raw, digest):
 
 
 def _checks(document, rebuilt, binding, result, digest, point_id):
-    """Compare every recorded field except the engine record, after the independent witness checks."""
+    """Compare every recorded field except the engine record, after the independent witness checks.
+
+    Recorded counters may differ across engine builds, but must be within the recorded limits.
+    """
     if result.complete:
-        _verify_witnesses(binding.problem, result, rebuilt["goal"], Limits(**rebuilt["limits"]))
-    rebuilt.update(replay_backend="rust" if result.complete else None, independent_python_verified=result.complete)
+        limits = Limits(**rebuilt["limits"])
+        check_counters(document.get("counters"), binding.problem.plan, limits, document.get("status"), _search)
+        _verify_witnesses(binding.problem, result, rebuilt["goal"], limits)
+    # A frontier published before single-solve publication also records its Rust replay.
+    replayed = result.complete and document.get("replay_backend") == "rust"
+    rebuilt.update(replay_backend="rust" if replayed else None, independent_python_verified=result.complete)
     # Historical receipts still require a Rust solve and exact agreement on all recorded fields.
     if not any(k in document for k in _PROVENANCE):
         for key in _PROVENANCE:
@@ -1004,23 +1014,27 @@ def replay_pareto_v2(document, raw: bytes, digest: str, *, point_id: str | None,
 
 
 def verify_frontier_v2(document, raw: bytes, digest: str, *, point_id: str | None, **original_inputs) -> ReplayCheck | tuple[ReplayCheck, ...]:
-    """Check a complete document against its inputs without a search.
+    """Check a complete document against its inputs. Search again only to prove a recorded infeasibility.
 
     Reprice each recorded point from its assignment under the original signed prices and caps, rebuild the
     document from those points, and run the independent witness checks. Unlike replay_pareto_v2, this does
-    not prove that no other assignment is better, or that an infeasible search had no feasible point.
+    not prove that no other assignment is better.
     """
     _opened(document, raw, digest)
     case = _bind_case(**original_inputs)
-    counters = document.get("counters")
     points, status, goal = document.get("points"), document.get("status"), case.goal
-    if (case.result is not None or document.get("complete") is not True or status not in ("complete", "infeasible")
-            or not isinstance(points, list) or (status == "complete") != bool(points)
-            or (goal == "optimum" and len(points) > 1) or not isinstance(counters, dict)
-            or counters.keys() != {"transitions", "peak_states", "tuple_extensions", "coverage_transitions",
-                                   "pruned_by_bound", "dominance_checks"}):
-        raise ValueError("frontier is not a complete search of its inputs")
+    _search.require(case.result is None and document.get("complete") is True and status in ("complete", "infeasible")
+                    and isinstance(points, list) and (status == "complete") == bool(points)
+                    and (goal != "optimum" or len(points) <= 1), "status or point count")
     problem = case.binding.problem
+    validate_problem(problem)
+    check_counters(document.get("counters"), problem.plan, case.limits, status, _search)
+    if status == "infeasible":
+        # The witness sample cannot cover every assignment. Only a search proves that none fits.
+        case.result = solve_pact_v2(problem, goal=goal, limits=case.limits, backend=case.backend)
+        _search.require(case.result.status == "infeasible" and case.result.complete and not case.result.points,
+                        "a search finds a feasible point")
+        return _checks(document, *_frontier_document(case), digest, point_id)
     priced = []
     for point in points:
         if not (isinstance(point, dict) and isinstance(point.get("assignment"), dict)):
@@ -1032,5 +1046,5 @@ def verify_frontier_v2(document, raw: bytes, digest: str, *, point_id: str | Non
         priced.append(FrontierPoint(assignment, totals))
     # A complete search has no refusal. The engine record is provenance, compared nowhere.
     case.result = SolveResult(status, True, tuple(priced), first_refusal=None,
-                              solver_binary_sha256=document.get("solver_binary_sha256"), **counters)
+                              solver_binary_sha256=document.get("solver_binary_sha256"), **document["counters"])
     return _checks(document, *_frontier_document(case), digest, point_id)

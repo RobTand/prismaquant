@@ -79,7 +79,7 @@ def _publish_case(name, doc, *, root, inputs):
         raise ValueError(f"{name}: {doc['status']} {doc['first_refusal']}")
     raw = codec.encoded(doc)
     frontier = write(root, Path(name) / "frontier.json", raw)
-    if doc.get("independent_python_verified") is not True:  # A native solve already replayed these exact bytes.
+    if doc.get("independent_python_verified") is not True:  # Python already checked the native solve of these bytes.
         _stage_attr("replay_pareto_v2")(doc, raw, frontier["sha256"], point_id=None, **inputs)
     points = {}
     for point in doc["points"]:

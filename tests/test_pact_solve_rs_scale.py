@@ -165,7 +165,7 @@ def test_batch_equals_single_solves_for_any_thread_count(monkeypatch):
         return run(argv, **kwargs)
 
     monkeypatch.setattr(adapter.subprocess, "run", count)
-    for threads in ("1", "3", "8"):
+    for threads in ("1", "3", "8", "999999"):
         monkeypatch.setenv("PACT_SOLVE_THREADS", threads)
         frames.clear()
         assert solve_pact_v2_batch(items, backend="rust") == single

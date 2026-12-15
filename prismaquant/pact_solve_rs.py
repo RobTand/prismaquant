@@ -19,6 +19,7 @@ RESULT = "prismaquant.pact_solve.result.v1"
 BATCH_RESULT = "prismaquant.pact_solve.batch_result.v1"
 _response = Contract(ValueError, "invalid pact-solve-rs response: ")
 _COUNTERS = {"transitions", "coverage_transitions", "tuple_extensions", "peak_states", "pruned_by_bound", "dominance_checks"}
+_LEGACY_BATCH = object()  # An engine older than batch requests refused this one.
 
 
 def _case_wire(problem, goal, limits, baseline):
@@ -126,7 +127,7 @@ def _pact_solve_exchange(request):
         child = run(payload)
         legacy = _legacy_refusal(child)
         if legacy is not None and request["schema"] == BATCH:
-            return None, digest  # an engine older than batch requests
+            return _LEGACY_BATCH, digest
         # A v1 reader rejects the first key before reading any options. Use the same sealed binary.
         if compact and legacy == "assignment_table":
             child = run(_encode_solver_request(request))
@@ -163,12 +164,26 @@ def solve_batch(items, reprice, *, threads=None):
     if threads is not None:
         request["threads"] = threads
     doc, digest = _pact_solve_exchange(request)
-    if doc is None:
+    if doc is _LEGACY_BATCH:
         return [alone(item) for item in items]
+    results = doc.get("results") if type(doc) is dict else None
     _response.require(type(doc) is dict and doc.keys() == {"schema", "results"} and doc["schema"] == BATCH_RESULT
-                      and type(doc["results"]) is list and len(doc["results"]) == len(items), "batch schema")
-    return [lambda reply=reply, item=item: _verified_reply(reply, digest, *item[:3], position, reprice)
-            for reply, item in zip(doc["results"], items)]
+                      and type(results) is list and len(results) == len(items)
+                      and all(type(r) is dict and r.get("case_index") == i for i, r in enumerate(results)), "batch schema")
+    return [lambda reply=reply, item=item: _verified_reply(
+                {k: v for k, v in reply.items() if k != "case_index"}, digest, *item[:3], position, reprice)
+            for reply, item in zip(results, items)]
+
+
+def check_counters(counters, plan, limits, status, contract):
+    """Require exact search counters within the limits of a search with this status."""
+    contract.require(type(counters) is dict and counters.keys() == _COUNTERS and
+                     all(type(v) is int and v >= 0 for v in counters.values()), "counters")
+    contract.require(counters["tuple_extensions"] == plan.tuple_extensions and
+                     counters["transitions"] + counters["coverage_transitions"] + counters["tuple_extensions"] <= limits.max_transitions
+                     and counters["dominance_checks"] <= limits.max_dominance_checks and
+                     counters["peak_states"] <= limits.max_states + (status == "search_limit") and
+                     counters["pruned_by_bound"] <= counters["transitions"], "budget")
 
 
 def _verified_reply(doc, digest, problem, goal, limits, position, reprice):
@@ -181,13 +196,7 @@ def _verified_reply(doc, digest, problem, goal, limits, position, reprice):
     _response.require(type(points) is list and (status == "complete") == bool(points) and
                       (goal != "optimum" or len(points) <= 1), "point count")
     _response.require(refusal is None if complete else isinstance(refusal, str) and refusal, "refusal")
-    _response.require(type(counters) is dict and counters.keys() == _COUNTERS and
-                      all(type(v) is int and v >= 0 for v in counters.values()), "counters")
-    _response.require(counters["tuple_extensions"] == problem.plan.tuple_extensions and
-                      counters["transitions"] + counters["coverage_transitions"] + counters["tuple_extensions"] <= limits.max_transitions
-                      and counters["dominance_checks"] <= limits.max_dominance_checks and
-                      counters["peak_states"] <= limits.max_states + (status == "search_limit") and
-                      counters["pruned_by_bound"] <= counters["transitions"], "budget")
+    check_counters(counters, problem.plan, limits, status, _response)
     verified = []
     for p in points:
         _response.require(type(p) is dict and p.keys() == {"choices", "vector", "phases", "peaks", "identities"}, "point fields")

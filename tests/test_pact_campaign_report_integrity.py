@@ -381,7 +381,8 @@ def test_batch_solve_writes_the_files_of_serial_case_solves(tmp_path, monkeypatc
     assert _files(tmp_path / "batch") == _files(tmp_path / "serial")
 
 
-@pytest.mark.parametrize("change", ["status", "loss", "assignment", "roster", "caps", "selected", "refusal", "counters"])
+@pytest.mark.parametrize("change", ["status", "loss", "assignment", "roster", "caps", "selected", "refusal", "counters",
+                                    "peak_states", "transitions", "pruned", "infeasible", "resident"])
 def test_report_reprices_recorded_points_and_refuses_any_change(tmp_path, monkeypatch, change):
     ref, spec = _solve_cases(tmp_path, monkeypatch, [None, None])
     solve = tmp_path / "solve"
@@ -390,22 +391,47 @@ def test_report_reprices_recorded_points_and_refuses_any_change(tmp_path, monkey
     case = solved["cases"]["c1"]
     frontier = read_pin(solve, case["frontier"])
     point, *rest = frontier["points"]
+    counters, limits = frontier["counters"], binder.Limits()
     edits = dict(status=dict(status="infeasible"), loss=dict(points=[point | dict(loss=point["loss"] + 1), *rest]),
                  assignment=dict(points=[point | dict(assignment={k: LOW if v == HIGH else HIGH
                                                                   for k, v in point["assignment"].items()}), *rest]),
                  roster=dict(points=[point, point, *rest]), caps=dict(caps=frontier["caps"] | dict(wire=1)),
                  selected=dict(selected_point_id="0" * 64), refusal=dict(first_refusal="max_states at block 0"),
-                 counters=dict(counters=frontier["counters"] | dict(transitions=frontier["counters"]["transitions"] + 1)))
+                 counters=dict(counters=counters | dict(transitions=counters["transitions"] + 1)),
+                 peak_states=dict(counters=counters | dict(peak_states=limits.max_states + 1)),
+                 transitions=dict(counters=counters | dict(transitions=limits.max_transitions + 1)),
+                 pruned=dict(counters=counters | dict(pruned_by_bound=counters["transitions"] + 1)),
+                 infeasible=dict(status="infeasible", points=[], selected_point_id=None),
+                 resident=dict(caps=frontier["caps"] | dict(resident=[])))
     assert frontier | edits[change] != frontier
+    if change == "infeasible":  # Also empty the recorded roster, so only the frontier check can refuse.
+        case["points"] = {}
+    if change == "resident":  # The recorded inputs match the frontier. A short rank cap must not drop a rank.
+        solved["inputs"]["cases"]["c1"]["caps"]["resident"] = []
     case["frontier"] = write(solve, "c1/changed.json", codec.encoded(frontier | edits[change]))
     write(solve, "changed-summary.json", codec.encoded(solved))
     request = dict(track="blackwell", summary_schema="fixture", prices=ref["prices"],
                    solved=report.file_ref(solve / "changed-summary.json"))
     # A changed engine record passes the repricing; the replay proposals still bind the frontier bytes.
     # Another format can leave the menu (a coverage refusal) or change the prices.
-    reason = {"counters": "replay proposal", "assignment": None}.get(change, "frontier")
+    reason = {"counters": "replay proposal", "assignment": None, "infeasible": "feasible point", "resident": "rank cap",
+              **dict.fromkeys(("peak_states", "transitions", "pruned"), "budget")}.get(change, "frontier")
     with pytest.raises(ValueError, match=reason):
         report.report_campaign(request, tmp_path, tmp_path / "refused")
+
+
+@pytest.mark.parametrize("key", ["receipt", "schedule", "scope"])
+def test_report_refuses_stages_joined_by_null_digests(tmp_path, monkeypatch, key):
+    refs = _campaign(tmp_path, monkeypatch)["variants"]["blackwell"]
+    prices = read_pin(tmp_path, refs["prices"])
+    solved = campaign_json((tmp_path / "blackwell/stage3_frontier_summary.json").read_bytes())
+    for owner in (prices if key == "schedule" else prices["inputs"], solved["inputs"]):
+        owner[key] = owner[key] | dict(sha256=None)
+    write(tmp_path / "blackwell", "null-summary.json", codec.encoded(solved))
+    with pytest.raises(ValueError, match="solve and price inputs differ"):
+        report.report_campaign(dict(prices=write(tmp_path, "null-prices", codec.encoded(prices)),
+                                    solved=report.file_ref(tmp_path / "blackwell/null-summary.json"),
+                                    track="blackwell", summary_schema="fixture"), tmp_path, tmp_path / "null-report")
 
 
 def test_disk_rate_counts_each_planned_frame_once(tmp_path, monkeypatch):

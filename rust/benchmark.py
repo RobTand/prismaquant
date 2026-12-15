@@ -140,7 +140,7 @@ def read_frontier(path, *, fixture=None, native=False):
         if not is_sha256hex(digest):
             raise ValueError("native comparison requires a trusted binary SHA-256 in PACT_SOLVE_RS_SHA256")
         expected = expected | dict(solver_backend="rust", solver_binary_sha256=digest,
-                                   replay_backend="rust", independent_python_verified=True)
+                                   replay_backend=None, independent_python_verified=True)
     elif "solver_backend" in doc:
         expected = expected | dict(solver_backend="python", solver_binary_sha256=None,
                                    replay_backend=None, independent_python_verified=False)

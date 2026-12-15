@@ -7,7 +7,7 @@ from math import lcm
 from pathlib import Path
 
 from .commingling_receipt import OperatorScope, exact_receipt_json
-from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, file_sha256hex
+from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, file_sha256hex, is_sha256hex
 from .io_engine import _digest_verify_workers, ordered_io_windows
 from .pact_campaign_io import (
     Wave2CRecords, campaign_case_inputs, campaign_json, campaign_label, campaign_solve_json, catalog_roles, pin, pinned_bytes, read_pin, recorded_wave2c,
@@ -339,8 +339,10 @@ def _adaptive_topology(priced, price_dir, plan, bound, combined):
 def _stage3_inputs(priced, price_dir, sources, combined, solve, catalog_doc=None):
     inputs = priced["inputs"]
     root = Path(priced["input_directory"])
-    require(all(inputs[k]["sha256"] == solve[k]["sha256"] for k in ("scope", "receipt"))
-            and priced["schedule"]["sha256"] == solve["schedule"]["sha256"], "solve and price inputs differ")
+    # A campaign joins its stages by real digests. Two null pins are not one input.
+    require(all(is_sha256hex(a["sha256"]) and a["sha256"] == solve[k]["sha256"] for k, a in
+                (("scope", inputs["scope"]), ("receipt", inputs["receipt"]), ("schedule", priced["schedule"]))),
+            "solve and price inputs differ")
     cache = sources["replay_cache"]
     bound, schedule = cache.prices, cache.physical
     require(cache.scope_digest == schedule.scope_digest == priced["scope_digest"], "price schedule scope differs")
@@ -585,7 +587,7 @@ def report_campaign(spec, base, output, *, spec_base=None, replay_recipe=None):
     schedule = (publish(price_dir, priced["schedule"], "schedule.json") if history else
                 write(output, track / "schedule.json", schedule_raw))
     del schedule_raw
-    require(schedule["sha256"] == solved["inputs"]["schedule"]["sha256"]
+    require(schedule["sha256"] == solved["inputs"]["schedule"]["sha256"] and is_sha256hex(inputs["receipt"]["sha256"])
             and inputs["receipt"]["sha256"] == solved["inputs"]["receipt"]["sha256"], "solve and price inputs differ")
     owner_index = _replay_owner_index(receipt, None if history else physical)
     cases = {}

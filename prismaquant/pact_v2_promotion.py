@@ -385,8 +385,9 @@ def _check_frontier(path: str | Path, sha256: str, receipt: PactV2ServedValidati
         _check.require(all(k in doc for k in provenance), "incomplete frontier solver provenance")
         if doc["solver_backend"] == "rust":
             _check.sha256(doc["solver_binary_sha256"], where="solver_binary_sha256")
-            _check.require(doc["replay_backend"] == "rust" and doc["independent_python_verified"] is True,
-                           "native frontier requires Rust replay and independent Python verification")
+            # A single-solve frontier records no replay. A historical frontier records its Rust replay.
+            _check.require(doc["replay_backend"] in (None, "rust") and doc["independent_python_verified"] is True,
+                           "native frontier requires independent Python verification")
         else:
             _check.require(tuple(doc[k] for k in provenance[:3]) == ("python", None, None)
                            and doc["independent_python_verified"] is False, "invalid Python solver provenance")

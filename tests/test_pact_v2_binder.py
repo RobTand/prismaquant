@@ -163,6 +163,44 @@ def test_unhashed_pins_bind_the_same_plan_and_record_null_digests(menu):
         replace(pins["receipt"], sha256="0" * 64).read_json()
 
 
+def _paired_menus(root, latency_ms):
+    """14 binary menus. A costs 1 wire byte and 2 us, B costs 2 bytes and 1 us, and A has less loss.
+
+    With 21 bytes and 21 us, all-A and all-B fail and only seven of each fits. The bounded witness sample
+    of verify_frontier_v2 tries only uniform rows, so it cannot see that mix.
+    """
+    wire = receipt_fixture(root)
+    blocks = []
+    for i in range(14):
+        name, menu = f"m{i}", []
+        for loss, size, us, rung in ((0, 1, 2, 1024), (1, 2, 1, 512)):
+            register(wire, f"{name}/{rung}", op_row(BF, name, (name,), (rung,)))
+            menu.append(BlockOption({name: BF + f"_R{rung}"}, loss, size, {D: f"0.00{us}"},
+                                    (OperatorUse(f"{name}/{rung}", name, (name,)),), (0,), (0,), (0,)))
+        blocks.append(tuple(menu))
+    edges = tuple(TraceEdge(f"m{i}->m{i + 1}", i, i + 1) for i in range(13))
+    lane = wire["scope"]["operators"]["m0/1024"]["launches"][D]
+    wire["boundary_rows"] = [dict(phase=D, edge=e.edge_id, left=lane, right=lane, price=price(0)) for e in edges]
+    wire["checkpoint_rows"] = [dict(phase=D, active_set=[BF], price=price(0))]
+    case = one_block(root, wire, blocks[0][0], blocks=tuple(blocks), edges={D: edges, P: ()})
+    return case.inputs(caps=WorkloadCaps(21, None, None, latency_ms))
+
+
+def test_verify_searches_to_prove_a_recorded_infeasibility(tmp_path):
+    inputs = _paired_menus(tmp_path, "0.021")
+    doc = solve_and_publish_v2(**inputs)
+    assert best(doc)["loss"] == 7
+    tampered = doc | dict(status="infeasible", points=[], selected_point_id=None)
+    raw = DIRECT_ASCII_STRICT.encoded(tampered)
+    with pytest.raises(ValueError, match="feasible point"):
+        binder.verify_frontier_v2(tampered, raw, bytes_sha256hex(raw), point_id=None, **inputs)
+    inputs = _paired_menus(tmp_path, "0.020")
+    doc = solve_and_publish_v2(**inputs)
+    assert (doc["status"], doc["points"], doc["independent_python_verified"]) == ("infeasible", [], True)
+    raw = DIRECT_ASCII_STRICT.encoded(doc)
+    assert binder.verify_frontier_v2(doc, raw, bytes_sha256hex(raw), point_id=None, **inputs) == ()
+
+
 def test_replay_binding_scales_weighted_signed_prices_exactly(menu):
     for edge in menu.wire["boundary_rows"]:
         edge["price"] = price(-19)

@@ -80,7 +80,7 @@ def main():
         historical = Path("tests/fixtures/pact_v2_frontier_292083c93.json").read_bytes()
         provenance = ("solver_backend", "solver_binary_sha256", "replay_backend", "independent_python_verified")
         assert codec.encoded({k: v for k, v in doc.items() if k not in provenance}) == historical
-        assert tuple(doc[k] for k in provenance) == ("rust", os.environ["PACT_SOLVE_RS_SHA256"], "rust", True)
+        assert tuple(doc[k] for k in provenance) == ("rust", os.environ["PACT_SOLVE_RS_SHA256"], None, True)
         raw = codec.encoded(doc)
         for p in doc["points"]:
             assert binder.replay_pareto_v2(doc, raw, codec.sha256(doc), point_id=p["point_id"],

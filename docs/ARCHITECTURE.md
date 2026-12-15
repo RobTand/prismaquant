@@ -25987,10 +25987,12 @@ or `request.v2` (interned assignment table) request carries one case inline.
 A `prismaquant.pact_solve.batch_request.v1` request carries the plan once and a nonempty `cases` list of
 `{goal, limits, caps, baseline}` objects, plus an optional positive `threads` (#6440). The engine solves the cases on
 scoped threads that claim cases in order: `threads`, else `PACT_SOLVE_THREADS`, else `RAYON_NUM_THREADS` (0 means
-automatic), else the available CPUs, at most one per case. Each case runs the search a single request runs, so
-`prismaquant.pact_solve.batch_result.v1` lists, in case order, the same `result.v1` bytes the single requests give.
-`pact_solve_rs.solve_batch` sends one batch for cases that share one bound plan. An engine that refuses the
-`cases` field gets one single request per case.
+automatic), else the available CPUs. The engine uses at most one thread per case and at most four per CPU, up to 256.
+Each case runs the search a single request runs, so `prismaquant.pact_solve.batch_result.v1` lists, in case order,
+the same `result.v1` bytes the single requests give, each with the `case_index` that the solving thread claimed.
+`pact_solve_rs.solve_batch` sends one batch for cases that share one bound plan and refuses a reply whose
+`case_index` sequence is not `0..n-1`. Only an engine that refuses the `cases` field gets one single request per
+case; any other reply, an exit-0 JSON `null` included, fails the schema check.
 Every named structure requires a JSON object. The `goal` field takes the string `"optimum"` or `"frontier"`. Tuples, vectors, and menus use arrays.
 An invalid request exits 2 with a `prismaquant.pact_solve.error.v1` diagnostic on stderr.
 Before allocating each folding table, the solver checks exit signatures times next choices times stored phases against the remaining share of the 1,048,576-cell ceiling.
@@ -26012,12 +26014,16 @@ Python reprices each native assignment with `price_assignment`. Publication runs
 witnesses and the canonical encoding of that search's document and does not solve again.
 `replay_pareto_v2` repeats the native solve from pinned inputs on request. It compares every field of the canonical
 document except `solver_binary_sha256` and `counters`, which record which engine ran and how much work it did.
+The recorded counters must still be exact non-negative integers within the recorded limits, as for a native reply.
 Python rejects dominated points and checks feasible witnesses against the returned points, including ties.
 It checks the full product when it fits the witness budget. Larger menus use aligned choices and per-block minima.
 Rust owns the exact search. The bounded Python check cannot establish completeness on large menus.
 
 Completed receipts record `solver_backend`, `solver_binary_sha256`, `replay_backend` and `independent_python_verified`.
 The last field records independent repricing and witness checks. Incomplete searches carry no verification.
+A single-solve publication records `replay_backend=null`, because no second search ran (#6440).
+Frontiers published before #6440 record `replay_backend="rust"`. Replay and verification accept either value with
+`solver_backend="rust"` and `independent_python_verified=true`, and refuse any other value.
 Historical receipts retain their original provenance. Replay still requires Rust and matching recorded fields.
 A `PinnedFile` with a null digest reads without hashing, and its document records a null digest.
 The CPU benchmark records the solver timings and the separate cost of publication. Its native receipt comparison requires the trusted release digest in `PACT_SOLVE_RS_SHA256`. [Measurements](measurements/2026-12-02-pact-solve-rs-benchmark.md)
@@ -26650,7 +26656,9 @@ Missing or inconsistent parameter counts give null whole-model bpp and a reason.
 `solve` binds every case on one verified receipt, scope and schedule and solves the cases that share a plan
 in one engine run (#6440). Its files are byte for byte the files of serial per-case solves.
 The report includes the pinned solve summary. It checks each frontier with `verify_frontier_v2`, without a
-search (#6440), and checks each point against the wire frames and rank census.
+search for a complete frontier (#6440), and checks each point against the wire frames and rank census.
+The report joins its stages by real SHA-256 digests: the price and solve summaries must give the same non-null
+receipt, schedule and scope digests. A standalone `PinnedFile` can still have a null digest.
 The variant comparison and catalog replay still solve each case again.
 The report, variant comparison and catalog replay verify one receipt, scope and schedule per price set.
 They share a validated plan across cases with the same workload, objective, timing requirement and format check.
@@ -27748,9 +27756,12 @@ CPU controls run in `tests/test_pact_v2_schedule_builder.py`.
 `workload_sha256` hashes the canonical JSON of the published workload.
 `workload_file_sha256` hashes the original file bytes and is null for an inline workload.
 Replay checks the frontier file digest and solves again from those inputs under the original caps and limits.
-`verify_frontier_v2` checks the same file without a search: it reprices each recorded assignment under the original
-signed prices and caps, rebuilds the document and runs the witness checks. It does not prove that no better
-assignment exists or that an infeasible search had no feasible point.
+`verify_frontier_v2` checks a complete frontier without a search: it reprices each recorded assignment under the
+original signed prices and caps, rebuilds the document and runs the witness checks. It does not prove that no better
+assignment exists. It applies the solver's input checks (integer scales, a full rank width for each cap, all prices)
+and requires the recorded counters within the recorded limits. A recorded `infeasible` status needs proof that
+the witness sample cannot give, so verification solves that case again and refuses unless the search is also
+infeasible.
 The caller can replay any published point by ID.
 
 `python -m prismaquant.pact_v2_cli --output frontier.json` runs the standalone PACT v2 solver.
@@ -27791,6 +27802,8 @@ It rejects duplicate JSON keys and non-finite numbers, including metric overflow
 
 `admit_served_pact_v2_proposal` checks independent SHA-256 pins for the proposal config, receipt, frontier, teacher logits, runtime contract, and exported wire.
 The pinned `prismaquant.pact_frontier.v2` must have `status="complete"` and the receipt's scope.
+A native frontier needs a SHA-256 `solver_binary_sha256`, `independent_python_verified=true` and a
+`replay_backend` of null (single-solve publication) or `"rust"` (a frontier published before #6440).
 Exactly one point must match `point_id` and bind the assignment and solver resident bytes. The frontier must bind the resident caps.
 Each rank must satisfy `live <= resident_cap_bytes` when a cap exists and `abs(live - solver) <= max_resident_delta_bytes`.
 If `resident_cap_bytes is None`, each rank must satisfy `live == solver`.

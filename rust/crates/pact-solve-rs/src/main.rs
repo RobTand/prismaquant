@@ -23,7 +23,15 @@ use std::{
 #[derive(Serialize)]
 struct Batch {
     schema: &'static str,
-    results: Vec<Reply>,
+    results: Vec<Indexed>,
+}
+
+// The worker that solves a case files its index with the reply, so the reader can detect a swap.
+#[derive(Serialize)]
+struct Indexed {
+    case_index: usize,
+    #[serde(flatten)]
+    reply: Reply,
 }
 
 #[derive(Serialize)]
@@ -238,6 +246,7 @@ fn solve(req: &Request, case: &Case) -> Result<Reply> {
 }
 
 // The request, then PACT_SOLVE_THREADS, then RAYON_NUM_THREADS (0 there means automatic), then the host.
+// At most four workers for each host CPU and 256 in total, and never more workers than cases.
 fn threads(requested: Option<usize>, cases: usize) -> Result<usize> {
     let env = |name| {
         std::env::var(name)
@@ -252,15 +261,20 @@ fn threads(requested: Option<usize>, cases: usize) -> Result<usize> {
         (Some(n), _, _) | (None, Some(Ok(n @ 1..)), _) | (None, None, Some(Ok(n @ 1..))) => n,
         (None, Some(_), _) => anyhow::bail!("PACT_SOLVE_THREADS must be a positive integer"),
         (None, None, Some(Err(name))) => anyhow::bail!("{name} must be an integer"),
-        (None, None, _) => std::thread::available_parallelism().map_or(1, NonZero::get),
+        (None, None, _) => host_threads(),
     };
-    Ok(n.min(cases))
+    Ok(n.min(host_threads().saturating_mul(4).clamp(1, 256))
+        .min(cases))
+}
+
+fn host_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, NonZero::get)
 }
 
 // Workers claim cases in order and file each reply under its case index.
-fn solve_all(req: &Request, cases: &[Case], threads: usize) -> Result<Vec<Reply>> {
+fn solve_all(req: &Request, cases: &[Case], threads: usize) -> Result<Vec<Indexed>> {
     let next = &AtomicUsize::new(0);
-    let mut slots: Vec<Option<Result<Reply>>> = cases.iter().map(|_| None).collect();
+    let mut slots: Vec<Option<Result<Indexed>>> = cases.iter().map(|_| None).collect();
     std::thread::scope(|scope| -> Result<()> {
         let workers = (0..threads)
             .map(|_| {
@@ -273,7 +287,11 @@ fn solve_all(req: &Request, cases: &[Case], threads: usize) -> Result<Vec<Reply>
                             let Some(case) = cases.get(i) else {
                                 return done;
                             };
-                            done.push((i, solve(req, case)));
+                            let reply = solve(req, case).map(|reply| Indexed {
+                                case_index: i,
+                                reply,
+                            });
+                            done.push((i, reply));
                         }
                     })
             })
@@ -307,6 +325,17 @@ fn run() -> Result<()> {
     }
     Ok(())
 }
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn explicit_worker_counts_stay_within_the_host_bound() {
+        let bound = super::host_threads().saturating_mul(4).clamp(1, 256);
+        assert_eq!(super::threads(Some(999_999), 1_000_000).unwrap(), bound);
+        assert_eq!(super::threads(Some(999_999), 3).unwrap(), bound.min(3));
+        assert_eq!(super::threads(Some(1), 1_000_000).unwrap(), 1);
+    }
+}
+
 fn main() {
     if let Err(e) = run() {
         let code = if e.is::<RequestTooLarge>() {

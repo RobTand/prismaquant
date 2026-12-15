@@ -207,7 +207,7 @@ def test_infeasible_publication_checks_witnesses_and_records_exact_binary(tmp_pa
     assert calls.read_text().splitlines() == ["called"]
     assert doc["status"] == "infeasible" and doc["points"] == []
     assert (doc["solver_backend"], doc["solver_binary_sha256"], doc["independent_python_verified"],
-            doc["replay_backend"]) == ("rust", pin, True, "rust")
+            doc["replay_backend"]) == ("rust", pin, True, None)
 
 
 def test_unfinished_witness_check_cannot_publish(tmp_path, monkeypatch):
@@ -268,7 +268,7 @@ def test_benchmark_compares_stored_frontier_bytes(tmp_path, monkeypatch):
     pin = "a" * 64
     monkeypatch.setenv("PACT_SOLVE_RS_SHA256", pin)
     fixture = {"points": [{"loss": 7}]}
-    doc = fixture | dict(solver_backend="rust", solver_binary_sha256=pin, replay_backend="rust", independent_python_verified=True)
+    doc = fixture | dict(solver_backend="rust", solver_binary_sha256=pin, replay_backend=None, independent_python_verified=True)
     raw = DIRECT_ASCII_STRICT.encoded(doc)
     path = tmp_path / "frontier.json"
     path.write_bytes(raw)
@@ -306,7 +306,8 @@ if req["schema"] != "prismaquant.pact_solve.batch_request.v1":
     print(reply)
 elif {batches!r}:
     assert [c["goal"] for c in req["cases"]] == ["optimum", "frontier"] and "goal" not in req
-    print(json.dumps(dict(schema="prismaquant.pact_solve.batch_result.v1", results=[json.loads(reply)] * 2)))
+    print(json.dumps(dict(schema="prismaquant.pact_solve.batch_result.v1",
+                          results=[json.loads(reply) | dict(case_index=i) for i in range(2)])))
 else:
     sys.stderr.write({refusal!r})
     sys.exit(2)
@@ -326,17 +327,22 @@ def test_batch_runs_one_engine_or_falls_back_to_single_requests(tmp_path, monkey
     log.unlink()
     assert solve_pact_v2_batch(items, backend="rust") == single
     batch = "prismaquant.pact_solve.batch_request.v1 3"
-    assert log.read_text().splitlines() == [batch] if batches else [batch, adapter.REQUEST + " 3", adapter.REQUEST + " 3"]
+    assert log.read_text().splitlines() == ([batch] if batches else [batch, adapter.REQUEST + " 3", adapter.REQUEST + " 3"])
 
 
 def test_batch_checks_each_reply_and_keeps_refusals_per_case(tmp_path, monkeypatch, problem):
-    replies = [reply(problem), reply(problem)]
+    replies = [reply(problem) | dict(case_index=i) for i in range(2)]
     replies[1]["points"][0]["vector"][0] += 1
     monkeypatch.setattr(adapter, "_pact_solve_exchange", lambda request: (
         dict(schema=adapter.BATCH_RESULT, results=replies), "a"*64))
     items = [(problem, "optimum", Limits(), None)] * 2
     with pytest.raises(ValueError, match="signed prices or original caps"):
         solve_pact_v2_batch(items, backend="rust")
+    # An exit-0 JSON null is not a legacy refusal, and swapped replies name the wrong cases.
+    for doc in (None, dict(schema=adapter.BATCH_RESULT, results=replies[::-1])):
+        monkeypatch.setattr(adapter, "_pact_solve_exchange", lambda request, doc=doc: (doc, "a"*64))
+        with pytest.raises(ValueError, match="batch schema"):
+            solve_pact_v2_batch(items, backend="rust")
     stopped = replace(problem, plan=replace(problem.plan, tuple_extensions=2))
     stopped = [(stopped, "optimum", Limits(max_transitions=1), None)]
     assert [r.status for r in solve_pact_v2_batch(stopped + stopped, backend="rust")] == ["search_limit"] * 2
