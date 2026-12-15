@@ -910,3 +910,10 @@ def test_mx_wire_cache_identity(tmp_path, monkeypatch):
     assert len({r["weight_wire_key"] for r in rows}) == 5
     assert [r["identity"]["recipe"].get("scale_group_k") for r in rows] == [None, 32, 64, 128, 256]
     assert [len(r["blob"]) for r in rows] == [64, 256, 128, 64, 32]
+    with pytest.raises(ValueError, match="scale plane"):
+        wire._check_recipe(dict(recipe=dict(grid="E4M3", plane="channel", scale_group_k=32)), dict(scale_group_k=32))
+    mx = SimpleNamespace(scale_plane=ScalePlaneKind.MX)
+    grid = SimpleNamespace(name="E4M3")
+    assert wire._format_scale_policy({}, grid, mx, fmt=fmts[1], encode=lambda *, group: None) == {"group": 32}
+    with pytest.raises(ValueError, match="cannot encode"):
+        wire._format_scale_policy({}, grid, mx, fmt=fmts[1], encode=lambda: None)

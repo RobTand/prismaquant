@@ -18,7 +18,8 @@ from prismaquant.pact_campaign_select import unit_structures
 from prismaquant.pact_v2_binder import WorkloadCaps, prefill_workload
 from prismaquant.pact_v2_schedule_builder import BlockTopology, ModelTopology
 from tests.pact_v2_fixtures import BF, D, FP4, FP8
-from tests.pact_mixed_fixtures import codec_json, do_export, routed_case, trial
+from tests.pact_export_fixtures import codec_json, do_export
+from tests.pact_mixed_fixtures import routed_case, trial
 from tests.tessera_producer_process import run_producer_script
 
 

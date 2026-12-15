@@ -59,15 +59,11 @@ from functools import lru_cache, wraps
 import json
 import re
 import threading
-from typing import TYPE_CHECKING
 
 from .activation_operators import (
     FP8_MX_SCALE_GROUP_KS, LUT_SCALE_GROUP_K, MX_SCALE_GROUP_KS, base_rate_format,
     candidate_scale_group_k, family_default_scale_group_k,
 )
-
-if TYPE_CHECKING:
-    from tessera.export import WireRecipe
 
 __all__ = [
     "ANCHOR_BUDGET_BITS",
@@ -693,15 +689,14 @@ def recipe_from_wire_names(
     adapter that keeps those call sites working now that the recipe is the
     unit of account, and the one place the two vocabularies meet.
     """
-    from tessera.export import WireRecipe
-
     kind = _PLANE_KINDS[scale_plane_name(scale_plane)]
     if isinstance(body, str):
         try:
             body = {"tcq": BodyKind.TCQ, "window": BodyKind.WINDOW}[body.lower()]
         except KeyError as exc:
             raise TesseraFormatError(f"unknown body {body!r}; tcq or window") from exc
-    return WireRecipe(
+    cls = _MXRecipe if kind == ScalePlaneKind.MX else WireRecipe
+    return cls(
         body=BodyKind(body), span=int(span), scale_plane=kind,
         window_bits=int(window_bits), window_seed=int(window_seed),
         window_sigma=window_sigma, channel_sigma=channel_sigma,
@@ -776,8 +771,6 @@ def _resolved_recipe(
     day E4M3 flipped, which is a wire that has never existed.  Ask for the
     window wire by passing ``recipe=``.
     """
-    from tessera.export import WireRecipe
-
     plane = recipe.scale_plane if recipe is not None else scale_plane
     if plane is not None and (scale_plane_name(plane) == "mx") != (
             spec.name == "TESSERA_E4M3_K1" and scale_group_k is not None):

@@ -472,8 +472,14 @@ def _source_option(weight, *factories):
 
 def _check_recipe(inputs, policy):
     # Tessera leaves the default four refits implicit and resolves grid and group together.
+    recipe = inputs["recipe"]
+    if recipe.get("grid") == "E4M3":
+        plane = "mx" if "scale_group_k" in policy else "channel"
+        require(recipe.get("scale_group_k") == policy.get("scale_group_k")
+                and all(recipe.get(key, plane) == plane for key in ("plane", "scale_plane")),
+                "Tessera FP8 identity differs from the requested scale plane")
     for key, value in policy.items():
-        require(inputs["recipe"].get(key, 4 if key == "scale_refit" else None) == value,
+        require(recipe.get(key, 4 if key == "scale_refit" else None) == value,
                 f"Tessera identity does not bind {key}")
 
 

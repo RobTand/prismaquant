@@ -335,7 +335,7 @@ def _routed_formula(op, profiles, degree, tables=None):
                          "RDNA W4A4 serves one expert class per stack")
         coverage.require(e2m1_multiclass_supported(),
                          "E2M1 routed stack serves one expert class on this Tessera runtime")
-    uniform = op.family == "TESSERA_E2M1_K2" or len(set(expert_profiles(op, op.reference_rungs))) == 1
+    uniform = op.family == "TESSERA_E2M1_K2" or len(set(expert_profiles(op, op.coordinates))) == 1
     libs = {_routed_library(lane, op.activation_contract, uniform=uniform) for lane in op.launches.values()}
     coverage.require(len(libs) == 1, "routed census changes resident library across phases")
     copies = 1
@@ -367,8 +367,7 @@ def _scale(family, q):
 def profile_metadata(profiles, family):
     def matrix(read):
         return {"w13": [[read(g)] * 2 for g, _ in profiles], "w2": [[read(d)] for _, d in profiles]}
-    return routed_expert_metadata(matrix(rate_of), matrix(lambda q: _scale(family, q)), family=family,
-                                  declared=family == "TESSERA_E4M3_K1")
+    return routed_expert_metadata(matrix(rate_of), matrix(lambda q: _scale(family, q)), family=family)
 
 
 @lru_cache(maxsize=1)

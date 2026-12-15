@@ -5,7 +5,10 @@ import os
 import re
 from types import MappingProxyType
 
-from .activation_operators import candidate_format, e2m1_multiclass_supported, family_default_scale_group_k, grid_family, resolve_activation_contract
+from .activation_operators import (
+    candidate_format, e2m1_multiclass_supported, family_default_scale_group_k,
+    grid_family, resolve_activation_contract, validate_routed_formats,
+)
 from .digests import DIRECT_ASCII_STRICT as codec
 from .model_structure_metadata import checkpoint_capabilities, declared_checkpoint_capabilities
 from .pact_embedding import EMBEDDING_OWNERS, embedding_owners
@@ -463,6 +466,7 @@ def validate_role_formats(role_formats, *, matrix=None):
     if len(lanes) != 1:
         raise ValueError("block members must share one family and activation contract")
     if matrix is not None:
+        validate_routed_formats(tuple(role_formats.values()))
         if any(gate != up for gate, up, _ in matrix):
             raise ValueError("gate and up need the same q256")
         if next(iter(lanes))[0] == "TESSERA_E2M1_K2" and len(set(matrix)) != 1 and not e2m1_multiclass_supported():

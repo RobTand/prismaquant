@@ -9,7 +9,10 @@ from os.path import commonprefix
 from pathlib import Path
 import re
 
-from .activation_operators import candidate_activation, candidate_format, candidate_scale_group_k, family_default_scale_group_k, grid_activation_contract, grid_family
+from .activation_operators import (
+    candidate_activation, candidate_format, candidate_scale_group_k, family_default_scale_group_k,
+    grid_activation_contract, grid_family, validate_routed_formats,
+)
 from .source_read_plan import _PACKED_BYTE_DTYPES, read_artifact_header, source_descriptor
 from .lane_declarations import load_lane_spec
 from .model_runtime import registered_model_buffers as _registered_model_buffers
@@ -854,7 +857,8 @@ def _checked_export_entry(entry, fmt, location):
     grid = entry["grid"]
     k = candidate_scale_group_k(fmt)
     require(not {"unit_q256", "unit_scale_group_k"}.intersection(entry) and grid_family(grid) == family
-            and ("scale_group_k" not in entry if k is None else type(entry.get("scale_group_k")) is int and entry["scale_group_k"] == k)
+            and entry.get("scale_group_k") == k
+            and ("scale_group_k" not in entry or type(entry["scale_group_k"]) is int)
             and type(entry["q256"]) is int and entry["q256"] == q256
             and grid_activation_contract(grid, entry.get("activation_contract")) == contract,
             f"plan entry differs from the assigned format at {location}")
@@ -1053,17 +1057,21 @@ def manifest_role_formats(info):
     from tessera.metadata import ROUTES
 
     if "role_formats" in info:
-        return [info["role_formats"][m] for m in info["member_order"]], info["contract"]
-    route = ROUTES[info["family"]]
-    contract = info.get("activation_contract") or route["activation_contract"]
-    grid, = route["grids"]
-    family = grid_family(grid)
-    formats = []
-    for role in info["roles"]:
-        require(role.get("family", info["family"]) == info["family"] and role.get("grid", grid) == grid
-                and role.get("activation_contract", contract) == contract, "role differs from module family or contract")
-        k = role.get("scale_group_k", info.get("scale_group_k")) if grid == "E4M3" else None
-        formats.append(candidate_format(f"{family}_R{role['q256']}", contract, scale_group_k=k))
+        formats = [info["role_formats"][m] for m in info["member_order"]]
+        contract = info["contract"]
+    else:
+        route = ROUTES[info["family"]]
+        contract = info.get("activation_contract") or route["activation_contract"]
+        grid, = route["grids"]
+        family = grid_family(grid)
+        formats = []
+        for role in info["roles"]:
+            require(role.get("family", info["family"]) == info["family"] and role.get("grid", grid) == grid
+                    and role.get("activation_contract", contract) == contract, "role differs from module family or contract")
+            k = role.get("scale_group_k", info.get("scale_group_k")) if grid == "E4M3" else None
+            formats.append(candidate_format(f"{family}_R{role['q256']}", contract, scale_group_k=k))
+    if "source_layout" in info or info.get("structure") == "routed_moe":
+        validate_routed_formats(formats)
     return formats, contract
 
 

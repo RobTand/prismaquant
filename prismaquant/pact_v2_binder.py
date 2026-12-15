@@ -24,7 +24,9 @@ from .pact_exact_v2 import (
     PricedExecutionPlan, RankBytes, SolveResult, exact_column, price_assignment, select_balanced_workload_point,
     select_latency_aware_frontier_point, solve_pact_v2,
 )
-from .activation_operators import candidate_activation, candidate_scale_group_k, resolve_activation_contract, validate_pact_rate
+from .activation_operators import (
+    candidate_activation, candidate_scale_group_k, resolve_activation_contract, validate_pact_rate, validate_routed_formats,
+)
 from .tessera_formats import parse_tessera_format_name
 
 SCHEMA = "prismaquant.pact_frontier.v2"
@@ -366,6 +368,11 @@ def _bind_option(receipt, labels, option, whole_ticks, rank_owners, inventory, l
                                  f"{member}/{fmt}: operator activation_contract mismatch")
                 rungs.append(op.rung(parsed[1], candidate_scale_group_k(fmt)))
         formats = tuple(option.assignment[m] for m in binding.members)
+        if op.structure == "routed_moe":
+            try:
+                validate_routed_formats(formats)
+            except ValueError as exc:
+                raise CoverageError(f"{key}: {exc}") from exc
         other_rungs = bool(rungs) and tuple(rungs) != op.coordinates
         if not other_rungs:
             at_reference.add((key, module))

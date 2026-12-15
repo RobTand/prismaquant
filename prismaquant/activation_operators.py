@@ -190,17 +190,22 @@ def require_routed_scale_groups(groups, family=None):
         raise ValueError("cannot mix CHANNEL and MX scale planes within one routed MoE stack")
     if len(groups) > 1 and not e2m1_per_class_scale_group_k_supported():
         raise ValueError("Tessera does not support mixed scale_group_k within one routed stack")
+    return groups
+
+
+def validate_routed_formats(formats):
+    if formats and formats[0].startswith("TESSERA_E4M3_K1_"):
+        require_routed_scale_groups(map(candidate_scale_group_k, formats), "TESSERA_E4M3_K1")
 
 
 def routed_expert_metadata(rates, groups, *, family=None, declared=False, **kwargs):
-    """Send expert-major scale matrices only for a mixed stack."""
+    """Keep CHANNEL metadata unchanged. Bind explicit groups when the producer accepts them."""
     from tessera.expert_classes import build_expert_metadata
 
-    values = [k for rows in groups.values() for row in rows for k in row]
-    require_routed_scale_groups(values, family)
-    values = set(values)
+    values = require_routed_scale_groups((k for rows in groups.values() for row in rows for k in row), family)
     if any(g != u for g, u in groups["w13"]):
         raise ValueError("gate and up must share one scale_group_k")
+    declared = declared or family == "TESSERA_E4M3_K1"
     if None not in values and (len(values) > 1 or (declared and e2m1_per_class_scale_group_k_supported())):
         kwargs["scale_group_k"] = groups
     return build_expert_metadata(rates, **kwargs)

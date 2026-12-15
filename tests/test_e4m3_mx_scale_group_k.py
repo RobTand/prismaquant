@@ -12,7 +12,7 @@ from prismaquant.digests import DIRECT_ASCII_STRICT as codec
 from prismaquant.format_registry import get_format
 from prismaquant.layer_config import canonicalize_format
 from prismaquant.pact_campaign_mixed import modeled_frame, wire_cells
-from prismaquant.pact_campaign_plan import deployed, format_entry
+from prismaquant.pact_campaign_plan import deployed, format_entry, manifest_role_formats
 from prismaquant.pact_campaign_roles import format_lane, mixed_representative, module_role_formats, tier_admits
 from prismaquant.pact_embedding import lookup_bytes
 from prismaquant.pact_exact_v2 import (
@@ -30,7 +30,7 @@ from prismaquant.tessera_formats import (
 )
 from prismaquant.tessera_legal_domain import byte_account
 from tests.pact_v2_fixtures import BF, D, FP4, FP8, op_row
-from tests.pact_mixed_fixtures import do_export
+from tests.pact_export_fixtures import do_export
 
 BASE = FP8 + "_R1024"
 MOE = "model.layers.0.mlp.experts"
@@ -153,6 +153,8 @@ def test_mixed_planes_refused_at_each_routed_boundary(tmp_path):
         OperatorScope.parse(dict(op, structure="routed_moe"))
     with pytest.raises(ValueError, match="CHANNEL"):
         module_role_formats(dict(family="TESSERA_FP8", roles=rows, source_layout="unpacked_per_expert"), units)
+    with pytest.raises(ValueError, match="CHANNEL"):
+        manifest_role_formats(dict(family="TESSERA_FP8", roles=rows, source_layout="unpacked_per_expert"))
     with pytest.raises(ValueError, match="CHANNEL"):
         routed_profiles(FP8, MEMBERS, 256, [1024]*6, scale_groups=mixed)
     q = ScaleRung(1024, 128)

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from tessera.fused_frame import frame_bytes
 
-from .activation_operators import family_default_scale_group_k
+from .activation_operators import family_default_scale_group_k, validate_routed_formats
 from .digests import file_sha256hex, is_sha256hex
 from .pact_campaign_io import catalog_roles, require, role_digest
 from .pact_campaign_plan import assignment_tag, format_entry
@@ -148,6 +148,7 @@ def modeled_frame(option, members, cells, headers, source_module, degree, *, def
             local = [a + b for a, b in zip(local, rank_sizes, strict=True)]
     if "expert" in rows[0]:
         from tessera.expert_classes import inverse_expert_ids
+        validate_routed_formats(tuple(assignment[m] for m in members))
         declared = any("scale_group_k" in role for role in rows)
         family = assignment[members[0]].split("_R")[0]
         default_k = family_default_scale_group_k(family, default_k)
