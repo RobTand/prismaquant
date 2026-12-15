@@ -46,6 +46,8 @@ class RoutedStorage:
                              self.tp_size,self.tp_rank,projection)
 
     def parts(self, profiles):
+        from tessera.export_serving import routed_stack_resident_bytes, routed_unit_rank_cut
+
         if len(profiles) != len(self.table_keys) or not profiles:
             raise ValueError("table keys must cover every expert")
         if self.scale_groups:
@@ -56,8 +58,9 @@ class RoutedStorage:
         if self.activation_contract == FP8_T2:
             from tessera.fragment_geometry import require_routed_stack
             require_routed_stack(self.hidden, self.intermediate, metadata["expert_classes"], self.tp_size)
-        return routed_stack_price(self.family, self.activation_contract, self.library, pricing_backend(self.platform),
-                                  profiles, metadata, layouts, self.tp_size, self.tp_rank), metadata
+        return routed_stack_price(routed_stack_resident_bytes, self.family, self.activation_contract, self.library,
+                                  pricing_backend(self.platform), profiles, metadata, layouts,
+                                  self.tp_size, self.tp_rank, routed_unit_rank_cut), metadata
 
     def marginal_bytes(self, q13, q2):
         """Vary one group at a time. The one-expert differences remove all fixed storage."""

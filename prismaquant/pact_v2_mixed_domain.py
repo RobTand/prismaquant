@@ -462,8 +462,21 @@ def routed_layouts(family, hidden, intermediate, profiles, metadata, tables=None
             yield part, q
 
 
-def routed_stack_price(family, contract, library, backend, profiles, metadata, layouts, tp=1, rank=0):
-    from tessera.export_serving import routed_stack_resident_bytes as price, routed_unit_rank_cut
+@lru_cache(maxsize=4)
+def _regdirect_price(price):
+    """Keep replay independent of the exporter and its tensor runtime."""
+    from inspect import signature
+
+    accepts_classes = "expert_classes" in signature(price).parameters
+    def stack(family, experts, layouts, *, expert_classes, native_library, activation_contract, **options):
+        if accepts_classes:
+            options["expert_classes"] = expert_classes
+        return price(experts, layouts, **options)
+    return stack
+
+
+def routed_stack_price(price, family, contract, library, backend, profiles, metadata, layouts,
+                       tp=1, rank=0, rank_cut=None):
     from tessera.serving_plan import family_for
 
     classes = metadata["expert_classes"]
@@ -483,7 +496,7 @@ def routed_stack_price(family, contract, library, backend, profiles, metadata, l
     for part, q in layouts:
         parts.append(part)
         if isinstance(q, ScaleRung):
-            cut = routed_unit_rank_cut(part, tp, rank)
+            cut = rank_cut(part, tp, rank) if rank_cut else part
             overrides, change = _scale_price(family, q, cut["rows"], cut["cols"], fields if mode == "layout" else None)
             part.update(overrides)
             if mode is None:
@@ -511,7 +524,7 @@ def _scale_price(family, q, rows, cols, fields):
 
 @lru_cache(maxsize=512)
 def _routed_total_cached(family, contract, library, degree, hidden, intermediate, counts, copies):
-    from tessera.fragment_geometry import require_routed_stack
+    from tessera.fragment_geometry import regdirect_stack_resident_bytes, require_routed_stack
     from tessera.metadata import FP8_T2, REGDIRECT_LIBRARY, TESSERA_NVFP4
     from tessera.resident_pricing import routed_fused_table_bytes, routed_window_unit_resident_bytes
     from tessera.serving_plan import family_for
@@ -533,7 +546,8 @@ def _routed_total_cached(family, contract, library, degree, hidden, intermediate
     coverage.require(len(recipes) == 1, "different routed LUT recipes require captured table identities")
     recipe, = recipes
     if contract == FP8_T2:
-        return routed_stack_price(family, contract, REGDIRECT_LIBRARY, "cuda", profiles, metadata, layouts)
+        return routed_stack_price(_regdirect_price(regdirect_stack_resident_bytes), family, contract,
+                                  REGDIRECT_LIBRARY, "cuda", profiles, metadata, layouts)
     fields = (_mx_pricing(routed_window_unit_resident_bytes)
               if family == "TESSERA_E4M3_K1" and isinstance(profiles[0][0], ScaleRung) else None)
     element_bytes = 1 if native == TESSERA_NVFP4 or library == "e4m3mma" else 2

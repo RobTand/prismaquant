@@ -131,7 +131,7 @@ def test_native_unit_and_dense_prices(monkeypatch, plane):
 
 @pytest.mark.parametrize("cuda,rdna", [("layout", None), ("classes", "layout"), ("stack", "classes")])
 def test_stack_prices_follow_backend_and_contract(monkeypatch, cuda, rdna):
-    from tessera import export_serving
+    from tessera import export_serving, fragment_geometry
     from prismaquant import pact_v2_mixed_domain as mixed
 
     monkeypatch.setattr(mixed, "_routed_total_cached", lru_cache()(mixed._routed_total_cached.__wrapped__))
@@ -150,6 +150,10 @@ def test_stack_prices_follow_backend_and_contract(monkeypatch, cuda, rdna):
             # Count a fixed native descriptor to distinguish native and fallback prices.
             return part["rows"] * (part["cols"] // k) + 8 if k else 4 * part["rows"]
         return sum(map(size, layouts)), 4 * experts
+    def regdirect(experts, layouts, *, expert_classes, **options):
+        return stack("TESSERA_FP8", experts, layouts, expert_classes=expert_classes,
+                     native_library=REGDIRECT_LIBRARY, activation_contract=ops.FP8_T2, **options)
+    monkeypatch.setattr(fragment_geometry, "regdirect_stack_resident_bytes", regdirect)
     monkeypatch.setattr(export_serving, "routed_stack_resident_bytes", stack)
     for device, contract, library, mode in (("sm_121", DYNAMIC, "e4m3mma", cuda),
                                             ("gfx1201", DYNAMIC, "e4m3mma", rdna),
