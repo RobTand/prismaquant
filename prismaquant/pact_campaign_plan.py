@@ -852,8 +852,9 @@ def campaign_plan_documents(spec, base):
 def _checked_export_entry(entry, fmt, location):
     family, contract, q256 = format_lane(fmt)
     grid = entry["grid"]
-    require("unit_q256" not in entry and grid_family(grid) == family
-            and entry.get("scale_group_k") == candidate_scale_group_k(fmt)
+    k = candidate_scale_group_k(fmt)
+    require(not {"unit_q256", "unit_scale_group_k"}.intersection(entry) and grid_family(grid) == family
+            and ("scale_group_k" not in entry if k is None else type(entry.get("scale_group_k")) is int and entry["scale_group_k"] == k)
             and type(entry["q256"]) is int and entry["q256"] == q256
             and grid_activation_contract(grid, entry.get("activation_contract")) == contract,
             f"plan entry differs from the assigned format at {location}")

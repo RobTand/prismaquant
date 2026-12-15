@@ -8,8 +8,8 @@ from tessera.manifest import RotationState
 
 from .tessera_formats import (
     _HARDWARE_BASES, _MAX_ARITY_SEARCH, _STRUCTURES, TesseraFamily, TesseraFormatError,
-    family_cache_bound, family_rate_cap, get_tessera_family, grid_space_rung_keys,
-    lazily_sized_cache, parse_tessera_format_name, tessera_family, tessera_served_wire_recipe,
+    family_cache_bound, family_rate_cap, grid_space_rung_keys,
+    _resolved_recipe, lazily_sized_cache, parse_tessera_format_name, pricing_family, tessera_family, tessera_served_wire_recipe,
 )
 
 #: Segment-2b scale geometry.  These are the values ``artifact_bpp`` already
@@ -166,10 +166,10 @@ def _render_wire_recipe(
     if structure is not None:
         if not isinstance(structure, str) or structure not in _STRUCTURES:
             raise ValueError(f"structure {structure!r} is not one of {sorted(_STRUCTURES)}")
-    return (tessera_served_wire_recipe(
-                family, rung, structure=structure,
-                refuse_unattested=refuse_unattested, scale_group_k=scale_group_k)
-            if recipe is None else recipe)
+    if recipe is not None:
+        return _resolved_recipe(family, recipe, None, None, rung, scale_group_k)
+    return tessera_served_wire_recipe(family, rung, structure=structure,
+                                      refuse_unattested=refuse_unattested, scale_group_k=scale_group_k)
 
 
 def planned_wire_facts(family, rung: int, *, recipe=None, structure=None) -> dict:
@@ -207,8 +207,8 @@ def planned_wire_facts(family, rung: int, *, recipe=None, structure=None) -> dic
     from tessera.grammar import rate_set
     from tessera.manifest import BodyKind, ScalePlaneKind
 
-    spec = get_tessera_family(family)
-    wire = _render_wire_recipe(spec, rung, recipe=recipe, structure=structure)
+    spec, k = pricing_family(family, rung, None)
+    wire = _render_wire_recipe(spec, rung, recipe=recipe, structure=structure, scale_group_k=k)
     root = spec.root_rate(int(rung), recipe=wire)
     facts = {
         "rates": rate_set(root, cap=family_rate_cap(spec, wire)),

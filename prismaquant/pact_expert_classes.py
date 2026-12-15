@@ -10,7 +10,7 @@ import numpy as np
 from tessera.metadata import FP8_T2
 from tessera.resident_pricing import pricing_backend
 
-from .activation_operators import e2m1_multiclass_supported
+from .activation_operators import e2m1_multiclass_supported, routed_scale_class
 from .commingling_receipt import ScaleRung, expert_role_indices, rate_of
 from .pact_campaign_roles import PROJECTIONS, format_lane
 from .pact_continuous_surface import Choice, continuous_domain
@@ -173,8 +173,28 @@ def prepare_expert_partition(curves, storage: RoutedStorage, *, max_classes, wit
             (c.unit, c.family, c.structure, c.activation_contract) !=
             (name, storage.family, "routed_moe", storage.activation_contract) for name, c in curves.items()):
         raise ValueError("expert curves differ from the routed storage scope")
+    if any(c.scale_groups != storage.scale_groups for c in curves.values()):
+        raise ValueError("expert scale groups differ from routed storage")
+    scales = dict(storage.scale_groups)
+    by_plane = {}
+    for c in curves.values():
+        for q in c.rates:
+            by_plane.setdefault(routed_scale_class(storage.family, scales.get(q)), set()).add(q)
+    menus = [menu for menu in by_plane.values() if all(
+        menu.intersection(g.rates, u.rates) and menu.intersection(d.rates) for g,u,d in triples)]
+    if not menus:
+        raise ValueError("expert projections have no common routed scale plane")
+    parts = [_prepare_partition(triples, storage, max_classes, menu) for menu in menus]
+    def select(price):
+        return min((solve(price) for solve, _ in parts), key=lambda p: (p[2] + price*p[1], p[1]))
+    if with_relaxation:
+        return select, lambda price: min(bound(price) for _, bound in parts)
+    return select
+
+
+def _prepare_partition(triples, storage, max_classes, menu):
     def rate_table(groups, legal_rates):
-        allowed = [set(legal_rates).intersection(*(c.rates for c in group)) for group in groups]
+        allowed = [menu.intersection(legal_rates, *(c.rates for c in group)) for group in groups]
         if any(not menu for menu in allowed):
             raise ValueError("expert projection has no executable rate in its measured envelope")
         rates = sorted(set.union(*allowed))
@@ -234,14 +254,12 @@ def prepare_expert_partition(curves, storage: RoutedStorage, *, max_classes, wit
         _, indices, size, loss = best
         return np.column_stack((np.take(q13, indices[:,0]), np.take(q2, indices[:,1]))), size, loss
 
-    if with_relaxation:
-        def unrestricted(byte_price):
-            # Drop class occupancy and let each expert select both projections independently.
-            return (float((w13 + byte_price*deltas13).min(axis=1).sum()
-                          + (w2 + byte_price*deltas2).min(axis=1).sum())
-                    + byte_price * min(overhead.values()))
-        return partition, unrestricted
-    return partition
+    def unrestricted(byte_price):
+        # Drop class occupancy and let each expert select both projections independently.
+        return (float((w13 + byte_price*deltas13).min(axis=1).sum()
+                      + (w2 + byte_price*deltas2).min(axis=1).sum())
+                + byte_price * min(overhead.values()))
+    return partition, unrestricted
 
 
 def _class_cuts(left, right, limit, fees):

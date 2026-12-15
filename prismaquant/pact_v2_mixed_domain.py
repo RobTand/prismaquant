@@ -13,7 +13,7 @@ from operator import or_
 from tessera.fused_frame import frame_bytes
 from tessera.metadata import FP8_T2
 
-from .activation_operators import candidate_format, e2m1_multiclass_supported, family_default_scale_group_k, require_routed_scale_groups, routed_expert_metadata
+from .activation_operators import candidate_format, e2m1_multiclass_supported, family_default_scale_group_k, require_routed_scale_groups, routed_expert_metadata, routed_scale_class
 from .commingling_receipt import (
     ScaleRung, covered_coordinates, rate_of, scale_of, role_permutation,
     ComminglingReceipt, OperatorScope, RateBracketModel, _routed_library, expert_role_indices, expert_projection_name, require_pricing_pin,
@@ -349,7 +349,7 @@ def _routed_formula(op, profiles, degree, tables=None):
 
 
 def _profile_key(profile):
-    return tuple((rate_of(q), scale_of(q)) for q in profile)
+    return tuple((rate_of(q), scale_of(q, default=0)) for q in profile)
 
 
 def _routed_total(family, contract, library, degree, hidden, intermediate, counts, copies=1):
@@ -924,11 +924,10 @@ def _compose_routed_lane(menu, models, counts, admitted, blob_bytes, wire_bytes,
     coverage.require(len(gates) * len(downs) <= max_extensions, "search_limit: routed profile count exceeds max_extensions")
     header = sum(frame_bytes([expert_projection_name(r)]) for r in op.role_order)
     menu.verify_wire(anchors, header, blob_bytes, wire_bytes)
-    def mx(q):
-        return op.family == "TESSERA_E4M3_K1" and isinstance(q, ScaleRung)
-
-    profiles = tuple((g, d) for g, d in product(gates, downs) if mx(g) == mx(d))
-    mx_mask = sum(1 << j for j, (g, _) in enumerate(profiles) if mx(g))
+    classes = {q: routed_scale_class(op.family, _scale(op.family, q)) for q in anchors}
+    profiles = tuple((g, d) for g, d in product(gates, downs) if classes[g] == classes[d])
+    compatible = [sum(1 << j for j, (g, _) in enumerate(profiles) if classes[g] == key)
+                  for key in set(classes.values())]
     coverage.require(profiles and counts, "no common routed domain")
     costs, wires = [], []
     for group in roles:
@@ -973,7 +972,7 @@ def _compose_routed_lane(menu, models, counts, admitted, blob_bytes, wire_bytes,
     def join(prefix, current, remaining):
         prior, residues, history = prefix or (0, (0,)*len(models), ())
         mask = prior | current[0]
-        if mask.bit_count() > max(counts) or (mask & mx_mask and mask & ~mx_mask):
+        if mask.bit_count() > max(counts) or all(mask & ~allowed for allowed in compatible):
             return None
         return mask, tuple((a+b) % mod for a,b,mod in zip(residues,current[1],moduli)), (
             history + (current[0],) if varying_tables else ())

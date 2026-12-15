@@ -1,4 +1,5 @@
 """PACT FP8 scale tests. One CPU worker, 2 GiB, 256-column fixtures."""
+from fractions import Fraction
 from types import SimpleNamespace
 
 import pytest
@@ -14,7 +15,10 @@ from prismaquant.pact_campaign_mixed import modeled_frame, wire_cells
 from prismaquant.pact_campaign_plan import deployed, format_entry
 from prismaquant.pact_campaign_roles import format_lane, mixed_representative, module_role_formats, tier_admits
 from prismaquant.pact_embedding import lookup_bytes
-from prismaquant.pact_exact_v2 import Caps, price_assignment
+from prismaquant.pact_exact_v2 import (
+    Caps, EdgeFactor, Limits, PactV2Problem, PlacementRule, PricedBlockOption, PricedExecutionPlan,
+    price_assignment, solve_pact_v2,
+)
 from prismaquant.pact_expert_classes import RoutedStorage
 from prismaquant.pact_platform_tiers import platform_tier, tier_admits_format
 from prismaquant.pact_stage2_affine import arm_cell
@@ -26,8 +30,7 @@ from prismaquant.tessera_formats import (
 )
 from prismaquant.tessera_legal_domain import byte_account
 from tests.pact_v2_fixtures import BF, D, FP4, FP8, op_row
-from tests.test_pact_campaign_mixed import do_export
-from tests.test_pact_exact_v2 import option, plan, solve
+from tests.pact_mixed_fixtures import do_export
 
 BASE = FP8 + "_R1024"
 MOE = "model.layers.0.mlp.experts"
@@ -78,6 +81,21 @@ def test_exact_fp8_prices_and_identity(k, bits, size):
         assert "scale_group_k" not in metadata["expert_classes"][0]
         assert storage.parts([(q, q)]*2)[0] == channel + 6*(size-1024)
         assert routed(q, contract) - routed(1024, contract) == 6*(size-1024)
+
+
+def test_native_pricing_requires_the_byte_delta(monkeypatch):
+    from tessera import resident_pricing
+    from prismaquant import pact_v2_mixed_domain as mixed
+
+    probe = mixed._mx_pricing.__wrapped__
+    def old(family, *, half=16, **shape):
+        return 4 * shape["rows"]
+    monkeypatch.setattr(resident_pricing, "routed_window_unit_resident_bytes", old)
+    assert probe()[0] == ()
+    def native(family, *, half=16, scale_plane=ScalePlaneKind.CHANNEL, **shape):
+        return shape["rows"] * (shape["cols"]//half if scale_plane == ScalePlaneKind.MX else 4)
+    monkeypatch.setattr(resident_pricing, "routed_window_unit_resident_bytes", native)
+    assert probe()[0] == ("half", "scale_plane")
 
 
 def test_tiers_and_legacy_defaults():
@@ -178,6 +196,8 @@ def test_heterogeneous_mx_classes(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("k", [16, 64])
 def test_no_lut_default_on_fp8(tmp_path, k):
+    with pytest.raises(ValueError, match="outside menu"):
+        do_export(tmp_path/"excluded", "pair", {"gate": BASE+"_S32"}, routed=False, platform_tier="fp8")
     choices = {"gate": BASE, "up": BASE+"_S128"}
     _, _, entries = do_export(tmp_path/"dense", "pair", choices, routed=False, scale_group_k=k)
     assert entries["gate.weight"].get("scale_group_k") is None and entries["up.weight"]["scale_group_k"] == 128
@@ -216,14 +236,19 @@ def test_exact_multiblock_scale_budgets():
         n = 6 if name == MOE else 1
         resident = routed(q) if name == MOE else _dense_window_bytes(dense(family), [q])
         wire = n * byte_account(fmt, format_lane(fmt)[2], (256,256)).total_bytes
-        return option(MEMBERS if n == 6 else name, [fmt]*6 if n == 6 else fmt, loss=loss, wire=wire, resident=(resident,))
+        assignment = tuple((u,fmt) for u in (sorted(MEMBERS) if n == 6 else [name]))
+        lane = ((family, "routed_moe" if n == 6 else "dense"),)
+        return PricedBlockOption(assignment, loss, wire, (resident,), (0,), (0,), frozenset(), (0,), lane, lane)
     menus = [[price(f,q,FP8,name,3-i) for i,(f,q) in enumerate(fp8)] for name in ("dense", MOE)]
     menus += [[price(f,q,FP4,"lut",2-i) for i,(f,q) in enumerate(fp4)], [price(BF+"_R1024",1024,BF,"bf",0)]]
-    bound = plan(*menus)
+    edges = tuple(EdgeFactor(0, str(i), i, i+1, {}, equivalent_zero=True) for i in range(3))
+    bound = PricedExecutionPlan(tuple(map(tuple,menus)), edges, frozenset(), {}, {frozenset(): (0,)},
+                                0, (0,), PlacementRule((0,)), (Fraction(1),), "mixed scales")
     minimum = sum(menu[0].resident[0] for menu in menus)
     for delta, indices in ((0, (0,0,0,0)), (640, (1,0,1,0)), (14464, (3,3,2,0))):
         cap = minimum + delta
-        result = solve(bound, Caps(10**8, (cap,), None, 100))
+        problem = PactV2Problem(bound, Caps(10**8, (cap,), None, 100), 1, 1)
+        result = solve_pact_v2(problem, goal="optimum", limits=Limits())
         assert result.complete
         point, = result.points
         expected = dict(pair for menu,i in zip(menus,indices) for pair in menu[i].assignment)

@@ -102,7 +102,7 @@ def family_default_scale_group_k(family, lut_default=16):
 def candidate_scale_group_k(name: str) -> int | None:
     """Read the weight scale group. Activation groups are independent."""
     base = weight_format(name)
-    if "_S" not in base or (not base.startswith(("TESSERA_", "INT8_")) and not re.search(r"_S[0-9]*$", base)):
+    if "_S" not in base or (not base.startswith(("TESSERA_", "INT8_")) and not re.search(r"_S[0-9]+$", base)):
         return None
     match = re.fullmatch(r"(TESSERA_\w+)_R[1-9][0-9]*_S([1-9][0-9]*)", base)
     if not match or int(match[2]) not in _SCALE_GROUPS.get(match[1], ()):
@@ -175,12 +175,19 @@ def e2m1_per_class_scale_group_k_supported() -> bool:
                for node in ast.parse(src).body)
 
 
+def routed_scale_class(family, k):
+    """Only compatible FP8 candidates can share a routed stack."""
+    if family == "TESSERA_E4M3_K1" and k is not None:
+        return "mx" if e2m1_per_class_scale_group_k_supported() else k
+
+
 def require_routed_scale_groups(groups, family=None):
+    groups = tuple(groups)
+    if family and any(k is not None and (type(k) is not int or k not in _SCALE_GROUPS.get(family, ())) for k in groups):
+        raise ValueError(f"invalid scale_group_k for {family}")
     groups = set(groups)
     if None in groups and len(groups) > 1:
         raise ValueError("cannot mix CHANNEL and MX scale planes within one routed MoE stack")
-    if family and any(k is not None and (type(k) is not int or k not in _SCALE_GROUPS.get(family, ())) for k in groups):
-        raise ValueError(f"invalid scale_group_k for {family}")
     if len(groups) > 1 and not e2m1_per_class_scale_group_k_supported():
         raise ValueError("Tessera does not support mixed scale_group_k within one routed stack")
 
@@ -189,8 +196,9 @@ def routed_expert_metadata(rates, groups, *, family=None, declared=False, **kwar
     """Send expert-major scale matrices only for a mixed stack."""
     from tessera.expert_classes import build_expert_metadata
 
-    values = {k for rows in groups.values() for row in rows for k in row}
+    values = [k for rows in groups.values() for row in rows for k in row]
     require_routed_scale_groups(values, family)
+    values = set(values)
     if any(g != u for g, u in groups["w13"]):
         raise ValueError("gate and up must share one scale_group_k")
     if None not in values and (len(values) > 1 or (declared and e2m1_per_class_scale_group_k_supported())):

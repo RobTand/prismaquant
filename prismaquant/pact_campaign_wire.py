@@ -731,6 +731,7 @@ def _encode_wire_shard(plan, spec, base, output, device, block, members, formats
 def _encode_module(plan, spec, base, output, device, module, members, formats, activation, checkpoint, *,
                    mtp=False, block_members=(), prior=None, producer=None):
     from tessera.export_serving import MOE_SOURCE_UNPACKED, grid_for, packed_expert_weight
+    from .activation_operators import grid_family
     from .tessera_formats import tessera_served_wire_recipe
     from .pact_campaign_plan import format_entry
 
@@ -743,7 +744,8 @@ def _encode_module(plan, spec, base, output, device, module, members, formats, a
         entry = entries[fmt]
         grid, rate = grid_for(entry["grid"]), entry["q256"]
         require(type(rate) is int and rate > 0, "cached unit rung must be a positive integer")
-        recipes[fmt] = grid, rate, tessera_served_wire_recipe(fmt, rate, structure=kind, refuse_unattested=False)
+        recipes[fmt] = grid, rate, tessera_served_wire_recipe(
+            grid_family(grid.name), rate, structure=kind, scale_group_k=entry.get("scale_group_k"), refuse_unattested=False)
     require(len(recipes) == len(formats), "duplicate wire format")
     planes = tuple(dict.fromkeys(recipe.scale_plane for _, _, recipe in recipes.values()))
     requested = [set(spec["unit_formats"][n]) for n in members] if "unit_formats" in spec else None

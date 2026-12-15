@@ -482,6 +482,8 @@ def clear_recipe_cache() -> None:
 class _MXRecipe(WireRecipe):
     """Keep the MX planning identity on producers whose config predates MX."""
     def to_config(self):
+        if self.scale_plane != ScalePlaneKind.MX:
+            return super().to_config()
         try:
             config = super().to_config()
         except GrammarError:
@@ -812,14 +814,12 @@ def _resolved_recipe(
 
 def pricing_family(family, rate, scale_group_k):
     """Resolve a family or a full candidate for the shape accountants."""
-    if scale_group_k is not None and type(scale_group_k) is not int:
-        raise TesseraFormatError(f"invalid scale_group_k={scale_group_k!r}")
     if isinstance(family, str) and "_R" in family:
         base, _, rung = base_rate_format(family).rpartition("_R")
         k = candidate_scale_group_k(family)
         if (rate is not None and int(rung) != rate) or (k and scale_group_k not in (None, k)):
             raise TesseraFormatError(f"conflicting rate or scale_group_k for {family}")
-        family, scale_group_k = base, k or scale_group_k
+        family, scale_group_k = base, k if scale_group_k is None else scale_group_k
     spec = get_tessera_family(family)
     if scale_group_k is None:
         return spec, family_default_scale_group_k(spec.name)

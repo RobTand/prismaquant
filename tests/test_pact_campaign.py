@@ -2020,6 +2020,12 @@ def test_campaign_lut_scale_checks_rank_shape(tmp_path, monkeypatch):
     plan, topology = planner.campaign_plan_documents(spec | dict(candidate_formats={"dense":menu}), tmp_path)
     assert [plan["format_entries"][f]["scale_group_k"] for f in menu] == [256,128,64,32,16]
     assert [fmt for _,fmt in topology["blocks"][0]["candidate_formats"]] == menu
+    fp8 = "TESSERA_E4M3_K1_R1024"
+    mx = dict(spec, platform_tier="fp8", candidate_formats={"dense": [fp8, fp8+"_S32", fp8+"_S128", fp8+"_S256"]})
+    del mx["scale_group_k"]
+    plan, topology = planner.campaign_plan_documents(mx, tmp_path)
+    assert [fmt for _,fmt in topology["blocks"][0]["candidate_formats"]] == [fp8, fp8+"_S128", fp8+"_S256"]
+    assert "scale_group_k" not in plan["format_entries"][fp8]
 
     placement = SimpleNamespace(world_size=2, kind_for=lambda _: "row")
     monkeypatch.setattr("prismaquant.serving_profile_data.load_serving_profile_metadata",
@@ -2033,6 +2039,11 @@ def test_campaign_lut_scale_checks_rank_shape(tmp_path, monkeypatch):
     plan, _ = planner.campaign_plan_documents(spec | dict(scale_group_k=128), tmp_path)
     assert plan["rank_shapes"][unit] == (64, 1152)
     assert plan["scale_group_k"] == 128
+    mx.update({key:spec[key] for key in ("tensor_parallel", "serving_profile", "fixed_resident_by_rank")})
+    with pytest.raises(ValueError, match=r"scale_group_k=256 does not divide columns \(1152\)"):
+        planner.campaign_plan_documents(mx, tmp_path)
+    mx["candidate_formats"]["dense"].pop()
+    planner.campaign_plan_documents(mx, tmp_path)
     with pytest.raises(ValueError, match=r"scale_group_k=256 does not divide columns \(1152\) for .*o_proj"):
         planner.campaign_plan_documents(spec, tmp_path)
     spec["candidate_formats"]["dense"] = menu[1:]

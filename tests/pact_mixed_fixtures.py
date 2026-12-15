@@ -12,6 +12,33 @@ from prismaquant.pact_v2_schedule_builder import assemble_commingling_receipt
 from tests.pact_v2_fixtures import BF, D, FP4, FP8, census_row, op_row, pin, receipt_fixture
 
 
+def do_export(root, module, choices, *, routed, **settings):
+    from prismaquant.digests import DIRECT_ASCII_STRICT as codec
+    from prismaquant.pact_campaign_io import write
+    from prismaquant.pact_campaign_plan import export_plan, format_entry
+
+    def save(name, doc):
+        return write(root, name, codec.encoded(doc))
+    fmts = set(choices.values())
+    units = {m: dict(tensor=m+".weight", cols=256) for m in choices}
+    block = dict(module=module, members=list(choices), candidate_formats=[[f, f] for f in sorted(fmts)])
+    topo = dict(blocks=[block], fixed_wire_manifest={})
+    topology = save("topology", topo)
+    plan = dict(topology_sha256=topology["sha256"], format_entries={f: format_entry(f) for f in fmts},
+                passthrough={}, fixed_entries={}, shared_files={}, fixed_members={}, **settings,
+                producer_modules={} if routed else {module: module}, runtime_modules={module: module},
+                source_keys={} if routed else {m: u["tensor"] for m, u in units.items()},
+                expert_units=units if routed else {}, stacks={module: dict(source=module,
+                    source_layout="unpacked_per_expert")} if routed else {})
+    export_plan(dict(topology=topology, plan_inputs=save("plan", plan), assignment=save("choices", choices)), root, root)
+    return plan, topo, codec_json(root / "plan.json")
+
+
+def codec_json(path):
+    from prismaquant.pact_campaign_io import campaign_json
+    return campaign_json(path.read_bytes())
+
+
 def trial(lane, q, ticks):
     return dict(stratum="corner", q=q, lane=lane, observed_interval_ticks=[ticks]*2, aa_band_ticks=0, aa_evidence="trials")
 
@@ -144,7 +171,8 @@ def routed_case(root, family, experts, multiclass, *, lfm=False, scale_groups=No
     if scale_groups:
         for row, q, k in zip(raw["resident_inventory"], qs, scale_groups, strict=True):
             raw["scope"]["operators"][f"{q}/{module}"]["reference_scale_group_k"] = [k]*len(roles)
-            row["byte_count"] -= len(roles) * (2048 - 256 * 256 // (2*k))
+            delta = 256*256 // k - 1024 if family == FP8 else 256*256 // (2*k) - 2048
+            row["byte_count"] += len(roles) * delta
             for name in list(raw["evidence"]):
                 if name.startswith("served_table.") and name.endswith(f".{q}"):
                     raw["evidence"][f"{name}_S{k}"] = raw["evidence"].pop(name)

@@ -118,6 +118,20 @@ def test_scaled_anchors_retain_recipe_and_wire_targets(tmp_path):
     assert storage.parts([(q,q)])[0] == storage.parts([(512,512)])[0] - 3 * 1920
 
 
+def test_partition_separates_channel_from_mx():
+    from tessera.metadata import REGDIRECT_LIBRARY
+
+    low, high = (f"{FP8}_R{s}@{FP8_T2}" for s in ("768", "1024_S32"))
+    storage = RoutedStorage(FP8, FP8_T2, "sm_121", REGDIRECT_LIBRARY, 256, 256, (("a"*64,)*3,)*2,
+                            scale_groups=((1024, 32),))
+    curves = {unit: B2Curve.fit(unit, FP8, "routed_moe", FP8_T2, {
+        low:dict(b2=10 if i < 3 else 1, shape=[256,256]), high:dict(b2=0, shape=[256,256])})
+        for i, unit in enumerate(tuple(experts())[:6])}
+    for price, fmt in ((0, high), (1, low)):
+        choice = partition_experts(curves, storage, max_classes=2, byte_price=price).choice
+        assert choice.assignments == dict.fromkeys(curves, fmt)
+
+
 def experts():
     curves = {}
     for e, weight in enumerate((8.,1.,16.,2.)):
