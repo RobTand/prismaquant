@@ -505,7 +505,8 @@ def _prepare(docs, name, parents, row=None):
         require(("package_pin" in docs) != ("package" in docs), "supply exactly one package or package_pin")
         selection = parents["select"]["selection"]
         # A tiered package reads the tier of the selected arm.
-        tier = _selected_tier(_doc(selection), _arm_tiers(docs))
+        declared = _arm_tiers(docs)
+        tier = None if declared is None else _selected_tier(_doc(selection), declared)
         request = plan | dict(selection=selection, report=_stage3_outputs(docs, parents, "report", tier)["summary"])
         if "package_pin" in docs:
             return request | dict(package=docs["package_pin"])
