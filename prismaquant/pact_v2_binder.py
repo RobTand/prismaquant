@@ -21,8 +21,9 @@ from tessera.errors import GrammarError
 from .pact_v2_block import BlockOption, OperatorUse, _check_fused_timing, coverage
 from .pact_exact_v2 import (
     Assignment, BalancedSelectionPolicy, Caps, CoverageError, EdgeFactor, Limits, Number, PactV2Problem, PlacementRule, PricedBlockOption,
-    PricedExecutionPlan, RankBytes, SolveResult, exact_column, price_assignment, select_balanced_workload_point,
-    select_latency_aware_frontier_point, solve_pact_v2,
+    FrontierPoint, PricedExecutionPlan, RankBytes, SolveResult, check_counters, exact_column, price_assignment,
+    select_balanced_workload_point, select_latency_aware_frontier_point, solve_pact_v2, solve_pact_v2_batch,
+    validate_problem,
 )
 from .activation_operators import (
     candidate_activation, candidate_scale_group_k, resolve_activation_contract, validate_pact_rate, validate_routed_formats,
@@ -31,17 +32,21 @@ from .tessera_formats import parse_tessera_format_name
 
 SCHEMA = "prismaquant.pact_frontier.v2"
 _PROVENANCE = ("solver_backend", "solver_binary_sha256", "replay_backend", "independent_python_verified")
+# Which engine binary ran and how much work it did are provenance. A faster engine may change both (Rob, 2026-12-15).
+_ENGINE_RECORD = ("solver_binary_sha256", "counters")
+_search = Contract(ValueError, "frontier is not a complete search of its inputs: ")
 
 
 @dataclass(frozen=True)
 class PinnedFile:
+    """A file and its SHA-256. A None digest reads the file without hashing it; documents then record None."""
     path: Path
-    sha256: str
+    sha256: str | None
 
     def read_json(self, raw=None):
         if raw is None:
             raw = Path(self.path).read_bytes()
-        if bytes_sha256hex(raw) != self.sha256:
+        if self.sha256 is not None and bytes_sha256hex(raw) != self.sha256:
             raise ValueError(f"SHA-256 mismatch for {self.path}")
         return exact_receipt_json(raw)
 
@@ -694,7 +699,8 @@ class ReplayBindingCache:
 
     def __init__(self, receipt: PinnedFile, schedule: PinnedFile, scope: PinnedFile, *, schedule_raw=None):
         self._pins = receipt, schedule, scope
-        receipt_check.sha256(receipt.sha256, where="expected_sha256")
+        if receipt.sha256 is not None:
+            receipt_check.sha256(receipt.sha256, where="expected_sha256")
         self.document = receipt.read_json()
         self.prices = ComminglingReceipt.parse(self.document, directory=receipt.path.parent, expected_scope=scope.read_json())
         self.scope_digest = self.prices.scope_digest
@@ -739,12 +745,34 @@ class ReplayBindingCache:
         return replace(binding, problem=replace(binding.problem, caps=resource_caps))
 
 
-def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile, workload: WorkloadSpec | PinnedFile,
-                    caps: WorkloadCaps, objective: str, goal="optimum", mode=None, limits=Limits(),
-                    backend=None, max_loss_rel: Number | None = None, format_check=None,
-                    balanced_selection: BalancedSelectionPolicy | None = None,
-                    replay_cache: ReplayBindingCache | None = None) -> tuple[dict, _Binding | None, SolveResult]:
-    """Read the pinned physical menu and commingling evidence. Minimize loss within latency and byte caps."""
+@dataclass
+class _Case:
+    """One bound case: what its document records, and its search result once solved."""
+    receipt: PinnedFile
+    schedule: PinnedFile
+    workload: WorkloadSpec | PinnedFile
+    caps: WorkloadCaps
+    objective: str
+    goal: str
+    limits: Limits
+    backend: str
+    max_loss_rel: Fraction | None
+    balanced_selection: BalancedSelectionPolicy | None
+    selection: dict
+    prices: ComminglingReceipt
+    scope_digest: str
+    bound: PhysicalSchedule
+    spec: WorkloadSpec
+    binding: _Binding | None
+    result: SolveResult | None
+
+
+def _bind_case(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile, workload: WorkloadSpec | PinnedFile,
+               caps: WorkloadCaps, objective: str, goal="optimum", mode=None, limits=Limits(),
+               backend=None, max_loss_rel: Number | None = None, format_check=None,
+               balanced_selection: BalancedSelectionPolicy | None = None,
+               replay_cache: ReplayBindingCache | None = None) -> _Case:
+    """Read the pinned physical menu and commingling evidence, and bind one case without solving it."""
     if backend is None:
         backend = "rust"
     if objective not in ("decode_ms", "prefill_ms", "workload_ms") or goal not in ("optimum", "frontier"):
@@ -782,16 +810,42 @@ def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile
         raise ValueError(f"{objective} requires one phase with unit weight")
     if objective == "prefill_ms" and spec.decode_only:
         raise ValueError("prefill_ms requires a workload that permits prefill")
-    binding = None
+    binding = result = None
     try:
         if replay_cache is None:
             _check_formats(bound, format_check)
             binding = _bind_problem(prices, bound, spec, caps, objective=objective, require_positive_times=bool(selection))
         else:
             binding = replay_cache.bind(spec, caps, objective, bool(selection), format_check)
-        result = solve_pact_v2(binding.problem, goal=goal, limits=limits, backend=backend)
     except CoverageError as exc:
-        result = SolveResult("coverage_error", False, (), 0, 0, bound.tuple_extensions, 0, str(exc), 0, 0)
+        binding, result = None, SolveResult("coverage_error", False, (), 0, 0, bound.tuple_extensions, 0, str(exc), 0, 0)
+    scope_digest = prices.scope_digest if replay_cache is None else replay_cache.scope_digest
+    return _Case(receipt, schedule, workload, caps, objective, goal, limits, backend, max_loss_rel, balanced_selection,
+                 selection, prices, scope_digest, bound, spec, binding, result)
+
+
+def _solve_document(**inputs) -> tuple[dict, _Binding | None, SolveResult]:
+    """Read the pinned physical menu and commingling evidence. Minimize loss within latency and byte caps."""
+    case = _bind_case(**inputs)
+    if case.result is None:
+        case.result = solve_pact_v2(case.binding.problem, goal=case.goal, limits=case.limits, backend=case.backend)
+    return _frontier_document(case)
+
+
+def _solve_documents(cases) -> list[tuple[dict, _Binding | None, SolveResult]]:
+    """_solve_document for each case. Cases that bind one plan share one engine run."""
+    bound = [_bind_case(**inputs) for inputs in cases]
+    todo = [case for case in bound if case.result is None]
+    for case, result in zip(todo, solve_pact_v2_batch(
+            [(case.binding.problem, case.goal, case.limits, None) for case in todo], backend="rust"), strict=True):
+        case.result = result
+    return [_frontier_document(case) for case in bound]
+
+
+def _frontier_document(case: _Case) -> tuple[dict, _Binding | None, SolveResult]:
+    result, binding, bound, spec, selection = case.result, case.binding, case.bound, case.spec, dict(case.selection)
+    goal, objective, caps, workload = case.goal, case.objective, case.caps, case.workload
+    max_loss_rel, balanced_selection = case.max_loss_rel, case.balanced_selection
     points = [_published_point(point, binding, bound.fixed_launches) for point in result.points]
     selected_point_id = points[0]["point_id"] if points and goal == "optimum" else None
     if points and selection:
@@ -819,32 +873,42 @@ def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile
         schema=SCHEMA, objective=objective, goal=goal, status=result.status, complete=result.complete,
         selection_status="proposal", time_claim="operator_sum_proposal", research_only=True,
         certifies_placement=False, certifies_p95=False,
-        mode=prices.scope.execution_mode, receipt_sha256=receipt.sha256,
-        scope_digest=prices.scope_digest if replay_cache is None else replay_cache.scope_digest,
-        schedule_sha256=schedule.sha256, workload=workload_spec, workload_sha256=DIRECT_ASCII_STRICT.sha256(workload_spec),
+        mode=case.prices.scope.execution_mode, receipt_sha256=case.receipt.sha256,
+        scope_digest=case.scope_digest, schedule_sha256=case.schedule.sha256, workload=workload_spec, workload_sha256=DIRECT_ASCII_STRICT.sha256(workload_spec),
         workload_file_sha256=workload.sha256 if isinstance(workload, PinnedFile) else None,
         byte_scope=bound.byte_scope, caps=resource_caps,
         phase_labels=binding.phases if binding else (), loss_scale=binding.problem.loss_scale if binding else None,
         ticks_per_ms=binding.problem.ticks_per_ms if binding else None,
         points=points, selected_point_id=selected_point_id,
         **({"latency_selection": selection} if selection else {}),
-        solver_backend=backend, solver_binary_sha256=result.solver_binary_sha256,
-        limits=asdict(limits), counters={k: v for k, v in vars(result).items()
+        solver_backend=case.backend, solver_binary_sha256=result.solver_binary_sha256,
+        limits=asdict(case.limits), counters={k: v for k, v in vars(result).items()
                                        if k not in ("points", "status", "complete", "first_refusal", "solver_binary_sha256")},
         first_refusal=result.first_refusal), where=SCHEMA)
     return document, binding, result
 
 
 def solve_and_publish_v2(*, backend=None, **inputs) -> dict:
-    """Publish a completed search only after replay and independent witness checks."""
-    if backend is None:
-        backend = "rust"
-    document = _solve_document(backend=backend, **inputs)[0]
+    """Publish a completed search only after independent witness checks of its result."""
+    return _published(*_solve_document(backend=backend, **inputs))
+
+
+def solve_and_publish_batch_v2(cases) -> list[dict]:
+    """solve_and_publish_v2 for each case input. Cases that bind one plan share one engine run."""
+    return [_published(*solved) for solved in _solve_documents(cases)]
+
+
+def _published(document, binding, result):
     complete = document["complete"]
-    document.update(replay_backend=backend if complete else None, independent_python_verified=complete)
     if complete:
-        raw = DIRECT_ASCII_STRICT.encoded(document)
-        replay_pareto_v2(document, raw, bytes_sha256hex(raw), point_id=None, backend=backend, **inputs)
+        _verify_witnesses(binding.problem, result, document["goal"], Limits(**document["limits"]))
+    # One engine search, no second replay. Python repriced each point and checked the witnesses.
+    document.update(replay_backend=None, independent_python_verified=complete)
+    raw = DIRECT_ASCII_STRICT.encoded(document)
+    opened = strict_json_loads(raw, duplicate=lambda key: ValueError(f"duplicate frontier field {key}"),
+                               constant=lambda token: ValueError(f"invalid frontier number {token}"))
+    if DIRECT_ASCII_STRICT.encoded(opened) != raw or document.get("schema") != SCHEMA:
+        raise ValueError("frontier document differs from its canonical v2 encoding")
     return document
 
 
@@ -902,26 +966,38 @@ def _verify_witnesses(problem, result, goal, limits):
             refuse("uncovered feasible witness")
 
 
-def replay_pareto_v2(document, raw: bytes, digest: str, *, point_id: str | None, **original_inputs) -> ReplayCheck | tuple[ReplayCheck, ...]:
-    """Verify the complete document against a fresh solve. A null point ID requests checks for every point."""
+def _opened(document, raw, digest):
     if bytes_sha256hex(raw) != digest:
         raise ValueError("frontier SHA-256 mismatch")
     opened = strict_json_loads(raw, duplicate=lambda key: ValueError(f"duplicate frontier field {key}"),
                               constant=lambda token: ValueError(f"invalid frontier number {token}"))
-    encoded = DIRECT_ASCII_STRICT.encoded(document)
-    if DIRECT_ASCII_STRICT.encoded(opened) != encoded or document.get("schema") != SCHEMA:
+    if DIRECT_ASCII_STRICT.encoded(opened) != DIRECT_ASCII_STRICT.encoded(document) or document.get("schema") != SCHEMA:
         raise ValueError("frontier document differs from the opened v2 file")
-    rebuilt, binding, result = _solve_document(**original_inputs)
+
+
+def _checks(document, rebuilt, binding, result, digest, point_id):
+    """Compare every recorded field except the engine record, after the independent witness checks.
+
+    Recorded counters may differ across engine builds, but must be within the recorded limits.
+    """
     if result.complete:
-        _verify_witnesses(binding.problem, result, rebuilt["goal"], Limits(**rebuilt["limits"]))
-    rebuilt.update(replay_backend="rust" if result.complete else None, independent_python_verified=result.complete)
+        limits = Limits(**rebuilt["limits"])
+        check_counters(document.get("counters"), binding.problem.plan, limits, document.get("status"), _search)
+        _verify_witnesses(binding.problem, result, rebuilt["goal"], limits)
+    # A frontier published before single-solve publication also records its Rust replay.
+    replayed = result.complete and document.get("replay_backend") == "rust"
+    rebuilt.update(replay_backend="rust" if replayed else None, independent_python_verified=result.complete)
     # Historical receipts still require a Rust solve and exact agreement on all recorded fields.
     if not any(k in document for k in _PROVENANCE):
         for key in _PROVENANCE:
             del rebuilt[key]
     elif document.get("solver_backend") == "python":
         rebuilt.update(solver_backend="python", solver_binary_sha256=None, replay_backend=None, independent_python_verified=False)
-    if DIRECT_ASCII_STRICT.encoded(rebuilt) != encoded:
+
+    def recorded(doc):
+        return DIRECT_ASCII_STRICT.encoded({k: v for k, v in doc.items() if k not in _ENGINE_RECORD})
+
+    if recorded(rebuilt) != recorded(document):
         raise ValueError("frontier replay differs from the original inputs")
     if point_id is None:
         return tuple(ReplayCheck(p["point_id"], p["assignment_sha256"], digest) for p in rebuilt["points"])
@@ -929,3 +1005,46 @@ def replay_pareto_v2(document, raw: bytes, digest: str, *, point_id: str | None,
         if point["point_id"] == point_id:
             return ReplayCheck(point_id, point["assignment_sha256"], digest)
     raise ValueError(f"frontier has no point {point_id!r}")
+
+
+def replay_pareto_v2(document, raw: bytes, digest: str, *, point_id: str | None, **original_inputs) -> ReplayCheck | tuple[ReplayCheck, ...]:
+    """Verify the complete document against a fresh solve. A null point ID requests checks for every point."""
+    _opened(document, raw, digest)
+    return _checks(document, *_solve_document(**original_inputs), digest, point_id)
+
+
+def verify_frontier_v2(document, raw: bytes, digest: str, *, point_id: str | None, **original_inputs) -> ReplayCheck | tuple[ReplayCheck, ...]:
+    """Check a complete document against its inputs. Search again only to prove a recorded infeasibility.
+
+    Reprice each recorded point from its assignment under the original signed prices and caps, rebuild the
+    document from those points, and run the independent witness checks. Unlike replay_pareto_v2, this does
+    not prove that no other assignment is better.
+    """
+    _opened(document, raw, digest)
+    case = _bind_case(**original_inputs)
+    points, status, goal = document.get("points"), document.get("status"), case.goal
+    _search.require(case.result is None and document.get("complete") is True and status in ("complete", "infeasible")
+                    and isinstance(points, list) and (status == "complete") == bool(points)
+                    and (goal != "optimum" or len(points) <= 1), "status or point count")
+    problem = case.binding.problem
+    validate_problem(problem)
+    check_counters(document.get("counters"), problem.plan, case.limits, status, _search)
+    if status == "infeasible":
+        # The witness sample cannot cover every assignment. Only a search proves that none fits.
+        case.result = solve_pact_v2(problem, goal=goal, limits=case.limits, backend=case.backend)
+        _search.require(case.result.status == "infeasible" and case.result.complete and not case.result.points,
+                        "a search finds a feasible point")
+        return _checks(document, *_frontier_document(case), digest, point_id)
+    priced = []
+    for point in points:
+        if not (isinstance(point, dict) and isinstance(point.get("assignment"), dict)):
+            raise ValueError("frontier point has no assignment")
+        assignment = tuple(sorted(point["assignment"].items()))
+        totals = price_assignment(problem.plan, assignment)
+        if not problem.caps.admits(totals) or (priced and not priced[-1].totals.vector < totals.vector):
+            raise ValueError("frontier point exceeds its caps or breaks frontier order")
+        priced.append(FrontierPoint(assignment, totals))
+    # A complete search has no refusal. The engine record is provenance, compared nowhere.
+    case.result = SolveResult(status, True, tuple(priced), first_refusal=None,
+                              solver_binary_sha256=document.get("solver_binary_sha256"), **document["counters"])
+    return _checks(document, *_frontier_document(case), digest, point_id)

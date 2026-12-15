@@ -7,7 +7,7 @@ from math import lcm
 from pathlib import Path
 
 from .commingling_receipt import OperatorScope, exact_receipt_json
-from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, file_sha256hex
+from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, file_sha256hex, is_sha256hex
 from .io_engine import _digest_verify_workers, ordered_io_windows
 from .pact_campaign_io import (
     Wave2CRecords, campaign_case_inputs, campaign_json, campaign_label, campaign_solve_json, catalog_roles, pin, pinned_bytes, read_pin, recorded_wave2c,
@@ -22,7 +22,7 @@ from .pact_campaign_receipt import (
 from .pact_campaign_roles import EMBEDDING_OWNERS, EDITIONS, OPTIONAL_HEADS, block_format_key, tier_admits, validate_role_formats
 from .pact_checkpoint_files import catalog_stored_blobs, reconcile_wire_bytes, require_priced_alphabets, sidecar_price
 from .pact_platform_tiers import PLATFORM_TIERS, allowed_formats_for_tier, format_family, platform_tier
-from .pact_v2_binder import PhysicalSchedule, ReplayBindingCache, WorkloadSpec, replay_pareto_v2
+from .pact_v2_binder import PhysicalSchedule, ReplayBindingCache, WorkloadSpec, replay_pareto_v2, verify_frontier_v2
 from .pact_v2_cli import replay_proposal_bytes
 from .pact_v2_promotion import frontier_observations, whole_model_bpp
 
@@ -339,8 +339,10 @@ def _adaptive_topology(priced, price_dir, plan, bound, combined):
 def _stage3_inputs(priced, price_dir, sources, combined, solve, catalog_doc=None):
     inputs = priced["inputs"]
     root = Path(priced["input_directory"])
-    require(all(inputs[k]["sha256"] == solve[k]["sha256"] for k in ("scope", "receipt"))
-            and priced["schedule"]["sha256"] == solve["schedule"]["sha256"], "solve and price inputs differ")
+    # A campaign joins its stages by real digests. Two null pins are not one input.
+    require(all(is_sha256hex(a["sha256"]) and a["sha256"] == solve[k]["sha256"] for k, a in
+                (("scope", inputs["scope"]), ("receipt", inputs["receipt"]), ("schedule", priced["schedule"]))),
+            "solve and price inputs differ")
     cache = sources["replay_cache"]
     bound, schedule = cache.prices, cache.physical
     require(cache.scope_digest == schedule.scope_digest == priced["scope_digest"], "price schedule scope differs")
@@ -427,11 +429,11 @@ def _ordered_cases(names, verify):
     return ordered_io_windows(names, lambda pool, name: pool.submit(verify, name).result, workers)
 
 
-def _replay_campaign_frontier(root, case, solve, name, sources):
+def _replay_campaign_frontier(root, case, solve, name, sources, check=None):
     raw = pinned_bytes(root, case["frontier"])
     frontier = campaign_json(raw)
     inputs = campaign_case_inputs(solve, solve["cases"][name], **sources)
-    replay_pareto_v2(frontier, raw, case["frontier"]["sha256"], point_id=None, **inputs)
+    (check or replay_pareto_v2)(frontier, raw, case["frontier"]["sha256"], point_id=None, **inputs)
     point_ids = [p["point_id"] for p in frontier["points"]]
     proofs = case["points"]
     require(len(point_ids) == len(proofs) and set(point_ids) == proofs.keys(), f"{name}: replay point roster differs")
@@ -585,7 +587,7 @@ def report_campaign(spec, base, output, *, spec_base=None, replay_recipe=None):
     schedule = (publish(price_dir, priced["schedule"], "schedule.json") if history else
                 write(output, track / "schedule.json", schedule_raw))
     del schedule_raw
-    require(schedule["sha256"] == solved["inputs"]["schedule"]["sha256"]
+    require(schedule["sha256"] == solved["inputs"]["schedule"]["sha256"] and is_sha256hex(inputs["receipt"]["sha256"])
             and inputs["receipt"]["sha256"] == solved["inputs"]["receipt"]["sha256"], "solve and price inputs differ")
     owner_index = _replay_owner_index(receipt, None if history else physical)
     cases = {}
@@ -595,7 +597,8 @@ def report_campaign(spec, base, output, *, spec_base=None, replay_recipe=None):
         case = solved["cases"][name]
         if history:
             return read_pin(solved_dir, case["frontier"])
-        return _replay_campaign_frontier(solved_dir, case, solve, name, sources)
+        # Reprice the recorded points without a search. replay_pareto_v2 remains the full audit.
+        return _replay_campaign_frontier(solved_dir, case, solve, name, sources, verify_frontier_v2)
 
     for name, frontier in _ordered_cases(solved["cases"], verify):
         case = solved["cases"][name]
@@ -622,7 +625,6 @@ def report_campaign(spec, base, output, *, spec_base=None, replay_recipe=None):
                                     role_digest([r["blob_sha256"] for r in catalog_roles(catalogue, fmt, u)])
                                     for u, fmt in mapping.items()},
                 source_wire_sha256={u: combined[u][fmt]["wire_sha256"] for u, fmt in mapping.items()})
-            live = proof["resident_by_rank"]
             if priced["shared_bf16_bytes"]:
                 proof["shared_bf16_bytes"] = priced["shared_bf16_bytes"]
                 proof["wire_bytes_including_shared_bf16"] = point["wire_bytes"] + priced["shared_bf16_bytes"]

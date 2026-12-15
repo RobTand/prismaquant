@@ -4,7 +4,7 @@ use crate::{
     model::{Fold, Mask, maxima, minima},
 };
 use indexmap::{IndexMap, IndexSet};
-use num::{BigInt as I, BigRational as Q, Integer, One, Signed, Zero};
+use num::{BigInt as I, BigRational as Q, Integer, One, Signed, ToPrimitive, Zero};
 use std::collections::HashSet;
 
 type Weights = Vec<Q>;
@@ -303,6 +303,240 @@ impl Relaxation<'_> {
     }
 }
 
+// One greedy step cuts the capped excess at the least loss per unit, ties to (after, block, code,
+// option). `exact` states that rule in rationals. `fast` ranks the same candidates in i128 and f64,
+// then decides in rationals every candidate the floats cannot separate, so both pick the same move.
+struct Repair<'a> {
+    fold: &'a Fold<'a>,
+    axes: Vec<usize>,
+    factors: Vec<I>,
+    table: Option<Table>,
+    scale: Option<Vec<f64>>,
+}
+
+// Option losses and capped axis sums in option order, all within BOUND. Block i owns
+// options start[i]..start[i + 1]. A sum of three such values cannot leave i128.
+struct Table {
+    start: Vec<usize>,
+    loss: Vec<i128>,
+    sums: Vec<i128>,
+    width: usize,
+    // Per axis: the largest sum minus the smallest, the most any move can add.
+    spread: Vec<i128>,
+}
+const BOUND: u128 = 1 << 124;
+
+// A float sum of k <= 1000 rounded products of `float` values is within (k + 8) * 2^-53 < 1e-12
+// of its terms' size.
+const SLACK: f64 = 1e-12;
+
+// Within 6 * 2^-53 of x. A plain i128 cast calls a slow software routine.
+fn float(x: i128) -> f64 {
+    match i64::try_from(x) {
+        Ok(v) => v as f64,
+        Err(_) => (x >> 64) as i64 as f64 * 18_446_744_073_709_551_616.0 + x as u64 as f64,
+    }
+}
+
+fn small(z: &Z) -> Option<i128> {
+    match z {
+        Z::Small(n) if n.unsigned_abs() <= BOUND => Some(*n),
+        _ => None,
+    }
+}
+
+impl Table {
+    fn new(fold: &Fold, axes: &[usize]) -> Option<Self> {
+        let mut t = Table {
+            start: vec![0],
+            loss: vec![],
+            sums: vec![],
+            width: axes.len(),
+            spread: vec![],
+        };
+        for menu in &fold.menus {
+            for o in menu {
+                t.loss.push(small(&o.sums[0])?);
+                for &j in axes {
+                    t.sums.push(small(&o.sums[j])?);
+                }
+            }
+            t.start.push(t.loss.len());
+        }
+        t.spread = (0..t.width)
+            .map(|j| {
+                let column = || t.sums.iter().skip(j).step_by(t.width);
+                column().max().unwrap_or(&0) - column().min().unwrap_or(&0)
+            })
+            .collect();
+        (axes.len() <= 1000).then_some(t)
+    }
+    fn row(&self, o: usize) -> &[i128] {
+        &self.sums[o * self.width..(o + 1) * self.width]
+    }
+}
+
+impl<'a> Repair<'a> {
+    fn new(fold: &'a Fold<'a>, axes: &[usize], room: &[Z]) -> Self {
+        let factors = units(room.iter().map(Z::big));
+        let scale = factors
+            .iter()
+            .map(|k| k.to_f64().filter(|x| x.is_finite() && *x > 0.0))
+            .collect();
+        Self {
+            fold,
+            axes: axes.to_vec(),
+            factors,
+            table: Table::new(fold, axes),
+            scale,
+        }
+    }
+
+    // The excess the move from `base` to `sums` removes: sum of factor * (max(g, 0) - max(g + sums - base, 0)).
+    fn cut(&self, gaps: &[i128], sums: &[i128], base: &[i128]) -> I {
+        let pos = |v: I| v.max(I::zero());
+        (gaps.iter().zip(sums).zip(base).zip(&self.factors))
+            .map(|(((&g, &s), &b), k)| (pos(I::from(g)) - pos(I::from(g) + s - b)) * k)
+            .sum()
+    }
+
+    fn exact(&self, gaps: &[Z], chosen: &[usize]) -> Option<(usize, usize)> {
+        let f = self.fold;
+        let excess: I = gaps
+            .iter()
+            .zip(&self.factors)
+            .map(|(g, k)| g.max(&ZERO).big() * k)
+            .sum();
+        let mut best = None;
+        for (i, (menu, &old)) in f.menus.iter().zip(chosen).enumerate() {
+            let base = &menu[old].sums;
+            for (a, o) in menu.iter().enumerate() {
+                let after: I = gaps
+                    .iter()
+                    .zip(&self.axes)
+                    .zip(&self.factors)
+                    .map(|((g, &j), k)| (&(g + &o.sums[j]) - &base[j]).max(ZERO).big() * k)
+                    .sum();
+                let loss = (&o.sums[0] - &base[0]).big();
+                let merit = if after < excess {
+                    Q::new(loss, &excess - &after)
+                } else if after.is_zero() && excess.is_zero() && loss.is_negative() {
+                    Q::from_integer(loss)
+                } else {
+                    continue;
+                };
+                let key = (merit, after, i, &o.code, a);
+                if best.as_ref().is_none_or(|b| &key < b) {
+                    best = Some(key);
+                }
+            }
+        }
+        best.map(|(_, _, i, _, a)| (i, a))
+    }
+
+    // None asks for the exact rule: a price outside BOUND or a factor outside f64.
+    fn fast(&self, gaps: &[Z], chosen: &[usize]) -> Option<Option<(usize, usize)>> {
+        let t = self.table.as_ref()?;
+        let g: Vec<i128> = gaps.iter().map(small).collect::<Option<_>>()?;
+        let code = |i: usize, a: usize| &self.fold.menus[i][a].code;
+        // An axis that no move can take over its cap has no excess and cuts none.
+        let live: Vec<usize> = (0..t.width).filter(|&j| g[j] + t.spread[j] > 0).collect();
+        let blocks =
+            || (0..chosen.len()).map(|i| (i, t.start[i], t.start[i + 1], t.start[i] + chosen[i]));
+        if g.iter().all(|&x| x <= 0) {
+            // Feasible: only a move that stays within every cap and lowers the loss qualifies.
+            let mut best: Option<(i128, usize, usize)> = None;
+            for (i, first, end, old) in blocks() {
+                let base = t.row(old);
+                for o in first..end {
+                    let (loss, a) = (t.loss[o] - t.loss[old], o - first);
+                    let fits = || live.iter().all(|&j| g[j] + t.row(o)[j] - base[j] <= 0);
+                    let wins = |(l, bi, ba): (i128, usize, usize)| {
+                        (loss, i)
+                            .cmp(&(l, bi))
+                            .then_with(|| code(i, a).cmp(code(bi, ba)))
+                            .then(a.cmp(&ba))
+                            .is_lt()
+                    };
+                    if loss < 0 && fits() && best.is_none_or(wins) {
+                        best = Some((loss, i, a));
+                    }
+                }
+            }
+            return Some(best.map(|(_, i, a)| (i, a)));
+        }
+        let scale = self.scale.as_ref()?;
+        let over: Vec<i128> = g.iter().map(|&x| x.max(0)).collect();
+        let mut band = Vec::new();
+        let mut ceiling = f64::INFINITY;
+        for (i, first, end, old) in blocks() {
+            let base = t.row(old);
+            for o in first..end {
+                let (mut cut, mut size) = (0f64, 0f64);
+                let row = t.row(o);
+                for &j in &live {
+                    let r = over[j] - (g[j] + row[j] - base[j]).max(0);
+                    if r != 0 {
+                        let term = scale[j] * float(r);
+                        cut += term;
+                        size += term.abs();
+                    }
+                }
+                // No axis moves, so after == excess.
+                if size == 0.0 {
+                    continue;
+                }
+                let err = size * SLACK;
+                if !err.is_finite() {
+                    return None;
+                }
+                let (exact, cut, rel) = if cut.abs() > err * 1e6 {
+                    if cut < 0.0 {
+                        continue;
+                    }
+                    (None, cut, err / cut)
+                } else {
+                    let x = self.cut(&g, t.row(o), base);
+                    if !x.is_positive() {
+                        continue;
+                    }
+                    let v = x.to_f64().filter(|v| v.is_finite())?;
+                    (Some(x), v, SLACK)
+                };
+                let loss = t.loss[o] - t.loss[old];
+                let merit = float(loss) / cut;
+                let width = merit.abs() * (2.0 * rel + SLACK);
+                if !(merit + width).is_finite() {
+                    return None;
+                }
+                // The ceiling only falls, so a candidate above it now stays above it.
+                if merit - width <= ceiling {
+                    ceiling = ceiling.min(merit + width);
+                    band.push((merit - width, i, o, loss, exact));
+                }
+            }
+        }
+        let excess: I = g
+            .iter()
+            .zip(&self.factors)
+            .map(|(&g, k)| I::from(g.max(0)) * k)
+            .sum();
+        Some(
+            band.into_iter()
+                .filter(|c| c.0 <= ceiling)
+                .map(|(_, i, o, loss, exact)| {
+                    let cut = exact
+                        .unwrap_or_else(|| self.cut(&g, t.row(o), t.row(t.start[i] + chosen[i])));
+                    let after = &excess - &cut;
+                    let a = o - t.start[i];
+                    (Q::new(I::from(loss), cut), after, i, code(i, a), a)
+                })
+                .min()
+                .map(|(.., i, _, a)| (i, a)),
+        )
+    }
+}
+
 struct Dual {
     den: Z,
     terms: Vec<(usize, Z)>,
@@ -370,10 +604,12 @@ pub struct Bounds<'a> {
     peaks: Values,
     duals: Vec<Dual>,
     pub incumbent: Option<Z>,
+    // Relaxation, dual tables, seed repair and pair repair, for PACT_SOLVE_RS_PROFILE.
+    pub phases: [std::time::Duration; 4],
 }
 impl<'a> Bounds<'a> {
     pub fn new(f: &'a Fold<'a>, lagrangian: bool) -> Self {
-        let (caps, place) = (&f.req.caps, &f.req.placement);
+        let (caps, place) = (&f.case.caps, &f.req.placement);
         let mut axes = vec![1, 2];
         let mut room = Values::from_iter([&caps.wire - &f.offset[1], &caps.latency - &f.offset[2]]);
         for (r, fixed) in place.fixed.iter().enumerate() {
@@ -408,8 +644,9 @@ impl<'a> Bounds<'a> {
             peaks,
             duals: vec![],
             incumbent: None,
+            phases: Default::default(),
         };
-        if let Some(b) = &f.req.baseline {
+        if let Some(b) = &f.case.baseline {
             s.admit(&f.price(b).vector);
         }
         if lagrangian {
@@ -460,14 +697,21 @@ impl<'a> Bounds<'a> {
             seeds: IndexSet::new(),
         };
         let low: Values = self.axes.iter().map(|&j| self.low[0][j].clone()).collect();
-        self.duals = lp
-            .prices(&low, &self.high[0][0])
+        let mut clock = std::time::Instant::now();
+        let mut lap = |phase: &mut std::time::Duration| {
+            *phase = clock.elapsed();
+            clock = std::time::Instant::now();
+        };
+        let weights = lp.prices(&low, &self.high[0][0]);
+        lap(&mut self.phases[0]);
+        self.duals = weights
             .iter()
             .map(|w| Dual::new(f, &self.axes, &self.room, w))
             .collect();
-        let factors = units(self.room.iter().map(Z::big));
+        lap(&mut self.phases[1]);
+        let repair = Repair::new(f, &self.axes, &self.room);
         let mut seen = HashSet::new();
-        let mut best_seed = f.req.baseline.clone();
+        let mut best_seed = f.case.baseline.clone();
         for mut chosen in lp.seeds {
             for step in 0..=2 * f.menus.len() {
                 if !seen.insert(chosen.clone()) {
@@ -483,48 +727,21 @@ impl<'a> Bounds<'a> {
                     break;
                 }
                 let gaps = f.gaps(&vector);
-                let excess: I = gaps
-                    .iter()
-                    .zip(&factors)
-                    .map(|(g, k)| g.max(&ZERO).big() * k)
-                    .sum();
-                let mut best = None;
-                for (i, (menu, &old)) in f.menus.iter().zip(&chosen).enumerate() {
-                    let base = &menu[old].sums;
-                    for (a, o) in menu.iter().enumerate() {
-                        let after: I = gaps
-                            .iter()
-                            .zip(&self.axes)
-                            .zip(&factors)
-                            .map(|((g, &j), k)| (&(g + &o.sums[j]) - &base[j]).max(ZERO).big() * k)
-                            .sum();
-                        let loss = (&o.sums[0] - &base[0]).big();
-                        let merit = if after < excess {
-                            Q::new(loss, &excess - &after)
-                        } else if after.is_zero() && excess.is_zero() && loss.is_negative() {
-                            Q::from_integer(loss)
-                        } else {
-                            continue;
-                        };
-                        let key = (merit, after, i, &o.code, a);
-                        if best.as_ref().is_none_or(|b| &key < b) {
-                            best = Some(key);
-                        }
-                    }
-                }
-                if let Some((_, _, i, _, a)) = best {
-                    chosen[i] = a;
-                } else {
-                    break;
+                let next = repair.fast(&gaps, &chosen);
+                match next.unwrap_or_else(|| repair.exact(&gaps, &chosen)) {
+                    Some((i, a)) => chosen[i] = a,
+                    None => break,
                 }
             }
         }
+        lap(&mut self.phases[2]);
         if f.menus.len() > 1
             && lp.active.len() >= 2
             && let Some(chosen) = best_seed
         {
             self.repair_pairs(chosen);
         }
+        lap(&mut self.phases[3]);
     }
 
     // A pair can exchange scarce resources even when neither single change fits.
@@ -606,7 +823,7 @@ impl<'a> Bounds<'a> {
             .zip(&self.room)
             .filter_map(|(&j, r)| {
                 let placement = j >= 3
-                    && f.req.caps.placement.as_ref().is_some_and(|c| {
+                    && f.case.caps.placement.as_ref().is_some_and(|c| {
                         f.req
                             .placement
                             .at(j - 3, &(&upper[j] + &f.offset[j]), &self.peaks)
@@ -622,7 +839,7 @@ impl<'a> Bounds<'a> {
             .iter()
             .zip(&self.room)
             .all(|(&j, r)| &s[j] + &low[j] <= *r)
-            && self.fold.req.caps.placement.as_ref().is_none_or(|c| {
+            && self.fold.case.caps.placement.as_ref().is_none_or(|c| {
                 c.iter().enumerate().all(|(r, cap)| {
                     self.fold.req.placement.at(
                         r,
@@ -641,5 +858,97 @@ impl<'a> Bounds<'a> {
             let initial = &(&d.den * &gap) + &d.suffix[i][exit];
             d.terms.iter().fold(initial, |v, (j, k)| &v + &(k * &s[*j])) > d.cap
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Budget, Request};
+    use serde_json::json;
+
+    // A small deterministic generator, so a failure names its seed.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self, n: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 33) % n
+        }
+        fn signed(&mut self, n: i128) -> i128 {
+            self.next(2 * n as u64 + 1) as i128 - n
+        }
+    }
+
+    fn request(rng: &mut Lcg, ranks: usize, scale: i128) -> String {
+        let blocks: Vec<_> = (0..2 + rng.next(4))
+            .map(|i| {
+                (0..2 + rng.next(4))
+                    .map(|k| {
+                        let mut amounts = vec![json!(rng.signed(4) * scale)];
+                        amounts.extend((0..1 + ranks).map(|_| json!(rng.signed(5) * scale)));
+                        json!({"assignment": [[format!("m{i}"), format!("f{k}")]], "amounts": amounts,
+                               "phases": [rng.signed(6) * scale], "peaks": vec![0; 2 * ranks],
+                               "needs": [], "entry": [0], "exit": [0]})
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let caps: Vec<_> = (0..ranks)
+            .map(|_| json!(rng.next(6) as i128 * scale))
+            .collect();
+        json!({
+            "schema": "prismaquant.pact_solve.request.v1", "goal": "optimum",
+            "limits": {"max_states": 100, "max_transitions": 100000, "max_dominance_checks": 100000, "use_lagrangian": true},
+            "caps": {"wire": rng.next(8) as i128 * scale, "latency": rng.signed(8) * scale, "resident": caps, "placement": null},
+            "placement": {"fixed": vec![0; ranks], "charge_activation": true, "non_step_peak": null},
+            "blocks": blocks, "edges": [], "families": [], "prices": [], "fixed_ids": [], "fixed": vec![0; 1 + ranks],
+            "weights": [[1, 1]], "checkpoints": [[[], [0]]], "tuple_extensions": 0, "baseline": null
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn fast_repair_picks_the_exact_move() {
+        let (mut compared, mut fallback) = (0, 0);
+        for seed in 0..400u64 {
+            let mut rng = Lcg(seed);
+            let ranks = 1 + rng.next(3) as usize;
+            let scale = [1, 1, 3, 1 << 40, 1 << 100][rng.next(5) as usize];
+            let mut req: Request = serde_json::from_str(&request(&mut rng, ranks, scale)).unwrap();
+            let cases = req.cases().unwrap();
+            req.validate().unwrap();
+            let mut budget = Budget::new(&cases[0].limits, ZERO);
+            let f = Fold::new(&req, &cases[0], &mut budget).unwrap();
+            let bounds = Bounds::new(&f, false);
+            let repair = Repair::new(&f, &bounds.axes, &bounds.room);
+            for _ in 0..40 {
+                let chosen: Vec<_> = f
+                    .menus
+                    .iter()
+                    .map(|m| rng.next(m.len() as u64) as usize)
+                    .collect();
+                let mut gaps = f.gaps(&f.price(&chosen).vector);
+                for g in &mut gaps {
+                    // Mix true gaps with ties at zero, small offsets and values beyond i128.
+                    *g = match rng.next(6) {
+                        0 => ZERO,
+                        1 => Z::Small(rng.signed(3) * scale),
+                        2 if rng.next(8) == 0 => Z::from(I::from(i128::MAX) * 4),
+                        _ => g.clone(),
+                    };
+                }
+                match repair.fast(&gaps, &chosen) {
+                    Some(fast) => {
+                        assert_eq!(fast, repair.exact(&gaps, &chosen), "seed {seed}");
+                        compared += 1;
+                    }
+                    None => fallback += 1,
+                }
+            }
+        }
+        assert!(compared > 10_000 && fallback > 0, "{compared} {fallback}");
     }
 }
