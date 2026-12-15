@@ -26065,7 +26065,17 @@ The plan or price request maps `mixed_specs` to module names or zero-based plan 
 A `dense_mixed` spec names producer roles in order.
 For Qwen4 `in_proj_qkvz`, `member_wire_roles` groups q, k, and v under `in_proj_qkv` and z under `in_proj_z`.
 A `routed_mixed` spec selects `per_projection`, `per_expert`, or `expert_strata`.
-Gate and up share one rung. Down can use a different rung. E2M1 requires one projection profile across all experts.
+Gate and up share one rung and one weight scale group. Down can use a different rung.
+The optional suffix in `TESSERA_E2M1_K2_R512_S64` selects 64 columns per LUT scale.
+Put the suffix before the activation operator. Only E2M1x2 accepts 16, 32, 64, 128 or 256.
+The suffix overrides the plan's `scale_group_k`. Without either setting, the producer uses 16.
+A rank must have even rows and a whole number of groups per row. Embeddings require 16.
+Stage 1 keeps separate wire identities and scale fits for each group size.
+Stage 2 records explicit groups in role order in `reference_scale_group_k`. Legacy captures omit this field.
+Stage 3 prices each scale plane at four bits per group. It keeps the full candidate name through replay.
+Each routed expert class shares one rate and scale profile for gate/up and down.
+A stack with different group sizes requires Tessera's per-class metadata API and `unit_scale_group_k` export support.
+Separate stacks can each use a different uniform group size. The existing runtime and serving gates still apply.
 A `rate_bracket` spec adds the modeled uniform interior rates to the block menu.
 
 Stage 3 can select a balanced `workload_ms` point and replay its per-member assignment.
@@ -38211,7 +38221,7 @@ Allocation verifies the same scope against the plan before it accepts a price.
 PACT matches quality anchors, physical receipts, and shape timings by activation operator.
 A T2 quality anchor must carry the full activation identity from Joint AURA, including its verified row-term binding.
 Timing rows and pools with an omitted operator apply to legacy T1.
-The same weight recipe and rate share one render, one wire digest, and one weight cache entry.
+The same weight recipe, rate and scale group share one render, one wire digest, and one weight cache entry.
 
 For T2, Joint AURA computes `dx = QDQ_ID(x) - x` in FP32 before it computes the activation and mixed projections.
 Assignment KL reads the active format on each forward, including a frozen-format override.

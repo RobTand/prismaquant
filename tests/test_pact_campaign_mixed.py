@@ -215,6 +215,29 @@ def test_qkvz_refuses_foreign_owners_and_slices(tmp_path, change):
         deployed(plan, topology, {"modules":{QKVZ:dict(roles=roles)}})
 
 
+def test_routed_export_scale_groups(tmp_path, monkeypatch):
+    from tessera import serving_plan
+
+    module = "model.layers.0.mlp.experts"
+    members = [f"{module}.{e}.{p}_proj" for e in range(2) for p in ("gate", "up", "down")]
+    choices = {m: FP4 + "_R512_S" + ("256" if i < 3 else "16") for i,m in enumerate(members)}
+    with pytest.raises(ValueError, match="mixed scale_group_k"):
+        do_export(tmp_path, module, choices, routed=True)
+    monkeypatch.setattr("prismaquant.activation_operators.e2m1_per_class_scale_group_k_supported", lambda: True)
+    def validate(entries):
+        entry = entries[module]
+        assert entry["scale_group_k"] == 256
+        assert entry["unit_scale_group_k"] == dict.fromkeys(members[3:], 16)
+        validate_serving_plan({module: {k:v for k,v in entry.items() if "scale_group_k" not in k}})
+    monkeypatch.setattr(serving_plan, "validate_serving_plan", validate)
+    plan, topo, _ = do_export(tmp_path, module, choices, routed=True)
+    roles = [dict(tensor=m+".weight", role=m.rsplit(".",1)[1], rows=256, cols=256, q256=512,
+                  scale_group_k=256, expert=i//3) for i,m in enumerate(members)]
+    manifest = dict(modules={module:dict(family="TESSERA_NVFP4", roles=roles, source_layout="unpacked_per_expert")})
+    _, assignment = deployed(plan, topo, manifest)
+    assert assignment == dict.fromkeys(members, FP4 + "_R512_S256")
+
+
 def test_qkvz_wire_roles_match_tessera_partition_members():
     from tessera.serving.dense_ownership import partition_members
     from tests.pact_v2_fixtures import QKVZ, QKVZ_UNITS

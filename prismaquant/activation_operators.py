@@ -1,5 +1,8 @@
 """Activation operator metadata and pricing keys."""
 from functools import lru_cache
+import re
+
+LUT_SCALE_GROUP_K = (16, 32, 64, 128, 256)
 
 NVFP4_T2 = "e2m1_group16_ue4m3_dynamic_t2"
 FP8_T2 = "e4m3_per_row_unfloored_t2"
@@ -89,15 +92,38 @@ def candidate_activation(name: str) -> str | None:
     return name.partition("@")[2] if name.startswith("TESSERA_") and "@" in name else None
 
 
-def candidate_format(name: str, operator: str | None = None) -> str:
+def candidate_scale_group_k(name: str) -> int | None:
+    """Read the weight scale group. Activation groups are independent."""
     base = weight_format(name)
+    if "_S" not in base or (not base.startswith("TESSERA_") and not re.search(r"_S[0-9]+$", base)):
+        return None
+    match = re.fullmatch(r"TESSERA_E2M1_K2_R[1-9][0-9]*_S([1-9][0-9]*)", base)
+    if not match or int(match[1]) not in LUT_SCALE_GROUP_K:
+        raise ValueError(f"invalid scale_group_k suffix in {name!r}")
+    return int(match[1])
+
+
+def base_rate_format(name: str) -> str:
+    base = weight_format(name)
+    return base if candidate_scale_group_k(base) is None else base.rsplit("_S", 1)[0]
+
+
+def candidate_format(name: str, operator: str | None = None, *, scale_group_k: int | None = None) -> str:
+    base = weight_format(name)
+    k = candidate_scale_group_k(base)
+    if scale_group_k is not None:
+        if type(scale_group_k) is not int or k not in (None, scale_group_k):
+            raise ValueError(f"{name}: conflicting scale_group_k {scale_group_k!r}")
+        if k is None:
+            base = f"{base}_S{scale_group_k}"
+            candidate_scale_group_k(base)
     encoded = candidate_activation(name)
     if encoded is not None and operator is not None and operator != encoded:
         raise ValueError(f"{name}: conflicting activation_contract {operator!r}")
     operator = encoded if encoded is not None else operator
     if operator is None:
         return base
-    selected = resolve_activation_contract(base.rsplit("_R", 1)[0], operator)
+    selected = resolve_activation_contract(base_rate_format(base).rsplit("_R", 1)[0], operator)
     return base if activation_quant_method(selected) == TESSERA_QUANT_METHODS[0] else f"{base}@{selected}"
 
 
@@ -128,3 +154,33 @@ def _tessera_e2m1_multiclass_capable() -> bool:
 def e2m1_multiclass_supported() -> bool:
     """True iff the installed Tessera package admits multi-class CUDA E2M1 routed stacks (#2736)."""
     return _tessera_e2m1_multiclass_capable()
+
+
+@lru_cache(maxsize=1)
+def e2m1_per_class_scale_group_k_supported() -> bool:
+    """Check the producer API without loading the serving stack."""
+    import ast
+    from importlib.resources import files
+
+    src = files("tessera").joinpath("expert_classes.py").read_text(encoding="utf-8")
+    return any(isinstance(node, ast.FunctionDef) and node.name == "build_expert_metadata"
+               and any(arg.arg == "scale_group_k" for arg in (*node.args.args, *node.args.kwonlyargs))
+               for node in ast.parse(src).body)
+
+
+def require_routed_scale_groups(groups):
+    if len(set(groups)) > 1 and not e2m1_per_class_scale_group_k_supported():
+        raise ValueError("Tessera does not support mixed scale_group_k within one routed stack")
+
+
+def routed_expert_metadata(rates, groups, **kwargs):
+    """Send expert-major scale matrices only for a mixed stack."""
+    from tessera.expert_classes import build_expert_metadata
+
+    if any(g != u for g, u in groups["w13"]):
+        raise ValueError("gate and up must share one scale_group_k")
+    values = {k for rows in groups.values() for row in rows for k in row}
+    if len(values) > 1:
+        require_routed_scale_groups(values)
+        kwargs["scale_group_k"] = groups
+    return build_expert_metadata(rates, **kwargs)

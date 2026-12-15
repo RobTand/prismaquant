@@ -40,6 +40,7 @@ from .tessera_wire_plan import (
     TESSERA_PLANNED_RELEASE_OVERRIDES, TESSERA_PLANNED_ROTATION,
     _grid_for, _render_wire_recipe,
 )
+from .activation_operators import candidate_scale_group_k
 from .tessera_formats import (
     TesseraFamily,
     parse_tessera_format_name,
@@ -331,6 +332,7 @@ def _encode_planned_unit(
             f"{grid.arity} tuples. The rung is legal; this shape cannot carry it."
         )
 
+    k = candidate_scale_group_k(name) or TESSERA_HALF
     unit = encode_unit(
         weight,
         forests,
@@ -340,8 +342,8 @@ def _encode_planned_unit(
         with_diagonals=TESSERA_PLANNED_DIAGONALS,
         released_positions=TESSERA_PLANNED_RELEASE_OVERRIDES,
         completion=0,
-        group=TESSERA_GROUP,
-        half=TESSERA_HALF,
+        group=max(TESSERA_GROUP, k),
+        half=k,
         # Every encode setting below is the exporter's, read from the
         # exporter: the surrogate prices the bytes that ship (principle 8).
         # ``encode_unit``'s own defaults are the pre-minor-1 wire, kept so old
@@ -459,9 +461,10 @@ def synthesize_tessera_spec(
     # at a documented reference shape, NOT a bound over shapes (a window table
     # costs a whole extra bit per weight on a 64x512 unit and 0.004 on a
     # 2048x4096 one), and nothing prices bytes with it.
-    bpp = artifact_bpp(family, rung, recipe=wire, shape=_LABEL_SHAPE)
+    k = candidate_scale_group_k(name) or TESSERA_HALF
+    bpp = artifact_bpp(family, rung, recipe=wire, shape=_LABEL_SHAPE, scale_group_k=k)
     exact_rate = None
-    shape_rate = TesseraShapeRate(family.name, rung, wire, input_scale_module)
+    shape_rate = TesseraShapeRate(family.name, rung, wire, input_scale_module, k)
     # Descriptive fields for the scale plane the wire carries.  ``s6b`` is an
     # E8M0 byte per 32 plus a nibble per 16; ``lut16`` is a nibble per 16
     # indexing a per-unit E4M3 table; ``channel`` is one fp16 per output row
@@ -474,7 +477,7 @@ def synthesize_tessera_spec(
             group_size=TESSERA_GROUP, scale_bits=8, scale_dtype_name="uint8_e8m0")
     elif plane == "lut16":
         scale_fields = dict(
-            group_size=TESSERA_HALF, scale_bits=4,
+            group_size=k, scale_bits=4,
             scale_dtype_name="uint4_lut16_e4m3")
     else:
         # ``group_size=0`` is the registry's spelling for per-output-channel
@@ -897,6 +900,8 @@ def _tessera_unit_encode_kwargs(format_name, *, activation_kwargs,
     kwargs = dict(grid=_grid_for(family), q256=int(rung),
                   verify=bool(verify),
                   **{key: getattr(wire, key) for key in RECIPE_ENCODE_KEYS})
+    if k := candidate_scale_group_k(format_name):
+        kwargs["scale_group_k"] = k
     if activation_kwargs:
         unknown = sorted(set(activation_kwargs) - set(required))
         if unknown:
@@ -955,6 +960,8 @@ def encode_tessera_units(weights, format_name: str, *, activation_kwargs=None,
         hessian_required=hessian_required, verify=verify, recipe=recipe)
         for inputs in per_unit]
     shared = ("grid", "q256", "verify", *RECIPE_ENCODE_KEYS)
+    if "scale_group_k" in admitted[0]:
+        shared += ("scale_group_k",)
     common = {key: admitted[0][key] for key in shared}
     units = require_tessera_batch_encoder()(
         weights,

@@ -18,12 +18,12 @@ from functools import cached_property, lru_cache
 from itertools import product
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal, NamedTuple, TypeVar
 
 from .contract_checks import Contract, unique_json_object
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex
 from .staged_manifest import open_regular
-from .activation_operators import FP8_T2, candidate_format, e2m1_multiclass_supported, resolve_activation_contract
+from .activation_operators import FP8_T2, candidate_format, candidate_scale_group_k, e2m1_multiclass_supported, resolve_activation_contract
 from .tessera_legal_domain import CONTROL_FAMILIES, PRIMARY_FAMILIES
 
 __all__ = [
@@ -127,9 +127,11 @@ def _positive_coordinate(value, label):
 
 def _scope_mapping(value):
     omitted = ()
-    if isinstance(value, OperatorScope) and (value.activation_contract is None
-            or value.activation_contract == resolve_activation_contract(value.family)):
-        omitted = ("activation_contract",)
+    if isinstance(value, OperatorScope):
+        if value.activation_contract is None or value.activation_contract == resolve_activation_contract(value.family):
+            omitted = ("activation_contract",)
+        if not value.reference_scale_group_k:
+            omitted += ("reference_scale_group_k",)
     elif isinstance(value, ComminglingScope):
         omitted = tuple(k for k in ("serving_source_sha256", "runtime_image") if getattr(value, k) is None)
         if value.graph_mode == "none":
@@ -270,6 +272,24 @@ def role_permutation(
     return tuple(perm)
 
 
+class ScaleRung(NamedTuple):
+    q256: int
+    scale_group_k: int
+
+
+def candidate_rung(fmt, rate):
+    k = candidate_scale_group_k(fmt)
+    return ScaleRung(rate, k) if k else rate
+
+
+def rate_of(rung):
+    return rung.q256 if isinstance(rung, ScaleRung) else rung
+
+
+def scale_of(rung):
+    return rung.scale_group_k if isinstance(rung, ScaleRung) else 16
+
+
 @dataclass(frozen=True)
 class OperatorScope:
     """Module instances with the same rank-local shape, role order and dispatch."""
@@ -285,17 +305,38 @@ class OperatorScope:
     alias: str
     launches: Mapping[str, LaunchPair]
     activation_contract: str | None = None
+    reference_scale_group_k: tuple[int | None, ...] = ()
 
     @property
     def format_scope(self):
-        return self.family, self.reference_rungs, self.activation_contract
+        return self.family, self.coordinates, self.activation_contract
+
+    @property
+    def coordinates(self):
+        if not self.reference_scale_group_k:
+            return self.reference_rungs
+        return tuple(ScaleRung(q, k) if k else q
+                     for q, k in zip(self.reference_rungs, self.reference_scale_group_k, strict=True))
+
+    @property
+    def formats(self):
+        return tuple(map(self.format_for, self.coordinates))
+
+    def format_for(self, rung):
+        return candidate_format(f"{self.family}_R{rate_of(rung)}", self.activation_contract,
+                                scale_group_k=getattr(rung, "scale_group_k", None))
 
     def candidate(self, rung):
-        return candidate_format(f"{self.family}_R{rung}", self.activation_contract)
+        if self.reference_scale_group_k:
+            matches = {q for q in self.coordinates if rate_of(q) == rung}
+            if matches:
+                check.require(len(matches) == 1, "ambiguous scale_group_k for rate")
+                rung = matches.pop()
+        return self.format_for(rung)
 
     @classmethod
     def parse(cls, raw):
-        d = _record_fields(cls, {"activation_contract": None, **check.mapping(raw, where=cls.__name__)})
+        d = _record_fields(cls, {"activation_contract": None, "reference_scale_group_k": (), **check.mapping(raw, where=cls.__name__)})
         check.require(d["structure"] in ("dense", "routed_moe"), "invalid operator structure")
         family = _bound_label(d["family"], _FAMILIES, "operator family")
         operator = d["activation_contract"]
@@ -313,6 +354,13 @@ class OperatorScope:
         for key in ("role_rows", "reference_rungs"):
             d[key] = tuple(_positive_coordinate(x, key) for x in _row_array(d[key], key))
             check.require(len(d[key]) == len(d["role_order"]), f"{key} differs from role_order width")
+        if "reference_scale_group_k" in raw:
+            groups = tuple(_row_array(d["reference_scale_group_k"], "reference_scale_group_k"))
+            check.require(family == "TESSERA_E2M1_K2" and len(groups) == len(d["role_order"]) and any(groups),
+                          "invalid reference_scale_group_k")
+            for q, k in zip(d["reference_rungs"], groups):
+                candidate_format(f"{family}_R{q}", scale_group_k=k)
+            d["reference_scale_group_k"] = groups
         _positive_coordinate(d["columns"], "columns")
         d["launches"] = _receipt_map(d["launches"], "launches", _launch_pair)
         return cls(**d)
@@ -892,6 +940,7 @@ class RoutedClassAdditiveModel:
         check.require(self.admits_classes(k), "wrong routed class-count launch pair")
         total = 0
         for pair, count in zip(pairs, self.routing_histogram):
+            pair = tuple(map(rate_of, pair))
             check.require(len(pair) == 2 and all(type(q) is int for q in pair)
                           and pair[0] in self.w13_deltas and pair[1] in self.w2_deltas, "uncovered expert profile")
             total += count * (self.w13_deltas[pair[0]].delta_ticks + self.w2_deltas[pair[1]].delta_ticks)
@@ -901,7 +950,7 @@ class RoutedClassAdditiveModel:
     def parse(cls, raw, scope, evidence):
         d, op = _model_fields(cls, raw, scope, evidence, "routed_class_additive_v1", "executed_lane_and_routed_classes_v1")
         ref = _positive_coordinate(d["reference_q256"], "reference_q256")
-        check.require(op.structure == "routed_moe" and set(op.reference_rungs) == {ref}, "invalid routed reference")
+        check.require(op.structure == "routed_moe" and set(op.reference_rungs) == {ref} and len(set(op.coordinates)) == 1, "invalid routed reference")
         d["reference_ticks"] = _positive_coordinate(_tick_integer(d["reference_ticks"]), "reference_ticks")
         weights = d["routing_histogram"] = tuple(check.integer(n, where="expert weight", minimum=0)
             for n in _row_array(d["routing_histogram"], "routing_histogram"))
@@ -1033,12 +1082,13 @@ class RateBracketModel:
 
 def covered_coordinates(model, op, rungs):
     """Translate a captured tuple in operator role order to the model's domain."""
+    rates = tuple(map(rate_of, rungs))
     if isinstance(model, RateBracketModel):
-        return rungs if len(set(rungs)) == 1 and rungs[0] in model.covered_rungs else None
+        return rates if len(set(rungs)) == 1 and rates[0] in model.covered_rungs else None
     if isinstance(model, FusedAdditiveModel):
-        return rungs if all(q in domain for q, domain in zip(rungs, model.covered_rungs, strict=True)) else None
+        return rates if all(q in domain for q, domain in zip(rates, model.covered_rungs, strict=True)) else None
     roles = expert_role_indices(op.role_order)
-    if any(rungs[g] != rungs[u] or rungs[g] not in model.w13_deltas or rungs[d] not in model.w2_deltas for g, u, d in roles):
+    if any(rungs[g] != rungs[u] or rates[g] not in model.w13_deltas or rates[d] not in model.w2_deltas for g, u, d in roles):
         return None
     pairs = tuple((rungs[g], rungs[d]) for g, _, d in roles)
     return pairs if model.admits_classes(len(set(pairs))) else None
@@ -1063,7 +1113,7 @@ def _verify_measured_models(models, scope, timings):
                 perm = role_permutation(op.role_order, other.role_order, op.structure, module=module)
                 if perm is None:
                     continue
-                rungs = tuple(other.reference_rungs[i] for i in perm)
+                rungs = tuple(other.coordinates[i] for i in perm)
                 coordinates = covered_coordinates(model, op, rungs)
                 if coordinates is not None:
                     check.require(model.ticks_for(coordinates, lane=model.lane) == ticks,

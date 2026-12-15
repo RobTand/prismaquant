@@ -307,7 +307,8 @@ def canonicalize_format(entry: dict | str | int) -> str:
             # and for legality by ``get_format`` (which parses the rung and
             # refuses an illegal one); this module stays a mapper.
             name = str(entry.get("tessera_format", ""))
-            if not _TESSERA_FORMAT_NAME.fullmatch(name.partition("@")[0]):
+            from .activation_operators import base_rate_format
+            if not _TESSERA_FORMAT_NAME.fullmatch(base_rate_format(name)):
                 raise ValueError(f"unsupported tessera scheme: {entry!r}")
             if "activation_contract" in entry and not isinstance(entry["activation_contract"], str):
                 raise ValueError(f"invalid activation_contract for {name}")
@@ -375,7 +376,8 @@ def canonicalize_format(entry: dict | str | int) -> str:
     if isinstance(entry, str):
         value = entry.lower()
         base, separator, operator = entry.partition("@")
-        if _TESSERA_FORMAT_NAME.fullmatch(base.upper()):
+        from .activation_operators import base_rate_format
+        if _TESSERA_FORMAT_NAME.fullmatch(base_rate_format(base.upper())):
             if separator:
                 return canonicalize_format({"data_type": "tessera", "tessera_format": base.upper(),
                                             "activation_contract": operator})

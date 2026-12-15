@@ -13,7 +13,7 @@ from .pact_campaign_plan import assignment_tag, format_entry
 from .pact_embedding import lookup_bytes, lookup_wire_bytes, rank_bytes, stock_lookup_owners
 from .pact_v2_block import BlockOption, OperatorUse
 from .pact_wire_catalog import stored_bytes
-from .pact_campaign_roles import modeled_roles_digest, role_shape
+from .pact_campaign_roles import modeled_roles_digest, role_expert_metadata, role_shape
 
 
 def campaign_mixed_specs(raw, planned, order):
@@ -37,7 +37,10 @@ def campaign_mixed_specs(raw, planned, order):
 def check_anchor_roles(info, choices, catalog, template):
     """Check each measured wire slice, including the header on each routed projection."""
     roles = info["roles"]
-    require([role_shape(r) for r in roles] == [role_shape(r) for r in template["roles"]],
+    def geometry(rows):
+        return [{k: v for k, v in role_shape(r).items() if k != "scale_group_k"} for r in rows]
+
+    require(geometry(roles) == geometry(template["roles"]),
             "captured wire geometry differs between anchors")
     for (unit, fmt), (_, group) in zip(choices.items(), groupby(roles, key=lambda r: r["tensor"]), strict=True):
         records = catalog_roles(catalog, fmt, unit)
@@ -105,12 +108,20 @@ def wire_cells(module, info, block, specs, catalog, costs, wire, blobs, *, direc
         if local and (tag, fmt) in measured:
             require({i: sum(rank) + sum(headers) for i, rank in enumerate(local)} == anchor_ranks[f"{fmt}/{module}"],
                     f"{module}/{fmt}: catalog differs from captured rank frames")
+        entry = format_entry(fmt)
         start = 0
         for i, (unit, group) in enumerate(zip(members, groups, strict=True)):
             parts = records[start:start+len(group)]
-            rows = [role_shape(r) | dict(q256=int(fmt.partition("@")[0].rsplit("_R", 1)[1]),
+            rows = [role_shape(r) | dict(q256=entry["q256"],
                                          cached_blob_sha256=v["blob_sha256"], blob_bytes=stored_bytes(v))
                     for r, v in zip(group, parts, strict=True)]
+            for row, record in zip(rows, parts, strict=True):
+                if "scale_group_k" in entry:
+                    row["scale_group_k"] = entry["scale_group_k"]
+                elif "scale_group_k" in row:
+                    recipe = record.get("identity", {}).get("recipe", {})
+                    if "scale_group_k" in recipe:
+                        row["scale_group_k"] = recipe["scale_group_k"]
             if routed:
                 rows[0]["blob_bytes"] += headers[i]
             cells[unit, fmt] = rows, ([sum(rank[start:start+len(group)]) for rank in local] if local else [])
@@ -130,11 +141,8 @@ def modeled_frame(option, members, cells, headers, source_module, degree):
                     f"incomplete producer rank cuts for {unit}")
             local = [a + b for a, b in zip(local, rank_sizes, strict=True)]
     if "expert" in rows[0]:
-        from tessera.expert_classes import build_expert_metadata, inverse_expert_ids
-        groups = defaultdict(lambda: defaultdict(list))
-        for role in rows:
-            groups[role["group"]][role["expert"]].append(role["q256"])
-        metadata = build_expert_metadata({g: [values[i] for i in range(len(values))] for g, values in groups.items()})
+        from tessera.expert_classes import inverse_expert_ids
+        metadata = role_expert_metadata(rows)
         storage = inverse_expert_ids(metadata["expert_ids"])
         for i, role in enumerate(rows):
             expert = role["expert"]

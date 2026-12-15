@@ -4,7 +4,7 @@ from dataclasses import asdict, replace
 from fractions import Fraction
 from math import isfinite, prod
 
-from .commingling_receipt import load_commingling_penalties
+from .commingling_receipt import candidate_rung, load_commingling_penalties
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, is_sha256hex
 from .pact_campaign_io import (
     Wave2CRecords, catalog_roles, cell_attests_launch, pin, pinned_bytes, read_pin, recorded_wave2c, recorded_wave2c_runtime,
@@ -122,9 +122,9 @@ def subset_priced_schedule(schedule, allowed, *, fixed_formats=()):
     return schedule | {"blocks": blocks}
 
 
-def captured_price_check(checks, table, scope, key, phase, q, rec, image, m):
+def captured_price_check(checks, table, scope, key, phase, q, rec, image, m, fmt=None):
     op = scope.operators[key]
-    match = checks[key][phase][op.candidate(q)]
+    match = checks[key][phase][fmt or op.candidate(q)]
     pair = rec["symbol"], rec["decoder"]
     require(tuple(match["raw_launch"]) == pair and match["platform"] == rec["platform"]
             and match["agreement"]["runtime"]["image"] == image
@@ -247,10 +247,10 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         for op in receipt.scope.operators.values():
             if op.structure != "routed_moe":
                 continue
-            for i, (unit, q) in enumerate(zip(op.role_order, op.reference_rungs, strict=True)):
+            for i, (unit, q) in enumerate(zip(op.role_order, op.coordinates, strict=True)):
                 for module in op.modules:
                     if ref := ev.get(table_evidence(op, module, i, q)):
-                        parts = wires.inspect(unit, op.candidate(q))
+                        parts = wires.inspect(unit, op.format_for(q))
                         require(parts and len(parts) == 1 and parts[0][1] == ref.sha256,
                                 f"{unit}: served table differs from producer wire")
     emb = inputs.get("embedding")
@@ -343,7 +343,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         for key, operator in census["operators"].items():
             op = receipt.scope.operators[key]
             module, = op.modules
-            formats = [op.candidate(q) for q in op.reference_rungs]
+            formats = op.formats
             fmt = assignment_tag(formats)
             mixed_capture = len(set(formats)) > 1
             require(not mixed_capture or module in mixed_modules, "mixed capture requires a block pricing spec")
@@ -383,13 +383,13 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                         cell_key = codec.sha256(affine_cells[arm,module,phase]["cell"])
                         affine_grids.setdefault(cell_key, rates.copy()).intersection_update(rates)
                     matches = []
-                    for rung in dict.fromkeys(op.reference_rungs):
+                    for rung, role_fmt in dict.fromkeys(zip(op.reference_rungs, formats)):
                         if checks is None:
                             candidate = replace(op, reference_rungs=(rung,) * len(units)) if mixed_capture else op
-                            match = launch_agreement(contract, receipt.scope, candidate, phase, op.candidate(rung), rec,
+                            match = launch_agreement(contract, receipt.scope, candidate, phase, role_fmt, rec,
                                                      image, measured=not historical, m=m, cells=cells)
                         else:
-                            match = captured_price_check(checks, table, receipt.scope, key, phase, rung, rec, image, m)
+                            match = captured_price_check(checks, table, receipt.scope, key, phase, rung, rec, image, m, role_fmt)
                         if not historical:
                             require(match["agreement"]["agrees"] is True and not match["problems"],
                                     f"unqualified measured launch for {key}/{phase}")
@@ -426,7 +426,8 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                 cached = catalog_roles(catalog, choices[unit], unit)
                 shape = role["rows"], role["cols"]
                 require(list(shape) == entry["shape"] and geometry.setdefault(unit, shape) == shape
-                        and op.candidate(role["q256"]) == choices[unit] and isfinite(entry["b2"]) and entry["b2"] >= 0
+                        and (info["role_formats"][unit] if not historical else op.candidate(role["q256"])) == choices[unit]
+                        and isfinite(entry["b2"]) and entry["b2"] >= 0
                         and entry["wire_sha256"] == role_digest([r["source_wire_sha256"] for r in cached]),
                         f"cost or wire differs for {unit}/{fmt}")
                 if op.structure == "routed_moe":
@@ -629,7 +630,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                                       scales, assignment=option.assignment)
                 if use not in censuses:
                     censuses[use] = UniformCensuses(receipt, use)
-                rates = [format_entry(option.assignment[m])["q256"] for m in use.members]
+                rates = [candidate_rung(f, format_entry(f)["q256"]) for f in map(option.assignment.__getitem__, use.members)]
                 size, lanes = modeled_use(censuses[use], rates, option.time_source, phases, use)
                 require(option.resident_bytes[op.rank] == size, "modeled census differs from schedule")
                 references.append(key)

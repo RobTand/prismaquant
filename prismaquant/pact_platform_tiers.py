@@ -37,7 +37,7 @@ _FAMILIES = {alias: family for family, aliases in (
     (_FP4, ("NVFP4", "FP4", "E2M1")), ("INT8", ("TESSERA_INT8_K1", "W8A8_INT8", "DP4A")),
 ) for alias in (family, *aliases)}
 _SUFFIXES = {_BF: (), _FP8: ("A8_DYN", "T2"), _FP4: ("A4_DYN", "T2")}
-_OPTION = re.compile(r"(TESSERA_[A-Z0-9]+_K[0-9]+)_(?:R([1-9][0-9]*)|G(?:0|[1-9][0-9]*))"
+_OPTION = re.compile(r"(TESSERA_[A-Z0-9]+_K[0-9]+)_(?:R([1-9][0-9]*)(?:_S([1-9][0-9]*))?|G(?:0|[1-9][0-9]*))"
                      r"(?:(@|_ACT_|_)([a-zA-Z0-9_]+))?")
 
 
@@ -70,7 +70,7 @@ def tier_admits_family(tier: str, family: str) -> bool:
 
 def format_operator(format_name: str) -> tuple[str, str | None]:
     """Keep the activation operator with the weight family, including legacy option names."""
-    from .activation_operators import FAMILY_ACTIVATIONS, validate_pact_rate
+    from .activation_operators import FAMILY_ACTIVATIONS, candidate_scale_group_k, validate_pact_rate
 
     if isinstance(format_name, str):
         if format_name in _FAMILIES or format_name == "stock":
@@ -78,7 +78,9 @@ def format_operator(format_name: str) -> tuple[str, str | None]:
             return family, FAMILY_ACTIVATIONS.get(family, (None,))[0]
         match = _OPTION.fullmatch(format_name)
         if match:
-            family, rate, marker, suffix = match.groups()
+            family, rate, k, marker, suffix = match.groups()
+            if k:
+                candidate_scale_group_k(f"{family}_R{rate}_S{k}")
             validate_pact_rate(family, int(rate) if rate is not None else None)
             if marker is None:
                 return _FAMILIES[family], FAMILY_ACTIVATIONS.get(family, (None,))[0]

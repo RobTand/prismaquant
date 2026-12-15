@@ -1120,7 +1120,7 @@ class ByteAccount:
 
 def byte_account(
     family: "str | TesseraFamily", rate_q256: int, shape: Sequence[int],
-    *, structure: "str | None" = None, scale_group_k: int = 16,
+    *, structure: "str | None" = None, scale_group_k: int | None = None,
 ) -> ByteAccount:
     """Price the serialized components of one candidate at one shape.
 
@@ -1130,7 +1130,9 @@ def byte_account(
     """
     from .tessera_footprint import tessera_tensor_payload_breakdown
 
-    spec = get_tessera_family(family)
+    from .tessera_formats import pricing_family
+
+    spec, scale_group_k = pricing_family(family, rate_q256, scale_group_k)
     lut_scale_bits_q256(scale_group_k)
     payload = tessera_tensor_payload_breakdown(
         shape, family=spec.name, body_rate_q256=int(rate_q256),

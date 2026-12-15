@@ -257,6 +257,11 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
             require_fixed_source_identity(fixed_source["tensors"], passthrough_identity(frozen, mapped, remainder - swapped))
             for name, (parts_i, modules, schemes, role_units, runtime) in pending.items():
                 shards[name] = _put_shard(root, recipe, name, parts_i, modules=modules, groups=schemes, role_units=role_units)
+                if role_units:
+                    source, = modules
+                    formats = next(info["role_formats"] for info in deployed_modules.values() if info["source_module"] == source)
+                    if any("_S" in f for f in formats.values()):
+                        recipe[name]["role_formats"] = formats
                 if runtime not in modules:
                     recipe[name]["runtime_module"] = runtime
             if components is None:

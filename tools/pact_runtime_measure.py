@@ -86,10 +86,10 @@ def capture_price_checks(contract, census, modules, plan, image):
             coords = census["measurement"]["phases"][phase]
             batch = len(coords["windows"])
             m = batch if is_output_head(modules[name], plan) else batch * coords["context_length"]
-            for q in set(op.reference_rungs):
-                match = launch_agreement(contract, scope, replace(op, reference_rungs=(q,)), phase, op.candidate(q),
+            for q, fmt in set(zip(op.reference_rungs, op.formats)):
+                match = launch_agreement(contract, scope, replace(op, reference_rungs=(q,)), phase, fmt,
                                          records[name], image, measured=True, m=m, cells=cells)
-                checks.setdefault(key, {}).setdefault(phase, {})[op.candidate(q)] = match
+                checks.setdefault(key, {}).setdefault(phase, {})[fmt] = match
     return checks
 
 
@@ -650,13 +650,17 @@ def _measure_arm(stage, spec, base, output):
         rank_files = []
         for r in ranks:
             operators = {}
+            from prismaquant.activation_operators import candidate_scale_group_k
             from prismaquant.pact_campaign_plan import manifest_role_formats
             for m,info in dispatched.items():
                 roles = info["source_roles"]
+                formats, _ = manifest_role_formats(info)
+                groups = list(map(candidate_scale_group_k, formats))
                 operators[labels[r][m]] = dict(rank=r, modules=[m], structure="routed_moe" if "source_layout" in info else "dense",
-                    family=manifest_role_formats(info)[0][0].split("_R")[0], activation_contract=info["contract"], quantizer=info["contract"],
+                    family=formats[0].split("_R")[0], activation_contract=info["contract"], quantizer=info["contract"],
                     role_order=info["member_order"], role_rows=info["local_role_rows"], columns=info["local_shape"][1],
                     reference_rungs=[p["q256"] for p in roles], alias=m,
+                    **(dict(reference_scale_group_k=groups) if any(groups) else {}),
                     launches={ph:[rr[m]["symbol"],rr[m]["decoder"]] for ph,rr in records[r].items()})
             census = dict(**inventories[r], native_extensions=extensions[r], measurement=measurement, operators=operators, arm=spec["arm"], checkpoint_manifest_sha256=manifest_ref["sha256"],
                 isolated_stream_prime_cycles=spec["isolated_stream_prime_cycles"], placement=spec["placement"],

@@ -344,7 +344,7 @@ def fit_routed_class_models(fit_spec, base, *, scope: ComminglingScope, ticks_pe
         op_key, phase = entry["operator"], entry["phase"]
         require(op_key in scope.operators and phase in scope.phases, f"unknown routed fit operator/phase {op_key}/{phase}")
         op = scope.operators[op_key]
-        require(op.structure == "routed_moe" and len(set(op.reference_rungs)) == 1,
+        require(op.structure == "routed_moe" and len(set(op.coordinates)) == 1,
                 f"routed_class_fit requires a uniform routed reference operator: {op_key}")
         ref_q = op.reference_rungs[0]
         lane = entry["lane"]
@@ -838,7 +838,7 @@ def assemble_stage2(spec, base, output):
                     geom = (op["structure"], tuple(op["role_rows"]), op["columns"])
                     require(group_geometry.setdefault((r, group), geom) == geom,
                             f"topology group_name {group!r} pools heterogeneous operator geometry at {name}")
-            launches = {name: (op["family"], op["launches"]) for name, op in by_name.items()}
+            launches = {name: (op["family"], op["launches"], op.get("reference_scale_group_k")) for name, op in by_name.items()}
             require(arm_launches in (None, launches), "different native launches across ranks")
             arm_launches = launches
         graph_mode = runtime.get("graph_mode", "none")
@@ -852,7 +852,8 @@ def assemble_stage2(spec, base, output):
         trace = combined[0]["order"]
         require(set(trace) == variable.keys() and placement_layout([variable[m]["family"] for m in trace]) == layout,
                 "placement layout differs from the measured operator order")
-        identity = tuple((m, by_name[m]["family"], by_name[m]["reference_rungs"], by_name[m].get("activation_contract")) for m in trace)
+        identity = tuple((m, by_name[m]["family"], by_name[m]["reference_rungs"], by_name[m].get("activation_contract"),
+                          *([by_name[m]["reference_scale_group_k"]] if "reference_scale_group_k" in by_name[m] else ())) for m in trace)
         assignments[split].add(codec.sha256(identity))
         require(assignments["fit"].isdisjoint(assignments["gate"]), "held-out assignment duplicates fit")
         for phase in phases:
@@ -974,7 +975,8 @@ def assemble_stage2(spec, base, output):
     boundary_rows = [dict(phase=ph,edge=edge,left=left,right=right,observation=dict(**paired_observation(pool_boundary_observations(v)),
                      evidence="protocol",aa_evidence="protocol")) for (ph,edge,left,right),v in boundaries.items()]
     mixed_specs = spec.get("mixed_specs", plan.get("mixed_specs", {}))
-    mixed_capture = any(len(set(op["reference_rungs"])) > 1 for op in operators.values())
+    mixed_capture = any(len(set(op["reference_rungs"])) > 1 or len(set(op.get("reference_scale_group_k", ()))) > 1
+                        for op in operators.values())
     ticks_per_ms = 1_000_000
     if mixed_specs or mixed_capture:
         rows = _whole_tuple_observations(censuses, synchronous, operators, ticks_per_ms)

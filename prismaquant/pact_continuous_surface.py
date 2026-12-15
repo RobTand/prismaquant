@@ -12,7 +12,7 @@ import numpy as np
 from scipy.optimize import brentq, isotonic_regression
 
 from .activation_operators import (
-    FAMILY_ACTIVATIONS, candidate_activation, candidate_format, resolve_activation_contract, weight_format,
+    FAMILY_ACTIVATIONS, base_rate_format, candidate_activation, candidate_format, resolve_activation_contract, weight_format,
 )
 from .digests import bytes_sha256hex, chunks_sha256hex
 
@@ -78,7 +78,7 @@ def _parse_format_lane(fmt: str) -> tuple[str, str, int]:
     if not isinstance(fmt, str) or not fmt.startswith("TESSERA_"):
         raise ValueError(f"unknown Tessera catalog format {fmt!r}")
     base = weight_format(fmt)
-    fam, sep, rate_str = base.rpartition("_R")
+    fam, sep, rate_str = base_rate_format(base).rpartition("_R")
     if not sep or not rate_str.isdigit() or (len(rate_str) > 1 and rate_str.startswith("0")):
         raise ValueError(f"unknown Tessera catalog format {fmt!r}")
     if fam not in FAMILY_ACTIVATIONS:

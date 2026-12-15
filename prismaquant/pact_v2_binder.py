@@ -12,7 +12,7 @@ from pathlib import Path
 from threading import Lock
 
 from .commingling_receipt import (
-    ComminglingReceipt, LaunchPair, check as receipt_check, exact_receipt_json, load_commingling_penalties, role_names_match, verify_coverage,
+    ComminglingReceipt, LaunchPair, candidate_rung, check as receipt_check, exact_receipt_json, load_commingling_penalties, role_names_match, verify_coverage,
 )
 from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, canonical_json
@@ -295,8 +295,8 @@ class _Inventory:
             op = receipt.scope.operators[key]
             by_module[m].add(op.format_scope)
             if op.family != "stock":
-                for rung in set(op.reference_rungs):
-                    _bound_tessera_rate(op.candidate(rung), op.structure)
+                for fmt in set(op.formats):
+                    _bound_tessera_rate(fmt, op.structure)
                 owner_families.add(op.family)
         for m, specs in by_module.items():
             coverage.require(len(specs) == 1, f"fixed owner format mismatch across ranks for {m}")
@@ -364,8 +364,9 @@ def _bind_option(receipt, labels, option, whole_ticks, rank_owners, inventory, l
             if parsed:
                 coverage.require(resolve_activation_contract(op.family, candidate_activation(fmt)) == op.activation_contract,
                                  f"{member}/{fmt}: operator activation_contract mismatch")
-                rungs.append(parsed[1])
-        other_rungs = bool(rungs) and tuple(rungs) != op.reference_rungs
+                rungs.append(candidate_rung(fmt, parsed[1]))
+        formats = tuple(option.assignment[m] for m in binding.members)
+        other_rungs = bool(rungs) and tuple(rungs) != op.coordinates
         if not other_rungs:
             at_reference.add((key, module))
         launches[key] = dict(op.launches)
@@ -373,7 +374,7 @@ def _bind_option(receipt, labels, option, whole_ticks, rank_owners, inventory, l
         modeled = source in ("lane_additive_fused_v1", "routed_class_additive_v1", "rate_bracket_v1")
         if source == "measured_whole_tuple":
             coverage.require(not other_rungs, f"{key}: measured whole-tuple rungs differ")
-        mixed = len(set(rungs)) > 1
+        mixed = len(set(formats)) > 1
         if receipt.inventory_basis == "resident_tensors" and (other_rungs or modeled or mixed):
             coverage.require((modeled or source == "measured_whole_tuple") and option.resident_bytes is not None
                              and len(binding.members) == len(option.assignment), f"{key}: full census does not cover {rungs}")
@@ -448,12 +449,12 @@ def _check_site_bindings(receipt, labels, option, groups):
             uses = groups[group]
             if tuple(b.operator for b, _ in uses) != readers:
                 actual = [(role, option.assignment[m]) for b, op in uses for role, m in zip(op.role_order, b.members)]
-                reference = [(role, op.candidate(q)) for op in ops for role, q in zip(op.role_order, op.reference_rungs)]
+                reference = [(role, fmt) for op in ops for role, fmt in zip(op.role_order, op.formats)]
                 coverage.require(len(uses) == 1 and actual == reference, f"{p}/{site}: fused reader tuple mismatch")
             if receipt.measured_tuples:
                 if tuple(b.operator for b, _ in uses) == readers:
                     modules = [b.module if op.family == "stock" or all(
-                        option.assignment[m] == op.candidate(q) for m, q in zip(b.members, op.reference_rungs, strict=True)
+                        option.assignment[m] == fmt for m, fmt in zip(b.members, op.formats, strict=True)
                     ) else None for b, op in uses]
                 else:
                     # A fused owner can use the isolated prices of separate site readers.

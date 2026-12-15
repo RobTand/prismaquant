@@ -1953,6 +1953,12 @@ def test_campaign_wire_scale_options(tmp_path):
 
     spec["embedding_format"] = STATIC_NVFP4
     lookup, _ = build(dict(scale_group_k=16))
+    spec["embedding_format"] = STATIC_NVFP4 + "_S16"
+    assert campaign_json(build(dict(scale_group_k=64))[0])["embedding"]["entry"]["scale_group_k"] == 16
+    spec["embedding_format"] = STATIC_NVFP4 + "_S32"
+    with pytest.raises(ValueError, match="E2M1x2 embedding requires scale_group_k=16"):
+        build({})
+    spec["embedding_format"] = STATIC_NVFP4
     assert campaign_json(lookup)["embedding"]["format"] == STATIC_NVFP4
     for k in (32, 64, 128, 256):
         with pytest.raises(ValueError, match="E2M1x2 embedding requires scale_group_k=16"):
@@ -1973,6 +1979,10 @@ def test_campaign_lut_scale_checks_rank_shape(tmp_path, monkeypatch):
                 candidate_formats={"dense": [STATIC_NVFP4]})
     plan, _ = planner.campaign_plan_documents(spec, tmp_path)
     assert plan["scale_group_k"] == 256
+    menu = [f"TESSERA_E2M1_K2_R{q}_S{k}" for q,k in zip((256,384,512,640,768), (256,128,64,32,16))]
+    plan, topology = planner.campaign_plan_documents(spec | dict(candidate_formats={"dense":menu}), tmp_path)
+    assert [plan["format_entries"][f]["scale_group_k"] for f in menu] == [256,128,64,32,16]
+    assert [fmt for _,fmt in topology["blocks"][0]["candidate_formats"]] == menu
 
     placement = SimpleNamespace(world_size=2, kind_for=lambda _: "row")
     monkeypatch.setattr("prismaquant.serving_profile_data.load_serving_profile_metadata",
@@ -1988,6 +1998,11 @@ def test_campaign_lut_scale_checks_rank_shape(tmp_path, monkeypatch):
     assert plan["scale_group_k"] == 128
     with pytest.raises(ValueError, match=r"scale_group_k=256 does not divide columns \(1152\) for .*o_proj"):
         planner.campaign_plan_documents(spec, tmp_path)
+    spec["candidate_formats"]["dense"] = menu[1:]
+    planner.campaign_plan_documents(spec, tmp_path)
+    spec["candidate_formats"]["dense"] = menu
+    with pytest.raises(ValueError, match="scale_group_k=256 does not divide columns"):
+        planner.campaign_plan_documents(spec | dict(scale_group_k=16), tmp_path)
 
 
 def test_campaign_lut_role_geometry_and_digest():

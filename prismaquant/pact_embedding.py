@@ -1,5 +1,5 @@
 """Weight-only PACT lookup geometry. The decoder topology does not own the vocabulary."""
-from .activation_operators import candidate_activation, grid_family, validate_pact_rate
+from .activation_operators import base_rate_format, candidate_activation, candidate_scale_group_k, grid_family, validate_pact_rate
 from .model_structure_metadata import checkpoint_capabilities, declared_checkpoint_capabilities
 
 _STANDARD_OWNERS = ("model.embed_tokens", "model.language_model.embed_tokens")
@@ -46,7 +46,9 @@ def lookup_bytes(fmt, shape, degree):
         return [embedding_partition(rows, degree, r)[0] * cols * 2 for r in range(degree)]
     if candidate_activation(fmt) is not None:
         raise ValueError("embedding_format cannot declare an activation contract")
-    family, _, rate = fmt.rpartition("_R")
+    family, _, rate = base_rate_format(fmt).rpartition("_R")
+    if candidate_scale_group_k(fmt) not in (None, 16):
+        raise ValueError("E2M1x2 embedding requires scale_group_k=16")
     grid = next((g for g in ("BF16", "E4M3", "E2M1x2") if grid_family(g) == family), None)
     if grid is None or not rate.isdecimal() or str(int(rate)) != rate:
         raise ValueError(f"invalid embedding format {fmt}")

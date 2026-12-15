@@ -6,8 +6,7 @@ from itertools import groupby
 from math import lcm
 from pathlib import Path
 
-from .activation_operators import candidate_format
-from .commingling_receipt import exact_receipt_json
+from .commingling_receipt import OperatorScope, exact_receipt_json
 from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, file_sha256hex
 from .io_engine import _digest_verify_workers, ordered_io_windows
 from .pact_campaign_io import (
@@ -216,7 +215,7 @@ def _realized_wire_formats(prices, schedule, receipt, plan, receipt_dir):
         require(op and module in op.modules, f"invalid fixed frame owner for {module}")
         if op.family == "stock":
             continue
-        require(len(set(op.reference_rungs)) == 1, f"ambiguous fixed frame format for {module}")
+        require(len(set(op.coordinates)) == 1, f"ambiguous fixed frame format for {module}")
         fmt = op.candidate(op.reference_rungs[0])
         require(fixed.setdefault(module, fmt) == fmt, f"fixed frame format differs across ranks for {module}")
     require(frames.keys() == fixed.keys(), "fixed frame roster differs from schedule")
@@ -315,7 +314,7 @@ def _adaptive_topology(priced, price_dir, plan, bound, combined):
     previous = refinement_domain(inputs, root, topology, plan=plan, serving_image=inputs["image"])
     captured = defaultdict(set)
     for op in bound.scope.operators.values():
-        if op.family != "stock" and len(set(op.reference_rungs)) == 1:
+        if op.family != "stock" and len(set(op.coordinates)) == 1:
             for module in op.modules:
                 captured[module].add(op.candidate(op.reference_rungs[0]))
     require(doc["realized_formats"].keys() == {b["module"] for b in topology["blocks"]},
@@ -478,8 +477,7 @@ def _replay_owner_index(receipt, schedule=None):
                             ref = receipt["scope"]["operators"][use.operator]
                             require(all(op[field] == ref[field] for field in (
                                 "role_order", "role_rows", "columns", "structure", "family"))
-                                and [candidate_format(f"{op['family']}_R{rung}", op.get("activation_contract"))
-                                     for rung in op["reference_rungs"]] == [option.assignment[m] for m in use.members],
+                                and list(OperatorScope.parse(op).formats) == [option.assignment[m] for m in use.members],
                                 "mixed frame has conflicting census owners")
                     require({receipt["scope"]["operators"][key]["rank"] for key, _ in owners} == uses.keys(),
                             "mixed frame has incomplete census owners")

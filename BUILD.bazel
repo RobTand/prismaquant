@@ -6195,6 +6195,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/activation_operators",
         ":prismaquant/commingling_receipt",
         ":prismaquant/digests",
         ":prismaquant/kl_fisher",
@@ -6433,6 +6434,9 @@ pq_py_library(
     name = "prismaquant/activation_operators",
     srcs = [
         "prismaquant/activation_operators.py",
+    ],
+    deps = [
+        "@pq_pip//tessera_quant",
     ],
 )
 
@@ -7117,7 +7121,6 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/activation_operators",
         ":prismaquant/commingling_receipt",
         ":prismaquant/contract_checks",
         ":prismaquant/cost_stage_checkpoint",
@@ -15024,6 +15027,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/activation_operators",
         ":prismaquant/campaign_container_spec",
         ":prismaquant/commingling_receipt",
         ":prismaquant/digests",
@@ -18845,7 +18849,6 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/activation_operators",
         ":prismaquant/commingling_receipt",
         ":prismaquant/digests",
         ":prismaquant/io_engine",
