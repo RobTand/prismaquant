@@ -3877,7 +3877,8 @@ def test_authenticate_frames_checks_plan_tp_embedding_length_on_ep(tmp_path):
     owner = "model.embed_tokens"
     fmt = "TESSERA_E2M1_K2_R896"
     plan = dict(tensor_parallel=1, expert_parallel=2, stacks={"m": {"source": "m", "experts": 2}},
-                producer_modules={owner: owner}, runtime_modules={"m": "m", owner: owner}, fixed_members={},
+                producer_modules={owner: owner}, runtime_modules={"m": "m", owner: owner},
+                source_keys={owner: owner + ".weight"}, fixed_members={},
                 embedding=dict(owner=owner, runtime_module=owner, formats=[fmt],
                                resident_bytes_by_rank={fmt: [100]}))
     topology = dict(blocks=[dict(module="m", members=["m.e0"]), dict(module=owner, members=[owner])],
