@@ -312,8 +312,15 @@ def test_permanent_refusal_verifies_once_without_waiting(cleanup, tmp_path, exis
     record = record_of(directory)
     assert [verb for verb, _ in attempts] == ["stop", "rm", "container"] and not sleeps
     assert code == runner.EXIT_CLEANUP_FAILED == 91 and record["removed"] is (exists == 1)
-    expected = [f"rm: {detail}"] if exists else [f"rm: {detail}", "container absence unconfirmed (exit 0)"]
+    expected = [f"rm: {detail}"]
+    if exists == 0:
+        expected += ["container absence unconfirmed (exit 0)", *retained_cache_errors(tmp_path)]
     assert record["cleanup_errors"] == expected
+
+
+def retained_cache_errors(tmp_path):
+    return [f"{name}: retained {tmp_path / name} because container removal was not confirmed"
+            for name in ("pact-kernel-cache", "pact-built-bank")]
 
 
 def test_stalled_clock_checks_presence_and_stops_retries(cleanup, monkeypatch, tmp_path):
@@ -323,8 +330,10 @@ def test_stalled_clock_checks_presence_and_stops_retries(cleanup, monkeypatch, t
     record = record_of(directory)
     assert [verb for verb, _ in attempts] == ["stop", "rm", "container", "container"]
     assert code == runner.EXIT_CLEANUP_FAILED and record["removed"] is False
-    assert record["cleanup_errors"] == ["rm: container is in state Removing"] + [
-        "container absence unconfirmed (exit 0)"] * 2
+    assert record["cleanup_errors"] == [
+        "rm: container is in state Removing", "container absence unconfirmed (exit 0)",
+        "container absence unconfirmed (exit 0)", *retained_cache_errors(tmp_path),
+    ]
 
 
 def test_stop_error_fails_cleanup_even_after_removal(cleanup, tmp_path):
