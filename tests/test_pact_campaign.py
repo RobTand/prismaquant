@@ -10202,8 +10202,9 @@ def test_cached_unit_staging_links_and_checks_each_wire_once(tmp_path, monkeypat
     monkeypatch.setattr(os, "link", cross_device)
     cache = tmp_path / "cache"
     units, paths = offload._stage_cached_units(cache, [(None, {"fmt": rows}, dict.fromkeys(rows, "fmt"))])
-    # Each linked wire is hashed once. A copied wire is checked as it is published. Aliases share an inode.
-    assert sorted(checked) == sorted(bytes_sha256hex(b) + ".tessera" for b in blobs[1:])
+    # A linked wire is checked by size: Tessera hashes it when the export reads it. A copied wire is checked as it
+    # is published. Aliases share an inode.
+    assert checked == []
     assert sorted(p.name for p in cache.iterdir()) == sorted(p.name for p in paths) and len(set(paths)) == 6
     for name, row in rows.items():
         staged = cache / units[name]["file"]
@@ -10211,9 +10212,16 @@ def test_cached_unit_staging_links_and_checks_each_wire_once(tmp_path, monkeypat
         assert staged.samefile(row["rel_path"]) == (row["rel_path"] != str(tmp_path / "wire-0"))
         assert units[name] == dict(file=staged.name, blob_sha256=row["blob_sha256"], blob_bytes=row["blob_bytes"],
                                    identity=row["identity"])
+    from tessera.cached_unit import _check_blob
     for i, damage in enumerate((b"\xff" * 65, b"\x01" * 3)):  # Same size, other bytes; then another size.
         (tmp_path / "wire-1").unlink()
         (tmp_path / "wire-1").write_bytes(damage)
+        if len(damage) == len(blobs[1]):
+            units, _ = offload._stage_cached_units(tmp_path / f"damaged-{i}", [(None, {"fmt": rows}, dict.fromkeys(rows, "fmt"))])
+            record = units["u1"]
+            with pytest.raises(ValueError, match="size/sha256 mismatch"):  # The export's read refuses the blob.
+                _check_blob((tmp_path / f"damaged-{i}" / record["file"]).read_bytes(), record, None)
+            continue
         with pytest.raises(ValueError, match="size or digest differs"):
             offload._stage_cached_units(tmp_path / f"damaged-{i}", [(None, {"fmt": rows}, dict.fromkeys(rows, "fmt"))])
 
