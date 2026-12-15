@@ -90,7 +90,7 @@ class CampaignStore:
                                              rename_new_at=rename_new_at, hash_tree=tree)
         else:
             check.require(tree(output, seal=install) == expected, "output tree changed")
-            check.require(bound.spec.operation not in RELEASE or _sealed(output), "release tree is writable")
+            check.require(bound.spec.operation not in RELEASE or _release_tree_sealed(output), "release tree is writable")
         outputs = dict(accept(bound.spec.operation, bound.request["spec"], output))
         check.require(outputs, "empty stage acceptance")
         check.require(outputs.keys().isdisjoint({"tree", "@result"}), "reserved output role")
@@ -102,7 +102,7 @@ class CampaignStore:
         return outputs | {"tree": dict(path=str(output), sha256=expected)}
 
 
-def _sealed(root):
+def _release_tree_sealed(root):
     """The controller installs a release tree with no write bit on any directory or file."""
     return all(not os.lstat(path).st_mode & 0o222 for path in (root, *root.rglob("*")))
 

@@ -363,7 +363,8 @@ def test_internal_pins_check_path_type_and_size_without_a_digest(tmp_path):
         verify_pin(base, digest)
     for record in ("pins/doc.json", dict(path="pins/doc.json", size=len(raw) + 1), dict(path="pins/doc.json", size=True),
                    dict(path="pins/alias"), dict(path="link/doc.json"), dict(path=str(base / "link/doc.json")),
-                   dict(path="pins/fifo"), dict(path=f"../{base.name}/pins/doc.json"), dict(path="pins/./doc.json"),
+                   dict(path="pins/fifo"), dict(path=os.path.relpath(base / "pins/doc.json", base / "elsewhere")),
+                   dict(path="pins/./doc.json"),
                    dict(path="pins/doc.json", bytes=len(raw))):
         for check in (lambda: verify_pin(base, record), lambda: pinned_bytes(base, record, allow_size_only=True)):
             with pytest.raises(ValueError, match="regular file|invalid internal pin"):
