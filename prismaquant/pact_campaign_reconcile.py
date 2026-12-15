@@ -184,7 +184,7 @@ def _tiers(cases):
     return cases["tiers"] if "tiers" in cases else {None: cases}
 
 
-def _roster(stage, request):
+def _roster_join(stage, request):
     """True only for a join that records the accepted outputs of its parents: a tier join or the Stage 4 roster."""
     if stage in ("price", "solve", "report"):
         return request.keys() == {"roster_kind", "tiers"} and request["roster_kind"] == "tiers"
@@ -1084,7 +1084,7 @@ def accept(stage, request, output):
             outputs[f"shard/{shard_suffix(shard)}"] = dict(ref, path=str(dest / ref["path"]))
         require(outputs and len(outputs) == len(refs), "missing or repeated shard")
         return outputs
-    if stage == "wire" or _roster(stage, request):
+    if stage == "wire" or _roster_join(stage, request):
         refs = files(roster="roster.json")
         require(_doc(refs["roster"]) == (request["shards"] if stage == "wire" else request), "different roster")
         if stage == "wire":
@@ -1133,7 +1133,7 @@ def accept(stage, request, output):
                 f"unverified served arm {name}")
         plan = _doc(request["plan_inputs"])
         # The worker reads the mode from the arm, then the measurement, then the plan.
-        mode = arm.get("teacher_reference_mode", request["measurement"].get("teacher_reference_mode",
+        mode = arm.get("teacher_reference_mode", request.get("measurement", {}).get("teacher_reference_mode",
                                                                              plan.get("teacher_reference_mode", TEACHER_MODES[0])))
         require(doc.get("teacher_reference_mode", TEACHER_MODES[0]) == mode, f"{name} teacher reference mode differs")
         if arm["kind"] != "teacher":
@@ -1245,7 +1245,7 @@ def _measure(run_stage, stage, spec, output):
 def _execute(run_stage, stage, spec, output):
     if stage == "wire" and "shards" in spec:
         join_wire_catalog(spec, Path("/"), output)
-    elif _roster(stage, spec):
+    elif _roster_join(stage, spec):
         write(output, "roster.json", codec.encoded(spec))
     elif stage == "solve" and _joined_solve(spec):
         # join-solve reads the full spec as a file pin and each case result in its declared order.

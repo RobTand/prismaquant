@@ -527,20 +527,21 @@ def arm_view(spec, base, output):
     write(output, "mounts.json", codec.encoded({k:dict(source=v, read_only=True) for k,v in mounts.items()}))
 
 
-def _stage_unit(pair):
-    """Hard-link one cached wire. Copy it when the wire is on another file system."""
+def _stage_unit(pair, *, copy=False):
+    """Hard-link one cached wire. Copy it when the wire is on another file system, or when ``copy`` is set."""
     import errno
     from shutil import copyfile
     from .pact_campaign_io import publish_wire
 
     path, target, size, digest = pair
     def populate(pending):
-        try:
-            os.link(path, pending)
-        except OSError as exc:
-            if exc.errno != errno.EXDEV:
-                raise
-            copyfile(path, pending)
+        if not copy:
+            try:
+                return os.link(path, pending)
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise
+        copyfile(path, pending)
     publish_wire(target, size, digest, populate, source=path)
 
 
@@ -559,7 +560,7 @@ def _link_unit(pair):
         if exc.errno not in (errno.EXDEV, errno.EEXIST, errno.EPERM, errno.EACCES, errno.EMLINK, errno.ENOTSUP,
                              errno.EOPNOTSUPP):
             raise
-        _stage_unit(pair)
+        _stage_unit(pair, copy=True)
         return None
     return pair
 

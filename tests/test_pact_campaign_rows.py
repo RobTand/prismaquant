@@ -835,8 +835,9 @@ def test_stage4_acceptance_checks_parallelism(tmp_path):
     plan = absolute_pin(tmp_path, "plan", dict(tensor_parallel=1, expert_parallel=1))
     request = dict(plan_inputs=plan, arms=dict(teacher=dict(kind="teacher")))
     root = tmp_path / "work/stage4-teacher"
-    logits = write(root, "logits", b"teacher logits")
-    arm = dict(arm_name="teacher", kind="teacher", verdict="pass", teacher_logits=logits)
+    binding = dict(plan_inputs_sha256=plan["sha256"], model_sha256="m" * 64)  # The DAG teacher binds its plan.
+    logits = write(root, "logits", codec.encoded(binding))
+    arm = dict(arm_name="teacher", kind="teacher", verdict="pass", teacher_logits=logits, **binding)
     write(root, "arm.json", codec.encoded(arm | dict(runtime=dict(tp=1, ep=1))))
     assert controller.accept("stage4", request, tmp_path)["teacher_logits"] == dict(logits, path=str(root / "logits"))
     (root / "arm.json").write_bytes(codec.encoded(arm | dict(runtime=dict(tp=1, ep=2))))
@@ -1011,7 +1012,7 @@ def test_tiers_case_rows_and_stage4_exports(tmp_path, monkeypatch):
                 point=dict(kind="pact", case="b", point_id="p"),
                 early=dict(kind="pact", case="b", point_id="p", assignment=pinned("early", {"assignment": "b"})))
     docs = dict(plan={}, execution=dict(resources=dict(output_bytes=1)), draw=dict(wire=dict(experts_per_shard=1)),
-                measurement=dict(canary="base", arms={"base": {}, "fit": {}}), selection=dict(stage4=dict(arms=arms)),
+                measurement=dict(canary="base", arms={"base": {}, "fit": {}}), selection=dict(stage4=dict(arms=arms), select={}),
                 cases=dict(tiers=tiers, default_tier="bw"))
     graph = plan_graph(monkeypatch, docs, tmp_path, "verify", "commit", refs)
     parents, nodes = graph.parents, graph.nodes
@@ -1091,9 +1092,9 @@ def test_tiers_case_rows_and_stage4_exports(tmp_path, monkeypatch):
 
     # Only an exact controller roster skips its stage. A select or report request that names tiers still runs.
     roster_doc = dict(roster_kind="tiers", tiers={})
-    assert controller._roster("price", roster_doc) and not controller._roster("select", roster_doc)
-    assert not controller._roster("report", roster_doc | dict(prices={}))
-    assert not controller._roster("stage4", dict(teacher={}, arms={}, plan_inputs={}))
+    assert controller._roster_join("price", roster_doc) and not controller._roster_join("select", roster_doc)
+    assert not controller._roster_join("report", roster_doc | dict(prices={}))
+    assert not controller._roster_join("stage4", dict(teacher={}, arms={}, plan_inputs={}))
     ran = []
     controller._execute(ran.append, "select", dict(roster_doc, mode="best-kl"), tmp_path / "select" / "stage")
     assert [argv[0] for argv in ran] == ["select"]

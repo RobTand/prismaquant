@@ -26359,12 +26359,12 @@ The Flux launch environment refuses these names (`prismaquant/flux_jobs.py:334`)
 The `export-arm` worker links each unique cached wire into its new cache directory. It checks each linked file once
 with `DigestVerifyPool`, then links one name for each other unit that has the same bytes. This removes the per-unit
 `TemporaryDirectory` staging of `publish_wire` and the second hash of a shared wire. A wire that the file system cannot
-link (`EXDEV`, `EEXIST`, `EPERM`, `EACCES`, `EMLINK`, `ENOTSUP`, `EOPNOTSUPP`) goes through the verified copy of
-`publish_wire`. `passthrough_identity` reads each shard header once and hashes the tensor spans in parallel on
+link (`EXDEV`, `EEXIST`, `EPERM`, `EACCES`, `EMLINK`, `ENOTSUP`, `EOPNOTSUPP`) is copied and checked by
+`publish_wire`. `_stage_unit` alone still refuses every link error except `EXDEV`. `passthrough_identity` reads each shard header once and hashes the tensor spans in parallel on
 `io_engine.ENGINE`. Tessera's `source_identity` and cached-unit intake size their pools from the affinity CPUs.
 No run has measured the throughput of these changes.
-See `prismaquant/pact_campaign_offload.py:280`, `prismaquant/pact_campaign_offload.py:547` and
-`prismaquant/pact_campaign_offload.py:567`.
+See `prismaquant/pact_campaign_offload.py:280`, `prismaquant/pact_campaign_offload.py:548` and
+`prismaquant/pact_campaign_offload.py:568`.
 Selection with `fill_control` uses the Spark pool. Its stage placement can select a worker in that pool.
 Set `execution.stages.<stage>.exclusive` to request a Spark lease for a CPU stage.
 
