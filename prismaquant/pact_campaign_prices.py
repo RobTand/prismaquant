@@ -192,13 +192,25 @@ def price_tp_degree(plan, scope, protocol):
     # As pact_campaign_report._receipt_degree: a dense operator fixture has no routed workers.
     fixture = not plan.get("stacks") and scope.checkpoint_kind == "operator_fixture" and scope.structure == "dense"
     require(degree == (tp if fixture else tp * ep), "price inputs differ from the receipt rank count")
-    if degree > tp:
-        parallel = protocol.get("parallelism") or {}
-        require(codec.encoded({k: parallel.get(k) for k in ("tp_size", "ep_size", "world_size")})
-                == codec.encoded(dict(tp_size=tp, ep_size=ep, world_size=degree))
-                and tuple(scope.rank_ownership) == tuple(f"rank{r}" for r in range(degree)),
-                "price parallelism differs from Stage 2")
+    # A TP-only receipt may omit parallelism. Any supplied dimensions must agree with the plan.
+    parallel = protocol.get("parallelism")
+    require((parallel is None and degree == tp or codec.encoded({k: (parallel or {}).get(k) for k in (
+                "tp_size", "ep_size", "world_size")}) == codec.encoded(dict(tp_size=tp, ep_size=ep, world_size=degree)))
+            and tuple(scope.rank_ownership) == tuple(f"rank{r}" for r in range(degree)),
+            "price parallelism differs from Stage 2")
     return tp
+
+
+def slowest_rank_isolated(rank_trials, phases):
+    """As Stage 2: the mean over reps and sides of the slowest rank's isolated draw for each module."""
+    from statistics import mean
+
+    isolated = {}
+    for phase in phases:
+        draws = list(zip(*([row for row in rows if row["phase"] == phase] for rows in rank_trials), strict=True))
+        isolated[phase] = {m: mean(max(row[side]["isolated"][m] for row in draw) for draw in draws for side in "AB")
+                           for m in draws[0][0]["order"]}
+    return isolated
 
 
 def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=None, *, replay_recipe=None):
@@ -245,6 +257,9 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         require(ev["protocol"].sha256 == receipt.scope.protocol_sha256,
                 "Stage 2 protocol evidence differs from sealed scope")
     tp = degree if historical else price_tp_degree(inputs, receipt.scope, protocol)
+    if not historical and degree > tp:
+        arms = {k.removeprefix("manifest/") for k in ev if k.startswith("manifest/")}
+        require(set(protocol["parallelism"].get("arms", ())) == arms, "price parallelism arms differ from Stage 2")
     cycles = protocol["trial_isolated_stream_prime_cycles"]
     require(cycles == protocol["census_isolated_stream_prime_cycles"] and int(cycles) > 0, "invalid stream priming")
     trace = evidence(spec["trial_evidence"])
@@ -302,7 +317,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             require(key not in affine_cells, "duplicate affine cell for a measured arm")
             affine_cells[key] = record
     affine_grids = {}
-    times = defaultdict(list)
+    times, rank_trials = defaultdict(list), defaultdict(list)
     head_plan = {"output_head_tensor": "lm_head.weight"} if historical else inputs
     has_shared = False
     stored_blobs = None
@@ -332,6 +347,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                     and trials_doc.get("rows")
                     and all(row.get("order") == order for row in trials_doc["rows"]),
                     f"measured trace order differs from Stage 2 trials for {arm}")
+            rank_trials[arm].append(trials_doc["rows"])
             if "export_binding" in records:
                 if export in ev:
                     require(records["export_binding"]["sha256"] == ev[export].sha256, "protocol differs from export binding")
@@ -513,6 +529,10 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             require(endpoint["format_by_block"] == arm_formats, "rank assignments differ")
             endpoint["resident_by_rank"][rank] = live[rank]
 
+    # Replay the sealed rank trials, so a resigned synchronous_isolated price cannot reach the solver.
+    require(synchronous is None or historical or codec.encoded(synchronous) == codec.encoded(
+            {arm: slowest_rank_isolated(rows, phases) for arm, rows in rank_trials.items()}),
+            "synchronous isolated draws differ from the Stage 2 rank trials")
     if dynamic:
         geometry[emb["owner"]] = emb["shape"]
     require(costs.keys() == geometry.keys(), "B2 and producer unit rosters differ")

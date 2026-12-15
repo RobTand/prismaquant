@@ -339,21 +339,31 @@ def test_routed_ep2_prices_keep_world_rank_vectors(tmp_path):
     assert prices["rank_wire_bytes"][f"{fmt}/{moe}"] == {"0": wire_bytes[0], "1": wire_bytes[1]}
     assert schedule["fixed_resident"] == [5, 5] and prices["quantizable_params"] == 6 * 256 * 256
 
-    # Seal a protocol that claims TP=2: the price gate refuses it.
-    evidence = receipt["evidence"]
-    protocol = read_pin(out, evidence["protocol"])
-    protocol["parallelism"]["tp_size"] = 2
-    evidence["protocol"] = write(out, "forged-protocol.json", codec.encoded(protocol))
-    receipt["scope"]["protocol_sha256"] = evidence["protocol"]["sha256"]
-    backings = read_pin(out, evidence["resident_tensors"])
-    backings["scope_sha256"] = ComminglingScope.parse(receipt["scope"]).digest()
-    evidence["resident_tensors"] = write(out, "forged-backings.json", codec.encoded(backings))
-    write(out, "forged-receipt.json", codec.encoded(receipt))
-    forged = file_ref(out / "forged-receipt.json")
-    with pytest.raises(ValueError, match="price parallelism differs from Stage 2"):
-        assemble_prices(spec | dict(receipt=forged, scope=put("forged-scope", receipt["scope"])), tmp_path,
-                        tmp_path / "refused", qualify, lambda info: None)
-    assert not (tmp_path / "refused/schedule.json").exists()
+    def refused(name, match, **pins):
+        """Re-pin forged evidence in a copy of the receipt. Pricing must refuse it before it writes a schedule."""
+        forged = campaign_json(codec.encoded(receipt))
+        evidence = forged["evidence"]
+        for key, value in pins.items():
+            evidence[key] = write(out, f"{name}-{key}.json", codec.encoded(value))
+        forged["scope"]["protocol_sha256"] = evidence["protocol"]["sha256"]
+        backings = read_pin(out, evidence["resident_tensors"])
+        backings["scope_sha256"] = ComminglingScope.parse(forged["scope"]).digest()
+        evidence["resident_tensors"] = write(out, f"{name}-backings.json", codec.encoded(backings))
+        write(out, f"{name}-receipt.json", codec.encoded(forged))
+        with pytest.raises(ValueError, match=match):
+            assemble_prices(spec | dict(receipt=file_ref(out / f"{name}-receipt.json"),
+                                        scope=put(f"{name}-scope", forged["scope"])),
+                            tmp_path, tmp_path / name, qualify, lambda info: None)
+        assert not (tmp_path / name / "schedule.json").exists()
+
+    protocol = read_pin(out, receipt["evidence"]["protocol"])
+    parallel = protocol["parallelism"]
+    assert read_pin(out, receipt["evidence"]["synchronous_isolated"]) == {"fit": {"decode": {moe: 5}}}
+    refused("tp2", "price parallelism differs from Stage 2", protocol=protocol | {"parallelism": parallel | dict(tp_size=2)})
+    # The sealed rank trials take 4 and 5 ms, so the slowest-rank price is 5 ms.
+    refused("isolated", "synchronous isolated draws differ from the Stage 2 rank trials",
+            synchronous_isolated={"fit": {"decode": {moe: 4}}})
+    refused("arms", "price parallelism arms differ", protocol=protocol | {"parallelism": parallel | dict(arms={})})
 
 
 def test_report_accepts_profile_topology_with_tp_header_estimates(tmp_path):

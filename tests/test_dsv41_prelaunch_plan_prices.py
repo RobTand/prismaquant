@@ -76,6 +76,52 @@ def test_profile_passthrough_prefixes_keep_tensors_at_source(tmp_path, monkeypat
     assert plan["quantizable_params"] - kept["quantizable_params"] == (LAYERS + 3 * EXPERTS) * SIZE
     assert {block["layer_index"] for block in topology["blocks"]} == set(range(LAYERS))
 
+    # A source scale sibling of a passthrough weight stays in the fixed source bytes.
+    scaled = tmp_path / "scaled"
+    scaled.mkdir()
+    scales = {name.removesuffix("weight") + "scale": ("F32", [2, 2], 4) for name in kv_b}
+    _kimi(scaled, scales)
+    kept, _ = _documents(scaled)
+    assert {name: kept["fixed_source_bytes"].get(name) for name in scales} == dict.fromkeys(scales, 16)
+    assert {name: kept["passthrough"].get(name) for name in kv_b} == dict.fromkeys(kv_b, "PASSTHROUGH")
+
+
+def test_profile_passthrough_prefix_keeps_a_packed_stack_at_source(tmp_path, monkeypatch):
+    """One CPU, 256 MiB. Qwen4 packs the experts of each layer into two stacked tensors."""
+    import torch
+    from safetensors.torch import save_file
+    from prismaquant.model_profiles import detect_profile
+    from tests.pact_v2_fixtures import FP4, QWEN4_ARCH
+
+    config = dict(architectures=[QWEN4_ARCH], model_type="qwen4_moe", text_config=dict(
+        model_type="qwen4_moe_text", num_hidden_layers=2, hidden_size=256, num_experts=2, moe_intermediate_size=768,
+        mtp_num_hidden_layers=1, tie_word_embeddings=False))
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    dense = "model.layers.0.self_attn.o_proj"
+    tensors = {"model.language_model.layers.0.self_attn.o_proj.weight": torch.zeros(256, 256, dtype=torch.bfloat16)}
+    for prefix in ("model.language_model.layers.0", "model.language_model.layers.1", "mtp.layers.0"):
+        tensors[prefix + ".mlp.experts.gate_up_proj"] = torch.zeros(2, 1536, 256, dtype=torch.bfloat16)
+        tensors[prefix + ".mlp.experts.down_proj"] = torch.zeros(2, 256, 768, dtype=torch.bfloat16)
+    save_file(tensors, tmp_path / "model.safetensors")
+    menu, fixed = [FP4 + "_R256_S256"], FP4 + "_R512_S64"
+    spec = dict(model=".", lane="tessera", tensor_parallel=1, packed_source_layout="out_first_chunked",
+                candidate_formats=dict(dense=[fixed], routed_moe=menu), mtp_formats=dict(routed_moe=menu[0]),
+                fixed_wire_manifest={dense: fixed + "@e2m1_group16_ue4m3_static"})
+    plan, _ = campaign_plan_documents(spec, tmp_path)
+    assert sorted(s["layer"] for s in plan["stacks"].values()) == [0, 1]
+
+    profile = type(detect_profile(str(tmp_path), config=config))
+    declared = profile.structure_spec
+    stack = "model.language_model.layers.1.mlp.experts."
+    monkeypatch.setattr(profile, "structure_spec", lambda self: replace(
+        declared(self), passthrough_prefixes=(*declared(self).passthrough_prefixes, stack)))
+    kept, _ = campaign_plan_documents(spec, tmp_path)
+    packed = {stack + "gate_up_proj", stack + "down_proj"}
+    assert [s["layer"] for s in kept["stacks"].values()] == [0]
+    assert packed <= kept["fixed_source_bytes"].keys()
+    assert not any(unit["tensor"].startswith(stack) for unit in kept["expert_units"].values())
+    assert plan["quantizable_params"] - kept["quantizable_params"] == 2 * (1536 + 768) * 256
+
 
 def test_plan_reads_config_components_and_reference_digests(tmp_path, monkeypatch):
     from prismaquant import model_structure_metadata, pact_campaign_roles
@@ -116,3 +162,31 @@ def test_price_tp_degree_slices_by_tensor_parallel_only(tp, ep, fixture, world):
     assert price_tp_degree(plan, scope, protocol) == tp
     with pytest.raises(ValueError, match="receipt rank count"):
         price_tp_degree(plan, SimpleNamespace(**{**vars(scope), "tensor_parallel": world + 1}), protocol)
+    # Supplied dimensions must agree with the plan, also when the world is TP only.
+    with pytest.raises(ValueError, match="price parallelism differs"):
+        price_tp_degree(plan, scope, {"parallelism": dict(tp_size=tp, ep_size=ep + 1, world_size=world)})
+
+
+def test_tp_only_prices_refuse_contradictory_parallelism_and_rank_order():
+    scope = SimpleNamespace(tensor_parallel=2, rank_ownership=("rank0", "rank1"), checkpoint_kind="checkpoint",
+                            structure="routed_moe")
+    plan = dict(tensor_parallel=2, expert_parallel=1, stacks={"experts": {}})
+    for protocol in ({}, {"parallelism": dict(tp_size=2, ep_size=1, world_size=2)}):
+        assert price_tp_degree(plan, scope, protocol) == 2
+    with pytest.raises(ValueError, match="price parallelism differs"):
+        price_tp_degree(plan, scope, {"parallelism": dict(tp_size=1, ep_size=2, world_size=2)})
+    with pytest.raises(ValueError, match="price parallelism differs"):
+        price_tp_degree(plan, SimpleNamespace(**{**vars(scope), "rank_ownership": ("rank1", "rank0")}), {})
+
+
+def test_tp2_ep2_world_ranks_reuse_the_tp_shards():
+    """World rank r prices the TP shard r % tp, as the producer assigns tp_rank."""
+    from prismaquant.pact_campaign_ranks import producer_parallelism
+
+    plan = dict(tensor_parallel=2, expert_parallel=2, stacks={"experts": dict(experts=4)})
+    scope = SimpleNamespace(tensor_parallel=4, rank_ownership=tuple(f"rank{r}" for r in range(4)),
+                            checkpoint_kind="checkpoint", structure="routed_moe")
+    tp = price_tp_degree(plan, scope, {"parallelism": dict(tp_size=2, ep_size=2, world_size=4)})
+    ranks = producer_parallelism(plan, [{}] * 4)["ranks"]
+    assert [r % tp for r in range(4)] == [row["tp_rank"] for row in ranks] == [0, 1, 0, 1]
+    assert [row["local_expert_ids"]["experts"] for row in ranks] == [[0, 1], [0, 1], [2, 3], [2, 3]]
