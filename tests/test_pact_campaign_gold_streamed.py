@@ -349,24 +349,27 @@ def test_world_rank_ownership_and_dispatch(tmp_path, tp, ep):
     assert labels == [dict(proj=k) for k in names]
     raw = receipt_fixture(tmp_path, ranks=world)["scope"]
     raw["operators"] = {k: op_row(BF, "proj", ["proj"], [1024], rank=r) for r, k in enumerate(names)}
-    legacy = replace(ComminglingScope.parse(raw), tensor_parallel=tp)
-    scope = SimpleNamespace(**(vars(legacy) | dict(expert_parallel=ep)))
+    # The Stage 2 receipt records the storage owner count tp * ep as tensor_parallel.
+    scope = ComminglingScope.parse(raw)
+    assert scope.tensor_parallel == len(scope.rank_ownership) == world
     plan = dict(tensor_parallel=tp, expert_parallel=ep)
-    assert gold._expert_parallel(legacy, plan) == gold._expert_parallel(scope, plan) == ep
-    runtime = _runtime(scope)
-    assert gold.matches_serving_scope(runtime, scope) == (ep == 1)
-    assert gold.matches_serving_scope(dict(runtime, ep=ep), scope)
+    assert gold.serving_ranks(scope, plan) == gold.serving_ranks(None, plan) == (tp, ep)
+    runtime = dict(_runtime(scope), tp=tp, ep=ep)
+    assert gold.matches_serving_scope(runtime, scope) and gold.matches_serving_scope(runtime, scope, plan)
+    assert gold.matches_serving_scope(dict(runtime, ep=1), scope) == (ep == 1)
     assert not gold.matches_serving_scope(dict(runtime, ep=3-ep), scope)
+    # The same world with the other split: only the plan and the runtime tell TP2/EP1 from TP1/EP2.
+    assert gold.matches_serving_scope(runtime, scope, dict(tensor_parallel=ep, expert_parallel=tp)) == (tp == ep)
     for wrong in (3-ep, True, 0, 1.0):
         with pytest.raises(ValueError, match="expert parallel"):
-            gold._expert_parallel(scope, dict(plan, expert_parallel=wrong))
+            gold.serving_ranks(scope, dict(plan, expert_parallel=wrong))
     if ep == 2:
-        with pytest.raises(ValueError, match="expert parallel"):
-            gold._expert_parallel(replace(legacy, rank_ownership=legacy.rank_ownership[:tp]), plan)
+        with pytest.raises(ValueError, match="Stage 2 world"):
+            gold.serving_ranks(replace(scope, rank_ownership=scope.rank_ownership[:tp]), plan)
         with pytest.raises(ValueError, match="operators"):
-            gold._expert_parallel(replace(legacy, operators={names[0]: legacy.operators[names[0]]}), plan)
+            gold.serving_ranks(replace(scope, operators={names[0]: scope.operators[names[0]]}), plan)
     module = dict(format=fmt, contract="bf16_unquantized", roles=[dict(q256=1024)], member_order=["proj"])
-    export = gold.campaign_export_metadata(scope, image=QWEN4_IMAGE, platform="sm_121", modules={"proj": module},
+    export = gold.campaign_export_metadata(scope, plan=plan, image=QWEN4_IMAGE, platform="sm_121", modules={"proj": module},
                                            assignment={"proj": fmt}, manifest={})["tessera_serving_scope"]
     assert export.get("tp_degree", 1) == tp
     if ep == 1:
@@ -386,13 +389,13 @@ def test_world_rank_ownership_and_dispatch(tmp_path, tp, ep):
 
     def workload(batch):
         return gold.run_workload([phase], coords, [[0]*2048], scope, {"proj": module}, labels, launches,
-                                 lambda *a, **k: (batch, None))[0][phase]["ranks"]
+                                 lambda *a, **k: (batch, None), plan=plan)[0][phase]["ranks"]
 
     def inventory(batch):
         return gold._gold_inventory(batch, scope, labels, plan, {})[0]
 
     def chunks(batch):
-        return gold.kl_dispatch_counts(batch, None, 2, scope, launches, image=QWEN4_IMAGE, table=None)
+        return gold.kl_dispatch_counts(batch, None, 2, scope, launches, plan=plan, image=QWEN4_IMAGE, table=None)
 
     assert workload(rows) == [{name: launch} for name in names]
     assert inventory(rows) == list(range(100, 100+world))
@@ -416,5 +419,5 @@ def test_world_rank_ownership_and_dispatch(tmp_path, tp, ep):
     record = dict(rec, shape="M1:N1024:K1024", policy=BF+":resident", kind="dense", state="served", reason=None)
     dispatch = [dict(records={"proj": record}, fallback_dispatches=0)]*2
     qualified = {(k, p): launch for k in names for p in scope.phases}
-    assert gold.kl_dispatch_counts([dict(row, dispatch=dispatch) for row in rows], head, 2, scope, qualified,
+    assert gold.kl_dispatch_counts([dict(row, dispatch=dispatch) for row in rows], head, 2, scope, qualified, plan=plan,
                                    image=QWEN4_IMAGE, table=None) == (2*world, 0)
