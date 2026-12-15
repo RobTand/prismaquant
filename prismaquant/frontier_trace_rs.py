@@ -223,11 +223,11 @@ def _require_plain(value) -> None:
             _require_plain(item)
 
 
-def decode_trace_json(payload: bytes | str):
+def decode_trace_json(payload: bytes | str, duplicate=lambda key: ValueError(f"duplicate JSON key {key!r}")):
     """Read trace JSON with the engine's duplicate-key and Unicode checks."""
     if isinstance(payload, bytes):
         payload = payload.decode("utf-8")
-    doc = strict_json_loads(payload, duplicate=lambda key: ValueError(f"duplicate JSON key {key!r}"),
+    doc = strict_json_loads(payload, duplicate=duplicate,
                             constant=lambda name: ValueError(f"non-finite constant {name}"))
     _require_plain(doc)
     return doc
@@ -262,7 +262,7 @@ def _is_text_list(value) -> bool:
 
 def _checked_trace(reply: bytes) -> tuple[dict, str, dict, dict | None]:
     try:
-        doc = decode_trace_json(reply)
+        doc = decode_trace_json(reply, lambda _: ValueError("duplicate key"))
         histogram, modules, header = doc["histogram"], doc["modules"], doc["header"]
         grade, tokens = doc["grade"], doc["token_counts"]
         exact = grade == "exact"
