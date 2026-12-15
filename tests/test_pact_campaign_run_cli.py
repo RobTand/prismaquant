@@ -333,7 +333,7 @@ def test_node_keys_ignore_the_source_commit_and_follow_revisions_and_inputs(tmp_
 def test_internal_pins_check_type_and_size_without_a_digest(tmp_path):
     import os
     from prismaquant import pact_campaign_reconcile as controller
-    from prismaquant.pact_campaign_io import pinned_bytes, read_pin, verify_pin
+    pinned_bytes, read_pin, verify_pin = controller.pinned_bytes, controller.read_pin, controller.verify_pin
 
     raw = b'{"a": 1}'
     (tmp_path / "doc.json").write_bytes(raw)

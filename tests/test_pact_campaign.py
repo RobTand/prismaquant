@@ -10114,9 +10114,7 @@ def test_table_view_never_changes_the_source_and_keeps_profile_directories(tmp_p
     """One CPU, under 1 MiB. A DeepSeek-V4.1 layout: one dedicated table shard, one body shard, inference/ and encoding/."""
     import errno
     from prismaquant import pact_campaign_offload as offload
-    from prismaquant.ngram_source import open_replica
     from prismaquant.pact_campaign_io import INDEX
-    from prismaquant.source_read_plan import read_tensor_header
 
     model = tmp_path / "model"
     def shard(name, rows):
@@ -10163,12 +10161,13 @@ def test_table_view_never_changes_the_source_and_keeps_profile_directories(tmp_p
         assert (view / name).read_bytes() == (model / name).read_bytes() and not (view / name).samefile(model / name)
         assert (view / name).stat().st_mode & 0o777 == 0o444
     assert read_pin(view, request["disk_offload"]["sha256sums"]) == {"table.safetensors": file_sha256hex(model / "table.safetensors")}
-    # The next steps read the view: plan binding and the serving replica check.
-    headers = read_tensor_header(view / "table.safetensors")
+    # The next steps read the view: plan binding and the layout check of the serving replica.
+    headers = offload.read_tensor_header(view / "table.safetensors")
     names, refs = shared_files(request["disk_offload"], view, headers)
     assert set(names) == set(headers) and refs["table.safetensors"]["source"] == str(view / "table.safetensors")
-    mapping, proof = open_replica(view, view)
-    assert set(mapping) == set(headers) and proof["shard_sha256"] == {"table.safetensors": refs["table.safetensors"]["sha256"]}
+    binding = read_pin(view, request["disk_offload"]["row_binding"])
+    assert offload._ngram_layout(view, view, ["lookup"])[2] == binding["layout_sha256"]
+    assert binding["shard_sha256"] == {"table.safetensors": refs["table.safetensors"]["sha256"]}
     assert offload.prepare_table_shards(model, view) == request
     (model / "inference/model.py").chmod(0o644)
     (model / "inference/model.py").write_bytes(b"changed")
