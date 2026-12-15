@@ -53,7 +53,7 @@ def test_boundary_counts_match_the_worker_including_the_head():
     plan = plan_shards([LAYER] * 40, hosts, boundary_slot_bytes=1)
     assert plan.shards[20].boundary_slots == 23
     for first, shard in enumerate(plan.shards):
-        worker = SimpleNamespace(first=first)
+        worker = SimpleNamespace(first=first, keep_prelude=False)
         assert shard.first == shard.last == first
         assert shard.boundary_slots == len({LayerMajor._slot(worker, i) for i in range(1, 41)})
 
@@ -62,7 +62,7 @@ def test_explicit_head_and_sparse_roster_checks():
     from prismaquant.pact_shard_planner import layer_major_slot_count
 
     for first in (0, 20, 21, 39, 40):
-        actual = {LayerMajor._slot(SimpleNamespace(first=first), j) for j in range(1, 41)}
+        actual = {LayerMajor._slot(SimpleNamespace(first=first, keep_prelude=False), j) for j in range(1, 41)}
         assert layer_major_slot_count(40, first) == len(actual)
     for bad in (True, -1, 41, 1.5):
         with pytest.raises(ValueError):
