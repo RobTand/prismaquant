@@ -3,8 +3,19 @@ use serde_json::{Value, json};
 use std::io::{self, Read};
 use std::process::{Command, Output, Stdio};
 
-fn run(mut input: impl Read) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_pact-solve-rs"))
+fn run(input: impl Read) -> Output {
+    run_env(input, None)
+}
+
+fn run_env(mut input: impl Read, threads: Option<&str>) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pact-solve-rs"));
+    command
+        .env_remove("PACT_SOLVE_THREADS")
+        .env_remove("RAYON_NUM_THREADS");
+    if let Some(n) = threads {
+        command.env("PACT_SOLVE_THREADS", n);
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -210,4 +221,170 @@ fn named_objects_reject_positional_arrays() {
         );
         assert!(out.stdout.is_empty());
     }
+}
+
+const CASE_KEYS: [&str; 4] = ["goal", "limits", "caps", "baseline"];
+
+// Move the inline case of a v1 request into a batch of the given cases.
+fn batch(single: &Value, cases: &[Value]) -> Value {
+    let mut req = single.clone();
+    let plan = req.as_object_mut().unwrap();
+    for key in CASE_KEYS {
+        plan.remove(key);
+    }
+    plan.insert(
+        "schema".into(),
+        json!("prismaquant.pact_solve.batch_request.v1"),
+    );
+    plan.insert("cases".into(), json!(cases));
+    req
+}
+
+fn inline(single: &Value, case: &Value) -> Value {
+    let mut req = single.clone();
+    for key in CASE_KEYS {
+        req[key] = case[key].clone();
+    }
+    req
+}
+
+fn heterogeneous_cases(single: &Value) -> Vec<Value> {
+    let base: Value = CASE_KEYS
+        .iter()
+        .map(|&k| (k.to_string(), single[k].clone()))
+        .collect();
+    let with = |pointer: &str, value: Value| {
+        let mut case = base.clone();
+        *case.pointer_mut(pointer).unwrap() = value;
+        case
+    };
+    vec![
+        base.clone(),
+        with("/goal", json!("optimum")),
+        with("/baseline", json!([1])),
+        with("/caps/latency", json!(-1)),
+        with("/limits/max_transitions", json!(1)),
+        with("/limits/max_states", json!(1)),
+        with("/caps/resident", json!([0])),
+        with("/limits/use_lagrangian", json!(true)),
+    ]
+}
+
+#[test]
+fn batch_replies_equal_single_replies_for_any_thread_count() {
+    let mut single = request();
+    single["blocks"][0].as_array_mut().unwrap().push(json!({
+        "assignment":[["layer","C"]], "amounts":[-1,3,0], "phases":[0], "peaks":[0,0],
+        "needs":[], "entry":[0], "exit":[0]
+    }));
+    single["limits"]["max_dominance_checks"] = json!(100);
+    let cases = heterogeneous_cases(&single);
+    let expected: Vec<Value> = cases
+        .iter()
+        .map(|c| response(&inline(&single, c)))
+        .collect();
+    let statuses: Vec<_> = expected
+        .iter()
+        .map(|r| r["status"].as_str().unwrap())
+        .collect();
+    for status in ["complete", "infeasible", "search_limit"] {
+        assert!(statuses.contains(&status), "{statuses:?}");
+    }
+    let mut outputs = Vec::new();
+    for (threads, env) in [
+        (Some(1), None),
+        (Some(4), None),
+        (None, Some("8")),
+        (None, None),
+    ] {
+        let mut req = batch(&single, &cases);
+        if let Some(n) = threads {
+            req["threads"] = json!(n);
+        }
+        let out = run_env(serde_json::to_vec(&req).unwrap().as_slice(), env);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["schema"], "prismaquant.pact_solve.batch_result.v1");
+        assert_eq!(doc["results"], json!(expected));
+        outputs.push(out.stdout);
+    }
+    assert!(outputs.windows(2).all(|w| w[0] == w[1]));
+}
+
+#[test]
+fn batch_coverage_errors_equal_single_replies() {
+    let mut single = request();
+    single["families"] = json!(["fam"]);
+    single["prices"] = json!([[0, 0]]);
+    single["blocks"][0][1]["needs"] = json!([0]);
+    let cases = heterogeneous_cases(&single);
+    let expected: Vec<Value> = cases
+        .iter()
+        .map(|c| response(&inline(&single, c)))
+        .collect();
+    assert!(expected.iter().any(|r| r["status"] == "coverage_error"));
+    let doc = response(&batch(&single, &cases));
+    assert_eq!(doc["results"], json!(expected));
+}
+
+#[test]
+fn batch_requests_refuse_invalid_shapes() {
+    let single = request();
+    let cases = heterogeneous_cases(&single);
+    let good = batch(&single, &cases[..2]);
+    let mut invalid = Vec::new();
+    for (pointer, value) in [
+        ("/cases", json!([])),
+        (
+            "/cases/0",
+            json!(["frontier", single["limits"], single["caps"], null]),
+        ),
+        ("/cases/0/baseline", json!([0, 0])),
+        ("/cases/0/baseline", json!([2])),
+        ("/cases/0/caps/resident", json!([0, 0])),
+        ("/cases/1/limits/max_transitions", json!(0)),
+    ] {
+        let mut req = good.clone();
+        *req.pointer_mut(pointer).unwrap() = value;
+        invalid.push((pointer.to_string(), req));
+    }
+    for (key, value) in [
+        ("threads", json!(0)),
+        ("threads", json!(null)),
+        ("goal", json!("optimum")),
+        ("extra", json!(1)),
+    ] {
+        let mut req = good.clone();
+        req[key] = value;
+        invalid.push((key.to_string(), req));
+    }
+    let mut extra = good.clone();
+    extra["cases"][0]["threads"] = json!(1);
+    invalid.push(("case field".into(), extra));
+    for key in ["threads", "cases"] {
+        let mut req = single.clone();
+        req[key] = json!(if key == "threads" {
+            json!(1)
+        } else {
+            json!([cases[0]])
+        });
+        invalid.push((format!("v1 {key}"), req));
+    }
+    let mut missing = single.clone();
+    missing.as_object_mut().unwrap().remove("baseline");
+    invalid.push(("v1 without baseline".into(), missing));
+    for (name, req) in invalid {
+        let out = run(serde_json::to_vec(&req).unwrap().as_slice());
+        assert_eq!(out.status.code(), Some(2), "accepted {name}");
+        assert!(out.stdout.is_empty());
+        let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(error["code"], "invalid_request", "{name}");
+    }
+    let out = run_env(serde_json::to_vec(&good).unwrap().as_slice(), Some("0"));
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
 }

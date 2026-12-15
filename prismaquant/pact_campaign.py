@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 from .pact_campaign_io import (
-    RESOURCE_EXIT, SPARK_STAGES, campaign_case_inputs, campaign_label, campaign_json, campaign_solve_json, pin, pinned_bytes, read_pin, require,
+    RESOURCE_EXIT, SPARK_STAGES, campaign_case_inputs, campaign_label, campaign_json, campaign_solve_json, pin, pinned_bytes, require,
     require_spark_host, resource_refusal, runtime_command, write,
 )
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
@@ -20,7 +20,7 @@ from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 _LAZY_STAGE_EXPORTS = frozenset((
     "select", "export_plan", "build_campaign_plan", "arm_view", "body_source",
     "compare_variant_frontiers", "report_campaign",
-    "replay_pareto_v2", "solve_and_publish_v2", "replay_proposal_bytes",
+    "replay_pareto_v2", "solve_and_publish_v2", "solve_and_publish_batch_v2", "replay_proposal_bytes",
 ))
 
 
@@ -54,6 +54,9 @@ def _stage_attr(name: str):
     if name == "solve_and_publish_v2":
         from .pact_v2_binder import solve_and_publish_v2
         return solve_and_publish_v2
+    if name == "solve_and_publish_batch_v2":
+        from .pact_v2_binder import solve_and_publish_batch_v2
+        return solve_and_publish_batch_v2
     if name == "replay_proposal_bytes":
         from .pact_v2_cli import replay_proposal_bytes
         return replay_proposal_bytes
@@ -67,8 +70,11 @@ def __getattr__(name: str):
 
 
 def solve_case(name, *, root, inputs):
+    return _publish_case(name, _stage_attr("solve_and_publish_v2")(**inputs), root=root, inputs=inputs)
+
+
+def _publish_case(name, doc, *, root, inputs):
     name = campaign_label(name)
-    doc = _stage_attr("solve_and_publish_v2")(**inputs)
     if not doc["complete"]:
         raise ValueError(f"{name}: {doc['status']} {doc['first_refusal']}")
     raw = codec.encoded(doc)
@@ -88,14 +94,20 @@ def solve_case(name, *, root, inputs):
 
 
 def solve_campaign(spec, base, output, *, schedule_base=None):
+    """Solve every case on one verified snapshot of the receipt and schedule, in one engine run per plan."""
+    from .pact_v2_binder import ReplayBindingCache
+
     receipt = pin(base, spec["receipt"])
-    scope = read_pin(base, spec["scope"])
+    scope = pin(base, spec["scope"])
     cases = spec["cases"]
     require(cases, "specify solve cases")
     schedule = pin(schedule_base or base, spec["schedule"])
-    results = dict(solve_case(name, root=output,
-                   inputs=campaign_case_inputs(spec, case, receipt=receipt, schedule=schedule, scope=scope))
-                   for name, case in cases.items())
+    cache = ReplayBindingCache(receipt, schedule, scope)
+    inputs = [campaign_case_inputs(spec, case, receipt=receipt, schedule=schedule, scope=scope, replay_cache=cache)
+              for case in cases.values()]
+    docs = _stage_attr("solve_and_publish_batch_v2")(inputs)
+    results = dict(_publish_case(name, doc, root=output, inputs=case)
+                   for name, doc, case in zip(cases, docs, inputs, strict=True))
     _write_frontier_summary(output, spec, results)
 
 

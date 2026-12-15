@@ -546,25 +546,48 @@ def solve_pact_v2(problem: PactV2Problem, *, goal: Literal["optimum", "frontier"
 
     To bind a baseline latency cap, use price_assignment(plan, baseline).workload_ticks.
     """
-    plan, caps = problem.plan, problem.caps
-    if (goal not in ("optimum", "frontier") or type(limits.use_lagrangian) is not bool
-            or any(type(n) is not int or n < 1 for n in (limits.max_states, limits.max_transitions, limits.max_dominance_checks))):
-        raise ValueError("invalid PACT goal or search limits")
-    if backend not in (None, "rust"):
-        raise ValueError(f"unknown PACT solver backend {backend!r}")
-    try:
-        _check_integer_price(problem.loss_scale, "loss scale", minimum=1)
-        _check_integer_price(problem.ticks_per_ms, "ticks per ms", minimum=1)
-        _check_integer_price(caps.latency, "latency cap")
-        _check_integer_price(caps.wire, "wire cap", minimum=0)
-        for cap in (caps.resident, caps.placement):
-            if cap is not None:
-                _vector(cap, len(plan.fixed_resident), "rank cap", minimum=0)
-        plan._index  # Validate all prices before search.
-        if plan.tuple_extensions > limits.max_transitions:
-            return SolveResult("search_limit", False, (), 0, 0, plan.tuple_extensions, 0,
-                               "max_transitions during block menu construction", 0, 0)
-        stats, points = pact_solve_rs.solve(problem, goal, limits, baseline, price_assignment)
-        return SolveResult(points=tuple(FrontierPoint(*p) for p in points), **stats)
-    except CoverageError as exc:
+    return solve_pact_v2_batch(((problem, goal, limits, baseline),), backend=backend)[0]
+
+
+def solve_pact_v2_batch(items, *, backend: Literal["rust"] | None = None) -> list[SolveResult]:
+    """solve_pact_v2 for each (problem, goal, limits, baseline). Items of one plan share one engine run."""
+    results, groups = {}, {}
+
+    def coverage(plan, exc):
         return SolveResult("coverage_error", False, (), 0, 0, plan.tuple_extensions, 0, str(exc), 0, 0)
+
+    for i, (problem, goal, limits, baseline) in enumerate(items):
+        plan, caps = problem.plan, problem.caps
+        if (goal not in ("optimum", "frontier") or type(limits.use_lagrangian) is not bool
+                or any(type(n) is not int or n < 1 for n in (limits.max_states, limits.max_transitions, limits.max_dominance_checks))):
+            raise ValueError("invalid PACT goal or search limits")
+        if backend not in (None, "rust"):
+            raise ValueError(f"unknown PACT solver backend {backend!r}")
+        try:
+            _check_integer_price(problem.loss_scale, "loss scale", minimum=1)
+            _check_integer_price(problem.ticks_per_ms, "ticks per ms", minimum=1)
+            _check_integer_price(caps.latency, "latency cap")
+            _check_integer_price(caps.wire, "wire cap", minimum=0)
+            for cap in (caps.resident, caps.placement):
+                if cap is not None:
+                    _vector(cap, len(plan.fixed_resident), "rank cap", minimum=0)
+            plan._index  # Validate all prices before search.
+            if plan.tuple_extensions > limits.max_transitions:
+                results[i] = SolveResult("search_limit", False, (), 0, 0, plan.tuple_extensions, 0,
+                                         "max_transitions during block menu construction", 0, 0)
+                continue
+            if baseline is not None:
+                plan._index.select(baseline)
+        except CoverageError as exc:
+            results[i] = coverage(plan, exc)
+            continue
+        groups.setdefault(id(plan), []).append(i)
+    for group in groups.values():
+        checks = pact_solve_rs.solve_batch([items[i] for i in group], price_assignment)
+        for i, check in zip(group, checks):
+            try:
+                stats, points = check()
+                results[i] = SolveResult(points=tuple(FrontierPoint(*p) for p in points), **stats)
+            except CoverageError as exc:
+                results[i] = coverage(items[i][0].plan, exc)
+    return [results[i] for i in range(len(items))]

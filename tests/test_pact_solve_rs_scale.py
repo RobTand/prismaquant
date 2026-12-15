@@ -9,6 +9,7 @@ from prismaquant import pact_solve_rs as adapter
 from prismaquant.digests import DIRECT_ASCII_STRICT
 from prismaquant.pact_exact_v2 import (
     Caps, EdgeFactor, Limits, PactV2Problem, PlacementRule, PricedBlockOption, PricedExecutionPlan, solve_pact_v2,
+    solve_pact_v2_batch,
 )
 
 solve = partial(solve_pact_v2, goal="frontier", limits=Limits())
@@ -143,3 +144,32 @@ def test_v1_reader_negotiates_only_on_unknown_table(monkeypatch):
     with pytest.raises(ValueError, match="invalid assignment"):
         solve(bound, backend="rust")
     assert frames == [DIRECT_ASCII_STRICT.encoded(adapter._compact(legacy))]
+
+
+def test_batch_equals_single_solves_for_any_thread_count(monkeypatch):
+    # Optimum, frontier, a binding cap, an infeasible cap and a search limit, all on one plan.
+    menus = [[option(f"b{b}", f"F{k}", resident=(k, 3 - k), loss=(b + 2) * (3 - k) - (1 << 170), wire=k)
+              for k in range(4)] for b in range(5)]
+    bound = problem(*menus)
+    items = [(replace(bound, caps=replace(bound.caps, resident=resident)), goal, limits, None)
+             for resident, goal, limits in [(None, "optimum", Limits()), (None, "frontier", Limits()),
+                                            ((6, 9), "optimum", Limits()), ((0, 0), "optimum", Limits()),
+                                            (None, "frontier", Limits(max_states=2))]]
+    single = [solve_pact_v2(p, goal=g, limits=lim, backend="rust") for p, g, lim, _ in items]
+    assert {r.status for r in single} == {"complete", "infeasible", "search_limit"}
+    run = adapter.subprocess.run
+    frames = []
+
+    def count(argv, **kwargs):
+        frames.append(kwargs["input"])
+        return run(argv, **kwargs)
+
+    monkeypatch.setattr(adapter.subprocess, "run", count)
+    for threads in ("1", "3", "8"):
+        monkeypatch.setenv("PACT_SOLVE_THREADS", threads)
+        frames.clear()
+        assert solve_pact_v2_batch(items, backend="rust") == single
+        assert len(frames) == 1 and b'"schema":"prismaquant.pact_solve.batch_request.v1"' in frames[0]
+    monkeypatch.setenv("PACT_SOLVE_THREADS", "0")
+    with pytest.raises(ValueError, match="PACT_SOLVE_THREADS must be a positive integer"):
+        solve_pact_v2_batch(items, backend="rust")

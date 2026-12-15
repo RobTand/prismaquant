@@ -8,15 +8,23 @@ use anyhow::{Result, ensure};
 use bounds::Bounds;
 use indexmap::IndexMap;
 use integer::{Values, ZERO, plus, zeros};
-use model::{Budget, Counters, Fold, Goal, Mask, Point, Refusal, Request, maxima};
+use model::{BATCH, Budget, Case, Counters, Fold, Goal, Mask, Point, Refusal, Request, maxima};
 use num::Zero;
 use serde::Serialize;
 use skyline::{Row, skyline};
 use std::{
     fmt,
     io::{self, Read},
+    num::NonZero,
+    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
+
+#[derive(Serialize)]
+struct Batch {
+    schema: &'static str,
+    results: Vec<Reply>,
+}
 
 #[derive(Serialize)]
 struct Reply {
@@ -27,17 +35,17 @@ struct Reply {
     points: Vec<Point>,
 }
 
-fn search(req: &Request, b: &mut Budget) -> Result<Vec<Point>> {
+fn search(req: &Request, case: &Case, b: &mut Budget) -> Result<Vec<Point>> {
     ensure!(
         b.stats.tuple_extensions <= b.limits.max_transitions,
         Refusal::Limit("max_transitions during block menu construction".into())
     );
     b.retain(1, 0)?;
     let start = Instant::now();
-    let f = Fold::new(req, b)?;
+    let f = Fold::new(req, case, b)?;
     let folded = Instant::now();
-    let optimum = req.goal == Goal::Optimum;
-    let mut bounds = Bounds::new(&f, optimum && req.limits.use_lagrangian);
+    let optimum = case.goal == Goal::Optimum;
+    let mut bounds = Bounds::new(&f, optimum && case.limits.use_lagrangian);
     let priced = Instant::now();
     let mut skyline_time = Duration::ZERO;
     let n = f.menus.len();
@@ -158,11 +166,16 @@ fn search(req: &Request, b: &mut Budget) -> Result<Vec<Point>> {
     }
     if std::env::var_os("PACT_SOLVE_RS_PROFILE").is_some() {
         eprintln!(
-            "pact-solve-rs fold={:?} bounds_incumbent={:?} search={:?} skyline_within_search={:?}",
+            "pact-solve-rs fold={:?} bounds_incumbent={:?} search={:?} skyline_within_search={:?} \
+             relaxation={:?} dual_tables={:?} seed_repair={:?} pair_repair={:?}",
             folded - start,
             priced - folded,
             priced.elapsed(),
-            skyline_time
+            skyline_time,
+            bounds.phases[0],
+            bounds.phases[1],
+            bounds.phases[2],
+            bounds.phases[3]
         );
     }
     Ok(points)
@@ -178,25 +191,25 @@ impl fmt::Display for RequestTooLarge {
     }
 }
 
-// Both request versions share the frame limit and the signed price checks.
-fn read_request(input: impl Read) -> Result<Request> {
+// Every request version shares the frame limit and the signed price checks.
+fn read_request(input: impl Read) -> Result<(Request, Vec<Case>)> {
     let mut frame = Vec::new();
     input.take(MAX_REQUEST_BYTES + 1).read_to_end(&mut frame)?;
     ensure!(frame.len() as u64 <= MAX_REQUEST_BYTES, RequestTooLarge);
-    let req: Request = serde_json::from_slice(&frame)?;
+    let mut req: Request = serde_json::from_slice(&frame)?;
     drop(frame);
+    let cases = req.cases()?;
     req.validate()?;
-    Ok(req)
+    for case in &cases {
+        case.validate(&req)?;
+    }
+    Ok((req, cases))
 }
 
-fn run() -> Result<()> {
-    ensure!(
-        std::env::args_os().len() == 1,
-        "expected one JSON request on stdin"
-    );
-    let req = read_request(io::stdin().lock())?;
-    let mut budget = Budget::new(&req.limits, req.tuple_extensions.clone());
-    let (status, first_refusal, points) = match search(&req, &mut budget) {
+// A batch case runs the same search as a single request, so its reply is the same bytes.
+fn solve(req: &Request, case: &Case) -> Result<Reply> {
+    let mut budget = Budget::new(&case.limits, req.tuple_extensions.clone());
+    let (status, first_refusal, points) = match search(req, case, &mut budget) {
         Ok(p) => (
             if p.is_empty() {
                 "infeasible"
@@ -215,16 +228,83 @@ fn run() -> Result<()> {
             (status, Some(e.to_string()), vec![])
         }
     };
-    serde_json::to_writer(
-        io::stdout().lock(),
-        &Reply {
-            schema: "prismaquant.pact_solve.result.v1",
-            status,
-            first_refusal,
-            counters: budget.stats,
-            points,
-        },
-    )?;
+    Ok(Reply {
+        schema: "prismaquant.pact_solve.result.v1",
+        status,
+        first_refusal,
+        counters: budget.stats,
+        points,
+    })
+}
+
+// The request, then PACT_SOLVE_THREADS, then RAYON_NUM_THREADS (0 there means automatic), then the host.
+fn threads(requested: Option<usize>, cases: usize) -> Result<usize> {
+    let env = |name| {
+        std::env::var(name)
+            .ok()
+            .map(|v| v.parse::<usize>().map_err(|_| name))
+    };
+    let n = match (
+        requested,
+        env("PACT_SOLVE_THREADS"),
+        env("RAYON_NUM_THREADS"),
+    ) {
+        (Some(n), _, _) | (None, Some(Ok(n @ 1..)), _) | (None, None, Some(Ok(n @ 1..))) => n,
+        (None, Some(_), _) => anyhow::bail!("PACT_SOLVE_THREADS must be a positive integer"),
+        (None, None, Some(Err(name))) => anyhow::bail!("{name} must be an integer"),
+        (None, None, _) => std::thread::available_parallelism().map_or(1, NonZero::get),
+    };
+    Ok(n.min(cases))
+}
+
+// Workers claim cases in order and file each reply under its case index.
+fn solve_all(req: &Request, cases: &[Case], threads: usize) -> Result<Vec<Reply>> {
+    let next = &AtomicUsize::new(0);
+    let mut slots: Vec<Option<Result<Reply>>> = cases.iter().map(|_| None).collect();
+    std::thread::scope(|scope| -> Result<()> {
+        let workers = (0..threads)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, move || {
+                        let mut done = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(case) = cases.get(i) else {
+                                return done;
+                            };
+                            done.push((i, solve(req, case)));
+                        }
+                    })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        for worker in workers {
+            for (i, reply) in worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("solver thread panicked"))?
+            {
+                slots[i] = Some(reply);
+            }
+        }
+        Ok(())
+    })?;
+    slots.into_iter().map(Option::unwrap).collect()
+}
+
+fn run() -> Result<()> {
+    ensure!(
+        std::env::args_os().len() == 1,
+        "expected one JSON request on stdin"
+    );
+    let (req, cases) = read_request(io::stdin().lock())?;
+    let out = io::stdout().lock();
+    if req.schema == BATCH {
+        let results = solve_all(&req, &cases, threads(req.threads, cases.len())?)?;
+        let schema = "prismaquant.pact_solve.batch_result.v1";
+        serde_json::to_writer(out, &Batch { schema, results })?;
+    } else {
+        serde_json::to_writer(out, &solve(&req, &cases[0])?)?;
+    }
     Ok(())
 }
 fn main() {

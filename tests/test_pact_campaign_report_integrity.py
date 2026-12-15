@@ -16,7 +16,7 @@ from prismaquant import pact_campaign, pact_campaign_package as package, pact_ca
 from prismaquant import pact_v2_binder as binder
 from prismaquant.commingling_receipt import ComminglingScope
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
-from prismaquant.pact_campaign_io import campaign_json, read_pin, write
+from prismaquant.pact_campaign_io import campaign_case_inputs, campaign_json, pin, read_pin, write
 from prismaquant.pact_campaign_roles import block_format_key
 from prismaquant.pact_checkpoint_catalog import INDEX, SENSITIVITY, SERVING, UPLOAD_PLAN, verify_revision_trees
 from prismaquant.pact_checkpoint_files import tensor_parts, verify_catalog_shards
@@ -309,17 +309,24 @@ def test_shared_replay_matches_serial_files_comparisons_and_catalog(tmp_path, mo
         for owner, method in [(binder.ComminglingReceipt, "parse"), (binder.PhysicalSchedule, "read"),
                               (binder, "load_commingling_penalties"), (binder, "_bind_problem")]:
             patch.setattr(owner, method, Mock(wraps=getattr(owner, method)))
-        solve = binder.solve_pact_v2
+        bind = binder._bind_case
         pair = Barrier(2, timeout=30)
         plans = {}
 
-        def observe(problem, **kwargs):
+        def observe(**inputs):
+            case = bind(**inputs)
+            problem = case.binding.problem
             assert "_index" in vars(problem.plan)
             plans[problem.caps.resident] = problem.plan
             pair.wait()
-            return solve(problem, **kwargs)
+            return case
 
-        patch.setattr(binder, "solve_pact_v2", observe)
+        def search(*args, **kwargs):
+            raise AssertionError("the report checks recorded points without a search")
+
+        patch.setattr(binder, "_bind_case", observe)
+        patch.setattr(binder, "solve_pact_v2", search)
+        patch.setattr(binder, "solve_pact_v2_batch", search)
         report.report_campaign(request, tmp_path, parallel)
         assert binder.ComminglingReceipt.parse.call_count == binder.PhysicalSchedule.read.call_count == 1
         assert binder.load_commingling_penalties.call_count == 0
@@ -337,11 +344,11 @@ def test_shared_replay_matches_serial_files_comparisons_and_catalog(tmp_path, mo
     later = Event()
     replay = report._replay_campaign_frontier
 
-    def fail_in_reverse(root, case, solve, name, sources):
+    def fail_in_reverse(root, case, solve, name, sources, *check):
         if name == "c0":
             assert later.wait(30)
         try:
-            return replay(root, case, solve, name, sources)
+            return replay(root, case, solve, name, sources, *check)
         finally:
             if name == "c1":
                 later.set()
@@ -349,6 +356,56 @@ def test_shared_replay_matches_serial_files_comparisons_and_catalog(tmp_path, mo
     monkeypatch.setattr(report, "_replay_campaign_frontier", fail_in_reverse)
     with pytest.raises(ValueError, match="^c0: replay point roster differs$"):
         report.report_campaign(request | dict(solved=bad), tmp_path, tmp_path / "refused")
+
+
+def _solve_cases(root, monkeypatch, latencies):
+    refs = _campaign(root, monkeypatch)["variants"]["blackwell"]
+    spec = campaign_json((root / "blackwell" / "stage3_frontier_summary.json").read_bytes())["inputs"]
+    case = spec["cases"]["full"]
+    return refs, spec | dict(goal="optimum", cases={
+        f"c{i}": case | dict(caps=case["caps"] | dict(resident=[TP1_MIN + i], latency_ms=latency))
+        for i, latency in enumerate(latencies)})
+
+
+def _files(root):
+    return {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+
+def test_batch_solve_writes_the_files_of_serial_case_solves(tmp_path, monkeypatch):
+    _, spec = _solve_cases(tmp_path, monkeypatch, [None, None, "1.5", "4/3"])
+    pact_campaign.solve_campaign(spec, tmp_path, tmp_path / "batch")
+    receipt, schedule, scope = pin(tmp_path, spec["receipt"]), pin(tmp_path, spec["schedule"]), read_pin(tmp_path, spec["scope"])
+    results = dict(pact_campaign.solve_case(name, root=tmp_path / "serial", inputs=campaign_case_inputs(
+        spec, case, receipt=receipt, schedule=schedule, scope=scope)) for name, case in spec["cases"].items())
+    pact_campaign._write_frontier_summary(tmp_path / "serial", spec, results)
+    assert _files(tmp_path / "batch") == _files(tmp_path / "serial")
+
+
+@pytest.mark.parametrize("change", ["status", "loss", "assignment", "roster", "caps", "selected", "counters"])
+def test_report_reprices_recorded_points_and_refuses_any_change(tmp_path, monkeypatch, change):
+    ref, spec = _solve_cases(tmp_path, monkeypatch, [None, None])
+    solve = tmp_path / "solve"
+    pact_campaign.solve_campaign(spec, tmp_path, solve)
+    solved = campaign_json((solve / "stage3_frontier_summary.json").read_bytes())
+    case = solved["cases"]["c1"]
+    frontier = read_pin(solve, case["frontier"])
+    point, *rest = frontier["points"]
+    edits = dict(status=dict(status="infeasible"), loss=dict(points=[point | dict(loss=point["loss"] + 1), *rest]),
+                 assignment=dict(points=[point | dict(assignment={k: LOW if v == HIGH else HIGH
+                                                                  for k, v in point["assignment"].items()}), *rest]),
+                 roster=dict(points=[point, point, *rest]), caps=dict(caps=frontier["caps"] | dict(wire=1)),
+                 selected=dict(selected_point_id="0" * 64),
+                 counters=dict(counters=frontier["counters"] | dict(transitions=frontier["counters"]["transitions"] + 1)))
+    assert frontier | edits[change] != frontier
+    case["frontier"] = write(solve, "c1/changed.json", codec.encoded(frontier | edits[change]))
+    write(solve, "changed-summary.json", codec.encoded(solved))
+    request = dict(track="blackwell", summary_schema="fixture", prices=ref["prices"],
+                   solved=report.file_ref(solve / "changed-summary.json"))
+    # A changed engine record passes the repricing; the replay proposals still bind the frontier bytes.
+    # Another format can leave the menu (a coverage refusal) or change the prices.
+    reason = {"counters": "replay proposal", "assignment": None}.get(change, "frontier")
+    with pytest.raises(ValueError, match=reason):
+        report.report_campaign(request, tmp_path, tmp_path / "refused")
 
 
 def test_disk_rate_counts_each_planned_frame_once(tmp_path, monkeypatch):
