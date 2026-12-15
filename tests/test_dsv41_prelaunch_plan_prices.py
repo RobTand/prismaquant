@@ -98,7 +98,9 @@ def test_profile_passthrough_prefix_keeps_a_packed_stack_at_source(tmp_path, mon
         mtp_num_hidden_layers=1, tie_word_embeddings=False))
     (tmp_path / "config.json").write_text(json.dumps(config))
     dense = "model.layers.0.self_attn.o_proj"
-    tensors = {"model.language_model.layers.0.self_attn.o_proj.weight": torch.zeros(256, 256, dtype=torch.bfloat16)}
+    # Layer 1 keeps a quantizable dense Linear, so it keeps a block when its expert stack stays at source.
+    tensors = {f"model.language_model.layers.{i}.self_attn.o_proj.weight": torch.zeros(256, 256, dtype=torch.bfloat16)
+               for i in range(2)}
     for prefix in ("model.language_model.layers.0", "model.language_model.layers.1", "mtp.layers.0"):
         tensors[prefix + ".mlp.experts.gate_up_proj"] = torch.zeros(2, 1536, 256, dtype=torch.bfloat16)
         tensors[prefix + ".mlp.experts.down_proj"] = torch.zeros(2, 256, 768, dtype=torch.bfloat16)
