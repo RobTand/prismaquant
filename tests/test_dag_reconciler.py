@@ -280,6 +280,10 @@ def test_stage3_joins_cover_every_tier_and_case():
     assert tiered["solve[bw]"] == ("price[bw]", "stage2", "solve[bw.a]", "solve[bw.b]")
     flat = make("verify", {None: ("a", "b")}).parents
     assert flat["solve"] == ("price", "stage2", "solve[a]", "solve[b]") and flat["verify"] == ("package",)
+    # Selection and packaging read the joins, so a tiered campaign checks each arm and package against its own tier.
+    for parents in (flat, make("verify", tiers, default_tier="bw").parents):
+        assert (parents["select"], parents["package"], parents["verify"]) == (
+            ("stage2", "price", "solve", "stage4"), ("plan", "report", "select"), ("package",))
     assert make("report", None).parents["solve"] == ("price", "stage2")
     with pytest.raises(ValueError, match="default tier"):
         make("price", {"fp8": ("a",)}, default_tier="absent")

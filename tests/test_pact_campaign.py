@@ -4539,10 +4539,11 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
     teacher_index = put("teacher_logits", dict(scope_digest=digest, gate_ids_sha256=gate["sha256"],
         model_sha256=scope["checkpoint_sha256"], stored_dtype="float64", shape=[2, 17, 3], vocab_size=3,
         windows=[dict(path="window.npy", sha256="a"*64, shape=[17, 3], dtype="float64", byte_count=536)] * 2))
-    metrics = dict(eval_window_count=2, teacher_logits_sha256="a"*64, gate_ids_sha256=gate["sha256"])
+    metrics = dict(eval_window_count=2, teacher_logits_sha256=teacher_index["sha256"], gate_ids_sha256=gate["sha256"])
     common = dict(verdict="pass", runtime=runtime, stage2_scope_digest=digest)
+    # Selection reads the pinned teacher_logits.json beside the teacher arm and checks the two together.
     teacher = put("teacher", common | dict(kind="teacher", model_sha256=scope["checkpoint_sha256"],
-                  metrics=metrics, teacher_logits={"sha256":"a"*64}))
+                  metrics=metrics, teacher_logits=teacher_index))
     info = physical_head if static else dict(family=route, activation_contract=activation,
         roles=[dict(q256=rung, rows=rows, cols=cols, tensor=tensor)])
     if routed != wrong_structure:
@@ -4778,16 +4779,36 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
         assert {case: result for case, result in outcomes.items() if "from priced wires" not in result} == {}
         assert not output.exists()
     if not historical:
-        # A plan-bound teacher ran before Stage 2. Selection binds its plan, model, gate and runtime to this scope.
-        early = {k: v for k, v in read_pin(tmp_path, teacher).items() if k != "stage2_scope_digest"} | dict(
-            plan_inputs_sha256=scope["profile_sha256"])
-        for i, wrong in enumerate((dict(plan_inputs_sha256="0"*64), dict(model_sha256="0"*64),
-                                   dict(stage2_scope_digest=digest), dict(runtime=runtime | {"flags": {"x": "1"}}),
-                                   dict(metrics=early["metrics"] | {"gate_ids_sha256": "0"*64}))):
+        # A plan-bound teacher ran before Stage 2. Selection binds its arm and its index to this scope, together.
+        def early_logits(name, **changed):
+            index = {k: v for k, v in read_pin(tmp_path, teacher_index).items() if k != "scope_digest"}
+            return put(name, index | dict(plan_inputs_sha256=scope["profile_sha256"], runtime=runtime) | changed)
+
+        def early_teacher(index, **changed):
+            doc = {k: v for k, v in read_pin(tmp_path, teacher).items() if k != "stage2_scope_digest"}
+            return doc | dict(plan_inputs_sha256=scope["profile_sha256"], teacher_logits=index,
+                              metrics=metrics | {"teacher_logits_sha256": index["sha256"]}) | changed
+
+        early_index = early_logits("early-logits")
+        early = early_teacher(early_index)
+        early_arms = [put(f"early-arm-{i}", doc | {"metrics": doc["metrics"] | {"teacher_logits_sha256": early_index["sha256"]}})
+                      for i, doc in enumerate(read_pin(tmp_path, ref) for ref in spec["arms"])]
+        built = runtime | {"built_extensions_sha256": "0"*64}  # The Stage 2 protocol names no bank.
+        wrong_teachers = [early | wrong for wrong in (
+            dict(plan_inputs_sha256="0"*64), dict(model_sha256="0"*64), dict(stage2_scope_digest=digest),
+            dict(runtime=runtime | {"flags": {"x": "1"}}), dict(metrics=early["metrics"] | {"gate_ids_sha256": "0"*64}),
+            dict(teacher_logits=teacher_index))]
+        wrong_teachers += [early_teacher(early_logits("built-logits", runtime=built), runtime=built),
+                           early_teacher(early_logits("foreign-logits", model_sha256="0"*64)),
+                           early_teacher(early_logits("unbound-logits", plan_inputs_sha256="0"*64))]
+        for i, wrong in enumerate(wrong_teachers):
             with pytest.raises(ValueError, match="teacher"):
-                selection.select(spec | {"teacher": put(f"early-teacher-{i}", early | wrong)}, tmp_path, output)
+                selection.select(spec | {"teacher": put(f"early-teacher-{i}", wrong), "arms": early_arms}, tmp_path, output)
+        # An index whose bytes differ from the pinned digest is refused before any check reads it.
+        with pytest.raises(ValueError, match="SHA-256 mismatch"):
+            selection.select(spec | {"arms": early_arms, "teacher": put("swapped-teacher", early | {
+                "teacher_logits": dict(early_index, sha256=teacher_index["sha256"])})}, tmp_path, output)
         assert not output.exists()
-        spec["teacher"] = put("early-teacher", early)  # The selection below accepts it.
     replay = {"scope": spec["scope"], "select": {k: spec[k] for k in ("arms", "teacher", "mode")},
               "price": {"image": image, "runtime_contract": contract}}
     monkeypatch.setattr(pact_campaign_io, "recorded_wave2c", lambda value: value is replay)
@@ -4812,6 +4833,33 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
     report = json.loads((output / "selection.json").read_text())
     for point in (report["selected"], report["practical_knee"], *report["frontier"]):
         assert point.get("quantizable_bpp") == (None if historical else 1.0)
+    assert "selected_tier" not in report
+    if historical:
+        return
+    output = tmp_path / "selection-early"  # The coupled teacher above and the plan-bound teacher here both select.
+    selection.select(spec | {"teacher": put("early-teacher", early), "arms": early_arms}, tmp_path, output)
+    assert json.loads((output / "selection.json").read_text())["selected"]["label"] == "pact"
+
+    # Tiers: the PACT point exists only in the fp8 frontier, so it validates only against its own tier.
+    bw = dict(prices=put("bw-prices", priced), frontier_summary=put("bw-solved", dict(inputs={"schedule": schedule}, cases={})))
+    tiered = spec | bw | dict(default_tier="bw", arm_tiers=dict(control="bw", pact="fp8"), tier_sources=dict(
+        bw=bw, fp8=dict(prices=prices, frontier_summary=spec["frontier_summary"])))
+    output = tmp_path / "selection-tiered"
+    selection.select(tiered, tmp_path, output)
+    report = json.loads((output / "selection.json").read_text())
+    assert (report["selected_tier"], report["arm_tiers"]) == ("fp8", dict(control="bw", pact="fp8"))
+    other_scope = put("other-tier-prices", priced | {"scope_digest": "0"*64})
+    for wrong, error in ((dict(arm_tiers=dict(control="bw", pact="bw")), "case not in its tier"),
+                         (dict(arm_tiers=dict(control="bw")), "untiered arm pact"),
+                         (dict(arm_tiers=dict(control="bw", pact="absent")), "untiered arm pact"),
+                         (dict(prices=prices), "selection prices differ from the default tier"),
+                         (dict(tier_sources=tiered["tier_sources"] | dict(fp8=dict(
+                             prices=other_scope, frontier_summary=spec["frontier_summary"]))), "different price schedule"),
+                         (dict(tier_sources=tiered["tier_sources"] | dict(fp8=dict(
+                             prices=put("other-receipt", priced | {"inputs": priced["inputs"] | {"receipt": schedule}}),
+                             frontier_summary=spec["frontier_summary"]))), "tiers differ")):
+        with pytest.raises(ValueError, match=error):
+            selection.select(tiered | wrong, tmp_path, tmp_path / "selection-refused")
 
 def test_routed_scale_refuses_another_campaign_reply(monkeypatch):
     run = subprocess.run
@@ -10051,8 +10099,9 @@ def test_logical_parameter_inventory_reconciles_tables_and_packed_experts(storag
         checkpoint_parameter_counts(header)
 
 
-def test_cached_unit_staging_links_and_checks_each_wire_once(tmp_path, monkeypatch):
-    """One CPU, under 1 MiB. Six units share three wires. One wire is on another file system."""
+@pytest.mark.parametrize("code", ["EXDEV", "EEXIST", "EPERM", "EACCES", "EMLINK", "ENOTSUP", "EOPNOTSUPP"])
+def test_cached_unit_staging_links_and_checks_each_wire_once(tmp_path, monkeypatch, code):
+    """One CPU, under 1 MiB. Six units share three wires. The file system cannot link one wire."""
     import errno
     from prismaquant import io_engine, pact_campaign_offload as offload
     from prismaquant.digests import bytes_sha256hex
@@ -10071,7 +10120,7 @@ def test_cached_unit_staging_links_and_checks_each_wire_once(tmp_path, monkeypat
 
     def cross_device(source, target):
         if Path(source).name == "wire-0":
-            raise OSError(errno.EXDEV, "cross-device link")
+            raise OSError(getattr(errno, code), "cannot link")
         return link(source, target)
 
     monkeypatch.setattr(io_engine.DigestVerifyPool, "verify", counted)
@@ -10115,3 +10164,30 @@ def test_passthrough_identity_hashes_tensor_spans_on_the_io_pool(tmp_path):
     assert {k for k in tensors if changed[k] != identity[k]} == {"t4"} and changed["t4"] == own("t4")
     with pytest.raises(ValueError, match="missing passthrough"):
         offload.passthrough_identity(tmp_path, mapping, ["absent"])
+
+
+def test_streamed_teacher_starts_no_vllm_engine(tmp_path, monkeypatch, put):
+    """One CPU, under 1 MiB. The plan or the arm names the mode. Each other Stage 4 arm starts vLLM."""
+    from prismaquant import pact_campaign_gold as gold
+    from prismaquant.pact_v2_promotion import TEACHER_REFERENCE_MODES
+    from tools import pact_runtime_measure as measure
+
+    resident, streamed = TEACHER_REFERENCE_MODES
+    assert (resident, streamed) == (gold.TEACHER_REFERENCE_RESIDENT, gold.TEACHER_REFERENCE_STREAMED)
+    calls = []
+    monkeypatch.setattr(measure, "require_spark_host", lambda: calls.append("host"))
+    monkeypatch.setattr(measure, "_measure_arm", lambda stage, spec, base, output: calls.append("vllm"))
+    monkeypatch.setattr(gold, "streamed_teacher_arm", lambda spec, base, output: calls.append("streamed"))
+    plan, streamed_plan = put("plan", {}), put("streamed-plan", {"teacher_reference_mode": streamed})
+    for spec, expected in ((dict(kind="teacher", plan_inputs=plan, teacher_reference_mode=streamed), ["host", "streamed"]),
+                           (dict(kind="teacher", plan_inputs=streamed_plan), ["host", "streamed"]),
+                           (dict(kind="teacher", plan_inputs=plan), ["vllm"]),
+                           (dict(kind="teacher", plan_inputs=plan, teacher_reference_mode=resident), ["vllm"]),
+                           (dict(kind="uniform", plan_inputs=streamed_plan), ["vllm"])):
+        calls.clear()
+        measure.measure_arm("stage4", spec, tmp_path, tmp_path)
+        assert calls == expected, spec
+    for spec in (dict(kind="teacher", plan_inputs=plan, teacher_reference_mode="other"),
+                 dict(kind="teacher", plan_inputs=streamed_plan, teacher_reference_mode=resident)):
+        with pytest.raises(ValueError, match="teacher reference mode"):
+            measure.measure_arm("stage4", spec, tmp_path, tmp_path)

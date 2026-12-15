@@ -29,7 +29,10 @@ def recipe(root, **execution):
                     measurement=dict(canary="uniform", arms=dict(
                         uniform=dict(layout="uniform", pattern=[0], run_length=1))),
                     cases=dict(cases=dict(mixed=dict(objective="workload_ms"))),
-                    selection=dict(stage4=dict(arms={k: dict(kind=k) for k in ("teacher", "uniform", "pact")})), package=dict(flagship="mixed"),
+                    # Each student pins its checkpoint, so the graph has no export-stage4 rows.
+                    selection=dict(stage4=dict(arms=dict(teacher=dict(kind="teacher"), uniform=dict(
+                        kind="uniform", uniform_endpoint="uniform", checkpoint="c"), pact=dict(
+                        kind="pact", case="mixed", point_id="p", checkpoint="c")))), package=dict(flagship="mixed"),
                     execution=dict(resources=dict(output_bytes=1, filesystem=str(root)), **execution))
     spec = root / "recipe.json"
     spec.write_text(json.dumps(dict(schema="prismaquant.pact_campaign.v1", **{
@@ -633,11 +636,16 @@ def test_private_result_fence_and_reserved_roles(tmp_path, role):
 def test_stage4_binds_teacher_logits_and_joins_only_accepted_arms(tmp_path):
     from prismaquant import pact_campaign_reconcile as controller
 
-    arms = dict(base=dict(kind="teacher"), control=dict(kind="uniform"), candidate=dict(kind="pact"))
+    arms = dict(base=dict(kind="teacher"), control=dict(kind="uniform", uniform_endpoint="u"),
+                candidate=dict(kind="pact", case="c", point_id="p"))
     docs = dict(draw={}, selection=dict(stage4=dict(arms=arms), select={}))
     plan = controller.write(tmp_path, "plan_inputs.json", b'{"tensor_parallel":1,"expert_parallel":1}')
+    point = {k: dict(path=f"c/{k}.json", sha256=k[0] * 64) for k in ("frontier", "proposal", "assignment")}
+    summary = controller.write(tmp_path, "summary.json", json.dumps(dict(cases=dict(c=dict(
+        frontier=point["frontier"], points=dict(p=dict(proposal=point["proposal"], assignment=point["assignment"])))))).encode())
     parents = dict(plan=dict(plan_inputs=dict(plan, path=str(tmp_path / plan["path"])), topology={}),
-                   price=dict(prices={}), stage2=dict(scope={}, receipt={}))
+                   price=dict(prices={}), stage2=dict(scope={}, receipt={}),
+                   solve=dict(summary=dict(summary, path=str(tmp_path / summary["path"]))))
     accepted = {}
     for name, arm in arms.items():
         node = f"stage4[{name}]"
@@ -645,13 +653,17 @@ def test_stage4_binds_teacher_logits_and_joins_only_accepted_arms(tmp_path):
         assert list(request["arms"]) == [name]
         output = tmp_path / node
         path = output / "work" / f"stage4-{name}"
+        # The DAG teacher binds its plan, not a Stage 2 scope.
+        binding = dict(plan_inputs_sha256=plan["sha256"], model_sha256="m" * 64)
         if name == "base":
-            logits = controller.write(path, "teacher_logits.json", b'{"windows":[1,2]}')
+            logits = controller.write(path, "teacher_logits.json", json.dumps(dict(windows=[1, 2], **binding)).encode())
         else:
             logits = request["arms"][name]["teacher_logits"]
-            assert controller._doc(logits) == {"windows": [1, 2]}
+            assert controller._doc(logits)["windows"] == [1, 2]
+            binding = {}
+        assert name != "candidate" or request["arms"][name]["frontier"]["sha256"] == point["frontier"]["sha256"]
         controller.write(path, "arm.json", json.dumps(dict(
-            arm_name=name, **arm, verdict="pass", runtime=dict(tp=1, ep=1), teacher_logits=logits)).encode())
+            arm_name=name, **arm, verdict="pass", runtime=dict(tp=1, ep=1), teacher_logits=logits, **binding)).encode())
         accepted[node] = controller.accept("stage4", request, output)
     request = controller._prepare(docs, "stage4", accepted)
     out = tmp_path / "joined"

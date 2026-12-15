@@ -26,7 +26,6 @@ _CAPACITY = {c.host: c for c in (
 _PLATFORM = {h: c.platform for h, c in _CAPACITY.items()}
 _SPARKS = tuple(h for h, c in _CAPACITY.items() if "gb10" in c.exclusive_pools)
 WORKER_ARCH = {h: c.arch for h, c in _CAPACITY.items()}
-WORKER_CORES = {h: c.cores for h, c in _CAPACITY.items()}
 _RUNTIME = {"XDG_RUNTIME_DIR": "/run/user/1000"}
 
 
@@ -52,6 +51,12 @@ def worker_hosts(req, capacities=None):
         return placement_hosts_for(req, _CAPACITY)
     eligible = eligible_hosts_for(req, capacities)
     return tuple(h for h in capacities if h in eligible)
+
+
+def largest_worker_cores(req, capacities=None):
+    """The most cores of one host that can run ``req``: live capacity when given, else the static inventory."""
+    table = _CAPACITY if capacities is None else capacities
+    return max((table[h].cores for h in worker_hosts(req, capacities)), default=1)
 
 
 @dataclass(frozen=True)

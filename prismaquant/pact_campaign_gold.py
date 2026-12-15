@@ -333,6 +333,33 @@ def teacher_index(gold, scope, gate, ids, *, plan=None, spec=None, teacher_refer
                 for i, w in enumerate(gold["windows"])), "invalid streamed teacher window metadata")
 
 
+def verify_teacher(arm, gold, scope, gate, ids, *, plan, spec, protocol=None):
+    """Bind a teacher ``arm.json`` and its ``teacher_logits.json`` index to a consumer's Stage 2 scope.
+
+    ``spec`` names the Stage 2 receipt and the trace pins. ``protocol`` is the Stage 2 protocol, or None for a
+    recorded replay. The arm and the index must name the same binding, model, reference mode and runtime.
+    """
+    mode = arm.get("teacher_reference_mode", TEACHER_REFERENCE_RESIDENT)
+    teacher_index(gold, scope, gate, ids, plan=plan, spec=spec, teacher_reference_mode=mode)
+    bound = plan_bound_teacher(arm, "stage2_scope_digest")
+    metrics = arm["metrics"]
+    require(arm["kind"] == "teacher" and arm["verdict"] == "pass" and metrics["gate_ids_sha256"] == gate
+            and arm["teacher_logits"]["sha256"] == metrics["teacher_logits_sha256"]
+            and metrics["eval_window_count"] == len(ids) and arm["model_sha256"] == gold["model_sha256"]
+            and arm.get("plan_inputs_sha256") == gold.get("plan_inputs_sha256")
+            and arm.get("stage2_scope_digest") == gold.get("scope_digest"), "teacher or Stage 2 scope differs")
+    runtime = arm["runtime"]
+    if mode == TEACHER_REFERENCE_STREAMED:  # Every streamed identity field, as the index check reads them.
+        expected = _streamed_identity(plan, None if bound else spec["receipt"]["sha256"])
+        require(runtime.keys() - {"device"} == expected.keys() and all(runtime[k] == v for k, v in expected.items()),
+                "teacher runtime differs")
+        return
+    require(matches_serving_scope(runtime, scope) and (not bound or runtime["flags"] == scope.runtime_flags
+                                                       and runtime == gold["runtime"])
+            and (protocol is None or runtime.get("built_extensions_sha256") == protocol.get("built_extensions_sha256")),
+            "teacher runtime differs")
+
+
 def teacher_windows(gold, gate, ids):
     """Check the token binding and file layout independently of a serving campaign."""
     windows = gold.get("windows") if isinstance(gold, dict) else None

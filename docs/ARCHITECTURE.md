@@ -26305,44 +26305,66 @@ its serving runtime to `teacher_logits.json` and `arm.json`. It writes no scope 
 Each student checks these fields against its own Stage 2 scope in `teacher_index`: plan, source, gate windows,
 traces, `matches_serving_scope`, runtime flags and the built extension bank.
 A streamed reference checks each streamed identity field except `stage2_receipt_sha256`.
-Selection does the same checks and requires the teacher gate to equal the receipt gate.
+Selection reads the pinned `teacher_logits.json` beside the teacher `arm.json` and checks both in `verify_teacher`:
+the index with `teacher_index`, the same binding, model, gate and window count in both records, each streamed identity
+field of a streamed runtime, and for a resident runtime the scope, the flags, the index runtime and the built
+extension bank of the Stage 2 protocol. The teacher gate must equal the receipt gate.
 A record that names both a scope and a plan, or neither, fails. A teacher request with `scope` and `receipt` keeps the coupled contract.
-See `prismaquant/pact_campaign_gold.py:284` and `prismaquant/pact_campaign_gold.py:379`.
+A streamed teacher starts no vLLM engine: `measure_arm` sends it to `streamed_teacher_arm` before vLLM starts.
+The controller accepts a teacher only in the reference mode that its arm, measurement or plan names. It checks the
+runtime TP and EP of a resident teacher only. A served receipt can name `teacher_reference_mode`.
+See `prismaquant/pact_campaign_gold.py:284`, `prismaquant/pact_campaign_gold.py:336`,
+`prismaquant/pact_campaign_gold.py:409`, `tools/pact_runtime_measure.py:317` and `prismaquant/pact_campaign_reconcile.py:1127`.
 The uniform control waits for its tier prices and the teacher logits. A PACT candidate also waits for its solve row.
 The report can run independently of Stage 4. Packaging still requires it.
 The controller defaults `price`, `solve`, `report` and `select` to `x86_64` with zero GPUs.
 
 A cases document with more than one case solves each case in its own `solve[<case>]` row. Each row solves the full spec
-narrowed to that case. The `solve` join runs `join-solve` on the case result directories and writes the summary that one
-full solve writes. A one-case document keeps one `solve` row.
+narrowed to that case. The `solve` join request pins each accepted case summary (`case_summaries`). The join checks
+each pin, runs `join-solve` on the case result directories and accepts the summary that one full solve writes only
+when each joined case equals the case of its accepted summary. A one-case document keeps one `solve` row.
 For parallel tiers, set `cases` to `{"tiers": {"<tier>": <solve spec>}, "default_tier": "<tier>"}`.
 Each tier has its own `price`, `report` and `cases`. A tier name must not contain a dot.
 Each tier gets its own `price[<tier>]`, `solve[<tier>]` (or `solve[<tier>.<case>]` rows and a join) and `report[<tier>]`.
-Each tier price row runs its own coverage gate. The `price`, `solve` and `report` joins wait for every tier and write `roster.json`.
-Selection and packaging read the default tier. Verification also waits for the `report` join.
+Each tier price row runs its own coverage gate. The `price`, `solve` and `report` joins wait for every tier and write
+`roster.json` from a request with exactly `roster_kind` and `tiers`. The Stage 4 roster has exactly `teacher`, `arms`
+and, for tiers, `arm_tiers`. Only these exact requests skip their stage. A recipe that names a controller key
+(`roster_kind`, `tiers`, `tier_sources`, `default_tier`, `arm_tiers`) in `selection.select` or in a tier's solve,
+`price` or `report` document fails.
+Selection and packaging wait for the joins. Selection checks each arm against the `prices` and frontier of its own tier
+(`tier_sources`, `arm_tiers`), requires every tier to bind the same scope, receipt, plan, topology, runtime and members,
+and writes `selected_tier` and `arm_tiers` to `selection.json`. Packaging reads the prices, solve and report of
+`selected_tier`. An untiered campaign keeps its selection request and its `selection.json` fields.
 A Stage 4 arm can set `tier`. Its prices and solve then come from that tier.
 A PACT arm with `case` in a multi-case tier waits only for its `solve[<tier>.<case>]` row.
-See `prismaquant/dag_graph.py:45` and `prismaquant/pact_campaign_reconcile.py:174`.
+See `prismaquant/dag_graph.py:45`, `prismaquant/pact_campaign_reconcile.py:187` and `prismaquant/pact_campaign_select.py:61`.
 
-A Stage 4 arm without `checkpoint` gets a CPU row `export-stage4[<arm>]`. The row runs the `export-arm` worker and acceptance.
+Planning refuses a PACT arm without `case` and `point_id` and a uniform arm without `uniform_endpoint`, because the
+GPU row reads them. A Stage 4 arm without `checkpoint` gets a CPU row `export-stage4[<arm>]`. The row runs the
+`export-arm` worker and acceptance.
 An arm with an `assignment` pin exports after the wire join. A uniform arm with `uniform_endpoint` exports after the
-placement row of that Stage 2 arm. A PACT arm with `case` and `point_id` exports after its solve row and reads the
-point's assignment, frontier and proposal pins. No export waits for a report, another tier or another arm.
-The GPU row of the arm waits for its export, the teacher, Stage 2 and its prices. An arm pin that differs from the export pin fails.
-An arm with `checkpoint` keeps the checkpoint that the recipe pins.
-See `prismaquant/pact_campaign_reconcile.py:316` and `prismaquant/pact_campaign_reconcile.py:330`.
+placement row of that Stage 2 arm. A PACT arm without an `assignment` pin exports the assignment of its solved point
+after its solve row. No export waits for a report, another tier or another arm.
+The GPU row of the arm waits for its export, the teacher, Stage 2 and its prices. The GPU row of a PACT arm also reads
+the frontier and proposal of its solved point, and each arm pin must have the SHA-256 of that point's pin.
+An arm pin that differs from the export pin fails. An arm with `checkpoint` keeps the checkpoint that the recipe pins.
+See `prismaquant/pact_campaign_reconcile.py:344` and `prismaquant/pact_campaign_reconcile.py:363`.
 
 CPU rows of `price`, `solve`, `report`, `export-arm` and `export-stage4` get 10 cores when the recipe sets no cores.
-This is one dl380g10 NUMA slot. A host with fewer cores sets a lower limit. Joins get one core.
+This is one dl380g10 NUMA slot. The largest eligible host sets a lower limit: from live host capacity when the backend
+has it, else from the static inventory. Joins get one core.
 `tools/pact_host_stage.py` sets `PACT_SOLVE_THREADS` and `RAYON_NUM_THREADS` to the CPU count of the worker affinity
 when the environment does not set them. Flux sets that affinity from the admitted cores.
 The Flux launch environment refuses these names (`prismaquant/flux_jobs.py:334`), so the worker sets them.
 The `export-arm` worker links each unique cached wire into its new cache directory. It checks each linked file once
-with `DigestVerifyPool`, then links one name for each other unit that has the same bytes. A wire on another file system,
-or a target that exists, goes through the verified copy of `publish_wire`. `passthrough_identity` reads each shard header
-once and hashes the tensor spans on the IO engine. Tessera's `source_identity` and cached-unit intake use the affinity
-CPUs, so the 10-core default also makes them faster.
-See `prismaquant/pact_campaign_offload.py:280` and `prismaquant/pact_campaign_offload.py:565`.
+with `DigestVerifyPool`, then links one name for each other unit that has the same bytes. This removes the per-unit
+`TemporaryDirectory` staging of `publish_wire` and the second hash of a shared wire. A wire that the file system cannot
+link (`EXDEV`, `EEXIST`, `EPERM`, `EACCES`, `EMLINK`, `ENOTSUP`, `EOPNOTSUPP`) goes through the verified copy of
+`publish_wire`. `passthrough_identity` reads each shard header once and hashes the tensor spans in parallel on
+`io_engine.ENGINE`. Tessera's `source_identity` and cached-unit intake size their pools from the affinity CPUs.
+No run has measured the throughput of these changes.
+See `prismaquant/pact_campaign_offload.py:280`, `prismaquant/pact_campaign_offload.py:547` and
+`prismaquant/pact_campaign_offload.py:567`.
 Selection with `fill_control` uses the Spark pool. Its stage placement can select a worker in that pool.
 Set `execution.stages.<stage>.exclusive` to request a Spark lease for a CPU stage.
 
@@ -26393,8 +26415,8 @@ The default rendezvous uses the first host and port 29500. Set `execution.distri
 Single-host launches keep `--network=none`. A serving row must cover every rank.
 CPU joins use one node. The Stage 2 receipt counts storage owners in `tensor_parallel`.
 The controller checks every world rank and the runtime TP and EP dimensions against the plan.
-See `prismaquant/pact_campaign_reconcile.py:202`, `prismaquant/pact_campaign_reconcile.py:701`
-and `prismaquant/pact_campaign_reconcile.py:711`.
+See `prismaquant/pact_campaign_reconcile.py:230`, `prismaquant/pact_campaign_reconcile.py:768`
+and `prismaquant/pact_campaign_reconcile.py:778`.
 For file-backed tables, prepare the body source and shared proof before export.
 The controller checks the weight and scale inventory, composed index and read-only table mounts.
 Stage 2 binds each shared-alphabet census to its export and producer catalog.
@@ -26407,7 +26429,7 @@ with the accepted plan, topology, Stage 1 catalog, prices, solve, report and sel
 The catalog index records its SHA-256. Verification checks that file and the same sealed revision tree.
 Revision verification still counts only TP ranks in the resident census (`prismaquant/pact_checkpoint_catalog.py:903`).
 It cannot admit a TP=1, EP=2 resident vector until it checks the full world size.
-See `prismaquant/pact_campaign_reconcile.py:115`, `prismaquant/pact_campaign_reconcile.py:848`
+See `prismaquant/pact_campaign_reconcile.py:119`, `prismaquant/pact_campaign_reconcile.py:915`
 and `prismaquant/pact_campaign_package.py:495`.
 
 `dag_identity.py` and `dag_protocol.py` define node keys and job states.
@@ -26421,8 +26443,9 @@ It charges each new submission before it selects the next job. An exclusive leas
 With live host capacity, the controller sets no default `execution.max_concurrent` and no default per-placement slot limit.
 The GPUs, cores, memory and exclusive leases of each host then limit admission.
 A backend without host capacity, such as `--dry-run`, keeps eight jobs and one wire slot per eligible host.
-`execution.max_concurrent` and `execution.max_concurrent_per_placement` set explicit positive limits.
-See `prismaquant/pact_campaign_reconcile.py:1310`.
+`execution.max_concurrent` and `execution.max_concurrent_per_placement` set explicit positive limits. A recipe value is
+always checked, so `max_concurrent: null` fails.
+See `prismaquant/pact_campaign_reconcile.py:1397`.
 
 The scheduler computes the critical path from each node to its most distant leaf.
 It adds the node's `estimated_duration_s` or `walltime_s` to the longest remaining child path.

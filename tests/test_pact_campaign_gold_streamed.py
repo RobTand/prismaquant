@@ -233,6 +233,31 @@ def test_native_stream_matches_full_causal_lm_and_binds_the_receipt(tmp_path, mo
     with pytest.raises(ValueError):
         verify(streamed_doc | {"config_sha256": "0"*64})
 
+    # Selection checks each teacher arm with its own index (verify_teacher): coupled or plan-bound, resident or streamed.
+    teachers = {p: campaign_json((tmp_path / p / "arm.json").read_bytes())
+                for p in ("resident", "streamed", "early-streamed", "early-resident")}
+
+    def check(name, arm=None, protocol={}, index=None):
+        arm = arm or teachers[name]
+        gold.verify_teacher(arm, index or read_pin(tmp_path / name, arm["teacher_logits"]), scope, gate["sha256"],
+                            ids.tolist(), plan=plan, spec=spec, protocol=protocol)
+
+    for name in teachers:
+        check(name)
+    for name in ("streamed", "early-streamed"):
+        runtime = teachers[name]["runtime"]
+        for key in ("config_sha256", "index_sha256", "experts_implementation", "row_binding_sha256",
+                    "reference_impl_sha256", "model", "sequence_batch"):
+            for changed in (runtime | {key: "0"*64}, {k: v for k, v in runtime.items() if k != key}):
+                with pytest.raises(ValueError, match="teacher runtime differs"):
+                    check(name, teachers[name] | {"runtime": changed})
+    for name in ("resident", "early-resident"):  # The built extension bank of the Stage 2 protocol.
+        with pytest.raises(ValueError, match="teacher runtime differs"):
+            check(name, protocol={"built_extensions_sha256": "b"*64})
+    for name, other in (("resident", "early-resident"), ("early-resident", "resident"), ("early-streamed", "streamed")):
+        with pytest.raises(ValueError, match="teacher or Stage 2 scope differs"):
+            check(name, index=read_pin(tmp_path / other, teachers[other]["teacher_logits"]))
+
 
 @pytest.mark.parametrize("case", ["ok", "probe", "short", "digest", "truncated", "extra", "corrupt", "missing"])
 def test_ordered_one_chunk_lookahead_joins_before_close(tmp_path, monkeypatch, case):

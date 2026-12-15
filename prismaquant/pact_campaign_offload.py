@@ -547,7 +547,8 @@ def _stage_unit(pair):
 def _link_unit(pair):
     """Hard-link one wire into the fresh cache directory. Return the target when it still needs a digest check.
 
-    A wire on another file system, or a target that already exists, takes the verified ``_stage_unit`` path.
+    A wire that the file system cannot link (another device, an existing target, no permission, too many links or
+    no hard links) takes the verified ``_stage_unit`` copy.
     """
     import errno
 
@@ -555,7 +556,8 @@ def _link_unit(pair):
     try:
         os.link(path, target)
     except OSError as exc:
-        if exc.errno not in (errno.EXDEV, errno.EEXIST):
+        if exc.errno not in (errno.EXDEV, errno.EEXIST, errno.EPERM, errno.EACCES, errno.EMLINK, errno.ENOTSUP,
+                             errno.EOPNOTSUPP):
             raise
         _stage_unit(pair)
         return None

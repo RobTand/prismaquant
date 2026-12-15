@@ -910,7 +910,9 @@ def test_sidecar_pins_and_stage4_requests(tmp_path, monkeypatch):
     refs = dict(plan_inputs=plan, topology=topo)
     draw = {"wire": dict(experts_per_shard=1), "capture-routes": {}, "source_files": pinned("source", {}),
             "wire-embedding": dict(image=QWEN4_IMAGE), "capture-mtp": {}, "wire-mtp": dict(image=QWEN4_IMAGE)}
-    arms = dict(gold=dict(kind="teacher"), baseline=dict(kind="uniform"), selected=dict(kind="pact"))
+    # Both students pin a checkpoint, so neither has an export-stage4 row.
+    arms = dict(gold=dict(kind="teacher"), baseline=dict(kind="uniform", uniform_endpoint="base", checkpoint="/c"),
+                selected=dict(kind="pact", case="mixed", point_id="p", checkpoint="/c"))
     docs = dict(plan={}, execution=dict(resources=dict(output_bytes=1)), draw=draw,
                 measurement=dict(canary="base", arms={"base": {}}), selection=dict(stage4=dict(arms=arms)),
                 cases=dict(cases=dict(mixed=dict(objective="workload_ms"))))
@@ -968,7 +970,9 @@ def test_sidecar_pins_and_stage4_requests(tmp_path, monkeypatch):
     fields = prepare("export-arm[base]")["measurement"]
     assert fields["catalog"] == parents["wire"]["catalog"]
     assert (parents["capture-mtp"] | parents["wire-mtp"] | parents["capture"]).items() <= fields.items()
-    parents.update(stage2=dict(scope={}, receipt={}), price=dict(prices=pinned("prices", {})), solve={})
+    point = {k: dict(path=k, sha256=k[0] * 64) for k in ("frontier", "proposal", "assignment")}
+    parents.update(stage2=dict(scope={}, receipt={}), price=dict(prices=pinned("prices", {})), solve=dict(summary=pinned(
+        "summary", dict(cases=dict(mixed=dict(frontier=point["frontier"], points=dict(p=point)))))))
     # The teacher binds the plan and the draw only, so it runs before Stage 2 and pricing.
     assert graph.parents["stage4[gold]"] == ("plan", "capture-routes")
     teacher = prepare("stage4[gold]")["measurement"]
@@ -1003,7 +1007,9 @@ def test_tiers_case_rows_and_stage4_exports(tmp_path, monkeypatch):
     tiers = dict(fp8=dict(price={}, report={}, cases=dict(a=case)), bw=dict(price={}, report={}, cases=dict(a=case, b=case)))
     assignment = pinned("assignment", {"a": "f"})
     arms = dict(gold=dict(kind="teacher"), control=dict(kind="uniform", uniform_endpoint="base", tier="fp8"),
-                pinned=dict(kind="uniform", assignment=assignment), point=dict(kind="pact", case="b", point_id="p"))
+                pinned=dict(kind="uniform", uniform_endpoint="fit", assignment=assignment),
+                point=dict(kind="pact", case="b", point_id="p"),
+                early=dict(kind="pact", case="b", point_id="p", assignment=pinned("early", {"assignment": "b"})))
     docs = dict(plan={}, execution=dict(resources=dict(output_bytes=1)), draw=dict(wire=dict(experts_per_shard=1)),
                 measurement=dict(canary="base", arms={"base": {}, "fit": {}}), selection=dict(stage4=dict(arms=arms)),
                 cases=dict(tiers=tiers, default_tier="bw"))
@@ -1016,12 +1022,19 @@ def test_tiers_case_rows_and_stage4_exports(tmp_path, monkeypatch):
     assert parents["export-stage4[pinned]"] == common
     assert parents["export-stage4[control]"] == (*common, "uniform")
     assert parents["export-stage4[point]"] == (*common, "solve[bw.b]")
+    # A pinned PACT assignment exports at once. Its GPU row still reads the frontier and proposal from solve.
+    assert parents["export-stage4[early]"] == common and "solve[bw.b]" in parents["stage4[early]"]
+    for arm, field in (("control", "uniform_endpoint"), ("point", "point_id"), ("point", "case")):
+        broken = dict(arms, **{arm: {k: v for k, v in arms[arm].items() if k != field}})
+        with pytest.raises(ValueError, match=f"needs {'uniform_endpoint' if field == 'uniform_endpoint' else 'case'}"):
+            plan_graph(monkeypatch, docs | dict(selection=dict(stage4=dict(arms=broken))), tmp_path, "stage4", "commit", refs)
     assert parents["stage4[control]"][:3] == ("plan", "stage2", "price[fp8]")
-    assert parents["select"] == ("stage2", "price[bw]", "solve[bw]", "stage4")
+    # Selection checks each arm against its own tier and packaging reads the selected tier, so both read the joins.
+    assert parents["select"] == ("stage2", "price", "solve", "stage4") and parents["package"] == ("plan", "report", "select")
     for name in ("price[fp8]", "solve[bw.b]", "report[bw]", "export-stage4[point]"):
         req = nodes[name].resource_req
         assert (req.placement, req.gpus, req.cores) == ("x86_64", 0, 10)
-    assert parents["verify"] == ("package", "report") and parents["report"] == ("plan", "report[fp8]", "report[bw]")
+    assert parents["verify"] == ("package",) and parents["report"] == ("plan", "report[fp8]", "report[bw]")
     for name in ("solve[bw]", "report", "wire", "stage4"):
         assert (nodes[name].resource_req.gpus, nodes[name].resource_req.cores) == (0, 1)
     assert nodes["stage4[gold]"].resource_req.gpus == 1
@@ -1044,7 +1057,7 @@ def test_tiers_case_rows_and_stage4_exports(tmp_path, monkeypatch):
             schema=FRONTIER_SUMMARY_SCHEMA, inputs=request, cases={name: results[name]})))
         rows[f"solve[bw.{name}]"] = controller.accept("solve", request, root)
     join = controller._prepare(docs, "solve[bw]", {"price[bw]": price, "stage2": stage2} | rows)
-    assert join["case_results"] == {n: str(tmp_path / f"solve-{n}" / "result") for n in ("a", "b")}
+    assert join["case_summaries"] == {n: rows[f"solve[bw.{n}]"]["summary"] for n in ("a", "b")}
 
     def run_stage(argv):
         stage, spec, output = argv
@@ -1058,10 +1071,68 @@ def test_tiers_case_rows_and_stage4_exports(tmp_path, monkeypatch):
         schema=FRONTIER_SUMMARY_SCHEMA, inputs=join["solve"], cases=results))
     with pytest.raises(ValueError, match="different solve request"):
         controller.accept("solve", join | dict(solve=join["solve"] | dict(cases={"a": case})), out)
+    # A substituted case summary fails, even when its own pins agree with its own files.
+    other = tmp_path / "other"
+    forged_point = {k: write(other, f"b/p/{f}", codec.encoded({k: "forged"}))
+                    for k, f in (("assignment", "assignment.json"), ("proposal", "replay_proposal.json"))}
+    forged = write(other, "stage3_frontier_summary.json", codec.encoded(dict(
+        schema=FRONTIER_SUMMARY_SCHEMA, inputs=dict(join["solve"], cases={"b": case}), cases={"b": dict(
+            status="optimal", frontier=write(other, "b/frontier.json", Path(tmp_path / "solve-b/result/b/frontier.json").read_bytes()),
+            points=dict(p=forged_point))})))
+    forged = dict(forged, path=str(other / "stage3_frontier_summary.json"))
+    with pytest.raises(ValueError, match="joined solve differs from its accepted case summaries"):
+        controller.accept("solve", join | dict(case_summaries=join["case_summaries"] | {"b": forged}), out)
+    swapped = join | dict(case_summaries=join["case_summaries"] | {"b": dict(forged, sha256=join["case_summaries"]["b"]["sha256"])})
+    for call in (lambda: controller._execute(run_stage, "solve", swapped, tmp_path / "swapped" / "stage"),
+                 lambda: controller.accept("solve", swapped, out)):
+        with pytest.raises(ValueError, match="SHA-256 mismatch"):
+            call()
+    assert not (tmp_path / "swapped").exists()
+
+    # Only an exact controller roster skips its stage. A select or report request that names tiers still runs.
+    roster_doc = dict(roster_kind="tiers", tiers={})
+    assert controller._roster("price", roster_doc) and not controller._roster("select", roster_doc)
+    assert not controller._roster("report", roster_doc | dict(prices={}))
+    assert not controller._roster("stage4", dict(teacher={}, arms={}, plan_inputs={}))
+    ran = []
+    controller._execute(ran.append, "select", dict(roster_doc, mode="best-kl"), tmp_path / "select" / "stage")
+    assert [argv[0] for argv in ran] == ["select"]
+    with pytest.raises((OSError, ValueError)):  # No selection.json: the request is not accepted as a roster.
+        controller.accept("select", roster_doc, tmp_path / "select" / "stage")
     roster = controller._prepare(docs, "price", {"plan": refs, "price[fp8]": price, "price[bw]": price})
-    assert roster == dict(tiers=dict(fp8=price, bw=price))
+    assert roster == dict(roster_kind="tiers", tiers=dict(fp8=price, bw=price))
     controller._execute(None, "price", roster, tmp_path / "roster")
     assert controller._doc(controller.accept("price", roster, tmp_path / "roster")["roster"]) == roster
+
+    # Selection reads every tier from the joins. Packaging reads the tier of the selected arm.
+    outputs = dict(price={t: dict(prices=pinned(f"prices-{t}", {t: 1}), schedule=price["schedule"]) for t in tiers},
+                   solve={t: dict(summary=pinned(f"summary-{t}", {t: 2})) for t in tiers},
+                   report={t: dict(summary=pinned(f"report-{t}", {t: 3})) for t in tiers})
+    joins = {}
+    for stage, rows_of in outputs.items():
+        request = controller._prepare(docs, stage, {"plan": refs} | {f"{stage}[{t}]": rows_of[t] for t in tiers})
+        controller._execute(None, stage, request, tmp_path / f"{stage}-join")
+        joins[stage] = controller.accept(stage, request, tmp_path / f"{stage}-join")
+    students = ("control", "pinned", "point", "early")
+    request = controller._prepare(docs, "stage4", {"stage4[gold]": dict(arm=pinned("gold-arm", {}), teacher_logits={})}
+                                  | {f"stage4[{n}]": dict(arm=pinned(f"{n}-arm", {})) for n in students})
+    assert request["arm_tiers"] == dict(control="fp8", pinned="bw", point="bw", early="bw")
+    controller._execute(None, "stage4", request, tmp_path / "stage4-join")
+    joins["stage4"] = controller.accept("stage4", request, tmp_path / "stage4-join")
+    select = controller._prepare(docs, "select", joins | dict(stage2=stage2))
+    sources = {t: dict(prices=outputs["price"][t]["prices"], frontier_summary=outputs["solve"][t]["summary"]) for t in tiers}
+    assert select["tier_sources"] == sources and select["arm_tiers"] == request["arm_tiers"]
+    assert {k: select[k] for k in ("default_tier", "prices", "frontier_summary")} == dict(default_tier="bw", **sources["bw"])
+    packaged = dict(joins, plan=refs, stage1=dict(catalog=pinned("package-catalog", {})))
+    for tier in tiers:
+        packaged["select"] = dict(selection=pinned(f"selection-{tier}", dict(selected={"label": "control"}, selected_tier=tier)))
+        package = controller._prepare(docs | dict(package={}), "package", packaged)
+        assert (package["prices"], package["solved"], package["report"]) == (
+            outputs["price"][tier]["prices"], outputs["solve"][tier]["summary"], outputs["report"][tier]["summary"])
+    for selected in (dict(selected_tier="absent"), {}):
+        packaged["select"] = dict(selection=pinned(f"selection-bad-{len(selected)}", dict(selected={"label": "control"}, **selected)))
+        with pytest.raises((KeyError, ValueError)):
+            controller._prepare(docs | dict(package={}), "package", packaged)
 
     # Each export reads its own assignment: pinned, from the endpoint's placement, or from its solved point.
     wired = dict(plan=refs, capture=dict(hessian_reference=pinned("fit", {})), wire=dict(catalog=pinned("catalog", {})))
@@ -1084,11 +1155,18 @@ def test_tiers_case_rows_and_stage4_exports(tmp_path, monkeypatch):
     assert item["checkpoint"] == str(tmp_path / "export/checkpoint") and item["teacher_logits"] == logits
     assert item["frontier"]["sha256"] == results["b"]["frontier"]["sha256"]
     assert request["measurement"]["prices"] == price["prices"]
+    early = controller._prepare(docs, "stage4[early]", dict(plan=refs, stage2=stage2, **{
+        "price[bw]": price, "solve[bw.b]": rows["solve[bw.b]"], "stage4[gold]": dict(teacher_logits=logits),
+        "export-stage4[early]": export}))["arms"]["early"]
+    assert early["assignment"] == arms["early"]["assignment"]
+    assert {k: early[k]["sha256"] for k in ("frontier", "proposal")} == {k: item[k]["sha256"] for k in ("frontier", "proposal")}
     arms["point"]["frontier"] = assignment
-    with pytest.raises(ValueError, match="pins differ from its export"):
-        controller._prepare(docs, "stage4[point]", dict(plan=refs, stage2=stage2, **{
-            "price[bw]": price, "solve[bw.b]": rows["solve[bw.b]"], "stage4[gold]": dict(teacher_logits=logits),
-            "export-stage4[point]": export}))
+    arms["early"]["assignment"] = assignment
+    for arm in ("point", "early"):
+        with pytest.raises(ValueError, match="pins differ from the solved point"):
+            controller._prepare(docs, f"stage4[{arm}]", dict(plan=refs, stage2=stage2, **{
+                "price[bw]": price, "solve[bw.b]": rows["solve[bw.b]"], "stage4[gold]": dict(teacher_logits=logits),
+                f"export-stage4[{arm}]": export}))
     for bad, error in ((dict(tiers, **{"b.c": tiers["fp8"]}), "dot-free"), (tiers, "default_tier")):
         with pytest.raises(ValueError, match=error):
             controller._exact_tiers(dict(tiers=bad, **({"default_tier": "bw"} if error == "dot-free" else {})), b"{}")
@@ -1277,3 +1355,61 @@ def test_distributed_recipe_refuses_ambient_or_invalid_settings(bad):
     from prismaquant.pact_campaign_jobs import distributed_options
     with pytest.raises(ValueError, match="distributed"):
         distributed_options(bad, 2)
+
+
+def test_stage4_accepts_a_teacher_only_in_its_requested_reference_mode(tmp_path):
+    """One CPU, under 1 MiB. A streamed teacher runs no vLLM engine, so it records no tensor parallel runtime."""
+    from itertools import count
+    from prismaquant import pact_campaign_reconcile as controller
+
+    resident, streamed = controller.TEACHER_MODES
+    plan = absolute_pin(tmp_path, "plan", dict(tensor_parallel=1, expert_parallel=1))
+    model, outputs = "m" * 64, count()
+
+    def accept(arm, doc, index, **measurement):
+        out = tmp_path / f"out-{next(outputs)}"
+        root = out / "work" / "stage4-gold"
+        logits = write(root, "teacher_logits.json", codec.encoded(index))
+        write(root, "arm.json", codec.encoded(dict(arm_name="gold", kind="teacher", verdict="pass",
+                                                     teacher_logits=logits) | doc))
+        request = dict(plan_inputs=plan, arms=dict(gold=dict(kind="teacher") | arm), measurement=measurement)
+        return controller.accept("stage4", request, out)
+
+    binding = dict(plan_inputs_sha256=plan["sha256"], model_sha256=model)
+    vllm = dict(tp=1, ep=1)
+    stream = dict(reference_mode=streamed, device="cuda")
+    named = dict(teacher_reference_mode=streamed)
+    for arm, measurement in ((named, {}), ({}, named)):
+        accepted = accept(arm, binding | named | dict(runtime=stream), binding | dict(reference_mode=streamed), **measurement)
+        assert controller._doc(accepted["teacher_logits"])["reference_mode"] == streamed
+    accept({}, binding | dict(runtime=vllm), binding)
+    accept(dict(teacher_reference_mode=resident), binding | dict(runtime=vllm), binding)
+    for arm, doc, index, error in (
+            ({}, binding | named | dict(runtime=stream), binding | dict(reference_mode=streamed), "reference mode differs"),
+            (named, binding | dict(runtime=vllm), binding, "reference mode differs"),
+            (named, binding | named | dict(runtime=vllm), binding | dict(reference_mode=streamed), "streamed teacher runtime"),
+            (named, binding | named | dict(runtime=stream), binding, "plan or logits index"),
+            (named, binding | named | dict(runtime=stream), binding | dict(reference_mode=streamed, model_sha256="0" * 64),
+             "plan or logits index"),
+            ({}, dict(binding, plan_inputs_sha256="0" * 64, runtime=vllm), binding, "plan or logits index"),
+            ({}, dict(model_sha256=model, runtime=vllm), dict(model_sha256=model), "plan or logits index")):
+        with pytest.raises(ValueError, match=error):
+            accept(arm, doc, index)
+    with pytest.raises(KeyError):  # A resident teacher still needs its vLLM runtime.
+        accept({}, binding | dict(runtime=stream), binding)
+
+
+def test_live_capacity_sizes_cpu_rows_and_recipe_limits_are_checked():
+    """One CPU, under 1 MiB. A smaller live host caps the default cores. A recipe limit is always checked."""
+    from dataclasses import replace
+    from prismaquant import pact_campaign_reconcile as controller
+
+    small = {h: replace(c, cores=4) for h, c in controller.dag_flux_backend._CAPACITY.items()}
+    profile = dict(resources=dict(output_bytes=1))
+    assert controller._stage_resources(profile, "solve[a]").cores == controller.DEFAULT_CPU_CORES
+    assert controller._stage_resources(profile, "solve[a]", capacities=small).cores == 4
+    assert [controller._limits({}, live)["max_concurrent"] for live in (True, False)] == [None, 8]
+    assert controller._limits(dict(max_concurrent=3), True)["max_concurrent"] == 3
+    for bad in (None, 0, True, "8"):
+        with pytest.raises(ValueError, match="max_concurrent"):
+            controller._limits(dict(max_concurrent=bad), True)

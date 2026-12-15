@@ -46,7 +46,7 @@ def _stage3_edges(edges, stage3, default):
     """Price, solve and report each tier independently. Solve each case of a multi-case tier, then join them.
 
     The key ``None`` is the untiered layout. A tiered layout adds ``price``, ``solve`` and ``report``
-    joins over all tiers. Returns the price, solve and report nodes of the default tier.
+    joins over all tiers. Returns the price and solve nodes of the default tier.
     """
     for tier, cases in stage3.items():
         price, solve, report = (tier_node(stage, tier) for stage in ("price", "solve", "report"))
@@ -59,7 +59,7 @@ def _stage3_edges(edges, stage3, default):
         check.require(default in stage3, "unknown default tier")
         for stage in ("price", "solve", "report"):
             edges[stage] = ("plan", *(tier_node(stage, tier) for tier in stage3))
-    return tuple(tier_node(stage, default) for stage in ("price", "solve", "report"))
+    return tier_node("price", default), tier_node("solve", default)
 
 
 def _pact_edges(arms, canary, routed, wire_embedding=False, mtp=False, stage3=None, default=None):
@@ -94,10 +94,10 @@ def _pact_edges(arms, canary, routed, wire_embedding=False, mtp=False, stage3=No
         edges["stage2"] = (*body, "stage1", "canary", "placements",
                            *(f"{stage}[{arm}]" for arm in arms for stage in ("export-arm", "measure")))
     stage3 = stage3 or {None: ()}
-    price, solve, report = _stage3_edges(edges, stage3, default)
-    # Packaging reads the default tier. Verification also waits for every other tier.
-    edges.update(stage4=(*draw, "stage2", price, solve), select=("stage2", price, solve, "stage4"),
-                 package=("plan", report, "select"), verify=("package", *(() if None in stage3 else ("report",))))
+    price, solve = _stage3_edges(edges, stage3, default)
+    # Selection checks each arm against its own tier, and packaging reads the selected tier: both read the joins.
+    edges.update(stage4=(*draw, "stage2", price, solve), select=("stage2", "price", "solve", "stage4"),
+                 package=("plan", "report", "select"), verify=("package",))
     return edges, draw, common
 
 

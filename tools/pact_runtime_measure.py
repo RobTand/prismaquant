@@ -315,6 +315,12 @@ def _vllm_apply_model_serialization():
 
 
 def measure_arm(stage, spec, base, output):
+    if stage == "stage4" and spec.get("kind") == "teacher":
+        from prismaquant.pact_campaign_gold import TEACHER_REFERENCE_STREAMED, _reference_mode, streamed_teacher_arm
+        # A streamed teacher reads the source layer by layer and starts no vLLM engine.
+        if _reference_mode(read_pin(base, spec["plan_inputs"]), spec) == TEACHER_REFERENCE_STREAMED:
+            require_spark_host()
+            return streamed_teacher_arm(spec, base, output)
     with _vllm_apply_model_serialization():
         return _measure_arm(stage, spec, base, output)
 

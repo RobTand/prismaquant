@@ -53,6 +53,10 @@ STAGE_HOURS = {"capture-routes": 6, "capture": 24, "capture-mtp": 6, "wire-mtp":
 # Heavy CPU rows get one dl380g10 NUMA slot unless the recipe sets cores. The worker sizes its threads from it.
 CPU_STAGES = {"price", "solve", "report", *EXPORT_ARMS}
 DEFAULT_CPU_CORES = 10
+# The controller writes these request keys. A recipe that names one could pass a recipe off as a roster or tier source.
+CONTROLLER_KEYS = {"roster_kind", "tiers", "tier_sources", "default_tier", "arm_tiers"}
+# pact_campaign_gold.TEACHER_REFERENCE_RESIDENT and TEACHER_REFERENCE_STREAMED. A test checks that they agree.
+TEACHER_MODES = ("resident_vllm", "streamed_native")
 
 
 # These stages write absolute references. Keep their private version paths stable.
@@ -162,8 +166,12 @@ def _recipe(spec, until):
             require(pattern["layout"] in ("uniform", "blocked", "alternating") and pattern["pattern"],
                     f"invalid placement for {name}")
             check.integer(pattern["run_length"], where="run_length", minimum=1)
+    if "selection" in docs:
+        require(not CONTROLLER_KEYS & docs["selection"].get("select", {}).keys(), "controller key in selection.select")
     if "cases" in docs:
         for tier in _tiers(docs["cases"]).values():
+            require(not CONTROLLER_KEYS & (tier.keys() | tier.get("price", {}).keys() | tier.get("report", {}).keys()),
+                    "controller key in a cases document")
             require(tier["cases"], "no requested cases")
             for name, case in tier["cases"].items():
                 campaign_label(name)
@@ -174,6 +182,26 @@ def _recipe(spec, until):
 def _tiers(cases):
     """Map each Stage 3 tier to its solve document. An untiered document is the one tier ``None``."""
     return cases["tiers"] if "tiers" in cases else {None: cases}
+
+
+def _roster(stage, request):
+    """True only for a join that records the accepted outputs of its parents: a tier join or the Stage 4 roster."""
+    if stage in ("price", "solve", "report"):
+        return request.keys() == {"roster_kind", "tiers"} and request["roster_kind"] == "tiers"
+    return stage == "stage4" and request.keys() in ({"teacher", "arms"}, {"teacher", "arms", "arm_tiers"})
+
+
+def _joined_solve(request):
+    return request.keys() == {"solve", "case_summaries"}
+
+
+def _stage3_outputs(docs, parents, stage, tier=None):
+    """The accepted outputs of one tier's price, solve or report row. A tiered consumer reads them from the join."""
+    if None in _tiers(docs.get("cases", {})):
+        return _one(parents, stage)
+    tiers = _doc(parents[stage]["roster"])["tiers"]
+    require(tier in tiers, f"unknown tier {tier}")
+    return tiers[tier]
 
 
 def _exact_tiers(cases, raw):
@@ -199,7 +227,7 @@ def _time_limits(layer):
     return layer
 
 
-def _stage_resources(profile, name, placement=None, allowed_hosts=None, *, ep=1, duration=None, join=None):
+def _stage_resources(profile, name, placement=None, allowed_hosts=None, *, ep=1, duration=None, join=None, capacities=None):
     stage = stage_of(name)
     join = name in JOINS if join is None else join
     overrides = profile.get("stages", {})
@@ -257,8 +285,8 @@ def _stage_resources(profile, name, placement=None, allowed_hosts=None, *, ep=1,
     if stage in EXPORT:
         values.setdefault("placement", "x86_64")
     if stage in CPU_STAGES and not join and not values.get("gpus"):
-        hosts = dag_flux_backend.worker_hosts(ResourceReq.from_dict(values | {"cores": 1}))
-        values.setdefault("cores", min(DEFAULT_CPU_CORES, max((dag_flux_backend.WORKER_CORES[h] for h in hosts), default=1)))
+        largest = dag_flux_backend.largest_worker_cores(ResourceReq.from_dict(values | {"cores": 1}), capacities)
+        values.setdefault("cores", min(DEFAULT_CPU_CORES, largest))
     seconds = 3600 if join else 3600 * STAGE_HOURS.get(stage, 1)
     values.setdefault("walltime_s", seconds)
     values.setdefault("ttl_s", seconds)
@@ -313,13 +341,8 @@ def _exported(export):
     return refs | ({"checkpoint_mounts": export["checkpoint_mounts"]} if "checkpoint_mounts" in export else {})
 
 
-def _stage4_source(docs, arm, parents):
-    """The assignment that the DAG exports for a Stage 4 arm, and the frontier pins of a PACT point."""
-    item = docs["selection"]["stage4"]["arms"][arm]
-    if "assignment" in item:
-        return dict(assignment=item["assignment"])
-    if item["kind"] == "uniform":
-        return dict(assignment=_placed(parents, item["uniform_endpoint"], docs["measurement"]["canary"])[1])
+def _solved_point(item, parents):
+    """The frontier, proposal and assignment pins of a PACT arm's point in its accepted solve summary."""
     summary = _one(parents, "solve")["summary"]
     case = _doc(summary)["cases"][item["case"]]
     point = case["points"][item["point_id"]]
@@ -327,17 +350,31 @@ def _stage4_source(docs, arm, parents):
     return {k: dict(ref, path=str(Path(summary["path"]).parent / ref["path"])) for k, ref in pins.items()}
 
 
-def _export_parents(item, policy, solve):
-    """The parents, beyond the wire inputs, of an arm's CPU export, or None when the arm has no export."""
-    if item["kind"] == "teacher" or "checkpoint" in item:
+def _export_assignment(docs, arm, parents):
+    """The assignment that ``export-stage4`` exports: the pinned one, the endpoint's placement or the solved point's."""
+    item = docs["selection"]["stage4"]["arms"][arm]
+    if "assignment" in item:
+        return item["assignment"]
+    if item["kind"] == "uniform":
+        return _placed(parents, item["uniform_endpoint"], docs["measurement"]["canary"])[1]
+    return _solved_point(item, parents)["assignment"]
+
+
+def _stage4_arm(name, item, policy, solve):
+    """Refuse a Stage 4 arm that its GPU row could not serve. Return the parents of its CPU export, or None."""
+    kind = item["kind"]
+    # served_arm reads case and point_id for each PACT arm, and uniform_endpoint for each control.
+    require(kind != "pact" or {"case", "point_id"} <= item.keys(), f"PACT Stage 4 arm {name} needs case and point_id")
+    require(kind != "uniform" or "uniform_endpoint" in item, f"uniform Stage 4 arm {name} needs uniform_endpoint")
+    if kind == "teacher" or "checkpoint" in item:
         return None
     if "assignment" in item:
         return ()
-    if item["kind"] == "uniform" and "uniform_endpoint" in item:
+    if kind == "uniform":
         endpoint = item["uniform_endpoint"]
         require(endpoint in policy.get("arms", {}), f"unknown uniform endpoint {endpoint}")
         return ("uniform" if endpoint == policy["canary"] else "placements",)
-    return (solve,) if item["kind"] == "pact" and {"case", "point_id"} <= item.keys() else None
+    return (solve,)
 
 
 def _draw_inputs(draw):
@@ -389,8 +426,8 @@ def _prepare(docs, name, parents, row=None):
     if stage in ("price", "solve", "report"):
         tiers = _tiers(cases)
         if name == stage and None not in tiers:
-            # A tiered join only waits for every tier. Downstream rows read the default tier's rows.
-            return dict(tiers={tier: parents[tier_node(stage, tier)] for tier in tiers})
+            # A tiered join records every tier's outputs. Selection and packaging read each tier from it.
+            return dict(roster_kind="tiers", tiers={tier: parents[tier_node(stage, tier)] for tier in tiers})
         tier, cases, case = _stage3_row(docs, name)
     if stage == "price":
         return dict(trial_evidence="trace") | cases["price"] | plan | _stage_pins(parents["stage2"], "scope", "receipt") | dict(
@@ -401,14 +438,18 @@ def _prepare(docs, name, parents, row=None):
         request = _solve_spec(cases, parents["stage2"], _one(parents, "price"))
         if case or len(cases["cases"]) == 1:
             return request
-        # Join one solve row per case. join-solve reads each case result directory and writes the full summary.
-        return dict(solve=request, case_results={c: str(Path(parents[tier_node("solve", tier, c)]["summary"]["path"]).parent)
-                                                 for c in cases["cases"]})
+        # Join one solve row per case. The join reads each accepted case summary pin and writes the full summary.
+        return dict(solve=request, case_summaries={c: parents[tier_node("solve", tier, c)]["summary"] for c in cases["cases"]})
     if stage == "report":
         return cases["report"] | dict(prices=_one(parents, "price")["prices"], solved=_one(parents, "solve")["summary"])
     if stage == "select":
-        return docs["selection"]["select"] | dict(scope=parents["stage2"]["scope"], prices=_one(parents, "price")["prices"],
-            frontier_summary=_one(parents, "solve")["summary"]) | _doc(parents["stage4"]["roster"])
+        tiers, default = _tiers(cases), cases.get("default_tier")
+        sources = {t: dict(prices=_stage3_outputs(docs, parents, "price", t)["prices"],
+                           frontier_summary=_stage3_outputs(docs, parents, "solve", t)["summary"]) for t in tiers}
+        request = docs["selection"]["select"] | dict(scope=parents["stage2"]["scope"]) | sources[default]
+        if None not in tiers:  # Each arm is checked against its own tier's prices and frontier.
+            request |= dict(default_tier=default, tier_sources=sources)
+        return request | _doc(parents["stage4"]["roster"])
     if name in ("wire", "stage1"):
         shards = _shard_pins(parents)
         if "wire-embedding" in parents:
@@ -418,14 +459,21 @@ def _prepare(docs, name, parents, row=None):
         return plan | dict(shards=shards if name == "wire" else list(shards.values()))
     if name == "stage4":
         teacher, = [v["arm"] for v in parents.values() if "teacher_logits" in v]
-        return dict(teacher=teacher, arms=[v["arm"] for v in parents.values() if "arm" in v and "teacher_logits" not in v])
+        roster = dict(teacher=teacher, arms=[v["arm"] for v in parents.values() if "arm" in v and "teacher_logits" not in v])
+        if None not in _tiers(cases):
+            roster["arm_tiers"] = {campaign_label(n): item.get("tier", cases["default_tier"])
+                                   for n, item in docs["selection"]["stage4"]["arms"].items() if item["kind"] != "teacher"}
+        return roster
     if stage == "package":
         require(("package_pin" in docs) != ("package" in docs), "supply exactly one package or package_pin")
-        request = plan | dict(selection=parents["select"]["selection"], report=_one(parents, "report")["summary"])
+        selection = parents["select"]["selection"]
+        # A tiered package reads the tier of the selected arm.
+        tier = None if None in _tiers(cases) else _doc(selection)["selected_tier"]
+        request = plan | dict(selection=selection, report=_stage3_outputs(docs, parents, "report", tier)["summary"])
         if "package_pin" in docs:
             return request | dict(package=docs["package_pin"])
-        return request | dict(template=docs["package"], prices=_one(parents, "price")["prices"],
-                              solved=_one(parents, "solve")["summary"], catalog=parents["stage1"]["catalog"])
+        return request | dict(template=docs["package"], prices=_stage3_outputs(docs, parents, "price", tier)["prices"],
+                              solved=_stage3_outputs(docs, parents, "solve", tier)["summary"], catalog=parents["stage1"]["catalog"])
     if stage == "verify":
         packaged = parents["package"]
         package = packaged["package"] if "package" in packaged else docs["package_pin"]
@@ -460,11 +508,18 @@ def _prepare(docs, name, parents, row=None):
             fields |= _stage_pins(parents["stage2"], "scope", "receipt") | dict(prices=_one(parents, "price")["prices"])
             logits, = [v["teacher_logits"] for v in parents.values() if "teacher_logits" in v]
             require(item.get("teacher_logits", logits) == logits, "different Stage 4 teacher")
-            item = item | dict(teacher_logits=logits)
+            item, source = item | dict(teacher_logits=logits), {}
+            if item["kind"] == "pact":
+                # served_arm reads the frontier and proposal. Each pin that the arm names must be its solved point's.
+                solved = _solved_point(item, parents)
+                require(all(item.get(k, ref)["sha256"] == ref["sha256"] for k, ref in solved.items()),
+                        f"Stage 4 arm pins differ from the solved point of {arm}")
+                source = dict(frontier=solved["frontier"], proposal=solved["proposal"])
             if (export := parents.get(f"export-stage4[{arm}]")) is not None:
-                source = _stage4_source(docs, arm, parents) | _exported(export)
-                require(all(item.get(k, v) == v for k, v in source.items()), "Stage 4 arm pins differ from its export")
-                item = item | source
+                exported = dict(assignment=_export_assignment(docs, arm, parents)) | _exported(export)
+                require(all(item.get(k, v) == v for k, v in exported.items()), "Stage 4 arm pins differ from its export")
+                source |= exported
+            item = item | source
         return _serving_request(docs, options | plan | dict(arms={arm: item}, measurement=fields))
     if stage in ("wire-mtp", *EXPORT_ARMS) and "capture-mtp" in parents:
         mtp = parents["capture-mtp"]
@@ -480,7 +535,7 @@ def _prepare(docs, name, parents, row=None):
             common["hout_diags"] = capture["hout_diags"]
     if stage in (*EXPORT_ARMS, "measure"):
         if stage == "export-stage4":
-            assignment = _stage4_source(docs, arm, parents)["assignment"]
+            assignment = _export_assignment(docs, arm, parents)
         else:
             item, assignment = _placed(parents, arm, canary)
         if stage in EXPORT_ARMS:
@@ -547,7 +602,7 @@ def _preflight(graph, docs, backend, verified):
         verified[host, python] = scope
 
 
-def _graph(docs, out, until, source):
+def _graph(docs, out, until, source, capacities=None):
     profile = docs["execution"]
     launcher = _worker_launcher(profile)
     revisions = check.mapping(profile.get("revisions", {}), where="execution.revisions")
@@ -627,7 +682,7 @@ def _graph(docs, out, until, source):
             require("case" not in item or item["case"] in cases, f"unknown Stage 4 case for {n}")
             solve = tier_node("solve", tier, item.get("case") if item["kind"] == "pact" and len(cases) > 1 else None)
             stage4_arms[f"stage4[{campaign_label(n)}]"] = dict(
-                kind=item["kind"], price=tier_node("price", tier), solve=solve, export=_export_parents(item, policy, solve))
+                kind=item["kind"], price=tier_node("price", tier), solve=solve, export=_stage4_arm(n, item, policy, solve))
         rows["stage4"] = dict.fromkeys(stage4_arms)
 
     def build(name):
@@ -640,7 +695,7 @@ def _graph(docs, out, until, source):
         if stage == "select" and docs["selection"].get("select", {}).get("fill_control") is not None:
             location = SPARK_PLACEMENT
         req = _stage_resources(profile, name, location.get("placement"), location.get("allowed_hosts"),
-                               ep=ep, duration=durations.get(name), join=name in joins)
+                               ep=ep, duration=durations.get(name), join=name in joins, capacities=capacities)
         return Node((*launcher, "--worker", stage), resource_req=req, bind_host=dispatch.get(name),
                     revision=revisions.get(name),
                     input_pins=dict(code=codec.sha256(source), output_root=codec.sha256(str(out))))
@@ -671,7 +726,7 @@ def _graph(docs, out, until, source):
                                wire_embedding=embedding, mtp=mtp, stage3=stage3, default_tier=default, **contract)
     if "package" in graph.nodes and "package" in docs:
         package = graph.nodes["package"]
-        package = replace(package, after=(*package.after, tier_node("price", default), tier_node("solve", default), "stage1"))
+        package = replace(package, after=(*package.after, "price", "solve", "stage1"))
         graph = CampaignGraph(graph.nodes | {"package": package}, **contract)
     unknown = revisions.keys() - graph.nodes.keys()
     require(not unknown, f"unknown execution.revisions nodes: {sorted(unknown)}")
@@ -696,6 +751,18 @@ def coverage(spec):
         except CoverageError as exc:
             failures[name] = dict(objective=case["objective"], errors=str(exc).removeprefix("coverage_error: ").split(" | "))
     return failures
+
+
+def _case_summaries(request):
+    """Read each accepted case summary pin of a solve join. Return each case's result in the declared case order."""
+    pins = request["case_summaries"]
+    require(list(pins) == list(request["solve"]["cases"]), "join-solve needs one case summary per declared case")
+    results = {}
+    for name, ref in pins.items():
+        cases = campaign_solve_json(pinned_bytes(Path("/"), ref), stage="solved")["cases"]
+        require(list(cases) == [name], f"{name}: case summary belongs to another case")
+        results[name] = cases[name]
+    return results
 
 
 def _check_runtime(plan, runtime):
@@ -1017,7 +1084,7 @@ def accept(stage, request, output):
             outputs[f"shard/{shard_suffix(shard)}"] = dict(ref, path=str(dest / ref["path"]))
         require(outputs and len(outputs) == len(refs), "missing or repeated shard")
         return outputs
-    if stage == "wire" or stage == "stage4" and "teacher" in request or "tiers" in request:
+    if stage == "wire" or _roster(stage, request):
         refs = files(roster="roster.json")
         require(_doc(refs["roster"]) == (request["shards"] if stage == "wire" else request), "different roster")
         if stage == "wire":
@@ -1040,9 +1107,12 @@ def accept(stage, request, output):
         refs = files(summary="stage3_frontier_summary.json")
         summary = campaign_solve_json(pinned_bytes(output, refs["summary"]), stage="solved")
         if stage == "solve":
-            inputs = request["solve"] if "case_results" in request else request
+            inputs = request["solve"] if _joined_solve(request) else request
             require(summary["schema"] == "prismaquant.pact_campaign.frontier.v1" and summary["inputs"] == inputs
                     and summary["cases"].keys() == inputs["cases"].keys(), "different solve request")
+            # Each joined case is byte for byte the case of the summary its own solve row had accepted.
+            require(not _joined_solve(request) or summary["cases"] == _case_summaries(request),
+                    "joined solve differs from its accepted case summaries")
             for name, case in summary["cases"].items():
                 _resolve_pins(case, output)
                 frontier = read_pin(output, case["frontier"])
@@ -1061,11 +1131,26 @@ def accept(stage, request, output):
         doc = _doc(ref)
         require((doc["arm_name"], doc["kind"], doc["verdict"]) == (name, arm["kind"], "pass"),
                 f"unverified served arm {name}")
-        _check_runtime(_doc(request["plan_inputs"]), doc["runtime"])
-        if arm["kind"] == "teacher":
-            return dict(arm=ref, teacher_logits=dict(doc["teacher_logits"], path=str(root / doc["teacher_logits"]["path"])))
-        require(doc["teacher_logits"] == arm["teacher_logits"], "different teacher logits")
-        return dict(arm=ref)
+        plan = _doc(request["plan_inputs"])
+        # The worker reads the mode from the arm, then the measurement, then the plan.
+        mode = arm.get("teacher_reference_mode", request["measurement"].get("teacher_reference_mode",
+                                                                             plan.get("teacher_reference_mode", TEACHER_MODES[0])))
+        require(doc.get("teacher_reference_mode", TEACHER_MODES[0]) == mode, f"{name} teacher reference mode differs")
+        if arm["kind"] != "teacher":
+            _check_runtime(plan, doc["runtime"])
+            require(doc["teacher_logits"] == arm["teacher_logits"], "different teacher logits")
+            return dict(arm=ref)
+        # The DAG teacher runs before Stage 2. Each student binds its plan, model and runtime to that student's scope.
+        logits = dict(doc["teacher_logits"], path=str(root / doc["teacher_logits"]["path"]))
+        index = _doc(logits)
+        require(doc.get("plan_inputs_sha256") == index.get("plan_inputs_sha256") == request["plan_inputs"]["sha256"]
+                and doc["model_sha256"] == index["model_sha256"] and index.get("reference_mode", TEACHER_MODES[0]) == mode,
+                f"{name} teacher differs from its plan or logits index")
+        if mode == TEACHER_MODES[1]:  # A streamed teacher runs no vLLM engine, so it has no serving runtime.
+            require(doc["runtime"].get("reference_mode") == mode, f"{name} streamed teacher runtime differs")
+        else:
+            _check_runtime(plan, doc["runtime"])
+        return dict(arm=ref, teacher_logits=logits)
     if stage == "select":
         refs = files(selection="selection.json", validation="validation.json")
         require(_doc(refs["selection"])["selected"] and _doc(refs["validation"])["results"], "no selection")
@@ -1160,13 +1245,15 @@ def _measure(run_stage, stage, spec, output):
 def _execute(run_stage, stage, spec, output):
     if stage == "wire" and "shards" in spec:
         join_wire_catalog(spec, Path("/"), output)
-    elif stage == "stage4" and "teacher" in spec or "tiers" in spec:
+    elif _roster(stage, spec):
         write(output, "roster.json", codec.encoded(spec))
-    elif stage == "solve" and "case_results" in spec:
+    elif stage == "solve" and _joined_solve(spec):
         # join-solve reads the full spec as a file pin and each case result in its declared order.
+        _case_summaries(spec)
         full = write(output.parent, f"{output.name}-solve.json", codec.encoded(spec["solve"]))
-        _direct(run_stage, "join-solve", dict(solve=dict(full, path=str(output.parent / full["path"])),
-                case_results={c: spec["case_results"][c] for c in spec["solve"]["cases"]}), output)
+        _direct(run_stage, "join-solve", dict(solve=dict(full, path=str(output.parent / full["path"])), case_results={
+            c: str(Path(spec["case_summaries"][c]["path"]).parent) for c in spec["solve"]["cases"]}), output)
+        accept(stage, spec, output)
     elif stage == "stage1" and "shards" in spec:
         _direct(run_stage, "join-stage1", spec, output / "joined")
     elif stage in GPU | EXPORT:
@@ -1307,6 +1394,19 @@ def _preview_campaign(graph, plan, saved, gate):
                        deferred={n: [p for p in graph.parents[n] if p not in accepted] for n in missing if n not in bound})
 
 
+def _limits(profile, live):
+    """Live host capacity packs GPUs, cores and memory per host. Only a backend without it needs slot ceilings.
+
+    A recipe value is always checked, so ``max_concurrent: null`` is refused rather than read as no limit.
+    """
+    caps = {} if live else {p["placement"]: len(p["allowed_hosts"]) for p in WIRE_PLACEMENT.values()}
+    concurrent = check.integer(profile["max_concurrent"], where="max_concurrent", minimum=1) if (
+        "max_concurrent" in profile) else None if live else 8
+    return dict(max_concurrent=concurrent,
+                max_concurrent_per_placement=caps | placement_limits(profile.get("max_concurrent_per_placement", {})),
+                max_retries=check.integer(profile.get("max_retries", 2), where="max_retries", minimum=0))
+
+
 def run_campaign(spec, out, *, until="verify", dry_run=False, backend=None, ledger=LEDGER, records=RECORDS):
     spec, out = Path(spec).resolve(), Path(out).resolve()
     raw, docs = _recipe(spec, until)
@@ -1319,15 +1419,10 @@ def run_campaign(spec, out, *, until="verify", dry_run=False, backend=None, ledg
         source = backend._source["commit"]
     else:
         source = dag_flux_backend.flux._source_git(checkout, "rev-parse", "--verify", "HEAD^{commit}")
-    # Live host capacity packs GPUs, cores and memory per host. Only a backend without it needs slot ceilings.
-    live = bool(getattr(backend, "host_capacity", dict)())
-    caps = {} if live else {p["placement"]: len(p["allowed_hosts"]) for p in WIRE_PLACEMENT.values()}
-    concurrent = profile.get("max_concurrent", None if live else 8)
-    limits = dict(max_concurrent=None if concurrent is None else check.integer(concurrent, where="max_concurrent", minimum=1),
-                  max_concurrent_per_placement=caps | placement_limits(profile.get("max_concurrent_per_placement", {})),
-                  max_retries=check.integer(profile.get("max_retries", 2), where="max_retries", minimum=0))
+    capacities = getattr(backend, "host_capacity", dict)() or None
+    limits = _limits(profile, capacities is not None)
     require(profile.get("commit", source) == source, "different source checkout")
-    graph = _graph(docs, out, until, source)
+    graph = _graph(docs, out, until, source, capacities)
     nodes = {n: dict(after=node.after, resources=asdict(node.resource_req)) for n, node in graph.nodes.items()}
     plan = dict(schema="prismaquant.pact_status.v1", recipe=bytes_sha256hex(raw), target=until, source=source,
                 targets=list(TARGETS[:TARGETS.index(until) + 1]), nodes=nodes, limits=limits)
