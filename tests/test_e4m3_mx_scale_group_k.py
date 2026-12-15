@@ -1,5 +1,6 @@
 """PACT FP8 scale tests. One CPU worker, 2 GiB, 256-column fixtures."""
 from fractions import Fraction
+from functools import lru_cache
 from types import SimpleNamespace
 
 import pytest
@@ -20,7 +21,7 @@ from prismaquant.pact_exact_v2 import (
     price_assignment, solve_pact_v2,
 )
 from prismaquant.pact_expert_classes import RoutedStorage
-from prismaquant.pact_platform_tiers import platform_tier, tier_admits_format
+from prismaquant.pact_platform_tiers import operator_problem, platform_tier, resolve_platform_tier, tier_admits_format
 from prismaquant.pact_stage2_affine import arm_cell
 from prismaquant.pact_v2_mixed_domain import _dense_window_bytes, _routed_total, routed_profiles
 from prismaquant.pact_v2_schedule_builder import BlockTopology
@@ -63,7 +64,8 @@ def test_exact_fp8_prices_and_identity(k, bits, size):
     assert format_entry(fmt) == dict(grid="E4M3", q256=1024, scale_group_k=k)
     assert mx_scale_bits_q256(k) == bits and mx_scale_bytes(256, 256, k) == size
     recipe = tessera_served_wire_recipe(fmt, 1024, structure="dense", refuse_unattested=False)
-    assert recipe.scale_plane is ScalePlaneKind.MX and recipe.to_config()["scale_plane"] == "mx"
+    assert recipe.scale_plane is ScalePlaneKind.MX and recipe.to_config()["plane"] == "mx"
+    assert "scale_plane" not in recipe.to_config()
     shape = (256, 256)
     assert wire_overhead_q256(fmt, rung=1024, shape=shape) - wire_overhead_q256(BASE, rung=1024, shape=shape) == bits - 16
     assert 256 * (artifact_bpp(fmt, 1024, shape=shape) - artifact_bpp(BASE, 1024, shape=shape)) == bits - 16
@@ -83,19 +85,114 @@ def test_exact_fp8_prices_and_identity(k, bits, size):
         assert routed(q, contract) - routed(1024, contract) == 6*(size-1024)
 
 
-def test_native_pricing_requires_the_byte_delta(monkeypatch):
+def test_native_pricing_requires_the_byte_delta():
+    from prismaquant import pact_v2_mixed_domain as mixed
+
+    def old(family, *, half=16, **shape):
+        return 4 * shape["rows"]
+    def native(family, *, half=16, scale_plane=None, **shape):
+        return shape["rows"] * (shape["cols"]//half if scale_plane == ScalePlaneKind.MX else 4)
+    assert mixed._mx_pricing(old) is None
+    assert mixed._mx_pricing(native) == ("half", ScalePlaneKind.MX)
+
+
+@pytest.mark.parametrize("plane", [None, "mx", ScalePlaneKind.MX])
+def test_native_unit_and_dense_prices(monkeypatch, plane):
     from tessera import resident_pricing
     from prismaquant import pact_v2_mixed_domain as mixed
 
-    probe = mixed._mx_pricing.__wrapped__
-    def old(family, *, half=16, **shape):
-        return 4 * shape["rows"]
-    monkeypatch.setattr(resident_pricing, "routed_window_unit_resident_bytes", old)
-    assert probe()[0] == ()
-    def native(family, *, half=16, scale_plane=ScalePlaneKind.CHANNEL, **shape):
-        return shape["rows"] * (shape["cols"]//half if scale_plane == ScalePlaneKind.MX else 4)
-    monkeypatch.setattr(resident_pricing, "routed_window_unit_resident_bytes", native)
-    assert probe()[0] == ("half", "scale_plane")
+    monkeypatch.setattr(mixed, "_routed_total_cached", lru_cache()(mixed._routed_total_cached.__wrapped__))
+    def unit(family, rows, cols, rates, *, window_bits, tile_rows, scale_group_k=None, scale_plane=None):
+        if scale_group_k and scale_plane == plane:
+            return rows * (cols // scale_group_k) + 8
+        return 4 * rows
+    def module(family, rows, cols, *, native_roles, **opts):
+        # A native MX role drops the extra route buffer. A CHANNEL role retains both.
+        def role_bytes(role):
+            fields = opts if plane == "mx" else role
+            k = fields.get("scale_group_k")
+            return role["rows"] * (cols // k if k and fields.get("scale_plane") == plane else 8)
+        return sum(map(role_bytes, native_roles))
+    monkeypatch.setattr(resident_pricing, "routed_window_unit_resident_bytes", unit)
+    monkeypatch.setattr(mixed._producer_parts(), "dense_resident_bytes_resident_mode", module)
+    q = ScaleRung(1024, 128)
+    assert routed(q) - routed(1024) == 6 * (512 + 8 - 1024)
+    assert _dense_window_bytes(dense(FP8), [q]) == 512
+    if plane != "mx":
+        assert _dense_window_bytes(dense(FP8, 2), [1024, q]) == 2048 + 512
+
+
+@pytest.mark.parametrize("cuda,rdna", [("layout", None), ("classes", "layout"), ("stack", "classes")])
+def test_stack_prices_follow_backend_and_contract(monkeypatch, cuda, rdna):
+    from tessera import export_serving
+    from prismaquant import pact_v2_mixed_domain as mixed
+
+    monkeypatch.setattr(mixed, "_routed_total_cached", lru_cache()(mixed._routed_total_cached.__wrapped__))
+    def stack(family, experts, layouts, *, expert_classes, native_library, activation_contract, backend,
+              scale_group_k=None, **tp):
+        mode = "classes" if activation_contract == ops.FP8_T2 else cuda if backend == "cuda" else rdna
+        def size(part):
+            if mode == "classes":
+                k = expert_classes[0].get("scale_group_k", {}).get(part["group"], [None])[0]
+            elif mode == "layout":
+                k = part.get("scale_group_k")
+            else:
+                k = scale_group_k if mode == "stack" else None
+            if backend == "gfx1201" and k not in (None, 128, 256):
+                raise ValueError("unsupported RDNA group")
+            # Count a fixed native descriptor to distinguish native and fallback prices.
+            return part["rows"] * (part["cols"] // k) + 8 if k else 4 * part["rows"]
+        return sum(map(size, layouts)), 4 * experts
+    monkeypatch.setattr(export_serving, "routed_stack_resident_bytes", stack)
+    for device, contract, library, mode in (("sm_121", DYNAMIC, "e4m3mma", cuda),
+                                            ("gfx1201", DYNAMIC, "e4m3mma", rdna),
+                                            ("sm_121", ops.FP8_T2, REGDIRECT_LIBRARY, "classes")):
+        storage = RoutedStorage(FP8, contract, device, library, 256, 256, (("a"*64,)*3,)*2)
+        assert storage.parts([(1024, 1024)]*2)[0] == 6*1024 + 8
+        for k, size in ((128, 512), (256, 256)):
+            q = ScaleRung(1024, k)
+            expected = 6*(size + (8 if mode else 0)) + 8
+            assert storage.parts([(q, q)]*2)[0] == expected
+            if contract == ops.FP8_T2:
+                assert routed(q, contract) == expected
+
+
+@pytest.mark.parametrize("allowed,projection", [(768, "gate_proj"), (1024, "down_proj")])
+def test_partition_keeps_the_executable_plane(monkeypatch, allowed, projection):
+    from prismaquant.pact_continuous_surface import B2Curve
+    from prismaquant.pact_expert_classes import partition_experts
+
+    formats = {768: FP8+"_R768", 1024: BASE+"_S128"}
+    curves = {name: B2Curve.fit(name, FP8, "routed_moe", DYNAMIC, {
+        fmt: dict(b2=int(q == 768), shape=[256, 256]) for q, fmt in formats.items()}) for name in MEMBERS}
+    storage = RoutedStorage(FP8, DYNAMIC, "sm_121", "e4m3mma", 256, 256, (("a"*64,)*3,)*2,
+                            scale_groups=((1024, 128),))
+    monkeypatch.setattr(RoutedStorage, "legal_rates", lambda self, p: (allowed,) if p == projection else (768, 1024))
+    choice = partition_experts(curves, storage, max_classes=1, byte_price=0).choice
+    assert choice.assignments == dict.fromkeys(MEMBERS, formats[allowed])
+
+
+@pytest.mark.parametrize("name,fields", [
+    ("mtp.x.weight", dict(scale_group_k=16)),
+    ("mtp.x.weight", dict(scale_group_k=128, unit_scale_group_k={"x": 128})),
+    ("mtp.experts", dict(scale_group_k=128, unit_scale_group_k={})),
+    ("mtp.experts", dict(scale_group_k=128, unit_scale_group_k={"x": 16})),
+    ("mtp.experts", dict(unit_scale_group_k={"x": 128})),
+])
+def test_invalid_mtp_scale_never_reaches_disk(tmp_path, name, fields):
+    mtp = dict(formats={"mtp.x": BASE+"_S128"}, entries={name: format_entry(BASE) | fields})
+    with pytest.raises(ValueError, match="scale_group_k"):
+        do_export(tmp_path, "pair", {"gate": BASE}, routed=False, mtp_plan=mtp)
+    assert not (tmp_path / "plan.json").exists()
+
+
+def test_manifest_and_shape_errors():
+    for module, role in (({"scale_group_k": 128}, {}), ({}, {"scale_group_k": 128})):
+        with pytest.raises(TesseraFormatError, match="cannot declare scale_group_k"):
+            manifest_role_formats(dict(family="TESSERA_BF16", roles=[dict(q256=1024, **role)], **module))
+    for fmt in (BASE, BASE+"_S128"):
+        with pytest.raises(TesseraFormatError, match="2-D"):
+            get_format(fmt).bits_for_shape((256,))
 
 
 def test_tiers_and_legacy_defaults():
@@ -105,7 +202,13 @@ def test_tiers_and_legacy_defaults():
         for target in (tier, *platform_tier(tier).hardware_targets):
             for k in (None, 32, 64, 128, 256):
                 fmt = ops.candidate_format(BASE, scale_group_k=k)
-                assert tier_admits_format(target, fmt) == tier_admits(target, fmt) == (k in groups)
+                assert tier_admits_format(resolve_platform_tier(target), fmt) == (k in groups)
+                unqualified = target in ("sm_89", "ada", "sm_90", "hopper", "gfx942", "cdna3", "sm_100", "sm_120")
+                assert tier_admits_format(target, fmt) == tier_admits(target, fmt) == (k in groups and not unqualified)
+                if unqualified and k in groups:
+                    assert "lacks verified support" in operator_problem(target, fmt)
+    assert "excludes the MX scale group" in operator_problem("sm_89", BASE+"_S32")
+    assert not tier_admits_format("sm_89", BASE+"_S128")
     assert mixed_representative([BASE, BASE+"_S128", BASE+"_S32"]) == BASE+"_S32"
     assert pricing_family(FP8, 1024, None)[1] is pricing_family(BF, 1024, None)[1] is None
     assert pricing_family(FP4, 512, None)[1] == 16

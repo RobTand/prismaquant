@@ -476,7 +476,8 @@ def _check_recipe(inputs, policy):
     if recipe.get("grid") == "E4M3":
         plane = "mx" if "scale_group_k" in policy else "channel"
         require(recipe.get("scale_group_k") == policy.get("scale_group_k")
-                and all(recipe.get(key, plane) == plane for key in ("plane", "scale_plane")),
+                and recipe.get("plane", recipe.get("scale_plane")) == plane
+                and recipe.get("scale_plane", plane) == plane,
                 "Tessera FP8 identity differs from the requested scale plane")
     for key, value in policy.items():
         require(recipe.get(key, 4 if key == "scale_refit" else None) == value,
@@ -546,7 +547,7 @@ def _prepare_chunk(chunk, read, device, recipes, planes, activation, partitions,
             rank_role = dict(role=routed["projection"] if routed else part.role, tensor=tensor,
                              rows=len(role), source_rows=rows, cols=cols)
             source = _source_option(role, *factories)
-            base = None
+            base_key = None
             for group in aliases.values():
                 fmt = group[0][1]
                 if requested is not None:
@@ -555,12 +556,14 @@ def _prepare_chunk(chunk, read, device, recipes, planes, activation, partitions,
                         continue
                 grid, rate, recipe = recipes[fmt]
                 options = policies[fmt]
-                if base is None:
+                if base_key is None:
                     fp32 = role.to(device).float()
                     if fp32.is_inference():
                         with torch.inference_mode(False):
                             fp32 = fp32.clone()
-                if base is None or source or options:
+                key = grid.name, recipe.scale_plane, options
+                if key != base_key or source or options:
+                    base_key = key
                     if derive:
                         base = derive(role, tensor, routed, grid, rate, **source, **options)
                         require(base["calibration"]["hessian"]["sha256"] == metrics[i],

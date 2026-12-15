@@ -481,10 +481,10 @@ class _MXRecipe(WireRecipe):
         if self.scale_plane != ScalePlaneKind.MX:
             return super().to_config()
         try:
-            config = super().to_config()
+            return super().to_config()
         except GrammarError:
-            config = WireRecipe.to_config(dataclasses.replace(self, scale_plane=ScalePlaneKind.CHANNEL))
-        return dict(config, plane="mx", scale_plane="mx")
+            channel = dataclasses.replace(self, scale_plane=ScalePlaneKind.CHANNEL)
+            return dict(WireRecipe.to_config(channel), plane="mx")
 
 
 def _with_scale_plane(spec, wire, k):

@@ -139,13 +139,10 @@ def operator_problem(device, fmt):
 
 
 def tier_admits_format(tier: str, format_name: str) -> bool:
-    family, operator = format_operator(format_name)
+    family = format_family(format_name)
     if not tier_admits_family(tier, family) or not _mx_admitted(tier, family, format_name):
         return False
     device = device_platform(tier)
-    # The offline FP8 tier includes devices with no published vLLM cell.
-    if family == _FP8 and operator == "fp8_per_token_dynamic":
-        return True
     return device is None or operator_problem(device, format_name) is None
 
 

@@ -986,9 +986,21 @@ def export_plan(spec, base, output):
             if isinstance(entry, dict) and entry["grid"] == "E2M1x2" and "scale_group_k" not in entry:
                 entries[tensor] = dict(entry, scale_group_k=inputs["scale_group_k"])
     from tessera.serving_plan import validate_serving_plan
+    from .tessera_formats import validate_scale_group
     # Older producer schemas cannot spell FP8 MX. Validate all other fields on those pins.
-    mx = {name for name, item in entries.items() if isinstance(item, dict)
-          and item["grid"] == "E4M3" and "scale_group_k" in item}
+    mx = set()
+    for name, item in entries.items():
+        if not isinstance(item, dict) or item["grid"] != "E4M3":
+            continue
+        if "unit_scale_group_k" in item:
+            groups = item["unit_scale_group_k"]
+            require(name.endswith(".experts") and isinstance(groups, dict) and groups and "scale_group_k" in item,
+                    f"{name}: unit_scale_group_k requires an MX expert stack")
+            for k in groups.values():
+                validate_scale_group("TESSERA_E4M3_K1", k)
+        if "scale_group_k" in item:
+            validate_scale_group("TESSERA_E4M3_K1", item["scale_group_k"])
+            mx.add(name)
     checked = entries
     if mx:
         try:
@@ -1055,7 +1067,12 @@ def launch_shape(info, roles, shapes):
 
 def manifest_role_formats(info):
     from tessera.metadata import ROUTES
+    from .tessera_formats import validate_scale_group
 
+    for item in chain((info,), info.get("roles", ())):
+        if "scale_group_k" in item:
+            grid, = ROUTES[info["family"]]["grids"]
+            validate_scale_group(grid_family(grid), item["scale_group_k"])
     if "role_formats" in info:
         formats = [info["role_formats"][m] for m in info["member_order"]]
         contract = info["contract"]

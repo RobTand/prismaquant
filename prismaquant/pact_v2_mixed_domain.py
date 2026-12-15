@@ -379,57 +379,125 @@ def routed_scale_keyword():
     return next((key for key in ("half", "scale_group_k") if key in parameters), None)
 
 
-def _mx_options(keys, k):
+def _mx_options(fields, k):
+    key, plane = fields
+    return {key: k} if plane is None else {key: k, "scale_plane": plane}
+
+
+def _probe_mx(call, elements):
+    """K128 and K256 work on both tiers. Fixed route buffers cancel."""
     from tessera.manifest import ScalePlaneKind
 
-    return {key: ScalePlaneKind.MX if key == "scale_plane" else k for key in keys}
+    for key in ("scale_group_k", "half"):
+        for plane in (None, "mx", ScalePlaneKind.MX):
+            fields = key, plane
+            try:
+                if call(_mx_options(fields, 128)) - call(_mx_options(fields, 256)) == elements // 256:
+                    return fields
+            except (TypeError, ValueError):
+                continue
 
 
-@lru_cache(maxsize=1)
-def _mx_pricing():
-    """Probe the byte delta. Some producers accept half but ignore it for FP8."""
-    from inspect import signature
+@lru_cache(maxsize=16)
+def _mx_pricing(price, library=None, contract=None):
     from tessera.metadata import TESSERA_FP8
-    from tessera.resident_pricing import routed_window_unit_resident_bytes as routed
     from tessera.window_geometry import TILE_ROWS
 
-    dense = _producer_parts().dense_resident_bytes_resident_mode
-    shape = dict(rows=256, cols=256, rates=(4,) * 256, window_bits=14, tile_rows=TILE_ROWS)
+    shape = dict(rows=512, cols=256, rates=(4,) * 256, window_bits=14, tile_rows=TILE_ROWS)
+    if library is None:
+        return _probe_mx(lambda opts: price(TESSERA_FP8, **shape, **opts), 512 * 256)
 
-    def probe(price, call, *, role=False):
-        base = call({})
-        params = signature(price).parameters
-        for key in ("scale_group_k", "half"):
-            if not role and key not in params:
-                continue
-            for keys in ((key, "scale_plane"), (key,)):
-                if not role and not params.keys() >= set(keys):
-                    continue
-                try:
-                    if call(_mx_options(keys, 32)) - base == 1024:
-                        return keys
-                except (TypeError, ValueError):
-                    continue
-        return ()
+    def dense(role, **opts):
+        return price(TESSERA_FP8, 512, 256, native_roles=[shape | role], activation_contract=contract,
+                     native_library=library, lane="fused", **opts)
 
-    def dense_price(role=None, **opts):
-        return dense(TESSERA_FP8, 256, 256, native_roles=[shape | (role or {})],
-                     native_library="e4m3mma", lane="fused", **opts)
-
-    return (probe(routed, lambda opts: routed(TESSERA_FP8, **shape, **opts)),
-            probe(dense, dense_price, role=True),
-            probe(dense, lambda opts: dense_price(**opts)))
+    fields = _probe_mx(dense, 512 * 256)
+    return fields, None if fields else _probe_mx(lambda opts: dense({}, **opts), 512 * 256)
 
 
-def routed_scale_price(family, contract, q, rows, cols):
-    """Return producer scale fields and any unpriced rank-local scale bytes."""
+def _class_groups(gate, down):
+    return {"w13": [gate, gate], "w2": [down]}
+
+
+@lru_cache(maxsize=32)
+def _stack_mx_pricing(price, backend, contract, library):
+    """Probe the stack dispatcher. It can bypass the CUDA unit accountant."""
+    from tessera.metadata import TESSERA_FP8
+
+    def stack(fields=None, groups=None, **options):
+        layouts = [dict(rows=256, cols=256, rates=(4,) * 256, window_bits=14, expert=0,
+                        group="w2" if proj == "down_proj" else "w13", projection=proj,
+                        table_sha256="a"*64, **(fields or {})) for proj in ("gate_proj", "up_proj", "down_proj")]
+        span = dict(start=0, end=1, q256=_class_groups(1024, 1024))
+        if groups:
+            span["scale_group_k"] = groups
+        return sum(price(TESSERA_FP8, 1, layouts, expert_classes=[span], native_library=library,
+                         activation_contract=contract, backend=backend, tp_size=1, tp_rank=0, **options))
+
+    elements = 3 * 256 * 256
+    try:
+        if stack(groups=_class_groups(128, 128)) - stack(groups=_class_groups(256, 256)) == elements // 256:
+            return "classes", None
+    except (TypeError, ValueError):
+        pass
+    if fields := _probe_mx(stack, elements):
+        return "layout", fields
+    if fields := _probe_mx(lambda opts: stack(**opts), elements):
+        return "stack", fields
+    return None, None
+
+
+def routed_layouts(family, hidden, intermediate, profiles, metadata, tables=None):
+    for slot, expert in enumerate(metadata["expert_ids"]):
+        gate, down = profiles[expert]
+        for index, (group, projection, rows, cols, q) in enumerate((
+                ("w13", "gate_proj", intermediate, hidden, gate), ("w13", "up_proj", intermediate, hidden, gate),
+                ("w2", "down_proj", hidden, intermediate, down))):
+            part = dict(_projection_layout(family, "routed_moe", rows, cols, rate_of(q)),
+                        group=group, projection=projection, expert=slot)
+            if tables is not None:
+                part["table_sha256"] = tables[expert][index]
+            yield part, q
+
+
+def routed_stack_price(family, contract, library, backend, profiles, metadata, layouts, tp=1, rank=0):
+    from tessera.export_serving import routed_stack_resident_bytes as price, routed_unit_rank_cut
+    from tessera.serving_plan import family_for
+
+    classes = metadata["expert_classes"]
+    mode, fields, options, delta = None, None, {}, 0
+    if family == "TESSERA_E4M3_K1" and isinstance(profiles[0][0], ScaleRung):
+        mode, fields = _stack_mx_pricing(price, backend, contract, library)
+        if mode == "classes":
+            classes = [dict(span, scale_group_k=_class_groups(*map(scale_of, profiles[metadata["expert_ids"][span["start"]]])))
+                       for span in classes]
+        elif mode == "stack":
+            groups = {scale_of(q) for pair in profiles for q in pair}
+            if len(groups) == 1:
+                options = _mx_options(fields, groups.pop())
+            else:
+                mode = None
+    parts = []
+    for part, q in layouts:
+        parts.append(part)
+        if isinstance(q, ScaleRung):
+            cut = routed_unit_rank_cut(part, tp, rank)
+            overrides, change = _scale_price(family, q, cut["rows"], cut["cols"], fields if mode == "layout" else None)
+            part.update(overrides)
+            if mode is None:
+                delta += change
+    native = family_for(get_tessera_family(family).payload_grid())
+    return delta + sum(price(native, len(profiles), parts, expert_classes=classes, native_library=library,
+                             activation_contract=contract, backend=backend, tp_size=tp, tp_rank=rank, **options))
+
+
+def _scale_price(family, q, rows, cols, fields):
     k = _scale(family, q)
     if k is None:
         return {}, 0
     if family == "TESSERA_E4M3_K1":
         delta = mx_scale_bytes(rows, cols, k) - 4 * rows
-        keys = () if contract == FP8_T2 else _mx_pricing()[0]
-        return (_mx_options(keys, k), 0) if keys else ({}, delta)
+        return (_mx_options(fields, k), 0) if fields else ({}, delta)
     if family != "TESSERA_E2M1_K2":
         raise ValueError(f"{family} cannot declare scale_group_k")
     if k == 16:
@@ -441,20 +509,18 @@ def routed_scale_price(family, contract, q, rows, cols):
 
 @lru_cache(maxsize=512)
 def _routed_total_cached(family, contract, library, degree, hidden, intermediate, counts, copies):
-    from tessera.fragment_geometry import regdirect_stack_resident_bytes, require_routed_stack
-    from tessera.metadata import FP8_T2, TESSERA_NVFP4
+    from tessera.fragment_geometry import require_routed_stack
+    from tessera.metadata import FP8_T2, REGDIRECT_LIBRARY, TESSERA_NVFP4
     from tessera.resident_pricing import routed_fused_table_bytes, routed_window_unit_resident_bytes
     from tessera.serving_plan import family_for
     from tessera.window_geometry import TILE_ROWS
 
     profiles = [pair for pair, count in counts for _ in range(count)]
-    classes = profile_metadata(profiles, family)["expert_classes"]
+    metadata = profile_metadata(profiles, family)
+    classes = metadata["expert_classes"]
     if contract == FP8_T2:
         require_routed_stack(hidden, intermediate, classes, degree)
-    layouts = [dict(_projection_layout(family, "routed_moe", rows, cols, rate_of(q)), expert=e, group=group, projection=proj)
-               for e,(g,d) in enumerate(profiles) for group,proj,rows,cols,q in (
-                   ("w13", "gate_proj", intermediate, hidden, g), ("w13", "up_proj", intermediate, hidden, g),
-                   ("w2", "down_proj", hidden, intermediate, d))]
+    layouts = list(routed_layouts(family, hidden, intermediate, profiles, metadata))
     # Layouts already contain rank-local dimensions.
     experts = len(profiles)
     native = family_for(get_tessera_family(family).payload_grid())
@@ -464,20 +530,21 @@ def _routed_total_cached(family, contract, library, degree, hidden, intermediate
                for pair, _ in counts for q in pair}
     coverage.require(len(recipes) == 1, "different routed LUT recipes require captured table identities")
     recipe, = recipes
-    prices = [routed_scale_price(family, contract, profiles[p["expert"]][int(p["group"] == "w2")],
-                                 p["rows"], p["cols"]) for p in layouts]
     if contract == FP8_T2:
-        return sum(regdirect_stack_resident_bytes(experts, layouts)) + sum(delta for _, delta in prices)
+        return routed_stack_price(family, contract, REGDIRECT_LIBRARY, "cuda", profiles, metadata, layouts)
+    fields = (_mx_pricing(routed_window_unit_resident_bytes)
+              if family == "TESSERA_E4M3_K1" and isinstance(profiles[0][0], ScaleRung) else None)
     element_bytes = 1 if native == TESSERA_NVFP4 or library == "e4m3mma" else 2
     table = routed_fused_table_bytes(recipe.window_bits, element_bytes=element_bytes)
     if native == TESSERA_NVFP4:
-        projections = len({p["projection"] for p in layouts})
+        projections = len({p["projection"] for p, _ in layouts})
         inverse = 4 * experts if len(classes) > 1 else 0
         total = (copies * table + projections * parts.routed_window_part_resident_bytes(experts)
                  + inverse + 2 * parts.static_input_scale_bytes(native, contract))
     else:
         total = 4 * experts - (len(layouts) - copies) * table
-    for part, (options, delta) in zip(layouts, prices, strict=True):
+    for part, q in layouts:
+        options, delta = _scale_price(family, q, part["rows"], part["cols"], fields)
         total += delta + routed_window_unit_resident_bytes(native, part["rows"], part["cols"], part["rates"],
             window_bits=recipe.window_bits, tile_rows=TILE_ROWS, **options)
         total += parts.routed_fused_unit_bytes(recipe.window_bits, part["cols"], family=native,
@@ -541,7 +608,7 @@ def _dense_window_bytes(op, rungs):
     if any(k is not None for k in groups):
         if op.family != "TESSERA_E4M3_K1":
             raise ValueError(f"{op.family} cannot declare scale_group_k")
-        _, fields, keys = _mx_pricing()
+        fields, keys = _mx_pricing(parts.dense_resident_bytes_resident_mode, library, op.activation_contract)
         for i, k in enumerate(groups):
             if k is None:
                 continue

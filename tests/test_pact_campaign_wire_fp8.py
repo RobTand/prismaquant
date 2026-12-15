@@ -463,6 +463,8 @@ def test_d4_batched_lut_and_source_reuse(tmp_path, monkeypatch):
     def identity(producer, role, name, routed, grid, rate, *, activation, source_identity, **options):
         assert source_identity is observed[-1] and source_identity == tensor_identity(weights[name])
         assert options == (policy if grid.name == "E2M1x2" else dict(scale_refit=policy["scale_refit"]))
+        if grid.name == "E4M3":
+            options["plane"] = "channel"
         return dict(source=source_identity, recipe=dict(grid=grid.name, q256=rate, **options))
 
     def prepare(batch, *, grid, scale_grid, scale_group_k, with_diagonals):
@@ -504,7 +506,7 @@ def test_d4_batched_lut_and_source_reuse(tmp_path, monkeypatch):
         for name in names:
             row = catalog["fp8"][name]
             assert row["blob"] == b"fp8"
-            assert row["identity"]["recipe"] == dict(grid="E4M3", q256=1024, scale_refit=policy["scale_refit"])
+            assert row["identity"]["recipe"] == dict(grid="E4M3", q256=1024, plane="channel", scale_refit=policy["scale_refit"])
             fp8_keys.setdefault((name, policy["scale_refit"]), set()).add(row["weight_wire_key"])
         for rate in rates:
             for i, name in enumerate(names):
@@ -880,7 +882,8 @@ def test_equal_rate_scale_groups_do_not_share_wires_or_fits(tmp_path, monkeypatc
     assert len(set(scores)) == 2
 
 
-def test_mx_wire_cache_identity(tmp_path, monkeypatch):
+@pytest.mark.parametrize("refit", [2, None])
+def test_mx_wire_cache_identity(tmp_path, monkeypatch, refit):
     """One worker, 256 MiB. All five candidates share source and calibration."""
     from types import SimpleNamespace
     from tessera import export, export_serving
@@ -892,13 +895,18 @@ def test_mx_wire_cache_identity(tmp_path, monkeypatch):
     plan = dict(model=str(tmp_path), tensor_parallel=1, source_keys={"u":"u.weight"}, scale_group_k=16, scale_refit=2,
                 format_entries={f:format_entry(f) for f in fmts}, producer_modules={"u":"u"}, runtime_modules={"u":"u"},
                 stacks={}, expert_units={})
+    if refit is None:
+        del plan["scale_refit"]
+        fmts.reverse()
+        monkeypatch.setattr(wire, "_source_option", lambda *args: {})
     parts = {"u.weight":[SimpleNamespace(row_offset=0, source_rows=32, role="u")]}
     monkeypatch.setattr(wire, "_dense_roles", lambda *a: (parts, {}))
     monkeypatch.setattr(wire, "_write_role", lambda out, filename, blob, identity: dict(blob=blob))
     def identity(producer, role, name, routed, grid, rate, *, activation, **options):
-        return dict(recipe=dict(grid=grid.name, q256=rate, **options))
-    def encode(batch, *, scale_plane, scale_refit, scale_group_k=None, **options):
-        assert scale_refit == 2 and "initial_lut_scales" not in options
+        plane = "mx" if "scale_group_k" in options else "channel"
+        return dict(calibration={"plane": plane}, recipe=dict(grid=grid.name, q256=rate, plane=plane, **options))
+    def encode(batch, *, scale_plane, scale_refit=None, scale_group_k=None, **options):
+        assert scale_refit == refit and "initial_lut_scales" not in options
         assert scale_plane is (ScalePlaneKind.MX if scale_group_k else ScalePlaneKind.CHANNEL)
         return [(SimpleNamespace(blob=bytes(8192 // scale_group_k if scale_group_k else 64)),)]
     monkeypatch.setattr(export_serving, "cached_input_identity", identity)
@@ -906,7 +914,12 @@ def test_mx_wire_cache_identity(tmp_path, monkeypatch):
     monkeypatch.setattr(export, "encode_linears_planes", encode)
     catalog = wire._encode_module(plan, {}, tmp_path, tmp_path, "cpu", "u", ["u"], fmts,
                                   SimpleNamespace(for_unit=lambda *a, **kw: {}), ({}, {"u.weight":"w.safetensors"}))
+    if refit is None:
+        fmts.reverse()
     rows = [catalog[f]["u"] for f in fmts]
+    assert [r["identity"]["calibration"]["plane"] for r in rows] == ["channel"] + ["mx"] * 4
+    with pytest.raises(ValueError, match="scale plane"):
+        wire._check_recipe(dict(recipe=dict(grid="E4M3")), {})
     assert len({r["weight_wire_key"] for r in rows}) == 5
     assert [r["identity"]["recipe"].get("scale_group_k") for r in rows] == [None, 32, 64, 128, 256]
     assert [len(r["blob"]) for r in rows] == [64, 256, 128, 64, 32]

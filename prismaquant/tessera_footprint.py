@@ -715,6 +715,16 @@ class TesseraShapeRate:
     scale_group_k: int | None = None
 
     def _base_wire(self, shape, wire):
+        if len(shape) not in (2, 3):
+            raise TesseraFormatError(
+                f"{self.family}: an exact Tessera size needs a 2-D Linear weight or "
+                f"a 3-D (experts, out, in) stack of them, got shape {shape}"
+            )
+        if len(shape) == 3 and shape[0] <= 0:
+            raise TesseraFormatError(
+                f"{self.family}: a packed stack needs at least one expert, got "
+                f"shape {shape}"
+            )
         rows, cols = map(int, shape[-2:])
         k = self.scale_group_k
         if scale_plane_name(wire.scale_plane) == "mx":
@@ -744,16 +754,6 @@ class TesseraShapeRate:
     def base_unit_pricing(self, shape: Sequence[int], structure) -> tuple[int, int]:
         """Per-matrix base bytes and placeholder text length for (shape, structure)."""
         dims = tuple(int(d) for d in shape)
-        if len(dims) not in (2, 3):
-            raise TesseraFormatError(
-                f"{self.family}: an exact Tessera size needs a 2-D Linear weight or "
-                f"a 3-D (experts, out, in) stack of them, got shape {dims}"
-            )
-        if len(dims) == 3 and dims[0] <= 0:
-            raise TesseraFormatError(
-                f"{self.family}: a packed stack needs at least one expert, got "
-                f"shape {dims}"
-            )
         wire, delta = self._base_wire(dims, self._resolved_wire(structure))
         spec = get_tessera_family(self.family)
         bits = _exact_bits_for_shape(
