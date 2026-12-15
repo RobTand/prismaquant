@@ -14,6 +14,7 @@ from .pact_checkpoint_files import (
 from .pact_campaign_io import (
     cell_attests_launch, campaign_experts, campaign_json, campaign_label, pin, read_pin, require, require_campaign_runtime,
     receipt_trace_digests, recorded_trace_digests, require_plan_serving_image, verify_served_native_extensions, write,
+    TEACHER_REFERENCE_MODES,
 )
 
 
@@ -101,8 +102,7 @@ def kl_dispatch_counts(ranks, head, token_count, scope, launches, *, plan, image
 
 
 LOGIT_SCHEMA = "prismaquant.pact_teacher_logits.v2"
-TEACHER_REFERENCE_RESIDENT = "resident_vllm"
-TEACHER_REFERENCE_STREAMED = "streamed_native"
+TEACHER_REFERENCE_RESIDENT, TEACHER_REFERENCE_STREAMED = TEACHER_REFERENCE_MODES
 # NumPy has no native BF16. Store its bits without a numerical conversion.
 LOGIT_DTYPES = {"bfloat16": "uint16", "float16": "float16", "float32": "float32"}
 

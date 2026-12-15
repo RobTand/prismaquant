@@ -150,8 +150,8 @@ def lookup_world_bytes(lookup, fmt, world):
 
     A priced lookup names ``tensor_parallel`` when an expert parallel world holds more ranks than its TP degree."""
     tp = lookup.get("tensor_parallel", world)
-    if type(tp) is not int or tp <= 0:
-        raise ValueError("invalid embedding tensor parallel degree")
+    if type(tp) is not int or tp <= 0 or world % tp:
+        raise ValueError("invalid embedding tensor parallel degree for the world")
     return world_shards(lookup_bytes(fmt, lookup["shape"], tp), world)
 
 

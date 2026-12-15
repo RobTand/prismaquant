@@ -196,7 +196,7 @@ def artifact_tree_fingerprint(root: Path, *, sync=False) -> str:
     """
     def visit(directory):
         before = _signature(os.fstat(directory))
-        entries = {}
+        entries, seen = {}, {}
         for name in sorted(os.listdir(directory)):
             info = os.lstat(name, dir_fd=directory)
             if stat.S_ISDIR(info.st_mode):
@@ -211,10 +211,12 @@ def artifact_tree_fingerprint(root: Path, *, sync=False) -> str:
             if sync:
                 with regular_file(name, directory=directory) as stream:
                     os.fsync(stream.fileno())
-            entries[name] = ("file", info.st_size)
+            entries[name], seen[name] = ("file", info.st_size), _signature(info)
         if sync:
             os.fsync(directory)
-        if before != _signature(os.fstat(directory)):
+        # A rename changes the directory. An in-place write or truncation changes only the file, so stat it again.
+        if before != _signature(os.fstat(directory)) or any(
+                _signature(os.lstat(name, dir_fd=directory)) != signature for name, signature in seen.items()):
             raise ValueError("tree changed during fingerprint")
         return entries
 

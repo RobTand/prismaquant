@@ -1380,7 +1380,8 @@ def test_distributed_recipe_refuses_ambient_or_invalid_settings(bad):
 def test_stage4_accepts_a_teacher_only_in_its_requested_reference_mode(tmp_path):
     """One CPU, under 1 MiB. A streamed teacher runs no vLLM engine, so it records no tensor parallel runtime."""
     from itertools import count
-    from prismaquant import pact_campaign_reconcile as controller
+    from prismaquant import pact_campaign_plan, pact_campaign_reconcile as controller
+    from prismaquant.digests import bytes_sha256hex
 
     resident, streamed = controller.TEACHER_MODES
     plan = absolute_pin(tmp_path, "plan", dict(tensor_parallel=1, expert_parallel=1))
@@ -1417,8 +1418,23 @@ def test_stage4_accepts_a_teacher_only_in_its_requested_reference_mode(tmp_path)
             accept(arm, doc, index)
     with pytest.raises(KeyError):  # A resident teacher still needs its vLLM runtime.
         accept({}, binding | dict(runtime=stream), binding)
-    # A plan mode reaches an arm that names none, and no arm or measurement may override it.
-    fixed = absolute_pin(tmp_path, "fixed-plan", dict(tensor_parallel=1, expert_parallel=1, teacher_reference_mode=streamed))
+    # The plan builder writes a declared mode to plan_inputs.json. Planning and acceptance then read it for an arm that
+    # names none, and no arm or measurement may override it (#6449 R1 P1-5).
+    source = tmp_path / "source"
+    names = ("model.layers.0.self_attn.o_proj.weight", "model.embed_tokens.weight", "lm_head.weight")
+    header = codec.encoded({n: dict(dtype="BF16", shape=[64, 256], data_offsets=[i << 15, (i + 1) << 15])
+                            for i, n in enumerate(names)})
+    write(source, "model.safetensors", len(header).to_bytes(8, "little") + header + bytes(3 << 15))
+    write(source, "config.json", codec.encoded(dict(model_type="qwen3", architectures=["Qwen3ForCausalLM"],
+          num_hidden_layers=1, hidden_size=256, vocab_size=64, tie_word_embeddings=False)))
+    recipe = dict(model=str(source), lane="tessera", tensor_parallel=1, expert_parallel=1,
+                  candidate_formats={"dense": ["TESSERA_E4M3_K1_R1024"]})
+    with pytest.raises(ValueError, match="teacher_reference_mode must be"):
+        pact_campaign_plan.build_campaign_plan(recipe | dict(teacher_reference_mode="other"), tmp_path, tmp_path / "bad")
+    pact_campaign_plan.build_campaign_plan(recipe | named, tmp_path, tmp_path / "planned")
+    raw = (tmp_path / "planned/plan_inputs.json").read_bytes()
+    assert json.loads(raw)["teacher_reference_mode"] == streamed and controller._teacher_mode({}, {}, json.loads(raw)) == streamed
+    fixed = dict(path=str(tmp_path / "planned/plan_inputs.json"), sha256=bytes_sha256hex(raw))
     inherited = dict(binding, plan_inputs_sha256=fixed["sha256"])
     accept({}, inherited | named | dict(runtime=stream), inherited | dict(reference_mode=streamed), plan=fixed)
     for arm, measurement in ((dict(teacher_reference_mode=resident), {}), ({}, dict(teacher_reference_mode=resident))):

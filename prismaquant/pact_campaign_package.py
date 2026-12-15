@@ -151,7 +151,7 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
         current = read_pin(checkpoint, dict(path=CONFIG, sha256=binding["config_sha256"]))
         quant = current.pop("quantization_config")
         require(codec.encoded(config) == codec.encoded(current), "export changed the source configuration")
-        deployed_modules, _ = deployed(plan, topology, doc, config=config, files=binding["files"])
+        deployed_modules, _ = deployed(plan, topology, doc, config=config, files=binding["files"], require_digests=True)
         validate_serving_targets(quant, doc["modules"], architectures=config.get("architectures"))
         groups = quant.pop("config_groups")
         quant.pop("quant_method")

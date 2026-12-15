@@ -7,7 +7,9 @@ from random import Random
 from statistics import mean
 import os
 
-from prismaquant.pact_campaign_plan import deployed, dispatched_modules, is_output_head, local_geometry, require_launch_geometry
+from prismaquant.pact_campaign_plan import (
+    deployed, dispatched_modules, is_output_head, local_geometry, merged_file_binding, require_launch_geometry,
+)
 from prismaquant.campaign_container_spec import (
     NATIVE_LIBRARY_RECORD_ENV,
     TESSERA_BUILT_SHA256_ENV,
@@ -482,7 +484,8 @@ def _measure_arm(stage, spec, base, output):
         quantization = config.pop("quantization_config")
         require(codec.encoded(config) == codec.encoded(source_model_config(plan)),
                 "export changed the source configuration")
-        modules, assignment = deployed(plan, topo, manifest, config=config, files=binding["files"], contract=contract)
+        modules, assignment = deployed(plan, topo, manifest, config=config, contract=contract,
+                                      files=merged_file_binding(manifest, binding["files"], checkpoint))
         emb = plan.get("embedding", {})
         if "formats" in emb and assignment[emb["owner"]] == "BF16":
             require(emb["owner"] in quantization["ignore"], "stock embedding missing from ignore")

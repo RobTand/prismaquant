@@ -240,7 +240,13 @@ def prepare_table_shards(model, output, *, file_backed_tables=None):
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent) as pending:
         root = Path(pending)
-        splits, dedicated, hashes, headers = {}, {}, {}, {}
+        splits, placed, hashes, headers = {}, {}, {}, {}
+
+        def place(relative):
+            """Copy or link one source file. Record its source generation before the copy and the view's after."""
+            with _place_source(model / relative, root / relative) as (_, _, before):
+                pass
+            placed[str(relative)] = [list(before), list(file_stat_signature((root / relative).lstat()))]
         for name, keys in by_file.items():
             path = model / name
             selected = keys & tables.keys()
@@ -253,18 +259,17 @@ def prepare_table_shards(model, output, *, file_backed_tables=None):
                 current, hashes[dest] = read_tensor_header(root / dest), split["files"][dest]["sha256"]
             elif selected:
                 dest = name
-                dedicated[dest], hashes[dest], current = _dedicated_table(path, root / dest)
+                placed[dest], hashes[dest], current = _dedicated_table(path, root / dest)
             else:
-                with _place_source(path, root / name):
-                    continue
+                place(name)
+                continue
             require(current.keys() == selected, f"wrong shared shard roster at {dest}")
             headers.update(current)
         validate_table_headers(headers, offload=True)
         for path in model.iterdir():
             if path.name != INDEX and path.suffix in (".json", ".txt", ".jinja", ".model"):
                 require(stat.S_ISREG(path.lstat().st_mode), f"invalid checkpoint metadata at {path}")
-                with _place_source(path, root / path.name):
-                    pass
+                place(path.name)
         for name in sorted(kept):
             for directory, subdirectories, files in os.walk(model / name):
                 relative = Path(directory).relative_to(model)
@@ -274,8 +279,7 @@ def prepare_table_shards(model, output, *, file_backed_tables=None):
                     require(stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode),
                             f"invalid checkpoint entry at {relative / entry}")
                 for file in files:
-                    with _place_source(Path(directory) / file, root / relative / file):
-                        pass
+                    place(relative / file)
         def seal(name, value):
             ref = write(root, name, codec.encoded(value))
             fd = open_regular(root / name)
@@ -297,8 +301,9 @@ def prepare_table_shards(model, output, *, file_backed_tables=None):
         for name, split in splits.items():
             require(source[name] == list(split["generation"]) and all(
                 view[k] == list(v["generation"]) for k, v in split["files"].items()), "source changed during split")
-        require(all([source.get(name), view.get(name)] == placed for name, placed in dedicated.items()),
-                "dedicated table shard changed during preparation")
+        # A source changed after its copy, or a view file after its placement, would publish a stale view.
+        require(all([source.get(name), view.get(name)] == generations for name, generations in placed.items()),
+                "placed file or shard changed during preparation")
         require((model / "config.json").read_bytes() == config and codec.sha256(loader_inventory(model)) == origin["index_sha256"],
                 "checkpoint changed during split")
         seal("table-preparation.json", dict(request=request, origin=origin, source=source, view=view))
@@ -978,8 +983,9 @@ def export_arm(spec, base, output, *, cached_producer=None):
             "export changed a passthrough tensor")
     rank_frames = []
     if campaign_rank_count(plan, spec) > 1:
-        from .pact_campaign_plan import deployed
-        modules, _ = deployed(plan, topology, manifest, config=config, files=exported["files"])
+        from .pact_campaign_plan import deployed, merged_file_binding
+        modules, _ = deployed(plan, topology, manifest, config=config,
+                              files=merged_file_binding(manifest, exported["files"], checkpoint))
         rank_frames = read_rank_frame_receipt(plan, modules, checkpoint, spec)
         require(len(rank_frames) == campaign_rank_count(plan), "incomplete producer rank frames")
     placement = {}

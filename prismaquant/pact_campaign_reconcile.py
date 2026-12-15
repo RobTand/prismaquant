@@ -30,7 +30,7 @@ from .dag_reconciler import ControllerLedger, Reconciler, _request_file, require
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .pact_campaign_io import (
     INDEX, RESOURCE_EXIT, SPARK_PLACEMENT, WIRE_PLACEMENT, campaign_json, campaign_label, campaign_solve_json, pin, pinned_bytes, read_pin, require,
-    owns_lookup, resource_refusal, shard_suffix, verify_pin, write,
+    INTERNAL_PIN_KEYS, TEACHER_REFERENCE_MODES as TEACHER_MODES, owns_lookup, resource_refusal, shard_suffix, verify_pin, write,
 )
 from .pact_campaign_jobs import distributed_options, join_wire_catalog, wire_catalog_records, world_size
 from .staged_manifest import decode_document, publish_staged_json, read_document
@@ -55,8 +55,6 @@ CPU_STAGES = {"price", "solve", "report", *EXPORT_ARMS}
 DEFAULT_CPU_CORES = 10
 # The controller writes these request keys. A recipe that names one could pass a recipe off as a roster or tier source.
 CONTROLLER_KEYS = {"roster_kind", "tiers", "tier_sources", "default_tier", "arm_tiers"}
-# pact_campaign_gold.TEACHER_REFERENCE_RESIDENT and TEACHER_REFERENCE_STREAMED. A test checks that they agree.
-TEACHER_MODES = ("resident_vllm", "streamed_native")
 
 
 # These stages write absolute references. Keep their private version paths stable.
@@ -92,6 +90,7 @@ class CampaignStore:
                                              rename_new_at=rename_new_at, hash_tree=tree)
         else:
             check.require(tree(output, seal=install) == expected, "output tree changed")
+            check.require(bound.spec.operation not in RELEASE or _sealed(output), "release tree is writable")
         outputs = dict(accept(bound.spec.operation, bound.request["spec"], output))
         check.require(outputs, "empty stage acceptance")
         check.require(outputs.keys().isdisjoint({"tree", "@result"}), "reserved output role")
@@ -101,6 +100,11 @@ class CampaignStore:
             check.require(path.is_absolute() and path.is_relative_to(output) and path.resolve() == path
                           and SourceFence.capture(path).sha256 == ref["sha256"], f"invalid {role} output")
         return outputs | {"tree": dict(path=str(output), sha256=expected)}
+
+
+def _sealed(root):
+    """The controller installs a release tree with no write bit on any directory or file."""
+    return all(not os.lstat(path).st_mode & 0o222 for path in (root, *root.rglob("*")))
 
 
 def _file(path):
@@ -120,7 +124,7 @@ def _resolve_pins(value, base):
         path = (base / value["path"]).resolve(strict=True)
         require(_file(path)["sha256"] == value["sha256"], f"SHA-256 mismatch for {path}")
         return value | dict(path=str(path))
-    if value.keys() == {"path", "size"}:  # An internal pin: a regular file of this size, not hashed again.
+    if value.keys() in INTERNAL_PIN_KEYS:  # Preflight and workers read an internal pin at this one absolute path.
         return value | dict(path=str(verify_pin(base, value).resolve(strict=True)))
     return {k: _resolve_pins(v, base) for k, v in value.items()}
 
@@ -959,8 +963,16 @@ def _check_package_inputs(request, output, *, publish=False):
 def _verify_package(root, package):
     from . import shipcard
 
+    from .pact_campaign_plan import require_merged_partition
+
     path = Path(package["path"])
     spec = _doc(package)
+    for arm in spec.get("exports", ()):  # A release refuses merged parts that only a size binds.
+        binding = read_pin(path.parent, arm["binding"])
+        manifest = read_pin(path.parent / arm["checkpoint"],
+                            dict(path="tessera_serving_manifest.json", sha256=binding["manifest_sha256"]))
+        if "merged_from" in manifest:
+            require_merged_partition(manifest, binding["files"], require_digests=True)
     if path == root / "package.json":
         _check_bound_pins(spec["campaign"])
         root = root / "revisions"

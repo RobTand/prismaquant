@@ -132,37 +132,60 @@ def pin(root, record):
     return PinnedFile(root / record["path"], record["sha256"])
 
 
-def _internal_pin(root, record):
-    """Open a pin that names no digest: a path, ``{"path"}`` or ``{"path", "size"}``. Return its path, descriptor and size.
+# Stage 4 teacher reference modes. A plan, a Stage 4 measurement or an arm may name one; resident_vllm is the default.
+TEACHER_REFERENCE_MODES = ("resident_vllm", "streamed_native")
 
-    The file must be a regular file, not a symlink, of the recorded size. Its bytes are not hashed.
+
+# An internal pin names no digest: a regular file, or one of the recorded size. Release readers never take one.
+INTERNAL_PIN_KEYS = ({"path"}, {"path", "size"})
+
+
+def _internal_pin(root, record):
+    """Open an internal pin and return its path, descriptor and size. Its bytes are not hashed.
+
+    A relative path stays below ``root``; a controller writes absolute paths. No component below ``root``, and no
+    component of an absolute path, is ``..`` or a symlink. The file must be regular and of the recorded size.
     """
-    record = dict(path=os.fspath(record)) if isinstance(record, (str, os.PathLike)) else record
-    require(isinstance(record, Mapping) and record.keys() <= {"path", "size"} and isinstance(record.get("path"), str)
-            and ("size" not in record or type(record["size"]) is int), f"invalid internal pin {record!r}")
-    path = Path(root) / record["path"]
-    require(stat.S_ISREG(os.lstat(path).st_mode), f"expected a regular file at {path}")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    name = record.get("path") if isinstance(record, Mapping) else None
+    require(isinstance(name, str) and record.keys() in INTERNAL_PIN_KEYS and type(record.get("size", 0)) is int
+            and "\0" not in name and os.path.normpath(name) == name, f"invalid internal pin {record!r}")
+    relative = not os.path.isabs(name)
+    parts = Path(name).parts[0 if relative else 1:]
+    require(parts and ".." not in parts, f"invalid internal pin {record!r}")
+    path = Path(root) / name
+    directory = os.open(root if relative else "/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            directory, parent = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory), directory
+            os.close(parent)
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    except OSError as exc:
+        if exc.errno not in (errno.ELOOP, errno.ENOTDIR):
+            raise
+        raise ValueError(f"internal pin must be a regular file without a symlink component: {path}") from exc
+    finally:
+        os.close(directory)
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or record.get("size", info.st_size) != info.st_size:
         os.close(fd)
-        raise ValueError(f"size or type mismatch for {path}")
+        raise ValueError(f"internal pin must be a regular file of its recorded size: {path}")
     return path, fd, info.st_size
 
 
 def verify_pin(root, record):
-    """Return the path of a pin. A digest pin is hashed. An internal pin is checked by type and size only."""
-    if isinstance(record, Mapping) and "sha256" in record:
-        path = pin(root, record).path
-        require(file_sha256hex(path) == record["sha256"], f"SHA-256 mismatch for {path}")
-        return path
+    """Return the path of an internal pin after its path, type and size checks."""
     path, fd, _ = _internal_pin(root, record)
     os.close(fd)
     return path
 
 
-def pinned_bytes(root, record):
+def pinned_bytes(root, record, *, allow_size_only=False):
+    """Read the bytes of a digest pin and hash them.
+
+    Only an internal stage that names the field passes ``allow_size_only``; it then also reads an internal pin.
+    """
     if not isinstance(record, Mapping) or "sha256" not in record:
+        require(allow_size_only, f"pin names no SHA-256 digest: {record!r}")
         path, fd, size = _internal_pin(root, record)
         with os.fdopen(fd, "rb") as stream:
             raw = stream.read()
@@ -241,8 +264,8 @@ class Stage2TokenWindows:
         return shapes
 
 
-def read_pin(root, record):
-    return campaign_json(pinned_bytes(root, record))
+def read_pin(root, record, *, allow_size_only=False):
+    return campaign_json(pinned_bytes(root, record, allow_size_only=allow_size_only))
 
 
 def source_model_config(plan, *, source=None):

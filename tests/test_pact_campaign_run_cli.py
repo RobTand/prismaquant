@@ -330,30 +330,80 @@ def test_node_keys_ignore_the_source_commit_and_follow_revisions_and_inputs(tmp_
     assert capture != moved and revised_plan == plan and revised != capture
 
 
-def test_internal_pins_check_type_and_size_without_a_digest(tmp_path):
+def test_internal_pins_check_path_type_and_size_without_a_digest(tmp_path):
     import os
     from prismaquant import pact_campaign_reconcile as controller
+    from prismaquant.pact_campaign_jobs import job_pins
     pinned_bytes, read_pin, verify_pin = controller.pinned_bytes, controller.read_pin, controller.verify_pin
 
-    raw = b'{"a": 1}'
-    (tmp_path / "doc.json").write_bytes(raw)
-    for record in ("doc.json", dict(path="doc.json"), dict(path="doc.json", size=len(raw)),
-                   dict(path="doc.json", sha256=sha256(raw).hexdigest())):
-        assert verify_pin(tmp_path, record) == tmp_path / "doc.json" and pinned_bytes(tmp_path, record) == raw
-    assert read_pin(tmp_path, dict(path="doc.json", size=len(raw))) == {"a": 1}
-    assert controller._resolve_pins(dict(x=[dict(path="doc.json", size=len(raw))]), tmp_path) == dict(
-        x=[dict(path=str(tmp_path / "doc.json"), size=len(raw))])
-    (tmp_path / "link").symlink_to(tmp_path / "doc.json")
-    os.mkfifo(tmp_path / "fifo")
-    for record in (dict(path="doc.json", size=len(raw) + 1), dict(path="doc.json", size=True), dict(path="link"),
-                   dict(path="fifo"), dict(path="doc.json", bytes=len(raw)),
-                   dict(path="doc.json", sha256=sha256(b"other").hexdigest())):
-        with pytest.raises(ValueError, match="mismatch|regular file|invalid internal pin"):
-            verify_pin(tmp_path, record)
-        with pytest.raises(ValueError, match="mismatch|regular file|invalid internal pin"):
-            pinned_bytes(tmp_path, record)
-    with pytest.raises(ValueError, match="mismatch"):
-        controller._resolve_pins(dict(path="doc.json", size=len(raw) + 1), tmp_path)
+    raw, base = b'{"a": 1}', tmp_path.resolve()
+    (base / "pins").mkdir()
+    (base / "pins/doc.json").write_bytes(raw)
+    digest = dict(path="pins/doc.json", sha256=sha256(raw).hexdigest())
+    internal = (dict(path="pins/doc.json"), dict(path="pins/doc.json", size=len(raw)), dict(path=str(base / "pins/doc.json")))
+    assert pinned_bytes(base, digest) == raw
+    for record in internal:
+        assert verify_pin(base, record) == base / "pins/doc.json"
+        assert pinned_bytes(base, record, allow_size_only=True) == raw
+        with pytest.raises(ValueError, match="names no SHA-256 digest"):  # the default of every other reader
+            read_pin(base, record)
+    assert read_pin(base, internal[1], allow_size_only=True) == {"a": 1}
+    # Preflight and workers read both internal forms at one absolute path. A container mounts its directory.
+    absolute = str(base / "pins/doc.json")
+    assert controller._resolve_pins(dict(x=list(internal[:2]), y="pins/doc.json"), base) == dict(
+        x=[dict(path=absolute), dict(path=absolute, size=len(raw))], y="pins/doc.json")
+    mounts = set()
+    assert job_pins(dict(a=internal[1], b=internal[0]), base, directories=mounts) == dict(
+        a=dict(path=absolute, size=len(raw)), b=dict(path=absolute))
+    assert mounts == {base / "pins"}
+    (base / "link").symlink_to(base / "pins")
+    (base / "pins/alias").symlink_to(base / "pins/doc.json")
+    os.mkfifo(base / "pins/fifo")
+    with pytest.raises(ValueError, match="invalid internal pin"):
+        verify_pin(base, digest)
+    for record in ("pins/doc.json", dict(path="pins/doc.json", size=len(raw) + 1), dict(path="pins/doc.json", size=True),
+                   dict(path="pins/alias"), dict(path="link/doc.json"), dict(path=str(base / "link/doc.json")),
+                   dict(path="pins/fifo"), dict(path=f"../{base.name}/pins/doc.json"), dict(path="pins/./doc.json"),
+                   dict(path="pins/doc.json", bytes=len(raw))):
+        for check in (lambda: verify_pin(base, record), lambda: pinned_bytes(base, record, allow_size_only=True)):
+            with pytest.raises(ValueError, match="regular file|invalid internal pin"):
+                check()
+    with pytest.raises(ValueError, match="regular file"):
+        controller._resolve_pins(dict(path="pins/doc.json", size=len(raw) + 1), base)
+
+
+def test_release_refuses_a_size_mode_merged_export_and_a_writable_tree(tmp_path):
+    from types import SimpleNamespace
+    from prismaquant import pact_campaign_reconcile as controller
+
+    codec, write = controller.codec, controller.write
+    manifest = dict(export_identity=dict(options=dict(verify_digests=False)),
+                    merged_from=[dict(index=0, path="part-0", output_sizes={"model.safetensors": 7})])
+    ref = write(tmp_path / "arm", "tessera_serving_manifest.json", codec.encoded(manifest))
+    binding = write(tmp_path, "binding.json", codec.encoded(dict(manifest_sha256=ref["sha256"], files={
+        "part-00000-model.safetensors": 7})))
+    package = write(tmp_path, "pinned.json", codec.encoded(dict(exports=[dict(checkpoint="arm", binding=binding)])))
+    with pytest.raises(ValueError, match="digest-sealed"):
+        controller._verify_package(tmp_path / "revisions", dict(package, path=str(tmp_path / package["path"])))
+    # A reused release tree must keep the seal that the controller installed.
+    result = tmp_path / "1/result"
+    (result / "revisions").mkdir(parents=True)
+    (result / "revisions/file").write_bytes(b"release")
+    bound = SimpleNamespace(root=tmp_path, spec=SimpleNamespace(operation="verify", node_key="a" * 64),
+                            digest="b" * 64, request={"spec": {}})
+    tree = controller.artifact_tree_sha256(result, seal=True)
+    (tmp_path / "1/completion.json").write_text(json.dumps(dict(request="b" * 64, key="a" * 64, attempt=1, tree=tree)))
+    try:
+        for path in (None, result / "revisions/file", result / "revisions", result):
+            if path is not None:
+                path.chmod(path.stat().st_mode | 0o200)
+            with pytest.raises(ValueError, match="release tree is writable" if path else "reserved output role"):
+                controller.CampaignStore.verify(bound, SimpleNamespace(attempt=1), lambda *_: {"tree": {}}, install=False)
+            if path is not None:
+                path.chmod(path.stat().st_mode & ~0o222)
+    finally:
+        for path in (result, result / "revisions"):
+            path.chmod(0o700)
 
 
 def test_worker_checks_host_dependencies_only_for_host_stages(monkeypatch):

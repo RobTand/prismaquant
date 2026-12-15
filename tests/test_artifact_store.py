@@ -198,14 +198,26 @@ def test_tree_fingerprint_reads_no_body_and_keys_on_paths_and_sizes(tmp_path, mo
     # Same paths and sizes: the fingerprint is equal, the release content digest is not.
     (root / "rows").write_bytes(b"WEIGHTS")
     assert artifact_tree_fingerprint(root) == expected and artifact_tree_sha256(root) != content
-    for change in ("size", "name", "directory"):
+    for change in ("size", "name", "directory"):  # each change against its own clean tree
+        clean = artifact_tree_fingerprint(root)
         if change == "size":
             (root / "rows").write_bytes(b"weights!")
         elif change == "name":
             (root / "rows").rename(root / "renamed")
         else:
             (root / "empty").rmdir()
-        assert artifact_tree_fingerprint(root) != expected
+        assert artifact_tree_fingerprint(root) != clean
+    # A file truncated in place during the walk leaves the directory unchanged. The second stat sees it.
+    lstat = os.lstat
+    def truncate_after_stat(name, *args, **kwargs):
+        info = lstat(name, *args, **kwargs)
+        if name == "renamed" and info.st_size:
+            os.truncate(root / "renamed", 0)
+        return info
+    with monkeypatch.context() as patch:
+        patch.setattr(artifact_store.os, "lstat", truncate_after_stat)
+        with pytest.raises(ValueError, match="tree changed during fingerprint"):
+            artifact_tree_fingerprint(root)
     for kind in ("symlink", "fifo"):
         other = root / kind
         other.symlink_to(root / "renamed") if kind == "symlink" else os.mkfifo(other)

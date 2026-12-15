@@ -26336,6 +26336,15 @@ Planning and acceptance resolve the reference mode of each arm as the worker doe
 then the plan, else `resident_vllm`. An arm or measurement cannot change a mode that the plan names. The controller
 accepts a teacher only in its resolved mode and checks the runtime TP and EP of a resident teacher only. Planning
 refuses Stage 4 arms that resolve to different reference modes. A served receipt can name `teacher_reference_mode`.
+The plan builder refuses a mode other than `resident_vllm` or `streamed_native` and writes a declared mode to
+`plan_inputs.json`. A plan without a declared mode names none (`campaign_plan_documents`).
+A Stage 2 scope records its world, TP x EP, as `tensor_parallel`. The Stage 4 launcher checks the TP x EP split of the
+plan against that world (`serving_ranks`) for each student and each teacher with a Stage 2 scope. A resident EP
+teacher dispatches no Tessera operator, so the EP worker reads each planned stack's expert map from the model.
+An EP export scope names `ep_degree` and `world_size`. Promotion and frontier selection require both, as positive
+integers with `world_size = tp_degree x ep_degree`, and compare the world with the served rank count. A TP-only scope
+names neither and keeps the `tp_degree` rule. Each EP group holds one TP-sharded embedding lookup: world rank `r` holds
+TP shard `r % tp` (`pact_embedding.world_shards`) in Stage 2 acceptance, gold, select, lookup prices and the binder.
 See `prismaquant/pact_campaign_gold.py:284`, `prismaquant/pact_campaign_gold.py:336`,
 `prismaquant/pact_campaign_gold.py:409`, `tools/pact_runtime_measure.py:317` and `prismaquant/pact_campaign_reconcile.py:1130`.
 The uniform control waits for its tier prices and the teacher logits. A PACT candidate also waits for its solve row.
@@ -26515,8 +26524,17 @@ An internal stage tree, `plan` through `select`, carries `artifact_tree_fingerpr
 relative paths and exact sizes of its regular files. It reads no file body and seals nothing. The `package` and
 `verify` trees keep `artifact_tree_sha256`, which seals the tree read-only, hashes each physical file once and verifies
 each name, including hard links across revisions. Each controller verifies each accepted pin once per process.
-A pin with `sha256` is hashed. A recipe or internal pin with only `path` and an optional `size` is checked as a
-regular file, not a symlink, of that size (`verify_pin`, `pinned_bytes`).
+A pin with `sha256` is hashed. `read_pin` and `pinned_bytes` require `sha256` by default, so each release, report,
+package and catalog reader stays bound to content digests. An internal pin is `{"path"}` or `{"path", "size"}`. It is
+read only where an internal stage passes `allow_size_only=True`; today only the plan's `fixed_resident_by_rank` does.
+An internal pin is a regular file of its recorded size. A relative path stays below its base, and no component below
+the base, or of an absolute path, is `..` or a symlink. The controller resolves both internal forms to one absolute
+path (`_resolve_pins`), and container jobs mount its directory (`job_pins`). The fingerprint stats each file again
+after the walk, so an in-place write or truncation fails it. A reused `package` or `verify` tree must keep the seal
+that the controller installed: no write bit on any directory or file.
+A merged export binds each part by `output_sha256` (Tessera `verify_digests`, the default) or, for an internal
+size-mode export, by the exact size of each shard (`merged_file_binding`). `package` and `verify` refuse a size-mode
+merged export (`require_merged_partition(..., require_digests=True)`), as Tessera `serving_parts` does for release.
 
 Only a confirmed infrastructure failure permits an automatic retry.
 A verified terminal failure without a matching classification releases the claim and lease as `UNCLASSIFIED`.

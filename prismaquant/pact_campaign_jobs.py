@@ -14,7 +14,7 @@ from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
 from .io_engine import DigestVerifyPool
 from .rust_engines import fleet_root
 from .pact_campaign_plan import assignment_menus, candidate_format, output_head_tensor, refinement_blocks, refinement_domain, structural_edge_id, wire_scale_policy, wire_unit_shapes
-from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, WIRE_PLACEMENT, X86_PLACEMENT, catalog_roles, lane_bound, placement_feasible, placement_layout, require_plan_serving_image, wire_roles
+from .pact_campaign_io import INTERNAL_PIN_KEYS, SPARK_HOST_FILE, SPARK_PLACEMENT, WIRE_PLACEMENT, X86_PLACEMENT, catalog_roles, lane_bound, placement_feasible, placement_layout, require_plan_serving_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, recorded_trace_digests, trace_digests, trace_pins, write
 from .pact_campaign_io import expected_wire_producer, require_wire_producer_receipt, sensitivity_shards_digest
 from .pact_campaign_io import Stage2TokenWindows, stage2_split, owns_lookup, route_capture_input_dirs
@@ -461,8 +461,8 @@ def job_pins(value, base, *, directories=None):
     if isinstance(value, list):
         return [job_pins(item, base, directories=directories) for item in value]
     if isinstance(value, dict):
-        if "path" in value and "sha256" in value:
-            path = pin(base, value).path.resolve()
+        if "path" in value and "sha256" in value or value.keys() in INTERNAL_PIN_KEYS:  # A container mounts both.
+            path = (base / value["path"]).resolve()
             if directories is not None:
                 directories.add(path.parent)
             return dict(value, path=str(path))

@@ -969,10 +969,17 @@ def test_merged_export_binds_part_digests_or_internal_sizes(sealed):
     files = {f"part-{i:05d}-model.safetensors": v for i, v in enumerate(values)}
     require_merged_partition(manifest, files)
     require_merged_partition(manifest)
-    if sealed is False:  # A caller that holds content digests binds size-mode evidence by shard name only.
-        require_merged_partition(manifest, dict.fromkeys(files, "c" * 64))
+    if sealed is False:  # A release refuses parts that only a size binds, as Tessera serving_parts does.
+        with pytest.raises(ValueError, match="digest-sealed"):
+            require_merged_partition(manifest, files, require_digests=True)
+    else:
+        require_merged_partition(manifest, files, require_digests=True)
     other = "output_sha256" if sealed is False else "output_sizes"
-    wrong = [dict(files, **{next(iter(files)): values[1]}), {next(iter(files)): values[0]}]
+    first = next(iter(files))
+    # A wrong value or roster, the binding kind that the seal does not name, a bool, or mixed kinds.
+    wrong = [dict(files, **{first: values[1]}), {first: values[0]},
+             dict.fromkeys(files, "c" * 64) if sealed is False else dict.fromkeys(files, 7),
+             dict(files, **{first: True}), dict(files, **{first: "7" if sealed is False else 7})]
     for bad in wrong:
         with pytest.raises(ValueError, match="differ from the export binding"):
             require_merged_partition(manifest, bad)
@@ -1074,6 +1081,8 @@ def test_package_binds_actual_text_ids_to_usable_rows(tmp_path, monkeypatch, cap
     ("ignored-target", "both declared and ignored"),
     ("unfinished-part", "unfinished export_partition"),
     ("export-image", "export-arm used a different serving image"),
+    ("size-merged-export", "a release requires a digest-sealed merged export"),
+    ("census-without-digest", "names no SHA-256 digest"),
 ])
 def test_package_refuses_bad_inputs(tmp_path, monkeypatch, capsys, case, error):
     spec = _make_campaign(tmp_path, monkeypatch, missing_scale=case == "no-scale", passthrough=case == "mtp-flagship")
@@ -1107,11 +1116,15 @@ def test_package_refuses_bad_inputs(tmp_path, monkeypatch, capsys, case, error):
                                        auto_map={"AutoProcessor": "processing_qwen4.Qwen4VLProcessor"}))
     elif case == "missing-processor":
         del spec["assets"]["preprocessor_config.json"]
-    elif case in ("scope", "under-floor", "wrong-assignment", "forged-total", "shrunk-body", "foreign-backing"):
+    elif case in ("scope", "under-floor", "wrong-assignment", "forged-total", "shrunk-body", "foreign-backing",
+                  "census-without-digest"):
         ref = spec["optional_resident_bytes"]["vision"]
         receipt = _json(tmp_path / ref["path"])
         if case == "scope":
             receipt["scope_digest"] = "b" * 64
+        elif case == "census-without-digest":  # release residency stays digest-bound
+            census_ref = receipt["enabled_census"]
+            receipt["enabled_census"] = dict(path=census_ref["path"], size=(tmp_path / census_ref["path"]).stat().st_size)
         else:
             census_ref = receipt["enabled_census"]
             census = _json(tmp_path / census_ref["path"])
@@ -1132,13 +1145,20 @@ def test_package_refuses_bad_inputs(tmp_path, monkeypatch, capsys, case, error):
     elif case == "changed-arm":
         arm = tmp_path / "arm-0/model.safetensors"
         arm.write_bytes(arm.read_bytes()[:-1] + b"x")
-    elif case in {"source-config", "ignored-target", "unfinished-part"}:
+    elif case in {"source-config", "ignored-target", "unfinished-part", "size-merged-export"}:
         for arm in spec["exports"]:
             root = tmp_path / arm["checkpoint"]
             ref = arm["binding"]["path"]
             binding = _json(tmp_path / ref)
-            if case == "unfinished-part":
-                manifest = _json(root / MANIFEST) | dict(export_partition=dict(index=0, count=2))
+            if case in ("unfinished-part", "size-merged-export"):
+                manifest = _json(root / MANIFEST)
+                if case == "unfinished-part":
+                    manifest["export_partition"] = dict(index=0, count=2)
+                else:  # Tessera v90 merge_serving_parts(verify_digests=False) binds each part by its size
+                    identity = manifest.setdefault("export_identity", {})
+                    identity["options"] = identity.get("options", {}) | dict(verify_digests=False)
+                    manifest["merged_from"] = [dict(index=0, path="part-0", output_sizes={
+                        name.removeprefix("part-00000-"): 1 for name in binding["files"]})]
                 binding["manifest_sha256"] = _replace(root, MANIFEST, manifest)["sha256"]
             else:
                 config = _json(root / CONFIG)
