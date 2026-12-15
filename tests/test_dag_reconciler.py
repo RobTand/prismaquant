@@ -248,8 +248,8 @@ def test_pact_arm_dependencies_and_stage4_closure(routed):
     draw = ("plan", "capture-routes") if routed else ("plan",)
     arms = ["base", "fit"]
     teacher, control, point = names = ("stage4[reference]", "stage4[control]", "stage4[point]")
-    graph = CampaignGraph.pact(arms, "base", lambda _: ONE, routed=routed, until="stage4",
-        rows={"stage4": names}, stage4_kinds=dict(zip(names, ("teacher", "uniform", "pact"), strict=True)), mtp=True)
+    graph = CampaignGraph.pact(arms, "base", lambda _: ONE, routed=routed, until="stage4", rows={"stage4": names},
+        stage4_arms={n: dict(kind=k) for n, k in zip(names, ("teacher", "uniform", "pact"), strict=True)}, mtp=True)
     parents = graph.parents
     assert parents["wire-mtp"] == (("plan", "capture-routes", "capture-mtp") if routed else ("plan", "capture-mtp"))
     common = (*draw, "capture", "wire", "capture-mtp", "wire-mtp")
@@ -261,10 +261,82 @@ def test_pact_arm_dependencies_and_stage4_closure(routed):
     assert parents["placements"] == ("plan", "canary")
     assert parents["stage2"] == (*draw, "capture", "wire", "stage1", "canary", "placements",
                                  "export-arm[base]", "measure[base]", "export-arm[fit]", "measure[fit]")
-    assert parents[teacher] == (*draw, "stage2")
+    # The teacher needs only the draw: it runs before capture, wire, Stage 1 and Stage 2.
+    assert parents[teacher] == draw
     assert parents[control] == (*draw, "stage2", "price", teacher)
     assert parents[point] == (*draw, "stage2", "price", "solve", teacher)
     assert parents["stage4"] == ("plan", *names) and "report" not in parents
+    assert not any(name.startswith("export-stage4") for name in parents)
+
+
+def test_stage3_joins_cover_every_tier_and_case():
+    def make(until, stage3, **kwargs):
+        return CampaignGraph.pact(["base"], "base", lambda _: ONE, until=until, stage3=stage3, **kwargs)
+
+    tiers = {"fp8": ("a",), "bw": ("a", "b")}
+    tiered = make("solve", tiers, default_tier="bw").parents
+    assert tiered["solve"] == ("plan", "solve[fp8]", "solve[bw]") and "price" not in tiered
+    assert make("price", tiers, default_tier="bw").parents["price"] == ("plan", "price[fp8]", "price[bw]")
+    assert tiered["solve[bw]"] == ("price[bw]", "stage2", "solve[bw.a]", "solve[bw.b]")
+    flat = make("verify", {None: ("a", "b")}).parents
+    assert flat["solve"] == ("price", "stage2", "solve[a]", "solve[b]") and flat["verify"] == ("package",)
+    # Selection and packaging read the joins, so a tiered campaign checks each arm and package against its own tier.
+    for parents in (flat, make("verify", tiers, default_tier="bw").parents):
+        assert (parents["select"], parents["package"], parents["verify"]) == (
+            ("stage2", "price", "solve", "stage4"), ("plan", "report", "select"), ("package",))
+    assert make("report", None).parents["solve"] == ("price", "stage2")
+    with pytest.raises(ValueError, match="default tier"):
+        make("price", {"fp8": ("a",)}, default_tier="absent")
+
+
+def test_full_campaign_overlaps_unrelated_rows_on_live_capacity(tmp_path, ledger, backend):
+    """One CPU, under 1 MiB. Simulate a 40-core CPU host and four one-GPU hosts. Hold the teacher until Stage 2."""
+    from prismaquant.dag_graph import stage3_joins, stage_of
+
+    backend.capacities = {c.host: c for c in (
+        HostCapacity("cpu", "x86_64", "x86_64", 0, 40, 256),
+        *(HostCapacity(f"spark_{h}", "aarch64-cuda", "aarch64", 1, 20, 110, 4, ("gb10",)) for h in "abcd"))}
+    tiers = {"fp8": ("a",), "bw": ("a", "b")}
+    gpu = {"capture", "capture-mtp", "wire-mtp", "wire", "stage1", "measure", "stage4"}
+    heavy = {"price", "solve", "report", "export-arm", "export-stage4", "wire-embedding"}
+    joins = stage3_joins(tiers) | {"wire", "stage1", "stage4"}
+
+    def build(name):
+        stage = stage_of(name)
+        if stage in gpu and name not in joins:
+            return task(600, placement="gpu", gpus=1, cores=2, memory_gib=8)
+        return task(600, placement="x86_64", cores=10 if stage in heavy and name not in joins else 1)
+
+    rows = {"wire": ("wire[w0]", "wire[w1]"), "stage1": ("stage1[s0]", "stage1[s1]"),
+            "stage4": ("stage4[teacher]", "stage4[control]", "stage4[point]")}
+    arms = {"stage4[teacher]": dict(kind="teacher"),
+            "stage4[control]": dict(kind="uniform", price="price[fp8]", export=("uniform",)),
+            "stage4[point]": dict(kind="pact", price="price[bw]", solve="solve[bw.b]", export=("solve[bw.b]",))}
+    graph = CampaignGraph.pact(["base", "fit"], "base", build, rows=rows, stage4_arms=arms, mtp=True,
+                               wire_embedding=True, stage3=tiers, default_tier="bw",
+                               row_parents={f"stage1[s{i}]": ("plan", "capture", f"wire[w{i}]") for i in range(2)})
+    run = dag.Reconciler(graph, backend, ledger, tmp_path)  # No slot ceiling: live capacity packs each host.
+    together = []
+    for _ in range(2 * len(graph.nodes)):
+        status = run.reconcile()
+        assert not any("concurrency limit" in reason for reason in status.waiting.values())
+        running = {n for n, job in status.jobs.items() if job.active}
+        together.append(running)
+        if "verify" in status.accepted:
+            break
+        held = {"stage4[teacher]"} if "stage2" not in status.accepted else set()
+        backend.jobs.update({status.records[n].submission_id: DONE for n in running - held})
+    assert status.accepted.keys() == graph.nodes.keys()
+    for group in ({"capture", "capture-mtp", "wire-embedding", "stage4[teacher]", "uniform"},
+                  {"wire[w0]", "wire[w1]", "wire-mtp", "stage4[teacher]"},
+                  {"stage1[s0]", "stage1[s1]", "wire", "stage4[teacher]"},
+                  {"export-arm[base]", "export-stage4[control]", "stage1", "stage4[teacher]"},
+                  {"measure[fit]", "stage4[teacher]"},
+                  {"price[fp8]", "price[bw]"},
+                  {"solve[fp8]", "solve[bw.a]", "solve[bw.b]", "stage4[control]"},
+                  {"report[fp8]", "solve[bw]", "export-stage4[point]"},
+                  {"report[bw]", "stage4[point]"}):
+        assert any(group <= running for running in together), group
 
 
 def test_infra_retry_cap_survives_ledger_loss_and_sibling_completes(backend, ledger, tmp_path):

@@ -315,6 +315,12 @@ def _vllm_apply_model_serialization():
 
 
 def measure_arm(stage, spec, base, output):
+    if stage == "stage4" and spec.get("kind") == "teacher":
+        from prismaquant.pact_campaign_gold import TEACHER_REFERENCE_STREAMED, _reference_mode, streamed_teacher_arm
+        # A streamed teacher reads the source layer by layer and starts no vLLM engine.
+        if _reference_mode(read_pin(base, spec["plan_inputs"]), spec) == TEACHER_REFERENCE_STREAMED:
+            require_spark_host()
+            return streamed_teacher_arm(spec, base, output)
     with _vllm_apply_model_serialization():
         return _measure_arm(stage, spec, base, output)
 
@@ -440,10 +446,13 @@ def _measure_arm(stage, spec, base, output):
     manifest_ref = None
     scales = {}
     if stage == "stage4":
-        from prismaquant.pact_campaign_gold import stage4_scope
-        scope = stage4_scope(spec, base)
-        require(plan["tensor_parallel"] == scope.tensor_parallel, "Stage 4 plan differs from tensor parallel degree")
-        require(ep == getattr(scope, "expert_parallel", 1), "Stage 4 plan differs from expert parallel degree")
+        from prismaquant.pact_campaign_gold import plan_bound_spec, stage4_scope
+        # A plan-bound teacher serves the plan before Stage 2. Each student binds it to the Stage 2 scope.
+        scope = None if plan_bound_spec(spec) else stage4_scope(spec, base)
+        require(scope is None or plan["tensor_parallel"] == scope.tensor_parallel,
+                "Stage 4 plan differs from tensor parallel degree")
+        require(scope is None or ep == getattr(scope, "expert_parallel", 1),
+                "Stage 4 plan differs from expert parallel degree")
     if is_teacher:
         from tessera.checkpoint_identity import source_identity
         from prismaquant.pact_campaign_io import bind_source

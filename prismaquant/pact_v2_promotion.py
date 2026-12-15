@@ -42,6 +42,7 @@ WHOLE_MODEL_COUNTS = ("total_unique_params", "total_disk_bytes", "total_resident
 ACCOUNTING_COUNTS = ("wire_bytes", "quantizable_params", "unquantizable_unique_params", "fixed_resident_bytes")
 ACCOUNTING_FIELDS = (*WHOLE_MODEL_COUNTS, *ACCOUNTING_COUNTS, "whole_model_resident_by_rank")
 _OPTIONAL_METRICS = frozenset((*DECODE_METRICS, "decode_workload", *ACCOUNTING_FIELDS))
+TEACHER_REFERENCE_MODES = ("resident_vllm", "streamed_native")
 _check = Contract(prefix="PACT v2 served validation: ")
 
 
@@ -172,12 +173,17 @@ class PactV2ServedValidation:
     unquantizable_unique_params: int | None = None
     fixed_resident_bytes: int | None = None
     whole_model_resident_by_rank: tuple[int, ...] | None = None
+    # A served arm scored against a streamed teacher names its mode (pact_campaign_gold.TEACHER_REFERENCE_*).
+    teacher_reference_mode: str | None = None
 
     @classmethod
     def parse(cls, raw: bytes) -> PactV2ServedValidation:
         document = _check.mapping(_validation_json(raw), where="receipt")
-        keys = _REQUIRED_RECEIPT_FIELDS | (document.keys() & (_OPTIONAL_METRICS | _OPTIONAL_DIGEST_FIELDS))
-        values = dict(_check.exact_mapping(document, keys=keys, where="receipt"))
+        optional = _OPTIONAL_METRICS | _OPTIONAL_DIGEST_FIELDS | {"teacher_reference_mode"}
+        values = dict(_check.exact_mapping(document, keys=_REQUIRED_RECEIPT_FIELDS | (document.keys() & optional),
+                                           where="receipt"))
+        _check.require(values.get("teacher_reference_mode", TEACHER_REFERENCE_MODES[0]) in TEACHER_REFERENCE_MODES,
+                       "invalid teacher_reference_mode")
         for name, allowed in (
             ("schema", (PACT_V2_SERVED_VALIDATION_SCHEMA,)), ("verdict", ("pass",)),
             ("serve_mode", ("resident", "streamed")), ("tessera_e4m3_decode_once", ("unset", "0", "1")),
@@ -216,7 +222,8 @@ class PactV2ServedValidation:
 
 
 _OPTIONAL_DIGEST_FIELDS = frozenset({"export_metadata_sha256", "workload_dispatch_sha256"})
-_REQUIRED_RECEIPT_FIELDS = frozenset(field.name for field in fields(PactV2ServedValidation)) - _OPTIONAL_METRICS - _OPTIONAL_DIGEST_FIELDS
+_REQUIRED_RECEIPT_FIELDS = (frozenset(field.name for field in fields(PactV2ServedValidation)) - _OPTIONAL_METRICS
+                            - _OPTIONAL_DIGEST_FIELDS - {"teacher_reference_mode"})
 _SUMMARY_FIELDS = _REQUIRED_RECEIPT_FIELDS - {
     "proposal_config_sha256", "serve_mode", "tessera_e4m3_decode_once", "eval_window_count",
     "solver_resident_by_rank", "resident_cap_bytes", "verdict",

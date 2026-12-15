@@ -30,7 +30,39 @@ def stage_of(name):
     return name.partition("[")[0]
 
 
-def _pact_edges(arms, canary, routed, wire_embedding=False, mtp=False):
+def tier_node(stage, *labels):
+    """Name a Stage 3 node by its optional tier and case: ``tier_node("solve", "fp8", "a") == "solve[fp8.a]"``."""
+    label = ".".join(filter(None, labels))
+    return f"{stage}[{label}]" if label else stage
+
+
+def stage3_joins(stage3):
+    """The Stage 3 nodes that only join other nodes, for a ``{tier or None: cases}`` layout."""
+    joins = {tier_node("solve", tier) for tier, cases in stage3.items() if len(cases) > 1}
+    return joins if None in stage3 else joins | {"price", "solve", "report"}
+
+
+def _stage3_edges(edges, stage3, default):
+    """Price, solve and report each tier independently. Solve each case of a multi-case tier, then join them.
+
+    The key ``None`` is the untiered layout. A tiered layout adds ``price``, ``solve`` and ``report``
+    joins over all tiers. Returns the price and solve nodes of the default tier.
+    """
+    for tier, cases in stage3.items():
+        price, solve, report = (tier_node(stage, tier) for stage in ("price", "solve", "report"))
+        parts = tuple(tier_node("solve", tier, case) for case in cases) if len(cases) > 1 else ()
+        edges[price] = ("plan", "stage1", "stage2")
+        edges.update(dict.fromkeys(parts, (price, "stage2")))
+        edges[solve] = (price, "stage2", *parts)
+        edges[report] = (price, solve)
+    if None not in stage3:
+        check.require(default in stage3, "unknown default tier")
+        for stage in ("price", "solve", "report"):
+            edges[stage] = ("plan", *(tier_node(stage, tier) for tier in stage3))
+    return tier_node("price", default), tier_node("solve", default)
+
+
+def _pact_edges(arms, canary, routed, wire_embedding=False, mtp=False, stage3=None, default=None):
     edges = {"plan": ()}
     if routed:
         edges["capture-routes"] = ("plan",)
@@ -61,11 +93,12 @@ def _pact_edges(arms, canary, routed, wire_embedding=False, mtp=False):
                 edges["placements"] = ("plan", "canary")
         edges["stage2"] = (*body, "stage1", "canary", "placements",
                            *(f"{stage}[{arm}]" for arm in arms for stage in ("export-arm", "measure")))
-    edges.update(price=("plan", "stage1", "stage2"), solve=("price", "stage2"),
-                 report=("price", "solve"), stage4=(*draw, "stage2", "price", "solve"),
-                 select=("stage2", "price", "solve", "stage4"), package=("plan", "report", "select"),
-                 verify=("package",))
-    return edges
+    stage3 = stage3 or {None: ()}
+    price, solve = _stage3_edges(edges, stage3, default)
+    # Selection checks each arm against its own tier, and packaging reads the selected tier: both read the joins.
+    edges.update(stage4=(*draw, "stage2", price, solve), select=("stage2", "price", "solve", "stage4"),
+                 package=("plan", "report", "select"), verify=("package",))
+    return edges, draw, common
 
 
 @dataclass(frozen=True)
@@ -125,22 +158,34 @@ class BoundJob:
 class CampaignGraph:
     @classmethod
     def pact(cls, arms, canary, build, *, until="verify", routed=False, rows=None, teacher=None,
-             row_parents=None, stage4_kinds=None, wire_embedding=False, mtp=False, **kwargs):
+             row_parents=None, stage4_arms=None, wire_embedding=False, mtp=False, stage3=None, default_tier=None,
+             **kwargs):
+        """``stage3`` maps each tier (``None`` when untiered) to its cases. ``stage4_arms`` maps a Stage 4 row to
+        its ``kind``, optional ``price`` and ``solve`` nodes, and optional ``export`` tuple: the parents, beyond the
+        wire inputs, of the CPU ``export-stage4`` row that exports its checkpoint.
+        """
         check.require(until in TARGETS, "unknown target")
-        edges = _pact_edges(arms, canary, routed, wire_embedding, mtp)
+        edges, draw, common = _pact_edges(arms, canary, routed, wire_embedding, mtp, stage3, default_tier)
+        price, solve = edges["stage4"][-2:]
         for stage, names in (rows or {}).items():
             parents = edges[stage]
             if stage == "stage4":
-                teacher = teacher or next((n for n in names if (stage4_kinds or {}).get(n) == "teacher"),
-                                          "stage4[teacher]")
+                kinds = {n: (stage4_arms or {}).get(n, {}).get("kind", n[7:-1]) for n in names}
+                teacher = teacher or next((n for n in names if kinds[n] == "teacher"), "stage4[teacher]")
                 check.require(teacher in names, "missing teacher")
             for name in names:
                 deps = parents
                 if stage == "stage4":
-                    kind = (stage4_kinds or {}).get(name, name.removeprefix("stage4[").removesuffix("]"))
-                    deps = (*edges["capture"], "stage2")
+                    # The teacher needs only the draw. It runs while the body is still being measured.
+                    deps = draw
+                    arm = (stage4_arms or {}).get(name, {})
                     if name != teacher:
-                        deps += ("price", teacher) if kind == "uniform" else ("price", "solve", teacher)
+                        deps = (*draw, "stage2", arm.get("price", price),
+                                *(() if kinds[name] == "uniform" else (arm.get("solve", solve),)), teacher)
+                    if arm.get("export") is not None:
+                        export = "export-" + name
+                        edges[export] = (*common, *arm["export"])
+                        deps = tuple(dict.fromkeys((*deps, export, *arm["export"])))
                 edges[name] = (row_parents or {}).get(name, deps)
             edges[stage] = ("plan", *names)
         if wire_embedding:

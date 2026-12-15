@@ -191,6 +191,72 @@ def test_native_stream_matches_full_causal_lm_and_binds_the_receipt(tmp_path, mo
     ref.unlink()
     with pytest.raises(FileNotFoundError):
         gold.streamed_teacher_arm(native, root, tmp_path / "missing", device="cpu")
+    ref.write_bytes(b"3")
+
+    # A plan-bound teacher runs before Stage 2: it names no scope or receipt. Each student binds it to its own scope.
+    early = {k: v for k, v in spec.items() if k not in ("scope", "receipt")}
+    for half in ("scope", "receipt"):
+        with pytest.raises(ValueError, match="both or neither"):
+            gold.streamed_teacher_arm(early | {half: spec[half], "teacher_reference_mode": STREAMED}, root,
+                                      tmp_path / f"half-{half}", device="cpu")
+    gold.streamed_teacher_arm(early | {"teacher_reference_mode": STREAMED}, root, tmp_path / "early-streamed", device="cpu")
+    samples, logits = iter(expected), iter(full)
+    with pytest.raises(ValueError, match="only a plan-bound teacher"):
+        gold.served_arm(early, root, tmp_path / "scoped", plan, {}, {}, _runtime(scope), call, forward, [], None, scope, {},
+                        contract_raw=None)
+    (tmp_path / "early-resident").mkdir()
+    gold.served_arm(early, root, tmp_path / "early-resident", plan, {}, {}, _runtime(scope), call, forward, [], None, None,
+                    {}, contract_raw=None)
+    bound = {}
+    for path in (tmp_path / "early-streamed", tmp_path / "early-resident"):
+        arm = campaign_json((path / "arm.json").read_bytes())
+        doc = read_pin(path, arm["teacher_logits"])
+        assert not {"scope_digest", "stage2_scope_digest", "stage2_receipt_sha256"} & (arm.keys() | doc.keys())
+        assert doc["plan_inputs_sha256"] == arm["plan_inputs_sha256"] == plan_pin["sha256"] == scope.profile_sha256
+        assert doc["model_sha256"] == arm["model_sha256"] == scope.checkpoint_sha256
+        assert doc["windows"] == legacy["windows"]  # The same bytes as the coupled teacher.
+        bound[path.name] = doc
+    streamed_doc, resident_doc = bound["early-streamed"], bound["early-resident"]
+    assert resident_doc["runtime"] == _runtime(scope) and "runtime" not in streamed_doc
+    verify(streamed_doc)
+    verify(resident_doc, spec)
+    for doc, request in ((streamed_doc, native), (resident_doc, spec)):
+        for changed in (doc | {"plan_inputs_sha256": "0"*64}, doc | {"model_sha256": "0"*64},
+                        doc | {"scope_digest": scope.digest()}, doc | {"stage2_receipt_sha256": spec["receipt"]["sha256"]},
+                        doc | {"fit_trace_sha256": "0"*64}, {k: v for k, v in doc.items() if k != "plan_inputs_sha256"}):
+            with pytest.raises(ValueError):
+                verify(changed, request)
+    for runtime in ({k: v for k, v in resident_doc["runtime"].items() if k != "flags"} | {"flags": {}},
+                    resident_doc["runtime"] | {"tp": 2}, None):
+        with pytest.raises(ValueError, match="runtime differs"):
+            verify(resident_doc | {"runtime": runtime}, spec)
+    with pytest.raises(ValueError):
+        verify(streamed_doc | {"config_sha256": "0"*64})
+
+    # Selection checks each teacher arm with its own index (verify_teacher): coupled or plan-bound, resident or streamed.
+    teachers = {p: campaign_json((tmp_path / p / "arm.json").read_bytes())
+                for p in ("resident", "streamed", "early-streamed", "early-resident")}
+
+    def check(name, arm=None, protocol={}, index=None):
+        arm = arm or teachers[name]
+        gold.verify_teacher(arm, index or read_pin(tmp_path / name, arm["teacher_logits"]), scope, gate["sha256"],
+                            ids.tolist(), plan=plan, spec=spec, protocol=protocol)
+
+    for name in teachers:
+        check(name)
+    for name in ("streamed", "early-streamed"):
+        runtime = teachers[name]["runtime"]
+        for key in ("config_sha256", "index_sha256", "experts_implementation", "row_binding_sha256",
+                    "reference_impl_sha256", "model", "sequence_batch"):
+            for changed in (runtime | {key: "0"*64}, {k: v for k, v in runtime.items() if k != key}):
+                with pytest.raises(ValueError, match="teacher runtime differs"):
+                    check(name, teachers[name] | {"runtime": changed})
+    for name in ("resident", "early-resident"):  # The built extension bank of the Stage 2 protocol.
+        with pytest.raises(ValueError, match="teacher runtime differs"):
+            check(name, protocol={"built_extensions_sha256": "b"*64})
+    for name, other in (("resident", "early-resident"), ("early-resident", "resident"), ("early-streamed", "streamed")):
+        with pytest.raises(ValueError, match="teacher or Stage 2 scope differs"):
+            check(name, index=read_pin(tmp_path / other, teachers[other]["teacher_logits"]))
 
 
 @pytest.mark.parametrize("case", ["ok", "probe", "short", "digest", "truncated", "extra", "corrupt", "missing"])

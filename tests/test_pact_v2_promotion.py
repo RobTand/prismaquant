@@ -362,6 +362,7 @@ def test_export_metadata_must_be_pinned_and_explicit(tmp_path, served):
     ({"live_resident_bytes": [True, 80]}, "live_resident_bytes"),
     ({"live_resident_bytes": [120, 91]}, "rank 1 exceeds resident_cap_bytes"),
     ({"live_resident_bytes": [120, 81]}, "rank 1 resident byte delta"),
+    ({"teacher_reference_mode": "resident"}, "teacher_reference_mode"), ({"teacher_reference_mode": None}, "teacher_reference_mode"),
 ])
 def test_invalid_receipt_leaves_no_output(tmp_path, served, change, error):
     proposal, receipt, frontier = served
@@ -369,6 +370,15 @@ def test_invalid_receipt_leaves_no_output(tmp_path, served, change, error):
     with pytest.raises(ValueError, match=error):
         promotion.admit_served_pact_v2_proposal(**args)
     assert not args["output"].exists()
+
+
+@pytest.mark.parametrize("mode", ["resident_vllm", "streamed_native"])
+def test_receipt_names_the_teacher_reference_mode(tmp_path, served, mode):
+    """``served_arm`` writes the streamed mode. test_pact_campaign checks the values against pact_campaign_gold."""
+    proposal, receipt, frontier = served
+    args = _write_inputs(tmp_path, proposal, receipt | {"teacher_reference_mode": mode}, frontier)
+    promotion.admit_served_pact_v2_proposal(**args)
+    assert args["output"].exists()
 
 
 @pytest.mark.parametrize("key", ["ppl", "kl_tail"])

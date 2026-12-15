@@ -60,7 +60,7 @@ def unit_structures(operators, members, embedding=None):
 
 def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     from .kl_measurement import summarize_per_sequence_kl
-    from .pact_campaign_gold import campaign_export_metadata, matches_serving_scope, payload_accounting
+    from .pact_campaign_gold import campaign_export_metadata, matches_serving_scope, payload_accounting, verify_teacher
     from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_bytes, read_pin, read_tensors, require, receipt_trace_digests, recorded_trace_digests, write
 
     from .pact_campaign_io import (
@@ -71,13 +71,24 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     historical = recorded_wave2c(replay_recipe) and {k:v for k,v in spec.items() if k not in ("prices", "frontier_summary")} == (
         replay_recipe["select"] | {"scope":replay_recipe["scope"]})
     tail_eta = parse_tail_eta(spec.get("tail_eta", "auto"))
-    solved = read_pin(frontier_base or base, spec["frontier_summary"])
-    stage3 = pin(frontier_base or base, spec["frontier_summary"]).path.parent
     scope = ComminglingScope.parse(read_pin(base, spec["scope"]))
     require(scope.tessera_serve_mode == "resident", "selection requires a resident Stage 2 scope")
-    priced = read_pin(frontier_base or base, spec["prices"])
-    require(priced["scope_digest"] == scope.digest()
-            and priced["schedule"]["sha256"] == solved["inputs"]["schedule"]["sha256"], "different price schedule")
+    # A tiered campaign checks each arm against its own tier's prices and frontier. One tier is the key None.
+    default, arm_tiers = spec.get("default_tier"), spec.get("arm_tiers", {})
+    sources = spec.get("tier_sources", {None: spec})
+    require(sources[default]["prices"] == spec["prices"] and sources[default]["frontier_summary"] == spec["frontier_summary"],
+            "selection prices differ from the default tier")
+    tiers = {}
+    for tier, source in sources.items():
+        tier_solved = read_pin(frontier_base or base, source["frontier_summary"])
+        tier_priced = read_pin(frontier_base or base, source["prices"])
+        require(tier_priced["scope_digest"] == scope.digest()
+                and tier_priced["schedule"]["sha256"] == tier_solved["inputs"]["schedule"]["sha256"], "different price schedule")
+        tiers[tier] = tier_priced, tier_solved, pin(frontier_base or base, source["frontier_summary"]).path.parent
+    priced, solved, stage3 = tiers[default]
+    bound_inputs = ("receipt", "plan_inputs", "topology", "image", "runtime_contract")
+    require(all(p["members"] == priced["members"] and all(p["inputs"].get(k) == priced["inputs"].get(k) for k in bound_inputs)
+                for p, _, _ in tiers.values()), "tiers differ in receipt, plan, topology, runtime or members")
     inputs = priced["inputs"]
     receipt_ref = inputs["receipt"]
     price_root = Path(priced["input_directory"])
@@ -102,13 +113,16 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     teacher = read_pin(base, spec["teacher"])
     teacher_sha = teacher["metrics"]["teacher_logits_sha256"]
     gate = teacher["metrics"]["gate_ids_sha256"]
-    require(recorded_trace_digests(teacher["metrics"]) == binding
-            and (not binding or gate == evidence["gate_ids"]["sha256"]), "teacher differs from the selected traces")
-    require(teacher["kind"] == "teacher" and teacher["verdict"] == "pass"
-            and teacher["teacher_logits"]["sha256"] == teacher_sha
-            and teacher["model_sha256"] == scope.checkpoint_sha256
-            and teacher["stage2_scope_digest"] == scope.digest(), "teacher or Stage 2 scope differs")
-    require(matches_serving_scope(teacher["runtime"], scope), "teacher runtime differs")
+    require(recorded_trace_digests(teacher["metrics"]) == binding and gate == evidence["gate_ids"]["sha256"],
+            "teacher differs from the selected traces")
+    protocol = None
+    if not historical:
+        require(evidence["protocol"]["sha256"] == scope.protocol_sha256, "workload inputs differ from scope")
+        protocol = read_pin(receipt_root, evidence["protocol"])
+    gate_ids = read_tensors(receipt_root, evidence["gate_ids"])["input_ids"]
+    # The arm and its pinned teacher_logits.json index, against this scope, as each Stage 4 student checks them.
+    verify_teacher(teacher, read_pin(pin(base, spec["teacher"]).path.parent, teacher["teacher_logits"]), scope, gate,
+                   gate_ids.tolist(), plan=plan, spec=evidence | {"receipt": receipt_ref}, protocol=protocol)
     emb = plan.get("embedding", {})
     roles = unit_structures(scope.operators, priced["members"], emb)
     rows, arms = {}, {}
@@ -118,7 +132,9 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
         arm = read_pin(base, ref)
         arm_dir = pin(base, ref).path.parent
         name = campaign_label(arm["arm_name"])
-        require(name not in rows and arm["verdict"] == "pass", f"duplicate or failed arm {name}")
+        require(name not in rows and arm["verdict"] == "pass" and (name in arm_tiers) == (default is not None)
+                and arm_tiers.get(name) in tiers, f"duplicate, failed or untiered arm {name}")
+        priced, solved, stage3 = tiers[arm_tiers.get(name)]
         arms[name] = arm
         metrics = arm["metrics"]
         require(arm["stage2_scope_digest"] == scope.digest()
@@ -188,6 +204,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
         served = arm
         if arm["kind"] == "pact":
             replay = arm["replay"]
+            require(replay["case"] in solved["cases"], f"{name}: case not in its tier's frontier")
             case = solved["cases"][replay["case"]]
             proposal = case["points"][replay["point_id"]]["proposal"]
             receipt = arm["promotion_receipt"]
@@ -201,9 +218,6 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             from .pact_campaign_prices import priced_frame_identities
             from .pact_checkpoint_files import require_priced_alphabets, require_sidecar_frames
             require(served.get("workload_dispatch_sha256"), f"{name}: missing served workload coverage")
-            require(evidence["protocol"]["sha256"] == scope.protocol_sha256
-                    and evidence["gate_ids"]["sha256"] == gate, f"{name}: workload inputs differ from scope")
-            protocol = read_pin(receipt_root, evidence["protocol"])
             manifest_path = artifact["manifest"]["path"]
             require(Path(manifest_path).name == manifest_path, f"{name}: manifest must be beside the served arm")
             manifest = read_pin(arm_dir, artifact["manifest"])
@@ -227,7 +241,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             head_name = head[0] if head else None
             dispatch_scope, launches = priced_workload(scope, priced, modules, labels, table, image, head_name)
             expected = workload_evidence(phases, protocol["gate_phases"], dispatch_scope, dispatched, labels, launches, head=head_name)
-            token_count = read_tensors(receipt_root, evidence["gate_ids"])["input_ids"].shape[1] if head else None
+            token_count = gate_ids.shape[1] if head else None
             verify_workload_dispatch(served, artifact, gate, expected, labels, len(samples), head=head,
                                      frames_sha256=codec.sha256(priced_frame_identities(priced, modules)),
                                      token_count=token_count, scope=dispatch_scope, launches=launches, image=image, table=table)
@@ -282,6 +296,10 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
                            _campaign_structures=None if historical else roles):
             raise ValueError("frontier selection failed")
     summary_path = output / "selection.json"
+    if arm_tiers:  # Packaging reads the prices, frontier and report of the selected arm's tier.
+        summary = campaign_json(summary_path.read_bytes())
+        summary.update(selected_tier=arm_tiers[summary["selected"]["label"]], arm_tiers={n: arm_tiers[n] for n in rows})
+        summary_path.write_text(DIRECT_ASCII_INDENT2_LAX.text(summary) + "\n")
     if historical:
         summary = campaign_json(summary_path.read_bytes())
         for point in (summary["selected"], summary["practical_knee"], *summary["frontier"]):

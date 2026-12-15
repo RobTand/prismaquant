@@ -53,6 +53,12 @@ def worker_hosts(req, capacities=None):
     return tuple(h for h in capacities if h in eligible)
 
 
+def largest_worker_cores(req, capacities=None):
+    """The most cores of one host that can run ``req``: live capacity when given, else the static inventory."""
+    table = _CAPACITY if capacities is None else capacities
+    return max((table[h].cores for h in worker_hosts(req, capacities)), default=1)
+
+
 @dataclass(frozen=True)
 class _DrainLease:
     resource_id: str
