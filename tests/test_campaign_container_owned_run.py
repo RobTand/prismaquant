@@ -196,3 +196,172 @@ def test_attach_and_stop_timeouts_leave_time_to_remove_and_verify(monkeypatch, t
     assert code == 128 + signal.SIGTERM and record["cid"] == CID
     assert record["removed"] is absent and cache.exists() == bank.exists() == (not absent)
     assert [error.split(":")[0] for error in record["cleanup_errors"]][:3] == ["attach", "stop", "rm"]
+
+
+@pytest.fixture
+def cleanup(monkeypatch, tmp_path):
+    install(monkeypatch, runner, tmp_path)
+    cache, bank = tmp_path / "pact-kernel-cache", tmp_path / "pact-built-bank"
+    cache.mkdir()
+    bank.mkdir()
+    monkeypatch.setattr(runner, "_prepare_pact_kernel_cache", lambda *_: cache)
+    monkeypatch.setattr(runner, "_prepare_pact_built_bank", lambda *_: bank)
+    run = runner.subprocess.run
+
+    class Clock:
+        now = 1112.5  # Payload time does not consume the cleanup budget.
+
+        def monotonic(self):
+            return self.now
+
+        def sleep(self, delay):
+            sleeps.append(delay)
+            self.now += delay
+
+    clock = Clock()
+    monkeypatch.setattr(runner, "time", clock)
+    attempts, sleeps = [], []
+
+    def script(*, stop=3, rm, exists):
+        replies = {"rm": iter(rm), "container": iter(exists)}
+
+        def invoke(argv, **kwargs):
+            verb = argv[1]
+            if verb not in ("stop", "rm", "container"):
+                return run(argv, **kwargs)
+            assert argv[-1] == CID
+            timeout = kwargs["timeout"]
+            assert timeout > 0
+            attempts.append((verb, timeout))
+            reply = stop if verb == "stop" else next(replies[verb])
+            if reply == "timeout":
+                clock.now += timeout
+                raise runner.subprocess.TimeoutExpired(argv, timeout)
+            if verb == "stop" and isinstance(reply, int):
+                assert timeout >= stop
+                clock.now += stop
+                reply = 0
+            if isinstance(reply, str):
+                return runner.subprocess.CompletedProcess(argv, 1, stderr=reply)
+            return runner.subprocess.CompletedProcess(argv, reply)
+
+        monkeypatch.setattr(runner.subprocess, "run", invoke)
+        return attempts, sleeps
+
+    return script
+
+
+def test_slow_stop_leaves_time_for_two_removals_and_verification(cleanup, tmp_path):
+    attempts, sleeps = cleanup(rm=["timeout", 0], exists=[0, 0, 1])
+    code, directory = launch(tmp_path)
+    record = record_of(directory)
+    assert attempts == [("stop", 10), ("rm", 15), ("container", 27), ("container", 26.75),
+                        ("rm", 15), ("container", 26.75)]
+    assert sleeps == [0.25]
+    assert code == 0 and record["removed"] is True and record["cleanup_errors"] == []
+    assert not (tmp_path / "pact-kernel-cache").exists()
+    assert not (tmp_path / "pact-built-bank").exists()
+
+
+@pytest.mark.parametrize("exists", [[1], [0, 1]])
+@pytest.mark.parametrize("result", [
+    0, "timeout", "container is in state Removing", 'container state "removing"',
+    "container is removing", "container is already being removed", "Device or resource busy",
+    "No such container", "container has already been removed", f"Storage for container {CID} already removed",
+])
+def test_absence_confirms_removal_without_another_rm(cleanup, tmp_path, result, exists):
+    attempts, sleeps = cleanup(rm=[result], exists=exists)
+    code, directory = launch(tmp_path)
+    record = record_of(directory)
+    assert [verb for verb, _ in attempts] == ["stop", "rm"] + ["container"] * len(exists)
+    assert sleeps == [0.25] * (len(exists) - 1)
+    assert code == 0 and record["removed"] is True and record["cleanup_errors"] == []
+    assert not (tmp_path / "pact-kernel-cache").exists()
+
+
+def test_removal_deadline_preserves_evidence_and_both_caches(cleanup, tmp_path):
+    attempts, sleeps = cleanup(rm=[0] * 4 + ["timeout"] * 3, exists=[0] * 13)
+    code, directory = launch(tmp_path)
+    record = record_of(directory)
+    assert sleeps == [0.25, 0.5, 1, 2, 2, 2]
+    assert attempts[-2:] == [("rm", 2.25), ("container", 2)]
+    assert code == runner.EXIT_CLEANUP_FAILED == 91 and record["removed"] is False
+    assert "container absence unconfirmed (exit 0)" in record["cleanup_errors"]
+    assert any("timed out" in error for error in record["cleanup_errors"])
+    assert (tmp_path / "pact-kernel-cache").is_dir() and (tmp_path / "pact-built-bank").is_dir()
+
+
+@pytest.mark.parametrize("probe", [125, "timeout"])
+def test_unknown_presence_stops_retries_and_keeps_the_rm_error(cleanup, tmp_path, probe):
+    detail = "container is in state Removing"
+    attempts, sleeps = cleanup(rm=[detail], exists=[0, probe])
+    code, directory = launch(tmp_path)
+    record = record_of(directory)
+    assert sleeps == [0.25] and attempts[-1][0] == "container"
+    assert code == runner.EXIT_CLEANUP_FAILED and record["removed"] is False
+    assert record["cleanup_errors"][0] == f"rm: {detail}"
+    assert ("exit 125" if probe == 125 else "timed out") in record["cleanup_errors"][2]
+
+
+@pytest.mark.parametrize("exists", [0, 1])
+@pytest.mark.parametrize("suffix", ["", " root filesystem"])
+def test_permanent_refusal_verifies_once_without_waiting(cleanup, tmp_path, exists, suffix):
+    detail = f"Error: removing container {CID}{suffix}: permission denied"
+    attempts, sleeps = cleanup(rm=[detail], exists=[exists])
+    code, directory = launch(tmp_path)
+    record = record_of(directory)
+    assert [verb for verb, _ in attempts] == ["stop", "rm", "container"] and not sleeps
+    assert code == runner.EXIT_CLEANUP_FAILED == 91 and record["removed"] is (exists == 1)
+    expected = [f"rm: {detail}"]
+    if exists == 0:
+        expected += ["container absence unconfirmed (exit 0)", *retained_cache_errors(tmp_path)]
+    assert record["cleanup_errors"] == expected
+
+
+def retained_cache_errors(tmp_path):
+    return [f"{name}: retained {tmp_path / name} because container removal was not confirmed"
+            for name in ("pact-kernel-cache", "pact-built-bank")]
+
+
+def test_stalled_clock_checks_presence_and_stops_retries(cleanup, monkeypatch, tmp_path):
+    attempts, _ = cleanup(rm=["container is in state Removing"], exists=[0, 0])
+    monkeypatch.setattr(runner.time, "sleep", lambda _: None)
+    code, directory = launch(tmp_path)
+    record = record_of(directory)
+    assert [verb for verb, _ in attempts] == ["stop", "rm", "container", "container"]
+    assert code == runner.EXIT_CLEANUP_FAILED and record["removed"] is False
+    assert record["cleanup_errors"] == [
+        "rm: container is in state Removing", "container absence unconfirmed (exit 0)",
+        "container absence unconfirmed (exit 0)", *retained_cache_errors(tmp_path),
+    ]
+
+
+def test_stop_error_fails_cleanup_even_after_removal(cleanup, tmp_path):
+    attempts, sleeps = cleanup(stop="permission denied", rm=[0], exists=[1])
+    code, directory = launch(tmp_path)
+    record = record_of(directory)
+    assert [verb for verb, _ in attempts] == ["stop", "rm", "container"] and not sleeps
+    assert code == runner.EXIT_CLEANUP_FAILED == 91 and record["removed"] is True
+    assert record["cleanup_errors"] == ["stop: permission denied"]
+
+
+@pytest.mark.parametrize("signal_number, budget, timeouts", [
+    (None, None, [10, 15, 20]),
+    (None, 4.5, [1, 3.3, 0.2]),
+    (signal.SIGTERM, None, [2.5, 1, 0.5]),
+])
+def test_hung_stop_reserves_removal_and_verification(cleanup, tmp_path, signal_number, budget, timeouts):
+    attempts, sleeps = cleanup(stop="timeout", rm=["timeout"], exists=[1])
+    record = dict(cidfile=str(tmp_path / "c.cid"), cid=CID, interrupted_signal=signal_number, cleanup_errors=[])
+    runner._cleanup_container(record, cleanup_budget_seconds=budget)
+    assert [verb for verb, _ in attempts] == ["stop", "rm", "container"] and not sleeps
+    assert [timeout for _, timeout in attempts] == pytest.approx(timeouts)
+    assert record["removed"] is True
+    expected = ["stop", "rm"] if signal_number else ["stop"]
+    assert [error.split(":")[0] for error in record["cleanup_errors"]] == expected
+
+
+@pytest.mark.parametrize("budget", [0, -1, float("nan"), float("inf"), True, "4"])
+def test_invalid_cleanup_budget_is_refused(budget):
+    with pytest.raises(ValueError, match="cleanup_budget_seconds"):
+        runner._cleanup_container({}, cleanup_budget_seconds=budget)
