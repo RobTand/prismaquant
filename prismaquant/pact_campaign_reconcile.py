@@ -184,6 +184,35 @@ def _tiers(cases):
     return cases["tiers"] if "tiers" in cases else {None: cases}
 
 
+def _arm_tiers(docs):
+    """The tier of each Stage 4 student, or None for an untiered campaign."""
+    cases = docs.get("cases", {})
+    if None in _tiers(cases):
+        return None
+    return {campaign_label(n): item.get("tier", cases["default_tier"])
+            for n, item in docs["selection"]["stage4"]["arms"].items() if item["kind"] != "teacher"}
+
+
+def _selected_tier(selection, declared):
+    """Return the selected arm's tier. The selection must record exactly the declared Stage 4 tiers."""
+    if declared is None:
+        require(not selection.keys() & {"selected_tier", "arm_tiers"}, "untiered selection names a tier")
+        return None
+    tiers, tier = selection.get("arm_tiers"), selection.get("selected_tier")
+    require(tiers == declared and tier is not None and tier == tiers.get(selection["selected"]["label"]),
+            "selection tiers differ from the declared Stage 4 roster")
+    return tier
+
+
+def _teacher_mode(arm, measurement, plan):
+    """Resolve the mode as the Stage 4 worker does: the arm, then the measurement, then the plan. A plan mode is fixed."""
+    mode = next((d["teacher_reference_mode"] for d in (arm, measurement, plan) if "teacher_reference_mode" in d),
+                TEACHER_MODES[0])
+    require(mode in TEACHER_MODES and plan.get("teacher_reference_mode", mode) == mode,
+            "invalid or conflicting teacher reference mode")
+    return mode
+
+
 def _roster_join(stage, request):
     """True only for a join that records the accepted outputs of its parents: a tier join or the Stage 4 roster."""
     if stage in ("price", "solve", "report"):
@@ -460,15 +489,14 @@ def _prepare(docs, name, parents, row=None):
     if name == "stage4":
         teacher, = [v["arm"] for v in parents.values() if "teacher_logits" in v]
         roster = dict(teacher=teacher, arms=[v["arm"] for v in parents.values() if "arm" in v and "teacher_logits" not in v])
-        if None not in _tiers(cases):
-            roster["arm_tiers"] = {campaign_label(n): item.get("tier", cases["default_tier"])
-                                   for n, item in docs["selection"]["stage4"]["arms"].items() if item["kind"] != "teacher"}
+        if (tiers := _arm_tiers(docs)) is not None:
+            roster["arm_tiers"] = tiers
         return roster
     if stage == "package":
         require(("package_pin" in docs) != ("package" in docs), "supply exactly one package or package_pin")
         selection = parents["select"]["selection"]
         # A tiered package reads the tier of the selected arm.
-        tier = None if None in _tiers(cases) else _doc(selection)["selected_tier"]
+        tier = _selected_tier(_doc(selection), _arm_tiers(docs))
         request = plan | dict(selection=selection, report=_stage3_outputs(docs, parents, "report", tier)["summary"])
         if "package_pin" in docs:
             return request | dict(package=docs["package_pin"])
@@ -674,9 +702,10 @@ def _graph(docs, out, until, source, capacities=None):
         teachers = [n for n, arm in arms.items() if arm["kind"] == "teacher"]
         require(len(teachers) == 1 and {arm["kind"] for arm in arms.values()} == {"teacher", "uniform", "pact"},
                 "need teacher, control and candidate")
-        # Each student scores against the teacher's reference, so every arm names the same mode or none.
-        require(len({item.get("teacher_reference_mode") for item in arms.values()}) == 1,
-                "Stage 4 arms name different teacher reference modes")
+        # Each student scores against the teacher's reference, so every arm resolves to the same mode.
+        fields = docs["selection"]["stage4"].get("measurement", {}) | _draw_inputs(draw)
+        require(len({_teacher_mode(item, fields, plan) for item in arms.values()}) == 1,
+                "Stage 4 arms resolve different teacher reference modes")
         for n, item in arms.items():
             # An arm reads the prices and frontier of its own tier, and of its own case when the tier fans out.
             tier = item.get("tier", default)
@@ -1135,9 +1164,7 @@ def accept(stage, request, output):
         require((doc["arm_name"], doc["kind"], doc["verdict"]) == (name, arm["kind"], "pass"),
                 f"unverified served arm {name}")
         plan = _doc(request["plan_inputs"])
-        # The worker reads the mode from the arm, then the measurement, then the plan.
-        mode = arm.get("teacher_reference_mode", request.get("measurement", {}).get("teacher_reference_mode",
-                                                                             plan.get("teacher_reference_mode", TEACHER_MODES[0])))
+        mode = _teacher_mode(arm, request.get("measurement", {}), plan)
         require(doc.get("teacher_reference_mode", TEACHER_MODES[0]) == mode, f"{name} teacher reference mode differs")
         if arm["kind"] != "teacher":
             _check_runtime(plan, doc["runtime"])
@@ -1156,7 +1183,9 @@ def accept(stage, request, output):
         return dict(arm=ref, teacher_logits=logits)
     if stage == "select":
         refs = files(selection="selection.json", validation="validation.json")
-        require(_doc(refs["selection"])["selected"] and _doc(refs["validation"])["results"], "no selection")
+        selection = _doc(refs["selection"])
+        require(selection["selected"] and _doc(refs["validation"])["results"], "no selection")
+        _selected_tier(selection, request.get("arm_tiers"))
         return refs
     if stage == "package":
         package = _check_package_inputs(request, output)

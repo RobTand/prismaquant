@@ -77,6 +77,13 @@ def test_dry_run_closes_dependencies_without_side_effects(tmp_path, monkeypatch,
         configure(args[0], section="selection")
         assert pact_campaign.main(["run", *args, "--dry-run"]) == 2
         assert error in capsys.readouterr().out
+    # An explicit resident teacher resolves to the mode that default students inherit.
+    arms = selection["stage4"]["arms"]
+    explicit = arms | dict(teacher=arms["teacher"] | dict(teacher_reference_mode="resident_vllm"))
+    (tmp_path / "selection").write_text(json.dumps(selection | dict(stage4=selection["stage4"] | dict(arms=explicit))))
+    configure(args[0], section="selection")
+    assert pact_campaign.main(["run", *args, "--dry-run"]) == 0, capsys.readouterr().out
+    capsys.readouterr()
     (tmp_path / "selection").write_text(json.dumps(selection))
     configure(args[0], section="selection")
     (tmp_path / "ids").write_bytes(b"wrong")

@@ -1125,15 +1125,34 @@ def test_tiers_case_rows_and_stage4_exports(tmp_path, monkeypatch):
     assert select["tier_sources"] == sources and select["arm_tiers"] == request["arm_tiers"]
     assert {k: select[k] for k in ("default_tier", "prices", "frontier_summary")} == dict(default_tier="bw", **sources["bw"])
     packaged = dict(joins, plan=refs, stage1=dict(catalog=pinned("package-catalog", {})))
-    for tier in tiers:
-        packaged["select"] = dict(selection=pinned(f"selection-{tier}", dict(selected={"label": "control"}, selected_tier=tier)))
+    declared = request["arm_tiers"]
+    for label in ("control", "pinned"):  # control is in fp8, pinned in bw
+        tier = declared[label]
+        selection = dict(selected={"label": label}, selected_tier=tier, arm_tiers=declared)
+        packaged["select"] = dict(selection=pinned(f"selection-{tier}", selection))
         package = controller._prepare(docs | dict(package={}), "package", packaged)
         assert (package["prices"], package["solved"], package["report"]) == (
             outputs["price"][tier]["prices"], outputs["solve"][tier]["summary"], outputs["report"][tier]["summary"])
-    for selected in (dict(selected_tier="absent"), {}):
-        packaged["select"] = dict(selection=pinned(f"selection-bad-{len(selected)}", dict(selected={"label": "control"}, **selected)))
-        with pytest.raises((KeyError, ValueError)):
+        select_out = tmp_path / f"select-{label}"
+        write(select_out, "validation.json", codec.encoded(dict(results=[{}])))
+        write(select_out, "selection.json", codec.encoded(selection))
+        assert controller.accept("select", select, select_out).keys() == {"selection", "validation"}
+    # A selected tier that conflicts with the arm's recorded tier, or tiers outside the declared roster, fail closed.
+    others = {k: v for k, v in declared.items() if k != "early"}
+    for i, selected in enumerate((dict(selected_tier="absent", arm_tiers=declared), dict(arm_tiers=declared), {},
+                                  dict(selected_tier="bw", arm_tiers=declared), dict(selected_tier="bw"),
+                                  dict(selected_tier="fp8", arm_tiers=others),
+                                  dict(selected_tier="fp8", arm_tiers=declared | dict(unknown="bw")),
+                                  dict(selected_tier="bw", arm_tiers=declared | dict(control="bw")))):
+        selection = dict(selected={"label": "control"}, **selected)
+        packaged["select"] = dict(selection=pinned(f"selection-bad-{i}", selection))
+        with pytest.raises(ValueError, match="selection tiers differ"):
             controller._prepare(docs | dict(package={}), "package", packaged)
+        select_out = tmp_path / f"select-bad-{i}"
+        write(select_out, "validation.json", codec.encoded(dict(results=[{}])))
+        write(select_out, "selection.json", codec.encoded(selection))
+        with pytest.raises(ValueError, match="selection tiers differ"):
+            controller.accept("select", select, select_out)
 
     # Each export reads its own assignment: pinned, from the endpoint's placement, or from its solved point.
     wired = dict(plan=refs, capture=dict(hessian_reference=pinned("fit", {})), wire=dict(catalog=pinned("catalog", {})))
@@ -1367,7 +1386,7 @@ def test_stage4_accepts_a_teacher_only_in_its_requested_reference_mode(tmp_path)
     plan = absolute_pin(tmp_path, "plan", dict(tensor_parallel=1, expert_parallel=1))
     model, outputs = "m" * 64, count()
 
-    def accept(arm, doc, index, **measurement):
+    def accept(arm, doc, index, plan=plan, **measurement):
         out = tmp_path / f"out-{next(outputs)}"
         root = out / "work" / "stage4-gold"
         logits = write(root, "teacher_logits.json", codec.encoded(index))
@@ -1398,6 +1417,13 @@ def test_stage4_accepts_a_teacher_only_in_its_requested_reference_mode(tmp_path)
             accept(arm, doc, index)
     with pytest.raises(KeyError):  # A resident teacher still needs its vLLM runtime.
         accept({}, binding | dict(runtime=stream), binding)
+    # A plan mode reaches an arm that names none, and no arm or measurement may override it.
+    fixed = absolute_pin(tmp_path, "fixed-plan", dict(tensor_parallel=1, expert_parallel=1, teacher_reference_mode=streamed))
+    inherited = dict(binding, plan_inputs_sha256=fixed["sha256"])
+    accept({}, inherited | named | dict(runtime=stream), inherited | dict(reference_mode=streamed), plan=fixed)
+    for arm, measurement in ((dict(teacher_reference_mode=resident), {}), ({}, dict(teacher_reference_mode=resident))):
+        with pytest.raises(ValueError, match="conflicting teacher reference mode"):
+            accept(arm, inherited | dict(runtime=vllm), inherited, plan=fixed, **measurement)
 
 
 def test_live_capacity_sizes_cpu_rows_and_recipe_limits_are_checked():
