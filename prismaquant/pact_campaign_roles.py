@@ -11,7 +11,7 @@ from .activation_operators import (
 )
 from .digests import DIRECT_ASCII_STRICT as codec
 from .model_structure_metadata import checkpoint_capabilities, declared_checkpoint_capabilities
-from .pact_embedding import EMBEDDING_OWNERS, embedding_owners
+from .pact_embedding import EMBEDDING_OWNERS, HOST_BF16_FORMAT, embedding_owners
 from .pact_platform_tiers import TIER_ORDER as EDITIONS, format_family, resolve_platform_tier, tier_admits_format
 
 
@@ -430,7 +430,7 @@ def require_distinct_block_owners(owners):
 
 def tier_admits(edition, fmt, *, fixed=False):
     try:
-        if not fixed or fmt not in ("BF16", "PASSTHROUGH"):
+        if not fixed or fmt not in ("BF16", "PASSTHROUGH", HOST_BF16_FORMAT):
             format_lane(fmt)
         return tier_admits_format(edition, fmt)
     except (TypeError, ValueError):

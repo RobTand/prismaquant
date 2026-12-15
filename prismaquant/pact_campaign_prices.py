@@ -11,12 +11,15 @@ from .pact_campaign_io import (
     require, require_campaign_runtime, require_plan_serving_image, role_digest, sensitivity_shards_digest, source_model_accounting, write,
 )
 from .pact_campaign_mixed import lookup_prices, campaign_mixed_specs, check_anchor_roles, wire_cells, modeled_frame, modeled_roles_digest, frame_key, require_producer_catalog
-from .pact_platform_tiers import allowed_formats_for_tier
+from .pact_platform_tiers import allowed_formats_for_tier, resolve_unified_memory
 from .pact_checkpoint_files import (
     catalog_stored_blobs, frame_identity, frame_price_identity, require_stored_blobs, sidecar_frame_identity,
 )
 from .pact_v2_block import BlockOption
-from .pact_embedding import EMBEDDING_OWNERS, lookup_bytes, rank_bytes, reference_format, world_shards
+from .pact_embedding import (
+    EMBEDDING_OWNERS, HOST_BF16_FORMAT, host_pinned_modules, is_raw_embedding_format, lookup_bytes, rank_bytes,
+    reference_format, world_shards,
+)
 from .pact_campaign_plan import (
     assignment_tag, deployed, format_entry, is_output_head, local_geometry,
     require_launch_geometry, sidecar_formats,
@@ -163,7 +166,7 @@ def _catalog_alphabets(inventory, catalog, directory, label, assignment):
 
     keys = set()
     for unit, fmt in assignment.items():
-        if fmt == "BF16":
+        if is_raw_embedding_format(fmt):
             continue
         for row in catalog_roles(catalog, fmt, unit):
             key = row.get("shared_alphabet_sha256")
@@ -286,6 +289,8 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                                 f"{unit}: served table differs from producer wire")
     emb = inputs.get("embedding")
     dynamic = emb and "formats" in emb
+    tier = spec.get("platform_tier", inputs.get("platform_tier"))
+    unified = resolve_unified_memory((inputs, spec), tier)
     templates, blobs, catalog_frames = {}, {}, {}
     continuous = spec.get("continuous")
     sharing = spec.get("release_sharing", (continuous or {}).get("release_sharing"))
@@ -500,7 +505,11 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             fmt = reference_format(emb)
             expected_ranks = rank_bytes(emb, fmt)
             emb_info = modules.get(emb["owner"])
-            require((emb_info or {}).get("format", "BF16") == fmt, f"wrong reference embedding for {arm}")
+            require(emb_info.get("format") == fmt if emb_info else is_raw_embedding_format(fmt),
+                    f"wrong reference embedding for {arm}")
+            require(manifest.get("host_pinned_modules", {}) == (
+                    host_pinned_modules(emb["tensor"], emb["shape"], tp) if fmt == HOST_BF16_FORMAT else {}),
+                    f"host-pinned embedding differs from plan for {arm}")
             if emb_info:
                 whole, = lookup_bytes(fmt, emb["shape"], 1)
                 fitted = manifest["totals"].get("per_rank", {}).get("tp_size")
@@ -611,9 +620,9 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
     all_fixed_owners = fixed_owners
     if dynamic:
         name, fmt = emb["owner"], reference_format(emb)
-        lookup, slots, options, frames = lookup_prices(emb, receipt, costs, catalog)
+        lookup, slots, options, frames = lookup_prices(emb, receipt, costs, catalog, unified)
         label = f"{fmt}/{name}"
-        if fmt != "BF16":
+        if not is_raw_embedding_format(fmt):
             require(dict(proofs[label], lookup_resident=list(world_shards(rank_bytes(emb, fmt), degree))) == frames[label],
                     "captured embedding differs from Stage 1")
         for endpoint in endpoints.values():
@@ -629,13 +638,16 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         require(tuple(a + b for a, b in zip(floor, world_shards(rank_bytes(emb, fmt), len(floor)), strict=True)) == live_fixed,
                 "embedding does not reconcile to the fixed floor")
         priced.schedule.update(embedding=lookup, fixed_resident=floor, fixed_owners=fixed_owners)
+        if "host_resident_bytes_by_rank" in lookup:
+            accounting["embed_host_bytes_by_rank"] = lookup["host_resident_bytes_by_rank"]
         priced.schedule["blocks"].append([asdict(o) for o in options])
         raw_schedule = codec.encoded(priced.schedule)
     allowed = spec.get("allowed_formats")
     if allowed is not None and continuous is not None and "adaptive" in continuous:
         captured = {fmt for menu in priced.schedule["blocks"] for row in menu for fmt in row["assignment"].values()}
         allowed = [fmt for fmt in allowed if fmt in captured or fmt in pinned.values()]
-    tier = spec.get("platform_tier", inputs.get("platform_tier"))
+    if unified is not None:
+        accounting["unified_memory"] = unified
     if tier is not None:
         require(set(pinned.values()) <= set(allowed_formats_for_tier(tier, pinned.values())),
                 f"platform tier {tier} excludes a fixed frame")

@@ -21,6 +21,7 @@ from .pact_planning_contracts import (
     check_numeric_class_compat as check_numeric_class_compat,
 )
 from .pact_campaign_roles import PROJECTIONS, embedding_owner, is_embedding_weight
+from .pact_embedding import HOST_BF16_FORMAT, embedding_menu, is_raw_embedding_format, rank_bytes
 
 _check = Contract()
 _Doc = Mapping[str, Any]
@@ -284,13 +285,13 @@ def _frames(plan: _Doc, profile: _Doc | None, manifest: _Doc | None, topology: _
             if manifest is not None:
                 info = manifest["modules"].get(owner)
                 fmt = (_role_formats(info, {sources[owner]: owner}, candidates=embedding["formats"])[0][owner]
-                       if info is not None else "BF16")
-            if fmt not in embedding["formats"]:
+                       if info is not None else HOST_BF16_FORMAT if manifest.get("host_pinned_modules") else "BF16")
+            if fmt not in embedding_menu(embedding, plan.get("unified_memory")):
                 raise ValueError("unplanned embedding format")
-            if fmt == "BF16":
+            if is_raw_embedding_format(fmt):
                 raw_lookup = owner
             embedding = dict(embedding, format=fmt, entry=embedding["entries"].get(fmt),
-                             resident_bytes_by_rank=embedding["resident_bytes_by_rank"][fmt])
+                             resident_bytes_by_rank=rank_bytes(embedding, fmt))
         fixed[owner] = _check.string(embedding["format"], where="embedding format")
         if not raw_lookup and _entry_format(embedding["entry"]) != fixed[owner]:
             raise ValueError("embedding format differs from entry")

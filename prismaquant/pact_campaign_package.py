@@ -27,6 +27,7 @@ from .pact_checkpoint_catalog import (
     catalog_tiers, publication_fields, require, required_engine_args, revision_shipcard, verify_revision_trees,
 )
 from .pact_checkpoint_reuse import revision_reuse
+from .pact_embedding import HOST_BF16_FORMAT, RAW_EMBEDDING_FORMATS, host_pinned_record
 from .pact_checkpoint_files import (
     audit_wires, bind_stored_blob, checked_tensor_header, frame_identity, frame_module_identity, frame_price_identity, freeze_file,
     operative_frame_scales, require_fixed_source_bytes, require_fixed_source_identity, require_sidecar_frames, tensor_parts,
@@ -166,10 +167,15 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
         current = read_pin(checkpoint, dict(path=CONFIG, sha256=binding["config_sha256"]))
         quant = current.pop("quantization_config")
         require(codec.encoded(config) == codec.encoded(current), "export changed the source configuration")
-        deployed_modules, _ = deployed(plan, topology, doc, config=config, files=binding["files"], require_digests=True)
+        deployed_modules, served = deployed(plan, topology, doc, config=config, files=binding["files"], require_digests=True)
         validate_serving_targets(quant, doc["modules"], architectures=config.get("architectures"))
         groups = quant.pop("config_groups")
         quant.pop("quant_method")
+        placement = quant.pop("embed_placement", None)  # Each arm places its own lookup (Tessera C10).
+        raw = served.get(lookup)
+        require(placement == {lookup: "host_pinned"} if raw == HOST_BF16_FORMAT else
+                placement in (None, {lookup: "device"}) if raw == "BF16" else placement is None,
+                "export embedding placement differs from its assignment")
         if lookup and lookup not in deployed_modules:
             require(lookup in quant["ignore"], "missing raw embedding ignore target")
             quant["ignore"].remove(lookup)
@@ -261,8 +267,8 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
                 require(tensor in remainder and fixed_source["lookup_source"] == passthrough_identity(frozen, mapped, [tensor])[tensor],
                         "raw embedding differs from source")
                 remainder.remove(tensor)
-                if (lookup, "BF16") not in pruned:
-                    name = expected[lookup, "BF16"]
+                # Both raw lookups package the same verified source bytes.
+                for name in filter(None, (expected.get((lookup, fmt)) for fmt in RAW_EMBEDDING_FORMATS)):
                     if name not in shards:
                         pending[name] = (tensor_parts(frozen, mapped, [tensor], headers), {}, {}, None, emb["runtime_module"], None)
             swapped = remainder & mtp_parts.keys()
@@ -277,6 +283,8 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
                     recipe[name]["role_formats"] = formats
                 if runtime not in modules:
                     recipe[name]["runtime_module"] = runtime
+                if lookup and name == expected.get((lookup, HOST_BF16_FORMAT)):
+                    recipe[name]["host_pinned"] = host_pinned_record(emb["tensor"], emb["shape"], plan["tensor_parallel"])
             if components is None:
                 payloads, components, mtp_duplicate = _components(
                     fixed_floor, root, recipe, plan, parts, mapped, set(fixed.values()) | embed_shards,
@@ -629,8 +637,9 @@ def package_campaign(spec, base, output, *, shipcard=None):
                    fixed_source=fixed_source, resident_backings=backings,
                    config_sha256=codec.sha256(config), optional_residency=residency)
     mref = write(catalog_root, SERVING, codec.encoded(serving))
-    priced_frames = {shard: (dict(lookup_source=fixed_source["lookup_source"]) if fmt == "BF16"
-                             else frame_price_identity(priced["frames"][f"{fmt}/{block}"]))
+    priced_frames = {shard: (dict(lookup_source=fixed_source["lookup_source"],
+                                  **({"host_pinned": recipe[shard]["host_pinned"]} if fmt == HOST_BF16_FORMAT else {}))
+                             if fmt in RAW_EMBEDDING_FORMATS else frame_price_identity(priced["frames"][f"{fmt}/{block}"]))
                      | frame_module_identity(*owners[block])
                      for (block, fmt), shard in (expected | fixed).items()}
     for (block, _), shard in extra_fixed.items():

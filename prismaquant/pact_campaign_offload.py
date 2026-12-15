@@ -17,7 +17,8 @@ from .staged_manifest import open_directory, open_regular
 from .pact_campaign_ranks import campaign_rank_count, expert_ranks, producer_parallelism
 from .pact_campaign_io import bind_source, campaign_json, checkpoint_reference_paths, pin, read_pin, require, source_model_config, write
 from .pact_campaign_roles import validate_serving_targets
-from .pact_embedding import selected_format
+from .pact_embedding import HOST_BF16_FORMAT, RAW_EMBEDDING_FORMATS, host_pinned_modules, is_raw_embedding_format, selected_format
+from .pact_platform_tiers import resolve_unified_memory
 from .pact_checkpoint_files import authenticated_tables, bind_stored_blob
 from .pact_campaign_io import embedding_catalog, read_wire_receipt, require_wire_image as require_wire_image
 from .source_read_plan import read_safetensors_header, read_tensor_header, tensor_span
@@ -403,7 +404,7 @@ def authenticated_fixed_source(plan, expected_files):
     source = source_identity(model, snapshot=snapshot)
     bind_source(plan, source, expected_files)
     keys = set(plan["fixed_source_bytes"])
-    if "BF16" in (emb := plan.get("embedding", {})).get("formats", ()):
+    if set(RAW_EMBEDDING_FORMATS).intersection((emb := plan.get("embedding", {})).get("formats", ())):
         keys.add(emb["tensor"])
     identities = passthrough_identity(model, source["tensors"], keys)
     config = source_model_config(plan)
@@ -868,17 +869,17 @@ def export_arm(spec, base, output, *, cached_producer=None):
     require(table["source_files"]["sha256"] == spec["source_files"]["sha256"], "different catalog source")
     assignment = read_pin(base,spec["assignment"])
     embedding = None
-    fmt = selected_format(emb, assignment) if emb else None
+    fmt = selected_format(emb, assignment, resolve_unified_memory((plan, spec), plan.get("platform_tier"))) if emb else None
     if emb and "formats" in emb:
         assignment.pop(emb["owner"])
-        if fmt != "BF16":
+        if not is_raw_embedding_format(fmt):
             if wires is None:
                 wires = None, table["catalog"]
             else:
                 cached = table["catalog"].get(fmt, {}).get(emb["owner"])
                 require(cached and cached["blob_sha256"] == wires[1][fmt][emb["owner"]]["blob_sha256"],
                         "embedding wire differs from Stage 1")
-    if wires and fmt != "BF16":
+    if wires and not is_raw_embedding_format(fmt):
         embedding = (*wires, {emb["owner"]: fmt})
     topology = read_pin(base,spec["topology"])
     for module, members in plan["fixed_members"].items():
@@ -911,7 +912,7 @@ def export_arm(spec, base, output, *, cached_producer=None):
     source, source_config, source_id, snapshot, source_cache, proof = export_source(
         plan, spec, base, body=bool(plan["shared_files"]), container=container)
     passthrough = proof["passthrough"] if proof else passthrough_identity(source, source_id["tensors"], plan["fixed_source_bytes"])
-    if fmt == "BF16":
+    if is_raw_embedding_format(fmt):
         passthrough = passthrough | passthrough_identity(source, source_id["tensors"], [emb["tensor"]])
     exporter = [sys.executable, "-B", "-m", "tessera.export_serving"]
     imports = os.pathsep.join(str(Path(m.__file__).resolve().parents[1]) for m in (sys.modules[__package__], tessera))
@@ -965,9 +966,15 @@ def export_arm(spec, base, output, *, cached_producer=None):
     manifest = campaign_json(raw)
     tables = authenticated_tables(checkpoint, manifest)
     validate_serving_targets(quantization, manifest["modules"], architectures=config.get("architectures"))
-    if fmt == "BF16":
+    if is_raw_embedding_format(fmt):
         require(emb["owner"] in quantization["ignore"] and emb["owner"] not in manifest["modules"],
                 "raw embedding must be ignored by Tessera")
+    # Tessera C10 records where it placed a raw lookup. Only a host lookup is pinned.
+    host = fmt == HOST_BF16_FORMAT
+    placements = ({emb["owner"]: "host_pinned"},) if host else (None, {emb["owner"]: "device"}) if fmt == "BF16" else (None,)
+    require(quantization.get("embed_placement") in placements and manifest.get("host_pinned_modules", {}) == (
+                host_pinned_modules(emb["tensor"], emb["shape"], plan["tensor_parallel"]) if host else {}),
+            "exported embedding placement differs from the assignment")
     snapshot.require_unchanged()
     exported = source_identity(checkpoint)
     if tables:
