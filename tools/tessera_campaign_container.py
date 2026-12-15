@@ -619,7 +619,8 @@ NORMAL_CLEANUP_BUDGET_S = 45.0
 NORMAL_RM_RESERVE_S = 35.0
 NORMAL_RM_STEP_S = 15.0
 NORMAL_EXISTS_RESERVE_S = 2.0
-_TRANSIENT_RM = ("removing", "being removed", "device or resource busy", "no such container")
+_TRANSIENT_RM = ("state removing", 'state "removing"', "is removing", "being removed",
+                 "device or resource busy", "no such container", "already been removed", "already removed")
 #: The only ambient names this adapter reads. Nothing else crosses from the
 #: launching process into the container; a spec's own ``env`` is application data.
 AMBIENT_SETTINGS = ("FLUX_JOB_ID", "OUT", "TMPDIR", "PACT_CONTAINER_RECORD_DIR",
@@ -1082,12 +1083,13 @@ def _cleanup_container(record: dict, stop_seconds: int = 2, attached=None,
         if not still_present() or not retry:
             break
         # Podman can finish the unlink after the client times out. Check before another rm.
-        delay = min(backoff, deadline - time.monotonic() - exists_reserve)
+        before = time.monotonic()
+        delay = min(backoff, deadline - before - exists_reserve)
         if delay <= 0 or sleep is None:
             break
         sleep(delay)
         backoff = min(2.0, backoff * 2)
-        if not still_present() or deadline - time.monotonic() <= exists_reserve:
+        if not still_present() or not before < time.monotonic() < deadline - exists_reserve:
             break
     if not record["removed"]:
         errors.extend(pending)

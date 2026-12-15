@@ -237,7 +237,7 @@ def cleanup(monkeypatch, tmp_path):
             if reply == "timeout":
                 clock.now += timeout
                 raise runner.subprocess.TimeoutExpired(argv, timeout)
-            if verb == "stop":
+            if verb == "stop" and isinstance(reply, int):
                 assert timeout >= stop
                 clock.now += stop
                 reply = 0
@@ -263,16 +263,18 @@ def test_slow_stop_leaves_time_for_two_removals_and_verification(cleanup, tmp_pa
     assert not (tmp_path / "pact-built-bank").exists()
 
 
+@pytest.mark.parametrize("exists", [[1], [0, 1]])
 @pytest.mark.parametrize("result", [
-    0, "timeout", "container is in the process of being removed", "Removing",
-    "Device or resource busy", "No such container",
+    0, "timeout", "container is in state Removing", 'container state "removing"',
+    "container is removing", "container is already being removed", "Device or resource busy",
+    "No such container", "container has already been removed", f"Storage for container {CID} already removed",
 ])
-def test_recheck_confirms_async_removal_without_another_rm(cleanup, tmp_path, result):
-    attempts, sleeps = cleanup(rm=[result], exists=[0, 1])
+def test_absence_confirms_removal_without_another_rm(cleanup, tmp_path, result, exists):
+    attempts, sleeps = cleanup(rm=[result], exists=exists)
     code, directory = launch(tmp_path)
     record = record_of(directory)
-    assert [verb for verb, _ in attempts] == ["stop", "rm", "container", "container"]
-    assert sleeps == [0.25]
+    assert [verb for verb, _ in attempts] == ["stop", "rm"] + ["container"] * len(exists)
+    assert sleeps == [0.25] * (len(exists) - 1)
     assert code == 0 and record["removed"] is True and record["cleanup_errors"] == []
     assert not (tmp_path / "pact-kernel-cache").exists()
 
@@ -291,22 +293,47 @@ def test_removal_deadline_preserves_evidence_and_both_caches(cleanup, tmp_path):
 
 @pytest.mark.parametrize("probe", [125, "timeout"])
 def test_unknown_presence_stops_retries_and_keeps_the_rm_error(cleanup, tmp_path, probe):
-    attempts, sleeps = cleanup(rm=["Removing"], exists=[0, probe])
+    detail = "container is in state Removing"
+    attempts, sleeps = cleanup(rm=[detail], exists=[0, probe])
     code, directory = launch(tmp_path)
     record = record_of(directory)
     assert sleeps == [0.25] and attempts[-1][0] == "container"
     assert code == runner.EXIT_CLEANUP_FAILED and record["removed"] is False
-    assert record["cleanup_errors"][0] == "rm: Removing"
+    assert record["cleanup_errors"][0] == f"rm: {detail}"
     assert ("exit 125" if probe == 125 else "timed out") in record["cleanup_errors"][2]
 
 
-def test_permanent_refusal_verifies_once_without_waiting(cleanup, tmp_path):
-    attempts, sleeps = cleanup(rm=["rm refused"], exists=[0])
+@pytest.mark.parametrize("exists", [0, 1])
+@pytest.mark.parametrize("suffix", ["", " root filesystem"])
+def test_permanent_refusal_verifies_once_without_waiting(cleanup, tmp_path, exists, suffix):
+    detail = f"Error: removing container {CID}{suffix}: permission denied"
+    attempts, sleeps = cleanup(rm=[detail], exists=[exists])
     code, directory = launch(tmp_path)
     record = record_of(directory)
     assert [verb for verb, _ in attempts] == ["stop", "rm", "container"] and not sleeps
+    assert code == runner.EXIT_CLEANUP_FAILED == 91 and record["removed"] is (exists == 1)
+    expected = [f"rm: {detail}"] if exists else [f"rm: {detail}", "container absence unconfirmed (exit 0)"]
+    assert record["cleanup_errors"] == expected
+
+
+def test_stalled_clock_checks_presence_and_stops_retries(cleanup, monkeypatch, tmp_path):
+    attempts, _ = cleanup(rm=["container is in state Removing"], exists=[0, 0])
+    monkeypatch.setattr(runner.time, "sleep", lambda _: None)
+    code, directory = launch(tmp_path)
+    record = record_of(directory)
+    assert [verb for verb, _ in attempts] == ["stop", "rm", "container", "container"]
     assert code == runner.EXIT_CLEANUP_FAILED and record["removed"] is False
-    assert record["cleanup_errors"][:2] == ["rm: rm refused", "container absence unconfirmed (exit 0)"]
+    assert record["cleanup_errors"] == ["rm: container is in state Removing"] + [
+        "container absence unconfirmed (exit 0)"] * 2
+
+
+def test_stop_error_fails_cleanup_even_after_removal(cleanup, tmp_path):
+    attempts, sleeps = cleanup(stop="permission denied", rm=[0], exists=[1])
+    code, directory = launch(tmp_path)
+    record = record_of(directory)
+    assert [verb for verb, _ in attempts] == ["stop", "rm", "container"] and not sleeps
+    assert code == runner.EXIT_CLEANUP_FAILED == 91 and record["removed"] is True
+    assert record["cleanup_errors"] == ["stop: permission denied"]
 
 
 @pytest.mark.parametrize("signal_number, budget, timeouts", [
