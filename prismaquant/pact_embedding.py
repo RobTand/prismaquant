@@ -37,6 +37,15 @@ def rank_bytes(emb, fmt):
     return ranks[fmt] if "formats" in emb else ranks
 
 
+def world_shards(shards, degree):
+    """World rank r holds the TP shard of its tp_rank, r % tp (pact_campaign_ranks.producer_parallelism).
+
+    Each EP group of a TP x EP world holds one TP-sharded copy of the lookup."""
+    if not shards or degree % len(shards):
+        raise ValueError("world size is not a multiple of the tensor parallel degree")
+    return tuple(shards[r % len(shards)] for r in range(degree))
+
+
 def lookup_bytes(fmt, shape, degree):
     from tessera.grammar import require_column_groups
     from tessera.vocab_geometry import embedding_partition
@@ -131,18 +140,30 @@ def stock_lookup_owners(receipt, lookup, config=None):
         if keys.intersection(owners) and not keys.issubset(owners):
             raise ValueError("embedding shares a backing outside its stock owner")
     measured = receipt.resident_bytes_by_rank(phase=next(iter(receipt.scope.phases)), selected=owners)
-    if list(measured) != lookup_bytes(lookup["reference_format"], lookup["shape"], receipt.scope.tensor_parallel):
+    if tuple(measured) != lookup_world_bytes(lookup, lookup["reference_format"], receipt.scope.tensor_parallel):
         raise ValueError("reference embedding resident bytes differ from the census")
     return owners
 
 
+def lookup_world_bytes(lookup, fmt, world):
+    """The resident bytes of one lookup format at each world rank.
+
+    A priced lookup names ``tensor_parallel`` when an expert parallel world holds more ranks than its TP degree."""
+    tp = lookup.get("tensor_parallel", world)
+    if type(tp) is not int or tp <= 0:
+        raise ValueError("invalid embedding tensor parallel degree")
+    return world_shards(lookup_bytes(fmt, lookup["shape"], tp), world)
+
+
 def verify_lookup_storage(plan, assignment, backings):
+    """Each backing names its world rank. Each EP group holds one TP-sharded copy of the selected lookup."""
     emb = plan.get("embedding", {})
     if "formats" not in emb:
         return
     fmt = selected_format(emb, assignment)
     runtime = emb["runtime_module"]
-    measured = [0] * plan["tensor_parallel"]
+    tp = plan["tensor_parallel"]
+    measured = [0] * (tp * plan.get("expert_parallel", 1))
     for row in backings:
         rank = row["rank"]
         stock = f"rank{rank}/stock" if rank else "stock"
@@ -151,5 +172,6 @@ def verify_lookup_storage(plan, assignment, backings):
             if not all(matches):
                 raise ValueError("shared embedding backing")
             measured[rank] += row["byte_count"]
-    if measured != rank_bytes(emb, fmt) or measured != lookup_bytes(fmt, emb["shape"], len(measured)):
+    expected = rank_bytes(emb, fmt)
+    if tuple(measured) != world_shards(expected, len(measured)) or expected != lookup_bytes(fmt, emb["shape"], tp):
         raise ValueError("served embedding resident bytes differ from the selected format")

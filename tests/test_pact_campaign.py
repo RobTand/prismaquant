@@ -3332,24 +3332,69 @@ def test_stage4_plan_precedes_model_load(tmp_path):
         stage4_scope(spec,tmp_path)
 
 
-def test_stage4_tp2_export_metadata_passes_promotion_gate():
+def _world_scope(world, **fields):
+    """A Stage 2 scope records its world, tp * ep, as tensor_parallel, with one operator for each world rank."""
+    return SimpleNamespace(tensor_parallel=world, rank_ownership=tuple(f"rank{r}" for r in range(world)),
+                           operators={f"op{r}": SimpleNamespace(rank=r) for r in range(world)}, **fields)
+
+
+@pytest.mark.parametrize("tp,ep", [(1, 1), (2, 1), (1, 2), (2, 2)])
+def test_stage4_export_metadata_passes_promotion_and_selection(tp, ep):
+    """Gold and select write the physical TP x EP scope. Promotion and frontier selection read it."""
     from prismaquant.pact_campaign_gold import campaign_export_metadata
     from prismaquant.pact_v2_promotion import _validate_export_metadata
+    from prismaquant.serving_scope_metadata import recipe_serving_metadata
 
-    scope = SimpleNamespace(tensor_parallel=2, rank_ownership=("rank0", "rank1"), execution_mode="eager",
-                            tessera_serve_mode="resident")
-    assignment = {"q": "TESSERA_E4M3_K1_R1024"}
-    export = campaign_export_metadata(scope, plan=dict(tensor_parallel=2), image="local/vllm@sha256:" + "a" * 64,
-                                      platform="sm_121",
+    world, assignment = tp * ep, {"q": "TESSERA_E4M3_K1_R1024"}
+    export = campaign_export_metadata(_world_scope(world, execution_mode="eager", tessera_serve_mode="resident"),
+                                      plan=dict(tensor_parallel=tp, expert_parallel=ep),
+                                      image="local/vllm@sha256:" + "a" * 64, platform="sm_121",
                                       modules={"q": {"member_order": ["q"]}}, assignment=assignment, manifest={})
-    assert export["tessera_serving_scope"]["tp_degree"] == 2
-    receipt = SimpleNamespace(export_metadata_sha256=codec.sha256(export),
-                              live_resident_bytes=[64, 64], serve_mode="resident")
-    _validate_export_metadata(export, receipt, assignment)
-    export["tessera_serving_scope"]["tp_degree"] = 1
-    receipt.export_metadata_sha256 = codec.sha256(export)
-    with pytest.raises(ValueError, match="TP degree differs from the served rank count"):
+    served = export["tessera_serving_scope"]
+    assert (served.get("tp_degree", 1), served.get("ep_degree", 1), served.get("world_size", tp)) == (tp, ep, world)
+    receipt = SimpleNamespace(live_resident_bytes=[64] * world, serve_mode="resident")
+
+    def promote_and_select(scope):
+        export["tessera_serving_scope"] = scope
+        receipt.export_metadata_sha256 = codec.sha256(export)
         _validate_export_metadata(export, receipt, assignment)
+        return recipe_serving_metadata({"tessera_serving_scope": scope})["tessera_serving_scope"]
+
+    assert promote_and_select(served) == served
+    bare = {k: v for k, v in served.items() if k not in ("ep_degree", "world_size")}  # a legacy TP-only scope
+    for bad in (dict(bare, ep_degree=ep), dict(bare, world_size=world), dict(bare, ep_degree=True, world_size=tp),
+                dict(bare, ep_degree=ep, world_size=world + 1), dict(bare, ep_degree=2 * ep, world_size=2 * world),
+                *([bare] if ep > 1 else []), *([{k: v for k, v in served.items() if k != "tp_degree"}] if tp > 1 else [])):
+        with pytest.raises(ValueError, match="ep_degree|differs from the served rank count"):
+            promote_and_select(bad)
+
+
+@pytest.mark.parametrize("tp,ep", [(1, 1), (2, 1), (1, 2), (2, 2)])
+def test_ep_world_holds_one_tp_sharded_lookup_in_each_group(tp, ep):
+    """One CPU. World rank r holds TP shard r % tp of the selected lookup, in the gold inventory and in select."""
+    from prismaquant.pact_campaign_gold import _gold_inventory
+    from prismaquant.pact_embedding import lookup_bytes, verify_lookup_storage
+
+    world, fmt, runtime = tp * ep, "BF16", "model.embed_tokens"
+    shards = lookup_bytes(fmt, [96, 64], tp)
+    plan = dict(tensor_parallel=tp, expert_parallel=ep, embedding=dict(
+        owner=EMB, runtime_module=runtime, shape=[96, 64], formats=[fmt], resident_bytes_by_rank={fmt: shards}))
+
+    def rows(sizes):
+        ranks = [dict(rank=r, tp_rank=r % tp, ep_rank=r // tp) for r in range(world)]
+        return [dict(rank, resident_cuda_bytes=size, backings=[dict(rank, backing="lookup", byte_count=size, owners=[
+            dict(operator=f"rank{rank['rank']}/stock" if rank["rank"] else "stock", module=runtime)])])
+            for rank, size in zip(ranks, sizes, strict=True)]
+
+    sizes = [shards[r % tp] for r in range(world)]
+    resident, backings = _gold_inventory(rows(sizes), _world_scope(world), [{}] * world, plan, {EMB: fmt})
+    census = [{k: row[k] for k in ("rank", "byte_count", "owners")} for row in backings]  # select reads the arm census
+    assert resident == sizes and verify_lookup_storage(plan, {EMB: fmt}, census) is None
+    wrong = [*sizes[:-1], sizes[-1] + 2]
+    with pytest.raises(ValueError, match="resident bytes"):
+        _gold_inventory(rows(wrong), _world_scope(world), [{}] * world, plan, {EMB: fmt})
+    with pytest.raises(ValueError, match="resident bytes"):
+        verify_lookup_storage(plan, {EMB: fmt}, [dict(row, byte_count=size) for row, size in zip(census, wrong)])
 
 
 def test_workload_checks_batch_context_and_all_ranks():
@@ -10241,6 +10286,41 @@ def test_passthrough_identity_hashes_tensor_spans_on_the_io_pool(tmp_path):
     assert {k for k in tensors if changed[k] != identity[k]} == {"t4"} and changed["t4"] == own("t4")
     with pytest.raises(ValueError, match="missing passthrough"):
         offload.passthrough_identity(tmp_path, mapping, ["absent"])
+
+
+@pytest.mark.parametrize("kind", ["uniform", "teacher"])
+@pytest.mark.parametrize("tp,ep", [(1, 1), (2, 1), (1, 2), (2, 2)])
+def test_stage4_launcher_splits_the_stage2_world_as_its_plan_does(tmp_path, monkeypatch, put, tp, ep, kind):
+    """One CPU, under 1 MiB. A student and a Stage 2-bound resident teacher reach the TP x EP check of their plan."""
+    from importlib import metadata
+    from prismaquant import pact_campaign_gold as gold, pact_campaign_io
+    from tools import pact_runtime_measure as measure
+
+    class Reached(Exception):
+        pass
+
+    topology = put("topology", {})
+    plan = dict(tensor_parallel=tp, topology_sha256=topology["sha256"], shared_files={}, stacks={})
+    if ep > 1:
+        plan.update(expert_parallel=ep, engine_options=dict(enable_expert_parallel=True))
+    for name, value in (("require_spark_host", lambda: None), ("measured_environment", lambda *a, **k: None),
+                        ("serving_identity", lambda *a: ({}, {"native_extensions": []}, b"{}")),
+                        ("_verify_built_extensions_in_container", lambda *a: (None, None))):
+        monkeypatch.setattr(measure, name, value)
+    version = metadata.version
+    monkeypatch.setattr(metadata, "version", lambda name: "test" if name == "vllm" else version(name))
+    monkeypatch.setattr("tessera.checkpoint_identity.SourceSnapshot", lambda *a: SimpleNamespace(watch=lambda path: None))
+    monkeypatch.setattr(pact_campaign_io, "loader_inventory", lambda *a, **k: {})
+    ranks = gold.serving_ranks
+    monkeypatch.setattr(gold, "serving_ranks", lambda scope, plan: (_ for _ in ()).throw(Reached(ranks(scope, plan))))
+    spec = dict(kind=kind, plan_inputs=put("plan", plan), topology=topology, image="local/vllm@sha256:" + "a" * 64,
+                checkpoint=str(tmp_path), scope={}, receipt={})
+    for world in (tp * ep, 2 * tp * ep):
+        monkeypatch.setattr(gold, "stage4_scope", lambda spec, base, world=world: _world_scope(world))
+        with pytest.raises(Reached if world == tp * ep else ValueError) as stopped:
+            measure.measure_arm("stage4", spec, tmp_path, tmp_path / "out")
+        assert stopped.value.args[0] == ((tp, ep) if world == tp * ep else
+                                         "Gold plan tensor and expert parallel degrees differ from the Stage 2 world")
 
 
 def test_streamed_teacher_starts_no_vllm_engine(tmp_path, monkeypatch, put):

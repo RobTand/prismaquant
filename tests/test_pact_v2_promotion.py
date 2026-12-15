@@ -312,21 +312,25 @@ def test_receipt_pin_does_not_replace_export_schema_checks(tmp_path, served, sup
     assert not args["output"].exists()
 
 
-@pytest.mark.parametrize("tp_degree", [None, 1, 2])
-def test_export_scope_rank_count_matches_served_world(tmp_path, served, tp_degree):
+@pytest.mark.parametrize("fields,admitted", [
+    ({}, False), (dict(tp_degree=1), False), (dict(tp_degree=2), True),
+    # An expert parallel scope names ep_degree and world_size = tp_degree x ep_degree; the receipt has two ranks.
+    (dict(ep_degree=2, world_size=2), True), (dict(tp_degree=2, ep_degree=1, world_size=2), True),
+    (dict(ep_degree=2), False), (dict(world_size=2), False), (dict(ep_degree=True, world_size=1), False),
+    (dict(ep_degree=2, world_size=3), False), (dict(tp_degree=2, ep_degree=2, world_size=4), False),
+])
+def test_export_scope_rank_count_matches_served_world(tmp_path, served, fields, admitted):
     proposal, receipt, frontier = served
     scope = {"target": TARGET, "by_unit": {
         name: ServingTarget(**TARGET).context("dense").as_dict() for name in ASSIGNMENT
-    }}
-    if tp_degree is not None:
-        scope["tp_degree"] = tp_degree
+    }} | fields
     receipt["export_metadata_sha256"] = _sha(_canonical({"tessera_serving_scope": scope}))
     args = _write_inputs(tmp_path, proposal, receipt, frontier)
-    if tp_degree == 2:
+    if admitted:
         output = promotion.admit_served_pact_v2_proposal(**args, tessera_serving_scope=scope)
         assert json.loads(output.read_bytes())[META]["tessera_serving_scope"] == scope
     else:
-        with pytest.raises(ValueError, match="TP degree differs from the served rank count"):
+        with pytest.raises(ValueError, match="TP degree differs from the served rank count|ep_degree"):
             promotion.admit_served_pact_v2_proposal(**args, tessera_serving_scope=scope)
         assert not args["output"].exists()
 

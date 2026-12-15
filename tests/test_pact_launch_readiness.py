@@ -716,7 +716,7 @@ def test_checkpoint_component_owners():
 def test_stock_lookup_releases_only_the_declared_private_backing():
     from types import SimpleNamespace
     from prismaquant.commingling_receipt import ComminglingReceipt
-    from prismaquant.pact_embedding import stock_lookup_owners
+    from prismaquant.pact_embedding import lookup_world_bytes, stock_lookup_owners
 
     scope = SimpleNamespace(operators={"stock": SimpleNamespace(rank=0, family="stock", modules=["embed", "head"])},
                             phases=["decode"], tensor_parallel=1)
@@ -727,6 +727,18 @@ def test_stock_lookup_releases_only_the_declared_private_backing():
     for other in ("head", "layers.14.engram.embed"):
         with pytest.raises(ValueError, match="invalid embedding owner"):
             stock_lookup_owners(receipt, dict(lookup, runtime_module=other))
+    # A TP1 x EP2 world holds one whole lookup on each rank. The priced lookup names its TP degree.
+    ep_scope = SimpleNamespace(operators=scope.operators | {"rank1/stock": SimpleNamespace(
+        rank=1, family="stock", modules=["embed", "head"])}, phases=["decode"], tensor_parallel=2)
+    rows = tuple(SimpleNamespace(rank=r, byte_count=row.byte_count, owners=[SimpleNamespace(operator=key, module="embed")])
+                 for r, key in enumerate(("stock", "rank1/stock")))
+    ep_receipt = ComminglingReceipt("fixture", ep_scope, 1, {}, (), (), (), (), "resident_tensors", rows)
+    assert stock_lookup_owners(ep_receipt, dict(lookup, tensor_parallel=1), _flash_config()) == [
+        ("rank1/stock", "embed"), ("stock", "embed")]
+    assert lookup_world_bytes(dict(lookup, tensor_parallel=1), "BF16", 2) == (row.byte_count,) * 2
+    for bad in (lookup, dict(lookup, tensor_parallel=True), dict(lookup, tensor_parallel=3)):
+        with pytest.raises(ValueError, match="resident bytes differ|tensor parallel"):
+            stock_lookup_owners(ep_receipt, bad, _flash_config())
     row.owners.append(SimpleNamespace(operator="stock", module="head"))
     with pytest.raises(ValueError, match="shares a backing"):
         stock_lookup_owners(receipt, lookup)

@@ -21,6 +21,17 @@ def serving_scope_tp_degree(scope: Mapping) -> int:
     return tp_degree
 
 
+def serving_scope_world(scope: Mapping) -> int:
+    """Resolve the served rank count: the TP degree, or ``world_size`` when an expert parallel scope names it."""
+    tp_degree = serving_scope_tp_degree(scope)
+    if not {"ep_degree", "world_size"} & scope.keys():
+        return tp_degree
+    ep, world = scope.get("ep_degree"), scope.get("world_size")
+    if type(ep) is not int or ep < 1 or type(world) is not int or world != tp_degree * ep:
+        raise ValueError("Tessera serving scope requires integer ep_degree >= 1 and world_size = tp_degree x ep_degree")
+    return world
+
+
 def reconcile_explicit_tp(*metadata: Mapping, requested: int | None = None) -> int | None:
     """Check explicit degrees before the caller applies its legacy default."""
     degrees = set()
@@ -84,7 +95,8 @@ def recipe_serving_metadata(payload: Mapping, *, base: Mapping | None = None, wh
         raise ValueError(f"{where}: explicit TP degree requires tessera_serving_scope")
     _check_recipe_container(resolved, where=where)
     if scope is not None:
-        if set(scope) != {"target", "by_unit"} or not all(isinstance(v, Mapping) for v in scope.values()):
+        if (set(scope) - {"ep_degree", "world_size"} != {"target", "by_unit"}
+                or not all(isinstance(scope[k], Mapping) for k in ("target", "by_unit"))):
             raise ValueError(f"{where}: tessera_serving_scope requires target and by_unit objects")
         target = scope["target"]
         required_target = {"platform", "runtime_image", "execution_mode", "residency"}
@@ -96,6 +108,7 @@ def recipe_serving_metadata(payload: Mapping, *, base: Mapping | None = None, wh
             raise ValueError(f"{where}: invalid tessera_serving_scope target: {exc}") from exc
         if degree is not None:
             scope["tp_degree"] = degree
+        serving_scope_world(scope)
     return resolved
 
 

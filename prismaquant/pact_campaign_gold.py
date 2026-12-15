@@ -716,16 +716,7 @@ def _gold_inventory(rows, scope, labels, plan, assignment):
         total = row.get("resident_cuda_bytes")
         require(type(total) is int and total == sum(sizes.values()) > 0, "resident bytes differ from backings")
         resident.append(total)
-    if "formats" in plan.get("embedding", {}):
-        # The lookup is TP-sharded and replicated across EP groups.
-        for start in range(0, len(rows), tp):
-            group = []
-            for local, row in enumerate(rows[start:start + tp]):
-                for item in row["backings"]:
-                    owners = [dict(o, operator="stock" if not local else f"rank{local}/stock")
-                              if o["operator"] == f"rank{start + local}/stock" else o for o in item["owners"]]
-                    group.append(dict(item, rank=local, owners=owners))
-            verify_lookup_storage(plan, assignment, group)
+    verify_lookup_storage(plan, assignment, backings)  # TP-sharded, one copy in each EP group
     return resident, backings
 
 

@@ -16,7 +16,7 @@ from .pact_checkpoint_files import (
     catalog_stored_blobs, frame_identity, frame_price_identity, require_stored_blobs, sidecar_frame_identity,
 )
 from .pact_v2_block import BlockOption
-from .pact_embedding import EMBEDDING_OWNERS, lookup_bytes, rank_bytes, reference_format
+from .pact_embedding import EMBEDDING_OWNERS, lookup_bytes, rank_bytes, reference_format, world_shards
 from .pact_campaign_plan import (
     assignment_tag, deployed, format_entry, is_output_head, local_geometry,
     require_launch_geometry, sidecar_formats,
@@ -199,11 +199,6 @@ def price_tp_degree(plan, scope, protocol):
             and tuple(scope.rank_ownership) == tuple(f"rank{r}" for r in range(degree)),
             "price parallelism differs from Stage 2")
     return tp
-
-
-def world_shards(shards, degree):
-    """World rank r holds the TP shard of its tp_rank, r % tp (pact_campaign_ranks.producer_parallelism)."""
-    return tuple(shards[r % len(shards)] for r in range(degree))
 
 
 def slowest_rank_isolated(rank_trials, phases):
@@ -619,7 +614,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         lookup, slots, options, frames = lookup_prices(emb, receipt, costs, catalog)
         label = f"{fmt}/{name}"
         if fmt != "BF16":
-            require(dict(proofs[label], lookup_resident=rank_bytes(emb, fmt)) == frames[label],
+            require(dict(proofs[label], lookup_resident=list(world_shards(rank_bytes(emb, fmt), degree))) == frames[label],
                     "captured embedding differs from Stage 1")
         for endpoint in endpoints.values():
             endpoint["format_by_block"][name] = fmt

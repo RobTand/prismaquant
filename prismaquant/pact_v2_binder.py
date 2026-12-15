@@ -215,13 +215,13 @@ class _Inventory:
                     self.shared[owner].add(key)
 
     def bind_lookup(self, receipt, labels, option, loss, isolated):
-        from .pact_embedding import lookup_bytes, lookup_wire_bytes
+        from .pact_embedding import lookup_wire_bytes, lookup_world_bytes
 
         emb = self.embedding
         owner = emb["owner"]
         fmt = option.assignment.get(owner)
         try:
-            ranks = tuple(lookup_bytes(fmt, emb["shape"], len(self.zero)))
+            ranks = lookup_world_bytes(emb, fmt, len(self.zero))
             wire = lookup_wire_bytes(fmt, emb["shape"], emb["blob_bytes"].get(fmt))
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             raise CoverageError(f"invalid embedding lookup: {exc}") from exc

@@ -1221,7 +1221,9 @@ def _authenticate_frames(spec, base, catalog, recipe, priced, plan, topology, sh
         require((native, row.get("runtime_module", native)) == owners[block], f"frame owner differs at {name}")
         if block in EMBEDDING_OWNERS and block not in sidecars:
             price = priced["frames"][f"{fmt}/{block}"]
-            require(module["resident_bytes_by_rank"] == price["lookup_resident"], "embedding shard rank bytes differ")
+            tp_bytes = module["resident_bytes_by_rank"]  # TP-sharded; world rank r holds shard r % tp
+            require([tp_bytes[r % len(tp_bytes)] for r in range(len(price["lookup_resident"]))] == price["lookup_resident"],
+                    "embedding shard rank bytes differ")
             for arm in spec["exports"]:
                 export = read_pin(base, arm["binding"])
                 directory = base / arm["checkpoint"]

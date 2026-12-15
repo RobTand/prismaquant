@@ -884,12 +884,13 @@ def _check_join(stage, request, output):
             reconcile_wire_bytes(manifest, census)
             require(live[rank] == census["resident_cuda_bytes"],
                     f"wire or resident bytes differ for {arm} rank {rank}")
-            if embedding := plan.get("embedding"):
-                from .pact_embedding import rank_bytes, reference_format
+            if embedding := plan.get("embedding"):  # TP-sharded, one copy in each EP group
+                from .pact_embedding import rank_bytes, reference_format, world_shards
                 modules = {embedding["runtime_module"], embedding["runtime_module"] + ".gather"}
                 selected = [(stock, m) for m in census["fixed_modules"] if m in modules]
                 require(receipt.resident_bytes_by_rank(phase=phase, selected=selected)[rank]
-                        == rank_bytes(embedding, reference_format(embedding))[rank], "embedding resident bytes differ")
+                        == world_shards(rank_bytes(embedding, reference_format(embedding)), degree)[rank],
+                        "embedding resident bytes differ")
             if stage == "canary":
                 require(len(arms) == 1 and census["placement"]["layout"] == "uniform", "invalid bootstrap arm")
     refs = dict(receipt=_file(output / ref["path"]), scope=_file(output / "scope.json"))

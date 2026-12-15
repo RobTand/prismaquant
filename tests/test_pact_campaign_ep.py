@@ -4,6 +4,7 @@ import pytest
 
 def _ep_plan():
     return dict(tensor_parallel=1, expert_parallel=2, stacks={"router": dict(layer=0, experts=4, source="router")},
+                runtime_modules={"router": "model.layers.0.mlp.experts"},
                 engine_options=dict(enable_expert_parallel=True), shared_files={})
 
 
@@ -64,11 +65,14 @@ def test_collect_external_workers_and_reject_unattested_experts(monkeypatch):
         _worker_replies(llm, _ep_plan(), request, group)
 
 
-def test_live_tp_copies_have_the_same_round_robin_partition(monkeypatch):
+def test_live_tp_copies_have_the_same_round_robin_partition(tmp_path, monkeypatch):
     import sys
     from types import SimpleNamespace
     import torch
-    from tools.pact_runtime_measure import _expert_inventory, require_expert_ranks
+    from prismaquant.digests import DIRECT_ASCII_STRICT as codec
+    from prismaquant.pact_campaign_io import runtime_result
+    from tools import pact_runtime_measure as measure
+    from tools.pact_runtime_measure import _ep_worker, _expert_inventory, require_expert_ranks
 
     plan = dict(_ep_plan(), tensor_parallel=2)
     plan["engine_options"]["expert_placement_strategy"] = "round_robin"
@@ -93,6 +97,21 @@ def test_live_tp_copies_have_the_same_round_robin_partition(monkeypatch):
     module.expert_map = torch.tensor([0, 0, -1, -1])
     with pytest.raises(ValueError, match="slots"):
         _expert_inventory(probe, plan["stacks"])
+
+    # A resident EP teacher dispatches no Tessera operator, so LiveProbe holds no stack. The model holds the maps.
+    world.rank = ep.rank_in_group = tp.rank_in_group = 0
+    module.expert_map = torch.tensor([0, -1, 1, -1])
+    named = {plan["runtime_modules"]["router"] + ".routed_experts": module}
+    teacher = SimpleNamespace(named_modules=lambda: named.items())
+    monkeypatch.setattr(measure, "worker_action", lambda model, action, args: setattr(
+        model, "_prismaquant_pact_probe", SimpleNamespace(live={}, model=model)))
+    request = dict(action="open", args=dict(scratch=str(tmp_path)), sequence=1, campaign_sha256="a" * 64)
+    stacks = {name: plan["runtime_modules"][name] for name in plan["stacks"]}
+    row = runtime_result(codec.sha256(dict(request, rank=0)), _ep_worker(teacher, request, stacks))
+    assert row["local_expert_ids"] == {"router": [0, 2]} and row["global_expert_order"] == {"router": [0, 1, 2, 3]}
+    named.clear()
+    with pytest.raises(ValueError, match="missing live expert map at router"):
+        runtime_result(codec.sha256(dict(request, rank=0)), _ep_worker(teacher, request, stacks))
 
 
 def _ep_stage2(root, change=None, *, fit_change=None, runtime_ep=2):
