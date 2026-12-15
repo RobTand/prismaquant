@@ -1196,25 +1196,38 @@ def dispatched_modules(plan, modules):
     return {name: value for name, value in modules.items() if name not in sidecars and name != owner}
 
 
+def require_merged_partition(manifest, files=None):
+    """Check the ``merged_from`` evidence of a merged serving export and bind it to the export's files.
+
+    A sealed export (Tessera ``verify_digests``, the default and every export before Tessera v90) records
+    ``output_sha256`` for each part. An internal size-mode export records ``output_sizes``. ``files`` maps each
+    merged shard to its digest or size; size-mode evidence binds digests by shard name only.
+    """
+    parts = manifest["merged_from"]
+    identity = manifest.get("export_identity")
+    options = identity.get("options", {}) if type(identity) is dict else None
+    sealed = options.get("verify_digests", True) if type(options) is dict else None
+    field, valid = ("output_sha256", is_sha256hex) if sealed is True else ("output_sizes", lambda n: type(n) is int and n > 0)
+    require(type(sealed) is bool and type(parts) is list and parts and all(
+        type(row) is dict and row.keys() == {"index", "path", field}
+        and type(row["index"]) is int and row["index"] == index
+        and type(row["path"]) is str and row["path"] and type(row[field]) is dict
+        and all(name.endswith(".safetensors") and name == name.rsplit("/", 1)[-1] and valid(value)
+                for name, value in row[field].items())
+        for index, row in enumerate(parts)) and len({row["path"] for row in parts}) == len(parts),
+        "invalid merged_from partition evidence")
+    if files is not None:
+        shards = {f"part-{row['index']:05d}-{name}": value for row in parts for name, value in row[field].items()}
+        require(files == shards if sealed or all(type(v) is int for v in files.values()) else files.keys() == shards.keys(),
+                "merged_from shard digests or sizes differ from the export binding")
+
+
 def deployed(plan, topo, manifest, *, config=None, files=None, contract=None):
     """Bind producer module and role names to profile units in producer order."""
 
     require("export_partition" not in manifest, "unfinished export_partition shard")
     if "merged_from" in manifest:
-        parts = manifest["merged_from"]
-        require(type(manifest.get("export_identity")) is dict
-                and type(parts) is list and parts and all(
-            type(row) is dict and row.keys() == {"index", "path", "output_sha256"}
-            and type(row["index"]) is int and row["index"] == index
-            and type(row["path"]) is str and row["path"] and type(row["output_sha256"]) is dict
-            and all(name.endswith(".safetensors") and name == name.rsplit("/", 1)[-1]
-                    and is_sha256hex(digest) for name, digest in row["output_sha256"].items())
-            for index, row in enumerate(parts)) and len({row["path"] for row in parts}) == len(parts),
-            "invalid merged_from partition evidence")
-        if files is not None:
-            require(files == {f"part-{row['index']:05d}-{name}": digest for row in parts
-                              for name, digest in row["output_sha256"].items()},
-                    "merged_from shard digests differ from the export binding")
+        require_merged_partition(manifest, files)
     require(topo is not None or not plan["fixed_members"], "fixed frames require a topology")
     expected = {b["module"]: b["members"] for b in topo["blocks"]} if topo is not None else {}
     fixed = {m: fmt for m, fmt in topo["fixed_wire_manifest"].items()

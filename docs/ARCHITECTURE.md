@@ -26380,6 +26380,10 @@ has it, else from the static inventory. Joins get one core.
 `tools/pact_host_stage.py` sets `PACT_SOLVE_THREADS` and `RAYON_NUM_THREADS` to the CPU count of the worker affinity
 when the environment does not set them. Flux sets that affinity from the admitted cores.
 The Flux launch environment refuses these names (`prismaquant/flux_jobs.py:334`), so the worker sets them.
+A merged serving export (`merged_from`) records `output_sha256` for each part when it is sealed (Tessera
+`verify_digests`, the default, and every export before Tessera v90). An internal size-mode export records
+`output_sizes`. `require_merged_partition` accepts only the field that the seal names. It binds the export binding's
+files to digests or sizes by value, and binds content digests to size-mode evidence by shard name only.
 The `export-arm` worker links each unique cached wire into its new cache directory. It checks each linked file once
 with `DigestVerifyPool`, then links one name for each other unit that has the same bytes. This removes the per-unit
 `TemporaryDirectory` staging of `publish_wire` and the second hash of a shared wire. A wire that the file system cannot

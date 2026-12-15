@@ -957,6 +957,36 @@ def test_package_refuses_unsafe_mtp_source(tmp_path, monkeypatch, capsys, damage
     assert not (tmp_path / "hf").exists()
 
 
+@pytest.mark.parametrize("sealed", [True, False, None])
+def test_merged_export_binds_part_digests_or_internal_sizes(sealed):
+    """Tessera v90 size-mode exports record output_sizes; sealed and older exports record output_sha256."""
+    from prismaquant.pact_campaign_plan import require_merged_partition
+
+    field, values = ("output_sizes", (7, 9)) if sealed is False else ("output_sha256", ("a" * 64, "b" * 64))
+    options = {} if sealed is None else dict(verify_digests=sealed)
+    parts = [dict(index=i, path=f"part-{i}", **{field: {"model.safetensors": v}}) for i, v in enumerate(values)]
+    manifest = dict(export_identity=dict(options=options), merged_from=parts)
+    files = {f"part-{i:05d}-model.safetensors": v for i, v in enumerate(values)}
+    require_merged_partition(manifest, files)
+    require_merged_partition(manifest)
+    if sealed is False:  # A caller that holds content digests binds size-mode evidence by shard name only.
+        require_merged_partition(manifest, dict.fromkeys(files, "c" * 64))
+    other = "output_sha256" if sealed is False else "output_sizes"
+    wrong = [dict(files, **{next(iter(files)): values[1]}), {next(iter(files)): values[0]}]
+    for bad in wrong:
+        with pytest.raises(ValueError, match="differ from the export binding"):
+            require_merged_partition(manifest, bad)
+    for rows, opts in (([{"index": 0, "path": "p", other: {"model.safetensors": values[0]}}], options),
+                       (parts, dict(verify_digests=1)), (parts, dict(verify_digests=not sealed if sealed is not None else False)),
+                       ([dict(parts[0], **{field: {"model.safetensors": True if sealed is False else "0"}})], options)):
+        with pytest.raises(ValueError, match="invalid merged_from"):
+            require_merged_partition(dict(export_identity=dict(options=opts), merged_from=rows))
+    if sealed is False:
+        for size in (0, -1):
+            with pytest.raises(ValueError, match="invalid merged_from"):
+                require_merged_partition(dict(manifest, merged_from=[dict(parts[0], output_sizes={"model.safetensors": size})]))
+
+
 @pytest.mark.parametrize("damage", [None, "one-shard", "two-shards", "index", "quantized-body", "fifo", "config-prefix"])
 def test_indexed_mtp_source_needs_every_mtp_shard(tmp_path, damage):
     from prismaquant.pact_campaign_offload import mtp_source_identities, passthrough_identity
