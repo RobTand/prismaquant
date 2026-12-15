@@ -182,6 +182,25 @@ def _catalog_alphabets(inventory, catalog, directory, label, assignment):
                 f"catalog shared alphabet differs for {label}")
 
 
+def price_tp_degree(plan, scope, protocol):
+    """Bind the plan's world ranks to the Stage 2 storage owners and return the TP degree.
+
+    The receipt counts storage owners: the TP x EP world ranks. Expert parallel ranks hold whole experts,
+    so only the TP degree slices a tensor.
+    """
+    degree, tp, ep = scope.tensor_parallel, plan["tensor_parallel"], plan.get("expert_parallel", 1)
+    # As pact_campaign_report._receipt_degree: a dense operator fixture has no routed workers.
+    fixture = not plan.get("stacks") and scope.checkpoint_kind == "operator_fixture" and scope.structure == "dense"
+    require(degree == (tp if fixture else tp * ep), "price inputs differ from the receipt rank count")
+    if degree > tp:
+        parallel = protocol.get("parallelism") or {}
+        require(codec.encoded({k: parallel.get(k) for k in ("tp_size", "ep_size", "world_size")})
+                == codec.encoded(dict(tp_size=tp, ep_size=ep, world_size=degree))
+                and tuple(scope.rank_ownership) == tuple(f"rank{r}" for r in range(degree)),
+                "price parallelism differs from Stage 2")
+    return tp
+
+
 def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=None, *, replay_recipe=None):
     topo_doc = read_pin(base, spec["topology"]) if "topology" in spec else None
     planned = ModelTopology.from_json(topo_doc) if "topology" in spec else None
@@ -215,7 +234,6 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         require(receipt.scope.profile_sha256 == plan_ref["sha256"], "price plan differs from Stage 2")
     if not historical:
         require_plan_serving_image(inputs, image, contract=contract)
-        require(inputs["tensor_parallel"] == degree, "price inputs differ from tensor parallel degree")
     if planned:
         require(inputs["topology_sha256"] == spec["topology"]["sha256"], "price inputs differ from topology")
     costs = cost_table(spec, base, receipt, replay_recipe=replay_recipe)
@@ -226,6 +244,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
     if not historical:
         require(ev["protocol"].sha256 == receipt.scope.protocol_sha256,
                 "Stage 2 protocol evidence differs from sealed scope")
+    tp = degree if historical else price_tp_degree(inputs, receipt.scope, protocol)
     cycles = protocol["trial_isolated_stream_prime_cycles"]
     require(cycles == protocol["census_isolated_stream_prime_cycles"] and int(cycles) > 0, "invalid stream priming")
     trace = evidence(spec["trial_evidence"])
@@ -379,7 +398,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                     if (arm, module, phase) in affine_cells:
                         from .pact_continuous_campaign import captured_rates, uniform_geometry_rates
                         rates = captured_rates(table, receipt.scope, op, rec["platform"], image, {phase:m})
-                        rates = uniform_geometry_rates(op, info, rec["platform"], degree, rank, rates)
+                        rates = uniform_geometry_rates(op, info, rec["platform"], tp, rank % tp, rates)
                         cell_key = codec.sha256(affine_cells[arm,module,phase]["cell"])
                         affine_grids.setdefault(cell_key, rates.copy()).intersection_update(rates)
                     matches = []
@@ -471,8 +490,8 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             if emb_info:
                 whole, = lookup_bytes(fmt, emb["shape"], 1)
                 fitted = manifest["totals"].get("per_rank", {}).get("tp_size")
-                require(emb_info.get("resident_bytes_resident_mode") == whole and fitted in (1, degree)
-                        and emb_info.get("resident_bytes_by_rank") == (expected_ranks if fitted == degree else [whole]),
+                require(emb_info.get("resident_bytes_resident_mode") == whole and fitted in (1, tp)
+                        and emb_info.get("resident_bytes_by_rank") == (expected_ranks if fitted == tp else [whole]),
                         f"embedding resident bytes differ from plan for {arm}")
             emb_modules = {emb["runtime_module"], emb["runtime_module"] + ".gather"}
             stock_op = "stock" if not rank else f"rank{rank}/stock"
@@ -480,8 +499,8 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                 phase=phases[0],
                 selected=[(stock_op, m) for m in census["fixed_modules"] if m in emb_modules],
             )[rank]
-            require(measured_emb == expected_ranks[rank],
-                    f"Stage 2 census embedding resident bytes {measured_emb} differ from EmbeddingShard {expected_ranks[rank]} for {arm}")
+            require(measured_emb == expected_ranks[rank % tp],
+                    f"Stage 2 census embedding resident bytes {measured_emb} differ from EmbeddingShard {expected_ranks[rank % tp]} for {arm}")
         total = sum(fixed_frames.values()) + extra_wire + sum(proofs[f"{fmt}/{module}"]["container_bytes"] for module, fmt in arm_formats.items())
         require(total + shared_bytes == manifest["totals"]["on_disk_bytes"] and live[rank] == census["resident_cuda_bytes"],
                 f"wire or resident totals differ for {arm}")
@@ -583,7 +602,8 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                 _catalog_alphabets(alphabets, catalog, directory, key, {name: key.split("/", 1)[0]})
         fixed_owners = [o for o in fixed_owners if o not in slots]
         floor = receipt.resident_bytes_by_rank(phase=phases[0], selected=fixed_owners)
-        require(tuple(a + b for a, b in zip(floor, rank_bytes(emb, fmt), strict=True)) == live_fixed,
+        shard = rank_bytes(emb, fmt)
+        require(tuple(a + shard[r % tp] for r, a in enumerate(floor)) == live_fixed,
                 "embedding does not reconcile to the fixed floor")
         priced.schedule.update(embedding=lookup, fixed_resident=floor, fixed_owners=fixed_owners)
         priced.schedule["blocks"].append([asdict(o) for o in options])

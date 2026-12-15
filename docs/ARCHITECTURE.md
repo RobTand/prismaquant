@@ -26352,6 +26352,8 @@ The default rendezvous uses the first host and port 29500. Set `execution.distri
 Single-host launches keep `--network=none`. A serving row must cover every rank.
 CPU joins use one node. The Stage 2 receipt counts storage owners in `tensor_parallel`.
 The controller checks every world rank and the runtime TP and EP dimensions against the plan.
+Prices check the world ranks against `protocol.parallelism` and slice tensors by `plan.tensor_parallel` only
+(`price_tp_degree` in `prismaquant/pact_campaign_prices.py`).
 See `prismaquant/pact_campaign_reconcile.py:173`, `prismaquant/pact_campaign_reconcile.py:586`
 and `prismaquant/pact_campaign_reconcile.py:596`.
 For file-backed tables, prepare the body source and shared proof before export.
@@ -34061,6 +34063,9 @@ Replay verifies installed forward code against the source in registered packages
 The mounted campaign checks the reference code against the trace pair. The PACT weight digest still covers only weight shards.
 The V4.1 list covers `model.py`, `kernel.py`, `convert.py`, `engram.py` and `generate.py` under `inference/`.
 The identity check reads the files without executing them.
+The PACT plan records their SHA-256 digests in `plan.reference_impl_files`. The streamed teacher binds these digests.
+The PACT plan keeps each checkpoint key under a profile `passthrough_prefixes` entry at source precision, as the
+exporter does. It counts optional parameters by the config-declared `optional_components`.
 
 **`concat_merges` — N→1 source concatenations.** A checkpoint may store one live parameter as
 several separate tensors that the modelling code concatenates on load (transformers'

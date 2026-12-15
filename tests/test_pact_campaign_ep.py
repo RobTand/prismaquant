@@ -197,6 +197,37 @@ def test_ep_join_and_report_replay_each_rank(tmp_path):
         assemble_stage2(spec, tmp_path, tmp_path / "missing")
 
 
+def test_prices_bind_expert_parallel_world_ranks(tmp_path):
+    from dataclasses import replace
+    from prismaquant.commingling_receipt import ComminglingReceipt
+    from prismaquant.pact_campaign_io import campaign_json, read_pin
+    from prismaquant.pact_campaign_prices import price_tp_degree
+    from prismaquant.pact_campaign_receipt import assemble_stage2
+
+    plan, spec = _ep_stage2(tmp_path)
+    out = tmp_path / "stage2"
+    assemble_stage2(spec, tmp_path, out)
+    doc = read_pin(out, campaign_json((out / "receipt.pin.json").read_bytes()))
+    scope = ComminglingReceipt.parse(doc, expected_scope=doc["scope"], directory=out).scope
+    protocol = read_pin(out, doc["evidence"]["protocol"])
+    parallel = protocol["parallelism"]
+    assert (plan["tensor_parallel"], plan["expert_parallel"], scope.tensor_parallel) == (1, 2, 2)
+    assert tuple(scope.rank_ownership) == ("rank0", "rank1") and parallel["arms"]["fit"]["resident_by_rank"] == [15, 16]
+    assert price_tp_degree(plan, scope, protocol) == 1
+    for change in (dict(tp_size=2), dict(ep_size=1), dict(world_size=1), dict(world_size=True), dict(tp_size=None)):
+        with pytest.raises(ValueError, match="price parallelism differs"):
+            price_tp_degree(plan, scope, protocol | {"parallelism": parallel | change})
+    for refused, other in ((plan, {k: v for k, v in protocol.items() if k != "parallelism"}),
+                           (plan, protocol | {"parallelism": None})):
+        with pytest.raises(ValueError, match="price parallelism differs"):
+            price_tp_degree(refused, scope, other)
+    with pytest.raises(ValueError, match="price parallelism differs"):
+        price_tp_degree(plan, replace(scope, rank_ownership=("rank1", "rank0")), protocol)
+    for change in (dict(expert_parallel=1), dict(tensor_parallel=2), dict(expert_parallel=4)):
+        with pytest.raises(ValueError, match="receipt rank count"):
+            price_tp_degree(plan | change, scope, protocol)
+
+
 def test_report_accepts_profile_topology_with_tp_header_estimates(tmp_path):
     from types import SimpleNamespace
     from prismaquant.digests import DIRECT_ASCII_STRICT as codec
