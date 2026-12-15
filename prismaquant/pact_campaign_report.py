@@ -1226,7 +1226,7 @@ def _authenticate_frames(spec, base, catalog, recipe, priced, plan, topology, sh
             expected_tp = emb["resident_bytes_by_rank"]
             expected_tp = expected_tp[fmt] if isinstance(expected_tp, dict) else expected_tp
             tp_bytes = module["resident_bytes_by_rank"]  # TP-sharded; world rank r holds shard r % tp
-            world = campaign_rank_count(plan)
+            world = tp * (plan.get("expert_parallel", 1) if plan.get("stacks") else 1)
             require(isinstance(tp_bytes, list) and len(tp_bytes) == tp and tp_bytes == expected_tp
                     and [tp_bytes[r % tp] for r in range(world)] == price["lookup_resident"],
                     "embedding shard rank bytes differ")

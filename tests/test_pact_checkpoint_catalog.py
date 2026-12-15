@@ -2654,6 +2654,12 @@ def test_qwen4_package_and_verify_refuse_mapped_ignore(tmp_path, monkeypatch, ca
     spec = _make_campaign(tmp_path, monkeypatch, planned=plan, body=block, mixed=mixed)
     root = _package(tmp_path, spec, "valid")
     runtime = plan["runtime_modules"][block]
+    recipe = _json(root / "catalog" / SERVING)
+    recipe["quantization"]["ignore"] = [runtime]
+    _repin_catalog_recipe(root, recipe)
+    with pytest.raises(ValueError, match="both declared and ignored"):
+        verify_revision_trees(root, spec=tmp_path / "valid.json")
+
     for arm in spec["exports"]:
         checkpoint = tmp_path / arm["checkpoint"]
         config = _json(checkpoint / CONFIG)
@@ -2665,12 +2671,6 @@ def test_qwen4_package_and_verify_refuse_mapped_ignore(tmp_path, monkeypatch, ca
         _package(tmp_path, spec)
     assert "both declared and ignored" in capsys.readouterr().err
     assert not (tmp_path / "hf").exists()
-
-    recipe = _json(root / "catalog" / SERVING)
-    recipe["quantization"]["ignore"] = [runtime]
-    _repin_catalog_recipe(root, recipe)
-    with pytest.raises(ValueError, match="both declared and ignored"):
-        verify_revision_trees(root, spec=tmp_path / "valid.json")
 
 
 @pytest.mark.parametrize("legacy_export_serving", [False, True])
@@ -3876,10 +3876,10 @@ def test_authenticate_frames_checks_plan_tp_embedding_length_on_ep(tmp_path):
 
     owner = "model.embed_tokens"
     fmt = "TESSERA_E2M1_K2_R896"
-    plan = dict(tensor_parallel=1, expert_parallel=2, fixed_members={},
+    plan = dict(tensor_parallel=1, expert_parallel=2, stacks={"m": {"experts": 2}}, fixed_members={},
                 embedding=dict(owner=owner, runtime_module=owner, formats=[fmt],
                                resident_bytes_by_rank={fmt: [100]}))
-    topology = dict(blocks=[dict(module=owner)], fixed_wire_manifest={})
+    topology = dict(blocks=[dict(module=owner, members=[owner])], fixed_wire_manifest={})
     priced = dict(fixed_frames={}, frames={f"{fmt}/{owner}": dict(lookup_resident=[100, 100])})
     catalog = SimpleNamespace(fixed_formats={}, shards={})
     spec = dict(exports=[])
@@ -3900,26 +3900,30 @@ def test_fixed_embedding_floor_expands_tp_vector_across_ep_world(tmp_path):
     from prismaquant.pact_campaign_io import write as write_pin
     from prismaquant.pact_campaign_package import _check_fixed_embedding_floor
 
+    seq = 0
     def make_priced(world, values):
+        nonlocal seq
+        seq += 1
         stock = [(f"rank{r}/stock" if r else "stock", "model.embed_tokens") for r in range(world)]
         receipt = dict(scope=dict(tensor_parallel=world), resident_inventory=[
             dict(rank=r, byte_count=v, owners=[dict(operator=op, module=mod)])
             for r, (v, (op, mod)) in enumerate(zip(values, stock, strict=True))])
-        ref = write_pin(tmp_path, f"receipt-{world}-{'-'.join(map(str, values))}.json", codec.encoded(receipt))
+        ref = write_pin(tmp_path, f"receipt-{seq}.json", codec.encoded(receipt))
         return dict(input_directory=str(tmp_path), inputs=dict(receipt=ref), stock=stock)
-    for tp, ep, tp_vec, world_vec in (
-        (1, 1, [100], [100]),
-        (1, 2, [100], [100, 100]),
-        (2, 2, [100, 120], [100, 120, 100, 120]),
+    for tp, ep, stacks, tp_vec, world_vec in (
+        (1, 1, {}, [100], [100]),
+        (2, 2, {}, [100, 120], [100, 120]),
+        (1, 2, {"m": {"experts": 2}}, [100], [100, 100]),
+        (2, 2, {"m": {"experts": 2}}, [100, 120], [100, 120, 100, 120]),
     ):
-        plan = dict(tensor_parallel=tp, expert_parallel=ep)
+        plan = dict(tensor_parallel=tp, expert_parallel=ep, stacks=stacks)
         emb = dict(format="TESSERA_E2M1_K2_R896", runtime_module="model.embed_tokens", resident_bytes_by_rank=tp_vec)
-        priced = make_priced(tp * ep, world_vec)
+        priced = make_priced(len(world_vec), world_vec)
         _check_fixed_embedding_floor(plan, emb, priced, [v + 64 for v in world_vec])
         with pytest.raises(ValueError, match="Stage 2 fixed floor embedding resident bytes"):
             _check_fixed_embedding_floor(plan, emb, priced, [v - 1 for v in world_vec])
     # Surplus TP entry and unexpanded world measurement both fail closed.
-    plan = dict(tensor_parallel=1, expert_parallel=2)
+    plan = dict(tensor_parallel=1, expert_parallel=2, stacks={"m": {"experts": 2}})
     with pytest.raises(ValueError, match="Stage 2 fixed floor embedding resident bytes"):
         _check_fixed_embedding_floor(plan, dict(format="F", runtime_module="model.embed_tokens",
                                                 resident_bytes_by_rank=[100, 100]), make_priced(2, [100, 100]), [200, 200])
@@ -3929,8 +3933,6 @@ def test_fixed_embedding_floor_expands_tp_vector_across_ep_world(tmp_path):
 
 
 def test_standalone_verify_revision_trees_refuses_size_mode_merged_export(tmp_path, monkeypatch):
-    from prismaquant.pact_campaign_io import write as write_pin
-
     spec = _make_campaign(tmp_path, monkeypatch, pure_text=True)
     spec.update(repo_id="rdtand/fixture", base_model="org/base",
                 public_serving_image="ghcr.io/owner/test@" + QWEN4_IMAGE.split("@")[1])
@@ -3948,7 +3950,7 @@ def test_standalone_verify_revision_trees_refuses_size_mode_merged_export(tmp_pa
     binding = _json(binding_path)
     binding["manifest_sha256"] = file_sha256hex(manifest_path)
     binding["files"] = {"part-00000-model.safetensors": 7}
-    arm["binding"] = write_pin(tmp_path, arm["binding"]["path"], codec.encoded(binding))
+    arm["binding"] = _replace(tmp_path, arm["binding"]["path"], binding)
     spec_path.write_bytes(codec.encoded(doc))
     with pytest.raises(ValueError, match="digest-sealed"):
         verify_revision_trees(root, spec=spec_path)

@@ -37,7 +37,7 @@ def _check_fixed_embedding_floor(plan, emb, priced, floors):
     from .pact_embedding import world_shards
 
     tp = plan["tensor_parallel"]
-    world = tp * plan.get("expert_parallel", 1)
+    world = tp * (plan.get("expert_parallel", 1) if plan.get("stacks") else 1)
     tp_emb = emb["resident_bytes_by_rank"]
     require(isinstance(tp_emb, list) and len(tp_emb) == tp,
             f"Stage 2 fixed floor embedding resident bytes differ from EmbeddingShard {tp_emb}")
