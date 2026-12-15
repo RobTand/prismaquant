@@ -883,8 +883,8 @@ def test_package_requires_bound_prices_and_report(tmp_path):
 
 
 def test_sidecar_pins_and_stage4_requests(tmp_path, monkeypatch):
-    """One CPU, 4 MiB. Join two weights and an independent lookup."""
-    from prismaquant import pact_campaign_reconcile as controller
+    """One CPU, 4 MiB. Join two weights and an independent lookup for a routed plan."""
+    from prismaquant import pact_campaign_reconcile as controller, pact_campaign_jobs as jobs
 
     def pinned(name, data):
         return absolute_pin(tmp_path, name, data)
@@ -892,7 +892,8 @@ def test_sidecar_pins_and_stage4_requests(tmp_path, monkeypatch):
     blocks = [dict(module=n, members=[n], candidate_formats=[["f", "f"]]) for n in ("a", "b")]
     topo = pinned("topo", dict(blocks=blocks))
     emb = dict(owner="lookup", shape=[2, 3], formats=["f", "BF16"], entries={"f": {"grid": "g"}})
-    plan = pinned("plan", dict(stacks={}, fixed_members={}, topology_sha256=topo["sha256"], embedding=emb,
+    plan = pinned("plan", dict(stacks={"b": {}}, expert_units={"b": dict(expert=0, rows=2, cols=3)},
+                               fixed_members={}, topology_sha256=topo["sha256"], embedding=emb,
                                mtp_plan=dict(formats={"draft": "f"}, members={"draft": ["draft"]})))
     refs = dict(plan_inputs=plan, topology=topo)
     draw = {"wire": dict(experts_per_shard=1), "capture-routes": {}, "source_files": pinned("source", {}),
@@ -903,7 +904,7 @@ def test_sidecar_pins_and_stage4_requests(tmp_path, monkeypatch):
     graph = plan_graph(monkeypatch, docs, tmp_path, "stage4", "commit", refs)
     assert graph.parents["wire-embedding"] == ("plan",)
     assert graph.parents["capture-mtp"] == ("plan", "capture-routes")
-    assert graph.parents["wire-mtp"] == ("plan", "capture-mtp")
+    assert graph.parents["wire-mtp"] == ("plan", "capture-routes", "capture-mtp")
     assert graph.parents["wire"] == ("plan", "wire[wire-a-0-1]", "wire[wire-b-0-1]", "wire-embedding")
     assert graph.parents["stage1"] == ("plan", "stage1[b2-a-0-1]", "stage1[b2-b-0-1]", "wire-embedding")
     assert all(n.resource_req.estimated_duration_s > 0 for n in graph.nodes.values())
@@ -922,7 +923,8 @@ def test_sidecar_pins_and_stage4_requests(tmp_path, monkeypatch):
             identity = dict(unit="lookup", calibration=None, source=dict(shape=[2, 3]), recipe=dict(grid="g"))
             table = dict(f=dict(lookup=physical_wire(root, "lookup") | dict(identity=identity)))
         else:
-            assert request["measurement"] == parents["capture-mtp"] | {"source_files": draw["source_files"]}
+            fields = parents["capture-routes"] | parents["capture-mtp"]
+            assert request["measurement"] == fields | {"source_files": draw["source_files"]}
             table = dict(f=dict(draft=physical_wire(root, "draft")))
         inputs = refs | request["measurement"] | dict(image=QWEN4_IMAGE)
         ref = write(root, receipt + ".json", codec.encoded(dict(inputs=inputs, catalog=table)))
@@ -941,6 +943,14 @@ def test_sidecar_pins_and_stage4_requests(tmp_path, monkeypatch):
     parents["wire"] = controller.accept("wire", join, tmp_path / "joined")
     catalog = controller._doc(parents["wire"]["catalog"])
     assert set(catalog["catalog"]["f"]) == {"lookup", "a", "b"} and catalog["hout_diags"] == parents["capture"]["hout_diags"]
+    relative = join | dict(source_files=dict(join["source_files"], path="source"))
+    assert jobs.wire_catalog_records(relative, tmp_path) == catalog
+    shard = controller._doc(join["shards"]["a-0-1"])
+    for invalid in ("..", ""):
+        shard["catalog"]["f"]["a"].update(file=invalid, rel_path=invalid)
+        shards = join["shards"] | {"a-0-1": pinned(f"invalid-{len(invalid)}", shard)}
+        with pytest.raises(ValueError, match="wire must be local to its shard"):
+            jobs.wire_catalog_records(join | dict(shards=shards), tmp_path)
     parents["uniform"] = dict(placements=pinned("placements", dict(base=dict(assignment=pinned("assignment", {})))))
     fields = prepare("export-arm[base]")["measurement"]
     assert fields["catalog"] == parents["wire"]["catalog"]
@@ -975,12 +985,16 @@ def test_late_wire_dispatch_and_tail_admission(tmp_path, monkeypatch):
     refs = dict(plan_inputs=plan, topology=topo)
     def graph():
         return plan_graph(monkeypatch, docs, tmp_path, "stage1", "commit", refs)
-    dag = graph()
     big, tail, last = [f"wire[wire-stack-{suffix}]" for suffix in ("0-8", "8-12", "12-16")]
     head = "wire[wire-head-0-1]"
+    profile["stages"] = {head: dict(memory_gib=64)}
+    dag = graph()
     assert dag.parents["wire"] == ("plan", head, big, tail, last)
     assert dag.parents["stage1[b2-stack-12-16]"] == ("plan", "capture", last)
-    assert set(dag.nodes[head].resource_req.eligible_hosts) == {"sparky", "sparklina"}
+    req = dag.nodes[head].resource_req
+    fleet = controller.dag_flux_backend
+    assert req.exclusive == "gb10" and req.memory_gib == 64
+    assert set(fleet.eligible_hosts_for(req, fleet._CAPACITY)) == {"sparky", "sparklina"}
     node = dag.nodes[big]
     assert node.resource_req.placement == "gpu" and node.resource_req.exclusive is None
     assert set(node.resource_req.eligible_hosts) == {"celestia", "sparky", "sparklina"}
@@ -1006,8 +1020,20 @@ def test_late_wire_dispatch_and_tail_admission(tmp_path, monkeypatch):
     profile["stages"] = {"wire": dict(exclusive="gb10", estimated_duration_s=40), big: dict(estimated_duration_s=43)}
     req = graph().nodes[big].resource_req
     assert req.exclusive == "gb10" and set(req.eligible_hosts) == {"sparky", "sparklina"} and req.estimated_duration_s == 43
+    profile["stages"] = {big: dict(placement="host:sparky")}
+    req = graph().nodes[big].resource_req
+    assert req.exclusive == "sparky" and req.eligible_hosts == ("sparky",)
+    profile["stages"] = {big: dict(placement="host:sparky,sparklina")}
+    req = graph().nodes[big].resource_req
+    assert req.exclusive == "gb10" and set(req.eligible_hosts) == {"sparky", "sparklina"}
     profile["stages"] = {big: dict(placement="host:celestia")}
-    assert graph().nodes[big].resource_req.eligible_hosts == ("celestia",)
+    req = graph().nodes[big].resource_req
+    assert req.exclusive is None and req.eligible_hosts == ("celestia",)
+    profile["stages"] = {"wire": dict(eligible_hosts=["sparky", "celestiaa"])}
+    with pytest.raises(ValueError, match="unknown eligible wire host"):
+        graph()
+    profile["stages"] = {"wire": dict(eligible_hosts=["sparky", "celestia"])}
+    assert graph().nodes[head].resource_req.eligible_hosts == ("sparky",)
     profile["stages"] = {head: dict(placement="host:celestia")}
     with pytest.raises(ValueError, match="no worker"):
         graph()

@@ -41,7 +41,7 @@ def _pact_edges(arms, canary, routed, wire_embedding=False, mtp=False):
         edges["wire-embedding"] = ("plan",)
     if mtp:
         edges["capture-mtp"] = draw
-        edges["wire-mtp"] = ("plan", "capture-mtp")
+        edges["wire-mtp"] = (*draw, "capture-mtp")
     body = (*draw, "capture", "wire")
     edges["stage1"] = body
     common = (*body, "capture-mtp", "wire-mtp") if mtp else body

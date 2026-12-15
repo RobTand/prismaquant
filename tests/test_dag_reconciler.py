@@ -251,6 +251,7 @@ def test_pact_arm_dependencies_and_stage4_closure(routed):
     graph = CampaignGraph.pact(arms, "base", lambda _: ONE, routed=routed, until="stage4",
         rows={"stage4": names}, stage4_kinds=dict(zip(names, ("teacher", "uniform", "pact"), strict=True)), mtp=True)
     parents = graph.parents
+    assert parents["wire-mtp"] == (("plan", "capture-routes", "capture-mtp") if routed else ("plan", "capture-mtp"))
     common = (*draw, "capture", "wire", "capture-mtp", "wire-mtp")
     for arm, placement in zip(arms, ("uniform", "placements"), strict=True):
         export = f"export-arm[{arm}]"

@@ -26261,7 +26261,7 @@ For a dynamic lookup, set `draw.wire-embedding`. The weights-only job starts aft
 Only the first decoder shard reads that pin for scoring. Both wire and Stage 1 joins also bind it.
 For a plan with MTP, set `draw.capture-mtp` and `draw.wire-mtp` together.
 MTP capture and body capture need the plan and, for routed draws, the route capture.
-The MTP wire job needs only its own capture and the plan.
+The MTP wire job needs its own capture, the plan and, for routed draws, the route capture.
 Each export uses the MTP wire pin, Hessian reference and any output diagonals.
 
 The wire join writes `roster.json` and `catalog.json`. It checks the producer receipts, origin, format coverage and physical bytes.
@@ -26324,7 +26324,8 @@ The default rendezvous uses the first host and port 29500. Set `execution.distri
 Single-host launches keep `--network=none`. A serving row must cover every rank.
 CPU joins use one node. The Stage 2 receipt counts storage owners in `tensor_parallel`.
 The controller checks every world rank and the runtime TP and EP dimensions against the plan.
-See `prismaquant/pact_campaign_reconcile.py:173` and `prismaquant/pact_campaign_reconcile.py:590`.
+See `prismaquant/pact_campaign_reconcile.py:173`, `prismaquant/pact_campaign_reconcile.py:586`
+and `prismaquant/pact_campaign_reconcile.py:596`.
 For file-backed tables, prepare the body source and shared proof before export.
 The controller checks the weight and scale inventory, composed index and read-only table mounts.
 Stage 2 binds each shared-alphabet census to its export and producer catalog.
@@ -26337,7 +26338,7 @@ with the accepted plan, topology, Stage 1 catalog, prices, solve, report and sel
 The catalog index records its SHA-256. Verification checks that file and the same sealed revision tree.
 Revision verification still counts only TP ranks in the resident census (`prismaquant/pact_checkpoint_catalog.py:903`).
 It cannot admit a TP=1, EP=2 resident vector until it checks the full world size.
-See `prismaquant/pact_campaign_reconcile.py:109`, `prismaquant/pact_campaign_reconcile.py:727`
+See `prismaquant/pact_campaign_reconcile.py:109`, `prismaquant/pact_campaign_reconcile.py:733`
 and `prismaquant/pact_campaign_package.py:495`.
 
 `dag_identity.py` and `dag_protocol.py` define node keys and job states.

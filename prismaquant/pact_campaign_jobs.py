@@ -696,6 +696,7 @@ def _wire_platforms(groups, platforms, plan, blocks, speeds, scheduled):
 
 def _place_shard(row, platform, host=None, moe_peak=None):
     placement = WIRE_PLACEMENT[platform]
+    inputs = dict(row["inputs"])
     if host is not None:
         placement = placement | dict(placement=f"host:{host}", allowed_hosts=[host],
                                      flux_submit_args=[f"--requires=host:{host}"])
@@ -703,10 +704,10 @@ def _place_shard(row, platform, host=None, moe_peak=None):
         discrete = [h.device_bytes for h in WIRE_HOSTS[platform] if not h.uma and host in (None, h.name)]
         if discrete:
             require(moe_peak > 0, f"{row['name']}: missing wire peak for a discrete producer")
-            row["inputs"]["moe_batch_cap"] = max(1, min(discrete) * 55 // (100 * moe_peak))
+            inputs["moe_batch_cap"] = max(1, min(discrete) * 55 // (100 * moe_peak))
         else:
-            row["inputs"].pop("moe_batch_cap", None)
-    return dict(row, platform=platform, placement=placement)
+            inputs.pop("moe_batch_cap", None)
+    return dict(row, inputs=inputs, platform=platform, placement=placement)
 
 
 def wire_dispatch(eligible, moe_peak):
@@ -1237,6 +1238,10 @@ def _join_wire_record(catalog, fmt, unit, record, *, repair):
     catalog.setdefault(fmt, {})[unit] = record
 
 
+def pin_identity(value):
+    return value["sha256"] if isinstance(value, dict) and "path" in value and "sha256" in value else value
+
+
 def wire_catalog_records(spec, base, checks=None):
     """Rebuild the physical index from pinned shard receipts, independently of B2."""
     from .pact_campaign_io import embedding_catalog
@@ -1254,8 +1259,8 @@ def wire_catalog_records(spec, base, checks=None):
                 for role in catalog_roles(table, fmt, name):
                     file = role["file"]
                     path = root / file
-                    require(Path(file).name == file == role["rel_path"] and not path.is_symlink(),
-                            "wire must be local to its shard")
+                    require(file not in ("", ".", "..") and Path(file).name == file == role["rel_path"]
+                            and not path.is_symlink(), "wire must be local to its shard")
                     if checks is not None:
                         checks.add((path, role["blob_sha256"], role["source_wire_sha256"], role["blob_bytes"]))
                     role["rel_path"] = str(path)
@@ -1275,7 +1280,7 @@ def wire_catalog_records(spec, base, checks=None):
         if "numeric_class" in shard:
             identity["numeric_class"] = NumericClass.from_dict(shard["numeric_class"]).to_dict()
         if draw is None:
-            require(all(identity[k] == spec[k] for k in keys if k in spec)
+            require(all(pin_identity(identity[k]) == pin_identity(spec[k]) for k in keys if k in spec)
                     and identity["source_files"] and identity["hessian_reference"], "different wire draw or plan")
             draw = identity
             first = inputs
@@ -1357,8 +1362,6 @@ def join_stage1(spec, base, output, *, final_output=None):
     keys = ("plan_inputs", "calibration", "fit_ids", "route_capture", "routing_traces", "fit_trace", "gate_trace",
             "hout_diags", "moe_hessian_eps", "hessian_reference", "input_scales", "source_files", "k_probes",
             "seed_base", "image", "environment")
-    def pin_identity(value):
-        return value["sha256"] if isinstance(value, dict) and "path" in value and "sha256" in value else value
     def draw_identity(inputs, receipt):
         wire_scale_policy(plan, inputs)
         require(observed(receipt) == numeric_class, "shards used different Stage 1 numeric_class")

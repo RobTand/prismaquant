@@ -178,6 +178,7 @@ def _stage_resources(profile, name, placement=None, allowed_hosts=None, *, ep=1,
         common = common | {"placement": placement}
     specific = _time_limits(overrides.get(stage, {})) | _time_limits(overrides.get(name, {}))
     values = common | specific
+    spark_hosts = SPARK_PLACEMENT["allowed_hosts"]
     if name in JOINS:
         if stage in GPU:
             # Only placement carries over from a GPU row to its CPU join.
@@ -193,16 +194,19 @@ def _stage_resources(profile, name, placement=None, allowed_hosts=None, *, ep=1,
         require(values["gpus"] == 1, f"{stage} requires one device")
         if placement == "gpu":
             requested = values.get("eligible_hosts") or allowed_hosts
+            require(set(requested) <= dag_flux_backend.WORKER_ARCH.keys(), "unknown eligible wire host")
             hosts = tuple(h for h in requested if h in allowed_hosts)
             require(hosts, "no eligible wire producer")
             values.update(eligible_hosts=hosts, placement=specific.get("placement", placement))
             if str(common.get("placement")).startswith("host:") and "placement" not in specific:
                 values["placement"] = common["placement"]
-            if "exclusive" not in specific and values.get("exclusive") == "gb10":
+            target = values["placement"]
+            candidates = target[5:].split(",") if str(target).startswith("host:") else hosts
+            if ("exclusive" not in specific and values.get("exclusive") == "gb10"
+                    and any(h not in spark_hosts for h in candidates)):
                 values["exclusive"] = None
         elif placement:
             values["placement"] = placement
-    spark_hosts = SPARK_PLACEMENT["allowed_hosts"]
     host = values.get("placement")
     if stage in ("measure", "stage4") and name not in JOINS and ep > 1:
         require(ep <= len(spark_hosts) and not str(host).startswith("host:"),
@@ -872,7 +876,8 @@ def accept(stage, request, output):
         require(shard["inputs"].get("mtp_hout_diags") == spec.get("mtp_hout_diags"), "different MTP output diagonals")
         mtp = plan["mtp_plan"]
         expected = {(fmt, u) for mod, fmt in mtp["formats"].items() for u in mtp["members"][mod]}
-        require(expected and expected == {(f, u) for f, group in shard["catalog"].items() for u in group},
+        require(expected and all(shard["catalog"].values())
+                and expected == {(f, u) for f, group in shard["catalog"].items() for u in group},
                 "different MTP wire roster")
         return dict(mtp_wires=ref)
     if stage in ("wire", "stage1") and "row" in request:
@@ -973,7 +978,7 @@ def _distributed_launch(plan, degree, options):
     allocation = native / "active-allocation.json"
     # The first native admission retains the allocation. The container verifies it again.
     if not allocation.exists():
-        flux.verify_current_job(job_id=os.environ["FLUX_JOB_ID"], record_dir=native, source=flux._source_identity(Path.cwd()))
+        flux.verify_current_job(job_id=os.environ["FLUX_JOB_ID"], record_dir=native, source=flux._source_identity(Path.cwd().resolve()))
     active = decode_document(read_document(allocation, 16 << 20)[0])
     hosts = flux.allocation_hosts(active["execution"])
     rank = int(os.environ["FLUX_TASK_RANK"])
