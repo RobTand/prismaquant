@@ -85,6 +85,13 @@ def test_exact_fp8_prices_and_identity(k, bits, size):
         assert routed(q, contract) - routed(1024, contract) == 6*(size-1024)
 
 
+@pytest.mark.parametrize("count", [2, 4])
+def test_one_table_key_per_projection(count):
+    storage = RoutedStorage(FP8, DYNAMIC, "sm_121", "e4m3mma", 256, 256, (("a"*64,)*count,))
+    with pytest.raises(ValueError, match="zip"):
+        storage.parts([(1024, 1024)])
+
+
 def test_native_pricing_requires_the_byte_delta():
     from prismaquant import pact_v2_mixed_domain as mixed
 

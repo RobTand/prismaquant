@@ -450,13 +450,15 @@ def _stack_mx_pricing(price, backend, contract, library):
 def routed_layouts(family, hidden, intermediate, profiles, metadata, tables=None):
     for slot, expert in enumerate(metadata["expert_ids"]):
         gate, down = profiles[expert]
-        for index, (group, projection, rows, cols, q) in enumerate((
-                ("w13", "gate_proj", intermediate, hidden, gate), ("w13", "up_proj", intermediate, hidden, gate),
-                ("w2", "down_proj", hidden, intermediate, down))):
+        projections = (("w13", "gate_proj", intermediate, hidden, gate),
+                       ("w13", "up_proj", intermediate, hidden, gate),
+                       ("w2", "down_proj", hidden, intermediate, down))
+        keys = tables[expert] if tables is not None else (None,) * 3
+        for (group, projection, rows, cols, q), key in zip(projections, keys, strict=True):
             part = dict(_projection_layout(family, "routed_moe", rows, cols, rate_of(q)),
                         group=group, projection=projection, expert=slot)
             if tables is not None:
-                part["table_sha256"] = tables[expert][index]
+                part["table_sha256"] = key
             yield part, q
 
 
