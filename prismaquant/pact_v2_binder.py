@@ -1030,6 +1030,7 @@ def verify_frontier_v2(document, raw: bytes, digest: str, *, point_id: str | Non
         if not problem.caps.admits(totals) or (priced and not priced[-1].totals.vector < totals.vector):
             raise ValueError("frontier point exceeds its caps or breaks frontier order")
         priced.append(FrontierPoint(assignment, totals))
-    case.result = SolveResult(status, True, tuple(priced), first_refusal=document.get("first_refusal"),
+    # A complete search has no refusal. The engine record is provenance, compared nowhere.
+    case.result = SolveResult(status, True, tuple(priced), first_refusal=None,
                               solver_binary_sha256=document.get("solver_binary_sha256"), **counters)
     return _checks(document, *_frontier_document(case), digest, point_id)

@@ -152,6 +152,17 @@ def _cached_inputs(root, inputs):
     return inputs | dict(expected_scope=scope, replay_cache=cache)
 
 
+def test_unhashed_pins_bind_the_same_plan_and_record_null_digests(menu):
+    cached = _cached_inputs(menu.root, menu.inputs())
+    pins = {key: replace(cached[key], sha256=None) for key in ("receipt", "schedule", "expected_scope")}
+    cache = binder.ReplayBindingCache(pins["receipt"], pins["schedule"], pins["expected_scope"])
+    doc = solve_and_publish_v2(**(cached | pins | dict(replay_cache=cache)))
+    assert (doc["receipt_sha256"], doc["schedule_sha256"]) == (None, None)
+    assert doc["points"] == solve_and_publish_v2(**cached)["points"]
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        replace(pins["receipt"], sha256="0" * 64).read_json()
+
+
 def test_replay_binding_scales_weighted_signed_prices_exactly(menu):
     for edge in menu.wire["boundary_rows"]:
         edge["price"] = price(-19)

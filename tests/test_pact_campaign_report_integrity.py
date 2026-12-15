@@ -381,7 +381,7 @@ def test_batch_solve_writes_the_files_of_serial_case_solves(tmp_path, monkeypatc
     assert _files(tmp_path / "batch") == _files(tmp_path / "serial")
 
 
-@pytest.mark.parametrize("change", ["status", "loss", "assignment", "roster", "caps", "selected", "counters"])
+@pytest.mark.parametrize("change", ["status", "loss", "assignment", "roster", "caps", "selected", "refusal", "counters"])
 def test_report_reprices_recorded_points_and_refuses_any_change(tmp_path, monkeypatch, change):
     ref, spec = _solve_cases(tmp_path, monkeypatch, [None, None])
     solve = tmp_path / "solve"
@@ -394,7 +394,7 @@ def test_report_reprices_recorded_points_and_refuses_any_change(tmp_path, monkey
                  assignment=dict(points=[point | dict(assignment={k: LOW if v == HIGH else HIGH
                                                                   for k, v in point["assignment"].items()}), *rest]),
                  roster=dict(points=[point, point, *rest]), caps=dict(caps=frontier["caps"] | dict(wire=1)),
-                 selected=dict(selected_point_id="0" * 64),
+                 selected=dict(selected_point_id="0" * 64), refusal=dict(first_refusal="max_states at block 0"),
                  counters=dict(counters=frontier["counters"] | dict(transitions=frontier["counters"]["transitions"] + 1)))
     assert frontier | edits[change] != frontier
     case["frontier"] = write(solve, "c1/changed.json", codec.encoded(frontier | edits[change]))
