@@ -614,6 +614,12 @@ EXECUTION_SCHEMA = "prismaquant.campaign_container_execution.v1"
 #: that could not be created or inspected.
 EXIT_CLEANUP_FAILED = 91
 EXIT_CREATE_FAILED = 92
+INTERRUPTED_CLEANUP_BUDGET_S = 4.0
+NORMAL_CLEANUP_BUDGET_S = 45.0
+NORMAL_RM_RESERVE_S = 35.0
+NORMAL_RM_STEP_S = 15.0
+NORMAL_EXISTS_RESERVE_S = 2.0
+_TRANSIENT_RM = ("removing", "being removed", "device or resource busy", "no such container")
 #: The only ambient names this adapter reads. Nothing else crosses from the
 #: launching process into the container; a spec's own ``env`` is application data.
 AMBIENT_SETTINGS = ("FLUX_JOB_ID", "OUT", "TMPDIR", "PACT_CONTAINER_RECORD_DIR",
@@ -1002,14 +1008,23 @@ def _save_record(path: Path, record: dict) -> None:
     os.replace(temporary, path)
 
 
-def _cleanup_container(record: dict, stop_seconds: int = 2, attached=None) -> None:
-    """Reserve time for forced removal, verification and publication before Flux kills the job."""
-    deadline = time.monotonic() + 4
+def _cleanup_container(record: dict, stop_seconds: int = 2, attached=None,
+                       cleanup_budget_seconds: float | None = None) -> None:
+    """Use one pass within the Flux kill grace. Allow slow removal after normal exit."""
+    interrupted = record.get("interrupted_signal") is not None
+    default = INTERRUPTED_CLEANUP_BUDGET_S if interrupted else NORMAL_CLEANUP_BUDGET_S
+    budget = default if cleanup_budget_seconds is None else cleanup_budget_seconds
+    if type(budget) not in (int, float) or not 0 < budget < float("inf"):
+        raise ValueError("cleanup_budget_seconds must be positive and finite")
+    deadline = time.monotonic() + budget
+    scale = min(1.0, budget / default)
+    rm_reserve = (1.5 if interrupted else NORMAL_RM_RESERVE_S) * scale
+    exists_reserve = (0.5 if interrupted else NORMAL_EXISTS_RESERVE_S) * scale
     errors = record["cleanup_errors"]
     try:
         if attached is not None and attached.poll() is None:
             attached.kill()
-            attached.wait(timeout=0.4)
+            attached.wait(timeout=0.4 * scale)
     except (OSError, subprocess.SubprocessError) as exc:
         errors.append(f"attach: {exc}")
     path = Path(record["cidfile"])
@@ -1028,21 +1043,54 @@ def _cleanup_container(record: dict, stop_seconds: int = 2, attached=None) -> No
     except (OSError, ValueError) as exc:
         errors.append(str(exc))
         return
-    for args, reserve in ((["stop", "--time", str(stop_seconds)], 1.5),
-                          (["rm", "--force"], 0.5), (["container", "exists"], 0)):
+
+    def invoke(*args, reserve=0.0, limit=budget):
         try:
             remaining = deadline - time.monotonic() - reserve
             if remaining <= 0:
                 raise TimeoutError("cleanup deadline reached")
-            done = subprocess.run([PODMAN, *args, cid], capture_output=True, text=True, timeout=remaining)
-            if args[0] == "container":
-                record["removed"] = done.returncode == 1
-                if not record["removed"]:
-                    errors.append(f"container absence unconfirmed (exit {done.returncode})")
-            elif done.returncode:
-                errors.append(args[0] + ": " + done.stderr.strip())
+            done = subprocess.run([PODMAN, *args, cid], capture_output=True, text=True,
+                                  timeout=min(remaining, limit))
+            return done.returncode, (done.stderr or "").strip()
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            errors.append(f"{args[0]}: {exc}")
+            return None, exc
+
+    pending = []
+
+    def still_present():
+        rc, detail = invoke("container", "exists")
+        record["removed"] = rc == 1
+        if rc != 1:
+            pending.append(f"container: {detail}" if rc is None else f"container absence unconfirmed (exit {rc})")
+        return rc == 0
+
+    rc, detail = invoke("stop", "--time", str(stop_seconds), reserve=rm_reserve,
+                        limit=budget if interrupted else max(stop_seconds + 3.0, 10.0))
+    if rc != 0:
+        errors.append(f"stop: {detail}")
+    sleep = getattr(time, "sleep", None)
+    backoff = 0.25
+    while True:
+        rc, detail = invoke("rm", "--force", reserve=exists_reserve,
+                            limit=budget if interrupted else NORMAL_RM_STEP_S)
+        retry = not interrupted and (
+            rc == 0 or isinstance(detail, subprocess.TimeoutExpired)
+            or (rc is not None and any(message in detail.lower() for message in _TRANSIENT_RM))
+        )
+        if rc != 0:
+            (pending if retry else errors).append(f"rm: {detail}")
+        if not still_present() or not retry:
+            break
+        # Podman can finish the unlink after the client times out. Check before another rm.
+        delay = min(backoff, deadline - time.monotonic() - exists_reserve)
+        if delay <= 0 or sleep is None:
+            break
+        sleep(delay)
+        backoff = min(2.0, backoff * 2)
+        if not still_present() or deadline - time.monotonic() <= exists_reserve:
+            break
+    if not record["removed"]:
+        errors.extend(pending)
 
 
 def run_owned_container(spec: dict, command: list[str], *, cwd: str, image_id: str,
