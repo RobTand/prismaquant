@@ -26312,9 +26312,9 @@ extension bank of the Stage 2 protocol. The teacher gate must equal the receipt 
 A record that names both a scope and a plan, or neither, fails. A teacher request with `scope` and `receipt` keeps the coupled contract.
 A streamed teacher starts no vLLM engine: `measure_arm` sends it to `streamed_teacher_arm` before vLLM starts.
 The controller accepts a teacher only in the reference mode that its arm, measurement or plan names. It checks the
-runtime TP and EP of a resident teacher only. A served receipt can name `teacher_reference_mode`.
+runtime TP and EP of a resident teacher only. Planning refuses Stage 4 arms that name different reference modes. A served receipt can name `teacher_reference_mode`.
 See `prismaquant/pact_campaign_gold.py:284`, `prismaquant/pact_campaign_gold.py:336`,
-`prismaquant/pact_campaign_gold.py:409`, `tools/pact_runtime_measure.py:317` and `prismaquant/pact_campaign_reconcile.py:1127`.
+`prismaquant/pact_campaign_gold.py:409`, `tools/pact_runtime_measure.py:317` and `prismaquant/pact_campaign_reconcile.py:1130`.
 The uniform control waits for its tier prices and the teacher logits. A PACT candidate also waits for its solve row.
 The report can run independently of Stage 4. Packaging still requires it.
 The controller defaults `price`, `solve`, `report` and `select` to `x86_64` with zero GPUs.
@@ -26415,8 +26415,8 @@ The default rendezvous uses the first host and port 29500. Set `execution.distri
 Single-host launches keep `--network=none`. A serving row must cover every rank.
 CPU joins use one node. The Stage 2 receipt counts storage owners in `tensor_parallel`.
 The controller checks every world rank and the runtime TP and EP dimensions against the plan.
-See `prismaquant/pact_campaign_reconcile.py:230`, `prismaquant/pact_campaign_reconcile.py:768`
-and `prismaquant/pact_campaign_reconcile.py:778`.
+See `prismaquant/pact_campaign_reconcile.py:230`, `prismaquant/pact_campaign_reconcile.py:771`
+and `prismaquant/pact_campaign_reconcile.py:781`.
 For file-backed tables, prepare the body source and shared proof before export.
 The controller checks the weight and scale inventory, composed index and read-only table mounts.
 Stage 2 binds each shared-alphabet census to its export and producer catalog.
@@ -26429,7 +26429,7 @@ with the accepted plan, topology, Stage 1 catalog, prices, solve, report and sel
 The catalog index records its SHA-256. Verification checks that file and the same sealed revision tree.
 Revision verification still counts only TP ranks in the resident census (`prismaquant/pact_checkpoint_catalog.py:903`).
 It cannot admit a TP=1, EP=2 resident vector until it checks the full world size.
-See `prismaquant/pact_campaign_reconcile.py:119`, `prismaquant/pact_campaign_reconcile.py:915`
+See `prismaquant/pact_campaign_reconcile.py:119`, `prismaquant/pact_campaign_reconcile.py:918`
 and `prismaquant/pact_campaign_package.py:495`.
 
 `dag_identity.py` and `dag_protocol.py` define node keys and job states.
@@ -26445,7 +26445,7 @@ The GPUs, cores, memory and exclusive leases of each host then limit admission.
 A backend without host capacity, such as `--dry-run`, keeps eight jobs and one wire slot per eligible host.
 `execution.max_concurrent` and `execution.max_concurrent_per_placement` set explicit positive limits. A recipe value is
 always checked, so `max_concurrent: null` fails.
-See `prismaquant/pact_campaign_reconcile.py:1397`.
+See `prismaquant/pact_campaign_reconcile.py:1400`.
 
 The scheduler computes the critical path from each node to its most distant leaf.
 It adds the node's `estimated_duration_s` or `walltime_s` to the longest remaining child path.

@@ -67,6 +67,18 @@ def test_dry_run_closes_dependencies_without_side_effects(tmp_path, monkeypatch,
     assert plan["targets"] == ["plan", "capture", "wire", "stage1", "canary", "stage2", "price", "solve", "report"]
     assert plan["missing"][0] == "plan"
     assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
+    # A recipe cannot name a controller key, and a student cannot score against another reference mode.
+    selection = json.loads((tmp_path / "selection").read_bytes())
+    teacher = dict(kind="teacher", teacher_reference_mode="streamed_native")
+    for changed, error in ((dict(select={"tier_sources": {}}), "controller key in selection.select"),
+                           (dict(stage4=dict(arms=selection["stage4"]["arms"] | dict(teacher=teacher))),
+                            "different teacher reference modes")):
+        (tmp_path / "selection").write_text(json.dumps(selection | changed))
+        configure(args[0], section="selection")
+        assert pact_campaign.main(["run", *args, "--dry-run"]) == 2
+        assert error in capsys.readouterr().out
+    (tmp_path / "selection").write_text(json.dumps(selection))
+    configure(args[0], section="selection")
     (tmp_path / "ids").write_bytes(b"wrong")
     assert pact_campaign.main(["run", *args, "--dry-run"]) == 2
     assert "SHA-256" in capsys.readouterr().out

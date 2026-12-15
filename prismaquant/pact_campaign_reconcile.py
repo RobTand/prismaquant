@@ -674,6 +674,9 @@ def _graph(docs, out, until, source, capacities=None):
         teachers = [n for n, arm in arms.items() if arm["kind"] == "teacher"]
         require(len(teachers) == 1 and {arm["kind"] for arm in arms.values()} == {"teacher", "uniform", "pact"},
                 "need teacher, control and candidate")
+        # Each student scores against the teacher's reference, so every arm names the same mode or none.
+        require(len({item.get("teacher_reference_mode") for item in arms.values()}) == 1,
+                "Stage 4 arms name different teacher reference modes")
         for n, item in arms.items():
             # An arm reads the prices and frontier of its own tier, and of its own case when the tier fans out.
             tier = item.get("tier", default)
