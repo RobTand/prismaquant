@@ -187,8 +187,8 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
                 for row in wires:
                     bind_stored_blob(stored_blobs, row)
         arms.append((checkpoint, binding, doc, groups, deployed_modules))
-    embed_shards = {shard for (block, _), shard in extra_fixed.items() if optional_component(block) != "mtp"}
-    mtp_wire_shards = {shard for (block, _), shard in extra_fixed.items() if optional_component(block) == "mtp"}
+    embed_shards = {shard for (block, _), shard in extra_fixed.items() if optional_component(block, config) != "mtp"}
+    mtp_wire_shards = {shard for (block, _), shard in extra_fixed.items() if optional_component(block, config) == "mtp"}
     pool, refs = {}, {}
     for checkpoint, binding, doc, groups, deployed_modules in arms:
         with TemporaryDirectory(prefix=".arm-", dir=root) as scratch:
@@ -325,7 +325,7 @@ def _components(fixed_floor, root, recipe, plan, shared, mapped, fixed, mtp_wire
         require(not table_tensors(expected, patterns, required=False), "missing file-backed table shards")
     require(not table_tensors(shared, patterns, required=False), "host PLE leaked into the body export")
     for name, row in shared.items():
-        component = optional_component(name)
+        component = optional_component(name, config)
         filename = (f"{component}-00001.safetensors" if component else
                     "lm-head-bf16.safetensors" if name == head_tensor else "base-fixed.safetensors")
         groups[filename][name] = row

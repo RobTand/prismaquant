@@ -182,6 +182,42 @@ def _catalog_alphabets(inventory, catalog, directory, label, assignment):
                 f"catalog shared alphabet differs for {label}")
 
 
+def price_tp_degree(plan, scope, protocol):
+    """Bind the plan's world ranks to the Stage 2 storage owners and return the TP degree.
+
+    The receipt counts storage owners: the TP x EP world ranks. Expert parallel ranks hold whole experts,
+    so only the TP degree slices a tensor.
+    """
+    degree, tp, ep = scope.tensor_parallel, plan["tensor_parallel"], plan.get("expert_parallel", 1)
+    # As pact_campaign_report._receipt_degree: a dense operator fixture has no routed workers.
+    fixture = not plan.get("stacks") and scope.checkpoint_kind == "operator_fixture" and scope.structure == "dense"
+    require(degree == (tp if fixture else tp * ep), "price inputs differ from the receipt rank count")
+    # A TP-only receipt may omit parallelism. Any supplied dimensions must agree with the plan.
+    parallel = protocol.get("parallelism")
+    require((parallel is None and degree == tp or codec.encoded({k: (parallel or {}).get(k) for k in (
+                "tp_size", "ep_size", "world_size")}) == codec.encoded(dict(tp_size=tp, ep_size=ep, world_size=degree)))
+            and tuple(scope.rank_ownership) == tuple(f"rank{r}" for r in range(degree)),
+            "price parallelism differs from Stage 2")
+    return tp
+
+
+def world_shards(shards, degree):
+    """World rank r holds the TP shard of its tp_rank, r % tp (pact_campaign_ranks.producer_parallelism)."""
+    return tuple(shards[r % len(shards)] for r in range(degree))
+
+
+def slowest_rank_isolated(rank_trials, phases):
+    """As Stage 2: the mean over reps and sides of the slowest rank's isolated draw for each module."""
+    from statistics import mean
+
+    isolated = {}
+    for phase in phases:
+        draws = list(zip(*([row for row in rows if row["phase"] == phase] for rows in rank_trials), strict=True))
+        isolated[phase] = {m: mean(max(row[side]["isolated"][m] for row in draw) for draw in draws for side in "AB")
+                           for m in draws[0][0]["order"]}
+    return isolated
+
+
 def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=None, *, replay_recipe=None):
     topo_doc = read_pin(base, spec["topology"]) if "topology" in spec else None
     planned = ModelTopology.from_json(topo_doc) if "topology" in spec else None
@@ -215,7 +251,6 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         require(receipt.scope.profile_sha256 == plan_ref["sha256"], "price plan differs from Stage 2")
     if not historical:
         require_plan_serving_image(inputs, image, contract=contract)
-        require(inputs["tensor_parallel"] == degree, "price inputs differ from tensor parallel degree")
     if planned:
         require(inputs["topology_sha256"] == spec["topology"]["sha256"], "price inputs differ from topology")
     costs = cost_table(spec, base, receipt, replay_recipe=replay_recipe)
@@ -226,6 +261,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
     if not historical:
         require(ev["protocol"].sha256 == receipt.scope.protocol_sha256,
                 "Stage 2 protocol evidence differs from sealed scope")
+    tp = degree if historical else price_tp_degree(inputs, receipt.scope, protocol)
     cycles = protocol["trial_isolated_stream_prime_cycles"]
     require(cycles == protocol["census_isolated_stream_prime_cycles"] and int(cycles) > 0, "invalid stream priming")
     trace = evidence(spec["trial_evidence"])
@@ -283,7 +319,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             require(key not in affine_cells, "duplicate affine cell for a measured arm")
             affine_cells[key] = record
     affine_grids = {}
-    times = defaultdict(list)
+    times, rank_trials, rank_resident = defaultdict(list), defaultdict(list), defaultdict(list)
     head_plan = {"output_head_tensor": "lm_head.weight"} if historical else inputs
     has_shared = False
     stored_blobs = None
@@ -313,6 +349,8 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                     and trials_doc.get("rows")
                     and all(row.get("order") == order for row in trials_doc["rows"]),
                     f"measured trace order differs from Stage 2 trials for {arm}")
+            rank_trials[arm].append(trials_doc["rows"])
+            rank_resident[arm].append(census["resident_cuda_bytes"])
             if "export_binding" in records:
                 if export in ev:
                     require(records["export_binding"]["sha256"] == ev[export].sha256, "protocol differs from export binding")
@@ -379,7 +417,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                     if (arm, module, phase) in affine_cells:
                         from .pact_continuous_campaign import captured_rates, uniform_geometry_rates
                         rates = captured_rates(table, receipt.scope, op, rec["platform"], image, {phase:m})
-                        rates = uniform_geometry_rates(op, info, rec["platform"], degree, rank, rates)
+                        rates = uniform_geometry_rates(op, info, rec["platform"], tp, rank % tp, rates)
                         cell_key = codec.sha256(affine_cells[arm,module,phase]["cell"])
                         affine_grids.setdefault(cell_key, rates.copy()).intersection_update(rates)
                     matches = []
@@ -471,8 +509,8 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             if emb_info:
                 whole, = lookup_bytes(fmt, emb["shape"], 1)
                 fitted = manifest["totals"].get("per_rank", {}).get("tp_size")
-                require(emb_info.get("resident_bytes_resident_mode") == whole and fitted in (1, degree)
-                        and emb_info.get("resident_bytes_by_rank") == (expected_ranks if fitted == degree else [whole]),
+                require(emb_info.get("resident_bytes_resident_mode") == whole and fitted in (1, tp)
+                        and emb_info.get("resident_bytes_by_rank") == (expected_ranks if fitted == tp else [whole]),
                         f"embedding resident bytes differ from plan for {arm}")
             emb_modules = {emb["runtime_module"], emb["runtime_module"] + ".gather"}
             stock_op = "stock" if not rank else f"rank{rank}/stock"
@@ -480,8 +518,9 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                 phase=phases[0],
                 selected=[(stock_op, m) for m in census["fixed_modules"] if m in emb_modules],
             )[rank]
-            require(measured_emb == expected_ranks[rank],
-                    f"Stage 2 census embedding resident bytes {measured_emb} differ from EmbeddingShard {expected_ranks[rank]} for {arm}")
+            expected = world_shards(expected_ranks, degree)[rank]
+            require(measured_emb == expected,
+                    f"Stage 2 census embedding resident bytes {measured_emb} differ from EmbeddingShard {expected} for {arm}")
         total = sum(fixed_frames.values()) + extra_wire + sum(proofs[f"{fmt}/{module}"]["container_bytes"] for module, fmt in arm_formats.items())
         require(total + shared_bytes == manifest["totals"]["on_disk_bytes"] and live[rank] == census["resident_cuda_bytes"],
                 f"wire or resident totals differ for {arm}")
@@ -494,6 +533,15 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             require(endpoint["format_by_block"] == arm_formats, "rank assignments differ")
             endpoint["resident_by_rank"][rank] = live[rank]
 
+    # Replay the sealed rank trials, so a resigned synchronous_isolated price cannot reach the solver.
+    require(synchronous is None or historical or codec.encoded(synchronous) == codec.encoded(
+            {arm: slowest_rank_isolated(rows, phases) for arm, rows in rank_trials.items()}),
+            "synchronous isolated draws differ from the Stage 2 rank trials")
+    if not historical and degree > tp:
+        arms = protocol["parallelism"].get("arms") or {}
+        require(arms.keys() == rank_resident.keys() and all(codec.encoded(arms[arm].get("resident_by_rank"))
+                                                            == codec.encoded(rows) for arm, rows in rank_resident.items()),
+                "price parallelism arms differ from Stage 2")
     if dynamic:
         geometry[emb["owner"]] = emb["shape"]
     require(costs.keys() == geometry.keys(), "B2 and producer unit rosters differ")
@@ -583,7 +631,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                 _catalog_alphabets(alphabets, catalog, directory, key, {name: key.split("/", 1)[0]})
         fixed_owners = [o for o in fixed_owners if o not in slots]
         floor = receipt.resident_bytes_by_rank(phase=phases[0], selected=fixed_owners)
-        require(tuple(a + b for a, b in zip(floor, rank_bytes(emb, fmt), strict=True)) == live_fixed,
+        require(tuple(a + b for a, b in zip(floor, world_shards(rank_bytes(emb, fmt), len(floor)), strict=True)) == live_fixed,
                 "embedding does not reconcile to the fixed floor")
         priced.schedule.update(embedding=lookup, fixed_resident=floor, fixed_owners=fixed_owners)
         priced.schedule["blocks"].append([asdict(o) for o in options])

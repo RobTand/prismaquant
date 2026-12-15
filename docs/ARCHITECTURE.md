@@ -27510,6 +27510,9 @@ The dense FP8 T2 menu includes R1024 as the uniform FP8 control and R1088 as a s
 `join-stage2` assembles their
 rank-local censuses and matched A/A trials into the commingling receipt.
 Boundary prices and `trace.json` key each physical boundary by its topology structural edge class (`<left.group_name>-><right.group_name>`, rejecting missing or `->`-containing `group_name`s), pooling repeated layer occurrences per rep weighted by physical occurrence count while refusing heterogeneous `(structure, role_rows, columns)` geometry under one `(rank, group_name)` and subtracting the full physical edge sequence (with multiplicity) from each arm's checkpoint residual; `assemble_prices` verifies the physical module order in `trace.json` against the protocol-sealed Stage 2 trials for every arm and rank and fails closed if `trace.json` edge classes disagree with the planned topology's `group_name`s (#5987).
+`assemble_prices` checks the Stage 2 world ranks (TP x EP storage owners) and their order against `protocol.parallelism`, also for a TP-only receipt that supplies it.
+It recomputes `synchronous_isolated` from the sealed rank trials (slowest rank per draw) and refuses a resigned price. For routed EP it also checks the `protocol.parallelism.arms` roster and each arm's `resident_by_rank` against the rank censuses.
+It slices tensors by `plan.tensor_parallel` only (`price_tp_degree` in `prismaquant/pact_campaign_prices.py`).
 Stage 2 join, pricing, and selection check the measured image against the plan's pinned image when present.
 They check image qualification for the plan's architectures even when the plan leaves the image open.
 Current pricing requires the Stage 2 plan even when the price spec omits the topology.
@@ -34162,6 +34165,9 @@ Replay verifies installed forward code against the source in registered packages
 The mounted campaign checks the reference code against the trace pair. The PACT weight digest still covers only weight shards.
 The V4.1 list covers `model.py`, `kernel.py`, `convert.py`, `engram.py` and `generate.py` under `inference/`.
 The identity check reads the files without executing them.
+The PACT plan records their SHA-256 digests in `plan.reference_impl_files`. The streamed teacher binds these digests.
+The PACT plan keeps each checkpoint key under a profile `passthrough_prefixes` entry at source precision, as the
+exporter does. It counts optional parameters by the config-declared `optional_components`.
 
 **`concat_merges` — N→1 source concatenations.** A checkpoint may store one live parameter as
 several separate tensors that the modelling code concatenates on load (transformers'

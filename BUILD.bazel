@@ -12568,6 +12568,7 @@ pq_py_library(
         ":prismaquant/pact_platform_tiers",
         ":prismaquant/pact_v2_mixed_domain",
         ":prismaquant/pact_v2_schedule_builder",
+        ":prismaquant/prompt_encoder",
         ":prismaquant/serving_profile_data",
         ":prismaquant/source_read_plan",
         ":prismaquant/tessera_export_surface",

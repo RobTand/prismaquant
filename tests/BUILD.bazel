@@ -15355,6 +15355,26 @@ pq_py_library(
 )
 
 pq_py_test(
+    name = "test_dsv41_prelaunch_plan_prices",
+    path = "tests/test_dsv41_prelaunch_plan_prices.py",
+    library = ":test_dsv41_prelaunch_plan_prices_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    data = [
+        "//:files/prismaquant/model_profiles/specs",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_refactor_source_capture",
     path = "tests/test_refactor_source_capture.py",
     library = ":test_refactor_source_capture_lib",
@@ -22116,6 +22136,17 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_pact_campaign_package_optional_lib",
+    srcs = [
+        "test_pact_campaign_package_optional.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/pact_campaign_package",
+    ],
 )
 
 pq_py_library(
@@ -32316,11 +32347,15 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/commingling_receipt",
         "//:prismaquant/digests",
+        "//:prismaquant/model_profiles/__init__",
+        "//:prismaquant/model_profiles/registry",
         "//:prismaquant/ngram_source",
         "//:prismaquant/pact_campaign_io",
         "//:prismaquant/pact_campaign_offload",
         "//:prismaquant/pact_campaign_plan",
+        "//:prismaquant/pact_campaign_prices",
         "//:prismaquant/pact_campaign_receipt",
         "//:prismaquant/pact_campaign_report",
         "//:prismaquant/pact_campaign_wire",
@@ -35511,6 +35546,23 @@ pq_py_library(
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
+)
+
+pq_py_test(
+    name = "test_pact_campaign_package_optional",
+    path = "tests/test_pact_campaign_package_optional.py",
+    library = ":test_pact_campaign_package_optional_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_library(
@@ -45906,6 +45958,28 @@ pq_py_library(
         "//:prismaquant/streaming_model",
         "@pq_pip//pytest",
         "@pq_pip//transformers",
+    ],
+)
+
+pq_py_library(
+    name = "test_dsv41_prelaunch_plan_prices_lib",
+    srcs = [
+        "test_dsv41_prelaunch_plan_prices.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/model_profiles/__init__",
+        "//:prismaquant/model_profiles/registry",
+        "//:prismaquant/model_structure_metadata",
+        "//:prismaquant/pact_campaign_plan",
+        "//:prismaquant/pact_campaign_prices",
+        "//:prismaquant/pact_campaign_ranks",
+        "//:prismaquant/pact_campaign_roles",
+        ":pact_v2_fixtures",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
     ],
 )
 

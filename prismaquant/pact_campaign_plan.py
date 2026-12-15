@@ -597,10 +597,12 @@ def campaign_plan_documents(spec, base):
         require(_mtp_layer_count(config) == 1, "expected one appended MTP layer")
         draft = {key for key in header if key.startswith(prefix)}
         require(draft & dense.keys(), f"missing appended MTP layer at {prefix}")
-        # Tessera selects routed weights by stack. Keep the whole draft stack at source.
-        for experts in (packed, routed):
-            for key in experts.keys() & draft:
-                del experts[key]
+    # The profile declares these checkpoint keys source-precision, as the exporter copies them.
+    source_only = profile.source_passthrough_prefixes()
+    # Tessera selects routed weights by stack. Keep a whole draft or passthrough stack at source.
+    for experts in (packed, routed):
+        for key in [k for k in experts if k in draft or k.startswith(source_only)]:
+            del experts[key]
     sizes = {k: row["data_offsets"][1] - row["data_offsets"][0] for k, row in header.items()}
     fixed = {}
     for pattern in fixed_patterns:
@@ -642,7 +644,8 @@ def campaign_plan_documents(spec, base):
         # Unselected routers stay BF16 in the producer even without a plan entry.
         if surface.MOE_ROUTER.fullmatch(tensor):
             continue
-        if tensor in draft or tensor in fixed or (pinned_head if is_head else profile.is_pinned_name(recipe)):
+        if (tensor in draft or tensor in fixed or tensor.startswith(source_only)
+                or (pinned_head if is_head else profile.is_pinned_name(recipe))):
             passthrough[tensor] = "PASSTHROUGH"
             continue
         producer = name
@@ -802,7 +805,7 @@ def campaign_plan_documents(spec, base):
         tied=tied, quantized_sources=quantized_sources, head_aliases=head_aliases)
     optional_params = {"vision": 0, "mtp": 0}
     for key, n in parameters.items():
-        component = "mtp" if key in draft else optional_component(key)
+        component = "mtp" if key in draft else optional_component(key, config)
         if component:
             optional_params[component] += n
     unique_params = sum(parameters.values())
@@ -830,6 +833,10 @@ def campaign_plan_documents(spec, base):
                       fixed_members=fixed_members, source_keys=source_keys, output_head_tensor=head_tensor,
                       **plan_extra),
                  topology_doc, config=config)
+    from .prompt_encoder import checkpoint_reference_impl_files
+    # The streamed teacher (pact_campaign_gold) binds the declared reference code by these digests.
+    if reference := checkpoint_reference_impl_files(model, config):
+        plan_extra["reference_impl_files"] = reference
     if tables:
         plan_extra["file_backed_tables"] = tables
     if "expert_parallel" in spec:
