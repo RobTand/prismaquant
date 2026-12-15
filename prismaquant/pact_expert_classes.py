@@ -7,16 +7,15 @@ from functools import lru_cache
 from math import fsum, isfinite
 
 import numpy as np
-from tessera.expert_classes import build_expert_metadata
 from tessera.metadata import FP8_T2
 from tessera.resident_pricing import pricing_backend
 
 from .activation_operators import e2m1_multiclass_supported
-from .commingling_receipt import expert_role_indices
+from .commingling_receipt import ScaleRung, expert_role_indices, rate_of, scale_of
 from .pact_campaign_roles import PROJECTIONS, format_lane
 from .pact_continuous_surface import Choice, continuous_domain
-from .pact_v2_mixed_domain import _projection_layout
-from .tessera_formats import get_tessera_family
+from .pact_v2_mixed_domain import _projection_layout, profile_metadata, routed_scale_keyword
+from .tessera_formats import get_tessera_family, lut_scale_bytes
 
 
 @dataclass(frozen=True)
@@ -36,6 +35,7 @@ class RoutedStorage:
     table_keys: tuple[tuple[str, str, str], ...]
     tp_size: int = 1
     tp_rank: int = 0
+    scale_groups: tuple[tuple[int, int], ...] = ()
 
     @property
     def uses_tables(self):
@@ -51,16 +51,27 @@ class RoutedStorage:
 
         if len(profiles) != len(self.table_keys) or not profiles:
             raise ValueError("table keys must cover every expert")
-        group_q = {"w13": [[a, a] for a, _ in profiles], "w2": [[b] for _, b in profiles]}
-        metadata = build_expert_metadata(group_q)
-        layouts = []
+        if self.scale_groups:
+            groups = dict(self.scale_groups)
+            profiles = [tuple(ScaleRung(q, groups[q]) if q in groups else q for q in pair) for pair in profiles]
+        metadata = profile_metadata(profiles)
+        layouts, delta = [], 0
         for slot, expert in enumerate(metadata["expert_ids"]):
             a, b = profiles[expert]
             for proj, q, digest in zip(PROJECTIONS, (a, a, b), self.table_keys[expert], strict=True):
                 down = proj == "down_proj"
                 rows, cols = (self.hidden, self.intermediate) if down else (self.intermediate, self.hidden)
-                layouts.append(dict(_projection_layout(self.family, "routed_moe", rows, cols, q),
-                                    group="w2" if down else "w13", projection=proj, expert=slot, table_sha256=digest))
+                layout = dict(_projection_layout(self.family, "routed_moe", rows, cols, rate_of(q)),
+                              group="w2" if down else "w13", projection=proj, expert=slot, table_sha256=digest)
+                if isinstance(q, ScaleRung):
+                    if routed_scale_keyword():
+                        layout["half"] = scale_of(q)
+                    else:
+                        from tessera.export_serving import routed_unit_rank_cut
+                        cut = routed_unit_rank_cut(layout, self.tp_size, self.tp_rank)
+                        shape = cut["rows"], cut["cols"]
+                        delta += lut_scale_bytes(*shape, scale_of(q)) - lut_scale_bytes(*shape)
+                layouts.append(layout)
         family = family_for(get_tessera_family(self.family).payload_grid())
         if self.activation_contract == FP8_T2:
             from tessera.fragment_geometry import require_routed_stack
@@ -68,7 +79,7 @@ class RoutedStorage:
         parts = routed_stack_resident_bytes(family, len(profiles), layouts, expert_classes=metadata["expert_classes"],
                                             native_library=self.library, activation_contract=self.activation_contract,
                                             backend=pricing_backend(self.platform), tp_size=self.tp_size, tp_rank=self.tp_rank)
-        return sum(parts), metadata
+        return sum(parts) + delta, metadata
 
     def marginal_bytes(self, q13, q2):
         """Vary one group at a time. The one-expert differences remove all fixed storage."""

@@ -26071,8 +26071,12 @@ Put the suffix before the activation operator. Only E2M1x2 accepts 16, 32, 64, 1
 The suffix overrides the plan's `scale_group_k`. Without either setting, the producer uses 16.
 A rank must have even rows and a whole number of groups per row. Embeddings require 16.
 Stage 1 keeps separate wire identities and scale fits for each group size.
-Stage 2 records explicit groups in role order in `reference_scale_group_k`. Legacy captures omit this field.
+Stage 2 records explicit groups in role order in `reference_scale_group_k`.
+If a mixed menu uses a plan default other than 16, Stage 2 records `default_scale_group_k` for bare names.
+Legacy captures omit both fields.
 Stage 3 prices each scale plane at four bits per group. It keeps the full candidate name through replay.
+The continuous planner uses the specified rates when the anchors have explicit groups.
+A missing wire request appends the group size after the rate for these candidates.
 Each routed expert class shares one rate and scale profile for gate/up and down.
 A stack with different group sizes requires Tessera's per-class metadata API and `unit_scale_group_k` export support.
 Separate stacks can each use a different uniform group size. The existing runtime and serving gates still apply.

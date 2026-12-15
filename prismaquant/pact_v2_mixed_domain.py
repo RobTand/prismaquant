@@ -360,9 +360,23 @@ def _routed_total(family, contract, library, degree, hidden, intermediate, count
     return _routed_total_cached(family, contract, library, degree, hidden, intermediate, counts, copies)
 
 
+def profile_metadata(profiles):
+    def matrix(read):
+        return {"w13": [[read(g)] * 2 for g, _ in profiles], "w2": [[read(d)] for _, d in profiles]}
+    return routed_expert_metadata(matrix(rate_of), matrix(scale_of))
+
+
+@lru_cache(maxsize=1)
+def routed_scale_keyword():
+    from inspect import signature
+    from tessera.resident_pricing import routed_window_unit_resident_bytes
+
+    parameters = signature(routed_window_unit_resident_bytes).parameters
+    return next((key for key in ("half", "scale_group_k") if key in parameters), None)
+
+
 @lru_cache(maxsize=512)
 def _routed_total_cached(family, contract, library, degree, hidden, intermediate, counts, copies):
-    from inspect import signature
     from tessera.fragment_geometry import regdirect_stack_resident_bytes, require_routed_stack
     from tessera.metadata import FP8_T2, TESSERA_NVFP4
     from tessera.resident_pricing import routed_fused_table_bytes, routed_window_unit_resident_bytes
@@ -370,10 +384,7 @@ def _routed_total_cached(family, contract, library, degree, hidden, intermediate
     from tessera.window_geometry import TILE_ROWS
 
     profiles = [pair for pair, count in counts for _ in range(count)]
-    def matrices(read):
-        return {"w13": [[read(g)] * 2 for g, _ in profiles], "w2": [[read(d)] for _, d in profiles]}
-
-    classes = routed_expert_metadata(matrices(rate_of), matrices(scale_of))["expert_classes"]
+    classes = profile_metadata(profiles)["expert_classes"]
     if contract == FP8_T2:
         require_routed_stack(hidden, intermediate, classes, degree)
     layouts = [dict(_projection_layout(family, "routed_moe", rows, cols, rate_of(q)), expert=e, group=group, projection=proj)
@@ -399,8 +410,7 @@ def _routed_total_cached(family, contract, library, degree, hidden, intermediate
                  + inverse + 2 * parts.static_input_scale_bytes(native, contract))
     else:
         total = 4 * experts - (len(layouts) - copies) * table
-    parameters = signature(routed_window_unit_resident_bytes).parameters
-    keyword = next((key for key in ("half", "scale_group_k") if key in parameters), None)
+    keyword = routed_scale_keyword()
     for part in layouts:
         group_k = scale_of(profiles[part["expert"]][int(part["group"] == "w2")])
         rows, cols = part["rows"], part["cols"]

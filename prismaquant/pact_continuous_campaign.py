@@ -7,10 +7,10 @@ from functools import lru_cache
 from itertools import groupby
 from math import fsum, isclose
 
-from .activation_operators import e2m1_multiclass_supported, requires_input_global_scale
-from .commingling_receipt import expert_role_indices
+from .activation_operators import candidate_scale_group_k, e2m1_multiclass_supported, requires_input_global_scale
+from .commingling_receipt import ScaleRung, expert_role_indices
 from .pact_campaign_roles import dense_source_slices, format_lane
-from .pact_continuous_surface import B2Curve, Choice, WireCatalog, plan_ondemand_wire_targets, water_fill
+from .pact_continuous_surface import B2Curve, Choice, WireCatalog, plan_ondemand_wire_targets, water_fill, wire_target
 from .pact_frontier_acquisition import propose
 from .pact_release_schedule import measured_class_count, share_releases as share_releases
 from .pact_expert_classes import RoutedStorage, prepare_expert_partition
@@ -62,14 +62,15 @@ def _operator_menu(module, op, info, curves, storage, max_classes, resident_anch
         slices = dense_source_slices(info)
         physical = replace(op, role_rows=tuple(n for group in slices for n in group))
         owners = [i for i, group in enumerate(slices) for _ in group]
+        groups = [dict(c.scale_groups) for c in curves]
         def size(qs):
-            return _dense_window_bytes(physical, [qs[i] for i in owners])
+            return _dense_window_bytes(physical, [op.rung(qs[i], groups[i].get(qs[i])) for i in owners])
     lut = routed and storage.uses_tables
     for q, size_measured in resident_anchors.items():
         if not lut and size([q]*len(curves)) != size_measured:
             raise ValueError(f"{module} R{q}: resident formula differs from Stage 2 census")
     def option(qs, ms=None):
-        return Choice({c.unit:op.candidate(q) for c,q in zip(curves,qs,strict=True)},
+        return Choice({c.unit:c.format_at(q) for c,q in zip(curves,qs,strict=True)},
                       fsum(c.prediction(q) for c,q in zip(curves,qs,strict=True)), size(qs), ms)
     uniform = [option([q]*len(curves), affine[q]["latency_ms"] if q in affine else None) for q in common]
 
@@ -81,7 +82,7 @@ def _operator_menu(module, op, info, curves, storage, max_classes, resident_anch
         partition = prepare_expert_partition(by_name, storage, max_classes=max_classes)
         def select(price):
             profiles, size_bytes, loss = partition(price)
-            assignments = {op.role_order[i]:op.candidate(q)
+            assignments = {op.role_order[i]:curves[i].format_at(q)
                            for triple,(a,b) in zip(triples,profiles.tolist(),strict=True)
                            for i,q in zip(triple,(a,a,b),strict=True)}
             return Choice(assignments, loss, size_bytes)
@@ -167,7 +168,7 @@ def _table_floor(domain, inventory):
 @lru_cache(maxsize=128)
 def _routed_floors(storage, gates, downs, multi):
     """Isolate the producer's table and second-class costs from the rate differences."""
-    q13, q2 = (tuple(format_lane(f)[2] for f in menu) for menu in (gates, downs))
+    q13, q2 = (tuple(map(_coordinate, menu)) for menu in (gates, downs))
     b13, b2 = storage.marginal_bytes(q13, q2)
     m13, m2 = min(b13), min(b2)
     count = len(storage.table_keys)
@@ -197,7 +198,7 @@ def _prepare_lane(name, reference, op, info, members, costs, catalog, request, b
     for curve, role in zip(curves, info["source_roles"], strict=True):
         measured = costs[curve.unit][reference] if static else None
         for q, digest in curve.wires:
-            fmt = op.candidate(q)
+            fmt = curve.format_at(q)
             cell = costs[curve.unit][fmt]
             if static and (cell["input_global_scale"], cell["input_scales_sha256"]) != (
                     measured["input_global_scale"], measured["input_scales_sha256"]):
@@ -218,7 +219,10 @@ def _prepare_lane(name, reference, op, info, members, costs, catalog, request, b
         raise ValueError(f"{name}: no uniform resident census")
     storage = None
     if op.structure == "routed_moe":
-        storage = _routed_storage(op, info, request["platform"])
+        groups = {c.scale_groups for c in curves}
+        if len(groups) != 1:
+            raise ValueError(f"{name}: routed rate interpolation requires one scale group per rate")
+        storage = replace(_routed_storage(op, info, request["platform"]), scale_groups=groups.pop())
     elif not request["platform"].startswith("sm_"):
         raise ValueError("continuous dense residency requires a captured CUDA lane")
     from .tessera_menu import tessera_shape_legal
@@ -251,10 +255,16 @@ def _latency_prices(rows, module, phase, op, scope_digest):
     return {p["q256"]: p for p in matches[0]["prices"]} if matches else {}
 
 
+def _coordinate(fmt):
+    q = format_lane(fmt)[2]
+    k = candidate_scale_group_k(fmt)
+    return ScaleRung(q, k) if k else q
+
+
 def _routed_price(storage, units, formats, wires):
     """Return the exact producer price or a single-table floor while any wire is absent."""
     triples = expert_role_indices(tuple(units))
-    rates = [format_lane(fmt)[2] for fmt in formats]
+    rates = [_coordinate(fmt) for fmt in formats]
     profiles = [(rates[g], rates[d]) for g,_,d in triples]
     exact = True
     if storage.uses_tables:
@@ -495,6 +505,11 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
             multi = storage.platform == "sm_121" and (family != "TESSERA_E2M1_K2" or e2m1_multiclass_supported())
             block.setdefault("class_limits", {})[family, operator] = max_classes if multi else 1
         domain = {}
+        recipes = defaultdict(list)
+        for fmt in planned.get(name, ()):
+            if format_lane(fmt)[:2] == (family, operator):
+                recipes[format_lane(fmt)[2]].append(fmt)
+        explicit = any(candidate_scale_group_k(f) for fs in recipes.values() for f in fs)
         for i, unit in enumerate(op.role_order):
             role = expert_projection_name(unit) if routed else None
             rates = continuous_domain(family, op.structure, operator, role).rates
@@ -504,12 +519,11 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
             group = []
             excluded = {}
             for q in rates:
-                f = op.candidate(q)
                 reason = "serving" if q not in coverage[key] else "geometry" if q not in permitted else None
                 if reason:
                     excluded.setdefault(reason, []).append(q)
                 else:
-                    group.append(f)
+                    group.extend(recipes.get(q, ()) if explicit else (op.candidate(q),))
             for reason, qs in excluded.items():
                 exclusions.append(dict(version=1, scope=scope, unit=unit, family=family, activation_contract=operator,
                                        rates=qs, reason=reason))
@@ -583,7 +597,7 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
                     key, module = owners[0]
                     op = receipt.scope.operators[key]
                     if (len(owners) != 1 or row["time_source"] != "measured_whole_tuple"
-                            or op.role_order != tuple(members[name]) or tuple(map(op.candidate, op.reference_rungs)) != formats
+                            or op.role_order != tuple(members[name]) or op.formats != formats
                             or any(receipt.whole_tuple_ticks(p, ((key, module),)) != Fraction(row["phase_ms"][p])*receipt.ticks_per_ms
                                    for p in receipt.scope.phases)):
                         raise ValueError("routed assignment differs from its measured tuple")
@@ -627,5 +641,4 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
     return dict(schema="prismaquant.pact_continuous_proposals.v1", scope_sha256=scope,
                 currency="pact_v2_b2", proposals=proposals, acquisition=report,
                 qualified_formats={n: sorted(fs) for n, fs in qualified.items()}, missing_evals=report["missing_evals"],
-                missing_wires=sorted((n, family, q) for n, f in report["missing_wires"]
-                                     for family, _, q in [format_lane(f)]), next_batches=report["next_batches"])
+                missing_wires=sorted(wire_target(n, f) for n, f in report["missing_wires"]), next_batches=report["next_batches"])

@@ -104,6 +104,20 @@ def test_byte_and_latency_caps_and_winning_wire_union(tmp_path):
         water_fill(menus,29)
 
 
+def test_scaled_anchors_retain_recipe_and_wire_targets(tmp_path):
+    from prismaquant.commingling_receipt import ScaleRung
+
+    low, high = f"{FP4}_R256_S256@{NVFP4_T2}", f"{FP4}_R768_S16@{NVFP4_T2}"
+    rows = {low:dict(b2=10, shape=[256,256]), high:dict(b2=1, shape=[256,256])}
+    curve = B2Curve.fit("u", FP4, "dense", NVFP4_T2, rows)
+    assert [curve.selection(q)["format"] for q in curve.rates] == [low, high]
+    aliases = [{"u":f} for f in (low, low.split("@")[0], low.replace("S256", "S16"))]
+    assert plan_ondemand_wire_targets(aliases, {}, directory=tmp_path) == [("u",FP4,256,16), ("u",FP4,256,256)]
+    storage = RoutedStorage(FP4, NVFP4_T2, "sm_121", None, 256, 256, (("a"*64,)*3,))
+    q = ScaleRung(512, 256)
+    assert storage.parts([(q,q)])[0] == storage.parts([(512,512)])[0] - 3 * 1920
+
+
 def experts():
     curves = {}
     for e, weight in enumerate((8.,1.,16.,2.)):

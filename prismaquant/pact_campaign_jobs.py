@@ -667,7 +667,8 @@ def _wire_estimate(inputs, blocks, shapes, recipes):
 def _wire_platforms(groups, platforms, plan, blocks, speeds, scheduled):
     shaped = all("rows" in u and "cols" in u for u in plan.get("expert_units", {}).values())
     shapes = wire_unit_shapes(plan) if shaped else {}
-    recipes = {fmt: (entry["grid"], entry["q256"]) for fmt, entry in plan.get("format_entries", {}).items()}
+    recipes = {fmt: (entry["grid"], entry["q256"], entry.get("scale_group_k", plan.get("scale_group_k")))
+               for fmt, entry in plan.get("format_entries", {}).items()}
     capacity = {p: sum((h.relative_speed(speeds) for h in WIRE_HOSTS[p]), 0.0) for p in platforms}
     for p, cap in capacity.items():
         require(isfinite(cap) and cap > 0, f"invalid wire speed capacity for {p}")

@@ -663,7 +663,10 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                 permitted = set(allowed_formats_for_tier(tier, [op.candidate(q) for q in coverage[key]]))
                 coverage[key] = {q for q in coverage[key] if op.candidate(q) in permitted}
             if "allowed_formats" in spec:
-                coverage[key] = {q for q in coverage[key] if op.candidate(q) in spec["allowed_formats"]}
+                from .pact_campaign_roles import format_lane
+                covered = {format_lane(f)[2] for f in spec["allowed_formats"] if f.startswith("TESSERA_")
+                           and format_lane(f)[:2] == (op.family, op.activation_contract)}
+                coverage[key].intersection_update(covered)
         draw = fit_capture = None
         if "adaptive" in continuous:
             require(planned, "adaptive prices require a pinned topology")
@@ -678,7 +681,9 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                                                         "temperature", "seq_len", "total_seqs")])
             adaptive = dict(continuous["adaptive"])
             require(is_sha256hex(draw), "invalid Stage 1 fit identity")
-            adaptive["candidate_formats"] = {n: [f for _, f in b.candidate_formats] for n, b in planned_blocks.items()}
+            adaptive["candidate_formats"] = {n: [f for _, f in b.candidate_formats
+                                                 if "allowed_formats" not in spec or f in spec["allowed_formats"]]
+                                             for n, b in planned_blocks.items()}
             if adaptive.get("features") or adaptive.get("pilot"):
                 stage1 = catalog_doc.get("stage1_inputs", {})
                 require(stage1.get("plan_inputs", {}).get("sha256") == receipt.scope.profile_sha256

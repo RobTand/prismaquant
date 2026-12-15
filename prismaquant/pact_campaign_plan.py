@@ -570,6 +570,7 @@ def campaign_plan_documents(spec, base):
         if explicit_head:
             menus = _bind_head_alias(menus, head_aliases, head_recipe)
             manifest = _bind_head_alias(manifest, head_aliases, head_recipe)
+    if head_recipe or any(candidate_scale_group_k(fmt) for menu in menus.values() for fmt in menu):
         menus = {key: [candidate_format(fmt) for fmt in formats] for key, formats in menus.items()}
         manifest = {name: candidate_format(fmt) for name, fmt in manifest.items()}
         if head_recipe in menus and head_recipe in manifest:
@@ -968,6 +969,10 @@ def export_plan(spec, base, output):
         for mod, fmt in mtp["formats"].items():
             require(tier_admits(edition, fmt, fixed=True), f"{edition} excludes MTP format {fmt} at {mod}")
         entries.update(mtp["entries"])
+    if "scale_group_k" in inputs and any(map(candidate_scale_group_k, inputs.get("format_entries", {}))):
+        for tensor, entry in entries.items():
+            if isinstance(entry, dict) and entry["grid"] == "E2M1x2" and "scale_group_k" not in entry:
+                entries[tensor] = dict(entry, scale_group_k=inputs["scale_group_k"])
     from tessera.serving_plan import validate_serving_plan
     validate_serving_plan(entries)
     write(output, "plan.json", indent2_json_file_bytes(entries))

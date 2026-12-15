@@ -276,7 +276,7 @@ def _realized_wire_formats(prices, schedule, receipt, plan, receipt_dir):
                 info = manifest["modules"].get(source, {})
                 size = info.get("container_bytes")
                 require(type(size) is int and size == frames[module], f"{name}: manifest bytes differ for {module}")
-                fmt = manifest_format(info)[0] if "family" in info else info.get("format")
+                fmt = manifest_format(mapped.get(module, info))[0] if "family" in info else info.get("format")
                 require(info.get("format", fmt) == fmt == expected, f"{name}: manifest format differs for {module}")
     return set(fixed.values()).union(fmt for menu in schedule.blocks for option in menu for fmt in option.assignment.values())
 
