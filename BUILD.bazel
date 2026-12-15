@@ -20197,6 +20197,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/activation_operators",
         ":prismaquant/companion_ple",
         ":prismaquant/digests",
         ":prismaquant/file_identity",

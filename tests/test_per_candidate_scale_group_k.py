@@ -7,20 +7,20 @@ from tessera.metadata import NVFP4_T2
 
 from prismaquant import activation_operators as operators
 from prismaquant.activation_operators import base_rate_format, candidate_format, candidate_scale_group_k, weight_format
-from prismaquant.commingling_receipt import ScaleRung
+from prismaquant.commingling_receipt import OperatorScope, ScaleRung
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from prismaquant.format_registry import get_format
 from prismaquant.pact_campaign_plan import format_entry
 from prismaquant.pact_campaign_roles import format_lane, module_role_formats, role_expert_metadata
 from prismaquant.pact_platform_tiers import format_operator
 from prismaquant.pact_v2_binder import WorkloadCaps, decode_workload, replay_pareto_v2, solve_and_publish_v2
-from prismaquant.pact_v2_mixed_domain import DenseMixedSpec, _dense_window_bytes, _routed_total, routed_profiles
+from prismaquant.pact_v2_mixed_domain import DenseMixedSpec, RoutedMixedSpec, _dense_window_bytes, _routed_total, routed_profiles
 from prismaquant.pact_v2_schedule_builder import BlockTopology, ModelTopology, build_physical_schedule, write_physical_schedule
 from prismaquant.tessera_formats import (
     artifact_bpp, lut_scale_bits_q256, lut_scale_bytes, parse_tessera_format_name, wire_overhead_q256,
 )
 from prismaquant.tessera_legal_domain import byte_account
-from tests.pact_mixed_fixtures import backing, controls, seal, setup_scope, trial
+from tests.pact_mixed_fixtures import backing, controls, routed_case, seal, setup_scope, trial
 from tests.pact_timing_fixtures import pin_dense_controls
 from tests.pact_v2_fixtures import D, FP4
 
@@ -92,6 +92,7 @@ def test_same_rate_experts_have_distinct_scale_profiles(monkeypatch):
     with pytest.raises(ValueError, match="mixed scale_group_k"):
         routed_profiles(FP4, tuple(units.values()), 256, [512]*6, scale_groups=[256]*3+[16]*3)
 
+    legacy = _routed_total(FP4, NVFP4_T2, None, 1, 256, 256, (((512, 512), 2),))
     def build(rates, *, scale_group_k):
         assert rates == {"w13": [[512,512]]*2, "w2": [[512]]*2}
         assert scale_group_k == {"w13": [[256,256],[16,16]], "w2": [[256],[16]]}
@@ -103,9 +104,21 @@ def test_same_rate_experts_have_distinct_scale_profiles(monkeypatch):
     assert list(formats.values()) == [FP4 + "_R512_S256"] * 3 + [FP4 + "_R512_S16"] * 3
     profiles = routed_profiles(FP4, tuple(units.values()), 256, [512]*6, scale_groups=[256]*3+[16]*3)
     assert len(set(profiles)) == 2
+    mixed = _routed_total(FP4, NVFP4_T2, None, 1, 256, 256, tuple((p, 1) for p in profiles))
+    assert mixed == legacy - 3 * (2048 - 128) + 2 * 4
     roles[1]["scale_group_k"] = 16
     with pytest.raises(ValueError, match="gate and up"):
         role_expert_metadata(roles)
+
+
+def test_scope_keeps_default_group_separate_from_format_identity(tmp_path):
+    raw = setup_scope(tmp_path, "pair", ("gate", "up"), [512], family=FP4, contract=NVFP4_T2)
+    row = raw["scope"]["operators"]["512/pair"]
+    op = OperatorScope.parse(dict(row, default_scale_group_k=128, reference_scale_group_k=[None, 64]))
+    assert op.coordinates == (ScaleRung(512, 128, False), ScaleRung(512, 64))
+    assert op.formats == (f"{FP4}_R512@{NVFP4_T2}", f"{FP4}_R512_S64@{NVFP4_T2}")
+    with pytest.raises(ValueError, match="ambiguous"):
+        op.candidate(512)
 
 
 def test_scale_budget_solve_and_replay(tmp_path):
@@ -149,3 +162,34 @@ def test_scale_budget_solve_and_replay(tmp_path):
     assert (point["resident_by_rank"], point["wire_bytes"], point["phase_ticks"]) == ([cap], wire, [14])
     encoded = codec.encoded(doc)
     assert len(replay_pareto_v2(doc, encoded, bytes_sha256hex(encoded), point_id=None, **inputs)) == 1
+
+
+def test_per_expert_budget_solve(tmp_path, monkeypatch):
+    from tessera import expert_classes
+
+    receipt, ref, (use,), losses, blobs, size = routed_case(tmp_path, FP4, 2, True, scale_groups=(256,16))
+    module = use.module
+    low, high = (f"{FP4}_R{q}_S{k}@{NVFP4_T2}" for q,k in ((768,256),(1024,16)))
+    cap = size([(768,768),(1024,1024)]) - 3*1920
+    topology = ModelTopology((BlockTopology(0,module,module,use.members,"input",module),),())
+    original = expert_classes.build_expert_metadata
+    def build(rates, *, scale_group_k=None):
+        if scale_group_k:
+            assert scale_group_k == {g:[[256 if q == 768 else 16 for q in row] for row in rows]
+                                     for g,rows in rates.items()}
+        return original(rates)
+    monkeypatch.setattr(operators, "e2m1_per_class_scale_group_k_supported", lambda: True)
+    monkeypatch.setattr(expert_classes, "build_expert_metadata", build)
+    built = build_physical_schedule(topology, receipt, losses, {(module,low):212, (module,high):218},
+        {(D,use.operator):100, (D,"1024/"+module):101}, candidate_formats=[("768",low),("1024",high)],
+        mixed_specs={0:RoutedMixedSpec("per_expert")}, role_blob_bytes=blobs, byte_scope="frames")
+    inputs = dict(receipt=ref, expected_scope=ref.read_json()["scope"], workload=decode_workload(),
+                  schedule=write_physical_schedule(built,tmp_path/"schedule"),
+                  caps=WorkloadCaps(215,(cap,),None,None), objective="decode_ms")
+    doc = solve_and_publish_v2(**inputs)
+    assert doc["status"] == "complete", doc
+    point, = doc["points"]
+    assert point["assignment"] == {m:low if i < 3 else high for i,m in enumerate(use.members)}
+    assert (point["resident_by_rank"], point["wire_bytes"]) == ([cap], 215)
+    raw = codec.encoded(doc)
+    assert len(replay_pareto_v2(doc, raw, bytes_sha256hex(raw), point_id=None, **inputs)) == 1

@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from . import io_rs
+from .activation_operators import candidate_scale_group_k
 from .ngram_source import table_tensors, validate_table_headers
 from .companion_ple import require_universal_ple, write_into as write_companion_ple
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
@@ -235,7 +236,7 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
                     runtime = (plan["embedding"]["runtime_module"] if plan.get("embedding") and block == plan["embedding"]["owner"]
                                else plan["mtp_plan"]["runtime_modules"][block] if plan.get("mtp_plan") and block in plan["mtp_plan"]["runtime_modules"]
                                else plan["runtime_modules"][block])
-                    pending[name] = (parts, {native: original}, {group: scheme}, role_units, runtime)
+                    pending[name] = (parts, {native: original}, {group: scheme}, role_units, runtime, info["role_formats"])
             require_used_tables(tables, arm_refs)
             require_priced_alphabets(priced, deployed_modules, doc, refs=arm_refs)
             require(all(not name.endswith((".wire", ".wire_bytes", ".input_global_scale", ".trellis_input_global_scale"))
@@ -248,20 +249,17 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
                 if (lookup, "BF16") not in pruned:
                     name = expected[lookup, "BF16"]
                     if name not in shards:
-                        pending[name] = (tensor_parts(frozen, mapped, [tensor], headers), {}, {}, None, emb["runtime_module"])
+                        pending[name] = (tensor_parts(frozen, mapped, [tensor], headers), {}, {}, None, emb["runtime_module"], None)
             swapped = remainder & mtp_parts.keys()
             parts = tensor_parts(frozen, mapped, remainder - swapped, headers) | {name: mtp_parts[name] for name in swapped}
             expected_body = fixed_source["bytes"].keys() - fixed_source["ple_weight_map"].keys()
             require_fixed_source_bytes({name: fixed_source["bytes"][name] for name in expected_body},
                                        {name: end - begin for name, (_, (_, begin, end)) in parts.items()})
             require_fixed_source_identity(fixed_source["tensors"], passthrough_identity(frozen, mapped, remainder - swapped))
-            for name, (parts_i, modules, schemes, role_units, runtime) in pending.items():
+            for name, (parts_i, modules, schemes, role_units, runtime, formats) in pending.items():
                 shards[name] = _put_shard(root, recipe, name, parts_i, modules=modules, groups=schemes, role_units=role_units)
-                if role_units:
-                    source, = modules
-                    formats = next(info["role_formats"] for info in deployed_modules.values() if info["source_module"] == source)
-                    if any("_S" in f for f in formats.values()):
-                        recipe[name]["role_formats"] = formats
+                if role_units and any(map(candidate_scale_group_k, formats.values())):
+                    recipe[name]["role_formats"] = formats
                 if runtime not in modules:
                     recipe[name]["runtime_module"] = runtime
             if components is None:

@@ -4,7 +4,7 @@ from dataclasses import asdict, replace
 from fractions import Fraction
 from math import isfinite, prod
 
-from .commingling_receipt import candidate_rung, load_commingling_penalties
+from .commingling_receipt import load_commingling_penalties
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, is_sha256hex
 from .pact_campaign_io import (
     Wave2CRecords, catalog_roles, cell_attests_launch, pin, pinned_bytes, read_pin, recorded_wave2c, recorded_wave2c_runtime,
@@ -630,7 +630,8 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                                       scales, assignment=option.assignment)
                 if use not in censuses:
                     censuses[use] = UniformCensuses(receipt, use)
-                rates = [candidate_rung(f, format_entry(f)["q256"]) for f in map(option.assignment.__getitem__, use.members)]
+                rates = [op.rung(row["q256"], row.get("scale_group_k"))
+                         for row in map(format_entry, map(option.assignment.__getitem__, use.members))]
                 size, lanes = modeled_use(censuses[use], rates, option.time_source, phases, use)
                 require(option.resident_bytes[op.rank] == size, "modeled census differs from schedule")
                 references.append(key)

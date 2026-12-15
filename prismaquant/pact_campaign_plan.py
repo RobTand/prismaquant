@@ -1156,6 +1156,8 @@ def deployed(plan, topo, manifest, *, config=None, files=None, contract=None):
     expected = {b["module"]: b["members"] for b in topo["blocks"]} if topo is not None else {}
     fixed = {m: fmt for m, fmt in topo["fixed_wire_manifest"].items()
              if fmt not in ("BF16", "PASSTHROUGH")} if topo is not None else {}
+    menus = {b["module"]: {f for _, f in b["candidate_formats"]} for b in (topo or {}).get("blocks", ())
+             if b.get("candidate_formats")}
     extra_fixed = sidecar_formats(plan)
     emb = plan.get("embedding")
     if emb and "formats" in emb and emb["owner"] in manifest["modules"]:
@@ -1209,7 +1211,7 @@ def deployed(plan, topo, manifest, *, config=None, files=None, contract=None):
             slices = _qkvz_sources(plan, module, grouped, native)
             require([(r["tensor"], r.get("role")) for r in info["roles"]] == slices, f"{module}: invalid QKVZ slices")
         require(module not in modules, "ambiguous producer module")
-        candidates = plan.get("format_entries", {})
+        candidates = (fixed[module],) if module in fixed else menus.get(module, plan.get("format_entries", {}))
         if emb and module == emb["owner"]:
             candidates = embedding_entries(emb)
         elif mtp and module in mtp["formats"]:

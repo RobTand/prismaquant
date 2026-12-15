@@ -116,12 +116,13 @@ def wire_cells(module, info, block, specs, catalog, costs, wire, blobs, *, direc
                                          cached_blob_sha256=v["blob_sha256"], blob_bytes=stored_bytes(v))
                     for r, v in zip(group, parts, strict=True)]
             for row, record in zip(rows, parts, strict=True):
+                group_k = record.get("identity", {}).get("recipe", {}).get("scale_group_k")
+                row.pop("scale_group_k", None)
                 if "scale_group_k" in entry:
-                    row["scale_group_k"] = entry["scale_group_k"]
-                elif "scale_group_k" in row:
-                    recipe = record.get("identity", {}).get("recipe", {})
-                    if "scale_group_k" in recipe:
-                        row["scale_group_k"] = recipe["scale_group_k"]
+                    require(group_k in (None, entry["scale_group_k"]), f"{unit}/{fmt}: catalog scale_group_k differs")
+                    group_k = entry["scale_group_k"]
+                if group_k is not None:
+                    row["scale_group_k"] = group_k
             if routed:
                 rows[0]["blob_bytes"] += headers[i]
             cells[unit, fmt] = rows, ([sum(rank[start:start+len(group)]) for rank in local] if local else [])

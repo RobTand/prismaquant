@@ -140,7 +140,7 @@ class UniformCensuses:
             perm = role_permutation(op.role_order, other.role_order, op.structure, module=use.module)
             if perm is None or role_permutation(use.members, other.role_order, op.structure, module=use.module) != perm:
                 continue
-            rungs = tuple(other.coordinates[j] for j in perm)
+            rungs = tuple(map(other.coordinates.__getitem__, perm))
             rows = tuple(other.role_rows[j] for j in perm)
             self.exact[rungs].append((key, rows, perm))
             if (len(set(rungs)) == 1 and
@@ -158,7 +158,7 @@ class UniformCensuses:
 
     def domain(self, rates):
         """Expand each timing coordinate to its measured weight candidates."""
-        return {rung for q in rates for rung in ([a for a in self.anchors if rate_of(a) == q] or [q])}
+        return {rung for q in rates for rung in ([a for a in self.anchors if rate_of(a) == q] or [self.op.rung(q, None)])}
 
     def tables(self, rungs):
         if self.op.activation_contract == FP8_T2:
@@ -353,6 +353,7 @@ def _profile_key(profile):
 
 
 def _routed_total(family, contract, library, degree, hidden, intermediate, counts, copies=1):
+    require_routed_scale_groups(scale_of(q) for pair, _ in counts for q in pair)
     if family == "TESSERA_E2M1_K2" and len(counts) > 1:
         coverage.require(e2m1_multiclass_supported(),
                          "E2M1 routed stack serves one expert class on this Tessera runtime")

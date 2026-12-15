@@ -498,7 +498,8 @@ def module_role_formats(module, unit_by_tensor, *, candidates=()):
     if "scale_group_k" in module:
         lut_scale_bits_q256(module["scale_group_k"])
     formats = {}
-    groups = {r.get("scale_group_k", module.get("scale_group_k", 16)) for r in module["roles"]}
+    groups = [r.get("scale_group_k", module.get("scale_group_k", 16)) for r in module["roles"]]
+    varied = any(k != groups[0] for k in groups)
     for role in module["roles"]:
         unit = unit_by_tensor[role["tensor"]]
         if role.get("family", family) != family or role.get("grid", grid) != grid or role.get("activation_contract", contract) != contract:
@@ -512,7 +513,7 @@ def module_role_formats(module, unit_by_tensor, *, candidates=()):
                     lut_scale_bits_q256(scale_group_k)
             except TesseraFormatError as exc:
                 raise ValueError(f"{exc} at {unit}") from exc
-            if module.get("scale_group_k", scale_group_k) != scale_group_k:
+            if not varied and module.get("scale_group_k", scale_group_k) != scale_group_k:
                 raise ValueError(f"manifest role changes scale_group_k at {unit}")
         q256 = role["q256"]
         if type(q256) is not int or q256 <= 0:
@@ -520,15 +521,15 @@ def module_role_formats(module, unit_by_tensor, *, candidates=()):
         fmt = candidate_format(f"{weight}_R{q256}", contract)
         if weight == "TESSERA_E2M1_K2" and ("scale_group_k" in role or "scale_group_k" in module):
             scaled = candidate_format(fmt, scale_group_k=scale_group_k)
-            if scaled in candidates or (len(groups) > 1 and fmt not in candidates):
+            if scaled in candidates or (varied and fmt not in candidates):
                 fmt = scaled
         if formats.setdefault(unit, fmt) != fmt:
             raise ValueError(f"dense slices disagree on q256 at {unit}")
     matrix = (routed_rungs((r["expert"], r["role"], r["q256"]) for r in module["roles"])
               if module.get("structure") == "routed_moe" else None)
     validate_role_formats(formats, matrix=matrix)
-    if matrix and len(groups) > 1:
-        role_expert_metadata(module["roles"])
+    if varied and (matrix or "source_layout" in module):
+        role_expert_metadata(module["roles"], default_k=module.get("scale_group_k", 16))
     return formats, contract
 
 

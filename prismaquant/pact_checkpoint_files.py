@@ -487,7 +487,8 @@ def verify_manifest_formats(filename, row, expected, mixed_formats, config):
             f"role unit roster differs in shard {filename}")
     candidates = row.get("role_formats", {}).values() if mixed else (expected,)
     formats, _ = module_role_formats(module, units, candidates=candidates)
-    require(block_format_key(formats) == expected and (not mixed or min(formats.values()) == mixed_formats[expected]),
+    require(block_format_key(formats) == expected and row.get("role_formats", formats) == formats
+            and (not mixed or min(formats.values()) == mixed_formats[expected]),
             f"frame format differs in shard {filename}")
     return dict(role_formats_sha256=expected, role_units=units) if mixed else {}
 
@@ -497,7 +498,8 @@ def _verify_expert_rates(name, module, declared):
 
     matrix = routed_rungs((r["expert"], r["role"], r["q256"]) for r in module["roles"])
     rates = {"w13": [row[:2] for row in matrix], "w2": [row[2:] for row in matrix]}
-    metadata = role_expert_metadata(module["roles"], default_k=module.get("scale_group_k", 16), target=name)
+    metadata = role_expert_metadata(module["roles"], default_k=module.get("scale_group_k", 16), target=name,
+                                    declared=any("scale_group_k" in c for c in module["expert_classes"]))
     ids = metadata["expert_ids"]
     slots = {expert: slot for slot, expert in enumerate(ids)}
     require(all(codec.encoded(module[key]) == codec.encoded(value) == codec.encoded(declared[key])

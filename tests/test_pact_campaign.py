@@ -3302,7 +3302,7 @@ def test_workload_checks_batch_context_and_all_ranks():
     scope = SimpleNamespace(tensor_parallel=2, phases={phase:SimpleNamespace(M=4,batch_size=2,context_length=2)},
         operators={f"op{i}":SimpleNamespace(rank=i,modules=("module",), launches={phase:("kernel","native")},
                                            activation_contract="BF16", structure="dense", reference_rungs=(1024,),
-                                           candidate=lambda r: f"TESSERA_BF16_K1_R{r}") for i in range(2)})
+                                           formats=("TESSERA_BF16_K1_R1024",)) for i in range(2)})
     windows = [[10,11,12,13],[20,21,22,23]]
     coords = {phase:dict(windows=[1,0],context_length=2)}
     record = dict(symbol="kernel",decoder="native",platform="chip",contract="BF16")

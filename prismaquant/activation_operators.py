@@ -173,14 +173,14 @@ def require_routed_scale_groups(groups):
         raise ValueError("Tessera does not support mixed scale_group_k within one routed stack")
 
 
-def routed_expert_metadata(rates, groups, **kwargs):
+def routed_expert_metadata(rates, groups, *, declared=False, **kwargs):
     """Send expert-major scale matrices only for a mixed stack."""
     from tessera.expert_classes import build_expert_metadata
 
     if any(g != u for g, u in groups["w13"]):
         raise ValueError("gate and up must share one scale_group_k")
     values = {k for rows in groups.values() for row in rows for k in row}
-    if len(values) > 1:
-        require_routed_scale_groups(values)
+    require_routed_scale_groups(values)
+    if len(values) > 1 or (declared and e2m1_per_class_scale_group_k_supported()):
         kwargs["scale_group_k"] = groups
     return build_expert_metadata(rates, **kwargs)

@@ -23,7 +23,7 @@ from typing import Any, Literal, NamedTuple, TypeVar
 from .contract_checks import Contract, unique_json_object
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex
 from .staged_manifest import open_regular
-from .activation_operators import FP8_T2, candidate_format, candidate_scale_group_k, e2m1_multiclass_supported, resolve_activation_contract
+from .activation_operators import FP8_T2, candidate_format, e2m1_multiclass_supported, resolve_activation_contract
 from .tessera_legal_domain import CONTROL_FAMILIES, PRIMARY_FAMILIES
 
 __all__ = [
@@ -132,6 +132,8 @@ def _scope_mapping(value):
             omitted = ("activation_contract",)
         if not value.reference_scale_group_k:
             omitted += ("reference_scale_group_k",)
+        if value.default_scale_group_k is None:
+            omitted += ("default_scale_group_k",)
     elif isinstance(value, ComminglingScope):
         omitted = tuple(k for k in ("serving_source_sha256", "runtime_image") if getattr(value, k) is None)
         if value.graph_mode == "none":
@@ -275,11 +277,7 @@ def role_permutation(
 class ScaleRung(NamedTuple):
     q256: int
     scale_group_k: int
-
-
-def candidate_rung(fmt, rate):
-    k = candidate_scale_group_k(fmt)
-    return ScaleRung(rate, k) if k else rate
+    explicit: bool = True
 
 
 def rate_of(rung):
@@ -306,17 +304,23 @@ class OperatorScope:
     launches: Mapping[str, LaunchPair]
     activation_contract: str | None = None
     reference_scale_group_k: tuple[int | None, ...] = ()
+    default_scale_group_k: int | None = None
 
     @property
     def format_scope(self):
         return self.family, self.coordinates, self.activation_contract
 
+    def rung(self, q, k):
+        if k:
+            return ScaleRung(q, k)
+        return ScaleRung(q, self.default_scale_group_k, False) if self.default_scale_group_k else q
+
     @property
     def coordinates(self):
-        if not self.reference_scale_group_k:
+        if not self.reference_scale_group_k and not self.default_scale_group_k:
             return self.reference_rungs
-        return tuple(ScaleRung(q, k) if k else q
-                     for q, k in zip(self.reference_rungs, self.reference_scale_group_k, strict=True))
+        groups = self.reference_scale_group_k or (None,) * len(self.reference_rungs)
+        return tuple(map(self.rung, self.reference_rungs, groups))
 
     @property
     def formats(self):
@@ -324,7 +328,7 @@ class OperatorScope:
 
     def format_for(self, rung):
         return candidate_format(f"{self.family}_R{rate_of(rung)}", self.activation_contract,
-                                scale_group_k=getattr(rung, "scale_group_k", None))
+                                scale_group_k=rung.scale_group_k if isinstance(rung, ScaleRung) and rung.explicit else None)
 
     def candidate(self, rung):
         if self.reference_scale_group_k:
@@ -336,7 +340,8 @@ class OperatorScope:
 
     @classmethod
     def parse(cls, raw):
-        d = _record_fields(cls, {"activation_contract": None, "reference_scale_group_k": (), **check.mapping(raw, where=cls.__name__)})
+        d = _record_fields(cls, {"activation_contract": None, "reference_scale_group_k": (),
+                                 "default_scale_group_k": None, **check.mapping(raw, where=cls.__name__)})
         check.require(d["structure"] in ("dense", "routed_moe"), "invalid operator structure")
         family = _bound_label(d["family"], _FAMILIES, "operator family")
         operator = d["activation_contract"]
@@ -354,6 +359,9 @@ class OperatorScope:
         for key in ("role_rows", "reference_rungs"):
             d[key] = tuple(_positive_coordinate(x, key) for x in _row_array(d[key], key))
             check.require(len(d[key]) == len(d["role_order"]), f"{key} differs from role_order width")
+        if "default_scale_group_k" in raw:
+            check.require(d["default_scale_group_k"] is not None, "missing default_scale_group_k")
+            candidate_format(f"{family}_R{d['reference_rungs'][0]}", scale_group_k=d["default_scale_group_k"])
         if "reference_scale_group_k" in raw:
             groups = tuple(_row_array(d["reference_scale_group_k"], "reference_scale_group_k"))
             check.require(family == "TESSERA_E2M1_K2" and len(groups) == len(d["role_order"]) and any(groups),
@@ -1113,7 +1121,7 @@ def _verify_measured_models(models, scope, timings):
                 perm = role_permutation(op.role_order, other.role_order, op.structure, module=module)
                 if perm is None:
                     continue
-                rungs = tuple(other.coordinates[i] for i in perm)
+                rungs = tuple(map(other.coordinates.__getitem__, perm))
                 coordinates = covered_coordinates(model, op, rungs)
                 if coordinates is not None:
                     check.require(model.ticks_for(coordinates, lane=model.lane) == ticks,

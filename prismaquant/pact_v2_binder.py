@@ -12,7 +12,7 @@ from pathlib import Path
 from threading import Lock
 
 from .commingling_receipt import (
-    ComminglingReceipt, LaunchPair, candidate_rung, check as receipt_check, exact_receipt_json, load_commingling_penalties, role_names_match, verify_coverage,
+    ComminglingReceipt, LaunchPair, rate_of, check as receipt_check, exact_receipt_json, load_commingling_penalties, role_names_match, verify_coverage,
 )
 from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, canonical_json
@@ -24,7 +24,7 @@ from .pact_exact_v2 import (
     PricedExecutionPlan, RankBytes, SolveResult, exact_column, price_assignment, select_balanced_workload_point,
     select_latency_aware_frontier_point, solve_pact_v2,
 )
-from .activation_operators import candidate_activation, resolve_activation_contract, validate_pact_rate
+from .activation_operators import candidate_activation, candidate_scale_group_k, resolve_activation_contract, validate_pact_rate
 from .tessera_formats import parse_tessera_format_name
 
 SCHEMA = "prismaquant.pact_frontier.v2"
@@ -364,7 +364,7 @@ def _bind_option(receipt, labels, option, whole_ticks, rank_owners, inventory, l
             if parsed:
                 coverage.require(resolve_activation_contract(op.family, candidate_activation(fmt)) == op.activation_contract,
                                  f"{member}/{fmt}: operator activation_contract mismatch")
-                rungs.append(candidate_rung(fmt, parsed[1]))
+                rungs.append(op.rung(parsed[1], candidate_scale_group_k(fmt)))
         formats = tuple(option.assignment[m] for m in binding.members)
         other_rungs = bool(rungs) and tuple(rungs) != op.coordinates
         if not other_rungs:
@@ -399,7 +399,7 @@ def _bind_option(receipt, labels, option, whole_ticks, rank_owners, inventory, l
                 coverage.require(model is not None and len(rungs) > 1 and len(binding.members) == len(option.assignment),
                                  f"{p}/{key}: missing whole-tuple lane model")
                 try:
-                    ticks = model.ticks_for(rungs, lane=op.launches[p])
+                    ticks = model.ticks_for(tuple(map(rate_of, rungs)), lane=op.launches[p])
                 except ValueError as exc:
                     raise CoverageError(f"{p}/{key}: {exc}") from exc
                 coverage.require(not receipt.scope.phases[p].single_token_decode or ticks > 0,

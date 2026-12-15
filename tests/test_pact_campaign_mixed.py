@@ -222,7 +222,7 @@ def test_routed_export_scale_groups(tmp_path, monkeypatch):
     members = [f"{module}.{e}.{p}_proj" for e in range(2) for p in ("gate", "up", "down")]
     choices = {m: FP4 + "_R512_S" + ("256" if i < 3 else "16") for i,m in enumerate(members)}
     with pytest.raises(ValueError, match="mixed scale_group_k"):
-        do_export(tmp_path, module, choices, routed=True)
+        do_export(tmp_path / "legacy", module, choices, routed=True)
     monkeypatch.setattr("prismaquant.activation_operators.e2m1_per_class_scale_group_k_supported", lambda: True)
     def validate(entries):
         entry = entries[module]
@@ -1438,7 +1438,7 @@ def test_adaptive_replay_intersects_captured_rates_with_the_requested_menu(tmp_p
                qualified_formats={"u":rates}, realized_formats={"m":rates[:3]}, **plan)
     prices = dict(inputs=inputs, input_directory=str(tmp_path), allowed_formats=rates[:3],
                   continuous_proposals=put("round", doc), adaptive_formats=doc["realized_formats"])
-    ops = {q:SimpleNamespace(modules=["m"], family=BF, reference_rungs=(q,), candidate=fmt) for q in (512,640,768)}
+    ops = {q:SimpleNamespace(modules=["m"], family=BF, coordinates=(q,), reference_rungs=(q,), candidate=fmt) for q in (512,640,768)}
     bound = SimpleNamespace(scope_digest="s", scope=SimpleNamespace(operators=ops, contract_sha256="c"))
     costs = {"u":dict.fromkeys(rates, {"b2":1})}
     def menu():

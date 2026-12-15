@@ -648,10 +648,12 @@ def _measure_arm(stage, spec, base, output):
         from prismaquant.pact_checkpoint_files import wire_census
         wires = wire_census(checkpoint, modules, manifest, binding)
         rank_files = []
+        from prismaquant.activation_operators import candidate_scale_group_k
+        from prismaquant.pact_campaign_plan import manifest_role_formats
+        fallback = plan.get("scale_group_k", 16)
+        mixed_defaults = fallback != 16 and any(map(candidate_scale_group_k, plan.get("format_entries", {})))
         for r in ranks:
             operators = {}
-            from prismaquant.activation_operators import candidate_scale_group_k
-            from prismaquant.pact_campaign_plan import manifest_role_formats
             for m,info in dispatched.items():
                 roles = info["source_roles"]
                 formats, _ = manifest_role_formats(info)
@@ -661,6 +663,7 @@ def _measure_arm(stage, spec, base, output):
                     role_order=info["member_order"], role_rows=info["local_role_rows"], columns=info["local_shape"][1],
                     reference_rungs=[p["q256"] for p in roles], alias=m,
                     **(dict(reference_scale_group_k=groups) if any(groups) else {}),
+                    **(dict(default_scale_group_k=fallback) if mixed_defaults and formats[0].startswith("TESSERA_E2M1_K2_") else {}),
                     launches={ph:[rr[m]["symbol"],rr[m]["decoder"]] for ph,rr in records[r].items()})
             census = dict(**inventories[r], native_extensions=extensions[r], measurement=measurement, operators=operators, arm=spec["arm"], checkpoint_manifest_sha256=manifest_ref["sha256"],
                 isolated_stream_prime_cycles=spec["isolated_stream_prime_cycles"], placement=spec["placement"],
