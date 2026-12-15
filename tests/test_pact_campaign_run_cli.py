@@ -425,11 +425,11 @@ def test_saved_status_and_replay_need_no_live_job_or_local_ledger(tmp_path, monk
         controller.run_campaign(spec, out, **kwargs)
     intent.write_bytes(original)
     root = Path(out) / "objects" / attempt["key"] / "1/result"
-    with monkeypatch.context() as patch:
+    with monkeypatch.context() as patch:  # The commit is not part of a node key, so another commit keeps the node.
         patch.setattr(dag_flux_backend.flux, "_source_git", lambda *_: "2" * 40)
-        assert controller.run_campaign(spec, out, dry_run=True, until="plan")["missing"] == ["plan"]
-    assert all(not p.stat().st_mode & 0o222 for p in [root, *root.iterdir()])
-    root.chmod(0o700)
+        assert controller.run_campaign(spec, out, dry_run=True, until="plan")["missing"] == []
+    # An internal stage tree is not sealed. A removed file still changes its path and size fingerprint.
+    assert all(p.stat().st_mode & 0o200 for p in [root, *root.iterdir()])
     (root / "topology.json").unlink()
     assert pact_campaign.main(["run", spec, out, "--dry-run", "--until", "plan"]) == 2
     assert "output tree changed" in capsys.readouterr().out
