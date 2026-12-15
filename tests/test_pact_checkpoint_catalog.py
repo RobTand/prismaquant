@@ -3876,15 +3876,17 @@ def test_authenticate_frames_checks_plan_tp_embedding_length_on_ep(tmp_path):
 
     owner = "model.embed_tokens"
     fmt = "TESSERA_E2M1_K2_R896"
-    plan = dict(tensor_parallel=1, expert_parallel=2, stacks={"m": {"experts": 2}}, fixed_members={},
+    plan = dict(tensor_parallel=1, expert_parallel=2, stacks={"m": {"source": "m", "experts": 2}},
+                producer_modules={owner: owner}, runtime_modules={"m": "m", owner: owner}, fixed_members={},
                 embedding=dict(owner=owner, runtime_module=owner, formats=[fmt],
                                resident_bytes_by_rank={fmt: [100]}))
-    topology = dict(blocks=[dict(module=owner, members=[owner])], fixed_wire_manifest={})
+    topology = dict(blocks=[dict(module="m", members=["m.e0"]), dict(module=owner, members=[owner])],
+                    fixed_wire_manifest={})
     priced = dict(fixed_frames={}, frames={f"{fmt}/{owner}": dict(lookup_resident=[100, 100])})
     catalog = SimpleNamespace(fixed_formats={}, shards={})
     spec = dict(exports=[])
     def run(tp_bytes):
-        recipe = dict(config={}, block_owners={owner: [owner, owner]}, fixed_blocks={},
+        recipe = dict(config={}, block_owners={"m": ["m", "m"], owner: [owner, owner]}, fixed_blocks={},
                       shards={"emb.safetensors": dict(modules={owner: dict(resident_bytes_by_rank=tp_bytes)},
                                                       tensors=[owner + ".wire"])})
         _authenticate_frames(spec, tmp_path, catalog, recipe, priced, plan, topology, {(owner, fmt): "emb.safetensors"})
