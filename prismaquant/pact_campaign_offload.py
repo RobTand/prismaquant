@@ -135,7 +135,7 @@ def _seal_file(target):
 
 
 @contextmanager
-def _placed(path, dest, *, stream=False):
+def _place_source(path, dest, *, stream=False):
     """Place a source file at ``dest`` and never write the source.
 
     Only a sealed source (no write bits) on the same file system is hard-linked; any other source keeps its link
@@ -172,7 +172,7 @@ def _placed(path, dest, *, stream=False):
 def _dedicated_table(path, dest):
     """Place one table shard and hash each of its bytes once. Return both generations, the digest and the header."""
     digest = IncrementalSha256()
-    with _placed(path, dest, stream=True) as (source, target, before):
+    with _place_source(path, dest, stream=True) as (source, target, before):
         def consume(chunk):
             digest.update(chunk)
             require(target is None or target.write(chunk) == len(chunk), f"short table copy at {dest}")
@@ -255,7 +255,7 @@ def prepare_table_shards(model, output, *, file_backed_tables=None):
                 dest = name
                 dedicated[dest], hashes[dest], current = _dedicated_table(path, root / dest)
             else:
-                with _placed(path, root / name):
+                with _place_source(path, root / name):
                     continue
             require(current.keys() == selected, f"wrong shared shard roster at {dest}")
             headers.update(current)
@@ -263,7 +263,7 @@ def prepare_table_shards(model, output, *, file_backed_tables=None):
         for path in model.iterdir():
             if path.name != INDEX and path.suffix in (".json", ".txt", ".jinja", ".model"):
                 require(stat.S_ISREG(path.lstat().st_mode), f"invalid checkpoint metadata at {path}")
-                with _placed(path, root / path.name):
+                with _place_source(path, root / path.name):
                     pass
         for name in sorted(kept):
             for directory, subdirectories, files in os.walk(model / name):
@@ -274,7 +274,7 @@ def prepare_table_shards(model, output, *, file_backed_tables=None):
                     require(stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode),
                             f"invalid checkpoint entry at {relative / entry}")
                 for file in files:
-                    with _placed(Path(directory) / file, root / relative / file):
+                    with _place_source(Path(directory) / file, root / relative / file):
                         pass
         def seal(name, value):
             ref = write(root, name, codec.encoded(value))
