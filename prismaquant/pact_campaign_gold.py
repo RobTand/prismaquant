@@ -14,6 +14,7 @@ from .pact_checkpoint_files import (
 from .pact_campaign_io import (
     cell_attests_launch, campaign_experts, campaign_json, campaign_label, pin, read_pin, require, require_campaign_runtime,
     receipt_trace_digests, recorded_trace_digests, require_plan_serving_image, verify_served_native_extensions, write,
+    TEACHER_REFERENCE_MODES,
 )
 
 
@@ -31,26 +32,20 @@ def kl_chunk_rows(token_count):
     return [*(min(16, token_count - 1 - i) for i in range(0, token_count - 1, 16)), 1]
 
 
-def _expert_parallel(scope, plan=None):
-    if scope is None:  # A plan-bound teacher serves the plan's own world.
-        ep = plan.get("expert_parallel", 1)
-        require(type(ep) is int and ep > 0, "invalid expert parallel degree")
-        return ep
-    tp = scope.tensor_parallel
-    ep = getattr(scope, "expert_parallel", None)
-    owners = getattr(scope, "rank_ownership", None)
-    if ep is None:
-        ep = len(owners) // tp if owners is not None else 1
-    require(type(ep) is int and ep > 0 and (owners is None or len(owners) == tp * ep),
-            "invalid expert parallel rank ownership")
-    if plan is not None:
-        require(plan.get("tensor_parallel") == tp, "Gold plan differs from tensor parallel degree")
-        declared = plan.get("expert_parallel", 1)
-        require(type(declared) is int and declared == ep, "Gold plan differs from expert parallel degree")
-    if ep > 1 and plan is not None:
-        require({op.rank for op in scope.operators.values()} == set(range(tp * ep)),
+def serving_ranks(scope, plan):
+    """Return the physical ``(tp, ep)`` of the plan.
+
+    A Stage 2 scope records its storage owner count, ``tp * ep``, as ``tensor_parallel``. Only the plan splits
+    that count, so a scope alone cannot tell TP2/EP1 from TP1/EP2. ``scope`` is None for a plan-bound teacher.
+    """
+    tp, ep = plan.get("tensor_parallel"), plan.get("expert_parallel", 1)
+    require(type(tp) is int and tp > 0 and type(ep) is int and ep > 0, "invalid tensor or expert parallel degree")
+    if scope is not None:
+        require(scope.tensor_parallel == tp * ep == len(scope.rank_ownership),
+                "Gold plan tensor and expert parallel degrees differ from the Stage 2 world")
+        require(ep == 1 or {op.rank for op in scope.operators.values()} == set(range(tp * ep)),
                 "incomplete expert parallel operators")
-    return ep
+    return tp, ep
 
 
 def _check_rank(row, rank, tp):
@@ -60,22 +55,21 @@ def _check_rank(row, rank, tp):
             require(type(row.get(key)) is int and row[key] == expected, f"wrong {key} at world rank {rank}")
 
 
-def _check_ranks(rows, scope, label, plan=None):
-    tp = plan["tensor_parallel"] if scope is None else scope.tensor_parallel
-    require(len(rows) == tp * _expert_parallel(scope, plan), f"incomplete {label} ranks")
+def _check_ranks(rows, scope, label, plan):
+    tp, ep = serving_ranks(scope, plan)
+    require(len(rows) == tp * ep, f"incomplete {label} ranks")
     for rank, row in enumerate(rows):
         _check_rank(row, rank, tp)
 
 
-def kl_dispatch_counts(ranks, head, token_count, scope, launches, *, image, table):
+def kl_dispatch_counts(ranks, head, token_count, scope, launches, *, plan, image, table):
     from .pact_campaign_plan import require_launch_geometry
 
     expected = {head[0]} if head else set()
     sizes = kl_chunk_rows(token_count)
-    _check_ranks(ranks, scope, "KL head")
+    _check_ranks(ranks, scope, "KL head", plan)
     if head:
-        labels = dispatch_labels({head[0]: head[1]["format"]}, scope.tensor_parallel,
-                                 expert_parallel=_expert_parallel(scope))
+        labels = dispatch_labels({head[0]: head[1]["format"]}, scope.tensor_parallel)
     native = fallback = 0
     for rank, row in enumerate(ranks):
         for chunk, m in zip(row["dispatch"], sizes, strict=True):
@@ -108,8 +102,7 @@ def kl_dispatch_counts(ranks, head, token_count, scope, launches, *, image, tabl
 
 
 LOGIT_SCHEMA = "prismaquant.pact_teacher_logits.v2"
-TEACHER_REFERENCE_RESIDENT = "resident_vllm"
-TEACHER_REFERENCE_STREAMED = "streamed_native"
+TEACHER_REFERENCE_RESIDENT, TEACHER_REFERENCE_STREAMED = TEACHER_REFERENCE_MODES
 # NumPy has no native BF16. Store its bits without a numerical conversion.
 LOGIT_DTYPES = {"bfloat16": "uint16", "float16": "float16", "float32": "float32"}
 
@@ -312,7 +305,7 @@ def teacher_index(gold, scope, gate, ids, *, plan=None, spec=None, teacher_refer
         require(not {"stage2_receipt_sha256", "reference_impl_sha256", "row_binding_sha256",
                      "experts_implementation"} & gold.keys(), "missing streamed teacher reference mode")
         runtime = gold.get("runtime")
-        require(not bound or isinstance(runtime, dict) and matches_serving_scope(runtime, scope)
+        require(not bound or isinstance(runtime, dict) and matches_serving_scope(runtime, scope, plan or None)
                 and runtime["flags"] == scope.runtime_flags, "plan-bound teacher runtime differs from Stage 2")
         return
     receipt = None if bound else spec.get("receipt", {}).get("sha256")
@@ -354,7 +347,7 @@ def verify_teacher(arm, gold, scope, gate, ids, *, plan, spec, protocol=None):
         require(runtime.keys() - {"device"} == expected.keys() and all(runtime[k] == v for k, v in expected.items()),
                 "teacher runtime differs")
         return
-    require(matches_serving_scope(runtime, scope) and (not bound or runtime["flags"] == scope.runtime_flags
+    require(matches_serving_scope(runtime, scope, plan or None) and (not bound or runtime["flags"] == scope.runtime_flags
                                                        and runtime == gold["runtime"])
             and (protocol is None or runtime.get("built_extensions_sha256") == protocol.get("built_extensions_sha256")),
             "teacher runtime differs")
@@ -498,7 +491,7 @@ def streamed_teacher_arm(spec, base, output, *, device="cuda"):
     mode = _reference_mode(plan, spec)
     require(spec["kind"] == "teacher" and mode == TEACHER_REFERENCE_STREAMED, "expected streamed teacher reference mode")
     gate_ids, binding, _, _, _, scope, model = _stage4_gate(spec, base, plan)
-    _expert_parallel(scope, plan)
+    serving_ranks(scope, plan)
     identity = _streamed_identity(plan, None if scope is None else spec["receipt"]["sha256"])
     config = source_model_config(plan)
     vocab = config.get("text_config", config)["vocab_size"]
@@ -572,7 +565,7 @@ def priced_workload(scope, priced, modules, labels, table, image, head):
     """Check the scheduled lane at each deployed rate against the pinned cells."""
     from dataclasses import replace
 
-    require(len(labels) == scope.tensor_parallel * _expert_parallel(scope), "incomplete workload ranks")
+    require(len(labels) == scope.tensor_parallel, "incomplete workload ranks")
     launches = workload_launches(scope, priced["cell_launch_agreement"], table, image, head=head)
     operators = dict(scope.operators)
     for name, info in modules.items():
@@ -605,7 +598,7 @@ def priced_workload(scope, priced, modules, labels, table, image, head):
 def workload_evidence(phases, gate_coords, scope, modules, labels, launches, *, head=None):
     from .pact_campaign_plan import assignment_tag
 
-    require(len(labels) == scope.tensor_parallel * _expert_parallel(scope) and all(labels), "incomplete workload ranks")
+    require(len(labels) == scope.tensor_parallel and all(labels), "incomplete workload ranks")
     structures = {name: manifest_structure(info) for name, info in modules.items()}
     for rank, owners in enumerate(labels):
         require(owners.keys() == structures.keys(), "incomplete workload modules")
@@ -638,7 +631,7 @@ def workload_evidence(phases, gate_coords, scope, modules, labels, launches, *, 
     return evidence
 
 
-def run_workload(phases, gate_coords, ids, scope, modules, labels, launches, forward, *, head=None):
+def run_workload(phases, gate_coords, ids, scope, modules, labels, launches, forward, *, plan, head=None):
     expected = workload_evidence(phases, gate_coords, scope, modules, labels, launches, head=head)
     coverage, platforms = {}, set()
     for phase, proof in expected.items():
@@ -646,7 +639,7 @@ def run_workload(phases, gate_coords, ids, scope, modules, labels, launches, for
         windows, length = coords["windows"], coords["context_length"]
         require(all(i < len(ids) and length <= len(ids[i]) for i in windows), "workload exceeds gate windows")
         rows, _ = forward([ids[i][:length] for i in windows], mode="whole", routes={})
-        _check_ranks(rows, scope, "workload")
+        _check_ranks(rows, scope, "workload", plan)
         ranks = []
         for row, owners in zip(rows, labels, strict=True):
             require(row["records"].keys() == owners.keys(), "incomplete workload dispatch")
@@ -663,7 +656,7 @@ def manifest_structure(info):
     return "routed_moe" if "source_layout" in info else "dense"
 
 
-def campaign_export_metadata(scope, *, image, platform, modules, assignment, manifest):
+def campaign_export_metadata(scope, *, plan, image, platform, modules, assignment, manifest):
     from .tessera_serving_scope import ServingTarget, scope_provenance
 
     require(scope.tessera_serve_mode == "resident", "export metadata requires a resident Stage 2 scope")
@@ -671,16 +664,21 @@ def campaign_export_metadata(scope, *, image, platform, modules, assignment, man
                            graph_mode=getattr(scope, "graph_mode", "none"))
     contexts = {unit: target.context(manifest_structure(info))
                 for info in modules.values() for unit in info["member_order"] if unit in assignment}
-    serving = scope_provenance(target, contexts, tp_degree=scope.tensor_parallel)
-    if (ep := _expert_parallel(scope)) > 1:
-        serving.update(ep_degree=ep, world_size=ep * scope.tensor_parallel)
+    tp, ep = serving_ranks(scope, plan)
+    serving = scope_provenance(target, contexts, tp_degree=tp)
+    if ep > 1:
+        serving.update(ep_degree=ep, world_size=tp * ep)
     return {"tessera_serving_scope": serving,
             **({"tessera_hessian": manifest["tessera_hessian"]} if manifest.get("tessera_hessian") else {})}
 
 
-def matches_serving_scope(runtime, scope):
-    return (type(runtime.get("ep", 1)) is int and runtime.get("ep", 1) == _expert_parallel(scope)
-            and runtime["contract_sha256"] == scope.contract_sha256 and runtime["tp"] == scope.tensor_parallel
+def matches_serving_scope(runtime, scope, plan=None):
+    """The runtime names its physical ``tp`` and ``ep``. Their product is the Stage 2 world. A plan names the same split."""
+    tp, ep = runtime["tp"], runtime.get("ep", 1)
+    return (type(tp) is int and type(ep) is int and tp > 0 and ep > 0
+            and tp * ep == scope.tensor_parallel == len(scope.rank_ownership)
+            and (plan is None or (plan.get("tensor_parallel"), plan.get("expert_parallel", 1)) == (tp, ep))
+            and runtime["contract_sha256"] == scope.contract_sha256
             and runtime["image_digest"] == scope.runtime_image_digest and runtime["tessera_commit"] == scope.tessera_commit
             and runtime.get("serving_source_sha256") == scope.serving_source_sha256
             and runtime["execution_mode"] == scope.execution_mode
@@ -692,8 +690,7 @@ def matches_serving_scope(runtime, scope):
 def _gold_inventory(rows, scope, labels, plan, assignment):
     from .pact_embedding import verify_lookup_storage
 
-    tp = scope.tensor_parallel
-    ep = _expert_parallel(scope)
+    tp, ep = serving_ranks(scope, plan)
     require(len(rows) == len(labels) == tp * ep, "incomplete inventory ranks")
     resident, backings = [], []
     for rank, row in enumerate(rows):
@@ -719,16 +716,7 @@ def _gold_inventory(rows, scope, labels, plan, assignment):
         total = row.get("resident_cuda_bytes")
         require(type(total) is int and total == sum(sizes.values()) > 0, "resident bytes differ from backings")
         resident.append(total)
-    if "formats" in plan.get("embedding", {}):
-        # The lookup is TP-sharded and replicated across EP groups.
-        for start in range(0, len(rows), tp):
-            group = []
-            for local, row in enumerate(rows[start:start + tp]):
-                for item in row["backings"]:
-                    owners = [dict(o, operator="stock" if not local else f"rank{local}/stock")
-                              if o["operator"] == f"rank{start + local}/stock" else o for o in item["owners"]]
-                    group.append(dict(item, rank=local, owners=owners))
-            verify_lookup_storage(plan, assignment, group)
+    verify_lookup_storage(plan, assignment, backings)  # TP-sharded, one copy in each EP group
     return resident, backings
 
 
@@ -766,8 +754,8 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     # A plan-bound teacher has no scope here. Each student checks its runtime against the student's scope.
     require((scope is None) == plan_bound_spec(spec), "only a plan-bound teacher runs without a Stage 2 scope")
     require(scope is None or scope.tessera_serve_mode == "resident", "Gold requires a resident Stage 2 scope")
-    ep = _expert_parallel(scope, plan)
-    require(scope is None or matches_serving_scope(runtime, scope) and runtime["flags"] == scope.runtime_flags,
+    tp, ep = serving_ranks(scope, plan)
+    require(scope is None or matches_serving_scope(runtime, scope, plan) and runtime["flags"] == scope.runtime_flags,
             "different Stage 2 runtime")
     teacher = spec["kind"] == "teacher"
     mode = _reference_mode(plan, spec)
@@ -819,7 +807,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
             # No measured forward dispatches a sidecar through an operator. Compare its bytes before the workload.
             require_sidecar_frames(priced, sidecars, audit_wires(Path(spec["checkpoint"]), sidecars, complete=False))
         coverage, platforms = run_workload(phases, protocol["gate_phases"], ids, dispatch_scope,
-                                           dispatched, labels, launches, forward, head=head_name)
+                                           dispatched, labels, launches, forward, plan=plan, head=head_name)
         native = sum(len(ops) for phase in coverage.values() for ops in phase["ranks"])
         head_dispatches = []
     graph_replay_ms = None
@@ -834,7 +822,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     for i,tokens in enumerate(ids):
         rows,generations = forward([tokens], mode="logits", routes={})
         if not teacher:
-            _check_ranks(rows, scope, "KL dispatch")
+            _check_ranks(rows, scope, "KL dispatch", plan)
             matches = [p for p,c in scope.phases.items() if (c.batch_size,c.context_length) == (1,len(tokens))]
             require(matches, "no Stage 2 phase for KL window")
             for row, owners in zip(rows, labels, strict=True):
@@ -852,7 +840,8 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         scores = call("logits",tokens=tokens,destination=str(path),teacher=ref)
         if not teacher:
             ranks = [{k: v[k] for k in ("rank", "dispatch", "tp_rank", "ep_rank") if k in v} for v in scores]
-            observed, substituted = kl_dispatch_counts(ranks, head, len(tokens), dispatch_scope, launches, image=image, table=table)
+            observed, substituted = kl_dispatch_counts(ranks, head, len(tokens), dispatch_scope, launches, plan=plan,
+                                                       image=image, table=table)
             native += observed
             fallback += substituted
             if head:
@@ -891,7 +880,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     require(codec.sha256(dict(packages=runtime["packages"], native_extensions=binaries)) == scope.kernel_build_sha256,
             "serving toolchain differs from Stage 2")
     extensions = call("extensions")
-    require(len(extensions) == scope.tensor_parallel * ep, "incomplete extension ranks")
+    require(len(extensions) == tp * ep, "incomplete extension ranks")
     verify_served_native_extensions(extensions, binaries, runtime, scope, contract=contract,
                                     expected_bank_sha256=protocol.get("built_extensions_sha256"))
     rows = call("inventory",labels=labels)
@@ -937,7 +926,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         proposal = read_pin(base,spec["proposal"])
         require(proposal["__prismaquant__"]["prefill_frontier_replay"]["point_id"] == point["point_id"], "different replay")
         platform, = platforms
-        export_metadata = campaign_export_metadata(scope, image=spec["image"], platform=platform,
+        export_metadata = campaign_export_metadata(scope, plan=plan, image=spec["image"], platform=platform,
             modules=modules, assignment=assignment, manifest=manifest)
         arm["tessera_serving_scope"] = export_metadata["tessera_serving_scope"]
         if hessian := export_metadata.get("tessera_hessian"):

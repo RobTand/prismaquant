@@ -957,20 +957,62 @@ def test_package_refuses_unsafe_mtp_source(tmp_path, monkeypatch, capsys, damage
     assert not (tmp_path / "hf").exists()
 
 
-@pytest.mark.parametrize("damage", [None, "one-shard", "two-shards", "index", "quantized-body", "fifo"])
+@pytest.mark.parametrize("sealed", [True, False, None])
+def test_merged_export_binds_part_digests_or_internal_sizes(sealed):
+    """Tessera v90 size-mode exports record output_sizes; sealed and older exports record output_sha256."""
+    from prismaquant.pact_campaign_plan import require_merged_partition
+
+    field, values = ("output_sizes", (7, 9)) if sealed is False else ("output_sha256", ("a" * 64, "b" * 64))
+    options = {} if sealed is None else dict(verify_digests=sealed)
+    parts = [dict(index=i, path=f"part-{i}", **{field: {"model.safetensors": v}}) for i, v in enumerate(values)]
+    manifest = dict(export_identity=dict(options=options), merged_from=parts)
+    files = {f"part-{i:05d}-model.safetensors": v for i, v in enumerate(values)}
+    require_merged_partition(manifest, files)
+    require_merged_partition(manifest)
+    if sealed is False:  # A release refuses parts that only a size binds, as Tessera serving_parts does.
+        with pytest.raises(ValueError, match="digest-sealed"):
+            require_merged_partition(manifest, files, require_digests=True)
+    else:
+        require_merged_partition(manifest, files, require_digests=True)
+    other = "output_sha256" if sealed is False else "output_sizes"
+    first = next(iter(files))
+    # A wrong value or roster, the binding kind that the seal does not name, a bool, or mixed kinds.
+    wrong = [dict(files, **{first: values[1]}), {first: values[0]},
+             dict.fromkeys(files, "c" * 64) if sealed is False else dict.fromkeys(files, 7),
+             dict(files, **{first: True}), dict(files, **{first: "7" if sealed is False else 7})]
+    for bad in wrong:
+        with pytest.raises(ValueError, match="differ from the export binding"):
+            require_merged_partition(manifest, bad)
+    for rows, opts in (([{"index": 0, "path": "p", other: {"model.safetensors": values[0]}}], options),
+                       (parts, dict(verify_digests=1)), (parts, dict(verify_digests=not sealed if sealed is not None else False)),
+                       ([dict(parts[0], **{field: {"model.safetensors": True if sealed is False else "0"}})], options)):
+        with pytest.raises(ValueError, match="invalid merged_from"):
+            require_merged_partition(dict(export_identity=dict(options=opts), merged_from=rows))
+    if sealed is False:
+        for size in (0, -1):
+            with pytest.raises(ValueError, match="invalid merged_from"):
+                require_merged_partition(dict(manifest, merged_from=[dict(parts[0], output_sizes={"model.safetensors": size})]))
+
+
+@pytest.mark.parametrize("damage", [None, "one-shard", "two-shards", "index", "quantized-body", "fifo", "config-prefix"])
 def test_indexed_mtp_source_needs_every_mtp_shard(tmp_path, damage):
     from prismaquant.pact_campaign_offload import mtp_source_identities, passthrough_identity
 
     shards = {"a.safetensors": ("mtp.a.weight", "body.a.weight"), "b.safetensors": ("mtp.b.weight", "body.b.weight"),
               "c.safetensors": ("mtp.c.weight",)}
+    # The default prefixes call model.mtp.* an MTP tensor. The DeepSeek-V4.1 capabilities name only mtp.*.
+    config = codec.encoded(dict(architectures=["DeepseekV41ForCausalLM"], model_type="deepseek_v41")) if (
+        damage == "config-prefix") else b'{"architectures": []}'
+    if damage == "config-prefix":
+        shards["c.safetensors"] += ("model.mtp.d.weight",)
     mapping = {key: name for name, keys in shards.items() for key in keys}
     model, source = tmp_path / "model", tmp_path / "update"
     for root, step in ((model, 1), (source, -1)):
         root.mkdir()
-        (root / CONFIG).write_bytes(b'{"architectures": []}')
+        (root / CONFIG).write_bytes(config)
         (root / WEIGHT_INDEX).write_bytes(codec.encoded(dict(weight_map=mapping)) + b" " * (root == source and damage == "index"))
         for name, keys in shards.items():
-            save_file({key: np.arange(4, dtype=np.float16)[::step if key.startswith("mtp.") else 1].copy()
+            save_file({key: np.arange(4, dtype=np.float16)[::step if key.startswith(("mtp.", "model.mtp.")) else 1].copy()
                        + (root == source and damage == "quantized-body" and key == "body.b.weight") for key in keys},
                       root / name)
     if damage == "fifo":
@@ -990,6 +1032,7 @@ def test_indexed_mtp_source_needs_every_mtp_shard(tmp_path, damage):
                    for key in ("mtp.a.weight", "mtp.b.weight", "mtp.c.weight"))
         return
     error = {"index": "config or index differs", "quantized-body": "changes non-MTP tensors ['body.b.weight']",
+             "config-prefix": "changes non-MTP tensors ['model.mtp.d.weight']",
              "fifo": "staged input must be a regular file"}.get(damage, "hold every passthrough MTP tensor")
     with pytest.raises(ValueError, match=re.escape(error)):
         mtp_source_identities(*args)
@@ -1038,6 +1081,8 @@ def test_package_binds_actual_text_ids_to_usable_rows(tmp_path, monkeypatch, cap
     ("ignored-target", "both declared and ignored"),
     ("unfinished-part", "unfinished export_partition"),
     ("export-image", "export-arm used a different serving image"),
+    ("size-merged-export", "a release requires a digest-sealed merged export"),
+    ("census-without-digest", "names no SHA-256 digest"),
 ])
 def test_package_refuses_bad_inputs(tmp_path, monkeypatch, capsys, case, error):
     spec = _make_campaign(tmp_path, monkeypatch, missing_scale=case == "no-scale", passthrough=case == "mtp-flagship")
@@ -1071,11 +1116,15 @@ def test_package_refuses_bad_inputs(tmp_path, monkeypatch, capsys, case, error):
                                        auto_map={"AutoProcessor": "processing_qwen4.Qwen4VLProcessor"}))
     elif case == "missing-processor":
         del spec["assets"]["preprocessor_config.json"]
-    elif case in ("scope", "under-floor", "wrong-assignment", "forged-total", "shrunk-body", "foreign-backing"):
+    elif case in ("scope", "under-floor", "wrong-assignment", "forged-total", "shrunk-body", "foreign-backing",
+                  "census-without-digest"):
         ref = spec["optional_resident_bytes"]["vision"]
         receipt = _json(tmp_path / ref["path"])
         if case == "scope":
             receipt["scope_digest"] = "b" * 64
+        elif case == "census-without-digest":  # release residency stays digest-bound
+            census_ref = receipt["enabled_census"]
+            receipt["enabled_census"] = dict(path=census_ref["path"], size=(tmp_path / census_ref["path"]).stat().st_size)
         else:
             census_ref = receipt["enabled_census"]
             census = _json(tmp_path / census_ref["path"])
@@ -1096,13 +1145,20 @@ def test_package_refuses_bad_inputs(tmp_path, monkeypatch, capsys, case, error):
     elif case == "changed-arm":
         arm = tmp_path / "arm-0/model.safetensors"
         arm.write_bytes(arm.read_bytes()[:-1] + b"x")
-    elif case in {"source-config", "ignored-target", "unfinished-part"}:
+    elif case in {"source-config", "ignored-target", "unfinished-part", "size-merged-export"}:
         for arm in spec["exports"]:
             root = tmp_path / arm["checkpoint"]
             ref = arm["binding"]["path"]
             binding = _json(tmp_path / ref)
-            if case == "unfinished-part":
-                manifest = _json(root / MANIFEST) | dict(export_partition=dict(index=0, count=2))
+            if case in ("unfinished-part", "size-merged-export"):
+                manifest = _json(root / MANIFEST)
+                if case == "unfinished-part":
+                    manifest["export_partition"] = dict(index=0, count=2)
+                else:  # Tessera v90 merge_serving_parts(verify_digests=False) binds each part by its size
+                    identity = manifest.setdefault("export_identity", {})
+                    identity["options"] = identity.get("options", {}) | dict(verify_digests=False)
+                    manifest["merged_from"] = [dict(index=0, path="part-0", output_sizes={
+                        name.removeprefix("part-00000-"): 1 for name in binding["files"]})]
                 binding["manifest_sha256"] = _replace(root, MANIFEST, manifest)["sha256"]
             else:
                 config = _json(root / CONFIG)
@@ -2598,6 +2654,12 @@ def test_qwen4_package_and_verify_refuse_mapped_ignore(tmp_path, monkeypatch, ca
     spec = _make_campaign(tmp_path, monkeypatch, planned=plan, body=block, mixed=mixed)
     root = _package(tmp_path, spec, "valid")
     runtime = plan["runtime_modules"][block]
+    recipe = _json(root / "catalog" / SERVING)
+    recipe["quantization"]["ignore"] = [runtime]
+    _repin_catalog_recipe(root, recipe)
+    with pytest.raises(ValueError, match="both declared and ignored"):
+        verify_revision_trees(root, spec=tmp_path / "valid.json")
+
     for arm in spec["exports"]:
         checkpoint = tmp_path / arm["checkpoint"]
         config = _json(checkpoint / CONFIG)
@@ -2609,12 +2671,6 @@ def test_qwen4_package_and_verify_refuse_mapped_ignore(tmp_path, monkeypatch, ca
         _package(tmp_path, spec)
     assert "both declared and ignored" in capsys.readouterr().err
     assert not (tmp_path / "hf").exists()
-
-    recipe = _json(root / "catalog" / SERVING)
-    recipe["quantization"]["ignore"] = [runtime]
-    _repin_catalog_recipe(root, recipe)
-    with pytest.raises(ValueError, match="both declared and ignored"):
-        verify_revision_trees(root, spec=tmp_path / "valid.json")
 
 
 @pytest.mark.parametrize("legacy_export_serving", [False, True])
@@ -3812,3 +3868,92 @@ def test_embedding_frontier_packages_each_budget_and_authenticates_raw_bytes(tmp
         stream.write(b"\x00")
     with pytest.raises(ValueError, match="digest|SHA-256|differ|changed"):
         verify_revision_trees(root, spec=tmp_path / "hf.json")
+
+
+def test_authenticate_frames_checks_plan_tp_embedding_length_on_ep(tmp_path):
+    from types import SimpleNamespace
+    from prismaquant.pact_campaign_report import _authenticate_frames
+
+    owner = "model.embed_tokens"
+    fmt = "TESSERA_E2M1_K2_R896"
+    plan = dict(tensor_parallel=1, expert_parallel=2, stacks={"m": {"source": "m", "experts": 2}},
+                producer_modules={owner: owner}, runtime_modules={"m": "m", owner: owner},
+                source_keys={owner: owner + ".weight"}, fixed_members={},
+                embedding=dict(owner=owner, runtime_module=owner, formats=[fmt],
+                               resident_bytes_by_rank={fmt: [100]}))
+    topology = dict(blocks=[dict(module="m", members=["m.e0"]), dict(module=owner, members=[owner])],
+                    fixed_wire_manifest={})
+    priced = dict(fixed_frames={}, frames={f"{fmt}/{owner}": dict(lookup_resident=[100, 100])})
+    catalog = SimpleNamespace(fixed_formats={}, shards={})
+    spec = dict(exports=[])
+    def run(tp_bytes):
+        recipe = dict(config={}, block_owners={"m": ["m", "m"], owner: [owner, owner]}, fixed_blocks={},
+                      shards={"emb.safetensors": dict(modules={owner: dict(resident_bytes_by_rank=tp_bytes)},
+                                                      tensors=[owner + ".wire"])})
+        _authenticate_frames(spec, tmp_path, catalog, recipe, priced, plan, topology, {(owner, fmt): "emb.safetensors"})
+    for bad in ([100, 100, 999], [100, 100], [99]):
+        with pytest.raises(ValueError, match="embedding shard rank bytes differ"):
+            run(bad)
+    # Exact physical TP vector passes the rank-byte check and proceeds to export lookup.
+    with pytest.raises(ValueError, match="missing embedding export in the spec"):
+        run([100])
+
+
+def test_fixed_embedding_floor_expands_tp_vector_across_ep_world(tmp_path):
+    from prismaquant.pact_campaign_io import write as write_pin
+    from prismaquant.pact_campaign_package import _check_fixed_embedding_floor
+
+    seq = 0
+    def make_priced(world, values):
+        nonlocal seq
+        seq += 1
+        stock = [(f"rank{r}/stock" if r else "stock", "model.embed_tokens") for r in range(world)]
+        receipt = dict(scope=dict(tensor_parallel=world), resident_inventory=[
+            dict(rank=r, byte_count=v, owners=[dict(operator=op, module=mod)])
+            for r, (v, (op, mod)) in enumerate(zip(values, stock, strict=True))])
+        ref = write_pin(tmp_path, f"receipt-{seq}.json", codec.encoded(receipt))
+        return dict(input_directory=str(tmp_path), inputs=dict(receipt=ref), stock=stock)
+    for tp, ep, stacks, tp_vec, world_vec in (
+        (1, 1, {}, [100], [100]),
+        (2, 2, {}, [100, 120], [100, 120]),
+        (1, 2, {"m": {"experts": 2}}, [100], [100, 100]),
+        (2, 2, {"m": {"experts": 2}}, [100, 120], [100, 120, 100, 120]),
+    ):
+        plan = dict(tensor_parallel=tp, expert_parallel=ep, stacks=stacks)
+        emb = dict(format="TESSERA_E2M1_K2_R896", runtime_module="model.embed_tokens", resident_bytes_by_rank=tp_vec)
+        priced = make_priced(len(world_vec), world_vec)
+        _check_fixed_embedding_floor(plan, emb, priced, [v + 64 for v in world_vec])
+        with pytest.raises(ValueError, match="Stage 2 fixed floor embedding resident bytes"):
+            _check_fixed_embedding_floor(plan, emb, priced, [v - 1 for v in world_vec])
+    # Surplus TP entry and unexpanded world measurement both fail closed.
+    plan = dict(tensor_parallel=1, expert_parallel=2, stacks={"m": {"experts": 2}})
+    with pytest.raises(ValueError, match="Stage 2 fixed floor embedding resident bytes"):
+        _check_fixed_embedding_floor(plan, dict(format="F", runtime_module="model.embed_tokens",
+                                                resident_bytes_by_rank=[100, 100]), make_priced(2, [100, 100]), [200, 200])
+    with pytest.raises(ValueError, match="Stage 2 fixed floor embedding resident bytes"):
+        _check_fixed_embedding_floor(plan, dict(format="F", runtime_module="model.embed_tokens",
+                                                resident_bytes_by_rank=[100]), make_priced(1, [100]), [200, 200])
+
+
+def test_standalone_verify_revision_trees_refuses_size_mode_merged_export(tmp_path, monkeypatch):
+    spec = _make_campaign(tmp_path, monkeypatch, pure_text=True)
+    spec.update(repo_id="rdtand/fixture", base_model="org/base",
+                public_serving_image="ghcr.io/owner/test@" + QWEN4_IMAGE.split("@")[1])
+    root = _package(tmp_path, spec)
+    spec_path = tmp_path / "hf.json"
+    verify_revision_trees(root, spec=spec_path)
+    doc = _json(spec_path)
+    arm = doc["exports"][0]
+    manifest_path = tmp_path / arm["checkpoint"] / MANIFEST
+    manifest = _json(manifest_path)
+    manifest["export_identity"] = dict(options=dict(verify_digests=False))
+    manifest["merged_from"] = [dict(index=0, path="part-0", output_sizes={"model.safetensors": 7})]
+    manifest_path.write_bytes(codec.encoded(manifest))
+    binding_path = tmp_path / arm["binding"]["path"]
+    binding = _json(binding_path)
+    binding["manifest_sha256"] = file_sha256hex(manifest_path)
+    binding["files"] = {"part-00000-model.safetensors": 7}
+    arm["binding"] = _replace(tmp_path, arm["binding"]["path"], binding)
+    spec_path.write_bytes(codec.encoded(doc))
+    with pytest.raises(ValueError, match="digest-sealed"):
+        verify_revision_trees(root, spec=spec_path)

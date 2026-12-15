@@ -22,7 +22,7 @@ from .output_head import independent_output_head, output_head_aliases
 from .pact_v2_schedule_builder import BlockTopology, build_sequential_topology
 from .tessera_export_surface import tessera_surface
 
-from .pact_campaign_io import NEW_CAMPAIGN_EXPERTS, campaign_experts, campaign_json, placement_feasible, read_pin, require, role_digest, write
+from .pact_campaign_io import NEW_CAMPAIGN_EXPERTS, TEACHER_REFERENCE_MODES, campaign_experts, campaign_json, placement_feasible, read_pin, require, role_digest, write
 from .pact_campaign_roles import (
     MTP_COUNTS, QWEN_VL, censused_embedding_owner, censused_head_owner, format_lane, is_embedding_weight,
     module_role_formats, optional_component, require_distinct_block_owners, resolve_platform_tier,
@@ -815,7 +815,7 @@ def campaign_plan_documents(spec, base):
     require(unique_params >= quantizable_params, "quantizable parameters exceed the checkpoint inventory")
     # Headers give a source estimate. Pricing replaces it with unique live storage on each rank.
     emb_resident = rank_bytes(embedding_plan, reference_format(embedding_plan))[0] if embedding_plan else 0
-    resident = (sum(fixed_source.values()) - shared.get("payload_bytes", 0) + emb_resident,) if degree == 1 else tuple(read_pin(base, spec["fixed_resident_by_rank"]))
+    resident = (sum(fixed_source.values()) - shared.get("payload_bytes", 0) + emb_resident,) if degree == 1 else tuple(read_pin(base, spec["fixed_resident_by_rank"], allow_size_only=True))
     require(len(resident) == degree and all(type(n) is int and n >= 0 for n in resident), "invalid rank placement")
     fixed_wire = spec.get("fixed_wire", None if manifest else 0)
     if "fixed_wire" in spec:
@@ -843,12 +843,16 @@ def campaign_plan_documents(spec, base):
         ep = spec["expert_parallel"]
         require(type(ep) is int and ep > 0, "expert_parallel must be a positive integer")
         plan_extra["expert_parallel"] = ep
+    # Stage 4 planning, the teacher worker and acceptance read a declared mode from plan_inputs.json.
+    require(spec.get("teacher_reference_mode", TEACHER_REFERENCE_MODES[0]) in TEACHER_REFERENCE_MODES,
+            "teacher_reference_mode must be resident_vllm or streamed_native")
     return dict(profile=profile.name, pact=asdict(structure.pact), topology_sha256=codec.sha256(topology_doc),
         config_sha256=bytes_sha256hex(config_bytes), index_sha256=file_sha256hex(source_index) if source_index.exists() else None,
         producer_modules=producer_modules, output_head_tensor=head_tensor,
         runtime_modules=runtime_modules, **plan_extra,
         lane=lane.id, architectures=config["architectures"], model_type=config.get("model_type"), engine_options=spec.get("engine_options", {}), environment=spec.get("environment"), model=str(model.resolve()), tensor_parallel=degree, rank_shapes=rank_shapes,
-        **{k: spec[k] for k in ("platform_tier", "mixed_specs", "execution_mode", "graph_mode") if k in spec},
+        **{k: spec[k] for k in ("platform_tier", "mixed_specs", "execution_mode", "graph_mode", "teacher_reference_mode")
+           if k in spec},
         experts=spec.get("experts", NEW_CAMPAIGN_EXPERTS),
         # The producer states the TP axis of each unit, for the rank-local shape check of the writer (tessera#2406).
         **({"tp_activation_k": verdicts, "tp_axes": {unit: placement.kind_for(unit) for unit in rank_shapes}}
@@ -1196,25 +1200,51 @@ def dispatched_modules(plan, modules):
     return {name: value for name, value in modules.items() if name not in sidecars and name != owner}
 
 
-def deployed(plan, topo, manifest, *, config=None, files=None, contract=None):
+def _merged_seal(manifest):
+    """Tessera ``verify_digests`` of a merged export: True (the default, and every export before v90), False or None."""
+    identity = manifest.get("export_identity")
+    options = identity.get("options", {}) if type(identity) is dict else None
+    return options.get("verify_digests", True) if type(options) is dict else None
+
+
+def merged_file_binding(manifest, digests, checkpoint):
+    """The ``files`` that bind a merged export: content digests, or exact sizes for an internal size-mode export."""
+    if "merged_from" not in manifest or _merged_seal(manifest) is not False:
+        return digests
+    return {name: (Path(checkpoint) / name).stat().st_size for name in digests}
+
+
+def require_merged_partition(manifest, files=None, *, require_digests=False):
+    """Check the ``merged_from`` evidence of a merged serving export and bind it to the export's files.
+
+    A sealed export records ``output_sha256`` for each part; ``files`` then maps each merged shard to its digest.
+    An internal size-mode export records ``output_sizes``; ``files`` then maps each shard to its exact size. A
+    release passes ``require_digests`` and refuses size-mode evidence, as Tessera ``serving_parts`` does.
+    """
+    parts = manifest["merged_from"]
+    sealed = _merged_seal(manifest)
+    require(not require_digests or sealed is True, "a release requires a digest-sealed merged export")
+    field, valid = ("output_sha256", is_sha256hex) if sealed is True else ("output_sizes", lambda n: type(n) is int and n > 0)
+    require(type(sealed) is bool and type(parts) is list and parts and all(
+        type(row) is dict and row.keys() == {"index", "path", field}
+        and type(row["index"]) is int and row["index"] == index
+        and type(row["path"]) is str and row["path"] and type(row[field]) is dict
+        and all(name.endswith(".safetensors") and name == name.rsplit("/", 1)[-1] and valid(value)
+                for name, value in row[field].items())
+        for index, row in enumerate(parts)) and len({row["path"] for row in parts}) == len(parts),
+        "invalid merged_from partition evidence")
+    if files is not None:
+        shards = {f"part-{row['index']:05d}-{name}": value for row in parts for name, value in row[field].items()}
+        require(type(files) is dict and all(map(valid, files.values())) and files == shards,
+                "merged_from shard digests or sizes differ from the export binding")
+
+
+def deployed(plan, topo, manifest, *, config=None, files=None, contract=None, require_digests=False):
     """Bind producer module and role names to profile units in producer order."""
 
     require("export_partition" not in manifest, "unfinished export_partition shard")
     if "merged_from" in manifest:
-        parts = manifest["merged_from"]
-        require(type(manifest.get("export_identity")) is dict
-                and type(parts) is list and parts and all(
-            type(row) is dict and row.keys() == {"index", "path", "output_sha256"}
-            and type(row["index"]) is int and row["index"] == index
-            and type(row["path"]) is str and row["path"] and type(row["output_sha256"]) is dict
-            and all(name.endswith(".safetensors") and name == name.rsplit("/", 1)[-1]
-                    and is_sha256hex(digest) for name, digest in row["output_sha256"].items())
-            for index, row in enumerate(parts)) and len({row["path"] for row in parts}) == len(parts),
-            "invalid merged_from partition evidence")
-        if files is not None:
-            require(files == {f"part-{row['index']:05d}-{name}": digest for row in parts
-                              for name, digest in row["output_sha256"].items()},
-                    "merged_from shard digests differ from the export binding")
+        require_merged_partition(manifest, files, require_digests=require_digests)
     require(topo is not None or not plan["fixed_members"], "fixed frames require a topology")
     expected = {b["module"]: b["members"] for b in topo["blocks"]} if topo is not None else {}
     fixed = {m: fmt for m, fmt in topo["fixed_wire_manifest"].items()

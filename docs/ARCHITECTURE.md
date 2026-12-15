@@ -26332,8 +26332,19 @@ field of a streamed runtime, and for a resident runtime the scope, the flags, th
 extension bank of the Stage 2 protocol. The teacher gate must equal the receipt gate.
 A record that names both a scope and a plan, or neither, fails. A teacher request with `scope` and `receipt` keeps the coupled contract.
 A streamed teacher starts no vLLM engine: `measure_arm` sends it to `streamed_teacher_arm` before vLLM starts.
-The controller accepts a teacher only in the reference mode that its arm, measurement or plan names. It checks the
-runtime TP and EP of a resident teacher only. Planning refuses Stage 4 arms that name different reference modes. A served receipt can name `teacher_reference_mode`.
+Planning and acceptance resolve the reference mode of each arm as the worker does: the arm, then the measurement,
+then the plan, else `resident_vllm`. An arm or measurement cannot change a mode that the plan names. The controller
+accepts a teacher only in its resolved mode and checks the runtime TP and EP of a resident teacher only. Planning
+refuses Stage 4 arms that resolve to different reference modes. A served receipt can name `teacher_reference_mode`.
+The plan builder refuses a mode other than `resident_vllm` or `streamed_native` and writes a declared mode to
+`plan_inputs.json`. A plan without a declared mode names none (`campaign_plan_documents`).
+A Stage 2 scope records its world, TP x EP, as `tensor_parallel`. The Stage 4 launcher checks the TP x EP split of the
+plan against that world (`serving_ranks`) for each student and each teacher with a Stage 2 scope. A resident EP
+teacher dispatches no Tessera operator, so the EP worker reads each planned stack's expert map from the model.
+An EP export scope names `ep_degree` and `world_size`. Promotion and frontier selection require both, as positive
+integers with `world_size = tp_degree x ep_degree`, and compare the world with the served rank count. A TP-only scope
+names neither and keeps the `tp_degree` rule. Each EP group holds one TP-sharded embedding lookup: world rank `r` holds
+TP shard `r % tp` (`pact_embedding.world_shards`) in Stage 2 acceptance, gold, select, lookup prices and the binder.
 See `prismaquant/pact_campaign_gold.py:284`, `prismaquant/pact_campaign_gold.py:336`,
 `prismaquant/pact_campaign_gold.py:409`, `tools/pact_runtime_measure.py:317` and `prismaquant/pact_campaign_reconcile.py:1130`.
 The uniform control waits for its tier prices and the teacher logits. A PACT candidate also waits for its solve row.
@@ -26354,8 +26365,9 @@ and, for tiers, `arm_tiers`. Only these exact requests skip their stage. A recip
 `price` or `report` document fails.
 Selection and packaging wait for the joins. Selection checks each arm against the `prices` and frontier of its own tier
 (`tier_sources`, `arm_tiers`), requires every tier to bind the same scope, receipt, plan, topology, runtime and members,
-and writes `selected_tier` and `arm_tiers` to `selection.json`. Packaging reads the prices, solve and report of
-`selected_tier`. An untiered campaign keeps its selection request and its `selection.json` fields.
+and writes `selected_tier` and `arm_tiers` to `selection.json`. Selection acceptance and packaging require `arm_tiers`
+to equal the declared Stage 4 roster and `selected_tier` to be the tier of the selected arm. Packaging reads the
+prices, solve and report of `selected_tier`. An untiered campaign keeps its selection request and its `selection.json` fields.
 A Stage 4 arm can set `tier`. Its prices and solve then come from that tier.
 A PACT arm with `case` in a multi-case tier waits only for its `solve[<tier>.<case>]` row.
 See `prismaquant/dag_graph.py:45`, `prismaquant/pact_campaign_reconcile.py:187` and `prismaquant/pact_campaign_select.py:61`.
@@ -26377,6 +26389,10 @@ has it, else from the static inventory. Joins get one core.
 `tools/pact_host_stage.py` sets `PACT_SOLVE_THREADS` and `RAYON_NUM_THREADS` to the CPU count of the worker affinity
 when the environment does not set them. Flux sets that affinity from the admitted cores.
 The Flux launch environment refuses these names (`prismaquant/flux_jobs.py:334`), so the worker sets them.
+A merged serving export (`merged_from`) records `output_sha256` for each part when it is sealed (Tessera
+`verify_digests`, the default, and every export before Tessera v90). An internal size-mode export records
+`output_sizes`. `require_merged_partition` accepts only the field that the seal names. It binds the export binding's
+files to digests or sizes by value, and binds content digests to size-mode evidence by shard name only.
 The `export-arm` worker links each unique cached wire into its new cache directory. It checks each linked file once
 with `DigestVerifyPool`, then links one name for each other unit that has the same bytes. This removes the per-unit
 `TemporaryDirectory` staging of `publish_wire` and the second hash of a shared wire. A wire that the file system cannot
@@ -26436,9 +26452,19 @@ The default rendezvous uses the first host and port 29500. Set `execution.distri
 Single-host launches keep `--network=none`. A serving row must cover every rank.
 CPU joins use one node. The Stage 2 receipt counts storage owners in `tensor_parallel`.
 The controller checks every world rank and the runtime TP and EP dimensions against the plan.
+Gold and selection take the physical `tensor_parallel` and `expert_parallel` from the plan (`serving_ranks`). Their
+product must equal the scope's `tensor_parallel` and its rank ownership, because a scope alone cannot tell TP2/EP1
+from TP1/EP2. A served runtime names `tp` and `ep`, and `matches_serving_scope` refuses another split of the same world.
 See `prismaquant/pact_campaign_reconcile.py:230`, `prismaquant/pact_campaign_reconcile.py:771`
 and `prismaquant/pact_campaign_reconcile.py:781`.
 For file-backed tables, prepare the body source and shared proof before export.
+`prepare_table_shards` writes the table view. It hard-links only a sealed source (no write bits) on the file system of
+the view. It copies every other file in the kernel: `copy_file_range` shares blocks where the file system can, and
+`sendfile` crosses file systems. Thus a writable source keeps its link count and ctime, and a view on another file
+system needs no link. A dedicated table shard on another file system is hashed in the pass that writes it. The view
+keeps each top-level directory that holds a reference implementation or prompt-encoder file that the profile names
+(`inference/` and `encoding/` for DeepSeek-V4.1). The preparation marker records the generations of their files, and
+reuse refuses any other directory in the view.
 The controller checks the weight and scale inventory, composed index and read-only table mounts.
 Stage 2 binds each shared-alphabet census to its export and producer catalog.
 Stage 4 acceptance checks the arm's tensor and expert parallel degrees against the plan.
@@ -26494,8 +26520,22 @@ on each node. If too few hosts remain, the backend releases the drains and files
 It reclaims drains by owner and attempt and keeps the drains for active or unknown submissions.
 See `eligible_hosts_for` in `prismaquant/dag_protocol.py`, `_shape` in `prismaquant/flux_jobs.py`
 and `FluxBackend.acquire_exclusive_lease` in `prismaquant/dag_flux_backend.py`.
-`artifact_store.py` seals accepted trees read-only. It hashes each physical file once per tree
-and verifies each name, including hard links across revisions. Each controller verifies each accepted pin once per process.
+An internal stage tree, `plan` through `select`, carries `artifact_tree_fingerprint`: the SHA-256 of the sorted
+relative paths and exact sizes of its regular files. It reads no file body and seals nothing. The `package` and
+`verify` trees keep `artifact_tree_sha256`, which seals the tree read-only, hashes each physical file once and verifies
+each name, including hard links across revisions. Each controller verifies each accepted pin once per process.
+A pin with `sha256` is hashed. `read_pin` and `pinned_bytes` require `sha256` by default, so each release, report,
+package and catalog reader stays bound to content digests. An internal pin is `{"path"}` or `{"path", "size"}`. It is
+read only where an internal stage passes `allow_size_only=True`; today only the plan's `fixed_resident_by_rank` does.
+An internal pin is a regular file of its recorded size. A relative path stays below its base, and no component below
+the base, or of an absolute path, is `..` or a symlink. The controller resolves both internal forms to one absolute
+path (`_resolve_pins`), and container jobs mount its directory (`job_pins`). The fingerprint re-stats each directory's
+entries after scanning that directory so an in-place write or truncation fails it. A reused `package` or `verify` tree
+must keep the seal that the controller installed: no write bit on any directory or file.
+A merged export binds each part by `output_sha256` (Tessera `verify_digests`, the default) or, for an internal
+size-mode export, by the exact size of each shard (`merged_file_binding`). `package`, controller `verify`, and
+standalone `verify --spec` / publication (`authenticate_catalog_recipe`) all refuse a size-mode merged export
+(`require_merged_partition(..., require_digests=True)`), as Tessera `serving_parts` does for release.
 
 Only a confirmed infrastructure failure permits an automatic retry.
 A verified terminal failure without a matching classification releases the claim and lease as `UNCLASSIFIED`.
@@ -26504,6 +26544,9 @@ Then use `resolve OUT NODE --abandon` to record a terminal failure and release t
 To retry, change `execution.revisions[NODE]` and update the execution document pin.
 Use an exact node name in the selected graph. For example, `stage1` names the join only.
 This changes the key for that node and its descendants. Resource and Python path changes keep the key.
+The source commit is not part of a node key, so a code or comment change keeps the completed nodes. `status.json`
+records the commit. The request schema `prismaquant.pact_job.v1` is the job contract version, and every request
+digest includes it.
 The intent and Flux submission retain the exact original command.
 
 **PACT v2 campaigns (#5774).** Run

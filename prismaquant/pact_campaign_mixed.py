@@ -11,7 +11,7 @@ from .activation_operators import family_default_scale_group_k, validate_routed_
 from .digests import file_sha256hex, is_sha256hex
 from .pact_campaign_io import catalog_roles, require, role_digest
 from .pact_campaign_plan import assignment_tag, format_entry
-from .pact_embedding import lookup_bytes, lookup_wire_bytes, rank_bytes, stock_lookup_owners
+from .pact_embedding import lookup_bytes, lookup_wire_bytes, lookup_world_bytes, rank_bytes, stock_lookup_owners
 from .pact_v2_block import BlockOption, OperatorUse
 from .pact_wire_catalog import stored_bytes
 from .pact_campaign_roles import modeled_roles_digest, role_expert_metadata, role_shape
@@ -177,10 +177,14 @@ def frame_key(module, members, assignment):
 
 
 def lookup_prices(emb, receipt, costs, catalog):
-    """Bind each lookup to the same captured stock slots. Only the weight and its size vary."""
+    """Bind each lookup to the same captured stock slots. Only the weight and its size vary.
+
+    The plan sizes each lookup for its TP degree. Each EP group of the Stage 2 world holds one copy."""
     owner = emb["owner"]
-    degree = receipt.scope.tensor_parallel
+    degree, tp = receipt.scope.tensor_parallel, len(rank_bytes(emb, emb["reference_format"]))
     lookup = {k: emb[k] for k in ("owner", "shape", "runtime_module", "reference_format")}
+    if tp != degree:
+        lookup["tensor_parallel"] = tp
     owners = stock_lookup_owners(receipt, lookup)
     lookup["blob_bytes"] = blobs = {}
     uses = tuple(OperatorUse(k, m, (owner,)) for k, m in owners)
@@ -189,9 +193,9 @@ def lookup_prices(emb, receipt, costs, catalog):
     require(costs[owner].keys() == set(emb["formats"]), "incomplete embedding B2 prices")
     for fmt in emb["formats"]:
         cost = costs[owner][fmt]
-        ranks = lookup_bytes(fmt, emb["shape"], degree)
-        require(rank_bytes(emb, fmt) == ranks and cost["shape"] == emb["shape"],
+        require(rank_bytes(emb, fmt) == lookup_bytes(fmt, emb["shape"], tp) and cost["shape"] == emb["shape"],
                 "embedding resident bytes or B2 shape differ from plan")
+        ranks = list(lookup_world_bytes(lookup, fmt, degree))
         if fmt == "BF16":
             require(cost["b2"] == 0 and cost["wire_sha256"] is None, "invalid raw embedding price")
             frame = dict(container_bytes=lookup_wire_bytes(fmt, emb["shape"], None), source_sha256=receipt.scope.checkpoint_sha256)

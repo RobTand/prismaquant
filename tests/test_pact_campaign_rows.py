@@ -13,12 +13,12 @@ from tests.pact_campaign_checkout import campaign_checkout, put  # noqa: F401
 from tests.pact_v2_fixtures import QWEN4_ARCH, QWEN4_IMAGE
 
 
-def plan_graph(monkeypatch, docs, root, until, commit, refs):
+def plan_graph(monkeypatch, docs, root, until, refs):
     from prismaquant import pact_campaign_plan, pact_campaign_reconcile as controller
 
     documents = tuple(read_pin(root, refs[k]) for k in ("plan_inputs", "topology"))
     monkeypatch.setattr(pact_campaign_plan, "campaign_plan_documents", lambda *_: documents)
-    return controller._graph(docs, root, until, commit)
+    return controller._graph(docs, root, until)
 
 
 def physical_wire(dest, name):
@@ -106,7 +106,7 @@ def test_saved_worker_boots_with_flux_environment(tmp_path, campaign_checkout, m
     refs = dict(plan_inputs=plan, topology=topology)
     docs = dict(plan={}, execution=dict(python=sys.executable, resources=dict(output_bytes=4096)),
                 draw=dict(wire=dict(experts_per_shard=1)))
-    graph = plan_graph(monkeypatch, docs, tmp_path, "wire", commit, refs)
+    graph = plan_graph(monkeypatch, docs, tmp_path, "wire", refs)
     assert graph.accept("plan", model, tmp_path)["plan_inputs"]["sha256"] == plan["sha256"]
     (tmp_path / "plan_inputs.json").write_bytes(codec.encoded(dict(preview, stacks={"other": {}})))
     with pytest.raises(ValueError, match="worker plan differs from preflight"):
@@ -213,7 +213,7 @@ def test_dag_rows_preserve_platform_and_planned_bundle_host(tmp_path, campaign_c
     docs = dict(plan={}, draw=draw, execution=dict(resources=dict(output_bytes=10),
         stages={"wire[wire-layers.1.dense-0-1]": dict(walltime_s=912)}))
     planned = dict(plan_inputs=plan, topology=topo)
-    graph = plan_graph(monkeypatch, docs, tmp_path, "stage1", "commit", planned)
+    graph = plan_graph(monkeypatch, docs, tmp_path, "stage1", planned)
     checked = []
 
     def probe(host, argv):
@@ -586,7 +586,7 @@ def test_b2_spans_use_original_wire_bounds_and_slice_cells(tmp_path, campaign_ch
     docs = dict(plan={}, execution=dict(resources=dict(output_bytes=1)),
                 draw=dict(wire=dict(experts_per_shard=1, layers_per_shard=1), stage1=options))
     refs = dict(plan_inputs=plan, topology=topology)
-    graph = plan_graph(monkeypatch, docs, tmp_path, "stage1", "commit", refs)
+    graph = plan_graph(monkeypatch, docs, tmp_path, "stage1", refs)
     wires = {}
     parents = dict(plan=refs, capture=dict(hessian_reference=absolute_pin(tmp_path, "hessian", {})))
     for i in range(40):
@@ -652,7 +652,7 @@ def test_moe_cap_reaches_every_encoder_and_receipt(tmp_path, campaign_checkout, 
     docs = dict(plan={}, draw=dict(wire=options), execution=dict(resources=dict(output_bytes=4096),
                 stages=dict(wire=dict(exclusive="gb10"))))
     refs = dict(plan_inputs=plan, topology=topology)
-    graph = plan_graph(monkeypatch, docs, tmp_path, "wire", "commit", refs)
+    graph = plan_graph(monkeypatch, docs, tmp_path, "wire", refs)
     capture = dict(hessian_reference=absolute_pin(tmp_path, "hessian", {}), hout_diags=absolute_pin(tmp_path, "diags", {}))
     monkeypatch.setattr(wire, "_wire_provenance", lambda *_: None)
     monkeypatch.setattr(wire, "_wire_activation", lambda *_: nullcontext())
@@ -917,7 +917,7 @@ def test_sidecar_pins_and_stage4_requests(tmp_path, monkeypatch):
     docs = dict(plan={}, execution=dict(resources=dict(output_bytes=1)), draw=draw,
                 measurement=dict(canary="base", arms={"base": {}}), selection=dict(stage4=dict(arms=arms)),
                 cases=dict(cases=dict(mixed=dict(objective="workload_ms"))))
-    graph = plan_graph(monkeypatch, docs, tmp_path, "stage4", "commit", refs)
+    graph = plan_graph(monkeypatch, docs, tmp_path, "stage4", refs)
     assert graph.parents["wire-embedding"] == ("plan",)
     assert graph.parents["capture-mtp"] == ("plan", "capture-routes")
     assert graph.parents["wire-mtp"] == ("plan", "capture-routes", "capture-mtp")
@@ -987,7 +987,7 @@ def test_sidecar_pins_and_stage4_requests(tmp_path, monkeypatch):
         assert request["arms"][arm]["teacher_logits"] == logits
     del draw["capture-mtp"]
     with pytest.raises(ValueError, match="incomplete MTP"):
-        plan_graph(monkeypatch, docs, tmp_path, "stage4", "commit", refs)
+        plan_graph(monkeypatch, docs, tmp_path, "stage4", refs)
 
 
 def test_tiers_case_rows_and_stage4_exports(tmp_path, monkeypatch):
@@ -1014,7 +1014,7 @@ def test_tiers_case_rows_and_stage4_exports(tmp_path, monkeypatch):
     docs = dict(plan={}, execution=dict(resources=dict(output_bytes=1)), draw=dict(wire=dict(experts_per_shard=1)),
                 measurement=dict(canary="base", arms={"base": {}, "fit": {}}), selection=dict(stage4=dict(arms=arms), select={}),
                 cases=dict(tiers=tiers, default_tier="bw"))
-    graph = plan_graph(monkeypatch, docs, tmp_path, "verify", "commit", refs)
+    graph = plan_graph(monkeypatch, docs, tmp_path, "verify", refs)
     parents, nodes = graph.parents, graph.nodes
     common = ("plan", "capture", "wire")
     assert parents["solve[bw]"] == ("price[bw]", "stage2", "solve[bw.a]", "solve[bw.b]")
@@ -1028,7 +1028,7 @@ def test_tiers_case_rows_and_stage4_exports(tmp_path, monkeypatch):
     for arm, field in (("control", "uniform_endpoint"), ("point", "point_id"), ("point", "case")):
         broken = dict(arms, **{arm: {k: v for k, v in arms[arm].items() if k != field}})
         with pytest.raises(ValueError, match=f"needs {'uniform_endpoint' if field == 'uniform_endpoint' else 'case'}"):
-            plan_graph(monkeypatch, docs | dict(selection=dict(stage4=dict(arms=broken))), tmp_path, "stage4", "commit", refs)
+            plan_graph(monkeypatch, docs | dict(selection=dict(stage4=dict(arms=broken))), tmp_path, "stage4", refs)
     assert parents["stage4[control]"][:3] == ("plan", "stage2", "price[fp8]")
     # Selection checks each arm against its own tier and packaging reads the selected tier, so both read the joins.
     assert parents["select"] == ("stage2", "price", "solve", "stage4") and parents["package"] == ("plan", "report", "select")
@@ -1040,7 +1040,7 @@ def test_tiers_case_rows_and_stage4_exports(tmp_path, monkeypatch):
         assert (nodes[name].resource_req.gpus, nodes[name].resource_req.cores) == (0, 1)
     assert nodes["stage4[gold]"].resource_req.gpus == 1
     docs["execution"]["stages"] = {"solve": dict(cores=4)}
-    assert plan_graph(monkeypatch, docs, tmp_path, "solve", "commit", refs).nodes["solve[bw.a]"].resource_req.cores == 4
+    assert plan_graph(monkeypatch, docs, tmp_path, "solve", refs).nodes["solve[bw.a]"].resource_req.cores == 4
 
     # Each case row solves only its case. The join writes the summary that one full solve writes.
     stage2 = dict(scope=pinned("scope", {}), receipt=pinned("receipt", {}))
@@ -1125,15 +1125,34 @@ def test_tiers_case_rows_and_stage4_exports(tmp_path, monkeypatch):
     assert select["tier_sources"] == sources and select["arm_tiers"] == request["arm_tiers"]
     assert {k: select[k] for k in ("default_tier", "prices", "frontier_summary")} == dict(default_tier="bw", **sources["bw"])
     packaged = dict(joins, plan=refs, stage1=dict(catalog=pinned("package-catalog", {})))
-    for tier in tiers:
-        packaged["select"] = dict(selection=pinned(f"selection-{tier}", dict(selected={"label": "control"}, selected_tier=tier)))
+    declared = request["arm_tiers"]
+    for label in ("control", "pinned"):  # control is in fp8, pinned in bw
+        tier = declared[label]
+        selection = dict(selected={"label": label}, selected_tier=tier, arm_tiers=declared)
+        packaged["select"] = dict(selection=pinned(f"selection-{tier}", selection))
         package = controller._prepare(docs | dict(package={}), "package", packaged)
         assert (package["prices"], package["solved"], package["report"]) == (
             outputs["price"][tier]["prices"], outputs["solve"][tier]["summary"], outputs["report"][tier]["summary"])
-    for selected in (dict(selected_tier="absent"), {}):
-        packaged["select"] = dict(selection=pinned(f"selection-bad-{len(selected)}", dict(selected={"label": "control"}, **selected)))
-        with pytest.raises((KeyError, ValueError)):
+        select_out = tmp_path / f"select-{label}"
+        write(select_out, "validation.json", codec.encoded(dict(results=[{}])))
+        write(select_out, "selection.json", codec.encoded(selection))
+        assert controller.accept("select", select, select_out).keys() == {"selection", "validation"}
+    # A selected tier that conflicts with the arm's recorded tier, or tiers outside the declared roster, fail closed.
+    others = {k: v for k, v in declared.items() if k != "early"}
+    for i, selected in enumerate((dict(selected_tier="absent", arm_tiers=declared), dict(arm_tiers=declared), {},
+                                  dict(selected_tier="bw", arm_tiers=declared), dict(selected_tier="bw"),
+                                  dict(selected_tier="fp8", arm_tiers=others),
+                                  dict(selected_tier="fp8", arm_tiers=declared | dict(unknown="bw")),
+                                  dict(selected_tier="bw", arm_tiers=declared | dict(control="bw")))):
+        selection = dict(selected={"label": "control"}, **selected)
+        packaged["select"] = dict(selection=pinned(f"selection-bad-{i}", selection))
+        with pytest.raises(ValueError, match="selection tiers differ"):
             controller._prepare(docs | dict(package={}), "package", packaged)
+        select_out = tmp_path / f"select-bad-{i}"
+        write(select_out, "validation.json", codec.encoded(dict(results=[{}])))
+        write(select_out, "selection.json", codec.encoded(selection))
+        with pytest.raises(ValueError, match="selection tiers differ"):
+            controller.accept("select", select, select_out)
 
     # Each export reads its own assignment: pinned, from the endpoint's placement, or from its solved point.
     wired = dict(plan=refs, capture=dict(hessian_reference=pinned("fit", {})), wire=dict(catalog=pinned("catalog", {})))
@@ -1193,7 +1212,7 @@ def test_late_wire_dispatch_and_tail_admission(tmp_path, monkeypatch):
     docs = dict(plan={}, execution=profile, draw=dict(wire=options))
     refs = dict(plan_inputs=plan, topology=topo)
     def graph():
-        return plan_graph(monkeypatch, docs, tmp_path, "stage1", "commit", refs)
+        return plan_graph(monkeypatch, docs, tmp_path, "stage1", refs)
     big, tail, last = [f"wire[wire-stack-{suffix}]" for suffix in ("0-8", "8-12", "12-16")]
     head = "wire[wire-head-0-1]"
     profile["stages"] = {head: dict(memory_gib=64)}
@@ -1270,7 +1289,7 @@ def test_preview_authenticates_late_bound_completion(tmp_path):
         directory = Path(path).parent / attempt
         write(directory / "result", "data", b"produced")
         controller.publish_staged_json(directory / "completion.json", dict(key=spec.node_key, request=digest,
-            attempt=spec.attempt, tree=controller._campaign_tree(directory / "result")))
+            attempt=spec.attempt, tree=controller._campaign_tree(directory / "result", "wire")))
         record = controller.SubmissionRecord(spec.node_key, "native")
         records[spec.node_key] = record
         return record
@@ -1361,13 +1380,14 @@ def test_distributed_recipe_refuses_ambient_or_invalid_settings(bad):
 def test_stage4_accepts_a_teacher_only_in_its_requested_reference_mode(tmp_path):
     """One CPU, under 1 MiB. A streamed teacher runs no vLLM engine, so it records no tensor parallel runtime."""
     from itertools import count
-    from prismaquant import pact_campaign_reconcile as controller
+    from prismaquant import pact_campaign_plan, pact_campaign_reconcile as controller
+    from prismaquant.digests import bytes_sha256hex
 
     resident, streamed = controller.TEACHER_MODES
     plan = absolute_pin(tmp_path, "plan", dict(tensor_parallel=1, expert_parallel=1))
     model, outputs = "m" * 64, count()
 
-    def accept(arm, doc, index, **measurement):
+    def accept(arm, doc, index, plan=plan, **measurement):
         out = tmp_path / f"out-{next(outputs)}"
         root = out / "work" / "stage4-gold"
         logits = write(root, "teacher_logits.json", codec.encoded(index))
@@ -1398,6 +1418,28 @@ def test_stage4_accepts_a_teacher_only_in_its_requested_reference_mode(tmp_path)
             accept(arm, doc, index)
     with pytest.raises(KeyError):  # A resident teacher still needs its vLLM runtime.
         accept({}, binding | dict(runtime=stream), binding)
+    # The plan builder writes a declared mode to plan_inputs.json. Planning and acceptance then read it for an arm that
+    # names none, and no arm or measurement may override it (#6449 R1 P1-5).
+    source = tmp_path / "source"
+    names = ("model.layers.0.self_attn.o_proj.weight", "model.embed_tokens.weight", "lm_head.weight")
+    header = codec.encoded({n: dict(dtype="BF16", shape=[64, 256], data_offsets=[i << 15, (i + 1) << 15])
+                            for i, n in enumerate(names)})
+    write(source, "model.safetensors", len(header).to_bytes(8, "little") + header + bytes(3 << 15))
+    write(source, "config.json", codec.encoded(dict(model_type="qwen3", architectures=["Qwen3ForCausalLM"],
+          num_hidden_layers=1, hidden_size=256, vocab_size=64, tie_word_embeddings=False)))
+    recipe = dict(model=str(source), lane="tessera", tensor_parallel=1, expert_parallel=1,
+                  candidate_formats={"dense": ["TESSERA_E4M3_K1_R1024"]})
+    with pytest.raises(ValueError, match="teacher_reference_mode must be"):
+        pact_campaign_plan.build_campaign_plan(recipe | dict(teacher_reference_mode="other"), tmp_path, tmp_path / "bad")
+    pact_campaign_plan.build_campaign_plan(recipe | named, tmp_path, tmp_path / "planned")
+    raw = (tmp_path / "planned/plan_inputs.json").read_bytes()
+    assert json.loads(raw)["teacher_reference_mode"] == streamed and controller._teacher_mode({}, {}, json.loads(raw)) == streamed
+    fixed = dict(path=str(tmp_path / "planned/plan_inputs.json"), sha256=bytes_sha256hex(raw))
+    inherited = dict(binding, plan_inputs_sha256=fixed["sha256"])
+    accept({}, inherited | named | dict(runtime=stream), inherited | dict(reference_mode=streamed), plan=fixed)
+    for arm, measurement in ((dict(teacher_reference_mode=resident), {}), ({}, dict(teacher_reference_mode=resident))):
+        with pytest.raises(ValueError, match="conflicting teacher reference mode"):
+            accept(arm, inherited | dict(runtime=vllm), inherited, plan=fixed, **measurement)
 
 
 def test_live_capacity_sizes_cpu_rows_and_recipe_limits_are_checked():

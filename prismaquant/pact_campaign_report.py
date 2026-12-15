@@ -14,7 +14,7 @@ from .pact_campaign_io import (
     recorded_trace_digests, require, role_digest, source_model_accounting, trace_digests, write,
 )
 from .pact_campaign_mixed import require_producer_catalog, frame_key, modeled_frame, wire_cells
-from .pact_campaign_plan import block_owners, deployed, manifest_format, sidecar_formats
+from .pact_campaign_plan import block_owners, deployed, manifest_format, require_merged_partition, sidecar_formats
 from .pact_campaign_ranks import campaign_rank_count, require_campaign_fit_ranks
 from .pact_campaign_receipt import (
     _matches_prime, _phase_trials, combined_backings, compiled_decode_phase_names, ep_arm_evidence, slowest_rank_trials,
@@ -1221,7 +1221,15 @@ def _authenticate_frames(spec, base, catalog, recipe, priced, plan, topology, sh
         require((native, row.get("runtime_module", native)) == owners[block], f"frame owner differs at {name}")
         if block in EMBEDDING_OWNERS and block not in sidecars:
             price = priced["frames"][f"{fmt}/{block}"]
-            require(module["resident_bytes_by_rank"] == price["lookup_resident"], "embedding shard rank bytes differ")
+            tp = plan["tensor_parallel"]
+            emb = plan["embedding"]
+            expected_tp = emb["resident_bytes_by_rank"]
+            expected_tp = expected_tp[fmt] if isinstance(expected_tp, dict) else expected_tp
+            tp_bytes = module["resident_bytes_by_rank"]  # TP-sharded; world rank r holds shard r % tp
+            world = tp * (plan.get("expert_parallel", 1) if plan.get("stacks") else 1)
+            require(isinstance(tp_bytes, list) and len(tp_bytes) == tp and tp_bytes == expected_tp
+                    and [tp_bytes[r % tp] for r in range(world)] == price["lookup_resident"],
+                    "embedding shard rank bytes differ")
             for arm in spec["exports"]:
                 export = read_pin(base, arm["binding"])
                 directory = base / arm["checkpoint"]
@@ -1305,6 +1313,12 @@ def authenticate_catalog_recipe(spec_path, catalog, recipe):
     require(codec.encoded(recipe["fixed_source"]) == codec.encoded(fixed),
             "fixed source inventory differs from the spec")
     require(codec.sha256(config) == recipe["config_sha256"], "source config differs from the spec")
+    for arm in spec.get("exports", ()):
+        binding = read_pin(base, arm["binding"])
+        manifest = read_pin(base / arm["checkpoint"],
+                            dict(path="tessera_serving_manifest.json", sha256=binding["manifest_sha256"]))
+        if "merged_from" in manifest:
+            require_merged_partition(manifest, binding["files"], require_digests=True)
     _authenticate_frames(spec, base, catalog, recipe, priced, plan, topology, shards)
     require(recipe["optional_residency"] == _optional_residency(spec, base, priced, variants),
             "optional residency differs from the spec")

@@ -7,7 +7,9 @@ from random import Random
 from statistics import mean
 import os
 
-from prismaquant.pact_campaign_plan import deployed, dispatched_modules, is_output_head, local_geometry, require_launch_geometry
+from prismaquant.pact_campaign_plan import (
+    deployed, dispatched_modules, is_output_head, local_geometry, merged_file_binding, require_launch_geometry,
+)
 from prismaquant.campaign_container_spec import (
     NATIVE_LIBRARY_RECORD_ENV,
     TESSERA_BUILT_SHA256_ENV,
@@ -185,9 +187,13 @@ def _expert_inventory(probe, stacks):
     from vllm.distributed import get_dp_group, get_tp_group, get_world_group
 
     world, tp, ep = get_world_group(), get_tp_group(), get_dp_group()
-    local, roster = {}, {}
-    for name in stacks:
-        module = probe.live[name]
+    local, roster, named = {}, {}, None
+    for name, runtime in stacks.items():
+        module = probe.live.get(name)
+        if module is None:  # A resident teacher dispatches no Tessera operator: find the stack as LiveProbe does.
+            named = named or dict(probe.model.named_modules())
+            module = next((named[k] for k in (runtime + ".routed_experts", runtime)
+                           if getattr(named.get(k), "expert_map", None) is not None), None)
         mapping = getattr(module, "expert_map", None)
         require(mapping is not None, f"missing live expert map at {name}")
         slots = mapping.tolist()
@@ -237,7 +243,7 @@ def _worker_replies(llm, plan, request, group=None):
     if group is not None:
         import torch.distributed as dist
         require(group.world_size == degree, "different live world size")
-        worker = partial(_ep_worker, stacks=tuple(plan["stacks"]))
+        worker = partial(_ep_worker, stacks={name: plan["runtime_modules"][name] for name in plan["stacks"]})
         if request["action"] in ("begin", "isolate"):
             dist.barrier(group=group.cpu_group)
     replies = llm.apply_model(partial(worker, request=request))
@@ -446,13 +452,10 @@ def _measure_arm(stage, spec, base, output):
     manifest_ref = None
     scales = {}
     if stage == "stage4":
-        from prismaquant.pact_campaign_gold import plan_bound_spec, stage4_scope
-        # A plan-bound teacher serves the plan before Stage 2. Each student binds it to the Stage 2 scope.
+        from prismaquant.pact_campaign_gold import plan_bound_spec, serving_ranks, stage4_scope
+        # A plan-bound teacher serves the plan before Stage 2. Each other arm splits the Stage 2 world as its plan does.
         scope = None if plan_bound_spec(spec) else stage4_scope(spec, base)
-        require(scope is None or plan["tensor_parallel"] == scope.tensor_parallel,
-                "Stage 4 plan differs from tensor parallel degree")
-        require(scope is None or ep == getattr(scope, "expert_parallel", 1),
-                "Stage 4 plan differs from expert parallel degree")
+        serving_ranks(scope, plan)
     if is_teacher:
         from tessera.checkpoint_identity import source_identity
         from prismaquant.pact_campaign_io import bind_source
@@ -481,7 +484,8 @@ def _measure_arm(stage, spec, base, output):
         quantization = config.pop("quantization_config")
         require(codec.encoded(config) == codec.encoded(source_model_config(plan)),
                 "export changed the source configuration")
-        modules, assignment = deployed(plan, topo, manifest, config=config, files=binding["files"], contract=contract)
+        modules, assignment = deployed(plan, topo, manifest, config=config, contract=contract,
+                                      files=merged_file_binding(manifest, binding["files"], checkpoint))
         emb = plan.get("embedding", {})
         if "formats" in emb and assignment[emb["owner"]] == "BF16":
             require(emb["owner"] in quantization["ignore"], "stock embedding missing from ignore")

@@ -77,6 +77,13 @@ def test_dry_run_closes_dependencies_without_side_effects(tmp_path, monkeypatch,
         configure(args[0], section="selection")
         assert pact_campaign.main(["run", *args, "--dry-run"]) == 2
         assert error in capsys.readouterr().out
+    # An explicit resident teacher resolves to the mode that default students inherit.
+    arms = selection["stage4"]["arms"]
+    explicit = arms | dict(teacher=arms["teacher"] | dict(teacher_reference_mode="resident_vllm"))
+    (tmp_path / "selection").write_text(json.dumps(selection | dict(stage4=selection["stage4"] | dict(arms=explicit))))
+    configure(args[0], section="selection")
+    assert pact_campaign.main(["run", *args, "--dry-run"]) == 0, capsys.readouterr().out
+    capsys.readouterr()
     (tmp_path / "selection").write_text(json.dumps(selection))
     configure(args[0], section="selection")
     (tmp_path / "ids").write_bytes(b"wrong")
@@ -281,7 +288,7 @@ def test_python_changes_only_the_launch_command(tmp_path):
 
     def bind(python):
         docs["execution"]["python"] = python
-        graph = controller._graph(docs, Path(out), "capture", "commit")
+        graph = controller._graph(docs, Path(out), "capture")
         plan = graph.bind("plan", {}, {})
         refs = plan.accepted(dict(plan_inputs=dict(sha256="1" * 64), topology=dict(sha256="2" * 64)))
         child = graph.bind("capture", dict(plan=plan), dict(plan=refs))
@@ -295,6 +302,109 @@ def test_python_changes_only_the_launch_command(tmp_path):
         for (key, argv), (other, launch) in zip(first, changed, strict=True):
             assert key == other and len(bytes.fromhex(key)) == 32
             assert argv != launch and argv[-5:] == launch[-5:]
+
+
+def test_node_keys_ignore_the_source_commit_and_follow_revisions_and_inputs(tmp_path, monkeypatch):
+    """A source or comment edit keeps completed nodes. A revision bump or another input pin invalidates them."""
+    from prismaquant import pact_campaign_reconcile as controller
+
+    spec, out = recipe(tmp_path)
+    seen = []
+
+    def preview(graph, plan, saved, gate):
+        planned = graph.bind("plan", {}, {})
+        refs = planned.accepted(dict(plan_inputs=dict(sha256="1" * 64), topology=dict(sha256="2" * 64)))
+        other = planned.accepted(dict(plan_inputs=dict(sha256="3" * 64), topology=dict(sha256="2" * 64)))
+        capture = [graph.bind("capture", dict(plan=planned), dict(plan=r)).spec.node_key for r in (refs, other)]
+        seen.append((plan["source"], planned.spec.node_key, *capture))
+        return plan | dict(exit_code=0)
+
+    monkeypatch.setattr(controller, "_preview_campaign", preview)
+    for commit in ("1" * 40, "2" * 40):
+        monkeypatch.setattr(dag_flux_backend.flux, "_source_git", lambda *_, c=commit: c)
+        controller.run_campaign(spec, out, until="capture", dry_run=True)
+    configure(spec, revisions=dict(capture=2))
+    controller.run_campaign(spec, out, until="capture", dry_run=True)
+    (first, plan, capture, moved), (second, *same), (_, revised_plan, revised, _) = seen
+    assert first != second and same == [plan, capture, moved]
+    assert capture != moved and revised_plan == plan and revised != capture
+
+
+def test_internal_pins_check_path_type_and_size_without_a_digest(tmp_path):
+    import os
+    from prismaquant import pact_campaign_reconcile as controller
+    from prismaquant.pact_campaign_jobs import job_pins
+    pinned_bytes, read_pin, verify_pin = controller.pinned_bytes, controller.read_pin, controller.verify_pin
+
+    raw, base = b'{"a": 1}', tmp_path.resolve()
+    (base / "pins").mkdir()
+    (base / "pins/doc.json").write_bytes(raw)
+    digest = dict(path="pins/doc.json", sha256=sha256(raw).hexdigest())
+    internal = (dict(path="pins/doc.json"), dict(path="pins/doc.json", size=len(raw)), dict(path=str(base / "pins/doc.json")))
+    assert pinned_bytes(base, digest) == raw
+    for record in internal:
+        assert verify_pin(base, record) == base / "pins/doc.json"
+        assert pinned_bytes(base, record, allow_size_only=True) == raw
+        with pytest.raises(ValueError, match="names no SHA-256 digest"):  # the default of every other reader
+            read_pin(base, record)
+    assert read_pin(base, internal[1], allow_size_only=True) == {"a": 1}
+    # Preflight and workers read both internal forms at one absolute path. A container mounts its directory.
+    absolute = str(base / "pins/doc.json")
+    assert controller._resolve_pins(dict(x=list(internal[:2]), y="pins/doc.json"), base) == dict(
+        x=[dict(path=absolute), dict(path=absolute, size=len(raw))], y="pins/doc.json")
+    mounts = set()
+    assert job_pins(dict(a=internal[1], b=internal[0]), base, directories=mounts) == dict(
+        a=dict(path=absolute, size=len(raw)), b=dict(path=absolute))
+    assert mounts == {base / "pins"}
+    (base / "link").symlink_to(base / "pins")
+    (base / "pins/alias").symlink_to(base / "pins/doc.json")
+    os.mkfifo(base / "pins/fifo")
+    with pytest.raises(ValueError, match="invalid internal pin"):
+        verify_pin(base, digest)
+    for record in ("pins/doc.json", dict(path="pins/doc.json", size=len(raw) + 1), dict(path="pins/doc.json", size=True),
+                   dict(path="pins/alias"), dict(path="link/doc.json"), dict(path=str(base / "link/doc.json")),
+                   dict(path="pins/fifo"), dict(path=os.path.relpath(base / "pins/doc.json", base / "elsewhere")),
+                   dict(path="pins/./doc.json"),
+                   dict(path="pins/doc.json", bytes=len(raw))):
+        for check in (lambda: verify_pin(base, record), lambda: pinned_bytes(base, record, allow_size_only=True)):
+            with pytest.raises(ValueError, match="regular file|invalid internal pin"):
+                check()
+    with pytest.raises(ValueError, match="regular file"):
+        controller._resolve_pins(dict(path="pins/doc.json", size=len(raw) + 1), base)
+
+
+def test_release_refuses_a_size_mode_merged_export_and_a_writable_tree(tmp_path):
+    from types import SimpleNamespace
+    from prismaquant import pact_campaign_reconcile as controller
+
+    codec, write = controller.codec, controller.write
+    manifest = dict(export_identity=dict(options=dict(verify_digests=False)),
+                    merged_from=[dict(index=0, path="part-0", output_sizes={"model.safetensors": 7})])
+    ref = write(tmp_path / "arm", "tessera_serving_manifest.json", codec.encoded(manifest))
+    binding = write(tmp_path, "binding.json", codec.encoded(dict(manifest_sha256=ref["sha256"], files={
+        "part-00000-model.safetensors": 7})))
+    package = write(tmp_path, "pinned.json", codec.encoded(dict(exports=[dict(checkpoint="arm", binding=binding)])))
+    with pytest.raises(ValueError, match="digest-sealed"):
+        controller._verify_package(tmp_path / "revisions", dict(package, path=str(tmp_path / package["path"])))
+    # A reused release tree must keep the seal that the controller installed.
+    result = tmp_path / "1/result"
+    (result / "revisions").mkdir(parents=True)
+    (result / "revisions/file").write_bytes(b"release")
+    bound = SimpleNamespace(root=tmp_path, spec=SimpleNamespace(operation="verify", node_key="a" * 64),
+                            digest="b" * 64, request={"spec": {}})
+    tree = controller.artifact_tree_sha256(result, seal=True)
+    (tmp_path / "1/completion.json").write_text(json.dumps(dict(request="b" * 64, key="a" * 64, attempt=1, tree=tree)))
+    try:
+        for path in (None, result / "revisions/file", result / "revisions", result):
+            if path is not None:
+                path.chmod(path.stat().st_mode | 0o200)
+            with pytest.raises(ValueError, match="release tree is writable" if path else "reserved output role"):
+                controller.CampaignStore.verify(bound, SimpleNamespace(attempt=1), lambda *_: {"tree": {}}, install=False)
+            if path is not None:
+                path.chmod(path.stat().st_mode & ~0o222)
+    finally:
+        for path in (result, result / "revisions"):
+            path.chmod(0o700)
 
 
 def test_worker_checks_host_dependencies_only_for_host_stages(monkeypatch):
@@ -366,11 +476,11 @@ def test_saved_status_and_replay_need_no_live_job_or_local_ledger(tmp_path, monk
         controller.run_campaign(spec, out, **kwargs)
     intent.write_bytes(original)
     root = Path(out) / "objects" / attempt["key"] / "1/result"
-    with monkeypatch.context() as patch:
+    with monkeypatch.context() as patch:  # The commit is not part of a node key, so another commit keeps the node.
         patch.setattr(dag_flux_backend.flux, "_source_git", lambda *_: "2" * 40)
-        assert controller.run_campaign(spec, out, dry_run=True, until="plan")["missing"] == ["plan"]
-    assert all(not p.stat().st_mode & 0o222 for p in [root, *root.iterdir()])
-    root.chmod(0o700)
+        assert controller.run_campaign(spec, out, dry_run=True, until="plan")["missing"] == []
+    # An internal stage tree is not sealed. A removed file still changes its path and size fingerprint.
+    assert all(p.stat().st_mode & 0o200 for p in [root, *root.iterdir()])
     (root / "topology.json").unlink()
     assert pact_campaign.main(["run", spec, out, "--dry-run", "--until", "plan"]) == 2
     assert "output tree changed" in capsys.readouterr().out
@@ -627,7 +737,7 @@ def test_guard_exit_reaches_worker_and_status(tmp_path, monkeypatch):
 @pytest.mark.parametrize("role", ["tree", "@result"])
 def test_private_result_fence_and_reserved_roles(tmp_path, role):
     from types import SimpleNamespace
-    from prismaquant.pact_campaign_reconcile import CampaignStore, artifact_tree_sha256
+    from prismaquant.pact_campaign_reconcile import CampaignStore, artifact_tree_fingerprint
 
     directory = tmp_path / "1"
     result = directory / "result"
@@ -636,13 +746,14 @@ def test_private_result_fence_and_reserved_roles(tmp_path, role):
     bound = SimpleNamespace(root=tmp_path, spec=SimpleNamespace(operation="capture", node_key="a" * 64),
                             digest="b" * 64, request={"spec": {}})
     (directory / "completion.json").write_text(json.dumps(dict(
-        request=bound.digest, key=bound.spec.node_key, attempt=1, tree=artifact_tree_sha256(result))))
-    try:
-        with pytest.raises(ValueError, match="reserved output role"):
-            CampaignStore.verify(bound, SimpleNamespace(attempt=1), lambda *_: {role: {}}, install=True)
-        assert all(not p.stat().st_mode & 0o222 for p in (result, result / "file"))
-    finally:
-        result.chmod(0o700)
+        request=bound.digest, key=bound.spec.node_key, attempt=1, tree=artifact_tree_fingerprint(result))))
+    with pytest.raises(ValueError, match="reserved output role"):
+        CampaignStore.verify(bound, SimpleNamespace(attempt=1), lambda *_: {role: {}}, install=True)
+    # An internal stage tree is fingerprinted by path and size and is never sealed.
+    assert all(p.stat().st_mode & 0o200 for p in (result, result / "file"))
+    (result / "file").write_bytes(b"payload!")
+    with pytest.raises(ValueError, match="output tree changed"):
+        CampaignStore.verify(bound, SimpleNamespace(attempt=1), lambda *_: {role: {}}, install=True)
 
 
 def test_stage4_binds_teacher_logits_and_joins_only_accepted_arms(tmp_path):
@@ -744,7 +855,7 @@ def test_ep_workers_isolate_rank_outputs_and_publish_once(tmp_path, monkeypatch)
     monkeypatch.setenv("FLUX_TASK_RANK", "0")
     assert controller.run_worker(None, "measure", request, digest, "1") == 0
     receipt = json.loads((request.parent / "1/completion.json").read_bytes())
-    assert receipt == dict(key=key, attempt=1, request=digest, tree=controller.artifact_tree_sha256(request.parent / "1/stage"))
+    assert receipt == dict(key=key, attempt=1, request=digest, tree=controller.artifact_tree_fingerprint(request.parent / "1/stage"))
 
 
 def test_ep_census_checks_world_and_expert_coordinates():

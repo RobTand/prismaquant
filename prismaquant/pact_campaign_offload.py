@@ -1,7 +1,8 @@
 """Compose regular-file checkpoint views for a body export and shared tables."""
 from collections import defaultdict
 from concurrent.futures import wait
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+import errno
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import os
@@ -14,7 +15,7 @@ from .ngram_source import _ngram_layout, table_patterns, table_tensors, validate
 from .safetensors_header import read_descriptor_header
 from .staged_manifest import open_directory, open_regular
 from .pact_campaign_ranks import campaign_rank_count, expert_ranks, producer_parallelism
-from .pact_campaign_io import bind_source, campaign_json, pin, read_pin, require, source_model_config, write
+from .pact_campaign_io import bind_source, campaign_json, checkpoint_reference_paths, pin, read_pin, require, source_model_config, write
 from .pact_campaign_roles import validate_serving_targets
 from .pact_embedding import selected_format
 from .pact_checkpoint_files import authenticated_tables, bind_stored_blob
@@ -102,6 +103,100 @@ def _split_planes(path, directory, names, tables):
     return dict(sha256=whole.hexdigest(), generation=before, planes=planes, files=files)
 
 
+# A hard link that the file system refuses falls back to a copy.
+_LINK_REFUSALS = (errno.EXDEV, errno.EPERM, errno.EACCES, errno.EROFS, errno.EMLINK, errno.ENOTSUP, errno.EOPNOTSUPP)
+
+
+def _same_filesystem(info, directory):
+    return info.st_dev == os.stat(directory).st_dev
+
+
+def _kernel_copy(source, target, size):
+    """``copy_file_range`` shares blocks where the file system can (ZFS block cloning). ``sendfile`` crosses file systems."""
+    done, clone = 0, True
+    while done < size:
+        try:
+            count = (os.copy_file_range(source, target, size - done, done, done) if clone
+                     else os.sendfile(target, source, done, size - done))
+        except OSError as exc:
+            if not clone or exc.errno not in (errno.EXDEV, errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+                raise
+            clone = False
+            os.lseek(target, done, os.SEEK_SET)
+            continue
+        require(count > 0, "short checkpoint copy")
+        done += count
+
+
+def _seal_file(target):
+    target.flush()
+    os.fchmod(target.fileno(), 0o444)
+    os.fsync(target.fileno())
+
+
+@contextmanager
+def _place_source(path, dest, *, stream=False):
+    """Place a source file at ``dest`` and never write the source.
+
+    Only a sealed source (no write bits) on the same file system is hard-linked; any other source keeps its link
+    count and ctime. A copy on one file system goes through ``copy_file_range``. Across file systems the kernel
+    copies, or, with ``stream``, the caller writes each byte that it reads into the yielded target. Yield the open
+    source, that target or None, and the source generation, and check that generation again on exit.
+    """
+    with ExitStack() as stack:
+        source = stack.enter_context(os.fdopen(open_regular(path), "rb"))
+        info = os.fstat(source.fileno())
+        same, target, linked = _same_filesystem(info, dest.parent), None, False
+        if same and not info.st_mode & 0o222:
+            try:
+                os.link(path, dest, follow_symlinks=False)
+                linked = True
+            except OSError as exc:
+                if exc.errno not in _LINK_REFUSALS:
+                    raise
+        if linked:
+            info = os.fstat(source.fileno())  # The link changed the source ctime.
+        else:
+            target = stack.enter_context(dest.open("xb"))
+            if same or not stream:
+                _kernel_copy(source.fileno(), target.fileno(), info.st_size)
+                _seal_file(target)
+                target = None
+        before = file_stat_signature(info)
+        yield source, target, before
+        if target is not None:
+            _seal_file(target)
+        _generation(path, source, before)
+
+
+def _dedicated_table(path, dest):
+    """Place one table shard and hash each of its bytes once. Return both generations, the digest and the header."""
+    digest = IncrementalSha256()
+    with _place_source(path, dest, stream=True) as (source, target, before):
+        def consume(chunk):
+            digest.update(chunk)
+            require(target is None or target.write(chunk) == len(chunk), f"short table copy at {dest}")
+        header, base, size = read_descriptor_header(source.fileno(), loads=campaign_json,
+                                                    consume=lambda prefix, blob: consume(prefix + blob))
+        header.pop("__metadata__", None)
+        source.seek(base)
+        for offset in range(base, size, FILE_BLOCK_BYTES):
+            count = min(FILE_BLOCK_BYTES, size - offset)
+            chunk = source.read(count)
+            require(len(chunk) == count, f"short shard read at {path}")
+            consume(chunk)
+    return [list(before), list(file_stat_signature(dest.lstat()))], digest.hexdigest(), header
+
+
+def _kept_directories(model, config):
+    """The top-level checkpoint directories that hold a reference or prompt-encoder file the profile names."""
+    kept = {Path(name).parts[0] for name in checkpoint_reference_paths(model, config) if len(Path(name).parts) > 1}
+    for name in kept:
+        require(name not in (".", "..") and stat.S_ISDIR((model / name).lstat().st_mode),
+                f"invalid checkpoint directory {name}")
+    return kept
+
+
 def prepare_table_shards(model, output, *, file_backed_tables=None):
     """Publish one checkpoint view and its disk_offload pins before campaign planning."""
     model, output = Path(model).absolute(), Path(output).absolute()
@@ -116,14 +211,20 @@ def prepare_table_shards(model, output, *, file_backed_tables=None):
         by_file[name].add(key)
     origin = dict(model=str(model), config_sha256=bytes_sha256hex(config), index_sha256=codec.sha256(mapping),
                   file_backed_tables=list(patterns))
-    def generations(root, *, strict=False):
+    kept = _kept_directories(model, campaign_json(config))
+
+    def generations(root, *, strict=False, prefix=""):
         entries = {}
         for path in root.iterdir():
             info = path.lstat()
+            name = prefix + path.name
+            if stat.S_ISDIR(info.st_mode) and (prefix or path.name in kept):
+                entries.update(generations(path, strict=strict, prefix=name + "/"))
+                continue
             regular = stat.S_ISREG(info.st_mode)
             require(regular or not strict, f"invalid table preparation entry at {path}")
-            if path.name != "table-preparation.json" and (regular or (not strict and path.is_file())):
-                entries[path.name] = list(file_stat_signature(info))
+            if name != "table-preparation.json" and (regular or (not strict and path.is_file())):
+                entries[name] = list(file_stat_signature(info))
         return entries
 
     if output.exists() or output.is_symlink():
@@ -139,7 +240,13 @@ def prepare_table_shards(model, output, *, file_backed_tables=None):
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent) as pending:
         root = Path(pending)
-        splits, dedicated, hashes, headers = {}, {}, {}, {}
+        splits, placed, hashes, headers = {}, {}, {}, {}
+
+        def place(relative):
+            """Copy or link one source file. Record its source generation before the copy and the view's after."""
+            with _place_source(model / relative, root / relative) as (_, _, before):
+                pass
+            placed[str(relative)] = [list(before), list(file_stat_signature((root / relative).lstat()))]
         for name, keys in by_file.items():
             path = model / name
             selected = keys & tables.keys()
@@ -148,37 +255,31 @@ def prepare_table_shards(model, output, *, file_backed_tables=None):
                 split = splits[name] = _split_planes(path, root, keys, selected)
                 for key, plane in split["planes"].items():
                     mapping[key] = plane["file"]
-            else:
-                os.link(path, root / name)
-            if selected:
                 dest = mapping[next(iter(selected))]
-                if name in splits:
-                    current = read_tensor_header(root / dest)
-                    hashes[dest] = splits[name]["files"][dest]["sha256"]
-                else:
-                    with os.fdopen(open_regular(root / dest), "rb") as source:
-                        fd = source.fileno()
-                        before = file_stat_signature(os.fstat(fd))
-                        digest = IncrementalSha256()
-                        current, base, size = read_descriptor_header(fd, loads=campaign_json,
-                            consume=lambda prefix, blob: digest.update(prefix + blob))
-                        current.pop("__metadata__", None)
-                        source.seek(base)
-                        for offset in range(base, size, FILE_BLOCK_BYTES):
-                            count = min(FILE_BLOCK_BYTES, size - offset)
-                            chunk = source.read(count)
-                            require(len(chunk) == count, f"short shard read at {path}")
-                            digest.update(chunk)
-                        _generation(root / dest, source, before)
-                        _generation(path, source, before)
-                        dedicated[dest], hashes[dest] = list(before), digest.hexdigest()
-                require(current.keys() == selected, f"wrong shared shard roster at {dest}")
-                headers.update(current)
+                current, hashes[dest] = read_tensor_header(root / dest), split["files"][dest]["sha256"]
+            elif selected:
+                dest = name
+                placed[dest], hashes[dest], current = _dedicated_table(path, root / dest)
+            else:
+                place(name)
+                continue
+            require(current.keys() == selected, f"wrong shared shard roster at {dest}")
+            headers.update(current)
         validate_table_headers(headers, offload=True)
         for path in model.iterdir():
             if path.name != INDEX and path.suffix in (".json", ".txt", ".jinja", ".model"):
                 require(stat.S_ISREG(path.lstat().st_mode), f"invalid checkpoint metadata at {path}")
-                os.link(path, root / path.name)
+                place(path.name)
+        for name in sorted(kept):
+            for directory, subdirectories, files in os.walk(model / name):
+                relative = Path(directory).relative_to(model)
+                (root / relative).mkdir()
+                for entry in (*subdirectories, *files):
+                    info = (Path(directory) / entry).lstat()
+                    require(stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode),
+                            f"invalid checkpoint entry at {relative / entry}")
+                for file in files:
+                    place(relative / file)
         def seal(name, value):
             ref = write(root, name, codec.encoded(value))
             fd = open_regular(root / name)
@@ -200,8 +301,9 @@ def prepare_table_shards(model, output, *, file_backed_tables=None):
         for name, split in splits.items():
             require(source[name] == list(split["generation"]) and all(
                 view[k] == list(v["generation"]) for k, v in split["files"].items()), "source changed during split")
-        require(all(source.get(name) == before == view.get(name) for name, before in dedicated.items()),
-                "dedicated table shard changed during preparation")
+        # A source changed after its copy, or a view file after its placement, would publish a stale view.
+        require(all([source.get(name), view.get(name)] == generations for name, generations in placed.items()),
+                "placed file or shard changed during preparation")
         require((model / "config.json").read_bytes() == config and codec.sha256(loader_inventory(model)) == origin["index_sha256"],
                 "checkpoint changed during split")
         seal("table-preparation.json", dict(request=request, origin=origin, source=source, view=view))
@@ -340,17 +442,20 @@ def mtp_source_identities(plan, base, override, source_files, identities):
 
     stamp = mtp_source_stamp(override)
     require(stamp["files"].keys() <= source_files.keys(), "MTP source files must be plan source shards")
-    digests = {}
+    raw = {}
     for name in ("config.json", INDEX):
         try:
             with os.fdopen(open_regular(str(base / override["directory"] / name)), "rb") as handle:
-                digests[name] = bytes_sha256hex(handle.read())
+                raw[name] = handle.read()
         except FileNotFoundError:
             require(name == INDEX, "MTP source has no config.json")
-    require(digests["config.json"] == plan["config_sha256"] and digests.get(INDEX) == plan["index_sha256"],
+    require(bytes_sha256hex(raw["config.json"]) == plan["config_sha256"]
+            and (bytes_sha256hex(raw[INDEX]) if INDEX in raw else None) == plan["index_sha256"],
             "MTP source config or index differs from the plan source")
+    # The checkpoint's capabilities name its MTP prefixes. The config is the plan's own config.
+    config = campaign_json(raw["config.json"])
     _, mapping, new = read_mtp_source(plan, base, override)
-    mtp = {key for key in identities.keys() | new.keys() if optional_component(key) == "mtp"}
+    mtp = {key for key in identities.keys() | new.keys() if optional_component(key, config) == "mtp"}
     require(mtp and mtp <= new.keys() & identities.keys(), "MTP source shards must hold every passthrough MTP tensor")
     old = passthrough_identity(Path(plan["model"]), mapping, mapping)
     changed = sorted(key for key in new if key not in mtp and old[key] != new[key])
@@ -529,7 +634,6 @@ def arm_view(spec, base, output):
 
 def _stage_unit(pair, *, copy=False):
     """Hard-link one cached wire. Copy it when the wire is on another file system, or when ``copy`` is set."""
-    import errno
     from shutil import copyfile
     from .pact_campaign_io import publish_wire
 
@@ -551,7 +655,6 @@ def _link_unit(pair):
     A wire that the file system cannot link (another device, an existing target, no permission, too many links or
     no hard links) takes the verified ``_stage_unit`` copy.
     """
-    import errno
 
     path, target, _, _ = pair
     try:
@@ -880,8 +983,9 @@ def export_arm(spec, base, output, *, cached_producer=None):
             "export changed a passthrough tensor")
     rank_frames = []
     if campaign_rank_count(plan, spec) > 1:
-        from .pact_campaign_plan import deployed
-        modules, _ = deployed(plan, topology, manifest, config=config, files=exported["files"])
+        from .pact_campaign_plan import deployed, merged_file_binding
+        modules, _ = deployed(plan, topology, manifest, config=config,
+                              files=merged_file_binding(manifest, exported["files"], checkpoint))
         rank_frames = read_rank_frame_receipt(plan, modules, checkpoint, spec)
         require(len(rank_frames) == campaign_rank_count(plan), "incomplete producer rank frames")
     placement = {}

@@ -292,12 +292,13 @@ def _validate_export_metadata(export: dict, receipt: PactV2ServedValidation, ass
     if "tessera_hessian" in export:
         _validate_tessera_hessian(export["tessera_hessian"], selected)
     if "tessera_serving_scope" in export:
-        from .tessera_serving_scope import ServingTarget, serving_scope_tp_degree
+        from .tessera_serving_scope import ServingTarget, serving_scope_world
 
         scope = _check.mapping(export["tessera_serving_scope"], where="tessera_serving_scope")
-        _check.require(set(scope) - {"tp_degree"} == {"target", "by_unit"},
+        _check.require(set(scope) - {"tp_degree", "ep_degree", "world_size"} == {"target", "by_unit"},
                        "invalid tessera_serving_scope fields")
-        _check.require(serving_scope_tp_degree(scope) == len(receipt.live_resident_bytes),
+        # A TP-only scope serves tp_degree ranks. An EP scope serves world_size = tp_degree x ep_degree ranks.
+        _check.require(serving_scope_world(scope) == len(receipt.live_resident_bytes),
                        "tessera_serving_scope TP degree differs from the served rank count")
         try:
             target = ServingTarget(**_check.mapping(scope["target"], where="tessera_serving_scope.target"))

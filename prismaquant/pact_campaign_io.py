@@ -132,7 +132,65 @@ def pin(root, record):
     return PinnedFile(root / record["path"], record["sha256"])
 
 
-def pinned_bytes(root, record):
+# Stage 4 teacher reference modes. A plan, a Stage 4 measurement or an arm may name one; resident_vllm is the default.
+TEACHER_REFERENCE_MODES = ("resident_vllm", "streamed_native")
+
+
+# An internal pin names no digest: a regular file, or one of the recorded size. Release readers never take one.
+INTERNAL_PIN_KEYS = ({"path"}, {"path", "size"})
+
+
+def _internal_pin(root, record):
+    """Open an internal pin and return its path, descriptor and size. Its bytes are not hashed.
+
+    A relative path stays below ``root``; a controller writes absolute paths. No component below ``root``, and no
+    component of an absolute path, is ``..`` or a symlink. The file must be regular and of the recorded size.
+    """
+    name = record.get("path") if isinstance(record, Mapping) else None
+    require(isinstance(name, str) and record.keys() in INTERNAL_PIN_KEYS and type(record.get("size", 0)) is int
+            and "\0" not in name and os.path.normpath(name) == name, f"invalid internal pin {record!r}")
+    relative = not os.path.isabs(name)
+    parts = Path(name).parts[0 if relative else 1:]
+    require(parts and ".." not in parts, f"invalid internal pin {record!r}")
+    path = Path(root) / name
+    directory = os.open(root if relative else "/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            directory, parent = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory), directory
+            os.close(parent)
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    except OSError as exc:
+        if exc.errno not in (errno.ELOOP, errno.ENOTDIR):
+            raise
+        raise ValueError(f"internal pin must be a regular file without a symlink component: {path}") from exc
+    finally:
+        os.close(directory)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or record.get("size", info.st_size) != info.st_size:
+        os.close(fd)
+        raise ValueError(f"internal pin must be a regular file of its recorded size: {path}")
+    return path, fd, info.st_size
+
+
+def verify_pin(root, record):
+    """Return the path of an internal pin after its path, type and size checks."""
+    path, fd, _ = _internal_pin(root, record)
+    os.close(fd)
+    return path
+
+
+def pinned_bytes(root, record, *, allow_size_only=False):
+    """Read the bytes of a digest pin and hash them.
+
+    Only an internal stage that names the field passes ``allow_size_only``; it then also reads an internal pin.
+    """
+    if not isinstance(record, Mapping) or "sha256" not in record:
+        require(allow_size_only, f"pin names no SHA-256 digest: {record!r}")
+        path, fd, size = _internal_pin(root, record)
+        with os.fdopen(fd, "rb") as stream:
+            raw = stream.read()
+        require(len(raw) == size, f"file changed during read at {path}")
+        return raw
     source = pin(root, record)
     raw = source.path.read_bytes()
     if bytes_sha256hex(raw) != source.sha256:
@@ -206,8 +264,8 @@ class Stage2TokenWindows:
         return shapes
 
 
-def read_pin(root, record):
-    return campaign_json(pinned_bytes(root, record))
+def read_pin(root, record, *, allow_size_only=False):
+    return campaign_json(pinned_bytes(root, record, allow_size_only=allow_size_only))
 
 
 def source_model_config(plan, *, source=None):
@@ -232,6 +290,13 @@ def campaign_case_inputs(spec, case, *, receipt, schedule, scope, replay_cache=N
                 workload=WorkloadSpec(**case["workload"]), caps=WorkloadCaps(**case["caps"]),
                 objective=case["objective"], max_loss_rel=case.get("max_loss_rel"), format_check=format_lane,
                 **({"balanced_selection": policy} if policy is not None else {}))
+
+
+def checkpoint_reference_paths(model, config):
+    """The checkpoint-relative reference implementation and prompt-encoder files that the profile names."""
+    from .prompt_encoder import checkpoint_reference_impl_files, resolve_tokenizer_extra_paths
+
+    return (*checkpoint_reference_impl_files(model, config), *resolve_tokenizer_extra_paths(model))
 
 
 def source_model_accounting(plan):

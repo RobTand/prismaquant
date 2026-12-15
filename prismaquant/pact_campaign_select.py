@@ -13,7 +13,7 @@ from .select_validated_frontier import main as select_frontier, parse_tail_eta
 
 
 def verify_workload_dispatch(served, artifact, gate, expected, rank_operators, window_count, *, frames_sha256,
-                             head=None, token_count=None, scope=None, launches=None, image=None, table=None):
+                             head=None, token_count=None, scope=None, launches=None, image=None, table=None, plan=None):
     from .pact_campaign_gold import kl_dispatch_counts
     from .pact_campaign_io import require
 
@@ -27,7 +27,7 @@ def verify_workload_dispatch(served, artifact, gate, expected, rank_operators, w
         windows = (coverage or {}).get("kl_head", [])
         require(len(windows) == window_count, "incomplete KL head windows")
         for ranks in windows:
-            observed, _ = kl_dispatch_counts(ranks, head, token_count, scope, launches, image=image, table=table)
+            observed, _ = kl_dispatch_counts(ranks, head, token_count, scope, launches, plan=plan, image=image, table=table)
             native += observed
         wanted["kl_head"] = windows
     require(coverage == wanted
@@ -60,7 +60,7 @@ def unit_structures(operators, members, embedding=None):
 
 def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     from .kl_measurement import summarize_per_sequence_kl
-    from .pact_campaign_gold import campaign_export_metadata, matches_serving_scope, payload_accounting, verify_teacher
+    from .pact_campaign_gold import campaign_export_metadata, matches_serving_scope, payload_accounting, serving_ranks, verify_teacher
     from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_bytes, read_pin, read_tensors, require, receipt_trace_digests, recorded_trace_digests, write
 
     from .pact_campaign_io import (
@@ -105,7 +105,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     if not historical:
         require(inputs["plan_inputs"]["sha256"] == scope.profile_sha256
                 and plan["topology_sha256"] == inputs["topology"]["sha256"], "workload plan differs from scope")
-        require(plan.get("tensor_parallel") == scope.tensor_parallel, "selection plan differs from tensor parallel degree")
+        serving_ranks(scope, plan)
         require_plan_serving_image(plan, image, contract=contract)
     receipt_root = pin(price_root, receipt_ref).path.parent
     evidence = read_pin(price_root, receipt_ref)["evidence"]
@@ -138,7 +138,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
         arms[name] = arm
         metrics = arm["metrics"]
         require(arm["stage2_scope_digest"] == scope.digest()
-                and matches_serving_scope(arm["runtime"], scope)
+                and matches_serving_scope(arm["runtime"], scope, plan or None)
                 and recorded_trace_digests(metrics) == binding
                 and metrics["gate_ids_sha256"] == gate and metrics["teacher_logits_sha256"] == teacher_sha
                 and metrics["kl_tail_domain"] == "sequence" and metrics["kl_max"] == max(metrics["kl_per_sample"])
@@ -244,11 +244,12 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             token_count = gate_ids.shape[1] if head else None
             verify_workload_dispatch(served, artifact, gate, expected, labels, len(samples), head=head,
                                      frames_sha256=codec.sha256(priced_frame_identities(priced, modules)),
-                                     token_count=token_count, scope=dispatch_scope, launches=launches, image=image, table=table)
+                                     token_count=token_count, scope=dispatch_scope, launches=launches, image=image, table=table,
+                                     plan=plan)
             if arm["kind"] == "pact":
                 platforms = {record[-1] for phase in expected.values() for rank in phase["ranks"] for record in rank.values()}
                 require(len(platforms) == 1, f"{name}: expected one workload platform")
-                export = campaign_export_metadata(scope, image=image, platform=platforms.pop(),
+                export = campaign_export_metadata(scope, plan=plan, image=image, platform=platforms.pop(),
                                                   modules=modules, assignment=measured, manifest=manifest)
                 require(arm.get("tessera_serving_scope") == export["tessera_serving_scope"],
                         f"{name}: serving scope differs from the verified workload")

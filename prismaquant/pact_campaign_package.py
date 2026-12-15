@@ -33,6 +33,21 @@ from .pact_checkpoint_files import (
     TableUse, alphabet_inventory, authenticated_tables, require_priced_alphabets, require_used_tables, verified_module_tensors,
 )
 
+def _check_fixed_embedding_floor(plan, emb, priced, floors):
+    from .pact_embedding import world_shards
+
+    tp = plan["tensor_parallel"]
+    world = tp * (plan.get("expert_parallel", 1) if plan.get("stacks") else 1)
+    tp_emb = emb["resident_bytes_by_rank"]
+    require(isinstance(tp_emb, list) and len(tp_emb) == tp,
+            f"Stage 2 fixed floor embedding resident bytes differ from EmbeddingShard {tp_emb}")
+    expected_emb = list(world_shards(tp_emb, world))
+    measured_emb = _measured_embedding_resident_bytes(priced, emb["runtime_module"])
+    require(measured_emb == expected_emb and len(floors) == world
+            and all(f >= e for f, e in zip(floors, expected_emb, strict=True)),
+            f"Stage 2 fixed floor embedding resident bytes {measured_emb} differ from EmbeddingShard {expected_emb}")
+
+
 def _head_filename(fmt):
     name = f"lm-head-{fmt.lower()}.safetensors"
     require(flat_filename(name) and len(name) <= 255, f"invalid output head format {fmt}")
@@ -151,7 +166,7 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
         current = read_pin(checkpoint, dict(path=CONFIG, sha256=binding["config_sha256"]))
         quant = current.pop("quantization_config")
         require(codec.encoded(config) == codec.encoded(current), "export changed the source configuration")
-        deployed_modules, _ = deployed(plan, topology, doc, config=config, files=binding["files"])
+        deployed_modules, _ = deployed(plan, topology, doc, config=config, files=binding["files"], require_digests=True)
         validate_serving_targets(quant, doc["modules"], architectures=config.get("architectures"))
         groups = quant.pop("config_groups")
         quant.pop("quant_method")
@@ -575,10 +590,7 @@ def package_campaign(spec, base, output, *, shipcard=None):
     require(all(floors == schedule["fixed_resident"] for _, schedule, _, _ in variants.values()),
             "fixed resident floors differ")
     if "format" in emb:
-        expected_emb = emb["resident_bytes_by_rank"]
-        measured_emb = _measured_embedding_resident_bytes(priced, emb["runtime_module"])
-        require(measured_emb == expected_emb and all(f >= e for f, e in zip(floors, expected_emb, strict=True)),
-                f"Stage 2 fixed floor embedding resident bytes {measured_emb} differ from EmbeddingShard {expected_emb}")
+        _check_fixed_embedding_floor(plan, emb, priced, floors)
     recipe, stored_blobs = {}, {}
     residency = _optional_residency(spec, base, priced, variants)
     with TemporaryDirectory(prefix=".mtp-", dir=catalog_root) as scratch:

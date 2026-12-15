@@ -10,7 +10,7 @@ options. Execution supplies common resources and per-stage overrides.
 import argparse
 from contextlib import closing
 from dataclasses import asdict, replace
-from functools import lru_cache
+from functools import lru_cache, partial
 import os
 from pathlib import Path
 import socket
@@ -20,7 +20,7 @@ import sys
 import time
 
 from . import dag_flux_backend, pact_checkpoint_catalog
-from .artifact_store import ArtifactStore, SourceFence, publish_atomic, artifact_tree_sha256
+from .artifact_store import ArtifactStore, SourceFence, artifact_tree_fingerprint, artifact_tree_sha256, publish_atomic
 from .catalog_rs import rs_hash_files_parallel
 from .io_buffers import rename_new_at
 from .cost_stage_checkpoint import atomic_write_bytes
@@ -30,7 +30,7 @@ from .dag_reconciler import ControllerLedger, Reconciler, _request_file, require
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .pact_campaign_io import (
     INDEX, RESOURCE_EXIT, SPARK_PLACEMENT, WIRE_PLACEMENT, campaign_json, campaign_label, campaign_solve_json, pin, pinned_bytes, read_pin, require,
-    owns_lookup, resource_refusal, shard_suffix, write,
+    INTERNAL_PIN_KEYS, TEACHER_REFERENCE_MODES as TEACHER_MODES, owns_lookup, resource_refusal, shard_suffix, verify_pin, write,
 )
 from .pact_campaign_jobs import distributed_options, join_wire_catalog, wire_catalog_records, world_size
 from .staged_manifest import decode_document, publish_staged_json, read_document
@@ -55,16 +55,20 @@ CPU_STAGES = {"price", "solve", "report", *EXPORT_ARMS}
 DEFAULT_CPU_CORES = 10
 # The controller writes these request keys. A recipe that names one could pass a recipe off as a roster or tier source.
 CONTROLLER_KEYS = {"roster_kind", "tiers", "tier_sources", "default_tier", "arm_tiers"}
-# pact_campaign_gold.TEACHER_REFERENCE_RESIDENT and TEACHER_REFERENCE_STREAMED. A test checks that they agree.
-TEACHER_MODES = ("resident_vllm", "streamed_native")
 
 
 # These stages write absolute references. Keep their private version paths stable.
 PRIVATE = (GPU - {"measure"}) | EXPORT
 
 
-def _campaign_tree(root, **options):
-    return artifact_tree_sha256(root, hash_files=rs_hash_files_parallel, **options)
+# Release trees carry a content digest and are sealed. Every other stage tree is a path and size fingerprint.
+RELEASE = {"package", "verify"}
+
+
+def _campaign_tree(root, stage, *, sync=False, seal=False):
+    if stage in RELEASE:
+        return artifact_tree_sha256(root, sync=sync, seal=seal, hash_files=rs_hash_files_parallel)
+    return artifact_tree_fingerprint(root, sync=sync)
 
 
 class CampaignStore:
@@ -80,11 +84,13 @@ class CampaignStore:
                       and receipt["attempt"] == record.attempt, "worker result belongs to another request")
         expected = check.sha256(receipt["tree"], where="output digest")
         output = directory / "result"
+        tree = partial(_campaign_tree, stage=bound.spec.operation)
         if install and bound.spec.operation not in PRIVATE:
             ArtifactStore(directory).install(directory / "stage", "result", expected,
-                                             rename_new_at=rename_new_at, hash_tree=_campaign_tree)
+                                             rename_new_at=rename_new_at, hash_tree=tree)
         else:
-            check.require(_campaign_tree(output, seal=install) == expected, "output tree changed")
+            check.require(tree(output, seal=install) == expected, "output tree changed")
+            check.require(bound.spec.operation not in RELEASE or _release_tree_sealed(output), "release tree is writable")
         outputs = dict(accept(bound.spec.operation, bound.request["spec"], output))
         check.require(outputs, "empty stage acceptance")
         check.require(outputs.keys().isdisjoint({"tree", "@result"}), "reserved output role")
@@ -94,6 +100,11 @@ class CampaignStore:
             check.require(path.is_absolute() and path.is_relative_to(output) and path.resolve() == path
                           and SourceFence.capture(path).sha256 == ref["sha256"], f"invalid {role} output")
         return outputs | {"tree": dict(path=str(output), sha256=expected)}
+
+
+def _release_tree_sealed(root):
+    """The controller installs a release tree with no write bit on any directory or file."""
+    return all(not os.lstat(path).st_mode & 0o222 for path in (root, *root.rglob("*")))
 
 
 def _file(path):
@@ -113,6 +124,8 @@ def _resolve_pins(value, base):
         path = (base / value["path"]).resolve(strict=True)
         require(_file(path)["sha256"] == value["sha256"], f"SHA-256 mismatch for {path}")
         return value | dict(path=str(path))
+    if value.keys() in INTERNAL_PIN_KEYS:  # Preflight and workers read an internal pin at this one absolute path.
+        return value | dict(path=str(verify_pin(base, value).resolve(strict=True)))
     return {k: _resolve_pins(v, base) for k, v in value.items()}
 
 
@@ -182,6 +195,35 @@ def _recipe(spec, until):
 def _tiers(cases):
     """Map each Stage 3 tier to its solve document. An untiered document is the one tier ``None``."""
     return cases["tiers"] if "tiers" in cases else {None: cases}
+
+
+def _arm_tiers(docs):
+    """The tier of each Stage 4 student, or None for an untiered campaign."""
+    cases = docs.get("cases", {})
+    if None in _tiers(cases):
+        return None
+    return {campaign_label(n): item.get("tier", cases["default_tier"])
+            for n, item in docs["selection"]["stage4"]["arms"].items() if item["kind"] != "teacher"}
+
+
+def _selected_tier(selection, declared):
+    """Return the selected arm's tier. The selection must record exactly the declared Stage 4 tiers."""
+    if declared is None:
+        require(not selection.keys() & {"selected_tier", "arm_tiers"}, "untiered selection names a tier")
+        return None
+    tiers, tier = selection.get("arm_tiers"), selection.get("selected_tier")
+    require(tiers == declared and tier is not None and tier == tiers.get(selection["selected"]["label"]),
+            "selection tiers differ from the declared Stage 4 roster")
+    return tier
+
+
+def _teacher_mode(arm, measurement, plan):
+    """Resolve the mode as the Stage 4 worker does: the arm, then the measurement, then the plan. A plan mode is fixed."""
+    mode = next((d["teacher_reference_mode"] for d in (arm, measurement, plan) if "teacher_reference_mode" in d),
+                TEACHER_MODES[0])
+    require(mode in TEACHER_MODES and plan.get("teacher_reference_mode", mode) == mode,
+            "invalid or conflicting teacher reference mode")
+    return mode
 
 
 def _roster_join(stage, request):
@@ -460,15 +502,15 @@ def _prepare(docs, name, parents, row=None):
     if name == "stage4":
         teacher, = [v["arm"] for v in parents.values() if "teacher_logits" in v]
         roster = dict(teacher=teacher, arms=[v["arm"] for v in parents.values() if "arm" in v and "teacher_logits" not in v])
-        if None not in _tiers(cases):
-            roster["arm_tiers"] = {campaign_label(n): item.get("tier", cases["default_tier"])
-                                   for n, item in docs["selection"]["stage4"]["arms"].items() if item["kind"] != "teacher"}
+        if (tiers := _arm_tiers(docs)) is not None:
+            roster["arm_tiers"] = tiers
         return roster
     if stage == "package":
         require(("package_pin" in docs) != ("package" in docs), "supply exactly one package or package_pin")
         selection = parents["select"]["selection"]
         # A tiered package reads the tier of the selected arm.
-        tier = None if None in _tiers(cases) else _doc(selection)["selected_tier"]
+        declared = _arm_tiers(docs)
+        tier = None if declared is None else _selected_tier(_doc(selection), declared)
         request = plan | dict(selection=selection, report=_stage3_outputs(docs, parents, "report", tier)["summary"])
         if "package_pin" in docs:
             return request | dict(package=docs["package_pin"])
@@ -602,7 +644,7 @@ def _preflight(graph, docs, backend, verified):
         verified[host, python] = scope
 
 
-def _graph(docs, out, until, source, capacities=None):
+def _graph(docs, out, until, capacities=None):
     profile = docs["execution"]
     launcher = _worker_launcher(profile)
     revisions = check.mapping(profile.get("revisions", {}), where="execution.revisions")
@@ -674,9 +716,10 @@ def _graph(docs, out, until, source, capacities=None):
         teachers = [n for n, arm in arms.items() if arm["kind"] == "teacher"]
         require(len(teachers) == 1 and {arm["kind"] for arm in arms.values()} == {"teacher", "uniform", "pact"},
                 "need teacher, control and candidate")
-        # Each student scores against the teacher's reference, so every arm names the same mode or none.
-        require(len({item.get("teacher_reference_mode") for item in arms.values()}) == 1,
-                "Stage 4 arms name different teacher reference modes")
+        # Each student scores against the teacher's reference, so every arm resolves to the same mode.
+        fields = docs["selection"]["stage4"].get("measurement", {}) | _draw_inputs(draw)
+        require(len({_teacher_mode(item, fields, plan) for item in arms.values()}) == 1,
+                "Stage 4 arms resolve different teacher reference modes")
         for n, item in arms.items():
             # An arm reads the prices and frontier of its own tier, and of its own case when the tier fans out.
             tier = item.get("tier", default)
@@ -701,7 +744,8 @@ def _graph(docs, out, until, source, capacities=None):
                                ep=ep, duration=durations.get(name), join=name in joins, capacities=capacities)
         return Node((*launcher, "--worker", stage), resource_req=req, bind_host=dispatch.get(name),
                     revision=revisions.get(name),
-                    input_pins=dict(code=codec.sha256(source), output_root=codec.sha256(str(out))))
+                    # Only the request, the parents and execution.revisions key a node. The commit is status metadata.
+                    input_pins=dict(output_root=codec.sha256(str(out))))
 
     def prepare(name, parents):
         stage = stage_of(name)
@@ -844,12 +888,13 @@ def _check_join(stage, request, output):
             reconcile_wire_bytes(manifest, census)
             require(live[rank] == census["resident_cuda_bytes"],
                     f"wire or resident bytes differ for {arm} rank {rank}")
-            if embedding := plan.get("embedding"):
-                from .pact_embedding import rank_bytes, reference_format
+            if embedding := plan.get("embedding"):  # TP-sharded, one copy in each EP group
+                from .pact_embedding import rank_bytes, reference_format, world_shards
                 modules = {embedding["runtime_module"], embedding["runtime_module"] + ".gather"}
                 selected = [(stock, m) for m in census["fixed_modules"] if m in modules]
                 require(receipt.resident_bytes_by_rank(phase=phase, selected=selected)[rank]
-                        == rank_bytes(embedding, reference_format(embedding))[rank], "embedding resident bytes differ")
+                        == world_shards(rank_bytes(embedding, reference_format(embedding)), degree)[rank],
+                        "embedding resident bytes differ")
             if stage == "canary":
                 require(len(arms) == 1 and census["placement"]["layout"] == "uniform", "invalid bootstrap arm")
     refs = dict(receipt=_file(output / ref["path"]), scope=_file(output / "scope.json"))
@@ -918,8 +963,16 @@ def _check_package_inputs(request, output, *, publish=False):
 def _verify_package(root, package):
     from . import shipcard
 
+    from .pact_campaign_plan import require_merged_partition
+
     path = Path(package["path"])
     spec = _doc(package)
+    for arm in spec.get("exports", ()):  # A release refuses merged parts that only a size binds.
+        binding = read_pin(path.parent, arm["binding"])
+        manifest = read_pin(path.parent / arm["checkpoint"],
+                            dict(path="tessera_serving_manifest.json", sha256=binding["manifest_sha256"]))
+        if "merged_from" in manifest:
+            require_merged_partition(manifest, binding["files"], require_digests=True)
     if path == root / "package.json":
         _check_bound_pins(spec["campaign"])
         root = root / "revisions"
@@ -1135,9 +1188,7 @@ def accept(stage, request, output):
         require((doc["arm_name"], doc["kind"], doc["verdict"]) == (name, arm["kind"], "pass"),
                 f"unverified served arm {name}")
         plan = _doc(request["plan_inputs"])
-        # The worker reads the mode from the arm, then the measurement, then the plan.
-        mode = arm.get("teacher_reference_mode", request.get("measurement", {}).get("teacher_reference_mode",
-                                                                             plan.get("teacher_reference_mode", TEACHER_MODES[0])))
+        mode = _teacher_mode(arm, request.get("measurement", {}), plan)
         require(doc.get("teacher_reference_mode", TEACHER_MODES[0]) == mode, f"{name} teacher reference mode differs")
         if arm["kind"] != "teacher":
             _check_runtime(plan, doc["runtime"])
@@ -1156,7 +1207,9 @@ def accept(stage, request, output):
         return dict(arm=ref, teacher_logits=logits)
     if stage == "select":
         refs = files(selection="selection.json", validation="validation.json")
-        require(_doc(refs["selection"])["selected"] and _doc(refs["validation"])["results"], "no selection")
+        selection = _doc(refs["selection"])
+        require(selection["selected"] and _doc(refs["validation"])["results"], "no selection")
+        _selected_tier(selection, request.get("arm_tiers"))
         return refs
     if stage == "package":
         package = _check_package_inputs(request, output)
@@ -1263,7 +1316,7 @@ def _execute(run_stage, stage, spec, output):
         _measure(run_stage, stage, spec, output)
     elif stage == "verify":
         root = Path(spec["revisions"]["path"])
-        require(_campaign_tree(root) == spec["revisions"]["sha256"], "revision tree changed")
+        require(_campaign_tree(root, "package") == spec["revisions"]["sha256"], "revision tree changed")
         _verify_package(root, spec["package"])
         write(output, "verified.json", codec.encoded(spec))
     elif stage == "package":
@@ -1298,7 +1351,7 @@ def run_worker(run_stage, stage, request_path, digest, attempt):
         _execute(run_stage, stage, request["spec"], output)
         if not rank:
             publish_staged_json(directory / "completion.json", dict(key=path.parent.name, request=digest,
-                                attempt=int(attempt), tree=_campaign_tree(output, sync=True)))
+                                attempt=int(attempt), tree=_campaign_tree(output, stage, sync=True)))
         return 0
     except (SystemExit, ImportError, OSError, RuntimeError, ValueError, KeyError, TypeError, MemoryError,
             subprocess.CalledProcessError) as exc:
@@ -1425,7 +1478,7 @@ def run_campaign(spec, out, *, until="verify", dry_run=False, backend=None, ledg
     capacities = getattr(backend, "host_capacity", dict)() or None
     limits = _limits(profile, capacities is not None)
     require(profile.get("commit", source) == source, "different source checkout")
-    graph = _graph(docs, out, until, source, capacities)
+    graph = _graph(docs, out, until, capacities)
     nodes = {n: dict(after=node.after, resources=asdict(node.resource_req)) for n, node in graph.nodes.items()}
     plan = dict(schema="prismaquant.pact_status.v1", recipe=bytes_sha256hex(raw), target=until, source=source,
                 targets=list(TARGETS[:TARGETS.index(until) + 1]), nodes=nodes, limits=limits)

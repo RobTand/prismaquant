@@ -189,6 +189,44 @@ def artifact_tree_sha256(root: Path, *, sync=False, seal=False, hash_files=None)
         os.close(fd)
 
 
+def artifact_tree_fingerprint(root: Path, *, sync=False) -> str:
+    """Digest the sorted relative paths and exact sizes of a tree. Read no file body.
+
+    Internal campaign stages use this fingerprint. A release tree uses ``artifact_tree_sha256``.
+    """
+    def visit(directory):
+        before = _signature(os.fstat(directory))
+        entries, seen = {}, {}
+        for name in sorted(os.listdir(directory)):
+            info = os.lstat(name, dir_fd=directory)
+            if stat.S_ISDIR(info.st_mode):
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                try:
+                    entries[name] = ("directory", visit(child))
+                finally:
+                    os.close(child)
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"not a regular file: {name}")
+            if sync:
+                with regular_file(name, directory=directory) as stream:
+                    os.fsync(stream.fileno())
+            entries[name], seen[name] = ("file", info.st_size), _signature(info)
+        if sync:
+            os.fsync(directory)
+        # A rename changes the directory. An in-place write or truncation changes only the file, so stat it again.
+        if before != _signature(os.fstat(directory)) or any(
+                _signature(os.lstat(name, dir_fd=directory)) != signature for name, signature in seen.items()):
+            raise ValueError("tree changed during fingerprint")
+        return entries
+
+    fd = _artifact_directory(root)
+    try:
+        return codec.sha256(dict(fingerprint="path_size.v1", tree=visit(fd)))
+    finally:
+        os.close(fd)
+
+
 class ArtifactStore:
     """The controller reserves space before launch. Publication consumes that grant once."""
 

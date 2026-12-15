@@ -4,6 +4,7 @@ import pytest
 
 def _ep_plan():
     return dict(tensor_parallel=1, expert_parallel=2, stacks={"router": dict(layer=0, experts=4, source="router")},
+                runtime_modules={"router": "model.layers.0.mlp.experts"},
                 engine_options=dict(enable_expert_parallel=True), shared_files={})
 
 
@@ -64,11 +65,14 @@ def test_collect_external_workers_and_reject_unattested_experts(monkeypatch):
         _worker_replies(llm, _ep_plan(), request, group)
 
 
-def test_live_tp_copies_have_the_same_round_robin_partition(monkeypatch):
+def test_live_tp_copies_have_the_same_round_robin_partition(tmp_path, monkeypatch):
     import sys
     from types import SimpleNamespace
     import torch
-    from tools.pact_runtime_measure import _expert_inventory, require_expert_ranks
+    from prismaquant.digests import DIRECT_ASCII_STRICT as codec
+    from prismaquant.pact_campaign_io import runtime_result
+    from tools import pact_runtime_measure as measure
+    from tools.pact_runtime_measure import _ep_worker, _expert_inventory, require_expert_ranks
 
     plan = dict(_ep_plan(), tensor_parallel=2)
     plan["engine_options"]["expert_placement_strategy"] = "round_robin"
@@ -93,6 +97,21 @@ def test_live_tp_copies_have_the_same_round_robin_partition(monkeypatch):
     module.expert_map = torch.tensor([0, 0, -1, -1])
     with pytest.raises(ValueError, match="slots"):
         _expert_inventory(probe, plan["stacks"])
+
+    # A resident EP teacher dispatches no Tessera operator, so LiveProbe holds no stack. The model holds the maps.
+    world.rank = ep.rank_in_group = tp.rank_in_group = 0
+    module.expert_map = torch.tensor([0, -1, 1, -1])
+    named = {plan["runtime_modules"]["router"] + ".routed_experts": module}
+    teacher = SimpleNamespace(named_modules=lambda: named.items())
+    monkeypatch.setattr(measure, "worker_action", lambda model, action, args: setattr(
+        model, "_prismaquant_pact_probe", SimpleNamespace(live={}, model=model)))
+    request = dict(action="open", args=dict(scratch=str(tmp_path)), sequence=1, campaign_sha256="a" * 64)
+    stacks = {name: plan["runtime_modules"][name] for name in plan["stacks"]}
+    row = runtime_result(codec.sha256(dict(request, rank=0)), _ep_worker(teacher, request, stacks))
+    assert row["local_expert_ids"] == {"router": [0, 2]} and row["global_expert_order"] == {"router": [0, 1, 2, 3]}
+    named.clear()
+    with pytest.raises(ValueError, match="missing live expert map at router"):
+        runtime_result(codec.sha256(dict(request, rank=0)), _ep_worker(teacher, request, stacks))
 
 
 def _ep_stage2(root, change=None, *, fit_change=None, runtime_ep=2):
@@ -588,6 +607,88 @@ def test_table_preparation_rejects_dangling_output_before_split(tmp_path, monkey
     with pytest.raises(ValueError, match="missing sealed table preparation"):
         offload.prepare_table_shards(source.parent, output)
     assert output.is_symlink()
+
+
+@pytest.mark.parametrize("case", ["writable", "sealed_exdev", "cross_filesystem"])
+def test_table_view_never_changes_the_source_and_keeps_profile_directories(tmp_path, monkeypatch, case):
+    """One CPU, under 1 MiB. A DeepSeek-V4.1 layout: one dedicated table shard, one body shard, inference/ and encoding/."""
+    import errno
+    from prismaquant import pact_campaign_offload as offload
+    from prismaquant.digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
+    from prismaquant.ngram_source import open_replica
+    from prismaquant.pact_campaign_io import INDEX, read_pin, write
+    from prismaquant.pact_campaign_plan import shared_files
+
+    model = tmp_path / "model"
+    def shard(name, rows):
+        header, body = {}, b""
+        for key, (dtype, shape, payload) in rows.items():
+            header[key] = dict(dtype=dtype, shape=shape, data_offsets=[len(body), len(body) + len(payload)])
+            body += payload
+        raw = codec.encoded(header)
+        write(model, name, len(raw).to_bytes(8, "little") + raw + body)
+    shard("table.safetensors", {"lookup.weight": ("F8_E4M3", [2, 32], bytes(range(64))),
+                                "lookup.scale": ("F8_E8M0", [2, 1], b"\x7f\x80")})
+    shard("body.safetensors", {"wkv": ("BF16", [2], b"\x00\x80\xff\x7f")})
+    write(model, INDEX, codec.encoded(dict(weight_map={"lookup.weight": "table.safetensors",
+                                                       "lookup.scale": "table.safetensors", "wkv": "body.safetensors"})))
+    write(model, "config.json", codec.encoded(dict(architectures=["DeepseekV41ForCausalLM"], model_type="deepseek_v41",
+                                                   file_backed_tables=["lookup"])))
+    references = [f"inference/{m}.py" for m in ("model", "kernel", "convert", "engram", "generate")]  # deepseek_v41.json
+    for name in (*references, "inference/examples/run.json", "encoding/encoding.py", "encoding/tests/input.json",
+                 "assets/logo.txt", ".cache/lock"):
+        write(model, name, name.encode())
+    files = [p for p in model.rglob("*") if p.is_file()]
+    if case != "writable":
+        for path in files:
+            path.chmod(0o444)
+    if case == "sealed_exdev":
+        def refuse(*args, **kwargs):
+            raise OSError(errno.EXDEV, "cannot link")
+        monkeypatch.setattr(offload.os, "link", refuse)
+    if case == "cross_filesystem":
+        def refuse_clone(*args):
+            raise OSError(errno.EXDEV, "cannot clone")
+        monkeypatch.setattr(offload, "_same_filesystem", lambda *args: False)
+        monkeypatch.setattr(offload.os, "copy_file_range", refuse_clone)
+    before = {p: (p.stat().st_nlink, p.stat().st_ctime_ns, p.read_bytes()) for p in files}
+    # A body shard or a profile file that changes after its copy and before the seal publishes nothing (#6449 R1 P1-6).
+    layout = offload._ngram_layout
+    for name in ("body.safetensors", "inference/model.py"):
+        def mutate(*args, name=name):
+            (model / name).chmod(0o644)
+            (model / name).write_bytes((model / name).read_bytes())
+            return layout(*args)
+        with monkeypatch.context() as patch:
+            patch.setattr(offload, "_ngram_layout", mutate)
+            with pytest.raises(ValueError, match="shard changed"):
+                offload.prepare_table_shards(model, tmp_path / "stale")
+        assert not (tmp_path / "stale").exists()
+        (model / name).chmod(0o644 if case == "writable" else 0o444)
+        before[model / name] = (*before[model / name][:1], (model / name).stat().st_ctime_ns, before[model / name][2])
+    view = tmp_path / "view"
+    request = offload.prepare_table_shards(model, view)
+    assert {p: (p.stat().st_nlink, p.stat().st_ctime_ns, p.read_bytes()) for p in files} == before
+    copied = sorted(str(p.relative_to(view)) for p in view.rglob("*") if p.is_file() and p.suffix in (".py", ".json")
+                    and p.parent != view)
+    assert copied == sorted(["encoding/encoding.py", "encoding/tests/input.json", "inference/examples/run.json", *references])
+    assert not (view / "assets").exists() and not (view / ".cache").exists()
+    for name in ("table.safetensors", "body.safetensors", "config.json", *copied):
+        assert (view / name).read_bytes() == (model / name).read_bytes() and not (view / name).samefile(model / name)
+        assert (view / name).stat().st_mode & 0o777 == 0o444
+    assert read_pin(view, request["disk_offload"]["sha256sums"]) == {"table.safetensors": file_sha256hex(model / "table.safetensors")}
+    # The next steps read the view: plan binding and the serving replica's own layout and binding check.
+    headers = offload.read_tensor_header(view / "table.safetensors")
+    names, refs = shared_files(request["disk_offload"], view, headers)
+    assert set(names) == set(headers) and refs["table.safetensors"]["source"] == str(view / "table.safetensors")
+    mapping, binding = open_replica(view, view)
+    assert mapping == dict.fromkeys(headers, "table.safetensors") and binding == read_pin(view, request["disk_offload"]["row_binding"])
+    assert binding["shard_sha256"] == {"table.safetensors": refs["table.safetensors"]["sha256"]}
+    assert offload.prepare_table_shards(model, view) == request
+    (model / "inference/model.py").chmod(0o644)
+    (model / "inference/model.py").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="stale table preparation"):
+        offload.prepare_table_shards(model, view)
 
 
 @pytest.mark.parametrize("entry", ["directory", "symlink", "fifo"])
