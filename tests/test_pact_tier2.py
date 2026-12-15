@@ -285,6 +285,11 @@ def test_qwen4_sliced_dense_proposal_reconciles_real_rank_bytes(tmp_path, only_a
                                   catalog, [], serving_rates={f"{fmt(512)}/{name}":{512,640} if only_anchors else set(range(512,641,16))},
                                   blob_directory=tmp_path)
     if only_anchors:
+        conflict = dict(rows[0], assignment=dict.fromkeys(units, candidate_format(fmt(512), scale_group_k=256)))
+        with pytest.raises(ValueError, match="R512 resident census differs"):
+            continuous_proposals(request, {f"{fmt(512)}/{name}":info}, {name:units}, costs, receipt,
+                                 {"fixed_resident":[80], "blocks":[rows+[conflict]]}, catalog, [],
+                                 serving_rates={f"{fmt(512)}/{name}":{512,640}}, blob_directory=tmp_path)
         adaptive = continuous_proposals(request | dict(adaptive={}), {f"{fmt(512)}/{name}": info},
             {name: units}, costs, receipt, {"fixed_resident": [80], "blocks": [rows]}, catalog, [],
             serving_rates={f"{fmt(512)}/{name}": {512, 640}}, blob_directory=tmp_path)
@@ -336,6 +341,12 @@ def test_affine_observation_binds_paired_trials_and_refuses_mixed_arms():
     assert cell["launch"] == ["a","b"] and cell["module"] == "q"
     with pytest.raises(ValueError,match="uniform"):
         affine_observation(request,op|{"reference_rungs":[512,640]},trials,"uniform",[],2.)
+    pair = dict(op, role_order=["gate", "up"], role_rows=[256, 256], reference_rungs=[512, 512])
+    with pytest.raises(ValueError, match="uniform"):
+        affine_observation(request, dict(pair, reference_scale_group_k=[256, 16]), trials, "uniform", [], 2.)
+    assert affine_observation(request, dict(op, reference_scale_group_k=[16]), trials, "uniform", [], 2.)[0] == cell
+    for fields in (dict(reference_scale_group_k=[256]), dict(default_scale_group_k=256)):
+        assert affine_observation(request, op | fields, trials, "uniform", [], 2.)[0] == dict(cell, scale_group_k=256)
 
 
 def test_measurement_intake_refuses_repinned_screens(tmp_path):
@@ -581,17 +592,20 @@ def test_captured_fp8_grid_uses_its_own_operator_image_and_launch():
     assert not grid(t2,t1.activation_contract) and not grid(t1,FP8_T2)
 
 
-def test_affine_receipt_replays_paired_draws_and_publishes_only_qualified_rungs():
+@pytest.mark.parametrize("family", [BF, FP4])
+def test_affine_receipt_replays_paired_draws_and_publishes_only_qualified_rungs(family):
     from types import SimpleNamespace
     from prismaquant.digests import DIRECT_ASCII_STRICT as codec
 
     placements = [dict(cpus=list(range(5)),core_siblings=[[i] for i in range(5)],l3_shared=[list(range(5))]*5)]
     artifacts, refs, times, anchors = {}, {}, {}, {}
-    request = dict(family=BF, activation_contract=resolve_activation_contract(BF), module="q", phase="decode")
-    def measure(q, ms):
-        arm = str(q)
+    request = dict(family=family, activation_contract=resolve_activation_contract(family), module="q", phase="decode")
+    def measure(q, ms, k=None):
+        arm = str(q) if k is None else f"{q}_S{k}"
         op = dict(**{k:request[k] for k in ("family","activation_contract")}, modules=["q"],structure="dense",
                   role_order=["q"],role_rows=[256],columns=512,reference_rungs=[q],launches={"decode":["x","y"]})
+        if k:
+            op["reference_scale_group_k"] = [k]
         census = dict(arm=arm,rank=0,isolated_cpu_placement=placements,placement={"layout":"uniform"},operators={arm:op})
         sample = {"isolated":{"q":ms}}
         trials = dict(census_sha256=codec.sha256(census), rows=[dict(phase="decode",rep=i,A=sample,B=sample) for i in range(8)])
@@ -602,6 +616,8 @@ def test_affine_receipt_replays_paired_draws_and_publishes_only_qualified_rungs(
         return affine_observation(request,op,trials["rows"],"uniform",[{"sha256":codec.sha256(trials)}],ms)
     for q in (512,768,1024):
         cell, anchors[str(q)] = measure(q, q/256)
+    if family == FP4:
+        measure(768, 9., 256)
     cell["scope_sha256"] = "d"*64
     receipt = SimpleNamespace(evidence=refs,scope_digest=cell["scope_sha256"],scope=SimpleNamespace(tensor_parallel=1))
     records = [dict(cell=cell,anchors=anchors,tolerance=dict(abs_tol_ms=0.,rel_tol=0.,ci_scale=1.))]
@@ -642,6 +658,12 @@ def test_affine_price_binds_decoder_geometry_and_scope():
     assert not _latency_prices(other,"m","decode",op,"f"*64)
     with pytest.raises(ValueError, match="ambiguous"):
         _latency_prices([row,row],"m","decode",op,"f"*64)
+    op.family, op.activation_contract = FP4, NVFP4_T2
+    cell = dict(cell, family=FP4, activation_contract=NVFP4_T2)
+    prices = [dict(row, cell=cell), dict(cell=dict(cell, scale_group_k=256), prices=[{"q256":768,"latency_ms":9.}])]
+    for k, ms in ((16, 1.5), (256, 9.)):
+        op.reference_scale_group_k = (k,)*3
+        assert _latency_prices(prices, "m", "decode", op, "f"*64)[768]["latency_ms"] == ms
 
 
 def test_class_local_envelopes_retain_private_rungs():

@@ -649,9 +649,9 @@ def _measure_arm(stage, spec, base, output):
         wires = wire_census(checkpoint, modules, manifest, binding)
         rank_files = []
         from prismaquant.activation_operators import candidate_scale_group_k
-        from prismaquant.pact_campaign_plan import manifest_role_formats
+        from prismaquant.pact_campaign_plan import has_explicit_scale_groups, manifest_role_formats
         fallback = plan.get("scale_group_k", 16)
-        mixed_defaults = fallback != 16 and any(map(candidate_scale_group_k, plan.get("format_entries", {})))
+        mixed_defaults = fallback != 16 and has_explicit_scale_groups(plan)
         for r in ranks:
             operators = {}
             for m,info in dispatched.items():

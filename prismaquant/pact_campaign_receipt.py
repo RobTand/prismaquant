@@ -838,7 +838,8 @@ def assemble_stage2(spec, base, output):
                     geom = (op["structure"], tuple(op["role_rows"]), op["columns"])
                     require(group_geometry.setdefault((r, group), geom) == geom,
                             f"topology group_name {group!r} pools heterogeneous operator geometry at {name}")
-            launches = {name: (op["family"], op["launches"], op.get("reference_scale_group_k")) for name, op in by_name.items()}
+            launches = {name: (op["family"], op["launches"], op.get("reference_scale_group_k"),
+                               op.get("default_scale_group_k")) for name, op in by_name.items()}
             require(arm_launches in (None, launches), "different native launches across ranks")
             arm_launches = launches
         graph_mode = runtime.get("graph_mode", "none")
@@ -861,16 +862,18 @@ def assemble_stage2(spec, base, output):
             synchronous.setdefault(arm,{})[phase] = {
                 name:mean(draw[side]["isolated"][name] for draw in rows for side in ("A","B")) for name in rows[0]["order"]}
             for request, observations in affine:
-                from .pact_stage2_affine import affine_observation, arm_cell
+                from .pact_stage2_affine import affine_observation, arm_cell, uniform_arm
                 module = request["module"]
                 op = by_name.get(module)
                 if (phase == request["phase"] and layout == "uniform" and op and op["family"] == request["family"]
-                        and op["activation_contract"] == request["activation_contract"] and len(set(op["reference_rungs"])) == 1):
+                        and op["activation_contract"] == request["activation_contract"] and uniform_arm(op)):
                     cell, anchor = affine_observation(request, op, rows, layout, records["trials"],
                                                       synchronous[arm][phase][module])
                     observations[arm] = cell, anchor, placements, all(
                         arm_cell(module, phase, ops[module]) == cell
-                        and ops[module]["reference_rungs"] == op["reference_rungs"] for ops in affine_rank_ops)
+                        and ops[module]["reference_rungs"] == op["reference_rungs"]
+                        and ops[module].get("reference_scale_group_k") == op.get("reference_scale_group_k")
+                        for ops in affine_rank_ops)
             pairs,whole = defaultdict(list),[]
             arm_edges = None
             for row in rows:

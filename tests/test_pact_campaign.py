@@ -1471,7 +1471,7 @@ def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
                                     "foreign_architecture",
                                     "absent_architecture", "mixed_architecture", "rank_valid-1", "rank_rows-1",
                                     "rank_columns-1", "rank_missing-1", "slices-1",
-                                    "static-1", "static_b2-1", "static_census-1",
+                                    "static-1", "static_b2-1", "static_census-1", "static_groups-1",
                                     "unplanned-1", "later_bad-1", "wrong_shape-1", "streamed-1", "wrong_contract-1", "sampled-1",
                                     *(f"{case}-{batch}" for case in ("pricing", "body", "head") for batch in (1, 2))])
 def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, change, monkeypatch, put):
@@ -1660,6 +1660,8 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
                     rows, cols = [8192, 4096], 2048
                 ops[key] = op_row(family,n,members[n],[rung]*len(rows),rank=rank,alias=alias(n)) | dict(
                     role_rows=rows, columns=cols, activation_contract=activation, launches={"decode":launch})
+                if case == "static_groups":
+                    ops[key]["reference_scale_group_k"] = [256 if rank else 16]
                 head = n == right and sampled_head
                 m = batch if head else batch*width
                 if rank == 1 and case == ("head" if head else "body"):
@@ -1748,6 +1750,7 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
     refusal = {"fused_trace": "duplicate fused model evidence", "swapped_trace": "Stage 2 arm differs on trace pair", "rank":"trial census", "arm":"trial census", "arm_image":"different arm runtime",
                "overlap":"fit and gate token windows overlap", "coordinates":"coordinates",
                "measured_overlap": r"fit and gate measured token windows overlap.*decode.*window 0.*context_length=1",
+               "static_groups-1":"different native launches across ranks",
                "wire":"rank wire", "span_overlap":"source token spans overlap", "span_missing":"missing source token spans",
                "foreign_capture":"capture.*topology",
                "foreign_plan_image":"image differs from the campaign plan",
@@ -1963,6 +1966,40 @@ def test_campaign_wire_scale_options(tmp_path):
     for k in (32, 64, 128, 256):
         with pytest.raises(ValueError, match="E2M1x2 embedding requires scale_group_k=16"):
             build(dict(scale_group_k=k))
+
+
+def test_campaign_projects_routed_sources_before_selecting_scale_groups(tmp_path):
+    """One CPU, 256 MiB. A TP1 down projection has three groups of 256 columns."""
+    from prismaquant.pact_campaign_plan import campaign_plan_documents
+
+    model = tmp_path / "model"
+    write(model, "config.json", codec.encoded(dict(architectures=[QWEN4_ARCH], model_type="qwen4_moe",
+        text_config=dict(model_type="qwen4_moe_text", num_hidden_layers=1, hidden_size=256, num_experts=2,
+                         moe_intermediate_size=768, mtp_num_hidden_layers=1, tie_word_embeddings=False))))
+    dense = "model.layers.0.self_attn.o_proj"
+    tensors = {"model.language_model.layers.0.self_attn.o_proj.weight": torch.zeros(256, 256, dtype=torch.bfloat16)}
+    for prefix in ("model.language_model", "mtp"):
+        stack = prefix + ".layers.0.mlp.experts"
+        tensors[stack + ".gate_up_proj"] = torch.zeros(2, 1536, 256, dtype=torch.bfloat16)
+        tensors[stack + ".down_proj"] = torch.zeros(2, 256, 768, dtype=torch.bfloat16)
+    save_file(tensors, model / "model.safetensors")
+    menu = [FP4 + "_R256_S256", FP4 + "_R768_S16"]
+    fixed = FP4 + "_R512_S64"
+    spec = dict(model="model", lane="tessera", tensor_parallel=1, packed_source_layout="out_first_chunked",
+                candidate_formats=dict(dense=[fixed], routed_moe=menu), mtp_formats=dict(routed_moe=menu[0]),
+                fixed_wire_manifest={dense: fixed + "@e2m1_group16_ue4m3_static"})
+    plan, topology = campaign_plan_documents(spec, tmp_path)
+    block, = topology["blocks"]
+    assert [f for _, f in block["candidate_formats"]] == menu
+    assert topology["fixed_wire_manifest"] == {dense: fixed}
+    assert plan["mtp_plan"]["entries"]["mtp.layers.0.mlp.experts"]["scale_group_k"] == 256
+    for owner in (plan, plan["mtp_plan"]):
+        units = owner["expert_units"]
+        assert len(units) == 6 and all("scale_group_k" not in u for u in units.values())
+        assert [u["cols"] for u in units.values() if u["projection"] == "down_proj"] == [768, 768]
+    with pytest.raises(ValueError, match="invalid scale_group_k suffix"):
+        campaign_plan_documents(spec | dict(candidate_formats=dict(dense=[STATIC_NVFP4], routed_moe=[STATIC_NVFP4]),
+                                             fixed_wire_manifest={dense: FP4 + "_R512_S24"}), tmp_path)
 
 
 def test_campaign_lut_scale_checks_rank_shape(tmp_path, monkeypatch):

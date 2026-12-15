@@ -26074,11 +26074,14 @@ Stage 1 keeps separate wire identities and scale fits for each group size.
 Stage 2 records explicit groups in role order in `reference_scale_group_k`.
 If a mixed menu uses a plan default other than 16, Stage 2 records `default_scale_group_k` for bare names.
 Legacy captures omit both fields.
+An affine timing cell uses one rate per arm and one scale group across all arms and ranks.
+The cell omits the group field for K16 to preserve the legacy digest.
 Stage 3 prices each scale plane at four bits per group. It keeps the full candidate name through replay.
 The continuous planner uses the specified rates when the anchors have explicit groups.
 A missing wire request appends the group size after the rate for these candidates.
 Each routed expert class shares one rate and scale profile for gate/up and down.
 A stack with different group sizes requires Tessera's per-class metadata API and `unit_scale_group_k` export support.
+If any member selects a group, export records the effective group on every role in the stack.
 Separate stacks can each use a different uniform group size. The existing runtime and serving gates still apply.
 A `rate_bracket` spec adds the modeled uniform interior rates to the block menu.
 

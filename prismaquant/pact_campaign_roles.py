@@ -5,7 +5,7 @@ import os
 import re
 from types import MappingProxyType
 
-from .activation_operators import candidate_format, candidate_scale_group_k, e2m1_multiclass_supported, grid_family, resolve_activation_contract
+from .activation_operators import candidate_format, e2m1_multiclass_supported, grid_family, resolve_activation_contract
 from .digests import DIRECT_ASCII_STRICT as codec
 from .model_structure_metadata import checkpoint_capabilities, declared_checkpoint_capabilities
 from .pact_embedding import EMBEDDING_OWNERS, embedding_owners
@@ -364,7 +364,7 @@ def format_lane(fmt):
     if match is None:
         raise ValueError(f"unknown Tessera catalog format {fmt!r}")
     family, q256, operator = match.groups()
-    if candidate_format(fmt) != fmt and candidate_scale_group_k(fmt) is None:
+    if candidate_format(fmt) != fmt:
         raise ValueError(f"noncanonical Tessera catalog format {fmt!r}")
     format_family(fmt)
     rate = int(q256)

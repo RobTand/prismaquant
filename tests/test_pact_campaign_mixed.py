@@ -127,7 +127,7 @@ def test_campaign_plan_filters_the_physical_menu(tmp_path, tier, count):
     assert codec_json(tmp_path/"out/plan_inputs.json")["platform_tier"] == tier
 
 
-def do_export(root, module, choices, *, routed):
+def do_export(root, module, choices, *, routed, **settings):
     def save(name, doc):
         return write(root, name, codec.encoded(doc))
     fmts = set(choices.values())
@@ -136,7 +136,7 @@ def do_export(root, module, choices, *, routed):
     topo = dict(blocks=[block], fixed_wire_manifest={})
     topology = save("topology", topo)
     plan = dict(topology_sha256=topology["sha256"], format_entries={f: format_entry(f) for f in fmts},
-                passthrough={}, fixed_entries={}, shared_files={}, fixed_members={},
+                passthrough={}, fixed_entries={}, shared_files={}, fixed_members={}, **settings,
                 producer_modules={} if routed else {module: module}, runtime_modules={module: module},
                 source_keys={} if routed else {m: u["tensor"] for m, u in units.items()},
                 expert_units=units if routed else {}, stacks={module: dict(source=module,
@@ -236,6 +236,78 @@ def test_routed_export_scale_groups(tmp_path, monkeypatch):
     manifest = dict(modules={module:dict(family="TESSERA_NVFP4", roles=roles, source_layout="unpacked_per_expert")})
     _, assignment = deployed(plan, topo, manifest)
     assert assignment == dict.fromkeys(members, FP4 + "_R512_S256")
+
+
+@pytest.mark.parametrize("suffixes,default,groups", [
+    (("_S256", ""), None, (256, 16)), (("", "_S16"), None, (16, 16)),
+    (("", "_S16"), 128, (128, 16)), (("", ""), None, (None, None)),
+])
+def test_mixed_routed_scale_manifest_round_trip(tmp_path, monkeypatch, suffixes, default, groups):
+    """One CPU, 256 MiB. C6 orders these two classes by rate before scale group."""
+    from tessera import expert_classes, serving_plan
+    from prismaquant.pact_campaign_mixed import modeled_frame, modeled_roles_digest, wire_cells
+
+    module = "model.layers.0.mlp.experts"
+    members = tuple(f"{module}.{e}.{p}_proj" for e in range(2) for p in ("gate", "up", "down"))
+    fmts = [f"{FP4}_R{q}{s}" for q, s in zip((256, 512), suffixes, strict=True)]
+    choices = {m: fmts[i//3] for i, m in enumerate(members)}
+    build = expert_classes.build_expert_metadata
+    def metadata(rates, *, scale_group_k=None):
+        if len(set(groups)) > 1:
+            assert scale_group_k == {"w13": [[k, k] for k in groups], "w2": [[k] for k in groups]}
+        return build(rates)
+    monkeypatch.setattr(expert_classes, "build_expert_metadata", metadata)
+    monkeypatch.setattr("prismaquant.activation_operators.e2m1_per_class_scale_group_k_supported", lambda: True)
+    monkeypatch.setattr(serving_plan, "validate_serving_plan", lambda entries: validate_serving_plan(
+        {module: {k:v for k,v in entries[module].items() if "scale_group_k" not in k}}))
+    plan, topo, exported = do_export(tmp_path, module, choices, routed=True, **({"scale_group_k": default} if default else {}))
+    entry = exported[module]
+    assert entry.get("scale_group_k") == groups[0]
+    assert entry.get("unit_scale_group_k", {}) == (dict.fromkeys(members[3:], groups[1]) if groups[0] != groups[1] else {})
+    assert entry["unit_q256"] == dict.fromkeys(members[3:], 512)
+    roles = [dict(tensor=m+".weight", role=m.rsplit(".", 1)[1], expert=i//3, rows=256, cols=256)
+             for i, m in enumerate(members)]
+    blob = write(tmp_path, "blob", b"x")
+    sha = blob["sha256"]
+    catalog = {f: {m: dict(blob_bytes=1, blob_sha256=sha, source_wire_sha256=sha, rel_path="blob",
+                            identity=dict(recipe=format_entry(f))) for m in members} for f in fmts}
+    costs = {m: dict.fromkeys(fmts, dict(shape=[256,256], wire_sha256=sha)) for m in members}
+    block = BlockTopology(0, module, module, members, "input", module, candidate_formats=tuple(zip(fmts, fmts)))
+    info = dict(family="TESSERA_NVFP4", structure="routed_moe", roles=roles, source_layout=entry["source_layout"])
+    def price():
+        return wire_cells(module, info, block, (), catalog, costs, {}, {}, directory=tmp_path)
+    _, cells, headers = price()
+    served = []
+    for role in roles:
+        e, p = role["expert"], role["role"]
+        row = dict(role, q256=(256,512)[e], storage_expert=e, wire=f"{module}.{e}.{p}.wire",
+                   cached_blob_sha256=sha, blob_bytes=len(pack_fused([(p,256,b"x")])))
+        if groups[e]:
+            row["scale_group_k"] = groups[e]
+        served.append(row)
+    option = SimpleNamespace(assignment=choices, wire_bytes=sum(r["blob_bytes"] for r in served))
+    frame, _ = modeled_frame(option, members, cells, headers, module, 1, default_k=default or 16)
+    assert frame["roles_sha256"] == modeled_roles_digest(served)
+    assert deployed(plan, topo, dict(modules={module: dict(info, roles=served)}))[1] == choices
+    assert all("scale_group_k" not in cells[m, f][0][0] for m, f in choices.items() if "_S" not in f)
+    if groups[0] == 256:
+        del catalog[fmts[0]][members[0]]["identity"]["recipe"]["scale_group_k"]
+        with pytest.raises(ValueError, match="catalog scale_group_k differs"):
+            price()
+
+
+@pytest.mark.parametrize("sidecar", ["embedding", "mtp_plan"])
+def test_sidecar_scale_makes_the_body_default_explicit(tmp_path, monkeypatch, sidecar):
+    from tessera import serving_plan
+
+    fmt, tensor = FP4 + "_R512_S16", "model.embed_tokens.weight" if sidecar == "embedding" else "mtp.o_proj.weight"
+    lookup = dict(format=fmt, entry=format_entry(fmt), tensor=tensor)
+    draft = dict(formats={"mtp.o_proj": fmt}, entries={tensor: format_entry(fmt)})
+    monkeypatch.setattr(serving_plan, "validate_serving_plan", lambda entries: validate_serving_plan(
+        {t: {k:v for k,v in e.items() if k != "scale_group_k"} for t,e in entries.items()}))
+    _, _, entries = do_export(tmp_path, "body", {"body": FP4 + "_R512"}, routed=False, scale_group_k=128,
+                              **{sidecar: lookup if sidecar == "embedding" else draft})
+    assert entries["body.weight"]["scale_group_k"] == 128 and entries[tensor]["scale_group_k"] == 16
 
 
 def test_qkvz_wire_roles_match_tessera_partition_members():

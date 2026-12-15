@@ -361,6 +361,11 @@ def _check_lut_shapes(members, source_shapes, rank_shapes, scale_group_k):
             raise ValueError(f"{exc} for {unit}") from exc
 
 
+def _expert_request(entry, layout):
+    # Project source slices before checking each candidate against the actual rank shape.
+    return {k: v for k, v in entry.items() if k != "scale_group_k"} | dict(source_layout=layout)
+
+
 def _plan_mtp_modules(spec, config, profile, structure, surface, header, degree, *, placement=None, scale_group_k=None):
     if "mtp_formats" not in spec:
         return None
@@ -419,7 +424,7 @@ def _plan_mtp_modules(spec, config, profile, structure, surface, header, degree,
     if stacks_raw:
         sample_fmt = mtp_formats.get("routed_moe") or next(
             (mtp_formats[k] for k in stacks_raw if k in mtp_formats), next(iter(mtp_formats.values())))
-        requests = {k: dict(mtp_entries_by_fmt[sample_fmt], source_layout=layout) for k, layout in stacks_raw.items()}
+        requests = {k: _expert_request(mtp_entries_by_fmt[sample_fmt], layout) for k, layout in stacks_raw.items()}
         projected = surface.project_expert_plan({**mtp_routed, **mtp_packed}, config, requests)["stacks"]
         for stack, record in projected.items():
             layouts[stack] = {"source": stack, "source_layout": record["source_layout"],
@@ -570,7 +575,7 @@ def campaign_plan_documents(spec, base):
         if explicit_head:
             menus = _bind_head_alias(menus, head_aliases, head_recipe)
             manifest = _bind_head_alias(manifest, head_aliases, head_recipe)
-    if head_recipe or any(candidate_scale_group_k(fmt) for menu in menus.values() for fmt in menu):
+    if head_recipe or any(map(candidate_scale_group_k, chain(manifest.values(), *menus.values()))):
         menus = {key: [candidate_format(fmt) for fmt in formats] for key, formats in menus.items()}
         manifest = {name: candidate_format(fmt) for name, fmt in manifest.items()}
         if head_recipe in menus and head_recipe in manifest:
@@ -651,7 +656,7 @@ def campaign_plan_documents(spec, base):
         source_shapes[recipe] = tuple(shape)
     stacks = {**dict.fromkeys(surface.expert_stacks(routed), surface.MOE_SOURCE_UNPACKED),
               **dict.fromkeys(surface.packed_expert_stacks(packed), spec.get("packed_source_layout"))}
-    requests = {k: dict(entries[menus["routed_moe"][0]], source_layout=layout) for k, layout in stacks.items()}
+    requests = {k: _expert_request(entries[menus["routed_moe"][0]], layout) for k, layout in stacks.items()}
     projected = surface.project_expert_plan({**routed, **packed}, config, requests)["stacks"]
     layouts, expert_units = {}, {}
     for stack, record in projected.items():
@@ -946,10 +951,11 @@ def export_plan(spec, base, output):
                 from .pact_v2_mixed_domain import routed_profiles
                 from .tessera_runtime_contract import packaged_routed_unit_capability
                 units = inputs["expert_units"]
-                groups = [entry.get("scale_group_k", inputs.get("scale_group_k", 16)) for entry in selected.values()]
+                groups = [item.get("scale_group_k", inputs.get("scale_group_k") or 16) for item in selected.values()]
                 routed_profiles(family, members, units[members[0]]["cols"], rates, scale_groups=groups)
-                if len(set(groups)) > 1:
+                if any("scale_group_k" in item for item in selected.values()):
                     entry["scale_group_k"] = groups[0]
+                if len(set(groups)) > 1:
                     entry["unit_scale_group_k"] = {
                         units[m]["tensor"].removesuffix(".weight"): k for m, k in zip(members, groups, strict=True)
                         if k != groups[0]}
@@ -969,7 +975,7 @@ def export_plan(spec, base, output):
         for mod, fmt in mtp["formats"].items():
             require(tier_admits(edition, fmt, fixed=True), f"{edition} excludes MTP format {fmt} at {mod}")
         entries.update(mtp["entries"])
-    if "scale_group_k" in inputs and any(map(candidate_scale_group_k, inputs.get("format_entries", {}))):
+    if "scale_group_k" in inputs and has_explicit_scale_groups(inputs):
         for tensor, entry in entries.items():
             if isinstance(entry, dict) and entry["grid"] == "E2M1x2" and "scale_group_k" not in entry:
                 entries[tensor] = dict(entry, scale_group_k=inputs["scale_group_k"])
@@ -978,6 +984,13 @@ def export_plan(spec, base, output):
     write(output, "plan.json", indent2_json_file_bytes(entries))
     if shared := inputs["shared_files"]:
         write(output, "body-plan.json", indent2_json_file_bytes({k: v for k, v in entries.items() if k not in shared["weight_map"]}))
+
+
+def has_explicit_scale_groups(plan):
+    emb = plan.get("embedding")
+    formats = chain(plan.get("format_entries", {}), embedding_entries(emb) if emb else (),
+                    plan.get("mtp_plan", {}).get("formats", {}).values())
+    return any(map(candidate_scale_group_k, formats))
 
 
 def output_head_tensor(plan):

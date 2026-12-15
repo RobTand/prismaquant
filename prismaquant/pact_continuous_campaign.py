@@ -72,7 +72,12 @@ def _operator_menu(module, op, info, curves, storage, max_classes, resident_anch
     def option(qs, ms=None):
         return Choice({c.unit:c.format_at(q) for c,q in zip(curves,qs,strict=True)},
                       fsum(c.prediction(q) for c,q in zip(curves,qs,strict=True)), size(qs), ms)
-    uniform = [option([q]*len(curves), affine[q]["latency_ms"] if q in affine else None) for q in common]
+    def latency(q):
+        if q in affine:
+            k = affine[q]["cell"].get("scale_group_k", 16)
+            if all((dict(c.scale_groups).get(q) or op.default_scale_group_k or 16) == k for c in curves):
+                return affine[q]["latency_ms"]
+    uniform = [option([q]*len(curves), latency(q)) for q in common]
 
     if lut:
         uniform = [replace(c, resident_bytes=resident_anchors[q]) if q in resident_anchors else c
@@ -212,8 +217,11 @@ def _prepare_lane(name, reference, op, info, members, costs, catalog, request, b
     for option in block:
         fmts = set(option["assignment"].values())
         if len(fmts) == 1:
-            family, operator, q = format_lane(fmts.pop())
+            fmt = fmts.pop()
+            family, operator, q = format_lane(fmt)
             if (family, operator) == (op.family, op.activation_contract):
+                if any(c.format_at(q) != fmt for c in curves):
+                    raise ValueError(f"{name}: R{q} resident census differs from the fitted scale group")
                 rows[q], = option["resident_bytes"]
     if not rows:
         raise ValueError(f"{name}: no uniform resident census")
@@ -245,9 +253,9 @@ def _prepare_lane(name, reference, op, info, members, costs, catalog, request, b
 def _latency_prices(rows, module, phase, op, scope_digest):
     if not phase:
         return {}
-    from .pact_stage2_affine import affine_cell, CELL_FIELDS
+    from .pact_stage2_affine import arm_cell
 
-    cell = affine_cell(module, phase, **{key: getattr(op, key) for key in CELL_FIELDS})
+    cell = arm_cell(module, phase, vars(op))
     cell["scope_sha256"] = scope_digest
     matches = [row for row in rows if row["cell"] == cell]
     if len(matches) > 1:

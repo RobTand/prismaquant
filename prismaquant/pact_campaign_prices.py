@@ -500,7 +500,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
     stock = [(key, module) for key, op in receipt.scope.operators.items() if op.family == "stock" for module in op.modules]
     fixed_owners = stock + [(key, module) for key, op in receipt.scope.operators.items()
                             for module in op.modules if module in pinned and op.family != "stock"
-                            and pinned[module] == op.candidate(op.reference_rungs[0])]
+                            and len(set(op.coordinates)) == 1 and pinned[module] == op.formats[0]]
     live_fixed = receipt.resident_bytes_by_rank(phase=phases[0], selected=fixed_owners)
     blocks, losses = [], defaultdict(dict)
     planned_blocks = {b.module: b for b in planned.blocks} if planned else {}
@@ -617,7 +617,8 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                 continue
             option = BlockOption.from_json(row)
             label = frame_key(module, member_order, option.assignment)
-            frame, local = modeled_frame(option, member_order, *catalog_frames[module], degree)
+            frame, local = modeled_frame(option, member_order, *catalog_frames[module], degree,
+                                         default_k=inputs.get("scale_group_k") or 16)
             references, launches = [], {}
             for use in option.operators:
                 key = use.operator

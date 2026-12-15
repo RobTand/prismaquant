@@ -40,9 +40,11 @@ def test_candidate_recipe_and_exact_prices(k, bits, size):
         assert candidate_format(plain, operator, scale_group_k=k) == candidate_format(name) == (
             name if operator == NVFP4_T2 else weight)
         assert format_operator(name) == (FP4, operator or STATIC)
-        assert format_lane(name) == (FP4, operator or STATIC, 256)
+        assert format_lane(candidate_format(name)) == (FP4, operator or STATIC, 256)
         assert parse_tessera_format_name(name) == parse_tessera_format_name(plain)
         assert format_entry(name)["scale_group_k"] == k
+    with pytest.raises(ValueError, match="noncanonical"):
+        format_lane(f"{weight}@{STATIC}")
     shape = 256, 256
     assert lut_scale_bits_q256(k) == bits and lut_scale_bytes(*shape, k) == size
     assert wire_overhead_q256(name, rung=256, shape=shape) - wire_overhead_q256(plain, rung=256, shape=shape) == bits - 64
