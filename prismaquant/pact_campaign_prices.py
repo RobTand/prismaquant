@@ -201,6 +201,11 @@ def price_tp_degree(plan, scope, protocol):
     return tp
 
 
+def world_shards(shards, degree):
+    """World rank r holds the TP shard of its tp_rank, r % tp (pact_campaign_ranks.producer_parallelism)."""
+    return tuple(shards[r % len(shards)] for r in range(degree))
+
+
 def slowest_rank_isolated(rank_trials, phases):
     """As Stage 2: the mean over reps and sides of the slowest rank's isolated draw for each module."""
     from statistics import mean
@@ -257,9 +262,6 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         require(ev["protocol"].sha256 == receipt.scope.protocol_sha256,
                 "Stage 2 protocol evidence differs from sealed scope")
     tp = degree if historical else price_tp_degree(inputs, receipt.scope, protocol)
-    if not historical and degree > tp:
-        arms = {k.removeprefix("manifest/") for k in ev if k.startswith("manifest/")}
-        require(set(protocol["parallelism"].get("arms", ())) == arms, "price parallelism arms differ from Stage 2")
     cycles = protocol["trial_isolated_stream_prime_cycles"]
     require(cycles == protocol["census_isolated_stream_prime_cycles"] and int(cycles) > 0, "invalid stream priming")
     trace = evidence(spec["trial_evidence"])
@@ -317,7 +319,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             require(key not in affine_cells, "duplicate affine cell for a measured arm")
             affine_cells[key] = record
     affine_grids = {}
-    times, rank_trials = defaultdict(list), defaultdict(list)
+    times, rank_trials, rank_resident = defaultdict(list), defaultdict(list), defaultdict(list)
     head_plan = {"output_head_tensor": "lm_head.weight"} if historical else inputs
     has_shared = False
     stored_blobs = None
@@ -348,6 +350,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                     and all(row.get("order") == order for row in trials_doc["rows"]),
                     f"measured trace order differs from Stage 2 trials for {arm}")
             rank_trials[arm].append(trials_doc["rows"])
+            rank_resident[arm].append(census["resident_cuda_bytes"])
             if "export_binding" in records:
                 if export in ev:
                     require(records["export_binding"]["sha256"] == ev[export].sha256, "protocol differs from export binding")
@@ -515,8 +518,9 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                 phase=phases[0],
                 selected=[(stock_op, m) for m in census["fixed_modules"] if m in emb_modules],
             )[rank]
-            require(measured_emb == expected_ranks[rank % tp],
-                    f"Stage 2 census embedding resident bytes {measured_emb} differ from EmbeddingShard {expected_ranks[rank % tp]} for {arm}")
+            expected = world_shards(expected_ranks, degree)[rank]
+            require(measured_emb == expected,
+                    f"Stage 2 census embedding resident bytes {measured_emb} differ from EmbeddingShard {expected} for {arm}")
         total = sum(fixed_frames.values()) + extra_wire + sum(proofs[f"{fmt}/{module}"]["container_bytes"] for module, fmt in arm_formats.items())
         require(total + shared_bytes == manifest["totals"]["on_disk_bytes"] and live[rank] == census["resident_cuda_bytes"],
                 f"wire or resident totals differ for {arm}")
@@ -533,6 +537,11 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
     require(synchronous is None or historical or codec.encoded(synchronous) == codec.encoded(
             {arm: slowest_rank_isolated(rows, phases) for arm, rows in rank_trials.items()}),
             "synchronous isolated draws differ from the Stage 2 rank trials")
+    if not historical and degree > tp:
+        arms = protocol["parallelism"].get("arms") or {}
+        require(arms.keys() == rank_resident.keys() and all(codec.encoded(arms[arm].get("resident_by_rank"))
+                                                            == codec.encoded(rows) for arm, rows in rank_resident.items()),
+                "price parallelism arms differ from Stage 2")
     if dynamic:
         geometry[emb["owner"]] = emb["shape"]
     require(costs.keys() == geometry.keys(), "B2 and producer unit rosters differ")
@@ -622,8 +631,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                 _catalog_alphabets(alphabets, catalog, directory, key, {name: key.split("/", 1)[0]})
         fixed_owners = [o for o in fixed_owners if o not in slots]
         floor = receipt.resident_bytes_by_rank(phase=phases[0], selected=fixed_owners)
-        shard = rank_bytes(emb, fmt)
-        require(tuple(a + shard[r % tp] for r, a in enumerate(floor)) == live_fixed,
+        require(tuple(a + b for a, b in zip(floor, world_shards(rank_bytes(emb, fmt), len(floor)), strict=True)) == live_fixed,
                 "embedding does not reconcile to the fixed floor")
         priced.schedule.update(embedding=lookup, fixed_resident=floor, fixed_owners=fixed_owners)
         priced.schedule["blocks"].append([asdict(o) for o in options])

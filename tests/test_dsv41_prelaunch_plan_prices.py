@@ -55,9 +55,12 @@ def _documents(root):
 def test_profile_passthrough_prefixes_keep_tensors_at_source(tmp_path, monkeypatch):
     from prismaquant.model_profiles import detect_profile
 
-    config = _kimi(tmp_path)
-    plan, _ = _documents(tmp_path)
     kv_b = [f"model.layers.{i}.self_attn.kv_b_proj.weight" for i in range(LAYERS)]
+    # Each kv_b weight has a source .scale sibling, as the DeepSeek-V4.1 FP8 checkpoint does.
+    scales = {name.removesuffix("weight") + "scale": ("F32", [2, 2], 4) for name in kv_b}
+    config = _kimi(tmp_path, scales)
+    plan, _ = _documents(tmp_path)
+    assert not set(kv_b) & plan["fixed_source_bytes"].keys()
     experts = {f"model.layers.2.mlp.experts.{e}.{r}_proj.weight" for e in range(EXPERTS) for r in ("gate", "up", "down")}
     assert set(kv_b) <= set(plan["source_keys"].values()) and "model.layers.2.mlp.experts" in plan["stacks"]
 
@@ -72,18 +75,10 @@ def test_profile_passthrough_prefixes_keep_tensors_at_source(tmp_path, monkeypat
     assert {name: kept["passthrough"].get(name) for name in kv_b} == dict.fromkeys(kv_b, "PASSTHROUGH")
     assert not (set(kv_b) | experts) & sources and not any("kv_b_proj" in m for m in members)
     assert (set(kv_b) | experts) <= kept["fixed_source_bytes"].keys()
+    assert {name: kept["fixed_source_bytes"][name] for name in scales} == dict.fromkeys(scales, 16)
     assert set(kept["stacks"]) == {"model.layers.1.mlp.experts"}
     assert plan["quantizable_params"] - kept["quantizable_params"] == (LAYERS + 3 * EXPERTS) * SIZE
     assert {block["layer_index"] for block in topology["blocks"]} == set(range(LAYERS))
-
-    # A source scale sibling of a passthrough weight stays in the fixed source bytes.
-    scaled = tmp_path / "scaled"
-    scaled.mkdir()
-    scales = {name.removesuffix("weight") + "scale": ("F32", [2, 2], 4) for name in kv_b}
-    _kimi(scaled, scales)
-    kept, _ = _documents(scaled)
-    assert {name: kept["fixed_source_bytes"].get(name) for name in scales} == dict.fromkeys(scales, 16)
-    assert {name: kept["passthrough"].get(name) for name in kv_b} == dict.fromkeys(kv_b, "PASSTHROUGH")
 
 
 def test_profile_passthrough_prefix_keeps_a_packed_stack_at_source(tmp_path, monkeypatch):
@@ -183,6 +178,7 @@ def test_tp_only_prices_refuse_contradictory_parallelism_and_rank_order():
 
 def test_tp2_ep2_world_ranks_reuse_the_tp_shards():
     """World rank r prices the TP shard r % tp, as the producer assigns tp_rank."""
+    from prismaquant.pact_campaign_prices import world_shards
     from prismaquant.pact_campaign_ranks import producer_parallelism
 
     plan = dict(tensor_parallel=2, expert_parallel=2, stacks={"experts": dict(experts=4)})
@@ -190,5 +186,6 @@ def test_tp2_ep2_world_ranks_reuse_the_tp_shards():
                             checkpoint_kind="checkpoint", structure="routed_moe")
     tp = price_tp_degree(plan, scope, {"parallelism": dict(tp_size=2, ep_size=2, world_size=4)})
     ranks = producer_parallelism(plan, [{}] * 4)["ranks"]
-    assert [r % tp for r in range(4)] == [row["tp_rank"] for row in ranks] == [0, 1, 0, 1]
+    assert world_shards(tuple(range(tp)), 4) == tuple(row["tp_rank"] for row in ranks) == (0, 1, 0, 1)
+    assert world_shards((7, 9), 4) == (7, 9, 7, 9)
     assert [row["local_expert_ids"]["experts"] for row in ranks] == [[0, 1], [0, 1], [2, 3], [2, 3]]

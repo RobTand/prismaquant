@@ -364,6 +364,9 @@ def test_routed_ep2_prices_keep_world_rank_vectors(tmp_path):
     refused("isolated", "synchronous isolated draws differ from the Stage 2 rank trials",
             synchronous_isolated={"fit": {"decode": {moe: 4}}})
     refused("arms", "price parallelism arms differ", protocol=protocol | {"parallelism": parallel | dict(arms={})})
+    fit = parallel["arms"]["fit"]
+    refused("resident", "price parallelism arms differ", protocol=protocol | {"parallelism": parallel | dict(
+        arms={"fit": fit | dict(resident_by_rank=[15, 17])})})
 
 
 def test_report_accepts_profile_topology_with_tp_header_estimates(tmp_path):
