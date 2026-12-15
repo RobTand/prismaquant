@@ -10133,7 +10133,8 @@ def test_table_view_never_changes_the_source_and_keeps_profile_directories(tmp_p
                                                        "lookup.scale": "table.safetensors", "wkv": "body.safetensors"})))
     write(model, "config.json", codec.encoded(dict(architectures=["DeepseekV41ForCausalLM"], model_type="deepseek_v41",
                                                    file_backed_tables=["lookup"])))
-    for name in ("inference/model.py", "inference/examples/run.json", "encoding/encoding.py", "encoding/tests/input.json",
+    for name in (*(f"inference/{m}.py" for m in ("model", "kernel", "convert", "engram", "generate")),
+                 "inference/examples/run.json", "encoding/encoding.py", "encoding/tests/input.json",
                  "assets/logo.txt", ".cache/lock"):
         write(model, name, name.encode())
     files = [p for p in model.rglob("*") if p.is_file()]
@@ -10155,7 +10156,8 @@ def test_table_view_never_changes_the_source_and_keeps_profile_directories(tmp_p
     assert {p: (p.stat().st_nlink, p.stat().st_ctime_ns, p.read_bytes()) for p in files} == before
     copied = sorted(str(p.relative_to(view)) for p in view.rglob("*") if p.is_file() and p.suffix in (".py", ".json")
                     and p.parent != view)
-    assert copied == ["encoding/encoding.py", "encoding/tests/input.json", "inference/examples/run.json", "inference/model.py"]
+    assert copied == ["encoding/encoding.py", "encoding/tests/input.json", "inference/convert.py", "inference/engram.py",
+                      "inference/examples/run.json", "inference/generate.py", "inference/kernel.py", "inference/model.py"]
     assert not (view / "assets").exists() and not (view / ".cache").exists()
     for name in ("table.safetensors", "body.safetensors", "config.json", *copied):
         assert (view / name).read_bytes() == (model / name).read_bytes() and not (view / name).samefile(model / name)

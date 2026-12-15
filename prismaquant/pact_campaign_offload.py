@@ -15,7 +15,7 @@ from .ngram_source import _ngram_layout, table_patterns, table_tensors, validate
 from .safetensors_header import read_descriptor_header
 from .staged_manifest import open_directory, open_regular
 from .pact_campaign_ranks import campaign_rank_count, expert_ranks, producer_parallelism
-from .pact_campaign_io import bind_source, campaign_json, pin, read_pin, require, source_model_config, write
+from .pact_campaign_io import bind_source, campaign_json, checkpoint_reference_paths, pin, read_pin, require, source_model_config, write
 from .pact_campaign_roles import validate_serving_targets
 from .pact_embedding import selected_format
 from .pact_checkpoint_files import authenticated_tables, bind_stored_blob
@@ -190,11 +190,7 @@ def _dedicated_table(path, dest):
 
 def _kept_directories(model, config):
     """The top-level checkpoint directories that hold a reference or prompt-encoder file the profile names."""
-    from .model_structure_metadata import checkpoint_capabilities
-    from .prompt_encoder import resolve_tokenizer_extra_paths
-
-    names = (*checkpoint_capabilities(config).reference_impl_files, *resolve_tokenizer_extra_paths(model))
-    kept = {Path(name).parts[0] for name in names if len(Path(name).parts) > 1}
+    kept = {Path(name).parts[0] for name in checkpoint_reference_paths(model, config) if len(Path(name).parts) > 1}
     for name in kept:
         require(name not in (".", "..") and stat.S_ISDIR((model / name).lstat().st_mode),
                 f"invalid checkpoint directory {name}")
@@ -633,7 +629,6 @@ def arm_view(spec, base, output):
 
 def _stage_unit(pair, *, copy=False):
     """Hard-link one cached wire. Copy it when the wire is on another file system, or when ``copy`` is set."""
-    import errno
     from shutil import copyfile
     from .pact_campaign_io import publish_wire
 
@@ -655,7 +650,6 @@ def _link_unit(pair):
     A wire that the file system cannot link (another device, an existing target, no permission, too many links or
     no hard links) takes the verified ``_stage_unit`` copy.
     """
-    import errno
 
     path, target, _, _ = pair
     try:

@@ -269,6 +269,13 @@ def campaign_case_inputs(spec, case, *, receipt, schedule, scope, replay_cache=N
                 **({"balanced_selection": policy} if policy is not None else {}))
 
 
+def checkpoint_reference_paths(model, config):
+    """The checkpoint-relative reference implementation and prompt-encoder files that the profile names."""
+    from .prompt_encoder import checkpoint_reference_impl_files, resolve_tokenizer_extra_paths
+
+    return (*checkpoint_reference_impl_files(model, config), *resolve_tokenizer_extra_paths(model))
+
+
 def source_model_accounting(plan):
     fixed = plan.get("fixed_source_bytes")
     return dict(total_unique_params=plan.get("total_unique_params"),
