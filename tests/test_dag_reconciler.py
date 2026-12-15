@@ -236,10 +236,35 @@ def test_one_trial_revision_changes_join_and_all_descendants(tmp_path, backend, 
 def test_single_arm_bootstrap_is_distinct_from_full_measurement():
     make = lambda until: CampaignGraph.pact(["base"], "base", lambda name: ONE, until=until)
     bootstrap, full = make("canary"), make("stage2")
-    assert "placements" not in bootstrap.nodes and "stage2" not in bootstrap.nodes
+    assert not {"placements", "stage1", "stage2"} & bootstrap.nodes.keys()
     assert "canary" in full.parents["placements"]
     assert set(full.parents["stage2"]) >= {"placements", "measure[base]", "canary"}
     assert not {"price", "solve"} & full.nodes.keys()
+    assert make("stage4").parents["stage4"] == ("plan", "stage2", "price", "solve")
+
+
+@pytest.mark.parametrize("routed", [False, True])
+def test_pact_arm_dependencies_and_stage4_closure(routed):
+    draw = ("plan", "capture-routes") if routed else ("plan",)
+    arms = ["base", "fit"]
+    teacher, control, point = names = ("stage4[reference]", "stage4[control]", "stage4[point]")
+    graph = CampaignGraph.pact(arms, "base", lambda _: ONE, routed=routed, until="stage4",
+        rows={"stage4": names}, stage4_kinds=dict(zip(names, ("teacher", "uniform", "pact"), strict=True)), mtp=True)
+    parents = graph.parents
+    assert parents["wire-mtp"] == (("plan", "capture-routes", "capture-mtp") if routed else ("plan", "capture-mtp"))
+    common = (*draw, "capture", "wire", "capture-mtp", "wire-mtp")
+    for arm, placement in zip(arms, ("uniform", "placements"), strict=True):
+        export = f"export-arm[{arm}]"
+        assert parents[export] == (*common, placement)
+        assert parents[f"measure[{arm}]"] == (*common, placement, export)
+    assert parents["canary"] == (*common, "export-arm[base]", "measure[base]")
+    assert parents["placements"] == ("plan", "canary")
+    assert parents["stage2"] == (*draw, "capture", "wire", "stage1", "canary", "placements",
+                                 "export-arm[base]", "measure[base]", "export-arm[fit]", "measure[fit]")
+    assert parents[teacher] == (*draw, "stage2")
+    assert parents[control] == (*draw, "stage2", "price", teacher)
+    assert parents[point] == (*draw, "stage2", "price", "solve", teacher)
+    assert parents["stage4"] == ("plan", *names) and "report" not in parents
 
 
 def test_infra_retry_cap_survives_ledger_loss_and_sibling_completes(backend, ledger, tmp_path):
@@ -689,6 +714,14 @@ def test_recovery_rejects_non_string_chosen_host(tmp_path, ledger, fleet):
         run.reconcile()
 
 
+def publish_request(root, request, digest):
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / "request.json"
+    if not path.exists():
+        path.write_bytes(dag.codec.encoded(request))
+    assert sha256(path.read_bytes()).hexdigest() == digest
+
+
 @pytest.mark.parametrize("abandon", [False, True])
 def test_attempt_request_and_key_survive_retry_on_another_producer(tmp_path, ledger, fleet, abandon):
     def bind(request, hosts):
@@ -703,7 +736,7 @@ def test_attempt_request_and_key_survive_retry_on_another_producer(tmp_path, led
     root = tmp_path / "objects"
     node = replace(task(gpus=1, eligible_hosts=("host_a", "host_b")), bind_host=bind)
     graph = CampaignGraph(dict(wire=node), root=root, prepare=lambda *_: {}, accept=lambda *_: {},
-                          store=SimpleNamespace(verify=verify))
+                          store=SimpleNamespace(verify=verify, publish_request=publish_request))
     key = graph.bind("wire", {}, {}).spec.node_key
     run = dag.Reconciler(graph, fleet, ledger, tmp_path)
     first = run.reconcile()
@@ -722,6 +755,7 @@ def test_attempt_request_and_key_survive_retry_on_another_producer(tmp_path, led
         assert intent["spec"]["argv"][-3:] == [str(path), sha256(path.read_bytes()).hexdigest(), str(number)]
         assert path.stat().st_mode & 0o222 == 0
     assert (root / key / "request-1.json").read_bytes() == original
+    assert json.loads((root / key / "request.json").read_bytes()) == first.bound["wire"].request
     restarted = dag.Reconciler(graph, fleet, ledger, tmp_path)
     if abandon:
         fleet.jobs[retry.submission_id] = JobStatus(JobState.UNKNOWN)
@@ -770,7 +804,7 @@ def test_interrupted_before_native_submit_can_rebind_after_proven_absence(tmp_pa
 
     node = replace(task(placement="cuda"), bind_host=lambda request, hosts: request | {"producer": hosts[0]})
     graph = CampaignGraph(dict(work=node), root=tmp_path / "objects", prepare=lambda *_: {},
-                          accept=lambda *_: {}, store=SimpleNamespace())
+                          accept=lambda *_: {}, store=SimpleNamespace(publish_request=publish_request))
     path = graph.bind("work", {}, {}).root / "request-1.json"
     with monkeypatch.context() as patch:
         patch.setattr(fleet, "submit", interrupt)

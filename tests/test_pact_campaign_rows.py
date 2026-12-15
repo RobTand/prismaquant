@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
-from prismaquant.pact_campaign_io import read_pin, write
+from prismaquant.pact_campaign_io import expected_wire_producer, read_pin, write
 from tests.pact_campaign_checkout import campaign_checkout, put  # noqa: F401
 from tests.pact_v2_fixtures import QWEN4_ARCH, QWEN4_IMAGE
 
@@ -19,6 +19,12 @@ def plan_graph(monkeypatch, docs, root, until, commit, refs):
     documents = tuple(read_pin(root, refs[k]) for k in ("plan_inputs", "topology"))
     monkeypatch.setattr(pact_campaign_plan, "campaign_plan_documents", lambda *_: documents)
     return controller._graph(docs, root, until, commit)
+
+
+def physical_wire(dest, name):
+    blob = write(dest, name, b"physical wire")
+    return dict(file=name, rel_path=name, blob_sha256=blob["sha256"], source_wire_sha256=blob["sha256"],
+                blob_bytes=blob["byte_count"], weight_wire_key=codec.sha256(name))
 
 
 @pytest.mark.parametrize("platform,wide", [
@@ -92,7 +98,7 @@ def test_saved_worker_boots_with_flux_environment(tmp_path, campaign_checkout, m
     def pinned(name, doc):
         return dict(write(tmp_path, name, codec.encoded(doc)), path=str(tmp_path / name))
 
-    topology = pinned("topology.json", dict(blocks=[dict(module="proj", members=["proj"])]))
+    topology = pinned("topology.json", dict(blocks=[dict(module="proj", members=["proj"], candidate_formats=[["f", "f"]])]))
     model = dict(model=str(tmp_path), tensor_parallel=1)
     preview = dict(model, stacks={}, fixed_members={}, topology_sha256=topology["sha256"],
                    config_sha256=pinned("config.json", {})["sha256"])
@@ -106,7 +112,8 @@ def test_saved_worker_boots_with_flux_environment(tmp_path, campaign_checkout, m
     with pytest.raises(ValueError, match="worker plan differs from preflight"):
         graph.accept("plan", model, tmp_path)
     (tmp_path / "plan_inputs.json").write_bytes(codec.encoded(preview))
-    shard = pinned("shard", dict(block="proj"))
+    inputs = dict(refs, block="proj", start=0, end=1, source_files=pinned("source", {}), hessian_reference=pinned("fit", {}))
+    shard = pinned("shard", dict(inputs=inputs, catalog=dict(f=dict(proj=physical_wire(tmp_path, "projection")))))
     parents = {"plan": refs, "wire[wire-proj-0-1]": {"shard/proj-0-1": shard}}
     bound = graph.bind("wire", {p: SimpleNamespace(spec=SimpleNamespace(node_key=codec.sha256(p))) for p in parents}, parents)
     job = bound.attempt(1, write=True)
@@ -127,6 +134,8 @@ def test_saved_worker_boots_with_flux_environment(tmp_path, campaign_checkout, m
     assert Path(marker.read_text()) == package
     assert argv[:3] == [sys.executable, "-I", "-B"]
     assert json.loads((bound.root / "1/result/roster.json").read_bytes()) == {"proj-0-1": shard}
+    catalog = json.loads((bound.root / "1/result/catalog.json").read_bytes())
+    assert catalog["catalog"]["f"]["proj"]["rel_path"] == str(tmp_path / "projection")
     assert json.loads((bound.root / "1/completion.json").read_bytes())["request"] == bound.digest
     probe = subprocess.run([*argv[:5], "--check-worker"], cwd=checkout, capture_output=True, text=True,
                            timeout=90, env={"PATH": "/usr/bin:/bin", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"})
@@ -188,16 +197,18 @@ def test_dag_rows_preserve_platform_and_planned_bundle_host(tmp_path, campaign_c
 
     model = tmp_path / "model"
     model.mkdir()
-    blocks = [dict(module=f"layers.{i}.dense", members=[f"proj{i}"], layer_index=i // 3) for i in range(6)]
+    blocks = [dict(module=f"layers.{i}.dense", members=[f"proj{i}"], layer_index=i // 3,
+                   candidate_formats=[["f", "f"]]) for i in range(6)]
     topo = pinned("topology", dict(blocks=blocks))
     images = {"aarch64-cuda": QWEN4_IMAGE, "x86_64-rocm": "registry/amd@sha256:" + "b" * 64}
     env = dict(capture=dict(image=QWEN4_IMAGE), serving=dict(image=QWEN4_IMAGE), producers=images)
     plan = pinned("plan", dict(model=str(model), topology_sha256=topo["sha256"], stacks={}, fixed_members={},
-                               environment=env, architectures=[QWEN4_ARCH], shared_files={}, tensor_parallel=1))
+                               environment=env, architectures=[QWEN4_ARCH], shared_files={}, tensor_parallel=1,
+                               rank_shapes={f"proj{i}": [512, 256] for i in range(6)}))
     profile = pinned("profile", dict(plan_inputs_sha256=plan["sha256"], boundary_slot_bytes=1,
         layers=[dict(forward_s=1, reverse_s=2, score_s=3)] * 2,
         hosts=[dict(name=host, device_bytes=128_000_000_000) for host in ("sparklina", "sparky")]))
-    draw = dict(wire=dict(experts_per_shard=1, wire_speeds={"celestia": 1.0}),
+    draw = dict(source_files=pinned("source", {}), wire=dict(experts_per_shard=1, producer_platforms=list(images)),
                 stage1=dict(experts_per_shard=1, stage1_planning=profile))
     docs = dict(plan={}, draw=draw, execution=dict(resources=dict(output_bytes=10),
         stages={"wire[wire-layers.1.dense-0-1]": dict(walltime_s=912)}))
@@ -223,7 +234,10 @@ def test_dag_rows_preserve_platform_and_planned_bundle_host(tmp_path, campaign_c
         payload = json.loads(Path(argv[-2]).read_bytes())
         launched[dest.name] = json.loads(argv[4]), payload
         if argv[-3] == "wire-shard":
-            ref = write(dest, "wire-shard.json", codec.encoded(dict(inputs=payload)))
+            unit = "proj" + payload["block"].split(".")[1]
+            receipt = dict(inputs=payload, producer=expected_wire_producer(read_pin(tmp_path, plan), payload),
+                           catalog={"f": {unit: physical_wire(dest, unit)}})
+            ref = write(dest, "wire-shard.json", codec.encoded(receipt))
             write(dest, "wire-shard.pin.json", codec.encoded(ref))
         else:
             assert len(payload["shards"]) == 3
@@ -239,12 +253,18 @@ def test_dag_rows_preserve_platform_and_planned_bundle_host(tmp_path, campaign_c
             continue
         request = graph.prepare(name, {p: accepted[p] for p in node.after})
         output = tmp_path / name / "result"
+        placement = node.resource_req.placement
+        if node.bind_host:
+            assert placement == "gpu"
+            host = ("sparky", "celestia", "sparklina")[int(name.split(".")[1]) % 3]
+            request = node.bind_host(dict(spec=request), (host,))["spec"]
+            placement = "host:" + host
         controller._execute(None, stage, request, output)
         if stage == "wire":
             accepted[name] = controller.accept(stage, request, output)
         if name != "wire":
             generated, = json.loads((output / "jobs/jobs.json").read_bytes())
-            assert generated["placement"] == node.resource_req.placement
+            assert generated["placement"] == placement
     assert set(launched) == {*(f"wire-layers.{i}.dense-0-1" for i in range(6)), "b2-chunk-0-l0-0", "b2-chunk-1-l1-1"}
     for i, platform in enumerate(("aarch64-cuda", "x86_64-rocm", "aarch64-cuda") * 2):
         launch, payload = launched[f"wire-layers.{i}.dense-0-1"]
@@ -256,6 +276,18 @@ def test_dag_rows_preserve_platform_and_planned_bundle_host(tmp_path, campaign_c
     assert graph.nodes["wire[wire-layers.1.dense-0-1]"].resource_req.walltime_s == 912
     assert graph.nodes["stage1[b2-chunk-0-l0-0]"].resource_req.placement == "host:sparklina"
     assert graph.nodes["stage1[b2-chunk-1-l1-1]"].resource_req.placement == "host:sparky"
+    assert [graph.nodes[f"stage1[b2-chunk-{i}-l{i}-{i}]"].resource_req.estimated_duration_s for i in range(2)] == [9, 7]
+    joined = controller._doc(accepted["wire"]["catalog"])
+    assert {n: row["producer"]["platform"] for n, row in joined["catalog"]["f"].items()} == {
+        f"proj{i}": "x86_64-rocm" if i in (1, 4) else "aarch64-cuda" for i in range(6)}
+    catalog = Path(accepted["wire"]["catalog"]["path"])
+    request = graph.prepare("wire", {p: accepted[p] for p in graph.parents["wire"]})
+    catalog.write_bytes(codec.encoded(joined | {"catalog": {}}))
+    with pytest.raises(ValueError, match="wire catalog differs"):
+        controller.accept("wire", request, catalog.parent)
+    Path(joined["catalog"]["f"]["proj0"]["rel_path"]).write_bytes(b"corrupt")
+    with pytest.raises(ValueError, match="corrupt physical wire"):
+        controller._execute(None, "wire", request, tmp_path / "corrupt")
 
 
 @pytest.mark.parametrize("platform", ["aarch64-cuda", "x86_64-rocm"])
@@ -457,12 +489,15 @@ def test_canary_reuses_its_trials_in_the_full_affine_fit(tmp_path, campaign_chec
         trials = pinned(arm+"-trials", dict(census_sha256=census["sha256"], prime_cycles=2000, measurement=metadata,
             rows=[dict(phase="decode", rep=i, order=["qkv"], A=trial, B=trial) for i in range(8)]))
         parents[f"measure[{arm}]"] = {"census/0": census, "trials/0": trials}
-    parents["stage1"] = dict(catalog=pinned("catalog", dict(plan_inputs=plan, catalog=catalog)))
+    parents["wire"] = dict(catalog=pinned("physical", dict(plan_inputs=plan, catalog=catalog)))
     measured = parents["measure[lo]"]
     measured["execution_order"] = pinned("order", dict(manifest_sha256=parents["export-arm[lo]"]["manifest"]["sha256"],
         ranks=[dict(census=measured["census/0"], trials=measured["trials/0"])]))
     for stage in ("canary", "stage2"):
+        if stage == "stage2":
+            parents["stage1"] = dict(catalog=pinned("catalog", dict(plan_inputs=plan, catalog=catalog, stage1_draw_sha256="a"*64)))
         request = controller._prepare(docs, stage, parents)
+        assert request["catalog"] == parents["wire" if stage == "canary" else "stage1"]["catalog"]
         controller._execute(pact_campaign.main, stage, request, tmp_path / stage)
         parents[stage] = controller.accept(stage, request, tmp_path / stage)
     assert not (tmp_path / "canary/affine_latency.json").exists()
@@ -548,11 +583,18 @@ def test_b2_spans_use_original_wire_bounds_and_slice_cells(tmp_path, campaign_ch
             row = graph.prepare(f"wire[wire-{suffix}]", parents)["row"]
             assert row["inputs"] == dict(block=f"m{i}", start=j, end=j+1)
             wires[suffix] = absolute_pin(tmp_path / "wires", suffix, dict(inputs=row["inputs"]))
-    parents["wire"] = dict(roster=absolute_pin(tmp_path, "roster", wires))
+            parents[f"wire[wire-{suffix}]"] = {"shard/" + suffix: wires[suffix]}
     spans = [n for n in graph.nodes if n.startswith("stage1[")]
     assert spans == ["stage1[b2-chunk-0-l0-19]", "stage1[b2-chunk-1-l20-39]"]
     for start, name in zip((0, 40), spans, strict=True):
-        request = graph.prepare(name, parents)
+        names = [f"wire[wire-m{i // 2}-{i % 2}-{i % 2 + 1}]" for i in range(start, start + 40)]
+        assert graph.parents[name] == ("plan", "capture", *names)
+        direct = {p: parents[p] for p in graph.parents[name]}
+        request = graph.prepare(name, direct)
+        with pytest.raises(ValueError, match="missing wire suffix"):
+            graph.prepare(name, direct | {names[0]: {}})
+        with pytest.raises(ValueError, match="duplicate shard"):
+            graph.prepare(name, direct | {names[0]: parents[names[1]]})
         out = tmp_path / name
         row = request.pop("row")
         spec = dict(request, stage="stage1", work_dir=str(tmp_path / "work"))
@@ -838,3 +880,270 @@ def test_package_requires_bound_prices_and_report(tmp_path):
         with pytest.raises(ValueError, match=error):
             controller.accept("package", mismatched, tmp_path / "out")
     assert len(commands) == 1
+
+
+def test_sidecar_pins_and_stage4_requests(tmp_path, monkeypatch):
+    """One CPU, 4 MiB. Join two weights and an independent lookup for a routed plan."""
+    from prismaquant import pact_campaign_reconcile as controller, pact_campaign_jobs as jobs
+
+    def pinned(name, data):
+        return absolute_pin(tmp_path, name, data)
+
+    blocks = [dict(module=n, members=[n], candidate_formats=[["f", "f"]]) for n in ("a", "b")]
+    topo = pinned("topo", dict(blocks=blocks))
+    emb = dict(owner="lookup", shape=[2, 3], formats=["f", "BF16"], entries={"f": {"grid": "g"}})
+    plan = pinned("plan", dict(stacks={"b": {}}, expert_units={"b": dict(expert=0, rows=2, cols=3)},
+                               fixed_members={}, topology_sha256=topo["sha256"], embedding=emb,
+                               mtp_plan=dict(formats={"draft": "f"}, members={"draft": ["draft"]})))
+    refs = dict(plan_inputs=plan, topology=topo)
+    draw = {"wire": dict(experts_per_shard=1), "capture-routes": {}, "source_files": pinned("source", {}),
+            "wire-embedding": dict(image=QWEN4_IMAGE), "capture-mtp": {}, "wire-mtp": dict(image=QWEN4_IMAGE)}
+    arms = dict(gold=dict(kind="teacher"), baseline=dict(kind="uniform"), selected=dict(kind="pact"))
+    docs = dict(plan={}, execution=dict(resources=dict(output_bytes=1)), draw=draw,
+                measurement=dict(canary="base", arms={"base": {}}), selection=dict(stage4=dict(arms=arms)))
+    graph = plan_graph(monkeypatch, docs, tmp_path, "stage4", "commit", refs)
+    assert graph.parents["wire-embedding"] == ("plan",)
+    assert graph.parents["capture-mtp"] == ("plan", "capture-routes")
+    assert graph.parents["wire-mtp"] == ("plan", "capture-routes", "capture-mtp")
+    assert graph.parents["wire"] == ("plan", "wire[wire-a-0-1]", "wire[wire-b-0-1]", "wire-embedding")
+    assert graph.parents["stage1"] == ("plan", "stage1[b2-a-0-1]", "stage1[b2-b-0-1]", "wire-embedding")
+    assert all(n.resource_req.estimated_duration_s > 0 for n in graph.nodes.values())
+    parents = {"plan": refs, "capture-routes": dict(route_capture=pinned("routes", {}), routing_traces=pinned("trace", {})),
+               "capture": dict(hessian_reference=pinned("fit", {}), hout_diags=pinned("hout", {})),
+               "capture-mtp": dict(mtp_hessian_reference=pinned("draft", {}), mtp_hout_diags=pinned("draft-hout", {}))}
+
+    def prepare(name):
+        return graph.prepare(name, {p: parents[p] for p in graph.parents[name]})
+
+    for name, receipt in (("wire-embedding", "wire-embedding"), ("wire-mtp", "wire-shard")):
+        request = prepare(name)
+        root = tmp_path / name / "work" / name
+        if name == "wire-embedding":
+            assert request["measurement"] == {"source_files": draw["source_files"]}
+            identity = dict(unit="lookup", calibration=None, source=dict(shape=[2, 3]), recipe=dict(grid="g"))
+            table = dict(f=dict(lookup=physical_wire(root, "lookup") | dict(identity=identity)))
+        else:
+            fields = parents["capture-routes"] | parents["capture-mtp"]
+            assert request["measurement"] == fields | {"source_files": draw["source_files"]}
+            table = dict(f=dict(draft=physical_wire(root, "draft")))
+        inputs = refs | request["measurement"] | dict(image=QWEN4_IMAGE)
+        ref = write(root, receipt + ".json", codec.encoded(dict(inputs=inputs, catalog=table)))
+        write(root, receipt + ".pin.json", codec.encoded(ref))
+        parents[name] = controller.accept(name, request, tmp_path / name)
+    for n in ("a", "b"):
+        name = f"wire[wire-{n}-0-1]"
+        request = prepare(name)
+        inputs = refs | request["measurement"] | request["row"]["inputs"] | dict(image=QWEN4_IMAGE)
+        parents[name] = {f"shard/{n}-0-1": pinned(n, dict(inputs=inputs, catalog={"f": {n: physical_wire(tmp_path, n+".wire")}}))}
+        b2 = f"stage1[b2-{n}-0-1]"
+        assert graph.parents[b2] == ("plan", "capture-routes", "capture", name) + (("wire-embedding",) if n == "a" else ())
+        assert prepare(b2)["measurement"].get("embedding_wire") == (parents["wire-embedding"]["embedding_wire"] if n == "a" else None)
+    join = prepare("wire")
+    controller._execute(None, "wire", join, tmp_path / "joined")
+    parents["wire"] = controller.accept("wire", join, tmp_path / "joined")
+    catalog = controller._doc(parents["wire"]["catalog"])
+    assert set(catalog["catalog"]["f"]) == {"lookup", "a", "b"} and catalog["hout_diags"] == parents["capture"]["hout_diags"]
+    relative = join | dict(source_files=dict(join["source_files"], path="source"))
+    assert jobs.wire_catalog_records(relative, tmp_path) == catalog
+    shard = controller._doc(join["shards"]["a-0-1"])
+    for invalid in ("..", ""):
+        shard["catalog"]["f"]["a"].update(file=invalid, rel_path=invalid)
+        shards = join["shards"] | {"a-0-1": pinned(f"invalid-{len(invalid)}", shard)}
+        with pytest.raises(ValueError, match="wire must be local to its shard"):
+            jobs.wire_catalog_records(join | dict(shards=shards), tmp_path)
+    parents["uniform"] = dict(placements=pinned("placements", dict(base=dict(assignment=pinned("assignment", {})))))
+    fields = prepare("export-arm[base]")["measurement"]
+    assert fields["catalog"] == parents["wire"]["catalog"]
+    assert (parents["capture-mtp"] | parents["wire-mtp"] | parents["capture"]).items() <= fields.items()
+    parents.update(stage2=dict(scope={}, receipt={}), price=dict(prices=pinned("prices", {})), solve={})
+    assert "prices" not in prepare("stage4[gold]")["measurement"]
+    logits = pinned("logits", {})
+    parents["stage4[gold]"] = dict(teacher_logits=logits)
+    for arm in ("baseline", "selected"):
+        request = prepare(f"stage4[{arm}]")
+        assert request["measurement"]["prices"] == parents["price"]["prices"]
+        assert request["arms"][arm]["teacher_logits"] == logits
+    del draw["capture-mtp"]
+    with pytest.raises(ValueError, match="incomplete MTP"):
+        plan_graph(monkeypatch, docs, tmp_path, "stage4", "commit", refs)
+
+
+def test_late_wire_dispatch_and_tail_admission(tmp_path, monkeypatch):
+    """One CPU, 2 MiB. Use two roles per expert and one oversized dense matrix."""
+    from prismaquant import pact_campaign_reconcile as controller
+
+    units = {f"e{i}.{j}": dict(expert=i, rows=2304, cols=5120) for i in range(8) for j in range(2)}
+    blocks = [dict(module="head", members=["head"]), dict(module="stack", members=list(units))]
+    topo = absolute_pin(tmp_path, "topo", dict(blocks=blocks))
+    platforms = ["aarch64-cuda", "x86_64-rocm"]
+    plan = absolute_pin(tmp_path, "plan", dict(rank_shapes={"head": [248320, 2048]}, stacks={"stack": {}},
+        fixed_members={}, expert_units=units, environment={"producers": dict.fromkeys(platforms, QWEN4_IMAGE)},
+        topology_sha256=topo["sha256"]))
+    options = dict(experts_per_shard=4, tail_experts_per_shard=2, producer_platforms=platforms)
+    profile = dict(resources=dict(output_bytes=1, exclusive="gb10"))
+    docs = dict(plan={}, execution=profile, draw=dict(wire=options))
+    refs = dict(plan_inputs=plan, topology=topo)
+    def graph():
+        return plan_graph(monkeypatch, docs, tmp_path, "stage1", "commit", refs)
+    big, tail, last = [f"wire[wire-stack-{suffix}]" for suffix in ("0-8", "8-12", "12-16")]
+    head = "wire[wire-head-0-1]"
+    profile["stages"] = {head: dict(memory_gib=64)}
+    dag = graph()
+    assert dag.parents["wire"] == ("plan", head, big, tail, last)
+    assert dag.parents["stage1[b2-stack-12-16]"] == ("plan", "capture", last)
+    req = dag.nodes[head].resource_req
+    fleet = controller.dag_flux_backend
+    assert req.exclusive == "gb10" and req.memory_gib == 64
+    assert set(fleet.eligible_hosts_for(req, fleet._CAPACITY)) == {"sparky", "sparklina"}
+    node = dag.nodes[big]
+    assert node.resource_req.placement == "gpu" and node.resource_req.exclusive is None
+    assert set(node.resource_req.eligible_hosts) == {"celestia", "sparky", "sparklina"}
+    for full, half in ((big, tail), ("stage1[b2-stack-0-8]", "stage1[b2-stack-8-12]")):
+        assert dag.nodes[full].resource_req.estimated_duration_s > dag.nodes[half].resource_req.estimated_duration_s > 0
+        ready = {n: SimpleNamespace(spec=dag.nodes[n]) for n in (half, full)}
+        scheduler = controller.Reconciler(dag, None, None, tmp_path)
+        order = scheduler._ready(SimpleNamespace(bound=ready, records={}), controller.dag_flux_backend._CAPACITY)
+        assert [name for name, _ in order] == [full, half]
+    bound = {p: SimpleNamespace(spec=SimpleNamespace(node_key=codec.sha256(p))) for p in ("plan", "capture")}
+    job = dag.bind(big, bound, dict(plan=refs, capture=dict(hessian_reference=plan)))
+    assert "platform" not in job.request["spec"]["row"]
+    for attempt, host in enumerate(("celestia", "sparky"), 1):
+        dispatch = job.on_hosts(node, attempt, (host,))
+        assert job.spec.node_key == dispatch.spec.node_key and job.digest != dispatch.digest
+        row = dispatch.request["spec"]["row"]
+        assert row["platform"] == ("x86_64-rocm" if attempt == 1 else "aarch64-cuda")
+        assert row["inputs"].get("moe_batch_cap") == (8 if attempt == 1 else None)
+        assert row["placement"]["flux_submit_args"] == ["--requires=host:" + host]
+    assert "moe_batch_cap" not in job.request["spec"]["row"]["inputs"]
+    with pytest.raises(ValueError, match="unadmitted"):
+        dag.nodes[head].bind_host({}, ("celestia",))
+    profile["stages"] = {"wire": dict(exclusive="gb10", estimated_duration_s=40), big: dict(estimated_duration_s=43)}
+    req = graph().nodes[big].resource_req
+    assert req.exclusive == "gb10" and set(req.eligible_hosts) == {"sparky", "sparklina"} and req.estimated_duration_s == 43
+    profile["stages"] = {big: dict(placement="host:sparky")}
+    req = graph().nodes[big].resource_req
+    assert req.exclusive == "sparky" and req.eligible_hosts == ("sparky",)
+    profile["stages"] = {big: dict(placement="host:sparky,sparklina")}
+    req = graph().nodes[big].resource_req
+    assert req.exclusive == "gb10" and set(req.eligible_hosts) == {"sparky", "sparklina"}
+    profile["stages"] = {big: dict(placement="host:celestia")}
+    req = graph().nodes[big].resource_req
+    assert req.exclusive is None and req.eligible_hosts == ("celestia",)
+    profile["stages"] = {"wire": dict(eligible_hosts=["sparky", "celestiaa"])}
+    with pytest.raises(ValueError, match="unknown eligible wire host"):
+        graph()
+    profile["stages"] = {"wire": dict(eligible_hosts=["sparky", "celestia"])}
+    assert graph().nodes[head].resource_req.eligible_hosts == ("sparky",)
+    profile["stages"] = {head: dict(placement="host:celestia")}
+    with pytest.raises(ValueError, match="no worker"):
+        graph()
+    profile["stages"] = {}
+    docs["draw"]["stage1"] = {"tail_experts_per_shard": options.pop("tail_experts_per_shard")}
+    assert graph().parents == dag.parents
+    del docs["draw"]["stage1"]
+    for invalid in (0, 5, 1.5, True, None):
+        options["tail_experts_per_shard"] = invalid
+        with pytest.raises(ValueError, match="tail_experts_per_shard"):
+            graph()
+
+
+def test_preview_authenticates_late_bound_completion(tmp_path):
+    """One CPU, 8 MiB. Publish a real intent, attempt request, output tree and terminal pin."""
+    from contextlib import closing
+    from prismaquant import pact_campaign_reconcile as controller, pact_campaign_jobs as jobs
+
+    records = {}
+    fleet = controller.dag_flux_backend
+    def submit(spec, *, after):
+        path, digest, attempt = spec.argv[-3:]
+        request = controller._doc(dict(path=path, sha256=digest))
+        assert request["spec"]["row"]["platform"] == "x86_64-rocm"
+        directory = Path(path).parent / attempt
+        write(directory / "result", "data", b"produced")
+        controller.publish_staged_json(directory / "completion.json", dict(key=spec.node_key, request=digest,
+            attempt=spec.attempt, tree=controller._campaign_tree(directory / "result")))
+        record = controller.SubmissionRecord(spec.node_key, "native")
+        records[spec.node_key] = record
+        return record
+    backend = SimpleNamespace(submit=submit, reconcile=records.get, host_capacity=fleet._CAPACITY.copy,
+        poll=lambda ids: {sid: fleet.JobStatus(controller.JobState.SUCCEEDED) for sid in ids},
+        reclaim_expired_leases=lambda **kwargs: None)
+    bind = jobs.wire_dispatch({"aarch64-cuda": ("sparky",), "x86_64-rocm": ("celestia",)}, None)
+    node = controller.Node(("worker",), resource_req=controller.ResourceReq(gpus=1, placement="gpu"), bind_host=bind)
+    graph = controller.CampaignGraph({"wire[x]": node}, root=tmp_path / "objects", store=controller.CampaignStore,
+        prepare=lambda *_: dict(row=dict(name="x", inputs={})),
+        accept=lambda stage, spec, root: dict(data=controller._file(root / "data")))
+    with closing(controller.ControllerLedger(tmp_path / "ledger")) as ledger:
+        run = controller.Reconciler(graph, backend, ledger, tmp_path / "pins")
+        first = run.reconcile()
+        result = run.reconcile()
+    receipt = controller._doc(result.pins["wire[x]"])
+    assert receipt["request"] == first.bound["wire[x]"].digest
+    root = first.bound["wire[x]"].root
+    assert controller._doc(dict(path=str(root / "request.json"), sha256=receipt["request"]))["spec"]["row"] == dict(name="x", inputs={})
+    saved = controller.campaign_snapshot(dict(nodes=list(graph.nodes)), result, tmp_path)["attempts"]
+    assert controller._preview_campaign(graph, {}, saved, lambda *_: {})["missing"] == []
+    attempt = root / "request-1.json"
+    original = attempt.read_bytes()
+    attempt.chmod(0o600)
+    attempt.write_bytes(b"{}")
+    with pytest.raises(ValueError, match="saved request digest"):
+        controller._preview_campaign(graph, {}, saved, lambda *_: {})
+    attempt.write_bytes(original)
+    attempt.chmod(0o444)
+    path, = (tmp_path / "pins/intents").glob("*.json")
+    path.write_bytes(codec.encoded(json.loads(path.read_bytes()) | dict(chosen_hosts=["sparky"])))
+    with pytest.raises(ValueError, match="saved intent"):
+        controller._preview_campaign(graph, {}, saved, lambda *_: {})
+
+
+@pytest.mark.parametrize("stage,rank", [("measure", 0), ("stage4", 1)])
+def test_ep_launch_uses_flux_order_and_per_host_records(tmp_path, campaign_checkout, monkeypatch, stage, rank):
+    """One CPU, 8 MiB. Build the actual job file. Intercept only the final launcher process."""
+    from prismaquant import pact_campaign_reconcile as controller
+    from tests.pact_v2_fixtures import BF
+
+    model = tmp_path / "model"
+    absolute_pin(model, "config.json", {})
+    fmt = BF + "_R1024"
+    topo = absolute_pin(tmp_path, "topo", dict(blocks=[dict(module="q", members=["q"], candidate_formats=[[fmt, fmt]])]))
+    plan = absolute_pin(tmp_path, "plan", dict(model=str(model), architectures=[QWEN4_ARCH], shared_files={},
+                        topology_sha256=topo["sha256"], tensor_parallel=1, expert_parallel=2, stacks={"q": {}}))
+    arm = dict(checkpoint=str(model), kind="teacher") if stage == "stage4" else dict(checkpoint=str(model),
+        placement=dict(layout="uniform"), assignment=absolute_pin(tmp_path, "assignment", {"q": fmt}))
+    config = dict(master_port=31337, env={"NCCL_IB_DISABLE": "1"}) if rank else {}
+    spec = dict(plan_inputs=plan, topology=topo, measurement={}, image=QWEN4_IMAGE, arms={"arm": arm}, distributed=config)
+    hosts = ["worker-z", "worker-a"]
+    native = tmp_path / "native"
+    absolute_pin(native, "active-allocation.json", dict(execution=dict(nodelist=hosts)))
+    for key, value in dict(OUT=native, FLUX_TASK_RANK=rank, FLUX_TASK_LOCAL_ID=0, FLUX_JOB_NNODES=2,
+                          FLUX_JOB_SIZE=2, NCCL_SOCKET_IFNAME="ambient", MASTER_ADDR="wrong").items():
+        monkeypatch.setenv(key, str(value))
+    monkeypatch.setattr(controller.socket, "gethostname", lambda: hosts[rank] + ".fleet")
+    launched = []
+    monkeypatch.setattr(controller, "subprocess", SimpleNamespace(run=lambda argv, check, env: launched.append((argv, env))))
+    record = native / hosts[rank]
+    record.symlink_to(model)
+    with pytest.raises(ValueError, match="record directory"):
+        controller._measure(None, stage, spec, tmp_path / "bad")
+    record.unlink()
+    controller._measure(None, stage, spec, tmp_path / "ok")
+    (argv, env), = launched
+    assert record.is_dir() and env["PACT_CONTAINER_RECORD_DIR"] == str(record)
+    launch = json.loads(argv[4])
+    assert launch["distributed"] == dict(ep_size=2, nodes=2, hosts=hosts, master_addr=hosts[0], master_port=29500,
+                                         rank=rank, world_size=2, local_rank=0) | config
+    row, = json.loads((tmp_path / "ok/jobs/jobs.json").read_bytes())
+    assert row["hosts"] == 2 and row["tensor_parallel"] == 1 and row["expert_parallel"] == 2
+    monkeypatch.setenv("FLUX_TASK_RANK", str(1-rank))
+    with pytest.raises(ValueError, match="Flux serving allocation"):
+        controller._measure(None, stage, spec, tmp_path / "wrong")
+    assert len(launched) == 1
+
+
+@pytest.mark.parametrize("bad", [dict(rank=1), dict(master_port=True), dict(master_port=80), dict(master_addr="a b"),
+                                 dict(env={"PATH": "/wrong"}), dict(rdma_devices=["/dev/other"])])
+def test_distributed_recipe_refuses_ambient_or_invalid_settings(bad):
+    from prismaquant.pact_campaign_jobs import distributed_options
+    with pytest.raises(ValueError, match="distributed"):
+        distributed_options(bad, 2)
