@@ -3868,3 +3868,87 @@ def test_embedding_frontier_packages_each_budget_and_authenticates_raw_bytes(tmp
         stream.write(b"\x00")
     with pytest.raises(ValueError, match="digest|SHA-256|differ|changed"):
         verify_revision_trees(root, spec=tmp_path / "hf.json")
+
+
+def test_authenticate_frames_checks_plan_tp_embedding_length_on_ep(tmp_path):
+    from types import SimpleNamespace
+    from prismaquant.pact_campaign_report import _authenticate_frames
+
+    owner = "model.embed_tokens"
+    fmt = "TESSERA_E2M1_K2_R896"
+    plan = dict(tensor_parallel=1, expert_parallel=2, fixed_members={},
+                embedding=dict(owner=owner, runtime_module=owner, formats=[fmt],
+                               resident_bytes_by_rank={fmt: [100]}))
+    topology = dict(blocks=[dict(module=owner)], fixed_wire_manifest={})
+    priced = dict(fixed_frames={}, frames={f"{fmt}/{owner}": dict(lookup_resident=[100, 100])})
+    catalog = SimpleNamespace(fixed_formats={}, shards={})
+    spec = dict(exports=[])
+    def run(tp_bytes):
+        recipe = dict(config={}, block_owners={owner: [owner, owner]}, fixed_blocks={},
+                      shards={"emb.safetensors": dict(modules={owner: dict(resident_bytes_by_rank=tp_bytes)},
+                                                      tensors=[owner + ".wire"])})
+        _authenticate_frames(spec, tmp_path, catalog, recipe, priced, plan, topology, {(owner, fmt): "emb.safetensors"})
+    for bad in ([100, 100, 999], [100, 100], [99]):
+        with pytest.raises(ValueError, match="embedding shard rank bytes differ"):
+            run(bad)
+    # Exact physical TP vector passes the rank-byte check and proceeds to export lookup.
+    with pytest.raises(ValueError, match="missing embedding export in the spec"):
+        run([100])
+
+
+def test_fixed_embedding_floor_expands_tp_vector_across_ep_world(tmp_path):
+    from prismaquant.pact_campaign_io import write as write_pin
+    from prismaquant.pact_campaign_package import _check_fixed_embedding_floor
+
+    def make_priced(world, values):
+        stock = [(f"rank{r}/stock" if r else "stock", "model.embed_tokens") for r in range(world)]
+        receipt = dict(scope=dict(tensor_parallel=world), resident_inventory=[
+            dict(rank=r, byte_count=v, owners=[dict(operator=op, module=mod)])
+            for r, (v, (op, mod)) in enumerate(zip(values, stock, strict=True))])
+        ref = write_pin(tmp_path, f"receipt-{world}-{'-'.join(map(str, values))}.json", codec.encoded(receipt))
+        return dict(input_directory=str(tmp_path), inputs=dict(receipt=ref), stock=stock)
+    for tp, ep, tp_vec, world_vec in (
+        (1, 1, [100], [100]),
+        (1, 2, [100], [100, 100]),
+        (2, 2, [100, 120], [100, 120, 100, 120]),
+    ):
+        plan = dict(tensor_parallel=tp, expert_parallel=ep)
+        emb = dict(format="TESSERA_E2M1_K2_R896", runtime_module="model.embed_tokens", resident_bytes_by_rank=tp_vec)
+        priced = make_priced(tp * ep, world_vec)
+        _check_fixed_embedding_floor(plan, emb, priced, [v + 64 for v in world_vec])
+        with pytest.raises(ValueError, match="Stage 2 fixed floor embedding resident bytes"):
+            _check_fixed_embedding_floor(plan, emb, priced, [v - 1 for v in world_vec])
+    # Surplus TP entry and unexpanded world measurement both fail closed.
+    plan = dict(tensor_parallel=1, expert_parallel=2)
+    with pytest.raises(ValueError, match="Stage 2 fixed floor embedding resident bytes"):
+        _check_fixed_embedding_floor(plan, dict(format="F", runtime_module="model.embed_tokens",
+                                                resident_bytes_by_rank=[100, 100]), make_priced(2, [100, 100]), [200, 200])
+    with pytest.raises(ValueError, match="Stage 2 fixed floor embedding resident bytes"):
+        _check_fixed_embedding_floor(plan, dict(format="F", runtime_module="model.embed_tokens",
+                                                resident_bytes_by_rank=[100]), make_priced(1, [100]), [200, 200])
+
+
+def test_standalone_verify_revision_trees_refuses_size_mode_merged_export(tmp_path, monkeypatch):
+    from prismaquant.pact_campaign_io import write as write_pin
+
+    spec = _make_campaign(tmp_path, monkeypatch, pure_text=True)
+    spec.update(repo_id="rdtand/fixture", base_model="org/base",
+                public_serving_image="ghcr.io/owner/test@" + QWEN4_IMAGE.split("@")[1])
+    root = _package(tmp_path, spec)
+    spec_path = tmp_path / "hf.json"
+    verify_revision_trees(root, spec=spec_path)
+    doc = _json(spec_path)
+    arm = doc["exports"][0]
+    manifest_path = tmp_path / arm["checkpoint"] / MANIFEST
+    manifest = _json(manifest_path)
+    manifest["export_identity"] = dict(options=dict(verify_digests=False))
+    manifest["merged_from"] = [dict(index=0, path="part-0", output_sizes={"model.safetensors": 7})]
+    manifest_path.write_bytes(codec.encoded(manifest))
+    binding_path = tmp_path / arm["binding"]["path"]
+    binding = _json(binding_path)
+    binding["manifest_sha256"] = file_sha256hex(manifest_path)
+    binding["files"] = {"part-00000-model.safetensors": 7}
+    arm["binding"] = write_pin(tmp_path, arm["binding"]["path"], codec.encoded(binding))
+    spec_path.write_bytes(codec.encoded(doc))
+    with pytest.raises(ValueError, match="digest-sealed"):
+        verify_revision_trees(root, spec=spec_path)

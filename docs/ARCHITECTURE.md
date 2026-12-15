@@ -26529,12 +26529,13 @@ package and catalog reader stays bound to content digests. An internal pin is `{
 read only where an internal stage passes `allow_size_only=True`; today only the plan's `fixed_resident_by_rank` does.
 An internal pin is a regular file of its recorded size. A relative path stays below its base, and no component below
 the base, or of an absolute path, is `..` or a symlink. The controller resolves both internal forms to one absolute
-path (`_resolve_pins`), and container jobs mount its directory (`job_pins`). The fingerprint stats each file again
-after the walk, so an in-place write or truncation fails it. A reused `package` or `verify` tree must keep the seal
-that the controller installed: no write bit on any directory or file.
+path (`_resolve_pins`), and container jobs mount its directory (`job_pins`). The fingerprint re-stats each directory's
+entries after scanning that directory so an in-place write or truncation fails it. A reused `package` or `verify` tree
+must keep the seal that the controller installed: no write bit on any directory or file.
 A merged export binds each part by `output_sha256` (Tessera `verify_digests`, the default) or, for an internal
-size-mode export, by the exact size of each shard (`merged_file_binding`). `package` and `verify` refuse a size-mode
-merged export (`require_merged_partition(..., require_digests=True)`), as Tessera `serving_parts` does for release.
+size-mode export, by the exact size of each shard (`merged_file_binding`). `package`, controller `verify`, and
+standalone `verify --spec` / publication (`authenticate_catalog_recipe`) all refuse a size-mode merged export
+(`require_merged_partition(..., require_digests=True)`), as Tessera `serving_parts` does for release.
 
 Only a confirmed infrastructure failure permits an automatic retry.
 A verified terminal failure without a matching classification releases the claim and lease as `UNCLASSIFIED`.
