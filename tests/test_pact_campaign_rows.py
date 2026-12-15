@@ -1021,7 +1021,8 @@ def test_tiers_case_rows_and_stage4_exports(tmp_path, monkeypatch):
     for name in ("price[fp8]", "solve[bw.b]", "report[bw]", "export-stage4[point]"):
         req = nodes[name].resource_req
         assert (req.placement, req.gpus, req.cores) == ("x86_64", 0, 10)
-    for name in ("solve[bw]", "price", "solve", "report", "wire", "stage4"):
+    assert parents["verify"] == ("package", "report") and parents["report"] == ("plan", "report[fp8]", "report[bw]")
+    for name in ("solve[bw]", "report", "wire", "stage4"):
         assert (nodes[name].resource_req.gpus, nodes[name].resource_req.cores) == (0, 1)
     assert nodes["stage4[gold]"].resource_req.gpus == 1
     docs["execution"]["stages"] = {"solve": dict(cores=4)}

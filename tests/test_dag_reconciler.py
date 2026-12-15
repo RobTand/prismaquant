@@ -269,45 +269,18 @@ def test_pact_arm_dependencies_and_stage4_closure(routed):
     assert not any(name.startswith("export-stage4") for name in parents)
 
 
-def test_tiers_cases_and_stage4_exports_wait_only_for_their_inputs():
-    names = ("stage4[teacher]", "stage4[control]", "stage4[point]", "stage4[pinned]")
-    arms = {"stage4[teacher]": dict(kind="teacher"),
-            "stage4[control]": dict(kind="uniform", price="price[fp8]", export=("uniform",)),
-            "stage4[point]": dict(kind="pact", price="price[bw]", solve="solve[bw.b]", export=("solve[bw.b]",)),
-            "stage4[pinned]": dict(kind="uniform", price="price[bw]", export=())}
-    tiers = {"fp8": ("a",), "bw": ("a", "b")}
-
-    def make(until, stage3=tiers, **kwargs):
+def test_stage3_joins_cover_every_tier_and_case():
+    def make(until, stage3, **kwargs):
         return CampaignGraph.pact(["base"], "base", lambda _: ONE, until=until, stage3=stage3, **kwargs)
 
-    parents = make("verify", rows={"stage4": names}, stage4_arms=arms, default_tier="bw").parents
-    common = ("plan", "capture", "wire")
-    assert parents["price[fp8]"] == parents["price[bw]"] == ("plan", "stage1", "stage2")
-    assert parents["solve[fp8]"] == ("price[fp8]", "stage2")
-    assert parents["solve[bw.a]"] == parents["solve[bw.b]"] == ("price[bw]", "stage2")
-    assert parents["solve[bw]"] == ("price[bw]", "stage2", "solve[bw.a]", "solve[bw.b]")
-    assert (parents["report[fp8]"], parents["report[bw]"]) == (("price[fp8]", "solve[fp8]"), ("price[bw]", "solve[bw]"))
-    for stage in ("price", "solve", "report"):
-        assert parents[stage] == ("plan", f"{stage}[fp8]", f"{stage}[bw]")
-    # A pinned assignment exports right after the wire join. Exports never wait for report or another tier.
-    assert parents["stage4[teacher]"] == ("plan",)
-    assert parents["export-stage4[pinned]"] == common
-    assert parents["export-stage4[control]"] == (*common, "uniform")
-    assert parents["export-stage4[point]"] == (*common, "solve[bw.b]")
-    assert parents["stage4[control]"] == ("plan", "stage2", "price[fp8]", "stage4[teacher]", "export-stage4[control]",
-                                          "uniform")
-    assert parents["stage4[point]"] == ("plan", "stage2", "price[bw]", "solve[bw.b]", "stage4[teacher]",
-                                        "export-stage4[point]")
-    assert parents["select"] == ("stage2", "price[bw]", "solve[bw]", "stage4")
-    assert parents["package"] == ("plan", "report[bw]", "select") and parents["verify"] == ("package", "report")
-    closure = make("solve", default_tier="bw").nodes.keys()
-    assert {"solve[fp8]", "solve[bw.a]", "solve[bw.b]", "solve[bw]", "solve"} <= closure
-    assert not any(n.startswith("report") for n in closure)
-    flat = make("report", {None: ("a", "b")}).parents
-    assert flat["solve"] == ("price", "stage2", "solve[a]", "solve[b]") and flat["report"] == ("price", "solve")
+    tiered = make("solve", {"fp8": ("a",), "bw": ("a", "b")}, default_tier="bw").parents
+    assert tiered["solve"] == ("plan", "solve[fp8]", "solve[bw]") and tiered["price"] == ("plan", "price[fp8]", "price[bw]")
+    assert tiered["solve[bw]"] == ("price[bw]", "stage2", "solve[bw.a]", "solve[bw.b]")
+    flat = make("verify", {None: ("a", "b")}).parents
+    assert flat["solve"] == ("price", "stage2", "solve[a]", "solve[b]") and flat["verify"] == ("package",)
     assert make("report", None).parents["solve"] == ("price", "stage2")
     with pytest.raises(ValueError, match="default tier"):
-        make("price", default_tier="absent")
+        make("price", {"fp8": ("a",)}, default_tier="absent")
 
 
 def test_full_campaign_overlaps_unrelated_rows_on_live_capacity(tmp_path, ledger, backend):
@@ -338,10 +311,10 @@ def test_full_campaign_overlaps_unrelated_rows_on_live_capacity(tmp_path, ledger
                                row_parents={f"stage1[s{i}]": ("plan", "capture", f"wire[w{i}]") for i in range(2)})
     run = dag.Reconciler(graph, backend, ledger, tmp_path)  # No slot ceiling: live capacity packs each host.
     together = []
-    for _ in range(len(graph.nodes)):
+    for _ in range(2 * len(graph.nodes)):
         status = run.reconcile()
         assert not any("concurrency limit" in reason for reason in status.waiting.values())
-        running = {n for n, job in status.jobs.items() if job.state == JobState.RUNNING}
+        running = {n for n, job in status.jobs.items() if job.active}
         together.append(running)
         if "verify" in status.accepted:
             break

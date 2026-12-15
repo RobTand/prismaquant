@@ -366,6 +366,7 @@ def stage4_scope(spec, base):
 def _receipt_scope(spec, base):
     from .commingling_receipt import ComminglingScope
 
+    require("scope" in spec and "receipt" in spec, "Stage 4 needs both or neither of scope and receipt")
     scope = ComminglingScope.parse(read_pin(base, spec["scope"]))
     require(scope.tessera_serve_mode == "resident", "Stage 4 requires a resident Stage 2 scope")
     require(scope.profile_sha256 == spec["plan_inputs"]["sha256"], "Stage 4 plan differs from Stage 2 scope")
@@ -377,9 +378,8 @@ def _receipt_scope(spec, base):
 
 
 def plan_bound_spec(spec):
-    """A teacher request without a Stage 2 scope and receipt runs before Stage 2. Refuse a request with one."""
-    require(("scope" in spec) == ("receipt" in spec), "Stage 4 needs both or neither of scope and receipt")
-    return spec["kind"] == "teacher" and "receipt" not in spec
+    """A teacher request that names no Stage 2 scope or receipt runs before Stage 2."""
+    return spec["kind"] == "teacher" and not {"scope", "receipt"} & spec.keys()
 
 
 def _source_sha256(spec, base):
