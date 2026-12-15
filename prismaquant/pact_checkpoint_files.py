@@ -13,7 +13,7 @@ from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_range_sha256hex, file_sha256hex, is_sha256hex
 from .model_structure_metadata import checkpoint_capabilities
 from .pact_campaign_roles import (
-    block_format_key, censused_embedding_owner, censused_head_owner, modeled_roles_digest, module_role_formats, role_expert_metadata,
+    block_format_key, mixed_representative, censused_embedding_owner, censused_head_owner, modeled_roles_digest, module_role_formats, role_expert_metadata,
     is_embedding_weight, optional_component, require_distinct_block_owners, routed_rungs, tie_word_embeddings_flags,
     tier_admits, validate_serving_targets,
 )
@@ -488,17 +488,20 @@ def verify_manifest_formats(filename, row, expected, mixed_formats, config):
     candidates = row.get("role_formats", {}).values() if mixed else (expected,)
     formats, _ = module_role_formats(module, units, candidates=candidates)
     require(block_format_key(formats) == expected and row.get("role_formats", formats) == formats
-            and (not mixed or min(formats.values()) == mixed_formats[expected]),
+            and (not mixed or mixed_representative(formats.values()) == mixed_formats[expected]),
             f"frame format differs in shard {filename}")
     return dict(role_formats_sha256=expected, role_units=units) if mixed else {}
 
 
 def _verify_expert_rates(name, module, declared):
-    from tessera.metadata import routed_native_library
+    from tessera.metadata import ROUTES, routed_native_library
+    from .activation_operators import family_default_scale_group_k, grid_family
 
+    family = grid_family(ROUTES[module["family"]]["grids"][0])
     matrix = routed_rungs((r["expert"], r["role"], r["q256"]) for r in module["roles"])
     rates = {"w13": [row[:2] for row in matrix], "w2": [row[2:] for row in matrix]}
-    metadata = role_expert_metadata(module["roles"], default_k=module.get("scale_group_k", 16), target=name,
+    metadata = role_expert_metadata(module["roles"], family=family, target=name,
+                                    default_k=module.get("scale_group_k", family_default_scale_group_k(family)),
                                     declared=any("scale_group_k" in c for c in module["expert_classes"]))
     ids = metadata["expert_ids"]
     slots = {expert: slot for slot, expert in enumerate(ids)}

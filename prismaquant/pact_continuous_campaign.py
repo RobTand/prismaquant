@@ -7,7 +7,7 @@ from functools import lru_cache
 from itertools import groupby
 from math import fsum, isclose
 
-from .activation_operators import candidate_scale_group_k, e2m1_multiclass_supported, requires_input_global_scale
+from .activation_operators import candidate_scale_group_k, e2m1_multiclass_supported, family_default_scale_group_k, requires_input_global_scale
 from .commingling_receipt import ScaleRung, expert_role_indices
 from .pact_campaign_roles import dense_source_slices, format_lane
 from .pact_continuous_surface import B2Curve, Choice, WireCatalog, plan_ondemand_wire_targets, water_fill, wire_target
@@ -74,8 +74,9 @@ def _operator_menu(module, op, info, curves, storage, max_classes, resident_anch
                       fsum(c.prediction(q) for c,q in zip(curves,qs,strict=True)), size(qs), ms)
     def latency(q):
         if q in affine:
-            k = affine[q]["cell"].get("scale_group_k", 16)
-            if all((dict(c.scale_groups).get(q) or op.default_scale_group_k or 16) == k for c in curves):
+            default = family_default_scale_group_k(op.family)
+            k = affine[q]["cell"].get("scale_group_k", default)
+            if all((dict(c.scale_groups).get(q) or op.default_scale_group_k or default) == k for c in curves):
                 return affine[q]["latency_ms"]
     uniform = [option([q]*len(curves), latency(q)) for q in common]
 

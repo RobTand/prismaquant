@@ -102,10 +102,14 @@ def test_pinned_roster_survives_export_and_input_mutation(tmp_path: Path) -> Non
 
 
 @pytest.mark.parametrize("dynamic", [False, True])
-def test_explicit_scale_groups_survive_fixed_and_selected_frames(dynamic: bool) -> None:
+@pytest.mark.parametrize("fmt,grid,q,k,family", [
+    ("TESSERA_E2M1_K2_R512_S16", "E2M1x2", 512, 16, "TESSERA_NVFP4"),
+    ("TESSERA_E4M3_K1_R1024_S128", "E4M3", 1024, 128, "TESSERA_FP8"),
+])
+def test_explicit_scale_groups_survive_fixed_and_selected_frames(dynamic: bool, fmt: str, grid: str,
+                                                                q: int, k: int, family: str) -> None:
     plan, manifest = campaign()
-    fmt = "TESSERA_E2M1_K2_R512_S16"
-    entry = dict(grid="E2M1x2", q256=512, scale_group_k=16)
+    entry = dict(grid=grid, q256=q, scale_group_k=k)
     plan["fixed_entries"][plan["source_keys"][HEAD]] = entry
     plan["mtp_plan"].update(formats={MTP: fmt}, entries={MTP + ".weight": entry})
     emb = plan["embedding"]
@@ -118,8 +122,8 @@ def test_explicit_scale_groups_survive_fixed_and_selected_frames(dynamic: bool) 
         emb.update(format=fmt, entry=entry)
     for name in ("language_model.lm_head", MTP, EMB):
         module = manifest["modules"][name]
-        module["family"] = "TESSERA_NVFP4"
-        module["roles"][0].update(q256=512, scale_group_k=16)
+        module["family"] = family
+        module["roles"][0].update(q256=q, scale_group_k=k)
     assert next(u for u in PlanView(plan).deployed_units() if u.name == EMB).format == ("BF16" if dynamic else fmt)
     units = PlanView(plan, manifest=manifest).deployed_units()
     assert {u.name: u.format for u in units if u.name in (HEAD, EMB, MTP)} == dict.fromkeys((HEAD, EMB, MTP), fmt)

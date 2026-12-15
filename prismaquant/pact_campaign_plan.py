@@ -9,7 +9,7 @@ from os.path import commonprefix
 from pathlib import Path
 import re
 
-from .activation_operators import candidate_activation, candidate_format, candidate_scale_group_k, grid_activation_contract, grid_family
+from .activation_operators import candidate_activation, candidate_format, candidate_scale_group_k, family_default_scale_group_k, grid_activation_contract, grid_family
 from .source_read_plan import _PACKED_BYTE_DTYPES, read_artifact_header, source_descriptor
 from .lane_declarations import load_lane_spec
 from .model_runtime import registered_model_buffers as _registered_model_buffers
@@ -351,12 +351,12 @@ def _plan_embedding(spec, config, header, fixed_patterns, degree):
                 resident_bytes_by_rank={fmt: sizes[fmt] for fmt in formats})
 
 
-def _check_lut_shapes(members, source_shapes, rank_shapes, scale_group_k):
-    from .tessera_formats import TesseraFormatError, lut_scale_bytes
+def _check_scale_shapes(members, source_shapes, rank_shapes, family, scale_group_k):
+    from .tessera_formats import TesseraFormatError, weight_scale_bytes
 
     for unit in members:
         try:
-            lut_scale_bytes(*rank_shapes.get(unit, source_shapes[unit]), scale_group_k)
+            weight_scale_bytes(family, *rank_shapes.get(unit, source_shapes[unit]), scale_group_k)
         except TesseraFormatError as exc:
             raise ValueError(f"{exc} for {unit}") from exc
 
@@ -455,8 +455,8 @@ def _plan_mtp_modules(spec, config, profile, structure, surface, header, degree,
             for unit in members:
                 rank_shapes[unit] = rank_shape(fmt, source_shapes[unit], degree, placement.kind_for(unit), category,
                                                verdicts=verdicts)
-        if family == "TESSERA_E2M1_K2" and (k := candidate_scale_group_k(fmt) or scale_group_k):
-            _check_lut_shapes(members, source_shapes, rank_shapes, k)
+        if k := candidate_scale_group_k(fmt) or family_default_scale_group_k(family, scale_group_k):
+            _check_scale_shapes(members, source_shapes, rank_shapes, family, k)
         entry = dict(mtp_entries_by_fmt[fmt])
         formats_out[group] = fmt
         members_out[group] = list(members)
@@ -741,10 +741,10 @@ def campaign_plan_documents(spec, base):
                 shape, = set(allowed.values())
                 local[unit] = shape
             rank_shapes.update(local)
-        for k in dict.fromkeys(entries[f].get("scale_group_k", scale_group_k) for f in formats
-                               if entries[f]["grid"] == "E2M1x2"):
-            if k is not None:
-                _check_lut_shapes(members, source_shapes, rank_shapes, k)
+        for family, k in dict.fromkeys((grid_family(entries[f]["grid"]), entries[f].get("scale_group_k"))
+                                      for f in formats):
+            if k := k or family_default_scale_group_k(family, scale_group_k):
+                _check_scale_shapes(members, source_shapes, rank_shapes, family, k)
         if group in manifest:
             fixed_members[group] = list(members)
             entry = entries[manifest[group]]
@@ -884,7 +884,7 @@ def export_plan(spec, base, output):
     entries = dict(inputs["passthrough"])
     require(all(entry in ("BF16", "PASSTHROUGH") for entry in entries.values()),
             "invalid passthrough plan entry")
-    edition = resolve_platform_tier(spec.get("platform", "blackwell"))
+    edition = resolve_platform_tier(spec.get("platform", inputs.get("platform_tier", "blackwell")))
     fixed = {}
     for block, fmt in topology.get("fixed_wire_manifest", {}).items():
         require(tier_admits(edition, fmt, fixed=True), f"{edition} excludes fixed format {fmt}")
@@ -951,7 +951,8 @@ def export_plan(spec, base, output):
                 from .pact_v2_mixed_domain import routed_profiles
                 from .tessera_runtime_contract import packaged_routed_unit_capability
                 units = inputs["expert_units"]
-                groups = [item.get("scale_group_k", inputs.get("scale_group_k") or 16) for item in selected.values()]
+                default_k = family_default_scale_group_k(family, inputs.get("scale_group_k", 16))
+                groups = [item.get("scale_group_k", default_k) for item in selected.values()]
                 routed_profiles(family, members, units[members[0]]["cols"], rates, scale_groups=groups)
                 if any("scale_group_k" in item for item in selected.values()):
                     entry["scale_group_k"] = groups[0]
@@ -980,7 +981,17 @@ def export_plan(spec, base, output):
             if isinstance(entry, dict) and entry["grid"] == "E2M1x2" and "scale_group_k" not in entry:
                 entries[tensor] = dict(entry, scale_group_k=inputs["scale_group_k"])
     from tessera.serving_plan import validate_serving_plan
-    validate_serving_plan(entries)
+    # Older producer schemas cannot spell FP8 MX. Validate all other fields on those pins.
+    mx = {name for name, item in entries.items() if isinstance(item, dict)
+          and item["grid"] == "E4M3" and "scale_group_k" in item}
+    checked = entries
+    if mx:
+        try:
+            validate_serving_plan({"probe.weight": dict(grid="E4M3", q256=1024, scale_group_k=128)})
+        except ValueError:
+            checked = entries | {name: {k: v for k, v in entries[name].items()
+                                        if k not in ("scale_group_k", "unit_scale_group_k")} for name in mx}
+    validate_serving_plan(checked)
     write(output, "plan.json", indent2_json_file_bytes(entries))
     if shared := inputs["shared_files"]:
         write(output, "body-plan.json", indent2_json_file_bytes({k: v for k, v in entries.items() if k not in shared["weight_map"]}))
@@ -1050,7 +1061,8 @@ def manifest_role_formats(info):
     for role in info["roles"]:
         require(role.get("family", info["family"]) == info["family"] and role.get("grid", grid) == grid
                 and role.get("activation_contract", contract) == contract, "role differs from module family or contract")
-        formats.append(candidate_format(f"{family}_R{role['q256']}", contract))
+        k = role.get("scale_group_k", info.get("scale_group_k")) if grid == "E4M3" else None
+        formats.append(candidate_format(f"{family}_R{role['q256']}", contract, scale_group_k=k))
     return formats, contract
 
 

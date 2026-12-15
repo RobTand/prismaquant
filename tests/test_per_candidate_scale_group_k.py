@@ -59,7 +59,7 @@ def test_candidate_recipe_and_exact_prices(k, bits, size):
 
 
 @pytest.mark.parametrize("fmt", [FP4 + "_R512_S" + k for k in ("0", "8", "24", "512", "016", "abc", "")]
-                         + [f"TESSERA_{f}_R512_S32" for f in ("BF16_K1", "E4M3_K1", "E2M1_K1")] + [FP4 + "_G1_S16"])
+                         + [f"TESSERA_{f}_R512_S32" for f in ("BF16_K1", "INT8_K1", "E2M1_K1")] + [FP4 + "_G1_S16"])
 def test_refuse_unknown_scale(fmt):
     for parse in (candidate_scale_group_k, base_rate_format, candidate_format, format_operator, format_lane,
                   parse_tessera_format_name):

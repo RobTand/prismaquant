@@ -284,8 +284,8 @@ def rate_of(rung):
     return rung.q256 if isinstance(rung, ScaleRung) else rung
 
 
-def scale_of(rung):
-    return rung.scale_group_k if isinstance(rung, ScaleRung) else 16
+def scale_of(rung, *, default=16):
+    return rung.scale_group_k if isinstance(rung, ScaleRung) else default
 
 
 @dataclass(frozen=True)
@@ -360,14 +360,18 @@ class OperatorScope:
             d[key] = tuple(_positive_coordinate(x, key) for x in _row_array(d[key], key))
             check.require(len(d[key]) == len(d["role_order"]), f"{key} differs from role_order width")
         if "default_scale_group_k" in raw:
-            check.require(d["default_scale_group_k"] is not None, "missing default_scale_group_k")
+            check.require(family == "TESSERA_E2M1_K2" and d["default_scale_group_k"] is not None, "invalid default_scale_group_k")
             candidate_format(f"{family}_R{d['reference_rungs'][0]}", scale_group_k=d["default_scale_group_k"])
         if "reference_scale_group_k" in raw:
             groups = tuple(_row_array(d["reference_scale_group_k"], "reference_scale_group_k"))
-            check.require(family == "TESSERA_E2M1_K2" and len(groups) == len(d["role_order"]) and any(groups),
+            check.require(family in ("TESSERA_E2M1_K2", "TESSERA_E4M3_K1") and len(groups) == len(d["role_order"]) and any(groups),
                           "invalid reference_scale_group_k")
             for q, k in zip(d["reference_rungs"], groups):
                 candidate_format(f"{family}_R{q}", scale_group_k=k)
+            if family == "TESSERA_E4M3_K1" and d["structure"] == "routed_moe":
+                from .activation_operators import require_routed_scale_groups
+
+                require_routed_scale_groups(groups, family)
             d["reference_scale_group_k"] = groups
         _positive_coordinate(d["columns"], "columns")
         d["launches"] = _receipt_map(d["launches"], "launches", _launch_pair)

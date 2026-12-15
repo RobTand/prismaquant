@@ -1471,7 +1471,7 @@ def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
                                     "foreign_architecture",
                                     "absent_architecture", "mixed_architecture", "rank_valid-1", "rank_rows-1",
                                     "rank_columns-1", "rank_missing-1", "slices-1",
-                                    "static-1", "static_b2-1", "static_census-1", "static_groups-1",
+                                    "static-1", "static_b2-1", "static_census-1", "static_groups-1", "mx_groups-1",
                                     "unplanned-1", "later_bad-1", "wrong_shape-1", "streamed-1", "wrong_contract-1", "sampled-1",
                                     *(f"{case}-{batch}" for case in ("pricing", "body", "head") for batch in (1, 2))])
 def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, change, monkeypatch, put):
@@ -1660,8 +1660,8 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
                     rows, cols = [8192, 4096], 2048
                 ops[key] = op_row(family,n,members[n],[rung]*len(rows),rank=rank,alias=alias(n)) | dict(
                     role_rows=rows, columns=cols, activation_contract=activation, launches={"decode":launch})
-                if case == "static_groups":
-                    ops[key]["reference_scale_group_k"] = [256 if rank else 16]
+                if case in ("static_groups", "mx_groups"):
+                    ops[key]["reference_scale_group_k"] = [256 if rank else (128 if case == "mx_groups" else 16)]
                 head = n == right and sampled_head
                 m = batch if head else batch*width
                 if rank == 1 and case == ("head" if head else "body"):
@@ -1750,7 +1750,7 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
     refusal = {"fused_trace": "duplicate fused model evidence", "swapped_trace": "Stage 2 arm differs on trace pair", "rank":"trial census", "arm":"trial census", "arm_image":"different arm runtime",
                "overlap":"fit and gate token windows overlap", "coordinates":"coordinates",
                "measured_overlap": r"fit and gate measured token windows overlap.*decode.*window 0.*context_length=1",
-               "static_groups-1":"different native launches across ranks",
+               "static_groups-1":"different native launches across ranks", "mx_groups-1":"different native launches across ranks",
                "wire":"rank wire", "span_overlap":"source token spans overlap", "span_missing":"missing source token spans",
                "foreign_capture":"capture.*topology",
                "foreign_plan_image":"image differs from the campaign plan",

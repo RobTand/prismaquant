@@ -441,7 +441,7 @@ def _require_options(fn, *policies):
         require(_accepts_option(fn, key), f"Tessera does not support {key} on {fn}")
 
 
-def _format_scale_policy(policy, grid, recipe, *, fmt=None):
+def _format_scale_policy(policy, grid, recipe, *, fmt=None, encode=None):
     from .activation_operators import candidate_scale_group_k
     from tessera.manifest import ScalePlaneKind
 
@@ -449,7 +449,17 @@ def _format_scale_policy(policy, grid, recipe, *, fmt=None):
         if isinstance(fmt, str) and (k := candidate_scale_group_k(fmt)):
             return dict(policy, scale_group_k=k)
         return policy
-    return {k: v for k, v in policy.items() if k == "scale_refit"}
+    options = {k: v for k, v in policy.items() if k == "scale_refit"}
+    if grid.name == "E4M3":
+        k = candidate_scale_group_k(fmt) if isinstance(fmt, str) else None
+        require((recipe.scale_plane == ScalePlaneKind.MX) == (k is not None), "E4M3 scale_group_k differs from wire plane")
+        if k is not None:
+            key = "scale_group_k"
+            if encode and not _accepts_option(encode, key):
+                require(_accepts_option(encode, "group"), "Tessera cannot encode E4M3 MX scale_group_k or group")
+                key = "group"
+            options[key] = k
+    return options
 
 
 def _source_option(weight, *factories):
@@ -594,7 +604,7 @@ def _encode_chunk(inputs, recipes, slots, submit, reuse, **policy):
     from tessera.manifest import ScalePlaneKind
 
     encode = export.encode_linears_planes
-    policies = {fmt: _format_scale_policy(policy, grid, recipe, fmt=fmt) for fmt, (grid, _, recipe) in recipes.items()}
+    policies = {fmt: _format_scale_policy(policy, grid, recipe, fmt=fmt, encode=encode) for fmt, (grid, _, recipe) in recipes.items()}
     _require_options(encode, *(policies.values() or (policy,)))
     prepare = getattr(export, "prepare_initial_lut_scales", None)
     fit = prepare and _accepts_option(encode, "initial_lut_scales")
@@ -633,7 +643,7 @@ def _encode_chunk(inputs, recipes, slots, submit, reuse, **policy):
                             starts.update(zip(missing, planes, strict=True))
                         options["initial_lut_scales"] = [starts[k] for k in keys]
                     if transform and score:
-                        options["column_importance"] = _column_scores(prepare_scores, scores[grid, options.get("scale_group_k")],
+                        options["column_importance"] = _column_scores(prepare_scores, scores[grid, options.get("scale_group_k", options.get("group"))],
                                                                       weights, extras, options)
                     encoded = encode(weights, names=[item[1] for item in items],
                         per_unit=[dict(extra) for extra in extras], grid=grid, q256=rate, verify=True, **options)
@@ -721,7 +731,7 @@ def _encode_wire_shard(plan, spec, base, output, device, block, members, formats
 def _encode_module(plan, spec, base, output, device, module, members, formats, activation, checkpoint, *,
                    mtp=False, block_members=(), prior=None, producer=None):
     from tessera.export_serving import MOE_SOURCE_UNPACKED, grid_for, packed_expert_weight
-    from tessera.wire_recipes import served_recipe
+    from .tessera_formats import tessera_served_wire_recipe
     from .pact_campaign_plan import format_entry
 
     owners = plan["mtp_plan"] if mtp else plan
@@ -733,7 +743,7 @@ def _encode_module(plan, spec, base, output, device, module, members, formats, a
         entry = entries[fmt]
         grid, rate = grid_for(entry["grid"]), entry["q256"]
         require(type(rate) is int and rate > 0, "cached unit rung must be a positive integer")
-        recipes[fmt] = grid, rate, served_recipe(grid, rate, kind)
+        recipes[fmt] = grid, rate, tessera_served_wire_recipe(fmt, rate, structure=kind, refuse_unattested=False)
     require(len(recipes) == len(formats), "duplicate wire format")
     planes = tuple(dict.fromkeys(recipe.scale_plane for _, _, recipe in recipes.values()))
     requested = [set(spec["unit_formats"][n]) for n in members] if "unit_formats" in spec else None
@@ -907,13 +917,14 @@ def wire_embedding(spec, base, output, *, device="cuda"):
             require(embedding.structure == "embedding_gather" and embedding.owner == emb["owner"] and entry == format_entry(fmt),
                     "embedding owner or format differs from plan")
             options = _format_scale_policy(policy, embedding.grid, embedding.recipe, fmt=fmt)
-            _require_options(encode_linear, options)
+            encode_options = _format_scale_policy(policy, embedding.grid, embedding.recipe, fmt=fmt, encode=encode_linear)
+            _require_options(encode_linear, encode_options)
             _require_options(cached_input_identity, options)
             inputs = cached_input_identity(None, weight, key, None, embedding.grid, embedding.q256,
                                            **source_option, **options)
             _check_recipe(inputs, options)
             exported = encode_linear(weight.to(device).float(), name=key, grid=embedding.grid, q256=embedding.q256,
-                                     verify=True, **vars(embedding.recipe), **options)
+                                     verify=True, **vars(embedding.recipe), **encode_options)
             blob = exported.blob
             filename = f"embedding-{fmt}.tessera" if "formats" in emb else "embedding.tessera"
             observed = getattr(exported, "observed_wire", None)

@@ -47,7 +47,8 @@ def lookup_bytes(fmt, shape, degree):
     if candidate_activation(fmt) is not None:
         raise ValueError("embedding_format cannot declare an activation contract")
     family, _, rate = base_rate_format(fmt).rpartition("_R")
-    if candidate_scale_group_k(fmt) not in (None, 16):
+    k = candidate_scale_group_k(fmt)
+    if family == "TESSERA_E2M1_K2" and k not in (None, 16):
         raise ValueError("E2M1x2 embedding requires scale_group_k=16")
     grid = next((g for g in ("BF16", "E4M3", "E2M1x2") if grid_family(g) == family), None)
     if grid is None or not rate.isdecimal() or str(int(rate)) != rate:
@@ -58,10 +59,10 @@ def lookup_bytes(fmt, shape, degree):
         if rows % 2:
             raise ValueError("incomplete E2M1x2 tuple in embedding rows")
         require_column_groups(cols, 16)
-    return _embedding_resident_bytes(grid, q256, rows, cols, degree)
+    return _embedding_resident_bytes(grid, q256, rows, cols, degree, scale_group_k=k)
 
 
-def _embedding_resident_bytes(grid_name, q256, rows, cols, degree):
+def _embedding_resident_bytes(grid_name, q256, rows, cols, degree, *, scale_group_k=None):
     """Exact EmbeddingLayout resident bytes per rank without importing torch or tessera.serving."""
     from fractions import Fraction
     from tessera.alphabet import grid_for_name
@@ -92,6 +93,10 @@ def _embedding_resident_bytes(grid_name, q256, rows, cols, degree):
             groups = cols // 16
             first, last = start * groups, stop * groups
             scales = (last + 1) // 2 - first // 2 + 4 * 16 + 8 * groups
+        elif grid_name == "E4M3" and scale_group_k is not None:
+            from .tessera_formats import mx_scale_bytes
+
+            scales = mx_scale_bytes(stop - start, cols, scale_group_k)
         else:
             scales = 4 * (stop - start)
         out.append(body + table + scales + 9 * cols)

@@ -119,8 +119,19 @@ def platform_contract():
     return raw, supported
 
 
+def _mx_admitted(tier, family, fmt):
+    from .activation_operators import FP8_MX_SCALE_GROUP_KS
+
+    if family == _FP8 and resolve_platform_tier(tier) == "fp8" and "_S" in fmt:
+        k = _OPTION.fullmatch(fmt)[3]
+        return k is None or int(k) in FP8_MX_SCALE_GROUP_KS
+    return True
+
+
 def operator_problem(device, fmt):
     family, operator = format_operator(fmt)
+    if device in _TARGETS and not _mx_admitted(device, family, fmt):
+        return f"{device} excludes the MX scale group in {fmt}"
     supported = platform_contract()[1].get((family, operator), ())
     if device in supported:
         return None
@@ -128,9 +139,13 @@ def operator_problem(device, fmt):
 
 
 def tier_admits_format(tier: str, format_name: str) -> bool:
-    if not tier_admits_family(tier, format_family(format_name)):
+    family, operator = format_operator(format_name)
+    if not tier_admits_family(tier, family) or not _mx_admitted(tier, family, format_name):
         return False
     device = device_platform(tier)
+    # The offline FP8 tier includes devices with no published vLLM cell.
+    if family == _FP8 and operator == "fp8_per_token_dynamic":
+        return True
     return device is None or operator_problem(device, format_name) is None
 
 

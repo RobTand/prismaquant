@@ -7,6 +7,7 @@ from pathlib import Path
 
 from tessera.fused_frame import frame_bytes
 
+from .activation_operators import family_default_scale_group_k
 from .digests import file_sha256hex, is_sha256hex
 from .pact_campaign_io import catalog_roles, require, role_digest
 from .pact_campaign_plan import assignment_tag, format_entry
@@ -118,7 +119,10 @@ def wire_cells(module, info, block, specs, catalog, costs, wire, blobs, *, direc
             for row, record in zip(rows, parts, strict=True):
                 group_k = record.get("identity", {}).get("recipe", {}).get("scale_group_k")
                 row.pop("scale_group_k", None)
-                if "scale_group_k" in entry:
+                if entry["grid"] == "E4M3":
+                    require(group_k == entry.get("scale_group_k") and (group_k is None or type(group_k) is int),
+                            f"{unit}/{fmt}: catalog scale_group_k differs")
+                elif "scale_group_k" in entry:
                     require((16 if group_k is None else group_k) == entry["scale_group_k"],
                             f"{unit}/{fmt}: catalog scale_group_k differs")
                     group_k = entry["scale_group_k"]
@@ -145,7 +149,9 @@ def modeled_frame(option, members, cells, headers, source_module, degree, *, def
     if "expert" in rows[0]:
         from tessera.expert_classes import inverse_expert_ids
         declared = any("scale_group_k" in role for role in rows)
-        metadata = role_expert_metadata(rows, default_k=default_k)
+        family = assignment[members[0]].split("_R")[0]
+        default_k = family_default_scale_group_k(family, default_k)
+        metadata = role_expert_metadata(rows, family=family, default_k=default_k)
         storage = inverse_expert_ids(metadata["expert_ids"])
         for i, role in enumerate(rows):
             expert = role["expert"]
@@ -154,7 +160,7 @@ def modeled_frame(option, members, cells, headers, source_module, degree, *, def
             require(role["tensor"].startswith(prefix), "routed tensor differs from source stack")
             projection = role["tensor"].removeprefix(prefix).removesuffix(".weight")
             rows[i] = role | dict(storage_expert=slot, wire=f"{source_module}.{slot}.{projection}.wire")
-            if declared:
+            if declared and default_k is not None:
                 rows[i].setdefault("scale_group_k", default_k)
             projections[role["role"]] += role["blob_bytes"]
         size = sum(projections.values())

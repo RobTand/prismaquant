@@ -54,7 +54,8 @@ from .tessera_formats import (
     TesseraFormatError,
     family_q256_bounds,
     get_tessera_family,
-    lut_scale_bits_q256,
+    mx_scale_bits_q256 as mx_scale_bits_q256,
+    mx_scale_bytes,
     lut_scale_bytes,
     scale_plane_name,
     tessera_wire_recipe,
@@ -1133,7 +1134,6 @@ def byte_account(
     from .tessera_formats import pricing_family
 
     spec, scale_group_k = pricing_family(family, rate_q256, scale_group_k)
-    lut_scale_bits_q256(scale_group_k)
     payload = tessera_tensor_payload_breakdown(
         shape, family=spec.name, body_rate_q256=int(rate_q256),
         structure=structure,
@@ -1162,7 +1162,12 @@ def byte_account(
             f"{table + descendant + header + scale} exceeds the exporter's "
             f"total {total}; the plane labelling is wrong, not the total"
         )
-    if plane == "lut16" and scale_group_k != 16:
+    if spec.name == "TESSERA_E4M3_K1" and scale_group_k is not None:
+        plane = "mx"
+        new_scale = mx_scale_bytes(rows, columns, scale_group_k)
+        total += new_scale - scale
+        scale = new_scale
+    elif plane == "lut16" and scale_group_k not in (None, 16):
         new_scale = lut_scale_bytes(rows, columns, scale_group_k)
         total += new_scale - scale
         scale = new_scale

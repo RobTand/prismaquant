@@ -11,11 +11,11 @@ from tessera.metadata import FP8_T2
 from tessera.resident_pricing import pricing_backend
 
 from .activation_operators import e2m1_multiclass_supported
-from .commingling_receipt import ScaleRung, expert_role_indices, rate_of, scale_of
+from .commingling_receipt import ScaleRung, expert_role_indices, rate_of
 from .pact_campaign_roles import PROJECTIONS, format_lane
 from .pact_continuous_surface import Choice, continuous_domain
-from .pact_v2_mixed_domain import _projection_layout, profile_metadata, routed_scale_keyword
-from .tessera_formats import get_tessera_family, lut_scale_bytes
+from .pact_v2_mixed_domain import _projection_layout, profile_metadata, routed_scale_price
+from .tessera_formats import get_tessera_family
 
 
 @dataclass(frozen=True)
@@ -54,7 +54,7 @@ class RoutedStorage:
         if self.scale_groups:
             groups = dict(self.scale_groups)
             profiles = [tuple(ScaleRung(q, groups[q]) if q in groups else q for q in pair) for pair in profiles]
-        metadata = profile_metadata(profiles)
+        metadata = profile_metadata(profiles, self.family)
         layouts, delta = [], 0
         for slot, expert in enumerate(metadata["expert_ids"]):
             a, b = profiles[expert]
@@ -64,13 +64,11 @@ class RoutedStorage:
                 layout = dict(_projection_layout(self.family, "routed_moe", rows, cols, rate_of(q)),
                               group="w2" if down else "w13", projection=proj, expert=slot, table_sha256=digest)
                 if isinstance(q, ScaleRung):
-                    if routed_scale_keyword():
-                        layout["half"] = scale_of(q)
-                    else:
-                        from tessera.export_serving import routed_unit_rank_cut
-                        cut = routed_unit_rank_cut(layout, self.tp_size, self.tp_rank)
-                        shape = cut["rows"], cut["cols"]
-                        delta += lut_scale_bytes(*shape, scale_of(q)) - lut_scale_bytes(*shape)
+                    from tessera.export_serving import routed_unit_rank_cut
+                    cut = routed_unit_rank_cut(layout, self.tp_size, self.tp_rank)
+                    fields, change = routed_scale_price(self.family, self.activation_contract, q, cut["rows"], cut["cols"])
+                    layout.update(fields)
+                    delta += change
                 layouts.append(layout)
         family = family_for(get_tessera_family(self.family).payload_grid())
         if self.activation_contract == FP8_T2:

@@ -23,8 +23,8 @@ CELL_FIELDS = ("family", "structure", "activation_contract", "launches", "column
 
 def arm_cell(module, phase, op):
     cell = affine_cell(module, phase, **{field: op[field] for field in CELL_FIELDS})
-    k = (op.get("reference_scale_group_k") or (None,))[0] or op.get("default_scale_group_k") or 16
-    if k != 16:
+    k = (op.get("reference_scale_group_k") or (None,))[0] or op.get("default_scale_group_k")
+    if k not in (None, 16):
         cell["scale_group_k"] = k
     return cell
 

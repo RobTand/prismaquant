@@ -17,7 +17,7 @@ from .pact_campaign_report import (
     _measured_embedding_resident_bytes, _optional_residency, _packaged_curves, _release_rows, _resident_backings,
 )
 from .pact_campaign_roles import (
-    block_format_key, optional_component, qwen4_mtp_shares_vocab, validate_serving_targets,
+    block_format_key, mixed_representative, optional_component, qwen4_mtp_shares_vocab, validate_serving_targets,
 )
 from .pact_checkpoint_catalog import (
     CONFIG, HEADS, INDEX, INDEX_SCHEMA, LICENSE_FILE, LOADER_FILES, MANIFEST, REVISION_README, SCHEMA,
@@ -526,7 +526,7 @@ def package_campaign(spec, base, output, *, shipcard=None):
     used_menus = {block: {fmt: row for fmt, row in menu.items() if (block, fmt) in used_pairs}
                   for block, menu in full.items()}
     pruned = {(block, fmt) for block, menu in full.items() for fmt in menu} - used_pairs
-    mixed_formats = {key: min(roles.values()) for menu in used_menus.values() for key, (_, _, _, roles) in menu.items()
+    mixed_formats = {key: mixed_representative(roles.values()) for menu in used_menus.values() for key, (_, _, _, roles) in menu.items()
                      if len(set(roles.values())) > 1}
     head = output_head_tensor(plan)
     def owner(module):

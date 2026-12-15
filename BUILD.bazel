@@ -10513,6 +10513,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_operators",
         ":prismaquant/model_structure_metadata",
+        ":prismaquant/tessera_formats",
         "@pq_pip//tessera_quant",
     ],
 )
@@ -15348,6 +15349,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/activation_operators",
         ":prismaquant/digests",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_plan",
@@ -16693,6 +16695,7 @@ pq_py_library(
         ":prismaquant/pact_embedding",
         ":prismaquant/pact_wire_catalog",
         ":prismaquant/source_read_plan",
+        ":prismaquant/tessera_formats",
         ":prismaquant/tessera_reuse_authority",
         ":prismaquant/tessera_serving_runtime_pin",
         ":prismaquant/wire_producer_contract",

@@ -13,7 +13,7 @@ audited back to the planes it was priced from.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from functools import lru_cache
 
@@ -24,7 +24,7 @@ from .tessera_formats import (
     TesseraFormatError,
     _schedule_rates,
     family_rate_cap,
-    lut_scale_bytes,
+    lut_scale_bytes, mx_scale_bytes,
     get_tessera_family,
     tessera_serving_route,
     recipe_from_wire_names,
@@ -712,18 +712,24 @@ class TesseraShapeRate:
     body_rate_q256: int
     recipe: object
     input_scale_module: Callable[[str], str] | None = None
-    scale_group_k: int = 16
+    scale_group_k: int | None = None
 
-    def _scale_delta(self, shape, wire):
-        if self.scale_group_k == 16 or scale_plane_name(wire.scale_plane) != "lut16":
-            return 0
+    def _base_wire(self, shape, wire):
         rows, cols = map(int, shape[-2:])
-        return lut_scale_bytes(rows, cols, self.scale_group_k) - lut_scale_bytes(rows, cols)
+        k = self.scale_group_k
+        if scale_plane_name(wire.scale_plane) == "mx":
+            from tessera.manifest import ScalePlaneKind
+
+            return replace(wire, scale_plane=ScalePlaneKind.CHANNEL), mx_scale_bytes(rows, cols, k) - 2 * rows
+        if k not in (None, 16) and scale_plane_name(wire.scale_plane) == "lut16":
+            return wire, lut_scale_bytes(rows, cols, k) - lut_scale_bytes(rows, cols)
+        return wire, 0
 
     def __call__(self, shape: Sequence[int]) -> Fraction:
+        wire, delta = self._base_wire(shape, self.recipe)
         return tessera_exact_bits_for_shape(
-            self.family, self.body_rate_q256, shape, recipe=self.recipe,
-        ) + 8 * self._scale_delta(shape, self.recipe) * (shape[0] if len(shape) == 3 else 1)
+            self.family, self.body_rate_q256, shape, recipe=wire,
+        ) + 8 * delta * (shape[0] if len(shape) == 3 else 1)
 
     def _resolved_wire(self, structure):
         # Pricing runs before per-unit admission masking in build_candidates;
@@ -733,7 +739,7 @@ class TesseraShapeRate:
             return self.recipe
         return tessera_served_wire_recipe(
             self.family, self.body_rate_q256, structure=structure,
-            refuse_unattested=False)
+            refuse_unattested=False, scale_group_k=self.scale_group_k)
 
     def base_unit_pricing(self, shape: Sequence[int], structure) -> tuple[int, int]:
         """Per-matrix base bytes and placeholder text length for (shape, structure)."""
@@ -748,12 +754,12 @@ class TesseraShapeRate:
                 f"{self.family}: a packed stack needs at least one expert, got "
                 f"shape {dims}"
             )
-        wire = self._resolved_wire(structure)
+        wire, delta = self._base_wire(dims, self._resolved_wire(structure))
         spec = get_tessera_family(self.family)
         bits = _exact_bits_for_shape(
             spec.name, int(self.body_rate_q256), dims[-2], dims[-1], wire,
         )
-        base_bytes = (int(bits) + 7) // 8 + self._scale_delta(dims, wire)
+        base_bytes = (int(bits) + 7) // 8 + delta
         placeholder = spec.format_name(self.body_rate_q256, recipe=wire)
         placeholder_len = _canonical_text_encoded_len(len(placeholder.encode("utf-8")))
         return base_bytes, placeholder_len

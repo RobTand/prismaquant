@@ -153,7 +153,7 @@ def tessera_rung_is_serialisable(name: str, structure: str | None = None) -> boo
 
 
 def _render_wire_recipe(
-        family, rung, *, recipe=None, structure=None, refuse_unattested=True):
+        family, rung, *, recipe=None, structure=None, refuse_unattested=True, scale_group_k=None):
     """One recipe for a render, its plan-time facts and its shape price.
 
     Explicit recipes describe existing or experimental bytes and remain
@@ -168,7 +168,7 @@ def _render_wire_recipe(
             raise ValueError(f"structure {structure!r} is not one of {sorted(_STRUCTURES)}")
     return (tessera_served_wire_recipe(
                 family, rung, structure=structure,
-                refuse_unattested=refuse_unattested)
+                refuse_unattested=refuse_unattested, scale_group_k=scale_group_k)
             if recipe is None else recipe)
 
 
