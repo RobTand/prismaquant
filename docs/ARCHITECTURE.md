@@ -26380,10 +26380,8 @@ has it, else from the static inventory. Joins get one core.
 `tools/pact_host_stage.py` sets `PACT_SOLVE_THREADS` and `RAYON_NUM_THREADS` to the CPU count of the worker affinity
 when the environment does not set them. Flux sets that affinity from the admitted cores.
 The Flux launch environment refuses these names (`prismaquant/flux_jobs.py:334`), so the worker sets them.
-The `export-arm` worker links each unique cached wire into its new cache directory. It checks each linked file by
-type and size only, because Tessera's cached-unit reader (`CachedUnits.read_observed`) hashes every unit blob when the
-export reads it and refuses a mismatch. It hashes a second source path that claims an already staged digest, then
-links one name for each other unit that has the same bytes. This removes the per-unit
+The `export-arm` worker links each unique cached wire into its new cache directory. It checks each linked file once
+with `DigestVerifyPool`, then links one name for each other unit that has the same bytes. This removes the per-unit
 `TemporaryDirectory` staging of `publish_wire` and the second hash of a shared wire. A wire that the file system cannot
 link (`EXDEV`, `EEXIST`, `EPERM`, `EACCES`, `EMLINK`, `ENOTSUP`, `EOPNOTSUPP`) is copied and checked by
 `publish_wire`. `_stage_unit` alone still refuses every link error except `EXDEV`. `passthrough_identity` reads each shard header once and hashes the tensor spans in parallel on
