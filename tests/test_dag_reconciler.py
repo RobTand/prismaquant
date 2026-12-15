@@ -713,6 +713,14 @@ def test_recovery_rejects_non_string_chosen_host(tmp_path, ledger, fleet):
         run.reconcile()
 
 
+def publish_request(root, request, digest):
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / "request.json"
+    if not path.exists():
+        path.write_bytes(dag.codec.encoded(request))
+    assert sha256(path.read_bytes()).hexdigest() == digest
+
+
 @pytest.mark.parametrize("abandon", [False, True])
 def test_attempt_request_and_key_survive_retry_on_another_producer(tmp_path, ledger, fleet, abandon):
     def bind(request, hosts):
@@ -727,7 +735,7 @@ def test_attempt_request_and_key_survive_retry_on_another_producer(tmp_path, led
     root = tmp_path / "objects"
     node = replace(task(gpus=1, eligible_hosts=("host_a", "host_b")), bind_host=bind)
     graph = CampaignGraph(dict(wire=node), root=root, prepare=lambda *_: {}, accept=lambda *_: {},
-                          store=SimpleNamespace(verify=verify))
+                          store=SimpleNamespace(verify=verify, publish_request=publish_request))
     key = graph.bind("wire", {}, {}).spec.node_key
     run = dag.Reconciler(graph, fleet, ledger, tmp_path)
     first = run.reconcile()
@@ -746,6 +754,7 @@ def test_attempt_request_and_key_survive_retry_on_another_producer(tmp_path, led
         assert intent["spec"]["argv"][-3:] == [str(path), sha256(path.read_bytes()).hexdigest(), str(number)]
         assert path.stat().st_mode & 0o222 == 0
     assert (root / key / "request-1.json").read_bytes() == original
+    assert json.loads((root / key / "request.json").read_bytes()) == first.bound["wire"].request
     restarted = dag.Reconciler(graph, fleet, ledger, tmp_path)
     if abandon:
         fleet.jobs[retry.submission_id] = JobStatus(JobState.UNKNOWN)
@@ -794,7 +803,7 @@ def test_interrupted_before_native_submit_can_rebind_after_proven_absence(tmp_pa
 
     node = replace(task(placement="cuda"), bind_host=lambda request, hosts: request | {"producer": hosts[0]})
     graph = CampaignGraph(dict(work=node), root=tmp_path / "objects", prepare=lambda *_: {},
-                          accept=lambda *_: {}, store=SimpleNamespace())
+                          accept=lambda *_: {}, store=SimpleNamespace(publish_request=publish_request))
     path = graph.bind("work", {}, {}).root / "request-1.json"
     with monkeypatch.context() as patch:
         patch.setattr(fleet, "submit", interrupt)

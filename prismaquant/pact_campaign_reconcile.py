@@ -26,7 +26,7 @@ from .io_buffers import rename_new_at
 from .cost_stage_checkpoint import atomic_write_bytes
 from .dag_graph import CampaignGraph, Node, TARGETS, stage_of
 from .dag_protocol import FailureClass, JobState, ResourceReq, SubmissionRecord, check, placement_limits
-from .dag_reconciler import ControllerLedger, Reconciler, require_share, storage_claims
+from .dag_reconciler import ControllerLedger, Reconciler, _request_file, require_share, storage_claims
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .pact_campaign_io import (
     INDEX, RESOURCE_EXIT, SPARK_PLACEMENT, WIRE_PLACEMENT, campaign_json, campaign_label, campaign_solve_json, pin, pinned_bytes, read_pin, require,
@@ -254,6 +254,8 @@ def _draw_inputs(draw):
 
 def _draw_options(draw, stage):
     options = draw.get(stage, {})
+    if stage == "wire" and "tail_experts_per_shard" in draw.get("stage1", {}):
+        return {"tail_experts_per_shard": draw["stage1"]["tail_experts_per_shard"]} | options
     if stage == "stage1":
         return {k: draw["wire"][k] for k in ("experts_per_shard", "tail_experts_per_shard") if k in draw["wire"]} | options
     return options
@@ -868,6 +870,10 @@ def accept(stage, request, output):
         _, shard = read_wire_receipt(plan, spec | dict(mtp_wires=ref), Path("/"), "mtp_wires", "MTP",
                                      "mtp_hessian_reference")
         require(shard["inputs"].get("mtp_hout_diags") == spec.get("mtp_hout_diags"), "different MTP output diagonals")
+        mtp = plan["mtp_plan"]
+        expected = {(fmt, u) for mod, fmt in mtp["formats"].items() for u in mtp["members"][mod]}
+        require(expected and expected == {(f, u) for f, group in shard["catalog"].items() for u in group},
+                "different MTP wire roster")
         return dict(mtp_wires=ref)
     if stage in ("wire", "stage1") and "row" in request:
         row = request["row"]
@@ -1153,8 +1159,9 @@ def _preview_campaign(graph, plan, saved, gate):
                     require(receipt["intent"] == codec.sha256(intent), "saved intent differs from terminal pin")
                     chosen = tuple(intent["chosen_hosts"])
                     dispatch = job.on_hosts(node, record.attempt, chosen)
-                    require(intent["spec"]["argv"][-3:] == list(dispatch.attempt(record.attempt).argv[-3:]),
-                            "saved host request differs")
+                    spec = dispatch.attempt(record.attempt)
+                    require(intent["spec"]["argv"][-3:] == list(spec.argv[-3:]), "saved host request differs")
+                    _request_file(spec)
                 outputs = dispatch.verify(node, record, graph.accept, install=False)
                 require(receipt["state"] == JobState.SUCCEEDED and receipt["node_key"] == record.node_key
                         and receipt["submission_id"] == record.submission_id and receipt["attempt"] == record.attempt

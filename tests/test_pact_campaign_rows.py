@@ -203,7 +203,8 @@ def test_dag_rows_preserve_platform_and_planned_bundle_host(tmp_path, campaign_c
     images = {"aarch64-cuda": QWEN4_IMAGE, "x86_64-rocm": "registry/amd@sha256:" + "b" * 64}
     env = dict(capture=dict(image=QWEN4_IMAGE), serving=dict(image=QWEN4_IMAGE), producers=images)
     plan = pinned("plan", dict(model=str(model), topology_sha256=topo["sha256"], stacks={}, fixed_members={},
-                               environment=env, architectures=[QWEN4_ARCH], shared_files={}, tensor_parallel=1))
+                               environment=env, architectures=[QWEN4_ARCH], shared_files={}, tensor_parallel=1,
+                               rank_shapes={f"proj{i}": [512, 256] for i in range(6)}))
     profile = pinned("profile", dict(plan_inputs_sha256=plan["sha256"], boundary_slot_bytes=1,
         layers=[dict(forward_s=1, reverse_s=2, score_s=3)] * 2,
         hosts=[dict(name=host, device_bytes=128_000_000_000) for host in ("sparklina", "sparky")]))
@@ -985,6 +986,10 @@ def test_late_wire_dispatch_and_tail_admission(tmp_path, monkeypatch):
     assert set(node.resource_req.eligible_hosts) == {"celestia", "sparky", "sparklina"}
     for full, half in ((big, tail), ("stage1[b2-stack-0-8]", "stage1[b2-stack-8-12]")):
         assert dag.nodes[full].resource_req.estimated_duration_s > dag.nodes[half].resource_req.estimated_duration_s > 0
+        ready = {n: SimpleNamespace(spec=dag.nodes[n]) for n in (half, full)}
+        scheduler = controller.Reconciler(dag, None, None, tmp_path)
+        order = scheduler._ready(SimpleNamespace(bound=ready, records={}), controller.dag_flux_backend._CAPACITY)
+        assert [name for name, _ in order] == [full, half]
     bound = {p: SimpleNamespace(spec=SimpleNamespace(node_key=codec.sha256(p))) for p in ("plan", "capture")}
     job = dag.bind(big, bound, dict(plan=refs, capture=dict(hessian_reference=plan)))
     assert "platform" not in job.request["spec"]["row"]
@@ -1007,6 +1012,9 @@ def test_late_wire_dispatch_and_tail_admission(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="no worker"):
         graph()
     profile["stages"] = {}
+    docs["draw"]["stage1"] = {"tail_experts_per_shard": options.pop("tail_experts_per_shard")}
+    assert graph().parents == dag.parents
+    del docs["draw"]["stage1"]
     for invalid in (0, 5, 1.5, True, None):
         options["tail_experts_per_shard"] = invalid
         with pytest.raises(ValueError, match="tail_experts_per_shard"):
@@ -1045,8 +1053,18 @@ def test_preview_authenticates_late_bound_completion(tmp_path):
         result = run.reconcile()
     receipt = controller._doc(result.pins["wire[x]"])
     assert receipt["request"] == first.bound["wire[x]"].digest
+    root = first.bound["wire[x]"].root
+    assert controller._doc(dict(path=str(root / "request.json"), sha256=receipt["request"]))["spec"]["row"] == dict(name="x", inputs={})
     saved = controller.campaign_snapshot(dict(nodes=list(graph.nodes)), result, tmp_path)["attempts"]
     assert controller._preview_campaign(graph, {}, saved, lambda *_: {})["missing"] == []
+    attempt = root / "request-1.json"
+    original = attempt.read_bytes()
+    attempt.chmod(0o600)
+    attempt.write_bytes(b"{}")
+    with pytest.raises(ValueError, match="saved request digest"):
+        controller._preview_campaign(graph, {}, saved, lambda *_: {})
+    attempt.write_bytes(original)
+    attempt.chmod(0o444)
     path, = (tmp_path / "pins/intents").glob("*.json")
     path.write_bytes(codec.encoded(json.loads(path.read_bytes()) | dict(chosen_hosts=["sparky"])))
     with pytest.raises(ValueError, match="saved intent"):

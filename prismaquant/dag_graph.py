@@ -77,6 +77,7 @@ class BoundJob:
     root: Path | None
     store: object
     request_name: str = "request.json"
+    logical: "BoundJob | None" = None
 
     def accepted(self, outputs):
         # Preserve provenance even when two requests produce the same bytes.
@@ -87,20 +88,21 @@ class BoundJob:
             return self
         check.require(self.request is not None and len(chosen) == node.resource_req.nodes,
                       "host binding requires a request and selected hosts")
+        check.require(not node.resource_req.eligible_hosts or set(chosen) <= set(node.resource_req.eligible_hosts),
+                      "host binding outside eligible_hosts")
         request = node.bind_host(deepcopy(self.request), chosen)
         check.require(isinstance(request, dict) and request.get("name") == self.request["name"],
                       "host binding changed the node name")
         digest = bytes_sha256hex(codec.encoded(request) + b"\n")
-        return replace(self, request=request, digest=digest, request_name=f"request-{number}.json")
+        return replace(self, request=request, digest=digest, request_name=f"request-{number}.json", logical=self)
 
     def publish_request(self):
         if self.root is None:
             return
-        if self.request_name == "request.json":
-            self.store.publish_request(self.root, self.request, self.digest)
-        else:
+        logical = self.logical or self
+        self.store.publish_request(self.root, logical.request, logical.digest)
+        if self.logical:
             path = self.root / self.request_name
-            self.root.mkdir(parents=True, exist_ok=True)
             check.require(publish_staged_json(path, self.request) == self.digest, "attempt request digest differs")
             path.chmod(0o444)
 

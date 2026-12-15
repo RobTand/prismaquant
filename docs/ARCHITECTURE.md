@@ -26296,7 +26296,7 @@ and 0.88 per ROCm host. Set `draw.wire.wire_speeds` to a map of eligible host na
 When any producer has discrete VRAM, each routed unit needs positive integer rows and columns for the batch limit.
 Stage 1 inherits `draw.wire.experts_per_shard` if its own width is absent. It keeps each wire shard's exact bounds.
 Optional `tail_experts_per_shard` splits the last expert window of each stack. Use an integer from one through the shard width.
-Stage 1 inherits the wire tail width. The two sets of bounds must match.
+Set the tail width in either the wire or Stage 1 options. Both stages use the same bounds.
 The scheduler apportions stage time by wire matrix work or unit count. Profiled Stage 1 spans use their planned seconds.
 Set a positive integer `estimated_duration_s` in common resources or a stage or row override to supply a measured estimate.
 Set `draw.stage1.stage1_planning` to a pinned profile with `plan_inputs_sha256`, layer costs, host budgets and
@@ -26365,8 +26365,8 @@ It refuses unknown producers and requests that cannot fit on an idle fleet.
 Flux keeps host-only producers outside its portable pool and all multi-host jobs.
 Each multi-host GPU job uses hosts with the same share count per GPU. Only hosts in exclusive pools can take exclusive leases.
 The controller pins the selected hosts in the launch and saves `chosen_hosts` and the logical placement in the attempt intent.
-A node with `bind_host` writes its producer settings to an immutable `request-<attempt>.json`.
-Other nodes use `request.json`. Recovery and abandonment check the exact request SHA-256.
+The controller saves the logical request in `request.json`. A node with `bind_host` also writes its
+producer settings to an immutable `request-<attempt>.json`. Recovery and abandonment check the exact request SHA-256.
 Retries can select another eligible host. The logical node key and dependency pins stay the same.
 The controller checks every intent on each tick. It skips a terminal write only when the pin digest and ledger row
 still match and no claim remains. A new controller or owner pin triggers a full rebuild.

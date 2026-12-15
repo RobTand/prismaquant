@@ -676,7 +676,8 @@ def _wire_platforms(groups, platforms, plan, blocks, speeds, scheduled):
     complete = all(work is not None for work, _, _ in estimates)
     pending = []
     for i, (work, count, peak) in enumerate(estimates):
-        eligible = {p: tuple(h.name for h in WIRE_HOSTS[p] if h.admits(peak, 0)) for p in platforms}
+        eligible = {p: tuple(h.name for h in WIRE_HOSTS[p] if h.admits(peak, 0)
+                             and (not scheduled or work is not None or h.uma)) for p in platforms}
         eligible = {p: hosts for p, hosts in eligible.items() if hosts}
         require(eligible or not platforms, f"{groups[i][0]}: estimated wire peak VRAM ({peak} bytes) exceeds all "
                 f"configured wire producers ({', '.join(platforms)})")
@@ -770,7 +771,7 @@ def distributed_options(config, ep, *, degree=None):
 
     options = {"master_addr", "master_port", "env", "rdma_devices"}
     derived = {"nodes", "world_size", "ep_size", "rank", "local_rank", "hosts"} if degree else set()
-    require(ep > 1 and isinstance(config, dict) and derived <= config.keys() <= options | derived,
+    require(type(ep) is int and ep > 1 and isinstance(config, dict) and derived <= config.keys() <= options | derived,
             "invalid distributed EP serving declaration")
     if degree:
         hosts = config["hosts"]
@@ -1262,7 +1263,7 @@ def wire_catalog_records(spec, base, checks=None):
 
     keys = ("plan_inputs", "topology", "source_files", "calibration", "fit_ids", "hessian_reference",
             "hout_diags", "input_scales", "moe_hessian_eps", "route_capture", "routing_traces", "environment")
-    draw = None
+    draw = first = None
     for suffix, ref in spec["shards"].items():
         shard = read_pin(base, ref)
         inputs = shard["inputs"]
@@ -1277,6 +1278,7 @@ def wire_catalog_records(spec, base, checks=None):
             require(all(identity[k] == spec[k] for k in keys if k in spec)
                     and identity["source_files"] and identity["hessian_reference"], "different wire draw or plan")
             draw = identity
+            first = inputs
         require(identity == draw, "wire shards used different draws")
         block = blocks[inputs["block"]]
         start, end = inputs["start"], inputs["end"]
@@ -1290,13 +1292,13 @@ def wire_catalog_records(spec, base, checks=None):
         merge(pin(base, ref).path.resolve().parent, table)
     require(draw and seen == expected, "incomplete wire catalog")
     if "embedding_wire" in spec:
-        merge(*embedding_catalog(plan, inputs | spec, base))
+        merge(*embedding_catalog(plan, first | spec, base))
     metadata = {k: draw[k] for k in ("plan_inputs", "source_files", "hessian_reference", "input_scales")}
     if draw["hout_diags"] is not None:
         metadata["hout_diags"] = draw["hout_diags"]
     if "numeric_class" in draw:
         metadata["numeric_class"] = draw["numeric_class"]
-    return dict(catalog=catalog, **metadata, **trace_digests(inputs))
+    return dict(catalog=catalog, **metadata, **recorded_trace_digests(draw))
 
 
 def join_wire_catalog(spec, base, output):

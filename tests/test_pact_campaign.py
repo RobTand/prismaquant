@@ -676,6 +676,41 @@ def test_on_policy_gold_mounts_source_checkpoint_and_manifests(tmp_path, campaig
         jobs(request, tmp_path, out, out)
 
 
+def test_ep_job_matches_container_network_contract(tmp_path, campaign_checkout, put, monkeypatch):
+    """One CPU, 8 MiB. Feed the generated serving job to the container adapter."""
+    from tests.container_admission import ADMISSION
+    from tools.tessera_campaign_container import podman_command
+
+    model = tmp_path / "model"
+    put("model/config.json", {})
+    topo = put("topo", dict(blocks=[]))
+    plan = dict(model=str(model), topology_sha256=topo["sha256"], tensor_parallel=1, expert_parallel=2,
+                stacks={}, shared_files={}, architectures=[QWEN4_ARCH])
+    spec = dict(stage="stage4", image=QWEN4_IMAGE, plan_inputs=put("ep", plan), topology=topo, measurement={},
+                work_dir=str(tmp_path / "work"), arms=dict(gold=dict(kind="teacher", checkpoint=str(model))))
+    config = dict(ep_size=2, nodes=2, hosts=["worker-b", "worker-a"], master_addr="worker-b", master_port=31234,
+                  rank=1, world_size=2, local_rank=0, env=dict(NCCL_IB_DISABLE="0"))
+    monkeypatch.setattr("socket.gethostname", lambda: "worker-a.cluster")
+    cwd, commit = campaign_checkout
+    admitted = ADMISSION | dict(source=dict(checkout=str(cwd), commit=commit), gpus=1, hosts=tuple(config["hosts"]))
+    env = dict(FLUX_JOB_NNODES="2", FLUX_TASK_RANK="1", FLUX_TASK_LOCAL_ID="0", CUDA_VISIBLE_DEVICES="0",
+               NCCL_SOCKET_IFNAME="ambient")
+    out = tmp_path / "jobs"
+    jobs(spec, tmp_path, out, out, distributed=config)
+    row, = campaign_json((out / "jobs.json").read_bytes())
+    argv = row["argv"]
+    command = podman_command(campaign_json(argv[4].encode()), argv[6:], cwd=str(cwd), image_id="sha256:" + "a"*64,
+                             admission=admitted, cidfile=tmp_path / "cid", environ=env)
+    assert {"--network=host", "RANK=1", "WORLD_SIZE=2", "LOCAL_RANK=0", "MASTER_ADDR=worker-b",
+            "MASTER_PORT=31234", "NCCL_IB_DISABLE=0"} <= set(command)
+    assert all("NCCL_SOCKET_IFNAME" not in arg for arg in command)
+    single = put("single", plan | dict(expert_parallel=1))
+    for change, invalid in ((dict(stage="capture-routes"), config), (dict(plan_inputs=single), config),
+                            ({}, config | dict(nodes=1)), ({}, config | dict(ep_size=1)), ({}, config | dict(world_size=4))):
+        with pytest.raises(ValueError, match="distributed"):
+            jobs(spec | change, tmp_path, out, out, distributed=invalid)
+
+
 @pytest.mark.parametrize("stage", ["capture-hessians", "wire-shard", "stage2", "stage4"])
 def test_pact_job_binds_only_its_declared_tessera_input(stage, tmp_path, tmp_path_factory, campaign_checkout, put):
     from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
@@ -712,6 +747,7 @@ def test_pact_job_binds_only_its_declared_tessera_input(stage, tmp_path, tmp_pat
     contract = root / "tessera/serving/runtime_contract.json"
     source, target = (root, "/tessera-producer") if producer else (contract, "/run/prismaquant/tessera_runtime_contract.json")
     argv = command(launch)
+    assert "--network=none" in argv and "distributed" not in launch
     assert argv[argv.index("--cpuset-cpus") + 1] == ",".join(map(str, ADMISSION["affinity"]))
     assert launch["pact_stage"] == stage
     with pytest.raises(RuntimeError, match="declared PACT container stage"):
