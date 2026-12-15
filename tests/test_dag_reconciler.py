@@ -273,8 +273,10 @@ def test_stage3_joins_cover_every_tier_and_case():
     def make(until, stage3, **kwargs):
         return CampaignGraph.pact(["base"], "base", lambda _: ONE, until=until, stage3=stage3, **kwargs)
 
-    tiered = make("solve", {"fp8": ("a",), "bw": ("a", "b")}, default_tier="bw").parents
-    assert tiered["solve"] == ("plan", "solve[fp8]", "solve[bw]") and tiered["price"] == ("plan", "price[fp8]", "price[bw]")
+    tiers = {"fp8": ("a",), "bw": ("a", "b")}
+    tiered = make("solve", tiers, default_tier="bw").parents
+    assert tiered["solve"] == ("plan", "solve[fp8]", "solve[bw]") and "price" not in tiered
+    assert make("price", tiers, default_tier="bw").parents["price"] == ("plan", "price[fp8]", "price[bw]")
     assert tiered["solve[bw]"] == ("price[bw]", "stage2", "solve[bw.a]", "solve[bw.b]")
     flat = make("verify", {None: ("a", "b")}).parents
     assert flat["solve"] == ("price", "stage2", "solve[a]", "solve[b]") and flat["verify"] == ("package",)

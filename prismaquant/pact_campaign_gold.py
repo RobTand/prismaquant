@@ -366,10 +366,12 @@ def stage4_scope(spec, base):
 def _receipt_scope(spec, base):
     from .commingling_receipt import ComminglingScope
 
-    require("scope" in spec and "receipt" in spec, "Stage 4 needs both or neither of scope and receipt")
+    half = "Stage 4 needs both or neither of scope and receipt"
+    require("scope" in spec, half)
     scope = ComminglingScope.parse(read_pin(base, spec["scope"]))
     require(scope.tessera_serve_mode == "resident", "Stage 4 requires a resident Stage 2 scope")
     require(scope.profile_sha256 == spec["plan_inputs"]["sha256"], "Stage 4 plan differs from Stage 2 scope")
+    require("receipt" in spec, half)
     stage2 = read_pin(base, spec["receipt"])
     require(ComminglingScope.parse(stage2["scope"]).digest() == scope.digest()
             and spec["gate_ids"]["sha256"] == stage2["evidence"]["gate_ids"]["sha256"],
