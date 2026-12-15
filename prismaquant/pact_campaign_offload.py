@@ -670,11 +670,10 @@ def _link_unit(pair):
 
 
 def _stage_cached_units(directory, catalogs, *, stored_blobs=None):
-    """Stage each selected wire once, then link one name per unit.
+    """Stage each selected wire once, check every staged byte once, then link one name per unit.
 
-    A linked wire is checked here by type and size only: Tessera's cached-unit reader hashes every unit blob when
-    the export reads it and refuses a mismatch. A copied wire is hashed as it is published, and a second source
-    path that claims an already staged digest is hashed here.
+    Each unique wire is a hard link, so its digest check also checks the source inode. A unit that shares
+    bytes with an earlier unit links to that verified target and needs no second digest.
     """
     from .io_engine import DigestVerifyPool
     from .pact_campaign_io import catalog_roles
@@ -706,12 +705,10 @@ def _stage_cached_units(directory, catalogs, *, stored_blobs=None):
                 require(identity["unit"] not in units, "repeated producer unit")
                 units[identity["unit"]] = dict(file=target.name, blob_sha256=digest, blob_bytes=size, identity=identity)
     directory.mkdir(parents=True, exist_ok=True)
-    for _, target, size, _ in filter(None, each_on_io_pool(_link_unit, staged.values())):
-        info = target.lstat()
-        require(stat.S_ISREG(info.st_mode) and info.st_size == size, "selected wire size or digest differs from catalog")
-    if other_sources:
-        with DigestVerifyPool() as verifier:
-            verifier.verify(list(other_sources), error_message="selected wire size or digest differs from catalog")
+    linked = [(target, digest, digest, size) for _, target, size, digest in filter(None, each_on_io_pool(
+        _link_unit, staged.values()))]
+    with DigestVerifyPool() as verifier:
+        verifier.verify([*linked, *other_sources], error_message="selected wire size or digest differs from catalog")
     each_on_io_pool(_link_unit, bindings)  # Each fresh link shares the inode that the check above read.
     return units, [*staged, *(target for _, target, _, _ in bindings)]
 
