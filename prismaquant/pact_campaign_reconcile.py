@@ -10,7 +10,7 @@ options. Execution supplies common resources and per-stage overrides.
 import argparse
 from contextlib import closing
 from dataclasses import asdict, replace
-from functools import lru_cache
+from functools import lru_cache, partial
 import os
 from pathlib import Path
 import socket
@@ -20,7 +20,7 @@ import sys
 import time
 
 from . import dag_flux_backend, pact_checkpoint_catalog
-from .artifact_store import ArtifactStore, SourceFence, publish_atomic, artifact_tree_sha256
+from .artifact_store import ArtifactStore, SourceFence, artifact_tree_fingerprint, artifact_tree_sha256, publish_atomic
 from .catalog_rs import rs_hash_files_parallel
 from .io_buffers import rename_new_at
 from .cost_stage_checkpoint import atomic_write_bytes
@@ -30,7 +30,7 @@ from .dag_reconciler import ControllerLedger, Reconciler, _request_file, require
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .pact_campaign_io import (
     INDEX, RESOURCE_EXIT, SPARK_PLACEMENT, WIRE_PLACEMENT, campaign_json, campaign_label, campaign_solve_json, pin, pinned_bytes, read_pin, require,
-    owns_lookup, resource_refusal, shard_suffix, write,
+    owns_lookup, resource_refusal, shard_suffix, verify_pin, write,
 )
 from .pact_campaign_jobs import distributed_options, join_wire_catalog, wire_catalog_records, world_size
 from .staged_manifest import decode_document, publish_staged_json, read_document
@@ -63,8 +63,14 @@ TEACHER_MODES = ("resident_vllm", "streamed_native")
 PRIVATE = (GPU - {"measure"}) | EXPORT
 
 
-def _campaign_tree(root, **options):
-    return artifact_tree_sha256(root, hash_files=rs_hash_files_parallel, **options)
+# Release trees carry a content digest and are sealed. Every other stage tree is a path and size fingerprint.
+RELEASE = {"package", "verify"}
+
+
+def _campaign_tree(root, stage, *, sync=False, seal=False):
+    if stage in RELEASE:
+        return artifact_tree_sha256(root, sync=sync, seal=seal, hash_files=rs_hash_files_parallel)
+    return artifact_tree_fingerprint(root, sync=sync)
 
 
 class CampaignStore:
@@ -80,11 +86,12 @@ class CampaignStore:
                       and receipt["attempt"] == record.attempt, "worker result belongs to another request")
         expected = check.sha256(receipt["tree"], where="output digest")
         output = directory / "result"
+        tree = partial(_campaign_tree, stage=bound.spec.operation)
         if install and bound.spec.operation not in PRIVATE:
             ArtifactStore(directory).install(directory / "stage", "result", expected,
-                                             rename_new_at=rename_new_at, hash_tree=_campaign_tree)
+                                             rename_new_at=rename_new_at, hash_tree=tree)
         else:
-            check.require(_campaign_tree(output, seal=install) == expected, "output tree changed")
+            check.require(tree(output, seal=install) == expected, "output tree changed")
         outputs = dict(accept(bound.spec.operation, bound.request["spec"], output))
         check.require(outputs, "empty stage acceptance")
         check.require(outputs.keys().isdisjoint({"tree", "@result"}), "reserved output role")
@@ -113,6 +120,8 @@ def _resolve_pins(value, base):
         path = (base / value["path"]).resolve(strict=True)
         require(_file(path)["sha256"] == value["sha256"], f"SHA-256 mismatch for {path}")
         return value | dict(path=str(path))
+    if value.keys() == {"path", "size"}:  # An internal pin: a regular file of this size, not hashed again.
+        return value | dict(path=str(verify_pin(base, value).resolve(strict=True)))
     return {k: _resolve_pins(v, base) for k, v in value.items()}
 
 
@@ -630,7 +639,7 @@ def _preflight(graph, docs, backend, verified):
         verified[host, python] = scope
 
 
-def _graph(docs, out, until, source, capacities=None):
+def _graph(docs, out, until, capacities=None):
     profile = docs["execution"]
     launcher = _worker_launcher(profile)
     revisions = check.mapping(profile.get("revisions", {}), where="execution.revisions")
@@ -730,7 +739,8 @@ def _graph(docs, out, until, source, capacities=None):
                                ep=ep, duration=durations.get(name), join=name in joins, capacities=capacities)
         return Node((*launcher, "--worker", stage), resource_req=req, bind_host=dispatch.get(name),
                     revision=revisions.get(name),
-                    input_pins=dict(code=codec.sha256(source), output_root=codec.sha256(str(out))))
+                    # Only the request, the parents and execution.revisions key a node. The commit is status metadata.
+                    input_pins=dict(output_root=codec.sha256(str(out))))
 
     def prepare(name, parents):
         stage = stage_of(name)
@@ -1292,7 +1302,7 @@ def _execute(run_stage, stage, spec, output):
         _measure(run_stage, stage, spec, output)
     elif stage == "verify":
         root = Path(spec["revisions"]["path"])
-        require(_campaign_tree(root) == spec["revisions"]["sha256"], "revision tree changed")
+        require(_campaign_tree(root, "package") == spec["revisions"]["sha256"], "revision tree changed")
         _verify_package(root, spec["package"])
         write(output, "verified.json", codec.encoded(spec))
     elif stage == "package":
@@ -1327,7 +1337,7 @@ def run_worker(run_stage, stage, request_path, digest, attempt):
         _execute(run_stage, stage, request["spec"], output)
         if not rank:
             publish_staged_json(directory / "completion.json", dict(key=path.parent.name, request=digest,
-                                attempt=int(attempt), tree=_campaign_tree(output, sync=True)))
+                                attempt=int(attempt), tree=_campaign_tree(output, stage, sync=True)))
         return 0
     except (SystemExit, ImportError, OSError, RuntimeError, ValueError, KeyError, TypeError, MemoryError,
             subprocess.CalledProcessError) as exc:
@@ -1454,7 +1464,7 @@ def run_campaign(spec, out, *, until="verify", dry_run=False, backend=None, ledg
     capacities = getattr(backend, "host_capacity", dict)() or None
     limits = _limits(profile, capacities is not None)
     require(profile.get("commit", source) == source, "different source checkout")
-    graph = _graph(docs, out, until, source, capacities)
+    graph = _graph(docs, out, until, capacities)
     nodes = {n: dict(after=node.after, resources=asdict(node.resource_req)) for n, node in graph.nodes.items()}
     plan = dict(schema="prismaquant.pact_status.v1", recipe=bytes_sha256hex(raw), target=until, source=source,
                 targets=list(TARGETS[:TARGETS.index(until) + 1]), nodes=nodes, limits=limits)

@@ -132,7 +132,42 @@ def pin(root, record):
     return PinnedFile(root / record["path"], record["sha256"])
 
 
+def _internal_pin(root, record):
+    """Open a pin that names no digest: a path, ``{"path"}`` or ``{"path", "size"}``. Return its path, descriptor and size.
+
+    The file must be a regular file, not a symlink, of the recorded size. Its bytes are not hashed.
+    """
+    record = dict(path=os.fspath(record)) if isinstance(record, (str, os.PathLike)) else record
+    require(isinstance(record, Mapping) and record.keys() <= {"path", "size"} and isinstance(record.get("path"), str)
+            and ("size" not in record or type(record["size"]) is int), f"invalid internal pin {record!r}")
+    path = Path(root) / record["path"]
+    require(stat.S_ISREG(os.lstat(path).st_mode), f"expected a regular file at {path}")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or record.get("size", info.st_size) != info.st_size:
+        os.close(fd)
+        raise ValueError(f"size or type mismatch for {path}")
+    return path, fd, info.st_size
+
+
+def verify_pin(root, record):
+    """Return the path of a pin. A digest pin is hashed. An internal pin is checked by type and size only."""
+    if isinstance(record, Mapping) and "sha256" in record:
+        path = pin(root, record).path
+        require(file_sha256hex(path) == record["sha256"], f"SHA-256 mismatch for {path}")
+        return path
+    path, fd, _ = _internal_pin(root, record)
+    os.close(fd)
+    return path
+
+
 def pinned_bytes(root, record):
+    if not isinstance(record, Mapping) or "sha256" not in record:
+        path, fd, size = _internal_pin(root, record)
+        with os.fdopen(fd, "rb") as stream:
+            raw = stream.read()
+        require(len(raw) == size, f"file changed during read at {path}")
+        return raw
     source = pin(root, record)
     raw = source.path.read_bytes()
     if bytes_sha256hex(raw) != source.sha256:

@@ -13,12 +13,12 @@ from tests.pact_campaign_checkout import campaign_checkout, put  # noqa: F401
 from tests.pact_v2_fixtures import QWEN4_ARCH, QWEN4_IMAGE
 
 
-def plan_graph(monkeypatch, docs, root, until, commit, refs):
+def plan_graph(monkeypatch, docs, root, until, refs):
     from prismaquant import pact_campaign_plan, pact_campaign_reconcile as controller
 
     documents = tuple(read_pin(root, refs[k]) for k in ("plan_inputs", "topology"))
     monkeypatch.setattr(pact_campaign_plan, "campaign_plan_documents", lambda *_: documents)
-    return controller._graph(docs, root, until, commit)
+    return controller._graph(docs, root, until)
 
 
 def physical_wire(dest, name):
@@ -106,7 +106,7 @@ def test_saved_worker_boots_with_flux_environment(tmp_path, campaign_checkout, m
     refs = dict(plan_inputs=plan, topology=topology)
     docs = dict(plan={}, execution=dict(python=sys.executable, resources=dict(output_bytes=4096)),
                 draw=dict(wire=dict(experts_per_shard=1)))
-    graph = plan_graph(monkeypatch, docs, tmp_path, "wire", commit, refs)
+    graph = plan_graph(monkeypatch, docs, tmp_path, "wire", refs)
     assert graph.accept("plan", model, tmp_path)["plan_inputs"]["sha256"] == plan["sha256"]
     (tmp_path / "plan_inputs.json").write_bytes(codec.encoded(dict(preview, stacks={"other": {}})))
     with pytest.raises(ValueError, match="worker plan differs from preflight"):
@@ -213,7 +213,7 @@ def test_dag_rows_preserve_platform_and_planned_bundle_host(tmp_path, campaign_c
     docs = dict(plan={}, draw=draw, execution=dict(resources=dict(output_bytes=10),
         stages={"wire[wire-layers.1.dense-0-1]": dict(walltime_s=912)}))
     planned = dict(plan_inputs=plan, topology=topo)
-    graph = plan_graph(monkeypatch, docs, tmp_path, "stage1", "commit", planned)
+    graph = plan_graph(monkeypatch, docs, tmp_path, "stage1", planned)
     checked = []
 
     def probe(host, argv):
@@ -586,7 +586,7 @@ def test_b2_spans_use_original_wire_bounds_and_slice_cells(tmp_path, campaign_ch
     docs = dict(plan={}, execution=dict(resources=dict(output_bytes=1)),
                 draw=dict(wire=dict(experts_per_shard=1, layers_per_shard=1), stage1=options))
     refs = dict(plan_inputs=plan, topology=topology)
-    graph = plan_graph(monkeypatch, docs, tmp_path, "stage1", "commit", refs)
+    graph = plan_graph(monkeypatch, docs, tmp_path, "stage1", refs)
     wires = {}
     parents = dict(plan=refs, capture=dict(hessian_reference=absolute_pin(tmp_path, "hessian", {})))
     for i in range(40):
@@ -652,7 +652,7 @@ def test_moe_cap_reaches_every_encoder_and_receipt(tmp_path, campaign_checkout, 
     docs = dict(plan={}, draw=dict(wire=options), execution=dict(resources=dict(output_bytes=4096),
                 stages=dict(wire=dict(exclusive="gb10"))))
     refs = dict(plan_inputs=plan, topology=topology)
-    graph = plan_graph(monkeypatch, docs, tmp_path, "wire", "commit", refs)
+    graph = plan_graph(monkeypatch, docs, tmp_path, "wire", refs)
     capture = dict(hessian_reference=absolute_pin(tmp_path, "hessian", {}), hout_diags=absolute_pin(tmp_path, "diags", {}))
     monkeypatch.setattr(wire, "_wire_provenance", lambda *_: None)
     monkeypatch.setattr(wire, "_wire_activation", lambda *_: nullcontext())
@@ -917,7 +917,7 @@ def test_sidecar_pins_and_stage4_requests(tmp_path, monkeypatch):
     docs = dict(plan={}, execution=dict(resources=dict(output_bytes=1)), draw=draw,
                 measurement=dict(canary="base", arms={"base": {}}), selection=dict(stage4=dict(arms=arms)),
                 cases=dict(cases=dict(mixed=dict(objective="workload_ms"))))
-    graph = plan_graph(monkeypatch, docs, tmp_path, "stage4", "commit", refs)
+    graph = plan_graph(monkeypatch, docs, tmp_path, "stage4", refs)
     assert graph.parents["wire-embedding"] == ("plan",)
     assert graph.parents["capture-mtp"] == ("plan", "capture-routes")
     assert graph.parents["wire-mtp"] == ("plan", "capture-routes", "capture-mtp")
@@ -987,7 +987,7 @@ def test_sidecar_pins_and_stage4_requests(tmp_path, monkeypatch):
         assert request["arms"][arm]["teacher_logits"] == logits
     del draw["capture-mtp"]
     with pytest.raises(ValueError, match="incomplete MTP"):
-        plan_graph(monkeypatch, docs, tmp_path, "stage4", "commit", refs)
+        plan_graph(monkeypatch, docs, tmp_path, "stage4", refs)
 
 
 def test_tiers_case_rows_and_stage4_exports(tmp_path, monkeypatch):
@@ -1014,7 +1014,7 @@ def test_tiers_case_rows_and_stage4_exports(tmp_path, monkeypatch):
     docs = dict(plan={}, execution=dict(resources=dict(output_bytes=1)), draw=dict(wire=dict(experts_per_shard=1)),
                 measurement=dict(canary="base", arms={"base": {}, "fit": {}}), selection=dict(stage4=dict(arms=arms), select={}),
                 cases=dict(tiers=tiers, default_tier="bw"))
-    graph = plan_graph(monkeypatch, docs, tmp_path, "verify", "commit", refs)
+    graph = plan_graph(monkeypatch, docs, tmp_path, "verify", refs)
     parents, nodes = graph.parents, graph.nodes
     common = ("plan", "capture", "wire")
     assert parents["solve[bw]"] == ("price[bw]", "stage2", "solve[bw.a]", "solve[bw.b]")
@@ -1028,7 +1028,7 @@ def test_tiers_case_rows_and_stage4_exports(tmp_path, monkeypatch):
     for arm, field in (("control", "uniform_endpoint"), ("point", "point_id"), ("point", "case")):
         broken = dict(arms, **{arm: {k: v for k, v in arms[arm].items() if k != field}})
         with pytest.raises(ValueError, match=f"needs {'uniform_endpoint' if field == 'uniform_endpoint' else 'case'}"):
-            plan_graph(monkeypatch, docs | dict(selection=dict(stage4=dict(arms=broken))), tmp_path, "stage4", "commit", refs)
+            plan_graph(monkeypatch, docs | dict(selection=dict(stage4=dict(arms=broken))), tmp_path, "stage4", refs)
     assert parents["stage4[control]"][:3] == ("plan", "stage2", "price[fp8]")
     # Selection checks each arm against its own tier and packaging reads the selected tier, so both read the joins.
     assert parents["select"] == ("stage2", "price", "solve", "stage4") and parents["package"] == ("plan", "report", "select")
@@ -1040,7 +1040,7 @@ def test_tiers_case_rows_and_stage4_exports(tmp_path, monkeypatch):
         assert (nodes[name].resource_req.gpus, nodes[name].resource_req.cores) == (0, 1)
     assert nodes["stage4[gold]"].resource_req.gpus == 1
     docs["execution"]["stages"] = {"solve": dict(cores=4)}
-    assert plan_graph(monkeypatch, docs, tmp_path, "solve", "commit", refs).nodes["solve[bw.a]"].resource_req.cores == 4
+    assert plan_graph(monkeypatch, docs, tmp_path, "solve", refs).nodes["solve[bw.a]"].resource_req.cores == 4
 
     # Each case row solves only its case. The join writes the summary that one full solve writes.
     stage2 = dict(scope=pinned("scope", {}), receipt=pinned("receipt", {}))
@@ -1212,7 +1212,7 @@ def test_late_wire_dispatch_and_tail_admission(tmp_path, monkeypatch):
     docs = dict(plan={}, execution=profile, draw=dict(wire=options))
     refs = dict(plan_inputs=plan, topology=topo)
     def graph():
-        return plan_graph(monkeypatch, docs, tmp_path, "stage1", "commit", refs)
+        return plan_graph(monkeypatch, docs, tmp_path, "stage1", refs)
     big, tail, last = [f"wire[wire-stack-{suffix}]" for suffix in ("0-8", "8-12", "12-16")]
     head = "wire[wire-head-0-1]"
     profile["stages"] = {head: dict(memory_gib=64)}
@@ -1289,7 +1289,7 @@ def test_preview_authenticates_late_bound_completion(tmp_path):
         directory = Path(path).parent / attempt
         write(directory / "result", "data", b"produced")
         controller.publish_staged_json(directory / "completion.json", dict(key=spec.node_key, request=digest,
-            attempt=spec.attempt, tree=controller._campaign_tree(directory / "result")))
+            attempt=spec.attempt, tree=controller._campaign_tree(directory / "result", "wire")))
         record = controller.SubmissionRecord(spec.node_key, "native")
         records[spec.node_key] = record
         return record

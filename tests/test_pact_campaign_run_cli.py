@@ -288,7 +288,7 @@ def test_python_changes_only_the_launch_command(tmp_path):
 
     def bind(python):
         docs["execution"]["python"] = python
-        graph = controller._graph(docs, Path(out), "capture", "commit")
+        graph = controller._graph(docs, Path(out), "capture")
         plan = graph.bind("plan", {}, {})
         refs = plan.accepted(dict(plan_inputs=dict(sha256="1" * 64), topology=dict(sha256="2" * 64)))
         child = graph.bind("capture", dict(plan=plan), dict(plan=refs))
@@ -302,6 +302,58 @@ def test_python_changes_only_the_launch_command(tmp_path):
         for (key, argv), (other, launch) in zip(first, changed, strict=True):
             assert key == other and len(bytes.fromhex(key)) == 32
             assert argv != launch and argv[-5:] == launch[-5:]
+
+
+def test_node_keys_ignore_the_source_commit_and_follow_revisions_and_inputs(tmp_path, monkeypatch):
+    """A source or comment edit keeps completed nodes. A revision bump or another input pin invalidates them."""
+    from prismaquant import pact_campaign_reconcile as controller
+
+    spec, out = recipe(tmp_path)
+    seen = []
+
+    def preview(graph, plan, saved, gate):
+        planned = graph.bind("plan", {}, {})
+        refs = planned.accepted(dict(plan_inputs=dict(sha256="1" * 64), topology=dict(sha256="2" * 64)))
+        other = planned.accepted(dict(plan_inputs=dict(sha256="3" * 64), topology=dict(sha256="2" * 64)))
+        capture = [graph.bind("capture", dict(plan=planned), dict(plan=r)).spec.node_key for r in (refs, other)]
+        seen.append((plan["source"], planned.spec.node_key, *capture))
+        return plan | dict(exit_code=0)
+
+    monkeypatch.setattr(controller, "_preview_campaign", preview)
+    for commit in ("1" * 40, "2" * 40):
+        monkeypatch.setattr(dag_flux_backend.flux, "_source_git", lambda *_, c=commit: c)
+        controller.run_campaign(spec, out, until="capture", dry_run=True)
+    configure(spec, revisions=dict(capture=2))
+    controller.run_campaign(spec, out, until="capture", dry_run=True)
+    (first, plan, capture, moved), (second, *same), (_, revised_plan, revised, _) = seen
+    assert first != second and same == [plan, capture, moved]
+    assert capture != moved and revised_plan == plan and revised != capture
+
+
+def test_internal_pins_check_type_and_size_without_a_digest(tmp_path):
+    import os
+    from prismaquant import pact_campaign_reconcile as controller
+    from prismaquant.pact_campaign_io import pinned_bytes, read_pin, verify_pin
+
+    raw = b'{"a": 1}'
+    (tmp_path / "doc.json").write_bytes(raw)
+    for record in ("doc.json", dict(path="doc.json"), dict(path="doc.json", size=len(raw)),
+                   dict(path="doc.json", sha256=sha256(raw).hexdigest())):
+        assert verify_pin(tmp_path, record) == tmp_path / "doc.json" and pinned_bytes(tmp_path, record) == raw
+    assert read_pin(tmp_path, dict(path="doc.json", size=len(raw))) == {"a": 1}
+    assert controller._resolve_pins(dict(x=[dict(path="doc.json", size=len(raw))]), tmp_path) == dict(
+        x=[dict(path=str(tmp_path / "doc.json"), size=len(raw))])
+    (tmp_path / "link").symlink_to(tmp_path / "doc.json")
+    os.mkfifo(tmp_path / "fifo")
+    for record in (dict(path="doc.json", size=len(raw) + 1), dict(path="doc.json", size=True), dict(path="link"),
+                   dict(path="fifo"), dict(path="doc.json", bytes=len(raw)),
+                   dict(path="doc.json", sha256=sha256(b"other").hexdigest())):
+        with pytest.raises(ValueError, match="mismatch|regular file|invalid internal pin"):
+            verify_pin(tmp_path, record)
+        with pytest.raises(ValueError, match="mismatch|regular file|invalid internal pin"):
+            pinned_bytes(tmp_path, record)
+    with pytest.raises(ValueError, match="mismatch"):
+        controller._resolve_pins(dict(path="doc.json", size=len(raw) + 1), tmp_path)
 
 
 def test_worker_checks_host_dependencies_only_for_host_stages(monkeypatch):
@@ -634,7 +686,7 @@ def test_guard_exit_reaches_worker_and_status(tmp_path, monkeypatch):
 @pytest.mark.parametrize("role", ["tree", "@result"])
 def test_private_result_fence_and_reserved_roles(tmp_path, role):
     from types import SimpleNamespace
-    from prismaquant.pact_campaign_reconcile import CampaignStore, artifact_tree_sha256
+    from prismaquant.pact_campaign_reconcile import CampaignStore, artifact_tree_fingerprint
 
     directory = tmp_path / "1"
     result = directory / "result"
@@ -643,13 +695,14 @@ def test_private_result_fence_and_reserved_roles(tmp_path, role):
     bound = SimpleNamespace(root=tmp_path, spec=SimpleNamespace(operation="capture", node_key="a" * 64),
                             digest="b" * 64, request={"spec": {}})
     (directory / "completion.json").write_text(json.dumps(dict(
-        request=bound.digest, key=bound.spec.node_key, attempt=1, tree=artifact_tree_sha256(result))))
-    try:
-        with pytest.raises(ValueError, match="reserved output role"):
-            CampaignStore.verify(bound, SimpleNamespace(attempt=1), lambda *_: {role: {}}, install=True)
-        assert all(not p.stat().st_mode & 0o222 for p in (result, result / "file"))
-    finally:
-        result.chmod(0o700)
+        request=bound.digest, key=bound.spec.node_key, attempt=1, tree=artifact_tree_fingerprint(result))))
+    with pytest.raises(ValueError, match="reserved output role"):
+        CampaignStore.verify(bound, SimpleNamespace(attempt=1), lambda *_: {role: {}}, install=True)
+    # An internal stage tree is fingerprinted by path and size and is never sealed.
+    assert all(p.stat().st_mode & 0o200 for p in (result, result / "file"))
+    (result / "file").write_bytes(b"payload!")
+    with pytest.raises(ValueError, match="output tree changed"):
+        CampaignStore.verify(bound, SimpleNamespace(attempt=1), lambda *_: {role: {}}, install=True)
 
 
 def test_stage4_binds_teacher_logits_and_joins_only_accepted_arms(tmp_path):
@@ -751,7 +804,7 @@ def test_ep_workers_isolate_rank_outputs_and_publish_once(tmp_path, monkeypatch)
     monkeypatch.setenv("FLUX_TASK_RANK", "0")
     assert controller.run_worker(None, "measure", request, digest, "1") == 0
     receipt = json.loads((request.parent / "1/completion.json").read_bytes())
-    assert receipt == dict(key=key, attempt=1, request=digest, tree=controller.artifact_tree_sha256(request.parent / "1/stage"))
+    assert receipt == dict(key=key, attempt=1, request=digest, tree=controller.artifact_tree_fingerprint(request.parent / "1/stage"))
 
 
 def test_ep_census_checks_world_and_expert_coordinates():
