@@ -144,7 +144,8 @@ def routed_case(root, family, experts, multiclass, *, lfm=False, scale_groups=No
     if scale_groups:
         for row, q, k in zip(raw["resident_inventory"], qs, scale_groups, strict=True):
             raw["scope"]["operators"][f"{q}/{module}"]["reference_scale_group_k"] = [k]*len(roles)
-            row["byte_count"] -= len(roles) * (2048 - 256 * 256 // (2*k))
+            delta = 256*256 // k - 1024 if family == FP8 else 256*256 // (2*k) - 2048
+            row["byte_count"] += len(roles) * delta
             for name in list(raw["evidence"]):
                 if name.startswith("served_table.") and name.endswith(f".{q}"):
                     raw["evidence"][f"{name}_S{k}"] = raw["evidence"].pop(name)

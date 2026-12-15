@@ -1471,7 +1471,7 @@ def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
                                     "foreign_architecture",
                                     "absent_architecture", "mixed_architecture", "rank_valid-1", "rank_rows-1",
                                     "rank_columns-1", "rank_missing-1", "slices-1",
-                                    "static-1", "static_b2-1", "static_census-1", "static_groups-1",
+                                    "static-1", "static_b2-1", "static_census-1", "static_groups-1", "mx_groups-1",
                                     "unplanned-1", "later_bad-1", "wrong_shape-1", "streamed-1", "wrong_contract-1", "sampled-1",
                                     *(f"{case}-{batch}" for case in ("pricing", "body", "head") for batch in (1, 2))])
 def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, change, monkeypatch, put):
@@ -1660,8 +1660,8 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
                     rows, cols = [8192, 4096], 2048
                 ops[key] = op_row(family,n,members[n],[rung]*len(rows),rank=rank,alias=alias(n)) | dict(
                     role_rows=rows, columns=cols, activation_contract=activation, launches={"decode":launch})
-                if case == "static_groups":
-                    ops[key]["reference_scale_group_k"] = [256 if rank else 16]
+                if case in ("static_groups", "mx_groups"):
+                    ops[key]["reference_scale_group_k"] = [256 if rank else (128 if case == "mx_groups" else 16)]
                 head = n == right and sampled_head
                 m = batch if head else batch*width
                 if rank == 1 and case == ("head" if head else "body"):
@@ -1750,7 +1750,7 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
     refusal = {"fused_trace": "duplicate fused model evidence", "swapped_trace": "Stage 2 arm differs on trace pair", "rank":"trial census", "arm":"trial census", "arm_image":"different arm runtime",
                "overlap":"fit and gate token windows overlap", "coordinates":"coordinates",
                "measured_overlap": r"fit and gate measured token windows overlap.*decode.*window 0.*context_length=1",
-               "static_groups-1":"different native launches across ranks",
+               "static_groups-1":"different native launches across ranks", "mx_groups-1":"different native launches across ranks",
                "wire":"rank wire", "span_overlap":"source token spans overlap", "span_missing":"missing source token spans",
                "foreign_capture":"capture.*topology",
                "foreign_plan_image":"image differs from the campaign plan",
@@ -2020,6 +2020,12 @@ def test_campaign_lut_scale_checks_rank_shape(tmp_path, monkeypatch):
     plan, topology = planner.campaign_plan_documents(spec | dict(candidate_formats={"dense":menu}), tmp_path)
     assert [plan["format_entries"][f]["scale_group_k"] for f in menu] == [256,128,64,32,16]
     assert [fmt for _,fmt in topology["blocks"][0]["candidate_formats"]] == menu
+    fp8 = "TESSERA_E4M3_K1_R1024"
+    mx = dict(spec, platform_tier="fp8", candidate_formats={"dense": [fp8, fp8+"_S32", fp8+"_S128", fp8+"_S256"]})
+    del mx["scale_group_k"]
+    plan, topology = planner.campaign_plan_documents(mx, tmp_path)
+    assert [fmt for _,fmt in topology["blocks"][0]["candidate_formats"]] == [fp8, fp8+"_S128", fp8+"_S256"]
+    assert "scale_group_k" not in plan["format_entries"][fp8]
 
     placement = SimpleNamespace(world_size=2, kind_for=lambda _: "row")
     monkeypatch.setattr("prismaquant.serving_profile_data.load_serving_profile_metadata",
@@ -2033,6 +2039,11 @@ def test_campaign_lut_scale_checks_rank_shape(tmp_path, monkeypatch):
     plan, _ = planner.campaign_plan_documents(spec | dict(scale_group_k=128), tmp_path)
     assert plan["rank_shapes"][unit] == (64, 1152)
     assert plan["scale_group_k"] == 128
+    mx.update({key:spec[key] for key in ("tensor_parallel", "serving_profile", "fixed_resident_by_rank")})
+    with pytest.raises(ValueError, match=r"scale_group_k=256 does not divide columns \(1152\)"):
+        planner.campaign_plan_documents(mx, tmp_path)
+    mx["candidate_formats"]["dense"].pop()
+    planner.campaign_plan_documents(mx, tmp_path)
     with pytest.raises(ValueError, match=r"scale_group_k=256 does not divide columns \(1152\) for .*o_proj"):
         planner.campaign_plan_documents(spec, tmp_path)
     spec["candidate_formats"]["dense"] = menu[1:]

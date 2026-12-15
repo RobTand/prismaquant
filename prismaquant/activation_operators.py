@@ -3,6 +3,9 @@ from functools import lru_cache
 import re
 
 LUT_SCALE_GROUP_K = (16, 32, 64, 128, 256)
+MX_SCALE_GROUP_KS = (32, 64, 128, 256)
+FP8_MX_SCALE_GROUP_KS = (128, 256)
+_SCALE_GROUPS = {"TESSERA_E2M1_K2": LUT_SCALE_GROUP_K, "TESSERA_E4M3_K1": MX_SCALE_GROUP_KS}
 
 NVFP4_T2 = "e2m1_group16_ue4m3_dynamic_t2"
 FP8_T2 = "e4m3_per_row_unfloored_t2"
@@ -92,15 +95,19 @@ def candidate_activation(name: str) -> str | None:
     return name.partition("@")[2] if name.startswith("TESSERA_") and "@" in name else None
 
 
+def family_default_scale_group_k(family, lut_default=16):
+    return lut_default if family == "TESSERA_E2M1_K2" else None
+
+
 def candidate_scale_group_k(name: str) -> int | None:
     """Read the weight scale group. Activation groups are independent."""
     base = weight_format(name)
-    if "_S" not in base or (not base.startswith("TESSERA_") and not re.search(r"_S[0-9]+$", base)):
+    if "_S" not in base or (not base.startswith(("TESSERA_", "INT8_")) and not re.search(r"_S[0-9]+$", base)):
         return None
-    match = re.fullmatch(r"TESSERA_E2M1_K2_R[1-9][0-9]*_S([1-9][0-9]*)", base)
-    if not match or int(match[1]) not in LUT_SCALE_GROUP_K:
+    match = re.fullmatch(r"(TESSERA_\w+)_R[1-9][0-9]*_S([1-9][0-9]*)", base)
+    if not match or int(match[2]) not in _SCALE_GROUPS.get(match[1], ()):
         raise ValueError(f"invalid scale_group_k suffix in {name!r}")
-    return int(match[1])
+    return int(match[2])
 
 
 def base_rate_format(name: str) -> str:
@@ -168,19 +175,37 @@ def e2m1_per_class_scale_group_k_supported() -> bool:
                for node in ast.parse(src).body)
 
 
-def require_routed_scale_groups(groups):
-    if len(set(groups)) > 1 and not e2m1_per_class_scale_group_k_supported():
+def routed_scale_class(family, k):
+    """Only compatible FP8 candidates can share a routed stack."""
+    if family == "TESSERA_E4M3_K1" and k is not None:
+        return "mx" if e2m1_per_class_scale_group_k_supported() else k
+
+
+def require_routed_scale_groups(groups, family=None):
+    groups = tuple(groups)
+    if family and any(k is not None and (type(k) is not int or k not in _SCALE_GROUPS.get(family, ())) for k in groups):
+        raise ValueError(f"invalid scale_group_k for {family}")
+    groups = set(groups)
+    if None in groups and len(groups) > 1:
+        raise ValueError("cannot mix CHANNEL and MX scale planes within one routed MoE stack")
+    if len(groups) > 1 and not e2m1_per_class_scale_group_k_supported():
         raise ValueError("Tessera does not support mixed scale_group_k within one routed stack")
+    return groups
 
 
-def routed_expert_metadata(rates, groups, *, declared=False, **kwargs):
-    """Send expert-major scale matrices only for a mixed stack."""
+def validate_routed_formats(formats):
+    if formats and formats[0].startswith("TESSERA_E4M3_K1_"):
+        require_routed_scale_groups(map(candidate_scale_group_k, formats), "TESSERA_E4M3_K1")
+
+
+def routed_expert_metadata(rates, groups, *, family=None, declared=False, **kwargs):
+    """Keep CHANNEL metadata unchanged. Bind explicit groups when the producer accepts them."""
     from tessera.expert_classes import build_expert_metadata
 
+    values = require_routed_scale_groups((k for rows in groups.values() for row in rows for k in row), family)
     if any(g != u for g, u in groups["w13"]):
         raise ValueError("gate and up must share one scale_group_k")
-    values = {k for rows in groups.values() for row in rows for k in row}
-    require_routed_scale_groups(values)
-    if len(values) > 1 or (declared and e2m1_per_class_scale_group_k_supported()):
+    declared = declared or family == "TESSERA_E4M3_K1"
+    if None not in values and (len(values) > 1 or (declared and e2m1_per_class_scale_group_k_supported())):
         kwargs["scale_group_k"] = groups
     return build_expert_metadata(rates, **kwargs)

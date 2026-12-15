@@ -26067,16 +26067,27 @@ For Qwen4 `in_proj_qkvz`, `member_wire_roles` groups q, k, and v under `in_proj_
 A `routed_mixed` spec selects `per_projection`, `per_expert`, or `expert_strata`.
 Gate and up share one rung and one weight scale group. Down can use a different rung.
 The optional suffix in `TESSERA_E2M1_K2_R512_S64` selects 64 columns per LUT scale.
-Put the suffix before the activation operator. Only E2M1x2 accepts 16, 32, 64, 128 or 256.
+Put the suffix before the activation operator. E2M1x2 accepts 16, 32, 64, 128 or 256.
 The suffix overrides the plan's `scale_group_k`. Without either setting, the producer uses 16.
-A rank must have even rows and a whole number of groups per row. Embeddings require 16.
+E2M1x2 requires even rows and whole groups per rank row. E2M1x2 embeddings require 16.
+
+For E4M3, the suffix in `TESSERA_E4M3_K1_R1024_S128` selects dynamic MX block scales (`ScalePlaneKind.MX`).
+Each group uses one UE8M0 byte. The `blackwell` tier accepts `_S32`, `_S64`, `_S128` and `_S256`.
+The shared `fp8` tier accepts only `_S128` and `_S256`. The `a16` tier excludes E4M3.
+Each rank row must contain whole groups. The row count can be odd.
+Without a suffix, E4M3 keeps `ScalePlaneKind.CHANNEL`, even when the plan sets an E2M1x2 default.
+Each MX plane replaces the CHANNEL scales of two wire bytes and four resident bytes per row.
+Dense projections choose independently. Each routed FP8 MoE stack uses one plane, CHANNEL or MX.
+Different stacks can use different planes. Expert classes in an MX stack can use different group sizes with producer support.
+The serving pin and device qualification checks still apply. Planning does not qualify an MX kernel.
+
 Stage 1 keeps separate wire identities and scale fits for each group size.
 Stage 2 records explicit groups in role order in `reference_scale_group_k`.
 If a mixed menu uses a plan default other than 16, Stage 2 records `default_scale_group_k` for bare names.
 Legacy captures omit both fields.
 An affine timing cell uses one rate per arm and one scale group across all arms and ranks.
 The cell omits the group field for K16 to preserve the legacy digest.
-Stage 3 prices each scale plane at four bits per group. It keeps the full candidate name through replay.
+Stage 3 charges four bits per LUT group and eight bits per MX group. It keeps the full candidate name through replay.
 The continuous planner uses the specified rates when the anchors have explicit groups.
 A missing wire request appends the group size after the rate for these candidates.
 Each routed expert class shares one rate and scale profile for gate/up and down.

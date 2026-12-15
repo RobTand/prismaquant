@@ -10,12 +10,12 @@ import numpy as np
 from tessera.metadata import FP8_T2
 from tessera.resident_pricing import pricing_backend
 
-from .activation_operators import e2m1_multiclass_supported
-from .commingling_receipt import ScaleRung, expert_role_indices, rate_of, scale_of
+from .activation_operators import e2m1_multiclass_supported, routed_scale_class
+from .commingling_receipt import ScaleRung, expert_role_indices
 from .pact_campaign_roles import PROJECTIONS, format_lane
 from .pact_continuous_surface import Choice, continuous_domain
-from .pact_v2_mixed_domain import _projection_layout, profile_metadata, routed_scale_keyword
-from .tessera_formats import get_tessera_family, lut_scale_bytes
+from .pact_v2_mixed_domain import _projection_layout, profile_metadata, routed_layouts, routed_stack_price
+from .tessera_formats import get_tessera_family
 
 
 @dataclass(frozen=True)
@@ -46,40 +46,21 @@ class RoutedStorage:
                              self.tp_size,self.tp_rank,projection)
 
     def parts(self, profiles):
-        from tessera.export_serving import routed_stack_resident_bytes
-        from tessera.serving_plan import family_for
+        from tessera.export_serving import routed_stack_resident_bytes, routed_unit_rank_cut
 
         if len(profiles) != len(self.table_keys) or not profiles:
             raise ValueError("table keys must cover every expert")
         if self.scale_groups:
             groups = dict(self.scale_groups)
             profiles = [tuple(ScaleRung(q, groups[q]) if q in groups else q for q in pair) for pair in profiles]
-        metadata = profile_metadata(profiles)
-        layouts, delta = [], 0
-        for slot, expert in enumerate(metadata["expert_ids"]):
-            a, b = profiles[expert]
-            for proj, q, digest in zip(PROJECTIONS, (a, a, b), self.table_keys[expert], strict=True):
-                down = proj == "down_proj"
-                rows, cols = (self.hidden, self.intermediate) if down else (self.intermediate, self.hidden)
-                layout = dict(_projection_layout(self.family, "routed_moe", rows, cols, rate_of(q)),
-                              group="w2" if down else "w13", projection=proj, expert=slot, table_sha256=digest)
-                if isinstance(q, ScaleRung):
-                    if routed_scale_keyword():
-                        layout["half"] = scale_of(q)
-                    else:
-                        from tessera.export_serving import routed_unit_rank_cut
-                        cut = routed_unit_rank_cut(layout, self.tp_size, self.tp_rank)
-                        shape = cut["rows"], cut["cols"]
-                        delta += lut_scale_bytes(*shape, scale_of(q)) - lut_scale_bytes(*shape)
-                layouts.append(layout)
-        family = family_for(get_tessera_family(self.family).payload_grid())
+        metadata = profile_metadata(profiles, self.family)
+        layouts = routed_layouts(self.family, self.hidden, self.intermediate, profiles, metadata, self.table_keys)
         if self.activation_contract == FP8_T2:
             from tessera.fragment_geometry import require_routed_stack
             require_routed_stack(self.hidden, self.intermediate, metadata["expert_classes"], self.tp_size)
-        parts = routed_stack_resident_bytes(family, len(profiles), layouts, expert_classes=metadata["expert_classes"],
-                                            native_library=self.library, activation_contract=self.activation_contract,
-                                            backend=pricing_backend(self.platform), tp_size=self.tp_size, tp_rank=self.tp_rank)
-        return sum(parts) + delta, metadata
+        return routed_stack_price(routed_stack_resident_bytes, self.family, self.activation_contract, self.library,
+                                  pricing_backend(self.platform), profiles, metadata, layouts,
+                                  self.tp_size, self.tp_rank, routed_unit_rank_cut), metadata
 
     def marginal_bytes(self, q13, q2):
         """Vary one group at a time. The one-expert differences remove all fixed storage."""
@@ -175,17 +156,38 @@ def prepare_expert_partition(curves, storage: RoutedStorage, *, max_classes, wit
             (c.unit, c.family, c.structure, c.activation_contract) !=
             (name, storage.family, "routed_moe", storage.activation_contract) for name, c in curves.items()):
         raise ValueError("expert curves differ from the routed storage scope")
-    def rate_table(groups, legal_rates):
-        allowed = [set(legal_rates).intersection(*(c.rates for c in group)) for group in groups]
-        if any(not menu for menu in allowed):
-            raise ValueError("expert projection has no executable rate in its measured envelope")
+    if any(c.scale_groups != storage.scale_groups for c in curves.values()):
+        raise ValueError("expert scale groups differ from routed storage")
+    scales = dict(storage.scale_groups)
+    by_plane = {}
+    for c in curves.values():
+        for q in c.rates:
+            by_plane.setdefault(routed_scale_class(storage.family, scales.get(q)), set()).add(q)
+    gate, down = (set(storage.legal_rates(p)) for p in ("gate_proj", "down_proj"))
+    parts = []
+    for menu in by_plane.values():
+        w13 = [gate.intersection(menu, g.rates, u.rates) for g,u,_ in triples]
+        w2 = [down.intersection(menu, d.rates) for _,_,d in triples]
+        if all(w13) and all(w2):
+            parts.append(_prepare_partition(triples, storage, max_classes, w13, w2))
+    if not parts:
+        raise ValueError("expert projections have no common routed scale plane with executable rates")
+    def select(price):
+        return min((solve(price) for solve, _ in parts), key=lambda p: (p[2] + price*p[1], p[1]))
+    if with_relaxation:
+        return select, lambda price: min(bound(price) for _, bound in parts)
+    return select
+
+
+def _prepare_partition(triples, storage, max_classes, allowed13, allowed2):
+    def rate_table(groups, allowed):
         rates = sorted(set.union(*allowed))
         loss = np.array([[fsum(c.prediction(q) for c in group) if q in menu else np.inf for q in rates]
                          for group, menu in zip(groups, allowed, strict=True)])
         spread = np.max(np.where(np.isfinite(loss), loss, -np.inf), axis=1) - loss.min(axis=1)
         return rates, loss, spread
-    q13, w13, spread13 = rate_table([t[:2] for t in triples], storage.legal_rates("gate_proj"))
-    q2, w2, spread2 = rate_table([t[2:] for t in triples], storage.legal_rates("down_proj"))
+    q13, w13, spread13 = rate_table([t[:2] for t in triples], allowed13)
+    q2, w2, spread2 = rate_table([t[2:] for t in triples], allowed2)
     dispersion = spread13 + spread2
     b13, b2 = storage.marginal_bytes(q13, q2)
     experts = len(triples)
@@ -236,14 +238,12 @@ def prepare_expert_partition(curves, storage: RoutedStorage, *, max_classes, wit
         _, indices, size, loss = best
         return np.column_stack((np.take(q13, indices[:,0]), np.take(q2, indices[:,1]))), size, loss
 
-    if with_relaxation:
-        def unrestricted(byte_price):
-            # Drop class occupancy and let each expert select both projections independently.
-            return (float((w13 + byte_price*deltas13).min(axis=1).sum()
-                          + (w2 + byte_price*deltas2).min(axis=1).sum())
-                    + byte_price * min(overhead.values()))
-        return partition, unrestricted
-    return partition
+    def unrestricted(byte_price):
+        # Drop class occupancy and let each expert select both projections independently.
+        return (float((w13 + byte_price*deltas13).min(axis=1).sum()
+                      + (w2 + byte_price*deltas2).min(axis=1).sum())
+                + byte_price * min(overhead.values()))
+    return partition, unrestricted
 
 
 def _class_cuts(left, right, limit, fees):

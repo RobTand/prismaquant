@@ -7,7 +7,7 @@ from functools import lru_cache
 from itertools import groupby
 from math import fsum, isclose
 
-from .activation_operators import candidate_scale_group_k, e2m1_multiclass_supported, requires_input_global_scale
+from .activation_operators import candidate_scale_group_k, e2m1_multiclass_supported, family_default_scale_group_k, requires_input_global_scale, routed_scale_class
 from .commingling_receipt import ScaleRung, expert_role_indices
 from .pact_campaign_roles import dense_source_slices, format_lane
 from .pact_continuous_surface import B2Curve, Choice, WireCatalog, plan_ondemand_wire_targets, water_fill, wire_target
@@ -74,8 +74,9 @@ def _operator_menu(module, op, info, curves, storage, max_classes, resident_anch
                       fsum(c.prediction(q) for c,q in zip(curves,qs,strict=True)), size(qs), ms)
     def latency(q):
         if q in affine:
-            k = affine[q]["cell"].get("scale_group_k", 16)
-            if all((dict(c.scale_groups).get(q) or op.default_scale_group_k or 16) == k for c in curves):
+            default = family_default_scale_group_k(op.family)
+            k = affine[q]["cell"].get("scale_group_k", default)
+            if all((dict(c.scale_groups).get(q) or op.default_scale_group_k or default) == k for c in curves):
                 return affine[q]["latency_ms"]
     uniform = [option([q]*len(curves), latency(q)) for q in common]
 
@@ -273,6 +274,8 @@ def _routed_price(storage, units, formats, wires):
     """Return the exact producer price or a single-table floor while any wire is absent."""
     triples = expert_role_indices(tuple(units))
     rates = [_coordinate(fmt) for fmt in formats]
+    if any(rates[g] != rates[u] for g,u,_ in triples):
+        raise ValueError("gate and up must share one rung")
     profiles = [(rates[g], rates[d]) for g,_,d in triples]
     exact = True
     if storage.uses_tables:
@@ -542,9 +545,15 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
         common = sorted(set.intersection(*(set(fs) for fs in domain.values())))
         for fmt in common:
             block["choices"].append(dict(assignment=dict.fromkeys(op.role_order, fmt)))
-        if len(domain) > 1 and (routed or common):
+        if routed:
+            by_plane = defaultdict(lambda: {u: [] for u in domain})
+            for u, formats in domain.items():
+                for fmt in formats:
+                    by_plane[routed_scale_class(family, candidate_scale_group_k(fmt))][u].append(fmt)
+            block["relaxed_formats"].extend(d for d in by_plane.values() if all(d.values()))
+        elif len(domain) > 1 and common:
             # Each dense rung needs a uniform anchor that all members can execute.
-            block["relaxed_formats"].append(domain if routed else dict.fromkeys(domain, common))
+            block["relaxed_formats"].append(dict.fromkeys(domain, common))
     inventory = WireCatalog(catalog, directory, {(u, fam) for (n, fam, _), storage in storage_lanes.items()
                                                if storage.uses_tables for u in members[n]})
     for name, block in legal.items():
@@ -555,8 +564,9 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
             for domain in block["relaxed_formats"]:
                 lane = format_lane(domain[gate][0])[:2]
                 storage = storage_lanes[name, *lane]
-                base, w13, w2, table, openings[lane] = _routed_floors(
+                base, w13, w2, table, opening = _routed_floors(
                     storage, tuple(domain[gate]), tuple(domain[down]), block["class_limits"][lane] > 1)
+                openings[lane] = min(opening, openings.get(lane, opening))
                 if table:
                     base += (_table_floor(domain, inventory) - 1) * table
                 # Charge fixed bytes once. Each gate also pays for its coupled up projection.

@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 from tessera.fused_frame import pack_fused
-from tessera.metadata import NVFP4_T2
+from tessera.metadata import FP8_T2, NVFP4_T2
 
 from prismaquant import activation_operators as operators
 from prismaquant.activation_operators import base_rate_format, candidate_format, candidate_scale_group_k, weight_format
@@ -22,7 +22,7 @@ from prismaquant.tessera_formats import (
 from prismaquant.tessera_legal_domain import byte_account
 from tests.pact_mixed_fixtures import backing, controls, routed_case, seal, setup_scope, trial
 from tests.pact_timing_fixtures import pin_dense_controls
-from tests.pact_v2_fixtures import D, FP4
+from tests.pact_v2_fixtures import D, FP4, FP8
 
 RATES = (256, 384, 512, 640, 768)
 GROUPS = (256, 128, 64, 32, 16)
@@ -59,7 +59,7 @@ def test_candidate_recipe_and_exact_prices(k, bits, size):
 
 
 @pytest.mark.parametrize("fmt", [FP4 + "_R512_S" + k for k in ("0", "8", "24", "512", "016", "abc", "")]
-                         + [f"TESSERA_{f}_R512_S32" for f in ("BF16_K1", "E4M3_K1", "E2M1_K1")] + [FP4 + "_G1_S16"])
+                         + [f"TESSERA_{f}_R512_S32" for f in ("BF16_K1", "INT8_K1", "E2M1_K1")] + [FP4 + "_G1_S16"])
 def test_refuse_unknown_scale(fmt):
     for parse in (candidate_scale_group_k, base_rate_format, candidate_format, format_operator, format_lane,
                   parse_tessera_format_name):
@@ -166,18 +166,19 @@ def test_scale_budget_solve_and_replay(tmp_path):
     assert len(replay_pareto_v2(doc, encoded, bytes_sha256hex(encoded), point_id=None, **inputs)) == 1
 
 
-def test_per_expert_budget_solve(tmp_path, monkeypatch):
+@pytest.mark.parametrize("family,operator,fine,delta", [(FP4,NVFP4_T2,16,-5760), (FP8,FP8_T2,32,768)])
+def test_per_expert_budget_solve(tmp_path, monkeypatch, family, operator, fine, delta):
     from tessera import expert_classes
 
-    receipt, ref, (use,), losses, blobs, size = routed_case(tmp_path, FP4, 2, True, scale_groups=(256,16))
+    receipt, ref, (use,), losses, blobs, size = routed_case(tmp_path, family, 2, True, scale_groups=(256,fine))
     module = use.module
-    low, high = (f"{FP4}_R{q}_S{k}@{NVFP4_T2}" for q,k in ((768,256),(1024,16)))
-    cap = size([(768,768),(1024,1024)]) - 3*1920
+    low, high = (f"{family}_R{q}_S{k}@{operator}" for q,k in ((768,256),(1024,fine)))
+    cap = size([(768,768),(1024,1024)]) + delta
     topology = ModelTopology((BlockTopology(0,module,module,use.members,"input",module),),())
     original = expert_classes.build_expert_metadata
     def build(rates, *, scale_group_k=None):
         if scale_group_k:
-            assert scale_group_k == {g:[[256 if q == 768 else 16 for q in row] for row in rows]
+            assert scale_group_k == {g:[[256 if q == 768 else fine for q in row] for row in rows]
                                      for g,rows in rates.items()}
         return original(rates)
     monkeypatch.setattr(operators, "e2m1_per_class_scale_group_k_supported", lambda: True)

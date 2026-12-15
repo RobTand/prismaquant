@@ -5,7 +5,10 @@ import os
 import re
 from types import MappingProxyType
 
-from .activation_operators import candidate_format, e2m1_multiclass_supported, grid_family, resolve_activation_contract
+from .activation_operators import (
+    candidate_format, e2m1_multiclass_supported, family_default_scale_group_k,
+    grid_family, resolve_activation_contract, validate_routed_formats,
+)
 from .digests import DIRECT_ASCII_STRICT as codec
 from .model_structure_metadata import checkpoint_capabilities, declared_checkpoint_capabilities
 from .pact_embedding import EMBEDDING_OWNERS, embedding_owners
@@ -427,8 +430,9 @@ def require_distinct_block_owners(owners):
 
 def tier_admits(edition, fmt, *, fixed=False):
     try:
-        family = fmt if fixed and fmt in ("BF16", "PASSTHROUGH") else format_lane(fmt)[0]
-        return tier_admits_format(edition, family)
+        if not fixed or fmt not in ("BF16", "PASSTHROUGH"):
+            format_lane(fmt)
+        return tier_admits_format(edition, fmt)
     except (TypeError, ValueError):
         return False
 
@@ -437,6 +441,11 @@ def block_format_key(role_formats):
     """Use the format for uniform blocks and the role-map digest otherwise."""
     formats = set(role_formats.values())
     return next(iter(formats)) if len(formats) == 1 else codec.sha256(role_formats)
+
+
+def mixed_representative(formats):
+    """The catalog representative must carry the strictest tier of any member."""
+    return min(formats, key=lambda fmt: (tier_admits("fp8", fmt), fmt))
 
 
 def routed_rungs(entries):
@@ -457,6 +466,7 @@ def validate_role_formats(role_formats, *, matrix=None):
     if len(lanes) != 1:
         raise ValueError("block members must share one family and activation contract")
     if matrix is not None:
+        validate_routed_formats(tuple(role_formats.values()))
         if any(gate != up for gate, up, _ in matrix):
             raise ValueError("gate and up need the same q256")
         if next(iter(lanes))[0] == "TESSERA_E2M1_K2" and len(set(matrix)) != 1 and not e2m1_multiclass_supported():
@@ -476,29 +486,33 @@ def modeled_roles_digest(roles):
         ("q256", "cached_blob_sha256", "blob_bytes", "wire", "storage_expert") if k in r} for r in roles])
 
 
-def role_expert_metadata(roles, *, default_k=16, **kwargs):
+def role_expert_metadata(roles, *, family="TESSERA_E2M1_K2", default_k=None, **kwargs):
     from .activation_operators import routed_expert_metadata
+
+    if default_k is None:
+        default_k = family_default_scale_group_k(family)
 
     def groups(field):
         matrix = routed_rungs((r["expert"], r["role"], r.get(field, default_k)) for r in roles)
         return {"w13": [list(row[:2]) for row in matrix], "w2": [list(row[2:]) for row in matrix]}
 
-    return routed_expert_metadata(groups("q256"), groups("scale_group_k"), **kwargs)
+    return routed_expert_metadata(groups("q256"), groups("scale_group_k"), family=family, **kwargs)
 
 
 def module_role_formats(module, unit_by_tensor, *, candidates=()):
     """Bind manifest roles to their canonical assignment units."""
     from tessera.metadata import ROUTES, module_activation_contract
-    from .tessera_formats import TesseraFormatError, lut_scale_bits_q256, lut_scale_bytes
+    from .tessera_formats import TesseraFormatError, validate_scale_group, weight_scale_bytes
 
     family = module["family"]
     contract = module_activation_contract(family, module, "catalog frame")
     grid, = ROUTES[family]["grids"]
     weight = grid_family(grid)
     if "scale_group_k" in module:
-        lut_scale_bits_q256(module["scale_group_k"])
+        validate_scale_group(weight, module["scale_group_k"])
     formats = {}
-    groups = [r.get("scale_group_k", module.get("scale_group_k", 16)) for r in module["roles"]]
+    default_k = module.get("scale_group_k", family_default_scale_group_k(weight))
+    groups = [r.get("scale_group_k", default_k) for r in module["roles"]]
     varied = any(k != groups[0] for k in groups)
     for role in module["roles"]:
         unit = unit_by_tensor[role["tensor"]]
@@ -507,10 +521,7 @@ def module_role_formats(module, unit_by_tensor, *, candidates=()):
         if "scale_group_k" in role or "scale_group_k" in module:
             scale_group_k = role.get("scale_group_k", module.get("scale_group_k"))
             try:
-                if weight == "TESSERA_E2M1_K2":
-                    lut_scale_bytes(role.get("rows"), role.get("cols"), scale_group_k)
-                else:
-                    lut_scale_bits_q256(scale_group_k)
+                weight_scale_bytes(weight, role.get("rows"), role.get("cols"), scale_group_k)
             except TesseraFormatError as exc:
                 raise ValueError(f"{exc} at {unit}") from exc
             if not varied and module.get("scale_group_k", scale_group_k) != scale_group_k:
@@ -519,9 +530,9 @@ def module_role_formats(module, unit_by_tensor, *, candidates=()):
         if type(q256) is not int or q256 <= 0:
             raise ValueError(f"invalid manifest q256 at {unit}")
         fmt = candidate_format(f"{weight}_R{q256}", contract)
-        if weight == "TESSERA_E2M1_K2" and ("scale_group_k" in role or "scale_group_k" in module):
+        if "scale_group_k" in role or "scale_group_k" in module:
             scaled = candidate_format(fmt, scale_group_k=scale_group_k)
-            if scaled in candidates or (varied and fmt not in candidates):
+            if weight == "TESSERA_E4M3_K1" or scaled in candidates or (varied and fmt not in candidates):
                 fmt = scaled
         if formats.setdefault(unit, fmt) != fmt:
             raise ValueError(f"dense slices disagree on q256 at {unit}")
@@ -529,7 +540,7 @@ def module_role_formats(module, unit_by_tensor, *, candidates=()):
               if module.get("structure") == "routed_moe" else None)
     validate_role_formats(formats, matrix=matrix)
     if varied and (matrix or "source_layout" in module):
-        role_expert_metadata(module["roles"], default_k=module.get("scale_group_k", 16))
+        role_expert_metadata(module["roles"], family=weight, default_k=default_k)
     return formats, contract
 
 

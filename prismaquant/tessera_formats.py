@@ -59,12 +59,11 @@ from functools import lru_cache, wraps
 import json
 import re
 import threading
-from typing import TYPE_CHECKING
 
-from .activation_operators import LUT_SCALE_GROUP_K, base_rate_format, candidate_scale_group_k
-
-if TYPE_CHECKING:
-    from tessera.export import WireRecipe
+from .activation_operators import (
+    FP8_MX_SCALE_GROUP_KS, LUT_SCALE_GROUP_K, MX_SCALE_GROUP_KS, base_rate_format,
+    candidate_scale_group_k, family_default_scale_group_k,
+)
 
 __all__ = [
     "ANCHOR_BUDGET_BITS",
@@ -81,6 +80,10 @@ __all__ = [
     "LUT_SCALE_GROUP_K",
     "lut_scale_bits_q256",
     "lut_scale_bytes",
+    "MX_SCALE_GROUP_KS",
+    "FP8_MX_SCALE_GROUP_KS",
+    "mx_scale_bits_q256",
+    "mx_scale_bytes",
     "SCALE_PLANE_NAMES",
     "TesseraServingRoute",
     "family_q256_bounds",
@@ -133,6 +136,7 @@ try:  # pragma: no cover - exercised by the import-failure path
         superblock_quota_ok,
     )
     from tessera.manifest import BodyKind, ScalePlaneKind
+    from tessera.wire_recipes import WireRecipe
 except ImportError as exc:  # pragma: no cover
     raise TesseraFormatError(
         "prismaquant.tessera_formats requires the `tessera` package, which is "
@@ -179,8 +183,14 @@ def lut_scale_bits_q256(scale_group_k: int = 16) -> int:
 SCALE_LUT_BITS_Q256 = lut_scale_bits_q256()
 
 
-def _lut_scale_bits_for_columns(columns: int, scale_group_k: int) -> int:
-    bits = lut_scale_bits_q256(scale_group_k)
+def mx_scale_bits_q256(scale_group_k: int) -> int:
+    if type(scale_group_k) is not int or scale_group_k not in MX_SCALE_GROUP_KS:
+        raise TesseraFormatError(f"unsupported MX scale_group_k={scale_group_k!r}")
+    return 8 * Q256_UNIT // scale_group_k
+
+
+def _scale_bits_for_columns(columns, scale_group_k, price):
+    bits = price(scale_group_k)
     if columns % scale_group_k:
         raise TesseraFormatError(f"scale_group_k={scale_group_k} does not divide columns ({columns})")
     return bits
@@ -190,10 +200,35 @@ def lut_scale_bytes(rows: int, columns: int, scale_group_k: int = 16) -> int:
     """Count bytes for paired rows of four-bit LUT indices."""
     if any(type(v) is not int or v <= 0 for v in (rows, columns)):
         raise TesseraFormatError("LUT scale rows and columns must be positive integers")
-    _lut_scale_bits_for_columns(columns, scale_group_k)
+    _scale_bits_for_columns(columns, scale_group_k, lut_scale_bits_q256)
     if rows % 2:
         raise TesseraFormatError(f"LUT scale rows must be even, got {rows}")
     return rows * (columns // scale_group_k) // 2
+
+
+def mx_scale_bytes(rows: int, columns: int, scale_group_k: int) -> int:
+    """Count one UE8M0 byte per block in each output row."""
+    if any(type(v) is not int or v <= 0 for v in (rows, columns)):
+        raise TesseraFormatError("MX scale rows and columns must be positive integers")
+    _scale_bits_for_columns(columns, scale_group_k, mx_scale_bits_q256)
+    return rows * (columns // scale_group_k)
+
+
+def validate_scale_group(family, k):
+    if family == "TESSERA_E2M1_K2":
+        lut_scale_bits_q256(k)
+    elif family == "TESSERA_E4M3_K1":
+        mx_scale_bits_q256(k)
+    else:
+        raise TesseraFormatError(f"{family} cannot declare scale_group_k")
+
+
+def weight_scale_bytes(family, rows, columns, k):
+    if family == "TESSERA_E2M1_K2":
+        return lut_scale_bytes(rows, columns, k)
+    if family == "TESSERA_E4M3_K1":
+        return mx_scale_bytes(rows, columns, k)
+    raise TesseraFormatError(f"{family} cannot declare scale_group_k")
 
 
 #: The wire's spelling of a scale plane, in the vocabulary this module and
@@ -203,6 +238,7 @@ SCALE_PLANE_NAMES: Mapping[int, str] = {
     ScalePlaneKind.S6B: "s6b",
     ScalePlaneKind.LUT: "lut16",
     ScalePlaneKind.CHANNEL: "channel",
+    ScalePlaneKind.MX: "mx",
 }
 _PLANE_KINDS: Mapping[str, "ScalePlaneKind"] = {
     name: kind for kind, name in SCALE_PLANE_NAMES.items()
@@ -439,8 +475,26 @@ def clear_recipe_cache() -> None:
         _ATTESTED_TEMPLATE_CACHE[1] = {}
 
 
+class _MXRecipe(WireRecipe):
+    """Keep the MX planning identity on producers whose config predates MX."""
+    def to_config(self):
+        if self.scale_plane != ScalePlaneKind.MX:
+            return super().to_config()
+        try:
+            return super().to_config()
+        except GrammarError:
+            channel = dataclasses.replace(self, scale_plane=ScalePlaneKind.CHANNEL)
+            return dict(WireRecipe.to_config(channel), plane="mx")
+
+
+def _with_scale_plane(spec, wire, k):
+    if spec.name == "TESSERA_E4M3_K1" and k is not None:
+        return _MXRecipe(**(vars(wire) | dict(scale_plane=ScalePlaneKind.MX)))
+    return wire
+
+
 def tessera_wire_recipe(
-    family: "str | TesseraFamily", rung: "int | None" = None
+    family: "str | TesseraFamily", rung: "int | None" = None, *, scale_group_k: int | None = None
 ) -> "WireRecipe":
     """The wire ``tessera``'s exporter writes for ``family`` at ``rung``.
 
@@ -464,8 +518,8 @@ def tessera_wire_recipe(
     the rung and gets the rung's own recipe, while a bounds question asked
     without one gets the family's rung-independent answer.
     """
-    spec = get_tessera_family(family)
-    return _recipe_for(spec.base, spec.base_size, spec.arity, rung)
+    spec, k = pricing_family(family, rung, scale_group_k)
+    return _with_scale_plane(spec, _recipe_for(spec.base, spec.base_size, spec.arity, rung), k)
 
 
 class TesseraRouteRefused(TesseraFormatError):
@@ -474,7 +528,7 @@ class TesseraRouteRefused(TesseraFormatError):
 
 def tessera_served_wire_recipe(
     family: "str | TesseraFamily", rung: int, *, structure: "str | None",
-    refuse_unattested: bool = True,
+    refuse_unattested: bool = True, scale_group_k: int | None = None,
 ) -> "WireRecipe":
     """Read the served wire from Tessera's producer recipe and contract.
 
@@ -483,11 +537,12 @@ def tessera_served_wire_recipe(
     resolves receipt identity without granting export or serving admission.
     The independent route gate checks the image, rung, structure, and TP scope.
     """
-    spec = get_tessera_family(family)
+    spec, k = pricing_family(family, rung, scale_group_k)
     if structure is None:
-        return tessera_wire_recipe(spec, rung)
+        return tessera_wire_recipe(spec, rung, scale_group_k=k)
     recipe = _served_recipe_for(spec.base, spec.base_size, spec.arity, int(rung),
                                 _require_structure(structure))
+    recipe = _with_scale_plane(spec, recipe, k)
     if refuse_unattested:
         refusal = _served_route_refusal(spec, int(rung), structure, recipe)
         if refusal is not None:
@@ -634,15 +689,14 @@ def recipe_from_wire_names(
     adapter that keeps those call sites working now that the recipe is the
     unit of account, and the one place the two vocabularies meet.
     """
-    from tessera.export import WireRecipe
-
     kind = _PLANE_KINDS[scale_plane_name(scale_plane)]
     if isinstance(body, str):
         try:
             body = {"tcq": BodyKind.TCQ, "window": BodyKind.WINDOW}[body.lower()]
         except KeyError as exc:
             raise TesseraFormatError(f"unknown body {body!r}; tcq or window") from exc
-    return WireRecipe(
+    cls = _MXRecipe if kind == ScalePlaneKind.MX else WireRecipe
+    return cls(
         body=BodyKind(body), span=int(span), scale_plane=kind,
         window_bits=int(window_bits), window_seed=int(window_seed),
         window_sigma=window_sigma, channel_sigma=channel_sigma,
@@ -700,6 +754,7 @@ def _resolved_recipe(
     span: "int | None",
     scale_plane: "str | ScalePlaneKind | None",
     rung: "int | None" = None,
+    scale_group_k: int | None = None,
 ) -> "WireRecipe":
     """One recipe from the three ways a caller may name one.
 
@@ -716,17 +771,19 @@ def _resolved_recipe(
     day E4M3 flipped, which is a wire that has never existed.  Ask for the
     window wire by passing ``recipe=``.
     """
-    from tessera.export import WireRecipe
-
+    plane = recipe.scale_plane if recipe is not None else scale_plane
+    if plane is not None and (scale_plane_name(plane) == "mx") != (
+            spec.name == "TESSERA_E4M3_K1" and scale_group_k is not None):
+        raise TesseraFormatError("MX requires an E4M3 scale_group_k and vice versa")
     if recipe is not None:
         if span is not None or scale_plane is not None:
             raise TesseraFormatError(
                 "name a recipe or the span/scale_plane scalars, not both"
             )
         return recipe
-    if span is None and scale_plane is None:
-        return tessera_wire_recipe(spec, rung)
-    base = tessera_wire_recipe(spec, rung)
+    base = tessera_wire_recipe(spec, rung, scale_group_k=scale_group_k)
+    if span is None and (scale_plane is None or base.scale_plane == ScalePlaneKind.MX):
+        return base
     kind = (
         ScalePlaneKind(base.scale_plane) if scale_plane is None
         else _PLANE_KINDS[scale_plane_name(scale_plane)]
@@ -755,8 +812,12 @@ def pricing_family(family, rate, scale_group_k):
         k = candidate_scale_group_k(family)
         if (rate is not None and int(rung) != rate) or (k and scale_group_k not in (None, k)):
             raise TesseraFormatError(f"conflicting rate or scale_group_k for {family}")
-        family, scale_group_k = base, k or scale_group_k
-    return get_tessera_family(family), 16 if scale_group_k is None else scale_group_k
+        family, scale_group_k = base, k if scale_group_k is None else scale_group_k
+    spec = get_tessera_family(family)
+    if scale_group_k is None:
+        return spec, family_default_scale_group_k(spec.name)
+    validate_scale_group(spec.name, scale_group_k)
+    return spec, scale_group_k
 
 
 def wire_overhead_q256(
@@ -823,7 +884,7 @@ def wire_overhead_q256(
     figure carried.
     """
     spec, scale_group_k = pricing_family(spec, rung, scale_group_k)
-    wire = _resolved_recipe(spec, recipe, span, scale_plane, rung)
+    wire = _resolved_recipe(spec, recipe, span, scale_plane, rung, scale_group_k)
     if wire.span < 1:
         raise TesseraFormatError(f"span must be positive, got {wire.span}")
     plane = scale_plane_name(wire.scale_plane)
@@ -847,7 +908,9 @@ def wire_overhead_q256(
         )
     rows, columns = dims
     if plane == "lut16":
-        total += _lut_scale_bits_for_columns(columns, scale_group_k)
+        total += _scale_bits_for_columns(columns, scale_group_k or 16, lut_scale_bits_q256)
+    elif plane == "mx":
+        total += _scale_bits_for_columns(columns, scale_group_k, mx_scale_bits_q256)
     elif plane == "channel":
         # DIAG_SV: one fp16 per output row (``layout._counts_for``), over the
         # unit's positions.  Weight rows, not code rows -- the scale is per
@@ -1428,7 +1491,7 @@ def artifact_bpp(
     accountant writes, and the accountant now follows the spend.
     """
     spec, scale_group_k = pricing_family(family, body_rate_q256, scale_group_k)
-    wire = _resolved_recipe(spec, recipe, span, scale_plane, body_rate_q256)
+    wire = _resolved_recipe(spec, recipe, span, scale_plane, body_rate_q256, scale_group_k)
     validate_body_rate_q256(spec, body_rate_q256, recipe=wire)
     cap_q256 = Fraction(family_rate_cap(spec, wire) * Q256_UNIT, spec.arity)
     body = Fraction(body_rate_q256)
@@ -1645,11 +1708,9 @@ def tessera_serving_route(
             min_capability_sm=_hardware_min_sm(spec.base),
             activation_source_format=None,
         ))
-    if spec.base == "E4M3" and plane == "channel" and spec.arity == 1:
-        # ``materialize_fp8`` refuses a tuple grid: the FP8 MMA takes one
-        # scale per output channel over scalar E4M3 bytes.
+    if spec.base == "E4M3" and plane in ("channel", "mx") and spec.arity == 1:
         return _at(TesseraServingRoute(
-            contract="w8a8-dynamic-e4m3-channel",
+            contract=f"w8a8-dynamic-e4m3-{plane}",
             terminal_format=terminal,
             act_bits=8,
             act_dtype_name="fp8_e4m3",
