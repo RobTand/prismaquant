@@ -440,10 +440,13 @@ def _measure_arm(stage, spec, base, output):
     manifest_ref = None
     scales = {}
     if stage == "stage4":
-        from prismaquant.pact_campaign_gold import stage4_scope
-        scope = stage4_scope(spec, base)
-        require(plan["tensor_parallel"] == scope.tensor_parallel, "Stage 4 plan differs from tensor parallel degree")
-        require(ep == getattr(scope, "expert_parallel", 1), "Stage 4 plan differs from expert parallel degree")
+        from prismaquant.pact_campaign_gold import plan_bound_spec, stage4_scope
+        # A plan-bound teacher serves the plan before Stage 2. Each student binds it to the Stage 2 scope.
+        scope = None if plan_bound_spec(spec) else stage4_scope(spec, base)
+        require(scope is None or plan["tensor_parallel"] == scope.tensor_parallel,
+                "Stage 4 plan differs from tensor parallel degree")
+        require(scope is None or ep == getattr(scope, "expert_parallel", 1),
+                "Stage 4 plan differs from expert parallel degree")
     if is_teacher:
         from tessera.checkpoint_identity import source_identity
         from prismaquant.pact_campaign_io import bind_source

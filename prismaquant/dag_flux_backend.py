@@ -26,6 +26,7 @@ _CAPACITY = {c.host: c for c in (
 _PLATFORM = {h: c.platform for h, c in _CAPACITY.items()}
 _SPARKS = tuple(h for h, c in _CAPACITY.items() if "gb10" in c.exclusive_pools)
 WORKER_ARCH = {h: c.arch for h, c in _CAPACITY.items()}
+WORKER_CORES = {h: c.cores for h, c in _CAPACITY.items()}
 _RUNTIME = {"XDG_RUNTIME_DIR": "/run/user/1000"}
 
 

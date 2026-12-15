@@ -278,8 +278,8 @@ def bind_teacher_view(plan, checkpoint, file_hashes):
 
 
 def passthrough_identity(root, mapping, keys):
-    headers = {}
-    records = {}
+    """Map each key to its dtype, shape and payload SHA-256. Read each header once and hash spans on the IO pool."""
+    headers, spans = {}, {}
     for key in sorted(keys):
         require(key in mapping and Path(mapping[key]).name == mapping[key], f"missing passthrough {key}")
         path = root / mapping[key]
@@ -287,9 +287,9 @@ def passthrough_identity(root, mapping, keys):
             headers[path] = read_safetensors_header(str(path))
         header = headers[path]
         _, start, end = tensor_span(*header, str(path), key)
-        row = header[0][key]
-        records[key] = [row["dtype"], row["shape"], file_range_sha256hex(path, start, end-start)]
-    return records
+        spans[key] = header[0][key], path, start, end
+    digests = each_on_io_pool(lambda span: file_range_sha256hex(span[1], span[2], span[3] - span[2]), spans.values())
+    return {key: [row["dtype"], row["shape"], digest] for (key, (row, *_)), digest in zip(spans.items(), digests)}
 
 
 def authenticated_fixed_source(plan, expected_files):
@@ -544,7 +544,30 @@ def _stage_unit(pair):
     publish_wire(target, size, digest, populate, source=path)
 
 
+def _link_unit(pair):
+    """Hard-link one wire into the fresh cache directory. Return the target when it still needs a digest check.
+
+    A wire on another file system, or a target that already exists, takes the verified ``_stage_unit`` path.
+    """
+    import errno
+
+    path, target, _, _ = pair
+    try:
+        os.link(path, target)
+    except OSError as exc:
+        if exc.errno not in (errno.EXDEV, errno.EEXIST):
+            raise
+        _stage_unit(pair)
+        return None
+    return pair
+
+
 def _stage_cached_units(directory, catalogs, *, stored_blobs=None):
+    """Stage each selected wire once, check every staged byte once, then link one name per unit.
+
+    Each unique wire is a hard link, so its digest check also checks the source inode. A unit that shares
+    bytes with an earlier unit links to that verified target and needs no second digest.
+    """
     from .io_engine import DigestVerifyPool
     from .pact_campaign_io import catalog_roles
 
@@ -574,19 +597,24 @@ def _stage_cached_units(directory, catalogs, *, stored_blobs=None):
                 identity = row["identity"]
                 require(identity["unit"] not in units, "repeated producer unit")
                 units[identity["unit"]] = dict(file=target.name, blob_sha256=digest, blob_bytes=size, identity=identity)
+    directory.mkdir(parents=True, exist_ok=True)
+    linked = [(target, digest, digest, size) for _, target, size, digest in filter(None, each_on_io_pool(
+        _link_unit, staged.values()))]
     with DigestVerifyPool() as verifier:
-        verifier.verify(list(other_sources), error_message="selected wire size or digest differs from catalog")
-    each_on_io_pool(_stage_unit, staged.values())
-    each_on_io_pool(_stage_unit, bindings)
+        verifier.verify([*linked, *other_sources], error_message="selected wire size or digest differs from catalog")
+    each_on_io_pool(_link_unit, bindings)  # Each fresh link shares the inode that the check above read.
     return units, [*staged, *(target for _, target, _, _ in bindings)]
 
 
 def each_on_io_pool(fn, items):
-    """Run ``fn`` on each item on the IO pool. Raise the first failure in item order after all calls end."""
+    """Run ``fn`` on each item on the IO pool and return the results in item order.
+
+    Raise the first failure in item order after all calls end.
+    """
     from .io_engine import ENGINE
     futures = [ENGINE.submit(fn, item) for item in items]
     wait(futures)
-    [future.result() for future in futures]
+    return [future.result() for future in futures]
 
 
 def _write_hessian_collection(directory: Path, references: list[tuple[Path, str]]) -> Path:

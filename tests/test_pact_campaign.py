@@ -993,8 +993,13 @@ def test_host_stage_checks_the_provisioned_producer_tree_before_tessera_loads(tm
     assert argv == ["/venv/bin/python", "-B", "-m", "prismaquant.pact_campaign", "export-arm", "arm.json", "out"]
     assert command("wire-embedding", ["wire.json", "out"], environ={"PATH": "/bin"}, executable=argv[0]) == (
         [*argv[:4], "wire-embedding", "wire.json", "out"], env)
+    threads = str(len(os.sched_getaffinity(0)))
     assert env == {"PATH": "/bin", "PYTHONPATH": f"{tool['CHECKOUT']}{os.pathsep}{tree}",
-                   "PYTHONDONTWRITEBYTECODE": "1", "PYTHONSAFEPATH": "1"}
+                   "PYTHONDONTWRITEBYTECODE": "1", "PYTHONSAFEPATH": "1",
+                   "PACT_SOLVE_THREADS": threads, "RAYON_NUM_THREADS": threads}
+    # The admitted CPUs size native threads only when the caller does not.
+    _, pinned = command("export-arm", ["arm.json", "out"], environ={"RAYON_NUM_THREADS": "3"}, executable=argv[0])
+    assert (pinned["RAYON_NUM_THREADS"], pinned["PACT_SOLVE_THREADS"]) == ("3", threads)
     for stage, environ, refusal in (("stage2", {}, "usage"), ("export-arm", {"PACT_IMAGE_DIGEST": "sha256:" + "0"*64},
                                                                 "container stage")):
         with pytest.raises(SystemExit, match=refusal):
@@ -4772,6 +4777,17 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
         # Each case must be refused at the frame comparison. An accepted case, or another refusal, is a defect.
         assert {case: result for case, result in outcomes.items() if "from priced wires" not in result} == {}
         assert not output.exists()
+    if not historical:
+        # A plan-bound teacher ran before Stage 2. Selection binds its plan, model, gate and runtime to this scope.
+        early = {k: v for k, v in read_pin(tmp_path, teacher).items() if k != "stage2_scope_digest"} | dict(
+            plan_inputs_sha256=scope["profile_sha256"])
+        for i, wrong in enumerate((dict(plan_inputs_sha256="0"*64), dict(model_sha256="0"*64),
+                                   dict(stage2_scope_digest=digest), dict(runtime=runtime | {"flags": {"x": "1"}}),
+                                   dict(metrics=early["metrics"] | {"gate_ids_sha256": "0"*64}))):
+            with pytest.raises(ValueError, match="teacher"):
+                selection.select(spec | {"teacher": put(f"early-teacher-{i}", early | wrong)}, tmp_path, output)
+        assert not output.exists()
+        spec["teacher"] = put("early-teacher", early)  # The selection below accepts it.
     replay = {"scope": spec["scope"], "select": {k: spec[k] for k in ("arms", "teacher", "mode")},
               "price": {"image": image, "runtime_contract": contract}}
     monkeypatch.setattr(pact_campaign_io, "recorded_wave2c", lambda value: value is replay)
@@ -10033,3 +10049,69 @@ def test_logical_parameter_inventory_reconciles_tables_and_packed_experts(storag
     del header[expert + ".scale"]
     with pytest.raises(ValueError, match="missing checkpoint tensor"):
         checkpoint_parameter_counts(header)
+
+
+def test_cached_unit_staging_links_and_checks_each_wire_once(tmp_path, monkeypatch):
+    """One CPU, under 1 MiB. Six units share three wires. One wire is on another file system."""
+    import errno
+    from prismaquant import io_engine, pact_campaign_offload as offload
+    from prismaquant.digests import bytes_sha256hex
+
+    blobs = [bytes([i]) * (64 + i) for i in range(3)]
+    for i, blob in enumerate(blobs):
+        (tmp_path / f"wire-{i}").write_bytes(blob)
+    rows = {f"u{u}": dict(identity=dict(unit=f"u{u}"), rel_path=str(tmp_path / f"wire-{u % 3}"), blob_bytes=len(blobs[u % 3]),
+                          blob_sha256=bytes_sha256hex(blobs[u % 3]), source_wire_sha256=bytes_sha256hex(blobs[u % 3]))
+            for u in range(6)}
+    checked, verify, link = [], io_engine.DigestVerifyPool.verify, os.link
+
+    def counted(self, checks, **kwargs):
+        checked.extend(path.name for path, *_ in checks)
+        return verify(self, checks, **kwargs)
+
+    def cross_device(source, target):
+        if Path(source).name == "wire-0":
+            raise OSError(errno.EXDEV, "cross-device link")
+        return link(source, target)
+
+    monkeypatch.setattr(io_engine.DigestVerifyPool, "verify", counted)
+    monkeypatch.setattr(os, "link", cross_device)
+    cache = tmp_path / "cache"
+    units, paths = offload._stage_cached_units(cache, [(None, {"fmt": rows}, dict.fromkeys(rows, "fmt"))])
+    # Each linked wire is hashed once. A copied wire is checked as it is published. Aliases share an inode.
+    assert sorted(checked) == sorted(bytes_sha256hex(b) + ".tessera" for b in blobs[1:])
+    assert sorted(p.name for p in cache.iterdir()) == sorted(p.name for p in paths) and len(set(paths)) == 6
+    for name, row in rows.items():
+        staged = cache / units[name]["file"]
+        assert staged.read_bytes() == Path(row["rel_path"]).read_bytes()
+        assert staged.samefile(row["rel_path"]) == (row["rel_path"] != str(tmp_path / "wire-0"))
+        assert units[name] == dict(file=staged.name, blob_sha256=row["blob_sha256"], blob_bytes=row["blob_bytes"],
+                                   identity=row["identity"])
+    for i, damage in enumerate((b"\xff" * 65, b"\x01" * 3)):  # Same size, other bytes; then another size.
+        (tmp_path / "wire-1").unlink()
+        (tmp_path / "wire-1").write_bytes(damage)
+        with pytest.raises(ValueError, match="size or digest differs"):
+            offload._stage_cached_units(tmp_path / f"damaged-{i}", [(None, {"fmt": rows}, dict.fromkeys(rows, "fmt"))])
+
+
+def test_passthrough_identity_hashes_tensor_spans_on_the_io_pool(tmp_path):
+    """One CPU, under 1 MiB. Compare each span digest with the tensor's own bytes."""
+    from prismaquant import pact_campaign_offload as offload
+    from prismaquant.digests import bytes_sha256hex
+
+    tensors = {f"t{i}": torch.arange(4 * (i + 1), dtype=torch.bfloat16) * (i + 1) for i in range(5)}
+    mapping = {key: ("a" if key < "t3" else "b") + ".safetensors" for key in tensors}
+    for name in set(mapping.values()):
+        save_file({k: v for k, v in tensors.items() if mapping[k] == name}, tmp_path / name)
+
+    def own(key):
+        return ["BF16", list(tensors[key].shape), bytes_sha256hex(tensors[key].view(torch.uint8).numpy().tobytes())]
+
+    identity = offload.passthrough_identity(tmp_path, mapping, reversed(list(tensors)))
+    assert list(identity) == sorted(tensors) and identity == {key: own(key) for key in tensors}
+    tensors["t4"] = -tensors["t4"]
+    save_file({k: tensors[k] for k in ("t3", "t4")}, tmp_path / "b.safetensors")
+    changed = offload.passthrough_identity(tmp_path, mapping, tensors)
+    assert {k for k in tensors if changed[k] != identity[k]} == {"t4"} and changed["t4"] == own("t4")
+    with pytest.raises(ValueError, match="missing passthrough"):
+        offload.passthrough_identity(tmp_path, mapping, ["absent"])

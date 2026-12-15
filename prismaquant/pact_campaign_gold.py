@@ -32,6 +32,10 @@ def kl_chunk_rows(token_count):
 
 
 def _expert_parallel(scope, plan=None):
+    if scope is None:  # A plan-bound teacher serves the plan's own world.
+        ep = plan.get("expert_parallel", 1)
+        require(type(ep) is int and ep > 0, "invalid expert parallel degree")
+        return ep
     tp = scope.tensor_parallel
     ep = getattr(scope, "expert_parallel", None)
     owners = getattr(scope, "rank_ownership", None)
@@ -56,10 +60,11 @@ def _check_rank(row, rank, tp):
             require(type(row.get(key)) is int and row[key] == expected, f"wrong {key} at world rank {rank}")
 
 
-def _check_ranks(rows, scope, label):
-    require(len(rows) == scope.tensor_parallel * _expert_parallel(scope), f"incomplete {label} ranks")
+def _check_ranks(rows, scope, label, plan=None):
+    tp = plan["tensor_parallel"] if scope is None else scope.tensor_parallel
+    require(len(rows) == tp * _expert_parallel(scope, plan), f"incomplete {label} ranks")
     for rank, row in enumerate(rows):
-        _check_rank(row, rank, scope.tensor_parallel)
+        _check_rank(row, rank, tp)
 
 
 def kl_dispatch_counts(ranks, head, token_count, scope, launches, *, image, table):
@@ -252,13 +257,16 @@ def _reference_mode(plan, spec):
 
 
 def _streamed_identity(plan, receipt_sha256):
+    """``receipt_sha256`` is ``None`` for a plan-bound teacher, which names no Stage 2 receipt."""
     require(isinstance(plan.get("model"), str) and plan["model"] and is_sha256hex(plan.get("config_sha256"))
             and "index_sha256" in plan and (plan["index_sha256"] is None or is_sha256hex(plan["index_sha256"]))
-            and is_sha256hex(receipt_sha256), "missing streamed teacher identity")
+            and (receipt_sha256 is None or is_sha256hex(receipt_sha256)), "missing streamed teacher identity")
     implementation, batch = campaign_experts(plan)
-    identity = dict(reference_mode=TEACHER_REFERENCE_STREAMED, stage2_receipt_sha256=receipt_sha256,
-                    model=plan["model"], model_dtype="bfloat16", config_sha256=plan["config_sha256"],
-                    index_sha256=plan["index_sha256"], experts_implementation=implementation, sequence_batch=batch)
+    identity = dict(reference_mode=TEACHER_REFERENCE_STREAMED, model=plan["model"], model_dtype="bfloat16",
+                    config_sha256=plan["config_sha256"], index_sha256=plan["index_sha256"],
+                    experts_implementation=implementation, sequence_batch=batch)
+    if receipt_sha256 is not None:
+        identity["stage2_receipt_sha256"] = receipt_sha256
     files = plan.get("reference_impl_files", {})
     declared = checkpoint_capabilities(plan).reference_impl_files
     require(isinstance(files, dict) and (not declared or set(declared) == files.keys()) and all(
@@ -273,12 +281,28 @@ def _streamed_identity(plan, receipt_sha256):
     return identity
 
 
+def plan_bound_teacher(doc, scope_key):
+    """True for a teacher that ran before Stage 2. Refuse a record that names both or neither binding."""
+    plan_bound = doc.get("plan_inputs_sha256") is not None
+    require(plan_bound != (doc.get(scope_key) is not None) and not (plan_bound and "stage2_receipt_sha256" in doc),
+            "teacher names neither or both of a Stage 2 scope and a plan")
+    return plan_bound
+
+
 def teacher_index(gold, scope, gate, ids, *, plan=None, spec=None, teacher_reference_mode=None):
-    """Refuse a ``teacher_logits.json`` index of another gate or with malformed window metadata."""
+    """Refuse a ``teacher_logits.json`` index of another gate or with malformed window metadata.
+
+    A coupled teacher names the Stage 2 scope digest. A plan-bound teacher ran before Stage 2. It names
+    the plan, the source, the traces and its serving runtime, and this check binds each one to ``scope``.
+    """
+    from .pact_campaign_io import trace_digests
+
     teacher_windows(gold, gate, ids)
-    require(gold.get("scope_digest") == scope.digest() and gold.get("model_sha256") == scope.checkpoint_sha256,
-            "wrong held-out teacher")
+    bound = plan_bound_teacher(gold, "scope_digest")
+    require(gold.get("model_sha256") == scope.checkpoint_sha256 and (gold["plan_inputs_sha256"] == scope.profile_sha256
+            if bound else gold["scope_digest"] == scope.digest()), "wrong held-out teacher")
     plan, spec = plan or {}, spec or {}
+    require(not bound or recorded_trace_digests(gold) == trace_digests(spec), "plan-bound teacher traces differ")
     mode = _reference_mode(plan, spec)
     if teacher_reference_mode is not None:
         require("teacher_reference_mode" not in spec or mode == teacher_reference_mode, "conflicting teacher reference mode")
@@ -287,11 +311,14 @@ def teacher_index(gold, scope, gate, ids, *, plan=None, spec=None, teacher_refer
     if mode == TEACHER_REFERENCE_RESIDENT:
         require(not {"stage2_receipt_sha256", "reference_impl_sha256", "row_binding_sha256",
                      "experts_implementation"} & gold.keys(), "missing streamed teacher reference mode")
+        runtime = gold.get("runtime")
+        require(not bound or isinstance(runtime, dict) and matches_serving_scope(runtime, scope)
+                and runtime["flags"] == scope.runtime_flags, "plan-bound teacher runtime differs from Stage 2")
         return
-    from .pact_campaign_io import trace_digests
-
-    expected = _streamed_identity(plan, spec.get("receipt", {}).get("sha256"))
-    for field in expected.keys() | {"reference_impl_sha256", "row_binding_sha256"}:
+    receipt = None if bound else spec.get("receipt", {}).get("sha256")
+    require(bound or is_sha256hex(receipt), "missing streamed teacher identity")
+    expected = _streamed_identity(plan, receipt)
+    for field in expected.keys() | {"reference_impl_sha256", "row_binding_sha256", "stage2_receipt_sha256"}:
         require((field in gold) == (field in expected) and type(gold.get(field)) is type(expected.get(field))
                 and gold.get(field) == expected.get(field),
                 f"streamed teacher {field} differs")
@@ -349,14 +376,38 @@ def _receipt_scope(spec, base):
     return scope, stage2
 
 
+def plan_bound_spec(spec):
+    """A teacher request without a Stage 2 scope and receipt runs before Stage 2. Refuse a request with one."""
+    require(("scope" in spec) == ("receipt" in spec), "Stage 4 needs both or neither of scope and receipt")
+    return spec["kind"] == "teacher" and "receipt" not in spec
+
+
+def _source_sha256(spec, base):
+    source = read_pin(base, spec["source_files"])
+    require(isinstance(source, dict) and source and all(map(is_sha256hex, source.values())), "invalid served source")
+    return next(iter(source.values())) if len(source) == 1 else codec.sha256(source)
+
+
 def _stage4_gate(spec, base, plan, scope=None):
+    """Return the gate, trace binding, Stage 2 receipt, protocol, receipt directory, scope and source digest.
+
+    A plan-bound teacher has no receipt, protocol or scope. It verifies its traces against the plan here.
+    Each consumer then binds its plan, source, traces and runtime to that consumer's Stage 2 scope.
+    """
     import torch
-    from .pact_campaign_io import read_tensors
+    from .pact_campaign_io import read_tensors, require_trace_pair, trace_digests
 
     gate_ids = read_tensors(base, spec["gate_ids"])["input_ids"]
     require(gate_ids.ndim == 2 and gate_ids.shape[0] >= 2 and gate_ids.shape[1] > 1, "need at least two gate windows")
     require(gate_ids.dtype in (torch.int32, torch.int64) and int(gate_ids.min()) >= 0,
             "invalid teacher gate_ids dtype or negative token")
+    if plan_bound_spec(spec):
+        binding = trace_digests(spec)
+        require(not binding or "fit_ids" in spec, "on-policy traces need fit_ids")
+        require_trace_pair(spec, base, plan=plan, gate=gate_ids,
+                           fit=read_tensors(base, spec["fit_ids"])["input_ids"] if binding else None)
+        require(read_pin(base, spec["plan_inputs"]) == plan, "teacher plan differs")
+        return gate_ids, binding, None, None, None, None, _source_sha256(spec, base)
     if _reference_mode(plan, spec) == TEACHER_REFERENCE_STREAMED:
         pinned, stage2 = _receipt_scope(spec, base)
         require((scope is None or scope.digest() == pinned.digest()) and read_pin(base, spec["plan_inputs"]) == plan,
@@ -369,11 +420,8 @@ def _stage4_gate(spec, base, plan, scope=None):
     protocol_ref = stage2["evidence"]["protocol"]
     require(protocol_ref["sha256"] == scope.protocol_sha256, "different Stage 2 protocol")
     protocol = read_pin(receipt_dir, protocol_ref)
-    source = read_pin(base, spec["source_files"])
-    require(isinstance(source, dict) and source and all(map(is_sha256hex, source.values()))
-            and (next(iter(source.values())) if len(source) == 1 else codec.sha256(source)) == scope.checkpoint_sha256,
-            "served source differs from Stage 2")
-    return gate_ids, binding, stage2, protocol, receipt_dir, scope
+    require(_source_sha256(spec, base) == scope.checkpoint_sha256, "served source differs from Stage 2")
+    return gate_ids, binding, stage2, protocol, receipt_dir, scope, scope.checkpoint_sha256
 
 
 def _record_window(windows, path, tokens, value):
@@ -386,23 +434,29 @@ def _record_window(windows, path, tokens, value):
     windows.append(dict(window, path=path.name))
 
 
-def _write_teacher(output, scope, gate_ids, gate, windows, identity):
+def _teacher_binding(spec, scope, model):
+    """A coupled teacher names its Stage 2 scope. A plan-bound teacher names its plan."""
+    if scope is None:
+        return dict(plan_inputs_sha256=spec["plan_inputs"]["sha256"], model_sha256=model)
+    return dict(scope_digest=scope.digest(), model_sha256=scope.checkpoint_sha256)
+
+
+def _write_teacher(output, bound, gate_ids, gate, windows, identity):
     positions, vocab = windows[0]["shape"]
     dtype = windows[0]["dtype"]
     require(int(gate_ids.max()) < vocab, "teacher gate_ids token outside vocabulary")
     return write(output, "teacher_logits.json", codec.encoded(dict(
-        windows=windows, gate_ids_sha256=gate, scope_digest=scope.digest(), model_sha256=scope.checkpoint_sha256,
-        shape=[len(windows), positions, vocab], vocab_size=vocab, stored_dtype=dtype,
-        **({"schema": LOGIT_SCHEMA} if dtype in LOGIT_DTYPES else {}), **identity)))
+        windows=windows, gate_ids_sha256=gate, **bound, shape=[len(windows), positions, vocab], vocab_size=vocab,
+        stored_dtype=dtype, **({"schema": LOGIT_SCHEMA} if dtype in LOGIT_DTYPES else {}), **identity)))
 
 
-def _gold_arm(spec, scope, runtime, binding, teacher_ref, losses, mode):
+def _gold_arm(spec, bound, runtime, binding, teacher_ref, losses, mode):
     reference = {"teacher_reference_mode": mode} if mode == TEACHER_REFERENCE_STREAMED else {}
     metrics = dict(**binding, **reference, eval_window_count=len(losses), teacher_logits_sha256=teacher_ref["sha256"],
                    gate_ids_sha256=spec["gate_ids"]["sha256"], ppl=exp(mean(losses)), nll_per_sample=losses)
-    return dict(arm_name=campaign_label(spec["arm"]), kind=spec["kind"], stage2_scope_digest=scope.digest(),
-                runtime=runtime, teacher_logits=teacher_ref, model_sha256=scope.checkpoint_sha256, metrics=metrics,
-                verdict="pass", **reference)
+    names = {"scope_digest": "stage2_scope_digest"}
+    return dict(arm_name=campaign_label(spec["arm"]), kind=spec["kind"], runtime=runtime, teacher_logits=teacher_ref,
+                metrics=metrics, verdict="pass", **{names.get(k, k): v for k, v in bound.items()}, **reference)
 
 
 def streamed_teacher_arm(spec, base, output, *, device="cuda"):
@@ -414,9 +468,9 @@ def streamed_teacher_arm(spec, base, output, *, device="cuda"):
     plan = read_pin(base, spec["plan_inputs"])
     mode = _reference_mode(plan, spec)
     require(spec["kind"] == "teacher" and mode == TEACHER_REFERENCE_STREAMED, "expected streamed teacher reference mode")
-    gate_ids, binding, _, _, _, scope = _stage4_gate(spec, base, plan)
+    gate_ids, binding, _, _, _, scope, model = _stage4_gate(spec, base, plan)
     _expert_parallel(scope, plan)
-    identity = _streamed_identity(plan, spec["receipt"]["sha256"])
+    identity = _streamed_identity(plan, None if scope is None else spec["receipt"]["sha256"])
     config = source_model_config(plan)
     vocab = config.get("text_config", config)["vocab_size"]
     require(type(vocab) is int and int(gate_ids.max()) < vocab, "teacher gate_ids token outside vocabulary")
@@ -442,8 +496,9 @@ def streamed_teacher_arm(spec, base, output, *, device="cuda"):
             _record_window(windows, path, tokens, value)
             losses.append(value["nll"])
             samples.append(dict(token=token, logp=float(sample[token])))
-    ref = _write_teacher(output, scope, gate_ids, spec["gate_ids"]["sha256"], windows, identity | binding)
-    arm = _gold_arm(spec, scope, dict(device=str(device), **identity), binding, ref, losses, mode)
+    bound = _teacher_binding(spec, scope, model)
+    ref = _write_teacher(output, bound, gate_ids, spec["gate_ids"]["sha256"], windows, identity | binding)
+    arm = _gold_arm(spec, bound, dict(device=str(device), **identity), binding, ref, losses, mode)
     arm["metrics"]["greedy"] = samples
     write(output, "arm.json", codec.encoded(arm))
 
@@ -679,15 +734,18 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     from .kl_measurement import summarize_per_sequence_kl
     from .layer_config import PACT_V2_SERVED_VALIDATION_SCHEMA
 
-    require(scope.tessera_serve_mode == "resident", "Gold requires a resident Stage 2 scope")
+    # A plan-bound teacher has no scope here. Each student checks its runtime against the student's scope.
+    require((scope is None) == plan_bound_spec(spec), "only a plan-bound teacher runs without a Stage 2 scope")
+    require(scope is None or scope.tessera_serve_mode == "resident", "Gold requires a resident Stage 2 scope")
     ep = _expert_parallel(scope, plan)
-    require(matches_serving_scope(runtime, scope) and runtime["flags"] == scope.runtime_flags, "different Stage 2 runtime")
+    require(scope is None or matches_serving_scope(runtime, scope) and runtime["flags"] == scope.runtime_flags,
+            "different Stage 2 runtime")
     teacher = spec["kind"] == "teacher"
     mode = _reference_mode(plan, spec)
     require(not teacher or mode == TEACHER_REFERENCE_RESIDENT, "use streamed_teacher_arm for a streamed teacher")
-    gate_ids, binding, stage2, protocol, receipt_dir, scope = _stage4_gate(spec, base, plan, scope)
+    gate_ids, binding, stage2, protocol, receipt_dir, scope, source_sha = _stage4_gate(spec, base, plan, scope)
     ids, gate = gate_ids.tolist(), spec["gate_ids"]["sha256"]
-    require(runtime.get("built_extensions_sha256") == protocol.get("built_extensions_sha256"),
+    require(protocol is None or runtime.get("built_extensions_sha256") == protocol.get("built_extensions_sha256"),
             "served built extension bank differs from Stage 2")
     if teacher:
         model = plan.get("model")
@@ -704,6 +762,8 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         gold = read_pin(base,spec["teacher_logits"])
         gold_dir = pin(base,spec["teacher_logits"]).path.parent
         teacher_index(gold, scope, gate, ids, plan=plan, spec=spec)
+        require("runtime" not in gold or gold["runtime"].get("built_extensions_sha256")
+                == protocol.get("built_extensions_sha256"), "teacher built extension bank differs from Stage 2")
     windows, losses, kl = [], [], []
     native = fallback = 0
     if not teacher:
@@ -734,9 +794,9 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         native = sum(len(ops) for phase in coverage.values() for ops in phase["ranks"])
         head_dispatches = []
     graph_replay_ms = None
-    if scope.graph_mode == "full_replay":
+    if (runtime.get("graph_mode", "none") if scope is None else scope.graph_mode) == "full_replay":
         graph_rows, _ = forward([ids[0][:1]], mode="graph_whole", routes={})
-        _check_ranks(graph_rows, scope, "graph replay")
+        _check_ranks(graph_rows, scope, "graph replay", plan)
         require(all(type(row.get("graph_replays")) is int and row["graph_replays"] == 1
                         and type(row.get("whole")) in (int, float) and isfinite(row["whole"]) and row["whole"] > 0
                         for row in graph_rows),
@@ -781,9 +841,15 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
             _record_window(windows, path, tokens, value)
         else:
             kl.append(value["kl"])
-    teacher_ref = (_write_teacher(output, scope, gate_ids, gate, windows, dict(model=model, model_dtype=model_dtype))
-                   if teacher else spec["teacher_logits"])
-    arm = _gold_arm(spec, scope, runtime, binding, teacher_ref, losses, mode)
+    bound = _teacher_binding(spec, scope, source_sha)
+    if teacher:
+        identity = dict(model=model, model_dtype=model_dtype)
+        if scope is None:  # The students check these against their Stage 2 scope.
+            identity.update(binding, runtime=runtime)
+        teacher_ref = _write_teacher(output, bound, gate_ids, gate, windows, identity)
+    else:
+        teacher_ref = spec["teacher_logits"]
+    arm = _gold_arm(spec, bound, runtime, binding, teacher_ref, losses, mode)
     metrics = arm["metrics"]
     if graph_replay_ms is not None:
         arm["graph_replay_ms"] = graph_replay_ms

@@ -912,7 +912,8 @@ def test_sidecar_pins_and_stage4_requests(tmp_path, monkeypatch):
             "wire-embedding": dict(image=QWEN4_IMAGE), "capture-mtp": {}, "wire-mtp": dict(image=QWEN4_IMAGE)}
     arms = dict(gold=dict(kind="teacher"), baseline=dict(kind="uniform"), selected=dict(kind="pact"))
     docs = dict(plan={}, execution=dict(resources=dict(output_bytes=1)), draw=draw,
-                measurement=dict(canary="base", arms={"base": {}}), selection=dict(stage4=dict(arms=arms)))
+                measurement=dict(canary="base", arms={"base": {}}), selection=dict(stage4=dict(arms=arms)),
+                cases=dict(cases=dict(mixed=dict(objective="workload_ms"))))
     graph = plan_graph(monkeypatch, docs, tmp_path, "stage4", "commit", refs)
     assert graph.parents["wire-embedding"] == ("plan",)
     assert graph.parents["capture-mtp"] == ("plan", "capture-routes")
@@ -968,7 +969,11 @@ def test_sidecar_pins_and_stage4_requests(tmp_path, monkeypatch):
     assert fields["catalog"] == parents["wire"]["catalog"]
     assert (parents["capture-mtp"] | parents["wire-mtp"] | parents["capture"]).items() <= fields.items()
     parents.update(stage2=dict(scope={}, receipt={}), price=dict(prices=pinned("prices", {})), solve={})
-    assert "prices" not in prepare("stage4[gold]")["measurement"]
+    # The teacher binds the plan and the draw only, so it runs before Stage 2 and pricing.
+    assert graph.parents["stage4[gold]"] == ("plan", "capture-routes")
+    teacher = prepare("stage4[gold]")["measurement"]
+    assert not {"prices", "scope", "receipt"} & teacher.keys() and teacher["source_files"] == draw["source_files"]
+    assert not any(name.startswith("export-stage4") for name in graph.nodes)
     logits = pinned("logits", {})
     parents["stage4[gold]"] = dict(teacher_logits=logits)
     for arm in ("baseline", "selected"):
@@ -978,6 +983,118 @@ def test_sidecar_pins_and_stage4_requests(tmp_path, monkeypatch):
     del draw["capture-mtp"]
     with pytest.raises(ValueError, match="incomplete MTP"):
         plan_graph(monkeypatch, docs, tmp_path, "stage4", "commit", refs)
+
+
+def test_tiers_case_rows_and_stage4_exports(tmp_path, monkeypatch):
+    """One CPU, 2 MiB. Plan a tiered campaign, then run its solve join and bind each Stage 4 export."""
+    from prismaquant import pact_campaign_reconcile as controller
+    from prismaquant.pact_campaign import FRONTIER_SUMMARY_SCHEMA, join_solve
+    from prismaquant.pact_campaign_io import campaign_json
+
+    def pinned(name, data):
+        return absolute_pin(tmp_path, name, data)
+
+    blocks = [dict(module=n, members=[n], candidate_formats=[["f", "f"]]) for n in ("a", "b")]
+    topo = pinned("topo", dict(blocks=blocks))
+    plan = pinned("plan", dict(stacks={"b": {}}, expert_units={"b": dict(expert=0, rows=2, cols=3)},
+                               fixed_members={}, topology_sha256=topo["sha256"]))
+    refs = dict(plan_inputs=plan, topology=topo)
+    case = dict(objective="workload_ms")
+    tiers = dict(fp8=dict(price={}, report={}, cases=dict(a=case)), bw=dict(price={}, report={}, cases=dict(a=case, b=case)))
+    assignment = pinned("assignment", {"a": "f"})
+    arms = dict(gold=dict(kind="teacher"), control=dict(kind="uniform", uniform_endpoint="base", tier="fp8"),
+                pinned=dict(kind="uniform", assignment=assignment), point=dict(kind="pact", case="b", point_id="p"))
+    docs = dict(plan={}, execution=dict(resources=dict(output_bytes=1)), draw=dict(wire=dict(experts_per_shard=1)),
+                measurement=dict(canary="base", arms={"base": {}, "fit": {}}), selection=dict(stage4=dict(arms=arms)),
+                cases=dict(tiers=tiers, default_tier="bw"))
+    graph = plan_graph(monkeypatch, docs, tmp_path, "verify", "commit", refs)
+    parents, nodes = graph.parents, graph.nodes
+    common = ("plan", "capture", "wire")
+    assert parents["solve[bw]"] == ("price[bw]", "stage2", "solve[bw.a]", "solve[bw.b]")
+    assert parents["solve[fp8]"] == ("price[fp8]", "stage2") and "solve[fp8.a]" not in nodes
+    assert parents["stage4[gold]"] == ("plan",)
+    assert parents["export-stage4[pinned]"] == common
+    assert parents["export-stage4[control]"] == (*common, "uniform")
+    assert parents["export-stage4[point]"] == (*common, "solve[bw.b]")
+    assert parents["stage4[control]"][:3] == ("plan", "stage2", "price[fp8]")
+    assert parents["select"] == ("stage2", "price[bw]", "solve[bw]", "stage4")
+    for name in ("price[fp8]", "solve[bw.b]", "report[bw]", "export-stage4[point]"):
+        req = nodes[name].resource_req
+        assert (req.placement, req.gpus, req.cores) == ("x86_64", 0, 10)
+    for name in ("solve[bw]", "price", "solve", "report", "wire", "stage4"):
+        assert (nodes[name].resource_req.gpus, nodes[name].resource_req.cores) == (0, 1)
+    assert nodes["stage4[gold]"].resource_req.gpus == 1
+    docs["execution"]["stages"] = {"solve": dict(cores=4)}
+    assert plan_graph(monkeypatch, docs, tmp_path, "solve", "commit", refs).nodes["solve[bw.a]"].resource_req.cores == 4
+
+    # Each case row solves only its case. The join writes the summary that one full solve writes.
+    stage2 = dict(scope=pinned("scope", {}), receipt=pinned("receipt", {}))
+    price = dict(schedule=pinned("schedule", {}), prices=pinned("prices", {}))
+    rows, results = {}, {}
+    for name in ("a", "b"):
+        request = controller._prepare(docs, f"solve[bw.{name}]", {"price[bw]": price, "stage2": stage2})
+        assert request["cases"] == {name: case} and request["schedule"] == price["schedule"]
+        root = tmp_path / f"solve-{name}" / "result"
+        frontier = write(root, f"{name}/frontier.json", codec.encoded(dict(complete=True, points=[dict(point_id="p")])))
+        point = {k: write(root, f"{name}/p/{f}", codec.encoded({k: name}))
+                 for k, f in (("assignment", "assignment.json"), ("proposal", "replay_proposal.json"))}
+        results[name] = dict(status="optimal", frontier=frontier, points=dict(p=point))
+        write(root, "stage3_frontier_summary.json", codec.encoded(dict(
+            schema=FRONTIER_SUMMARY_SCHEMA, inputs=request, cases={name: results[name]})))
+        rows[f"solve[bw.{name}]"] = controller.accept("solve", request, root)
+    join = controller._prepare(docs, "solve[bw]", {"price[bw]": price, "stage2": stage2} | rows)
+    assert join["case_results"] == {n: str(tmp_path / f"solve-{n}" / "result") for n in ("a", "b")}
+
+    def run_stage(argv):
+        stage, spec, output = argv
+        assert stage == "join-solve"
+        join_solve(campaign_json(Path(spec).read_bytes()), Path(spec).parent, Path(output))
+
+    out = tmp_path / "join" / "stage"
+    controller._execute(run_stage, "solve", join, out)
+    summary = controller.accept("solve", join, out)["summary"]
+    assert Path(summary["path"]).read_bytes() == codec.encoded(dict(
+        schema=FRONTIER_SUMMARY_SCHEMA, inputs=join["solve"], cases=results))
+    with pytest.raises(ValueError, match="different solve request"):
+        controller.accept("solve", join | dict(solve=join["solve"] | dict(cases={"a": case})), out)
+    roster = controller._prepare(docs, "price", {"plan": refs, "price[fp8]": price, "price[bw]": price})
+    assert roster == dict(tiers=dict(fp8=price, bw=price))
+    controller._execute(None, "price", roster, tmp_path / "roster")
+    assert controller._doc(controller.accept("price", roster, tmp_path / "roster")["roster"]) == roster
+
+    # Each export reads its own assignment: pinned, from the endpoint's placement, or from its solved point.
+    wired = dict(plan=refs, capture=dict(hessian_reference=pinned("fit", {})), wire=dict(catalog=pinned("catalog", {})))
+    placements = pinned("placements", dict(base=dict(assignment=dict(path="assignment", sha256=assignment["sha256"]))))
+    sources = {"pinned": {}, "control": dict(uniform=dict(placements=placements)), "point": {"solve[bw.b]": rows["solve[bw.b]"]}}
+    for arm, extra in sources.items():
+        request = controller._prepare(docs, f"export-stage4[{arm}]", wired | extra)
+        exported = request["arms"][arm]["assignment"]
+        expected = assignment if arm != "point" else dict(results["b"]["points"]["p"]["assignment"],
+                                                          path=str(tmp_path / "solve-b/result/b/p/assignment.json"))
+        assert exported["sha256"] == expected["sha256"] and Path(exported["path"]) == Path(expected["path"])
+        assert request["measurement"]["catalog"] == wired["wire"]["catalog"]
+    manifest = pinned("export/checkpoint/tessera_serving_manifest.json", {})
+    export = dict(manifest=manifest, export_binding=pinned("binding", {}))
+    logits = pinned("logits", {})
+    request = controller._prepare(docs, "stage4[point]", dict(plan=refs, stage2=stage2, **{
+        "price[bw]": price, "solve[bw.b]": rows["solve[bw.b]"], "stage4[gold]": dict(teacher_logits=logits),
+        "export-stage4[point]": export}))
+    item = request["arms"]["point"]
+    assert item["checkpoint"] == str(tmp_path / "export/checkpoint") and item["teacher_logits"] == logits
+    assert item["frontier"]["sha256"] == results["b"]["frontier"]["sha256"]
+    assert request["measurement"]["prices"] == price["prices"]
+    arms["point"]["frontier"] = assignment
+    with pytest.raises(ValueError, match="pins differ from its export"):
+        controller._prepare(docs, "stage4[point]", dict(plan=refs, stage2=stage2, **{
+            "price[bw]": price, "solve[bw.b]": rows["solve[bw.b]"], "stage4[gold]": dict(teacher_logits=logits),
+            "export-stage4[point]": export}))
+    for bad, error in ((dict(tiers, **{"b.c": tiers["fp8"]}), "dot-free"), (tiers, "default_tier")):
+        with pytest.raises(ValueError, match=error):
+            controller._exact_tiers(dict(tiers=bad, **({"default_tier": "bw"} if error == "dot-free" else {})), b"{}")
+    raw = b'{"tiers": {"x": {"cases": {"c": {"balanced_selection": {"weight": 0.10000000000000000001}}}}}, "default_tier": "x"}'
+    doc = json.loads(raw)
+    controller._exact_tiers(doc, raw)
+    assert doc["tiers"]["x"]["cases"]["c"]["balanced_selection"]["weight"] == "0.10000000000000000001"
 
 
 def test_late_wire_dispatch_and_tail_admission(tmp_path, monkeypatch):

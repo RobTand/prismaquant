@@ -60,7 +60,9 @@ def unit_structures(operators, members, embedding=None):
 
 def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     from .kl_measurement import summarize_per_sequence_kl
-    from .pact_campaign_gold import campaign_export_metadata, matches_serving_scope, payload_accounting
+    from .pact_campaign_gold import (
+        TEACHER_REFERENCE_STREAMED, campaign_export_metadata, matches_serving_scope, payload_accounting, plan_bound_teacher,
+    )
     from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_bytes, read_pin, read_tensors, require, receipt_trace_digests, recorded_trace_digests, write
 
     from .pact_campaign_io import (
@@ -102,13 +104,19 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     teacher = read_pin(base, spec["teacher"])
     teacher_sha = teacher["metrics"]["teacher_logits_sha256"]
     gate = teacher["metrics"]["gate_ids_sha256"]
+    # A plan-bound teacher ran before Stage 2: bind its plan, gate and runtime to this scope here.
+    bound = plan_bound_teacher(teacher, "stage2_scope_digest")
     require(recorded_trace_digests(teacher["metrics"]) == binding
-            and (not binding or gate == evidence["gate_ids"]["sha256"]), "teacher differs from the selected traces")
+            and (not (binding or bound) or gate == evidence["gate_ids"]["sha256"]), "teacher differs from the selected traces")
     require(teacher["kind"] == "teacher" and teacher["verdict"] == "pass"
             and teacher["teacher_logits"]["sha256"] == teacher_sha
             and teacher["model_sha256"] == scope.checkpoint_sha256
-            and teacher["stage2_scope_digest"] == scope.digest(), "teacher or Stage 2 scope differs")
-    require(matches_serving_scope(teacher["runtime"], scope), "teacher runtime differs")
+            and (teacher["plan_inputs_sha256"] == scope.profile_sha256 if bound
+                 else teacher["stage2_scope_digest"] == scope.digest()), "teacher or Stage 2 scope differs")
+    streamed = bound and teacher.get("teacher_reference_mode") == TEACHER_REFERENCE_STREAMED
+    require(teacher["runtime"].get("reference_mode") == TEACHER_REFERENCE_STREAMED if streamed else
+            matches_serving_scope(teacher["runtime"], scope)
+            and (not bound or teacher["runtime"]["flags"] == scope.runtime_flags), "teacher runtime differs")
     emb = plan.get("embedding", {})
     roles = unit_structures(scope.operators, priced["members"], emb)
     rows, arms = {}, {}
