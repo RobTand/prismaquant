@@ -32338,6 +32338,8 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/commingling_receipt",
         "//:prismaquant/digests",
+        "//:prismaquant/model_profiles/__init__",
+        "//:prismaquant/model_profiles/registry",
         "//:prismaquant/ngram_source",
         "//:prismaquant/pact_campaign_io",
         "//:prismaquant/pact_campaign_offload",

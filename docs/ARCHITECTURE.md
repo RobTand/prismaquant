@@ -26352,8 +26352,6 @@ The default rendezvous uses the first host and port 29500. Set `execution.distri
 Single-host launches keep `--network=none`. A serving row must cover every rank.
 CPU joins use one node. The Stage 2 receipt counts storage owners in `tensor_parallel`.
 The controller checks every world rank and the runtime TP and EP dimensions against the plan.
-Prices check the world ranks against `protocol.parallelism` and slice tensors by `plan.tensor_parallel` only
-(`price_tp_degree` in `prismaquant/pact_campaign_prices.py`).
 See `prismaquant/pact_campaign_reconcile.py:173`, `prismaquant/pact_campaign_reconcile.py:586`
 and `prismaquant/pact_campaign_reconcile.py:596`.
 For file-backed tables, prepare the body source and shared proof before export.
@@ -27419,6 +27417,8 @@ The dense FP8 T2 menu includes R1024 as the uniform FP8 control and R1088 as a s
 `join-stage2` assembles their
 rank-local censuses and matched A/A trials into the commingling receipt.
 Boundary prices and `trace.json` key each physical boundary by its topology structural edge class (`<left.group_name>-><right.group_name>`, rejecting missing or `->`-containing `group_name`s), pooling repeated layer occurrences per rep weighted by physical occurrence count while refusing heterogeneous `(structure, role_rows, columns)` geometry under one `(rank, group_name)` and subtracting the full physical edge sequence (with multiplicity) from each arm's checkpoint residual; `assemble_prices` verifies the physical module order in `trace.json` against the protocol-sealed Stage 2 trials for every arm and rank and fails closed if `trace.json` edge classes disagree with the planned topology's `group_name`s (#5987).
+`assemble_prices` checks the Stage 2 world ranks (TP x EP storage owners) against `protocol.parallelism`.
+It slices tensors by `plan.tensor_parallel` only (`price_tp_degree` in `prismaquant/pact_campaign_prices.py`).
 Stage 2 join, pricing, and selection check the measured image against the plan's pinned image when present.
 They check image qualification for the plan's architectures even when the plan leaves the image open.
 Current pricing requires the Stage 2 plan even when the price spec omits the topology.

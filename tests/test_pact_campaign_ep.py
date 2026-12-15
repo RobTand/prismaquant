@@ -228,6 +228,134 @@ def test_prices_bind_expert_parallel_world_ranks(tmp_path):
             price_tp_degree(plan | change, scope, protocol)
 
 
+def test_routed_ep2_prices_keep_world_rank_vectors(tmp_path):
+    """One CPU, 64 MiB. TP=1, EP=2: one routed stack of 2 experts; each rank holds one expert."""
+    import torch
+    from safetensors.torch import save
+    from prismaquant.commingling_receipt import ComminglingScope
+    from prismaquant.digests import DIRECT_ASCII_STRICT as codec
+    from prismaquant.model_profiles import profile_from_config
+    from prismaquant.pact_campaign_io import campaign_json, read_pin, write
+    from prismaquant.pact_campaign_plan import format_entry
+    from prismaquant.pact_campaign_prices import assemble_prices
+    from prismaquant.pact_campaign_receipt import assemble_stage2
+    from prismaquant.pact_campaign_report import file_ref
+    from prismaquant.tessera_runtime_contract import installed_runtime_snapshot
+    from tests.pact_v2_fixtures import BF, QWEN4_ARCH, QWEN4_CODE, QWEN4_IMAGE
+
+    def put(name, value):
+        return write(tmp_path, name, codec.encoded(value))
+
+    fmt, moe = BF + "_R1024", "model.layers.0.mlp.experts"
+    roles = [dict(expert=e, role=f"{p}_proj", tensor=f"{moe}.{e}.{p}_proj.weight", rows=256, cols=256, q256=1024,
+                  group="w2" if p == "down" else "w13", storage_expert=e, wire=f"{moe}.{e}.{p}_proj.wire",
+                  cached_blob_sha256=f"{e}{i}" * 32, blob_bytes=40 + 3 * e + i)
+             for e in range(2) for i, p in enumerate(("gate", "up", "down"))]
+    units = [r["tensor"].removesuffix(".weight") for r in roles]
+    block = dict(layer_index=0, module=moe, members=units, group_name=moe, operator_suffix=moe, input_alias="input",
+                 candidate_formats=[[fmt, fmt]])
+    topo = put("topology", dict(blocks=[block], edges=[], fixed_wire_manifest={}, fixed_resident=[5, 5]))
+    plan = dict(_ep_plan(), stacks={moe: dict(layer=0, experts=2, source=moe)}, topology_sha256=topo["sha256"],
+                architectures=[QWEN4_ARCH], fixed_members={}, source_keys={}, producer_modules={},
+                expert_units={u: dict(tensor=u + ".weight") for u in units}, format_entries={fmt: format_entry(fmt)})
+    plan["runtime_modules"] = {moe: profile_from_config(plan).to_vllm_internal_name(moe)}
+    files = put("files", {"model": "1" * 64})
+    inputs = dict(plan_inputs=put("plan", plan), topology=topo, source_files=files, image=QWEN4_IMAGE,
+                  fit_ids=write(tmp_path, "fit", save({"input_ids": torch.tensor([[1]])})),
+                  gate_ids=write(tmp_path, "gate", save({"input_ids": torch.tensor([[2]])})))
+    traces = write(tmp_path, "traces", save({"fit.layers.0.topk_ids": torch.tensor([[[0, 1]]])}))
+    capture = put("capture", dict(inputs=inputs, routing_traces=traces))
+    measurement = dict(source_files_sha256=files["sha256"], split="fit", ids_sha256=inputs["fit_ids"]["sha256"],
+                       routing_sha256=traces["sha256"], route_capture_sha256=capture["sha256"],
+                       plan_inputs_sha256=inputs["plan_inputs"]["sha256"], reps=8,
+                       phases={"decode": dict(windows=[0], context_length=1)})
+    runtime = dict(**QWEN4_CODE, tp=1, ep=2, ep_size=2, world_size=2, flags={}, packages={}, execution_mode="eager",
+                   decode_once="0", contract_sha256=installed_runtime_snapshot().sha256,
+                   image_digest=QWEN4_IMAGE.split("@")[1])
+    container = sum(r["blob_bytes"] for r in roles)
+    fit = dict(tp_size=1, ep_size=2, ranks=[dict(rank=0), dict(rank=1)])
+    manifest = put("manifest", dict(modules={moe: dict(family="TESSERA_BF16", roles=roles, container_bytes=container,
+                                                       source_layout="unpacked_per_expert")},
+                                    totals=dict(per_rank=fit, on_disk_bytes=container)))
+    frames = [{moe: {r["wire"]: dict(bytes=r["blob_bytes"]) for r in roles if r["expert"] == e}} for e in range(2)]
+    local = [{moe: [e]} for e in range(2)]
+    ranks = [dict(rank=r, tp_rank=0, ep_rank=r, local_expert_ids=local[r], rank_frames_sha256=codec.sha256(frames[r]))
+             for r in range(2)]
+    export = put("export", dict(manifest_sha256=manifest["sha256"], plan_inputs_sha256=measurement["plan_inputs_sha256"],
+                                source_files_sha256=files["sha256"], rank_frames=frames,
+                                parallelism=dict(tp_size=1, ep_size=2, world_size=2, ranks=ranks)))
+    arm = dict(manifest=manifest, export_binding=export, census=[], trials=[])
+    launch = dict(symbol="kernel", decoder="decoder", platform="sm_121", contract="bf16_unquantized",
+                  policy="TESSERA_BF16:resident", shape="M1:N512:K256", state="served", reason=None)
+    wire_bytes = [sum(f["bytes"] for f in frame[moe].values()) for frame in frames]
+    for rank in range(2):
+        prefix = "rank1/" if rank else ""
+        key = f"{prefix}{fmt}/{moe}"
+        op = dict(rank=rank, modules=[moe], family=BF, structure="routed_moe", activation_contract="bf16_unquantized",
+                  quantizer="bf16_unquantized", role_order=units, role_rows=[256] * 6, columns=256,
+                  reference_rungs=[1024] * 6, alias="input", launches={"decode": ["kernel", "decoder"]})
+        backings = [dict(rank=rank, backing=name, byte_count=size, owners=[dict(operator=owner, module=name, tensor="weight")])
+                    for name, size, owner in [("norm", 5, prefix + "stock"), (moe, 10 + rank, key)]]
+        worker = dict(world_size=2, world_rank=rank, tp_size=1, tp_rank=0, ep_size=2, ep_rank=rank, host=f"worker-{rank}",
+                      global_expert_order={moe: [0, 1]}, local_expert_ids=local[rank],
+                      local_expert_map_sha256=codec.sha256(local[rank]))
+        census = put(f"census-{rank}", dict(
+            worker, rank=rank, runtime=runtime, graph_mode="none", peak_memory_bytes=20 + rank, arm="fit",
+            measurement=measurement, placement=dict(layout="uniform"), isolated_stream_prime_cycles=1000,
+            operators={key: op}, fixed_modules=["norm"], backings=backings, resident_cuda_bytes=15 + rank,
+            export_binding_sha256=export["sha256"], checkpoint_manifest_sha256=manifest["sha256"],
+            rank_frames_sha256=codec.sha256(frames[rank]), rank_wire_bytes={moe: wire_bytes[rank]},
+            wire_container_bytes={moe: container}, launch_records={"decode": {moe: launch}},
+            native_extensions={"fixture.so": "b" * 64}, collective_bytes=0))
+        arm["census"].append(census)
+        draw = dict(isolated={moe: 4 + rank}, whole=4 + rank, left={}, right={}, joined={})
+        rows = [dict(phase="decode", rep=i, order=[moe], A=draw, B=draw) for i in range(8)]
+        arm["trials"].append(put(f"trial-{rank}", dict(census_sha256=census["sha256"], prime_cycles=1000,
+                                                       measurement=measurement, rows=rows)))
+    out = tmp_path / "stage2"
+    assemble_stage2(dict(inputs, routing_traces=traces, route_capture=capture, capture_image=QWEN4_IMAGE,
+                         arms={"fit": arm}, scope=dict(checkpoint_kind="checkpoint", ep=2)), tmp_path, out)
+    receipt = campaign_json((out / "commingling_penalties.json").read_bytes())
+    assert receipt["scope"]["tensor_parallel"] == 2
+    catalog = put("catalog", {"catalog": {fmt: {u: dict(blob_sha256=r["cached_blob_sha256"], blob_bytes=r["blob_bytes"],
+                                                        source_wire_sha256=r["cached_blob_sha256"])
+                                                for u, r in zip(units, roles)}}})
+    b2 = put("b2", dict(plan_inputs_sha256=inputs["plan_inputs"]["sha256"], weights_sha256="1" * 64,
+                        routing_traces_sha256=traces["sha256"], fit_ids_sha256=inputs["fit_ids"]["sha256"], total_seqs=1,
+                        k_probes=1, seed_base=42, seq_len=1, token_scope="fixture", probe_distribution="fixture",
+                        temperature=1, components=["W", "A", "WA"],
+                        per_unit={u: {fmt: dict(b2=i, shape=[256, 256], wire_sha256=r["cached_blob_sha256"])}
+                                  for i, (u, r) in enumerate(zip(units, roles))}))
+    spec = dict(plan_inputs=inputs["plan_inputs"], topology=topo, receipt=file_ref(out / "commingling_penalties.json"),
+                scope=put("scope", receipt["scope"]), catalog=catalog, sensitivity=[b2], image=QWEN4_IMAGE,
+                runtime_contract=write(tmp_path, "contract", installed_runtime_snapshot().raw), trial_evidence="trace")
+
+    def qualify(*args, **kwargs):
+        return dict(agreement=dict(agrees=True), problems=[], platform="sm_121")
+    assemble_prices(spec, tmp_path, tmp_path / "prices", qualify, lambda info: None)
+    prices = campaign_json((tmp_path / "prices/prices.json").read_bytes())
+    schedule = campaign_json((tmp_path / "prices/schedule.json").read_bytes())
+    assert prices["uniform_endpoints"]["fit"]["resident_by_rank"] == [15, 16]
+    assert prices["rank_wire_bytes"][f"{fmt}/{moe}"] == {"0": wire_bytes[0], "1": wire_bytes[1]}
+    assert schedule["fixed_resident"] == [5, 5] and prices["quantizable_params"] == 6 * 256 * 256
+
+    # Seal a protocol that claims TP=2: the price gate refuses it.
+    evidence = receipt["evidence"]
+    protocol = read_pin(out, evidence["protocol"])
+    protocol["parallelism"]["tp_size"] = 2
+    evidence["protocol"] = write(out, "forged-protocol.json", codec.encoded(protocol))
+    receipt["scope"]["protocol_sha256"] = evidence["protocol"]["sha256"]
+    backings = read_pin(out, evidence["resident_tensors"])
+    backings["scope_sha256"] = ComminglingScope.parse(receipt["scope"]).digest()
+    evidence["resident_tensors"] = write(out, "forged-backings.json", codec.encoded(backings))
+    write(out, "forged-receipt.json", codec.encoded(receipt))
+    forged = file_ref(out / "forged-receipt.json")
+    with pytest.raises(ValueError, match="price parallelism differs from Stage 2"):
+        assemble_prices(spec | dict(receipt=forged, scope=put("forged-scope", receipt["scope"])), tmp_path,
+                        tmp_path / "refused", qualify, lambda info: None)
+    assert not (tmp_path / "refused/schedule.json").exists()
+
+
 def test_report_accepts_profile_topology_with_tp_header_estimates(tmp_path):
     from types import SimpleNamespace
     from prismaquant.digests import DIRECT_ASCII_STRICT as codec
