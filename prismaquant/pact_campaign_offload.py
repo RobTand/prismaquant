@@ -340,17 +340,20 @@ def mtp_source_identities(plan, base, override, source_files, identities):
 
     stamp = mtp_source_stamp(override)
     require(stamp["files"].keys() <= source_files.keys(), "MTP source files must be plan source shards")
-    digests = {}
+    raw = {}
     for name in ("config.json", INDEX):
         try:
             with os.fdopen(open_regular(str(base / override["directory"] / name)), "rb") as handle:
-                digests[name] = bytes_sha256hex(handle.read())
+                raw[name] = handle.read()
         except FileNotFoundError:
             require(name == INDEX, "MTP source has no config.json")
-    require(digests["config.json"] == plan["config_sha256"] and digests.get(INDEX) == plan["index_sha256"],
+    require(bytes_sha256hex(raw["config.json"]) == plan["config_sha256"]
+            and (bytes_sha256hex(raw[INDEX]) if INDEX in raw else None) == plan["index_sha256"],
             "MTP source config or index differs from the plan source")
+    # The checkpoint's capabilities name its MTP prefixes. The config is the plan's own config.
+    config = campaign_json(raw["config.json"])
     _, mapping, new = read_mtp_source(plan, base, override)
-    mtp = {key for key in identities.keys() | new.keys() if optional_component(key) == "mtp"}
+    mtp = {key for key in identities.keys() | new.keys() if optional_component(key, config) == "mtp"}
     require(mtp and mtp <= new.keys() & identities.keys(), "MTP source shards must hold every passthrough MTP tensor")
     old = passthrough_identity(Path(plan["model"]), mapping, mapping)
     changed = sorted(key for key in new if key not in mtp and old[key] != new[key])

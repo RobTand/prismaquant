@@ -957,20 +957,25 @@ def test_package_refuses_unsafe_mtp_source(tmp_path, monkeypatch, capsys, damage
     assert not (tmp_path / "hf").exists()
 
 
-@pytest.mark.parametrize("damage", [None, "one-shard", "two-shards", "index", "quantized-body", "fifo"])
+@pytest.mark.parametrize("damage", [None, "one-shard", "two-shards", "index", "quantized-body", "fifo", "config-prefix"])
 def test_indexed_mtp_source_needs_every_mtp_shard(tmp_path, damage):
     from prismaquant.pact_campaign_offload import mtp_source_identities, passthrough_identity
 
     shards = {"a.safetensors": ("mtp.a.weight", "body.a.weight"), "b.safetensors": ("mtp.b.weight", "body.b.weight"),
               "c.safetensors": ("mtp.c.weight",)}
+    # The default prefixes call model.mtp.* an MTP tensor. The DeepSeek-V4.1 capabilities name only mtp.*.
+    config = codec.encoded(dict(architectures=["DeepseekV41ForCausalLM"], model_type="deepseek_v41")) if (
+        damage == "config-prefix") else b'{"architectures": []}'
+    if damage == "config-prefix":
+        shards["c.safetensors"] += ("model.mtp.d.weight",)
     mapping = {key: name for name, keys in shards.items() for key in keys}
     model, source = tmp_path / "model", tmp_path / "update"
     for root, step in ((model, 1), (source, -1)):
         root.mkdir()
-        (root / CONFIG).write_bytes(b'{"architectures": []}')
+        (root / CONFIG).write_bytes(config)
         (root / WEIGHT_INDEX).write_bytes(codec.encoded(dict(weight_map=mapping)) + b" " * (root == source and damage == "index"))
         for name, keys in shards.items():
-            save_file({key: np.arange(4, dtype=np.float16)[::step if key.startswith("mtp.") else 1].copy()
+            save_file({key: np.arange(4, dtype=np.float16)[::step if key.startswith(("mtp.", "model.mtp.")) else 1].copy()
                        + (root == source and damage == "quantized-body" and key == "body.b.weight") for key in keys},
                       root / name)
     if damage == "fifo":
@@ -990,6 +995,7 @@ def test_indexed_mtp_source_needs_every_mtp_shard(tmp_path, damage):
                    for key in ("mtp.a.weight", "mtp.b.weight", "mtp.c.weight"))
         return
     error = {"index": "config or index differs", "quantized-body": "changes non-MTP tensors ['body.b.weight']",
+             "config-prefix": "changes non-MTP tensors ['model.mtp.d.weight']",
              "fifo": "staged input must be a regular file"}.get(damage, "hold every passthrough MTP tensor")
     with pytest.raises(ValueError, match=re.escape(error)):
         mtp_source_identities(*args)
