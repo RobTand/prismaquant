@@ -18571,6 +18571,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:experiments/alloc_lead_asd/launch",
+        "//:experiments/stream_row_head_640/entry",
         "//:pqtel/__init__",
         "//:prismaquant/__init__",
         "//:prismaquant/campaign_container_spec",
@@ -18586,6 +18587,7 @@ pq_py_test(
         "//:prismaquant/rust_engines",
         "//:prismaquant/serving_profile_data",
         "//:prismaquant/shipcard",
+        "//:prismaquant/tessera_campaign",
         "//:prismaquant/tessera_contract_resource",
         "//:prismaquant/tessera_hessian",
         "//:prismaquant/tessera_runtime_contract",
@@ -27034,6 +27036,33 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "test_per_candidate_scale_group_k_lib",
+    srcs = [
+        "test_per_candidate_scale_group_k.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/activation_operators",
+        "//:prismaquant/commingling_receipt",
+        "//:prismaquant/digests",
+        "//:prismaquant/format_registry",
+        "//:prismaquant/pact_campaign_plan",
+        "//:prismaquant/pact_campaign_roles",
+        "//:prismaquant/pact_platform_tiers",
+        "//:prismaquant/pact_v2_binder",
+        "//:prismaquant/pact_v2_mixed_domain",
+        "//:prismaquant/pact_v2_schedule_builder",
+        "//:prismaquant/tessera_formats",
+        "//:prismaquant/tessera_legal_domain",
+        ":pact_mixed_fixtures",
+        ":pact_timing_fixtures",
+        ":pact_v2_fixtures",
+        "@pq_pip//pytest",
+        "@pq_pip//tessera_quant",
+    ],
+)
+
 pq_py_test(
     name = "test_spill_readplan_metadata_2115",
     path = "tests/test_spill_readplan_metadata_2115.py",
@@ -29382,6 +29411,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/layer_streaming",
+        "//:prismaquant/pact_campaign_plan",
         "//:prismaquant/pact_campaign_wire",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
@@ -39749,6 +39779,23 @@ pq_py_library(
         "//:tools/rebind_t4_qualified_results",
         "@pq_pip//pytest",
     ],
+)
+
+pq_py_test(
+    name = "test_per_candidate_scale_group_k",
+    path = "tests/test_per_candidate_scale_group_k.py",
+    library = ":test_per_candidate_scale_group_k_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_test(

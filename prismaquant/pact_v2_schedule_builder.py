@@ -11,7 +11,6 @@ from itertools import chain, pairwise
 from math import ceil, floor
 from pathlib import Path
 
-from .activation_operators import candidate_activation, resolve_activation_contract
 from .commingling_receipt import (
     COMMINGLING_RECEIPT_SCHEMA, BoundaryRow, CheckpointRow, ComminglingReceipt, ComminglingScope,
     EvidenceRef, FusedAdditiveModel, LatencyPrice, RateBracketModel, ResidentInventoryRow, RoutedClassAdditiveModel,
@@ -204,12 +203,9 @@ class _MeasuredOptions:
             parsed = parse_tessera_format_name(fmt, structure=self.scope.structure)
             ranks = self.shards.get(module)
             check.require(parsed and ranks, f"unattested fixed Tessera frame {module}/{fmt}")
-            family, rung = parsed
-            families.add(family.name)
-            operator = resolve_activation_contract(family.name, candidate_activation(fmt))
+            families.add(parsed[0].name)
             for choices in ranks.values():
-                matches = [key for (name, rungs, activation), key in choices.items()
-                           if name == family.name and activation == operator and rungs == (rung,) * len(rungs)]
+                matches = [key for key in choices.values() if set(self.scope.operators[key].formats) == {fmt}]
                 check.require(len(matches) == 1, f"unattested or ambiguous fixed Tessera frame {module}/{fmt}")
                 owners.append((matches[0], module))
             total += self.frame_bytes(module, fmt)
@@ -225,7 +221,7 @@ class _MeasuredOptions:
     def bindings(self, reader, key, fmt, alias):
         op = _price_entry(self.scope.operators, key, "operator")
         check.require(reader.module in op.modules and op.alias == alias, f"{key}: module or input alias differs from scope")
-        check.require(len(reader.members) == len(op.role_order) and all(fmt == op.candidate(r) for r in op.reference_rungs),
+        check.require(len(reader.members) == len(op.role_order) and set(op.formats) == {fmt},
                       f"{key}: format or role order width differs from scope")
         for rank in sorted(self.shards[reader.module]):
             yield OperatorUse(self.rank_operator(op, (reader.module,), rank), reader.module, reader.members)

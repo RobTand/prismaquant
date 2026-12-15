@@ -844,3 +844,37 @@ def test_hout_subset_preserves_manifest_and_vector_checks(tmp_path, monkeypatch,
                    torch.tensor([1., 0., 3.])):
         selected["z"] = vector
         refuse("finite, strictly positive weight")
+
+
+def test_equal_rate_scale_groups_do_not_share_wires_or_fits(tmp_path, monkeypatch):
+    """One CPU, 256 MiB. Use the same source and activation for both scales."""
+    from types import SimpleNamespace
+    from tessera import export, export_serving
+    from prismaquant.pact_campaign_plan import format_entry
+
+    save_file({"u.weight": torch.ones(32, 64, dtype=torch.bfloat16)}, tmp_path / "w.safetensors")
+    fmts = ["TESSERA_E2M1_K2_R512_S64", "TESSERA_E2M1_K2_R512_S16"]
+    plan = dict(model=str(tmp_path), tensor_parallel=1, source_keys={"u":"u.weight"}, scale_group_k=32,
+                format_entries={f:format_entry(f) for f in fmts}, producer_modules={"u":"u"}, runtime_modules={"u":"u"},
+                stacks={}, expert_units={})
+    parts = {"u.weight":[SimpleNamespace(row_offset=0, source_rows=32, role="u")]}
+    monkeypatch.setattr(wire, "_dense_roles", lambda *a: (parts, {}))
+    monkeypatch.setattr(wire, "_write_role", lambda out, filename, blob, identity: dict(blob=blob))
+    def identity(producer, role, name, routed, grid, rate, *, activation, **options):
+        return dict(recipe=dict(grid=grid.name, q256=rate, **options))
+    def prepare(batch, *, grid, scale_group_k, with_diagonals):
+        return [bytes(w.numel() // (2 * scale_group_k)) for w in batch]
+    scores = []
+    def encode(batch, *, scale_group_k, initial_lut_scales, column_importance, **options):
+        scores.extend(column_importance)
+        return [(SimpleNamespace(blob=bytes([scale_group_k]) + plane),) for plane in initial_lut_scales]
+    monkeypatch.setattr(export_serving, "cached_input_identity", identity)
+    monkeypatch.setattr(export, "prepare_initial_lut_scales", prepare, raising=False)
+    monkeypatch.setattr(export, "prepare_column_importance_scores", lambda batch, **kw: [object() for w in batch], raising=False)
+    monkeypatch.setattr(export, "encode_linears_planes", encode)
+    catalog = wire._encode_module(plan, {}, tmp_path, tmp_path, "cpu", "u", ["u"], fmts,
+                                  SimpleNamespace(for_unit=lambda *a, **kw: {}), ({}, {"u.weight":"w.safetensors"}))
+    coarse, fine = [catalog[f]["u"] for f in fmts]
+    assert coarse["weight_wire_key"] != fine["weight_wire_key"]
+    assert coarse["blob"] == b"\x40" + bytes(16) and fine["blob"] == b"\x10" + bytes(64)
+    assert len(set(scores)) == 2

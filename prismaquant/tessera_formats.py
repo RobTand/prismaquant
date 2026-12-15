@@ -61,6 +61,8 @@ import re
 import threading
 from typing import TYPE_CHECKING
 
+from .activation_operators import LUT_SCALE_GROUP_K, base_rate_format, candidate_scale_group_k
+
 if TYPE_CHECKING:
     from tessera.export import WireRecipe
 
@@ -165,7 +167,6 @@ SUPERBLOCK_WEIGHTS = 256
 #: refinement per half of 16.  A flat 0.5 bits per position on top of the body.
 #: Priced here so the allocator never has to know the layout.
 SCALE_PLANE_BITS_Q256 = Q256_UNIT // 2
-LUT_SCALE_GROUP_K = (16, 32, 64, 128, 256)
 
 
 def lut_scale_bits_q256(scale_group_k: int = 16) -> int:
@@ -747,13 +748,24 @@ def _resolved_recipe(
     )
 
 
+def pricing_family(family, rate, scale_group_k):
+    """Resolve a family or a full candidate for the shape accountants."""
+    if isinstance(family, str) and "_R" in family:
+        base, _, rung = base_rate_format(family).rpartition("_R")
+        k = candidate_scale_group_k(family)
+        if (rate is not None and int(rung) != rate) or (k and scale_group_k not in (None, k)):
+            raise TesseraFormatError(f"conflicting rate or scale_group_k for {family}")
+        family, scale_group_k = base, k or scale_group_k
+    return get_tessera_family(family), 16 if scale_group_k is None else scale_group_k
+
+
 def wire_overhead_q256(
-    spec: "TesseraFamily",
+    spec: "str | TesseraFamily",
     span: "int | None" = None,
     scale_plane: "str | None" = None,
     *,
     recipe: "WireRecipe | None" = None,
-    scale_group_k: int = 16,
+    scale_group_k: int | None = None,
     shape: "Sequence[int] | None" = None,
     rung: "int | None" = None,
 ) -> Fraction:
@@ -810,6 +822,7 @@ def wire_overhead_q256(
     At ``span=1, s6b`` the block-plane term is the half-bit every pre-minor-1
     figure carried.
     """
+    spec, scale_group_k = pricing_family(spec, rung, scale_group_k)
     wire = _resolved_recipe(spec, recipe, span, scale_plane, rung)
     if wire.span < 1:
         raise TesseraFormatError(f"span must be positive, got {wire.span}")
@@ -1365,7 +1378,7 @@ def artifact_bpp(
     scale_plane: "str | None" = None,
     *,
     recipe: "WireRecipe | None" = None,
-    scale_group_k: int = 16,
+    scale_group_k: int | None = None,
     shape: "Sequence[int] | None" = None,
 ) -> Fraction:
     """Bits per position the artifact weighs: body, completion, wire overhead.
@@ -1414,7 +1427,7 @@ def artifact_bpp(
     honest one overprices it by the same amount.  The size is what the
     accountant writes, and the accountant now follows the spend.
     """
-    spec = get_tessera_family(family)
+    spec, scale_group_k = pricing_family(family, body_rate_q256, scale_group_k)
     wire = _resolved_recipe(spec, recipe, span, scale_plane, body_rate_q256)
     validate_body_rate_q256(spec, body_rate_q256, recipe=wire)
     cap_q256 = Fraction(family_rate_cap(spec, wire) * Q256_UNIT, spec.arity)
@@ -1754,8 +1767,8 @@ def parse_tessera_format_name(
     """
     if not isinstance(name, str):
         return None
-    from .activation_operators import candidate_activation, resolve_activation_contract, weight_format
-    match = _FORMAT_NAME.match(weight_format(name))
+    from .activation_operators import candidate_activation, resolve_activation_contract
+    match = _FORMAT_NAME.match(base_rate_format(name))
     if match is None:
         return None
     base, arity, rung = match.group(1), int(match.group(2)), int(match.group(3))
@@ -1888,9 +1901,9 @@ def fused_shared_signature(
     """
     if not isinstance(fmt, str):
         return None
-    from .activation_operators import candidate_activation, resolve_activation_contract, weight_format
+    from .activation_operators import candidate_activation, resolve_activation_contract
 
-    match = _FORMAT_NAME.match(weight_format(fmt))
+    match = _FORMAT_NAME.match(base_rate_format(fmt))
     if match is None:
         return None
     base, arity, rung = match.group(1), int(match.group(2)), int(match.group(3))
@@ -1973,7 +1986,7 @@ def format_promotion_class(fmt: object) -> str:
         return str(fmt)
     from .activation_operators import candidate_activation, weight_format
 
-    match = _FORMAT_NAME.match(weight_format(fmt)) or _GROUP_NAME.match(weight_format(fmt))
+    match = _FORMAT_NAME.match(base_rate_format(fmt)) or _GROUP_NAME.match(weight_format(fmt))
     if match is None:
         return fmt
     family = f"TESSERA_{match.group(1)}_K{int(match.group(2))}"

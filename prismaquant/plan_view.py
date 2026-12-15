@@ -26,7 +26,7 @@ _check = Contract()
 _Doc = Mapping[str, Any]
 _Shape = tuple[int, int]
 _Kind = Literal["body", "lm_head", "embed_tokens", "mtp", "passthrough"]
-_role_formats: Callable[[_Doc, dict[str, str]], tuple[dict[str, str], str]] = roles.module_role_formats
+_role_formats: Callable[..., tuple[dict[str, str], str]] = roles.module_role_formats
 _check_owners: Callable[[dict[str, tuple[str, str]]], None] = roles.require_distinct_block_owners
 _component: Callable[[str], str | None] = roles.optional_component
 
@@ -143,7 +143,7 @@ def _body_members(plan: _Doc, profile: _Doc | None, topology: _Doc | None) -> di
     return grouped
 
 
-def _manifest_roles(info: _Doc, tensors: dict[str, str]) -> tuple[dict[str, str], dict[str, _Shape]]:
+def _manifest_roles(info: _Doc, tensors: dict[str, str], candidates: Sequence[str]) -> tuple[dict[str, str], dict[str, _Shape]]:
     shapes: dict[str, _Shape] = {}
     for tensor, parts in groupby(info["roles"], key=lambda r: r["tensor"]):
         if tensor not in tensors or tensors[tensor] in shapes:
@@ -161,12 +161,13 @@ def _manifest_roles(info: _Doc, tensors: dict[str, str]) -> tuple[dict[str, str]
         shapes[tensors[tensor]] = rows, k
     if tuple(shapes) != tuple(tensors.values()):
         raise ValueError("manifest members differ from the plan")
-    formats, _ = _role_formats(info, tensors)
+    formats, _ = _role_formats(info, tensors, candidates=candidates)
     return formats, shapes
 
 
 def _entry_format(entry: _Doc) -> str:
-    return candidate_format(f"{grid_family(entry['grid'])}_R{entry['q256']}", entry.get("activation_contract"))
+    return candidate_format(f"{grid_family(entry['grid'])}_R{entry['q256']}", entry.get("activation_contract"),
+                            scale_group_k=entry.get("scale_group_k"))
 
 
 def _vocabulary_partition(rows: int, tp: int, rank: int) -> tuple[int, int, int]:
@@ -282,7 +283,8 @@ def _frames(plan: _Doc, profile: _Doc | None, manifest: _Doc | None, topology: _
             fmt = embedding["reference_format"]
             if manifest is not None:
                 info = manifest["modules"].get(owner)
-                fmt = _role_formats(info, {sources[owner]: owner})[0][owner] if info is not None else "BF16"
+                fmt = (_role_formats(info, {sources[owner]: owner}, candidates=embedding["formats"])[0][owner]
+                       if info is not None else "BF16")
             if fmt not in embedding["formats"]:
                 raise ValueError("unplanned embedding format")
             if fmt == "BF16":
@@ -321,6 +323,8 @@ def _frames(plan: _Doc, profile: _Doc | None, manifest: _Doc | None, topology: _
         raise ValueError("unknown resident price owner")
 
     layers = {b["module"]: b["layer_index"] for b in (topology or {}).get("blocks", ()) if "layer_index" in b}
+    menus = {b["module"]: tuple(f for _, f in b["candidate_formats"])
+             for b in (topology or {}).get("blocks", ()) if b.get("candidate_formats")}
     frames = []
     for m, names in members.items():
         if not names:
@@ -331,7 +335,8 @@ def _frames(plan: _Doc, profile: _Doc | None, manifest: _Doc | None, topology: _
         if manifest is not None and m != raw_lookup:
             if not info:
                 raise ValueError(f"missing manifest roles for {m}")
-            formats, shapes = _manifest_roles(info, {sources[n]: n for n in names})
+            candidates = (fixed[m],) if m in fixed else menus.get(m, tuple(plan.get("format_entries", ())))
+            formats, shapes = _manifest_roles(info, {sources[n]: n for n in names}, candidates)
         count = _check.integer(stacks[m]["experts"], where=m, minimum=1) if m in stacks else 0
         if count and len(names) != len(PROJECTIONS) * count:
             raise ValueError(f"incomplete routed stack {m}")

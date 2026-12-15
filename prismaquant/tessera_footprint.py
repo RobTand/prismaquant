@@ -24,6 +24,7 @@ from .tessera_formats import (
     TesseraFormatError,
     _schedule_rates,
     family_rate_cap,
+    lut_scale_bytes,
     get_tessera_family,
     tessera_serving_route,
     recipe_from_wire_names,
@@ -711,11 +712,18 @@ class TesseraShapeRate:
     body_rate_q256: int
     recipe: object
     input_scale_module: Callable[[str], str] | None = None
+    scale_group_k: int = 16
+
+    def _scale_delta(self, shape, wire):
+        if self.scale_group_k == 16 or scale_plane_name(wire.scale_plane) != "lut16":
+            return 0
+        rows, cols = map(int, shape[-2:])
+        return lut_scale_bytes(rows, cols, self.scale_group_k) - lut_scale_bytes(rows, cols)
 
     def __call__(self, shape: Sequence[int]) -> Fraction:
         return tessera_exact_bits_for_shape(
             self.family, self.body_rate_q256, shape, recipe=self.recipe,
-        )
+        ) + 8 * self._scale_delta(shape, self.recipe) * (shape[0] if len(shape) == 3 else 1)
 
     def _resolved_wire(self, structure):
         # Pricing runs before per-unit admission masking in build_candidates;
@@ -745,7 +753,7 @@ class TesseraShapeRate:
         bits = _exact_bits_for_shape(
             spec.name, int(self.body_rate_q256), dims[-2], dims[-1], wire,
         )
-        base_bytes = (int(bits) + 7) // 8
+        base_bytes = (int(bits) + 7) // 8 + self._scale_delta(dims, wire)
         placeholder = spec.format_name(self.body_rate_q256, recipe=wire)
         placeholder_len = _canonical_text_encoded_len(len(placeholder.encode("utf-8")))
         return base_bytes, placeholder_len

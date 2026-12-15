@@ -13,7 +13,7 @@ from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_range_sha256hex, file_sha256hex, is_sha256hex
 from .model_structure_metadata import checkpoint_capabilities
 from .pact_campaign_roles import (
-    block_format_key, censused_embedding_owner, censused_head_owner, modeled_roles_digest, module_role_formats,
+    block_format_key, censused_embedding_owner, censused_head_owner, modeled_roles_digest, module_role_formats, role_expert_metadata,
     is_embedding_weight, optional_component, require_distinct_block_owners, routed_rungs, tie_word_embeddings_flags,
     tier_admits, validate_serving_targets,
 )
@@ -485,19 +485,21 @@ def verify_manifest_formats(filename, row, expected, mixed_formats, config):
     units = row["role_units"] if mixed else {tensor: tensor.removesuffix(".weight") for tensor in tensors}
     require(units.keys() == tensors and len(set(units.values())) == len(tensors),
             f"role unit roster differs in shard {filename}")
-    formats, _ = module_role_formats(module, units)
-    require(block_format_key(formats) == expected and (not mixed or min(formats.values()) == mixed_formats[expected]),
+    candidates = row.get("role_formats", {}).values() if mixed else (expected,)
+    formats, _ = module_role_formats(module, units, candidates=candidates)
+    require(block_format_key(formats) == expected and row.get("role_formats", formats) == formats
+            and (not mixed or min(formats.values()) == mixed_formats[expected]),
             f"frame format differs in shard {filename}")
     return dict(role_formats_sha256=expected, role_units=units) if mixed else {}
 
 
 def _verify_expert_rates(name, module, declared):
-    from tessera.expert_classes import build_expert_metadata
     from tessera.metadata import routed_native_library
 
     matrix = routed_rungs((r["expert"], r["role"], r["q256"]) for r in module["roles"])
     rates = {"w13": [row[:2] for row in matrix], "w2": [row[2:] for row in matrix]}
-    metadata = build_expert_metadata(rates, target=name)
+    metadata = role_expert_metadata(module["roles"], default_k=module.get("scale_group_k", 16), target=name,
+                                    declared=any("scale_group_k" in c for c in module["expert_classes"]))
     ids = metadata["expert_ids"]
     slots = {expert: slot for slot, expert in enumerate(ids)}
     require(all(codec.encoded(module[key]) == codec.encoded(value) == codec.encoded(declared[key])

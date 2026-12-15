@@ -441,10 +441,13 @@ def _require_options(fn, *policies):
         require(_accepts_option(fn, key), f"Tessera does not support {key} on {fn}")
 
 
-def _format_scale_policy(policy, grid, recipe):
+def _format_scale_policy(policy, grid, recipe, *, fmt=None):
+    from .activation_operators import candidate_scale_group_k
     from tessera.manifest import ScalePlaneKind
 
     if grid.name == "E2M1x2" and recipe.scale_plane == ScalePlaneKind.LUT:
+        if isinstance(fmt, str) and (k := candidate_scale_group_k(fmt)):
+            return dict(policy, scale_group_k=k)
         return policy
     return {k: v for k, v in policy.items() if k == "scale_refit"}
 
@@ -490,12 +493,12 @@ def _prepare_chunk(chunk, read, device, recipes, planes, activation, partitions,
     from tessera.export_serving import cached_input_identity
 
     factories = (cached_input_identity, derive) if derive else (cached_input_identity,)
-    policies = {fmt: _format_scale_policy(policy, grid, recipe) for fmt, (grid, _, recipe) in recipes.items()}
+    policies = {fmt: _format_scale_policy(policy, grid, recipe, fmt=fmt) for fmt, (grid, _, recipe) in recipes.items()}
     for fn in factories:
         _require_options(fn, *(policies.values() or (policy,)))
     aliases = defaultdict(list)
     for f, (fmt, (grid, rate, recipe)) in enumerate(recipes.items()):
-        aliases[grid.name, rate, recipe].append((f, fmt))
+        aliases[grid.name, rate, recipe, policies[fmt].get("scale_group_k")].append((f, fmt))
     prepared, shared = [], {}
     for i, tensor, routed in chunk:
         weight, binding = read(tensor, routed)
@@ -591,13 +594,13 @@ def _encode_chunk(inputs, recipes, slots, submit, reuse, **policy):
     from tessera.manifest import ScalePlaneKind
 
     encode = export.encode_linears_planes
-    policies = {fmt: _format_scale_policy(policy, grid, recipe) for fmt, (grid, _, recipe) in recipes.items()}
+    policies = {fmt: _format_scale_policy(policy, grid, recipe, fmt=fmt) for fmt, (grid, _, recipe) in recipes.items()}
     _require_options(encode, *(policies.values() or (policy,)))
     prepare = getattr(export, "prepare_initial_lut_scales", None)
     fit = prepare and _accepts_option(encode, "initial_lut_scales")
     prepare_scores = getattr(export, "prepare_column_importance_scores", None)
     score = callable(prepare_scores) and _accepts_option(encode, "column_importance")
-    starts, scores = {}, {}
+    starts, scores = {}, defaultdict(dict)
     prepared = defaultdict(lambda: defaultdict(list))
     for fmt, item, fp32, extra, slot in inputs:
         key, _, identity = item
@@ -630,7 +633,8 @@ def _encode_chunk(inputs, recipes, slots, submit, reuse, **policy):
                             starts.update(zip(missing, planes, strict=True))
                         options["initial_lut_scales"] = [starts[k] for k in keys]
                     if transform and score:
-                        options["column_importance"] = _column_scores(prepare_scores, scores, weights, extras, options)
+                        options["column_importance"] = _column_scores(prepare_scores, scores[grid, options.get("scale_group_k")],
+                                                                      weights, extras, options)
                     encoded = encode(weights, names=[item[1] for item in items],
                         per_unit=[dict(extra) for extra in extras], grid=grid, q256=rate, verify=True, **options)
                     for (key, _, identity), frame in zip(items, encoded, strict=True):
@@ -902,7 +906,7 @@ def wire_embedding(spec, base, output, *, device="cuda"):
             embedding = plan_embedding(source, shards, config, entry, tp, weight_name=key)
             require(embedding.structure == "embedding_gather" and embedding.owner == emb["owner"] and entry == format_entry(fmt),
                     "embedding owner or format differs from plan")
-            options = _format_scale_policy(policy, embedding.grid, embedding.recipe)
+            options = _format_scale_policy(policy, embedding.grid, embedding.recipe, fmt=fmt)
             _require_options(encode_linear, options)
             _require_options(cached_input_identity, options)
             inputs = cached_input_identity(None, weight, key, None, embedding.grid, embedding.q256,

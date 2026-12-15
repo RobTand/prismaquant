@@ -502,7 +502,11 @@ def priced_workload(scope, priced, modules, labels, table, image, head):
             require(op.modules == (name,) and op.rank == rank and tuple(info["member_order"]) == op.role_order,
                     "modeled dispatch owner differs")
             label = labels[rank][name]
-            selected = replace(op, reference_rungs=rungs, launches=frame["launches"][key])
+            from .activation_operators import candidate_scale_group_k
+            groups = tuple(candidate_scale_group_k(info["role_formats"][m]) for m in info.get("member_order", ())
+                           if "role_formats" in info)
+            selected = replace(op, reference_rungs=rungs, reference_scale_group_k=groups if any(groups) else (),
+                               launches=frame["launches"][key])
             operators[label] = selected
             for phase, shape in scope.phases.items():
                 platform = launches[key, phase][-1]
@@ -528,7 +532,7 @@ def workload_evidence(phases, gate_coords, scope, modules, labels, launches, *, 
             rungs = set(op.reference_rungs)
             require(op.rank == rank and op.modules == (name,), f"unqualified workload operator {operator}")
             require(op.structure == structures[name], f"workload structure differs for {operator}")
-            require(assignment_tag([op.candidate(q) for q in op.reference_rungs]) == info["format"]
+            require(assignment_tag(op.formats) == info["format"]
                     and op.activation_contract == info["contract"]
                     and ("source_roles" not in info or tuple(r["q256"] for r in info["source_roles"]) == op.reference_rungs)
                     and bool(info["roles"]) and all(role["q256"] in rungs for role in info["roles"]),

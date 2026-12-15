@@ -9,7 +9,7 @@ from os.path import commonprefix
 from pathlib import Path
 import re
 
-from .activation_operators import candidate_activation, candidate_format, grid_activation_contract, grid_family
+from .activation_operators import candidate_activation, candidate_format, candidate_scale_group_k, grid_activation_contract, grid_family
 from .source_read_plan import _PACKED_BYTE_DTYPES, read_artifact_header, source_descriptor
 from .lane_declarations import load_lane_spec
 from .model_runtime import registered_model_buffers as _registered_model_buffers
@@ -37,6 +37,8 @@ def format_entry(fmt):
     spec = get_tessera_family(family)
     grid = spec.base if spec.arity == 1 else f"{spec.base}x{spec.arity}"
     result = {"grid": grid, "q256": rung}
+    if k := candidate_scale_group_k(fmt):
+        result["scale_group_k"] = k
     if (activation := candidate_activation(fmt)) is not None:
         result["activation_contract"] = activation
     return result
@@ -359,6 +361,11 @@ def _check_lut_shapes(members, source_shapes, rank_shapes, scale_group_k):
             raise ValueError(f"{exc} for {unit}") from exc
 
 
+def _expert_request(entry, layout):
+    # Project source slices before checking each candidate against the actual rank shape.
+    return {k: v for k, v in entry.items() if k != "scale_group_k"} | dict(source_layout=layout)
+
+
 def _plan_mtp_modules(spec, config, profile, structure, surface, header, degree, *, placement=None, scale_group_k=None):
     if "mtp_formats" not in spec:
         return None
@@ -417,7 +424,7 @@ def _plan_mtp_modules(spec, config, profile, structure, surface, header, degree,
     if stacks_raw:
         sample_fmt = mtp_formats.get("routed_moe") or next(
             (mtp_formats[k] for k in stacks_raw if k in mtp_formats), next(iter(mtp_formats.values())))
-        requests = {k: dict(mtp_entries_by_fmt[sample_fmt], source_layout=layout) for k, layout in stacks_raw.items()}
+        requests = {k: _expert_request(mtp_entries_by_fmt[sample_fmt], layout) for k, layout in stacks_raw.items()}
         projected = surface.project_expert_plan({**mtp_routed, **mtp_packed}, config, requests)["stacks"]
         for stack, record in projected.items():
             layouts[stack] = {"source": stack, "source_layout": record["source_layout"],
@@ -448,8 +455,8 @@ def _plan_mtp_modules(spec, config, profile, structure, surface, header, degree,
             for unit in members:
                 rank_shapes[unit] = rank_shape(fmt, source_shapes[unit], degree, placement.kind_for(unit), category,
                                                verdicts=verdicts)
-        if scale_group_k is not None and family == "TESSERA_E2M1_K2":
-            _check_lut_shapes(members, source_shapes, rank_shapes, scale_group_k)
+        if family == "TESSERA_E2M1_K2" and (k := candidate_scale_group_k(fmt) or scale_group_k):
+            _check_lut_shapes(members, source_shapes, rank_shapes, k)
         entry = dict(mtp_entries_by_fmt[fmt])
         formats_out[group] = fmt
         members_out[group] = list(members)
@@ -568,6 +575,7 @@ def campaign_plan_documents(spec, base):
         if explicit_head:
             menus = _bind_head_alias(menus, head_aliases, head_recipe)
             manifest = _bind_head_alias(manifest, head_aliases, head_recipe)
+    if head_recipe or any(map(candidate_scale_group_k, chain(manifest.values(), *menus.values()))):
         menus = {key: [candidate_format(fmt) for fmt in formats] for key, formats in menus.items()}
         manifest = {name: candidate_format(fmt) for name, fmt in manifest.items()}
         if head_recipe in menus and head_recipe in manifest:
@@ -648,7 +656,7 @@ def campaign_plan_documents(spec, base):
         source_shapes[recipe] = tuple(shape)
     stacks = {**dict.fromkeys(surface.expert_stacks(routed), surface.MOE_SOURCE_UNPACKED),
               **dict.fromkeys(surface.packed_expert_stacks(packed), spec.get("packed_source_layout"))}
-    requests = {k: dict(entries[menus["routed_moe"][0]], source_layout=layout) for k, layout in stacks.items()}
+    requests = {k: _expert_request(entries[menus["routed_moe"][0]], layout) for k, layout in stacks.items()}
     projected = surface.project_expert_plan({**routed, **packed}, config, requests)["stacks"]
     layouts, expert_units = {}, {}
     for stack, record in projected.items():
@@ -733,8 +741,10 @@ def campaign_plan_documents(spec, base):
                 shape, = set(allowed.values())
                 local[unit] = shape
             rank_shapes.update(local)
-        if scale_group_k is not None and any(entries[fmt]["grid"] == "E2M1x2" for fmt in formats):
-            _check_lut_shapes(members, source_shapes, rank_shapes, scale_group_k)
+        for k in dict.fromkeys(entries[f].get("scale_group_k", scale_group_k) for f in formats
+                               if entries[f]["grid"] == "E2M1x2"):
+            if k is not None:
+                _check_lut_shapes(members, source_shapes, rank_shapes, k)
         if group in manifest:
             fixed_members[group] = list(members)
             entry = entries[manifest[group]]
@@ -768,7 +778,7 @@ def campaign_plan_documents(spec, base):
     if {"scale_grid", "scale_group_k"} & plan_extra.keys():
         lookup = embedding_entries(embedding_plan) if embedding_plan else {}
         if scale_group_k not in (None, 16):
-            require(all(entry["grid"] != "E2M1x2" for entry in lookup.values()),
+            require(all(entry["grid"] != "E2M1x2" or entry.get("scale_group_k") == 16 for entry in lookup.values()),
                     "E2M1x2 embedding requires scale_group_k=16")
         planned = chain(lookup.values(), fixed_entries.values(), (mtp_plan or {}).get("entries", {}).values(),
                         (entries[fmt] for layer in ordered for block in layer for _, fmt in block.candidate_formats))
@@ -843,6 +853,7 @@ def _checked_export_entry(entry, fmt, location):
     family, contract, q256 = format_lane(fmt)
     grid = entry["grid"]
     require("unit_q256" not in entry and grid_family(grid) == family
+            and entry.get("scale_group_k") == candidate_scale_group_k(fmt)
             and type(entry["q256"]) is int and entry["q256"] == q256
             and grid_activation_contract(grid, entry.get("activation_contract")) == contract,
             f"plan entry differs from the assigned format at {location}")
@@ -925,7 +936,7 @@ def export_plan(spec, base, output):
             from .commingling_receipt import admit_family_rungs
             from .activation_operators import grid_activation_contract
             from .tessera_formats import FUSED_MODULE_RUNG_FIELDS, fused_shared_signature
-            require(all(entry.keys() <= {"grid", "q256", "activation_contract"} for entry in selected.values()),
+            require(all(entry.keys() <= {"grid", "q256", "activation_contract", "scale_group_k"} for entry in selected.values()),
                     "export format metadata differs from selected candidate")
             structure = "routed_moe" if stack else "dense"
             schemes = {fused_shared_signature(fmt, FUSED_MODULE_RUNG_FIELDS, structure=structure) for fmt in formats}
@@ -940,7 +951,14 @@ def export_plan(spec, base, output):
                 from .pact_v2_mixed_domain import routed_profiles
                 from .tessera_runtime_contract import packaged_routed_unit_capability
                 units = inputs["expert_units"]
-                routed_profiles(family, members, units[members[0]]["cols"], rates)
+                groups = [item.get("scale_group_k", inputs.get("scale_group_k") or 16) for item in selected.values()]
+                routed_profiles(family, members, units[members[0]]["cols"], rates, scale_groups=groups)
+                if any("scale_group_k" in item for item in selected.values()):
+                    entry["scale_group_k"] = groups[0]
+                if len(set(groups)) > 1:
+                    entry["unit_scale_group_k"] = {
+                        units[m]["tensor"].removesuffix(".weight"): k for m, k in zip(members, groups, strict=True)
+                        if k != groups[0]}
                 _, capability = packaged_routed_unit_capability()
                 entry[capability["plan_field"]] = {
                     units[m]["tensor"].removesuffix(".weight"): rate for m, rate in zip(members, rates, strict=True)
@@ -957,11 +975,22 @@ def export_plan(spec, base, output):
         for mod, fmt in mtp["formats"].items():
             require(tier_admits(edition, fmt, fixed=True), f"{edition} excludes MTP format {fmt} at {mod}")
         entries.update(mtp["entries"])
+    if "scale_group_k" in inputs and has_explicit_scale_groups(inputs):
+        for tensor, entry in entries.items():
+            if isinstance(entry, dict) and entry["grid"] == "E2M1x2" and "scale_group_k" not in entry:
+                entries[tensor] = dict(entry, scale_group_k=inputs["scale_group_k"])
     from tessera.serving_plan import validate_serving_plan
     validate_serving_plan(entries)
     write(output, "plan.json", indent2_json_file_bytes(entries))
     if shared := inputs["shared_files"]:
         write(output, "body-plan.json", indent2_json_file_bytes({k: v for k, v in entries.items() if k not in shared["weight_map"]}))
+
+
+def has_explicit_scale_groups(plan):
+    emb = plan.get("embedding")
+    formats = chain(plan.get("format_entries", {}), embedding_entries(emb) if emb else (),
+                    plan.get("mtp_plan", {}).get("formats", {}).values())
+    return any(map(candidate_scale_group_k, formats))
 
 
 def output_head_tensor(plan):
@@ -1011,6 +1040,8 @@ def launch_shape(info, roles, shapes):
 def manifest_role_formats(info):
     from tessera.metadata import ROUTES
 
+    if "role_formats" in info:
+        return [info["role_formats"][m] for m in info["member_order"]], info["contract"]
     route = ROUTES[info["family"]]
     contract = info.get("activation_contract") or route["activation_contract"]
     grid, = route["grids"]
@@ -1143,6 +1174,8 @@ def deployed(plan, topo, manifest, *, config=None, files=None, contract=None):
     expected = {b["module"]: b["members"] for b in topo["blocks"]} if topo is not None else {}
     fixed = {m: fmt for m, fmt in topo["fixed_wire_manifest"].items()
              if fmt not in ("BF16", "PASSTHROUGH")} if topo is not None else {}
+    menus = {b["module"]: {f for _, f in b["candidate_formats"]} for b in (topo or {}).get("blocks", ())
+             if b.get("candidate_formats")}
     extra_fixed = sidecar_formats(plan)
     emb = plan.get("embedding")
     if emb and "formats" in emb and emb["owner"] in manifest["modules"]:
@@ -1196,7 +1229,12 @@ def deployed(plan, topo, manifest, *, config=None, files=None, contract=None):
             slices = _qkvz_sources(plan, module, grouped, native)
             require([(r["tensor"], r.get("role")) for r in info["roles"]] == slices, f"{module}: invalid QKVZ slices")
         require(module not in modules, "ambiguous producer module")
-        formats, activation_contract = module_role_formats(info, source_keys)
+        candidates = (fixed[module],) if module in fixed else menus.get(module, plan.get("format_entries", {}))
+        if emb and module == emb["owner"]:
+            candidates = embedding_entries(emb)
+        elif mtp and module in mtp["formats"]:
+            candidates = (mtp["formats"][module],)
+        formats, activation_contract = module_role_formats(info, source_keys, candidates=candidates)
         fmt = assignment_tag([formats[unit] for unit in grouped])
         source_roles = []
         for tensor, parts in groupby(info["roles"], key=lambda r: r["tensor"]):

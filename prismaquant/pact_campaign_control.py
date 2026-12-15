@@ -38,7 +38,9 @@ def fill_control(spec, base, output, selected, arms):
             from tessera.alphabet import grid_for_name
 
             expected = family_for(grid_for_name(rule["grid"])), rule["q256"]
-            require(all((m["family"], r["q256"]) == expected for m in manifest["modules"].values()
+            require(all((m["family"], r["q256"]) == expected
+                        and ("scale_group_k" not in rule or r.get("scale_group_k", m.get("scale_group_k", 16)) == rule["scale_group_k"])
+                        for m in manifest["modules"].values()
                         for r in m["roles"]), "served control differs from the producer's uniform rung")
     count = candidate["artifact"]["quantizable_params"]
     require(count > 0 and count == control["artifact"]["quantizable_params"], "different quantizable populations")

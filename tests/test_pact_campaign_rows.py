@@ -507,6 +507,18 @@ def test_canary_reuses_its_trials_in_the_full_affine_fit(tmp_path, campaign_chec
     assert result["max_held_out_residual_ms"] == 0
 
 
+def test_wire_work_counts_scale_groups_and_shares_activation_variants():
+    from prismaquant.pact_campaign_jobs import _wire_platforms
+    from prismaquant.pact_campaign_plan import format_entry
+
+    formats = ["TESSERA_E2M1_K2_R512_S16", "TESSERA_E2M1_K2_R512_S64",
+               "TESSERA_E2M1_K2_R512_S64@e2m1_group16_ue4m3_dynamic_t2"]
+    plan = dict(format_entries={f:format_entry(f) for f in formats}, rank_shapes={"u":(256,256)})
+    blocks = [dict(members=["u"], candidate_formats=list(zip(formats, formats)))]
+    groups = [("wire", dict(block=0, start=0, end=1), None)]
+    assert _wire_platforms(groups, [], plan, blocks, {}, True)[0][2] == 2 * 256 * 256
+
+
 def test_wire_speeds_and_discrete_shape_admission(tmp_path):
     """One CPU and 4 MiB of metadata for 480 independent expert slices."""
     from collections import Counter

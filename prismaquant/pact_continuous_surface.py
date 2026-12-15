@@ -12,7 +12,7 @@ import numpy as np
 from scipy.optimize import brentq, isotonic_regression
 
 from .activation_operators import (
-    FAMILY_ACTIVATIONS, candidate_activation, candidate_format, resolve_activation_contract, weight_format,
+    FAMILY_ACTIVATIONS, base_rate_format, candidate_activation, candidate_format, candidate_scale_group_k, resolve_activation_contract, weight_format,
 )
 from .digests import bytes_sha256hex, chunks_sha256hex
 
@@ -78,7 +78,7 @@ def _parse_format_lane(fmt: str) -> tuple[str, str, int]:
     if not isinstance(fmt, str) or not fmt.startswith("TESSERA_"):
         raise ValueError(f"unknown Tessera catalog format {fmt!r}")
     base = weight_format(fmt)
-    fam, sep, rate_str = base.rpartition("_R")
+    fam, sep, rate_str = base_rate_format(base).rpartition("_R")
     if not sep or not rate_str.isdigit() or (len(rate_str) > 1 and rate_str.startswith("0")):
         raise ValueError(f"unknown Tessera catalog format {fmt!r}")
     if fam not in FAMILY_ACTIVATIONS:
@@ -230,6 +230,7 @@ class B2Curve:
     anchors: tuple[tuple[int, float], ...]
     model: DecayModel
     wires: tuple
+    scale_groups: tuple[tuple[int, int], ...] = ()
 
     @classmethod
     def fit(cls, unit, family, structure, activation_contract, rows):
@@ -238,7 +239,7 @@ class B2Curve:
         domain = continuous_domain(family, structure, activation_contract, projection)
         anchors = []
         shape = None
-        wires = {}
+        wires, groups = {}, {}
         for fmt, cell in rows.items():
             fam, operator, q = _parse_format_lane(fmt)
             if (fam, operator) != (family, activation_contract):
@@ -246,6 +247,8 @@ class B2Curve:
             require_b2_measurement(cell)
             value = cell["b2"]
             wires[q] = cell.get("wire_sha256")
+            if k := candidate_scale_group_k(fmt):
+                groups[q] = k
             if type(value) not in (int, float) or not isfinite(value) or value < 0:
                 raise ValueError(f"{unit}: B2 requires finite nonnegative observations")
             if q not in domain.rates or (shape is not None and cell["shape"] != shape):
@@ -257,8 +260,13 @@ class B2Curve:
             raise ValueError(f"{unit}: need at least two distinct B2 anchors")
         q, raw = zip(*anchors)
         model = fit_b2_decay(q, raw)
-        return cls(unit, family, structure, activation_contract, tuple(r for r in domain.rates if q[0] <= r <= q[-1]),
-                   tuple(anchors), model, tuple(sorted(wires.items())))
+        # A rate between two explicit recipes has no declared scale group.
+        rates = q if groups else tuple(r for r in domain.rates if q[0] <= r <= q[-1])
+        return cls(unit, family, structure, activation_contract, rates, tuple(anchors), model,
+                   tuple(sorted(wires.items())), tuple(sorted(groups.items())))
+
+    def format_at(self, q):
+        return candidate_format(f"{self.family}_R{q}", self.activation_contract, scale_group_k=dict(self.scale_groups).get(q))
 
     def prediction(self, q):
         if type(q) is not int or q not in self.rates:
@@ -273,7 +281,7 @@ class B2Curve:
 
     def selection(self, q):
         raw = dict(self.anchors).get(q)
-        return dict(format=candidate_format(f"{self.family}_R{q}", self.activation_contract),
+        return dict(format=self.format_at(q),
                     b2_fit=self.prediction(q), measured_b2=raw, wire_sha256=dict(self.wires).get(q),
                     provenance="measured" if raw is not None else "interpolated")
 
@@ -489,8 +497,13 @@ def plan_ondemand_wire_targets(assignments, existing_catalog, *, directory=None)
     wires = (existing_catalog if isinstance(existing_catalog, WireCatalog)
              else WireCatalog(existing_catalog, Path(".") if directory is None else directory))
     wanted = {(unit, weight_format(fmt)) for assignment in assignments for unit, fmt in assignment.items()}
-    return sorted((unit, family, q) for unit, fmt in wanted if wires.inspect(unit, fmt) is None
-                  for family, _, q in (_parse_format_lane(fmt),))
+    return sorted(wire_target(unit, fmt) for unit, fmt in wanted if wires.inspect(unit, fmt) is None)
+
+
+def wire_target(unit, fmt):
+    family, _, q = _parse_format_lane(fmt)
+    k = candidate_scale_group_k(fmt)
+    return (unit, family, q, k) if k else (unit, family, q)
 
 
 @dataclass(frozen=True)

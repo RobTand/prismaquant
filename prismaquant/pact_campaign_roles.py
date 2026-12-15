@@ -12,7 +12,7 @@ from .pact_embedding import EMBEDDING_OWNERS, embedding_owners
 from .pact_platform_tiers import TIER_ORDER as EDITIONS, format_family, resolve_platform_tier, tier_admits_format
 
 
-_FORMAT = re.compile(r"(TESSERA_(?:BF16_K1|E4M3_K1|E2M1_K2))_R([1-9][0-9]*)(?:@([a-z0-9_]+))?")
+_FORMAT = re.compile(r"(TESSERA_(?:BF16_K1|E4M3_K1|E2M1_K2))_R([1-9][0-9]*)(?:_S[1-9][0-9]*)?(?:@([a-z0-9_]+))?")
 PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
 OPTIONAL_HEADS = ("vision", "mtp")
 QWEN_VL = frozenset(arch for spec in declared_checkpoint_capabilities() if spec.serving.require_mtp_wire_lookup
@@ -476,7 +476,17 @@ def modeled_roles_digest(roles):
         ("q256", "cached_blob_sha256", "blob_bytes", "wire", "storage_expert") if k in r} for r in roles])
 
 
-def module_role_formats(module, unit_by_tensor):
+def role_expert_metadata(roles, *, default_k=16, **kwargs):
+    from .activation_operators import routed_expert_metadata
+
+    def groups(field):
+        matrix = routed_rungs((r["expert"], r["role"], r.get(field, default_k)) for r in roles)
+        return {"w13": [list(row[:2]) for row in matrix], "w2": [list(row[2:]) for row in matrix]}
+
+    return routed_expert_metadata(groups("q256"), groups("scale_group_k"), **kwargs)
+
+
+def module_role_formats(module, unit_by_tensor, *, candidates=()):
     """Bind manifest roles to their canonical assignment units."""
     from tessera.metadata import ROUTES, module_activation_contract
     from .tessera_formats import TesseraFormatError, lut_scale_bits_q256, lut_scale_bytes
@@ -488,6 +498,8 @@ def module_role_formats(module, unit_by_tensor):
     if "scale_group_k" in module:
         lut_scale_bits_q256(module["scale_group_k"])
     formats = {}
+    groups = [r.get("scale_group_k", module.get("scale_group_k", 16)) for r in module["roles"]]
+    varied = any(k != groups[0] for k in groups)
     for role in module["roles"]:
         unit = unit_by_tensor[role["tensor"]]
         if role.get("family", family) != family or role.get("grid", grid) != grid or role.get("activation_contract", contract) != contract:
@@ -501,17 +513,23 @@ def module_role_formats(module, unit_by_tensor):
                     lut_scale_bits_q256(scale_group_k)
             except TesseraFormatError as exc:
                 raise ValueError(f"{exc} at {unit}") from exc
-            if module.get("scale_group_k", scale_group_k) != scale_group_k:
+            if not varied and module.get("scale_group_k", scale_group_k) != scale_group_k:
                 raise ValueError(f"manifest role changes scale_group_k at {unit}")
         q256 = role["q256"]
         if type(q256) is not int or q256 <= 0:
             raise ValueError(f"invalid manifest q256 at {unit}")
         fmt = candidate_format(f"{weight}_R{q256}", contract)
+        if weight == "TESSERA_E2M1_K2" and ("scale_group_k" in role or "scale_group_k" in module):
+            scaled = candidate_format(fmt, scale_group_k=scale_group_k)
+            if scaled in candidates or (varied and fmt not in candidates):
+                fmt = scaled
         if formats.setdefault(unit, fmt) != fmt:
             raise ValueError(f"dense slices disagree on q256 at {unit}")
     matrix = (routed_rungs((r["expert"], r["role"], r["q256"]) for r in module["roles"])
               if module.get("structure") == "routed_moe" else None)
     validate_role_formats(formats, matrix=matrix)
+    if varied and (matrix or "source_layout" in module):
+        role_expert_metadata(module["roles"], default_k=module.get("scale_group_k", 16))
     return formats, contract
 
 

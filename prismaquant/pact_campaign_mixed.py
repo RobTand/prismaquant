@@ -13,7 +13,7 @@ from .pact_campaign_plan import assignment_tag, format_entry
 from .pact_embedding import lookup_bytes, lookup_wire_bytes, rank_bytes, stock_lookup_owners
 from .pact_v2_block import BlockOption, OperatorUse
 from .pact_wire_catalog import stored_bytes
-from .pact_campaign_roles import modeled_roles_digest, role_shape
+from .pact_campaign_roles import modeled_roles_digest, role_expert_metadata, role_shape
 
 
 def campaign_mixed_specs(raw, planned, order):
@@ -37,7 +37,10 @@ def campaign_mixed_specs(raw, planned, order):
 def check_anchor_roles(info, choices, catalog, template):
     """Check each measured wire slice, including the header on each routed projection."""
     roles = info["roles"]
-    require([role_shape(r) for r in roles] == [role_shape(r) for r in template["roles"]],
+    def geometry(rows):
+        return [{k: v for k, v in role_shape(r).items() if k != "scale_group_k"} for r in rows]
+
+    require(geometry(roles) == geometry(template["roles"]),
             "captured wire geometry differs between anchors")
     for (unit, fmt), (_, group) in zip(choices.items(), groupby(roles, key=lambda r: r["tensor"]), strict=True):
         records = catalog_roles(catalog, fmt, unit)
@@ -105,12 +108,22 @@ def wire_cells(module, info, block, specs, catalog, costs, wire, blobs, *, direc
         if local and (tag, fmt) in measured:
             require({i: sum(rank) + sum(headers) for i, rank in enumerate(local)} == anchor_ranks[f"{fmt}/{module}"],
                     f"{module}/{fmt}: catalog differs from captured rank frames")
+        entry = format_entry(fmt)
         start = 0
         for i, (unit, group) in enumerate(zip(members, groups, strict=True)):
             parts = records[start:start+len(group)]
-            rows = [role_shape(r) | dict(q256=int(fmt.partition("@")[0].rsplit("_R", 1)[1]),
+            rows = [role_shape(r) | dict(q256=entry["q256"],
                                          cached_blob_sha256=v["blob_sha256"], blob_bytes=stored_bytes(v))
                     for r, v in zip(group, parts, strict=True)]
+            for row, record in zip(rows, parts, strict=True):
+                group_k = record.get("identity", {}).get("recipe", {}).get("scale_group_k")
+                row.pop("scale_group_k", None)
+                if "scale_group_k" in entry:
+                    require((16 if group_k is None else group_k) == entry["scale_group_k"],
+                            f"{unit}/{fmt}: catalog scale_group_k differs")
+                    group_k = entry["scale_group_k"]
+                if group_k is not None:
+                    row["scale_group_k"] = group_k
             if routed:
                 rows[0]["blob_bytes"] += headers[i]
             cells[unit, fmt] = rows, ([sum(rank[start:start+len(group)]) for rank in local] if local else [])
@@ -118,7 +131,7 @@ def wire_cells(module, info, block, specs, catalog, costs, wire, blobs, *, direc
     return replace(block, candidate_formats=tuple(measured)), cells, headers
 
 
-def modeled_frame(option, members, cells, headers, source_module, degree):
+def modeled_frame(option, members, cells, headers, source_module, degree, *, default_k=16):
     assignment = option.assignment
     rows, local = [], [sum(headers)] * degree
     projections = defaultdict(int)
@@ -130,11 +143,9 @@ def modeled_frame(option, members, cells, headers, source_module, degree):
                     f"incomplete producer rank cuts for {unit}")
             local = [a + b for a, b in zip(local, rank_sizes, strict=True)]
     if "expert" in rows[0]:
-        from tessera.expert_classes import build_expert_metadata, inverse_expert_ids
-        groups = defaultdict(lambda: defaultdict(list))
-        for role in rows:
-            groups[role["group"]][role["expert"]].append(role["q256"])
-        metadata = build_expert_metadata({g: [values[i] for i in range(len(values))] for g, values in groups.items()})
+        from tessera.expert_classes import inverse_expert_ids
+        declared = any("scale_group_k" in role for role in rows)
+        metadata = role_expert_metadata(rows, default_k=default_k)
         storage = inverse_expert_ids(metadata["expert_ids"])
         for i, role in enumerate(rows):
             expert = role["expert"]
@@ -143,6 +154,8 @@ def modeled_frame(option, members, cells, headers, source_module, degree):
             require(role["tensor"].startswith(prefix), "routed tensor differs from source stack")
             projection = role["tensor"].removeprefix(prefix).removesuffix(".weight")
             rows[i] = role | dict(storage_expert=slot, wire=f"{source_module}.{slot}.{projection}.wire")
+            if declared:
+                rows[i].setdefault("scale_group_k", default_k)
             projections[role["role"]] += role["blob_bytes"]
         size = sum(projections.values())
     else:
