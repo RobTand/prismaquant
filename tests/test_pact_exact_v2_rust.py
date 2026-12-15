@@ -16,7 +16,9 @@ from prismaquant.pact_exact_v2 import (
     PricedExecutionPlan, price_assignment, solve_pact_v2, solve_pact_v2_batch,
 )
 from tests.pact_v2_fixtures import BF, D, historical_frontier_inputs, one_block, op_row, price, receipt_fixture, register
-from prismaquant.pact_v2_binder import BlockOption, OperatorUse, TraceEdge, _verify_witnesses, replay_pareto_v2, solve_and_publish_v2
+from prismaquant.pact_v2_binder import (
+    BlockOption, OperatorUse, TraceEdge, _verify_witnesses, replay_pareto_v2, solve_and_publish_v2, verify_frontier_v2,
+)
 from rust.benchmark import read_frontier
 
 
@@ -242,6 +244,17 @@ def test_replay_accepts_another_binary_with_the_same_points_and_refuses_changed_
         else:
             with pytest.raises(ValueError, match="frontier replay differs"):
                 check()
+    # A single-solve frontier records no replay. A frontier published before #6440 records its Rust replay.
+    for value, accepted in [(None, True), ("rust", True), ("python", False), ("bogus", False)]:
+        changed = doc | {"replay_backend": value}
+        changed_raw = DIRECT_ASCII_STRICT.encoded(changed)
+        for verify in (replay_pareto_v2, verify_frontier_v2):
+            check = lambda: verify(changed, changed_raw, bytes_sha256hex(changed_raw), point_id=None, **inputs)
+            if accepted:
+                assert len(check()) == 2
+            else:
+                with pytest.raises(ValueError, match="frontier replay differs"):
+                    check()
 
 
 def test_native_process_executes_the_sealed_descriptor(tmp_path, monkeypatch, problem):

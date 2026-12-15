@@ -169,7 +169,7 @@ def solve_batch(items, reprice, *, threads=None):
     results = doc.get("results") if type(doc) is dict else None
     _response.require(type(doc) is dict and doc.keys() == {"schema", "results"} and doc["schema"] == BATCH_RESULT
                       and type(results) is list and len(results) == len(items)
-                      and all(type(r) is dict and r.get("case_index") == i for i, r in enumerate(results)), "batch schema")
+                      and all(type(r) is dict and type(r.get("case_index")) is int and r["case_index"] == i for i, r in enumerate(results)), "batch schema")
     return [lambda reply=reply, item=item: _verified_reply(
                 {k: v for k, v in reply.items() if k != "case_index"}, digest, *item[:3], position, reprice)
             for reply, item in zip(results, items)]

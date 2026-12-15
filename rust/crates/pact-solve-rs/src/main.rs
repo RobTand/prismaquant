@@ -325,17 +325,6 @@ fn run() -> Result<()> {
     }
     Ok(())
 }
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn explicit_worker_counts_stay_within_the_host_bound() {
-        let bound = super::host_threads().saturating_mul(4).clamp(1, 256);
-        assert_eq!(super::threads(Some(999_999), 1_000_000).unwrap(), bound);
-        assert_eq!(super::threads(Some(999_999), 3).unwrap(), bound.min(3));
-        assert_eq!(super::threads(Some(1), 1_000_000).unwrap(), 1);
-    }
-}
-
 fn main() {
     if let Err(e) = run() {
         let code = if e.is::<RequestTooLarge>() {
@@ -350,5 +339,16 @@ fn main() {
             })
         );
         std::process::exit(2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn explicit_worker_counts_stay_within_the_host_bound() {
+        let bound = super::host_threads().saturating_mul(4).clamp(1, 256);
+        assert_eq!(super::threads(Some(999_999), 1_000_000).unwrap(), bound);
+        assert_eq!(super::threads(Some(999_999), 3).unwrap(), bound.min(3));
+        assert_eq!(super::threads(Some(1), 1_000_000).unwrap(), 1);
     }
 }
