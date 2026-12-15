@@ -513,6 +513,8 @@ def _prepare_chunk(chunk, read, device, recipes, planes, activation, partitions,
     policies = {fmt: _format_scale_policy(policy, grid, recipe, fmt=fmt) for fmt, (grid, _, recipe) in recipes.items()}
     for fn in factories:
         _require_options(fn, *(policies.values() or (policy,)))
+    # The legacy factory hashes the weight on every call. Only its recipe varies by grid.
+    legacy = not _accepts_option(cached_input_identity, "scale_group_k")
     aliases = defaultdict(list)
     for f, (fmt, (grid, rate, recipe)) in enumerate(recipes.items()):
         aliases[grid.name, rate, recipe, policies[fmt].get("scale_group_k")].append((f, fmt))
@@ -561,7 +563,7 @@ def _prepare_chunk(chunk, read, device, recipes, planes, activation, partitions,
                     if fp32.is_inference():
                         with torch.inference_mode(False):
                             fp32 = fp32.clone()
-                key = grid.name, recipe.scale_plane, options
+                key = () if legacy else (grid.name, recipe.scale_plane, options)
                 if key != base_key or source or options:
                     base_key = key
                     if derive:
