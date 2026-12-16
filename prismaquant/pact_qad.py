@@ -180,8 +180,8 @@ def _ordered_samples(windows):
 
 def run_qad(model, train, held_out, config=QadConfig(), *, frozen=(), retained=None,
             diag_sv_controller: DiagSvController | None = None, parameter_prefixes: tuple[str, ...] | None = None,
-            trainable_filter: TrainableFilter | None = None) -> QadResult:
-    """Fit the model in place. Only distill_checkpoint publishes an artifact."""
+            trainable_filter: TrainableFilter | None = None, observe=None) -> QadResult:
+    """Fit the model in place. Only publish_qad writes an artifact. observe(sample, logits, teacher) sees each score."""
     splits = [list(train), list(held_out)]
     ids = [CHECK.string(row.sample_id, where="sample ID") for split in splits for row in split]
     require(all(splits) and len(set(ids)) == len(ids), "empty split or overlapping sample IDs")
@@ -191,32 +191,34 @@ def run_qad(model, train, held_out, config=QadConfig(), *, frozen=(), retained=N
         model, frozen=set(frozen) | {s.param_key for s in controller.slots}, retained=retained,
         allow_empty=bool(controller.slots), parameter_prefixes=parameter_prefixes, trainable_filter=trainable_filter)
     with controller.attached(model):
-        return _fit_qad(model, splits, config, selected, controller)
+        return _fit_qad(model, splits, config, selected, controller, observe)
 
 
-def _objective(model, sample, teacher, config, device, modes):
+def _objective(model, sample, teacher, config, device, modes, observe=None):
     modes.add("topk_tail" if isinstance(teacher, TopKTail) else "full")
     require(len(modes) == 1, "mixed teacher modes")
     result = model(sample.input_ids.to(device))
     logits = getattr(result, "logits", result)
     count = prod(logits.shape[:-1]) if sample.mask is None else int(sample.mask.sum())
     loss = forward_kl_loss(logits, teacher, temperature=config.temperature, mask=sample.mask)
+    if observe is not None:
+        observe(sample, logits.detach(), teacher)
     return loss * count, count
 
 
 @torch.no_grad()
-def _measure_qad(model, split, config, device, modes):
+def _measure_qad(model, split, config, device, modes, observe=None):
     model.eval()
     total = tokens = 0
     for sample, teacher in _ordered_samples(split):
-        summed, n = _objective(model, sample, teacher, config, device, modes)
+        summed, n = _objective(model, sample, teacher, config, device, modes, observe)
         total += float(summed)
         tokens += n
     require(tokens and isfinite(total), "empty or non-finite KL")
     return total / tokens
 
 
-def _fit_qad(model, splits, config, selected, controller):
+def _fit_qad(model, splits, config, selected, controller, observe):
     rng = random.Random(config.seed)
     params = [*selected.values(), *controller.active]
     device = params[0].device
@@ -238,7 +240,7 @@ def _fit_qad(model, splits, config, selected, controller):
     modes = set()
 
     def measure(split):
-        return _measure_qad(model, split, config, device, modes)
+        return _measure_qad(model, split, config, device, modes, observe)
 
     train_before, eval_before = map(measure, splits)
     model.train()
@@ -410,8 +412,8 @@ def _decode_wires(root, modules, mapping, device, tables, state, slots, *, only=
         dest.copy_(decoded[:rows])
 
 
-def _student_model(root, config, modules, mapping, wires, factory, device, tables=None):
-    """Load the stock skeleton or a caller's matching module. Decode frozen roles without a producer."""
+def _student_model(root, config, modules, mapping, wires, factory, device, tables=None, extend=None):
+    """Load the stock skeleton or a caller's matching module, then let extend add modules. Decode frozen roles."""
     from safetensors import safe_open
 
     config = config.copy()
@@ -423,6 +425,8 @@ def _student_model(root, config, modules, mapping, wires, factory, device, table
         model = build_streaming_skeleton(cfg, multimodal=False)
     else:
         model = factory(config)
+    if extend is not None:
+        extend(model)
     state = {}
     for file in sorted(set(mapping.values())):
         with safe_open(root / file, framework="pt") as shard:
@@ -457,11 +461,29 @@ def distill_checkpoint(checkpoint, output, train, held_out, config=QadConfig(), 
                        trainable_filter: TrainableFilter | None = None):
     """Publish a new directory only after the held-out check and independent tensor verification."""
     codec_fns = (diag_sv_codec or load_diag_sv_codec()) if config.tune_diag_sv else None
-    source, output = Path(checkpoint).resolve(strict=True), Path(output).absolute()
-    require(not output.exists() and not output.resolve().is_relative_to(source), "output must be new and outside the source")
     train_rows, teacher, train_sha = _teacher_split(train)
     eval_rows, other, eval_sha = _teacher_split(held_out)
     require(teacher == other, "teacher checkpoints differ")
+
+    def fit(model, retained, controller):
+        result = run_qad(model, train_rows, eval_rows, config, retained=retained, parameter_prefixes=parameter_prefixes,
+                         trainable_filter=trainable_filter, diag_sv_controller=controller)
+        return result, lambda: dict(zip(("train_kl_after", "eval_kl_after"), (
+            _measure_qad(model, split, config, device, {result.kl_mode}) for split in (train_rows, eval_rows))))
+
+    return publish_qad(checkpoint, output, config, fit, schema="prismaquant.pact_qad.receipt.v1", codec_fns=codec_fns,
+                       model_factory=model_factory, device=device, teacher_sha256=teacher,
+                       train_index_sha256=train_sha, eval_index_sha256=eval_sha)
+
+
+def publish_qad(checkpoint, output, config, fit, *, schema, codec_fns=None, model_factory=None, device="cpu",
+                extend=None, scope=None, **fields):
+    """Fit a staged copy. fit(model, retained, controller) returns the result and a function that measures again.
+
+    With a scope prefix, only retained tensors and DIAG_SV wires under it may change. Other tensors keep their digests.
+    """
+    source, output = Path(checkpoint).resolve(strict=True), Path(output).absolute()
+    require(not output.exists() and not output.resolve().is_relative_to(source), "output must be new and outside the source")
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent, prefix=".qad-") as tmp:
         root = Path(tmp)
@@ -471,13 +493,12 @@ def distill_checkpoint(checkpoint, output, train, held_out, config=QadConfig(), 
         manifest = loader_json((root / MANIFEST).read_bytes())
         modules = manifest["modules"]
         wires = _wire_parts(root, mapping, cfg, modules, digests, tables)
-        slots, skipped = collect_diag_sv_slots(root, modules, mapping, codec_fns=codec_fns) if codec_fns else ([], 0)
+        tuned = {owner: module for owner, module in modules.items() if owner.startswith(scope or "")}
+        slots, skipped = collect_diag_sv_slots(root, tuned, mapping, codec_fns=codec_fns) if codec_fns else ([], 0)
         controller = DiagSvController(slots, device)
         torch.manual_seed(config.seed)
-        model = _student_model(root, cfg, modules, mapping, wires, model_factory, device, tables)
-        result = run_qad(model, train_rows, eval_rows, config, retained=mapping.keys() - wires.keys(),
-                         parameter_prefixes=parameter_prefixes, trainable_filter=trainable_filter,
-                         diag_sv_controller=controller)
+        model = _student_model(root, cfg, modules, mapping, wires, model_factory, device, tables, extend)
+        result, measure_again = fit(model, mapping.keys() - wires.keys(), controller)
         updates = _write_updates(root, model, result.trainable_tensor_names, mapping, digests)
         wire_updates = {}
         if slots:
@@ -488,6 +509,8 @@ def distill_checkpoint(checkpoint, output, train, held_out, config=QadConfig(), 
             if dirty:
                 (root / MANIFEST).write_bytes(codec.encoded(manifest))
         require(updates or wire_updates, "no checkpoint bytes changed")
+        require(all(key.startswith(scope or "") for key in updates.keys() | wire_updates.keys()),
+                f"QAD changed a tensor outside {scope}")
         expected = digests | updates | wire_updates
         from tessera.shared_alphabet import SIDECAR_NAME
         require(authenticated_tables(root) == tables, "shared alphabets changed during QAD")
@@ -498,6 +521,11 @@ def distill_checkpoint(checkpoint, output, train, held_out, config=QadConfig(), 
         frozen_bytes = sum(end - start for k, (_, (_, start, end)) in wires.items() if k in before)
         if before:
             verify_frozen_wires(before, {k: observed["files"][mapping[k]]["tensor_sha256"][k] for k in before})
+        if scope is not None:
+            body = {k: digests[k] for k in digests if not k.startswith(scope)}
+            identical = body == {k: observed["files"][mapping[k]]["tensor_sha256"][k] for k in body}
+            require(identical, f"a tensor outside {scope} changed")
+            fields["body_tensors_identical"] = identical
         if config.tune_diag_sv:
             modules = loader_json((root / MANIFEST).read_bytes())["modules"]
             _wire_parts(root, mapping, cfg, modules, expected, tables)
@@ -506,9 +534,9 @@ def distill_checkpoint(checkpoint, output, train, held_out, config=QadConfig(), 
             # Scaling an already rounded BF16 row can differ from rounding the decoded replacement.
             state = model.state_dict()
             _decode_wires(root, modules, mapping, device, tables, state, state, only=wire_updates)
-            fit, held = (_measure_qad(model, split, config, device, {result.kl_mode}) for split in (train_rows, eval_rows))
-            require(held < result.eval_kl_before, "held-out KL did not improve after reload")
-            result = replace(result, train_kl_after=fit, eval_kl_after=held, eval_kl_delta=held - result.eval_kl_before)
+            after = measure_again()
+            require(after["eval_kl_after"] < result.eval_kl_before, "held-out KL did not improve after reload")
+            result = replace(result, **after, eval_kl_delta=after["eval_kl_after"] - result.eval_kl_before)
         content = shipcard.safetensors_content_receipt_manifest(observed)
         (root / WEIGHT_CONTENT).write_bytes(codec.encoded(content))
         quant_path = root / "quant_config.json"
@@ -517,9 +545,8 @@ def distill_checkpoint(checkpoint, output, train, held_out, config=QadConfig(), 
             if "weight_content_manifest" in (quant.get("provenance") or {}):
                 quant["provenance"]["weight_content_manifest"] = content
                 quant_path.write_bytes(codec.encoded(quant))
-        receipt = dict(schema="prismaquant.pact_qad.receipt.v1", base_checkpoint_sha256=base,
-                       output_checkpoint_sha256=_checkpoint_digest(root, content),
-                       teacher_sha256=teacher, train_index_sha256=train_sha, eval_index_sha256=eval_sha,
+        receipt = dict(schema=schema, base_checkpoint_sha256=base,
+                       output_checkpoint_sha256=_checkpoint_digest(root, content), **fields,
                        frozen_wire_count=len(before), frozen_wire_bytes=frozen_bytes,
                        frozen_wire_digest_sha256=codec.sha256(before), frozen_wires_identical=True,
                        updated_tensor_digests=updates, diag_sv_updated_wire_digests=wire_updates, **asdict(result), **asdict(config))
