@@ -4275,7 +4275,8 @@ def test_mcw1_tp2_release_sharing_handles_asymmetric_two_band_rank_order():
         dict(assignment={owner: uniform}, time_source="embedding_lookup_v1", resident_bytes=r_uni, wire_bytes=100, loss=1),
         dict(assignment={owner: two_band}, time_source="embedding_lookup_v1", resident_bytes=r_band, wire_bytes=90, loss=2),
     ]])
-    catalog = {fmt: {owner: dict(blob_sha256=bytes_sha256hex(fmt.encode()), blob_bytes=90)} for fmt in (uniform, two_band)}
+    catalog = {fmt: {owner: dict(blob_sha256=(d := bytes_sha256hex(fmt.encode())), source_wire_sha256=d, blob_bytes=90)}
+               for fmt in (uniform, two_band)}
     for order in ("total", "family"):
         policy = dict(order=order, budgets=[dict(name="b0", resident_by_rank=[6416, 5264]),
                                             dict(name="b1", resident_by_rank=[6416, 5264])])

@@ -600,9 +600,9 @@ def mcw1_module_format(module):
         raise ValueError("an MCW1 module is one embed_tokens role of an input embedding_gather")
     role, = roles
     if {"grid", "q256"} & (module.keys() | role.keys()) or any(
-            role[k] != module[k] for k in _MCW1_FIELDS if k in role and k in module):
+            role[k] != module.get(k) for k in _MCW1_FIELDS if k in role):
         raise ValueError("an MCW1 module or role names a trellis grid or a different body")
-    field = {k: role.get(k, module.get(k)) for k in ("kind", "k_hot", "k_cold", "split_row", "target_bpw", "alpha")}
+    field = {k: module.get(k) for k in ("kind", "k_hot", "k_cold", "split_row", "target_bpw", "alpha")}
     rows, cols = role.get("rows"), role.get("cols")
     if (type(rows) is not int or type(cols) is not int or [rows, cols] != [module.get("rows"), module.get("cols")]
             or cols <= 0 or cols % 8 or type(field["split_row"]) is not int or not 0 <= field["split_row"] < rows):
