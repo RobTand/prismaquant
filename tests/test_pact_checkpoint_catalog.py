@@ -387,7 +387,7 @@ def _make_campaign(root, monkeypatch, *, encoded=None, passthrough=False, tied=F
                    fixed_body=False, pure_text=False, text_mtp=False, mtp_residency=False, fixed_format=FORMATS[2], mixed=None,
                    body=BODY, planned=None, fixed_text=None, body_formats=None, config_fields=None,
                    embed_format=None, embed_resident_delta=0, mtp_wire_format=None, embed_price_digest=None, optimum=False, shared_lut=False,
-                   unified_memory=None):
+                   unified_memory=None, mcw1_carry=None):
     def put(name, value):
         return write(root, name, codec.encoded(value))
 
@@ -452,7 +452,8 @@ def _make_campaign(root, monkeypatch, *, encoded=None, passthrough=False, tied=F
         raw[FIXED] = torch.arange(2048 * 256).reshape(shape).bfloat16()
         plan_extra["embedding"] = emb = _plan_embedding(dict(candidate_formats=dict(embedding=embed_format)), source_config,
                                                         {FIXED: dict(shape=shape, dtype="BF16")}, [], 1)
-        emb_res, = emb["resident_bytes_by_rank"][embed_format[0]]
+        emb_res, = _mcw1_module(embed_format[0], shape, mcw1_carry[embed_format[0]], b"")[2]["resident_bytes_by_rank"] \
+            if embed_format[0].startswith("TESSERA_MCW1") else emb["resident_bytes_by_rank"][embed_format[0]]
         if unified_memory is not None:
             plan_extra["unified_memory"] = unified_memory
     elif embed_format:
@@ -569,7 +570,19 @@ def _make_campaign(root, monkeypatch, *, encoded=None, passthrough=False, tied=F
             frames[f"{block_format_key(assignment)}/{module}"] = dict(container_bytes=frame, projections={}, roles_sha256=codec.sha256(roles),
                                            operative_scales=scales)
         lookup_fmt = embed_format[i] if dynamic else embed_format
-        if lookup_fmt and lookup_fmt != "BF16":
+        if dynamic and lookup_fmt.startswith("TESSERA_MCW1"):  # a C11 export of the Stage 1 carries
+            from prismaquant.pact_checkpoint_files import sidecar_frame_identity
+            eblob = lookup_fmt.encode() * (i + 1)
+            eframe, scheme, modules[emb_owner] = _mcw1_module(lookup_fmt, shape, mcw1_carry[lookup_fmt], eblob)
+            tensors[emb_owner + ".wire_bytes"] = np.frombuffer(eframe, dtype=np.uint8)
+            groups[emb_owner] = dict(format="TESSERA", targets=[emb_owner], scheme=scheme)
+            frames[f"{lookup_fmt}/{emb_owner}"] = frame = sidecar_frame_identity(
+                modules[emb_owner] | dict(source_module=emb_owner), {emb_owner + ".wire_bytes": bytes_sha256hex(eframe)})
+            digest = bytes_sha256hex(eblob)
+            wires.setdefault(lookup_fmt, {})[emb_owner] = dict(
+                blob_sha256=digest, source_wire_sha256=digest, blob_bytes=len(eblob), stored_blob_bytes=len(eblob), frame=frame,
+                identity=dict(unit=emb_owner, source=dict(shape=shape), recipe=emb["entries"][lookup_fmt]))
+        elif lookup_fmt and lookup_fmt != "BF16":
             height, width = plan_extra["embedding"]["shape"]
             grid, rate = (("BF16", int(lookup_fmt.split("_R")[1])) if dynamic else ("E2M1x2", 896))
             family, plane = ("TESSERA_BF16", "CHANNEL") if dynamic else ("TESSERA_NVFP4", "LUT")
@@ -670,6 +683,25 @@ def _make_campaign(root, monkeypatch, *, encoded=None, passthrough=False, tied=F
     ])
     flagship = "blackwell-min" if pure_text else "blackwell-min-vl"
     return dict(variants=editions, exports=arms, flagship=flagship, assets=assets, optional_resident_bytes=costs)
+
+
+def _mcw1_module(fmt, shape, carry, blob):
+    """The frame, config scheme and manifest module of a Tessera C11 MCW1 lookup export at TP 1."""
+    from prismaquant.pact_embedding import lookup_bytes, parse_mcw1_format
+
+    spec, (rows, cols) = parse_mcw1_format(fmt), shape
+    frame = pack_fused([("embed_tokens", rows, blob)])
+    fields = dict(kind=spec.kind, k_hot=spec.k_hot, k_cold=spec.k_cold, split_row=spec.split_row,
+                  **({"target_bpw": spec.target_bpw} if spec.kind else {}))
+    scheme = dict(structure="embedding_gather", tp_axis="column", family="TESSERA_MCW1", body="MCW1", **fields, rows=rows,
+                  columns=cols, roles=[["embed_tokens", rows]], wire_bytes=len(frame))
+    module = dict(scheme, cols=cols, container_bytes=len(frame), wire_bytes=len(blob),
+                  roles=[dict(tensor=FIXED, role="embed_tokens", rows=rows, cols=cols, blob_bytes=len(blob))],
+                  resident_bytes_resident_mode=lookup_bytes(fmt, shape, 1, carry_blob_bytes_by_rank=[sum(carry)])[0],
+                  resident_bytes_by_rank=lookup_bytes(fmt, shape, 1, carry_blob_bytes_by_rank=carry),
+                  **({"carry_blob_bytes_by_rank": carry} if spec.kind else {}))
+    del module["columns"]
+    return frame, scheme, module
 
 
 def _package(root, spec, name="hf"):
@@ -4078,3 +4110,53 @@ def test_declared_device_placement_is_gated_preserved_and_materialized(tmp_path,
     _repin_catalog_recipe(root, recipe)
     with pytest.raises(ValueError, match="verified frame identities differ"):
         verify_revision_trees(root)
+
+
+def test_mcw1_catalog_packages_encoded_carries_and_v89_refuses(tmp_path, monkeypatch, capsys):
+    """A unified memory catalog packages MCW1 lookups at their encoded carry bytes (Tessera C11). Contract v89 refuses it;
+    a changed carry or rank size in the catalog recipe fails closed."""
+    import tessera.serving.scheme as scheme_module
+    from prismaquant import pact_campaign_roles as roles
+    from prismaquant.pact_embedding import lookup_bytes
+
+    owner, shape = FIXED.removesuffix(".weight"), [2048, 256]
+    k5, k7 = "TESSERA_MCW1_K5_R768", "TESSERA_MCW1_K7_R1024"
+    carry = {k5: [2048], k7: [4096]}  # the Stage 1 carries, not the Stage 0 rate targets
+    spec = _make_campaign(tmp_path, monkeypatch, embed_format=[k5, k7, "BF16"], unified_memory=True, mcw1_carry=carry)
+    plan = _json(tmp_path / "plan.json")
+    exact = {fmt: lookup_bytes(fmt, shape, 1, carry_blob_bytes_by_rank=c) for fmt, c in carry.items()}
+    assert all(exact[fmt] != plan["embedding"]["resident_bytes_by_rank"][fmt] for fmt in carry)
+    assert not roles.tessera_supports_mcw1_embedding()
+    with pytest.raises(SystemExit, match="2"):
+        _package(tmp_path, spec, name="v89")
+    assert "cannot serve an MCW1 embed_tokens body" in capsys.readouterr().err
+    validate = scheme_module.validate_tessera_scheme
+
+    def c11_validate(scheme, name, **kwargs):  # Tessera C11 owns the MCW1 scheme; v89 checks every other one
+        if scheme.get("family") == "TESSERA_MCW1":
+            assert scheme["body"] == "MCW1" and not {"grid", "q256"} & scheme.keys()
+            return dict(scheme, activation_contract="bf16_unquantized")
+        return validate(scheme, name, **kwargs)
+    monkeypatch.setattr(roles, "_tessera_mcw1_embedding_capable", lambda: True)
+    monkeypatch.setattr(scheme_module, "validate_tessera_scheme", c11_validate)
+    _, _, frontier, _ = catalog_frontier(tmp_path, spec["variants"]["blackwell"])
+    assert {p["assignment"][owner] for p in frontier["points"]} == {k5, k7, "BF16"}
+    root = _package(tmp_path, spec)
+    verify_revision_trees(root, spec=tmp_path / "hf.json")
+    catalog, recipe = _open(root), _json(root / "catalog" / SERVING)
+    index = sorted(catalog.table["blocks"]).index(owner)
+    for fmt in carry:
+        shard = f"embed-tokens-{fmt.lower()}.safetensors"
+        module, = recipe["shards"][shard]["modules"].values()
+        assert module["resident_bytes_by_rank"] == exact[fmt] and module["carry_blob_bytes_by_rank"] == carry[fmt]
+        selected = catalog.select(gb_bytes("18") + exact[fmt][0], "blackwell")
+        assert selected.formats[index] == fmt and selected.resident_bytes == gb_bytes("18") + exact[fmt][0]
+    shard = f"embed-tokens-{k7.lower()}.safetensors"
+    for field, value in (("carry_blob_bytes_by_rank", [carry[k7][0] + 4]), ("resident_bytes_by_rank", [exact[k7][0] + 1])):
+        changed = _json(root / "catalog" / SERVING)
+        (name, module), = changed["shards"][shard]["modules"].items()
+        module[field] = value
+        _repin_catalog_recipe(root, changed)
+        with pytest.raises(ValueError, match="differ"):
+            verify_revision_trees(root)
+        _repin_catalog_recipe(root, recipe)

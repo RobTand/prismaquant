@@ -83,13 +83,20 @@ def tensor_parts(checkpoint, mapping, keys, headers):
     return parts
 
 
+_MCW1_FRAME_FIELDS = ("carry_blob_bytes_by_rank", "resident_bytes_by_rank", "resident_bytes_resident_mode")
+
+
 def frame_identity(info, scales, *, modeled=False):
+    """An MCW1 frame also binds its encoded carries and the rank bytes that they decide (Tessera C11)."""
     digest = modeled_roles_digest if modeled else codec.sha256
-    return dict(roles_sha256=digest(info["roles"]), operative_scales=scales)
+    mcw1 = {} if info.get("family") != MCW1_FAMILY else dict(zip(_MCW1_FRAME_FIELDS, (
+        module_carry_bytes(info), info.get("resident_bytes_by_rank"), info.get("resident_bytes_resident_mode"))))
+    return dict(roles_sha256=digest(info["roles"]), operative_scales=scales, **mcw1)
 
 
 def frame_price_identity(price):
-    return {key: price[key] for key in ("roles_sha256", "operative_scales")}
+    mcw1 = _MCW1_FRAME_FIELDS if "carry_blob_bytes_by_rank" in price else ()  # only an MCW1 price binds carries
+    return {key: price[key] for key in ("roles_sha256", "operative_scales", *mcw1)}
 
 
 def role_wire(module, role):
@@ -98,16 +105,9 @@ def role_wire(module, role):
 
 
 def sidecar_frame_identity(module, digests):
-    """Bind a frame that no operator measures: its roles, its container bytes and the digest of each of its wires.
-
-    An MCW1 frame also binds the encoded carries of each rank and the resident bytes that they decide."""
-    mcw1 = {}
-    if module.get("family") == MCW1_FAMILY:
-        mcw1 = dict(carry_blob_bytes_by_rank=module_carry_bytes(module), resident_bytes_by_rank=module.get("resident_bytes_by_rank"),
-                    resident_bytes_resident_mode=module.get("resident_bytes_resident_mode"))
+    """Bind a frame that no operator measures: its roles, its container bytes and the digest of each of its wires."""
     return dict(frame_identity(module, None), container_bytes=module["container_bytes"],
-                wire_digests={key: digests.get(key) for key in sorted({role_wire(module, role) for role in module["roles"]})},
-                **mcw1)
+                wire_digests={key: digests.get(key) for key in sorted({role_wire(module, role) for role in module["roles"]})})
 
 
 def require_sidecar_frames(priced, sidecars, digests):

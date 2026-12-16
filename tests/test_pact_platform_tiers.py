@@ -128,3 +128,50 @@ def test_host_lookup_needs_a_discrete_gpu(monkeypatch):
                          (({"unified_memory": None},), None), (({"unified_memory": 0},), None)):
         with pytest.raises(ValueError, match="unified_memory"):
             tiers.resolve_unified_memory(docs, target)
+
+
+MCW1_CASES = {
+    "TESSERA_MCW1_K5_R768": ((1, 5, 5, 0, 768), dict(kind=1, k=5, target_bpw=3.0)),
+    "TESSERA_MCW1_K7_R1024": ((1, 7, 7, 0, 1024), dict(kind=1, k=7, target_bpw=4.0)),
+    "TESSERA_MCW1_K6_NC": ((0, 6, 6, 0, None), dict(kind=0, k=6)),
+    "TESSERA_MCW1_K8_3_S100_R896": ((1, 8, 3, 100, 896), dict(kind=1, k_hot=8, k_cold=3, split_row=100, target_bpw=3.5)),
+    "TESSERA_MCW1_K1_2_S7_NC": ((0, 1, 2, 7, None), dict(kind=0, k_hot=1, k_cold=2, split_row=7)),
+}
+MCW1_MALFORMED = ("TESSERA_MCW1", "TESSERA_MCW1_K0_R768", "TESSERA_MCW1_K9_R768", "TESSERA_MCW1_K10_NC",
+                  "TESSERA_MCW1_K7_7_S100_R1024", "TESSERA_MCW1_K7_5_S0_R1024", "TESSERA_MCW1_K07_R1024",
+                  "TESSERA_MCW1_K7_R01024", "TESSERA_MCW1_K7_R0", "TESSERA_MCW1_K7_R1024@bf16_unquantized",
+                  "TESSERA_MCW1_K7_R1024_S16", "TESSERA_MCW1_K7_X", "TESSERA_MCW1_K7_7_S10_NC", "TESSERA_MCW1_K7",
+                  "TESSERA_MCW1_K7_5_S010_NC", "TESSERA_MCW1_K7_NC_R1024", "tessera_mcw1_k7_r1024")
+
+
+def test_mcw1_grammar_plan_entry_and_tier_admission():
+    """WIRE.md v1.4: four canonical spellings with 1 <= k <= 8. Each tier gathers the weight-only BF16 body."""
+    from prismaquant.activation_operators import (
+        Mcw1Spec, format_mcw1_name, has_variable_resident_bytes, is_mcw1_format, mcw1_entry_format, mcw1_plan_entry,
+        parse_mcw1_format,
+    )
+
+    for name, (fields, entry) in MCW1_CASES.items():
+        spec = parse_mcw1_format(name)
+        assert spec == Mcw1Spec(*fields) and format_mcw1_name(spec) == name and is_mcw1_format(name)
+        assert spec.target_bpw == entry.get("target_bpw") and has_variable_resident_bytes(name) == (spec.kind == 1)
+        assert mcw1_plan_entry(name) == dict(body="MCW1", **entry, tp_axis="column") and mcw1_entry_format(mcw1_plan_entry(name)) == name
+        assert not {"grid", "q256", "passthrough", "placement"} & mcw1_plan_entry(name).keys()
+        assert tiers.format_operator(name) == (BF, "bf16_unquantized") and tiers.format_family(name) == BF
+        for target in ("a16", "fp8", "blackwell", "gb10", "sm_121", "m4", "gfx1201"):
+            assert tiers.tier_admits_format(target, name) and tiers.operator_problem("sm_121", name) is None
+    for name in MCW1_MALFORMED:
+        for check in (parse_mcw1_format, tiers.format_operator, mcw1_plan_entry):
+            with pytest.raises(ValueError):
+                check(name)
+    # Each entry must be exactly the entry of its format: no trellis field, no missing rate, no foreign k.
+    for entry in (dict(mcw1_plan_entry("TESSERA_MCW1_K5_R768"), grid="BF16"), dict(body="MCW1", kind=1, k=5, tp_axis="column"),
+                  dict(body="MCW1", kind=0, k=6, target_bpw=3.0, tp_axis="column"), dict(body="MCW1", kind=0, k=9, tp_axis="column"),
+                  dict(body="MCW1", kind=1, k=7, target_bpw=4.001, tp_axis="column"),
+                  dict(body="MCW1", kind=0, k_hot=3, k_cold=3, split_row=4, tp_axis="column"),
+                  dict(mcw1_plan_entry("TESSERA_MCW1_K6_NC"), tp_axis="row")):
+        with pytest.raises(ValueError):
+            mcw1_entry_format(entry)
+    # The tier registry keeps its three families; the MCW1 aliases name the BF16 family.
+    assert {name: tier.family_count for name, tier in tiers.PLATFORM_TIERS.items()} == dict(a16=1, fp8=2, blackwell=3)
+    assert tiers.tier_admits_family("a16", "TESSERA_MCW1") and tiers.tier_admits_family("a16", "MCW1")
