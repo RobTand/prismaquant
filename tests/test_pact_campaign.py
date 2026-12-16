@@ -10826,12 +10826,12 @@ def _mcw1_frame(fmt, shape, tp, carry, blob=None, tensor=EMB + ".weight"):
     spec, (rows, cols) = parse_mcw1_format(fmt), shape
     blob = _mcw1_blob(fmt, shape, carry) if blob is None else blob
     frame = pack_fused([("embed_tokens", rows, blob)])
-    fields = dict(kind=spec.kind, k_hot=spec.k_hot, k_cold=spec.k_cold, split_row=spec.split_row, **spec.rate())
+    body = dict(kind=spec.kind, k_hot=spec.k_hot, k_cold=spec.k_cold, split_row=spec.split_row)
     scheme = dict(structure="embedding_gather", tp_axis="column", family="TESSERA_MCW1", body="MCW1", rows=rows, columns=cols,
-                  roles=[["embed_tokens", rows]], wire_bytes=len(frame), **fields)
-    info = dict(structure="embedding_gather", tp_axis="column", family="TESSERA_MCW1", body="MCW1", **fields, rows=rows,
+                  roles=[["embed_tokens", rows]], wire_bytes=len(frame), **body)
+    info = dict(structure="embedding_gather", tp_axis="column", family="TESSERA_MCW1", body="MCW1", **body, **spec.rate(), rows=rows,
                 cols=cols, wire_bytes=len(blob), container_bytes=len(frame),
-                roles=[dict(tensor=tensor, role="embed_tokens", rows=rows, cols=cols, blob_bytes=len(blob))],
+                roles=[dict(tensor=tensor, role="embed_tokens", rows=rows, cols=cols, blob_bytes=len(blob), **spec.rate())],
                 resident_bytes_resident_mode=lookup_bytes(fmt, shape, 1, carry_blob_bytes_by_rank=[sum(carry)])[0],
                 resident_bytes_by_rank=lookup_bytes(fmt, shape, tp, carry_blob_bytes_by_rank=list(carry)),
                 **({"carry_blob_bytes_by_rank": list(carry)} if spec.kind else {}))
@@ -10946,6 +10946,9 @@ def test_mcw1_resident_bytes_follow_the_wire_formula(monkeypatch):
     for fmt, carry in ((MCW1_K7, [0, 0]), (MCW1_K7, None), ("TESSERA_MCW1_K8_3_S40_NC", None),
                        ("TESSERA_MCW1_K8_3_S40_R896", [8, 0]), ("TESSERA_MCW1_K5_NC", None)):
         assert lookup_bytes(fmt, shape, 2, carry_blob_bytes_by_rank=carry) == [7, 7]
+    # Aggregate u32 word-offset cap holds even when installed C11 pricing validates ranks independently (P1-4).
+    with pytest.raises(ValueError, match="at most"):
+        lookup_bytes(MCW1_K7, shape, 2, carry_blob_bytes_by_rank=[4 * 0xFFFFFFFF, 4])
 
 
 def test_mcw1_lookup_is_an_input_embedding_format_only(tmp_path):
@@ -11228,12 +11231,15 @@ def test_mcw1_wire_embedding_binds_encoded_carries_and_v89_refuses(tmp_path, mon
     assert not roles.tessera_supports_mcw1_embedding() and ("unit_artifact.py",) not in roles.MCW1_BODY_SOURCES
     c11 = {("mcw1.py",): "def encode_mcw1(w): pass\ndef decode_mcw1(b): pass",
            ("mcw1_wire.py",): "def parse_mcw1(b): pass\ndef mcw1_slice_resident_bytes(b, s, e): pass",
+           ("mcw1_plan.py",): "B = 'MCW1'\ndef normalize_mcw1_entry(s, n): pass",
            ("cached_unit.py",): "def mcw1_input_identity(w, u, s): pass",
            ("embedding_export.py",): "B = 'MCW1'\ndef plan_embedding(): pass\ndef pack_embedding(): pass",
            ("resident_pricing.py",): "def mcw1_rank_resident_bytes(): pass\ndef mcw1_estimated_bytes(): pass",
-           ("serving_plan.py",): "B = 'MCW1'", ("serving", "embedding.py"): "B = 'MCW1'"}
-    assert c11.keys() == {*roles.MCW1_PRODUCER_SURFACE, *roles.MCW1_BODY_SOURCES}
+           ("serving_plan.py",): "def validate_serving_plan(p): normalize_mcw1_entry(p, 'e')",
+           ("serving", "embedding.py"): "B = 'MCW1'"}
+    assert c11.keys() == {*roles.MCW1_PRODUCER_SURFACE, *roles.MCW1_BODY_SOURCES, *roles.MCW1_VALIDATOR_CALLS}
     assert roles._parse_mcw1_sources(c11) and not any(roles._parse_mcw1_sources(c11 | {path: ""}) for path in c11)
+    assert "carry_blob_bytes_by_rank" not in _mcw1_frame(MCW1_NC, shape, 1, [0])[2]
     with pytest.raises(ValueError, match="Tessera C11"):
         wire_embedding(spec, tmp_path, tmp_path / "v89")
     arm = embedding_arm(tmp_path, spec, monkeypatch) | dict(assignment=put("mcw1-assignment", {"lm_head": low, EMB: MCW1_K7}))

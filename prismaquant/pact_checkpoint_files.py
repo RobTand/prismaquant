@@ -493,14 +493,15 @@ def verified_module_tensors(name, module, group, checkpoint, mapped, remainder, 
 
 
 def _require_mcw1_scheme(name, module, scheme, head):
-    """An MCW1 lookup scheme states the manifest body. Contract v89 has no MCW1 scheme check of its own."""
+    """An MCW1 lookup scheme states the manifest body; scale knobs live on the manifest/role only (Tessera C11)."""
     spec = parse_mcw1_format(mcw1_module_format(module))
-    rate, = spec.rate()  # kind 1 states target_bpw only; kind 0 states alpha only
     expected = dict(family=MCW1_FAMILY, structure="embedding_gather", body="MCW1", kind=spec.kind, k_hot=spec.k_hot,
                     k_cold=spec.k_cold, split_row=spec.split_row, rows=module["rows"], columns=module["cols"],
-                    wire_bytes=module["container_bytes"], tp_axis="column", **spec.rate())
-    require(not head and module.get("tp_axis") == "column" and not ({"grid", "q256", "target_bpw", "alpha"} - {rate})
-            & scheme.keys() and type(scheme.get(rate)) is float and {k: scheme.get(k) for k in expected} == expected,
+                    roles=[["embed_tokens", module["rows"]]], wire_bytes=module["container_bytes"], tp_axis="column")
+    extra = set(scheme) - set(expected) - {"source_target"} - (
+        {"activation_contract"} if scheme.get("activation_contract") == "bf16_unquantized" else set())
+    require(not head and module.get("tp_axis") == "column" and not extra
+            and {k: scheme.get(k) for k in expected} == expected,
             f"MCW1 scheme differs from manifest at {name}")
 
 

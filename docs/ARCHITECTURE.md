@@ -26702,7 +26702,8 @@ refuses an MCW1 entry at any tensor other than the input embedding. A manifest m
 each MCW1 shard needs `tie_word_embeddings` explicitly false. `tier_admits(..., fixed=False)`, `layer_config` and
 `select_validated_frontier` refuse MCW1 at each other owner. The platform tiers map MCW1 to the BF16 family with
 `bf16_unquantized`, so each tier admits it. A tied vocabulary refuses it at plan time.
-Pricing is `pact_embedding.mcw1_rank_resident_bytes`, which uses `tessera.resident_pricing` when it defines the name.
+Pricing is `pact_embedding.mcw1_rank_resident_bytes`, which enforces the aggregate `4 * 0xFFFFFFFF` carry-payload cap
+before delegating to `tessera.resident_pricing` when it defines the name.
 Each nonempty vocabulary rank holds `2 * n` scale bytes, one label buffer of `n` rows at `4 * ceil(cols * k / 64)` bytes
 with one 16-byte guard, and for `kind` 1 the tile headers `4 * (n * ceil(cols / 2048) + 1)` and its carry payload with
 one 16-byte guard. An empty rank holds 0 B. Tile headers count u32 words, so the carry payloads of all ranks sum to at
@@ -26710,7 +26711,8 @@ most `4 * 0xFFFFFFFF` bytes (16 GiB - 4 B, Tessera D12). Stage 0 prices `kind` 0
 target (`mcw1_estimated_rank_resident_bytes`). Stage 1 (`wire_embedding`) calls D12 `tessera.mcw1.encode_mcw1` (raw
 bytes; `k`, or `k_hot`/`k_cold`/`split_row`, with `target_bpw` or `alpha`), C11 `cached_unit.mcw1_input_identity` with
 `make_unit_record` and `verify_cached_unit`, and C11 `embedding_export.pack_embedding(blob, ...)`. It records
-`carry_blob_bytes_by_rank`, `resident_bytes_by_rank` and `resident_bytes_resident_mode` in the frame, checked to 0 B
+`carry_blob_bytes_by_rank`, `resident_bytes_by_rank` and `resident_bytes_resident_mode` in the frame (with `kind` 0
+omitting `carry_blob_bytes_by_rank` in the manifest module per C11), checked to 0 B
 against the formula, against `sum(carry)` at TP 1 and against the tile headers of the encoded unit. Stage 1 B2 decodes
 an `MCW1` blob with D12 `tessera.mcw1.decode_mcw1`. Stage 2 (`lookup_prices`), the census of an MCW1 reference in
 `assemble_prices` and in the canary and Stage 2 joins (`pact_campaign_reconcile`), packaging, the report, the storage
@@ -26718,16 +26720,19 @@ check of Stages 3 and 4 (also for a fixed MCW1 lookup) and `PlanView` with a man
 the Stage 0 estimate. `frame_identity` and the priced frames bind the carries, so `priced_frames_sha256` covers them.
 Each frame audit parses the MCW1 unit (D12 `mcw1_wire.parse_mcw1`, or `pact_embedding.mcw1_unit_rank_bytes`'s exact
 header, plane, padding, guard and tile-header check on v89) and requires its rows, bands and per-rank carries to be the
-manifest's, so a changed carry, a moved carry between ranks or a changed rank size fails closed. `export-arm` passes
-`--fit-tp-size` for an MCW1 lookup, and `PlanView` requires that fit. Release sharing keys an MCW1 lookup by its priced
-resident bytes. The default unified memory menu is `DEFAULT_UMA_EMBEDDING_FORMATS` (`TESSERA_MCW1_K5_R768`,
+manifest's, so a changed carry, a moved carry between ranks or a changed rank size fails closed. The serving scheme
+(`config_groups`) states the body and geometry fields without `target_bpw` or `alpha` (matching C11 `scheme.py`), while
+the manifest module and role state the scale knob. `export-arm` passes
+`--fit-tp-size` for an MCW1 lookup, and `PlanView` requires that fit. Release sharing keys an MCW1 lookup by its
+lexicographical rank-vector order (matching `ReleaseBlock` across TP1 and TP>1). The default unified memory menu is `DEFAULT_UMA_EMBEDDING_FORMATS` (`TESSERA_MCW1_K5_R768`,
 `TESSERA_MCW1_K7_R1024`, `BF16`); `candidate_formats.embedding: "auto"` selects it, or `BF16` and `BF16_HOST` on a
 declared discrete GPU. A listed MCW1 format is priced on each topology, beside `BF16_HOST` on a discrete GPU.
 Contract v89 cannot encode, export or serve MCW1. `pact_campaign_roles.tessera_supports_mcw1_embedding()` reads the
 installed Tessera source for the names that PrismaQuant calls (`mcw1.encode_mcw1`/`decode_mcw1`,
-`mcw1_wire.parse_mcw1`/`mcw1_slice_resident_bytes`, `cached_unit.mcw1_input_identity`,
-`embedding_export.plan_embedding`/`pack_embedding`, `resident_pricing.mcw1_rank_resident_bytes`/`mcw1_estimated_bytes`)
-and for the `MCW1` body in `serving_plan.py`, `embedding_export.py` and `serving/embedding.py`. `wire-embedding`,
+`mcw1_wire.parse_mcw1`/`mcw1_slice_resident_bytes`, `mcw1_plan.normalize_mcw1_entry`, `cached_unit.mcw1_input_identity`,
+`embedding_export.plan_embedding`/`pack_embedding`, `resident_pricing.mcw1_rank_resident_bytes`/`mcw1_estimated_bytes`),
+for the `MCW1` body in `mcw1_plan.py`, `embedding_export.py` and `serving/embedding.py`, and for `serving_plan.py`
+invoking `normalize_mcw1_entry`. `wire-embedding`,
 `export-arm` and `package` refuse an MCW1 lookup without it. Planning, pricing and `export_plan` work on v89;
 `export_plan` then validates each other entry.
 

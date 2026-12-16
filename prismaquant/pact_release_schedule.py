@@ -60,6 +60,9 @@ def _release_problem(policy, schedule, catalog, plan, *, members, frames):
         lookup = rows[0].get("time_source") == "embedding_lookup_v1"
         name = plan["embedding"]["owner"] if lookup else rows[0]["operators"][0]["module"]
         units = tuple(members[name])
+        mcw1_order = ({vec: rank for rank, vec in enumerate(sorted({
+            tuple(r["resident_bytes"]) for r in rows if is_mcw1_format(block_format_key(r["assignment"]))}), 1)}
+            if lookup else {})
         options, sizes = [], {}
         for row in rows:
             formats = [row["assignment"][unit] for unit in units]
@@ -73,8 +76,8 @@ def _release_problem(policy, schedule, catalog, plan, *, members, frames):
                 rates = (("TESSERA_BF16_K1", 4096),)
                 roles = [(codec.sha256([frames[f"{label}/{name}"]["source_sha256"], name, label]), row["wire_bytes"])]
             else:
-                # An MCW1 lookup has no catalog lane; its size key is the priced resident bytes of its world ranks.
-                rates = tuple((MCW1_FAMILY, sum(row["resident_bytes"])) if lookup and is_mcw1_format(fmt)
+                # An MCW1 lookup has no catalog lane; key it by its lexicographical rank-vector order (matching ReleaseBlock).
+                rates = tuple((MCW1_FAMILY, mcw1_order[tuple(row["resident_bytes"])]) if lookup and is_mcw1_format(fmt)
                               else format_lane(fmt)[::2] for fmt in formats)
                 roles = [(r["blob_sha256"], r["blob_bytes"]) for unit, fmt in zip(units, formats)
                          for r in catalog_roles(catalog, fmt, unit)]

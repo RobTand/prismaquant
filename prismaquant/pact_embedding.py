@@ -154,17 +154,19 @@ def mcw1_rank_resident_bytes(rows, cols, tp_size, *, kind, k=None, k_hot=None, k
                              carry_blob_bytes_by_rank=None):
     """The resident bytes of each vocabulary rank: FP16 row scales, one guarded label buffer and,
     for kind 1, the tile headers and the guarded carry payload of the rank's rows."""
+    if type(tp_size) is not int or tp_size <= 0:
+        raise ValueError("invalid tensor parallel degree")
+    if type(kind) is not int or kind not in (0, 1):
+        raise ValueError("MCW1 kind must be 0 or 1")
+    carry = _mcw1_carries(kind, carry_blob_bytes_by_rank, tp_size)
     try:
         from tessera.resident_pricing import mcw1_rank_resident_bytes as attested
     except ImportError:
         from tessera.vocab_geometry import embedding_partition
     else:
         return list(attested(rows, cols, tp_size, kind=kind, k=k, k_hot=k_hot, k_cold=k_cold, split_row=split_row,
-                             carry_blob_bytes_by_rank=carry_blob_bytes_by_rank))
+                             carry_blob_bytes_by_rank=carry if kind else None))
     hot, cold = _mcw1_bands(rows, cols, k, k_hot, k_cold, split_row)
-    if type(tp_size) is not int or tp_size <= 0:
-        raise ValueError("invalid tensor parallel degree")
-    carry = _mcw1_carries(kind, carry_blob_bytes_by_rank, tp_size)
     out = []
     for rank in range(tp_size):
         _, start, stop = embedding_partition(rows, tp_size, rank)

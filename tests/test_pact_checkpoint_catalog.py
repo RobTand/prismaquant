@@ -579,7 +579,8 @@ def _make_campaign(root, monkeypatch, *, encoded=None, passthrough=False, tied=F
             frames[f"{lookup_fmt}/{emb_owner}"] = frame = sidecar_frame_identity(
                 modules[emb_owner] | dict(source_module=emb_owner), {emb_owner + ".wire_bytes": bytes_sha256hex(eframe)})
             digest = bytes_sha256hex(eblob)
-            spec_fields = {k: v for k, v in scheme.items() if k in ("kind", "k_hot", "k_cold", "split_row", "target_bpw", "alpha")}
+            spec_fields = {k: v for k, v in modules[emb_owner].items()
+                           if k in ("kind", "k_hot", "k_cold", "split_row", "target_bpw", "alpha")}
             wires.setdefault(lookup_fmt, {})[emb_owner] = dict(  # the C11 cached-unit recipe
                 blob_sha256=digest, source_wire_sha256=digest, blob_bytes=len(eblob), stored_blob_bytes=len(eblob), frame=frame,
                 identity=dict(unit=emb_owner, source=dict(shape=shape), recipe=dict(body="MCW1", **spec_fields)))
@@ -695,11 +696,11 @@ def _mcw1_module(fmt, shape, carry, blob=None):
     if blob is None:  # each carried row holds one 8-byte tile segment (256 columns)
         blob = mcw1_unit(rows, cols, spec.kind, spec.k_hot, spec.k_cold, spec.split_row, range(carry[0] // 8))
     frame = pack_fused([("embed_tokens", rows, blob)])
-    fields = dict(kind=spec.kind, k_hot=spec.k_hot, k_cold=spec.k_cold, split_row=spec.split_row, **spec.rate())
-    scheme = dict(structure="embedding_gather", tp_axis="column", family="TESSERA_MCW1", body="MCW1", **fields, rows=rows,
+    body = dict(kind=spec.kind, k_hot=spec.k_hot, k_cold=spec.k_cold, split_row=spec.split_row)
+    scheme = dict(structure="embedding_gather", tp_axis="column", family="TESSERA_MCW1", body="MCW1", **body, rows=rows,
                   columns=cols, roles=[["embed_tokens", rows]], wire_bytes=len(frame))
-    module = dict(scheme, cols=cols, container_bytes=len(frame), wire_bytes=len(blob),
-                  roles=[dict(tensor=FIXED, role="embed_tokens", rows=rows, cols=cols, blob_bytes=len(blob))],
+    module = dict(scheme, **spec.rate(), cols=cols, container_bytes=len(frame), wire_bytes=len(blob),
+                  roles=[dict(tensor=FIXED, role="embed_tokens", rows=rows, cols=cols, blob_bytes=len(blob), **spec.rate())],
                   resident_bytes_resident_mode=lookup_bytes(fmt, shape, 1, carry_blob_bytes_by_rank=[sum(carry)])[0],
                   resident_bytes_by_rank=lookup_bytes(fmt, shape, 1, carry_blob_bytes_by_rank=carry),
                   **({"carry_blob_bytes_by_rank": carry} if spec.kind else {}))
@@ -4141,7 +4142,7 @@ def test_mcw1_catalog_packages_encoded_carries_and_v89_refuses(tmp_path, monkeyp
 
     def c11_validate(scheme, name, **kwargs):  # Tessera C11 owns the MCW1 scheme; v89 checks every other one
         if scheme.get("family") == "TESSERA_MCW1":
-            assert scheme["body"] == "MCW1" and not {"grid", "q256"} & scheme.keys()
+            assert scheme["body"] == "MCW1" and not {"grid", "q256", "target_bpw", "alpha"} & scheme.keys()
             return dict(scheme, activation_contract="bf16_unquantized")
         return validate(scheme, name, **kwargs)
     monkeypatch.setattr(roles, "_tessera_mcw1_embedding_capable", lambda: True)
@@ -4237,6 +4238,49 @@ def test_mcw1_frame_audit_reads_each_rank_carry_from_the_unit():
         bad[offset:offset + len(value)] = value
         with pytest.raises(ValueError):
             audit(module([16, 8]), pack_fused([("embed_tokens", 96, bytes(bad))]))
+
+
+def test_mcw1_scheme_forbids_rate_fields_and_requires_manifest_rate():
+    """P1-10 regression: C11 writes target_bpw/alpha to manifest/role only and forbids them in config_groups.scheme."""
+    from prismaquant.pact_checkpoint_files import _require_mcw1_scheme
+
+    owner = FIXED.removesuffix(".weight")
+    for fmt, carry in (("TESSERA_MCW1_K7_R1024", [16]), ("TESSERA_MCW1_K6_NC", [0])):
+        _, scheme, module, _ = _mcw1_module(fmt, [64, 256], carry)
+        _require_mcw1_scheme(owner, module, scheme, head=False)
+        _require_mcw1_scheme(owner, module, dict(scheme, activation_contract="bf16_unquantized"), head=False)
+        for bad_scheme in (dict(scheme, target_bpw=4.0), dict(scheme, alpha=1.0), dict(scheme, grid="BF16"),
+                           dict(scheme, q256=1024), dict(scheme, unknown=1), dict(scheme, roles=[["lm_head", 64]])):
+            with pytest.raises(ValueError, match="MCW1 scheme differs"):
+                _require_mcw1_scheme(owner, module, bad_scheme, head=False)
+        with pytest.raises(ValueError, match="MCW1 scheme differs"):
+            _require_mcw1_scheme(owner, module, scheme, head=True)
+        stripped = {k: v for k, v in module.items() if k not in ("target_bpw", "alpha")}
+        stripped["roles"] = [{k: v for k, v in module["roles"][0].items() if k not in ("target_bpw", "alpha")}]
+        with pytest.raises(ValueError):
+            _require_mcw1_scheme(owner, stripped, scheme, head=False)
+
+
+def test_mcw1_tp2_release_sharing_handles_asymmetric_two_band_rank_order():
+    """P1-9 regression: TP2 lexicographical rank order accepts asymmetric two-band kind 0 menus whose sum reverses."""
+    from prismaquant.pact_embedding import lookup_bytes
+    from prismaquant.pact_release_schedule import share_releases
+
+    owner, shape = FIXED.removesuffix(".weight"), [128, 256]
+    uniform, two_band = "TESSERA_MCW1_K5_NC", "TESSERA_MCW1_K8_3_S40_NC"
+    r_uni, r_band = lookup_bytes(uniform, shape, 2), lookup_bytes(two_band, shape, 2)
+    assert (r_uni, r_band) == ([5264, 5264], [6416, 3216]) and sum(r_uni) > sum(r_band)
+    plan = dict(embedding=dict(owner=owner), fixed_source_bytes={})
+    schedule = dict(fixed_resident=[0, 0], fixed_wire=0, blocks=[[
+        dict(assignment={owner: uniform}, time_source="embedding_lookup_v1", resident_bytes=r_uni, wire_bytes=100, loss=1),
+        dict(assignment={owner: two_band}, time_source="embedding_lookup_v1", resident_bytes=r_band, wire_bytes=90, loss=2),
+    ]])
+    catalog = {fmt: {owner: dict(blob_sha256=bytes_sha256hex(fmt.encode()), blob_bytes=90)} for fmt in (uniform, two_band)}
+    for order in ("total", "family"):
+        policy = dict(order=order, budgets=[dict(name="b0", resident_by_rank=[6416, 5264]),
+                                            dict(name="b1", resident_by_rank=[6416, 5264])])
+        report = share_releases(policy, schedule, catalog, plan, members={owner: [owner]}, frames={})
+        assert len(report["independent"]["releases"]) == 2
 
 
 def _d12_mcw1_wire(monkeypatch):

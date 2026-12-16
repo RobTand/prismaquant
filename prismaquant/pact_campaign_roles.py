@@ -197,24 +197,32 @@ def tessera_supports_embed_placement() -> bool:
 MCW1_PRODUCER_SURFACE = {
     ("mcw1.py",): ("encode_mcw1", "decode_mcw1"),
     ("mcw1_wire.py",): ("parse_mcw1", "mcw1_slice_resident_bytes"),
+    ("mcw1_plan.py",): ("normalize_mcw1_entry",),
     ("cached_unit.py",): ("mcw1_input_identity",),
     ("embedding_export.py",): ("plan_embedding", "pack_embedding"),
     ("resident_pricing.py",): ("mcw1_rank_resident_bytes", "mcw1_estimated_bytes"),
 }
-#: Modules that must spell the MCW1 body: the plan validator, the exporter and the served gather (Tessera C11).
-MCW1_BODY_SOURCES = (("serving_plan.py",), ("embedding_export.py",), ("serving", "embedding.py"))
+#: Modules that must spell the MCW1 body: the MCW1 plan normalizer, the exporter and the served gather (Tessera C11).
+MCW1_BODY_SOURCES = (("mcw1_plan.py",), ("embedding_export.py",), ("serving", "embedding.py"))
+#: Modules that must invoke the MCW1 plan validator entry point (Tessera C11 serving_plan delegates to mcw1_plan).
+MCW1_VALIDATOR_CALLS = {("serving_plan.py",): ("normalize_mcw1_entry",)}
 
 
 def _parse_mcw1_sources(sources) -> bool:
-    """Tessera C11: each module of the producer surface defines its names, and each body source spells ``MCW1``."""
+    """Tessera C11: each producer surface defines its names, each body source spells ``MCW1``, and serving_plan calls it."""
     import ast
 
     trees = {path: ast.parse(text) for path, text in sources.items()}
     defined = {path: {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)} for path, tree in trees.items()}
     spelled = {path for path, tree in trees.items()
                if any(isinstance(n, ast.Constant) and n.value in ("MCW1", b"MCW1") for n in ast.walk(tree))}
+    called = {path: {n.func.id if isinstance(n.func, ast.Name) else n.func.attr
+                     for n in ast.walk(tree)
+                     if isinstance(n, ast.Call) and isinstance(n.func, (ast.Name, ast.Attribute))}
+              for path, tree in trees.items()}
     return (all(set(names) <= defined.get(path, set()) for path, names in MCW1_PRODUCER_SURFACE.items())
-            and set(MCW1_BODY_SOURCES) <= spelled)
+            and set(MCW1_BODY_SOURCES) <= spelled
+            and all(set(names) <= called.get(path, set()) for path, names in MCW1_VALIDATOR_CALLS.items()))
 
 
 @lru_cache(maxsize=1)
@@ -223,7 +231,7 @@ def _tessera_mcw1_embedding_capable() -> bool:
     from importlib.resources import files
 
     root = files("tessera")
-    paths = {path: root.joinpath(*path) for path in (*MCW1_PRODUCER_SURFACE, *MCW1_BODY_SOURCES)}
+    paths = {path: root.joinpath(*path) for path in (*MCW1_PRODUCER_SURFACE, *MCW1_BODY_SOURCES, *MCW1_VALIDATOR_CALLS)}
     return all(path.is_file() for path in paths.values()) and _parse_mcw1_sources(
         {key: path.read_text(encoding="utf-8") for key, path in paths.items()})
 
