@@ -21,7 +21,7 @@ from .pact_campaign_receipt import (
 )
 from .pact_campaign_roles import EMBEDDING_OWNERS, EDITIONS, OPTIONAL_HEADS, block_format_key, tier_admits, validate_role_formats
 from .pact_checkpoint_files import catalog_stored_blobs, reconcile_wire_bytes, require_priced_alphabets, sidecar_price
-from .pact_embedding import HOST_BF16_FORMAT, RAW_EMBEDDING_FORMATS, embedding_menu, host_pinned_record
+from .pact_embedding import HOST_BF16_FORMAT, RAW_EMBEDDING_FORMATS, embedding_menu, host_pinned_record, lookup_cost
 from .pact_platform_tiers import PLATFORM_TIERS, allowed_formats_for_tier, format_family, platform_tier, resolve_unified_memory
 from .pact_v2_binder import PhysicalSchedule, ReplayBindingCache, WorkloadSpec, replay_pareto_v2, verify_frontier_v2
 from .pact_v2_cli import replay_proposal_bytes
@@ -355,7 +355,8 @@ def _stage3_inputs(priced, price_dir, sources, combined, solve, catalog_doc=None
     emb = plan.get("embedding", {})
     require(("formats" in emb) == (schedule.embedding is not None), "embedding block differs from plan")
     unified = resolve_unified_memory((plan, inputs), priced.get("platform_tier"))
-    require(priced.get("unified_memory") == unified, "price memory topology differs from the campaign")
+    declared = any("unified_memory" in doc for doc in (plan, inputs))
+    require(priced.get("unified_memory") == (unified if declared else None), "price memory topology differs from the campaign")
     if schedule.embedding is not None:
         from .pact_campaign_mixed import lookup_prices
         catalog = (catalog_doc if catalog_doc is not None else read_pin(root, inputs["catalog"]))["catalog"]
@@ -376,11 +377,11 @@ def _stage3_inputs(priced, price_dir, sources, combined, solve, catalog_doc=None
     modeled_blocks = {}
     for menu in schedule.blocks:
         for option in menu:
-            if option.time_source == "embedding_lookup_v1":
-                continue  # lookup_prices above repriced each lookup option from the same B2 rows
-            loss = sum(Fraction(combined[unit][fmt]["b2"]) for unit, fmt in option.assignment.items())
+            gather = option.time_source == "embedding_lookup_v1"
+            loss = sum(Fraction((lookup_cost(combined, emb, fmt) if gather else combined[unit][fmt])["b2"])
+                       for unit, fmt in option.assignment.items())
             require(loss == Fraction(option.loss), "schedule loss differs from pinned B2 prices")
-            if option.time_source != "isolated":
+            if option.time_source not in ("isolated", "embedding_lookup_v1"):
                 module = option.operators[0].module
                 legacy = f"{block_format_key(option.assignment)}/{module}"
                 key = frame_key(module, priced["members"][module], option.assignment)
@@ -1026,7 +1027,7 @@ def _campaign_prices(spec, base):
     if "adaptive" in (black["inputs"].get("continuous") or {}):
         roster = {name: set(fs) for name, fs in black["adaptive_formats"].items()}
     if "formats" in (emb := plan.get("embedding", {})):
-        roster[emb["owner"]] = set(embedding_menu(emb, black.get("unified_memory")))
+        roster[emb["owner"]] = set(embedding_menu(emb, resolve_unified_memory((plan, black["inputs"]), black.get("platform_tier"))))
     require(roster.keys() == menus["blackwell"].keys(), "Blackwell block roster differs from topology")
     for module, full in menus["blackwell"].items():
         require({fmt for _, _, _, roles in full.values() for fmt in roles.values()} == roster[module],

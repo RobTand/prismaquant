@@ -1006,7 +1006,7 @@ def export_plan(spec, base, output):
         require("formats" not in emb or tier_admits(edition, fmt, fixed=True), f"{edition} excludes embedding format {fmt}")
         if fmt == HOST_BF16_FORMAT:
             entries[emb["tensor"]] = dict(passthrough="BF16", placement="host_pinned")
-        elif fmt == "BF16" and (unified is False or HOST_BF16_FORMAT in emb["formats"]):
+        elif fmt == "BF16" and unified is not True and (unified is False or HOST_BF16_FORMAT in emb["formats"]):
             # Tessera can move a raw lookup to host RAM on a discrete GPU; this choice was priced in VRAM.
             entries[emb["tensor"]] = dict(passthrough="BF16", placement="device")
         elif fmt != "BF16":

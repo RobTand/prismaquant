@@ -190,9 +190,7 @@ def lookup_prices(emb, receipt, costs, catalog, unified_memory=None):
     if tp != degree:
         lookup["tensor_parallel"] = tp
     formats = embedding_menu(emb, unified_memory)
-    if unified_memory is not None:
-        lookup["unified_memory"] = unified_memory
-    if HOST_BF16_FORMAT in formats:
+    if HOST_BF16_FORMAT in formats:  # The binder admits a host lookup only with its pinned host bytes.
         lookup["host_resident_bytes_by_rank"] = list(lookup_world_host_bytes(lookup, HOST_BF16_FORMAT, degree))
     owners = stock_lookup_owners(receipt, lookup)
     lookup["blob_bytes"] = blobs = {}

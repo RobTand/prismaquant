@@ -8667,12 +8667,14 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
     cap = 64 + side.resident[0] + 90 + 91 + 92 + 93
     continuous = dict(adaptive={}, platform="sm_121", reference_formats=dict.fromkeys(order, fmt_lo),
                       budgets=[dict(resident_bytes=cap, fixed_bytes=64 + side.resident[0])])
-    assemble_prices(price_spec | dict(plan_inputs=d_plan, topology=d_topo, sensitivity=[put("lookup-cost", costs)],
-                                      catalog=put("lookup-catalog", lookup_catalog),
-                                      receipt=file_pin(stage / "commingling_penalties.json"),
-                                      scope=file_pin(stage / "scope.json"), continuous=continuous,
-                                      allowed_formats=[*fmts, STATIC_NVFP4, "BF16"]), tmp_path, dest,
-                    lambda *a, **k: {"agreement": {"agrees": True}, "problems": [], "platform": "sm_121"}, lambda _info: None)
+    lookup_spec = price_spec | dict(plan_inputs=d_plan, topology=d_topo, sensitivity=[put("lookup-cost", costs)],
+                                    catalog=put("lookup-catalog", lookup_catalog),
+                                    receipt=file_pin(stage / "commingling_penalties.json"),
+                                    scope=file_pin(stage / "scope.json"), continuous=continuous,
+                                    allowed_formats=[*fmts, STATIC_NVFP4, "BF16"])
+    def agree(*a, **k):
+        return {"agreement": {"agrees": True}, "problems": [], "platform": "sm_121"}
+    assemble_prices(lookup_spec, tmp_path, dest, agree, lambda _info: None)
     schedule = campaign_json((dest / "schedule.json").read_bytes())
     dynamic = campaign_json((dest / "prices.json").read_bytes())
     assert f"{fmt_hi}/{EMB}" in dynamic["frames"]
@@ -8685,6 +8687,17 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
     assert dynamic["uniform_endpoints"]["lo"]["wire_bytes"] == wire + side.bytes[EMB]
     assert [o["resident_bytes"] for o in schedule["blocks"][-1]] == [
         side.resident, emb_plan["resident_bytes_by_rank"][fmt_hi], [128 * 64 * 2]]
+    assert "unified_memory" not in dynamic and "host_resident_bytes_by_rank" not in schedule["embedding"]
+    # A discrete price adds the host lookup to this measured menu: 0 CUDA bytes, the raw B2 and the raw wire.
+    assemble_prices(lookup_spec | dict(unified_memory=False, allowed_formats=[*fmts, STATIC_NVFP4, "BF16", "BF16_HOST"]),
+                    tmp_path, tmp_path / "host-prices", agree, lambda _info: None)
+    host_schedule = campaign_json((tmp_path / "host-prices/schedule.json").read_bytes())
+    host_prices = campaign_json((tmp_path / "host-prices/prices.json").read_bytes())
+    *measured, pinned = host_schedule["blocks"][-1]
+    assert measured == schedule["blocks"][-1] and host_schedule["blocks"][:-1] == schedule["blocks"][:-1]
+    assert (pinned["assignment"], pinned["resident_bytes"], pinned["loss"], pinned["wire_bytes"]) == (
+        {EMB: "BF16_HOST"}, [0], 0, 96 * 64 * 2)
+    assert host_prices["unified_memory"] is False and host_prices["embed_host_bytes_by_rank"] == [96 * 64 * 2]
     solved = solve_and_publish_v2(receipt=PinnedFile(stage / "commingling_penalties.json", file_sha256hex(stage / "commingling_penalties.json")),
         expected_scope=campaign_json((stage / "scope.json").read_bytes()),
         schedule=PinnedFile(dest / "schedule.json", dynamic["schedule"]["sha256"]),
@@ -10319,7 +10332,8 @@ def test_discrete_prices_add_a_host_lookup_and_the_solver_spends_its_vram(tmp_pa
     receipt = ComminglingReceipt.parse(wire, directory=tmp_path, expected_scope=scope)
     legacy, _, legacy_menu, _ = lookup_prices(emb, receipt, costs, {})
     assert set(legacy) == {"owner", "shape", "runtime_module", "reference_format", "blob_bytes"} | ({"tensor_parallel"} if ep > 1 else set())
-    assert [o.assignment[EMB] for o in legacy_menu] == ["BF16"] and lookup_prices(emb, receipt, costs, {}, True)[2] == legacy_menu
+    # Unified memory, declared or read from a concrete tier, keeps the earlier lookup and menu.
+    assert [o.assignment[EMB] for o in legacy_menu] == ["BF16"] and lookup_prices(emb, receipt, costs, {}, True)[::2] == (legacy, legacy_menu)
     lookup, _, menu, frames = lookup_prices(emb, receipt, costs, {}, False)
     host = list(world_shards([8192, 4096] if tp == 2 else [96 * 64 * 2], world))  # one TP-sharded copy in each EP group
     raw, pinned = menu

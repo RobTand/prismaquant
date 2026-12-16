@@ -646,7 +646,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
     if allowed is not None and continuous is not None and "adaptive" in continuous:
         captured = {fmt for menu in priced.schedule["blocks"] for row in menu for fmt in row["assignment"].values()}
         allowed = [fmt for fmt in allowed if fmt in captured or fmt in pinned.values()]
-    if unified is not None:
+    if any("unified_memory" in doc for doc in (inputs, spec)):  # Undeclared prices keep their earlier bytes.
         accounting["unified_memory"] = unified
     if tier is not None:
         require(set(pinned.values()) <= set(allowed_formats_for_tier(tier, pinned.values())),
