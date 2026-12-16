@@ -32,6 +32,7 @@ from prismaquant.layer_config import (
     layer_config_metadata,
     quantizable_population_counts,
     require_bound_assignment_policy,
+    require_embedding_owner_for_host_format,
     row_matches_kl_scope,
     verified_resolved_assignment_payload,
 )
@@ -299,8 +300,14 @@ def _measured_bpp_accounting(row: Mapping, *, pact: bool) -> tuple[str, int | No
 def _layer_config_from_assignment(assignment: Mapping[str, str], structures: Mapping[str, str] | None = None) -> dict:
     out = {}
     for name, fmt in sorted(assignment.items()):
+        key = str(name)
+        value = str(fmt).strip()
+        if value == "BF16_HOST":
+            require_embedding_owner_for_host_format(key, value)
+            out[key] = value
+            continue
         structure = structures[name] if structures is not None else None
-        out[str(name)] = fr.get_format(str(fmt).strip(), structure=structure).autoround_config()
+        out[key] = fr.get_format(value, structure=structure).autoround_config()
     return out
 
 

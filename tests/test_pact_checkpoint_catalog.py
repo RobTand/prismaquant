@@ -3892,7 +3892,7 @@ def test_discrete_catalog_packages_a_host_pinned_lookup(tmp_path, monkeypatch, c
     assert not roles.tessera_supports_embed_placement()
     with pytest.raises(SystemExit, match="2"):
         _package(tmp_path, spec, name="v89")
-    assert "cannot serve a host-pinned" in capsys.readouterr().err
+    assert "cannot serve a declared embed_tokens placement" in capsys.readouterr().err
     c10 = json.loads(gzip.decompress((Path(__file__).parent / "fixtures" / "tessera_c10_embed_placement.json.gz")
                                      .read_bytes()))["files"]
     sources = [c10[f"src/tessera/{name}"] for name in ("structure.py", "serving_plan.py", "serving/config.py")]
@@ -4029,3 +4029,51 @@ def test_standalone_verify_revision_trees_refuses_size_mode_merged_export(tmp_pa
     spec_path.write_bytes(codec.encoded(doc))
     with pytest.raises(ValueError, match="digest-sealed"):
         verify_revision_trees(root, spec=spec_path)
+
+
+def test_declared_device_placement_is_gated_preserved_and_materialized(tmp_path, monkeypatch, capsys):
+    """P0 regression: a neutral BF16 catalog exported with explicit device placement refuses v89 and preserves device under C10."""
+    import gzip
+    import json
+    from pathlib import Path
+    from prismaquant import pact_campaign_roles as roles
+
+    owner = FIXED.removesuffix(".weight")
+    spec = _make_campaign(tmp_path, monkeypatch, embed_format=[BF + "_R1024", BF + "_R1536", "BF16"])
+    # Mark every raw BF16 export arm with explicit embed_placement={owner: "device"} (C10 discrete export).
+    marked = 0
+    for arm in spec["exports"]:
+        ckpt = tmp_path / arm["checkpoint"]
+        manifest = _json(ckpt / MANIFEST)
+        if owner in manifest["modules"]:
+            continue
+        cfg_path = ckpt / CONFIG
+        cfg = _json(cfg_path)
+        cfg["quantization_config"]["embed_placement"] = {owner: "device"}
+        cfg_path.write_bytes(codec.encoded(cfg))
+        binding = _json(tmp_path / arm["binding"]["path"])
+        binding["config_sha256"] = file_sha256hex(cfg_path)
+        arm["binding"] = _replace(tmp_path, arm["binding"]["path"], binding)
+        marked += 1
+    assert marked >= 1
+    # v89 cannot serve explicit device placement (would auto-offload on discrete GPUs).
+    assert not roles.tessera_supports_embed_placement()
+    with pytest.raises(SystemExit, match="2"):
+        _package(tmp_path, spec, name="v89-device")
+    assert "cannot serve a declared embed_tokens placement" in capsys.readouterr().err
+    # Under C10 capability, explicit device placement survives packaging, verification and materialization.
+    c10 = json.loads(gzip.decompress((Path(__file__).parent / "fixtures" / "tessera_c10_embed_placement.json.gz")
+                                     .read_bytes()))["files"]
+    sources = [c10[f"src/tessera/{name}"] for name in ("structure.py", "serving_plan.py", "serving/config.py")]
+    monkeypatch.setattr(roles, "_tessera_embed_placement_capable", lambda: roles._parse_embed_placement_sources(*sources))
+    root = _package(tmp_path, spec, name="c10-device")
+    verify_revision_trees(root, spec=tmp_path / "hf.json")
+    recipe = _json(root / "catalog" / SERVING)
+    assert recipe["shards"]["embed-tokens-bf16.safetensors"]["embed_placement"] == "device"
+    quant = _json(root / "main" / CONFIG)["quantization_config"]
+    assert quant["embed_placement"] == {owner: "device"} and owner in quant["ignore"]
+    # Tampering device placement off the recipe fails priced_frames verification.
+    del recipe["shards"]["embed-tokens-bf16.safetensors"]["embed_placement"]
+    _repin_catalog_recipe(root, recipe)
+    with pytest.raises(ValueError, match="verified frame identities differ"):
+        verify_revision_trees(root)

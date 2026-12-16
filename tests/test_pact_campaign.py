@@ -10593,3 +10593,43 @@ def test_host_reference_lookup_holds_no_cuda_storage():
     assert priced["unified_memory"] is False and frames[f"BF16_HOST/{EMB}"]["lookup_host_resident"] == [12288]
     with pytest.raises(ValueError, match="declared discrete"):
         lookup_prices(emb, receipt(), costs, {}, None)
+
+
+def test_plan_preserves_target_platform_and_rejects_price_contradiction(tmp_path, embedding_inputs):
+    """P1-1 regression: plan_inputs keeps target_platform/platform so a later price spec cannot contradict a UMA plan."""
+    from prismaquant.pact_campaign_plan import campaign_plan_documents
+    from prismaquant.pact_platform_tiers import resolve_unified_memory
+
+    plan_doc = read_pin(tmp_path, embedding_inputs["plan_inputs"])
+    model = Path(plan_doc["model"])
+    low = BF + "_R1024"
+    base_spec = dict(model=str(model), lane="tessera_vllm", tensor_parallel=1,
+                     candidate_formats=dict(dense=[low], routed_moe=[low], embedding=[low, "BF16", "BF16_HOST"]))
+    legacy_plan, _ = campaign_plan_documents(base_spec | dict(candidate_formats=dict(dense=[low], routed_moe=[low],
+                                                                                     embedding=[low, "BF16"])), tmp_path)
+    assert "target_platform" not in legacy_plan and "platform" not in legacy_plan
+    for key, uma_target in (("target_platform", "gb10"), ("platform", "m4")):
+        uma_plan, _ = campaign_plan_documents(base_spec | {key: uma_target}, tmp_path)
+        assert uma_plan[key] == uma_target and uma_plan["embedding"]["formats"] == [low, "BF16"]
+        with pytest.raises(ValueError, match="contradicts"):
+            resolve_unified_memory((dict(unified_memory=False), uma_plan))
+
+
+def test_winning_uniform_control_serializes_bf16_host_and_rejects_decoder_owner():
+    """P1-4 regression: layer_config & select_validated_frontier admit BF16_HOST strictly on embedding owners."""
+    from prismaquant.footprint import assignment_serialization_sha256
+    from prismaquant.layer_config import canonicalize_assignment
+    from prismaquant.select_validated_frontier import _layer_config_from_assignment
+
+    decoder = "model.layers.0.self_attn.q_proj"
+    assignment = {decoder: BF + "_R1024", EMB: "BF16_HOST"}
+    serialized = _layer_config_from_assignment(assignment, {decoder: "dense", EMB: "dense"})
+    assert serialized[EMB] == "BF16_HOST" and serialized[decoder]["tessera_format"] == BF + "_R1024"
+    roundtrip = canonicalize_assignment(serialized)
+    assert roundtrip == assignment
+    assert assignment_serialization_sha256(roundtrip) == assignment_serialization_sha256(assignment)
+    for bad in ({decoder: "BF16_HOST"}, {decoder: "bf16_host"}):
+        with pytest.raises(ValueError, match="not an input embedding"):
+            canonicalize_assignment(bad)
+    with pytest.raises(ValueError, match="not an input embedding"):
+        _layer_config_from_assignment({decoder: "BF16_HOST"}, {decoder: "dense"})

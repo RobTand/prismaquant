@@ -406,13 +406,40 @@ def test_invalid_reserve(bad: float) -> None:
 
 
 def test_host_lookup_has_no_cuda_bytes_and_unpadded_host_rows():
-    """96 x 64 BF16 at TP2: CUDA [0, 0] and pinned host [8192, 4096], checked apart."""
-    from prismaquant.plan_view import _rank_prices
+    """P1-5 regression: public PlanView validates supplied plan/manifest CUDA [0, 0] and host [8192, 4096] vectors."""
+    from copy import deepcopy
 
-    owner, host = "model.embed_tokens", "BF16_HOST"
-    view = dict(owner=owner, format=host, shape=[96, 64], resident_bytes_by_rank=[0, 0],
-                host_resident_bytes_by_rank={host: [8192, 4096]})
-    assert _rank_prices(owner, None, None, view, 2) == (0, 0)
-    for bad in (dict(resident_bytes_by_rank=[1, 0]), dict(host_resident_bytes_by_rank={host: [8192, 8192]})):
-        with pytest.raises(ValueError, match="embedding"):
-            _rank_prices(owner, None, None, view | bad, 2)
+    plan, manifest = campaign(tp=2)
+    owner, tensor, host = EMB, EMB + ".weight", "BF16_HOST"
+    manifest = deepcopy(manifest)
+    manifest["modules"].pop(owner, None)
+    valid_host = dict(tensor=tensor, placement="host_pinned", dtype="bfloat16", rows=96, cols=64,
+                      resident_bytes=0, resident_bytes_by_rank=[0, 0],
+                      host_resident_bytes=12288, host_resident_bytes_by_rank=[8192, 4096])
+    explicit_emb = dict(owner=owner, tensor=tensor, runtime_module="language_model.model.embed_tokens",
+                        formats=["BF16", host], entries={}, reference_format=host, shape=[96, 64],
+                        resident_bytes_by_rank={"BF16": [8192, 8192], host: [0, 0]},
+                        host_resident_bytes_by_rank={host: [8192, 4096]})
+    discrete_plan = dict(plan, unified_memory=False, embedding=explicit_emb)
+    view = PlanView(discrete_plan)
+    assert view.unit(owner).format == host and view.frame_resident_bytes(owner) == (0, 0)
+    # Explicit plan with nonzero CUDA bytes or wrong host bytes must fail closed through public PlanView.
+    bad_cuda = dict(discrete_plan, embedding=dict(explicit_emb, resident_bytes_by_rank={"BF16": [8192, 8192], host: [1, 0]}))
+    with pytest.raises(ValueError, match="embedding price differs"):
+        PlanView(bad_cuda)
+    bad_plan_host = dict(discrete_plan, embedding=dict(explicit_emb, host_resident_bytes_by_rank={host: [8192, 8192]}))
+    with pytest.raises(ValueError, match="embedding host bytes differ"):
+        PlanView(bad_plan_host)
+    # Neutral plan + manifest with valid host_pinned_modules passes; malformed CUDA/host vectors in manifest fail closed.
+    neutral_emb = dict(owner=owner, tensor=tensor, runtime_module="language_model.model.embed_tokens",
+                       formats=["BF16"], entries={}, reference_format="BF16", shape=[96, 64],
+                       resident_bytes_by_rank={"BF16": [8192, 8192]})
+    neutral_plan = dict(plan, embedding=neutral_emb)
+    valid_manifest = dict(manifest, host_pinned_modules={owner: valid_host})
+    manifest_view = PlanView(neutral_plan, manifest=valid_manifest)
+    assert manifest_view.unit(owner).format == host and manifest_view.frame_resident_bytes(owner) == (0, 0)
+    for bad_record in (dict(valid_host, resident_bytes_by_rank=[1, 0]),
+                       dict(valid_host, host_resident_bytes_by_rank=[8192, 8192]),
+                       dict(valid_host, host_resident_bytes=12289)):
+        with pytest.raises(ValueError, match="embedding host manifest differs"):
+            PlanView(neutral_plan, manifest=dict(manifest, host_pinned_modules={owner: bad_record}))

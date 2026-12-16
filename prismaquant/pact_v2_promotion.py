@@ -12,6 +12,7 @@ from .contract_checks import Contract, strict_json_loads
 from .cost_stage_checkpoint import publish_new_bytes
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex
 from .layer_config import (
+    EMBEDDING_LOOKUP_OWNERS as _LOOKUP_OWNERS,
     LAYER_CONFIG_META_KEY,
     PACT_V2_ASSIGNMENT_SCHEMA,
     PACT_V2_RECEIPT_PIN,
@@ -20,11 +21,10 @@ from .layer_config import (
     canonicalize_assignment,
     canonicalize_format,
     layer_config_metadata,
+    require_embedding_owner_for_host_format,
 )
 
 _INPUTS_KEY = "pact_v2_served_validation_inputs"
-# pact_embedding.EMBEDDING_OWNERS, restated so promotion keeps its import surface; test_pact_campaign pins them equal.
-_LOOKUP_OWNERS = ("model.embed_tokens", "model.language_model.embed_tokens", "embed")
 _ADMITTED_META_KEYS = frozenset({
     "selection_status", "research_only", "certifies_placement", "certifies_p95", "proposal_provenance",
     SERVED_VALIDATION_KEY, _INPUTS_KEY,
@@ -354,8 +354,7 @@ def _validated_config(proposal: bytes, receipt: PactV2ServedValidation, receipt_
     for layer, fmt in assignment.items():
         _check.string(layer, where="assignment layer name")
         # A host lookup is the input embedding only, never a decoder Linear.
-        _check.require(canonicalize_format(_check.string(fmt, where=f"format for {layer}")) != "BF16_HOST"
-                       or layer in _LOOKUP_OWNERS, f"BF16_HOST is not an input embedding at {layer}")
+        require_embedding_owner_for_host_format(layer, canonicalize_format(_check.string(fmt, where=f"format for {layer}")))
     for field in ("point_id", "assignment_sha256", "scope_digest", "frontier_sha256"):
         if field != "frontier_sha256" or field in stamp:
             _check.require(stamp.get(field) == getattr(receipt, field), f"proposal {field} mismatch")

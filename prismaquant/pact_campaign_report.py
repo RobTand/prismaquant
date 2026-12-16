@@ -1238,7 +1238,9 @@ def _authenticate_frames(spec, base, catalog, recipe, priced, plan, topology, sh
             require(block == emb["owner"] and row["tensors"] == [emb["tensor"]] and not row["modules"]
                     and row["payload_bytes"] == priced["frames"][f"{fmt}/{block}"]["container_bytes"]
                     and row.get("host_pinned") == (host_pinned_record(emb["tensor"], emb["shape"], plan["tensor_parallel"])
-                                                   if fmt == HOST_BF16_FORMAT else None),
+                                                   if fmt == HOST_BF16_FORMAT else None)
+                    and row.get("embed_placement") in (("device",) if fmt == "BF16" and priced.get("unified_memory") is False
+                                                       else (None, "device") if fmt == "BF16" else (None,)),
                     "raw embedding shard differs from plan")
             continue
         (native, module), = row["modules"].items()

@@ -428,9 +428,19 @@ def canonicalize_format(entry: dict | str | int) -> str:
     raise ValueError(f"unsupported scheme: {entry!r}")
 
 
+# pact_embedding.EMBEDDING_OWNERS, restated here so layer_config keeps its import surface; test_pact_campaign pins them equal.
+EMBEDDING_LOOKUP_OWNERS = ("model.embed_tokens", "model.language_model.embed_tokens", "embed")
+
+
+def require_embedding_owner_for_host_format(name: str, fmt: str) -> str:
+    if fmt == "BF16_HOST" and name not in EMBEDDING_LOOKUP_OWNERS:
+        raise ValueError(f"BF16_HOST is not an input embedding at {name}")
+    return fmt
+
+
 def canonicalize_assignment(raw: Mapping, profile=None) -> dict[str, str]:
     return recipe_owner_entries({
-        name: canonicalize_format(entry)
+        name: require_embedding_owner_for_host_format(name, canonicalize_format(entry))
         for name, entry in raw.items()
         if not is_layer_config_meta_key(name)
     }, profile, where="layer config")

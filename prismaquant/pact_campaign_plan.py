@@ -534,8 +534,10 @@ def campaign_plan_documents(spec, base):
 
     plan_extra = wire_scale_policy(spec)
     scale_group_k = plan_extra.get("scale_group_k")
-    if "unified_memory" in spec:  # Declared only: an undeclared plan keeps its earlier bytes.
-        plan_extra["unified_memory"] = resolve_unified_memory((spec,))
+    if any(k in spec for k in ("unified_memory", "platform_tier", "target_platform", "platform")):
+        resolved_uma = resolve_unified_memory((spec,))
+        if "unified_memory" in spec:  # Declared only: an undeclared plan keeps its earlier bytes.
+            plan_extra["unified_memory"] = resolved_uma
     degree = spec["tensor_parallel"]
     require(type(degree) is int and degree > 0, "tensor_parallel must be a positive integer")
     campaign_experts({"experts": spec.get("experts", NEW_CAMPAIGN_EXPERTS)})
@@ -875,7 +877,7 @@ def campaign_plan_documents(spec, base):
         producer_modules=producer_modules, output_head_tensor=head_tensor,
         runtime_modules=runtime_modules, **plan_extra,
         lane=lane.id, architectures=config["architectures"], model_type=config.get("model_type"), engine_options=spec.get("engine_options", {}), environment=spec.get("environment"), model=str(model.resolve()), tensor_parallel=degree, rank_shapes=rank_shapes,
-        **{k: spec[k] for k in ("platform_tier", "mixed_specs", "execution_mode", "graph_mode", "teacher_reference_mode")
+        **{k: spec[k] for k in ("platform_tier", "target_platform", "platform", "mixed_specs", "execution_mode", "graph_mode", "teacher_reference_mode")
            if k in spec},
         experts=spec.get("experts", NEW_CAMPAIGN_EXPERTS),
         # The producer states the TP axis of each unit, for the rank-local shape check of the writer (tessera#2406).

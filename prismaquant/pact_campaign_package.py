@@ -159,6 +159,7 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
     emb = plan.get("embedding", {})
     lookup = emb.get("owner") if "formats" in emb else None
     shards, components, quantization, manifest, arms = {}, None, None, None, []
+    device_placement = False
     image = priced_serving_image(priced)  # the package holds exports for the image of the prices (#6184)
     for arm in sorted(spec["exports"], key=lambda item: item["binding"]["sha256"]):
         checkpoint = (base / arm["checkpoint"]).resolve(strict=True)
@@ -180,6 +181,10 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
         require(placement == {lookup: "host_pinned"} if raw == HOST_BF16_FORMAT else
                 placement in (None, {lookup: "device"}) if raw == "BF16" else placement is None,
                 "export embedding placement differs from its assignment")
+        if placement is not None:
+            require(tessera_supports_embed_placement(),
+                    "the pinned Tessera cannot serve a declared embed_tokens placement (Tessera C10)")
+            device_placement = device_placement or placement == {lookup: "device"}
         if lookup and lookup not in deployed_modules:
             require(lookup in quant["ignore"], "missing raw embedding ignore target")
             quant["ignore"].remove(lookup)
@@ -289,6 +294,8 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
                     recipe[name]["runtime_module"] = runtime
                 if lookup and name == expected.get((lookup, HOST_BF16_FORMAT)):
                     recipe[name]["host_pinned"] = host_pinned_record(emb["tensor"], emb["shape"], plan["tensor_parallel"])
+                elif lookup and name == expected.get((lookup, "BF16")) and (device_placement or priced.get("unified_memory") is False):
+                    recipe[name]["embed_placement"] = "device"
             if components is None:
                 payloads, components, mtp_duplicate = _components(
                     fixed_floor, root, recipe, plan, parts, mapped, set(fixed.values()) | embed_shards,
@@ -585,9 +592,11 @@ def package_campaign(spec, base, output, *, shipcard=None):
             extra_fixed[mod, fmt] = f"mtp-frame-{i:03d}.safetensors"
     all_fixed = fixed | extra_fixed
     require(len(set((expected | all_fixed).values())) == len(expected) + len(all_fixed), "shard filename collision")
-    # Contract v89 shares its digest with Tessera C10 but would hold a 0 B-priced host lookup in VRAM.
-    require(not any(fmt == HOST_BF16_FORMAT for _, fmt in expected) or tessera_supports_embed_placement(),
-            "the pinned Tessera cannot serve a host-pinned embed_tokens lookup (Tessera C10)")
+    # Contract v89 shares its digest with Tessera C10 but ignores explicit placement on both host and device lookups.
+    require((not any(fmt == HOST_BF16_FORMAT for _, fmt in expected)
+             and not (priced.get("unified_memory") is False and any(fmt == "BF16" for _, fmt in expected)))
+            or tessera_supports_embed_placement(),
+            "the pinned Tessera cannot serve a declared embed_tokens placement (Tessera C10)")
     blocks = {module: {fmt: [expected[module, fmt], wire, resident, int(loss * scale)]
                        for fmt, (wire, resident, loss, _) in sorted(used_menus[module].items())}
               for module in members}
@@ -645,7 +654,9 @@ def package_campaign(spec, base, output, *, shipcard=None):
                    config_sha256=codec.sha256(config), optional_residency=residency)
     mref = write(catalog_root, SERVING, codec.encoded(serving))
     priced_frames = {shard: (dict(lookup_source=fixed_source["lookup_source"],
-                                  **({"host_pinned": recipe[shard]["host_pinned"]} if fmt == HOST_BF16_FORMAT else {}))
+                                  **({"host_pinned": recipe[shard]["host_pinned"]} if fmt == HOST_BF16_FORMAT else {}),
+                                  **({"embed_placement": recipe[shard]["embed_placement"]}
+                                     if "embed_placement" in recipe[shard] else {}))
                              if fmt in RAW_EMBEDDING_FORMATS else frame_price_identity(priced["frames"][f"{fmt}/{block}"]))
                      | frame_module_identity(*owners[block])
                      for (block, fmt), shard in (expected | fixed).items()}

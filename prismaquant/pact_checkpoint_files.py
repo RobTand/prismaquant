@@ -475,7 +475,9 @@ def verify_manifest_formats(filename, row, expected, mixed_formats, config):
     if expected in RAW_EMBEDDING_FORMATS:
         require(not row["modules"] and not row["groups"] and len(row["tensors"]) == 1
                 and is_embedding_weight(row["tensors"][0], config) and row["passthrough_bytes"] == row["payload_bytes"]
-                and ("host_pinned" in row) == (expected == HOST_BF16_FORMAT), "invalid raw embedding shard")
+                and ("host_pinned" in row) == (expected == HOST_BF16_FORMAT)
+                and row.get("embed_placement") in ((None, "device") if expected == "BF16" else (None,)),
+                "invalid raw embedding shard")
         ties = tie_word_embeddings_flags(config)
         require(expected != HOST_BF16_FORMAT or ties and all(tie is False for tie in ties),
                 "BF16_HOST requires tie_word_embeddings explicitly false")
@@ -598,7 +600,8 @@ def verify_catalog_shards(root, recipe, catalog, *, stored_blobs=None):
                     and owners[blocks[filename]] == [owner, runtime] and row.get("runtime_module", owner) == runtime
                     and tensor not in fixed_source["bytes"] and row.get("host_pinned") == host.get("host_pinned"),
                     "raw embedding differs from the source or owner")
-            frames[filename] = dict(lookup_source=source, **host, **frame_module_identity(owner, runtime))
+            placement = {"embed_placement": "device"} if raw == "BF16" and row.get("embed_placement") == "device" else {}
+            frames[filename] = dict(lookup_source=source, **host, **placement, **frame_module_identity(owner, runtime))
             embeddings.append(source[1][0])
             continue
         if row["modules"]:
@@ -949,10 +952,14 @@ def checkpoint_documents(catalog, choice, recipe, config, args, draft_layers, si
               if catalog.frame_formats[s] == HOST_BF16_FORMAT}
     if raw:
         quant = quant | dict(ignore=sorted(quant["ignore"] + list(raw.values())))
-    if raw and HOST_BF16_FORMAT in catalog.formats:
-        # Tessera C10 can move a raw lookup to host RAM. A menu that priced both places states the chosen one.
+    declared = {owner: "host_pinned" if owner in pinned else "device"
+                for s, owner in raw.items()
+                if owner in pinned or HOST_BF16_FORMAT in catalog.formats
+                or recipe["shards"][s].get("embed_placement") == "device"}
+    if declared:
+        # Tessera C10 can move a raw lookup to host RAM. Any declared or dual-mode menu states its chosen placement.
         require(tessera_supports_embed_placement(), "the pinned Tessera cannot serve a declared embed_tokens placement")
-        quant["embed_placement"] = {owner: "host_pinned" if owner in pinned else "device" for owner in raw.values()}
+        quant["embed_placement"] = declared
     config["quantization_config"] = quant | dict(quant_method=method, config_groups=groups)
     validate_serving_targets(config["quantization_config"], modules, architectures=config.get("architectures"))
     checkpoint_size = sum(catalog.shards[name]["bytes"] for name in selected)
