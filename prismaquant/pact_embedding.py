@@ -361,16 +361,21 @@ def mcw1_unit_rank_bytes(blob, tp_size):
     Tessera D12 ``mcw1_wire.parse_mcw1`` parses the unit when it is installed."""
     from tessera.vocab_geometry import embedding_partition
     try:
-        from tessera.mcw1_wire import parse_mcw1
+        from tessera.mcw1_wire import mcw1_slice_resident_bytes, parse_mcw1
     except ImportError:
-        N, D, kind, k_hot, k_cold, split_row, words = _mcw1_unit_fallback(blob)
+        planes, (N, D, kind, k_hot, k_cold, split_row, words) = None, _mcw1_unit_fallback(blob)
     else:
-        h = parse_mcw1(blob).header
+        planes = parse_mcw1(blob)
+        h = planes.header
         N, D, kind, k_hot, k_cold, split_row = h.N, h.D, h.kind, h.k_hot, h.k_cold, h.split_row
         words = struct.unpack_from(f"<{N * h.ntile + 1}I", blob, h.hdr_offset) if kind else ()
     ntile = mcw1_ntiles(D)
     ranks = [embedding_partition(N, tp_size, r)[1:] for r in range(tp_size)]
     carry = [4 * (words[stop * ntile] - words[start * ntile]) if kind else 0 for start, stop in ranks]
+    bands = dict(k_hot=k_hot, k_cold=k_cold, split_row=split_row) if split_row else dict(k=k_hot)
+    if planes is not None and [mcw1_slice_resident_bytes(planes, start, stop) for start, stop in ranks] != \
+            mcw1_rank_resident_bytes(N, D, tp_size, kind=kind, **bands, carry_blob_bytes_by_rank=carry):
+        raise ValueError("Tessera D12 and PrismaQuant price the MCW1 ranks differently")
     return dict(rows=N, cols=D, kind=kind, k_hot=k_hot, k_cold=k_cold, split_row=split_row), carry
 
 

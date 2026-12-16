@@ -4163,6 +4163,32 @@ def test_mcw1_catalog_packages_encoded_carries_and_v89_refuses(tmp_path, monkeyp
         assert module["resident_bytes_by_rank"] == exact[fmt] and module.get("carry_blob_bytes_by_rank", [0]) == carry[fmt]
         selected = catalog.select(gb_bytes("18") + exact[fmt][0], "blackwell")
         assert selected.formats[index] == fmt and selected.resident_bytes == gb_bytes("18") + exact[fmt][0]
+    # WIRE.md D6 in a catalog: no MCW1 body in a mixed, fixed or MTP frame or on a decoder block, and an untied head.
+    from copy import deepcopy
+    from prismaquant.pact_checkpoint_files import verify_manifest_formats
+    index, table = _json(root / "catalog" / INDEX), _json(root / "catalog" / SENSITIVITY)
+
+    def reopened(change):
+        doc = deepcopy(table)
+        change(doc)
+        raw = codec.encoded(doc)
+        return CheckpointCatalog(codec.encoded(dict(index, sensitivity_sha256=bytes_sha256hex(raw))), raw)
+    base_shard = next(s for s in catalog.components["base"]["shards"] if not s.startswith("embed-tokens-"))
+    edits = [(lambda d: d.update(formats=sorted(d["formats"] + ["a" * 64]), mixed_formats={"a" * 64: large}), "no mixed block"),
+             (lambda d: d["fixed_formats"].update({base_shard: large}), "input embedding format only"),
+             (lambda d: d["blocks"].update({"model.layers.0.mlp.down_proj": [
+                 row for row in d["blocks"].pop(owner) if d["formats"][row[0]] == large]}), "only an input embedding choice")]
+    edits += [(lambda d, s=s: d["fixed_formats"].update({s: large}), "input embedding format only")
+              for s in catalog.components["mtp"]["shards"][:1]]
+    for change, reason in edits:
+        with pytest.raises(ValueError, match=reason):
+            reopened(change)
+    row, config = recipe["shards"][f"embed-tokens-{large.lower()}.safetensors"], recipe["config"]
+    for ties in ({}, dict(tie_word_embeddings=True)):
+        text = {k: v for k, v in config["text_config"].items() if k != "tie_word_embeddings"} | ties
+        with pytest.raises(ValueError, match="tie_word_embeddings"):
+            verify_manifest_formats("embed", row, large, {}, {k: v for k, v in config.items() if k != "tie_word_embeddings"}
+                                    | dict(text_config=text))
     # The recipe states the same bytes as the encoded unit: a carry that the tile headers do not hold, or a rank size,
     # fails closed even when the manifest stays self-consistent.
     shard = f"embed-tokens-{large.lower()}.safetensors"
@@ -4211,3 +4237,74 @@ def test_mcw1_frame_audit_reads_each_rank_carry_from_the_unit():
         bad[offset:offset + len(value)] = value
         with pytest.raises(ValueError):
             audit(module([16, 8]), pack_fused([("embed_tokens", 96, bytes(bad))]))
+
+
+def _d12_mcw1_wire():
+    """Tessera D12 (RobTand/tessera#3181, merged at de70cf9d617b) as published: the stdlib MCW1 v1.4 container."""
+    import gzip
+    import json
+    import types
+    from pathlib import Path
+
+    doc = json.loads(gzip.decompress((Path(__file__).parent / "fixtures" / "tessera_d12_mcw1_wire.json.gz").read_bytes()))
+    source = doc["files"]["src/tessera/mcw1_wire.py"]
+    assert bytes_sha256hex(source.encode()) == doc["sha256"]
+    module = types.ModuleType("tessera.mcw1_wire")
+    module.__package__ = "tessera"
+    exec(compile(source, "tessera/mcw1_wire.py", "exec"), module.__dict__)
+    return module
+
+
+@pytest.mark.parametrize("fmt,shape,carried", [
+    ("TESSERA_MCW1_K7_R1024", (96, 256), (0, 1, 64)),
+    ("TESSERA_MCW1_K5_NC", (96, 256), ()),
+    ("TESSERA_MCW1_K8_3_S40_R896", (96, 256), (0, 39, 40, 63, 64, 95)),  # the TP2 and TP4 shards straddle row 40
+    ("TESSERA_MCW1_K1_2_S70_NC_A320", (96, 2056), ()),  # two tiles in each row
+])
+def test_mcw1_units_parse_and_price_as_merged_d12_does(monkeypatch, fmt, shape, carried):
+    """The fixture units, the v89 fallback parser and PrismaQuant's rank pricing agree with merged D12 at TP 1, 2 and 4.
+    Each layout tamper fails closed in both parsers, and the frame audit runs on the D12 parser."""
+    import sys
+    from tessera.vocab_geometry import embedding_partition
+    from prismaquant.pact_checkpoint_files import restored_members
+    from prismaquant.pact_embedding import _mcw1_unit_fallback, lookup_bytes, mcw1_unit_rank_bytes, parse_mcw1_format
+    from tests.pact_v2_fixtures import mcw1_unit
+
+    d12, spec, (rows, cols) = _d12_mcw1_wire(), parse_mcw1_format(fmt), shape
+    unit = mcw1_unit(rows, cols, spec.kind, spec.k_hot, spec.k_cold, spec.split_row, carried)
+    h = d12.parse_mcw1(unit).header  # D12 accepts each byte of the fixture unit, carry segments included
+    assert _mcw1_unit_fallback(unit)[:6] == (h.N, h.D, h.kind, h.k_hot, h.k_cold, h.split_row) == (
+        rows, cols, spec.kind, spec.k_hot, spec.k_cold, spec.split_row)
+    for tp in (1, 2, 4):
+        fallback = mcw1_unit_rank_bytes(unit, tp)
+        with monkeypatch.context() as patch:
+            patch.setitem(sys.modules, "tessera.mcw1_wire", d12)
+            assert mcw1_unit_rank_bytes(unit, tp) == fallback  # the D12 branch, cross-checked by its slicer
+        carry = fallback[1]
+        assert lookup_bytes(fmt, list(shape), tp, carry_blob_bytes_by_rank=carry if spec.kind else None) == [
+            d12.mcw1_slice_resident_bytes(unit, *embedding_partition(rows, tp, r)[1:]) for r in range(tp)]
+    offsets = d12.parse_mcw1(unit).header
+    tampers = [(0, b"MCW2"), (8, b"\x05"), (255, b"\x01"), (offsets.labels_offset + offsets.labels_nbytes - 1, b"\x01"),
+               (len(unit) - 1, b"\x01")]
+    if spec.kind:
+        tampers.append((offsets.hdr_offset + 4, b"\xff\xff\xff\x7f"))  # a tile header beyond the carry payload
+    for offset, value in tampers:
+        bad = bytearray(unit)
+        bad[offset:offset + len(value)] = value
+        with pytest.raises(Exception):
+            d12.parse_mcw1(bytes(bad))
+        with pytest.raises(ValueError):
+            _mcw1_unit_fallback(bytes(bad))
+    # The frame audit reads the carries of each rank through D12 when Tessera provides it.
+    whole, = lookup_bytes(fmt, list(shape), 1, carry_blob_bytes_by_rank=mcw1_unit_rank_bytes(unit, 1)[1] if spec.kind else None)
+    carry = mcw1_unit_rank_bytes(unit, 2)[1]
+    module = dict(family="TESSERA_MCW1", structure="embedding_gather", body="MCW1", tp_axis="column", kind=spec.kind,
+                  k_hot=spec.k_hot, k_cold=spec.k_cold, split_row=spec.split_row, **spec.rate(), rows=rows, cols=cols,
+                  resident_bytes_resident_mode=whole, source_module=FIXED.removesuffix(".weight"),
+                  resident_bytes_by_rank=lookup_bytes(fmt, list(shape), 2, carry_blob_bytes_by_rank=carry if spec.kind else None),
+                  roles=[dict(tensor=FIXED, role="embed_tokens", rows=rows, cols=cols, blob_bytes=len(unit))],
+                  **({"carry_blob_bytes_by_rank": carry} if spec.kind else {}))
+    frame = pack_fused([("embed_tokens", rows, unit)])
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "tessera.mcw1_wire", d12)
+        assert [bytes(b) for b in restored_members(frame, module, module["roles"], None, "frame differs")] == [unit]

@@ -10937,9 +10937,15 @@ def test_mcw1_resident_bytes_follow_the_wire_formula(monkeypatch):
                    dict(kind=0, k_hot=3, k_cold=3, split_row=4), dict(kind=0, k_hot=3, k_cold=4), dict(kind=0, k=9)):
         with pytest.raises(ValueError):
             mcw1_rank_resident_bytes(96, 256, 1, **kwargs)
-    # The installed Tessera C11 pricing leaf is the authority when it defines the name.
-    monkeypatch.setattr(pricing, "mcw1_rank_resident_bytes", lambda *a, **k: [7] * a[2], raising=False)
-    assert lookup_bytes(MCW1_K7, shape, 2, carry_blob_bytes_by_rank=[0, 0]) == [7, 7]
+    # The installed Tessera C11 pricing leaf is the authority when it defines the name. It takes the D12 band
+    # arguments (mcw1_wire._bands): k alone for a uniform body, the three band fields for a two-band body.
+    def attested(rows, cols, tp_size, *, kind, k=None, k_hot=None, k_cold=None, split_row=0, carry_blob_bytes_by_rank=None):
+        assert (k is None) == bool(split_row) and (split_row or (k_hot, k_cold) == (None, None))
+        return [7] * tp_size
+    monkeypatch.setattr(pricing, "mcw1_rank_resident_bytes", attested, raising=False)
+    for fmt, carry in ((MCW1_K7, [0, 0]), (MCW1_K7, None), ("TESSERA_MCW1_K8_3_S40_NC", None),
+                       ("TESSERA_MCW1_K8_3_S40_R896", [8, 0]), ("TESSERA_MCW1_K5_NC", None)):
+        assert lookup_bytes(fmt, shape, 2, carry_blob_bytes_by_rank=carry) == [7, 7]
 
 
 def test_mcw1_lookup_is_an_input_embedding_format_only(tmp_path):
