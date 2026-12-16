@@ -27333,6 +27333,7 @@ python3 -m prismaquant.pact_qad BASE NEW --train FIT --held-out EVAL --steps 100
 
 Each split directory contains `ids.safetensors`, a Gold `teacher_logits.json` index and its pinned windows.
 Each row of `input_ids` predicts the next token. The optional boolean `valid_mask` has one fewer column.
+The optional boolean `completion_mask` matches `input_ids`. QAD intersects `completion_mask[:, 1:]` with `valid_mask` when both exist.
 Each window can specify a unique string `sample_id`. The default is the SHA-256 of the int64 token row.
 The two splits must use one teacher and disjoint sample IDs.
 For `prismaquant.pact_qad.topk_tail.v1`, set the index `temperature` to the training temperature.
@@ -27345,8 +27346,13 @@ The streaming skeleton or a trusted `--model-factory package.module:callable` su
 The factory takes the source config without quantization metadata. Its state names must match the original source tensors.
 The decoder reads frozen Tessera roles once. The decoded model, retained optimizer state and one forward pass must fit on the selected device.
 The IO engine reads ahead two teacher windows. QAD enables gradient checkpointing when the model supports it.
-AdamW updates retained norms, routers and floating-point Linear parameters. The writer changes only their original byte ranges.
-The index, tensor layout, wires and activation scales stay fixed. The writer verifies each tensor digest and rebuilds the content manifest.
+By default, AdamW updates only retained norms, routers and floating-point Linear parameters. All wires stay fixed.
+The experimental `--tune-diag-sv` option requires `tessera.diag_sv_wire` (Tessera #3193). The current pin lacks this module.
+AdamW also fits FP32 row multipliers. Set `--diag-sv-lr` to override the learning rate for these multipliers.
+Each step rounds the replacement scales to positive normal FP16 values. QAD preserves padding and skips MCW1, MX, CHANNEL with RELEASE and units without DIAG_SV.
+QAD rewrites only existing row words and digests. It refuses wire changes on vocab-swap checkpoints.
+The writer preserves frame lengths, the index, activation scales and shared tables. It verifies tensor digests and updates the content manifests.
+QAD decodes changed frames again to measure KL with the final BF16 weights.
 The receipt binds the loader files and weight content. Publication requires a strict decrease in held-out KL after rounding to checkpoint precision.
 This screen does not measure served KL. The new checkpoint needs independent serving and release checks.
 
