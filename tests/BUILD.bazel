@@ -10228,6 +10228,27 @@ pq_py_test(
 )
 
 pq_py_library(
+    name = "test_pact_qad_diag_sv_lib",
+    srcs = [
+        "test_pact_qad_diag_sv.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/pact_checkpoint_files",
+        "//:prismaquant/pact_qad",
+        "//:prismaquant/pact_qad_diag_sv",
+        "//:prismaquant/shipcard",
+        ":pact_v2_fixtures",
+        "@pq_pip//numpy",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "test_validate_assignments_kl_bpp_lib",
     srcs = [
         "test_validate_assignments_kl_bpp.py",
@@ -38472,6 +38493,24 @@ pq_py_library(
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
+)
+
+pq_py_test(
+    name = "test_pact_qad_diag_sv",
+    path = "tests/test_pact_qad_diag_sv.py",
+    library = ":test_pact_qad_diag_sv_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_test(
