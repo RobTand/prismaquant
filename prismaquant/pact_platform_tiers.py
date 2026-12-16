@@ -15,8 +15,6 @@ class PlatformTier:
     description: str
 
 
-from .activation_operators import HOST_BF16_FORMAT
-
 _BF, _FP8, _FP4 = "TESSERA_BF16_K1", "TESSERA_E4M3_K1", "TESSERA_E2M1_K2"
 _TIERS = (
     PlatformTier("a16", "W16A16", frozenset({_BF}), 1,
@@ -40,7 +38,7 @@ _UMA = frozenset(("sm_121", "gb10", "gfx1151", "strix_halo", "strix-halo", "appl
 _DISCRETE = frozenset(("sm_80", "sm_86", "sm_89", "sm_90", "sm_100", "sm_120", "ampere", "ada", "hopper",
                        "gfx1100", "gfx1201", "gfx942", "rdna3", "rdna4", "cdna3"))
 _FAMILIES = {alias: family for family, aliases in (
-    (_BF, ("STOCK", "BF16", "PASSTHROUGH", HOST_BF16_FORMAT)), (_FP8, ("FP8", "FP8_E4M3", "FP8_DYNAMIC")),
+    (_BF, ("STOCK", "BF16", "PASSTHROUGH", "BF16_HOST")), (_FP8, ("FP8", "FP8_E4M3", "FP8_DYNAMIC")),
     (_FP4, ("NVFP4", "FP4", "E2M1")), ("INT8", ("TESSERA_INT8_K1", "W8A8_INT8", "DP4A")),
 ) for alias in (family, *aliases)}
 _SUFFIXES = {_BF: (), _FP8: ("A8_DYN", "T2"), _FP4: ("A4_DYN", "T2")}
@@ -88,6 +86,8 @@ def resolve_unified_memory(docs, *targets) -> bool | None:
 
 
 def host_lookup_problem(target, format_name):
+    from .activation_operators import HOST_BF16_FORMAT
+
     if format_name == HOST_BF16_FORMAT and is_unified_memory_platform(target):
         return f"{target} has unified memory: {format_name} host offload frees 0 B of GPU memory"
     return None

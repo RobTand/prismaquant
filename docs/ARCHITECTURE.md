@@ -26639,6 +26639,28 @@ B2 sums the squared projections divided by twice the probe count. The probes use
 the same global token count as the decoder. Stage 1 decodes one format at a time.
 Raw BF16 has zero B2 and no cached wire. The joined catalog binds each Tessera frame.
 
+**Host-pinned lookup (`BF16_HOST`, PQ #6453, Tessera C10).** On a discrete GPU, the raw BF16 lookup can stay in
+pinned host RAM. It uses 0 CUDA bytes on each rank, has the raw B2 of zero, and has the raw wire of `2 * rows * cols`.
+Each rank holds the unpadded rows of its vocabulary shard (`pact_embedding.embed_host_resident_bytes`), and each EP group
+holds one TP-sharded copy. The memory topology is `unified_memory`. A plan, price or export spec can declare it as a
+boolean, and `pact_platform_tiers.resolve_unified_memory` refuses a value that contradicts a concrete target. Without a
+declaration, a concrete unified memory target (`sm_121`, `gb10`, `gfx1151`, Apple `m1` to `m5`) gives `True`.
+On unified memory, the GPU and host share one pool, so a host copy frees 0 B. The plan, prices, export plan,
+platform tiers and catalog selection all refuse `BF16_HOST` there: a menu drops it, and a menu that holds only
+`BF16_HOST` fails. Unified memory prices the lookup at its physical size. A discrete price (`unified_memory: false`)
+adds `BF16_HOST` beside a planned `BF16` and takes its B2 row from the measured `BF16` row. Stage 1 and the Stage 2
+census do not change. A tied head refuses a separate lookup, and that includes `BF16_HOST`.
+Stage 4 and `deployed` read the topology from the plan only. To use a `BF16_HOST` point there, the plan must declare
+`unified_memory: false` or list `BF16_HOST`. Stage 1 cannot score an explicit `BF16_HOST` entry. Selection cannot yet
+write a `BF16_HOST` point to a layer config.
+The locked contract is as follows. `plan.json` holds `{"passthrough": "BF16", "placement": "host_pinned"}`. A raw
+`BF16` choice holds `"placement": "device"` when the menu also prices the host lookup, and otherwise holds no entry, so
+contract v89 plans keep their bytes. A v89 validator checks the other fields. `config.json` keeps the owner in
+`quantization_config.ignore` and states `embed_placement`. The serving manifest records `host_pinned_modules`, with
+`host_resident_bytes` and `host_resident_bytes_by_rank`. `totals.passthrough_bytes` counts only GPU-resident bytes.
+`totals.host_resident_bytes` and each `per_rank` rank record the pinned bytes. The catalog ships
+`embed-tokens-bf16_host.safetensors` with the source bytes, and `describe` reports `embed_host_bytes`.
+
 Pass the receipt pin as `measurement.embedding_wire` to reuse the wire in each `export-arm` job.
 The exporter checks the plan, topology, source, plan image, owner, format and wire bytes. Containers mount the receipt directory read-only.
 If the body and MTP use an earlier producer, the embedding can use the current pinned producer.

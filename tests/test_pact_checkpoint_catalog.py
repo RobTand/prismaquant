@@ -285,12 +285,13 @@ def _reports(root, put, plan, topology, source, members, frames, wires, fixed_me
         b2[owner] = {fmt: dict(shape=emb["shape"], b2=loss, wire_sha256=None if not loss else wires[fmt][owner]["blob_sha256"])
                      for fmt, loss in zip(emb["formats"], (3, 1, 0), strict=True)}
         parsed = ComminglingReceipt.parse(receipt, directory=root, expected_scope=scope)
-        lookup, slots, choices, prices = lookup_prices(emb, parsed, b2, wires)
+        unified = _json(root / plan["path"]).get("unified_memory")
+        lookup, slots, choices, prices = lookup_prices(emb, parsed, b2, wires, unified)
         frames.update(prices)
         fixed -= emb_stock[1]
         stock_owners.remove(*slots)
         members = members | {owner: (owner,)}
-        options[owner] = dict(zip(emb["formats"], choices, strict=True))
+        options[owner] = {choice.assignment[owner]: choice for choice in choices}
     shared = dict(scope=put("scope.json", scope), receipt=put("receipt.json", receipt),
                   sensitivity=[put("b2.json", {"per_unit": b2})], plan_inputs=plan, topology=topology, image=QWEN4_IMAGE,
                   catalog=put("wires.json", dict(catalog=wires, source_files=source, plan_inputs=plan)))
@@ -301,7 +302,8 @@ def _reports(root, put, plan, topology, source, members, frames, wires, fixed_me
         dest = root / edition
         families = {fmt.split("_R")[0] for fmt in menu}
         schedules = tuple(tuple(option for option in row.values()
-                                if all(fmt == "BF16" or fmt.split("_R")[0] in families for fmt in option.assignment.values()))
+                                if all(fmt in ("BF16", "BF16_HOST") or fmt.split("_R")[0] in families
+                                       for fmt in option.assignment.values()))
                           for row in options.values())
         schedule = asdict(one_block(root, receipt, schedules[0][0], blocks=schedules, fixed_resident=(fixed,), embedding=lookup,
                                     fixed_wire=sum(fixed_frames.values()), fixed_families=fixed_families,
@@ -316,7 +318,7 @@ def _reports(root, put, plan, topology, source, members, frames, wires, fixed_me
             inputs=shared | allowed, input_directory=str(root), scope_digest=scope_digest, schedule=schedule_ref,
             members=members, quantizable_params=quant_params, fixed_frames=fixed_frames, frames=frames,
             stock=stock_owners, shared_bf16_bytes=4, uniform_endpoints={}, cell_launch_agreement={},
-            decode_once="0", **allowed, **alphabets)))
+            decode_once="0", **allowed, **alphabets, **({} if lookup is None or unified is None else {"unified_memory": unified}))))
         cases = {"full": case}
         if optimum:
             cases = {name: case | {"caps": case["caps"] | caps} for name, caps in OPTIMUM[edition].items()}
@@ -382,7 +384,8 @@ def _tiny_fixture_codec(monkeypatch):
 def _make_campaign(root, monkeypatch, *, encoded=None, passthrough=False, tied=False, missing_scale=False, fixed_head=False,
                    fixed_body=False, pure_text=False, text_mtp=False, mtp_residency=False, fixed_format=FORMATS[2], mixed=None,
                    body=BODY, planned=None, fixed_text=None, body_formats=None, config_fields=None,
-                   embed_format=None, embed_resident_delta=0, mtp_wire_format=None, embed_price_digest=None, optimum=False, shared_lut=False):
+                   embed_format=None, embed_resident_delta=0, mtp_wire_format=None, embed_price_digest=None, optimum=False, shared_lut=False,
+                   unified_memory=None):
     def put(name, value):
         return write(root, name, codec.encoded(value))
 
@@ -448,6 +451,8 @@ def _make_campaign(root, monkeypatch, *, encoded=None, passthrough=False, tied=F
         plan_extra["embedding"] = emb = _plan_embedding(dict(candidate_formats=dict(embedding=embed_format)), source_config,
                                                         {FIXED: dict(shape=shape, dtype="BF16")}, [], 1)
         emb_res, = emb["resident_bytes_by_rank"][embed_format[0]]
+        if unified_memory is not None:
+            plan_extra["unified_memory"] = unified_memory
     elif embed_format:
         from prismaquant.pact_campaign_plan import _embedding_resident_bytes
         emb_res = _embedding_resident_bytes("E2M1x2", 896, 512, 256, 1)[0]
@@ -3868,6 +3873,43 @@ def test_embedding_frontier_packages_each_budget_and_authenticates_raw_bytes(tmp
         stream.write(b"\x00")
     with pytest.raises(ValueError, match="digest|SHA-256|differ|changed"):
         verify_revision_trees(root, spec=tmp_path / "hf.json")
+
+
+def test_discrete_catalog_packages_a_host_pinned_lookup(tmp_path, monkeypatch):
+    """A discrete plan prices the raw lookup in host RAM. Each revision states its placement (Tessera C10)."""
+    from prismaquant.activation_operators import HOST_BF16_FORMAT as HOST
+
+    owner, host = FIXED.removesuffix(".weight"), 2048 * 256 * 2
+    spec = _make_campaign(tmp_path, monkeypatch, embed_format=[BF + "_R1024", BF + "_R1536", "BF16"], unified_memory=False)
+    _, _, frontier, _ = catalog_frontier(tmp_path, spec["variants"]["blackwell"])
+    assert {p["assignment"][owner] for p in frontier["points"]} == {HOST}  # 0 CUDA bytes at zero B2
+    root = _package(tmp_path, spec)
+    verify_revision_trees(root, spec=tmp_path / "hf.json")
+    catalog, recipe = _open(root), _json(root / "catalog" / SERVING)
+    shard = "embed-tokens-bf16_host.safetensors"
+    record = dict(tensor=FIXED, placement="host_pinned", dtype="bfloat16", rows=2048, cols=256, resident_bytes=0,
+                  resident_bytes_by_rank=[0], host_resident_bytes=host, host_resident_bytes_by_rank=[host])
+    with safe_open(root / "catalog" / shard, framework="pt") as handle:
+        assert torch.equal(handle.get_tensor(FIXED), torch.arange(2048 * 256).reshape(2048, 256).bfloat16())
+    for name in ("main", "blackwell-max-vl"):
+        quant, manifest = _json(root / name / CONFIG)["quantization_config"], _json(root / name / MANIFEST)
+        shards = set(_json(root / name / WEIGHT_INDEX)["weight_map"].values())
+        assert quant["embed_placement"] == {owner: "host_pinned"} and owner in quant["ignore"] and owner not in manifest["modules"]
+        assert manifest["host_pinned_modules"] == {owner: record} and manifest["totals"]["host_resident_bytes"] == host
+        assert shard in shards and manifest["totals"]["passthrough_bytes"] == sum(
+            recipe["shards"][s]["passthrough_bytes"] for s in shards if s in recipe["shards"] and s != shard)
+    assert "pinned host RAM" in (root / "main" / REVISION_README).read_text()
+    cap = catalog.resident["blackwell"][0]
+    choice = catalog.select(cap, "blackwell")
+    info = catalog.describe(choice)
+    assert HOST in choice.formats and (info["embed_host_bytes"], info["host_resident_bytes"]) == (host, info["ple_host_bytes"] + host)
+    for target in ("gb10", "sm_121", "m4"):
+        with pytest.raises(ValueError, match="unified memory"):
+            catalog.select(cap, target)
+    recipe["shards"][shard]["host_pinned"]["host_resident_bytes_by_rank"] = [host - 2, 2]
+    _repin_catalog_recipe(root, recipe)
+    with pytest.raises(ValueError, match="differ"):
+        verify_revision_trees(root)
 
 
 def test_authenticate_frames_checks_plan_tp_embedding_length_on_ep(tmp_path):

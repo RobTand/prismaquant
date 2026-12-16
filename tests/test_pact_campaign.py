@@ -10202,6 +10202,142 @@ def test_dynamic_embedding_menu_and_export(tmp_path, campaign_checkout, embeddin
         scored_wires({EMB: source}, [high], directory, catalog, {EMB: tensor}, {})
 
 
+def test_host_pinned_lookup_geometry_plan_export_and_storage(tmp_path, embedding_inputs, put, monkeypatch):
+    """Discrete GPUs may keep the raw lookup in pinned host RAM; unified memory and tied heads refuse it."""
+    import tessera.resident_pricing as pricing
+    import tessera.serving_plan as serving_plan
+    from prismaquant.activation_operators import HOST_BF16_FORMAT as HOST
+    from prismaquant.pact_campaign_plan import _plan_embedding, deployed
+    from prismaquant.pact_embedding import (
+        embed_host_resident_bytes, embedding_menu, lookup_bytes, lookup_host_bytes, lookup_wire_bytes, verify_lookup_storage,
+    )
+
+    # The locked Tessera C10 example, and a padded vocabulary whose last shard holds fewer real rows.
+    assert embed_host_resident_bytes(151936, 3584, 2) == [544538624, 544538624]
+    assert lookup_bytes("BF16", [96, 64], 2) == [8192, 8192] and lookup_bytes(HOST, [96, 64], 2) == [0, 0]
+    assert lookup_host_bytes(HOST, [96, 64], 2) == [8192, 4096] and lookup_host_bytes("BF16", [96, 64], 2) == [0, 0]
+    assert lookup_wire_bytes(HOST, [96, 64], None) == lookup_wire_bytes("BF16", [96, 64], None) == 96 * 64 * 2
+    with monkeypatch.context() as patch:  # Tessera C10 owns the shard rule when it is installed.
+        patch.setattr(pricing, "embed_host_resident_bytes", lambda rows, cols, tp, elem_bytes: [rows + cols] * tp, raising=False)
+        assert embed_host_resident_bytes(96, 64, 2) == [160, 160]
+    plan = read_pin(tmp_path, embedding_inputs["plan_inputs"])
+    config = campaign_json((Path(plan["model"]) / "config.json").read_bytes())
+    key, low = EMB + ".weight", BF + "_R1024"
+
+    def menu(formats, cfg=config, **extra):
+        return _plan_embedding(dict(candidate_formats=dict(embedding=formats), **extra), cfg,
+                               {key: dict(dtype="BF16", shape=[64, 256])}, [], 1)
+    explicit, legacy = menu([low, "BF16", HOST]), menu([low, "BF16"])
+    assert (explicit["reference_format"], explicit["resident_bytes_by_rank"][HOST]) == (low, [0])
+    assert explicit["host_resident_bytes_by_rank"] == {HOST: [64 * 256 * 2]} and "host_resident_bytes_by_rank" not in legacy
+    assert menu([HOST])["reference_format"] == HOST and menu([HOST])["entries"] == {}
+    assert embedding_menu(legacy, None) == [low, "BF16"] and embedding_menu(legacy, False) == [low, "BF16", HOST]
+    for uma in (dict(unified_memory=True), dict(platform_tier="gb10")):
+        assert menu([low, HOST], **uma)["formats"] == [low]
+        with pytest.raises(ValueError, match="0 B"):
+            menu([HOST], **uma)
+    for bad, error in ((dict(unified_memory=False, platform_tier="gb10"), "contradicts"),
+                       (dict(unified_memory=True, target_platform="sm_89"), "contradicts"),
+                       (dict(unified_memory="no"), "boolean"), (dict(cfg=dict(config, tie_word_embeddings=True)), "tie_word")):
+        with pytest.raises(ValueError, match=error):
+            menu([HOST], **bad)
+
+    def exported(name, emb, fmt, **spec_extra):
+        spec = dict(embedding_inputs, plan_inputs=put(f"{name}-plan.json", dict(plan, embedding=emb)),
+                    assignment=put(f"{name}-assignment.json", {"lm_head": low, EMB: fmt}), **spec_extra)
+        export_plan(spec, tmp_path, tmp_path / name)
+        return json.loads((tmp_path / name / "plan.json").read_bytes()).get(key)
+    host = dict(passthrough="BF16", placement="host_pinned")
+    assert exported("legacy", legacy, "BF16") is None  # Contract v89 plans stay byte-identical.
+    assert exported("device", legacy, "BF16", unified_memory=False) == dict(host, placement="device")
+    assert exported("explicit", explicit, "BF16") == dict(host, placement="device")
+    seen, real = [], serving_plan.validate_serving_plan
+    with monkeypatch.context() as patch:  # A C10 validator receives the placement object itself.
+        patch.setattr(serving_plan, "validate_serving_plan", lambda entries: seen.append(entries) or real(
+            {k: "BF16" if isinstance(v, dict) and "placement" in v else v for k, v in entries.items()}))
+        assert exported("host", legacy, HOST, unified_memory=False) == host and seen[-1][key] == host
+    for name, emb, spec, error in (("undeclared", legacy, {}, "unplanned"), ("uma", explicit, dict(platform="gb10"), "unified memory"),
+                                   ("contradiction", legacy, dict(unified_memory=False, platform="m4"), "contradicts")):
+        with pytest.raises(ValueError, match=error):
+            exported(name, emb, HOST, **spec)
+    discrete = dict(plan, embedding=legacy, unified_memory=False)
+    pinned = {EMB: dict(tensor=key, placement="host_pinned", dtype="bfloat16", rows=64, cols=256, resident_bytes=0,
+                        resident_bytes_by_rank=[0], host_resident_bytes=32768, host_resident_bytes_by_rank=[32768])}
+    assert deployed(discrete, None, dict(modules={}, host_pinned_modules=pinned)) == ({}, {EMB: HOST})
+    with pytest.raises(ValueError, match="host-pinned"):
+        deployed(discrete, None, dict(modules={}, host_pinned_modules={EMB: dict(pinned[EMB], resident_bytes_by_rank=[1])}))
+    with pytest.raises(ValueError, match="unplanned"):  # Stage 4 needs the plan to declare the discrete target.
+        deployed(dict(discrete, unified_memory=None), None, dict(modules={}, host_pinned_modules=pinned))
+    # TP2 x EP2: no rank may hold a CUDA backing for a host lookup.
+    world = dict(tensor_parallel=2, expert_parallel=2, unified_memory=False, embedding=dict(
+        owner=EMB, runtime_module=EMB_RT, shape=[96, 64], formats=["BF16"], reference_format="BF16",
+        resident_bytes_by_rank={"BF16": [8192, 8192]}))
+    body = [dict(rank=r, byte_count=7, owners=[dict(operator=f"rank{r}/stock" if r else "stock", module="body")]) for r in range(4)]
+    assert verify_lookup_storage(world, {EMB: HOST}, body) is None
+    for backings, error in ((body + [dict(body[3], byte_count=1, owners=[dict(operator="rank3/stock", module=EMB_RT)])], "resident"),
+                            (body, "unplanned")):
+        with pytest.raises(ValueError, match=error):
+            verify_lookup_storage(world if error == "resident" else dict(world, unified_memory=None), {EMB: HOST}, backings)
+
+
+@pytest.mark.parametrize("tp,ep", [(1, 1), (2, 1), (2, 2)])
+def test_discrete_prices_add_a_host_lookup_and_the_solver_spends_its_vram(tmp_path, tp, ep):
+    """A measured raw BF16 lookup also prices BF16_HOST: 0 CUDA bytes, zero B2 and the same wire. Freed VRAM buys a decoder rung."""
+    from prismaquant.activation_operators import HOST_BF16_FORMAT as HOST
+    from prismaquant.commingling_receipt import ComminglingReceipt
+    from prismaquant.pact_campaign_mixed import lookup_prices
+    from prismaquant.pact_embedding import lookup_bytes, world_shards
+    from prismaquant.pact_v2_binder import BlockOption, OperatorUse, WorkloadCaps
+    from tests.pact_v2_fixtures import D, P, census_row, one_block, price
+
+    world, shape = tp * ep, [96, 64]
+    shards = lookup_bytes("BF16", shape, tp)
+    emb = dict(owner=EMB, runtime_module=EMB_RT, shape=shape, formats=["BF16"], entries={}, reference_format="BF16",
+               resident_bytes_by_rank={"BF16": shards})
+    costs = {EMB: {"BF16": dict(shape=shape, b2=0, wire_sha256=None)}}
+    wire = receipt_fixture(tmp_path, ranks=world)
+    scope, records = wire["scope"], []
+    for r in range(world):
+        stock = f"rank{r}/stock" if r else "stock"
+        scope["operators"][stock] = op_row("stock", EMB_RT, (EMB_RT,), (1024,), rank=r)
+        records.append(census_row(r, f"embed-{r}", shards[r % tp], [(stock, EMB_RT, "weight")]))
+    decoder = []
+    for loss, resident, rung in ((0, 20000, 1024), (5, 2000, 512)):
+        for r in range(world):
+            key = f"op-{rung}" + (f"/rank{r}" if r else "")
+            scope["operators"][key] = op_row(BF, "x", ("x",), (rung,), rank=r)
+            records.append(census_row(r, key, resident, [(key, "x", "weight")]))
+        decoder.append(BlockOption({"x": f"{BF}_R{rung}"}, loss, rung, {D: 1, P: 1},
+                                   tuple(OperatorUse(f"op-{rung}" + (f"/rank{r}" if r else ""), "x", ("x",)) for r in range(world)),
+                                   (resident,) * world, (0,) * world, (0,) * world))
+    wire["checkpoint_rows"] = [dict(phase=p, active_set=[BF], price=price(0)) for p in scope["phases"]]
+    wire["inventory_basis"] = "resident_tensors"
+    wire["evidence"]["resident_tensors"] = write(tmp_path, "census.json", codec.encoded(dict(
+        scope_sha256=ComminglingScope.parse(scope).digest(), modules={k: op["modules"] for k, op in scope["operators"].items()},
+        backings=[{k: v for k, v in row.items() if k != "evidence"} for row in records])))
+    wire["resident_inventory"] = [dict(row, evidence="resident_tensors") for row in records]
+    receipt = ComminglingReceipt.parse(wire, directory=tmp_path, expected_scope=scope)
+    legacy, _, legacy_menu, _ = lookup_prices(emb, receipt, costs, {})
+    assert set(legacy) == {"owner", "shape", "runtime_module", "reference_format"} | ({"tensor_parallel"} if ep > 1 else set())
+    assert [o.assignment[EMB] for o in legacy_menu] == ["BF16"] and lookup_prices(emb, receipt, costs, {}, True)[2] == legacy_menu
+    lookup, _, menu, frames = lookup_prices(emb, receipt, costs, {}, False)
+    host = list(world_shards([8192, 4096] if tp == 2 else [96 * 64 * 2], world))  # one TP-sharded copy in each EP group
+    raw, pinned = menu
+    assert (raw, pinned.assignment) == (legacy_menu[0], {EMB: HOST}) and lookup["host_resident_bytes_by_rank"] == host
+    assert (tuple(pinned.resident_bytes), pinned.loss, pinned.wire_bytes) == ((0,) * world, 0, 96 * 64 * 2)
+    assert frames[f"{HOST}/{EMB}"]["lookup_host_resident"] == host and sum(host[:tp]) == 96 * 64 * 2
+
+    def best(lookup, menu, cap):
+        schedule = dict(blocks=(tuple(decoder), tuple(menu)), embedding=lookup, fixed_resident=(0,) * world)
+        solved = one_block(tmp_path, wire, decoder[0], **schedule).run(
+            caps=WorkloadCaps(None, (cap,) * world, None, None), goal="frontier")
+        return min((p["loss"], p["assignment"]) for p in solved["points"] if max(p["resident_by_rank"]) <= cap)
+    cap = 20000 + max(shards) - 1  # With the raw lookup in VRAM only the low decoder rung fits.
+    legacy_loss, legacy_assignment = best(legacy, legacy_menu, cap)
+    assert legacy_assignment == {"x": f"{BF}_R512", EMB: "BF16"} and legacy_loss > 0
+    assert best(lookup, menu, cap) == (0, {"x": f"{BF}_R1024", EMB: HOST})
+
+
 @pytest.mark.parametrize("storage", ["I8", "U8"])
 def test_logical_parameter_inventory_reconciles_tables_and_packed_experts(storage):
     from prismaquant.pact_campaign_plan import checkpoint_parameter_counts
