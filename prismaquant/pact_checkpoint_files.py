@@ -416,6 +416,8 @@ def verified_module_tensors(name, module, group, checkpoint, mapped, remainder, 
     scheme = group["scheme"]
     mcw1 = module.get("family") == MCW1_FAMILY
     if mcw1:
+        if tessera_supports_mcw1_embedding():
+            validate_tessera_scheme(scheme, name, lm_head=head)
         _require_mcw1_scheme(name, module, scheme, head)
         operator = "bf16_unquantized"
     else:
@@ -488,11 +490,8 @@ def verified_module_tensors(name, module, group, checkpoint, mapped, remainder, 
 
 
 def _require_mcw1_scheme(name, module, scheme, head):
-    """An MCW1 lookup scheme states the manifest body. Tessera C11 checks its own scheme; contract v89 cannot."""
+    """An MCW1 lookup scheme states the manifest body. Contract v89 has no MCW1 scheme check of its own."""
     spec = parse_mcw1_format(mcw1_module_format(module))
-    if tessera_supports_mcw1_embedding():
-        from tessera.serving.scheme import validate_tessera_scheme
-        validate_tessera_scheme(scheme, name, lm_head=head)
     expected = dict(family=MCW1_FAMILY, structure="embedding_gather", body="MCW1", kind=spec.kind, k_hot=spec.k_hot,
                     k_cold=spec.k_cold, split_row=spec.split_row, rows=module["rows"], columns=module["cols"],
                     wire_bytes=module["container_bytes"], tp_axis="column")
