@@ -7773,6 +7773,7 @@ pq_py_library(
         "//:prismaquant/tessera_runtime/tessera_serving_runtime_pin.json",
         "//:prismaquant/wire_producer_contract.py",
         "//:tools/pact_host_stage.py",
+        ":files/fixtures",
         "test_pact_campaign.py",
     ],
     deps = [
@@ -7824,6 +7825,7 @@ pq_py_library(
         "//:prismaquant/pact_v2_promotion",
         "//:prismaquant/pact_v2_schedule_builder",
         "//:prismaquant/perturbed_x_cache",
+        "//:prismaquant/plan_view",
         "//:prismaquant/rust_engines",
         "//:prismaquant/select_validated_frontier",
         "//:prismaquant/sensitivity_probe",
@@ -13377,6 +13379,7 @@ pq_py_library(
         "//:prismaquant/digests",
         "//:prismaquant/footprint",
         "//:prismaquant/layer_config",
+        "//:prismaquant/pact_embedding",
         "//:prismaquant/pact_v2_promotion",
         "//:prismaquant/select_validated_frontier",
         "//:prismaquant/tessera_export_lane",
@@ -42734,6 +42737,10 @@ pq_py_test(
 pq_py_library(
     name = "test_pact_checkpoint_catalog_lib",
     srcs = [
+        "test_pact_checkpoint_catalog.py",
+    ],
+    data = [
+        ":files/fixtures",
         "test_pact_checkpoint_catalog.py",
     ],
     deps = [
