@@ -10963,6 +10963,10 @@ def test_mcw1_lookup_is_an_input_embedding_format_only(tmp_path):
                 _layer_config_from_assignment({owner: fmt}, {owner: "dense"})
     with pytest.raises(ValueError, match="unsupported tessera scheme"):
         canonicalize_assignment({EMB: {"data_type": "tessera", "tessera_format": MCW1_K7}})
+    # Continuous pricing reads decoder rates from an allowed list that also names lookup formats.
+    from prismaquant.pact_campaign_prices import allowed_decoder_rates
+    allowed = [MCW1_K7, MCW1_NC, "BF16", "BF16_HOST", BF + "_R1024", BF + "_R768", "TESSERA_E4M3_K1_R1024"]
+    assert allowed_decoder_rates(allowed, BF, "bf16_unquantized") == {768, 1024}
     with pytest.raises(ValueError):
         canonicalize_assignment({EMB: "TESSERA_MCW1_K9_R768"})
     model = tmp_path / "model"

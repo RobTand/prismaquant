@@ -216,6 +216,13 @@ def slowest_rank_isolated(rank_trials, phases):
     return isolated
 
 
+def allowed_decoder_rates(allowed_formats, family, contract):
+    """The decoder rates of one lane in an allowed-format list. A raw or MCW1 lookup format has no decoder rate."""
+    from .pact_campaign_roles import format_lane
+    return {format_lane(f)[2] for f in allowed_formats if f.startswith("TESSERA_") and not is_mcw1_format(f)
+            and format_lane(f)[:2] == (family, contract)}
+
+
 def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=None, *, replay_recipe=None):
     topo_doc = read_pin(base, spec["topology"]) if "topology" in spec else None
     planned = ModelTopology.from_json(topo_doc) if "topology" in spec else None
@@ -722,11 +729,8 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                 permitted = set(allowed_formats_for_tier(tier, [op.candidate(q) for q in coverage[key]]))
                 coverage[key] = {q for q in coverage[key] if op.candidate(q) in permitted}
             if "allowed_formats" in spec:
-                from .pact_campaign_roles import format_lane
-                covered = {format_lane(f)[2] for f in spec["allowed_formats"] if f.startswith("TESSERA_")
-                           and not is_mcw1_format(f)  # a lookup body is no decoder rate
-                           and format_lane(f)[:2] == (op.family, op.activation_contract)}
-                coverage[key].intersection_update(covered)
+                coverage[key].intersection_update(allowed_decoder_rates(spec["allowed_formats"], op.family,
+                                                                        op.activation_contract))
         draw = fit_capture = None
         if "adaptive" in continuous:
             require(planned, "adaptive prices require a pinned topology")

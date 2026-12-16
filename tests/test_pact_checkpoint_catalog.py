@@ -579,9 +579,10 @@ def _make_campaign(root, monkeypatch, *, encoded=None, passthrough=False, tied=F
             frames[f"{lookup_fmt}/{emb_owner}"] = frame = sidecar_frame_identity(
                 modules[emb_owner] | dict(source_module=emb_owner), {emb_owner + ".wire_bytes": bytes_sha256hex(eframe)})
             digest = bytes_sha256hex(eblob)
-            wires.setdefault(lookup_fmt, {})[emb_owner] = dict(
+            spec_fields = {k: v for k, v in scheme.items() if k in ("kind", "k_hot", "k_cold", "split_row", "target_bpw", "alpha")}
+            wires.setdefault(lookup_fmt, {})[emb_owner] = dict(  # the C11 cached-unit recipe
                 blob_sha256=digest, source_wire_sha256=digest, blob_bytes=len(eblob), stored_blob_bytes=len(eblob), frame=frame,
-                identity=dict(unit=emb_owner, source=dict(shape=shape), recipe=emb["entries"][lookup_fmt]))
+                identity=dict(unit=emb_owner, source=dict(shape=shape), recipe=dict(body="MCW1", **spec_fields)))
         elif lookup_fmt and lookup_fmt != "BF16":
             height, width = plan_extra["embedding"]["shape"]
             grid, rate = (("BF16", int(lookup_fmt.split("_R")[1])) if dynamic else ("E2M1x2", 896))

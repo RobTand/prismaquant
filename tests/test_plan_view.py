@@ -472,7 +472,10 @@ def test_mcw1_lookup_reads_stage0_pricing_then_the_encoded_carries() -> None:
                   roles=[dict(tensor=EMB + ".weight", role="embed_tokens", rows=256, cols=128)])
     prices = {QKV: [1200, 1200], HEAD: [2400, 2400]}
     served, raw_lookup = deepcopy(manifest), deepcopy(manifest)
-    served["modules"][EMB], served["totals"] = module, {"per_rank": {"tp_size": 2}}  # export-arm --fit-tp-size 2
+    def fit(tp: int) -> Doc:
+        return {"per_rank": {"tp_size": tp, "ranks": [
+            dict(rank=r, items=dict(mtp_draft_embed_head_duplicate_bytes=0)) for r in range(tp)]}}
+    served["modules"][EMB], served["totals"] = module, fit(2)  # export-arm --fit-tp-size 2
     raw_lookup["modules"].pop(EMB)
     view = PlanView(dyn, manifest=served, resident_by_rank=prices)
     assert {u.name: u for u in view.deployed_units()}[EMB].format == fmt
@@ -492,6 +495,6 @@ def test_mcw1_lookup_reads_stage0_pricing_then_the_encoded_carries() -> None:
             del changed["modules"][EMB]["carry_blob_bytes_by_rank"]
         with pytest.raises(ValueError, match=reason):
             PlanView(dyn, manifest=changed, resident_by_rank=prices)
-    for totals in ({}, {"per_rank": {"tp_size": 1}}):  # an MCW1 export is fitted to the TP ranks
+    for totals in ({}, fit(1)):  # an MCW1 export is fitted to the TP ranks
         with pytest.raises(ValueError, match="TP fit"):
             PlanView(dyn, manifest=dict(served, totals=totals), resident_by_rank=prices)
