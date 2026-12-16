@@ -121,7 +121,9 @@ def run_rco_search(group_names, candidate_formats, costs, valid, target, make_fo
     alpha = alpha.detach()
     probs = alpha.softmax(1)
     scores = probs if config.rounding_score == "probs" else alpha.log_softmax(1)
-    rounding = round_assignment_dp_detailed(scores, costs, opt.valid, target, max_bins=config.max_dp_bins)
+    # A saturated budget sets valid logits to -inf. Round over the finite support only.
+    rounding = round_assignment_dp_detailed(scores, costs, opt.valid & alpha.isfinite(), target,
+                                            max_bins=config.max_dp_bins)
     telemetry[-1]["hard_dp_cost"] = rounding.cost.tolist()
     assignment = {name: menu[j] for name, menu, j in zip(names, menus, rounding.chosen)}
     return RCORunResult(assignment, rounding.cost, stats.expected_cost, telemetry, alpha, probs,
@@ -143,9 +145,10 @@ def _numeric_tensor(data, device):
 
 
 def _head_commit():
-    try:
-        return subprocess.run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).parent, capture_output=True,
-                              text=True, timeout=5).stdout.strip() or None
+    try:  # A container launcher names the commit: the campaign image ships no git binary.
+        return os.environ.get("PRISMAQUANT_IDENTITY_GIT_COMMIT") or subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=Path(__file__).parent, capture_output=True,
+            text=True, timeout=5).stdout.strip() or None
     except (OSError, subprocess.SubprocessError):
         return None
 

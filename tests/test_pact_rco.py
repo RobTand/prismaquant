@@ -259,6 +259,10 @@ def test_joint_kl_finds_cancellation_at_same_budget():
     assert result.assignment == {"a": "large", "b": "large"} and result.hard_dp_cost == cost
     joint = [rco.rco_kl_loss(errors[:, k].sum(0, keepdim=True), teacher) for k in (0, 1)]
     assert joint[1] == 0 < joint[0]
+    # The lowest budget sets the other logit to -inf. Rounding uses only the finite support.
+    saturated = runner.run_rco_search(["a"], ["small", "large"], costs[:1], None, 1, lambda valid: lambda p, i: p[0, 1],
+                                      config=runner.RCOConfig(steps=1))
+    assert saturated.assignment == {"a": "small"} and saturated.final_alpha[0, 1].isneginf()
 
 
 def test_full_cached_and_collapsed_tail_kl():
@@ -320,7 +324,7 @@ def _factory(spec, base, catalog, valid):
 
 
 @pytest.mark.parametrize("multi", [False, True])
-def test_pinned_round_trip(tmp_path, multi):
+def test_pinned_round_trip(tmp_path, monkeypatch, multi):
     def pin(name, data):
         raw = json.dumps(data).encode()
         (tmp_path / name).write_bytes(raw)
@@ -353,6 +357,9 @@ def test_pinned_round_trip(tmp_path, multi):
     assert receipt["factory_name"] == f"{__name__}:_factory" and receipt["factory_pins"] == spec["factory_pins"]
     assert (receipt["device"], receipt["torch_version"]) == ("cpu", torch.__version__)
     assert receipt["git_commit"] is None or len(receipt["git_commit"]) in (40, 64)
+    monkeypatch.setenv("PRISMAQUANT_IDENTITY_GIT_COMMIT", "c" * 40)
+    runner.run_rco_campaign(spec, tmp_path, tmp_path / "container", forward_factory=_factory)
+    assert json.loads((tmp_path / "container" / "rco_receipt.json").read_bytes())["git_commit"] == "c" * 40
     assert not receipt["repricing_verified"] and receipt["repriced_totals"] is None
     assert receipt["pins"] == {key: spec[key] for key in ("catalog", "warm_start")}
     assert receipt["hard_dp_cost"] == receipt["telemetry"][-1]["hard_dp_cost"] == result.hard_dp_cost.tolist()

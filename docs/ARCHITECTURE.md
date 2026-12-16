@@ -27367,10 +27367,12 @@ The catalog prices each group independently. PACT also charges fixed bytes, shar
 resident bytes per rank, plus the first-use items that only its block needs. `offset` holds the fixed items: subtract it
 from the caps. It refuses blocks with more than one member and priced items that two blocks share.
 Pass `plan=` and `caps=` to `run_rco_campaign` to re-price the rounded assignment with `price_assignment` before any write.
-The run refuses a missing group or any exceeded cap.
+The run refuses a missing group or any exceeded cap. The command line cannot supply a plan, so its receipt records
+`repricing_verified: false`. Call `run_rco_campaign` from Python to re-price.
 `assignment.json` maps each group to its format. `rco_receipt.json` records the input pins, configuration, step data and final cost.
 It also records `rounding_mode`, `unused_budget` and the unused budget before the fill (`dp_unused_budget`), both from exact integers.
 It records the re-priced totals, the Git commit, the factory name, the device and the torch version.
+In a container the commit comes from `PRISMAQUANT_IDENTITY_GIT_COMMIT`.
 The run writes both files in a temporary directory next to `output` and then renames it. `output` must be absent or empty.
 The backward pass multiplies BF16 and FP16 terms of each candidate gradient in FP32 and sums them in FP64.
 Measure paired completion KL on the same 64 held-out windows for this assignment, v89 a16 at 18 GB and `pilot_assignment.json`.
