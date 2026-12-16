@@ -944,8 +944,7 @@ def wire_embedding(spec, base, output, *, device="cuda"):
         from tessera.mcw1 import encode_mcw1
 
         body, owner = parse_mcw1_format(fmt), emb["owner"]
-        bands = dict(k_hot=body.k_hot, k_cold=body.k_cold, split_row=body.split_row) if body.split_row else dict(k=body.k_hot)
-        blob = bytes(encode_mcw1(weight, kind=body.kind, **bands, **body.rate()))
+        blob = bytes(encode_mcw1(weight, kind=body.kind, **body.bands(), **body.rate()))
         inputs = mcw1_input_identity(weight, key, entry, **source_option)
         record = make_unit_record(blob, inputs, filename=f"embedding-{fmt}.tessera")
         verify_cached_unit(blob, record, inputs)

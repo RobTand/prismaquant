@@ -46,6 +46,10 @@ class Mcw1Spec(NamedTuple):
         """The one rate field of a plan entry, a manifest module and Tessera's encoder."""
         return dict(target_bpw=self.target_bpw) if self.kind else dict(alpha=self.alpha)
 
+    def bands(self):
+        """The band arguments of Tessera D12 (``mcw1_wire._bands``): ``k`` alone, or the three 2-band fields."""
+        return dict(k_hot=self.k_hot, k_cold=self.k_cold, split_row=self.split_row) if self.split_row else dict(k=self.k_hot)
+
 
 def is_mcw1_format(name) -> bool:
     """True for each name in the MCW1 family. ``parse_mcw1_format`` refuses a malformed one."""

@@ -181,10 +181,6 @@ def mcw1_rank_resident_bytes(rows, cols, tp_size, *, kind, k=None, k_hot=None, k
     return out
 
 
-def _mcw1_fields(spec):
-    return dict(kind=spec.kind, k_hot=spec.k_hot, k_cold=spec.k_cold, split_row=spec.split_row)
-
-
 def mcw1_estimated_bytes(rows, cols, *, kind, k=None, k_hot=None, k_cold=None, split_row=0, target_bpw=None,
                          carry_frac=0.0, escape_per_row=0.0):
     """Stage 0 bytes of a whole table. A kind 1 body takes its rate target, or the carries of WIRE.md section 6."""
@@ -230,10 +226,9 @@ def mcw1_estimated_rank_resident_bytes(rows, cols, tp_size, *, kind, k=None, k_h
 def _mcw1_lookup_bytes(fmt, shape, degree, carry):
     spec = parse_mcw1_format(fmt)
     rows, cols = shape
-    fields = _mcw1_fields(spec)
     if spec.kind == 1 and carry is None:
-        return mcw1_estimated_rank_resident_bytes(rows, cols, degree, **fields, target_bpw=spec.target_bpw)
-    return mcw1_rank_resident_bytes(rows, cols, degree, **fields, carry_blob_bytes_by_rank=carry)
+        return mcw1_estimated_rank_resident_bytes(rows, cols, degree, kind=1, **spec.bands(), target_bpw=spec.target_bpw)
+    return mcw1_rank_resident_bytes(rows, cols, degree, kind=spec.kind, **spec.bands(), carry_blob_bytes_by_rank=carry)
 
 
 def lookup_bytes(fmt, shape, degree, *, carry_blob_bytes_by_rank=None):
