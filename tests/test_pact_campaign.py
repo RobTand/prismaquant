@@ -11509,7 +11509,7 @@ def test_mcw1_wire_embedding_binds_encoded_carries_and_v89_refuses(tmp_path, mon
                 wire_embedding(spec, tmp_path, tmp_path / f"bad-{codec.sha256(bump)}")
 
 
-def _rco_forward(spec, base, catalog):
+def _rco_forward(spec, base, catalog, valid):
     return lambda p, indices: p[:, 1].sum()
 
 

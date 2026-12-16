@@ -13526,6 +13526,8 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/digests",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/pact_exact_v2",
         "//:prismaquant/pact_rco",
         "//:prismaquant/pact_rco_runner",
         "@pq_pip//pytest",

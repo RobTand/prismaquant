@@ -27347,16 +27347,39 @@ Set these fields in `v89-rco.json`.
   Set `device` to `cuda`. Set `config` from `RCOConfig`. The seed controls the Gumbel draws.
   The temperature of these draws changes linearly from `tau_start` to `tau_end`.
 - Set `forward_factory` to an importable `package.module:callable`. Only trusted specs may select executable code.
-  The factory receives `(spec, base, catalog)` and returns a function of `(probabilities, selected_indices)`.
+  The factory receives `(spec, base, catalog, valid)` and returns a function of `(probabilities, selected_indices)` (calling
+  `run_rco_search` directly passes `make_forward(valid)` as its sixth argument). `valid` is an independent copy of the
+  effective boolean `[N,K]` mask after `fixed_groups` and the warm start, and `spec`/`catalog` are isolated copies. Load
+  only those candidates.
+  A fixed group has one valid candidate. `rco_linear` then materializes only that candidate and emits a zero candidate
+  gradient without running candidate products, so fixed-only accumulation windows still compose with free windows.
+  The run refuses a search in which every group is fixed.
+- Set optional `factory_pins` to a mapping of the teacher and window pins that the factory reads. The receipt records it.
   In soft mode the second argument is `None`. Return a scalar loss or `(student_logits, teacher, mask)` for each window.
   Use full logits or `RCOTopKTeacher`. For cached log probabilities, call `rco_kl_loss` with `teacher_is_log_probs=True`.
   The provider must use resident, prefetched inputs and refuse missing data.
   Each linear operation releases one materialized candidate before it requests the next one.
 
-The allocator DP uses exact common units when they fit. Otherwise it rounds each extra charge up to a bin.
-This can exclude feasible choices. With multiple caps, PACT uses exact integer columns for both prices and scores.
-Both paths check the selected costs against the original caps.
-`assignment.json` maps each group to its format. `rco_receipt.json` records the input pins, configuration, step data and final cost.
+The allocator DP uses exact common units when they fit (`exact_single_dp`). Otherwise it rounds each extra charge up to a bin
+(`binned_single_dp` when no further upgrade fits or improves score). Each upgraded group can then lose up to one bin. A greedy
+fill spends the exact integer remainder on the upgrades with the most exact-rational score per extra unit
+(`binned_single_dp_greedy_fill`). With multiple caps, PACT uses exact integer columns
+for both prices and scores (`exact_multi_dp`). Its search limits can refuse catalogs of about 10,000 groups.
+All paths check the selected costs against the original caps.
+The catalog prices each group independently. PACT also charges fixed bytes, shared first-use items and placement peaks.
+`catalog_from_plan` converts a PACT plan in which each block prices one member. Each option carries its wire bytes or
+resident bytes per rank, plus the first-use items that only its block needs. `offset` holds the fixed items: subtract it
+from the caps. It refuses blocks with more than one member and priced items that two blocks share.
+Pass `plan=` and `caps=` to `run_rco_campaign` to re-price the rounded assignment with `price_assignment` before any write.
+The run refuses a missing group or any exceeded cap. The command line cannot supply a plan, so its receipt records
+`repricing_verified: false`. Call `run_rco_campaign` from Python to re-price.
+`assignment.json` maps each group to its format. `rco_receipt.json` (schema `prismaquant.pact_rco.receipt.v2`) records the
+input pins, configuration, step data and final cost.
+It also records `rounding_mode`, `unused_budget` and the unused budget before the fill (`dp_unused_budget`), both from exact integers.
+It records the re-priced totals, the Git commit, the factory name, the device and the torch version.
+In a container the commit comes from `PRISMAQUANT_IDENTITY_GIT_COMMIT`.
+The run writes both files in a temporary directory next to `output` and then renames it. `output` must be absent or empty.
+The backward pass multiplies BF16 and FP16 terms of each candidate gradient in FP32 and sums them in FP64.
 Measure paired completion KL on the same 64 held-out windows for this assignment, v89 a16 at 18 GB and `pilot_assignment.json`.
 Keep the calibration, sequence length, teacher, cache policy and parameter population fixed.
 Record bpp, runtime, the process profile and Netdata power and I/O for each arm. The search receipt supplies no served evidence.
