@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 from pkgutil import resolve_name
 import random
+import re
 import shutil
 from tempfile import TemporaryDirectory
 
@@ -24,17 +25,18 @@ from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, chunks_sha25
 from .io_buffers import rename_new_at
 from .io_engine import ordered_io_windows
 from .kl_fisher import forward_kl_per_token
-from .pact_campaign_io import loader_inventory, read_tensors
+from .pact_campaign_io import INDEX as WEIGHT_INDEX, loader_inventory, read_tensors
 from .pact_campaign_roles import validate_serving_targets
-from .pact_checkpoint_catalog import CONFIG, MANIFEST, SHIPCARD, WEIGHT_CONTENT, WEIGHT_INDEX, flat_filename
 from .pact_checkpoint_files import TableUse, authenticated_tables, loader_json, tensor_parts, verified_module_tensors
 from .pact_qad_diag_sv import (
     CHECK, DiagSvController, collect_diag_sv_slots, load_diag_sv_codec, require, rewrite_diag_sv_wires,
     row_view, source_position, wire_members, write_tensor_span,
 )
-from .stage_a_chain_seed import tensor_payload_sha256
-from .tensor_digests import tensor_payload_buffer
+from .shipcard import SHIPCARD_FILENAME as SHIPCARD, TESSERA_SERVING_MANIFEST_FILENAME as MANIFEST
+from .shipcard import WEIGHT_CONTENT_MANIFEST_FILENAME as WEIGHT_CONTENT
+from .tensor_digests import tensor_payload_buffer, tensor_sha256
 
+CONFIG = "config.json"
 RECEIPT = "qad_receipt.json"
 TOPK_SCHEMA = "prismaquant.pact_qad.topk_tail.v1"
 TrainableFilter = Callable[[str, nn.Module], bool]
@@ -189,7 +191,7 @@ def run_qad(model, train, held_out, config=QadConfig(), *, frozen=(), retained=N
         model, frozen=set(frozen) | {s.param_key for s in controller.slots}, retained=retained,
         allow_empty=bool(controller.slots), parameter_prefixes=parameter_prefixes, trainable_filter=trainable_filter)
     with controller.attached(model):
-        return _fit(model, splits, config, selected, controller)
+        return _fit_qad(model, splits, config, selected, controller)
 
 
 def _objective(model, sample, teacher, config, device, modes):
@@ -203,7 +205,7 @@ def _objective(model, sample, teacher, config, device, modes):
 
 
 @torch.no_grad()
-def _measure(model, split, config, device, modes):
+def _measure_qad(model, split, config, device, modes):
     model.eval()
     total = tokens = 0
     for sample, teacher in _ordered_samples(split):
@@ -214,7 +216,7 @@ def _measure(model, split, config, device, modes):
     return total / tokens
 
 
-def _fit(model, splits, config, selected, controller):
+def _fit_qad(model, splits, config, selected, controller):
     rng = random.Random(config.seed)
     params = [*selected.values(), *controller.active]
     device = params[0].device
@@ -224,14 +226,19 @@ def _fit(model, splits, config, selected, controller):
         require(torch.stack([torch.isfinite(p).all() for p in values]).all(), "non-finite parameter")
 
     def frozen_state():
-        return {key: tensor_payload_sha256(t) for key, t in model.state_dict(keep_vars=True).items() if id(t) not in mutable}
+        frozen = {}
+        for key, value in model.state_dict(keep_vars=True).items():
+            if id(value) not in mutable:
+                chunks = value.detach().contiguous().view(-1).view(torch.uint8).split(64 << 20)
+                frozen[key] = chunks_sha256hex(tensor_payload_buffer(chunk.cpu()) for chunk in chunks)
+        return frozen
 
     check_finite(model.parameters())
     initial = frozen_state()
     modes = set()
 
     def measure(split):
-        return _measure(model, split, config, device, modes)
+        return _measure_qad(model, split, config, device, modes)
 
     train_before, eval_before = map(measure, splits)
     model.train()
@@ -312,8 +319,8 @@ def _teacher_split(root):
 
     samples = []
     for i, (tokens, record) in enumerate(zip(ids, doc["windows"], strict=True)):
-        require(flat_filename(record["path"]), "invalid teacher window name")
-        key = record.get("sample_id", tensor_payload_sha256(tokens.long()))
+        require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.@+-]*", record["path"]), "invalid teacher window name")
+        key = record.get("sample_id", tensor_sha256(tokens.long()))
         samples.append(QadSample(key, tokens[None, :-1], lambda r=record: load_window(r),
                                  None if mask is None else mask[i:i+1]))
     return samples, CHECK.sha256(doc["model_sha256"], where="teacher model"), bytes_sha256hex(index)
@@ -499,7 +506,7 @@ def distill_checkpoint(checkpoint, output, train, held_out, config=QadConfig(), 
             # Scaling an already rounded BF16 row can differ from rounding the decoded replacement.
             state = model.state_dict()
             _decode_wires(root, modules, mapping, device, tables, state, state, only=wire_updates)
-            fit, held = (_measure(model, split, config, device, {result.kl_mode}) for split in (train_rows, eval_rows))
+            fit, held = (_measure_qad(model, split, config, device, {result.kl_mode}) for split in (train_rows, eval_rows))
             require(held < result.eval_kl_before, "held-out KL did not improve after reload")
             result = replace(result, train_kl_after=fit, eval_kl_after=held, eval_kl_delta=held - result.eval_kl_before)
         content = shipcard.safetensors_content_receipt_manifest(observed)

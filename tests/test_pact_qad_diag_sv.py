@@ -22,8 +22,8 @@ from tessera.unit_codec import parse_unit_metadata, window_table_bytes
 
 from prismaquant import pact_qad as qad, pact_qad_diag_sv as diag, shipcard
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
-from prismaquant.pact_checkpoint_catalog import CONFIG, MANIFEST, WEIGHT_CONTENT, WEIGHT_INDEX
 from prismaquant.pact_checkpoint_files import authenticated_tables, loader_json
+from prismaquant.pact_qad import CONFIG, MANIFEST, WEIGHT_CONTENT, WEIGHT_INDEX
 
 D = 64
 FIT = qad.QadConfig(steps=12, grad_accum_steps=2, learning_rate=.015, diag_sv_lr=.03, tune_diag_sv=True)
@@ -166,7 +166,8 @@ def exported(tmp_path, units, request):
     add("fixed", [fixed], count, dict(rows=32, columns=256, roles=[["fixed", 32]], plane="LUT", wire_bytes=count),
         family="TESSERA_NVFP4", grid="E2M1x2", structure="dense", q256=512, input_global_scale=.5)
     common = dict(rows=D, cols=D, q256=1024, wire_bytes=len(damaged), cached_blob_sha256=bytes_sha256hex(damaged))
-    roles = [dict(common, role=leaf, row_offset=i*D, padding_rows=i, tensor="gate_up_proj.weight", blob_bytes=len(stripped))
+    roles = [dict(common, role=leaf, row_offset=i*D, padding_rows=i, source_rows=2*D-1,
+                  tensor="gate_up_proj.weight", blob_bytes=len(stripped))
              for i, leaf in enumerate(LEAVES[:2])]
     count = wires[FUSED].numel()
     add("gate_up_proj", roles, count, dict(plane="CHANNEL", rows=2*D, columns=D, wire_bytes=count,
@@ -315,9 +316,20 @@ def test_mixed_wires_skip_before_training(tmp_path, units):
 
     slots, skipped = diag.collect_diag_sv_slots(tmp_path, modules, mapping, codec_fns=(read, _rewrite))
     assert skipped == 4 and [slot.owner for slot in slots] == ["scale"]
-    result = diag.rewrite_diag_sv_wires(tmp_path, dict(modules=modules), mapping, digests, {}, slots,
-                                        [slots[0].old_sv * .5], codec_fns=CODEC)
-    updates, changed, dirty = result
+    manifest = dict(modules=modules)
+    original = path.read_bytes()
+
+    def apply(words, *, doc=manifest, codec_fns=CODEC):
+        return diag.rewrite_diag_sv_wires(tmp_path, doc, mapping, digests, {}, slots, [words], codec_fns=codec_fns)
+
+    assert apply(slots[0].old_sv) == ({}, 0, False)
+    words = slots[0].old_sv * .5
+    with pytest.raises(ValueError, match="vocab_swap"):
+        apply(words, doc=dict(manifest, vocab_swap=dict(body_tensors=digests)))
+    with pytest.raises(ValueError, match="invalid DIAG_SV rewrite"):
+        apply(words, codec_fns=(read, lambda blob, sv: _rewrite(blob, sv) + b"x"))
+    assert path.read_bytes() == original
+    updates, changed, dirty = apply(words)
     assert updates.keys() == {"scale.wire_bytes"} and changed == 1 and not dirty
     after = load_file(path)
     assert all(torch.equal(t, after[k]) for k, t in tensors.items() if k not in updates)
@@ -388,7 +400,7 @@ def test_completion_mask(tmp_path):
     assert rows(completion_mask=complete)[0].mask.nonzero()[:, 1].tolist() == [1, 3, 15]
     a, b = rows(completion_mask=complete, valid_mask=valid)
     assert a.mask.nonzero()[:, 1].tolist() == [1, 15] and b.mask.nonzero()[:, 1].tolist() == [1, 3, 15]
-    for invalid in (dict(completion_mask=valid), dict(valid_mask=complete), dict(completion_mask=ids), dict(valid_mask=valid.int())):
+    for invalid in (dict(completion_mask=valid), dict(valid_mask=complete), dict(completion_mask=ids.clone()), dict(valid_mask=valid.int())):
         with pytest.raises(ValueError, match="mask"):
             rows(**invalid)
 

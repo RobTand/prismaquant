@@ -10235,7 +10235,6 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/digests",
-        "//:prismaquant/pact_checkpoint_catalog",
         "//:prismaquant/pact_checkpoint_files",
         "//:prismaquant/pact_qad",
         "//:prismaquant/pact_qad_diag_sv",
