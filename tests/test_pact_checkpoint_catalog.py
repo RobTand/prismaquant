@@ -302,7 +302,8 @@ def _reports(root, put, plan, topology, source, members, frames, wires, fixed_me
         dest = root / edition
         families = {fmt.split("_R")[0] for fmt in menu}
         schedules = tuple(tuple(option for option in row.values()
-                                if all(fmt in ("BF16", "BF16_HOST") or fmt.split("_R")[0] in families
+                                if all(fmt in ("BF16", "BF16_HOST") or fmt.startswith("TESSERA_MCW1")
+                                       or fmt.split("_R")[0] in families
                                        for fmt in option.assignment.values()))
                           for row in options.values())
         schedule = asdict(one_block(root, receipt, schedules[0][0], blocks=schedules, fixed_resident=(fixed,), embedding=lookup,

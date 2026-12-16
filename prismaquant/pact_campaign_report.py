@@ -22,8 +22,8 @@ from .pact_campaign_receipt import (
 from .pact_campaign_roles import EMBEDDING_OWNERS, EDITIONS, OPTIONAL_HEADS, block_format_key, tier_admits, validate_role_formats
 from .pact_checkpoint_files import catalog_stored_blobs, reconcile_wire_bytes, require_priced_alphabets, sidecar_price
 from .pact_embedding import (
-    HOST_BF16_FORMAT, RAW_EMBEDDING_FORMATS, embedding_menu, encoded_rank_bytes, host_pinned_record, lookup_cost,
-    module_carry_bytes,
+    HOST_BF16_FORMAT, RAW_EMBEDDING_FORMATS, embedding_menu, encoded_rank_bytes, host_pinned_record, is_mcw1_format,
+    lookup_cost, module_carry_bytes,
 )
 from .pact_platform_tiers import PLATFORM_TIERS, allowed_formats_for_tier, format_family, platform_tier, resolve_unified_memory
 from .pact_v2_binder import PhysicalSchedule, ReplayBindingCache, WorkloadSpec, replay_pareto_v2, verify_frontier_v2
@@ -1047,7 +1047,8 @@ def _campaign_prices(spec, base):
     fixed = topology["fixed_wire_manifest"]
     for edition, (prices, _, _, _) in variants.items():
         allowed = None if prices.get("allowed_formats") is None else set(prices["allowed_formats"])
-        require(allowed is None or all(tier_admits(edition, fmt, fixed=fmt in fixed.values() or fmt in RAW_EMBEDDING_FORMATS)
+        require(allowed is None or all(tier_admits(edition, fmt, fixed=fmt in fixed.values() or fmt in RAW_EMBEDDING_FORMATS
+                                                   or is_mcw1_format(fmt))
                                        for fmt in allowed),
                 f"{edition} declares an excluded format")
         for module, fmt in fixed.items():
