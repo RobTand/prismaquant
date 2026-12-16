@@ -319,7 +319,8 @@ def _reports(root, put, plan, topology, source, members, frames, wires, fixed_me
             members=members, quantizable_params=quant_params, fixed_frames=fixed_frames, frames=frames,
             stock=stock_owners, shared_bf16_bytes=4, uniform_endpoints={}, cell_launch_agreement={},
             decode_once="0", **allowed, **alphabets, **({} if lookup is None or unified is None else {"unified_memory": unified}),
-            **({"embed_host_bytes_by_rank": lookup["host_resident_bytes_by_rank"]} if "host_resident_bytes_by_rank" in (lookup or {}) else {}))))
+            **({"embed_host_bytes_by_rank": lookup["host_resident_bytes_by_rank"]}
+               if "host_resident_bytes_by_rank" in (lookup or {}) else {}))))
         cases = {"full": case}
         if optimum:
             cases = {name: case | {"caps": case["caps"] | caps} for name, caps in OPTIMUM[edition].items()}
@@ -3931,6 +3932,10 @@ def test_discrete_catalog_packages_a_host_pinned_lookup(tmp_path, monkeypatch, c
         with pytest.raises(ValueError, match="tie_word_embeddings"):
             verify_manifest_formats(shard, row, HOST, {}, {k: v for k, v in config.items() if k != "tie_word_embeddings"}
                                     | dict(text_config=text))
+    from prismaquant.pact_checkpoint_files import host_bytes_by_world_rank
+    from prismaquant.pact_embedding import host_pinned_modules
+    world = host_bytes_by_world_rank(host_pinned_modules("model.embed_tokens.weight", [96, 64], 2), 4)
+    assert world == [8192, 4096, 8192, 4096] and sum(world) == 24576  # TP2 x EP2 pins two copies; the disk holds 12288 B
     recipe["shards"][shard]["host_pinned"]["host_resident_bytes_by_rank"] = [host - 2, 2]
     _repin_catalog_recipe(root, recipe)
     with pytest.raises(ValueError, match="raw embedding differs"):

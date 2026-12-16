@@ -403,3 +403,16 @@ def test_reverse_checks_the_simultaneous_peak_and_exact_boundary() -> None:
 def test_invalid_reserve(bad: float) -> None:
     with pytest.raises(ValueError, match="reserve_fraction"):
         check_single_layer_vram_fit(PlanView(campaign()[0]), device_bytes=1000, uma=False, reserve_fraction=bad)
+
+
+def test_host_lookup_has_no_cuda_bytes_and_unpadded_host_rows():
+    """96 x 64 BF16 at TP2: CUDA [0, 0] and pinned host [8192, 4096], checked apart."""
+    from prismaquant.plan_view import _rank_prices
+
+    owner, host = "model.embed_tokens", "BF16_HOST"
+    view = dict(owner=owner, format=host, shape=[96, 64], resident_bytes_by_rank=[0, 0],
+                host_resident_bytes_by_rank={host: [8192, 4096]})
+    assert _rank_prices(owner, None, None, view, 2) == (0, 0)
+    for bad in (dict(resident_bytes_by_rank=[1, 0]), dict(host_resident_bytes_by_rank={host: [8192, 8192]})):
+        with pytest.raises(ValueError, match="embedding"):
+            _rank_prices(owner, None, None, view | bad, 2)

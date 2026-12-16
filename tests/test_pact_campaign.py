@@ -10238,7 +10238,6 @@ def test_host_pinned_lookup_geometry_plan_export_and_storage(tmp_path, embedding
     from prismaquant.pact_embedding import (
         embed_host_resident_bytes, embedding_menu, lookup_bytes, lookup_host_bytes, lookup_wire_bytes, verify_lookup_storage,
     )
-    from prismaquant.plan_view import _rank_prices
 
     # The locked Tessera C10 example, and a padded vocabulary whose last shard holds fewer real rows.
     assert embed_host_resident_bytes(151936, 3584, 2) == [544538624, 544538624]
@@ -10253,12 +10252,10 @@ def test_host_pinned_lookup_geometry_plan_export_and_storage(tmp_path, embedding
     with monkeypatch.context() as patch:  # The installed C10 helper is the authority when it exists.
         patch.setattr(pricing, "embed_host_resident_bytes", lambda *a, **k: [7], raising=False)
         assert embed_host_resident_bytes(96, 64, 1) == [7]
-    view = dict(owner=EMB, format=HOST, shape=[96, 64], resident_bytes_by_rank=[0, 0],
-                host_resident_bytes_by_rank={HOST: [8192, 4096]})
-    assert _rank_prices(EMB, None, None, view, 2) == (0, 0)
-    for bad in (dict(resident_bytes_by_rank=[1, 0]), dict(host_resident_bytes_by_rank={HOST: [8192, 8192]})):
-        with pytest.raises(ValueError, match="embedding"):
-            _rank_prices(EMB, None, None, view | bad, 2)
+    from prismaquant.activation_operators import HOST_BF16_FORMAT as name
+    from prismaquant.pact_embedding import EMBEDDING_OWNERS
+    from prismaquant.pact_v2_promotion import _LOOKUP_LEAVES
+    assert name == HOST and {owner.rpartition(".")[2] for owner in EMBEDDING_OWNERS} <= set(_LOOKUP_LEAVES)
     plan = read_pin(tmp_path, embedding_inputs["plan_inputs"])
     config = campaign_json((Path(plan["model"]) / "config.json").read_bytes())
     key, low, discrete = EMB + ".weight", BF + "_R1024", dict(unified_memory=False)
@@ -10276,7 +10273,8 @@ def test_host_pinned_lookup_geometry_plan_export_and_storage(tmp_path, embedding
         assert menu([low, "BF16", HOST], **uma)["formats"] == [low, "BF16"]
         with pytest.raises(ValueError, match="0 B"):
             menu([HOST], **uma)
-    for formats, bad, error in (([low, HOST], {}, "declared discrete"), ([HOST], dict(unified_memory=False, platform_tier="gb10"), "contradicts"),
+    for formats, bad, error in (([low, HOST], {}, "declared discrete"),
+                                ([HOST], dict(unified_memory=False, platform_tier="gb10"), "contradicts"),
                                 ([HOST], dict(unified_memory=True, target_platform="sm_89"), "contradicts"),
                                 ([HOST], dict(unified_memory="no"), "boolean"),
                                 ([HOST], dict(discrete, cfg=dict(config, tie_word_embeddings=True)), "tie_word")):

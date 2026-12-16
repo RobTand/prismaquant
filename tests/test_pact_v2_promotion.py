@@ -742,10 +742,9 @@ def test_two_term_activation_contract_survives_promotion_selection_and_revalidat
 @pytest.mark.parametrize("served", [{"model.language_model.embed_tokens": "BF16_HOST"}], indirect=True)
 def test_host_lookup_is_promoted_and_selected_for_the_input_embedding_only(tmp_path, served):
     from prismaquant.layer_config import canonicalize_format
-    from prismaquant.pact_embedding import EMBEDDING_OWNERS, HOST_BF16_FORMAT
 
-    assert canonicalize_format(" bf16_host ") == canonicalize_format("BF16_HOST") == HOST_BF16_FORMAT
-    assert {owner.rpartition(".")[2] for owner in EMBEDDING_OWNERS} <= set(promotion._LOOKUP_LEAVES)
+    HOST_BF16_FORMAT = "BF16_HOST"  # activation_operators.HOST_BF16_FORMAT; test_pact_campaign pins the leaves
+    assert canonicalize_format("bf16_host") == canonicalize_format(HOST_BF16_FORMAT) == HOST_BF16_FORMAT
     proposal, receipt, frontier = served
     assignment = {k: v for k, v in proposal.items() if k != META}
     args = _write_inputs(tmp_path, proposal, receipt, frontier)

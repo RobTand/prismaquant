@@ -969,7 +969,8 @@ def checkpoint_documents(catalog, choice, recipe, config, args, draft_layers, si
     from inspect import signature
     from tessera.serving_parts import summarize_modules
     data, record = sidecar
-    kwargs = {"host_resident_bytes": sum(host)} if host and "host_resident_bytes" in signature(summarize_modules).parameters else {}
+    supported = "host_resident_bytes" in signature(summarize_modules).parameters  # Tessera C10
+    kwargs = {"host_resident_bytes": sum(host)} if sum(host) and supported else {}
     totals = summarize_modules(modules, passthrough, checkpoint_size + len(data), sidecar_bytes=len(data), **kwargs)
     if sum(host):
         totals.setdefault("host_resident_bytes", sum(host))

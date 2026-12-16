@@ -17,7 +17,8 @@ from .source_read_plan import _PACKED_BYTE_DTYPES, read_artifact_header, source_
 from .lane_declarations import load_lane_spec
 from .model_runtime import registered_model_buffers as _registered_model_buffers
 from .pact_embedding import (
-    HOST_BF16_FORMAT, UNDECLARED_HOST_REFUSAL, _embedding_resident_bytes as _embedding_resident_bytes, embedding_entries, embedding_menu,
+    HOST_BF16_FORMAT, UNDECLARED_HOST_REFUSAL, _embedding_resident_bytes as _embedding_resident_bytes,
+    embedding_entries, embedding_menu,
     host_pinned_modules, is_raw_embedding_format, lookup_bytes, lookup_host_bytes, rank_bytes, reference_format, selected_format,
 )
 from .pact_platform_tiers import allowed_formats_for_tier, resolve_unified_memory

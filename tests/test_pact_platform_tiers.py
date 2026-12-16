@@ -112,7 +112,8 @@ def test_host_lookup_needs_a_discrete_gpu(monkeypatch):
     assert tiers.format_family(HOST) == BF and tiers.tier_admits_format("blackwell", HOST)
     for target in uma:
         assert tiers.is_unified_memory_platform(target) and "unified memory" in tiers.operator_problem(target, HOST)
-        assert target in ("strix_halo", "strix-halo", "apple_silicon", "metal", "mps") or not tiers.tier_admits_format(target, HOST)
+        named = target in ("strix_halo", "strix-halo", "apple_silicon", "metal", "mps")  # not a tier hardware target
+        assert named or not tiers.tier_admits_format(target, HOST)
     # Tessera C10 attests names outside this table; editions name no memory topology.
     monkeypatch.setattr(pricing, "is_unified_memory_platform", lambda name: name == "apu9", raising=False)
     assert tiers.is_unified_memory_platform("apu9") and not tiers.is_unified_memory_platform("blackwell")
