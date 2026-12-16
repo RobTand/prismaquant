@@ -10942,6 +10942,12 @@ def test_mcw1_lookup_is_an_input_embedding_format_only(tmp_path):
     _, _, info = _mcw1_frame(MCW1_K7, [64, 256], 1, [8], b"abc")
     units = {EMB + ".weight": EMB}
     assert module_role_formats(info, units) == ({EMB: MCW1_K7}, "bf16_unquantized")
+    # Only an MCW1 role binds its body fields; every earlier role keeps its digest.
+    from prismaquant.pact_campaign_roles import role_shape
+    trellis = dict(tensor=EMB + ".weight", role="embed_tokens", rows=64, cols=256, family="TESSERA_BF16", grid="BF16", q256=1024)
+    assert role_shape(trellis) == {k: trellis[k] for k in ("tensor", "role", "rows", "cols")}
+    body = ("family", "body", "kind", "k_hot", "k_cold", "split_row", "target_bpw")
+    assert role_shape(dict(info["roles"][0], **{k: info[k] for k in body})).keys() == {"tensor", "role", "rows", "cols", *body}
     for bad in (dict(info, structure="dense"), dict(info, structure="routed_moe"), dict(info, body="WINDOW"),
                 dict(info, grid="BF16"), dict(info, q256=1024), dict(info, roles=[dict(info["roles"][0], role="lm_head")]),
                 dict(info, roles=[dict(info["roles"][0], q256=1024)]), dict(info, target_bpw=4.001),
@@ -11022,6 +11028,15 @@ def test_mcw1_lookup_menu_prices_encoded_carries_on_each_topology(tmp_path, tp, 
     _, estimate, _ = _lookup_receipt(tmp_path, tp, ep, emb["resident_bytes_by_rank"][MCW1_K5], "estimate")
     with pytest.raises(ValueError, match="differ from the census"):
         lookup_prices(emb, estimate, costs, catalog, True)
+    # Stages 3 and 4 read the served carries from the manifest; the selected lookup holds them on each rank.
+    from prismaquant.pact_embedding import verify_lookup_storage
+    storage = dict(tensor_parallel=tp, expert_parallel=ep, embedding=emb)
+    backings = [dict(rank=r, byte_count=exact[MCW1_K7][r % tp], owners=[dict(operator=f"rank{r}/stock" if r else "stock",
+                                                                         module=EMB_RT)]) for r in range(world)]
+    verify_lookup_storage(storage, {EMB: MCW1_K7}, backings, True, carry_blob_bytes_by_rank=carries[MCW1_K7])
+    for carry, error in ((None, "carry bytes"), ([c + 4 for c in carries[MCW1_K7]], "resident bytes")):
+        with pytest.raises(ValueError, match=error):
+            verify_lookup_storage(storage, {EMB: MCW1_K7}, backings, True, carry_blob_bytes_by_rank=carry)
 
 
 def _mock_c11(monkeypatch, shape, encoded, bump=None):
