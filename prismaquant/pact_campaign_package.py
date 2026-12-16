@@ -18,7 +18,7 @@ from .pact_campaign_report import (
 )
 from .pact_campaign_roles import (
     block_format_key, mixed_representative, optional_component, qwen4_mtp_shares_vocab, tessera_supports_embed_placement,
-    validate_serving_targets,
+    tessera_supports_mcw1_embedding, validate_serving_targets,
 )
 from .pact_checkpoint_catalog import (
     CONFIG, HEADS, INDEX, INDEX_SCHEMA, LICENSE_FILE, LOADER_FILES, MANIFEST, REVISION_README, SCHEMA,
@@ -28,7 +28,10 @@ from .pact_checkpoint_catalog import (
     catalog_tiers, publication_fields, require, required_engine_args, revision_shipcard, verify_revision_trees,
 )
 from .pact_checkpoint_reuse import revision_reuse
-from .pact_embedding import HOST_BF16_FORMAT, RAW_EMBEDDING_FORMATS, host_pinned_record
+from .pact_embedding import (
+    HOST_BF16_FORMAT, RAW_EMBEDDING_FORMATS, encoded_rank_bytes, host_pinned_record, is_mcw1_format, lookup_bytes,
+    module_carry_bytes, world_shards,
+)
 from .pact_checkpoint_files import (
     audit_wires, bind_stored_blob, checked_tensor_header, frame_identity, frame_module_identity, frame_price_identity, freeze_file,
     operative_frame_scales, require_fixed_source_bytes, require_fixed_source_identity, require_sidecar_frames, tensor_parts,
@@ -41,6 +44,9 @@ def _check_fixed_embedding_floor(plan, emb, priced, floors):
     tp = plan["tensor_parallel"]
     world = tp * (plan.get("expert_parallel", 1) if plan.get("stacks") else 1)
     tp_emb = emb["resident_bytes_by_rank"]
+    if is_mcw1_format(emb["format"]):  # the census holds the carries that Stage 1 encoded
+        tp_emb = encoded_rank_bytes(emb, emb["format"], priced["frames"][f"{emb['format']}/{emb['owner']}"].get(
+            "carry_blob_bytes_by_rank"))
     require(isinstance(tp_emb, list) and len(tp_emb) == tp,
             f"Stage 2 fixed floor embedding resident bytes differ from EmbeddingShard {tp_emb}")
     expected_emb = list(world_shards(tp_emb, world))
@@ -196,10 +202,15 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
         for block, info in deployed_modules.items():
             fmt = block_format_key(info["role_formats"])
             if block == emb.get("owner"):
-                from .pact_embedding import lookup_bytes, rank_bytes
-                ranks = rank_bytes(emb, fmt)
-                whole, = lookup_bytes(fmt, emb["shape"], 1)
-                require(info.get("resident_bytes_by_rank") == ranks and info.get("resident_bytes_resident_mode") == whole,
+                # An MCW1 kind 1 export holds the carries that Stage 1 encoded and Stage 2 priced, to 0 B.
+                carry = module_carry_bytes(info)
+                ranks = encoded_rank_bytes(emb, fmt, carry)
+                whole, = lookup_bytes(fmt, emb["shape"], 1, carry_blob_bytes_by_rank=carry and [sum(carry)])
+                price = priced["frames"].get(f"{fmt}/{block}", {})
+                require(info.get("resident_bytes_by_rank") == ranks and info.get("resident_bytes_resident_mode") == whole
+                        and (not is_mcw1_format(fmt) or carry == price.get("carry_blob_bytes_by_rank"))
+                        and ("lookup_resident" not in price
+                             or list(world_shards(ranks, len(price["lookup_resident"]))) == price["lookup_resident"]),
                         f"export embedding resident bytes differ from plan at {block}/{fmt}")
                 continue
             if block in extra_blocks:
@@ -598,6 +609,8 @@ def package_campaign(spec, base, output, *, shipcard=None):
              and not (priced.get("unified_memory") is False and any(fmt == "BF16" for _, fmt in expected)))
             or tessera_supports_embed_placement(),
             "the pinned Tessera cannot serve a declared embed_tokens placement (Tessera C10)")
+    require(not any(is_mcw1_format(fmt) for _, fmt in (*expected, *extra_fixed)) or tessera_supports_mcw1_embedding(),
+            "the pinned Tessera cannot serve an MCW1 embed_tokens body (Tessera C11)")
     blocks = {module: {fmt: [expected[module, fmt], wire, resident, int(loss * scale)]
                        for fmt, (wire, resident, loss, _) in sorted(used_menus[module].items())}
               for module in members}

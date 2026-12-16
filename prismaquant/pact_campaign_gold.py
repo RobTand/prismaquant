@@ -758,8 +758,8 @@ def matches_serving_scope(runtime, scope, plan=None):
             and runtime["decode_once"] == scope.tessera_e4m3_decode_once)
 
 
-def _gold_inventory(rows, scope, labels, plan, assignment, unified_memory=None):
-    from .pact_embedding import verify_lookup_storage
+def _gold_inventory(rows, scope, labels, plan, assignment, unified_memory=None, modules=None):
+    from .pact_embedding import module_carry_bytes, verify_lookup_storage
 
     tp, ep = serving_ranks(scope, plan)
     require(len(rows) == len(labels) == tp * ep, "incomplete inventory ranks")
@@ -787,7 +787,9 @@ def _gold_inventory(rows, scope, labels, plan, assignment, unified_memory=None):
         total = row.get("resident_cuda_bytes")
         require(type(total) is int and total == sum(sizes.values()) > 0, "resident bytes differ from backings")
         resident.append(total)
-    verify_lookup_storage(plan, assignment, backings, unified_memory)  # TP-sharded, one copy in each EP group
+    lookup = (modules or {}).get(plan.get("embedding", {}).get("owner"), {})
+    verify_lookup_storage(plan, assignment, backings, unified_memory,  # TP-sharded, one copy in each EP group
+                          carry_blob_bytes_by_rank=module_carry_bytes(lookup))
     return resident, backings
 
 
@@ -961,7 +963,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
                                     expected_bank_sha256=protocol.get("built_extensions_sha256"))
     rows = call("inventory",labels=labels)
     resident, backings = _gold_inventory(rows, scope, labels, plan, assignment,
-                                         None if teacher else priced.get("unified_memory"))
+                                         None if teacher else priced.get("unified_memory"), modules)
     containers = {n:v["container_bytes"] for n,v in modules.items()}
     checkpoint = Path(spec["checkpoint"])
     manifest = read_pin(output, manifest_ref)

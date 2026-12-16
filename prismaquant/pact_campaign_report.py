@@ -21,7 +21,10 @@ from .pact_campaign_receipt import (
 )
 from .pact_campaign_roles import EMBEDDING_OWNERS, EDITIONS, OPTIONAL_HEADS, block_format_key, tier_admits, validate_role_formats
 from .pact_checkpoint_files import catalog_stored_blobs, reconcile_wire_bytes, require_priced_alphabets, sidecar_price
-from .pact_embedding import HOST_BF16_FORMAT, RAW_EMBEDDING_FORMATS, embedding_menu, host_pinned_record, lookup_cost
+from .pact_embedding import (
+    HOST_BF16_FORMAT, RAW_EMBEDDING_FORMATS, embedding_menu, encoded_rank_bytes, host_pinned_record, is_mcw1_format,
+    lookup_cost, module_carry_bytes,
+)
 from .pact_platform_tiers import PLATFORM_TIERS, allowed_formats_for_tier, format_family, platform_tier, resolve_unified_memory
 from .pact_v2_binder import PhysicalSchedule, ReplayBindingCache, WorkloadSpec, replay_pareto_v2, verify_frontier_v2
 from .pact_v2_cli import replay_proposal_bytes
@@ -1044,7 +1047,8 @@ def _campaign_prices(spec, base):
     fixed = topology["fixed_wire_manifest"]
     for edition, (prices, _, _, _) in variants.items():
         allowed = None if prices.get("allowed_formats") is None else set(prices["allowed_formats"])
-        require(allowed is None or all(tier_admits(edition, fmt, fixed=fmt in fixed.values() or fmt in RAW_EMBEDDING_FORMATS)
+        require(allowed is None or all(tier_admits(edition, fmt, fixed=fmt in fixed.values() or fmt in RAW_EMBEDDING_FORMATS
+                                                   or is_mcw1_format(fmt))
                                        for fmt in allowed),
                 f"{edition} declares an excluded format")
         for module, fmt in fixed.items():
@@ -1249,11 +1253,12 @@ def _authenticate_frames(spec, base, catalog, recipe, priced, plan, topology, sh
             price = priced["frames"][f"{fmt}/{block}"]
             tp = plan["tensor_parallel"]
             emb = plan["embedding"]
-            expected_tp = emb["resident_bytes_by_rank"]
-            expected_tp = expected_tp[fmt] if isinstance(expected_tp, dict) else expected_tp
+            carry = module_carry_bytes(module)  # an MCW1 kind 1 shard holds the carries that Stage 2 priced
+            expected_tp = encoded_rank_bytes(emb, fmt, carry)
             tp_bytes = module["resident_bytes_by_rank"]  # TP-sharded; world rank r holds shard r % tp
             world = tp * (plan.get("expert_parallel", 1) if plan.get("stacks") else 1)
             require(isinstance(tp_bytes, list) and len(tp_bytes) == tp and tp_bytes == expected_tp
+                    and carry == price.get("carry_blob_bytes_by_rank")
                     and [tp_bytes[r % tp] for r in range(world)] == price["lookup_resident"],
                     "embedding shard rank bytes differ")
             for arm in spec["exports"]:

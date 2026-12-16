@@ -18,8 +18,8 @@ from .lane_declarations import load_lane_spec
 from .model_runtime import registered_model_buffers as _registered_model_buffers
 from .pact_embedding import (
     HOST_BF16_FORMAT, UNDECLARED_HOST_REFUSAL, _embedding_resident_bytes as _embedding_resident_bytes,
-    embedding_entries, embedding_menu,
-    host_pinned_modules, is_raw_embedding_format, lookup_bytes, lookup_host_bytes, rank_bytes, reference_format, selected_format,
+    default_embedding_menu, embedding_entries, embedding_menu, host_pinned_modules, is_mcw1_format,
+    is_raw_embedding_format, lookup_bytes, lookup_host_bytes, mcw1_plan_entry, rank_bytes, reference_format, selected_format,
 )
 from .pact_platform_tiers import allowed_formats_for_tier, resolve_unified_memory
 from .output_head import independent_output_head, output_head_aliases
@@ -28,10 +28,10 @@ from .tessera_export_surface import tessera_surface
 
 from .pact_campaign_io import NEW_CAMPAIGN_EXPERTS, TEACHER_REFERENCE_MODES, campaign_experts, campaign_json, placement_feasible, read_pin, require, role_digest, wire_roles, write
 from .pact_campaign_roles import (
-    MTP_COUNTS, QWEN_VL, censused_embedding_owner, censused_head_owner, format_lane, is_embedding_weight,
-    module_role_formats, optional_component, require_distinct_block_owners, resolve_platform_tier,
-    tessera_supports_embedding_cached_export, tessera_supports_mtp_export, tessera_supports_qwen4_mtp_wires,
-    tie_word_embeddings_flags, tier_admits,
+    MCW1_FAMILY, MTP_COUNTS, QWEN_VL, censused_embedding_owner, censused_head_owner, format_lane, is_embedding_weight,
+    mcw1_module_format, module_role_formats, optional_component, require_distinct_block_owners, resolve_platform_tier,
+    tessera_supports_embedding_cached_export, tessera_supports_mcw1_embedding, tessera_supports_mtp_export,
+    tessera_supports_qwen4_mtp_wires, tie_word_embeddings_flags, tier_admits,
 )
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex, indent2_json_file_bytes, is_sha256hex
 
@@ -49,6 +49,11 @@ def format_entry(fmt):
     if (activation := candidate_activation(fmt)) is not None:
         result["activation_contract"] = activation
     return result
+
+
+def embedding_format_entry(fmt):
+    """The plan entry of a lookup format. Only the input embedding may take an MCW1 body (WIRE.md D6)."""
+    return mcw1_plan_entry(fmt) if is_mcw1_format(fmt) else format_entry(fmt)
 
 
 def activation_k_verdicts(formats, campaign):
@@ -321,6 +326,8 @@ def _plan_embedding(spec, config, header, fixed_patterns, degree):
         formats = [spec["embedding_format"]]
     else:
         return None
+    if formats == "auto":  # The menu of the declared memory topology (pact_embedding.default_embedding_menu).
+        formats = list(default_embedding_menu(resolve_unified_memory((spec,))))
     require(isinstance(formats, list) and formats and all(isinstance(f, str) for f in formats)
             and len(formats) == len(set(formats)), "expected a nonempty, unique embedding format list")
     ties = tie_word_embeddings_flags(config)
@@ -353,7 +360,7 @@ def _plan_embedding(spec, config, header, fixed_patterns, degree):
     if "platform_tier" in spec:
         formats = list(allowed_formats_for_tier(spec["platform_tier"], formats))
         require(formats, "platform tier excludes all embedding formats")
-    entries = {fmt: format_entry(fmt) for fmt in formats if not is_raw_embedding_format(fmt)}
+    entries = {fmt: embedding_format_entry(fmt) for fmt in formats if not is_raw_embedding_format(fmt)}
     require(not entries or tessera_supports_embedding_cached_export(),
             "installed Tessera does not support embedding_gather with --cached-units/--partition")
     common = dict(tensor=tensor, owner=owner, runtime_module=runtime, shape=list(shape))
@@ -890,11 +897,11 @@ def campaign_plan_documents(spec, base):
     if {"scale_grid", "scale_group_k"} & plan_extra.keys():
         lookup = embedding_entries(embedding_plan) if embedding_plan else {}
         if scale_group_k not in (None, 16):
-            require(all(entry["grid"] != "E2M1x2" or entry.get("scale_group_k") == 16 for entry in lookup.values()),
+            require(all(entry.get("grid") != "E2M1x2" or entry.get("scale_group_k") == 16 for entry in lookup.values()),
                     "E2M1x2 embedding requires scale_group_k=16")
         planned = chain(lookup.values(), fixed_entries.values(), (mtp_plan or {}).get("entries", {}).values(),
                         (entries[fmt] for layer in ordered for block in layer for _, fmt in block.candidate_formats))
-        require(any(entry["grid"] == "E2M1x2" for entry in planned),
+        require(any(entry.get("grid") == "E2M1x2" for entry in planned),
                 "scale_grid and scale_group_k require an E2M1x2 format")
     quantized_sources = set(source_keys.values()) | set(packed) | set(routed)
     if embedding_plan is not None:
@@ -1097,11 +1104,15 @@ def export_plan(spec, base, output):
         require("formats" not in emb or tier_admits(edition, fmt, fixed=True), f"{edition} excludes embedding format {fmt}")
         if placement := embedding_placement(emb, fmt, unified):
             entries[emb["tensor"]] = dict(passthrough="BF16", placement=placement)
+        elif is_mcw1_format(fmt):
+            require(embedding_entries(emb)[fmt] == mcw1_plan_entry(fmt), f"plan entry differs from {fmt} at {emb['tensor']}")
+            entries[emb["tensor"]] = mcw1_plan_entry(fmt)
         elif fmt != "BF16":
             entries[emb["tensor"]] = _checked_export_entry(embedding_entries(emb)[fmt], fmt, emb["tensor"])
     if mtp := inputs.get("mtp_plan"):
         for mod, fmt in mtp["formats"].items():
-            require(tier_admits(edition, fmt, fixed=True), f"{edition} excludes MTP format {fmt} at {mod}")
+            require(tier_admits(edition, fmt, fixed=True) and not is_mcw1_format(fmt),
+                    f"{edition} excludes MTP format {fmt} at {mod}")
         entries.update(mtp["entries"])
     if "scale_group_k" in inputs and has_explicit_scale_groups(inputs):
         for tensor, entry in entries.items():
@@ -1136,6 +1147,15 @@ def export_plan(spec, base, output):
             validate_serving_plan({"model.embed_tokens.weight": dict(passthrough="BF16", placement="host_pinned")})
         except ValueError:
             checked = checked | dict.fromkeys(placed, "BF16")
+    # Only the input embedding takes an MCW1 body (WIRE.md D6). Contract v89 cannot spell it (Tessera C11).
+    lookup = [name for name, item in entries.items() if isinstance(item, dict) and item.get("body") == "MCW1"]
+    require(lookup in ([], [(emb or {}).get("tensor")]), "only the input embedding may take an MCW1 body")
+    if lookup:
+        try:
+            validate_serving_plan({"model.embed_tokens.weight": mcw1_plan_entry("TESSERA_MCW1_K7_R1024")})
+        except ValueError:
+            require(not tessera_supports_mcw1_embedding(), "the installed Tessera refuses its own MCW1 plan entry")
+            checked = checked | dict.fromkeys(lookup, "BF16")
     validate_serving_plan(checked)
     write(output, "plan.json", indent2_json_file_bytes(entries))
     if shared := inputs["shared_files"]:
@@ -1197,6 +1217,8 @@ def manifest_role_formats(info):
     from tessera.metadata import ROUTES
     from .tessera_formats import validate_scale_group
 
+    if info.get("family") == MCW1_FAMILY:  # The lookup body has no Tessera route.
+        return [mcw1_module_format(info)], "bf16_unquantized"
     for item in chain((info,), info.get("roles", ())):
         if "scale_group_k" in item:
             grid, = ROUTES[info["family"]]["grids"]

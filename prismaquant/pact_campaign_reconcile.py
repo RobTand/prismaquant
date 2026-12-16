@@ -889,11 +889,12 @@ def _check_join(stage, request, output):
             require(live[rank] == census["resident_cuda_bytes"],
                     f"wire or resident bytes differ for {arm} rank {rank}")
             if embedding := plan.get("embedding"):  # TP-sharded, one copy in each EP group
-                from .pact_embedding import rank_bytes, reference_format, world_shards
+                from .pact_embedding import served_reference_shards
                 modules = {embedding["runtime_module"], embedding["runtime_module"] + ".gather"}
                 selected = [(stock, m) for m in census["fixed_modules"] if m in modules]
+                # An MCW1 kind 1 reference holds the carries that its export manifest states, not the Stage 0 estimate.
                 require(receipt.resident_bytes_by_rank(phase=phase, selected=selected)[rank]
-                        == world_shards(rank_bytes(embedding, reference_format(embedding)), degree)[rank],
+                        == served_reference_shards(embedding, manifest["modules"], degree)[rank],
                         "embedding resident bytes differ")
             if stage == "canary":
                 require(len(arms) == 1 and census["placement"]["layout"] == "uniform", "invalid bootstrap arm")

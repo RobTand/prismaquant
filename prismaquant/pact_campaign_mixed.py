@@ -10,10 +10,10 @@ from tessera.fused_frame import frame_bytes
 from .activation_operators import family_default_scale_group_k, validate_routed_formats
 from .digests import file_sha256hex, is_sha256hex
 from .pact_campaign_io import catalog_roles, require, role_digest
-from .pact_campaign_plan import assignment_tag, format_entry
+from .pact_campaign_plan import assignment_tag, embedding_format_entry, format_entry
 from .pact_embedding import (
-    HOST_BF16_FORMAT, embedding_menu, is_raw_embedding_format, lookup_bytes, lookup_cost, lookup_wire_bytes,
-    lookup_world_bytes, lookup_world_host_bytes, rank_bytes, stock_lookup_owners,
+    HOST_BF16_FORMAT, embedding_menu, has_variable_resident_bytes, is_raw_embedding_format, lookup_bytes, lookup_cost,
+    lookup_wire_bytes, lookup_world_bytes, lookup_world_host_bytes, rank_bytes, recipe_states_format, stock_lookup_owners,
 )
 from .pact_v2_block import BlockOption, OperatorUse
 from .pact_wire_catalog import stored_bytes
@@ -183,7 +183,8 @@ def lookup_prices(emb, receipt, costs, catalog, unified_memory=None):
     """Bind each lookup to the same captured stock slots. Only the weight and its size vary.
 
     The plan sizes each lookup for its TP degree. Each EP group of the Stage 2 world holds one copy.
-    On a discrete GPU the raw lookup can also stay in pinned host RAM: 0 CUDA bytes, the raw B2 and wire."""
+    On a discrete GPU the raw lookup can also stay in pinned host RAM: 0 CUDA bytes, the raw B2 and wire.
+    An MCW1 kind 1 lookup is priced by the carries that Stage 1 encoded, not by its Stage 0 rate target."""
     owner = emb["owner"]
     degree, tp = receipt.scope.tensor_parallel, len(rank_bytes(emb, emb["reference_format"]))
     lookup = {k: emb[k] for k in ("owner", "shape", "runtime_module", "reference_format")}
@@ -193,6 +194,14 @@ def lookup_prices(emb, receipt, costs, catalog, unified_memory=None):
     if HOST_BF16_FORMAT in formats:  # The binder admits a host lookup only on this verified discrete topology.
         lookup.update(unified_memory=False,
                       host_resident_bytes_by_rank=list(lookup_world_host_bytes(lookup, HOST_BF16_FORMAT, degree)))
+    records = {}
+    for fmt in formats:
+        if not is_raw_embedding_format(fmt):
+            records[fmt], = catalog_roles(catalog, fmt, owner)
+    if carries := {fmt: record["frame"].get("carry_blob_bytes_by_rank") for fmt, record in records.items()
+                   if has_variable_resident_bytes(fmt)}:
+        require(None not in carries.values(), "an MCW1 kind 1 wire needs the carry bytes that Stage 1 encoded")
+        lookup["carry_blob_bytes_by_rank"] = carries
     owners = stock_lookup_owners(receipt, lookup)
     lookup["blob_bytes"] = blobs = {}
     uses = tuple(OperatorUse(k, m, (owner,)) for k, m in owners)
@@ -203,18 +212,22 @@ def lookup_prices(emb, receipt, costs, catalog, unified_memory=None):
         cost = lookup_cost(costs, emb, fmt)
         require(rank_bytes(emb, fmt) == lookup_bytes(fmt, emb["shape"], tp) and cost["shape"] == emb["shape"],
                 "embedding resident bytes or B2 shape differ from plan")
-        ranks = list(lookup_world_bytes(lookup, fmt, degree))
+        carry = lookup.get("carry_blob_bytes_by_rank", {}).get(fmt)
+        ranks = list(lookup_world_bytes(lookup, fmt, degree, carry_blob_bytes_by_rank=carry))
         if is_raw_embedding_format(fmt):
             frame = dict(container_bytes=lookup_wire_bytes(fmt, emb["shape"], None), source_sha256=receipt.scope.checkpoint_sha256)
             if fmt == HOST_BF16_FORMAT:
                 frame["lookup_host_resident"] = lookup["host_resident_bytes_by_rank"]
         else:
-            record, = catalog_roles(catalog, fmt, owner)
+            record = records[fmt]
             blobs[fmt] = stored_bytes(record)
             frame = record["frame"]
+            exact = lookup_bytes(fmt, emb["shape"], tp, carry_blob_bytes_by_rank=carry)
+            require("carry_blob_bytes_by_rank" not in frame or frame.get("resident_bytes_by_rank") == exact,
+                    "embedding carry bytes differ from the encoded resident bytes")
             require(record["identity"]["unit"] == owner and record["identity"]["source"]["shape"] == emb["shape"]
-                    and emb["entries"][fmt] == format_entry(fmt)
-                    and emb["entries"][fmt].items() <= record["identity"]["recipe"].items()
+                    and emb["entries"][fmt] == embedding_format_entry(fmt)
+                    and recipe_states_format(record["identity"]["recipe"], emb["entries"][fmt], fmt)
                     and record["blob_sha256"] == cost["wire_sha256"]
                     and frame["container_bytes"] == lookup_wire_bytes(fmt, emb["shape"], blobs[fmt])
                     and is_sha256hex(frame["wire_digests"][owner + ".wire_bytes"]),

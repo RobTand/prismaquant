@@ -17,7 +17,7 @@ from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256h
 from .on_policy_prompts import SPLITS
 from .on_policy_verify import SPEC_KEYS, UNREAD, TraceDisjointnessError, verify_disjoint
 from .tokenizer_files import build_tokenizer_identity
-from .pact_embedding import embedding_entries
+from .pact_embedding import embedding_entries, recipe_states_format
 from .pact_wire_catalog import Wave2CRecords, catalog_record, catalog_roles, role_digest, wire_roles
 from .pact_exact_v2 import Limits
 from .pact_v2_binder import BalancedSelectionPolicy, PinnedFile, WorkloadCaps, WorkloadSpec
@@ -352,7 +352,7 @@ def embedding_catalog(plan, spec, base):
         row = catalog[fmt][owner]
         require(isinstance(row, dict) and row["identity"]["unit"] == owner and row["identity"]["calibration"] is None
                 and row["identity"]["source"]["shape"] == emb["shape"]
-                and entry.items() <= row["identity"]["recipe"].items(), "embedding wire identity differs from plan")
+                and recipe_states_format(row["identity"]["recipe"], entry, fmt), "embedding wire identity differs from plan")
         name = row["rel_path"]
         require(Path(name).name == name == row["file"] and stat.S_ISREG((root / name).lstat().st_mode),
                 "embedding wire must be a regular file in its shard directory")
