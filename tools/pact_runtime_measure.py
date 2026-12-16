@@ -9,7 +9,7 @@ import os
 
 from prismaquant.pact_campaign_plan import (
     deployed, dispatched_modules, is_output_head, local_geometry, merged_file_binding, require_export_damping,
-    require_launch_geometry,
+    require_export_window_source, require_launch_geometry,
 )
 from prismaquant.campaign_container_spec import (
     NATIVE_LIBRARY_RECORD_ENV,
@@ -482,6 +482,7 @@ def _measure_arm(stage, spec, base, output):
         manifest, manifest_ref = measurement_manifest(checkpoint, spec["manifest_sha256"], output if stage == "stage4" else None)
         require_export_image(binding, plan, spec["image"], manifest)
         require_export_damping(plan, manifest, spec)
+        require_export_window_source(plan, manifest, spec)
         config = read_pin(checkpoint, dict(path="config.json", sha256=binding["config_sha256"]))
         quantization = config.pop("quantization_config")
         require(codec.encoded(config) == codec.encoded(source_model_config(plan)),

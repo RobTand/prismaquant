@@ -1238,6 +1238,16 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_test(
+    name = "test_pact_shared_expert_fit",
+    path = "tests/test_pact_shared_expert_fit.py",
+    library = ":test_pact_shared_expert_fit_lib",
+    deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_tessera_menu_real_table_lib",
     srcs = [
@@ -21904,6 +21914,8 @@ pq_py_library(
         "//:prismaquant/pact_campaign_io",
         "//:prismaquant/pact_campaign_jobs",
         "//:prismaquant/pact_campaign_mixed",
+        "//:prismaquant/pact_campaign_offload",
+        "//:prismaquant/pact_campaign_package",
         "//:prismaquant/pact_campaign_plan",
         "//:prismaquant/pact_campaign_wire",
         "//:prismaquant/pact_continuous_surface",
@@ -21914,6 +21926,8 @@ pq_py_library(
         "//:prismaquant/tensor_digests",
         "//:prismaquant/tessera_formats",
         "//:prismaquant/tokenizer_identity",
+        "//:tools/__init__",
+        "//:tools/pact_runtime_measure",
         ":pact_campaign_checkout",
         ":pact_mixed_fixtures",
         ":pact_timing_fixtures",
@@ -41160,6 +41174,20 @@ pq_py_library(
         "//:docs/design/pending_gpu_1921.md",
         "//:docs/measurements/vision-dependency-1921.md",
         "test_pending_gpu_1921_doc.py",
+    ],
+)
+
+pq_py_library(
+    name = "test_pact_shared_expert_fit_lib",
+    srcs = [
+        "test_pact_shared_expert_fit.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/pact_shared_expert_fit",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
     ],
 )
 

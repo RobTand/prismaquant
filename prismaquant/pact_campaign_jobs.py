@@ -14,7 +14,11 @@ from .pact_embedding import is_raw_embedding_format
 from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
 from .io_engine import DigestVerifyPool
 from .rust_engines import fleet_root
-from .pact_campaign_plan import assignment_menus, candidate_format, output_head_tensor, refinement_blocks, refinement_domain, require_wire_damping, structural_edge_id, wire_damping_policy, wire_scale_policy, wire_unit_shapes
+from .pact_campaign_plan import (
+    WINDOW_POLICY_KEYS, assignment_menus, candidate_format, output_head_tensor, refinement_blocks, refinement_domain,
+    require_wire_damping, require_wire_window_source, structural_edge_id, wire_damping_policy, wire_scale_policy,
+    wire_unit_shapes, wire_window_policy,
+)
 from .pact_campaign_io import INTERNAL_PIN_KEYS, SPARK_HOST_FILE, SPARK_PLACEMENT, WIRE_PLACEMENT, X86_PLACEMENT, catalog_roles, lane_bound, placement_feasible, placement_layout, require_plan_serving_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, recorded_trace_digests, trace_digests, trace_pins, write
 from .pact_campaign_io import expected_wire_producer, require_wire_producer_receipt, routed_hessian_policy, sensitivity_shards_digest
@@ -940,6 +944,11 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
         common.update(wire_scale_policy(plan, spec, common))
         if (damping := wire_damping_policy(plan, spec, common)) and stage != "wire-embedding":
             common["ldlq_sigma"] = damping
+        window = wire_window_policy(plan, spec, common)
+        for key in WINDOW_POLICY_KEYS:
+            common.pop(key, None)
+        if stage != "wire-embedding":
+            common.update(window)
     if "refinement_domain" in common:
         require(all(arm.get("refinement_domain", common["refinement_domain"])["sha256"] == common["refinement_domain"]["sha256"]
                     for arm in spec.get("arms", {}).values()), "arm overrides refinement domain")
@@ -1289,6 +1298,7 @@ def wire_catalog_records(spec, base, checks=None):
         require(shard_suffix(inputs) == suffix, "wire suffix differs from its receipt")
         wire_scale_policy(plan, spec, inputs)
         wire_damping_policy(plan, spec, inputs)
+        wire_window_policy(plan, spec, inputs)
         require_wire_producer_receipt(plan, shard)
         check_wire_origins(plan, shard, expected_wire_producer)
         identity = {k: inputs.get(k) for k in keys} | trace_digests(inputs) | dict(moe_hessian_eps=draw_field(inputs, "moe_hessian_eps"))
@@ -1314,6 +1324,7 @@ def wire_catalog_records(spec, base, checks=None):
     if "embedding_wire" in spec:
         merge(*embedding_catalog(plan, first | spec, base))
     require_wire_damping(plan, catalog)
+    require_wire_window_source(plan, catalog)
     metadata = {k: draw[k] for k in ("plan_inputs", "source_files", "hessian_reference", "input_scales")}
     if draw["hout_diags"] is not None:
         metadata["hout_diags"] = draw["hout_diags"]
@@ -1362,6 +1373,7 @@ def join_stage1(spec, base, output, *, final_output=None):
     prior = read_pin(base, previous["catalog"]) if previous else {}
     wire_scale_policy(plan, spec, prior.get("stage1_inputs", {}))
     wire_damping_policy(plan, spec, prior.get("stage1_inputs", {}))
+    wire_window_policy(plan, spec, prior.get("stage1_inputs", {}))
     catalog = prior.get("catalog", {})
     fixed = {n for members in plan["fixed_members"].values() for n in members}
     shard_refs = spec.get("shards", [])
@@ -1390,6 +1402,7 @@ def join_stage1(spec, base, output, *, final_output=None):
     def draw_identity(inputs, receipt):
         wire_scale_policy(plan, inputs)
         wire_damping_policy(plan, inputs)
+        wire_window_policy(plan, inputs)
         require(observed(receipt) == numeric_class, "shards used different Stage 1 numeric_class")
         expected_class = expected_numeric_class(spec, plan, inputs)
         require(expected_class is None or historical or expected_class == numeric_class,
@@ -1505,6 +1518,7 @@ def join_stage1(spec, base, output, *, final_output=None):
             if repair:
                 wire_scale_policy(plan, inputs)
                 wire_damping_policy(plan, inputs)
+                wire_window_policy(plan, inputs)
                 require(all(draw_field(inputs, k) == draw_field(draw_inputs, k)
                             for k in keys if k not in ("image", "k_probes", "seed_base")),
                         "replacement wire uses different calibration or source")
@@ -1564,6 +1578,7 @@ def join_stage1(spec, base, output, *, final_output=None):
     require(seen == expected, "incomplete Stage 1 measurements")
     require(not lookup or all((lookup, f) in owners for f in emb["formats"]), "incomplete embedding B2 menu")
     require_wire_damping(plan, catalog)  # prior, fresh and replacement wires
+    require_wire_window_source(plan, catalog)
     for ref, doc, keep in docs:
         keep = {n: menu for n, menu in keep.items() if menu}
         if not keep:

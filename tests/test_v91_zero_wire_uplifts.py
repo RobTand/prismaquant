@@ -6,16 +6,18 @@ from contextlib import contextmanager
 from fractions import Fraction
 from functools import partial
 from itertools import product
+from pathlib import Path
+from types import SimpleNamespace
 import math
 import zlib
 
 import numpy as np
 import pytest
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import save, save_file
 
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
-from prismaquant.pact_campaign_io import DEFAULT_MOE_HESSIAN_EPS, campaign_json, routed_hessian_policy, write
+from prismaquant.pact_campaign_io import DEFAULT_MOE_HESSIAN_EPS, campaign_json, read_pin, routed_hessian_policy, write
 from prismaquant.pact_routed_tiered_dp import (
     TieredDPConfig, default_target_rungs, solve_tiered_frontier, solve_tiered_per_expert_dp)
 from tests.pact_campaign_checkout import put  # noqa: F401
@@ -390,22 +392,22 @@ DENSE = dict(source_keys={"model.layers.0.o_proj": "model.layers.0.o_proj.weight
 MOE = DENSE | dict(stacks={"moe": {}}, expert_units={"moe.0.w1": dict(tensor="moe.0.w1.weight")})
 
 
-def test_export_passes_one_planned_sigma_or_refuses():
+def test_export_uses_only_the_wired_body_and_mtp_topologies():
     from prismaquant.pact_campaign_plan import export_ldlq_sigma
 
     assert export_ldlq_sigma(DENSE) is None and export_ldlq_sigma(MOE) is None
-    assert export_ldlq_sigma(DENSE | dict(ldlq_sigma="role_aware")) == 0.05
-    assert export_ldlq_sigma(MOE | dict(ldlq_sigma={"dense": 0.5, "routed_moe": 0.5})) == 0.5
-    # An unnamed topology keeps Tessera's default 1.0, so naming 1.0 for dense is one sigma.
-    assert export_ldlq_sigma(MOE | dict(ldlq_sigma={"dense": 1.0})) == 1.0
-    # Only a topology with wires counts: all-passthrough dense weights leave the routed sigma alone.
+    assert export_ldlq_sigma(DENSE | dict(ldlq_sigma="role_aware")) == (0.05, None)
+    assert export_ldlq_sigma(MOE | dict(ldlq_sigma={"dense": 0.5, "routed_moe": 0.5})) == (0.5, None)
+    assert export_ldlq_sigma(MOE | dict(ldlq_sigma={"dense": 1.0})) == (1.0, None)
     routed_only = MOE | dict(source_keys={}, ldlq_sigma="role_aware")
-    assert export_ldlq_sigma(routed_only) == 1.0
+    assert export_ldlq_sigma(routed_only) == (1.0, None)
+    assert export_ldlq_sigma(MOE | dict(ldlq_sigma={"routed_moe": 0.25})) == (1.0, 0.25)
     for plan in (MOE | dict(ldlq_sigma="role_aware"), MOE | dict(ldlq_sigma={"dense": 0.05}),
                  DENSE | dict(mtp_plan=dict(stacks={"mtp.moe": {}}), ldlq_sigma="role_aware"),
                  routed_only | dict(mtp_plan=dict(source_keys={"mtp.o_proj": "mtp.o_proj.weight"}))):
-        with pytest.raises(ValueError, match="one --ldlq-sigma"):
-            export_ldlq_sigma(plan)
+        assert export_ldlq_sigma(plan) == (0.05, 1.0)
+    with pytest.raises(ValueError, match="ldlq_sigma requires"):
+        export_ldlq_sigma(dict(source_keys={}, stacks={}, ldlq_sigma="role_aware"))
 
 
 def test_supplied_export_records_the_planned_sigma():
@@ -421,9 +423,16 @@ def test_supplied_export_records_the_planned_sigma():
     for manifest in (served(1.0), served(True), served(None), served(math.nan), dict(activation_aware=None), {}):
         with pytest.raises(ValueError, match="export ldlq_sigma"):
             require_export_damping(dense, manifest)
-    # A mixed role-aware MoE plan has no one sigma that a scalar 1.0 export could match.
-    with pytest.raises(ValueError, match="one --ldlq-sigma"):
-        require_export_damping(MOE | dict(ldlq_sigma="role_aware"), served(1.0))
+    mixed = MOE | dict(ldlq_sigma="role_aware")
+    pair = dict(activation_aware=dict(ldlq_sigma=0.05, routed_ldlq_sigma=1))
+    require_export_damping(mixed, pair)
+    for value in (None, 0.05, -1, True, math.inf, math.nan, "1"):
+        with pytest.raises(ValueError, match="routed_ldlq_sigma"):
+            require_export_damping(mixed, dict(activation_aware=dict(ldlq_sigma=0.05, routed_ldlq_sigma=value)))
+    with pytest.raises(ValueError, match="routed_ldlq_sigma"):
+        require_export_damping(mixed, served(0.05))
+    with pytest.raises(ValueError, match="unexpected export routed_ldlq_sigma"):
+        require_export_damping(dense, pair)
     with pytest.raises(ValueError, match="differs from plan_inputs"):
         require_export_damping(dense, served(0.05), dict(ldlq_sigma={"dense": 1.0}))
     # A plan without the key admits a legacy checkpoint, a weights-only one and any recorded sigma, as before.
@@ -528,7 +537,10 @@ def test_plan_records_sigma_only_when_configured(tmp_path):
         return codec.encoded(plan), codec.encoded(topology)
 
     original, topology = build({})
-    assert "ldlq_sigma" not in campaign_json(original)
+    assert not {"ldlq_sigma", "window_source", "window_source_kurtosis_threshold"} & campaign_json(original).keys()
+    assert build(dict(window_source="gaussian")) == (original, topology)
+    planned = codec.encoded(campaign_json(original) | dict(window_source="auto_student_t5"))
+    assert build(dict(window_source="auto:gaussian,student_t:5", window_source_kurtosis_threshold=0.5)) == (planned, topology)
     damped = codec.encoded(campaign_json(original) | dict(ldlq_sigma={"dense": 0.05, "routed_moe": 1.0}))
     assert build(dict(ldlq_sigma="role_aware")) == (damped, topology)
     assert campaign_json(build(dict(ldlq_sigma={"dense": 0.05}))[0])["ldlq_sigma"] == {"dense": 0.05}
@@ -872,3 +884,313 @@ def test_cli_unpacked_4k_preset_publishes_a_checked_pair(tmp_path, monkeypatch):
             16, 64, Sampling(0.7, 0.95, 32, 5), packing="unpacked"), small, backend="hf", eval_target_tokens=32,
             require_calibration_4k=True)
     assert not small.exists()
+
+
+AUTO = dict(window_source="auto_student_t5")
+THRESHOLD = "window_source_kurtosis_threshold"
+WINDOW = AUTO | {THRESHOLD: -2.5}
+CHANNEL = dict(body="window", plane="channel", sigma=None)
+
+
+def test_window_source_canonicalization_and_partial_echoes():
+    from prismaquant.pact_campaign_plan import wire_window_policy as policy
+
+    for default in ({}, dict(window_source=None), dict(window_source="gaussian")):
+        assert policy(default, {THRESHOLD: None}) == {}
+    for raw, canonical in (("student_t:5", "student_t5"), ("student_t:3.0", "student_t:3"),
+                           ("student_t:2.50", "student_t:2.5"), ("student_t:1e16", "student_t:1e+16"),
+                           ("auto:gaussian,student_t:5E+0", "auto_student_t5"),
+                           ("auto:student_t:5,gaussian,laplace", "auto:student_t5,gaussian,laplace")):
+        assert policy(dict(window_source=raw), dict(window_source=canonical)) == dict(window_source=canonical)
+    assert policy(AUTO, {THRESHOLD: 0.5}, {THRESHOLD: None}) == AUTO
+    assert policy(WINDOW, {THRESHOLD: -2.5}, dict(window_source="auto:gaussian,student_t:5")) == WINDOW
+    assert codec.encoded(policy(AUTO | {THRESHOLD: -0.0})) == codec.encoded(AUTO | {THRESHOLD: 0.0})
+    for request in (dict(window_source=None), dict(window_source="student_t5"), {THRESHOLD: None}, {THRESHOLD: 0.5}):
+        with pytest.raises(ValueError, match="window_source"):
+            policy(WINDOW, request)
+    for source in (None, "gaussian", "student_t5", "student_t:3", "laplace"):
+        plan = dict(window_source=source)
+        with pytest.raises(ValueError, match=THRESHOLD):
+            policy(plan | {THRESHOLD: 0.5})
+        with pytest.raises(ValueError, match=THRESHOLD):
+            policy(plan, {THRESHOLD: 0.5})
+    for value in (True, False, math.nan, math.inf, -math.inf, "1"):
+        with pytest.raises(ValueError, match=THRESHOLD):
+            policy(AUTO, {THRESHOLD: value})
+
+
+def test_window_source_grammar_and_tessera_validator(monkeypatch):
+    import tessera.encode as encode
+    from tessera.errors import GrammarError
+    from prismaquant.pact_campaign_plan import wire_window_policy as policy
+
+    monkeypatch.delattr(encode, "validate_window_source", raising=False)
+    eight = "auto:" + ",".join(f"student_t:{i}" for i in range(10, 18))
+    assert policy(dict(window_source=eight)) == dict(window_source=eight)
+    for source in ("", 5, False, " ", " gaussian", "gaussian\n", "auto:gaussian", "auto:gaussian,auto_student_t5",
+                   "auto:auto:gaussian,laplace", "auto:student_t5,student_t:5", eight + ",laplace",
+                   *("student_t:" + v for v in ("", "05", "5.", ".5", "+5", "-5", "1_0", "2.0", "1", "nan",
+                                                "inf", "1e309", " 5", "5\n"))):
+        with pytest.raises(ValueError, match="window_source"):
+            policy(dict(window_source=source))
+    def validate(value, *, allow_auto):
+        assert allow_auto
+        raise (GrammarError if value == "laplace" else ValueError)("producer veto")
+    monkeypatch.setattr(encode, "validate_window_source", validate, raising=False)
+    for name in ("laplace", "student_t5"):
+        with pytest.raises(ValueError, match="producer veto"):
+            policy(dict(window_source=name))
+
+
+def test_window_recipe_fields_follow_sigma_and_embedding_ownership():
+    from prismaquant.pact_campaign_plan import expected_recipe_window_source, require_wire_window_source
+    from prismaquant.pact_campaign_wire import _check_recipe
+
+    def role(recipe):
+        return dict(identity=dict(recipe=recipe))
+    plan = WINDOW | dict(embedding=dict(owner="lookup"))
+    for bare in (dict(body="tcq"), dict(body="mcw1"), dict(body="window", plane="mx", sigma=None),
+                 dict(body="window", plane="lut", sigma=None)):
+        assert expected_recipe_window_source(WINDOW, bare) == {}
+        assert expected_recipe_window_source(dict(window_source="auto:laplace,gaussian"), bare) == {}
+        _check_recipe(role(bare)["identity"], WINDOW)
+        for source in ("laplace", "student_t:3", "auto:student_t:3,laplace"):
+            with pytest.raises(ValueError, match="window_source"):
+                _check_recipe(dict(recipe=bare), dict(window_source=source))
+        with pytest.raises(ValueError, match="unexpected window_source"):
+            _check_recipe(dict(recipe=bare | WINDOW), WINDOW)
+    for recipe in (CHANNEL, dict(body="window", plane="lut", sigma=0.7)):
+        assert expected_recipe_window_source(WINDOW, recipe) == WINDOW
+        _check_recipe(dict(recipe=recipe | WINDOW), WINDOW | dict(scale_refit=4))
+        with pytest.raises(ValueError, match="window_source"):
+            _check_recipe(dict(recipe=dict(body="tcq")), WINDOW, recipe=SimpleNamespace(to_config=lambda: recipe))
+    ok = role(CHANNEL | WINDOW)
+    require_wire_window_source(plan, {"f": {"dense": [ok, role(dict(body="tcq"))], "lookup": role(CHANNEL)}})
+    require_wire_window_source({}, {"f": {"legacy": dict(identity={})}})
+    for bad in (None, {}, CHANNEL, CHANNEL | AUTO, CHANNEL | AUTO | {THRESHOLD: False}):
+        with pytest.raises(ValueError, match="window_source"):
+            require_wire_window_source(plan, {"f": {"dense": [ok, role(bad)]}})
+    for p in (plan, {}):
+        with pytest.raises(ValueError, match="unexpected window_source"):
+            require_wire_window_source(p, {"f": {"lookup": ok}})
+    with pytest.raises(ValueError, match=THRESHOLD):
+        _check_recipe(dict(recipe=CHANNEL | {THRESHOLD: None}), {})
+
+
+def test_window_options_reach_all_planes_and_require_producer_support():
+    from tessera import export
+    from tessera.export_serving import cached_input_identity
+    from tessera.manifest import ScalePlaneKind
+    from prismaquant.pact_campaign_wire import _format_scale_policy, _require_options
+
+    for grid, plane in (("E2M1x2", ScalePlaneKind.LUT), ("BF16", ScalePlaneKind.MX), ("E4M3", ScalePlaneKind.CHANNEL)):
+        options = _format_scale_policy(WINDOW, SimpleNamespace(name=grid), SimpleNamespace(scale_plane=plane))
+        assert options == WINDOW
+    for fn in (cached_input_identity, export.encode_linears_planes):
+        for key, value in WINDOW.items():
+            with pytest.raises(ValueError, match=key):
+                _require_options(fn, {key: value})
+    with pytest.raises(ValueError, match=THRESHOLD):
+        _require_options(lambda *, window_source: None, WINDOW)
+
+
+def test_export_and_package_evidence_require_exact_canonical_fields():
+    from prismaquant.pact_campaign_package import _producer_evidence
+    from prismaquant.pact_campaign_plan import require_export_window_source
+
+    require_export_window_source(WINDOW, WINDOW, {THRESHOLD: -2.5})
+    require_export_window_source(AUTO | {THRESHOLD: 0.0}, AUTO | {THRESHOLD: -0.0})
+    for doc in (None, [], {}, AUTO, WINDOW | dict(window_source="auto:gaussian,student_t:5"),
+                *(AUTO | {THRESHOLD: v} for v in (True, math.inf, math.nan, "-2.5", 1))):
+        with pytest.raises(ValueError, match="window_source"):
+            require_export_window_source(WINDOW, doc)
+    for plan, doc in (({}, dict(window_source="gaussian")), (AUTO, AUTO | {THRESHOLD: 0.5}),
+                      (AUTO | {THRESHOLD: 1.0}, AUTO | {THRESHOLD: True})):
+        with pytest.raises(ValueError, match="window_source"):
+            require_export_window_source(plan, doc)
+    gate = dict.fromkeys(("allow_unserveable", "allow_unrouted", "unserveable_overrides", "unrouted",
+                          "research_selected_decoder_only"), False)
+    base = dict(serving_gate=gate, source={}, git="abc", requires_lanes=[], totals={}, vllm_fp4_predicate=dict(attested=True),
+                routed_moe=dict(reason="", packed_source_tensors=[], unpacked_source_tensors=[], modules={}))
+    args = (dict(tensor_parallel=1), {}, {})
+    evidence = _producer_evidence(base, *args)
+    assert not evidence.keys() & WINDOW.keys()
+    assert _producer_evidence(base | WINDOW, *args) == evidence | WINDOW
+
+
+def test_stage1_and_both_joins_check_the_window_in_the_physical_wire(tmp_path, put):
+    from prismaquant.pact_campaign_jobs import join_stage1, wire_catalog_records
+    from prismaquant.pact_campaign_wire import stage1_wire_catalog
+
+    topo = put("topology", dict(blocks=[], fixed_wire_manifest={"dense": "f"}))
+    plan = DENSE | WINDOW | dict(topology_sha256=topo["sha256"], fixed_members={"dense": ["dense"]})
+    refs = dict(plan_inputs=put("plan", plan), topology=topo, source_files=put("files", {"model": "a"*64}),
+                hessian_reference=put("fit", {}), fit_ids=write(tmp_path, "ids", save({"input_ids": torch.ones(1, 3)})))
+    bounds = dict(block="dense", start=0, end=1)
+    inputs = refs | bounds | dict(k_probes=1, seed_base=1)
+    role = _sigma_role(tmp_path, "dense.wire")
+    for label, recipe in (("ok", CHANNEL | WINDOW), ("wrong", CHANNEL | AUTO)):
+        role["identity"]["recipe"] = recipe
+        shard = put(label, dict(inputs=inputs, catalog={"f": {"dense": role}}))
+        b2 = put(label + "-b2", dict(inputs=inputs, cache=shard, **bounds))
+        read = partial(stage1_wire_catalog, inputs | dict(wire_shard=shard), tmp_path, plan)
+        wires = partial(wire_catalog_records, refs | dict(shards={"dense-0-1": shard}), tmp_path)
+        join = partial(join_stage1, refs | dict(shards=[b2]), tmp_path, tmp_path / label.upper())
+        if label == "ok":
+            assert read()[1]["f"]["dense"] == role
+            assert wires()["catalog"]["f"]["dense"]["identity"]["recipe"] == recipe
+            join()
+            joined = campaign_json((tmp_path / "OK/catalog.json").read_bytes())
+            assert joined["catalog"]["f"]["dense"]["identity"]["recipe"] == recipe
+        else:
+            for consume in (read, wires, join):
+                with pytest.raises(ValueError, match=THRESHOLD):
+                    consume()
+
+
+@pytest.fixture
+def policy_inputs(tmp_path, monkeypatch, put):
+    from tests.pact_v2_fixtures import QWEN4_ARCH
+
+    monkeypatch.setattr("prismaquant.pact_campaign_io.CONTAINER_MARKERS", ())
+    monkeypatch.delenv("PACT_IMAGE_DIGEST", raising=False)
+    config = dict(architectures=[QWEN4_ARCH], model_type="qwen4_moe", vocab_size=64, hidden_size=256,
+                  num_hidden_layers=1, tie_word_embeddings=False)
+    tensor = "model.language_model.embed_tokens.weight"
+    weight = torch.arange(64 * 256, dtype=torch.float32).sin().reshape(64, 256).bfloat16()
+    source = write(tmp_path, "model/model.safetensors", save({tensor: weight}))
+    topology = put("topology", {})
+    plan = DENSE | dict(model=str(tmp_path / "model"), config_sha256=put("model/config.json", config)["sha256"],
+                        tensor_parallel=1, topology_sha256=topology["sha256"], index_sha256=None,
+                        fixed_members={}, fixed_source_bytes={}, shared_files={})
+    spec = dict(topology=topology, source_files=put("source", {"model.safetensors": source["sha256"]}),
+                image="image", device="cpu", source_digest_cache=str(tmp_path / "cache"))
+    return plan, spec
+
+
+def test_wire_embedding_stays_gaussian_on_an_auto_plan(tmp_path, put, policy_inputs):
+    from prismaquant.pact_campaign_plan import _plan_embedding
+    from prismaquant.pact_campaign_wire import wire_embedding
+
+    plan, spec = policy_inputs
+    key, fmt = "model.language_model.embed_tokens.weight", BF + "_R1024"
+    config = campaign_json((tmp_path / "model/config.json").read_bytes())
+    emb = _plan_embedding(dict(embedding_format=fmt), config, {key: dict(dtype="BF16", shape=[64, 256])}, [], 1)
+    spec["plan_inputs"] = put("plan", plan | WINDOW | dict(embedding=emb))
+    with pytest.raises(ValueError, match="window_source"):
+        wire_embedding(spec | dict(window_source="laplace"), tmp_path, tmp_path / "wrong")
+    output = tmp_path / "wire"
+    shard = read_pin(output, wire_embedding(spec | WINDOW, tmp_path, output))
+    recipe = shard["catalog"][fmt][emb["owner"]]["identity"]["recipe"]
+    assert recipe["body"] == "window" and not recipe.keys() & WINDOW.keys()
+
+
+def _arm_inputs(put, plan, spec):
+    capture = put("capture", dict(identity={}))
+    pins = dict(plan_inputs=put("plan", plan), source_files=spec["source_files"],
+                hessian_reference=put("body.references.json", dict(canonical_capture=capture)))
+    return spec | pins | dict(assignment=put("assignment", {}), catalog=put("catalog", dict(
+        **pins, catalog={}, input_scales=None)))
+
+
+@pytest.mark.parametrize("policy,flags,manifest", [
+    ({}, {}, {}),
+    (dict(ldlq_sigma={"dense": 1.0}, window_source="gaussian"), {"--ldlq-sigma": "1.0"},
+     dict(activation_aware=dict(ldlq_sigma=1))),
+    (AUTO | {THRESHOLD: 0.5}, {"--window-source": "auto_student_t5"}, AUTO),
+    (WINDOW | dict(ldlq_sigma="role_aware"),
+     {"--ldlq-sigma": "0.05", "--routed-ldlq-sigma": "1.0", "--window-source": "auto_student_t5",
+      "--window-source-kurtosis-threshold": "-2.5"},
+     WINDOW | dict(activation_aware=dict(ldlq_sigma=0.05, routed_ldlq_sigma=1.0))),
+])
+def test_export_arm_authenticates_capabilities_and_the_manifest(tmp_path, monkeypatch, put, policy_inputs,
+                                                               policy, flags, manifest):
+    from prismaquant.pact_campaign_offload import export_arm
+
+    plan, spec = policy_inputs
+    arm = _arm_inputs(put, plan | MOE | policy, spec)
+    probes = []
+    required = set(flags) - {"--ldlq-sigma"}
+    advertised = set(required)
+    observed = []
+    def exporter(cmd, **kw):
+        assert "tessera.export_serving" in cmd
+        if cmd[-1] == "--help":
+            probes.append(cmd)
+            return SimpleNamespace(stdout=" ".join(advertised))
+        observed.append(cmd)
+        dest = Path(cmd[cmd.index("--plan-json") - 1])
+        config = campaign_json((tmp_path / "model/config.json").read_bytes())
+        write(dest, "config.json", codec.encoded(config | dict(quantization_config=dict(config_groups={}))))
+        write(dest, "model.safetensors", (tmp_path / "model/model.safetensors").read_bytes())
+        write(dest, "tessera_serving_manifest.json", codec.encoded(manifest | dict(modules={})))
+    monkeypatch.setattr("subprocess.run", exporter)
+    export_arm(arm, tmp_path, tmp_path)
+    cmd, = observed
+    assert len(probes) == int(bool(required))
+    assert {flag: cmd[i+1] for i, flag in enumerate(cmd) if flag.startswith("--window-source") or
+            flag.endswith("ldlq-sigma")} == flags
+    binding = campaign_json((tmp_path / "export_binding.json").read_bytes())
+    assert binding["manifest_sha256"] == codec.sha256(manifest | dict(modules={}))
+    for missing in sorted(required):
+        advertised.remove(missing)
+        advertised.add(missing + "-other")
+        with pytest.raises(ValueError, match=missing):
+            export_arm(arm, tmp_path, tmp_path)
+        advertised.add(missing)
+    assert len(observed) == 1
+    if "--routed-ldlq-sigma" in required:
+        for key in (THRESHOLD, "activation_aware"):
+            output = tmp_path / key
+            output.mkdir()
+            removed = manifest.pop(key)
+            with pytest.raises(ValueError, match=THRESHOLD if key == THRESHOLD else "ldlq_sigma"):
+                export_arm(arm, tmp_path, output)
+            assert not (output / "export_binding.json").exists()
+            manifest[key] = removed
+
+
+def test_export_refuses_conflicting_mtp_inputs_and_wire_policy(tmp_path, put, policy_inputs):
+    from prismaquant.pact_campaign_offload import export_arm
+
+    plan, spec = policy_inputs
+    plan = plan | WINDOW | dict(mtp_plan=MOE, ldlq_sigma="role_aware")
+    arm = _arm_inputs(put, plan, spec) | dict(mtp_hessian_reference=put("mtp.references.json", {}))
+    for i, (echo, sigma, window, reason) in enumerate((
+        (dict(ldlq_sigma={"dense": 1}), 1, WINDOW, "ldlq_sigma differs"),
+        ({THRESHOLD: 2}, 1, WINDOW, "window_source policy"),
+        ({}, 0.05, WINDOW, "wire ldlq_sigma"),
+        ({}, 1, AUTO, THRESHOLD),
+    )):
+        role = _sigma_role(tmp_path, f"w{i}", sigma)
+        role["identity"]["recipe"] = CHANNEL | window
+        ref = put(f"mtp{i}", dict(inputs=arm | echo, catalog={"f": {"moe.0.w1": role}}))
+        with pytest.raises(ValueError, match=reason):
+            export_arm(arm | dict(mtp_wires=ref), tmp_path, tmp_path)
+
+
+def test_package_and_runtime_validate_request_echoes_before_loading_weights(tmp_path, put, monkeypatch, policy_inputs):
+    from prismaquant.pact_campaign_package import _arm_variants
+    from tools import pact_runtime_measure as measure
+
+    plan, spec = policy_inputs
+    plan = plan | WINDOW | dict(ldlq_sigma={"dense": 0.05})
+    spec["plan_inputs"] = put("plan", plan)
+    doc = put("model/tessera_serving_manifest.json", WINDOW | dict(activation_aware=dict(ldlq_sigma=0.05)))
+    binding = put("binding", dict(plan_inputs_sha256=spec["plan_inputs"]["sha256"],
+                                  source_files_sha256=spec["source_files"]["sha256"], manifest_sha256=doc["sha256"]))
+    spec.update(exports=[dict(checkpoint="model", binding=binding)], checkpoint=plan["model"],
+                export_binding=binding, manifest_sha256=doc["sha256"])
+    priced = dict(inputs=spec, input_directory=str(tmp_path))
+    monkeypatch.setattr(measure, "require_spark_host", lambda: None)
+    monkeypatch.setattr(measure, "serving_identity", lambda *args: ({}, {}, b""))
+    monkeypatch.setattr(measure, "readonly_files", lambda files: None)
+    monkeypatch.setattr("prismaquant.pact_campaign_io.readonly_files", lambda files: None)
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "test")
+    for change, reason in ((dict(ldlq_sigma={"dense": 1.0}), "ldlq_sigma differs"), ({THRESHOLD: 1}, "window_source")):
+        with pytest.raises(ValueError, match=reason):
+            _arm_variants(spec | change, tmp_path, tmp_path, {}, priced, plan, {}, expected={}, pruned={},
+                          fixed={}, extra_fixed=[], fixed_floor=0, residency={}, fixed_source={}, config={},
+                          scratch=tmp_path, catalog=spec, stored_blobs={})
+        with pytest.raises(ValueError, match=reason):
+            measure._measure_arm("stage2", spec | change, tmp_path, tmp_path)

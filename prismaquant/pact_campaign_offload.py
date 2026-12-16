@@ -799,11 +799,15 @@ def _cache_manifest(directory, source, units, tree, embedding):
     return dict(schema=cached_unit.COMPOSED_CACHE_SCHEMA, source=source, children=children), ()
 
 
-def _require_hout_exporter(command, env):
+def _require_exporter_flags(command, env, required):
     import subprocess
 
+    if not required:
+        return
     help_text = subprocess.run([*command, "--help"], check=True, stdout=subprocess.PIPE, text=True, env=env).stdout
-    require("--hout-diags" in help_text.split(), "weighted export requires Tessera export_serving --hout-diags")
+    flags = set(help_text.split())
+    for flag, message in required:
+        require(flag in flags, message)
 
 
 def _export_hout(spec, base, catalog, hessian, key, *, require_canonical=False):
@@ -846,7 +850,10 @@ def export_arm(spec, base, output, *, cached_producer=None):
     import tessera
     from .tessera_reuse_authority import AUTHORITY_PATH
     from .pact_campaign_io import require_plan_serving_image, require_spark_host
-    from .pact_campaign_plan import embedding_placement, export_ldlq_sigma, output_head_tensor, wire_damping_policy
+    from .pact_campaign_plan import (
+        embedding_placement, export_ldlq_sigma, output_head_tensor, require_export_damping, require_export_window_source,
+        require_wire_damping, require_wire_window_source, wire_damping_policy, wire_window_policy,
+    )
     from .pact_campaign_roles import tessera_supports_embed_placement, tessera_supports_mcw1_embedding
     from .pact_embedding import is_mcw1_format
     from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_pinned_tessera_runtime
@@ -858,7 +865,8 @@ def export_arm(spec, base, output, *, cached_producer=None):
         require_spark_host()  # Only a Spark export holds a GPU.
     plan = read_pin(base,spec["plan_inputs"])
     wire_damping_policy(plan, spec)  # an export request can echo the planned map, never another one
-    sigma = export_ldlq_sigma(plan)
+    window_policy = wire_window_policy(plan, spec)
+    sigmas = export_ldlq_sigma(plan)
     emb = plan.get("embedding")
     wires = embedding_catalog(plan, spec, base) if "embedding_wire" in spec else None
     container = export_environment(plan, spec, upgrade=True)
@@ -906,6 +914,10 @@ def export_arm(spec, base, output, *, cached_producer=None):
                 "export-arm with mtp_plan requires pinned mtp_wires and mtp_hessian_reference")
         mtp_root, mtp_shard = read_wire_receipt(plan, spec, base, "mtp_wires", "MTP", "mtp_hessian_reference")
         mtp_inputs = mtp_shard["inputs"]
+        wire_damping_policy(plan, spec, mtp_inputs)
+        wire_window_policy(plan, spec, mtp_inputs)
+        require_wire_damping(plan, mtp_shard["catalog"])
+        require_wire_window_source(plan, mtp_shard["catalog"])
         mtp_hessian = pin(base, spec["mtp_hessian_reference"])
         require(file_sha256hex(mtp_hessian.path) == mtp_hessian.sha256, "MTP fit Hessian reference differs from pin")
         mtp_hout = _export_hout(spec, base, mtp_inputs, mtp_hessian, "mtp_hout_diags", require_canonical=True)
@@ -928,8 +940,21 @@ def export_arm(spec, base, output, *, cached_producer=None):
     exporter = [sys.executable, "-B", "-m", "tessera.export_serving"]
     imports = os.pathsep.join(str(Path(m.__file__).resolve().parents[1]) for m in (sys.modules[__package__], tessera))
     env = os.environ | {"TESSERA_GIT": runtime_pin.producer_commit, "PYTHONPATH": imports, "PYTHONDONTWRITEBYTECODE": "1"}
+    required = []
+    options = []
     if hout is not None:
-        _require_hout_exporter(exporter, env)
+        required.append(("--hout-diags", "weighted export requires Tessera export_serving --hout-diags"))
+    if sigmas is not None:
+        dense_sigma, routed_sigma = sigmas
+        options.extend(("--ldlq-sigma", repr(dense_sigma)))
+        if routed_sigma is not None:
+            required.append(("--routed-ldlq-sigma", "export requires Tessera export_serving --routed-ldlq-sigma"))
+            options.extend(("--routed-ldlq-sigma", repr(routed_sigma)))
+    for key, value in window_policy.items():
+        flag = "--" + key.replace("_", "-")
+        required.append((flag, f"export requires Tessera export_serving {flag}"))
+        options.extend((flag, value if isinstance(value, str) else repr(value)))
+    _require_exporter_flags(exporter, env, required)
     with TemporaryDirectory(dir=output,prefix=".cache-") as tmp:
         directory = Path(tmp)
         catalogs = [(None, table["catalog"], assignment)]
@@ -955,8 +980,7 @@ def export_arm(spec, base, output, *, cached_producer=None):
             weights_path = directory / "hout_diags.safetensors"
             save_file(hout, str(weights_path))
             cmd.extend(("--hout-diags", str(weights_path)))
-        if sigma is not None:  # each cached unit's identity names its wire's sigma
-            cmd.extend(("--ldlq-sigma", repr(sigma)))
+        cmd.extend(options)
         if head_image:
             cmd.extend(("--partition", "0/1", "--partition-runtime-image", head_image))
         if head_image or placement or is_mcw1_format(fmt):  # Tessera fits the lookup and its carries to these TP ranks.
@@ -978,6 +1002,8 @@ def export_arm(spec, base, output, *, cached_producer=None):
             "export changed the source configuration")
     raw = (checkpoint / "tessera_serving_manifest.json").read_bytes()
     manifest = campaign_json(raw)
+    require_export_damping(plan, manifest, spec)
+    require_export_window_source(plan, manifest, spec)
     tables = authenticated_tables(checkpoint, manifest)
     validate_serving_targets(quantization, manifest["modules"], architectures=config.get("architectures"))
     if is_raw_embedding_format(fmt):

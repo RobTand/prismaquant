@@ -27419,11 +27419,28 @@ The sigma is part of each wire's input identity. A prior catalog wire is copied 
 Wire jobs echo the planned map. Every join and Stage 1 refuses a request with a different map.
 Stage 1, the wire join and the Stage 1 join also read each wire's `identity.calibration.settings.ldlq_sigma`. It must equal the planned sigma of the wire's topology, or Tessera's default when the plan names none. This includes prior and replacement wires. On a plan with `ldlq_sigma`, only the plan's embedding owner may omit calibration (weights-only); dense and routed wires must carry calibration.
 A plan without the key keeps its digest and Tessera's default sigma.
-Export-arm passes the plan's one sigma to the exporter as `--ldlq-sigma`. The pinned exporter verifies every cached unit
-with one sigma, so export-arm (and with it Stage 2) refuses a plan whose dense and routed wires use different sigmas.
-Only a topology with wires counts: a plan whose dense weights are all passthrough exports at the routed sigma.
-A supplied Stage 2 or Stage 4 checkpoint and a packaged export must record the plan's one sigma in the manifest's `activation_aware.ldlq_sigma`.
-`"role_aware"` therefore exports only a plan with a single wired topology (dense-only or routed-only). When a plan wires both dense and routed stacks, it reaches wires and Stage 1 B2 only.
+Export counts only topologies with body or MTP wires. A configured plan needs at least one such topology.
+A single topology or two equal sigmas use only `--ldlq-sigma`. A routed-only plan uses its routed value here.
+For distinct values, `--ldlq-sigma` sets the dense value and `--routed-ldlq-sigma` sets the routed value (#6468).
+Export, Stage 2, Stage 4 and packaging check `activation_aware.ldlq_sigma` for a configured plan.
+The manifest must include `activation_aware.routed_ldlq_sigma` only when the values differ.
+
+The optional `window_source` selects `gaussian` (default), `laplace`, `student_t5` or `student_t:<nu>` with finite degrees of freedom above 2.
+An `auto:` list contains two to eight distinct concrete sources in order, separated by commas.
+Tessera normalizes `student_t:5` to `student_t5` and `auto:gaussian,student_t5` to `auto_student_t5`.
+Only automatic selection accepts a finite `window_source_kurtosis_threshold`, including negative values and the explicit default 0.5.
+The plan, CLI, manifest and wire identity omit Gaussian and default threshold fields. Negative zero becomes zero.
+Export checks support for each requested option, including `--window-source` and `--window-source-kurtosis-threshold`.
+The pinned 1.89 producer refuses unsupported options. The serving pin and gates stay in force.
+Each role binds these settings in `identity.recipe` when `body` is `window` and either `plane` is `channel` or `sigma` is non-null.
+Other recipes require Gaussian or an automatic list that includes Gaussian. They omit both fields. Embeddings always use Gaussian.
+Wire joins check the recorded fields. Export and its consumers check the manifest and reject conflicting request values.
+
+The offline command `python -m prismaquant.pact_shared_expert_fit` fits the shared down projection with fixed routes.
+Supply `--weights`, `--weight-key`, `--train`, and `--output`. Use `--eval` and `--receipt` for held-out error measurements.
+Training rows contain student features after the scalar gate and teacher minus student MoE outputs on the same histories.
+The FP64 ridge solve adds a correction to the existing `[d_out, d_in]` weight. Requantize it with the selected codec.
+The Python API can also score the requantized weight. Campaigns do not run this experiment by default.
 
 Stage 0 accepts `moe_hessian_eps` as a convex blend fraction in [0, 1].
 `"default"`, or `moe_hessian_mode="routing_weighted_gate_up"` without a fraction, selects `DEFAULT_MOE_HESSIAN_EPS` = 0.10 (#6457).
