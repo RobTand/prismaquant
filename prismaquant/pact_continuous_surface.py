@@ -62,8 +62,8 @@ def sparse_pact_anchors(domain: PACTDomain, *, qualified_rates=None) -> tuple[in
     """Probe both ends of the active band and the low-rate scale-plane knee."""
     knees = {
         "TESSERA_E2M1_K2": (128, 256, 384, 512, 640, 768, 896, 1024),
-        "TESSERA_E4M3_K1": (256, 384, 512, 640, 768, 1024, 1408, 1792, 2048),
-        "TESSERA_BF16_K1": (256, 384, 512, 640, 768, 1024, 1536, 2048, 2816, 3584),
+        "TESSERA_E4M3_K1": (256, 384, 512, 640, 768, 896, 1024, 1408, 1792, 2048),
+        "TESSERA_BF16_K1": (256, 384, 512, 640, 768, 896, 1024, 1536, 2048, 2816, 3584),
     }
     rates = domain.rates if qualified_rates is None else tuple(q for q in domain.rates if q in qualified_rates)
     if len(rates) <= 8:

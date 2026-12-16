@@ -846,7 +846,7 @@ def export_arm(spec, base, output, *, cached_producer=None):
     import tessera
     from .tessera_reuse_authority import AUTHORITY_PATH
     from .pact_campaign_io import require_plan_serving_image, require_spark_host
-    from .pact_campaign_plan import embedding_placement, output_head_tensor
+    from .pact_campaign_plan import embedding_placement, export_ldlq_sigma, output_head_tensor, wire_damping_policy
     from .pact_campaign_roles import tessera_supports_embed_placement
     from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_pinned_tessera_runtime
 
@@ -856,6 +856,8 @@ def export_arm(spec, base, output, *, cached_producer=None):
     if device == "cuda":
         require_spark_host()  # Only a Spark export holds a GPU.
     plan = read_pin(base,spec["plan_inputs"])
+    wire_damping_policy(plan, spec)  # an export request can echo the planned map, never another one
+    sigma = export_ldlq_sigma(plan)
     emb = plan.get("embedding")
     wires = embedding_catalog(plan, spec, base) if "embedding_wire" in spec else None
     container = export_environment(plan, spec, upgrade=True)
@@ -950,6 +952,8 @@ def export_arm(spec, base, output, *, cached_producer=None):
             weights_path = directory / "hout_diags.safetensors"
             save_file(hout, str(weights_path))
             cmd.extend(("--hout-diags", str(weights_path)))
+        if sigma is not None:  # each cached unit's identity names its wire's sigma
+            cmd.extend(("--ldlq-sigma", repr(sigma)))
         if head_image:
             cmd.extend(("--partition", "0/1", "--partition-runtime-image", head_image))
         if head_image or placement:  # Tessera fits host_pinned_modules to these TP ranks.

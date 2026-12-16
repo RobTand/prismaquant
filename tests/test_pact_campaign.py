@@ -9405,6 +9405,65 @@ def test_sparse_jobs_encode_requested_physical_roles_and_reuse_joined_wire(
             assert wire_roles(reused[f][n]) == [dict(r, rel_path=r["file"]) for r in wire_roles(catalog[f][n])]
 
 
+def test_planned_dense_sigma_reencodes_dense_wires_and_reuses_routed(
+        wire_campaign, campaign_checkout, tmp_path, monkeypatch, put):
+    """A prior catalog made at Tessera's sigma 1.0, offered under a plan with dense sigma 0.05: identity decides reuse."""
+    from tessera import export
+    from prismaquant import pact_campaign_wire as wire
+
+    plan, spec, blocks, formats, _ = wire_campaign
+    a, b = blocks[0]["members"]
+    expert = blocks[1]["members"][0]
+    selected = {a: [formats[0]], b: [formats[1]], expert: [formats[0]]}
+    encode = Mock(wraps=export.encode_linears_planes)
+    monkeypatch.setattr(export, "encode_linears_planes", encode)
+
+    def bundle(spec, label):
+        work, out = tmp_path / f"{label}-work", tmp_path / f"{label}-jobs"
+        work.mkdir()
+        jobs(dict(stage="wire-shard", plan_inputs=spec["plan_inputs"], topology=spec["topology"], measurement={},
+                  image=QWEN4_IMAGE, work_dir=str(work), experts_per_shard=1, layers_per_shard=2,
+                  unit_formats=selected), tmp_path, out, out)
+        job, = campaign_json((out / "jobs.json").read_bytes())
+        return read_pin(out, job["spec"])
+
+    def catalog_of(dest):
+        catalog = {}
+        for ref in read_pin(dest, file_pin(dest / "bundle.json"))["shards"]:
+            root = (dest / ref["path"]).parent
+            for f, units in read_pin(dest, ref)["catalog"].items():
+                for n, record in units.items():
+                    for r in wire_roles(record):
+                        r["rel_path"] = str(root / r["file"])
+                    catalog.setdefault(f, {})[n] = record
+        return catalog
+
+    legacy = bundle(spec, "legacy")
+    assert "ldlq_sigma" not in legacy
+    wire.wire_shard(spec | dict(shards=legacy["shards"]), tmp_path, tmp_path / "legacy-wires", device="cpu")
+    prior = catalog_of(tmp_path / "legacy-wires")
+    damped = spec | dict(plan_inputs=put("damped-plan", read_pin(tmp_path, spec["plan_inputs"]) | dict(ldlq_sigma={"dense": 0.05})))
+    job = bundle(damped, "damped")
+    assert job["ldlq_sigma"] == {"dense": 0.05}
+    ref = write(tmp_path, "prior.json", codec.encoded(dict(catalog=prior) |
+                {k: damped[k] for k in ("plan_inputs", "source_files", "hessian_reference")}))
+    encode.reset_mock()
+    dest = tmp_path / "damped-wires"
+    wire.wire_shard(damped | dict(shards=job["shards"], ldlq_sigma=job["ldlq_sigma"], prior_catalog=ref), tmp_path, dest,
+                    device="cpu")
+    # Encoded again: the split dense source (two slices) and the whole one. Copied: the routed expert.
+    assert sum(len(call.args[0]) for call in encode.call_args_list) == 3
+    reused = catalog_of(dest)
+    for n, (f,) in selected.items():
+        for old, new in zip(wire_roles(prior[f][n]), wire_roles(reused[f][n]), strict=True):
+            sigma = new["identity"]["calibration"]["settings"]["ldlq_sigma"]
+            assert old["identity"]["calibration"]["settings"]["ldlq_sigma"] == 1.0
+            if n == expert:
+                assert sigma == 1.0 and (new["weight_wire_key"], new["blob_sha256"]) == (old["weight_wire_key"], old["blob_sha256"])
+            else:
+                assert sigma == 0.05 and new["weight_wire_key"] != old["weight_wire_key"]
+
+
 def test_b2_splits_only_rank_local_scales_on_a_shared_input():
     from prismaquant.pact_campaign_probe import measure_b2
 
@@ -9500,12 +9559,17 @@ def test_join_binds_protocol_prefix_and_legacy_cache(stage1_bundle, tmp_path):
         propose("forged", roster)
 
 
-def _measure_refinement(wire_campaign, tmp_path, monkeypatch, menu, *, legacy=False):
+def _measure_refinement(wire_campaign, tmp_path, monkeypatch, menu, *, legacy=False, damping=None, stage1_extra=None):
+    """``damping`` plans and echoes an ``ldlq_sigma`` map. ``stage1_extra`` adds request fields to the Stage 1 receipt
+    and the join; the returned spec holds them."""
     from collections import OrderedDict
     from prismaquant import pact_campaign_probe as probe, pact_campaign_wire as wire
     from prismaquant.pact_campaign_jobs import join_stage1
 
     plan, spec, blocks, formats, weights = wire_campaign
+    if damping is not None:
+        spec = spec | dict(plan_inputs=write(tmp_path, "damped-plan", codec.encoded(plan | dict(ldlq_sigma=damping))),
+                           ldlq_sigma=damping)
     block = blocks[0]
     unit = block["members"][0]
     domain = {n:formats + menu for b in blocks for n in b["members"]}
@@ -9558,8 +9622,14 @@ def _measure_refinement(wire_campaign, tmp_path, monkeypatch, menu, *, legacy=Fa
     dest = tmp_path / "measure"
     dest.mkdir()
     probe.stage1(spec | part | dict(wire_shard=wire_ref), tmp_path, dest, device="cpu")
+    shard = dest / "shard.json"
+    if stage1_extra:
+        doc = campaign_json(shard.read_bytes())
+        doc["inputs"] |= stage1_extra
+        shard, spec = dest / "shard-extra.json", spec | stage1_extra
+        write(dest, shard.name, codec.encoded(doc))
     joined = tmp_path / "joined"
-    join_stage1(spec | dict(unit_formats=part["unit_formats"], shards=[file_pin(dest/"shard.json")]), tmp_path, joined)
+    join_stage1(spec | dict(unit_formats=part["unit_formats"], shards=[file_pin(shard)]), tmp_path, joined)
     previous = {k:file_pin(joined/(k+".json")) for k in ("catalog","sensitivity")}
     return spec, part, unit, joined, previous
 
@@ -9614,6 +9684,69 @@ def test_nonseed_refinement_and_wire_only_repair(wire_campaign, campaign_checkou
         path = Path(row["rel_path"])
         assert path.parent == repair and file_sha256hex(path) == row["blob_sha256"]
         assert row["producer"] == producer and "copied_by" not in row
+
+
+def test_mode_only_routed_hessian_survives_join_repair_and_acquisition(wire_campaign, campaign_checkout, tmp_path, monkeypatch):
+    """A bare moe_hessian_mode joins as its resolved 0.10, so wire-only repair and acquisition read the same draw.
+    The fixture capture has no routed blend, so the mode is named on the receipts and the joins, which do not open it."""
+    from prismaquant import pact_campaign_wire as wire
+    from prismaquant.pact_campaign_io import hessian_experts, routed_hessian_policy, trace_digests
+    from prismaquant.pact_campaign_jobs import join_stage1
+    from prismaquant.pact_frontier_acquisition import _fit_features
+
+    plan = wire_campaign[0]
+    mode = dict(moe_hessian_mode="routing_weighted_gate_up")
+    fmt = BF + "_R768"
+    spec, part, unit, joined, previous = _measure_refinement(wire_campaign, tmp_path, monkeypatch, [fmt], stage1_extra=mode)
+    prior = read_pin(joined, previous["catalog"])
+    assert prior["stage1_inputs"]["moe_hessian_eps"] == 0.1 and "moe_hessian_mode" not in prior["stage1_inputs"]
+    for row in wire_roles(prior["catalog"][fmt][unit]):
+        Path(row["rel_path"]).unlink()
+    repair = tmp_path / "replacement"
+    wire.wire_shard({k: v for k, v in spec.items() if k not in mode} | part | dict(prior_catalog=previous["catalog"]),
+                    tmp_path, repair, device="cpu")
+    replacement = campaign_json((repair / "wire-shard.json").read_bytes())
+    replacement["inputs"] |= mode
+    write(repair, "mode.json", codec.encoded(replacement))
+    merged = tmp_path / "merged"
+    join_stage1(spec | dict(previous=previous, unit_formats=part["unit_formats"], wire_shards=[file_pin(repair / "mode.json")]),
+                tmp_path, merged)
+    stage1 = campaign_json((merged / "catalog.json").read_bytes())["stage1_inputs"]
+    assert stage1["moe_hessian_eps"] == 0.1
+    for row in wire_roles(campaign_json((merged / "catalog.json").read_bytes())["catalog"][fmt][unit]):
+        assert Path(row["rel_path"]).parent == repair
+    # Adaptive acquisition compares the joined draw with a fit capture made with the default blend.
+    calibration = dict(fit_ids_file_sha256=stage1["fit_ids"]["sha256"],
+                       **{k + "_sha256": stage1[k]["sha256"] for k in ("routing_traces", "route_capture", "source_files")},
+                       **routed_hessian_policy(mode), **trace_digests(stage1), **hessian_experts(plan))
+    capture = write(tmp_path, "mode-capture.json", codec.encoded(dict(identity=dict(units={}, calibration=calibration))))
+    reference = write(tmp_path, "mode-reference.json", codec.encoded(
+        dict(canonical_capture=capture, provenance=dict(calibration, hessian_role="fit"))))
+    inputs = stage1 | dict(hessian_reference=reference)
+    assert _fit_features({}, {}, plan, inputs, tmp_path) == {}
+    with pytest.raises(ValueError, match="routed Hessian calibration"):
+        _fit_features({}, {}, plan, {k: v for k, v in inputs.items() if k != "moe_hessian_eps"}, tmp_path)
+
+
+def test_stage1_join_refuses_a_wire_at_another_planned_sigma(wire_campaign, campaign_checkout, tmp_path, monkeypatch):
+    """Dense wires encoded at the planned 0.05 join; the same Stage 1 receipt naming a 1.0 wire is refused."""
+    from prismaquant.pact_campaign_jobs import join_stage1
+
+    fmt = BF + "_R768"
+    spec, part, unit, joined, previous = _measure_refinement(wire_campaign, tmp_path, monkeypatch, [fmt],
+                                                            damping={"dense": 0.05})
+    table = read_pin(joined, previous["catalog"])["catalog"]
+    assert {r["identity"]["calibration"]["settings"]["ldlq_sigma"] for r in wire_roles(table[fmt][unit])} == {0.05}
+    dest = tmp_path / "measure"
+    shard = campaign_json((dest / "shard.json").read_bytes())
+    cache = read_pin(dest, shard["cache"])
+    for role in wire_roles(cache["catalog"][fmt][unit]):
+        role["identity"]["calibration"]["settings"]["ldlq_sigma"] = 1.0
+    shard["cache"] = write(dest, "cache-sigma-1.json", codec.encoded(cache))
+    write(dest, "shard-sigma-1.json", codec.encoded(shard))
+    with pytest.raises(ValueError, match="wire ldlq_sigma"):
+        join_stage1(spec | dict(unit_formats=part["unit_formats"], shards=[file_pin(dest / "shard-sigma-1.json")]),
+                    tmp_path, tmp_path / "rejected")
 
 
 def test_new_alias_upgrades_only_equivalent_ordered_legacy_roles():

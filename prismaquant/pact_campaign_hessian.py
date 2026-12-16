@@ -39,7 +39,7 @@ from .layer_major import auxiliary_bytes, decoder_output, tail_logits
 from .layer_streaming import _get_layer_list
 from .memory_management import ResourceRefusal, capability, reserve_allocation
 from .model_profiles import profile_from_config
-from .pact_campaign_io import INDEX, campaign_experts, campaign_fit_draw, campaign_json, require_hessian_source, require_spark_host, captured_trace, measured_environment, pin, pinned_snapshot, read_pin, require, write
+from .pact_campaign_io import INDEX, campaign_experts, campaign_fit_draw, campaign_json, require_hessian_source, require_spark_host, captured_trace, measured_environment, pin, pinned_snapshot, read_pin, require, routed_hessian_policy, write
 from .pact_campaign_fisher import OutputFisher
 from .pact_campaign_plan import producer_blocks
 from .pact_campaign_probe import block_projections, campaign_capture_guard, capture_teacher, native_teacher, projection_taps, require_fit_routes
@@ -139,7 +139,7 @@ def _fit_preflight(source, plan, groups, spec, output):
             keys[member], shapes[key] = key, shape
             filenames.add(filename)
     require(keys, "empty Hessian unit roster")
-    if "moe_hessian_eps" in spec:
+    if routed_hessian_policy(spec):
         _moe_hessian_budget(spec, routed)
     rows = spec.get("max_act_rows", 1)
     sizes = [_fit_entry_bytes(cols, rows) for _, cols in shapes.values()]
@@ -497,7 +497,7 @@ class _RoutedFit:
         except ImportError as error:
             raise ValueError("moe_hessian_eps requires Tessera moe_hessian_streaming") from error
         self.stream = stream_layer
-        self.eps = spec["moe_hessian_eps"]
+        self.eps = routed_hessian_policy(spec)["moe_hessian_eps"]
         self.spec = spec
         self.writes, self.names = writes, module_names
         self.inflight = inflight if inflight is not None else lambda: (0, 0)
@@ -1367,7 +1367,7 @@ def capture_hessians(spec, base, output, *, final_output, device="cuda"):
         writes = _FitWrites(output, keys, guard, limit, required_clones)
         routed = (_RoutedFit(spec, writes, {modules[n]: n for n in plan["stacks"]},
                              inflight=getattr(stream, "inflight", None))
-                  if "moe_hessian_eps" in spec else None)
+                  if routed_hessian_policy(spec) else None)
         passes = _fit_layers(model, profile, fit, layers, traces, max_rows, guard, width,
                              batch=campaign_experts(plan)[1], routed=routed, stream=stream, writes=writes)
         entries, counts, maxima, identities, max_file = writes.write_layers(passes, lease, cuda=fit.is_cuda)
@@ -1680,7 +1680,7 @@ def capture_mtp_hessians(spec, base, output, *, final_output, device="cuda"):
         fisher = OutputFisher() if _fisher_requested(spec) else None
         writes = _FitWrites(output, keys, guard, limit, required_clones)
         routed = (_RoutedFit(spec, writes, {mtp_modules[n]: n for n in plan["mtp_plan"]["stacks"]})
-                  if "moe_hessian_eps" in spec else None)
+                  if routed_hessian_policy(spec) else None)
         passes = _fit_mtp_layer(model, profile, mtp_wrapper, fit, dense, packed, traces, max_rows, guard,
                                 batch=batch, width=width, experts_impl=experts_impl, fisher=fisher, routed=routed)
         entries, counts, maxima, identities, max_file = writes.write_layers(passes, lease, cuda=fit.is_cuda)

@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import errno
+from math import isfinite
 import os
 import re
 import socket
@@ -483,13 +484,22 @@ def hessian_experts(plan):
     return dict(zip(LEGACY_HESSIAN_EXPERTS, campaign_experts(plan)))
 
 
+#: The routed gate/up Hessian blend toward the shared layer Gram (exl3-vs-tessera part 4: 0.01 overfits bursty experts).
+DEFAULT_MOE_HESSIAN_EPS = 0.10
+MOE_HESSIAN_MODE = "routing_weighted_gate_up"
+
+
 def routed_hessian_policy(spec):
-    if "moe_hessian_eps" not in spec:
+    """A spec without either key keeps the shared Gram. ``"default"`` or a bare mode selects DEFAULT_MOE_HESSIAN_EPS."""
+    if not {"moe_hessian_eps", "moe_hessian_mode"} & spec.keys():
         require("moe_hessian_budget_bytes" not in spec, "moe_hessian_budget_bytes requires moe_hessian_eps")
         return {}
-    eps = spec["moe_hessian_eps"]
-    require(type(eps) in (float, int) and 0 <= eps <= 1, "moe_hessian_eps must be a blend fraction in [0, 1]")
-    return dict(moe_hessian_mode="routing_weighted_gate_up", moe_hessian_eps=eps)
+    require(spec.get("moe_hessian_mode", MOE_HESSIAN_MODE) == MOE_HESSIAN_MODE, f"moe_hessian_mode must be {MOE_HESSIAN_MODE}")
+    eps = spec.get("moe_hessian_eps", "default")
+    if eps == "default":
+        eps = DEFAULT_MOE_HESSIAN_EPS
+    require(type(eps) in (float, int) and isfinite(eps) and 0 <= eps <= 1, "moe_hessian_eps must be a blend fraction in [0, 1]")
+    return dict(moe_hessian_mode=MOE_HESSIAN_MODE, moe_hessian_eps=eps)
 
 
 def campaign_fit_draw(plan, spec, base):

@@ -11,8 +11,8 @@ from .activation_operators import ACTIVATION_OPERATORS, grid_activation_contract
 from .wire_producer_contract import PRODUCER_IMAGE_ENV, TESSERA_PRODUCER_TARGET, probed_wire_gpu_arch, wire_producer_images
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from .io_engine import ENGINE, ordered_io_windows
-from .pact_campaign_io import bind_source, campaign_fit_draw, campaign_json, require_fit_calibration, shard_suffix, require_hessian_source, measured_environment, pin, read_pin, require, write, require_spark_host
-from .pact_campaign_plan import output_head_tensor, refinement_blocks, requested_formats, wire_scale_policy
+from .pact_campaign_io import bind_source, campaign_fit_draw, campaign_json, require_fit_calibration, shard_suffix, require_hessian_source, measured_environment, pin, read_pin, require, routed_hessian_policy, write, require_spark_host
+from .pact_campaign_plan import output_head_tensor, refinement_blocks, requested_formats, require_wire_damping, wire_damping_policy, wire_scale_policy
 from .pact_wire_catalog import allowed_producers, check_origin, check_wire_origins, physical_identity, physical_wire_copies, producer_ref
 from .pact_campaign_io import WIRE_PLACEMENT, catalog_roles, expected_wire_producer, require_wire_producer_receipt, publish_wire, qualified_image, require_worker_host, role_digest, wire_roles
 
@@ -92,7 +92,7 @@ def _load_hout_diags(base, spec, units, prefix=""):
 
 
 @contextmanager
-def _wire_activation(plan, spec, base, units=None, *, mtp=False):
+def _wire_activation(plan, spec, base, units=None, *, mtp=False, ldlq_sigma=None):
     from tessera.export import ActivationSource
     from .pact_campaign_fisher import validate_diags
     from .tessera_reuse_authority import CANONICAL_CAPTURE
@@ -103,7 +103,7 @@ def _wire_activation(plan, spec, base, units=None, *, mtp=False):
             "expected a pinned fit Hessian reference")
     ref = spec.get(prefix + "hout_diags")
     require(prefix + "hout_diags" not in spec or isinstance(ref, dict), "invalid hout_diags pin")
-    settings = {}
+    settings = {} if ldlq_sigma is None else dict(ldlq_sigma=ldlq_sigma)
     if ref is not None:
         require(hasattr(ActivationSource, "hout_identity"),
                 "hout_diags requires a Tessera ActivationSource with output row weights")
@@ -124,6 +124,23 @@ def _wire_activation(plan, spec, base, units=None, *, mtp=False):
         _, calibration = campaign_fit_draw(plan, spec, base)
         require_fit_calibration(plan, activation.provenance, calibration)
         yield activation
+
+
+@contextmanager
+def _wire_activations(plan, spec, base, owners, members, *, mtp=False):
+    """Open one activation source per planned LDLQ sigma. ``members`` maps each module to the units it encodes.
+    A sigma is part of each wire's input identity, so a prior wire is reused only at its own sigma."""
+    damping = wire_damping_policy(plan, spec)
+    sigma = {m: damping.get("routed_moe" if m in owners["stacks"] else "dense") for m in members}
+
+    def units(s):  # Read lazily: only an output-Fisher map needs the unit names.
+        return (_hout_unit(owners, n) for m, names in members.items() if sigma[m] == s for n in names)
+
+    with ExitStack() as stack:
+        sources = {s: stack.enter_context(_wire_activation(
+            plan, spec, base, units(s), **({"mtp": True} if mtp else {}), **({} if s is None else {"ldlq_sigma": s})))
+            for s in dict.fromkeys(sigma.values())}
+        yield lambda module: sources[sigma[module]]
 
 
 def _wire_provenance(plan, spec):
@@ -166,14 +183,16 @@ def wire_shard(spec, base, output, *, device="cuda"):
         prior = document["catalog"]
     bundled = "shards" in spec
     require(not bundled or not (output.parent.is_symlink() or output.is_symlink()), "bundle output directory must not be a symlink")
-    units = (_hout_unit(plan, name) for _, _, members, _ in rosters for name in members)
-    with _wire_activation(plan, spec, base, units) as activation:
+    units = defaultdict(list)
+    for _, block, members, _ in rosters:
+        units[block["module"]].extend(members)
+    with _wire_activations(plan, spec, base, plan, units) as activation:
         checkpoint = _wire_checkpoint(plan, spec, base, output)
         refs = []
         for sub, block, members, formats in rosters:
             directory = output / shard_suffix(sub) if bundled else output
             require(not bundled or not directory.is_symlink(), "wire shard directory must not be a symlink")
-            ref = _encode_wire_shard(plan, sub, base, directory, device, block, members, formats, activation,
+            ref = _encode_wire_shard(plan, sub, base, directory, device, block, members, formats, activation(block["module"]),
                                      checkpoint=checkpoint, producer=producer, prior=prior)
             refs.append(dict(ref, path=str(directory.relative_to(output) / ref["path"])))
         if bundled:
@@ -978,13 +997,13 @@ def wire_mtp(spec, base, output, *, device="cuda"):
     require_pinned_tessera_runtime()
     if plan.get("environment"):
         qualified_image(plan, spec["image"])
-    units = (_hout_unit(mtp_plan, name) for module in mtp_plan["formats"] for name in mtp_plan["members"][module])
-    with _wire_activation(plan, spec, base, units, mtp=True) as activation:
+    units = {module: mtp_plan["members"][module] for module in mtp_plan["formats"]}
+    with _wire_activations(plan, spec, base, mtp_plan, units, mtp=True) as activation:
         checkpoint = _wire_checkpoint(plan, spec, base, output)
         catalog = defaultdict(dict)
         for module, fmt in sorted(mtp_plan["formats"].items()):
             records = _encode_module(plan, spec, base, output, device, module, mtp_plan["members"][module],
-                                     [fmt], activation, checkpoint, mtp=True)
+                                     [fmt], activation(module), checkpoint, mtp=True)
             catalog[fmt].update(records[fmt])
     result = write(output, "wire-shard.json", codec.encoded(dict(inputs=spec, catalog=catalog)))
     write(output, "wire-shard.pin.json", codec.encoded(result))
@@ -996,11 +1015,15 @@ def stage1_wire_catalog(spec, base, plan, *, diags=None):
     root = pin(base, ref).path.resolve().parent
     shard = read_pin(base, ref)
     wire_scale_policy(plan, spec, shard["inputs"])
+    wire_damping_policy(plan, spec, shard["inputs"])
     for key in ("block", "start", "end", "plan_inputs", "topology", "source_files", "fit_ids", "calibration",
-                "hessian_reference", "input_scales", "environment", "fit_trace", "gate_trace", "hout_diags", "moe_hessian_eps"):
+                "hessian_reference", "input_scales", "environment", "fit_trace", "gate_trace", "hout_diags"):
         require(spec.get(key) == shard["inputs"].get(key), f"wire producer and B2 differ on {key}")
+    require(routed_hessian_policy(spec) == routed_hessian_policy(shard["inputs"]),
+            "wire producer and B2 differ on the routed Hessian policy")
     require_wire_producer_receipt(plan, shard)
     check_wire_origins(plan, shard, expected_wire_producer)
+    require_wire_damping(plan, shard["catalog"])
     if plan["stacks"]:
         for key in ("route_capture", "routing_traces"):
             require(spec[key]["sha256"] == shard["inputs"][key]["sha256"], f"wire producer and B2 differ on {key}")

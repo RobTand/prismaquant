@@ -578,6 +578,14 @@ def test_fit_preflight_budget(fit_preflight):
             admit(moe_hessian_budget_bytes=invalid)
 
 
+@pytest.mark.parametrize("policy", [dict(moe_hessian_eps="default"), dict(moe_hessian_mode="routing_weighted_gate_up")])
+def test_fit_preflight_budget_follows_the_default_blend(fit_preflight, policy):
+    admit = partial(fit_preflight, [32, 4096], [32, 256], 32, 8192, **policy)
+    assert admit()["experts.0.w1"] == [32, 8192]
+    with pytest.raises(ValueError, match="moe_hessian_budget_bytes"):
+        admit(moe_hessian_budget_bytes=36 * 8192**2 - 1)
+
+
 def test_fit_preflight_config_must_be_an_object(tmp_path, monkeypatch):
     monkeypatch.setattr(stage, "read_artifact_header", lambda _: {})
     (tmp_path / "config.json").write_bytes(b"[]")
@@ -2014,6 +2022,28 @@ def test_routed_input_hessians_replay_and_publish(tmp_path, monkeypatch):
         before = torch.load(out / record["path"], weights_only=True)["hessian"]
         after = torch.load(multi / entries[name]["path"], weights_only=True)["hessian"]
         assert torch.equal(before.view(torch.int32), after.view(torch.int32))
+
+
+def test_default_routed_blend_captures_the_explicit_tenth(tmp_path, monkeypatch):
+    fit_fixture(tmp_path, monkeypatch, "", 2)
+    spec = campaign_json((tmp_path / "spec.json").read_bytes())
+    manifests = {}
+    for label, policy in (("explicit", dict(moe_hessian_eps=0.1)), ("default", dict(moe_hessian_eps="default")),
+                          ("mode", dict(moe_hessian_mode="routing_weighted_gate_up"))):
+        out = tmp_path / label
+        out.mkdir()
+        stage.capture_hessians(spec | policy | dict(moe_hessian_budget_bytes=144), tmp_path, out, final_output=out)
+        census = campaign_json((out / "census.json").read_bytes())
+        assert (census["moe_hessian_mode"], census["moe_hessian_eps"]) == ("routing_weighted_gate_up", 0.1)
+        manifests[label] = out, campaign_json((out / "capture_manifest.json").read_bytes())
+    explicit_root, explicit = manifests.pop("explicit")
+    for root, manifest in manifests.values():
+        assert manifest["identity"]["calibration"] == explicit["identity"]["calibration"]
+        for name, record in explicit["entries"].items():
+            before = torch.load(explicit_root / record["path"], weights_only=True)["hessian"]
+            after = torch.load(root / manifest["entries"][name]["path"], weights_only=True)["hessian"]
+            assert torch.equal(before.view(torch.int32), after.view(torch.int32))
+    assert stage._RoutedFit(dict(moe_hessian_eps="default"), None, {}).eps == 0.1
 
 
 def test_requested_routed_hessians_require_streaming_producer(monkeypatch, tmp_path):

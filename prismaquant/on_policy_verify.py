@@ -27,6 +27,11 @@ COMPLETION_METRICS = frozenset(("eval_mask_scope", "completion_tokens_per_sample
                                 "prompt_nll_mean", "all_token_kl_mean", "prompt_kl_mean", "prompt_share_of_kl"))
 #: A ``completion_mask`` argument for ids whose file was not read for one: the ids are bound alone.
 UNREAD = object()
+#: ``packed`` concatenates sequences across rows; ``unpacked`` holds one coherent sequence per row (no padding).
+PACKING_MODES = ("packed", "unpacked")
+#: Coherent unpacked calibration (exl3-vs-tessera part 4): 4K rows, at most one BOS each, 512K tokens or more.
+UNPACKED_4K_MIN_SEQ_LEN = 4096
+UNPACKED_4K_MIN_TOKENS = 524288
 
 
 class TraceDisjointnessError(ValueError):
@@ -71,9 +76,17 @@ def bind_ids(manifest, ids, *, completion_mask=UNREAD):
         raise TraceDisjointnessError("row_sha256", "token rows differ from the manifest's rows")
     if token_ids_int32_sha256(ids) != manifest["packed_ids_sha256"]:
         raise TraceDisjointnessError("packed_ids_sha256", "differs from the digest of the token ids")
+    unpacked = manifest.get("packing") == "unpacked"
+    if unpacked and not _unpacked_fields(manifest):
+        raise TraceDisjointnessError("bos_token_id", "an unpacked manifest declares one sequence per row and its BOS")
+    if unpacked and manifest["bos_token_id"] is not None:
+        bos = manifest["bos_token_id"]
+        if (int((ids[:, 1:] == bos).sum()) or not _bounded_count(manifest.get("max_bos_per_row"), 1)
+                or int((ids == bos).sum(dim=1).max()) != manifest["max_bos_per_row"]):
+            raise TraceDisjointnessError("bos_token_id", "an unpacked row holds BOS only at its first position, as counted")
     if completion_mask is UNREAD:
         return
-    if (completion_mask is None) != ("completion_mask_sha256" not in manifest):
+    if (completion_mask is None) != ("completion_mask_sha256" not in manifest) or unpacked and completion_mask is None:
         raise TraceDisjointnessError("completion_mask", "the ids file and the manifest must both record it or neither")
     if completion_mask is None:
         return
@@ -84,6 +97,22 @@ def bind_ids(manifest, ids, *, completion_mask=UNREAD):
     if (completion_mask_sha256(mask) != manifest.get("completion_mask_sha256")
             or [completion, mask.numel() - completion] != [manifest.get("completion_tokens"), manifest.get("prompt_tokens")]):
         raise TraceDisjointnessError("completion_mask_sha256", "the mask or its counts differ from the manifest")
+    if unpacked and (bool(mask[:, 0].any()) or bool((mask[:, :-1] & ~mask[:, 1:]).any())
+                     or not bool(mask[:, 1:].any(dim=1).all())):
+        raise TraceDisjointnessError("completion_mask", "an unpacked row is one prompt followed by one completion")
+
+
+def _bounded_count(value, most=None):
+    return type(value) is int and value >= 0 and (most is None or value <= most)
+
+
+def _unpacked_fields(manifest):
+    """An unpacked trace declares one sequence per row and its BOS: a token id with at most one per row, or None
+    (a tokenizer without BOS) with zero."""
+    bos, most = manifest.get("bos_token_id"), manifest.get("max_bos_per_row")
+    return (manifest.get("packing") == "unpacked" and type(manifest.get("max_sequences_per_row")) is int
+            and manifest["max_sequences_per_row"] == 1 and {"bos_token_id", "max_bos_per_row"} <= manifest.keys()
+            and _bounded_count(most, 0 if bos is None else 1) and (bos is None or _bounded_count(bos)))
 
 
 def _manifest_fields(manifest, role, split):
@@ -106,6 +135,14 @@ def _manifest_fields(manifest, role, split):
         if (not is_sha256hex(digest) or type(completion) is not int or type(prompt) is not int or completion < 1
                 or prompt < 0 or completion + prompt != rows * manifest["seq_len"]):
             raise TraceDisjointnessError(f"{role}.completion_mask", f"needs all of {COMPLETION_FIELDS}, counting every position")
+    packing = manifest.get("packing", "packed")
+    if packing not in PACKING_MODES:
+        raise TraceDisjointnessError(f"{role}.packing", f"{packing!r} is not one of {PACKING_MODES}")
+    if packing == "unpacked" and (
+            not _unpacked_fields(manifest) or manifest.get("sequences") != rows or not _bounded_count(manifest.get("sequences"))
+            or not _bounded_count(manifest.get("skipped_short_sequences")) or not all(k in manifest for k in COMPLETION_FIELDS)):
+        raise TraceDisjointnessError(f"{role}.packing", "an unpacked trace records one sequence per row, its completion "
+                                     "mask, its skipped sequences, its bos_token_id and at most one BOS per row")
     checkpoint = manifest["checkpoint"]
     if (not isinstance(checkpoint, dict) or not isinstance(checkpoint.get("files"), dict)
             or "config.json" not in checkpoint["files"] or checkpoint.get("sha256") != codec.sha256(checkpoint["files"])):
@@ -153,6 +190,9 @@ def verify_disjoint(calibration, held_out, *, calibration_ids=None, held_out_ids
     for field in ("model_id", "tokenizer_sha256", "serving", "checkpoint"):
         if calibration[field] != held_out[field]:
             raise TraceDisjointnessError(field, f"{calibration[field]!r} != {held_out[field]!r}")
+    if (calibration.get("packing") == held_out.get("packing") == "unpacked"
+            and calibration["bos_token_id"] != held_out["bos_token_id"]):
+        raise TraceDisjointnessError("bos_token_id", "one tokenizer declares one BOS in both splits")
     cal, held = packs["calibration"], packs["held_out"]
     if cal["id"] == held["id"] or cal["sha256"] == held["sha256"]:
         raise TraceDisjointnessError("prompt_pack", "calibration and held-out use one prompt pack")
@@ -173,6 +213,16 @@ def verify_disjoint(calibration, held_out, *, calibration_ids=None, held_out_ids
             bind_ids(manifest, ids, completion_mask=mask)
     if set(calibration["row_sha256"]) & set(held_out["row_sha256"]):
         raise TraceDisjointnessError("row_sha256", "an identical packed token row appears in both traces")
+
+
+def require_unpacked_4k_trace(manifest, *, min_seq_len=UNPACKED_4K_MIN_SEQ_LEN, min_tokens=UNPACKED_4K_MIN_TOKENS):
+    """Refuse calibration that is not coherent unpacked rows of ``min_seq_len`` or more, ``min_tokens`` in all."""
+    seq_len, rows = manifest.get("seq_len"), manifest.get("rows")
+    if (not _unpacked_fields(manifest) or not _bounded_count(seq_len) or not _bounded_count(rows) or seq_len < min_seq_len
+            or rows * seq_len < min_tokens):
+        raise TraceDisjointnessError("packing", f"needs unpacked rows of at least {min_seq_len} tokens, at least "
+                                                f"{min_tokens} tokens in all and at most one BOS per row")
+    return manifest
 
 
 def _spans(manifest):

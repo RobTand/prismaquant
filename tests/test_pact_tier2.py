@@ -33,8 +33,8 @@ def test_contract_band_and_sparse_anchor_knees(family, expected):
     assert d.rates == tuple(range(expected[0],expected[1]+1,16))
     q = sparse_pact_anchors(d)
     assert (q[0], q[-1]) == expected
-    expected_anchors = {BF:(256,384,512,640,768,1024,1536,2048,2816,3584),
-                        FP8:(256,384,512,640,768,1024,1408,1792,2048),
+    expected_anchors = {BF:(256,384,512,640,768,896,1024,1536,2048,2816,3584),
+                        FP8:(256,384,512,640,768,896,1024,1408,1792,2048),
                         FP4:(128,256,384,512,640,768,896,1024)}
     assert q == expected_anchors[family]
     assert {256,384,512,640} <= set(q)

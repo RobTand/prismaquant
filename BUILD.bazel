@@ -6736,6 +6736,18 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_routed_tiered_dp",
+    srcs = [
+        "prismaquant/pact_routed_tiered_dp.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        "@pq_pip//numpy",
+    ],
+)
+
+pq_py_library(
     name = "tools/ci/bazel_parity",
     srcs = [
         "tools/ci/bazel_parity.py",
@@ -9954,6 +9966,7 @@ pq_py_library(
         ":prismaquant/commingling_receipt",
         ":prismaquant/fused_tuple_pruner",
         ":prismaquant/pact_exact_v2",
+        ":prismaquant/pact_routed_tiered_dp",
         ":prismaquant/pact_v2_block",
         ":prismaquant/tessera_formats",
         "@pq_pip//tessera_quant",
