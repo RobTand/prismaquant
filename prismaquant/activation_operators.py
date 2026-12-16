@@ -1,5 +1,6 @@
 """Activation operator metadata and pricing keys."""
 from functools import lru_cache
+import math
 import re
 from typing import NamedTuple
 
@@ -18,11 +19,12 @@ MCW1_TILE_WEIGHTS = 2048
 MCW1_BLOCK_WEIGHTS = 8
 MCW1_GUARD_BYTES = 16
 MCW1_K_MAX = 8
-_MCW1 = re.compile(r"TESSERA_MCW1_K([1-9][0-9]*)(?:_([1-9][0-9]*)_S([1-9][0-9]*))?_(?:R([1-9][0-9]*)|NC)")
+_MCW1 = re.compile(r"TESSERA_MCW1_K([1-9][0-9]*)(?:_([1-9][0-9]*)_S([1-9][0-9]*))?_(?:R([1-9][0-9]*)|NC(?:_A([1-9][0-9]*))?)")
 
 
 class Mcw1Spec(NamedTuple):
-    """kind 1 masks carries at ``q256 / 256`` target bits per weight. kind 0 has no carries.
+    """kind 1 masks carries and fits ``q256 / 256`` bits per weight. kind 0 has no carries; its row scale is
+    ``a256 / 256`` times the row RMS (``_NC`` is 1.0, ``_NC_A<a256>`` any other step of 1/256).
 
     A uniform body has ``k_hot == k_cold`` and ``split_row == 0``. Rows below ``split_row`` use ``k_hot``."""
     kind: int
@@ -30,10 +32,19 @@ class Mcw1Spec(NamedTuple):
     k_cold: int
     split_row: int
     q256: int | None
+    a256: int | None = None
 
     @property
     def target_bpw(self):
         return None if self.q256 is None else self.q256 / 256
+
+    @property
+    def alpha(self):
+        return None if self.a256 is None else self.a256 / 256
+
+    def rate(self):
+        """The one rate field of a plan entry, a manifest module and Tessera's encoder."""
+        return dict(target_bpw=self.target_bpw) if self.kind else dict(alpha=self.alpha)
 
 
 def is_mcw1_format(name) -> bool:
@@ -43,38 +54,55 @@ def is_mcw1_format(name) -> bool:
 
 def parse_mcw1_format(name) -> Mcw1Spec:
     match = _MCW1.fullmatch(name) if isinstance(name, str) else None
-    if match is None:
+    if match is None or match[5] == "256":  # alpha 1.0 is spelled _NC
         raise ValueError(f"invalid MCW1 format {name!r}")
-    k_hot, k_cold, split, q256 = match.groups()
+    k_hot, k_cold, split, q256, a256 = match.groups()
     spec = Mcw1Spec(int(q256 is not None), int(k_hot), int(k_cold or k_hot), int(split or 0),
-                    None if q256 is None else int(q256))
+                    None if q256 is None else int(q256), None if q256 else int(a256 or 256))
     if not (1 <= spec.k_hot <= MCW1_K_MAX and 1 <= spec.k_cold <= MCW1_K_MAX) or (k_cold and spec.k_hot == spec.k_cold):
         raise ValueError(f"invalid MCW1 format {name!r}: k is in 1..{MCW1_K_MAX} and two bands differ")
     return spec
 
 
 def format_mcw1_name(spec: Mcw1Spec) -> str:
+    if any(type(v) is not int for v in spec[:4]) or any(v is not None and type(v) is not int for v in spec[4:]):
+        raise ValueError(f"MCW1 fields are integers, not {spec!r}")
     k = f"K{spec.k_hot}" + (f"_{spec.k_cold}_S{spec.split_row}" if spec.split_row else "")
-    name = f"{MCW1_FAMILY}_{k}_" + ("NC" if spec.kind == 0 else f"R{spec.q256}")
+    rate = f"R{spec.q256}" if spec.kind else "NC" + (f"_A{spec.a256}" if spec.a256 != 256 else "")
+    name = f"{MCW1_FAMILY}_{k}_{rate}"
     if parse_mcw1_format(name) != spec:
         raise ValueError(f"invalid MCW1 format fields {spec!r}")
     return name
+
+
+def _steps_of_256(value, name):
+    if type(value) is not float or not math.isfinite(value) or value <= 0 or (value * 256) % 1:
+        raise ValueError(f"MCW1 {name} must be a positive float in steps of 1/256, not {value!r}")
+    return int(value * 256)
+
+
+def mcw1_fields_format(*, kind, k_hot, k_cold, split_row, target_bpw=None, alpha=None) -> str:
+    """The canonical format of explicit fields: kind 1 states target_bpw only, kind 0 states alpha only."""
+    if (target_bpw is None) == (kind == 1) or (alpha is None) == (kind == 0):
+        raise ValueError("an MCW1 kind 1 body states target_bpw and a kind 0 body states alpha, never both")
+    rate = _steps_of_256(target_bpw, "target_bpw") if kind == 1 else None
+    return format_mcw1_name(Mcw1Spec(kind, k_hot, k_cold, split_row, rate,
+                                     None if kind == 1 else _steps_of_256(alpha, "alpha")))
 
 
 def mcw1_plan_entry(name) -> dict:
     """The serving_plan.v1 entry: no grid, q256, passthrough or placement."""
     spec = parse_mcw1_format(name)
     k = dict(k_hot=spec.k_hot, k_cold=spec.k_cold, split_row=spec.split_row) if spec.split_row else dict(k=spec.k_hot)
-    rate = dict(target_bpw=spec.target_bpw) if spec.kind else {}
-    return dict(body="MCW1", kind=spec.kind, **k, **rate, tp_axis="column")
+    return dict(body="MCW1", kind=spec.kind, **k, **spec.rate(), tp_axis="column")
 
 
 def mcw1_entry_format(entry) -> str:
     """The MCW1 format of a plan entry that is exactly its ``mcw1_plan_entry``."""
-    rate = entry.get("target_bpw")
-    spec = Mcw1Spec(entry.get("kind"), entry.get("k", entry.get("k_hot")), entry.get("k", entry.get("k_cold")),
-                    entry.get("split_row", 0), round(rate * 256) if type(rate) in (int, float) else None)
-    name = format_mcw1_name(spec)
+    k = entry.get("k")
+    name = mcw1_fields_format(kind=entry.get("kind"), k_hot=entry.get("k_hot", k), k_cold=entry.get("k_cold", k),
+                              split_row=entry.get("split_row", 0), target_bpw=entry.get("target_bpw"),
+                              alpha=entry.get("alpha"))
     if mcw1_plan_entry(name) != entry:
         raise ValueError(f"invalid MCW1 plan entry {entry!r}")
     return name

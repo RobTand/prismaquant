@@ -905,7 +905,7 @@ def wire_embedding(spec, base, output, *, device="cuda"):
     from tessera.vocab_geometry import embedding_partition
     from .pact_campaign_io import export_environment, export_source
     from .pact_campaign_plan import embedding_format_entry, mcw1_module_format, tessera_supports_mcw1_embedding
-    from .pact_embedding import is_mcw1_format, mcw1_plan_entry, parse_mcw1_format
+    from .pact_embedding import is_mcw1_format, mcw1_unit_rank_bytes, parse_mcw1_format
     from .tessera_serving_runtime_pin import require_pinned_tessera_runtime
 
     plan = read_pin(base, spec["plan_inputs"])
@@ -935,29 +935,28 @@ def wire_embedding(spec, base, output, *, device="cuda"):
 
     key, tp = emb["tensor"], plan["tensor_parallel"]
 
-    def wire_mcw1(weight, embedding, fmt):
-        """The Tessera C11 seam: encode one MCW1 lookup, frame it and bind the carry bytes of each rank.
+    def wire_mcw1(weight, embedding, fmt, entry):
+        """The Tessera D12/C11 seam: encode one MCW1 lookup, record and frame it, and bind the carries of each rank.
 
         ``tessera_supports_mcw1_embedding`` checks each name that this seam calls. Stage 0 priced a kind 1 body by
         its rate target; the frame records the encoded carries that each later stage prices to 0 B."""
-        from tessera.cached_unit import encoder_source_sha256
+        from tessera.cached_unit import mcw1_input_identity
         from tessera.mcw1 import encode_mcw1
-        from tessera.tensor_digest import tensor_identity
 
         body, owner = parse_mcw1_format(fmt), emb["owner"]
-        exported = encode_mcw1(weight, kind=body.kind, k_hot=body.k_hot, k_cold=body.k_cold, split_row=body.split_row,
-                               target_bpw=body.target_bpw)
-        blob = bytes(exported.blob)
-        frame, _, info, _ = pack_embedding(exported, embedding, fit_tp=tp, stock_twin=False, shared_tables={})
-        record = dict(file=f"embedding-{fmt}.tessera", blob_sha256=bytes_sha256hex(blob), blob_bytes=len(blob),
-                      identity=dict(unit=owner, source=tensor_identity(weight), recipe=mcw1_plan_entry(fmt), calibration=None,
-                                    encoder_source_sha256=encoder_source_sha256()),
-                      stored_blob_bytes=info["roles"][0]["blob_bytes"])
+        bands = dict(k_hot=body.k_hot, k_cold=body.k_cold, split_row=body.split_row) if body.split_row else dict(k=body.k_hot)
+        blob = bytes(encode_mcw1(weight, kind=body.kind, **bands, **body.rate()))
+        inputs = mcw1_input_identity(weight, key, entry, **source_option)
+        record = make_unit_record(blob, inputs, filename=f"embedding-{fmt}.tessera")
+        verify_cached_unit(blob, record, inputs)
+        frame, _, info, _ = pack_embedding(blob, embedding, fit_tp=tp, stock_twin=False, shared_tables={})
+        record["stored_blob_bytes"] = info["roles"][0]["blob_bytes"]
         info["roles"][0]["cached_blob_sha256"] = record["blob_sha256"]
         record["frame"] = proof = sidecar_frame_identity(info | dict(source_module=owner),
                                                          {owner + ".wire_bytes": bytes_sha256hex(memoryview(frame.numpy()))})
         carry = proof["carry_blob_bytes_by_rank"]
         require(mcw1_module_format(info) == fmt and [info["rows"], info["cols"]] == emb["shape"] and carry is not None
+                and mcw1_unit_rank_bytes(blob, tp)[1] == carry
                 and proof["resident_bytes_by_rank"] == lookup_bytes(fmt, emb["shape"], tp, carry_blob_bytes_by_rank=carry)
                 and [proof["resident_bytes_resident_mode"]] == lookup_bytes(
                     fmt, emb["shape"], 1, carry_blob_bytes_by_rank=[sum(carry)]),
@@ -982,7 +981,7 @@ def wire_embedding(spec, base, output, *, device="cuda"):
             require(embedding.structure == "embedding_gather" and embedding.owner == emb["owner"]
                     and entry == embedding_format_entry(fmt), "embedding owner or format differs from plan")
             if is_mcw1_format(fmt):
-                catalog[fmt] = {emb["owner"]: wire_mcw1(weight.to(device), embedding, fmt)}
+                catalog[fmt] = {emb["owner"]: wire_mcw1(weight.to(device), embedding, fmt, entry)}
                 continue
             options = _format_scale_policy(policy, embedding.grid, embedding.recipe, fmt=fmt)
             encode_options = _format_scale_policy(policy, embedding.grid, embedding.recipe, fmt=fmt, encode=encode_linear)
@@ -1096,6 +1095,11 @@ def rank_local_activation(spec):
 def _decode_role(raw, weight, recipe):
     from tessera.unit_artifact import parse_unit_artifact, read_unit_artifact, reconstruct_unit
 
+    if bytes(raw[:4]) == b"MCW1":  # an input embedding E8 body (Tessera D12)
+        from tessera.mcw1 import decode_mcw1
+        decoded = decode_mcw1(bytes(raw)).to(weight.device)
+        require(decoded.shape == weight.shape, "wire geometry differs from native weight")
+        return decoded.to(weight.dtype)
     if weight.numel() <= STAGE1_TILE_ELEMENTS or recipe.get("body") != "window":
         decoded = read_unit_artifact(raw, device=weight.device)
         require(decoded.shape == weight.shape, "wire geometry differs from native weight")

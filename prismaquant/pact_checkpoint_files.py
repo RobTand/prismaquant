@@ -19,7 +19,8 @@ from .pact_campaign_roles import (
     tessera_supports_mcw1_embedding, tier_admits, validate_serving_targets,
 )
 from .pact_embedding import (
-    HOST_BF16_FORMAT, RAW_EMBEDDING_FORMATS, host_pinned_record, module_carry_bytes, parse_mcw1_format, world_shards,
+    HOST_BF16_FORMAT, RAW_EMBEDDING_FORMATS, host_pinned_record, lookup_bytes, mcw1_unit_rank_bytes, module_carry_bytes,
+    parse_mcw1_format, world_shards,
 )
 from .pact_wire_catalog import wire_roles
 from .source_read_plan import read_safetensors_header, tensor_span
@@ -316,6 +317,8 @@ def _checked_members(data, module, ordered, tables, error, *, pinned, stored_blo
                 _verify_shared_blob(member.blob, stored_blobs[cached], tables, error)
                 continue
             mcw1 = module.get("family") == MCW1_FAMILY  # an E8 lookup body has no shared alphabet
+            if mcw1:
+                _require_mcw1_member(module, member.blob, error)
             blob = member.blob if mcw1 else hydrate_shared_alphabet(member.blob, tables, window_table_bytes)
             if direct or blob is not member.blob or mcw1:
                 require(role.get("blob_bytes") == size, error)
@@ -492,12 +495,26 @@ def verified_module_tensors(name, module, group, checkpoint, mapped, remainder, 
 def _require_mcw1_scheme(name, module, scheme, head):
     """An MCW1 lookup scheme states the manifest body. Contract v89 has no MCW1 scheme check of its own."""
     spec = parse_mcw1_format(mcw1_module_format(module))
+    rate, = spec.rate()  # kind 1 states target_bpw only; kind 0 states alpha only
     expected = dict(family=MCW1_FAMILY, structure="embedding_gather", body="MCW1", kind=spec.kind, k_hot=spec.k_hot,
                     k_cold=spec.k_cold, split_row=spec.split_row, rows=module["rows"], columns=module["cols"],
-                    wire_bytes=module["container_bytes"], tp_axis="column")
-    require(not head and module.get("tp_axis") == "column" and not {"grid", "q256"} & scheme.keys()
-            and {k: scheme.get(k) for k in expected} == expected
-            and scheme.get("target_bpw", spec.target_bpw) == spec.target_bpw, f"MCW1 scheme differs from manifest at {name}")
+                    wire_bytes=module["container_bytes"], tp_axis="column", **spec.rate())
+    require(not head and module.get("tp_axis") == "column" and not ({"grid", "q256", "target_bpw", "alpha"} - {rate})
+            & scheme.keys() and type(scheme.get(rate)) is float and {k: scheme.get(k) for k in expected} == expected,
+            f"MCW1 scheme differs from manifest at {name}")
+
+
+def _require_mcw1_member(module, blob, error):
+    """The encoded unit states its rows, bands and tile headers; each rank's carries and bytes are the manifest's."""
+    fmt = mcw1_module_format(module)
+    spec, ranks, shape = parse_mcw1_format(fmt), module.get("resident_bytes_by_rank"), [module["rows"], module["cols"]]
+    require(isinstance(ranks, list) and ranks, error)
+    fields, carry = mcw1_unit_rank_bytes(blob, len(ranks))
+    require(fields == dict(rows=shape[0], cols=shape[1], kind=spec.kind, k_hot=spec.k_hot, k_cold=spec.k_cold,
+                           split_row=spec.split_row) and carry == module_carry_bytes(module)
+            and ranks == lookup_bytes(fmt, shape, len(ranks), carry_blob_bytes_by_rank=carry)
+            and [module.get("resident_bytes_resident_mode")] == lookup_bytes(fmt, shape, 1, carry_blob_bytes_by_rank=[sum(carry)]),
+            error)
 
 
 def verify_manifest_formats(filename, row, expected, mixed_formats, config):
@@ -514,6 +531,9 @@ def verify_manifest_formats(filename, row, expected, mixed_formats, config):
     require(bool(row["modules"]) == (expected is not None), f"frame roster differs in shard {filename}")
     if expected is None:
         return {}
+    ties = tie_word_embeddings_flags(config)  # an MCW1 lookup needs an explicitly untied head (WIRE.md D6)
+    require(not str(expected).startswith(MCW1_FAMILY) or ties and all(tie is False for tie in ties),
+            "an MCW1 lookup requires tie_word_embeddings explicitly false")
     (name, module), = row["modules"].items()
     tensors = {role["tensor"] for role in module["roles"]}
     mixed = expected in mixed_formats

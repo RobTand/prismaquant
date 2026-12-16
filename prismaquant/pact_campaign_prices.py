@@ -17,8 +17,8 @@ from .pact_checkpoint_files import (
 )
 from .pact_v2_block import BlockOption
 from .pact_embedding import (
-    EMBEDDING_OWNERS, HOST_BF16_FORMAT, encoded_rank_bytes, host_pinned_modules, is_raw_embedding_format, lookup_bytes,
-    module_carry_bytes, reference_format, world_shards,
+    EMBEDDING_OWNERS, HOST_BF16_FORMAT, encoded_rank_bytes, host_pinned_modules, is_mcw1_format, is_raw_embedding_format,
+    lookup_bytes, module_carry_bytes, reference_format, world_shards,
 )
 from .pact_campaign_plan import (
     assignment_tag, deployed, format_entry, is_output_head, local_geometry,
@@ -724,6 +724,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             if "allowed_formats" in spec:
                 from .pact_campaign_roles import format_lane
                 covered = {format_lane(f)[2] for f in spec["allowed_formats"] if f.startswith("TESSERA_")
+                           and not is_mcw1_format(f)  # a lookup body is no decoder rate
                            and format_lane(f)[:2] == (op.family, op.activation_contract)}
                 coverage[key].intersection_update(covered)
         draw = fit_capture = None

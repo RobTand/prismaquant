@@ -1,4 +1,6 @@
 """Weight-only PACT lookup geometry. The decoder topology does not own the vocabulary."""
+import struct
+
 from .activation_operators import (
     HOST_BF16_FORMAT, MCW1_BLOCK_WEIGHTS, MCW1_FAMILY, MCW1_GUARD_BYTES, MCW1_K_MAX, MCW1_TILE_WEIGHTS,
     RAW_EMBEDDING_FORMATS, base_rate_format, candidate_activation, candidate_scale_group_k, format_mcw1_name,
@@ -131,14 +133,19 @@ def _mcw1_bands(rows, cols, k, k_hot, k_cold, split_row):
     return mcw1_row_stride_bytes(cols, k_hot), mcw1_row_stride_bytes(cols, k_cold)
 
 
+# Tile headers hold u32 offsets of 4-byte words, so one carry payload is at most 16 GiB - 4 B (Tessera D12).
+MCW1_MAX_CARRY_WORDS = 0xFFFFFFFF
+
+
 def _mcw1_carries(kind, carry, tp_size):
     if kind == 0:
         if carry is not None and list(carry) != [0] * tp_size:
             raise ValueError("a kind 0 MCW1 body has no carry blob")
         return [0] * tp_size
     if kind != 1 or carry is None or len(carry) != tp_size or any(
-            type(n) is not int or n < 0 or n % 4 or n >= 1 << 32 for n in carry):
-        raise ValueError("a kind 1 MCW1 body needs one u32-aligned carry payload size for each rank")
+            type(n) is not int or n < 0 or n % 4 for n in carry) or sum(carry) > 4 * MCW1_MAX_CARRY_WORDS:
+        raise ValueError("a kind 1 MCW1 body needs a carry payload of whole 4-byte words on each rank, "
+                         f"at most {4 * MCW1_MAX_CARRY_WORDS} bytes in all")
     return list(carry)
 
 
@@ -306,6 +313,71 @@ def _embedding_resident_bytes(grid_name, q256, rows, cols, degree, *, scale_grou
     return out
 
 
+_MCW1_HEADER = struct.Struct("<4sHHIIIBBBBIIIBBHQ9QI")  # Tessera D12 mcw1_wire: 256-byte header, v1.4
+
+
+def _mcw1_unit_fallback(blob):
+    """(N, D, kind, k_hot, k_cold, split_row, tile header words) of an MCW1 v1.4 unit, checked as D12 does
+    for its header, plane layout, zero padding, guards and tile headers. ``tessera.mcw1_wire`` also checks
+    each carry segment."""
+    buf = memoryview(blob).cast("B")
+    if len(buf) < 256:
+        raise ValueError("an MCW1 unit has a 256-byte header")
+    (magic, major, minor, flags, N, D, k, kind, had, reserved, ntile, stride_hot, split_row, k_hot, k_cold, reserved_band,
+     cold_offset, *planes, stride_cold) = _MCW1_HEADER.unpack_from(buf)
+    two_band = flags == 4
+    if (magic, major, minor) != (b"MCW1", 1, 4) or flags not in (0, 4) or had or reserved or reserved_band or any(
+            buf[_MCW1_HEADER.size:256]) or kind not in (0, 1) or two_band != (split_row > 0) or not 0 <= split_row < N:
+        raise ValueError("invalid MCW1 v1.4 header")
+    if two_band and (k or k_hot == k_cold) or not two_band and not k == k_hot == k_cold:
+        raise ValueError("invalid MCW1 band fields")
+    hot, cold = mcw1_row_stride_bytes(D, k_hot), mcw1_row_stride_bytes(D, k_cold)
+
+    def align(n):
+        return -(-n // 256) * 256
+    labels = split_row * hot + (N - split_row) * cold + MCW1_GUARD_BYTES
+    carry = planes[7] - MCW1_GUARD_BYTES if kind else 0
+    want = [256, 2 * N, 256 + align(2 * N), labels]
+    end = want[2] + align(labels)
+    if kind:
+        want += [end, 4 * (N * mcw1_ntiles(D) + 1), end + align(4 * (N * mcw1_ntiles(D) + 1)), carry + MCW1_GUARD_BYTES]
+        end = want[6] + align(want[7])
+    else:
+        want += [0, 0, 0, 0]
+    if ([ntile, stride_hot, stride_cold, cold_offset] != [mcw1_ntiles(D), hot, cold, split_row * hot]
+            or planes != [*want, end] or len(buf) != end or carry < 0 or carry % 4 or carry > 4 * MCW1_MAX_CARRY_WORDS):
+        raise ValueError("MCW1 plane layout differs from its header")
+    spans = list(zip(want[::2], want[1::2]))[:4 if kind else 2]
+    for (offset, size), (following, _) in zip(spans, spans[1:] + [(end, 0)]):
+        if any(buf[offset + size:following]):
+            raise ValueError("MCW1 alignment padding is not zero")
+    if any(buf[want[2] + labels - MCW1_GUARD_BYTES:want[2] + labels]) or kind and any(buf[want[6] + carry:want[6] + want[7]]):
+        raise ValueError("an MCW1 guard is not zero")
+    words = struct.unpack_from(f"<{N * ntile + 1}I", buf, want[4]) if kind else ()
+    if kind and (words[0] or 4 * words[-1] != carry or any(b < a for a, b in zip(words, words[1:]))):
+        raise ValueError("MCW1 tile headers do not run from 0 to the carry payload")
+    return N, D, kind, k_hot, k_cold, split_row, words
+
+
+def mcw1_unit_rank_bytes(blob, tp_size):
+    """(fields, carry payload bytes of each vocabulary rank) of an encoded MCW1 unit, read from its tile headers.
+
+    Tessera D12 ``mcw1_wire.parse_mcw1`` parses the unit when it is installed."""
+    from tessera.vocab_geometry import embedding_partition
+    try:
+        from tessera.mcw1_wire import parse_mcw1
+    except ImportError:
+        N, D, kind, k_hot, k_cold, split_row, words = _mcw1_unit_fallback(blob)
+    else:
+        h = parse_mcw1(blob).header
+        N, D, kind, k_hot, k_cold, split_row = h.N, h.D, h.kind, h.k_hot, h.k_cold, h.split_row
+        words = struct.unpack_from(f"<{N * h.ntile + 1}I", blob, h.hdr_offset) if kind else ()
+    ntile = mcw1_ntiles(D)
+    ranks = [embedding_partition(N, tp_size, r)[1:] for r in range(tp_size)]
+    carry = [4 * (words[stop * ntile] - words[start * ntile]) if kind else 0 for start, stop in ranks]
+    return dict(rows=N, cols=D, kind=kind, k_hot=k_hot, k_cold=k_cold, split_row=split_row), carry
+
+
 def lookup_wire_bytes(fmt, shape, blob_bytes):
     from tessera.fused_frame import frame_bytes
     rows, cols = shape
@@ -401,9 +473,9 @@ def verify_lookup_storage(plan, assignment, backings, unified_memory=None, *, ca
     """Each backing names its world rank. Each EP group holds one TP-sharded copy of the selected lookup.
 
     ``unified_memory`` is the deployment topology that Stage 3 priced. A host lookup must own no CUDA backing.
-    A served MCW1 kind 1 lookup holds the carry bytes of its manifest, ``carry_blob_bytes_by_rank``."""
+    A served MCW1 lookup, also a fixed one, holds the carry bytes of its manifest, ``carry_blob_bytes_by_rank``."""
     emb = plan.get("embedding", {})
-    if "formats" not in emb:
+    if "formats" not in emb and not is_mcw1_format(emb.get("format")):
         return
     fmt = selected_format(emb, assignment, plan.get("unified_memory", unified_memory))
     runtime = emb["runtime_module"]

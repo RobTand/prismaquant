@@ -386,6 +386,7 @@ class CheckpointCatalog:
                 and not "".join(self.mixed_formats).strip(_HEX_CHARACTERS), "invalid mixed block choice digest")
         require(all(isinstance(role, str) for role in role_formats.values()), "unknown catalog format")
         representatives = set(role_formats.values())
+        require(not any(map(is_mcw1_format, self.mixed_formats.values())), "an MCW1 body has no mixed block")
         self.allowed = {}
         for edition in EDITIONS:
             admitted = {role for role in representatives
@@ -416,13 +417,13 @@ class CheckpointCatalog:
         mtp_shards = set(self.components["mtp"]["shards"])
         require(self.fixed_formats.keys() <= base_shards | mtp_shards, "a16 excludes a fixed frame format")
         for shard, fmt in self.fixed_formats.items():
-            if shard in mtp_shards:
-                require(tier_admits("blackwell", fmt, fixed=True), f"unknown fixed frame format {fmt}")
-            elif shard in base_shards and shard.startswith("embed-tokens-"):
+            if shard in base_shards and shard.startswith("embed-tokens-"):
                 require(is_weight_only_embedding_format(fmt),
                         f"invalid embedding fixed frame format {fmt}")
-            else:
-                require(tier_admits("a16", fmt, fixed=True), "a16 excludes a fixed frame format")
+            else:  # an MCW1 body is an input embedding only (WIRE.md D6)
+                require(not is_mcw1_format(fmt), f"{fmt} is an input embedding format only")
+                require(tier_admits("blackwell" if shard in mtp_shards else "a16", fmt, fixed=True),
+                        f"unknown fixed frame format {fmt}" if shard in mtp_shards else "a16 excludes a fixed frame format")
         shared_vocab = self.components["mtp"].get("shared_vocab", False)
         require(type(shared_vocab) is bool and not (shared_vocab and self.components["mtp"]["refusal"]),
                 "invalid MTP shared_vocab flag")

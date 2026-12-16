@@ -6,8 +6,8 @@ import re
 from types import MappingProxyType
 
 from .activation_operators import (
-    MCW1_FAMILY, Mcw1Spec, candidate_format, e2m1_multiclass_supported, family_default_scale_group_k, format_mcw1_name,
-    grid_family, is_mcw1_format, resolve_activation_contract, validate_routed_formats,
+    MCW1_FAMILY, candidate_format, e2m1_multiclass_supported, family_default_scale_group_k, grid_family, is_mcw1_format,
+    mcw1_fields_format, resolve_activation_contract, validate_routed_formats,
 )
 from .digests import DIRECT_ASCII_STRICT as codec
 from .model_structure_metadata import checkpoint_capabilities, declared_checkpoint_capabilities
@@ -193,14 +193,16 @@ def tessera_supports_embed_placement() -> bool:
     return _tessera_embed_placement_capable()
 
 
-#: The C11 producer surface that PrismaQuant calls for an MCW1 lookup: {module: names it must define}.
+#: The D12 and C11 producer surface that PrismaQuant calls for an MCW1 lookup: {module: names it must define}.
 MCW1_PRODUCER_SURFACE = {
-    ("mcw1.py",): ("encode_mcw1",),
+    ("mcw1.py",): ("encode_mcw1", "decode_mcw1"),
+    ("mcw1_wire.py",): ("parse_mcw1", "mcw1_slice_resident_bytes"),
+    ("cached_unit.py",): ("mcw1_input_identity",),
     ("embedding_export.py",): ("plan_embedding", "pack_embedding"),
     ("resident_pricing.py",): ("mcw1_rank_resident_bytes", "mcw1_estimated_bytes"),
 }
-#: Modules that must spell the MCW1 body: the plan validator, the exporter, the unit decoder and the gather.
-MCW1_BODY_SOURCES = (("serving_plan.py",), ("embedding_export.py",), ("unit_artifact.py",), ("serving", "embedding.py"))
+#: Modules that must spell the MCW1 body: the plan validator, the exporter and the served gather (Tessera C11).
+MCW1_BODY_SOURCES = (("serving_plan.py",), ("embedding_export.py",), ("serving", "embedding.py"))
 
 
 def _parse_mcw1_sources(sources) -> bool:
@@ -567,7 +569,7 @@ _ROLE_FIELDS = ("tensor", "role", "rows", "cols", "row_offset", "source_rows", "
                 "expert", "group", "source_tensor", "source_slice", "source_layout", "scale_group_k")
 
 
-_MCW1_FIELDS = ("family", "body", "kind", "k_hot", "k_cold", "split_row", "target_bpw")
+_MCW1_FIELDS = ("family", "body", "kind", "k_hot", "k_cold", "split_row", "target_bpw", "alpha")
 
 
 def role_shape(role):
@@ -582,27 +584,22 @@ def modeled_roles_digest(roles):
 
 
 def mcw1_module_format(module):
-    """The canonical MCW1 format of one manifest module: an untied embedding_gather with one role (D6)."""
+    """The canonical MCW1 format of one manifest module: one embed_tokens role of an untied input embedding (D6)."""
     roles = module.get("roles")
     if not (module.get("structure") == "embedding_gather" and module.get("body") == "MCW1"
-            and isinstance(roles, list) and len(roles) == 1 and roles[0].get("role") == "embed_tokens"):
-        raise ValueError("an MCW1 module is one embed_tokens role of an embedding_gather")
+            and isinstance(roles, list) and len(roles) == 1 and roles[0].get("role") == "embed_tokens"
+            and isinstance(roles[0].get("tensor"), str) and is_embedding_weight(roles[0]["tensor"])):
+        raise ValueError("an MCW1 module is one embed_tokens role of an input embedding_gather")
     role, = roles
     if {"grid", "q256"} & (module.keys() | role.keys()) or any(
             role[k] != module[k] for k in _MCW1_FIELDS if k in role and k in module):
         raise ValueError("an MCW1 module or role names a trellis grid or a different body")
-    field = {k: role.get(k, module.get(k)) for k in ("kind", "k_hot", "k_cold", "split_row", "target_bpw")}
+    field = {k: role.get(k, module.get(k)) for k in ("kind", "k_hot", "k_cold", "split_row", "target_bpw", "alpha")}
     rows, cols = role.get("rows"), role.get("cols")
-    if (any(type(field[k]) is not int for k in ("kind", "k_hot", "k_cold", "split_row"))
-            or type(rows) is not int or type(cols) is not int or [rows, cols] != [module.get("rows"), module.get("cols")]
-            or cols <= 0 or cols % 8 or not 0 <= field["split_row"] < rows
-            or (field["k_hot"] == field["k_cold"]) != (field["split_row"] == 0)):
+    if (type(rows) is not int or type(cols) is not int or [rows, cols] != [module.get("rows"), module.get("cols")]
+            or cols <= 0 or cols % 8 or type(field["split_row"]) is not int or not 0 <= field["split_row"] < rows):
         raise ValueError("invalid MCW1 module geometry")
-    rate = field["target_bpw"]
-    q256 = round(rate * 256) if field["kind"] == 1 and type(rate) in (int, float) else None
-    if (field["kind"] == 1) != (q256 is not None and q256 > 0 and q256 / 256 == rate) or field["kind"] == 0 and rate is not None:
-        raise ValueError("an MCW1 kind 1 module states one dyadic target_bpw; kind 0 states none")
-    return format_mcw1_name(Mcw1Spec(field["kind"], field["k_hot"], field["k_cold"], field["split_row"], q256))
+    return mcw1_fields_format(**field)
 
 
 def role_expert_metadata(roles, *, family="TESSERA_E2M1_K2", default_k=None, **kwargs):

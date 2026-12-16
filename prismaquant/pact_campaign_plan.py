@@ -1111,7 +1111,8 @@ def export_plan(spec, base, output):
             entries[emb["tensor"]] = _checked_export_entry(embedding_entries(emb)[fmt], fmt, emb["tensor"])
     if mtp := inputs.get("mtp_plan"):
         for mod, fmt in mtp["formats"].items():
-            require(tier_admits(edition, fmt, fixed=True), f"{edition} excludes MTP format {fmt} at {mod}")
+            require(tier_admits(edition, fmt, fixed=True) and not is_mcw1_format(fmt),
+                    f"{edition} excludes MTP format {fmt} at {mod}")
         entries.update(mtp["entries"])
     if "scale_group_k" in inputs and has_explicit_scale_groups(inputs):
         for tensor, entry in entries.items():
@@ -1146,8 +1147,10 @@ def export_plan(spec, base, output):
             validate_serving_plan({"model.embed_tokens.weight": dict(passthrough="BF16", placement="host_pinned")})
         except ValueError:
             checked = checked | dict.fromkeys(placed, "BF16")
-    # Contract v89 cannot spell an MCW1 body (Tessera C11). Validate all other fields on that pin.
-    if lookup := [name for name, item in entries.items() if isinstance(item, dict) and item.get("body") == "MCW1"]:
+    # Only the input embedding takes an MCW1 body (WIRE.md D6). Contract v89 cannot spell it (Tessera C11).
+    lookup = [name for name, item in entries.items() if isinstance(item, dict) and item.get("body") == "MCW1"]
+    require(lookup in ([], [(emb or {}).get("tensor")]), "only the input embedding may take an MCW1 body")
+    if lookup:
         try:
             validate_serving_plan({"model.embed_tokens.weight": mcw1_plan_entry("TESSERA_MCW1_K7_R1024")})
         except ValueError:

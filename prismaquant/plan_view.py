@@ -183,8 +183,9 @@ def _vocabulary_partition(rows: int, tp: int, rank: int) -> tuple[int, int, int]
     return partition(rows, tp, rank)
 
 
-def _mcw1_ranks(embedding: _Doc, fmt: str, info: _Doc | None) -> list[int]:
-    """Stage 0 states closed-form bytes and a kind 1 estimate. An export states the carries of each rank."""
+def _mcw1_ranks(embedding: _Doc, fmt: str, info: _Doc | None, fitted: object = None) -> list[int]:
+    """Stage 0 states closed-form bytes and a kind 1 estimate. An MCW1 export is fitted to the TP ranks
+    (``--fit-tp-size``) and states the carries of each rank."""
     shape, planned = embedding["shape"], list(embedding["resident_bytes_by_rank"])
     if planned != lookup_bytes(fmt, shape, len(planned)):
         raise ValueError("embedding rank bytes differ from the MCW1 plan pricing")
@@ -195,8 +196,9 @@ def _mcw1_ranks(embedding: _Doc, fmt: str, info: _Doc | None) -> list[int]:
         raise ValueError("an MCW1 kind 1 manifest needs its carry bytes")
     exact = lookup_bytes(fmt, shape, len(planned), carry_blob_bytes_by_rank=carry)
     whole, = lookup_bytes(fmt, shape, 1, carry_blob_bytes_by_rank=[sum(carry)])
-    if info.get("resident_bytes_resident_mode") != whole or info.get("resident_bytes_by_rank") not in (exact, [whole]):
-        raise ValueError("embedding manifest differs from its MCW1 carry pricing")
+    if (fitted != len(planned) or info.get("resident_bytes_resident_mode") != whole
+            or info.get("resident_bytes_by_rank") != exact):
+        raise ValueError("embedding manifest differs from its MCW1 carry pricing or TP fit")
     return exact
 
 
@@ -343,7 +345,8 @@ def _frames(plan: _Doc, profile: _Doc | None, manifest: _Doc | None, topology: _
         fixed[owner] = _check.string(embedding["format"], where="embedding format")
         if is_mcw1_format(fixed[owner]):
             lookup = manifest["modules"].get(owner) if manifest is not None else None
-            embedding = dict(embedding, resident_bytes_by_rank=_mcw1_ranks(embedding, fixed[owner], lookup))
+            fitted = (manifest or {}).get("totals", {}).get("per_rank", {}).get("tp_size")
+            embedding = dict(embedding, resident_bytes_by_rank=_mcw1_ranks(embedding, fixed[owner], lookup, fitted))
         if not raw_lookup and _entry_format(embedding["entry"]) != fixed[owner]:
             raise ValueError("embedding format differs from entry")
     if "mtp_plan" in plan:
