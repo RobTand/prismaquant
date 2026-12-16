@@ -136,11 +136,12 @@ def pin_contract(monkeypatch, raw, **split):
 
 
 @cache
-def sidecar_wires(degree=1):
+def sidecar_wires(degree=1, mcw1=None):
     """Encode an NVFP4 input embedding with the Tessera exporter, and one FP8 MTP module (#6077).
 
     The result has the frames, the manifest modules of an export fitted at this TP degree, and the evidence
-    that Stage 2, the prices and a served arm record for those frames.
+    that Stage 2, the prices and a served arm record for those frames. ``mcw1`` names an MCW1 format for the
+    embedding instead: a real v1.4 unit with carries in rows 0, 1 and 64 (16 and 8 bytes at TP2).
     """
     from tessera.alphabet import grid_for_name
     from tessera.embedding_export import EmbeddingPlan, encode_embedding
@@ -163,14 +164,26 @@ def sidecar_wires(degree=1):
     modules = campaign_json(codec.encoded({EMB: record, MTP: dict(family="TESSERA_FP8", container_bytes=len(frames[MTP]), roles=[
         dict(tensor=MTP + ".weight", role="o_proj", q256=1024, rows=32, cols=256, cached_blob_sha256=bytes_sha256hex(blob))])}))
     assert "cached_blob_sha256" not in modules[EMB]["roles"][0] and modules[EMB]["container_bytes"] == len(frames[EMB])
+    formats = dict(SIDECAR_FORMATS)
+    if mcw1:
+        from prismaquant.pact_embedding import mcw1_unit_rank_bytes, parse_mcw1_format
+        from tests.pact_v2_fixtures import mcw1_unit
+        spec = parse_mcw1_format(mcw1)
+        unit = mcw1_unit(*EMB_SHAPE, spec.kind, spec.k_hot, spec.k_cold, spec.split_row, carried_rows=(0, 1, 64))
+        frames[EMB], _, modules[EMB] = _mcw1_frame(mcw1, list(EMB_SHAPE), degree, mcw1_unit_rank_bytes(unit, degree)[1], unit)
+        formats[EMB] = mcw1
     sizes = {name: len(frame) for name, frame in frames.items()}
     digests = {name + ".wire_bytes": bytes_sha256hex(frame) for name, frame in frames.items()}
     identities = {name: dict(roles_sha256=codec.sha256(info["roles"]), operative_scales=None) for name, info in modules.items()}
-    prices = {f"{SIDECAR_FORMATS[name]}/{name}": identity | dict(
+    prices = {f"{formats[name]}/{name}": identity | dict(
         container_bytes=sizes[name], wire_digests={name + ".wire_bytes": digests[name + ".wire_bytes"]})
         for name, identity in identities.items()}
+    if mcw1:  # an MCW1 frame also binds its encoded carries and rank bytes
+        from prismaquant.pact_checkpoint_files import frame_identity, sidecar_frame_identity
+        identities[EMB] = frame_identity(modules[EMB], None)
+        prices[f"{mcw1}/{EMB}"] = sidecar_frame_identity(modules[EMB] | dict(source_module=EMB), digests)
     return SimpleNamespace(frames=frames, modules=modules, bytes=sizes, digests=digests, identities=identities, prices=prices,
-                           resident=modules[EMB]["resident_bytes_by_rank"])
+                           resident=modules[EMB]["resident_bytes_by_rank"], formats=formats)
 
 
 NO_SIDECARS = SimpleNamespace(frames={}, modules={}, bytes={}, digests={}, identities={}, prices={})
@@ -188,12 +201,16 @@ def flipped(frame):
     return pack_fused([(member.name, member.rows, member.blob[:-1] + bytes([member.blob[-1] ^ 1]))])
 
 
-def sidecar_plan(monkeypatch, degree=1):
-    """Return the plan rows of an NVFP4 input embedding and one FP8 MTP module on Qwen4 (#6077)."""
+def sidecar_plan(monkeypatch, degree=1, mcw1=None):
+    """Return the plan rows of an NVFP4 input embedding and one FP8 MTP module on Qwen4 (#6077). An ``mcw1``
+    embedding states its Stage 0 bytes: the rate target of kind 1, not the carries that Stage 1 encodes."""
+    from prismaquant.pact_embedding import lookup_bytes, mcw1_plan_entry
+
     monkeypatch.setattr("prismaquant.pact_campaign_roles._selective_embedding_owners", lambda: {QWEN4_ARCH: EMB_RT})
     runtime = profile_from_config(dict(architectures=[QWEN4_ARCH])).to_vllm_internal_name(MTP)
-    return dict(embedding=dict(tensor=EMB + ".weight", owner=EMB, runtime_module=EMB_RT, format=SIDECAR_FORMATS[EMB],
-                               entry=EMB_ENTRY, shape=list(EMB_SHAPE), resident_bytes_by_rank=sidecar_wires(degree).resident),
+    lookup = (dict(format=mcw1, entry=mcw1_plan_entry(mcw1), resident_bytes_by_rank=lookup_bytes(mcw1, EMB_SHAPE, degree))
+              if mcw1 else dict(format=SIDECAR_FORMATS[EMB], entry=EMB_ENTRY, resident_bytes_by_rank=sidecar_wires(degree).resident))
+    return dict(embedding=dict(tensor=EMB + ".weight", owner=EMB, runtime_module=EMB_RT, shape=list(EMB_SHAPE), **lookup),
                 mtp_plan=dict(formats={MTP: SIDECAR_FORMATS[MTP]}, members={MTP: [MTP]}, source_keys={MTP: MTP + ".weight"},
                               expert_units={}, runtime_modules={MTP: runtime}))
 
@@ -1470,7 +1487,7 @@ def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
                                     "span_overlap", "span_touch", "span_missing", "valid_capture", "foreign_capture", "on_policy", "swapped_trace", "fused_trace",
                                     "singleton", "singleton_omitted", "singleton_wrong", "pricing", "stamped", "upgraded",
                                     "singleton_sidecars", "singleton_sidecars_producer", "singleton_sidecars_fit1",
-                                    "singleton_sidecars_unfitted",
+                                    "singleton_sidecars_unfitted", "singleton_sidecars_mcw1", "singleton_sidecars_mcw1_estimate",
                                     "stamped_missing", "stamped_source", "stamped_commit", "stamped_contract",
                                     "arm_image", "foreign_plan_image", "explicit_plan_image", "matching_plan_image",
                                     "foreign_architecture",
@@ -1549,11 +1566,20 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
 
         # An export with an output head fits the manifest at the TP degree. An export without one fits it at TP1.
         fitted = 1 if change.endswith("_fit1") else 2
-        wires, emb_resident = sidecar_wires(fitted), sidecar_wires(2).resident
+        # #6458: a fixed MCW1 kind 1 lookup; Stage 2 prices its encoded carries, not the Stage 0 rate target.
+        mcw1 = "TESSERA_MCW1_K7_R1024" if "_mcw1" in change else None
+        wires, emb_resident = sidecar_wires(fitted, mcw1), sidecar_wires(2, mcw1).resident
         # The encoder is deterministic: the two exports have the same frames. The plan and Tessera price each rank the same.
-        assert wires.frames == sidecar_wires(2).frames and wires.digests == sidecar_wires(2).digests
-        assert emb_resident == _embedding_resident_bytes(*EMB_ENTRY.values(), *EMB_SHAPE, 2) and len(set(emb_resident)) == 2
-        plan_doc.update(sidecar_plan(monkeypatch, 2))
+        assert wires.frames == sidecar_wires(2, mcw1).frames and wires.digests == sidecar_wires(2, mcw1).digests
+        plan_doc.update(sidecar_plan(monkeypatch, 2, mcw1))
+        if mcw1:
+            from prismaquant.pact_embedding import lookup_bytes
+            assert emb_resident == lookup_bytes(mcw1, EMB_SHAPE, 2, carry_blob_bytes_by_rank=[16, 8])
+            assert emb_resident != plan_doc["embedding"]["resident_bytes_by_rank"] == lookup_bytes(mcw1, EMB_SHAPE, 2)
+            if change.endswith("_estimate"):  # a census at the Stage 0 estimate is not the encoded lookup
+                emb_resident = plan_doc["embedding"]["resident_bytes_by_rank"]
+        else:
+            assert emb_resident == _embedding_resident_bytes(*EMB_ENTRY.values(), *EMB_SHAPE, 2) and len(set(emb_resident)) == 2
         rank_shapes[MTP] = [16, 256]
     if change != "absent_architecture":
         plan_doc["architectures"] = [{QWEN3_IMAGE: "Qwen3ForCausalLM",
@@ -1823,6 +1849,8 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
         refusal = {"static_b2": "B2 activation scale differs", "static_census": "physical activation scales differ"}.get(case, refusal)
         if change.endswith("_unfitted"):
             refusal = "embedding resident bytes differ from plan"
+        if change.endswith("_estimate"):
+            refusal = "census embedding resident bytes .* differ from EmbeddingShard"
         if rank_geometry or sliced or static or case == "sampled":
             unplanned = {k:v for k,v in price_spec.items() if k != "topology"} | {"candidate_formats": {"dense": [fmt]}}
             with pytest.raises(ValueError, match=refusal) if refusal else nullcontext():
@@ -1864,7 +1892,7 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
                 return PinnedFile(path, file_sha256hex(path))
             assert {label: priced["frames"][label] for label in wires.prices} == wires.prices
             assert {label: priced["rank_wire_bytes"][label] for label in wires.prices} == {
-                f"{SIDECAR_FORMATS[n]}/{n}": {str(r): sum(row["bytes"] for row in frames[r][n].values()) for r in range(2)}
+                f"{wires.formats[n]}/{n}": {str(r): sum(row["bytes"] for row in frames[r][n].values()) for r in range(2)}
                 for n in wires.modules}
             schedule = campaign_json((tmp_path/"prices/schedule.json").read_bytes())
             solved = solve_and_publish_v2(
@@ -10775,38 +10803,55 @@ def test_winning_uniform_control_serializes_bf16_host_and_rejects_decoder_owner(
 MCW1_K5, MCW1_K7, MCW1_NC = "TESSERA_MCW1_K5_R768", "TESSERA_MCW1_K7_R1024", "TESSERA_MCW1_K6_NC"
 
 
-def _mcw1_frame(fmt, shape, tp, carry, blob, tensor=EMB + ".weight"):
-    """What a Tessera C11 pack_embedding returns for one MCW1 lookup: the fused frame, the scheme and the manifest module."""
+def _mcw1_blob(fmt, shape, carry):
+    """A real MCW1 v1.4 unit whose tile headers hold ``carry`` bytes on each vocabulary rank."""
+    from tessera.vocab_geometry import embedding_partition
+    from prismaquant.pact_embedding import parse_mcw1_format
+    from tests.pact_v2_fixtures import mcw1_unit
+
+    spec, (rows, cols), carried = parse_mcw1_format(fmt), shape, []
+    segment = 4 * -(-(4 * -(-min(256, cols // 8) // 32) + 1) // 4)  # one carried tile: mask words, one code, pad
+    for r, c in enumerate(carry):
+        _, start, stop = embedding_partition(rows, len(carry), r)
+        assert c % segment == 0 and c // segment <= stop - start
+        carried += range(start, start + c // segment)
+    return mcw1_unit(rows, cols, spec.kind, spec.k_hot, spec.k_cold, spec.split_row, carried)
+
+
+def _mcw1_frame(fmt, shape, tp, carry, blob=None, tensor=EMB + ".weight"):
+    """What a Tessera C11 pack_embedding returns for one MCW1 unit: the fused frame, the scheme and the manifest module."""
     from tessera.fused_frame import pack_fused
     from prismaquant.pact_embedding import lookup_bytes, parse_mcw1_format
 
     spec, (rows, cols) = parse_mcw1_format(fmt), shape
+    blob = _mcw1_blob(fmt, shape, carry) if blob is None else blob
     frame = pack_fused([("embed_tokens", rows, blob)])
-    fields = dict(kind=spec.kind, k_hot=spec.k_hot, k_cold=spec.k_cold, split_row=spec.split_row,
-                  **({"target_bpw": spec.target_bpw, "carry_blob_bytes_by_rank": list(carry)} if spec.kind else {}))
+    fields = dict(kind=spec.kind, k_hot=spec.k_hot, k_cold=spec.k_cold, split_row=spec.split_row, **spec.rate())
     scheme = dict(structure="embedding_gather", tp_axis="column", family="TESSERA_MCW1", body="MCW1", rows=rows, columns=cols,
-                  roles=[["embed_tokens", rows]], wire_bytes=len(frame),
-                  **{k: v for k, v in fields.items() if k != "carry_blob_bytes_by_rank"})
+                  roles=[["embed_tokens", rows]], wire_bytes=len(frame), **fields)
     info = dict(structure="embedding_gather", tp_axis="column", family="TESSERA_MCW1", body="MCW1", **fields, rows=rows,
                 cols=cols, wire_bytes=len(blob), container_bytes=len(frame),
                 roles=[dict(tensor=tensor, role="embed_tokens", rows=rows, cols=cols, blob_bytes=len(blob))],
                 resident_bytes_resident_mode=lookup_bytes(fmt, shape, 1, carry_blob_bytes_by_rank=[sum(carry)])[0],
-                resident_bytes_by_rank=lookup_bytes(fmt, shape, tp, carry_blob_bytes_by_rank=list(carry)))
+                resident_bytes_by_rank=lookup_bytes(fmt, shape, tp, carry_blob_bytes_by_rank=list(carry)),
+                **({"carry_blob_bytes_by_rank": list(carry)} if spec.kind else {}))
     return frame, scheme, info
 
 
 def _mcw1_record(fmt, shape, tp, carry, owner=EMB):
-    """A Stage 1 catalog record of an encoded MCW1 lookup with its bound frame."""
+    """A Stage 1 catalog record of an encoded MCW1 unit with its bound frame and C11 cached-unit identity."""
     from prismaquant.digests import bytes_sha256hex
     from prismaquant.pact_checkpoint_files import sidecar_frame_identity
-    from prismaquant.pact_embedding import mcw1_plan_entry
+    from prismaquant.pact_embedding import parse_mcw1_format
 
-    blob = fmt.encode() * 3
+    blob = _mcw1_blob(fmt, shape, carry)
     frame, _, info = _mcw1_frame(fmt, shape, tp, carry, blob)
     info["roles"][0]["cached_blob_sha256"] = digest = bytes_sha256hex(blob)
+    spec = parse_mcw1_format(fmt)
+    recipe = dict(body="MCW1", kind=spec.kind, k_hot=spec.k_hot, k_cold=spec.k_cold, split_row=spec.split_row, **spec.rate())
     return dict(blob_sha256=digest, source_wire_sha256=digest, blob_bytes=len(blob), stored_blob_bytes=len(blob),
                 rel_path=f"embedding-{fmt}.tessera", file=f"embedding-{fmt}.tessera",
-                identity=dict(unit=owner, source=dict(shape=list(shape)), recipe=mcw1_plan_entry(fmt)),
+                identity=dict(unit=owner, source=dict(shape=list(shape)), recipe=recipe, calibration=None),
                 frame=sidecar_frame_identity(info | dict(source_module=owner), {owner + ".wire_bytes": bytes_sha256hex(frame)}))
 
 
@@ -10877,8 +10922,12 @@ def test_mcw1_resident_bytes_follow_the_wire_formula(monkeypatch):
         whole, = lookup_bytes(MCW1_K7, shape, 1, carry_blob_bytes_by_rank=[sum(carry)])
         assert whole == 11364 + sum(carry) and len(lookup_bytes(MCW1_K7, shape, tp, carry_blob_bytes_by_rank=carry)) == tp
     assert lookup_host_bytes(MCW1_K7, shape, 2) == [0, 0] and lookup_wire_bytes(MCW1_K7, shape, 100) > 100
+    # u32 word offsets: the carry payloads of all ranks reach 16 GiB - 4 B (Tessera D12 MCW1_MAX_CARRY_WORDS).
+    cap = lookup_bytes(MCW1_K7, shape, 4, carry_blob_bytes_by_rank=[4 * 0xFFFFFFFF, 0, 0, 0])
+    assert cap[0] == 3812 + 4 * 0xFFFFFFFF and cap[1:] == [3812, 3812, 0]
     for fmt, carry, size in ((MCW1_K7, [2, 0, 0, 0], shape), (MCW1_K7, [0, 0, 0, 4], shape), (MCW1_K7, [-4, 0, 0, 0], shape),
-                             (MCW1_K7, [0, 0, 0], shape), (MCW1_K7, [1 << 32, 0, 0, 0], shape),
+                             (MCW1_K7, [0, 0, 0], shape), (MCW1_K7, [4 * 0xFFFFFFFF + 4, 0, 0, 0], shape),
+                             (MCW1_K7, [4 * 0xFFFFFFFF, 4, 0, 0], shape),
                              ("TESSERA_MCW1_K5_NC", [4, 0, 0, 0], shape), (MCW1_K7, None, [96, 100]),
                              ("TESSERA_MCW1_K8_3_S96_R896", None, shape), ("TESSERA_MCW1_K8_3_S100_NC", None, shape),
                              ("BF16", [0, 0, 0, 0], shape), (BF + "_R1024", [0, 0, 0, 0], shape)):
@@ -10942,6 +10991,12 @@ def test_mcw1_lookup_is_an_input_embedding_format_only(tmp_path):
     _, _, info = _mcw1_frame(MCW1_K7, [64, 256], 1, [8], b"abc")
     units = {EMB + ".weight": EMB}
     assert module_role_formats(info, units) == ({EMB: MCW1_K7}, "bf16_unquantized")
+    for fmt, alpha in ((MCW1_NC, 1.0), ("TESSERA_MCW1_K6_NC_A320", 1.25)):  # kind 0 states its alpha only
+        _, _, nc = _mcw1_frame(fmt, [64, 256], 1, [0], b"abc")
+        assert nc["alpha"] == alpha and "target_bpw" not in nc and module_role_formats(nc, units)[0] == {EMB: fmt}
+        for bad in (dict(nc, target_bpw=4.0), {k: v for k, v in nc.items() if k != "alpha"}, dict(nc, alpha=0.0)):
+            with pytest.raises(ValueError):
+                module_role_formats(bad, units)
     # Only an MCW1 role binds its body fields; every earlier role keeps its digest.
     from prismaquant.pact_campaign_roles import role_shape
     trellis = dict(tensor=EMB + ".weight", role="embed_tokens", rows=64, cols=256, family="TESSERA_BF16", grid="BF16", q256=1024)
@@ -10952,7 +11007,11 @@ def test_mcw1_lookup_is_an_input_embedding_format_only(tmp_path):
                 dict(info, grid="BF16"), dict(info, q256=1024), dict(info, roles=[dict(info["roles"][0], role="lm_head")]),
                 dict(info, roles=[dict(info["roles"][0], q256=1024)]), dict(info, target_bpw=4.001),
                 dict(info, kind=0), dict(info, k_hot=9, k_cold=9), dict(info, cols=255),
-                dict(info, roles=info["roles"] * 2), dict(info, split_row=8)):
+                dict(info, roles=info["roles"] * 2), dict(info, split_row=8), dict(info, kind=True),
+                dict(info, k_hot=True, k_cold=True), dict(info, target_bpw=4), dict(info, alpha=1.0),
+                {k: v for k, v in info.items() if k != "target_bpw"},
+                dict(info, roles=[dict(info["roles"][0], tensor="lm_head.weight")]),
+                dict(info, roles=[dict(info["roles"][0], tensor="model.layers.0.mlp.experts.0.gate_proj.weight")])):
         with pytest.raises(ValueError):
             module_role_formats(bad, units)
 
@@ -10987,7 +11046,7 @@ def test_mcw1_lookup_menu_prices_encoded_carries_on_each_topology(tmp_path, tp, 
     emb = menu([MCW1_K5, MCW1_K7, "BF16"], unified_memory=True)
     assert emb["reference_format"] == MCW1_K5 and emb["resident_bytes_by_rank"][MCW1_K7] == lookup_bytes(MCW1_K7, shape, tp)
     # Stage 1 encoded fewer carries than the K7 rate target and more than the K5 one.
-    carries = {MCW1_K5: [20, 8][:tp] if tp == 2 else [40], MCW1_K7: [128, 64][:tp] if tp == 2 else [96]}
+    carries = {MCW1_K5: [16, 8] if tp == 2 else [40], MCW1_K7: [128, 64] if tp == 2 else [96]}
     catalog = {fmt: {EMB: _mcw1_record(fmt, shape, tp, carries[fmt])} for fmt in carries}
     exact = {fmt: lookup_bytes(fmt, shape, tp, carry_blob_bytes_by_rank=c) for fmt, c in carries.items()}
     assert all(exact[fmt] != emb["resident_bytes_by_rank"][fmt] for fmt in carries)
@@ -11037,22 +11096,74 @@ def test_mcw1_lookup_menu_prices_encoded_carries_on_each_topology(tmp_path, tp, 
     for carry, error in ((None, "carry bytes"), ([c + 4 for c in carries[MCW1_K7]], "resident bytes")):
         with pytest.raises(ValueError, match=error):
             verify_lookup_storage(storage, {EMB: MCW1_K7}, backings, True, carry_blob_bytes_by_rank=carry)
+    # A fixed MCW1 lookup is also checked at Stages 3 and 4, against its served carries.
+    fixed = dict(tensor_parallel=tp, expert_parallel=ep, embedding=dict(
+        owner=EMB, runtime_module=EMB_RT, shape=shape, format=MCW1_K7, entry=emb["entries"][MCW1_K7],
+        resident_bytes_by_rank=emb["resident_bytes_by_rank"][MCW1_K7]))
+    verify_lookup_storage(fixed, {}, backings, True, carry_blob_bytes_by_rank=carries[MCW1_K7])
+    for carry, rows in ((carries[MCW1_K7], [dict(b, byte_count=b["byte_count"] + 1) for b in backings]),
+                        (None, backings)):
+        with pytest.raises(ValueError):
+            verify_lookup_storage(fixed, {}, rows, True, carry_blob_bytes_by_rank=carry)
+    # The canary and Stage 2 joins reconcile the served reference to the carries of its export manifest.
+    from prismaquant.pact_embedding import served_reference_shards
+    _, _, module = _mcw1_frame(MCW1_K5, shape, tp, carries[MCW1_K5])
+    assert list(served_reference_shards(emb, {EMB: module}, world)) == list(world_shards(exact[MCW1_K5], world))
+    assert list(served_reference_shards(emb, {EMB: module}, world)) != list(
+        world_shards(emb["resident_bytes_by_rank"][MCW1_K5], world))
+    with pytest.raises(ValueError, match="carry bytes"):
+        served_reference_shards(emb, {}, world)  # an MCW1 kind 1 reference without its export carries
 
 
 def _mock_c11(monkeypatch, shape, encoded, bump=None):
-    """Stand in for the Tessera C11 producer surface that tessera_supports_mcw1_embedding checks: tessera.mcw1.encode_mcw1
-    and the MCW1 branches of embedding_export.plan_embedding and pack_embedding. ``encoded`` holds the carries of each format."""
+    """Stand in for the merged D12 codec and the locked C11 seams that tessera_supports_mcw1_embedding checks:
+    tessera.mcw1.encode_mcw1 (raw bytes) and decode_mcw1, cached_unit.mcw1_input_identity with MCW1 records, and
+    the MCW1 branches of embedding_export.plan_embedding and pack_embedding(blob, ...). ``encoded`` holds the
+    carries of each format; ``bump`` changes the kind 1 pack record."""
     import sys
     import types
+    import tessera.cached_unit as cached_unit
     import tessera.embedding_export as embedding_export
+    from tessera.tensor_digest import tensor_identity
     from prismaquant import pact_campaign_roles as roles
-    from prismaquant.activation_operators import mcw1_entry_format
+    from prismaquant.activation_operators import mcw1_entry_format, mcw1_fields_format
+    from prismaquant.digests import bytes_sha256hex
 
-    calls = []
+    calls, decoded = [], []
 
-    def encode_mcw1(weight, *, kind, k_hot, k_cold, split_row, target_bpw):
-        calls.append((tuple(weight.shape), kind, k_hot, k_cold, split_row, target_bpw))
-        return SimpleNamespace(blob=bytes([kind, k_hot, k_cold]) * 64, rows=weight.shape[0], columns=weight.shape[1])
+    def encode_mcw1(weight, *, k=None, kind=1, split_row=0, k_hot=None, k_cold=None, alpha=None, target_bpw=None,
+                    scales=None):
+        assert [x is not None for x in (scales, alpha, target_bpw)].count(True) == 1  # D12: exactly one
+        assert (k is None) == bool(split_row) and (split_row or k_hot is k_cold is None)  # D12 mcw1_wire._bands
+        calls.append(dict(k=k, kind=kind, split_row=split_row, k_hot=k_hot, k_cold=k_cold, alpha=alpha, target_bpw=target_bpw))
+        fmt = mcw1_fields_format(kind=kind, k_hot=k_hot or k, k_cold=k_cold or k, split_row=split_row,
+                                 target_bpw=target_bpw, alpha=alpha)
+        return _mcw1_blob(fmt, shape, encoded[fmt])
+
+    def decode_mcw1(blob):
+        decoded.append(bytes(blob))
+        return torch.zeros(*shape, dtype=torch.bfloat16)
+
+    def mcw1_input_identity(weight, unit_name, spec, *, source_identity=None, verify_digests=True):
+        fmt = mcw1_entry_format(spec)
+        rate = dict(target_bpw=spec["target_bpw"]) if spec["kind"] else dict(alpha=spec["alpha"])
+        bands = dict(k_hot=spec.get("k_hot", spec.get("k")), k_cold=spec.get("k_cold", spec.get("k")),
+                     split_row=spec.get("split_row", 0))
+        assert fmt and verify_digests
+        return dict(unit=unit_name.removesuffix(".weight"), source=source_identity or tensor_identity(weight),
+                    recipe=dict(body="MCW1", kind=spec["kind"], **bands, **rate), calibration=None,
+                    encoder_source_sha256=cached_unit.encoder_source_sha256())
+    real_record, real_verify = cached_unit.make_unit_record, cached_unit.verify_cached_unit
+
+    def make_unit_record(blob, identity, *, filename, **kwargs):
+        if bytes(blob[:4]) != b"MCW1":
+            return real_record(blob, identity, filename=filename, **kwargs)
+        return dict(file=filename, blob_sha256=bytes_sha256hex(blob), blob_bytes=len(blob), identity=dict(identity))
+
+    def verify_cached_unit(blob, record, identity, **kwargs):
+        if bytes(blob[:4]) != b"MCW1":
+            return real_verify(blob, record, identity, **kwargs)
+        assert record == make_unit_record(blob, identity, filename=record["file"])
     real_plan, real_pack = embedding_export.plan_embedding, embedding_export.pack_embedding
 
     def plan_embedding(src, shards, config, entry, fit_tp, *, weight_name, **kwargs):
@@ -11060,46 +11171,58 @@ def _mock_c11(monkeypatch, shape, encoded, bump=None):
             return real_plan(src, shards, config, entry, fit_tp, weight_name=weight_name, **kwargs)
         return SimpleNamespace(structure="embedding_gather", owner=weight_name.removesuffix(".weight"), entry=entry)
 
-    def pack_embedding(exported, plan, *, fit_tp, stock_twin, **kwargs):
+    def pack_embedding(blob, plan, *, fit_tp, stock_twin, **kwargs):
         if not isinstance(plan, SimpleNamespace):
-            return real_pack(exported, plan, fit_tp=fit_tp, stock_twin=stock_twin, **kwargs)
+            return real_pack(blob, plan, fit_tp=fit_tp, stock_twin=stock_twin, **kwargs)
+        assert isinstance(blob, bytes)  # C11 packs the raw unit
         fmt = mcw1_entry_format(plan.entry)
-        frame, scheme, info = _mcw1_frame(fmt, shape, fit_tp, encoded[fmt], exported.blob)
+        frame, scheme, info = _mcw1_frame(fmt, shape, fit_tp, encoded[fmt], blob)
         for field, delta in (bump or {}).items() if info["kind"] else ():  # change only the kind 1 pack
             info[field] = None if delta is None else [n + delta for n in info[field]]
         return torch.frombuffer(bytearray(frame), dtype=torch.uint8), scheme, info, None
     module = types.ModuleType("tessera.mcw1")
-    module.encode_mcw1 = encode_mcw1
+    module.encode_mcw1, module.decode_mcw1 = encode_mcw1, decode_mcw1
     monkeypatch.setitem(sys.modules, "tessera.mcw1", module)
-    monkeypatch.setattr(embedding_export, "plan_embedding", plan_embedding)
-    monkeypatch.setattr(embedding_export, "pack_embedding", pack_embedding)
+    for target, name, value in ((cached_unit, "mcw1_input_identity", mcw1_input_identity),
+                                (cached_unit, "make_unit_record", make_unit_record),
+                                (cached_unit, "verify_cached_unit", verify_cached_unit),
+                                (embedding_export, "plan_embedding", plan_embedding),
+                                (embedding_export, "pack_embedding", pack_embedding)):
+        monkeypatch.setattr(target, name, value, raising=False)
     monkeypatch.setattr(roles, "_tessera_mcw1_embedding_capable", lambda: True)
-    return calls
+    return calls, decoded
 
 
 def test_mcw1_wire_embedding_binds_encoded_carries_and_v89_refuses(tmp_path, monkeypatch, put, embedding_inputs):
-    """Contract v89 refuses the live MCW1 encode and export. Under C11 Stage 1 binds the encoded carries, which Stage 2
-    prices to 0 B in place of the Stage 0 estimate; export_plan writes the MCW1 entry and validates the rest on v89."""
+    """Contract v89 refuses the live MCW1 encode and export. Under D12 and C11, Stage 1 binds the encoded carries that its
+    tile headers state, Stage 1 B2 decodes the unit, export-arm stages it, and Stage 2 prices the carries to 0 B in place
+    of the Stage 0 estimate. export_plan writes the MCW1 entry for the input embedding only."""
+    import subprocess
     import tessera.serving_plan as serving_plan
     from prismaquant import pact_campaign_roles as roles
+    from prismaquant.activation_operators import mcw1_recipe_format
+    from prismaquant.pact_campaign_io import embedding_catalog
     from prismaquant.pact_campaign_mixed import lookup_prices
     from prismaquant.pact_campaign_offload import export_arm
     from prismaquant.pact_campaign_plan import _plan_embedding
-    from prismaquant.pact_campaign_wire import wire_embedding
+    from prismaquant.pact_campaign_wire import scored_wires, wire_embedding
     from prismaquant.pact_embedding import lookup_bytes, mcw1_plan_entry
 
     plan = read_pin(tmp_path, embedding_inputs["plan_inputs"])
     config = campaign_json((Path(plan["model"]) / "config.json").read_bytes())
-    shape, key, low = [64, 256], EMB + ".weight", BF + "_R1024"
-    emb = _plan_embedding(dict(candidate_formats=dict(embedding=[MCW1_K7, MCW1_NC, "BF16"]), unified_memory=True), config,
-                          {key: dict(dtype="BF16", shape=shape)}, [], 1)
+    shape, key, low, band = [64, 256], EMB + ".weight", BF + "_R1024", "TESSERA_MCW1_K7_5_S32_R1024"
+    emb = _plan_embedding(dict(candidate_formats=dict(embedding=[MCW1_K7, MCW1_NC, band, "BF16"]), unified_memory=True),
+                          config, {key: dict(dtype="BF16", shape=shape)}, [], 1)
     spec = embedding_inputs | dict(plan_inputs=put("mcw1-plan", plan | dict(embedding=emb, unified_memory=True)))
-    assert not roles.tessera_supports_mcw1_embedding()  # pinned v89: no tessera.mcw1 and no MCW1 body
-    sources = {path: "" for path in (*roles.MCW1_PRODUCER_SURFACE, *roles.MCW1_BODY_SOURCES)}
-    c11 = sources | {("mcw1.py",): "def encode_mcw1(w): pass",
-                     ("embedding_export.py",): "B = 'MCW1'\ndef plan_embedding(): pass\ndef pack_embedding(): pass",
-                     ("resident_pricing.py",): "def mcw1_rank_resident_bytes(): pass\ndef mcw1_estimated_bytes(): pass",
-                     ("serving_plan.py",): "B = 'MCW1'", ("unit_artifact.py",): "M = b'MCW1'", ("serving", "embedding.py"): "B = 'MCW1'"}
+    # The gate needs each D12 and C11 name that PrismaQuant calls; pinned v89 has none of them.
+    assert not roles.tessera_supports_mcw1_embedding() and ("unit_artifact.py",) not in roles.MCW1_BODY_SOURCES
+    c11 = {("mcw1.py",): "def encode_mcw1(w): pass\ndef decode_mcw1(b): pass",
+           ("mcw1_wire.py",): "def parse_mcw1(b): pass\ndef mcw1_slice_resident_bytes(b, s, e): pass",
+           ("cached_unit.py",): "def mcw1_input_identity(w, u, s): pass",
+           ("embedding_export.py",): "B = 'MCW1'\ndef plan_embedding(): pass\ndef pack_embedding(): pass",
+           ("resident_pricing.py",): "def mcw1_rank_resident_bytes(): pass\ndef mcw1_estimated_bytes(): pass",
+           ("serving_plan.py",): "B = 'MCW1'", ("serving", "embedding.py"): "B = 'MCW1'"}
+    assert c11.keys() == {*roles.MCW1_PRODUCER_SURFACE, *roles.MCW1_BODY_SOURCES}
     assert roles._parse_mcw1_sources(c11) and not any(roles._parse_mcw1_sources(c11 | {path: ""}) for path in c11)
     with pytest.raises(ValueError, match="Tessera C11"):
         wire_embedding(spec, tmp_path, tmp_path / "v89")
@@ -11108,9 +11231,25 @@ def test_mcw1_wire_embedding_binds_encoded_carries_and_v89_refuses(tmp_path, mon
         export_arm(arm, tmp_path, tmp_path / "v89-arm")
     export_plan(arm, tmp_path, tmp_path / "v89-plan")  # v89 validates each other entry
     assert json.loads((tmp_path / "v89-plan" / "plan.json").read_bytes())[key] == mcw1_plan_entry(MCW1_K7)
-    # Tessera C11: the encoder writes fewer carry bytes than the K7 rate target asks.
-    encoded = {MCW1_K7: [24], MCW1_NC: [0]}
-    calls = _mock_c11(monkeypatch, shape, encoded)
+    # WIRE.md D6 in a materialized plan: the head block, an MTP module and a fixed frame refuse an MCW1 body.
+    inputs, entry = read_pin(tmp_path, arm["plan_inputs"]), mcw1_plan_entry(MCW1_K7)
+    fixed_topology = put("mcw1-fixed-topology", dict(blocks=[], fixed_wire_manifest={"lm_head": MCW1_K7}))
+    for name, changes, reason in (
+            ("head", dict(assignment=put("mcw1-head", {"lm_head": MCW1_K7, EMB: MCW1_K7})), "outside menu"),
+            ("mtp-format", dict(plan_inputs=put("mcw1-mtp-format", dict(inputs, mtp_plan=dict(
+                inputs["mtp_plan"], formats={MTP: MCW1_K7})))), "excludes MTP format"),
+            ("mtp-entry", dict(plan_inputs=put("mcw1-mtp-entry", dict(inputs, mtp_plan=dict(
+                inputs["mtp_plan"], entries={MTP + ".weight": entry})))), "only the input embedding"),
+            ("fixed", dict(topology=fixed_topology, assignment=put("mcw1-fixed-assignment", {EMB: MCW1_K7}),
+                           plan_inputs=put("mcw1-fixed", dict(inputs, topology_sha256=fixed_topology["sha256"],
+                                                               fixed_members={"lm_head": ["lm_head"]},
+                                                               fixed_entries={"lm_head.weight": entry}))), "catalog format")):
+        with pytest.raises(ValueError, match=reason):
+            export_plan(arm | changes, tmp_path, tmp_path / f"d6-{name}")
+    # D12 and C11: encode_mcw1 returns the unit; Stage 1 binds the carries its tile headers state.
+    encoded = {MCW1_K7: [24], MCW1_NC: [0], band: [16]}
+    calls, decoded = _mock_c11(monkeypatch, shape, encoded)
+    assert roles.tessera_supports_mcw1_embedding()
     with pytest.raises(ValueError, match="refuses its own MCW1 plan entry"):
         export_plan(arm, tmp_path, tmp_path / "c11-v89-validator")
     seen, real = [], serving_plan.validate_serving_plan
@@ -11125,27 +11264,22 @@ def test_mcw1_wire_embedding_binds_encoded_carries_and_v89_refuses(tmp_path, mon
     directory = tmp_path / "lookups"
     ref = wire_embedding(spec, tmp_path, directory)
     catalog = read_pin(directory, ref)["catalog"]
-    assert set(catalog) == {MCW1_K7, MCW1_NC} and sorted(c[1:] for c in calls) == [(0, 6, 6, 0, None), (1, 7, 7, 0, 4.0)]
+    none = dict(k=None, k_hot=None, k_cold=None, split_row=0, alpha=None, target_bpw=None)
+    assert set(catalog) == set(encoded) and sorted(calls, key=codec.sha256) == sorted((
+        none | dict(k=7, kind=1, target_bpw=4.0), none | dict(k=6, kind=0, alpha=1.0),
+        none | dict(kind=1, k_hot=7, k_cold=5, split_row=32, target_bpw=4.0)), key=codec.sha256)
     for fmt, carry in encoded.items():
         row = catalog[fmt][EMB]
         exact = lookup_bytes(fmt, shape, 1, carry_blob_bytes_by_rank=carry)
         assert row["frame"]["carry_blob_bytes_by_rank"] == carry and row["frame"]["resident_bytes_by_rank"] == exact
-        assert row["identity"]["recipe"] == mcw1_plan_entry(fmt) and row["identity"]["unit"] == EMB
+        assert mcw1_recipe_format(row["identity"]["recipe"]) == fmt and row["identity"]["unit"] == EMB
         assert file_sha256hex(directory / row["file"]) == row["blob_sha256"] == row["source_wire_sha256"]
-        assert (exact != emb["resident_bytes_by_rank"][fmt]) == (fmt == MCW1_K7)
-    # Stage 1 B2 decodes the wire through Tessera's unit reader (C11 reads the MCW1 container) against the same source.
-    import subprocess
-    import tessera.unit_artifact as unit_artifact
-    from prismaquant.pact_campaign_io import embedding_catalog
-    from prismaquant.pact_campaign_wire import scored_wires
+        assert (exact != emb["resident_bytes_by_rank"][fmt]) == (fmt != MCW1_NC)
+    # Stage 1 B2 decodes the unit with D12 decode_mcw1 against the same source weight.
     wired = dict(spec, embedding_wire=dict(ref, path=str(directory / ref["path"])))
     assert embedding_catalog(read_pin(tmp_path, spec["plan_inputs"]), wired, tmp_path)[1] == catalog
     source = load_file(Path(plan["model"]) / "model.safetensors")[key]
-    decoded = []
-    with monkeypatch.context() as patch:
-        patch.setattr(unit_artifact, "read_unit_artifact",
-                      lambda raw, device=None: decoded.append(bytes(raw)) or torch.zeros(*shape, device=device))
-        renders, cells = scored_wires({EMB: source}, [MCW1_K7], directory, catalog, {EMB: key}, {})
+    _, cells = scored_wires({EMB: source}, [MCW1_K7], directory, catalog, {EMB: key}, {})
     assert decoded == [(directory / catalog[MCW1_K7][EMB]["file"]).read_bytes()]
     assert cells[EMB][MCW1_K7] == dict(shape=shape, wire_sha256=catalog[MCW1_K7][EMB]["blob_sha256"])
     # export-arm stages the encoded MCW1 unit, fits it to the TP ranks and writes the MCW1 plan entry.
@@ -11167,17 +11301,18 @@ def test_mcw1_wire_embedding_binds_encoded_carries_and_v89_refuses(tmp_path, mon
     (cmd, planned, cached), = exported
     assert cmd[cmd.index("--fit-tp-size") + 1] == "1" and planned[key] == mcw1_plan_entry(MCW1_K7)
     unit = cached["units"][EMB]
-    assert unit["identity"]["recipe"] == mcw1_plan_entry(MCW1_K7) and unit["blob_sha256"] == catalog[MCW1_K7][EMB]["blob_sha256"]
+    assert mcw1_recipe_format(unit["identity"]["recipe"]) == MCW1_K7 and unit["blob_sha256"] == catalog[MCW1_K7][EMB]["blob_sha256"]
     # Stage 2 prices the encoded carries: the census and each lookup option hold them, to 0 B.
     exact = lookup_bytes(MCW1_K7, shape, 1, carry_blob_bytes_by_rank=[24])
     _, receipt, _ = _lookup_receipt(tmp_path, 1, 1, exact, "wired")
     costs = {EMB: {fmt: dict(shape=shape, b2=1, wire_sha256=catalog[fmt][EMB]["blob_sha256"]) for fmt in encoded}
              | {"BF16": dict(shape=shape, b2=0, wire_sha256=None)}}
     lookup, _, options, _ = lookup_prices(dict(emb, owner=EMB, runtime_module=EMB_RT), receipt, costs, catalog, True)
-    assert [list(o.resident_bytes) for o in options[:2]] == [exact, lookup_bytes(MCW1_NC, shape, 1)]
-    assert lookup["carry_blob_bytes_by_rank"] == {MCW1_K7: [24]}
-    # A pack whose rank bytes disagree with its carries, or that drops the kind 1 carries, is refused.
-    for bump in (dict(resident_bytes_by_rank=1), dict(carry_blob_bytes_by_rank=4), dict(carry_blob_bytes_by_rank=None)):
+    assert [list(o.resident_bytes) for o in options[:3]] == [
+        exact, lookup_bytes(MCW1_NC, shape, 1), lookup_bytes(band, shape, 1, carry_blob_bytes_by_rank=[16])]
+    assert lookup["carry_blob_bytes_by_rank"] == {MCW1_K7: [24], band: [16]}
+    # A pack whose rank bytes or carries disagree with the unit's tile headers, or that drops its carries, is refused.
+    for bump in (dict(resident_bytes_by_rank=1), dict(carry_blob_bytes_by_rank=8), dict(carry_blob_bytes_by_rank=None)):
         with monkeypatch.context() as patch:
             _mock_c11(patch, shape, encoded, bump)
             with pytest.raises(ValueError, match="carry pricing"):

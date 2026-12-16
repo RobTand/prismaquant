@@ -131,17 +131,20 @@ def test_host_lookup_needs_a_discrete_gpu(monkeypatch):
 
 
 MCW1_CASES = {
-    "TESSERA_MCW1_K5_R768": ((1, 5, 5, 0, 768), dict(kind=1, k=5, target_bpw=3.0)),
-    "TESSERA_MCW1_K7_R1024": ((1, 7, 7, 0, 1024), dict(kind=1, k=7, target_bpw=4.0)),
-    "TESSERA_MCW1_K6_NC": ((0, 6, 6, 0, None), dict(kind=0, k=6)),
-    "TESSERA_MCW1_K8_3_S100_R896": ((1, 8, 3, 100, 896), dict(kind=1, k_hot=8, k_cold=3, split_row=100, target_bpw=3.5)),
-    "TESSERA_MCW1_K1_2_S7_NC": ((0, 1, 2, 7, None), dict(kind=0, k_hot=1, k_cold=2, split_row=7)),
+    "TESSERA_MCW1_K5_R768": ((1, 5, 5, 0, 768, None), dict(kind=1, k=5, target_bpw=3.0)),
+    "TESSERA_MCW1_K7_R1024": ((1, 7, 7, 0, 1024, None), dict(kind=1, k=7, target_bpw=4.0)),
+    "TESSERA_MCW1_K6_NC": ((0, 6, 6, 0, None, 256), dict(kind=0, k=6, alpha=1.0)),
+    "TESSERA_MCW1_K6_NC_A320": ((0, 6, 6, 0, None, 320), dict(kind=0, k=6, alpha=1.25)),
+    "TESSERA_MCW1_K8_3_S100_R896": ((1, 8, 3, 100, 896, None),
+                                    dict(kind=1, k_hot=8, k_cold=3, split_row=100, target_bpw=3.5)),
+    "TESSERA_MCW1_K1_2_S7_NC": ((0, 1, 2, 7, None, 256), dict(kind=0, k_hot=1, k_cold=2, split_row=7, alpha=1.0)),
 }
 MCW1_MALFORMED = ("TESSERA_MCW1", "TESSERA_MCW1_K0_R768", "TESSERA_MCW1_K9_R768", "TESSERA_MCW1_K10_NC",
                   "TESSERA_MCW1_K7_7_S100_R1024", "TESSERA_MCW1_K7_5_S0_R1024", "TESSERA_MCW1_K07_R1024",
                   "TESSERA_MCW1_K7_R01024", "TESSERA_MCW1_K7_R0", "TESSERA_MCW1_K7_R1024@bf16_unquantized",
                   "TESSERA_MCW1_K7_R1024_S16", "TESSERA_MCW1_K7_X", "TESSERA_MCW1_K7_7_S10_NC", "TESSERA_MCW1_K7",
-                  "TESSERA_MCW1_K7_5_S010_NC", "TESSERA_MCW1_K7_NC_R1024", "tessera_mcw1_k7_r1024")
+                  "TESSERA_MCW1_K7_5_S010_NC", "TESSERA_MCW1_K7_NC_R1024", "tessera_mcw1_k7_r1024",
+                  "TESSERA_MCW1_K6_NC_A256", "TESSERA_MCW1_K6_NC_A0", "TESSERA_MCW1_K6_NC_A0320", "TESSERA_MCW1_K7_R1024_A320")
 
 
 def test_mcw1_grammar_plan_entry_and_tier_admission():
@@ -154,7 +157,8 @@ def test_mcw1_grammar_plan_entry_and_tier_admission():
     for name, (fields, entry) in MCW1_CASES.items():
         spec = parse_mcw1_format(name)
         assert spec == Mcw1Spec(*fields) and format_mcw1_name(spec) == name and is_mcw1_format(name)
-        assert spec.target_bpw == entry.get("target_bpw") and has_variable_resident_bytes(name) == (spec.kind == 1)
+        assert spec.target_bpw == entry.get("target_bpw") and spec.alpha == entry.get("alpha")
+        assert has_variable_resident_bytes(name) == (spec.kind == 1)
         assert mcw1_plan_entry(name) == dict(body="MCW1", **entry, tp_axis="column") and mcw1_entry_format(mcw1_plan_entry(name)) == name
         assert not {"grid", "q256", "passthrough", "placement"} & mcw1_plan_entry(name).keys()
         assert tiers.format_operator(name) == (BF, "bf16_unquantized") and tiers.format_family(name) == BF
@@ -164,8 +168,12 @@ def test_mcw1_grammar_plan_entry_and_tier_admission():
         for check in (parse_mcw1_format, tiers.format_operator, mcw1_plan_entry):
             with pytest.raises(ValueError):
                 check(name)
-    # Each entry must be exactly the entry of its format: no trellis field, no missing rate, no foreign k.
-    for entry in (dict(mcw1_plan_entry("TESSERA_MCW1_K5_R768"), grid="BF16"), dict(body="MCW1", kind=1, k=5, tp_axis="column"),
+    # Each entry must be exactly the entry of its format: no trellis field, no missing rate, no foreign k, no boolean.
+    nc, k7 = mcw1_plan_entry("TESSERA_MCW1_K6_NC"), mcw1_plan_entry("TESSERA_MCW1_K7_R1024")
+    for entry in (dict(nc, kind=False), dict(k7, kind=True), dict(k7, k=True), dict(k7, target_bpw=4),
+                  dict(nc, alpha=1), {k: v for k, v in nc.items() if k != "alpha"}, dict(nc, alpha=0.0),
+                  dict(nc, alpha=-1.0), dict(k7, alpha=1.0), dict(nc, alpha=float("inf")),
+                  dict(mcw1_plan_entry("TESSERA_MCW1_K1_2_S7_NC"), split_row=True),dict(mcw1_plan_entry("TESSERA_MCW1_K5_R768"), grid="BF16"), dict(body="MCW1", kind=1, k=5, tp_axis="column"),
                   dict(body="MCW1", kind=0, k=6, target_bpw=3.0, tp_axis="column"), dict(body="MCW1", kind=0, k=9, tp_axis="column"),
                   dict(body="MCW1", kind=1, k=7, target_bpw=4.001, tp_axis="column"),
                   dict(body="MCW1", kind=0, k_hot=3, k_cold=3, split_row=4, tp_axis="column"),

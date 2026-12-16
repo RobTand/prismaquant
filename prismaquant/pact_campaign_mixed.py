@@ -13,7 +13,7 @@ from .pact_campaign_io import catalog_roles, require, role_digest
 from .pact_campaign_plan import assignment_tag, embedding_format_entry, format_entry
 from .pact_embedding import (
     HOST_BF16_FORMAT, embedding_menu, has_variable_resident_bytes, is_raw_embedding_format, lookup_bytes, lookup_cost,
-    lookup_wire_bytes, lookup_world_bytes, lookup_world_host_bytes, rank_bytes, stock_lookup_owners,
+    lookup_wire_bytes, lookup_world_bytes, lookup_world_host_bytes, rank_bytes, recipe_states_format, stock_lookup_owners,
 )
 from .pact_v2_block import BlockOption, OperatorUse
 from .pact_wire_catalog import stored_bytes
@@ -227,7 +227,7 @@ def lookup_prices(emb, receipt, costs, catalog, unified_memory=None):
                     "embedding carry bytes differ from the encoded resident bytes")
             require(record["identity"]["unit"] == owner and record["identity"]["source"]["shape"] == emb["shape"]
                     and emb["entries"][fmt] == embedding_format_entry(fmt)
-                    and emb["entries"][fmt].items() <= record["identity"]["recipe"].items()
+                    and recipe_states_format(record["identity"]["recipe"], emb["entries"][fmt], fmt)
                     and record["blob_sha256"] == cost["wire_sha256"]
                     and frame["container_bytes"] == lookup_wire_bytes(fmt, emb["shape"], blobs[fmt])
                     and is_sha256hex(frame["wire_digests"][owner + ".wire_bytes"]),

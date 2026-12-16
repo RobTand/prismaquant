@@ -97,6 +97,13 @@ def mcw1_plan_entry(name) -> dict:
     return dict(body="MCW1", kind=spec.kind, **k, **spec.rate(), tp_axis="column")
 
 
+def mcw1_recipe_format(recipe) -> str:
+    """The format of a C11 cached-unit recipe: body MCW1 with its band fields and one rate field."""
+    if recipe.get("body") != "MCW1":
+        raise ValueError(f"invalid MCW1 recipe {recipe!r}")
+    return mcw1_fields_format(**{k: recipe.get(k) for k in ("kind", "k_hot", "k_cold", "split_row", "target_bpw", "alpha")})
+
+
 def mcw1_entry_format(entry) -> str:
     """The MCW1 format of a plan entry that is exactly its ``mcw1_plan_entry``."""
     k = entry.get("k")

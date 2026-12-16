@@ -4,7 +4,8 @@ import struct
 from .activation_operators import (
     HOST_BF16_FORMAT, MCW1_BLOCK_WEIGHTS, MCW1_FAMILY, MCW1_GUARD_BYTES, MCW1_K_MAX, MCW1_TILE_WEIGHTS,
     RAW_EMBEDDING_FORMATS, base_rate_format, candidate_activation, candidate_scale_group_k, format_mcw1_name,
-    grid_family, has_variable_resident_bytes, is_mcw1_format, mcw1_plan_entry, parse_mcw1_format, validate_pact_rate,
+    grid_family, has_variable_resident_bytes, is_mcw1_format, mcw1_plan_entry, mcw1_recipe_format, parse_mcw1_format,
+    validate_pact_rate,
 )
 from .model_structure_metadata import checkpoint_capabilities, declared_checkpoint_capabilities
 
@@ -388,6 +389,11 @@ def lookup_wire_bytes(fmt, shape, blob_bytes):
     return blob_bytes + frame_bytes(["embed_tokens"])
 
 
+def recipe_states_format(recipe, entry, fmt):
+    """A cached unit's recipe states its lookup format: the plan entry fields, or the C11 MCW1 fields."""
+    return mcw1_recipe_format(recipe) == fmt if is_mcw1_format(fmt) else entry.items() <= recipe.items()
+
+
 def lookup_cost(costs, emb, fmt):
     """The B2 row of one lookup format. A host lookup serves the measured raw BF16 bytes unchanged."""
     rows = costs[emb["owner"]]
@@ -450,6 +456,12 @@ def module_carry_bytes(module):
     """The carry payload bytes of each rank that an MCW1 manifest module states. A kind 0 body has none."""
     carry, ranks = module.get("carry_blob_bytes_by_rank"), module.get("resident_bytes_by_rank")
     return [0] * len(ranks) if carry is None and module.get("kind") == 0 and isinstance(ranks, list) else carry
+
+
+def served_reference_shards(emb, modules, world):
+    """The bytes of the reference lookup on each world rank of an export: the manifest carries of MCW1 kind 1."""
+    fmt = reference_format(emb)
+    return world_shards(encoded_rank_bytes(emb, fmt, module_carry_bytes(modules.get(emb["owner"], {}))), world)
 
 
 def encoded_rank_bytes(emb, fmt, carry_blob_bytes_by_rank=None):

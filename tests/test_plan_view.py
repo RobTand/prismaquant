@@ -472,7 +472,7 @@ def test_mcw1_lookup_reads_stage0_pricing_then_the_encoded_carries() -> None:
                   roles=[dict(tensor=EMB + ".weight", role="embed_tokens", rows=256, cols=128)])
     prices = {QKV: [1200, 1200], HEAD: [2400, 2400]}
     served, raw_lookup = deepcopy(manifest), deepcopy(manifest)
-    served["modules"][EMB] = module
+    served["modules"][EMB], served["totals"] = module, {"per_rank": {"tp_size": 2}}  # export-arm --fit-tp-size 2
     raw_lookup["modules"].pop(EMB)
     view = PlanView(dyn, manifest=served, resident_by_rank=prices)
     assert {u.name: u for u in view.deployed_units()}[EMB].format == fmt
@@ -483,10 +483,15 @@ def test_mcw1_lookup_reads_stage0_pricing_then_the_encoded_carries() -> None:
                            (dict(resident_bytes_by_rank=[8013, 7996]), "carry pricing"),
                            (dict(resident_bytes_resident_mode=whole + 1), "carry pricing"),
                            (dict(carry_blob_bytes_by_rank=None), "carry bytes"),
-                           (dict(q256=1024), "MCW1"), (dict(kind=0), "MCW1")):
+                           (dict(resident_bytes_by_rank=[whole]), "TP fit"),  # a whole table where TP2 was fitted
+                           (dict(q256=1024), "MCW1"), (dict(kind=0), "MCW1"), (dict(kind=True), "MCW1"),
+                           (dict(roles=[dict(module["roles"][0], tensor="lm_head.weight")]), "MCW1")):
         changed = deepcopy(served)
         changed["modules"][EMB].update(change)
         if change.get("carry_blob_bytes_by_rank", 0) is None:
             del changed["modules"][EMB]["carry_blob_bytes_by_rank"]
         with pytest.raises(ValueError, match=reason):
             PlanView(dyn, manifest=changed, resident_by_rank=prices)
+    for totals in ({}, {"per_rank": {"tp_size": 1}}):  # an MCW1 export is fitted to the TP ranks
+        with pytest.raises(ValueError, match="TP fit"):
+            PlanView(dyn, manifest=dict(served, totals=totals), resident_by_rank=prices)
