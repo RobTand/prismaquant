@@ -1784,6 +1784,11 @@ def test_capture_mtp_hessians_collection_wire_mtp_and_export_arm(tmp_path, monke
     assert len(grouped_calls) == 1 and grouped_calls[0] is built_mtp[0].layers[0].mlp.experts
     assert built_mtp[0].seen_inv_freq.dtype == torch.float32 and torch.equal(built_mtp[0].seen_inv_freq, expected_inv_freq)
     mtp_ref_path, body_ref_path = mtp_out / "hessian_capture.references.json", body_out / "hessian_capture.references.json"
+    draft = campaign_json((mtp_out / "hessians.json").read_bytes())
+    layer = dict(visited_experts=2, total_experts=2, zero_visit_experts=0, min=2, p5=2., median=2., p95=2., max=2)
+    assert draft["routed_expert_coverage"] == dict(layers={"mtp.layers.0.mlp.experts": layer}, total=layer)
+    assert draft["resolved_moe_hessian_eps"] is None
+    assert "routed_expert_coverage" not in campaign_json((body_out / "hessians.json").read_bytes())
     with open_hessian_reference(mtp_ref_path) as owner:
         assert owner.counts["mtp.layers.0.self_attn.o_proj"] == 4 and owner.provenance["experts_implementation"] == "prismaquant_grouped"
         expected_x = (body.embed_tokens(fit[:, 1:]) + body.embed_tokens(fit[:, :-1])).reshape(-1, d).float()

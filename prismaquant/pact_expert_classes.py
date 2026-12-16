@@ -12,7 +12,7 @@ from tessera.resident_pricing import pricing_backend
 
 from .activation_operators import e2m1_multiclass_supported, routed_scale_class
 from .commingling_receipt import ScaleRung, expert_role_indices
-from .pact_campaign_roles import PROJECTIONS, format_lane
+from .pact_campaign_roles import PROJECTIONS, format_lane, routed_class_limit
 from .pact_continuous_surface import Choice, continuous_domain
 from .pact_v2_mixed_domain import _projection_layout, profile_metadata, routed_layouts, routed_stack_price
 from .tessera_formats import get_tessera_family
@@ -145,8 +145,7 @@ class ExpertPartition:
 
 def prepare_expert_partition(curves, storage: RoutedStorage, *, max_classes, with_relaxation=False):
     """Prepare one stack's loss and resident tables for repeated KKT prices."""
-    if type(max_classes) is not int or not 1 <= max_classes <= 4:
-        raise ValueError("max_classes must be in [1, 4]")
+    routed_class_limit(max_classes)
     if max_classes > 1 and (storage.platform != "sm_121" or (
             storage.family == "TESSERA_E2M1_K2" and not e2m1_multiclass_supported())):
         raise ValueError("multi-class planning requires a supported sm_121 routed kernel")
@@ -247,7 +246,7 @@ def _prepare_partition(triples, storage, max_classes, allowed13, allowed2):
 
 
 def _class_cuts(left, right, limit, fees):
-    """Price distinct openings. With at most four spans, only five patterns can reopen a class."""
+    """Price each distinct profile once, even when disjoint spans use it."""
     c13, r13 = _interval_minima(*left)
     c2, r2 = _interval_minima(*right)
     costs = c13 + c2
@@ -261,14 +260,27 @@ def _class_cuts(left, right, limit, fees):
         ends = paths.argmin(axis=1)
         parents.append(ends)
         suffix.append(paths[np.arange(n+1), ends])
-        if k in fees and suffix[k][0] + fees[k] < best:
-            best = suffix[k][0] + fees[k]
+        if suffix[k][0] < best:
             spans, start = [], 0
             for previous in reversed(parents):
                 end = previous[start]
                 spans.append((start, end, r13[start,end], r2[start,end]))
                 start = end
-            yield spans
+            total = suffix[k][0] + fees[len({(a,b) for _,_,a,b in spans})]
+            if total < best:
+                best = total
+                yield spans
+
+    # Equal multi-class fees make the best cut at each span count sufficient.
+    # Otherwise number profiles in first-use order and merge adjacent equal spans.
+    def reopenings(k, pattern=(0, 1)):
+        if len(pattern) == k:
+            if len(set(pattern)) < k:
+                yield pattern
+            return
+        for label in range(min(len(fees), max(pattern) + 2)):
+            if label != pattern[-1]:
+                yield from reopenings(k, (*pattern, label))
 
     def partitions(start, remaining, spent):
         if remaining == 1:
@@ -279,9 +291,10 @@ def _class_cuts(left, right, limit, fees):
             for rest in partitions(end, remaining-1, spent+costs[start,end]):
                 yield ((start,end), *rest)
 
-    for pattern in ("ABA", "ABAB", "ABAC", "ABCA", "ABCB"):
+    cheapest = min((fee for count, fee in fees.items() if count > 1), default=np.inf)
+    for pattern in (p for k in range(3, limit+1) if suffix[k][0] + cheapest < best for p in reopenings(k)):
         count, k = len(set(pattern)), len(pattern)
-        if k > limit or count not in fees or suffix[k][0] + fees[count] >= best:
+        if suffix[k][0] + fees[count] >= best:
             continue
         for spans in partitions(0, k, fees[count]):
             total, rates = fees[count], {}

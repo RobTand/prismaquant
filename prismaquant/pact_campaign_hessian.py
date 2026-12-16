@@ -18,8 +18,10 @@ from tempfile import TemporaryFile
 from threading import Lock
 from types import CodeType, SimpleNamespace
 from unittest.mock import patch
+import warnings
 from weakref import ref
 
+import numpy as np
 import torch
 from torch.nn.modules import module as nn_module
 from safetensors import safe_open
@@ -30,6 +32,7 @@ from tessera.tensor_digest import tensor_identity
 
 from . import grouped_experts, tessera_calibration_cache as cache
 from .activation_cache_io import SerializedEntryDigest, bounded_cpu_float32_isfinite, release_activation_cache_file_pages, write_activation_cache_entry
+from .commingling_receipt import expert_role_indices
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256digest, indent2_json_file_bytes
 from .dev_mode import CERTIFIED_VALUE, DEV_MODE_ENV
 from .file_identity import file_stat_signature
@@ -141,6 +144,9 @@ def _fit_preflight(source, plan, groups, spec, output):
     require(keys, "empty Hessian unit roster")
     if routed_hessian_policy(spec):
         _moe_hessian_budget(spec, routed)
+    elif plan.get("stacks"):
+        warnings.warn("MoE Hessian capture without moe_hessian_eps uses legacy shared-population Grams. "
+                      "Set moe_hessian_eps='default' (0.10) or an explicit blend fraction.", stacklevel=2)
     rows = spec.get("max_act_rows", 1)
     sizes = [_fit_entry_bytes(cols, rows) for _, cols in shapes.values()]
     largest = _write_bytes(max(cols for _, cols in shapes.values()), rows)
@@ -1294,7 +1300,29 @@ def _sync_capture(output):
         os.close(fd)
 
 
-def _publish_fit_reference(output, final_output, *, spec, calibration, counts, identities, census, manifest, max_file, hout=None):
+def _routed_coverage(stacks, members, keys, counts):
+    """Each down row is one routed visit. Streamed gate/up counts include every layer token."""
+    if not stacks:
+        return None
+
+    def summary(rows):
+        visited = sum(n > 0 for n in rows)
+        p5, median, p95 = np.percentile(rows, [5, 50, 95], method="linear").tolist()
+        return dict(visited_experts=visited, total_experts=len(rows), zero_visit_experts=len(rows) - visited,
+                    min=min(rows), p5=p5, median=median, p95=p95, max=max(rows))
+
+    visits = {}
+    for name, stack in stacks.items():
+        roles = tuple(members[name])
+        rows = [counts[keys[roles[down]]] for _, _, down in expert_role_indices(roles)]
+        require(rows and len(rows) == stack.get("experts", len(rows)), f"incomplete routed visits at {name}")
+        visits[name] = rows
+    return dict(layers={name: summary(rows) for name, rows in visits.items()},
+                total=summary([n for rows in visits.values() for n in rows]))
+
+
+def _publish_fit_reference(output, final_output, *, spec, calibration, counts, identities, census, manifest, max_file,
+                           coverage, hout=None):
     output = output.resolve()
     meta = {name: torch.empty(item["shape"], dtype=torch.float32, device="meta") for name, item in identities.items()}
     policy = dict(schema=LOAD_SCHEMA, max_metadata_bytes=MAX_METADATA_BYTES, max_file_bytes=max_file,
@@ -1316,10 +1344,15 @@ def _publish_fit_reference(output, final_output, *, spec, calibration, counts, i
         raise ValueError(f"Tessera refused the fit Hessian reference: {error}") from error
     validation.unlink()
     ref = write(output, "hessian_capture.references.json", indent2_json_file_bytes(descriptor | published_paths))
-    write(output, "hessians.json", codec.encoded(dict(inputs=spec, capture_manifest=manifest, census=census,
-                                                      hessian_reference=ref, **({"hout_diags": hout} if hout else {}))))
+    receipt = dict(inputs=spec, capture_manifest=manifest, census=census, hessian_reference=ref)
+    if coverage or "moe_hessian_eps" in calibration:
+        receipt["resolved_moe_hessian_eps"] = calibration.get("moe_hessian_eps")
+    if coverage:
+        receipt["routed_expert_coverage"] = coverage
     if hout:
+        receipt["hout_diags"] = hout
         write(output, "hout_diags.pin.json", codec.encoded(hout))
+    write(output, "hessians.json", codec.encoded(receipt))
     write(output, "hessian_capture.pin.json", codec.encoded(ref))
 
 
@@ -1395,8 +1428,9 @@ def capture_hessians(spec, base, output, *, final_output, device="cuda"):
         identity["unrouted_experts"] = unrouted
     manifest = cache.validate_capture_contract(dict(schema=cache.SCHEMA, status="complete", identity=identity, entries=entries))
     record = write(output, "capture_manifest.json", codec.encoded(manifest))
+    coverage = _routed_coverage(plan["stacks"], {b["module"]: b["members"] for b in blocks}, keys, counts)
     _publish_fit_reference(output, final_output, spec=spec, calibration=calibration, counts=counts, identities=identities,
-                           census=census, manifest=record, max_file=max_file, hout=hout)
+                           census=census, manifest=record, max_file=max_file, hout=hout, coverage=coverage)
     _sync_capture(output)
 
 
@@ -1704,6 +1738,7 @@ def capture_mtp_hessians(spec, base, output, *, final_output, device="cuda"):
         identity["unrouted_experts"] = unrouted
     manifest = cache.validate_capture_contract(dict(schema=cache.SCHEMA, status="complete", identity=identity, entries=entries))
     record = write(output, "capture_manifest.json", codec.encoded(manifest))
+    coverage = _routed_coverage(mtp_plan["stacks"], mtp_plan["members"], keys, counts)
     _publish_fit_reference(output, final_output, spec=spec, calibration=calibration, counts=counts, identities=identities,
-                           census=census, manifest=record, max_file=max_file, hout=hout)
+                           census=census, manifest=record, max_file=max_file, hout=hout, coverage=coverage)
     _sync_capture(output)

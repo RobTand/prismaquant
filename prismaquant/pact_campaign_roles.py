@@ -17,6 +17,7 @@ from .pact_platform_tiers import TIER_ORDER as EDITIONS, format_family, resolve_
 
 _FORMAT = re.compile(r"(TESSERA_(?:BF16_K1|E4M3_K1|E2M1_K2))_R([1-9][0-9]*)(?:_S[1-9][0-9]*)?(?:@([a-z0-9_]+))?")
 PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
+MAX_ROUTED_CLASSES = 8
 OPTIONAL_HEADS = ("vision", "mtp")
 QWEN_VL = frozenset(arch for spec in declared_checkpoint_capabilities() if spec.serving.require_mtp_wire_lookup
                     for arch in spec.serving.vision_architectures)
@@ -546,6 +547,12 @@ def block_format_key(role_formats):
 def mixed_representative(formats):
     """The catalog representative must carry the strictest tier of any member."""
     return min(formats, key=lambda fmt: (tier_admits("fp8", fmt), fmt))
+
+
+def routed_class_limit(max_classes):
+    if type(max_classes) is not int or not 1 <= max_classes <= MAX_ROUTED_CLASSES:
+        raise ValueError(f"max_classes must be in [1, {MAX_ROUTED_CLASSES}]")
+    return max_classes
 
 
 def routed_rungs(entries):

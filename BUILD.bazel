@@ -6520,6 +6520,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_cache_io",
+        ":prismaquant/commingling_receipt",
         ":prismaquant/dev_mode",
         ":prismaquant/digests",
         ":prismaquant/exact_activation_contract",
@@ -6545,6 +6546,7 @@ pq_py_library(
         ":prismaquant/tessera_calibration_cache",
         ":prismaquant/vendored/__init__",
         ":prismaquant/vendored/registration",
+        "@pq_pip//numpy",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
