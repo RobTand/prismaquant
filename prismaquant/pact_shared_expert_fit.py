@@ -250,8 +250,8 @@ def _fit_output(path):
 
 def main(argv=None):
     import argparse
-    import json
     from safetensors.torch import load_file, save_file
+    from .digests import DIRECT_ASCII_INDENT2_STRICT
 
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("weights", "train", "eval", "output", "receipt"):
@@ -279,8 +279,7 @@ def main(argv=None):
             require(args.receipt.resolve() != args.output.resolve(), "receipt and output paths must differ")
             receipt = dict(schema=SCHEMA, weight_key=args.weight_key, shape=list(old.shape), dtype=str(old.dtype),
                            config=asdict(config), diagnostics=result.diagnostics.to_dict())
-            with path.open("w", encoding="utf-8") as stream:
-                json.dump(receipt, stream, indent=2, sort_keys=True, allow_nan=False)
+            path.write_bytes(DIRECT_ASCII_INDENT2_STRICT.encoded(receipt))
         with _fit_output(args.output) as temp:
             save_file(weights, temp)
 
