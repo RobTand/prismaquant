@@ -9,7 +9,7 @@ from math import fsum, isclose
 
 from .activation_operators import candidate_scale_group_k, e2m1_multiclass_supported, family_default_scale_group_k, requires_input_global_scale, routed_scale_class
 from .commingling_receipt import ScaleRung, expert_role_indices
-from .pact_campaign_roles import dense_source_slices, format_lane
+from .pact_campaign_roles import dense_source_slices, format_lane, routed_class_limit
 from .pact_continuous_surface import B2Curve, Choice, WireCatalog, plan_ondemand_wire_targets, water_fill, wire_target
 from .pact_frontier_acquisition import propose
 from .pact_release_schedule import measured_class_count, share_releases as share_releases
@@ -454,9 +454,7 @@ def adaptive_proposals(request, templates, members, costs, receipt, schedule, ca
     from .pact_continuous_surface import continuous_domain
     from .tessera_menu import tessera_shape_legal
 
-    max_classes = request.get("max_classes", 1)
-    if type(max_classes) is not int or not 1 <= max_classes <= 4:
-        raise ValueError("max_classes must be in [1, 4]")
+    max_classes = routed_class_limit(request.get("max_classes", 1))
     config = dict(request["adaptive"])
     if request.get("release_sharing") is not None:
         config["release_sharing"] = request["release_sharing"]

@@ -161,6 +161,24 @@ def _reference_chunks(stream, teacher, sizes, digest):
     return prefetch_teacher_chunks(stream, teacher, shape, sizes, header, digest)
 
 
+_FLIPS = ("flip_p90", "flip_margin_0p25", "flip_margin_2p0")
+
+
+def _flip_hits(ref, logp):
+    top, indices = ref.topk(min(2, ref.shape[-1]), dim=-1)
+    flipped = logp.argmax(dim=-1) != indices[:, 0]
+    # Normalization cancels. With one token the margin is zero and the predictions agree.
+    margin = top[:, 0] - top[:, -1]
+    return flipped & (top[:, 0].exp() >= 0.90), flipped & (margin > 0.25), flipped & (margin > 2.0)
+
+
+def _flip_metrics(windows, *, completion=None):
+    prefix = "" if completion is None else "completion_"
+    targets = sum(w["target_count"] for w in windows) if completion is None else completion
+    p90, m025, m200 = (sum(w[f"{prefix}{key}_count"] for w in windows) for key in _FLIPS)
+    return dict(flip_p90=p90 / targets, flip_margin_0p25=m025 / targets, flip_margin_2p0_count=m200)
+
+
 def score_window(probe, tokens, destination, teacher, *, completion_mask=None):
     """Score one gate window. Rank 0 writes (``teacher`` None) or reads the teacher window of all ``len(tokens) - 1``
     targets. ``completion_mask[t]`` is True iff ``tokens[t]`` is a sampled completion token. With it, ``nll`` and
@@ -178,6 +196,7 @@ def score_window(probe, tokens, destination, teacher, *, completion_mask=None):
     hidden, probe.hidden = probe.hidden, None
     require(hidden.ndim == 2 and len(hidden) == len(tokens) > 1, "invalid served hidden states")
     losses, divergence, dispatch, finite = [], [], [], []
+    flips = {key: [] for key in _FLIPS} if teacher is not None else {}
     sizes = kl_chunk_rows(len(tokens))
     chunks = None
     with ExitStack() as scope, torch.inference_mode():
@@ -231,7 +250,11 @@ def score_window(probe, tokens, destination, teacher, *, completion_mask=None):
                 ref = ref.to(logp.device)
                 if dtype != "float64":
                     ref = ref.double().log_softmax(-1)
-                divergence.extend(forward_kl_per_token(logp, ref).tolist())
+                # Transfer the flags with KL in the existing chunk read.
+                kl, *hits = torch.stack((forward_kl_per_token(logp, ref), *_flip_hits(ref, logp))).tolist()
+                divergence.extend(kl)
+                for values, chunk in zip(flips.values(), hits, strict=True):
+                    values.extend(map(bool, chunk))
                 del ref
             del logits
             targets = torch.tensor(tokens[start+1:first+1], device=logp.device)[:, None]
@@ -250,15 +273,18 @@ def score_window(probe, tokens, destination, teacher, *, completion_mask=None):
     head = logits[0].float().log_softmax(-1)
     sample = dict(token=int(head.argmax()), logp=float(head.max()), vocab_size=vocab_size)
     if completion_mask is None:
+        if flips:
+            evidence.update(target_count=len(losses), **{f"{key}_count": sum(row) for key, row in flips.items()})
         return dict(**evidence, nll=mean(losses), kl=max(0.,mean(divergence)) if teacher else None, **sample)
     count, sums = sum(is_completion), {}
     # Roundoff is clamped once per target, so every KL sum and the prompt share below are in range.
-    for name, values in (("nll", losses), ("kl", [max(0., x) for x in divergence] if teacher else None)):
+    for name, values in (("nll", losses), ("kl", [max(0., x) for x in divergence] if teacher else None), *flips.items()):
         if values is not None:
-            completion = fsum(v for v, m in zip(values, is_completion, strict=True) if m)
-            prompt = fsum(v for v, m in zip(values, is_completion, strict=True) if not m)
-            sums.update({f"completion_{name}_sum": completion, f"prompt_{name}_sum": prompt,
-                         f"all_token_{name}_sum": completion + prompt})
+            key = f"{name}_count" if name in flips else f"{name}_sum"
+            reduce = sum if name in flips else fsum
+            completion = reduce(v for v, m in zip(values, is_completion, strict=True) if m)
+            prompt = reduce(v for v, m in zip(values, is_completion, strict=True) if not m)
+            sums.update({f"completion_{key}": completion, f"prompt_{key}": prompt, f"all_token_{key}": completion + prompt})
     return dict(**evidence, **sample, **sums, completion_count=count, prompt_count=len(is_completion) - count,
                 nll=sums["completion_nll_sum"] / count if count else None,
                 kl=sums["completion_kl_sum"] / count if teacher and count else None)
@@ -294,7 +320,7 @@ def completion_metrics(windows, *, student):
         kl = {k: fsum(w[f"{k}_kl_sum"] for w in windows) for k in ("completion", "prompt")}
         every = kl["completion"] + kl["prompt"]
         samples, kl_mean = [w["kl"] for w in scored], kl["completion"] / completion
-        metrics.update(kl_per_sample=samples, kl_tail_domain="sequence", kl_mean=kl_mean,
+        metrics.update(_flip_metrics(windows, completion=completion), kl_per_sample=samples, kl_tail_domain="sequence", kl_mean=kl_mean,
                        kl_stderr=weighted_kl_stderr(samples, [c for c in counts if c], kl_mean), all_token_kl_mean=every / total,
                        prompt_kl_mean=kl["prompt"] / prompt if prompt else None,
                        prompt_share_of_kl=kl["prompt"] / every if every > 0 else 0.,
@@ -952,7 +978,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         write(output,"arm.json",codec.encoded(arm))
         return
     if masked is None:
-        metrics.update(kl_per_sample=kl,kl_tail_domain="sequence",kl_mean=mean(kl),kl_stderr=stdev(kl)/sqrt(len(kl)),
+        metrics.update(_flip_metrics(values), kl_per_sample=kl,kl_tail_domain="sequence",kl_mean=mean(kl),kl_stderr=stdev(kl)/sqrt(len(kl)),
                        **{k:v for k,v in summarize_per_sequence_kl(kl).items() if k in ("kl_p95","kl_p99","kl_max")})
     binaries = protocol["native_extensions"]
     require(codec.sha256(dict(packages=runtime["packages"], native_extensions=binaries)) == scope.kernel_build_sha256,

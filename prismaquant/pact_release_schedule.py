@@ -4,7 +4,7 @@ from fractions import Fraction
 from .commingling_receipt import expert_role_indices
 from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
 from .pact_campaign_plan import sidecar_formats
-from .pact_campaign_roles import block_format_key, format_lane
+from .pact_campaign_roles import block_format_key, format_lane, routed_class_limit
 from .pact_embedding import MCW1_FAMILY, RAW_EMBEDDING_FORMATS, is_mcw1_format
 from .pact_release_master import ReleaseMaster
 from .pact_release_sharing import ReleaseBlock, ReleaseOption
@@ -53,9 +53,7 @@ def _release_problem(policy, schedule, catalog, plan, *, members, frames):
             for b in budgets]
     rank_order = policy.get("wire_order", {})
     blocks, payload, inventory = {}, {}, {}
-    max_classes = policy.get("max_classes", 4)
-    if type(max_classes) is not int or not 1 <= max_classes <= 4:
-        raise ValueError("max_classes must be in [1, 4]")
+    max_classes = routed_class_limit(policy.get("max_classes", 4))
     for rows in schedule["blocks"]:
         lookup = rows[0].get("time_source") == "embedding_lookup_v1"
         name = plan["embedding"]["owner"] if lookup else rows[0]["operators"][0]["module"]

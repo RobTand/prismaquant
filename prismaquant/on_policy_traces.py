@@ -32,7 +32,8 @@ from .on_policy_prompts import DOMAINS, NGRAM_N, PACK_VERSION, SPLITS, prompt_pa
 from .on_policy_sampling import (ChatSampler, CompletionsSampler, Request, RequestCancelled, Sampling,
                                  require_concurrent_sampler, submit_completion)
 from .on_policy_verify import (IMAGE_REFERENCE, PACKING_MODES, PUBLISHED_FILES, SCHEMA, SERVING_BACKENDS, SPAN_SPLITS,
-                               SPEC_KEYS, UNPACKED_4K_MIN_SEQ_LEN, UNPACKED_4K_MIN_TOKENS, TraceDisjointnessError,
+                               SPEC_KEYS, UNPACKED_4K_MIN_SEQ_LEN, UNPACKED_4K_MIN_TOKENS, UNPACKED_4K_TOKEN_FLOORS,
+                               TraceDisjointnessError,
                                _manifest_fields, _row_shas, _spans, bind_ids, completion_mask_sha256, completion_scope,
                                load_trace, require_unpacked_4k_trace, source_checkpoint_sha256, verify_disjoint,
                                verify_published_traces, window_weights)
@@ -40,9 +41,8 @@ from .on_policy_verify import (IMAGE_REFERENCE, PACKING_MODES, PUBLISHED_FILES, 
 DUAL_SCHEMA = "prismaquant.on_policy_dual_eval.v1"
 UNPACKED_4K_SEQ_LEN = UNPACKED_4K_MIN_SEQ_LEN
 UNPACKED_4K_TARGET_TOKENS = UNPACKED_4K_MIN_TOKENS
-#: ``generate --preset``: the 4K unpacked draw, each value a floor that explicit flags may raise but not lower.
-PRESETS = {"unpacked-4k": dict(packing="unpacked", seq_len=UNPACKED_4K_SEQ_LEN, target_tokens=UNPACKED_4K_TARGET_TOKENS,
-                               max_new_tokens=UNPACKED_4K_SEQ_LEN)}
+PRESETS = {name: dict(packing="unpacked", seq_len=UNPACKED_4K_SEQ_LEN, target_tokens=tokens,
+                      max_new_tokens=UNPACKED_4K_SEQ_LEN) for name, tokens in UNPACKED_4K_TOKEN_FLOORS.items()}
 
 
 @dataclass(frozen=True)
@@ -204,9 +204,9 @@ def write_trace(trace: Trace, root: Path):
                 spans=dict(ids_sha256=ids["sha256"], rows=spans))
 
 
-def generate_pair(model, sampler, config, out: Path, *, backend, eval_target_tokens=32768, require_calibration_4k=False):
-    """Publish both verified splits with one directory rename. ``require_calibration_4k`` refuses calibration below
-    the unpacked 4K floor before publication; the held-out split is exempt."""
+def generate_pair(model, sampler, config, out: Path, *, backend, eval_target_tokens=32768, require_calibration_4k=False,
+                  min_calibration_tokens: int | None = None):
+    """Publish both verified splits with one directory rename. Only calibration must meet the preset floor."""
     if out.exists() or out.is_symlink():
         raise FileExistsError(out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -216,8 +216,11 @@ def generate_pair(model, sampler, config, out: Path, *, backend, eval_target_tok
         for split in SPLITS:
             draw = config if split == "calibration" else replace(config, target_tokens=eval_target_tokens)
             trace = generate_trace(model, sampler, split, draw, backend=backend)
-            if require_calibration_4k and split == "calibration":
-                require_unpacked_4k_trace(trace.manifest)
+            if split == "calibration" and (require_calibration_4k or min_calibration_tokens is not None):
+                require_unpacked_4k_trace(trace.manifest, min_seq_len=UNPACKED_4K_SEQ_LEN,
+                                          min_tokens=max(UNPACKED_4K_TARGET_TOKENS, min_calibration_tokens or 0))
+                if config.sampling.max_new_tokens < config.seq_len:
+                    raise TraceDisjointnessError("packing", "unpacked rows need max_new_tokens >= seq_len")
             pins[split] = write_trace(trace, stage / split)
             contract[SPAN_SPLITS[split]] = pins[split].pop("spans")
         pins["source_token_spans"] = _publish(stage, "source_token_spans.json", codec.encoded(contract))
@@ -407,7 +410,8 @@ def main(argv=None):
     gen.add_argument("--device", default="cpu")
     gen.add_argument("--dtype", default="bfloat16")
     gen.add_argument("--packing", choices=PACKING_MODES, help="packed (default) or one sequence per row")
-    gen.add_argument("--preset", choices=tuple(PRESETS), help="unpacked-4k: unpacked 4096-token rows, 524288 tokens")
+    gen.add_argument("--preset", choices=tuple(PRESETS),
+                     help="Unpacked 4096-token rows. Keep at least 512 Ki, 1 Mi, 2 Mi or 4 Mi calibration tokens.")
     gen.add_argument("--seq-len", type=int, help="default: 1024")
     gen.add_argument("--target-tokens", type=int, help="default: 131072")
     gen.add_argument("--eval-target-tokens", type=int, default=32768)
@@ -460,7 +464,7 @@ def main(argv=None):
         sampler = (CompletionsSampler if args.backend == "completions" else ChatSampler)(
             _http_post(args.base_url), args.served_model_name or model.model_id, args.serving_image)
     pins = generate_pair(model, sampler, config, args.out, backend=args.backend,
-                         eval_target_tokens=args.eval_target_tokens, require_calibration_4k=args.preset == "unpacked-4k")
+                         eval_target_tokens=args.eval_target_tokens, min_calibration_tokens=UNPACKED_4K_TOKEN_FLOORS.get(args.preset))
     print(codec.text(pins))
     return 0
 

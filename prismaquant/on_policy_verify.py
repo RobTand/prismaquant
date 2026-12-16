@@ -31,7 +31,13 @@ UNREAD = object()
 PACKING_MODES = ("packed", "unpacked")
 #: Coherent unpacked calibration (exl3-vs-tessera part 4): 4K rows, at most one BOS each, 512K tokens or more.
 UNPACKED_4K_MIN_SEQ_LEN = 4096
-UNPACKED_4K_MIN_TOKENS = 524288
+UNPACKED_4K_MIN_TOKENS = 524_288
+UNPACKED_4K_TOKEN_FLOORS = {
+    "unpacked-4k": UNPACKED_4K_MIN_TOKENS,
+    "unpacked-4k-1m": 1_048_576,
+    "unpacked-4k-2m": 2_097_152,
+    "unpacked-4k-4m": 4_194_304,
+}
 
 
 class TraceDisjointnessError(ValueError):

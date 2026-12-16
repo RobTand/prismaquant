@@ -5848,6 +5848,24 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_test(
+    name = "test_kfc_calibration_metrics_nbucket",
+    path = "tests/test_kfc_calibration_metrics_nbucket.py",
+    library = ":test_kfc_calibration_metrics_nbucket_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_cost_activation_prefetch_lib",
     srcs = [
@@ -15604,6 +15622,38 @@ pq_py_library(
         ":stage_a_spool_spec",
         ":test_stage_b_band_binding_lib",
         "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
+    name = "test_kfc_calibration_metrics_nbucket_lib",
+    srcs = [
+        "test_kfc_calibration_metrics_nbucket.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/activation_operators",
+        "//:prismaquant/digests",
+        "//:prismaquant/model_profiles/__init__",
+        "//:prismaquant/model_profiles/registry",
+        "//:prismaquant/on_policy_sampling",
+        "//:prismaquant/on_policy_traces",
+        "//:prismaquant/pact_campaign_gold",
+        "//:prismaquant/pact_campaign_hessian",
+        "//:prismaquant/pact_campaign_plan",
+        "//:prismaquant/pact_continuous_surface",
+        "//:prismaquant/pact_expert_classes",
+        "//:prismaquant/pact_release_schedule",
+        "//:prismaquant/pact_routed_tiered_dp",
+        "//:prismaquant/pact_v2_mixed_domain",
+        ":pact_mixed_fixtures",
+        ":pact_timing_fixtures",
+        ":pact_v2_fixtures",
+        "@pq_pip//numpy",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//torch",
     ],
 )
 
