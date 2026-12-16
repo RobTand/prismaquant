@@ -484,10 +484,12 @@ def _measure_arm(stage, spec, base, output):
         quantization = config.pop("quantization_config")
         require(codec.encoded(config) == codec.encoded(source_model_config(plan)),
                 "export changed the source configuration")
-        modules, assignment = deployed(plan, topo, manifest, config=config, contract=contract,
+        # A Stage 4 arm serves the deployment topology that its Stage 3 prices declared.
+        priced = read_pin(base, spec["prices"]).get("unified_memory") if "prices" in spec else None
+        modules, assignment = deployed(plan, topo, manifest, config=config, contract=contract, unified_memory=priced,
                                       files=merged_file_binding(manifest, binding["files"], checkpoint))
         emb = plan.get("embedding", {})
-        if "formats" in emb and assignment[emb["owner"]] == "BF16":
+        if "formats" in emb and assignment[emb["owner"]] in ("BF16", "BF16_HOST"):
             require(emb["owner"] in quantization["ignore"], "stock embedding missing from ignore")
         # The embedding and MTP sidecars have no block operator, so they have no label, launch record or scale here.
         dispatched = dispatched_modules(plan, modules)

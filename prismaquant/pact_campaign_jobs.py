@@ -10,6 +10,7 @@ from .campaign_container_spec import PACT_CAPTURE_STAGES, PACT_HOST_STAGES, PACT
 from .campaign_container_spec import mount_paths_overlap, pact_built_extensions_mount, pact_cached_producer_mount, pact_container_environment, pact_tessera_mount
 from .campaign_container_spec import canonical_absolute, require_unwritable_rust_engines, validate_container, validate_pact_mounts
 from .wire_producer_contract import wire_producer_images
+from .pact_embedding import is_raw_embedding_format
 from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
 from .io_engine import DigestVerifyPool
 from .rust_engines import fleet_root
@@ -989,7 +990,8 @@ def jobs(spec, base, output, published, *, shard_row=None, stage2_arm=None, host
             primary = [s for s in inputs.get("shards", [inputs]) if owns_lookup(topology, s)]
             if primary:
                 # An incremental join already holds the lookup from the original draw.
-                require("embedding_wire" in fields or "unit_formats" in primary[0], "Stage 1 requires the embedding wire pin")
+                require("embedding_wire" in fields or "unit_formats" in primary[0] or not plan["embedding"]["entries"],
+                        "Stage 1 requires the embedding wire pin")
             else:
                 fields.pop("embedding_wire", None)
         if host := host_row(name, fields):
@@ -1412,7 +1414,7 @@ def join_stage1(spec, base, output, *, final_output=None):
                     require_b2_measurement(row)
                 lower = observation_lower(row)
                 require(row.get("total_windows", seqs) == seqs, "wrong partial B2 window count")
-                if n == lookup and f == "BF16":
+                if n == lookup and is_raw_embedding_format(f):
                     require(row["b2"] == 0 and row["wire_sha256"] is None and row["shape"] == emb["shape"],
                             "raw BF16 embedding must have zero B2 and no wire")
                 else:
@@ -1505,11 +1507,11 @@ def join_stage1(spec, base, output, *, final_output=None):
             if sparse is None and "unit_formats" in inputs:
                 require(selected.keys() == set(block["members"][start:end]) and
                         all(set(menu) == units[n] for n, menu in selected.items()), "incomplete B2 format menu")
-            if lookup and not repair and "embedding_wire" in inputs and owns_lookup(topology, shard):
+            if lookup and not repair and ("embedding_wire" in inputs or not emb["entries"]) and owns_lookup(topology, shard):
                 from .pact_campaign_io import embedding_catalog
-                require(spec.get("embedding_wire", inputs["embedding_wire"]) == inputs["embedding_wire"],
+                require(spec.get("embedding_wire", inputs.get("embedding_wire")) == inputs.get("embedding_wire"),
                         "Stage 1 used a different embedding wire")
-                emb_root, records = embedding_catalog(plan, inputs, base)
+                emb_root, records = embedding_catalog(plan, inputs, base) if "embedding_wire" in inputs else (None, {})
                 for f, group in records.items():
                     row = group[lookup]
                     path = str(emb_root / row["file"])
@@ -1519,7 +1521,8 @@ def join_stage1(spec, base, output, *, final_output=None):
             roster = {(n, f) for n, menu in selected.items() for f in menu}
             require(roster <= expected and (sparse is not None or roster.isdisjoint(seen)), "wrong B2 shard roster")
             seen.update(roster)
-            require(set(table) == {f for n, f in roster if (n, f) != (lookup, "BF16")}, "wrong wire shard formats")
+            require(set(table) == {f for n, f in roster if not (n == lookup and is_raw_embedding_format(f))},
+                    "wrong wire shard formats")
             for fmt, group in table.items():
                 require(group.keys() == {n for n, menu in selected.items() if fmt in menu}, "wrong wire shard roster")
                 checks = []

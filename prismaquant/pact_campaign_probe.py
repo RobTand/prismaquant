@@ -10,6 +10,7 @@ from unittest.mock import patch
 from .digests import DIRECT_ASCII_STRICT as codec
 from .layer_major import LayerMajor, auxiliary_bytes, call_batch, decoder_output
 from .pact_campaign_wire import STAGE1_TILE_ELEMENTS, rank_local_activation
+from .pact_embedding import is_raw_embedding_format
 from .pact_campaign_io import shard_suffix, captured_trace, read_tensors, measured_environment, pin, pinned_snapshot, read_pin, require, require_trace_pair, trace_digests, write
 
 
@@ -307,7 +308,7 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
                     source = weight.index_select(0, ids).float()
                     for fmt in menus[name]:
                         key = name, fmt
-                        if fmt == "BF16":
+                        if is_raw_embedding_format(fmt):
                             totals[key] = grad.new_zeros(())
                         else:
                             delta = renders[key].index_select(0, ids).float() - source
@@ -1009,12 +1010,15 @@ def _stage1(spec, base, output, device, lifetime):
             roster = set(members)
             require(all(units.keys() == roster for units in catalog.values()), "wire shard member roster differs")
         wires.append((root, catalog))
-    emb = plan.get("embedding") if "embedding_wire" in spec else None
+    from .pact_campaign_io import embedding_catalog, owns_lookup
+    planned = plan.get("embedding", {})
+    # A raw-only menu has no wire to pin; its first decoder shard still scores the lookup.
+    raw_only = "formats" in planned and not planned["entries"] and any(owns_lookup(topology, sub) for sub, *_ in rosters)
+    emb = planned if "embedding_wire" in spec or raw_only else None
     if emb:
-        from .pact_campaign_io import embedding_catalog, owns_lookup
         require("formats" in emb and sum(owns_lookup(topology, sub) for sub, *_ in rosters) == 1,
                 "Stage 1 requires a variable embedding menu and its first decoder shard")
-        emb_root, emb_catalog = embedding_catalog(plan, spec, base)
+        emb_root, emb_catalog = embedding_catalog(plan, spec, base) if "embedding_wire" in spec else (None, {})
     fixed = plan["fixed_members"]
     block_menus = defaultdict(set)
     for _, block, _, formats in rosters:
@@ -1250,7 +1254,7 @@ def _stage1(spec, base, output, device, lifetime):
                     def lookup_tap(sequences, observe):
                         return projection_taps({emb_name: lookup}, [], observe)
                     for fmt in emb["formats"]:
-                        if fmt == "BF16":
+                        if is_raw_embedding_format(fmt):  # The raw source bytes: zero B2 and no wire
                             emb_cells[fmt] = dict(shape=emb["shape"], wire_sha256=None, b2=0.0)
                             continue
                         emb_spaces[fmt].beside(pending, host).check(guard.check)

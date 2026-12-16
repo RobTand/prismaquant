@@ -652,3 +652,19 @@ def test_table_staging_removes_only_its_own_failed_target(tmp_path, monkeypatch)
     with pytest.raises(FileExistsError):
         package._link_table(source, target, ref)
     assert target.read_bytes() == b"other"
+
+
+def test_tp_only_producer_fit_takes_the_authenticated_ep_placement():
+    """Tessera fits the TP ranks only; the export binding authenticates the EP placement (TP2 x EP2)."""
+    from prismaquant.pact_campaign_ranks import producer_fit, producer_parallelism
+
+    plan = dict(tensor_parallel=2, expert_parallel=2, stacks={"m": dict(experts=4)}, engine_options={})
+    frames = [{"frame": r} for r in range(4)]
+    binding = dict(rank_frames=frames, parallelism=producer_parallelism(plan, frames))
+    fit = dict(tp_size=2, mtp_draft_layers=0, ranks=[dict(rank=r) for r in range(2)])
+    assert report._catalog_parallelism(plan, {}, producer_fit(fit, plan, binding)) == dict(tp_size=2, ep_size=2, world_size=4)
+    with pytest.raises(ValueError, match="missing catalog ep_size"):
+        report._catalog_parallelism(plan, {}, producer_fit(fit, plan))
+    for forged in (dict(binding, rank_frames=frames[::-1]), dict(binding, parallelism=None)):
+        with pytest.raises(ValueError, match="unauthenticated EP producer fit"):
+            producer_fit(fit, plan, forged)

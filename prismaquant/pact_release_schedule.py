@@ -5,6 +5,7 @@ from .commingling_receipt import expert_role_indices
 from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
 from .pact_campaign_plan import sidecar_formats
 from .pact_campaign_roles import block_format_key, format_lane
+from .pact_embedding import RAW_EMBEDDING_FORMATS
 from .pact_release_master import ReleaseMaster
 from .pact_release_sharing import ReleaseBlock, ReleaseOption
 from .pact_wire_catalog import catalog_roles
@@ -68,7 +69,7 @@ def _release_problem(policy, schedule, catalog, plan, *, members, frames):
             if len(set(formats)) > 1 and name in plan.get("stacks", {}):
                 if measured_class_count(units, formats) > max_classes:
                     continue
-            if lookup and label == "BF16":
+            if lookup and label in RAW_EMBEDDING_FORMATS:
                 rates = (("TESSERA_BF16_K1", 4096),)
                 roles = [(codec.sha256([frames[f"{label}/{name}"]["source_sha256"], name, label]), row["wire_bytes"])]
             else:

@@ -7,6 +7,10 @@ MX_SCALE_GROUP_KS = (32, 64, 128, 256)
 FP8_MX_SCALE_GROUP_KS = (128, 256)
 _SCALE_GROUPS = {"TESSERA_E2M1_K2": LUT_SCALE_GROUP_K, "TESSERA_E4M3_K1": MX_SCALE_GROUP_KS}
 
+# A raw BF16 lookup in pinned host RAM (Tessera C10). Both PACT format leaves import this name from here.
+HOST_BF16_FORMAT = "BF16_HOST"
+RAW_EMBEDDING_FORMATS = ("BF16", HOST_BF16_FORMAT)
+
 NVFP4_T2 = "e2m1_group16_ue4m3_dynamic_t2"
 FP8_T2 = "e4m3_per_row_unfloored_t2"
 

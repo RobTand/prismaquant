@@ -1038,7 +1038,8 @@ def accept(stage, request, output):
                     and binding["source_files_sha256"] == request["measurement"]["source_files"]["sha256"],
                     "wrong export binding")
             manifest = _doc(refs["manifest"])
-            fit = manifest["totals"].get("per_rank")
+            from .pact_campaign_ranks import producer_fit
+            fit = producer_fit(manifest["totals"].get("per_rank"), plan, binding)
             require(fit is not None or plan.get("expert_parallel", 1) == 1, "missing export ep_size")
             _catalog_parallelism(plan, _doc(request["topology"]), fit)
             if "stored_blobs" in binding:

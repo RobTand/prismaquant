@@ -907,7 +907,7 @@ def wire_embedding(spec, base, output, *, device="cuda"):
         plan, spec, base, body="body_source" in spec, container=container)
     if proof:
         read_pin(base, spec["source_files"])
-    from .pact_embedding import embedding_entries, lookup_bytes, rank_bytes
+    from .pact_embedding import RAW_EMBEDDING_FORMATS, embedding_entries, lookup_bytes, rank_bytes
     from .pact_checkpoint_files import sidecar_frame_identity
     from .digests import bytes_sha256hex
 
@@ -921,7 +921,7 @@ def wire_embedding(spec, base, output, *, device="cuda"):
         require(list(weight.shape) == emb["shape"], "embedding shape differs from plan")
         entries = embedding_entries(emb)
         if "formats" in emb:
-            require(entries.keys() == set(emb["formats"]) - {"BF16"} and
+            require(entries.keys() == set(emb["formats"]) - set(RAW_EMBEDDING_FORMATS) and
                     all(rank_bytes(emb, f) == lookup_bytes(f, emb["shape"], tp) for f in emb["formats"]),
                     "embedding formats or resident bytes differ from plan")
         source_option = _source_option(weight, cached_input_identity)

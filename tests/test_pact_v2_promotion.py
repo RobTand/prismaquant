@@ -40,7 +40,9 @@ def _canonical(doc):
 @pytest.fixture
 def served(tmp_path, request):
     assignment = dict(ASSIGNMENT)
-    if getattr(request, "param", False):
+    if isinstance(getattr(request, "param", None), dict):
+        assignment.update(request.param)
+    elif getattr(request, "param", False):
         assignment[next(iter(assignment))] = "BF16"
     point = dict(assignment=assignment, assignment_sha256=_sha(_canonical(assignment)),
                  wire_bytes=149, resident_by_rank=[120, 80], placement_by_rank=[138, 94])
@@ -735,3 +737,24 @@ def test_two_term_activation_contract_survives_promotion_selection_and_revalidat
     lc = selector._layer_config_from_assignment(assignment)
     assert lc["model.layers.0.mlp.down_proj"]["activation_contract"] == "e2m1_group16_ue4m3_dynamic_t2"
     assert lc["model.layers.1.mlp.down_proj"]["activation_contract"] == "e4m3_per_row_unfloored_t2"
+
+
+@pytest.mark.parametrize("served", [{"model.language_model.embed_tokens": "BF16_HOST"}], indirect=True)
+def test_host_lookup_is_promoted_and_selected_for_the_input_embedding_only(tmp_path, served):
+    from prismaquant.layer_config import canonicalize_format
+
+    HOST_BF16_FORMAT = "BF16_HOST"  # activation_operators.HOST_BF16_FORMAT; test_pact_campaign pins the leaves
+    assert canonicalize_format("bf16_host") == canonicalize_format(HOST_BF16_FORMAT) == HOST_BF16_FORMAT
+    proposal, receipt, frontier = served
+    assignment = {k: v for k, v in proposal.items() if k != META}
+    args = _write_inputs(tmp_path, proposal, receipt, frontier)
+    promotion.admit_served_pact_v2_proposal(**args)
+    assert selector.main(_selection_args(tmp_path, _frontier_row(args)) + [
+        "--acknowledge-outstanding-uniform-control", "host-lookup-run"]) == 0
+    assert json.loads((tmp_path / "assignment.json").read_bytes())["assignment"] == assignment
+    assert promotion.validated_pact_v2_receipt(json.loads((tmp_path / "chosen.json").read_bytes())) is not None
+    decoder = {"model.layers.0.engram.embed": HOST_BF16_FORMAT}  # never a decoder module, even one named embed
+    bad = proposal | decoder
+    (tmp_path / "bad").mkdir()
+    with pytest.raises(ValueError, match="not an input embedding"):
+        promotion.admit_served_pact_v2_proposal(**_write_inputs(tmp_path / "bad", bad, receipt, frontier))

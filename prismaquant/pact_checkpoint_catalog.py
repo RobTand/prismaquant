@@ -13,8 +13,8 @@ from .pact_campaign_roles import (
     qwen4_mtp_shares_vocab, resolve_platform_tier, tessera_supports_qwen4_mtp_wires, tie_word_embeddings_flags,
     requires_mtp_wire_lookup, tier_admits,
 )
-from .pact_embedding import embedding_owners
-from .pact_platform_tiers import device_platform, format_operator, operator_problem, platform_contract
+from .pact_embedding import HOST_BF16_FORMAT, UMA_HOST_REFUSAL, embedding_owners, is_raw_embedding_format
+from .pact_platform_tiers import device_platform, format_operator, is_unified_memory_platform, operator_problem, platform_contract
 
 GB = 10**9
 INDEX = "manifests/index.json"
@@ -388,7 +388,7 @@ class CheckpointCatalog:
         representatives = set(role_formats.values())
         self.allowed = {}
         for edition in EDITIONS:
-            admitted = {role for role in representatives if tier_admits(edition, role, fixed=role == "BF16")}
+            admitted = {role for role in representatives if tier_admits(edition, role, fixed=is_raw_embedding_format(role))}
             self.allowed[edition] = {fmt for fmt, role in role_formats.items() if role in admitted}
         require(self.allowed["blackwell"] == role_formats.keys(), "unknown catalog format")
         self.formats, self.names = formats, names
@@ -468,8 +468,10 @@ class CheckpointCatalog:
                     raise ValueError("invalid block menu indexes")
                 if not (type(wire) is type(resident) is type(loss) is int and wire >= 0 and resident >= 0 and loss >= 0):
                     raise ValueError("invalid block price")
-                if formats[fmt] == "BF16":
-                    require(block in EMBEDDING_OWNERS and loss == 0 and names[shard] == "embed-tokens-bf16.safetensors",
+                if is_raw_embedding_format(formats[fmt]):
+                    require(block in EMBEDDING_OWNERS and loss == 0
+                            and names[shard] == f"embed-tokens-{formats[fmt].lower()}.safetensors"
+                            and (formats[fmt] == "BF16" or resident == 0),
                             "raw BF16 is only a zero-loss embedding choice")
                 refs.append(names[shard])
                 previous = fmt
@@ -609,6 +611,8 @@ class CheckpointCatalog:
                     f"{edition} excludes an MTP wire format")
         choice = CheckpointChoice(edition, tuple(formats), tuple(sorted(shards)), resident + extra, loss,
                                   wire, cap, kv_reserve_bytes, vision, mtp, self.engine_args(vision, mtp))
+        require(HOST_BF16_FORMAT not in formats or not is_unified_memory_platform(target),
+                f"{target}: {UMA_HOST_REFUSAL}. Select a catalog priced for unified memory")
         device = device_platform(target)
         if device:
             _pinned_platform_contract()
@@ -645,12 +649,16 @@ class CheckpointCatalog:
             row["params"] for row in self._heads(choice.vision, choice.mtp))
         ple = self.components["ple"]
         host = ple.get("payload_bytes", 2 * ple["params"])
+        # A host lookup holds the raw rows of one TP-sharded copy in each EP group.
+        lookup = self.parallelism.get("ep_size", 1) * sum(
+            row[2] for menu, fmt in zip(self.menus, choice.formats, strict=True) if fmt == HOST_BF16_FORMAT
+            for row in menu if self.formats[row[0]] == fmt)
         operators = {format_operator(self.mixed_formats.get(fmt, fmt))[1] for fmt in choice.formats}
         operators.update(format_operator(self.fixed_formats[s])[1] for s in choice.shards if s in self.fixed_formats)
         return dict(edition=choice.edition, vision=choice.vision, mtp=choice.mtp, budget_bytes=choice.budget_bytes,
                     activation_operators=sorted(operators), kv_reserve_bytes=choice.kv_reserve_bytes,
                     ple_storage_bytes=sum(self.shards[s]["bytes"] for s in ple["shards"]),
-                    ple_host_bytes=host, uma_bytes_with_cpu_offload=choice.resident_bytes + host,
+                    ple_host_bytes=host, uma_bytes_with_cpu_offload=choice.resident_bytes + host + lookup,
                     peak_host_bytes=None, peak_gpu_bytes=None, peak_uma_bytes=None,
                     engine_options=self.index.get("engine_options", {}),
                     required_engine_args=list(choice.required_engine_args), resident_params=resident_params,
@@ -660,7 +668,8 @@ class CheckpointCatalog:
                     payload_bpp=8 * choice.wire_bytes / self.table["quantizable_params"],
                     whole_model_resident_bpp=8 * choice.resident_bytes / resident_params,
                     whole_model_disk_bpp=8 * disk / whole,
-                    shards=list(choice.shards), **(dict(shared_alphabet_bytes=len(data)) if record else {}))
+                    shards=list(choice.shards), **(dict(shared_alphabet_bytes=len(data)) if record else {}),
+                    **(dict(embed_host_bytes=lookup, host_resident_bytes=host + lookup) if lookup else {}))
 
     def tier_diff(self, before, after):
         def selected(name):
@@ -770,6 +779,10 @@ class CheckpointCatalog:
             text += ("Send a chat request after the server starts.\n\n```sh\n"
                      "curl http://localhost:8000/v1/chat/completions -H 'Content-Type: application/json' "
                      f"-d '{codec.text(request)}'\n```\n\n")
+        if info.get("embed_host_bytes"):
+            text += (f"The input embedding uses {info['embed_host_bytes']} B of pinned host RAM and no GPU memory. "
+                     f"Host RAM for weights is {info['host_resident_bytes']} B with the PLE tables. "
+                     "Serve this revision on a discrete GPU only.\n\n")
         if info["ple_storage_bytes"]:
             text += (f"PLE n-gram files use {info['ple_storage_bytes']} B on disk. CPU offload needs "
                      f"{info['ple_host_bytes']} B of host RAM for the source tables. On UMA, this shares GPU memory. "

@@ -16,8 +16,12 @@ from .activation_operators import (
 from .source_read_plan import _PACKED_BYTE_DTYPES, read_artifact_header, source_descriptor
 from .lane_declarations import load_lane_spec
 from .model_runtime import registered_model_buffers as _registered_model_buffers
-from .pact_embedding import _embedding_resident_bytes as _embedding_resident_bytes, lookup_bytes, reference_format, selected_format, rank_bytes, embedding_entries
-from .pact_platform_tiers import allowed_formats_for_tier
+from .pact_embedding import (
+    HOST_BF16_FORMAT, UNDECLARED_HOST_REFUSAL, _embedding_resident_bytes as _embedding_resident_bytes,
+    embedding_entries, embedding_menu,
+    host_pinned_modules, is_raw_embedding_format, lookup_bytes, lookup_host_bytes, rank_bytes, reference_format, selected_format,
+)
+from .pact_platform_tiers import allowed_formats_for_tier, resolve_unified_memory
 from .output_head import independent_output_head, output_head_aliases
 from .pact_v2_schedule_builder import BlockTopology, build_sequential_topology
 from .tessera_export_surface import tessera_surface
@@ -338,20 +342,38 @@ def _plan_embedding(spec, config, header, fixed_patterns, degree):
         require(tuple(header["lm_head.weight"]["shape"]) == shape,
                 f"lm_head.weight shape differs from embedding shape {shape}")
     owner, runtime = censused_embedding_owner(tuple(config["architectures"]), tensor)
-    require("BF16" not in formats or row["dtype"] == "BF16", "raw BF16 requires a BF16 embedding source")
+    require(not any(map(is_raw_embedding_format, formats)) or row["dtype"] == "BF16",
+            "raw BF16 requires a BF16 embedding source")
+    if HOST_BF16_FORMAT in formats:
+        # Unified memory prices the lookup at its physical size; an undeclared target proves no discrete GPU.
+        unified = resolve_unified_memory((spec,))
+        require(unified is not None, UNDECLARED_HOST_REFUSAL)
+        formats = embedding_menu(dict(formats=formats), unified)
     sizes = {fmt: lookup_bytes(fmt, shape, degree) for fmt in formats}
     if "platform_tier" in spec:
         formats = list(allowed_formats_for_tier(spec["platform_tier"], formats))
         require(formats, "platform tier excludes all embedding formats")
-    entries = {fmt: format_entry(fmt) for fmt in formats if fmt != "BF16"}
+    entries = {fmt: format_entry(fmt) for fmt in formats if not is_raw_embedding_format(fmt)}
     require(not entries or tessera_supports_embedding_cached_export(),
             "installed Tessera does not support embedding_gather with --cached-units/--partition")
     common = dict(tensor=tensor, owner=owner, runtime_module=runtime, shape=list(shape))
     if len(formats) == 1 and entries:
         fmt, = formats
         return dict(common, format=fmt, entry=entries[fmt], resident_bytes_by_rank=sizes[fmt])
-    return dict(common, formats=formats, entries=entries, reference_format=next(iter(entries), "BF16"),
-                resident_bytes_by_rank={fmt: sizes[fmt] for fmt in formats})
+    host = {fmt: lookup_host_bytes(fmt, shape, degree) for fmt in formats if fmt == HOST_BF16_FORMAT}
+    return dict(common, formats=formats, entries=entries,
+                reference_format=next(iter(entries), "BF16" if "BF16" in formats else HOST_BF16_FORMAT),
+                resident_bytes_by_rank={fmt: sizes[fmt] for fmt in formats},
+                **({"host_resident_bytes_by_rank": host} if host else {}))
+
+
+def embedding_placement(emb, fmt, unified_memory):
+    """The Tessera C10 placement of a raw lookup in plan.json, or None for a bare v89 entry."""
+    if fmt == HOST_BF16_FORMAT:
+        return "host_pinned"
+    # Tessera can move a raw lookup to host RAM on a discrete GPU; this choice was priced in VRAM.
+    discrete = unified_memory is False or unified_memory is None and HOST_BF16_FORMAT in emb.get("formats", ())
+    return "device" if fmt == "BF16" and discrete else None
 
 
 def _check_scale_shapes(members, source_shapes, rank_shapes, family, scale_group_k):
@@ -512,6 +534,10 @@ def campaign_plan_documents(spec, base):
 
     plan_extra = wire_scale_policy(spec)
     scale_group_k = plan_extra.get("scale_group_k")
+    if any(k in spec for k in ("unified_memory", "platform_tier", "target_platform", "platform")):
+        resolved_uma = resolve_unified_memory((spec,))
+        if "unified_memory" in spec:  # Declared only: an undeclared plan keeps its earlier bytes.
+            plan_extra["unified_memory"] = resolved_uma
     degree = spec["tensor_parallel"]
     require(type(degree) is int and degree > 0, "tensor_parallel must be a positive integer")
     campaign_experts({"experts": spec.get("experts", NEW_CAMPAIGN_EXPERTS)})
@@ -851,7 +877,7 @@ def campaign_plan_documents(spec, base):
         producer_modules=producer_modules, output_head_tensor=head_tensor,
         runtime_modules=runtime_modules, **plan_extra,
         lane=lane.id, architectures=config["architectures"], model_type=config.get("model_type"), engine_options=spec.get("engine_options", {}), environment=spec.get("environment"), model=str(model.resolve()), tensor_parallel=degree, rank_shapes=rank_shapes,
-        **{k: spec[k] for k in ("platform_tier", "mixed_specs", "execution_mode", "graph_mode", "teacher_reference_mode")
+        **{k: spec[k] for k in ("platform_tier", "target_platform", "platform", "mixed_specs", "execution_mode", "graph_mode", "teacher_reference_mode")
            if k in spec},
         experts=spec.get("experts", NEW_CAMPAIGN_EXPERTS),
         # The producer states the TP axis of each unit, for the rank-local shape check of the writer (tessera#2406).
@@ -984,9 +1010,12 @@ def export_plan(spec, base, output):
         else:
             entries.update({inputs["source_keys"][unit]: entry for unit, entry in selected.items()})
     if emb := inputs.get("embedding"):
-        fmt = selected_format(emb, assignment)
+        unified = resolve_unified_memory((inputs, spec))
+        fmt = selected_format(emb, assignment, unified)
         require("formats" not in emb or tier_admits(edition, fmt, fixed=True), f"{edition} excludes embedding format {fmt}")
-        if fmt != "BF16":
+        if placement := embedding_placement(emb, fmt, unified):
+            entries[emb["tensor"]] = dict(passthrough="BF16", placement=placement)
+        elif fmt != "BF16":
             entries[emb["tensor"]] = _checked_export_entry(embedding_entries(emb)[fmt], fmt, emb["tensor"])
     if mtp := inputs.get("mtp_plan"):
         for mod, fmt in mtp["formats"].items():
@@ -994,14 +1023,14 @@ def export_plan(spec, base, output):
         entries.update(mtp["entries"])
     if "scale_group_k" in inputs and has_explicit_scale_groups(inputs):
         for tensor, entry in entries.items():
-            if isinstance(entry, dict) and entry["grid"] == "E2M1x2" and "scale_group_k" not in entry:
+            if isinstance(entry, dict) and entry.get("grid") == "E2M1x2" and "scale_group_k" not in entry:
                 entries[tensor] = dict(entry, scale_group_k=inputs["scale_group_k"])
     from tessera.serving_plan import validate_serving_plan
     from .tessera_formats import validate_scale_group
     # Older producer schemas cannot spell FP8 MX. Validate all other fields on those pins.
     mx = set()
     for name, item in entries.items():
-        if not isinstance(item, dict) or item["grid"] != "E4M3":
+        if not isinstance(item, dict) or item.get("grid") != "E4M3":
             continue
         if "unit_scale_group_k" in item:
             groups = item["unit_scale_group_k"]
@@ -1019,6 +1048,12 @@ def export_plan(spec, base, output):
         except ValueError:
             checked = entries | {name: {k: v for k, v in entries[name].items()
                                         if k not in ("scale_group_k", "unit_scale_group_k")} for name in mx}
+    # Contract v89 cannot spell a lookup placement (Tessera C10). Validate all other fields on that pin.
+    if placed := [name for name, item in entries.items() if isinstance(item, dict) and "placement" in item]:
+        try:
+            validate_serving_plan({"model.embed_tokens.weight": dict(passthrough="BF16", placement="host_pinned")})
+        except ValueError:
+            checked = checked | dict.fromkeys(placed, "BF16")
     validate_serving_plan(checked)
     write(output, "plan.json", indent2_json_file_bytes(entries))
     if shared := inputs["shared_files"]:
@@ -1239,8 +1274,10 @@ def require_merged_partition(manifest, files=None, *, require_digests=False):
                 "merged_from shard digests or sizes differ from the export binding")
 
 
-def deployed(plan, topo, manifest, *, config=None, files=None, contract=None, require_digests=False):
-    """Bind producer module and role names to profile units in producer order."""
+def deployed(plan, topo, manifest, *, config=None, files=None, contract=None, require_digests=False, unified_memory=None):
+    """Bind producer module and role names to profile units in producer order.
+
+    ``unified_memory`` is the deployment topology that Stage 3 priced, for a plan that declares none."""
 
     require("export_partition" not in manifest, "unfinished export_partition shard")
     if "merged_from" in manifest:
@@ -1338,14 +1375,19 @@ def deployed(plan, topo, manifest, *, config=None, files=None, contract=None, re
         else:
             expected_fmt = (fixed | extra_fixed)[module]
             require(fmt == expected_fmt, f"wrong fixed format for {module}")
+    pinned = manifest.get("host_pinned_modules", {})
     if emb and "formats" in emb:
         name = emb["owner"]
-        fmt = assignment.setdefault(name, "BF16")
-        selected_format(emb, assignment)
-        if fmt != "BF16":
+        fmt = assignment.setdefault(name, HOST_BF16_FORMAT if pinned else "BF16")
+        selected_format(emb, assignment, resolve_unified_memory(
+            (plan, {} if unified_memory is None else {"unified_memory": unified_memory})))
+        if not is_raw_embedding_format(fmt):
             info = modules[name]
             require(info["structure"] == "embedding_gather" and [info["rows"], info["cols"]] == emb["shape"],
                     "embedding structure or shape differs from plan")
+    require(pinned == ({} if not emb or assignment.get(emb["owner"]) != HOST_BF16_FORMAT else
+                       host_pinned_modules(emb["tensor"], emb["shape"], plan["tensor_parallel"])),
+            "host-pinned lookup differs from the plan")
     if topo is not None:
         require(modules.keys() == expected.keys() | fixed.keys() | extra_fixed.keys(), "incomplete export roster")
     return modules, assignment

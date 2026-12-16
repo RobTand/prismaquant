@@ -15,13 +15,14 @@ from .pact_campaign_io import (
 )
 from .pact_campaign_mixed import require_producer_catalog, frame_key, modeled_frame, wire_cells
 from .pact_campaign_plan import block_owners, deployed, manifest_format, require_merged_partition, sidecar_formats
-from .pact_campaign_ranks import campaign_rank_count, require_campaign_fit_ranks
+from .pact_campaign_ranks import campaign_rank_count, producer_fit, require_campaign_fit_ranks
 from .pact_campaign_receipt import (
     _matches_prime, _phase_trials, combined_backings, compiled_decode_phase_names, ep_arm_evidence, slowest_rank_trials,
 )
 from .pact_campaign_roles import EMBEDDING_OWNERS, EDITIONS, OPTIONAL_HEADS, block_format_key, tier_admits, validate_role_formats
 from .pact_checkpoint_files import catalog_stored_blobs, reconcile_wire_bytes, require_priced_alphabets, sidecar_price
-from .pact_platform_tiers import PLATFORM_TIERS, allowed_formats_for_tier, format_family, platform_tier
+from .pact_embedding import HOST_BF16_FORMAT, RAW_EMBEDDING_FORMATS, embedding_menu, host_pinned_record, lookup_cost
+from .pact_platform_tiers import PLATFORM_TIERS, allowed_formats_for_tier, format_family, platform_tier, resolve_unified_memory
 from .pact_v2_binder import PhysicalSchedule, ReplayBindingCache, WorkloadSpec, replay_pareto_v2, verify_frontier_v2
 from .pact_v2_cli import replay_proposal_bytes
 from .pact_v2_promotion import frontier_observations, whole_model_bpp
@@ -90,6 +91,10 @@ def _stage3_curve_point(point, frontier, accounting, fixed_wire, priced=None):
         whole_model_disk_bpp_reason=reason, whole_model_resident_bpp_reason=reason)
     if "parallelism" in accounting:
         counts["max_resident_bytes"] = max(ranks)
+    host = [priced["frames"][f"{fmt}/{unit}"]["lookup_host_resident"] for unit, fmt in point["assignment"].items()
+            if fmt == HOST_BF16_FORMAT] if priced else []
+    if host:  # The host lookup's pinned RAM, beside the CUDA bytes that it frees.
+        counts.update(embed_host_bytes_by_rank=host[0], embed_host_bytes=sum(host[0]))
     return dict(point_id=point["point_id"], wire_bytes=wire, wire_gb=wire / 10**9, resident_gb=resident / 10**9,
                 disk_gb=None if counts["total_disk_bytes"] is None else counts["total_disk_bytes"] / 10**9,
                 resident_by_rank=ranks, payload_bpp=8 * (wire - fixed_wire) / quantizable,
@@ -241,13 +246,16 @@ def _realized_wire_formats(prices, schedule, receipt, plan, receipt_dir):
         for name, ref in manifests.items():
             manifest = read_pin(receipt_dir, {"path": ref.path, "sha256": ref.sha256})
             if "tensor_parallel" in plan and (fit := manifest.get("totals", {}).get("per_rank")) is not None:
-                _catalog_parallelism(plan, topology or {}, fit)
+                bound = receipt.evidence.get("export/" + name.removeprefix("manifest/"))
+                binding = read_pin(receipt_dir, {"path": bound.path, "sha256": bound.sha256}) if bound else None
+                _catalog_parallelism(plan, topology or {}, producer_fit(fit, plan, binding))
             shared = "shared_alphabets" in manifest
             check_alphabets = shared or prices.get("alphabet_refs")
             if not (fixed or degree > 1 or check_alphabets):
                 continue
             require(plan or not check_alphabets, f"{name}: shared alphabets require a pinned plan")
-            mapped = deployed(plan, topology, manifest)[0] if plan and (topology is not None or degree > 1 or check_alphabets) else {}
+            mapped = deployed(plan, topology, manifest, unified_memory=prices.get("unified_memory"))[0] if plan and (
+                topology is not None or degree > 1 or check_alphabets) else {}
             arm = name.removeprefix("manifest/")
             if shared:
                 for rank in range(degree):
@@ -353,12 +361,17 @@ def _stage3_inputs(priced, price_dir, sources, combined, solve, catalog_doc=None
             "price platform tier differs from the campaign")
     emb = plan.get("embedding", {})
     require(("formats" in emb) == (schedule.embedding is not None), "embedding block differs from plan")
+    unified = resolve_unified_memory((plan, inputs), priced.get("platform_tier"))
+    declared = any("unified_memory" in doc for doc in (plan, inputs))
+    require(priced.get("unified_memory") == (unified if declared else None), "price memory topology differs from the campaign")
     if schedule.embedding is not None:
         from .pact_campaign_mixed import lookup_prices
         catalog = (catalog_doc if catalog_doc is not None else read_pin(root, inputs["catalog"]))["catalog"]
-        lookup, _, options, frames = lookup_prices(emb, bound, combined, catalog)
+        lookup, _, options, frames = lookup_prices(emb, bound, combined, catalog, unified)
         allowed = priced.get("allowed_formats")
         menu = tuple(o for o in options if allowed is None or set(o.assignment.values()) <= set(allowed))
+        require(priced.get("embed_host_bytes_by_rank") == lookup.get("host_resident_bytes_by_rank"),
+                "price host lookup bytes differ from the schedule")
         require(schedule.embedding == lookup and schedule.blocks[-1] == menu
                 and priced["members"].get(emb["owner"]) == [emb["owner"]]
                 and all(priced["frames"].get(k) == v for k, v in frames.items()),
@@ -373,7 +386,9 @@ def _stage3_inputs(priced, price_dir, sources, combined, solve, catalog_doc=None
     modeled_blocks = {}
     for menu in schedule.blocks:
         for option in menu:
-            loss = sum(Fraction(combined[unit][fmt]["b2"]) for unit, fmt in option.assignment.items())
+            gather = option.time_source == "embedding_lookup_v1"
+            loss = sum(Fraction((lookup_cost(combined, emb, fmt) if gather else combined[unit][fmt])["b2"])
+                       for unit, fmt in option.assignment.items())
             require(loss == Fraction(option.loss), "schedule loss differs from pinned B2 prices")
             if option.time_source not in ("isolated", "embedding_lookup_v1"):
                 module = option.operators[0].module
@@ -504,6 +519,7 @@ def _replay_accounting(priced, receipt, owner_index, point, digest):
     containers, projections = dict(priced["fixed_frames"]), {}
     degree = receipt["scope"]["tensor_parallel"]
     live = [0] * degree
+    host = None
     keys = []
     inventory = receipt["resident_inventory"]
     for module, members in priced["members"].items():
@@ -514,6 +530,7 @@ def _replay_accounting(priced, receipt, owner_index, point, digest):
         frame = priced["frames"][key]
         if "lookup_resident" in frame:
             live = [n + x for n, x in zip(live, frame["lookup_resident"], strict=True)]
+        host = frame.get("lookup_host_resident", host)
         for owner, size in _frame_owners(frame, key, module, owner_index):
             owners.add(owner)
             if size is not None:
@@ -534,6 +551,8 @@ def _replay_accounting(priced, receipt, owner_index, point, digest):
             keys.append(key)
         rank_wire["wire_bytes_by_rank"] = [sum(priced["rank_wire_bytes"][k][str(rank)] for k in keys)
                                            for rank in range(degree)]
+    if host:  # Pinned host RAM that the selected lookup holds instead of CUDA bytes, at each world rank.
+        rank_wire["embed_host_bytes_by_rank"] = host
     return dict(**rank_wire, **assignment_sidecar(priced, point["assignment"]), verdict="pass", point_id=point["point_id"], frontier_sha256=digest,
                 solve_assignment_sha256=point["assignment_sha256"], replay_assignment_sha256=point["assignment_sha256"],
                 wire_bytes=wire, resident_by_rank=live, manifest_wire_delta_bytes=0, census_resident_delta_bytes=[0] * len(live),
@@ -621,10 +640,11 @@ def report_campaign(spec, base, output, *, spec_base=None, replay_recipe=None):
             require(codec.sha256(mapping) == point["assignment_sha256"] == assign["sha256"], "replayed assignment differs")
             proof = dict(**_replay_accounting(priced, receipt, owner_index, point, front["sha256"]),
                 assignment=assign, proposal=proposal, payload_bpp=8 * (point["wire_bytes"] - fixed_wire) / priced["quantizable_params"],
-                cached_blob_sha256={u: None if fmt == "BF16" and u in EMBEDDING_OWNERS else
+                cached_blob_sha256={u: None if fmt in RAW_EMBEDDING_FORMATS and u in EMBEDDING_OWNERS else
                                     role_digest([r["blob_sha256"] for r in catalog_roles(catalogue, fmt, u)])
                                     for u, fmt in mapping.items()},
-                source_wire_sha256={u: combined[u][fmt]["wire_sha256"] for u, fmt in mapping.items()})
+                source_wire_sha256={u: None if fmt == HOST_BF16_FORMAT and u in EMBEDDING_OWNERS else
+                                    combined[u][fmt]["wire_sha256"] for u, fmt in mapping.items()})
             if priced["shared_bf16_bytes"]:
                 proof["shared_bf16_bytes"] = priced["shared_bf16_bytes"]
                 proof["wire_bytes_including_shared_bf16"] = point["wire_bytes"] + priced["shared_bf16_bytes"]
@@ -1003,6 +1023,7 @@ def _campaign_prices(spec, base):
                 and prices.get("alphabet_refs") == black.get("alphabet_refs")
                 and prices.get("stored_frames") == black.get("stored_frames")
                 and prices["fixed_frames"] == black["fixed_frames"] and prices["quantizable_params"] == black["quantizable_params"]
+                and prices.get("unified_memory") == black.get("unified_memory")
                 for prices, _, _, shared in variants.values()), "editions have different Stage 0–2 inputs")
     root = Path(black["input_directory"])
     topology = read_pin(root, black["inputs"]["topology"])
@@ -1015,7 +1036,7 @@ def _campaign_prices(spec, base):
     if "adaptive" in (black["inputs"].get("continuous") or {}):
         roster = {name: set(fs) for name, fs in black["adaptive_formats"].items()}
     if "formats" in (emb := plan.get("embedding", {})):
-        roster[emb["owner"]] = set(emb["formats"])
+        roster[emb["owner"]] = set(embedding_menu(emb, resolve_unified_memory((plan, black["inputs"]), black.get("platform_tier"))))
     require(roster.keys() == menus["blackwell"].keys(), "Blackwell block roster differs from topology")
     for module, full in menus["blackwell"].items():
         require({fmt for _, _, _, roles in full.values() for fmt in roles.values()} == roster[module],
@@ -1023,7 +1044,8 @@ def _campaign_prices(spec, base):
     fixed = topology["fixed_wire_manifest"]
     for edition, (prices, _, _, _) in variants.items():
         allowed = None if prices.get("allowed_formats") is None else set(prices["allowed_formats"])
-        require(allowed is None or all(tier_admits(edition, fmt, fixed=fmt in fixed.values() or fmt == "BF16") for fmt in allowed),
+        require(allowed is None or all(tier_admits(edition, fmt, fixed=fmt in fixed.values() or fmt in RAW_EMBEDDING_FORMATS)
+                                       for fmt in allowed),
                 f"{edition} declares an excluded format")
         for module, fmt in fixed.items():
             require(tier_admits(edition, fmt, fixed=True)
@@ -1159,7 +1181,7 @@ def _catalog_source(spec, spec_base, priced):
         hashes = {k: row["sha256"] for k, row in plan["shared_files"]["files"].items()}
         require(set(hashes.values()) <= set(source_files.values()), "offloaded shard differs from source SHA-256")
         fixed["ple_shards"] = hashes
-    if "BF16" in (emb := plan.get("embedding", {})).get("formats", ()):
+    if set(RAW_EMBEDDING_FORMATS).intersection((emb := plan.get("embedding", {})).get("formats", ())):
         fixed["lookup_source"] = identities.pop(emb["tensor"])
     if (override := spec.get("mtp_source")) is not None:
         fixed["mtp_source"], fixed["tensors"] = mtp_source_identities(plan, spec_base, override, source_files, identities)
@@ -1211,10 +1233,14 @@ def _authenticate_frames(spec, base, catalog, recipe, priced, plan, topology, sh
         headers = {}
     for (block, fmt), name in (shards | pinned).items():
         row = recipe["shards"][name]
-        if fmt == "BF16":
+        if fmt in RAW_EMBEDDING_FORMATS:
             emb = plan["embedding"]
             require(block == emb["owner"] and row["tensors"] == [emb["tensor"]] and not row["modules"]
-                    and row["payload_bytes"] == priced["frames"][f"{fmt}/{block}"]["container_bytes"],
+                    and row["payload_bytes"] == priced["frames"][f"{fmt}/{block}"]["container_bytes"]
+                    and row.get("host_pinned") == (host_pinned_record(emb["tensor"], emb["shape"], plan["tensor_parallel"])
+                                                   if fmt == HOST_BF16_FORMAT else None)
+                    and row.get("embed_placement") in (("device",) if fmt == "BF16" and priced.get("unified_memory") is False
+                                                       else (None, "device") if fmt == "BF16" else (None,)),
                     "raw embedding shard differs from plan")
             continue
         (native, module), = row["modules"].items()

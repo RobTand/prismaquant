@@ -20,7 +20,7 @@ from .pact_campaign_io import (
     require_plan_serving_image, stage2_split, validate_native_extensions,
 )
 from .pact_campaign_plan import require_group_name, structural_edge_id
-from .pact_campaign_ranks import campaign_rank_count, producer_parallelism, require_campaign_fit_ranks, require_expert_ranks
+from .pact_campaign_ranks import campaign_rank_count, producer_fit, producer_parallelism, require_campaign_fit_ranks, require_expert_ranks
 from .pact_checkpoint_files import bind_stored_blob, require_stored_blobs
 from .pact_v2_schedule_builder import assemble_commingling_receipt
 from .student_t import student_t_upper_tail
@@ -569,7 +569,7 @@ def ep_arm_evidence(plan, rows, producer, manifest, combined):
     """Rebuild the admission values from the rank evidence at join and report time."""
     require_expert_ranks(plan, rows)
     if (fit := manifest.get("totals", {}).get("per_rank")) is not None:
-        require_campaign_fit_ranks(plan, fit)
+        require_campaign_fit_ranks(plan, producer_fit(fit, plan, producer))
     frames = producer.get("rank_frames", [])
     require(len(frames) == len(rows), "incomplete EP rank frames")
     require(exact_json_equals(producer.get("parallelism"), producer_parallelism(plan, frames)),

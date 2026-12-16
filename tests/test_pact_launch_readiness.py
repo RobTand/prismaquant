@@ -786,3 +786,29 @@ def test_catalog_binds_draft_tokens_to_serving_config(package):
     del index["mtp_speculative_tokens"]
     with pytest.raises(ValueError, match="engine arguments differ"):
         CheckpointCatalog(codec.encoded(index), (root / SENSITIVITY).read_bytes())._serving_recipe(codec.encoded(recipe))
+
+
+def test_dotless_embedding_owner_maps_by_its_weight(monkeypatch):
+    """DeepSeek V4.1 ``embed.weight`` maps as the loader maps it: to ``model.embed_tokens``."""
+    from types import SimpleNamespace
+    from prismaquant import pact_campaign_roles as roles
+    from prismaquant.commingling_receipt import ComminglingReceipt
+    from prismaquant.pact_embedding import stock_lookup_owners
+
+    names = {"embed.weight": "model.embed_tokens.weight"}
+    entry = dict(architecture="DeepseekV41ForCausalLM",
+                 offered_non_linear=[{"class": "VocabParallelEmbedding", "prefix_pattern": "model.embed_tokens"}])
+    monkeypatch.setattr(roles, "_serving_contract_mapper", lambda architectures, contract: (
+        entry, lambda _entry, name: names.get(name, name)))
+    assert roles.censused_embedding_owner(("DeepseekV41ForCausalLM",), "embed.weight") == ("embed", "model.embed_tokens")
+    quantization = dict(config_groups={"g": dict(targets=["model.embed_tokens"])}, ignore=["embed"])
+    with pytest.raises(ValueError, match="both declared and ignored"):
+        roles.validate_serving_targets(quantization, {"model.embed_tokens": {}}, architectures=("DeepseekV41ForCausalLM",))
+    scope = SimpleNamespace(operators={"stock": SimpleNamespace(rank=0, family="stock", modules=["model.embed_tokens"])},
+                            phases=["decode"], tensor_parallel=1)
+    row = SimpleNamespace(rank=0, byte_count=128 * 64 * 2, owners=[SimpleNamespace(operator="stock", module="model.embed_tokens")])
+    receipt = ComminglingReceipt("fixture", scope, 1, {}, (), (), (), (), "resident_tensors", (row,))
+    lookup = dict(owner="embed", runtime_module="model.embed_tokens", shape=[96, 64], reference_format="BF16")
+    assert stock_lookup_owners(receipt, lookup, _flash_config()) == [("stock", "model.embed_tokens")]
+    with pytest.raises(ValueError, match="invalid embedding owner"):
+        stock_lookup_owners(receipt, dict(lookup, runtime_module="model.embed"), _flash_config())

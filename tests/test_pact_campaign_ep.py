@@ -479,6 +479,53 @@ def test_report_rejects_resigned_admission_values(tmp_path, field):
         _verify_ep_receipt(plan, receipt, out)
 
 
+def test_ep_join_and_report_accept_c10_tp_only_fit_and_reject_forged_binding(tmp_path):
+    """P1-6 regression: ep_arm_evidence admits a C10 TP-only per_rank fit via authenticated EP binding, and rejects forgery."""
+    from prismaquant.digests import DIRECT_ASCII_STRICT as codec
+    from prismaquant.pact_campaign_io import campaign_json, read_pin, write
+    from prismaquant.pact_campaign_receipt import assemble_stage2
+    from prismaquant.pact_campaign_report import _verify_ep_receipt
+
+    plan, spec = _ep_stage2(tmp_path)
+    arm = spec["arms"]["fit"]
+    # Strip ep_size from manifest totals.per_rank to match C10's TP-only exporter fit (serving_parts.per_rank_fit_items).
+    manifest = read_pin(tmp_path, arm["manifest"])
+    manifest["totals"]["per_rank"] = dict(tp_size=1, ranks=[dict(rank=0)])
+    new_manifest = write(tmp_path, "c10-manifest.json", codec.encoded(manifest))
+    arm["manifest"] = new_manifest
+    export = read_pin(tmp_path, arm["export_binding"])
+    export["manifest_sha256"] = new_manifest["sha256"]
+    new_export = write(tmp_path, "c10-export.json", codec.encoded(export))
+    arm["export_binding"] = new_export
+    for i, ref in enumerate(arm["census"]):
+        census = read_pin(tmp_path, ref)
+        census["checkpoint_manifest_sha256"] = new_manifest["sha256"]
+        census["export_binding_sha256"] = new_export["sha256"]
+        new_census = write(tmp_path, f"c10-census-{i}.json", codec.encoded(census))
+        arm["census"][i] = new_census
+        trial = read_pin(tmp_path, arm["trials"][i])
+        trial["census_sha256"] = new_census["sha256"]
+        arm["trials"][i] = write(tmp_path, f"c10-trial-{i}.json", codec.encoded(trial))
+    out = tmp_path / "stage2-c10"
+    assemble_stage2(spec, tmp_path, out)
+    receipt = read_pin(out, campaign_json((out / "receipt.pin.json").read_bytes()))
+    assert _verify_ep_receipt(plan, receipt, out)["ep_size"] == 2
+    # Forging the producer binding's parallelism (without matching rank_frames) fails closed in both join and replay.
+    forged_export = dict(export, parallelism=dict(export["parallelism"], ep_size=4))
+    forged_ref = write(tmp_path, "forged-export.json", codec.encoded(forged_export))
+    arm["export_binding"] = forged_ref
+    for i, ref in enumerate(arm["census"]):
+        census = read_pin(tmp_path, ref)
+        census["export_binding_sha256"] = forged_ref["sha256"]
+        new_census = write(tmp_path, f"forged-census-{i}.json", codec.encoded(census))
+        arm["census"][i] = new_census
+        trial = read_pin(tmp_path, arm["trials"][i])
+        trial["census_sha256"] = new_census["sha256"]
+        arm["trials"][i] = write(tmp_path, f"forged-trial-{i}.json", codec.encoded(trial))
+    with pytest.raises(ValueError, match="unauthenticated EP producer fit"):
+        assemble_stage2(spec, tmp_path, tmp_path / "stage2-forged")
+
+
 def _table_checkpoint(root, mixed):
     from prismaquant.pact_campaign_io import INDEX, write
     from prismaquant.digests import DIRECT_ASCII_STRICT as codec

@@ -11,7 +11,7 @@ from .activation_operators import (
 )
 from .digests import DIRECT_ASCII_STRICT as codec
 from .model_structure_metadata import checkpoint_capabilities, declared_checkpoint_capabilities
-from .pact_embedding import EMBEDDING_OWNERS, embedding_owners
+from .pact_embedding import EMBEDDING_OWNERS, HOST_BF16_FORMAT, embedding_owners
 from .pact_platform_tiers import TIER_ORDER as EDITIONS, format_family, resolve_platform_tier, tier_admits_format
 
 
@@ -163,6 +163,36 @@ def tessera_supports_embedding_cached_export() -> bool:
     return _tessera_embedding_cached_export_capable()
 
 
+def _parse_embed_placement_sources(structure: str, plan: str, config: str) -> bool:
+    """Tessera C10: the plan states a placement, and the serving config honours each declared one."""
+    import ast
+
+    placements = any(isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "EMBED_PLACEMENTS"
+                                                          for t in node.targets)
+                     and ast.literal_eval(node.value) == ("host_pinned", "device") for node in ast.parse(structure).body)
+    functions = {node.name for node in ast.walk(ast.parse(plan)) if isinstance(node, ast.FunctionDef)}
+    served = {node.name for node in ast.walk(ast.parse(config)) if isinstance(node, ast.FunctionDef)}
+    return placements and "passthrough_placement" in functions and "embed_placement_for" in served
+
+
+@lru_cache(maxsize=1)
+def _tessera_embed_placement_capable() -> bool:
+    """Inspect the installed Tessera source without importing tessera.serving or vllm."""
+    from importlib.resources import files
+
+    root = files("tessera")
+    paths = (root.joinpath("structure.py"), root.joinpath("serving_plan.py"), root.joinpath("serving", "config.py"))
+    return all(path.is_file() for path in paths) and _parse_embed_placement_sources(
+        *(path.read_text(encoding="utf-8") for path in paths))
+
+
+def tessera_supports_embed_placement() -> bool:
+    """True iff the installed Tessera serves a declared embed_tokens placement (Tessera C10).
+
+    Contract v89 shares its digest with C10, so the contract cannot answer: the served source does."""
+    return _tessera_embed_placement_capable()
+
+
 def tie_word_embeddings_flags(config) -> list[bool]:
     """Collect explicit tie_word_embeddings booleans across root and text_config (matching Tessera)."""
     text = config.get("text_config", config)
@@ -219,6 +249,23 @@ def _selective_embedding_owners() -> dict[str, str]:
     return _parse_selective_embedding_owners_source(path.read_text(encoding="utf-8")) if path.is_file() else {}
 
 
+def _mapped_module(vllm_module_name, entry, module, *, strict=True):
+    """Map a module by its weight, as the loader maps it, so a dotless owner (``embed``) takes the model's rules.
+
+    A target check (``strict=False``) keeps a dotless name that the mapper drops or renames off ``.weight``."""
+    try:
+        mapped = vllm_module_name(entry, module + ".weight")
+    except ValueError:
+        if strict:
+            raise
+        return module
+    if mapped.endswith(".weight"):
+        return mapped.removesuffix(".weight")
+    if strict:
+        raise ValueError(f"{module}.weight maps to {mapped!r}, not one <module>.weight")
+    return module
+
+
 def censused_embedding_owner(architectures, tensor, *, contract=None):
     """Return (producer_owner, runtime_owner) for an admitted untied embedding_gather weight (#2755)."""
     architectures = (architectures,) if isinstance(architectures, str) else tuple(architectures or ())
@@ -226,7 +273,7 @@ def censused_embedding_owner(architectures, tensor, *, contract=None):
     entry, vllm_module_name = _serving_contract_mapper(architectures, contract)
     if entry is None:
         raise ValueError(f"{tensor}: no construction census entry for architectures {architectures!r}")
-    runtime = vllm_module_name(entry, owner)
+    runtime = _mapped_module(vllm_module_name, entry, owner)
     disagreed = any(row["prefix_pattern"] == runtime for row in entry.get("disagreements", ()))
     selected = entry.get("selected_targets")
     offered = (
@@ -295,7 +342,9 @@ def validate_serving_targets(quantization, modules, *, architectures, contract=N
         return
 
     def mapped(name):
-        return vllm_module_name(entry, name) if "." in name and not name.startswith("re:") else name
+        if name.startswith("re:"):
+            return name
+        return vllm_module_name(entry, name) if "." in name else _mapped_module(vllm_module_name, entry, name, strict=False)
 
     runtime_targets = {mapped(name) for name in targets}
     if len(runtime_targets) != len(targets):
@@ -430,7 +479,7 @@ def require_distinct_block_owners(owners):
 
 def tier_admits(edition, fmt, *, fixed=False):
     try:
-        if not fixed or fmt not in ("BF16", "PASSTHROUGH"):
+        if not fixed or fmt not in ("BF16", "PASSTHROUGH", HOST_BF16_FORMAT):
             format_lane(fmt)
         return tier_admits_format(edition, fmt)
     except (TypeError, ValueError):

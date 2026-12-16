@@ -21,6 +21,7 @@ from .pact_planning_contracts import (
     check_numeric_class_compat as check_numeric_class_compat,
 )
 from .pact_campaign_roles import PROJECTIONS, embedding_owner, is_embedding_weight
+from .pact_embedding import HOST_BF16_FORMAT, embed_host_resident_bytes, embedding_menu, is_raw_embedding_format, rank_bytes
 
 _check = Contract()
 _Doc = Mapping[str, Any]
@@ -178,18 +179,40 @@ def _vocabulary_partition(rows: int, tp: int, rank: int) -> tuple[int, int, int]
 
 
 def _rank_prices(module: str, prices: Sequence[int] | None, info: _Doc | None,
-                 embedding: _Doc, tp: int) -> tuple[int, ...]:
+                 embedding: _Doc, tp: int, *, host_record: _Doc | None = None,
+                 has_manifest: bool = False) -> tuple[int, ...]:
     if module == embedding.get("owner"):
         expected = tuple(embedding["resident_bytes_by_rank"])
         if len(expected) != tp or (prices is not None and tuple(prices) != expected):
             raise ValueError("embedding rank bytes differ from plan")
+        fmt, (rows, cols) = embedding["format"], embedding["shape"]
         for rank, size in enumerate(expected):
-            width, start, stop = _vocabulary_partition(embedding["shape"][0], tp, rank)
-            raw = embedding["format"] == "BF16"
+            width, start, stop = _vocabulary_partition(rows, tp, rank)
             _check.integer(size, where=module, minimum=0)
-            valid = size == width * embedding["shape"][1] * 2 if raw else (size > 0) == (start < stop)
+            # A host lookup holds no CUDA bytes; its host bytes are the unpadded rows of each shard.
+            valid = (size == width * cols * 2 if fmt == "BF16" else size == 0 if fmt == HOST_BF16_FORMAT
+                     else (size > 0) == (start < stop))
             if not valid:
                 raise ValueError(f"embedding price differs from rank {rank} ownership")
+        expected_host = embed_host_resident_bytes(rows, cols, tp)
+        raw_host = embedding.get("host_resident_bytes_by_rank")
+        plan_host = raw_host.get(fmt) if isinstance(raw_host, Mapping) else raw_host
+        if fmt == HOST_BF16_FORMAT:
+            if plan_host is not None and list(plan_host) != expected_host:
+                raise ValueError("embedding host bytes differ from the vocabulary shards")
+            if has_manifest:
+                if not isinstance(host_record, Mapping):
+                    raise ValueError("embedding host manifest differs from plan")
+                if (host_record.get("tensor") != embedding["tensor"]
+                        or host_record.get("placement") != "host_pinned"
+                        or [host_record.get("rows"), host_record.get("cols")] != list(embedding["shape"])
+                        or host_record.get("resident_bytes") != 0
+                        or list(host_record.get("resident_bytes_by_rank", ())) != [0] * tp
+                        or list(host_record.get("host_resident_bytes_by_rank", ())) != expected_host
+                        or host_record.get("host_resident_bytes") != sum(expected_host)):
+                    raise ValueError("embedding host manifest differs from the vocabulary shards")
+        elif host_record is not None:
+            raise ValueError("unexpected host_pinned_modules record for non-host embedding")
         if info is not None:
             whole = _check.integer(info["resident_bytes_resident_mode"], where=module, minimum=1)
             fitted = tuple(info["resident_bytes_by_rank"])
@@ -284,13 +307,17 @@ def _frames(plan: _Doc, profile: _Doc | None, manifest: _Doc | None, topology: _
             if manifest is not None:
                 info = manifest["modules"].get(owner)
                 fmt = (_role_formats(info, {sources[owner]: owner}, candidates=embedding["formats"])[0][owner]
-                       if info is not None else "BF16")
-            if fmt not in embedding["formats"]:
+                       if info is not None else HOST_BF16_FORMAT if manifest.get("host_pinned_modules") else "BF16")
+            # A manifest that pins the lookup was exported for the discrete target that Stage 3 priced.
+            pinned = manifest is not None and bool(manifest.get("host_pinned_modules"))
+            if fmt not in embedding_menu(embedding, plan.get("unified_memory", False if pinned else None)):
                 raise ValueError("unplanned embedding format")
-            if fmt == "BF16":
+            if is_raw_embedding_format(fmt):
                 raw_lookup = owner
+            by_rank = embedding["resident_bytes_by_rank"]
+            ranks = by_rank[fmt] if fmt in by_rank else rank_bytes(embedding, fmt)
             embedding = dict(embedding, format=fmt, entry=embedding["entries"].get(fmt),
-                             resident_bytes_by_rank=embedding["resident_bytes_by_rank"][fmt])
+                             resident_bytes_by_rank=ranks)
         fixed[owner] = _check.string(embedding["format"], where="embedding format")
         if not raw_lookup and _entry_format(embedding["entry"]) != fixed[owner]:
             raise ValueError("embedding format differs from entry")
@@ -372,7 +399,12 @@ def _frames(plan: _Doc, profile: _Doc | None, manifest: _Doc | None, topology: _
                 raise ValueError(f"wrong fixed format for {m}")
             units.append(DeployedUnit(name, tensor, m, kind, fmt, shape,
                                       _unit_shape(local, name) if local is not None else None, layer, expert))
-        resident = _rank_prices(m, prices.get(m), info, embedding, plan["tensor_parallel"])
+        host_modules = (manifest.get("host_pinned_modules") or {}) if manifest is not None else {}
+        host_record = host_modules.get(m)
+        if manifest is not None and m == embedding.get("owner") and host_modules and host_record is None:
+            raise ValueError("embedding host manifest names a different owner")
+        resident = _rank_prices(m, prices.get(m), info, embedding, plan["tensor_parallel"],
+                                host_record=host_record, has_manifest=manifest is not None)
         frames.append(_Frame(runtime[m], tuple(units), count, resident))
     return tuple(frames)
 

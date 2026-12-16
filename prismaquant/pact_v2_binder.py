@@ -215,7 +215,9 @@ class _Inventory:
                     self.shared[owner].add(key)
 
     def bind_lookup(self, receipt, labels, option, loss, isolated):
-        from .pact_embedding import lookup_wire_bytes, lookup_world_bytes
+        from .pact_embedding import (
+            HOST_BF16_FORMAT, is_raw_embedding_format, lookup_wire_bytes, lookup_world_bytes, lookup_world_host_bytes,
+        )
 
         emb = self.embedding
         owner = emb["owner"]
@@ -223,9 +225,14 @@ class _Inventory:
         try:
             ranks = lookup_world_bytes(emb, fmt, len(self.zero))
             wire = lookup_wire_bytes(fmt, emb["shape"], emb["blob_bytes"].get(fmt))
+            host = list(lookup_world_host_bytes(emb, fmt, len(self.zero)))
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             raise CoverageError(f"invalid embedding lookup: {exc}") from exc
-        coverage.require(option.assignment == {owner: fmt} and (fmt != "BF16" or not loss)
+        # Pricing binds a host lookup to a verified discrete GPU and its pinned host bytes.
+        coverage.require(fmt != HOST_BF16_FORMAT or emb.get("unified_memory") is False
+                         and emb.get("host_resident_bytes_by_rank") == host,
+                         "BF16_HOST needs discrete GPU memory and its pinned host bytes")
+        coverage.require(option.assignment == {owner: fmt} and (not is_raw_embedding_format(fmt) or not loss)
                          and [(u.operator, u.module, u.members) for u in option.operators]
                          == [(k, m, (owner,)) for k, m in self.lookup_owners]
                          and option.non_decoded_resident is None and tuple(option.resident_bytes or ()) == ranks

@@ -15,8 +15,9 @@ from .model_structure_metadata import checkpoint_capabilities
 from .pact_campaign_roles import (
     block_format_key, mixed_representative, censused_embedding_owner, censused_head_owner, modeled_roles_digest, module_role_formats, role_expert_metadata,
     is_embedding_weight, optional_component, require_distinct_block_owners, routed_rungs, tie_word_embeddings_flags,
-    tier_admits, validate_serving_targets,
+    tessera_supports_embed_placement, tier_admits, validate_serving_targets,
 )
+from .pact_embedding import HOST_BF16_FORMAT, RAW_EMBEDDING_FORMATS, host_pinned_record, world_shards
 from .pact_wire_catalog import wire_roles
 from .source_read_plan import read_safetensors_header, tensor_span
 
@@ -471,10 +472,15 @@ def verified_module_tensors(name, module, group, checkpoint, mapped, remainder, 
 
 
 def verify_manifest_formats(filename, row, expected, mixed_formats, config):
-    if expected == "BF16":
+    if expected in RAW_EMBEDDING_FORMATS:
         require(not row["modules"] and not row["groups"] and len(row["tensors"]) == 1
-                and is_embedding_weight(row["tensors"][0], config) and row["passthrough_bytes"] == row["payload_bytes"],
+                and is_embedding_weight(row["tensors"][0], config) and row["passthrough_bytes"] == row["payload_bytes"]
+                and ("host_pinned" in row) == (expected == HOST_BF16_FORMAT)
+                and row.get("embed_placement") in ((None, "device") if expected == "BF16" else (None,)),
                 "invalid raw embedding shard")
+        ties = tie_word_embeddings_flags(config)
+        require(expected != HOST_BF16_FORMAT or ties and all(tie is False for tie in ties),
+                "BF16_HOST requires tie_word_embeddings explicitly false")
         return {}
     require(bool(row["modules"]) == (expected is not None), f"frame roster differs in shard {filename}")
     if expected is None:
@@ -583,15 +589,19 @@ def verify_catalog_shards(root, recipe, catalog, *, stored_blobs=None):
         remaining = set(tensors)
         require(len(row["groups"]) == len(row["modules"]), f"config groups differ in catalog shard {filename}")
         format_binding = verify_manifest_formats(filename, row, catalog.frame_formats.get(filename), catalog.mixed_formats, config)
-        if catalog.frame_formats.get(filename) == "BF16":
+        if (raw := catalog.frame_formats.get(filename)) in RAW_EMBEDDING_FORMATS:
             tensor, = remaining
             owner, runtime = censused_embedding_owner(tuple(config["architectures"]), tensor)
             begin, end = header[tensor]["data_offsets"]
             source = [header[tensor]["dtype"], header[tensor]["shape"], file_range_sha256hex(path, start + begin, end - begin)]
+            host = ({"host_pinned": host_pinned_record(tensor, source[1], catalog.parallelism["tp_size"])}
+                    if raw == HOST_BF16_FORMAT else {})
             require(source == fixed_source["lookup_source"] and source[0] == "BF16"
                     and owners[blocks[filename]] == [owner, runtime] and row.get("runtime_module", owner) == runtime
-                    and tensor not in fixed_source["bytes"], "raw embedding differs from the source or owner")
-            frames[filename] = dict(lookup_source=source, **frame_module_identity(owner, runtime))
+                    and tensor not in fixed_source["bytes"] and row.get("host_pinned") == host.get("host_pinned"),
+                    "raw embedding differs from the source or owner")
+            placement = {"embed_placement": "device"} if raw == "BF16" and row.get("embed_placement") == "device" else {}
+            frames[filename] = dict(lookup_source=source, **host, **placement, **frame_module_identity(owner, runtime))
             embeddings.append(source[1][0])
             continue
         if row["modules"]:
@@ -894,6 +904,14 @@ class HubFiles:
                 pass
 
 
+def host_bytes_by_world_rank(pinned, degree):
+    """Host RAM of the pinned lookups at each world rank: one TP-sharded copy in each EP group.
+
+    The checkpoint holds one copy; each EP group pins its own."""
+    tp_host = [sum(ranks) for ranks in zip(*(row["host_resident_bytes_by_rank"] for row in pinned.values()))]
+    return list(world_shards(tp_host, degree)) if pinned else []
+
+
 def parallel_rank_count(parallelism, *, routed=True):
     """Dense operator fixtures without an explicit world count only TP workers."""
     require({"tp_size"} <= parallelism.keys() <= {"tp_size", "ep_size", "world_size"}
@@ -928,23 +946,41 @@ def checkpoint_documents(catalog, choice, recipe, config, args, draft_layers, si
     method = checkpoint_method(module_activation_contract(g["scheme"]["family"], g["scheme"], name)
                                for name, g in groups.items())
     quant = recipe["quantization"]
-    raw = [recipe["shards"][s]["tensors"][0].removesuffix(".weight") for s in selected if catalog.frame_formats.get(s) == "BF16"]
+    raw = {s: recipe["shards"][s]["tensors"][0].removesuffix(".weight") for s in sorted(selected)
+           if catalog.frame_formats.get(s) in RAW_EMBEDDING_FORMATS}
+    pinned = {owner: recipe["shards"][s]["host_pinned"] for s, owner in raw.items()
+              if catalog.frame_formats[s] == HOST_BF16_FORMAT}
     if raw:
-        quant = quant | dict(ignore=sorted(quant["ignore"] + raw))
+        quant = quant | dict(ignore=sorted(quant["ignore"] + list(raw.values())))
+    declared = {owner: "host_pinned" if owner in pinned else "device"
+                for s, owner in raw.items()
+                if owner in pinned or HOST_BF16_FORMAT in catalog.formats
+                or recipe["shards"][s].get("embed_placement") == "device"}
+    if declared:
+        # Tessera C10 can move a raw lookup to host RAM. Any declared or dual-mode menu states its chosen placement.
+        require(tessera_supports_embed_placement(), "the pinned Tessera cannot serve a declared embed_tokens placement")
+        quant["embed_placement"] = declared
     config["quantization_config"] = quant | dict(quant_method=method, config_groups=groups)
     validate_serving_targets(config["quantization_config"], modules, architectures=config.get("architectures"))
     checkpoint_size = sum(catalog.shards[name]["bytes"] for name in selected)
     payload = sum(recipe["shards"][name]["payload_bytes"] for name in selected)
-    passthrough = sum(recipe["shards"][name]["passthrough_bytes"] for name in selected)
-    from tessera.serving_parts import summarize_modules
-    data, record = sidecar
-    totals = summarize_modules(modules, passthrough, checkpoint_size + len(data), sidecar_bytes=len(data))
     evidence = recipe["manifest"]
     routed = {name: row for name, row in modules.items() if row.get("structure") == "routed_moe"}
     moe = evidence["routed_moe"]
     roles = [role for row in routed.values() for role in row["roles"]]
     parallel = evidence.get("parallelism", {"tp_size": 1})
     degree = parallel_rank_count(parallel, routed=bool(routed or moe.get("modules")))
+    host = host_bytes_by_world_rank(pinned, degree)
+    disk_copy = sum(row["host_resident_bytes"] for row in pinned.values())
+    passthrough = sum(recipe["shards"][name]["passthrough_bytes"] for name in selected) - disk_copy  # GPU-resident only
+    from inspect import signature
+    from tessera.serving_parts import summarize_modules
+    data, record = sidecar
+    supported = "host_resident_bytes" in signature(summarize_modules).parameters  # Tessera C10
+    kwargs = {"host_resident_bytes": sum(host)} if sum(host) and supported else {}
+    totals = summarize_modules(modules, passthrough, checkpoint_size + len(data), sidecar_bytes=len(data), **kwargs)
+    if sum(host):
+        totals.setdefault("host_resident_bytes", sum(host))
     if degree > 1:
         sizes = [0] * degree
         for shards, row in recipe["resident_backings"]:
@@ -966,9 +1002,14 @@ def checkpoint_documents(catalog, choice, recipe, config, args, draft_layers, si
         totals["per_rank"] = dict(**parallel, mtp_draft_layers=draft_layers,
                                   ranks=[dict(rank=0, items=items, total_bytes=sum(items.values()))],
                                   note="These line items exclude other dense tensors and passthrough tensors.")
+    for row in totals.get("per_rank", {}).get("ranks", ()) if host else ():
+        if size := host[row["rank"]]:
+            row["host_resident_bytes"] = size
     manifest = {key: evidence[key] for key in ("git", "source", "serving_gate", "requires_lanes")}
     if record:
         manifest["shared_alphabets"] = record
+    if pinned:
+        manifest["host_pinned_modules"] = pinned
     manifest.update(modules=modules, totals=totals, catalog_sha256=codec.sha256(catalog.index),
                     optional_heads=dict(vision=choice.vision, mtp=choice.mtp), required_engine_args=list(args),
                     vllm_fp4_predicate=fp4_predicate_record(method, recipe["quantization"]["format"],
