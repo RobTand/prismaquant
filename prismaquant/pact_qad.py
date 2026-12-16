@@ -69,6 +69,7 @@ class TopKTail:
     log_probs: Tensor
     tail_mass: Tensor
     temperature: float = 1.
+    greedy_ids: Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -95,6 +96,17 @@ class QadResult:
     diag_sv_skipped_unsupported: int = 0
 
 
+def stable_log_softmax(logits: Tensor, *, dim: int = -1) -> Tensor:
+    """Log-softmax via log1p(sum_{j != argmax} exp(z_j - max)) to avoid 1 + eps cancellation."""
+    if logits.size(dim) == 1:
+        return torch.zeros_like(logits)
+    top = logits.argmax(dim=dim, keepdim=True)
+    peak = logits.gather(dim, top)
+    shifted = logits - peak
+    rest = shifted.scatter(dim, top, -torch.inf).logsumexp(dim=dim, keepdim=True)
+    return shifted - torch.nn.functional.softplus(rest, threshold=40.0 if logits.dtype == torch.float64 else 20.0)
+
+
 def forward_kl_loss(student_logits: Tensor, teacher: Tensor | TopKTail, *, temperature=1., mask=None):
     """Mean float32 T² KL over valid tokens. Full logits and normalized log probabilities use the same path."""
     require(isfinite(temperature) and temperature > 0, "invalid temperature")
@@ -108,29 +120,51 @@ def forward_kl_loss(student_logits: Tensor, teacher: Tensor | TopKTail, *, tempe
         result = value.to(device)
         return result if mask is None else result[mask]
 
-    log_s = (valid(student_logits).float() / temperature).log_softmax(-1)
+    raw_s = valid(student_logits)
+    require(raw_s.numel() > 0, "empty student logits")
     if isinstance(teacher, TopKTail):
         k = teacher.indices.size(-1)
-        require(teacher.temperature == temperature and 0 < k <= log_s.size(-1)
+        vocab = raw_s.size(-1)
+        require(teacher.temperature == temperature and 0 < k <= vocab
                 and teacher.indices.dtype == torch.long and teacher.indices.shape == teacher.log_probs.shape == (*shape, k)
                 and teacher.tail_mass.shape == shape, "invalid top-k shape, dtype or temperature")
         idx = valid(teacher.indices)
-        ref, tail = valid(teacher.log_probs).float(), valid(teacher.tail_mass).float()
-        require((idx >= 0).all() and (idx < log_s.size(-1)).all() and idx.sort().values.diff().ne(0).all(),
+        ref, tail = valid(teacher.log_probs).double(), valid(teacher.tail_mass).double()
+        require((idx >= 0).all() and (idx < vocab).all() and idx.sort().values.diff().ne(0).all(),
                 "duplicate or invalid top-k index")
         require(torch.isfinite(ref).all() and ((tail >= 0) & (tail <= 1)).all()
                 and torch.allclose(ref.exp().sum(-1) + tail, torch.ones_like(tail), rtol=1e-5),
                 "non-finite or unnormalized top-k teacher")
-        kl = forward_kl_per_token(log_s.gather(-1, idx), ref)
-        if k == log_s.size(-1):
+        if k == vocab:
             require((tail == 0).all(), "nonzero tail with full vocabulary")
+        if not (torch.is_grad_enabled() and raw_s.requires_grad):
+            # Eval/gate path: chunked FP64 log1p normalization avoids 1 + eps cancellation within the logit byte budget.
+            flat_s = raw_s.reshape(-1, vocab)
+            flat_idx, flat_ref, flat_tail = idx.reshape(-1, k), ref.reshape(-1, k), tail.reshape(-1)
+            width = max(1, flat_s.size(0) * flat_s.element_size() // 8)
+            chunks = []
+            for s_part, i_part, r_part, t_part in zip(
+                flat_s.split(width), flat_idx.split(width), flat_ref.split(width), flat_tail.split(width), strict=True
+            ):
+                log_s = stable_log_softmax(s_part.to(torch.float64, copy=True).div_(temperature))
+                part_kl = forward_kl_per_token(log_s.gather(-1, i_part), r_part)
+                if k < vocab:
+                    log_tail = log_s.scatter_(-1, i_part, -torch.inf).logsumexp(-1)
+                    part_kl = part_kl + torch.special.xlogy(t_part, t_part) - t_part * log_tail
+                chunks.append(part_kl)
+            kl = torch.cat(chunks)
         else:
-            log_tail = log_s.scatter(-1, idx, -torch.inf).logsumexp(-1)
-            kl = kl + torch.special.xlogy(tail, tail) - tail * log_tail
+            log_s = stable_log_softmax(raw_s.float() / temperature)
+            kl = forward_kl_per_token(log_s.gather(-1, idx).double(), ref)
+            if k < vocab:
+                log_tail = log_s.scatter(-1, idx, -torch.inf).logsumexp(-1).double()
+                kl = kl + torch.special.xlogy(tail, tail) - tail * log_tail
+        loss = (kl.mean() * temperature**2).float()
     else:
         require(teacher.shape == student_logits.shape, "teacher and student shapes differ")
+        log_s = (raw_s.float() / temperature).log_softmax(-1)
         kl = forward_kl_per_token(log_s, (valid(teacher).float() / temperature).log_softmax(-1))
-    loss = kl.mean() * temperature**2
+        loss = kl.mean() * temperature**2
     require(torch.isfinite(loss), "non-finite KL")
     return loss
 
@@ -180,8 +214,8 @@ def _ordered_samples(windows):
 
 def run_qad(model, train, held_out, config=QadConfig(), *, frozen=(), retained=None,
             diag_sv_controller: DiagSvController | None = None, parameter_prefixes: tuple[str, ...] | None = None,
-            trainable_filter: TrainableFilter | None = None) -> QadResult:
-    """Fit the model in place. Only distill_checkpoint publishes an artifact."""
+            trainable_filter: TrainableFilter | None = None, observe=None) -> QadResult:
+    """Fit the model in place. Only publish_qad writes an artifact. observe(sample, logits, teacher) sees each score."""
     splits = [list(train), list(held_out)]
     ids = [CHECK.string(row.sample_id, where="sample ID") for split in splits for row in split]
     require(all(splits) and len(set(ids)) == len(ids), "empty split or overlapping sample IDs")
@@ -191,32 +225,34 @@ def run_qad(model, train, held_out, config=QadConfig(), *, frozen=(), retained=N
         model, frozen=set(frozen) | {s.param_key for s in controller.slots}, retained=retained,
         allow_empty=bool(controller.slots), parameter_prefixes=parameter_prefixes, trainable_filter=trainable_filter)
     with controller.attached(model):
-        return _fit_qad(model, splits, config, selected, controller)
+        return _fit_qad(model, splits, config, selected, controller, observe)
 
 
-def _objective(model, sample, teacher, config, device, modes):
+def _objective(model, sample, teacher, config, device, modes, observe=None):
     modes.add("topk_tail" if isinstance(teacher, TopKTail) else "full")
     require(len(modes) == 1, "mixed teacher modes")
     result = model(sample.input_ids.to(device))
     logits = getattr(result, "logits", result)
     count = prod(logits.shape[:-1]) if sample.mask is None else int(sample.mask.sum())
     loss = forward_kl_loss(logits, teacher, temperature=config.temperature, mask=sample.mask)
+    if observe is not None:
+        observe(sample, logits.detach(), teacher)
     return loss * count, count
 
 
 @torch.no_grad()
-def _measure_qad(model, split, config, device, modes):
+def _measure_qad(model, split, config, device, modes, observe=None):
     model.eval()
     total = tokens = 0
     for sample, teacher in _ordered_samples(split):
-        summed, n = _objective(model, sample, teacher, config, device, modes)
+        summed, n = _objective(model, sample, teacher, config, device, modes, observe)
         total += float(summed)
         tokens += n
     require(tokens and isfinite(total), "empty or non-finite KL")
     return total / tokens
 
 
-def _fit_qad(model, splits, config, selected, controller):
+def _fit_qad(model, splits, config, selected, controller, observe):
     rng = random.Random(config.seed)
     params = [*selected.values(), *controller.active]
     device = params[0].device
@@ -238,7 +274,7 @@ def _fit_qad(model, splits, config, selected, controller):
     modes = set()
 
     def measure(split):
-        return _measure_qad(model, split, config, device, modes)
+        return _measure_qad(model, split, config, device, modes, observe)
 
     train_before, eval_before = map(measure, splits)
     model.train()
@@ -391,12 +427,15 @@ def _wire_parts(root, mapping, config, modules, digests, tables=None):
     return parts
 
 
-def _decode_wires(root, modules, mapping, device, tables, state, slots, *, only=None):
+def _decode_wires(root, modules, mapping, device, tables, state, slots, *, only=None, map_name=None):
     from tessera.unit_artifact import read_unit_artifact
 
     for *_, role, member in wire_members(root, modules, mapping, only=only):
-        key, rows, offset, spec = source_position(role)
-        require(key in slots and key not in mapping, f"invalid wire owner {key}")
+        src_key, rows, offset, spec = source_position(role)
+        key = src_key if map_name is None else map_name(src_key)
+        if key is None:
+            continue
+        require(key in slots and src_key not in mapping, f"invalid wire owner {src_key}")
         if key not in state:
             state[key] = torch.full_like(slots[key], torch.nan, dtype=torch.bfloat16, device=device)
         dest = row_view(state[key], rows, offset, spec)
@@ -406,12 +445,12 @@ def _decode_wires(root, modules, mapping, device, tables, state, slots, *, only=
         else:
             decoded = read_unit_artifact(member.blob, device=device, shared_tables=tables)
         require(decoded.shape == (role["rows"], role["cols"]) and dest.shape == decoded[:rows].shape
-                and (only is not None or dest.isnan().all()), f"invalid or overlapping role {key}")
+                and (only is not None or dest.isnan().all()), f"invalid or overlapping role {src_key}")
         dest.copy_(decoded[:rows])
 
 
-def _student_model(root, config, modules, mapping, wires, factory, device, tables=None):
-    """Load the stock skeleton or a caller's matching module. Decode frozen roles without a producer."""
+def _student_model(root, config, modules, mapping, wires, factory, device, tables=None, extend=None, map_name=None):
+    """Load the stock skeleton or a caller's matching module, then let extend add modules. Decode frozen roles."""
     from safetensors import safe_open
 
     config = config.copy()
@@ -423,26 +462,36 @@ def _student_model(root, config, modules, mapping, wires, factory, device, table
         model = build_streaming_skeleton(cfg, multimodal=False)
     else:
         model = factory(config)
+    if extend is not None:
+        extend(model)
     state = {}
     for file in sorted(set(mapping.values())):
         with safe_open(root / file, framework="pt") as shard:
             for name in shard.keys():
                 if name not in wires:
-                    state[name] = shard.get_tensor(name).to(device, copy=True)
-    _decode_wires(root, modules, mapping, device, tables, state, model.state_dict())
-    if config.get("tie_word_embeddings") and "lm_head.weight" not in state:
+                    live = name if map_name is None else map_name(name)
+                    if live is None:
+                        continue
+                    require(live not in state, f"duplicate live tensor {live}")
+                    state[live] = shard.get_tensor(name).to(device, copy=True)
+    _decode_wires(root, modules, mapping, device, tables, state, model.state_dict(), map_name=map_name)
+    text_cfg = config.get("text_config")
+    tied = config.get("tie_word_embeddings") or (isinstance(text_cfg, dict) and text_cfg.get("tie_word_embeddings"))
+    if tied and "lm_head.weight" not in state:
         state["lm_head.weight"] = state["model.embed_tokens.weight"]
     model.load_state_dict(state, strict=True, assign=True)
     return model.to(device)
 
 
-def _write_updates(root, model, names, mapping, digests):
+def _write_updates(root, model, names, mapping, digests, live_to_source=None):
     from safetensors.torch import _TYPES
 
     params = dict(model.named_parameters())
+    source_to_live = {} if live_to_source is None else {live_to_source[name]: name for name in names}
+    source_names = names if live_to_source is None else list(source_to_live)
     updated = {}
-    for name, (info, span) in tensor_parts(root, mapping, names, {}).items():
-        data = params[name].detach().cpu().contiguous()
+    for name, (info, span) in tensor_parts(root, mapping, source_names, {}).items():
+        data = params[source_to_live.get(name, name)].detach().cpu().contiguous()
         require(data.dtype == _TYPES[info["dtype"]] and list(data.shape) == info["shape"], f"layout changed for {name}")
         raw = tensor_payload_buffer(data)
         digest = bytes_sha256hex(raw)
@@ -457,11 +506,31 @@ def distill_checkpoint(checkpoint, output, train, held_out, config=QadConfig(), 
                        trainable_filter: TrainableFilter | None = None):
     """Publish a new directory only after the held-out check and independent tensor verification."""
     codec_fns = (diag_sv_codec or load_diag_sv_codec()) if config.tune_diag_sv else None
-    source, output = Path(checkpoint).resolve(strict=True), Path(output).absolute()
-    require(not output.exists() and not output.resolve().is_relative_to(source), "output must be new and outside the source")
     train_rows, teacher, train_sha = _teacher_split(train)
     eval_rows, other, eval_sha = _teacher_split(held_out)
     require(teacher == other, "teacher checkpoints differ")
+
+    def fit(model, retained, controller):
+        result = run_qad(model, train_rows, eval_rows, config, retained=retained, parameter_prefixes=parameter_prefixes,
+                         trainable_filter=trainable_filter, diag_sv_controller=controller)
+        return result, lambda: dict(zip(("train_kl_after", "eval_kl_after"), (
+            _measure_qad(model, split, config, device, {result.kl_mode}) for split in (train_rows, eval_rows))))
+
+    return publish_qad(checkpoint, output, config, fit, schema="prismaquant.pact_qad.receipt.v1", codec_fns=codec_fns,
+                       model_factory=model_factory, device=device, teacher_sha256=teacher,
+                       train_index_sha256=train_sha, eval_index_sha256=eval_sha)
+
+
+def publish_qad(checkpoint, output, config, fit, *, schema, codec_fns=None, model_factory=None, device="cpu",
+                extend=None, scope=None, map_name=None, **fields):
+    """Fit a staged copy. fit(model, retained, controller) returns the result and a function that measures again.
+
+    With a scope prefix, only retained tensors and DIAG_SV wires under it may change. Other tensors keep their digests.
+    When map_name is set, it maps checkpoint keys to live skeleton names (or None to skip loading) while preserving
+    source keys for verification and writes.
+    """
+    source, output = Path(checkpoint).resolve(strict=True), Path(output).absolute()
+    require(not output.exists() and not output.resolve().is_relative_to(source), "output must be new and outside the source")
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent, prefix=".qad-") as tmp:
         root = Path(tmp)
@@ -471,14 +540,23 @@ def distill_checkpoint(checkpoint, output, train, held_out, config=QadConfig(), 
         manifest = loader_json((root / MANIFEST).read_bytes())
         modules = manifest["modules"]
         wires = _wire_parts(root, mapping, cfg, modules, digests, tables)
-        slots, skipped = collect_diag_sv_slots(root, modules, mapping, codec_fns=codec_fns) if codec_fns else ([], 0)
+        tuned = {owner: module for owner, module in modules.items() if owner.startswith(scope or "")}
+        slots, skipped = collect_diag_sv_slots(root, tuned, mapping, codec_fns=codec_fns) if codec_fns else ([], 0)
         controller = DiagSvController(slots, device)
         torch.manual_seed(config.seed)
-        model = _student_model(root, cfg, modules, mapping, wires, model_factory, device, tables)
-        result = run_qad(model, train_rows, eval_rows, config, retained=mapping.keys() - wires.keys(),
-                         parameter_prefixes=parameter_prefixes, trainable_filter=trainable_filter,
-                         diag_sv_controller=controller)
-        updates = _write_updates(root, model, result.trainable_tensor_names, mapping, digests)
+        model = _student_model(root, cfg, modules, mapping, wires, model_factory, device, tables, extend, map_name)
+        live_to_source = None
+        retained = mapping.keys() - wires.keys()
+        if map_name is not None:
+            live_to_source = {}
+            for src_key in retained:
+                live = map_name(src_key)
+                if live is not None:
+                    require(live not in live_to_source, f"duplicate live tensor {live}")
+                    live_to_source[live] = src_key
+            retained = live_to_source.keys()
+        result, measure_again = fit(model, retained, controller)
+        updates = _write_updates(root, model, result.trainable_tensor_names, mapping, digests, live_to_source)
         wire_updates = {}
         if slots:
             wire_updates, changed, dirty = rewrite_diag_sv_wires(
@@ -488,6 +566,8 @@ def distill_checkpoint(checkpoint, output, train, held_out, config=QadConfig(), 
             if dirty:
                 (root / MANIFEST).write_bytes(codec.encoded(manifest))
         require(updates or wire_updates, "no checkpoint bytes changed")
+        require(all(key.startswith(scope or "") for key in updates.keys() | wire_updates.keys()),
+                f"QAD changed a tensor outside {scope}")
         expected = digests | updates | wire_updates
         from tessera.shared_alphabet import SIDECAR_NAME
         require(authenticated_tables(root) == tables, "shared alphabets changed during QAD")
@@ -498,6 +578,11 @@ def distill_checkpoint(checkpoint, output, train, held_out, config=QadConfig(), 
         frozen_bytes = sum(end - start for k, (_, (_, start, end)) in wires.items() if k in before)
         if before:
             verify_frozen_wires(before, {k: observed["files"][mapping[k]]["tensor_sha256"][k] for k in before})
+        if scope is not None:
+            body = {k: digests[k] for k in digests if not k.startswith(scope)}
+            identical = body == {k: observed["files"][mapping[k]]["tensor_sha256"][k] for k in body}
+            require(identical, f"a tensor outside {scope} changed")
+            fields["body_tensors_identical"] = identical
         if config.tune_diag_sv:
             modules = loader_json((root / MANIFEST).read_bytes())["modules"]
             _wire_parts(root, mapping, cfg, modules, expected, tables)
@@ -505,10 +590,10 @@ def distill_checkpoint(checkpoint, output, train, held_out, config=QadConfig(), 
         if wire_updates:
             # Scaling an already rounded BF16 row can differ from rounding the decoded replacement.
             state = model.state_dict()
-            _decode_wires(root, modules, mapping, device, tables, state, state, only=wire_updates)
-            fit, held = (_measure_qad(model, split, config, device, {result.kl_mode}) for split in (train_rows, eval_rows))
-            require(held < result.eval_kl_before, "held-out KL did not improve after reload")
-            result = replace(result, train_kl_after=fit, eval_kl_after=held, eval_kl_delta=held - result.eval_kl_before)
+            _decode_wires(root, modules, mapping, device, tables, state, state, only=wire_updates, map_name=map_name)
+            after = measure_again()
+            require(after["eval_kl_after"] < result.eval_kl_before, "held-out KL did not improve after reload")
+            result = replace(result, **after, eval_kl_delta=after["eval_kl_after"] - result.eval_kl_before)
         content = shipcard.safetensors_content_receipt_manifest(observed)
         (root / WEIGHT_CONTENT).write_bytes(codec.encoded(content))
         quant_path = root / "quant_config.json"
@@ -517,9 +602,8 @@ def distill_checkpoint(checkpoint, output, train, held_out, config=QadConfig(), 
             if "weight_content_manifest" in (quant.get("provenance") or {}):
                 quant["provenance"]["weight_content_manifest"] = content
                 quant_path.write_bytes(codec.encoded(quant))
-        receipt = dict(schema="prismaquant.pact_qad.receipt.v1", base_checkpoint_sha256=base,
-                       output_checkpoint_sha256=_checkpoint_digest(root, content),
-                       teacher_sha256=teacher, train_index_sha256=train_sha, eval_index_sha256=eval_sha,
+        receipt = dict(schema=schema, base_checkpoint_sha256=base,
+                       output_checkpoint_sha256=_checkpoint_digest(root, content), **fields,
                        frozen_wire_count=len(before), frozen_wire_bytes=frozen_bytes,
                        frozen_wire_digest_sha256=codec.sha256(before), frozen_wires_identical=True,
                        updated_tensor_digests=updates, diag_sv_updated_wire_digests=wire_updates, **asdict(result), **asdict(config))

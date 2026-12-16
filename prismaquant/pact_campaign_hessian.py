@@ -42,6 +42,7 @@ from .layer_major import auxiliary_bytes, decoder_output, tail_logits
 from .layer_streaming import _get_layer_list
 from .memory_management import ResourceRefusal, capability, reserve_allocation
 from .model_profiles import profile_from_config
+from .mtp_draft import mtp_draft_hidden
 from .pact_campaign_io import INDEX, campaign_experts, campaign_fit_draw, campaign_json, require_hessian_source, require_spark_host, captured_trace, measured_environment, pin, pinned_snapshot, read_pin, require, routed_hessian_policy, write
 from .pact_campaign_fisher import OutputFisher
 from .pact_campaign_plan import producer_blocks
@@ -1599,8 +1600,6 @@ def _fit_mtp_layer(model, profile, mtp_wrapper, fit, dense, packed, traces, max_
 
 def _fit_mtp_pass(model, profile, mtp_wrapper, fit, batches, inputs, dense, packed, active,
                   max_rows, guard, use_grouped, fisher, routed):
-    import inspect
-
     body, residuals, head_inputs = inputs
     projections = {n: m for n, m in dense.items() if m in active}
     widths = {(name,): mod.weight.shape[1] for name, mod in projections.items()}
@@ -1615,8 +1614,6 @@ def _fit_mtp_pass(model, profile, mtp_wrapper, fit, batches, inputs, dense, pack
     streams.reserve(guard, "before MTP Hessian pass", dict(cpu_bytes=4 * max_rows * sum(widths.values()),
         device_bytes=streams.gram_bytes(widths, tokens) + scratch
         + (routed.workspace(observations, expected_tokens) if observations else 0)))
-    mtp_params = inspect.signature(mtp_wrapper.mtp.forward).parameters
-    needs_pos_mask = "position_embeddings" in mtp_params and "causal_mask" in mtp_params
     with torch.set_grad_enabled(fisher is not None), ExitStack() as scope:
         for name, mod in dense.items():
             def observe_linear(_mod, args, kwargs, _name=name):
@@ -1639,19 +1636,7 @@ def _fit_mtp_pass(model, profile, mtp_wrapper, fit, batches, inputs, dense, pack
             embeds = body.embed_tokens(next_ids)
             h_in = body_h[:, :-1]
             pos = torch.arange(h_in.shape[1], device=fit.device, dtype=torch.long).unsqueeze(0).expand(h_in.shape[0], -1)
-            if needs_pos_mask:
-                from transformers.masking_utils import create_causal_mask
-                bsz, seqlen = h_in.shape[:2]
-                cache_key = "cache" if "cache" in inspect.signature(create_causal_mask).parameters else "past_key_values"
-                draft = mtp_wrapper.mtp(
-                    inputs_embeds=embeds, body_hidden_states=h_in,
-                    position_embeddings=body.rotary_emb(embeds, pos.view(1, bsz, seqlen).expand(3, bsz, seqlen)),
-                    causal_mask=create_causal_mask(
-                        config=model.config, inputs_embeds=embeds, attention_mask=None,
-                        position_ids=pos, **{cache_key: None}),
-                    position_ids=pos)
-            else:
-                draft = mtp_wrapper.mtp(embeds, h_in, pos)
+            draft = mtp_draft_hidden(mtp_wrapper.mtp, body, model, embeds, h_in, pos)
             if fisher is not None:
                 draft.backward(fisher.pull_head(draft, model.lm_head, reserve=partial(_reserve_head, guard)))
     missing = {name for name in projections if grams[(name,)].count != expected_tokens}

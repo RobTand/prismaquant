@@ -1,6 +1,5 @@
 """One CPU, two teacher readers and 2 GiB per worker. No network or GPU."""
 from dataclasses import replace
-from hashlib import sha256
 import sys
 
 import numpy as np
@@ -9,21 +8,19 @@ from safetensors.torch import load_file, save_file
 import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
-from tessera.alphabet import E2M1_GRID, E4M3_GRID
-from tessera.container import parse, parse_head, plane_ranges, serialize
-from tessera.encode import encode_unit
+from tessera.container import parse_head
 from tessera.expert_classes import build_expert_metadata
-from tessera.fused_frame import pack_fused, parse_fused
-from tessera.manifest import BodyKind, ScalePlaneKind as Plane
-from tessera.planes import PlaneKind
+from tessera.fused_frame import parse_fused
+from tessera.manifest import ScalePlaneKind as Plane
 from tessera.shared_alphabet import SIDECAR_NAME, checkpoint_sidecar, hydrate_shared_alphabet, strip_shared_alphabet
-from tessera.unit_artifact import build_unit_artifact, parse_unit_artifact, read_unit_artifact, reconstruct_unit
+from tessera.unit_artifact import parse_unit_artifact, read_unit_artifact, reconstruct_unit
 from tessera.unit_codec import parse_unit_metadata, window_table_bytes
 
 from prismaquant import pact_qad as qad, pact_qad_diag_sv as diag, shipcard
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
 from prismaquant.pact_checkpoint_files import authenticated_tables, loader_json
 from prismaquant.pact_qad import CONFIG, MANIFEST, WEIGHT_CONTENT, WEIGHT_INDEX
+from tests.pact_qad_fixtures import DIAG_SV_CODEC, diag_sv_unit, fused_frame, read_diag_sv, rewrite_diag_sv
 from tests.pact_v2_fixtures import mcw1_unit
 
 D = 64
@@ -42,47 +39,6 @@ def deterministic():
             yield
     finally:
         torch.set_num_threads(threads)
-
-
-def _unit(kind, *, shape=(D, D), fitted=False, release=0):
-    grid = E4M3_GRID if kind in (Plane.CHANNEL, Plane.MX) and not release else E2M1_GRID
-    rate = 4 if grid is E4M3_GRID else 2
-    weights = torch.randn(shape, generator=torch.Generator().manual_seed(67)) / shape[1]**.5
-    unit = encode_unit(weights, grid, (rate,) * shape[1], None, body=BodyKind.WINDOW, window_bits=8,
-                       scale_plane=kind, with_diagonals=fitted, released_positions=release, scale_refit=0, completion=0)
-    return build_unit_artifact(unit, "w", grid, rate * 256, None, fixture_id=None)[2]
-
-
-def _read(blob):
-    art = parse(blob)
-    for p, start, size, _ in plane_ranges(art.manifest, art.terminal):
-        if p.kind is PlaneKind.DIAG_SV and size:
-            return torch.frombuffer(bytearray(art.plane_region[start:start+size]), dtype=torch.float16)
-
-
-def _rewrite(blob, sv):
-    """Use the pinned container writer and its digest checks for the test codec."""
-    art = parse(blob)
-    assert sv.device.type == "cpu" and sv.dtype == torch.float16 and sv.shape == (art.manifest.geometry.rows,)
-    assert torch.isfinite(sv).all() and (sv > 0).all()
-    region, planes = bytearray(art.plane_region), []
-    for p, start, size, _ in plane_ranges(art.manifest, art.terminal):
-        if p.kind is PlaneKind.DIAG_SV:
-            data = sv.numpy().tobytes()
-            assert len(data) == size
-            region[start:start+size] = data
-            p = replace(p, content_digest=sha256(data).digest())
-        planes.append(p)
-    terms = tuple(replace(t, payload_digest=sha256(region[:t.exact_bytes]).digest()) for t in art.manifest.terminals)
-    return serialize(replace(art.manifest, planes=tuple(planes), terminals=terms,
-                             payload_digest=sha256(region).digest()), bytes(region))
-
-
-CODEC = _read, _rewrite
-
-
-def _frame(*members):
-    return torch.frombuffer(bytearray(pack_fused(members)), dtype=torch.uint8)
 
 
 class Student(nn.Module):
@@ -133,7 +89,7 @@ def _traces(tmp_path, teacher):
 
 @pytest.fixture(scope="module")
 def units():
-    return _unit(Plane.CHANNEL), _unit(Plane.LUT, shape=(32, 256))
+    return diag_sv_unit(Plane.CHANNEL), diag_sv_unit(Plane.LUT, shape=(32, 256))
 
 
 @pytest.fixture
@@ -150,12 +106,12 @@ def exported(tmp_path, units, request):
     state.pop("experts.down_proj")[0].copy_(base.T if transpose else base)
     state.pop("fixed.weight").copy_(read_unit_artifact(lut))
     state["norm.weight"] = state["norm.weight"] * 1.125
-    damaged = _rewrite(channel, (_read(channel).float() * torch.linspace(.65, 1.45, D)).half())
+    damaged = rewrite_diag_sv(channel, (read_diag_sv(channel).float() * torch.linspace(.65, 1.45, D)).half())
     stripped, digest, table = strip_shared_alphabet(damaged)
     sidecar, record = checkpoint_sidecar({digest: table})
     (root / SIDECAR_NAME).write_bytes(sidecar)
-    wires = {FUSED: _frame(*[(name, D, stripped) for name in LEAVES[:2]]),
-             "fixed.wire_bytes": _frame(("fixed", 32, lut)), "fixed.trellis_input_global_scale": torch.tensor([.5])}
+    wires = {FUSED: fused_frame(*[(name, D, stripped) for name in LEAVES[:2]]),
+             "fixed.wire_bytes": fused_frame(("fixed", 32, lut)), "fixed.trellis_input_global_scale": torch.tensor([.5])}
     groups, modules = {}, {}
 
     def add(owner, roles, count, scheme, **info):
@@ -177,7 +133,7 @@ def exported(tmp_path, units, request):
     roles, geometry = [], {}
     for i, leaf in enumerate(LEAVES):
         wire = f"experts.0.{leaf}.wire"
-        wires[wire] = _frame((leaf, D, damaged))
+        wires[wire] = fused_frame((leaf, D, damaged))
         selector = (("even", "odd") if transpose else ("first_half", "second_half")) + ("whole",)
         roles.append(dict(common, role=leaf, tensor=f"experts.0.{leaf}.weight", expert=0, storage_expert=0,
                           source_tensor="experts." + ("gate_up_proj" if i < 2 else "down_proj"),
@@ -232,7 +188,7 @@ def test_joint_qad_and_scale_only(tmp_path, exported):
     paths = _traces(tmp_path, teacher)
     out = tmp_path / "new"
     joint = teacher.transposed
-    receipt = qad.distill_checkpoint(root, out, *paths, FIT, model_factory=Student, diag_sv_codec=CODEC,
+    receipt = qad.distill_checkpoint(root, out, *paths, FIT, model_factory=Student, diag_sv_codec=DIAG_SV_CODEC,
                                      trainable_filter=lambda name, module: joint and isinstance(module, nn.RMSNorm))
     assert receipt == loader_json((out / qad.RECEIPT).read_bytes())
     assert receipt["diag_sv_tuned"] == receipt["diag_sv_changed"] == 5
@@ -271,11 +227,11 @@ def test_joint_qad_and_scale_only(tmp_path, exported):
             hydrated = hydrate_shared_alphabet(new.blob, tables, window_table_bytes)
             assert role["cached_blob_sha256"] == bytes_sha256hex(hydrated)
             assert parse_head(new.blob).schema_minor == (9 if key == FUSED else 7)
-            assert len(old.blob) == len(new.blob) and not torch.equal(_read(old.blob), _read(new.blob))
+            assert len(old.blob) == len(new.blob) and not torch.equal(read_diag_sv(old.blob), read_diag_sv(new.blob))
             if role.get("padding_rows"):
-                assert _read(old.blob)[-1] == _read(new.blob)[-1]
+                assert read_diag_sv(old.blob)[-1] == read_diag_sv(new.blob)[-1]
             before = parse_unit_artifact(old.blob, shared_tables=tables)
-            before.unit.scale_rows.copy_(_read(new.blob))
+            before.unit.scale_rows.copy_(read_diag_sv(new.blob))
             expected = reconstruct_unit(before.unit, before.forests, before.code)
             assert torch.equal(read_unit_artifact(new.blob, shared_tables=tables), expected)
     assert changed == receipt["diag_sv_updated_wire_digests"]
@@ -312,8 +268,8 @@ def test_unsupported_only_needs_retained_parameters(tmp_path, exported):
     save_file(state | {k: v for k, v in wires.items() if k.startswith("fixed.")}, root / "model.safetensors")
     paths = _traces(tmp_path, teacher)
     with pytest.raises(ValueError, match="no trainable"):
-        qad.distill_checkpoint(root, out, *paths, FIT, model_factory=Student, diag_sv_codec=CODEC, parameter_prefixes=("mtp.",))
-    receipt = qad.distill_checkpoint(root, out, *paths, FIT, model_factory=Student, diag_sv_codec=CODEC,
+        qad.distill_checkpoint(root, out, *paths, FIT, model_factory=Student, diag_sv_codec=DIAG_SV_CODEC, parameter_prefixes=("mtp.",))
+    receipt = qad.distill_checkpoint(root, out, *paths, FIT, model_factory=Student, diag_sv_codec=DIAG_SV_CODEC,
                                      parameter_prefixes=("norm.",))
     assert receipt["diag_sv_tuned"] == receipt["diag_sv_changed"] == 0 and receipt["diag_sv_skipped_unsupported"] == 1
     assert receipt["updated_tensor_digests"].keys() == {"norm.weight"} and not receipt["diag_sv_updated_wire_digests"]
@@ -322,13 +278,13 @@ def test_unsupported_only_needs_retained_parameters(tmp_path, exported):
 
 def test_mixed_wires_skip_before_training(tmp_path, units):
     channel, lut = units
-    released = _unit(Plane.CHANNEL, release=1)
+    released = diag_sv_unit(Plane.CHANNEL, release=1)
     assert parse_unit_metadata(released).n_released == 1
-    blobs = dict(scale=channel, release=released, mx=_unit(Plane.MX), lut=lut, lookup=mcw1_unit(D, D, 0, 3))
+    blobs = dict(scale=channel, release=released, mx=diag_sv_unit(Plane.MX), lut=lut, lookup=mcw1_unit(D, D, 0, 3))
     tensors, modules = {}, {}
     for owner, blob in blobs.items():
         rows = 32 if owner == "lut" else D
-        tensors[owner + ".wire_bytes"] = _frame((owner, rows, blob))
+        tensors[owner + ".wire_bytes"] = fused_frame((owner, rows, blob))
         modules[owner] = dict(roles=[dict(role=owner, rows=rows, tensor=owner + ".weight")])
     path = tmp_path / "mixed.safetensors"
     save_file(tensors, path)
@@ -337,14 +293,14 @@ def test_mixed_wires_skip_before_training(tmp_path, units):
 
     def read(blob):
         assert blob != released and not blob.startswith(b"MCW1")
-        return _read(blob)
+        return read_diag_sv(blob)
 
-    slots, skipped = diag.collect_diag_sv_slots(tmp_path, modules, mapping, codec_fns=(read, _rewrite))
+    slots, skipped = diag.collect_diag_sv_slots(tmp_path, modules, mapping, codec_fns=(read, rewrite_diag_sv))
     assert skipped == 4 and [slot.owner for slot in slots] == ["scale"]
     manifest = dict(modules=modules)
     original = path.read_bytes()
 
-    def apply(words, *, doc=manifest, codec_fns=CODEC):
+    def apply(words, *, doc=manifest, codec_fns=DIAG_SV_CODEC):
         return diag.rewrite_diag_sv_wires(tmp_path, doc, mapping, digests, {}, slots, [words], codec_fns=codec_fns)
 
     assert apply(slots[0].old_sv) == ({}, 0, False)
@@ -360,15 +316,15 @@ def test_mixed_wires_skip_before_training(tmp_path, units):
     with pytest.raises(ValueError, match="vocab_swap"):
         apply(words, doc=dict(manifest, vocab_swap=dict(body_tensors=digests)))
     with pytest.raises(ValueError, match="invalid DIAG_SV rewrite"):
-        apply(words, codec_fns=(read, lambda blob, sv: _rewrite(blob, sv) + b"x"))
+        apply(words, codec_fns=(read, lambda blob, sv: rewrite_diag_sv(blob, sv) + b"x"))
     assert path.read_bytes() == original
     updates, changed, dirty = apply(words)
     assert updates.keys() == {"scale.wire_bytes"} and changed == 1 and not dirty
     after = load_file(path)
     assert all(torch.equal(t, after[k]) for k, t in tensors.items() if k not in updates)
     member, = parse_fused(after["scale.wire_bytes"].numpy().tobytes())
-    expected = (controller.masters[0].detach() * _read(channel).float()).half()
-    assert torch.equal(_read(member.blob), expected)
+    expected = (controller.masters[0].detach() * read_diag_sv(channel).float()).half()
+    assert torch.equal(read_diag_sv(member.blob), expected)
     original_unit = parse_unit_artifact(channel)
     original_unit.unit.scale_rows.copy_(expected)
     assert torch.equal(read_unit_artifact(member.blob),
@@ -377,11 +333,11 @@ def test_mixed_wires_skip_before_training(tmp_path, units):
 
 @pytest.mark.parametrize("plane", [Plane.LUT, Plane.S6B])
 def test_fitted_diagonals_and_clamp(tmp_path, plane):
-    blob = _unit(plane, fitted=True)
+    blob = diag_sv_unit(plane, fitted=True)
     key = "proj.wire_bytes"
-    save_file({key: _frame(("proj", D, blob))}, tmp_path / "w.safetensors")
+    save_file({key: fused_frame(("proj", D, blob))}, tmp_path / "w.safetensors")
     modules = dict(proj=dict(roles=[dict(role="proj", rows=D, padding_rows=1, tensor="proj.weight")]))
-    (slot,), skipped = diag.collect_diag_sv_slots(tmp_path, modules, {key: "w.safetensors"}, codec_fns=CODEC)
+    (slot,), skipped = diag.collect_diag_sv_slots(tmp_path, modules, {key: "w.safetensors"}, codec_fns=DIAG_SV_CODEC)
     assert skipped == 0
     controller = diag.DiagSvController([slot])
     with torch.no_grad():
@@ -393,7 +349,7 @@ def test_fitted_diagonals_and_clamp(tmp_path, plane):
     assert words[-1] == slot.old_sv[-1]
     assert torch.equal(words[2:-1], (slot.old_sv[2:-1].float() * 1.0345).half())
     assert torch.equal(controller.active[0], words[:-1].float() / slot.old_sv[:-1].float())
-    assert torch.equal(read_unit_artifact(_rewrite(blob, slot.old_sv * 2)), read_unit_artifact(blob) * 2)
+    assert torch.equal(read_unit_artifact(rewrite_diag_sv(blob, slot.old_sv * 2)), read_unit_artifact(blob) * 2)
 
 
 def test_prefix_and_frozen_base():
@@ -467,7 +423,7 @@ def test_rollback(tmp_path, exported):
     other.mkdir()
     _, held = _traces(other, _reload(root))
     with pytest.raises(ValueError, match="held-out KL did not improve"):
-        qad.distill_checkpoint(root, tmp_path / "bad", train, held, FIT, model_factory=Student, diag_sv_codec=CODEC)
+        qad.distill_checkpoint(root, tmp_path / "bad", train, held, FIT, model_factory=Student, diag_sv_codec=DIAG_SV_CODEC)
     assert not (tmp_path / "bad").exists() and not list(tmp_path.glob(".qad-*"))
     assert snapshots == {p.name: p.read_bytes() for p in root.iterdir()}
 
