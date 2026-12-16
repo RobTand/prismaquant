@@ -536,6 +536,7 @@ def test_packed_experts_cached_once_per_forward(monkeypatch):
     monkeypatch.setattr(diag._RowScaleParam, "forward", counted)
     x = torch.randn(3, hidden, requires_grad=True)
     with controller.attached(model):
+        calls.clear()
         y = model.experts(x)
         assert calls == {(num_experts, 2 * inter, hidden): 1, (num_experts, hidden, inter): 1}
         assert len(seen_ptrs) == num_experts and len(set(seen_ptrs)) == 1
