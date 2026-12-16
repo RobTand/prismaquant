@@ -376,9 +376,11 @@ def _stage3_inputs(priced, price_dir, sources, combined, solve, catalog_doc=None
     modeled_blocks = {}
     for menu in schedule.blocks:
         for option in menu:
+            if option.time_source == "embedding_lookup_v1":
+                continue  # lookup_prices above repriced each lookup option from the same B2 rows
             loss = sum(Fraction(combined[unit][fmt]["b2"]) for unit, fmt in option.assignment.items())
             require(loss == Fraction(option.loss), "schedule loss differs from pinned B2 prices")
-            if option.time_source not in ("isolated", "embedding_lookup_v1"):
+            if option.time_source != "isolated":
                 module = option.operators[0].module
                 legacy = f"{block_format_key(option.assignment)}/{module}"
                 key = frame_key(module, priced["members"][module], option.assignment)

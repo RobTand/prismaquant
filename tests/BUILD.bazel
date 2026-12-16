@@ -7804,6 +7804,7 @@ pq_py_library(
         "//:prismaquant/pact_campaign_hessian",
         "//:prismaquant/pact_campaign_io",
         "//:prismaquant/pact_campaign_jobs",
+        "//:prismaquant/pact_campaign_mixed",
         "//:prismaquant/pact_campaign_offload",
         "//:prismaquant/pact_campaign_plan",
         "//:prismaquant/pact_campaign_prices",
@@ -24279,6 +24280,7 @@ pq_py_library(
         "//:prismaquant/tessera_contract_resource",
         "//:prismaquant/tessera_formats",
         "@pq_pip//pytest",
+        "@pq_pip//tessera_quant",
     ],
 )
 
@@ -42736,6 +42738,7 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/activation_operators",
         "//:prismaquant/commingling_receipt",
         "//:prismaquant/digests",
         "//:prismaquant/model_profiles/__init__",

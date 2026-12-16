@@ -10233,7 +10233,7 @@ def test_host_pinned_lookup_geometry_plan_export_and_storage(tmp_path, embedding
     assert menu([HOST])["reference_format"] == HOST and menu([HOST])["entries"] == {}
     assert embedding_menu(legacy, None) == [low, "BF16"] and embedding_menu(legacy, False) == [low, "BF16", HOST]
     for uma in (dict(unified_memory=True), dict(platform_tier="gb10")):
-        assert menu([low, HOST], **uma)["formats"] == [low]
+        assert menu([low, "BF16", HOST], **uma)["formats"] == [low, "BF16"]
         with pytest.raises(ValueError, match="0 B"):
             menu([HOST], **uma)
     for bad, error in ((dict(unified_memory=False, platform_tier="gb10"), "contradicts"),
@@ -10318,7 +10318,7 @@ def test_discrete_prices_add_a_host_lookup_and_the_solver_spends_its_vram(tmp_pa
     wire["resident_inventory"] = [dict(row, evidence="resident_tensors") for row in records]
     receipt = ComminglingReceipt.parse(wire, directory=tmp_path, expected_scope=scope)
     legacy, _, legacy_menu, _ = lookup_prices(emb, receipt, costs, {})
-    assert set(legacy) == {"owner", "shape", "runtime_module", "reference_format"} | ({"tensor_parallel"} if ep > 1 else set())
+    assert set(legacy) == {"owner", "shape", "runtime_module", "reference_format", "blob_bytes"} | ({"tensor_parallel"} if ep > 1 else set())
     assert [o.assignment[EMB] for o in legacy_menu] == ["BF16"] and lookup_prices(emb, receipt, costs, {}, True)[2] == legacy_menu
     lookup, _, menu, frames = lookup_prices(emb, receipt, costs, {}, False)
     host = list(world_shards([8192, 4096] if tp == 2 else [96 * 64 * 2], world))  # one TP-sharded copy in each EP group

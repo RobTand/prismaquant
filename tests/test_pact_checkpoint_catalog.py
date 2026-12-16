@@ -3903,9 +3903,9 @@ def test_discrete_catalog_packages_a_host_pinned_lookup(tmp_path, monkeypatch):
     choice = catalog.select(cap, "blackwell")
     info = catalog.describe(choice)
     assert HOST in choice.formats and (info["embed_host_bytes"], info["host_resident_bytes"]) == (host, info["ple_host_bytes"] + host)
-    for target in ("gb10", "sm_121", "m4"):
+    for target in ("gb10", "sm_121", "m4"):  # every edition's points hold the host lookup
         with pytest.raises(ValueError, match="unified memory"):
-            catalog.select(cap, target)
+            catalog.select(max(map(max, catalog.resident.values())), target)
     recipe["shards"][shard]["host_pinned"]["host_resident_bytes_by_rank"] = [host - 2, 2]
     _repin_catalog_recipe(root, recipe)
     with pytest.raises(ValueError, match="differ"):
