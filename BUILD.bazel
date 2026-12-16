@@ -1086,6 +1086,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/activation_operators",
         ":prismaquant/allocator_candidates",
         ":prismaquant/contract_checks",
         ":prismaquant/digests",

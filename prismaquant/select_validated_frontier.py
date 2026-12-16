@@ -13,6 +13,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from prismaquant import format_registry as fr
+from prismaquant.activation_operators import HOST_BF16_FORMAT, is_mcw1_format
 from prismaquant.layer_config import (
     BODY_ASSIGNMENT_BPP_SCOPE,
     HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE,
@@ -298,16 +299,12 @@ def _measured_bpp_accounting(row: Mapping, *, pact: bool) -> tuple[str, int | No
 
 
 def _layer_config_from_assignment(assignment: Mapping[str, str], structures: Mapping[str, str] | None = None) -> dict:
-    out = {}
-    for name, fmt in sorted(assignment.items()):
-        key = str(name)
-        value = str(fmt).strip()
-        if value == "BF16_HOST" or value.startswith("TESSERA_MCW1"):  # lookup formats have no registry scheme
-            out[key] = require_embedding_owner_for_host_format(key, canonicalize_format(value))
-            continue
+    def entry(name, value):
+        if value == HOST_BF16_FORMAT or is_mcw1_format(value):
+            return require_embedding_owner_for_host_format(str(name), canonicalize_format(value))
         structure = structures[name] if structures is not None else None
-        out[key] = fr.get_format(value, structure=structure).autoround_config()
-    return out
+        return fr.get_format(value, structure=structure).autoround_config()
+    return {str(name): entry(name, str(fmt).strip()) for name, fmt in sorted(assignment.items())}
 
 
 def _kneedle_convex_decreasing(
