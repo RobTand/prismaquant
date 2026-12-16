@@ -7191,6 +7191,178 @@ def embedding_inputs(tmp_path, monkeypatch, put):
                 source_files=put("source_files.json", {"model.safetensors": file_sha256hex(source / "model.safetensors")}))
 
 
+# One CPU, under 512 MiB. Check export admission with the small pinned source above.
+AUTO = dict(window_source="auto_student_t5")
+THRESHOLD = "window_source_kurtosis_threshold"
+WINDOW = AUTO | {THRESHOLD: -2.5}
+MOE = dict(stacks={"moe": {}}, expert_units={"moe.0.w1": dict(tensor="moe.0.w1.weight")})
+
+
+def test_producer_evidence_preserves_nondefault_window_fields():
+    from prismaquant.pact_campaign_package import _producer_evidence
+
+    gate = dict.fromkeys(("allow_unserveable", "allow_unrouted", "unserveable_overrides", "unrouted",
+                          "research_selected_decoder_only"), False)
+    base = dict(serving_gate=gate, source={}, git="abc", requires_lanes=[], totals={}, vllm_fp4_predicate=dict(attested=True),
+                routed_moe=dict(reason="", packed_source_tensors=[], unpacked_source_tensors=[], modules={}))
+    args = (dict(tensor_parallel=1), {}, {})
+    evidence = _producer_evidence(base, *args)
+    assert not evidence.keys() & WINDOW.keys()
+    assert _producer_evidence(base | WINDOW, *args) == evidence | WINDOW
+
+
+@pytest.fixture
+def policy_inputs(tmp_path, embedding_inputs):
+    plan = read_pin(tmp_path, embedding_inputs["plan_inputs"])
+    del plan["embedding"], plan["mtp_plan"]
+    plan["output_head_tensor"] = None
+    return plan, embedding_inputs | dict(source_digest_cache=str(tmp_path / "cache"))
+
+
+def test_wire_embedding_stays_gaussian_on_an_auto_plan(tmp_path, put, embedding_inputs):
+    from prismaquant.pact_campaign_wire import wire_embedding
+
+    plan = read_pin(tmp_path, embedding_inputs["plan_inputs"])
+    spec = embedding_inputs | dict(plan_inputs=put("plan", plan | WINDOW))
+    with pytest.raises(ValueError, match="window_source"):
+        wire_embedding(spec | dict(window_source="laplace"), tmp_path, tmp_path / "wrong")
+    output = tmp_path / "wire"
+    shard = read_pin(output, wire_embedding(spec | WINDOW, tmp_path, output))
+    recipe = shard["catalog"][BF + "_R1024"][EMB]["identity"]["recipe"]
+    assert recipe["body"] == "window" and not recipe.keys() & WINDOW.keys()
+
+
+def test_wire_jobs_only_forward_window_options_to_mtp_and_body(tmp_path, put, campaign_checkout, embedding_inputs):
+    plan = read_pin(tmp_path, embedding_inputs["plan_inputs"]) | WINDOW
+    request = dict(plan_inputs=put("plan", plan), topology=embedding_inputs["topology"], image=QWEN4_IMAGE,
+                   work_dir=str(tmp_path / "work"), measurement=dict(window_source="auto:gaussian,student_t:5"))
+    for stage in ("wire-mtp", "wire-embedding"):
+        dest = tmp_path / stage
+        jobs(dict(request, stage=stage), tmp_path, dest, dest)
+        row, = campaign_json((dest / "jobs.json").read_bytes())
+        spec = read_pin(dest, row["spec"])
+        assert {k: spec[k] for k in WINDOW if k in spec} == (WINDOW if stage == "wire-mtp" else {})
+
+
+def _arm_inputs(put, plan, spec):
+    capture = put("capture", dict(identity={}))
+    pins = dict(plan_inputs=put("plan", plan), source_files=spec["source_files"],
+                hessian_reference=put("body.references.json", dict(canonical_capture=capture)))
+    return spec | pins | dict(assignment=put("assignment", {}), catalog=put("catalog", dict(
+        **pins, catalog={}, input_scales=None)))
+
+
+@pytest.mark.parametrize("policy,flags,manifest", [
+    ({}, {}, {}),
+    (dict(ldlq_sigma={"dense": 1.0}, window_source="gaussian"), {"--ldlq-sigma": "1.0"},
+     dict(activation_aware=dict(ldlq_sigma=1))),
+    (AUTO | {THRESHOLD: 0.5}, {"--window-source": "auto_student_t5"}, AUTO),
+    (AUTO | {THRESHOLD: -1e-8}, {"--window-source": "auto_student_t5", "--window-source-kurtosis-threshold": "-1e-08"},
+     AUTO | {THRESHOLD: -1e-8}),
+    (WINDOW | dict(ldlq_sigma="role_aware"),
+     {"--ldlq-sigma": "0.05", "--routed-ldlq-sigma": "1.0", "--window-source": "auto_student_t5",
+      "--window-source-kurtosis-threshold": "-2.5"},
+     WINDOW | dict(activation_aware=dict(ldlq_sigma=0.05, routed_ldlq_sigma=1.0))),
+])
+def test_export_arm_authenticates_capabilities_and_the_manifest(tmp_path, monkeypatch, put, policy_inputs,
+                                                               policy, flags, manifest):
+    import argparse
+    from prismaquant.pact_campaign_offload import export_arm
+
+    plan, spec = policy_inputs
+    arm = _arm_inputs(put, plan | MOE | policy, spec)
+    manifest = dict(manifest)
+    probes = []
+    required = set(flags) - {"--ldlq-sigma"}
+    advertised = set(required)
+    observed = []
+    def exporter(cmd, **kw):
+        assert "tessera.export_serving" in cmd
+        if cmd[-1] == "--help":
+            probes.append(cmd)
+            return SimpleNamespace(stdout=" ".join(advertised))
+        observed.append(cmd)
+        dest = Path(cmd[cmd.index("--plan-json") - 1])
+        config = campaign_json((tmp_path / "model/config.json").read_bytes())
+        write(dest, "config.json", codec.encoded(config | dict(quantization_config=dict(config_groups={}))))
+        write(dest, "model.safetensors", (tmp_path / "model/model.safetensors").read_bytes())
+        write(dest, "tessera_serving_manifest.json", codec.encoded(manifest | dict(modules={})))
+    monkeypatch.setattr("subprocess.run", exporter)
+    export_arm(arm, tmp_path, tmp_path)
+    cmd, = observed
+    assert len(probes) == int(bool(required))
+    parser = argparse.ArgumentParser(allow_abbrev=False, argument_default=argparse.SUPPRESS)
+    for flag in ("--window-source", "--window-source-kurtosis-threshold", "--ldlq-sigma", "--routed-ldlq-sigma"):
+        parser.add_argument(flag, dest=flag)
+    parsed, rest = parser.parse_known_args(cmd)
+    assert vars(parsed) == flags
+    assert not any(arg.startswith("--window-source") or arg.endswith("ldlq-sigma") for arg in rest)
+    binding = campaign_json((tmp_path / "export_binding.json").read_bytes())
+    assert binding["manifest_sha256"] == codec.sha256(manifest | dict(modules={}))
+    for missing in sorted(required):
+        advertised.remove(missing)
+        advertised.add(missing + "-other")
+        with pytest.raises(ValueError, match=missing):
+            export_arm(arm, tmp_path, tmp_path)
+        advertised.add(missing)
+    assert len(observed) == 1
+    if "--routed-ldlq-sigma" in required:
+        for key in (THRESHOLD, "activation_aware"):
+            output = tmp_path / key
+            output.mkdir()
+            removed = manifest.pop(key)
+            with pytest.raises(ValueError, match=THRESHOLD if key == THRESHOLD else "ldlq_sigma"):
+                export_arm(arm, tmp_path, output)
+            assert not (output / "export_binding.json").exists()
+            manifest[key] = removed
+
+
+def test_export_refuses_conflicting_mtp_inputs_and_wire_policy(tmp_path, put, policy_inputs):
+    from prismaquant.pact_campaign_offload import export_arm
+
+    plan, spec = policy_inputs
+    plan = plan | WINDOW | dict(mtp_plan=MOE, ldlq_sigma="role_aware")
+    arm = _arm_inputs(put, plan, spec) | dict(mtp_hessian_reference=put("mtp.references.json", {}))
+    for i, (echo, sigma, window, reason) in enumerate((
+        (dict(ldlq_sigma={"dense": 1}), 1, WINDOW, "ldlq_sigma differs"),
+        ({THRESHOLD: 2}, 1, WINDOW, "window_source policy"),
+        ({}, 0.05, WINDOW, "wire ldlq_sigma"),
+        ({}, 1, AUTO, THRESHOLD),
+    )):
+        role = dict(identity=dict(calibration=dict(settings=dict(ldlq_sigma=sigma)),
+                                  recipe=dict(body="window", plane="channel", sigma=None) | window))
+        ref = put(f"mtp{i}", dict(inputs=arm | echo, catalog={"f": {"moe.0.w1": role}}))
+        with pytest.raises(ValueError, match=reason):
+            export_arm(arm | dict(mtp_wires=ref), tmp_path, tmp_path)
+
+
+def test_package_and_runtime_validate_request_echoes_before_loading_weights(tmp_path, put, monkeypatch, policy_inputs):
+    from prismaquant.pact_campaign_package import _arm_variants
+    from tools import pact_runtime_measure as measure
+
+    plan, spec = policy_inputs
+    plan = plan | WINDOW | dict(ldlq_sigma={"dense": 0.05})
+    spec["plan_inputs"] = put("plan", plan)
+    doc = put("model/tessera_serving_manifest.json", WINDOW | dict(activation_aware=dict(ldlq_sigma=0.05)))
+    binding = put("binding", dict(plan_inputs_sha256=spec["plan_inputs"]["sha256"],
+                                  source_files_sha256=spec["source_files"]["sha256"], manifest_sha256=doc["sha256"]))
+    spec.update(exports=[dict(checkpoint="model", binding=binding)], checkpoint=plan["model"],
+                export_binding=binding, manifest_sha256=doc["sha256"])
+    priced = dict(inputs=spec, input_directory=str(tmp_path))
+    monkeypatch.setattr(measure, "require_spark_host", lambda: None)
+    monkeypatch.setattr(measure, "serving_identity", lambda *args: ({}, {}, b""))
+    monkeypatch.setattr(measure, "readonly_files", lambda files: None)
+    monkeypatch.setattr("prismaquant.pact_campaign_io.readonly_files", lambda files: None)
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "test")
+    for change, reason in ((dict(ldlq_sigma={"dense": 1.0}), "ldlq_sigma differs"), ({THRESHOLD: 1}, "window_source")):
+        with pytest.raises(ValueError, match=reason):
+            _arm_variants(spec | change, tmp_path, tmp_path, {}, priced, plan, {}, expected={}, pruned={},
+                          fixed={}, extra_fixed=[], fixed_floor=0, residency={}, fixed_source={}, config={},
+                          scratch=tmp_path, catalog=spec, stored_blobs={})
+        with pytest.raises(ValueError, match=reason):
+            measure._measure_arm("stage2", spec | change, tmp_path, tmp_path)
+
+
 @pytest.fixture
 def embedding_wire(tmp_path, put, embedding_inputs, monkeypatch):
     import tessera
@@ -9467,7 +9639,9 @@ def test_planned_dense_sigma_reencodes_dense_wires_and_reuses_routed(
         return catalog
 
     legacy = bundle(spec, "legacy")
-    assert "ldlq_sigma" not in legacy
+    assert "ldlq_sigma" not in legacy and not legacy.keys() & WINDOW.keys()
+    windowed = bundle(spec | dict(plan_inputs=put("window-plan", read_pin(tmp_path, spec["plan_inputs"]) | WINDOW)), "window")
+    assert {k: windowed[k] for k in WINDOW} == WINDOW
     wire.wire_shard(spec | dict(shards=legacy["shards"]), tmp_path, tmp_path / "legacy-wires", device="cpu")
     prior = catalog_of(tmp_path / "legacy-wires")
     damped = spec | dict(plan_inputs=put("damped-plan", read_pin(tmp_path, spec["plan_inputs"]) | dict(ldlq_sigma={"dense": 0.05})))

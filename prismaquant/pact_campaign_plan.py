@@ -4,9 +4,10 @@ from dataclasses import asdict
 from fnmatch import fnmatchcase
 from functools import lru_cache
 from itertools import chain, groupby
-from math import isfinite, prod
+from math import copysign, isfinite, prod
 from os.path import commonprefix
 from pathlib import Path
+from sys import float_info
 import re
 
 from .activation_operators import (
@@ -29,6 +30,7 @@ from .tessera_export_surface import tessera_surface
 from .pact_campaign_io import NEW_CAMPAIGN_EXPERTS, TEACHER_REFERENCE_MODES, campaign_experts, campaign_json, placement_feasible, read_pin, require, role_digest, wire_roles, write
 from .pact_campaign_roles import (
     MCW1_FAMILY, MTP_COUNTS, QWEN_VL, censused_embedding_owner, censused_head_owner, format_lane, is_embedding_weight,
+    WINDOW_POLICY_KEYS as WINDOW_POLICY_KEYS,
     mcw1_module_format, module_role_formats, optional_component, require_distinct_block_owners, resolve_platform_tier,
     tessera_supports_embedding_cached_export, tessera_supports_mcw1_embedding, tessera_supports_mtp_export,
     tessera_supports_qwen4_mtp_wires, tie_word_embeddings_flags, tier_admits,
@@ -534,13 +536,18 @@ def wire_scale_policy(plan, *requests):
 RECOMMENDED_LDLQ_SIGMA = {"dense": 0.05, "routed_moe": 1.0}
 
 
+def _finite_wire_number(value):
+    # Check the range before converting a JSON integer that could overflow float().
+    return type(value) in (int, float) and abs(value) <= float_info.max
+
+
 def wire_damping_policy(plan, *requests):
     """Read the per-topology LDLQ sigma from the plan. Requests can echo the planned value. Absent means Tessera's default."""
     def normal(value):
         if value == "role_aware":
             return dict(RECOMMENDED_LDLQ_SIGMA)
         require(isinstance(value, dict) and value and value.keys() <= RECOMMENDED_LDLQ_SIGMA.keys()
-                and all(type(v) in (int, float) and isfinite(v) and v > 0 for v in value.values()),
+                and all(_finite_wire_number(v) and v > 0 for v in value.values()),
                 "ldlq_sigma must be role_aware or a positive sigma per dense and routed_moe")
         return {k: float(v) for k, v in value.items()}
 
@@ -552,35 +559,36 @@ def wire_damping_policy(plan, *requests):
 
 
 def export_ldlq_sigma(plan):
-    """The ``--ldlq-sigma`` for the pinned exporter, or None for its default. The exporter rebuilds every cached
-    unit's identity with one sigma, so a plan whose dense and routed wires use different sigmas cannot export."""
+    """Return the base sigma and an optional routed override for body and MTP wires."""
     damping = wire_damping_policy(plan)
     if not damping:
         return None
     from tessera.activation_source import DEFAULT_LDLQ_SIGMA
 
     mtp = plan.get("mtp_plan") or {}
-    # A topology counts only when it has a wire: routed stacks, or dense units that are not BF16 passthrough.
-    kinds = [kind for kind, wired in (("dense", plan["source_keys"] or mtp.get("source_keys")),
-                                      ("routed_moe", plan["stacks"] or mtp.get("stacks"))) if wired]
-    sigmas = {damping.get(kind, DEFAULT_LDLQ_SIGMA) for kind in kinds}
-    require(len(sigmas) == 1, "ldlq_sigma: the pinned Tessera exporter verifies all cached units with one "
-            f"--ldlq-sigma, and this plan's dense and routed wires use {sorted(sigmas)}")
-    return sigmas.pop()
+    dense = plan.get("source_keys") or mtp.get("source_keys")
+    routed = plan.get("stacks") or mtp.get("stacks")
+    require(dense or routed, "ldlq_sigma requires dense or routed wires")
+    base = damping.get("dense" if dense else "routed_moe", DEFAULT_LDLQ_SIGMA)
+    override = damping.get("routed_moe", DEFAULT_LDLQ_SIGMA)
+    return base, override if routed and override != base else None
 
 
 def require_export_damping(plan, manifest, *requests):
-    """An export serves a plan with ``ldlq_sigma`` only if its Tessera manifest records the plan's one sigma.
-
-    Requests can echo the planned map. A plan without the key admits any manifest, as before."""
+    """Tessera records a routed override only when it differs from the base sigma."""
     wire_damping_policy(plan, *requests)
     if "ldlq_sigma" not in plan:
         return
-    expected = export_ldlq_sigma(plan)
-    aware = manifest.get("activation_aware")
-    recorded = aware.get("ldlq_sigma") if isinstance(aware, dict) else None
-    require(type(recorded) in (int, float) and isfinite(recorded) and recorded > 0 and float(recorded) == expected,
-            f"export ldlq_sigma {recorded!r} differs from the planned {expected!r}")
+    base, routed = export_ldlq_sigma(plan)
+    aware = manifest.get("activation_aware") if isinstance(manifest, dict) else None
+    require(isinstance(aware, dict), "export ldlq_sigma requires activation_aware")
+    for key, expected in (("ldlq_sigma", base), ("routed_ldlq_sigma", routed)):
+        if expected is None:
+            require(key not in aware, f"unexpected export {key}")
+            continue
+        value = aware.get(key)
+        require(_finite_wire_number(value) and value > 0 and float(value) == expected,
+                f"export {key} {value!r} differs from the planned {expected!r}")
 
 
 def require_wire_damping(plan, catalog):
@@ -608,6 +616,121 @@ def require_wire_damping(plan, catalog):
                 sigma = (settings or {}).get("ldlq_sigma", DEFAULT_LDLQ_SIGMA)
                 require(type(sigma) in (int, float) and sigma == want,
                         f"{unit}: wire ldlq_sigma {sigma!r} differs from the planned {want!r}")
+
+
+WINDOW_SOURCE_GAUSSIAN = "gaussian"
+WINDOW_SOURCE_STUDENT_T5 = "student_t5"
+WINDOW_SOURCE_LAPLACE = "laplace"
+WINDOW_SOURCE_AUTO_STUDENT_T5 = "auto_student_t5"
+MAX_AUTO_WINDOW_SOURCES = 8
+DEFAULT_WINDOW_SOURCE_KURTOSIS_THRESHOLD = 0.5
+
+
+def _concrete_window_source(source):
+    if source in (WINDOW_SOURCE_GAUSSIAN, WINDOW_SOURCE_STUDENT_T5, WINDOW_SOURCE_LAPLACE):
+        return source
+    match = re.fullmatch(r"student_t:((?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)", source)
+    require(match, f"invalid window_source {source!r}")
+    nu = float(match[1])
+    require(isfinite(nu) and nu > 2, "window_source requires finite student_t degrees of freedom above 2")
+    if nu == 5:
+        return WINDOW_SOURCE_STUDENT_T5
+    return f"student_t:{int(nu)}" if nu.is_integer() and nu < 1e16 else f"student_t:{nu!r}"
+
+
+def _window_source(value):
+    if value is None:
+        return WINDOW_SOURCE_GAUSSIAN
+    require(type(value) is str, "window_source must be a string")
+    import tessera.encode as encode
+    from tessera.errors import GrammarError
+
+    validate = getattr(encode, "validate_window_source", None)
+    if callable(validate):
+        try:
+            return validate(value, allow_auto=True)
+        except (ValueError, GrammarError) as exc:
+            require(False, f"invalid window_source: {exc}")
+    # Tessera 1.89 has no validator. Planning still needs the canonical spelling.
+    if value == WINDOW_SOURCE_AUTO_STUDENT_T5:
+        return value
+    if not value.startswith("auto:"):
+        return _concrete_window_source(value)
+    choices = value[5:].split(",")
+    require(2 <= len(choices) <= MAX_AUTO_WINDOW_SOURCES, "invalid window_source candidate count")
+    sources = tuple(map(_concrete_window_source, choices))
+    require(len(set(sources)) == len(sources), "duplicate window_source candidate")
+    if sources == (WINDOW_SOURCE_GAUSSIAN, WINDOW_SOURCE_STUDENT_T5):
+        return WINDOW_SOURCE_AUTO_STUDENT_T5
+    return "auto:" + ",".join(sources)
+
+
+def wire_window_policy(plan, *requests):
+    """Canonicalize plan options and compare each partial request with the plan."""
+    def normal(options):
+        source = _window_source(options.get("window_source"))
+        threshold = options.get("window_source_kurtosis_threshold")
+        policy = {} if source == WINDOW_SOURCE_GAUSSIAN else {"window_source": source}
+        if threshold is not None:
+            require(source.startswith("auto") and _finite_wire_number(threshold),
+                    "window_source_kurtosis_threshold requires a finite number and an auto window_source")
+            if threshold != DEFAULT_WINDOW_SOURCE_KURTOSIS_THRESHOLD:
+                policy["window_source_kurtosis_threshold"] = float(threshold) or 0.0
+        return policy
+
+    policy = normal(plan)
+    for request in requests:
+        if echo := {k: request[k] for k in WINDOW_POLICY_KEYS if k in request}:
+            require(normal(policy | echo) == policy, "window_source policy differs from plan_inputs")
+    return policy
+
+
+def expected_recipe_window_source(policy, recipe):
+    """Only a window table with a sigma can use a non-Gaussian source."""
+    if not policy:
+        return {}
+    config = recipe if isinstance(recipe, dict) else recipe.to_config()
+    require(isinstance(config.get("body"), str), "window_source requires a recipe body")
+    if config["body"] == "window" and (config.get("plane") == "channel" or config.get("sigma") is not None):
+        return policy
+    source = policy["window_source"]
+    require(source == WINDOW_SOURCE_AUTO_STUDENT_T5 or
+            (source.startswith("auto:") and WINDOW_SOURCE_GAUSSIAN in source[5:].split(",")),
+            "window_source requires a window sigma or an auto policy with gaussian")
+    return {}
+
+
+def require_window_fields(record, expected, where):
+    """Check exact field presence and canonical values in a manifest or a role identity."""
+    require(isinstance(record, dict), f"{where} requires an object for window_source")
+    for key in WINDOW_POLICY_KEYS:
+        if key not in expected:
+            require(key not in record, f"{where} has unexpected {key}")
+            continue
+        value = record.get(key)
+        valid = (type(value) is str and value == expected[key] if key == "window_source" else
+                 type(value) is float and isfinite(value) and value == expected[key]
+                 and (value != 0.0 or copysign(1.0, value) > 0))
+        require(valid, f"{where} {key} differs from the planned {expected[key]!r}")
+
+
+def require_wire_window_source(plan, catalog):
+    policy = wire_window_policy(plan)
+    embedding = (plan.get("embedding") or {}).get("owner")
+    for group in catalog.values():
+        for unit, record in group.items():
+            configured = policy and (embedding is None or unit != embedding)
+            for role in wire_roles(record):
+                recipe = role.get("identity", {}).get("recipe")
+                if configured:
+                    require(isinstance(recipe, dict), f"{unit}: window_source requires a wire recipe")
+                if isinstance(recipe, dict):
+                    expected = expected_recipe_window_source(policy, recipe) if configured else {}
+                    require_window_fields(recipe, expected, unit)
+
+
+def require_export_window_source(plan, manifest, *requests):
+    require_window_fields(manifest, wire_window_policy(plan, *requests), "export")
 
 
 def build_campaign_plan(spec, base, output):
@@ -958,6 +1081,8 @@ def campaign_plan_documents(spec, base):
         plan_extra["expert_parallel"] = ep
     if damping := wire_damping_policy(spec):  # an absent key keeps the legacy plan digest
         plan_extra["ldlq_sigma"] = damping
+    if window := wire_window_policy(spec):
+        plan_extra.update(window)
     # Stage 4 planning, the teacher worker and acceptance read a declared mode from plan_inputs.json.
     require(spec.get("teacher_reference_mode", TEACHER_REFERENCE_MODES[0]) in TEACHER_REFERENCE_MODES,
             "teacher_reference_mode must be resident_vllm or streamed_native")

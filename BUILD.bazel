@@ -3997,6 +3997,20 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_shared_expert_fit",
+    srcs = [
+        "prismaquant/pact_shared_expert_fit.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "archive/gridbook_lane_2026-09-02/scripts/build_hy3_mtp_cb_inputs",
     srcs = [
         "archive/gridbook_lane_2026-09-02/scripts/build_hy3_mtp_cb_inputs.py",

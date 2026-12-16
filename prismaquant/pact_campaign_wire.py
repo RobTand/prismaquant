@@ -12,7 +12,11 @@ from .wire_producer_contract import PRODUCER_IMAGE_ENV, TESSERA_PRODUCER_TARGET,
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from .io_engine import ENGINE, ordered_io_windows
 from .pact_campaign_io import bind_source, campaign_fit_draw, campaign_json, require_fit_calibration, shard_suffix, require_hessian_source, measured_environment, pin, read_pin, require, routed_hessian_policy, write, require_spark_host
-from .pact_campaign_plan import output_head_tensor, refinement_blocks, requested_formats, require_wire_damping, wire_damping_policy, wire_scale_policy
+from .pact_campaign_plan import (
+    WINDOW_POLICY_KEYS, expected_recipe_window_source, output_head_tensor, refinement_blocks, requested_formats,
+    require_window_fields, require_wire_damping, require_wire_window_source, wire_damping_policy, wire_scale_policy,
+    wire_window_policy,
+)
 from .pact_wire_catalog import allowed_producers, check_origin, check_wire_origins, physical_identity, physical_wire_copies, producer_ref
 from .pact_campaign_io import WIRE_PLACEMENT, catalog_roles, expected_wire_producer, require_wire_producer_receipt, publish_wire, qualified_image, require_worker_host, role_digest, wire_roles
 
@@ -468,7 +472,7 @@ def _format_scale_policy(policy, grid, recipe, *, fmt=None, encode=None):
         if isinstance(fmt, str) and (k := candidate_scale_group_k(fmt)):
             return dict(policy, scale_group_k=k)
         return policy
-    options = {k: v for k, v in policy.items() if k == "scale_refit"}
+    options = {k: v for k, v in policy.items() if k == "scale_refit" or k in WINDOW_POLICY_KEYS}
     if grid.name == "E4M3":
         k = candidate_scale_group_k(fmt) if isinstance(fmt, str) else None
         require((recipe.scale_plane == ScalePlaneKind.MX) == (k is not None), "E4M3 scale_group_k differs from wire plane")
@@ -489,17 +493,22 @@ def _source_option(weight, *factories):
     return {}
 
 
-def _check_recipe(inputs, policy):
+def _check_recipe(inputs, policy, *, recipe=None):
     # Tessera leaves the default four refits implicit and resolves grid and group together.
-    recipe = inputs["recipe"]
-    if recipe.get("grid") == "E4M3":
+    recorded = inputs["recipe"]
+    window = {k: policy[k] for k in WINDOW_POLICY_KEYS if k in policy}
+    expected = expected_recipe_window_source(window, recorded if recipe is None else recipe)
+    require_window_fields(recorded, expected, "Tessera identity")
+    if recorded.get("grid") == "E4M3":
         plane = "mx" if "scale_group_k" in policy else "channel"
-        require(recipe.get("scale_group_k") == policy.get("scale_group_k")
-                and recipe.get("plane", recipe.get("scale_plane")) == plane
-                and recipe.get("scale_plane", plane) == plane,
+        require(recorded.get("scale_group_k") == policy.get("scale_group_k")
+                and recorded.get("plane", recorded.get("scale_plane")) == plane
+                and recorded.get("scale_plane", plane) == plane,
                 "Tessera FP8 identity differs from the requested scale plane")
     for key, value in policy.items():
-        require(recipe.get(key, 4 if key == "scale_refit" else None) == value,
+        if key in WINDOW_POLICY_KEYS:
+            continue
+        require(recorded.get(key, 4 if key == "scale_refit" else None) == value,
                 f"Tessera identity does not bind {key}")
 
 
@@ -592,7 +601,7 @@ def _prepare_chunk(chunk, read, device, recipes, planes, activation, partitions,
                     else:
                         base = cached_input_identity(None, role, tensor, routed, grid, rate,
                                                      activation=activation, **settings, **source, **options)
-                    _check_recipe(base, options)
+                    _check_recipe(base, options, recipe=recipe)
                 config = recipe.to_config()
                 for f, alias in group:
                     inputs = deepcopy(base)
@@ -766,7 +775,7 @@ def _encode_module(plan, spec, base, output, device, module, members, formats, a
     from .pact_campaign_plan import format_entry
 
     owners = plan["mtp_plan"] if mtp else plan
-    policy = wire_scale_policy(plan, spec)
+    policy = wire_scale_policy(plan, spec) | wire_window_policy(plan, spec)
     entries = {fmt: plan["format_entries"][fmt] if not mtp and fmt in plan["format_entries"] else format_entry(fmt) for fmt in formats}
     kind = "routed_moe" if module in owners["stacks"] else "dense"
     recipes = {}
@@ -910,6 +919,7 @@ def wire_embedding(spec, base, output, *, device="cuda"):
 
     plan = read_pin(base, spec["plan_inputs"])
     policy = wire_scale_policy(plan, spec)
+    wire_window_policy(plan, spec)  # Embeddings always use Gaussian tables.
     emb = plan.get("embedding")
     require(emb, "wire-embedding requires embedding in plan_inputs")
     require(not any(map(is_mcw1_format, emb.get("formats", [emb.get("format")]))) or tessera_supports_mcw1_embedding(),
@@ -988,7 +998,7 @@ def wire_embedding(spec, base, output, *, device="cuda"):
             _require_options(cached_input_identity, options)
             inputs = cached_input_identity(None, weight, key, None, embedding.grid, embedding.q256,
                                            **source_option, **options)
-            _check_recipe(inputs, options)
+            _check_recipe(inputs, options, recipe=embedding.recipe)
             exported = encode_linear(weight.to(device).float(), name=key, grid=embedding.grid, q256=embedding.q256,
                                      verify=True, **vars(embedding.recipe), **encode_options)
             blob = exported.blob
@@ -1050,6 +1060,7 @@ def stage1_wire_catalog(spec, base, plan, *, diags=None):
     shard = read_pin(base, ref)
     wire_scale_policy(plan, spec, shard["inputs"])
     wire_damping_policy(plan, spec, shard["inputs"])
+    wire_window_policy(plan, spec, shard["inputs"])
     for key in ("block", "start", "end", "plan_inputs", "topology", "source_files", "fit_ids", "calibration",
                 "hessian_reference", "input_scales", "environment", "fit_trace", "gate_trace", "hout_diags"):
         require(spec.get(key) == shard["inputs"].get(key), f"wire producer and B2 differ on {key}")
@@ -1058,6 +1069,7 @@ def stage1_wire_catalog(spec, base, plan, *, diags=None):
     require_wire_producer_receipt(plan, shard)
     check_wire_origins(plan, shard, expected_wire_producer)
     require_wire_damping(plan, shard["catalog"])
+    require_wire_window_source(plan, shard["catalog"])
     if plan["stacks"]:
         for key in ("route_capture", "routing_traces"):
             require(spec[key]["sha256"] == shard["inputs"][key]["sha256"], f"wire producer and B2 differ on {key}")

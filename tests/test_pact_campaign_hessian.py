@@ -2328,17 +2328,18 @@ def test_weighted_slice_requires_producer_to_attest_the_selected_rows():
 @pytest.mark.parametrize("has_option", [False, True])
 def test_weighted_export_requires_cli_option(tmp_path, has_option):
     import sys
-    from prismaquant.pact_campaign_offload import _require_hout_exporter
+    from prismaquant.pact_campaign_offload import _require_exporter_flags
 
     cli = tmp_path / "producer.py"
     cli.write_text("import argparse\np = argparse.ArgumentParser()\n" +
                    ("p.add_argument('--hout-diags')\n" if has_option else "") + "p.parse_args()\n")
     cmd = [sys.executable, "-B", str(cli)]
+    required = [("--hout-diags", "weighted export requires Tessera export_serving --hout-diags")]
     if has_option:
-        _require_hout_exporter(cmd, dict(os.environ))
+        _require_exporter_flags(cmd, dict(os.environ), required)
     else:
         with pytest.raises(ValueError, match="requires Tessera export_serving --hout-diags"):
-            _require_hout_exporter(cmd, dict(os.environ))
+            _require_exporter_flags(cmd, dict(os.environ), required)
 
 
 def test_wire_chunks_limit_routed_units_before_loading_hessians():

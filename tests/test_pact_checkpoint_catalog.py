@@ -444,7 +444,8 @@ def _make_campaign(root, monkeypatch, *, encoded=None, passthrough=False, tied=F
     if passthrough:
         fixed_text["lm_head.weight"] = np.zeros((2, 2), dtype=np.float16)
     fixed_text.update({key: np.arange(size // 2, dtype=np.float16) for key, size in optional.items()})
-    plan_extra = {}
+    window = {k: planned[k] for k in ("window_source", "window_source_kurtosis_threshold") if k in planned}
+    plan_extra = dict(window)
     dynamic = isinstance(embed_format, list)
     raw = {}
     if dynamic:
@@ -647,7 +648,7 @@ def _make_campaign(root, monkeypatch, *, encoded=None, passthrough=False, tied=F
             modules=modules, source="/scratch/body-src", git="47c9d81b1d1fcc8b0e43cec2ae369a739f15e4ea",
             target_platform="sm_100", requires_lanes=[], serving_gate=gate,
             routed_moe=dict(reason="fixture routed stack", modules=[], packed_source_tensors=1, unpacked_source_tensors=0),
-            vllm_fp4_predicate=dict(attested={"build": "fixture"}), totals=totals, **sealed))
+            vllm_fp4_predicate=dict(attested={"build": "fixture"}), totals=totals, **sealed, **window))
         binding = put(f"arm-{i}/binding.json", dict(plan_inputs_sha256=plan["sha256"], source_files_sha256=source["sha256"],
                       config_sha256=conf["sha256"], manifest_sha256=manifest["sha256"], body_index_sha256=None,
                       tensors=dict.fromkeys(tensors, "model.safetensors"), **({"shared_alphabets": record} if data else {}),
@@ -755,6 +756,17 @@ def packaged(_packaged_goldens, monkeypatch):
 
 def _open(root):
     return CheckpointCatalog((root / "catalog" / INDEX).read_bytes(), (root / "catalog" / SENSITIVITY).read_bytes())
+
+
+def test_native_checkpoint_preserves_the_export_window_policy(tmp_path, monkeypatch):
+    """One CPU and under 512 MiB for the small catalog fixture."""
+    policy = dict(window_source="auto_student_t5", window_source_kurtosis_threshold=-2.5)
+    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch, planned=policy))
+    evidence = _json(root / "catalog" / SERVING)["manifest"]
+    native = _json(root / "main" / MANIFEST)
+    for key, value in policy.items():
+        assert evidence[key] == native[key] == value
+    verify_revision_trees(root)
 
 
 def test_pinned_campaign_packages_native_revisions_and_frozen_checkpoint(tmp_path, monkeypatch, capsys):
