@@ -5,6 +5,7 @@ Constrained Optimization, arXiv:2605.00649 (IST-DASLab/RCO, Apache-2.0).
 """
 from __future__ import annotations
 
+import heapq
 import math
 from dataclasses import dataclass, replace
 from fractions import Fraction
@@ -337,7 +338,29 @@ def _single_dp(menus, cap, max_bins):
     chosen = engine.dp(engine.allocator_core_engine(), bins + 1, units, [0] * len(units),
                        [max(k for _, _, k in opts) + 1 for opts in units], dict.fromkeys(engine.TRAPS, "raise"))
     require(chosen is not None, "infeasible discrete rounding")
-    return chosen
+    return chosen, "exact_single_dp" if exact else "binned_single_dp"
+
+
+def _greedy_fill(menus, chosen, rem):
+    """Spend the exact integer budget that ceiling bins left. Take the most score per extra unit first."""
+    options = [{k: (score, delta) for k, score, (delta,) in menu} for menu in menus]
+
+    def upgrades(i):
+        score, delta = options[i][chosen[i]]
+        return [(-(s - score) / (d - delta), i, k, chosen[i]) for k, (s, d) in options[i].items()
+                if s > score and 0 < d - delta <= rem]
+
+    heap = [entry for i in range(len(menus)) for entry in upgrades(i)]
+    heapq.heapify(heap)
+    filled = 0
+    while heap:
+        _, i, k, was = heapq.heappop(heap)
+        extra = options[i][k][1] - options[i][was][1]
+        if chosen[i] == was and extra <= rem:  # rem only falls, so a skipped entry never fits later
+            chosen[i], rem, filled = k, rem - extra, filled + 1
+            for entry in upgrades(i):
+                heapq.heappush(heap, entry)
+    return filled
 
 
 def _multi_dp(menus, caps):
@@ -361,9 +384,76 @@ def _multi_dp(menus, caps):
     return [int(assignment[str(i)]) for i in range(len(blocks))]
 
 
-@torch.no_grad()
+def catalog_from_plan(plan, *, columns=("wire",)):
+    """Build an RCO catalog from a PACT plan whose blocks each price one member.
+
+    `columns` selects the wire bytes and the resident bytes of each rank. An option also carries the
+    first-use items that only its block needs. `offset` holds the fixed items: subtract it from the caps.
+    A priced item that two blocks need couples them, so it is refused. Edges, peaks and placement stay
+    outside the catalog. Check the rounded assignment with reprice_on_plan.
+    """
+    require(columns and set(columns) <= {"wire", "resident"}, "unknown catalog column")
+    priced = {i for i, (wire, resident) in plan.first_use.items()
+              if i not in plan.fixed_ids and (wire or any(resident))}
+    owner = {}
+    for b, menu in enumerate(plan.blocks):
+        for option in menu:
+            require(len(option.assignment) == 1 and option.assignment[0][0] == menu[0].assignment[0][0],
+                    f"block {b} couples several members")
+            for identity in option.needs & priced:
+                require(owner.setdefault(identity, b) == b, f"shared item {identity} couples blocks")
+
+    def price(wire, resident, ids):
+        extra = [plan.first_use[i] for i in ids]
+        wire += sum(w for w, _ in extra)
+        resident = [r + sum(v[j] for _, v in extra) for j, r in enumerate(resident)]
+        return [v for c in columns for v in ([wire] if c == "wire" else resident)]
+
+    formats = sorted({o.assignment[0][1] for menu in plan.blocks for o in menu})
+    menus = [{o.assignment[0][1]: price(o.wire, o.resident, o.needs & priced) for o in menu} for menu in plan.blocks]
+    offset = price(plan.fixed_wire, plan.fixed_resident, plan.fixed_ids)
+    costs = [[m.get(f, [0] * len(offset)) for f in formats] for m in menus]
+    return dict(groups=[menu[0].assignment[0][0] for menu in plan.blocks], candidate_formats=formats,
+                costs=[[c for c, in row] for row in costs] if len(offset) == 1 else costs,
+                valid=[[f in m for f in formats] for m in menus], offset=offset, scope_digest=plan.scope_digest)
+
+
+def reprice_on_plan(plan, caps, assignment):
+    """Price a group-to-format map on the original PACT plan. Refuse a missing group or any exceeded cap."""
+    from .pact_exact_v2 import CoverageError, price_assignment
+
+    try:
+        totals = price_assignment(plan, tuple(sorted(assignment.items())))
+    except CoverageError as exc:
+        _check.fail(f"PACT re-pricing: {exc}")
+    gaps = caps.gaps(totals)
+    require(max(gaps) <= 0, f"re-priced assignment exceeds PACT caps (wire, latency, ranks) by {gaps}")
+    return totals
+
+
+@dataclass(frozen=True)
+class RCORounding:
+    """Unused budgets are target minus cost, from exact integers. dp_unused_budget is before the greedy fill."""
+    chosen: list[int]
+    cost: Tensor
+    unused_budget: Tensor
+    dp_unused_budget: Tensor
+    rounding_mode: str
+
+
 def round_assignment_dp(scores, costs, valid, target, *, max_bins=16384):
-    """Maximize scores under hard caps. Large single columns use conservative ceiling bins."""
+    """Return (choices, cost) from round_assignment_dp_detailed."""
+    rounding = round_assignment_dp_detailed(scores, costs, valid, target, max_bins=max_bins)
+    return rounding.chosen, rounding.cost
+
+
+@torch.no_grad()
+def round_assignment_dp_detailed(scores, costs, valid, target, *, max_bins=16384):
+    """Maximize scores under hard caps.
+
+    One column uses exact common units when they fit. Otherwise it uses conservative ceiling bins,
+    then a greedy fill spends the exact remainder. Several columns use the exact PACT solver.
+    """
     from .pact_exact_v2 import exact_column
 
     _check.integer(max_bins, where="max_bins", minimum=1)
@@ -388,12 +478,25 @@ def round_assignment_dp(scores, costs, valid, target, *, max_bins=16384):
     require(min(caps) >= 0, "infeasible discrete rounding")
     menus = [[(k, row[k], tuple(col[i][k] for col in columns)) for k, ok in enumerate(mask) if ok]
              for i, (row, mask) in enumerate(zip(scores.tolist(), masks))]
-    chosen = _single_dp(menus, caps[0], max_bins) if len(caps) == 1 else _multi_dp(menus, tuple(caps))
+    chosen, mode = (_single_dp(menus, caps[0], max_bins) if len(caps) == 1
+                    else (_multi_dp(menus, tuple(caps)), "exact_multi_dp"))
+
+    def column(values):
+        values = b.new_tensor(values)
+        return values[0] if costs.ndim == 2 else values
+
+    def left():
+        return [cap - sum(row[k] for row, k in zip(col, chosen)) for col, cap in zip(columns, caps)]
+
+    dp_left = left()
+    if mode == "binned_single_dp" and _greedy_fill(menus, chosen, dp_left[0]):
+        mode += "_greedy_fill"
     require(valid.gather(1, torch.tensor(chosen, device=valid.device)[:, None]).all(), "masked DP choice")
-    totals = [sum(row[k] for row, k in zip(col, chosen)) for col in columns]
-    require(all(v <= cap for v, cap in zip(totals, caps)), "discrete cost exceeds target")
-    cost = b.new_tensor([(base + v) / scale for base, v, scale in zip(bases, totals, scales)])
-    return chosen, cost[0] if costs.ndim == 2 else cost
+    unused = left()
+    require(min(unused) >= 0, "discrete cost exceeds target")
+    cost = [(base + cap - v) / scale for base, cap, v, scale in zip(bases, caps, unused, scales)]  # base + total
+    return RCORounding(chosen, column(cost), column([v / s for v, s in zip(unused, scales)]),
+                       column([v / s for v, s in zip(dp_left, scales)]), mode)
 
 
 @runtime_checkable
@@ -439,14 +542,17 @@ class _RCOLinearFn(torch.autograd.Function):
         dx = None
         dp = torch.zeros_like(probs, dtype=torch.float64) if needs_p else None
         if needs_x or needs_p:
+            # Multiply in at least FP32 so that BF16 or FP16 products keep their bits before the FP64 sum.
+            wide = torch.promote_types(x.dtype, torch.float32)
             use_dw = needs_p and (ctx.hard or not needs_x) and m >= min(x2.size(1), dy.size(1))
-            dw = dy.T @ x2 if use_dw else None
+            dw = (dy.T @ x2).to(wide) if use_dw else None
+            xw = x2.to(wide) if needs_p and not use_dw else None
             for k in (ctx.selected,) if ctx.hard and not needs_p else ctx.indices:
                 w = ctx.provider.materialize(ctx.group, k, x.device, x.dtype)
                 take_x = needs_x and (not ctx.hard or k == ctx.selected)
                 dy_w = dy @ w if take_x or not use_dw else None
                 if needs_p:
-                    dp[k] = ((dw * w) if use_dw else (dy_w * x2)).sum(dtype=torch.float64)
+                    dp[k] = ((dw * w.to(wide)) if use_dw else (dy_w.to(wide) * xw)).sum(dtype=torch.float64)
                 if take_x:
                     part = dy_w if ctx.hard else probs[k].to(x) * dy_w
                     dx = part if dx is None else dx + part
@@ -459,6 +565,8 @@ def rco_linear(x, probs, valid, group_id, provider, *, bias=None, hard=True, sel
     require(x.ndim >= 2 and x.size(-1) > 0 and probs.ndim == 1 and probs.is_floating_point()
             and valid.shape == probs.shape and valid.dtype == torch.bool and valid.any(), "invalid linear inputs")
     indices = tuple(valid.nonzero().flatten().tolist())
+    if len(indices) == 1:  # A fixed row has a zero tangent: skip its candidate gradient.
+        probs = probs.detach()
     if hard:
         if selected_idx is None:
             selected_idx = int(probs.detach().masked_fill(~valid.to(probs.device), -torch.inf).argmax())

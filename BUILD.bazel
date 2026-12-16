@@ -16549,6 +16549,9 @@ pq_py_library(
     srcs = [
         "prismaquant/pact_rco_runner.py",
     ],
+    data = [
+        "prismaquant/pact_rco_runner.py",
+    ],
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/contract_checks",

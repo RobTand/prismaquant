@@ -1,7 +1,8 @@
 """RCO CPU tests. One worker, one torch thread, 2 GiB including native solvers."""
 import json
-import time
 import weakref
+from collections import Counter
+from fractions import Fraction
 from itertools import product
 
 import pytest
@@ -9,6 +10,8 @@ import torch
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
+from prismaquant import pact_campaign_io
+from prismaquant import pact_exact_v2 as pact
 from prismaquant import pact_rco as rco
 from prismaquant import pact_rco_runner as runner
 from prismaquant.digests import bytes_sha256hex
@@ -147,11 +150,9 @@ def test_large_manifold_and_owned_momentum():
     opt.step()
     unrelated = opt.state[other]["exp_avg"].clone()
     square = opt.state[a]["exp_avg_sq"].clone()
-    start = time.perf_counter()
     rco.project_gradient(a, c, valid=valid)
     rco.retraction(a, c, target, valid=valid, rtol=1e-12)
     rco.vector_transport(opt, a, c, valid=valid)
-    print("manifold ms", (time.perf_counter() - start) * 1000)
     assert abs((a.softmax(1) * c).sum() - target) < 100.
     v = opt.state[a]["exp_avg"]
     n = rco.budget_normal(a, c, valid=valid)
@@ -252,7 +253,7 @@ def test_joint_kl_finds_cancellation_at_same_budget():
         logits = sum(rco.rco_linear(x, p[i], mask[i], i, provider, hard=False) for i in range(2))
         return logits, teacher, None
 
-    result = runner.run_rco_search(["a", "b"], ["small", "large"], costs, mask, 4, forward,
+    result = runner.run_rco_search(["a", "b"], ["small", "large"], costs, mask, 4, lambda valid: forward,
                                    warm_start={"a": "small", "b": "small"},
                                    config=runner.RCOConfig(steps=24, lr=.2, hard=False, gumbel_noise=False))
     assert result.assignment == {"a": "large", "b": "large"} and result.hard_dp_cost == cost
@@ -292,9 +293,14 @@ def test_exact_and_ceiling_rounding():
     scores = torch.tensor([[0., 7., 20.], [0., 8., torch.nan]], dtype=D)
     c = torch.tensor([[1., 4., 9.], [2., 6., torch.inf]], dtype=D)
     valid = c.isfinite()
-    for cap, bins, choice, cost in [(10, 7, [1, 1], 10), (10, 2, [0, 1], 7), (3, 1, [0, 0], 3)]:
-        chosen, total = rco.round_assignment_dp(scores, c, valid, cap, max_bins=bins)
-        assert chosen == choice and total == cost
+    # Two bins choose [0, 1] and leave 3 of 7 free units. The exact fill spends them on group 0.
+    for cap, bins, choice, cost, mode, before in [(10, 7, [1, 1], 10, "exact_single_dp", 0),
+                                                  (10, 2, [1, 1], 10, "binned_single_dp_greedy_fill", 3),
+                                                  (3, 1, [0, 0], 3, "exact_single_dp", 0)]:
+        r = rco.round_assignment_dp_detailed(scores, c, valid, cap, max_bins=bins)
+        assert (r.chosen, r.cost, r.rounding_mode, r.unused_budget, r.dp_unused_budget) == (
+            choice, cost, mode, cap - cost, before)
+        assert rco.round_assignment_dp(scores, c, valid, cap, max_bins=bins) == (r.chosen, r.cost)
     with pytest.raises(ValueError, match="score"):
         rco.round_assignment_dp(scores, torch.zeros_like(c), None, 3)
     huge = torch.tensor([[2**53, 2**53 + 1]])
@@ -305,7 +311,9 @@ def test_exact_and_ceiling_rounding():
         rco.round_assignment_dp(scores[:1, :2], torch.tensor([[[1, 3], [3, 1]]]), None, torch.tensor([2, 2]))
 
 
-def _factory(spec, base, catalog):
+def _factory(spec, base, catalog, valid):
+    assert valid.dtype == torch.bool and valid[:2].all() and valid[2].tolist() == [False, True]
+
     def forward(p, selected):
         return p, torch.tensor([[1., 0.], [0., 1.], [2., -2.]], dtype=D), None
     return forward
@@ -326,6 +334,7 @@ def test_pinned_round_trip(tmp_path, multi):
     warm = {"a": "left", "b": "right", "c": "right"}
     spec = dict(catalog=pin("catalog.json", catalog), warm_start=pin("warm.json", warm), fixed_groups=["c"],
                 target=[7, 8] if multi else 7, forward_factory=f"{__name__}:_factory",
+                factory_pins=dict(teacher=dict(path="teacher.json", sha256="0" * 64)),
                 config=dict(steps=3, grad_accum_steps=2, gumbel_noise=False, seed=43))
     out = tmp_path / "out"
     result = runner.run_rco_campaign(spec, tmp_path, out, forward_factory=_factory)
@@ -338,7 +347,13 @@ def test_pinned_round_trip(tmp_path, multi):
         assert (out / name).read_bytes() == (cli / name).read_bytes()
     assert json.loads((out / "assignment.json").read_bytes()) == result.assignment
     receipt = json.loads((out / "rco_receipt.json").read_bytes())
-    assert receipt["schema"] == "prismaquant.pact_rco.receipt.v1"
+    assert receipt["schema"] == "prismaquant.pact_rco.receipt.v2"
+    assert receipt["rounding_mode"] == ("exact_multi_dp" if multi else "exact_single_dp")
+    assert receipt["unused_budget"] == receipt["dp_unused_budget"] == ([2., 1.] if multi else 0.)
+    assert receipt["factory_name"] == f"{__name__}:_factory" and receipt["factory_pins"] == spec["factory_pins"]
+    assert (receipt["device"], receipt["torch_version"]) == ("cpu", torch.__version__)
+    assert receipt["git_commit"] is None or len(receipt["git_commit"]) in (40, 64)
+    assert not receipt["repricing_verified"] and receipt["repriced_totals"] is None
     assert receipt["pins"] == {key: spec[key] for key in ("catalog", "warm_start")}
     assert receipt["hard_dp_cost"] == receipt["telemetry"][-1]["hard_dp_cost"] == result.hard_dp_cost.tolist()
     assert [row["tau"] for row in receipt["telemetry"]] == [1., .75, .5]
@@ -355,3 +370,146 @@ def test_pinned_round_trip(tmp_path, multi):
 def test_strict_config(bad):
     with pytest.raises(ValueError, match="RCO refused"):
         runner.RCOConfig(**bad)
+
+
+def test_ten_thousand_groups_spend_the_binned_remainder():
+    rng = torch.Generator().manual_seed(6472)
+    params = torch.randint(10**5, 10**7, (10_000, 1), generator=rng)
+    # Tenths of a bit per weight for three formats, plus odd bytes so that no common unit fits 16,384 bins.
+    costs = params * torch.tensor([[45, 60, 85]]) + torch.randint(0, 7, (10_000, 3), generator=rng)
+    scores = torch.randn(costs.shape, generator=rng, dtype=D).sort(1).values
+    low, high = costs[:, 0].sum().item(), costs[:, 2].sum().item()
+    target = low + (high - low) * 2 // 5
+    r = rco.round_assignment_dp_detailed(scores, costs, None, target)
+    total = costs.gather(1, torch.tensor(r.chosen)[:, None]).sum().item()
+    assert r.rounding_mode == "binned_single_dp_greedy_fill"
+    assert total <= target and r.cost == total and r.unused_budget == target - total
+    assert r.unused_budget < .01 * (target - low) and 100 * r.unused_budget < r.dp_unused_budget
+
+
+def test_fixed_groups_see_the_mask_and_skip_candidate_gradients():
+    weights = torch.randn((3, 3, 2, 2), generator=torch.Generator().manual_seed(5), dtype=D)
+    provider = CountingProvider(dict(zip("abc", weights)))
+    x = torch.ones(1, 2, dtype=D)
+    seen = []
+
+    def make_forward(valid):
+        seen.append(valid)
+
+        def forward(p, selected):
+            return sum(rco.rco_linear(x, p[i], valid[i], g, provider, selected_idx=selected[i]).square().sum()
+                       for i, g in enumerate("abc"))
+        return forward
+
+    def search(fixed):
+        return runner.run_rco_search(list("abc"), ["x", "y", "z"], torch.tensor([[1., 2., 3.]] * 3, dtype=D),
+                                     None, 7., make_forward, warm_start=dict(a="y", b="y", c="z"),
+                                     fixed_groups=fixed, config=runner.RCOConfig(steps=2, grad_accum_steps=2))
+
+    result = search(["c"])
+    assert seen[0][2].tolist() == [False, False, True] and seen[0][:2].all()
+    calls = Counter(provider.calls)
+    # Forward only for the fixed group: two steps of two windows. Free groups also stream every candidate back.
+    assert {key: n for key, n in calls.items() if key[0] == "c"} == {("c", 2): 4}
+    assert {k for g, k in calls if g == "a"} == {0, 1, 2} and sum(n for (g, _), n in calls.items() if g == "a") == 16
+    assert result.assignment["c"] == "z" and result.final_probs[2, 2] == 1
+    seen.clear()
+    with pytest.raises(ValueError, match="every group is fixed"):
+        search(list("abc"))
+    assert not seen
+
+
+@pytest.mark.parametrize("hard", [True, False])
+def test_bf16_candidate_gradient_multiplies_in_fp32(hard):
+    rng = torch.Generator().manual_seed(17)
+    x, dy = (torch.randn(shape, generator=rng).bfloat16() for shape in [(64, 32), (64, 48)])
+    weights = torch.randn((2, 48, 32), generator=rng).bfloat16()
+    p = torch.tensor([.25, .75], dtype=D, requires_grad=True)
+    x.requires_grad_(not hard)  # Soft mode with an input gradient takes the dy @ w path.
+    y = rco.rco_linear(x, p, torch.ones(2, dtype=torch.bool), 0, CountingProvider({0: weights}), hard=hard)
+    dp = torch.autograd.grad(y, (p, x) if not hard else p, dy)[0]
+    pairs = [(dy.T @ x, w) for w in weights] if hard else [(dy @ w, x) for w in weights]
+    wide = torch.stack([(a.float() * b.float()).sum(dtype=D) for a, b in pairs])
+    narrow = torch.stack([(a * b).sum(dtype=D) for a, b in pairs])
+    assert torch.equal(dp, wide) and not torch.equal(dp, narrow)
+
+
+def _plan(menus, *, first_use=(), fixed=(), scratch=0):
+    """One rank and one phase. Each menu maps a format to (wire, resident, needs)."""
+    lane = (("rco", "option"),)
+    blocks = tuple(tuple(pact.PricedBlockOption(((g, f),), 0, wire, (resident,), (scratch,), (0,), frozenset(needs),
+                                                (0,), lane, lane) for f, (wire, resident, needs) in menu.items())
+                   for g, menu in menus.items())
+    edges = tuple(pact.EdgeFactor(0, str(i), i - 1, i, {}, equivalent_zero=True) for i in range(1, len(blocks)))
+    return pact.PricedExecutionPlan(blocks, edges, frozenset(fixed), dict(first_use), {frozenset(): (0,)}, 2, (2,),
+                                    pact.PlacementRule((0,)), (Fraction(1),), "scope")
+
+
+def _scalar_factory(spec, base, catalog, valid):
+    return lambda p, selected: (p * torch.arange(3.)).sum()
+
+
+def test_pact_catalog_and_exact_repricing(tmp_path, monkeypatch):
+    embed, table = ("table", 0, "embed"), ("table", 0, "L1.codebook")
+    groups = {"L0.E3.w13": dict(NVFP4=(4, 4, ()), FP8=(8, 8, ())),
+              "L0.E3.w2": dict(NVFP4=(4, 4, ()), FP8=(8, 8, ()), BF16=(16, 16, ())),
+              "L1.E3.w13": dict(FP8=(8, 8, (table,)))}
+    prices = {embed: (5, (5,)), table: (3, (3,))}
+
+    def plan(**kw):
+        return _plan(groups, first_use=prices, fixed=[embed], **kw)
+
+    catalog = rco.catalog_from_plan(plan(), columns=("wire", "resident"))
+    assert catalog == dict(groups=list(groups), candidate_formats=["BF16", "FP8", "NVFP4"],
+                           costs=[[[0, 0], [8, 8], [4, 4]], [[16, 16], [8, 8], [4, 4]], [[0, 0], [11, 11], [0, 0]]],
+                           valid=[[False, True, True], [True] * 3, [False, True, False]], offset=[7, 7],
+                           scope_digest="scope")
+    assert rco.catalog_from_plan(plan())["costs"] == [[0, 8, 4], [16, 8, 4], [0, 11, 0]]
+    with pytest.raises(ValueError, match="shared item"):
+        rco.catalog_from_plan(_plan(dict(groups, **{"L0.E3.w13": dict(FP8=(8, 8, (table,)))}), first_use=prices))
+    with pytest.raises(ValueError, match="unknown catalog column"):
+        rco.catalog_from_plan(plan(), columns=("bytes",))
+    lane = (("rco", "option"),)
+    coupled = pact.PricedBlockOption((("a", "FP8"), ("b", "FP8")), 0, 1, (1,), (0,), (0,), frozenset(), (0,),
+                                     lane, lane)
+    with pytest.raises(ValueError, match="couples several members"):
+        rco.catalog_from_plan(pact.PricedExecutionPlan(((coupled,),), (), frozenset(), {}, {frozenset(): (0,)}, 0,
+                                                       (0,), pact.PlacementRule((0,)), (Fraction(1),), "s"))
+    pick = {"L0.E3.w13": "NVFP4", "L0.E3.w2": "FP8", "L1.E3.w13": "FP8"}
+    assert rco.reprice_on_plan(plan(), pact.Caps(30, (30,), None, 0), pick).wire == 2 + 5 + 4 + 8 + 11
+    for caps, assignment, match in [(pact.Caps(29, None, None, 0), pick, "exceeds PACT caps"),
+                                    (pact.Caps(30, None, None, 0), dict(pick, **{"L1.E3.w13": "NVFP4"}), "re-pricing"),
+                                    (pact.Caps(30, None, None, 0), {"L0.E3.w13": "NVFP4"}, "re-pricing")]:
+        with pytest.raises(ValueError, match=f"RCO refused: .*{match}"):
+            rco.reprice_on_plan(plan(), caps, assignment)
+
+    raw = json.dumps(rco.catalog_from_plan(plan(scratch=100), columns=("resident",))).encode()
+    (tmp_path / "catalog.json").write_bytes(raw)
+    spec = dict(catalog=dict(path="catalog.json", sha256=bytes_sha256hex(raw)), target=27 - 7, config=dict(steps=2))
+
+    def run(name, placement):
+        return runner.run_rco_campaign(spec, tmp_path, tmp_path / name, forward_factory=_scalar_factory,
+                                       plan=plan(scratch=100), caps=pact.Caps(10**6, None, (placement,), 0))
+
+    # Exact rounding gives 19 of 20 catalog bytes plus 7 fixed. The 100-byte scratch peak is not additive.
+    with pytest.raises(ValueError, match="RCO refused: re-priced assignment exceeds PACT caps"):
+        run("over", 125)
+    run("fits", 127)
+    receipt = json.loads((tmp_path / "fits" / "rco_receipt.json").read_bytes())
+    assert receipt["repricing_verified"] and receipt["hard_dp_cost"] == 19 and receipt["repriced_totals"] == dict(
+        loss=0, wire=26, resident_by_rank=[26], placement_by_rank=[126], workload_ticks=0)
+    real = pact_campaign_io.write
+
+    def crash(root, name, data):
+        if name != "assignment.json":
+            raise OSError("disk full")
+        return real(root, name, data)
+
+    monkeypatch.setattr(pact_campaign_io, "write", crash)
+    with pytest.raises(OSError, match="disk full"):
+        run("crash", 127)
+    (tmp_path / "full").mkdir()
+    (tmp_path / "full" / "keep").write_text("")
+    with pytest.raises(ValueError, match="absent or empty"):
+        run("full", 127)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["catalog.json", "fits", "full"]
