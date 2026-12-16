@@ -115,10 +115,16 @@ def run_rco_search(group_names, candidate_formats, costs, valid, target, forward
 
 
 def _numeric_tensor(data, device):
-    def numeric(x):
-        return all(map(numeric, x)) if isinstance(x, list) else type(x) in (float, int)
-    require(numeric(data), "expected numeric data")
-    return torch.tensor(data, dtype=torch.float64, device=device)
+    def types(x):
+        if isinstance(x, list):
+            for item in x:
+                yield from types(item)
+        else:
+            yield type(x)
+
+    kinds = set(types(data))
+    require(kinds and kinds <= {int, float}, "expected numeric data")
+    return torch.tensor(data, dtype=torch.float64 if float in kinds else torch.int64, device=device)
 
 
 def run_rco_campaign(spec, base, output, *, forward_factory=None):
@@ -129,7 +135,7 @@ def run_rco_campaign(spec, base, output, *, forward_factory=None):
     require(("catalog" in spec) != ("sensitivity" in spec), "supply one catalog pin")
     pins = {key: spec[key] for key in ("catalog", "sensitivity", "warm_start") if key in spec}
     catalog = read_pin(base, pins.get("catalog", pins.get("sensitivity")))
-    warm = read_pin(base, pins["warm_start"]) if "warm_start" in pins else None
+    warm = _check.mapping(read_pin(base, pins["warm_start"]), where="warm_start") if "warm_start" in pins else None
     config = RCOConfig(**spec.get("config", {}))
     device = torch.device(spec.get("device", "cpu"))
     costs = _numeric_tensor(catalog["costs"], device)

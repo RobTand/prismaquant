@@ -98,6 +98,41 @@ def test_bytes_and_latency_dual_and_rank():
         rco.retraction(a, dep, torch.tensor([8e9, .001], dtype=D))
 
 
+def test_masked_jacobian_matches_independent_autograd():
+    a = torch.tensor([[-2., -.5, 0.], [8., .2, 1.]], dtype=D, requires_grad=True)
+    c = torch.tensor([[[4., 5.], [1., 3.], [torch.inf, torch.nan]],
+                      [[torch.inf, torch.nan], [2., 1.], [torch.inf, torch.nan]]], dtype=D)
+    valid = c.isfinite().all(-1)
+
+    def direct(z):
+        return z[0, :2].softmax(0) @ c[0, :2] + c[1, 1]
+
+    torch.testing.assert_close(rco.expected_cost(a, c, valid=valid), direct(a))
+    jac = torch.autograd.functional.jacobian(direct, a).movedim(0, -1)
+    torch.testing.assert_close(rco.budget_normal(a, c, valid=valid), jac, atol=1e-14, rtol=0)
+    torch.testing.assert_close(rco.budget_normal(a, c[..., 1], valid=valid), jac[..., 1], atol=1e-14, rtol=0)
+
+
+def test_shared_sample_and_mean_window_gradient():
+    a = torch.zeros((1, 3), dtype=D, requires_grad=True)
+    valid = torch.tensor([[True, False, True]])
+    opt = rco.RCOOptimizer(a, torch.ones_like(a), 1., valid=valid)
+    draws = []
+
+    def forward(p, indices):
+        draws.append((p, indices))
+        return p[0, 0] * len(draws)
+
+    step = rco.RCOSearchStep(opt, forward, grad_accum_steps=2, generator=torch.Generator().manual_seed(3))
+    stats = step.step(.5)
+    p, idx = draws[0]
+    assert p is draws[1][0] and idx is draws[1][1]
+    assert p[0, 1] == 0 and idx.item() == p.argmax().item()
+    assert stats.kl == pytest.approx(1.5 * p[0, 0].item())
+    assert a.grad[0, 0].item() == pytest.approx(3 * (p[0, 0] * p[0, 2]).item())
+    assert a.grad[0, 1] == 0
+
+
 def test_large_manifold_and_owned_momentum():
     rng = torch.Generator().manual_seed(914)
     a = torch.randn((10240, 6), generator=rng, dtype=D, requires_grad=True)
@@ -263,6 +298,9 @@ def test_exact_and_ceiling_rounding():
         assert chosen == choice and total == cost
     with pytest.raises(ValueError, match="score"):
         rco.round_assignment_dp(scores, torch.zeros_like(c), None, 3)
+    huge = torch.tensor([[2**53, 2**53 + 1]])
+    chosen, cost = rco.round_assignment_dp(scores[:1, :2], huge, None, 2**53)
+    assert chosen == [0] and cost == 2**53
     # A fractional relaxation exists but neither whole option fits.
     with pytest.raises(ValueError, match="infeasible"):
         rco.round_assignment_dp(scores[:1, :2], torch.tensor([[[1, 3], [3, 1]]]), None, torch.tensor([2, 2]))

@@ -27,7 +27,7 @@ def number(x, name, *, positive=False):
     return x
 
 
-def _mask(alpha, valid):
+def _candidate_mask(alpha, valid):
     require(isinstance(alpha, Tensor) and alpha.ndim == 2 and min(alpha.shape) > 0
             and alpha.is_floating_point(), "expected floating logits [N,K]")
     if valid is None:
@@ -37,7 +37,7 @@ def _mask(alpha, valid):
     return valid.to(alpha.device)
 
 
-def _logits(alpha, valid):
+def _centered_logits(alpha, valid):
     a = alpha.double().masked_fill(~valid, -torch.inf)
     peak = a.amax(1, keepdim=True)
     require(torch.isfinite(peak).all(), "non-finite logits or empty support")
@@ -59,7 +59,7 @@ def _column(value, like, name, *, broadcast=False):
 def _prices(costs, valid):
     require(isinstance(costs, Tensor) and costs.ndim in (2, 3) and costs.shape[:2] == valid.shape
             and costs.numel() > 0 and costs.dtype != torch.bool and not costs.is_complex(), "invalid costs")
-    c = costs.to(device=valid.device, dtype=torch.float64).reshape(*valid.shape, -1)
+    c = costs.to(device=valid.device).reshape(*valid.shape, -1)
     c = c.masked_fill(~valid[..., None], 0)
     require(torch.isfinite(c).all(), "non-finite cost")
     return c
@@ -69,8 +69,8 @@ class _Surface:
     """Keep the scaled prices on the logit device across Adam steps."""
 
     def __init__(self, alpha, costs, valid):
-        self.valid = _mask(alpha, valid)
-        c = _prices(costs, self.valid)
+        self.valid = _candidate_mask(alpha, valid)
+        c = _prices(costs, self.valid).double()
         self.scalar = costs.ndim == 2
         mask = self.valid[..., None]
         low = c.masked_fill(~mask, torch.inf).amin(1)
@@ -91,7 +91,7 @@ class _Surface:
     def project(self, alpha, vector, rcond):
         number(rcond, "rcond")
         require(vector is not None, "missing logit gradient")
-        a = _logits(alpha, self.valid)
+        a = _centered_logits(alpha, self.valid)
         active = a.isfinite()
         active &= active.sum(1, keepdim=True) > 1
         g = vector.double().masked_fill(~active, 0.).flatten()
@@ -110,7 +110,7 @@ class _Surface:
 
     def retract(self, alpha, target, atol, rtol, max_iter):
         _check.integer(max_iter, where="max_iter", minimum=1)
-        a = _logits(alpha, self.valid)
+        a = _centered_logits(alpha, self.valid)
         b = _column(target, self.base, "target")
         abs_tol = _column(atol, b, "atol", broadcast=True)
         rel_tol = _column(rtol, b, "rtol", broadcast=True)
@@ -129,7 +129,7 @@ class _Surface:
             z, t, iters = _bisect(a, self.c[..., 0], goal, tol / self.scale, max_iter)
         else:
             z, t, iters = _newton(a, self.c, goal, tol / self.scale, max_iter)
-        z = _logits(z.to(alpha.dtype), self.valid).to(alpha.dtype)
+        z = _centered_logits(z, self.valid).to(alpha.dtype)
         cost = self.base + (z.double().softmax(1)[..., None] * self.c).sum((0, 1)) * self.scale
         residual = cost - b
         require((residual.abs() <= tol).all(), "retraction exceeds budget tolerance")
@@ -235,13 +235,13 @@ class RCOStepStats:
 
 def budget_normal(alpha, costs, *, valid=None):
     surface = _Surface(alpha, costs, valid)
-    p = _logits(alpha, surface.valid).softmax(1)[..., None]
+    p = _centered_logits(alpha, surface.valid).softmax(1)[..., None]
     return surface.output(surface.normal(p) * surface.scale)
 
 
 def expected_cost(alpha, costs, *, valid=None):
-    valid = _mask(alpha, valid)
-    p = _logits(alpha, valid).softmax(1)[..., None]
+    valid = _candidate_mask(alpha, valid)
+    p = _centered_logits(alpha, valid).softmax(1)[..., None]
     cost = (p * _prices(costs, valid)).sum((0, 1))
     return cost[0] if costs.ndim == 2 else cost
 
@@ -266,25 +266,27 @@ def vector_transport(optimizer, alpha, costs, *, valid=None, rcond=1e-12):
 def fixed_mask(valid, fixed_groups, chosen):
     """Restrict specified groups to their initial choice."""
     n = len(valid)
+    if isinstance(fixed_groups, (list, tuple)) and fixed_groups and all(type(g) is bool for g in fixed_groups):
+        fixed_groups = torch.tensor(fixed_groups, device=valid.device)
     if isinstance(fixed_groups, Tensor):
         require(fixed_groups.dtype == torch.bool and fixed_groups.shape == (n,), "invalid fixed mask")
         fixed = fixed_groups.to(valid.device)
     else:
         fixed = torch.zeros(n, device=valid.device, dtype=torch.bool)
-        for i in fixed_groups:
-            fixed[_check.integer(i, where="fixed index", minimum=0, maximum=n-1)] = True
+        fixed[[_check.integer(i, where="fixed index", minimum=0, maximum=n - 1) for i in fixed_groups]] = True
     return valid & (~fixed[:, None] | (torch.arange(valid.size(1), device=valid.device) == chosen[:, None]))
 
 
 class RCOOptimizer:
     def __init__(self, alpha, costs, target, *, valid=None, fixed_groups=(), lr=.01, atol=1e-9,
                  rtol=1e-9, max_iter=128, rcond=1e-12, **adam_options):
-        mask = _mask(alpha, valid)
+        mask = _candidate_mask(alpha, valid)
         require(alpha.is_leaf and alpha.requires_grad, "alpha must be a trainable leaf")
         require(adam_options.get("weight_decay", 0) == 0, "weight decay changes masked logits")
         self.alpha = alpha
-        self.valid = fixed_mask(mask, fixed_groups, _logits(alpha.detach(), mask).argmax(1))
+        self.valid = fixed_mask(mask, fixed_groups, _centered_logits(alpha.detach(), mask).argmax(1))
         self.surface = _Surface(alpha, costs, self.valid)
+        alpha.detach().masked_fill_(~self.valid, -torch.inf)
         self.rcond = rcond
         self.budget = target, atol, rtol, max_iter
         self.adam = torch.optim.Adam([alpha], lr=number(lr, "lr", positive=True), **adam_options)
@@ -303,7 +305,7 @@ def init_logits_from_assignment(chosen_k, valid, costs, target, *, sharpness=2.,
                                 max_iter=128):
     require(isinstance(valid, Tensor) and valid.ndim == 2, "invalid mask")
     a = torch.zeros_like(valid, dtype=torch.float64)
-    _mask(a, valid)
+    _candidate_mask(a, valid)
     if isinstance(chosen_k, Tensor):
         require(chosen_k.ndim == 1, "invalid choice shape")
         chosen_k = chosen_k.tolist()
@@ -320,7 +322,7 @@ def _single_dp(menus, cap, max_bins):
     from . import allocator_core_rs as engine
 
     # Exact integer arithmetic also covers binary fractions after exact_column.
-    gcd = math.gcd(*(cost[0] for menu in menus for _, _, cost in menu)) or 1
+    gcd = math.gcd(*(cost[0] for menu in menus for _, _, cost in menu)) or cap + 1
     bins = min(cap // gcd, max_bins)
     exact = cap // gcd <= max_bins
     units = []
@@ -365,24 +367,27 @@ def round_assignment_dp(scores, costs, valid, target, *, max_bins=16384):
     from .pact_exact_v2 import exact_column
 
     _check.integer(max_bins, where="max_bins", minimum=1)
-    valid = _mask(scores, valid)
+    valid = _candidate_mask(scores, valid)
     require(scores[valid].isfinite().all(), "non-finite score")
     c = _prices(costs, valid)
-    b = _column(target, c[0, 0], "target")
+    b = _column(target, c[0, 0].double(), "target")
+    limits = target.tolist() if isinstance(target, Tensor) else [target]
     # Include the cap in each exact column before shifting. No rounded subtraction
     # can make an over-budget assignment appear feasible.
     caps, scales, bases, columns = [], [], [], []
-    for col, cap in zip(c.movedim(-1, 0).tolist(), b.tolist()):
+    masks = valid.tolist()
+    for col, cap in zip(c.movedim(-1, 0).tolist(), limits):
         ticks, scale = exact_column([cap, *(v for row in col for v in row)])
-        rows = list(zip(*[iter(ticks[1:])] * scores.size(1)))
-        low = [min(v for v, ok in zip(row, mask) if ok) for row, mask in zip(rows, valid.tolist())]
+        width = scores.size(1)
+        rows = [ticks[i:i + width] for i in range(1, len(ticks), width)]
+        low = [min(v for v, ok in zip(row, mask) if ok) for row, mask in zip(rows, masks)]
         bases.append(sum(low))
         caps.append(ticks[0] - bases[-1])
         scales.append(scale)
         columns.append([[v - offset for v in row] for row, offset in zip(rows, low)])
     require(min(caps) >= 0, "infeasible discrete rounding")
     menus = [[(k, row[k], tuple(col[i][k] for col in columns)) for k, ok in enumerate(mask) if ok]
-             for i, (row, mask) in enumerate(zip(scores.tolist(), valid.tolist()))]
+             for i, (row, mask) in enumerate(zip(scores.tolist(), masks))]
     chosen = _single_dp(menus, caps[0], max_bins) if len(caps) == 1 else _multi_dp(menus, tuple(caps))
     require(valid.gather(1, torch.tensor(chosen, device=valid.device)[:, None]).all(), "masked DP choice")
     totals = [sum(row[k] for row, k in zip(col, chosen)) for col in columns]
@@ -399,7 +404,7 @@ class RCOCandidateProvider(Protocol):
 
 def sample_gumbel_ste(alpha, valid, *, tau=1., generator=None, gumbel_noise=True):
     number(tau, "tau", positive=True)
-    z = _logits(alpha, _mask(alpha, valid))
+    z = _centered_logits(alpha, _candidate_mask(alpha, valid))
     if gumbel_noise:
         eps = torch.finfo(z.dtype).eps
         u = torch.rand(z.shape, dtype=z.dtype, device=z.device, generator=generator).clamp_(eps, 1 - eps)
