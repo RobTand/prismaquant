@@ -4271,7 +4271,7 @@ def test_mcw1_tp2_release_sharing_handles_asymmetric_two_band_rank_order():
     r_uni, r_band = lookup_bytes(uniform, shape, 2), lookup_bytes(two_band, shape, 2)
     assert (r_uni, r_band) == ([5264, 5264], [6416, 3216]) and sum(r_uni) > sum(r_band)
     plan = dict(embedding=dict(owner=owner), fixed_source_bytes={})
-    schedule = dict(fixed_resident=[0, 0], fixed_wire=0, blocks=[[
+    schedule = dict(scope_digest="a" * 64, fixed_resident=[0, 0], fixed_wire=0, blocks=[[
         dict(assignment={owner: uniform}, time_source="embedding_lookup_v1", resident_bytes=r_uni, wire_bytes=100, loss=1),
         dict(assignment={owner: two_band}, time_source="embedding_lookup_v1", resident_bytes=r_band, wire_bytes=90, loss=2),
     ]])
