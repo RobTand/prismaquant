@@ -7257,6 +7257,8 @@ def _arm_inputs(put, plan, spec):
     (dict(ldlq_sigma={"dense": 1.0}, window_source="gaussian"), {"--ldlq-sigma": "1.0"},
      dict(activation_aware=dict(ldlq_sigma=1))),
     (AUTO | {THRESHOLD: 0.5}, {"--window-source": "auto_student_t5"}, AUTO),
+    (AUTO | {THRESHOLD: -1e-8}, {"--window-source": "auto_student_t5", "--window-source-kurtosis-threshold": "-1e-08"},
+     AUTO | {THRESHOLD: -1e-8}),
     (WINDOW | dict(ldlq_sigma="role_aware"),
      {"--ldlq-sigma": "0.05", "--routed-ldlq-sigma": "1.0", "--window-source": "auto_student_t5",
       "--window-source-kurtosis-threshold": "-2.5"},
@@ -7264,6 +7266,7 @@ def _arm_inputs(put, plan, spec):
 ])
 def test_export_arm_authenticates_capabilities_and_the_manifest(tmp_path, monkeypatch, put, policy_inputs,
                                                                policy, flags, manifest):
+    import argparse
     from prismaquant.pact_campaign_offload import export_arm
 
     plan, spec = policy_inputs
@@ -7288,8 +7291,12 @@ def test_export_arm_authenticates_capabilities_and_the_manifest(tmp_path, monkey
     export_arm(arm, tmp_path, tmp_path)
     cmd, = observed
     assert len(probes) == int(bool(required))
-    assert {flag: cmd[i+1] for i, flag in enumerate(cmd) if flag.startswith("--window-source") or
-            flag.endswith("ldlq-sigma")} == flags
+    parser = argparse.ArgumentParser(allow_abbrev=False, argument_default=argparse.SUPPRESS)
+    for flag in ("--window-source", "--window-source-kurtosis-threshold", "--ldlq-sigma", "--routed-ldlq-sigma"):
+        parser.add_argument(flag, dest=flag)
+    parsed, rest = parser.parse_known_args(cmd)
+    assert vars(parsed) == flags
+    assert not any(arg.startswith("--window-source") or arg.endswith("ldlq-sigma") for arg in rest)
     binding = campaign_json((tmp_path / "export_binding.json").read_bytes())
     assert binding["manifest_sha256"] == codec.sha256(manifest | dict(modules={}))
     for missing in sorted(required):

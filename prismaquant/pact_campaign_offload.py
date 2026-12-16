@@ -953,7 +953,9 @@ def export_arm(spec, base, output, *, cached_producer=None):
     for key, value in window_policy.items():
         flag = "--" + key.replace("_", "-")
         required.append((flag, f"export requires Tessera export_serving {flag}"))
-        options.extend((flag, value if isinstance(value, str) else repr(value)))
+        token = value if isinstance(value, str) else repr(value)
+        # Python 3.12 argparse treats a separate negative value in scientific notation as an option.
+        options.extend((f"{flag}={token}",) if token.startswith("-") and "e" in token else (flag, token))
     _require_exporter_flags(exporter, env, required)
     with TemporaryDirectory(dir=output,prefix=".cache-") as tmp:
         directory = Path(tmp)
