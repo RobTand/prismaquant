@@ -228,8 +228,9 @@ class _Inventory:
             host = list(lookup_world_host_bytes(emb, fmt, len(self.zero)))
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             raise CoverageError(f"invalid embedding lookup: {exc}") from exc
-        # Pricing records the pinned host bytes on the lookup only for a discrete GPU.
-        coverage.require(fmt != HOST_BF16_FORMAT or emb.get("host_resident_bytes_by_rank") == host,
+        # Pricing binds a host lookup to a verified discrete GPU and its pinned host bytes.
+        coverage.require(fmt != HOST_BF16_FORMAT or emb.get("unified_memory") is False
+                         and emb.get("host_resident_bytes_by_rank") == host,
                          "BF16_HOST needs discrete GPU memory and its pinned host bytes")
         coverage.require(option.assignment == {owner: fmt} and (not is_raw_embedding_format(fmt) or not loss)
                          and [(u.operator, u.module, u.members) for u in option.operators]

@@ -846,7 +846,8 @@ def export_arm(spec, base, output, *, cached_producer=None):
     import tessera
     from .tessera_reuse_authority import AUTHORITY_PATH
     from .pact_campaign_io import require_plan_serving_image, require_spark_host
-    from .pact_campaign_plan import output_head_tensor
+    from .pact_campaign_plan import embedding_placement, output_head_tensor
+    from .pact_campaign_roles import tessera_supports_embed_placement
     from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_pinned_tessera_runtime
 
     device = spec.get("device", "cpu")
@@ -869,7 +870,12 @@ def export_arm(spec, base, output, *, cached_producer=None):
     require(table["source_files"]["sha256"] == spec["source_files"]["sha256"], "different catalog source")
     assignment = read_pin(base,spec["assignment"])
     embedding = None
-    fmt = selected_format(emb, assignment, resolve_unified_memory((plan, spec), plan.get("platform_tier"))) if emb else None
+    unified = resolve_unified_memory((plan, spec))
+    fmt = selected_format(emb, assignment, unified) if emb else None
+    placement = embedding_placement(emb, fmt, unified) if emb else None
+    # Contract v89 shares its digest with Tessera C10 but serves no declared placement.
+    require(placement is None or tessera_supports_embed_placement(),
+            "the pinned Tessera cannot serve a declared embed_tokens placement (Tessera C10)")
     if emb and "formats" in emb:
         assignment.pop(emb["owner"])
         if not is_raw_embedding_format(fmt):
@@ -945,8 +951,9 @@ def export_arm(spec, base, output, *, cached_producer=None):
             save_file(hout, str(weights_path))
             cmd.extend(("--hout-diags", str(weights_path)))
         if head_image:
-            cmd.extend(("--partition", "0/1", "--partition-runtime-image", head_image,
-                        "--fit-tp-size", str(plan["tensor_parallel"])))
+            cmd.extend(("--partition", "0/1", "--partition-runtime-image", head_image))
+        if head_image or placement:  # Tessera fits host_pinned_modules to these TP ranks.
+            cmd.extend(("--fit-tp-size", str(plan["tensor_parallel"])))
         cmd.extend(flags)
         if ref := table["input_scales"]:
             scales = pin(base,ref)
@@ -969,11 +976,10 @@ def export_arm(spec, base, output, *, cached_producer=None):
     if is_raw_embedding_format(fmt):
         require(emb["owner"] in quantization["ignore"] and emb["owner"] not in manifest["modules"],
                 "raw embedding must be ignored by Tessera")
-    # Tessera C10 records where it placed a raw lookup. Only a host lookup is pinned.
-    host = fmt == HOST_BF16_FORMAT
-    placements = ({emb["owner"]: "host_pinned"},) if host else (None, {emb["owner"]: "device"}) if fmt == "BF16" else (None,)
-    require(quantization.get("embed_placement") in placements and manifest.get("host_pinned_modules", {}) == (
-                host_pinned_modules(emb["tensor"], emb["shape"], plan["tensor_parallel"]) if host else {}),
+    # Tessera C10 records the planned placement of a raw lookup. Only a host lookup is pinned.
+    require(quantization.get("embed_placement") == ({emb["owner"]: placement} if placement else None)
+            and manifest.get("host_pinned_modules", {}) == (host_pinned_modules(
+                emb["tensor"], emb["shape"], plan["tensor_parallel"]) if fmt == HOST_BF16_FORMAT else {}),
             "exported embedding placement differs from the assignment")
     snapshot.require_unchanged()
     exported = source_identity(checkpoint)

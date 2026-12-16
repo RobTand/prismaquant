@@ -17,7 +17,7 @@ from .source_read_plan import _PACKED_BYTE_DTYPES, read_artifact_header, source_
 from .lane_declarations import load_lane_spec
 from .model_runtime import registered_model_buffers as _registered_model_buffers
 from .pact_embedding import (
-    HOST_BF16_FORMAT, _embedding_resident_bytes as _embedding_resident_bytes, embedding_entries,
+    HOST_BF16_FORMAT, UNDECLARED_HOST_REFUSAL, _embedding_resident_bytes as _embedding_resident_bytes, embedding_entries, embedding_menu,
     host_pinned_modules, is_raw_embedding_format, lookup_bytes, lookup_host_bytes, rank_bytes, reference_format, selected_format,
 )
 from .pact_platform_tiers import allowed_formats_for_tier, resolve_unified_memory
@@ -343,10 +343,11 @@ def _plan_embedding(spec, config, header, fixed_patterns, degree):
     owner, runtime = censused_embedding_owner(tuple(config["architectures"]), tensor)
     require(not any(map(is_raw_embedding_format, formats)) or row["dtype"] == "BF16",
             "raw BF16 requires a BF16 embedding source")
-    if HOST_BF16_FORMAT in formats and resolve_unified_memory((spec,), *_spec_targets(spec)):
-        # Unified memory prices the lookup at its physical size: a host copy frees nothing.
-        require(formats != [HOST_BF16_FORMAT], "BF16_HOST frees 0 B on unified memory")
-        formats = [fmt for fmt in formats if fmt != HOST_BF16_FORMAT]
+    if HOST_BF16_FORMAT in formats:
+        # Unified memory prices the lookup at its physical size; an undeclared target proves no discrete GPU.
+        unified = resolve_unified_memory((spec,))
+        require(unified is not None, UNDECLARED_HOST_REFUSAL)
+        formats = embedding_menu(dict(formats=formats), unified)
     sizes = {fmt: lookup_bytes(fmt, shape, degree) for fmt in formats}
     if "platform_tier" in spec:
         formats = list(allowed_formats_for_tier(spec["platform_tier"], formats))
@@ -365,8 +366,13 @@ def _plan_embedding(spec, config, header, fixed_patterns, degree):
                 **({"host_resident_bytes_by_rank": host} if host else {}))
 
 
-def _spec_targets(spec):
-    return spec.get("platform_tier"), spec.get("target_platform")
+def embedding_placement(emb, fmt, unified_memory):
+    """The Tessera C10 placement of a raw lookup in plan.json, or None for a bare v89 entry."""
+    if fmt == HOST_BF16_FORMAT:
+        return "host_pinned"
+    # Tessera can move a raw lookup to host RAM on a discrete GPU; this choice was priced in VRAM.
+    discrete = unified_memory is False or unified_memory is None and HOST_BF16_FORMAT in emb.get("formats", ())
+    return "device" if fmt == "BF16" and discrete else None
 
 
 def _check_scale_shapes(members, source_shapes, rank_shapes, family, scale_group_k):
@@ -528,7 +534,7 @@ def campaign_plan_documents(spec, base):
     plan_extra = wire_scale_policy(spec)
     scale_group_k = plan_extra.get("scale_group_k")
     if "unified_memory" in spec:  # Declared only: an undeclared plan keeps its earlier bytes.
-        plan_extra["unified_memory"] = resolve_unified_memory((spec,), *_spec_targets(spec))
+        plan_extra["unified_memory"] = resolve_unified_memory((spec,))
     degree = spec["tensor_parallel"]
     require(type(degree) is int and degree > 0, "tensor_parallel must be a positive integer")
     campaign_experts({"experts": spec.get("experts", NEW_CAMPAIGN_EXPERTS)})
@@ -1001,14 +1007,11 @@ def export_plan(spec, base, output):
         else:
             entries.update({inputs["source_keys"][unit]: entry for unit, entry in selected.items()})
     if emb := inputs.get("embedding"):
-        unified = resolve_unified_memory((inputs, spec), inputs.get("platform_tier"), spec.get("platform"))
+        unified = resolve_unified_memory((inputs, spec))
         fmt = selected_format(emb, assignment, unified)
         require("formats" not in emb or tier_admits(edition, fmt, fixed=True), f"{edition} excludes embedding format {fmt}")
-        if fmt == HOST_BF16_FORMAT:
-            entries[emb["tensor"]] = dict(passthrough="BF16", placement="host_pinned")
-        elif fmt == "BF16" and unified is not True and (unified is False or HOST_BF16_FORMAT in emb["formats"]):
-            # Tessera can move a raw lookup to host RAM on a discrete GPU; this choice was priced in VRAM.
-            entries[emb["tensor"]] = dict(passthrough="BF16", placement="device")
+        if placement := embedding_placement(emb, fmt, unified):
+            entries[emb["tensor"]] = dict(passthrough="BF16", placement=placement)
         elif fmt != "BF16":
             entries[emb["tensor"]] = _checked_export_entry(embedding_entries(emb)[fmt], fmt, emb["tensor"])
     if mtp := inputs.get("mtp_plan"):
@@ -1268,8 +1271,10 @@ def require_merged_partition(manifest, files=None, *, require_digests=False):
                 "merged_from shard digests or sizes differ from the export binding")
 
 
-def deployed(plan, topo, manifest, *, config=None, files=None, contract=None, require_digests=False):
-    """Bind producer module and role names to profile units in producer order."""
+def deployed(plan, topo, manifest, *, config=None, files=None, contract=None, require_digests=False, unified_memory=None):
+    """Bind producer module and role names to profile units in producer order.
+
+    ``unified_memory`` is the deployment topology that Stage 3 priced, for a plan that declares none."""
 
     require("export_partition" not in manifest, "unfinished export_partition shard")
     if "merged_from" in manifest:
@@ -1371,7 +1376,8 @@ def deployed(plan, topo, manifest, *, config=None, files=None, contract=None, re
     if emb and "formats" in emb:
         name = emb["owner"]
         fmt = assignment.setdefault(name, HOST_BF16_FORMAT if pinned else "BF16")
-        selected_format(emb, assignment, plan.get("unified_memory"))
+        selected_format(emb, assignment, resolve_unified_memory(
+            (plan, {} if unified_memory is None else {"unified_memory": unified_memory})))
         if not is_raw_embedding_format(fmt):
             info = modules[name]
             require(info["structure"] == "embedding_gather" and [info["rows"], info["cols"]] == emb["shape"],

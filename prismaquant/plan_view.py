@@ -21,7 +21,7 @@ from .pact_planning_contracts import (
     check_numeric_class_compat as check_numeric_class_compat,
 )
 from .pact_campaign_roles import PROJECTIONS, embedding_owner, is_embedding_weight
-from .pact_embedding import HOST_BF16_FORMAT, embedding_menu, is_raw_embedding_format, rank_bytes
+from .pact_embedding import HOST_BF16_FORMAT, embed_host_resident_bytes, embedding_menu, is_raw_embedding_format, rank_bytes
 
 _check = Contract()
 _Doc = Mapping[str, Any]
@@ -184,13 +184,18 @@ def _rank_prices(module: str, prices: Sequence[int] | None, info: _Doc | None,
         expected = tuple(embedding["resident_bytes_by_rank"])
         if len(expected) != tp or (prices is not None and tuple(prices) != expected):
             raise ValueError("embedding rank bytes differ from plan")
+        fmt, (rows, cols) = embedding["format"], embedding["shape"]
         for rank, size in enumerate(expected):
-            width, start, stop = _vocabulary_partition(embedding["shape"][0], tp, rank)
-            raw = embedding["format"] == "BF16"
+            width, start, stop = _vocabulary_partition(rows, tp, rank)
             _check.integer(size, where=module, minimum=0)
-            valid = size == width * embedding["shape"][1] * 2 if raw else (size > 0) == (start < stop)
+            # A host lookup holds no CUDA bytes; its host bytes are the unpadded rows of each shard.
+            valid = (size == width * cols * 2 if fmt == "BF16" else size == 0 if fmt == HOST_BF16_FORMAT
+                     else (size > 0) == (start < stop))
             if not valid:
                 raise ValueError(f"embedding price differs from rank {rank} ownership")
+        host = embedding.get("host_resident_bytes_by_rank", {}).get(fmt)
+        if host is not None and host != embed_host_resident_bytes(rows, cols, tp):
+            raise ValueError("embedding host bytes differ from the vocabulary shards")
         if info is not None:
             whole = _check.integer(info["resident_bytes_resident_mode"], where=module, minimum=1)
             fitted = tuple(info["resident_bytes_by_rank"])
@@ -286,7 +291,9 @@ def _frames(plan: _Doc, profile: _Doc | None, manifest: _Doc | None, topology: _
                 info = manifest["modules"].get(owner)
                 fmt = (_role_formats(info, {sources[owner]: owner}, candidates=embedding["formats"])[0][owner]
                        if info is not None else HOST_BF16_FORMAT if manifest.get("host_pinned_modules") else "BF16")
-            if fmt not in embedding_menu(embedding, plan.get("unified_memory")):
+            # A manifest that pins the lookup was exported for the discrete target that Stage 3 priced.
+            pinned = manifest is not None and bool(manifest.get("host_pinned_modules"))
+            if fmt not in embedding_menu(embedding, plan.get("unified_memory", False if pinned else None)):
                 raise ValueError("unplanned embedding format")
             if is_raw_embedding_format(fmt):
                 raw_lookup = owner

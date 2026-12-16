@@ -10,6 +10,7 @@ EMBEDDING_OWNERS = _STANDARD_OWNERS + tuple(dict.fromkeys(
     spec.embedding_name for spec in declared_checkpoint_capabilities()
     if spec.embedding_name and spec.embedding_name not in _STANDARD_OWNERS))
 UMA_HOST_REFUSAL = "BF16_HOST frees 0 B on unified memory, where the GPU and host share one pool"
+UNDECLARED_HOST_REFUSAL = "BF16_HOST needs a declared discrete GPU (unified_memory: false)"
 
 
 def embedding_owners(config=None):
@@ -30,15 +31,14 @@ def reference_format(emb):
 def embedding_menu(emb, unified_memory=None):
     """The lookup formats that one memory topology prices.
 
-    A discrete GPU can also serve the planned raw BF16 lookup from pinned host RAM. Unified memory cannot."""
+    Only a declared discrete GPU (``False``) prices a host lookup, beside a planned raw BF16 lookup or as listed.
+    Unified memory frees nothing that way, and an undeclared topology proves nothing."""
     formats = list(emb["formats"])
-    if unified_memory is True:
-        formats = [fmt for fmt in formats if fmt != HOST_BF16_FORMAT]
-        if not formats:
-            raise ValueError(UMA_HOST_REFUSAL)
-    elif unified_memory is False and "BF16" in formats and HOST_BF16_FORMAT not in formats:
-        formats.append(HOST_BF16_FORMAT)
-    return formats
+    if unified_memory is False:
+        return formats + [HOST_BF16_FORMAT] if "BF16" in formats and HOST_BF16_FORMAT not in formats else formats
+    if formats == [HOST_BF16_FORMAT]:
+        raise ValueError(UMA_HOST_REFUSAL if unified_memory else UNDECLARED_HOST_REFUSAL)
+    return [fmt for fmt in formats if fmt != HOST_BF16_FORMAT]
 
 
 def selected_format(emb, assignment, unified_memory=None):
@@ -46,8 +46,8 @@ def selected_format(emb, assignment, unified_memory=None):
         return emb["format"]
     fmt = assignment.get(emb["owner"])
     if fmt not in embedding_menu(emb, unified_memory):
-        raise ValueError(UMA_HOST_REFUSAL if fmt == HOST_BF16_FORMAT and unified_memory
-                         else "missing or unplanned embedding assignment")
+        raise ValueError(UNDECLARED_HOST_REFUSAL if fmt == HOST_BF16_FORMAT and unified_memory is None else
+                         UMA_HOST_REFUSAL if fmt == HOST_BF16_FORMAT else "missing or unplanned embedding assignment")
     return fmt
 
 
@@ -192,8 +192,9 @@ def stock_lookup_owners(receipt, lookup, config=None):
     A host-pinned reference has no CUDA backing: its stock owners can be absent, and the census must show 0 B."""
     runtime = lookup["runtime_module"]
     owner = lookup["owner"]
-    if owner not in embedding_owners(config) or not (
-            runtime == owner or "." in owner and runtime.endswith("." + owner.rsplit(".", 1)[-1])):
+    # The census maps a dotless owner by its weight (DeepSeek V4.1 ``embed.weight`` -> ``model.embed_tokens``).
+    leaf = owner.rsplit(".", 1)[-1] if "." in owner else "embed_tokens"
+    if owner not in embedding_owners(config) or not (runtime == owner or runtime.endswith("." + leaf)):
         raise ValueError("invalid embedding owner")
     if len(lookup["shape"]) != 2 or any(type(x) is not int or x <= 0 for x in lookup["shape"]):
         raise ValueError("invalid embedding shape")
@@ -230,14 +231,14 @@ def lookup_world_host_bytes(lookup, fmt, world):
     return world_shards(lookup_host_bytes(fmt, lookup["shape"], _lookup_tp(lookup, world)), world)
 
 
-def verify_lookup_storage(plan, assignment, backings):
+def verify_lookup_storage(plan, assignment, backings, unified_memory=None):
     """Each backing names its world rank. Each EP group holds one TP-sharded copy of the selected lookup.
 
-    A host-pinned lookup must own no CUDA backing on any rank."""
+    ``unified_memory`` is the deployment topology that Stage 3 priced. A host lookup must own no CUDA backing."""
     emb = plan.get("embedding", {})
     if "formats" not in emb:
         return
-    fmt = selected_format(emb, assignment, plan.get("unified_memory"))
+    fmt = selected_format(emb, assignment, plan.get("unified_memory", unified_memory))
     runtime = emb["runtime_module"]
     tp = plan["tensor_parallel"]
     measured = [0] * (tp * plan.get("expert_parallel", 1))

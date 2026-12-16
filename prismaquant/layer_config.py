@@ -414,6 +414,8 @@ def canonicalize_format(entry: dict | str | int) -> str:
             return "FP8_E5M2"
         if value in ("bf16", "bfloat16", "16"):
             return "BF16"
+        if value == "bf16_host":  # the raw input embedding in pinned host RAM (activation_operators.HOST_BF16_FORMAT)
+            return "BF16_HOST"
         if value == "passthrough":
             return "PASSTHROUGH"
         raise ValueError(f"unsupported format string: {entry!r}")

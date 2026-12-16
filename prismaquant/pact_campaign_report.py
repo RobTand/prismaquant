@@ -91,6 +91,10 @@ def _stage3_curve_point(point, frontier, accounting, fixed_wire, priced=None):
         whole_model_disk_bpp_reason=reason, whole_model_resident_bpp_reason=reason)
     if "parallelism" in accounting:
         counts["max_resident_bytes"] = max(ranks)
+    host = [priced["frames"][f"{fmt}/{unit}"]["lookup_host_resident"] for unit, fmt in point["assignment"].items()
+            if fmt == HOST_BF16_FORMAT] if priced else []
+    if host:  # The host lookup's pinned RAM, beside the CUDA bytes that it frees.
+        counts.update(embed_host_bytes_by_rank=host[0], embed_host_bytes=sum(host[0]))
     return dict(point_id=point["point_id"], wire_bytes=wire, wire_gb=wire / 10**9, resident_gb=resident / 10**9,
                 disk_gb=None if counts["total_disk_bytes"] is None else counts["total_disk_bytes"] / 10**9,
                 resident_by_rank=ranks, payload_bpp=8 * (wire - fixed_wire) / quantizable,
@@ -363,6 +367,8 @@ def _stage3_inputs(priced, price_dir, sources, combined, solve, catalog_doc=None
         lookup, _, options, frames = lookup_prices(emb, bound, combined, catalog, unified)
         allowed = priced.get("allowed_formats")
         menu = tuple(o for o in options if allowed is None or set(o.assignment.values()) <= set(allowed))
+        require(priced.get("embed_host_bytes_by_rank") == lookup.get("host_resident_bytes_by_rank"),
+                "price host lookup bytes differ from the schedule")
         require(schedule.embedding == lookup and schedule.blocks[-1] == menu
                 and priced["members"].get(emb["owner"]) == [emb["owner"]]
                 and all(priced["frames"].get(k) == v for k, v in frames.items()),

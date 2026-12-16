@@ -17,7 +17,8 @@ from .pact_campaign_report import (
     _measured_embedding_resident_bytes, _optional_residency, _packaged_curves, _release_rows, _resident_backings,
 )
 from .pact_campaign_roles import (
-    block_format_key, mixed_representative, optional_component, qwen4_mtp_shares_vocab, validate_serving_targets,
+    block_format_key, mixed_representative, optional_component, qwen4_mtp_shares_vocab, tessera_supports_embed_placement,
+    validate_serving_targets,
 )
 from .pact_checkpoint_catalog import (
     CONFIG, HEADS, INDEX, INDEX_SCHEMA, LICENSE_FILE, LOADER_FILES, MANIFEST, REVISION_README, SCHEMA,
@@ -106,7 +107,7 @@ def _put_shard(root, recipe, name, parts, *, modules=None, groups=None, frozen=N
     return frozen
 
 
-def _producer_evidence(doc, plan, topology):
+def _producer_evidence(doc, plan, topology, binding):
     from tessera.resident_pricing import is_rdna_pricing_backend
 
     gate = doc["serving_gate"]
@@ -124,6 +125,13 @@ def _producer_evidence(doc, plan, topology):
                 and lanes == list(dict.fromkeys(required or [])) and platform == options.get("target_platform"),
                 "producer lane or platform options differ from manifest")
     fit = doc["totals"].get("per_rank")
+    if fit is not None and plan.get("expert_parallel", 1) > 1 and "ep_size" not in fit:
+        # Tessera fits the TP ranks only (serving_parts.per_rank_fit_items). The export binding authenticates EP.
+        from .pact_campaign_ranks import producer_parallelism
+        bound = binding.get("parallelism")
+        require(bound is not None and fit.get("tp_size") == plan["tensor_parallel"]
+                and bound == producer_parallelism(plan, binding["rank_frames"]), "unauthenticated EP producer fit")
+        fit = {k: v for k, v in fit.items() if k != "ranks"} | {k: bound[k] for k in ("ep_size", "world_size", "ranks")}
     parallel = _catalog_parallelism(plan, topology, fit)
     fitted = fit is not None or parallel != {"tp_size": 1}
     moe = doc["routed_moe"]
@@ -179,7 +187,7 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
         if lookup and lookup not in deployed_modules:
             require(lookup in quant["ignore"], "missing raw embedding ignore target")
             quant["ignore"].remove(lookup)
-        common = _producer_evidence(doc, plan, topology)
+        common = _producer_evidence(doc, plan, topology, binding)
         require(quantization in (None, quant) and manifest in (None, common),
                 "export quantization or serving admission differs across arms")
         quantization, manifest = quant, common
@@ -581,6 +589,9 @@ def package_campaign(spec, base, output, *, shipcard=None):
             extra_fixed[mod, fmt] = f"mtp-frame-{i:03d}.safetensors"
     all_fixed = fixed | extra_fixed
     require(len(set((expected | all_fixed).values())) == len(expected) + len(all_fixed), "shard filename collision")
+    # Contract v89 shares its digest with Tessera C10 but would hold a 0 B-priced host lookup in VRAM.
+    require(not any(fmt == HOST_BF16_FORMAT for _, fmt in expected) or tessera_supports_embed_placement(),
+            "the pinned Tessera cannot serve a host-pinned embed_tokens lookup (Tessera C10)")
     blocks = {module: {fmt: [expected[module, fmt], wire, resident, int(loss * scale)]
                        for fmt, (wire, resident, loss, _) in sorted(used_menus[module].items())}
               for module in members}

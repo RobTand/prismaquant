@@ -658,7 +658,7 @@ class CheckpointCatalog:
         return dict(edition=choice.edition, vision=choice.vision, mtp=choice.mtp, budget_bytes=choice.budget_bytes,
                     activation_operators=sorted(operators), kv_reserve_bytes=choice.kv_reserve_bytes,
                     ple_storage_bytes=sum(self.shards[s]["bytes"] for s in ple["shards"]),
-                    ple_host_bytes=host, uma_bytes_with_cpu_offload=choice.resident_bytes + host,
+                    ple_host_bytes=host, uma_bytes_with_cpu_offload=choice.resident_bytes + host + lookup,
                     peak_host_bytes=None, peak_gpu_bytes=None, peak_uma_bytes=None,
                     engine_options=self.index.get("engine_options", {}),
                     required_engine_args=list(choice.required_engine_args), resident_params=resident_params,

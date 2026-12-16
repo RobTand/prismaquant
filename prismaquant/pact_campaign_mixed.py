@@ -190,8 +190,9 @@ def lookup_prices(emb, receipt, costs, catalog, unified_memory=None):
     if tp != degree:
         lookup["tensor_parallel"] = tp
     formats = embedding_menu(emb, unified_memory)
-    if HOST_BF16_FORMAT in formats:  # The binder admits a host lookup only with its pinned host bytes.
-        lookup["host_resident_bytes_by_rank"] = list(lookup_world_host_bytes(lookup, HOST_BF16_FORMAT, degree))
+    if HOST_BF16_FORMAT in formats:  # The binder admits a host lookup only on this verified discrete topology.
+        lookup.update(unified_memory=False,
+                      host_resident_bytes_by_rank=list(lookup_world_host_bytes(lookup, HOST_BF16_FORMAT, degree)))
     owners = stock_lookup_owners(receipt, lookup)
     lookup["blob_bytes"] = blobs = {}
     uses = tuple(OperatorUse(k, m, (owner,)) for k, m in owners)

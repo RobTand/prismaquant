@@ -254,14 +254,15 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             manifest_path = artifact["manifest"]["path"]
             require(Path(manifest_path).name == manifest_path, f"{name}: manifest must be beside the served arm")
             manifest = read_pin(arm_dir, artifact["manifest"])
-            modules, measured = deployed(plan, read_pin(price_root, inputs["topology"]), manifest)
+            modules, measured = deployed(plan, read_pin(price_root, inputs["topology"]), manifest,
+                                         unified_memory=priced.get("unified_memory"))
             require(all(info.get("container_bytes") == artifact["container_bytes"].get(m) for m, info in modules.items()
                         if "container_bytes" in info) and codec.sha256(measured) == artifact["assignment_sha256"], f"{name}: workload manifest differs")
             shared = require_priced_alphabets(priced, modules, manifest, digests=artifact["wire_digests"])
             require({k: artifact[k] for k in ("shared_alphabets", "shared_alphabet_bytes") if k in artifact} == shared,
                     f"{name}: served shared alphabets differ")
             from .pact_embedding import verify_lookup_storage
-            verify_lookup_storage(plan, measured, census["backings"])
+            verify_lookup_storage(plan, measured, census["backings"], priced.get("unified_memory"))
             require_sidecar_frames(priced, {m: modules[m] for m in sidecar_formats(plan, modules)}, artifact["wire_digests"])
             dispatched = dispatched_modules(plan, modules)
             labels = dispatch_labels({m: info["format"] for m, info in dispatched.items()}, scope.tensor_parallel)

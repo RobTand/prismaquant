@@ -15,9 +15,9 @@ from .model_structure_metadata import checkpoint_capabilities
 from .pact_campaign_roles import (
     block_format_key, mixed_representative, censused_embedding_owner, censused_head_owner, modeled_roles_digest, module_role_formats, role_expert_metadata,
     is_embedding_weight, optional_component, require_distinct_block_owners, routed_rungs, tie_word_embeddings_flags,
-    tier_admits, validate_serving_targets,
+    tessera_supports_embed_placement, tier_admits, validate_serving_targets,
 )
-from .pact_embedding import HOST_BF16_FORMAT, RAW_EMBEDDING_FORMATS, host_pinned_record
+from .pact_embedding import HOST_BF16_FORMAT, RAW_EMBEDDING_FORMATS, host_pinned_record, world_shards
 from .pact_wire_catalog import wire_roles
 from .source_read_plan import read_safetensors_header, tensor_span
 
@@ -476,6 +476,9 @@ def verify_manifest_formats(filename, row, expected, mixed_formats, config):
         require(not row["modules"] and not row["groups"] and len(row["tensors"]) == 1
                 and is_embedding_weight(row["tensors"][0], config) and row["passthrough_bytes"] == row["payload_bytes"]
                 and ("host_pinned" in row) == (expected == HOST_BF16_FORMAT), "invalid raw embedding shard")
+        ties = tie_word_embeddings_flags(config)
+        require(expected != HOST_BF16_FORMAT or ties and all(tie is False for tie in ties),
+                "BF16_HOST requires tie_word_embeddings explicitly false")
         return {}
     require(bool(row["modules"]) == (expected is not None), f"frame roster differs in shard {filename}")
     if expected is None:
@@ -898,6 +901,14 @@ class HubFiles:
                 pass
 
 
+def host_bytes_by_world_rank(pinned, degree):
+    """Host RAM of the pinned lookups at each world rank: one TP-sharded copy in each EP group.
+
+    The checkpoint holds one copy; each EP group pins its own."""
+    tp_host = [sum(ranks) for ranks in zip(*(row["host_resident_bytes_by_rank"] for row in pinned.values()))]
+    return list(world_shards(tp_host, degree)) if pinned else []
+
+
 def parallel_rank_count(parallelism, *, routed=True):
     """Dense operator fixtures without an explicit world count only TP workers."""
     require({"tp_size"} <= parallelism.keys() <= {"tp_size", "ep_size", "world_size"}
@@ -940,26 +951,28 @@ def checkpoint_documents(catalog, choice, recipe, config, args, draft_layers, si
         quant = quant | dict(ignore=sorted(quant["ignore"] + list(raw.values())))
     if raw and HOST_BF16_FORMAT in catalog.formats:
         # Tessera C10 can move a raw lookup to host RAM. A menu that priced both places states the chosen one.
+        require(tessera_supports_embed_placement(), "the pinned Tessera cannot serve a declared embed_tokens placement")
         quant["embed_placement"] = {owner: "host_pinned" if owner in pinned else "device" for owner in raw.values()}
     config["quantization_config"] = quant | dict(quant_method=method, config_groups=groups)
     validate_serving_targets(config["quantization_config"], modules, architectures=config.get("architectures"))
     checkpoint_size = sum(catalog.shards[name]["bytes"] for name in selected)
     payload = sum(recipe["shards"][name]["payload_bytes"] for name in selected)
-    host = sum(row["host_resident_bytes"] for row in pinned.values())
-    passthrough = sum(recipe["shards"][name]["passthrough_bytes"] for name in selected) - host  # GPU-resident only
-    from inspect import signature
-    from tessera.serving_parts import summarize_modules
-    data, record = sidecar
-    kwargs = {"host_resident_bytes": host} if host and "host_resident_bytes" in signature(summarize_modules).parameters else {}
-    totals = summarize_modules(modules, passthrough, checkpoint_size + len(data), sidecar_bytes=len(data), **kwargs)
-    if host:
-        totals.setdefault("host_resident_bytes", host)
     evidence = recipe["manifest"]
     routed = {name: row for name, row in modules.items() if row.get("structure") == "routed_moe"}
     moe = evidence["routed_moe"]
     roles = [role for row in routed.values() for role in row["roles"]]
     parallel = evidence.get("parallelism", {"tp_size": 1})
     degree = parallel_rank_count(parallel, routed=bool(routed or moe.get("modules")))
+    host = host_bytes_by_world_rank(pinned, degree)
+    disk_copy = sum(row["host_resident_bytes"] for row in pinned.values())
+    passthrough = sum(recipe["shards"][name]["passthrough_bytes"] for name in selected) - disk_copy  # GPU-resident only
+    from inspect import signature
+    from tessera.serving_parts import summarize_modules
+    data, record = sidecar
+    kwargs = {"host_resident_bytes": sum(host)} if host and "host_resident_bytes" in signature(summarize_modules).parameters else {}
+    totals = summarize_modules(modules, passthrough, checkpoint_size + len(data), sidecar_bytes=len(data), **kwargs)
+    if sum(host):
+        totals.setdefault("host_resident_bytes", sum(host))
     if degree > 1:
         sizes = [0] * degree
         for shards, row in recipe["resident_backings"]:
@@ -981,11 +994,9 @@ def checkpoint_documents(catalog, choice, recipe, config, args, draft_layers, si
         totals["per_rank"] = dict(**parallel, mtp_draft_layers=draft_layers,
                                   ranks=[dict(rank=0, items=items, total_bytes=sum(items.values()))],
                                   note="These line items exclude other dense tensors and passthrough tensors.")
-    if pinned and "per_rank" in totals:  # One TP-sharded copy in each EP group
-        tp_host = [sum(ranks) for ranks in zip(*(row["host_resident_bytes_by_rank"] for row in pinned.values()))]
-        for row in totals["per_rank"]["ranks"]:
-            if size := tp_host[row["rank"] % len(tp_host)]:
-                row["host_resident_bytes"] = size
+    for row in totals.get("per_rank", {}).get("ranks", ()) if host else ():
+        if size := host[row["rank"]]:
+            row["host_resident_bytes"] = size
     manifest = {key: evidence[key] for key in ("git", "source", "serving_gate", "requires_lanes")}
     if record:
         manifest["shared_alphabets"] = record

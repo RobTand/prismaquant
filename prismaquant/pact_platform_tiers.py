@@ -33,7 +33,7 @@ _TARGETS = {name: tier.name for tier in _TIERS for name in (tier.name, *tier.har
 _DEVICES = {"gb10": "sm_121", "ada": "sm_89", "hopper": "sm_90", "rdna4": "gfx1201",
             "rdna3": "gfx1100", "rdna3.5": "gfx1151", "cdna3": "gfx942"}
 # On unified memory, GPU and host share one pool: a host copy frees 0 B. Editions name no memory topology.
-_UMA = frozenset(("sm_121", "gb10", "gfx1151", "strix_halo", "strix-halo", "apple-silicon",
+_UMA = frozenset(("sm_121", "gb10", "gfx1151", "strix_halo", "strix-halo", "apple-silicon", "apple_silicon",
                   "m1", "m2", "m3", "m4", "m5", "metal", "mps"))
 _DISCRETE = frozenset(("sm_80", "sm_86", "sm_89", "sm_90", "sm_100", "sm_120", "ampere", "ada", "hopper",
                        "gfx1100", "gfx1201", "gfx942", "rdna3", "rdna4", "cdna3"))
@@ -72,10 +72,15 @@ def is_unified_memory_platform(target) -> bool:
     return attested(target) is True
 
 
-def resolve_unified_memory(docs, *targets) -> bool | None:
-    """The memory topology that the campaign documents declare, checked against each concrete target.
+_TARGET_KEYS = ("platform_tier", "target_platform", "platform")
 
-    Without a declaration, a concrete unified memory target gives True and any other target gives None."""
+
+def resolve_unified_memory(docs, *targets) -> bool | None:
+    """The deployment memory topology of campaign documents, checked against every target that they name.
+
+    Without a declaration, a concrete unified memory target gives True and any other target gives None.
+    Measurement hardware (a Stage 2 census on a Spark) is not a deployment target and is not read here."""
+    targets = (*targets, *(doc.get(key) for doc in docs for key in _TARGET_KEYS))
     values = [doc["unified_memory"] for doc in docs if "unified_memory" in doc]
     if any(type(v) is not bool for v in values) or len(set(values)) > 1:
         raise ValueError("unified_memory must be one boolean in every campaign document")
