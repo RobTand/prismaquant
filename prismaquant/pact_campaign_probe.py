@@ -255,8 +255,13 @@ def _tiled_scores(name, weight, visits, renders, contracts):
 
 
 def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozenset(), *,
-               structures=None, windows, early_stop_bounds=None, rank_k=None, profile=None, batch=1):
-    """Accumulate half the squared joint W+A+WA projection per sequence and probe over tap ``windows``."""
+               structures=None, windows, early_stop_bounds=None, rank_k=None, profile=None, batch=1,
+               unscored=frozenset()):
+    """Accumulate half the squared joint W+A+WA projection per sequence and probe over tap ``windows``.
+
+    ``unscored`` (``_causally_unscored``) names the routed experts that a position-masked draw routes only where no
+    priced logit reads them. Each must receive an exact zero cotangent, its measured zero B2 with no sequence with
+    gradient. Every other routed, dense or embedding owner needs a nonzero cotangent."""
     import torch
     from .format_registry import get_format
     from .joint_served_activation import format_activation_maxima
@@ -266,7 +271,7 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
     grouped = {n: grouped_linear_groups(m, profile) for n, m in dense.items()}
     menus = formats if isinstance(formats, dict) else dict.fromkeys((name for name, _ in renders), formats)
     spec_for = cache(get_format)
-    require(unrouted.isdisjoint(dense), "dense owner marked unrouted")
+    require((unrouted | unscored).isdisjoint(dense), "dense owner marked unrouted or causally unscored")
     contracts = {}
     for name, menu in menus.items():
         if name in unrouted or structures and structures[name] == "embedding":
@@ -371,8 +376,9 @@ def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozen
         result.update(((name, fmt), 0.0) for fmt in menus[name])
     missing = set(renders) - result.keys()
     require(not missing, f"priced owners received no gradient: {sorted(missing)[:3]}")
-    inactive = [n for n, count in seen.items() if not count and n not in unrouted]
+    inactive = [n for n, count in seen.items() if not count and n not in unrouted | unscored]
     require(not inactive, f"priced owners have no nonzero cotangent: {inactive[:3]}")
+    require(not any(seen.get(n) for n in unscored), "a causally unscored expert received a nonzero cotangent")
     require(all(isfinite(v) for v in result.values()), "nonfinite B2")
     return result | stopped, dict(seen)
 
@@ -902,16 +908,36 @@ def _unrouted_cells(weights, aliases, root, catalog, identities):
     return cells
 
 
+def _causally_unscored(stacks, traces, logit_mask, layers):
+    """The routed experts whose every route visit is at a position that no priced logit reads. The head reads each
+    position of the top decoder layer alone; below it, causal attention also carries a position to every later logit
+    of its row. The B2 check refuses any such expert that receives a nonzero cotangent."""
+    logit_mask = logit_mask.cpu()
+    reach = logit_mask.flip(1).cumsum(1).flip(1) > 0
+    unscored = set()
+    for _, groups, layer in stacks.values():
+        require(layer < layers, "a routed stack outside the decoder layers")
+        routed = traces[layer]["topk_ids"].cpu().reshape(*logit_mask.shape, -1)
+        heard = set(routed[logit_mask if layer == layers - 1 else reach].unique().tolist())
+        for experts in groups.values():
+            for expert, names in experts.items():
+                if expert not in heard:
+                    unscored.update(names)
+    return frozenset(unscored)
+
+
 def stage1_fit_draw(spec, base, device, plan):
-    """The B2 fit tokens, bound to the Hessian calibration identity and to any on-policy trace manifests."""
+    """The B2 fit tokens and their ``completion_mask`` (None when the file holds none), from one read, bound to the
+    Hessian calibration identity and to any on-policy trace manifests."""
     from .tensor_digests import token_ids_int32_sha256
 
-    stored = read_tensors(base, spec["fit_ids"])["input_ids"]  # verified as stored: a cast would hide its dtype
+    tensors = read_tensors(base, spec["fit_ids"])
+    stored, mask = tensors["input_ids"], tensors.get("completion_mask")  # verified as stored: a cast would hide its dtype
     calibration = read_pin(base, spec["calibration"])
     require(calibration["fit_ids_sha256"] == token_ids_int32_sha256(stored) and calibration["fit_tokens"] == stored.numel(),
             "Hessian and B2 draws differ")
-    require_trace_pair(spec, base, plan=plan, fit=stored, calibration=calibration)
-    return stored.long().to(device)
+    require_trace_pair(spec, base, plan=plan, fit=stored, fit_mask=mask, calibration=calibration)
+    return stored.long().to(device), mask
 
 
 def _stage1_observation(plan, spec, model, modules, device):
@@ -963,6 +989,7 @@ def _stage1(spec, base, output, device, lifetime):
     from .memory_management import release_streamed_anchor_allocator_cache, reserve_allocation
     from .pact_campaign_wire import campaign_rosters, render_groups, scored_wires, stage1_wire_catalog
     from .pact_campaign_workspace import stage1_space, stage1_waves, reserve_stage1_wave
+    from .pact_planning_contracts import completion_logit_mask, stage1_token_scope
 
     plan = read_pin(base, spec["plan_inputs"])
     measured_environment(plan, spec, "capture")
@@ -1001,7 +1028,9 @@ def _stage1(spec, base, output, device, lifetime):
               for name, menu in block_menus.items()}
     quantizers = {name: bind_joint_served_quantizer({name: fmts}, context="PACT Stage 1 B2", structure_by_qname=structures)
                   for name, fmts in static.items()}
-    fit = stage1_fit_draw(spec, base, device, plan)
+    fit, fit_mask = stage1_fit_draw(spec, base, device, plan)
+    token_scope = stage1_token_scope(spec, fit_mask is not None)
+    logit_mask = completion_logit_mask(fit_mask, fit.shape) if token_scope == "completion" else None
     input_globals = {}
     if any(static.values()):
         from .nvfp4_activation_contract import NVFP4_SERVED_ACTIVATION_CONTRACT as contract
@@ -1068,6 +1097,8 @@ def _stage1(spec, base, output, device, lifetime):
     _require_tappable_experts(stacks)
     traces = _stage1_routes(plan, spec, base, output, fit, dict.fromkeys(layer for _, _, layer in stacks.values())) if stacks else {}
     unrouted = _trace_unrouted(stacks, traces)
+    unscored = frozenset() if logit_mask is None else _causally_unscored(stacks, traces, logit_mask, config.num_hidden_layers)
+    logit_mask = None if logit_mask is None else logit_mask.to(fit.device)
     # Only a grouped forward binds every tapped row to the verified expert IDs.
     from .grouped_experts import active
     absent = unrouted if all(active(module) for module, _, _ in stacks.values()) else frozenset()
@@ -1204,7 +1235,8 @@ def _stage1(spec, base, output, device, lifetime):
             storage = scope.enter_context(ExitStack())  # Lazy planes must also outlive the sweep's I/O.
             sweep = scope.enter_context(LayerMajor(model, fit, first, spec["k_probes"], spec["seed_base"],
                                                    planes(tiers, storage, fit.device, stages=max(3, batch + 2)),
-                                                   install=install, release=release, batch=batch))
+                                                   install=install, release=release, batch=batch,
+                                                   position_mask=logit_mask))
             progress(f"forward sweep: {sweep.count} layers, {len(fit)} sequences, first scored layer {first}")
             sweep.forward()
             for layer in sweep.reverse():
@@ -1262,7 +1294,7 @@ def _stage1(spec, base, output, device, lifetime):
                     progress(f"layer {layer}: decoded {len(renders)} renders")
                     scores, counts = measure_b2(fit, dense_at, renders, menus, maxima, spec["k_probes"], unrouted,
                                                 structures=member_structures, windows=windows, rank_k=rank_k, profile=profile,
-                                                batch=call_batch(layer, sweep.count, batch),
+                                                batch=call_batch(layer, sweep.count, batch), unscored=unscored,
                                                 early_stop_bounds={k: v for k, v in thresholds.items()
                                                                    if k[1] in menus.get(k[0], ())} if thresholds else None)
                     progress(f"layer {layer}: scored wave, {len(waves)} waves left")
@@ -1301,7 +1333,8 @@ def _stage1(spec, base, output, device, lifetime):
                 total_seqs=len(fit), seq_len=fit.shape[1], k_probes=spec["k_probes"], seed_base=spec["seed_base"],
                 fit_ids_sha256=spec["fit_ids"]["sha256"], **trace_digests(spec),
                 weights_sha256=next(iter(source_files.values())) if len(source_files) == 1 else codec.sha256(source_files),
-                routing_traces_sha256=trace_ref["sha256"] if trace_ref else None, token_scope="all", temperature=1.0,
+                routing_traces_sha256=trace_ref["sha256"] if trace_ref else None, token_scope=token_scope, temperature=1.0,
+                **({} if logit_mask is None else {"completion_tokens": int(logit_mask.sum())}),
                 probe_distribution="rademacher", components=["W", "A", "WA"],
                 weight_delta_contract="source_dtype_render_and_delta_with_fp32_accumulation")
             cost_ref["sensitivity"] = write(directory, "sensitivity.json", codec.encoded(cost))

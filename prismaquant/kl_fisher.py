@@ -65,11 +65,13 @@ def fisher_quadratic_form(
     *,
     token_scope: str = "last",
     temperature: float = 1.0,
+    position_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Return the local second-order forward-KL approximation.
 
     The returned scalar is normalized like ``kl_divergence`` in
     ``build_rtn_cache.py``: mean over selected token positions, sum over vocab.
+    A boolean ``position_mask`` over the selected positions keeps only its ``True`` positions in that mean.
     """
     if teacher_logits.shape != delta_logits.shape:
         raise ValueError("teacher_logits and delta_logits must have the same shape")
@@ -82,7 +84,18 @@ def fisher_quadratic_form(
     probs = torch.softmax(z, dim=-1)
     mean = torch.sum(probs * dz, dim=-1, keepdim=True)
     variance = torch.sum(probs * (dz - mean) * (dz - mean), dim=-1)
-    return 0.5 * variance.mean()
+    if position_mask is None:
+        return 0.5 * variance.mean()
+    if _active_positions(position_mask, z) < 1:
+        raise ValueError("position_mask selects no position")
+    return 0.5 * variance[position_mask].mean()
+
+
+def _active_positions(position_mask, scaled):
+    """The count of ``True`` positions of a boolean mask over the leading (non-vocabulary) axes of ``scaled``."""
+    if position_mask.dtype != torch.bool or tuple(position_mask.shape) != tuple(scaled.shape[:-1]):
+        raise ValueError("position_mask must be a bool tensor over the selected token positions")
+    return int(position_mask.sum())
 
 
 def _fisher_distribution(logits, token_scope, temperature):
@@ -99,7 +112,8 @@ def _fisher_distribution(logits, token_scope, temperature):
 
 def fisher_probe_logit_gradients(logits, *, seeds, token_scope="last", temperature=1.0, **sampling):
     """Yield ``autograd.grad(fisher_probe_scalar(logits, seed=s, ...), logits)`` per seed as a new tensor, bit for bit:
-    the probe ``r`` divided by ``T`` in the logits dtype at the selected positions, as the backward computes it."""
+    the probe ``r`` divided by ``T`` in the logits dtype at the selected positions, as the backward computes it.
+    ``sampling`` passes through, ``position_mask`` included."""
     teacher = _fisher_distribution(logits.detach(), token_scope, temperature)  # No graph: the probe is constant.
     for seed in seeds:
         probe = fisher_probe_scalar(logits, seed=seed, token_scope=token_scope, _teacher=teacher, _probe=True, **sampling)
@@ -119,6 +133,7 @@ def fisher_probe_scalar(
     distribution: str = "gaussian",
     token_count_override: int | None = None,
     global_row_offset: int | None = None,
+    position_mask: torch.Tensor | None = None,
     _teacher=None,
     _probe: bool = False,
 ) -> torch.Tensor:
@@ -142,17 +157,28 @@ def fisher_probe_scalar(
     vocabulary geometry, independent of how rows are partitioned into calls.
     Callers must also supply the global token normalizer. None preserves the
     legacy generator and exact draws; it is not the row-indexed reference.
+
+    A boolean ``position_mask`` over the selected positions zeroes the probe at
+    its ``False`` positions after the full draw, so the draws at the other
+    positions do not move. The normalizer then counts only ``True`` positions,
+    and ``E[0.5 * <r, dz>^2]`` equals ``fisher_quadratic_form`` with the same
+    mask. ``None`` keeps every position, bit for bit as before.
     """
     scaled, probs, root = _teacher if _teacher is not None else _fisher_distribution(logits, token_scope, temperature)
+    positions = token_count_for_logits(scaled) if position_mask is None else _active_positions(position_mask, scaled)
     if token_count_override is not None:
-        token_count = max(int(token_count_override), 1)
+        # A global count covers this call's positions; a zero-active microbatch still normalizes by it.
+        if type(token_count_override) is not int or token_count_override < max(positions, 1):
+            raise ValueError("token_count_override must be an int of at least 1 and of the selected positions")
+        token_count = token_count_override
+    elif position_mask is not None and positions < 1:
+        raise ValueError("position_mask selects no position")
     else:
-        token_count = max(token_count_for_logits(scaled), 1)
+        token_count = max(positions, 1)
     with torch.no_grad():
         if global_row_offset is not None:
             if (type(global_row_offset) is not int or global_row_offset < 0
-                    or scaled.ndim != 3 or token_count_override is None
-                    or token_count_override < token_count_for_logits(scaled)):
+                    or scaled.ndim != 3 or token_count_override is None):
                 raise ValueError("global-row probes require a nonnegative row offset, "
                                  "3D logits and the global token count")
         if distribution not in {"gaussian", "rademacher"}:
@@ -178,4 +204,56 @@ def fisher_probe_scalar(
                 fill_noise(noise[local_row], row_seed)
         noise.mul_(root)
         probe = noise.sub_(probs * noise.sum(dim=-1, keepdim=True)).div_(math.sqrt(float(token_count)))
+        if position_mask is not None:
+            probe.masked_fill_(~position_mask.unsqueeze(-1), 0.0)
     return probe if _probe else torch.sum(scaled * probe)
+
+
+def measure_teacher_noise_floor(model, gate_ids, completion_mask, *, sigma=3e-3, seed=1000):
+    """Opt-in diagnostic, never run by a campaign: the teacher's KL against itself under the input noise of the
+    ``qwen4-v89-kl-bisect`` probe. Window ``i`` adds ``sigma * rms * N(0, 1)`` to the ``get_input_embeddings()``
+    output, where ``rms`` is the root mean square of each token's embedding and the noise comes from one generator
+    seeded ``seed + i`` (the bisect's ``1000 + i``). For target ``t + 1`` of each window the FP64 forward KL of the
+    perturbed against the clean next-token distribution is split by ``completion_mask[:, t + 1]``. The model runs in
+    eval mode and gets its training flag back.
+    """
+    if (completion_mask.dtype != torch.bool or gate_ids.ndim != 2 or gate_ids.shape[1] < 2
+            or completion_mask.shape != gate_ids.shape or not bool(completion_mask[:, 1:].any())):
+        raise ValueError("completion_mask must be a bool tensor shaped like gate_ids with a completion target")
+    if not (math.isfinite(sigma) and sigma >= 0):
+        raise ValueError("sigma must be finite and nonnegative")
+    embeddings = model.get_input_embeddings()
+    state = {}
+
+    def perturb(_module, _args, out):
+        t = out if torch.is_tensor(out) else out[0]
+        generator = torch.Generator(device=t.device).manual_seed(state["seed"])
+        rms = t.float().pow(2).mean(-1, keepdim=True).sqrt()
+        noisy = (t.float() + float(sigma) * rms * torch.randn(t.shape, generator=generator, device=t.device)).to(t.dtype)
+        return noisy if torch.is_tensor(out) else type(out)((noisy, *out[1:]))
+
+    sums, training = {True: [], False: []}, model.training
+    model.eval()
+    try:
+        with torch.no_grad():
+            for i, (row, mask) in enumerate(zip(gate_ids.to(embeddings.weight.device), completion_mask[:, 1:].tolist())):
+                clean = model(input_ids=row[None], use_cache=False).logits[0, :-1].double().log_softmax(-1)
+                state["seed"] = int(seed) + i
+                handle = embeddings.register_forward_hook(perturb)
+                try:
+                    noisy = model(input_ids=row[None], use_cache=False).logits[0, :-1].double().log_softmax(-1)
+                finally:
+                    handle.remove()
+                for value, scored in zip(forward_kl_per_token(noisy, clean).tolist(), mask, strict=True):
+                    if not math.isfinite(value):
+                        raise ValueError("nonfinite noise-floor KL")
+                    sums[scored].append(max(0.0, value))  # Roundoff only: forward KL is nonnegative.
+    finally:
+        model.train(training)
+    completion, prompt = math.fsum(sums[True]), math.fsum(sums[False])
+    counts = len(sums[True]), len(sums[False])
+    total = completion + prompt
+    return dict(all_token_kl_mean=total / sum(counts), completion_kl_mean=completion / counts[0],
+                prompt_kl_mean=prompt / counts[1] if counts[1] else None,
+                prompt_share_of_kl=prompt / total if total > 0 else 0.0, prompt_token_fraction=counts[1] / sum(counts),
+                completion_token_count=counts[0], sigma=float(sigma), seed=int(seed))

@@ -19,7 +19,7 @@ from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaig
 from .pact_campaign_io import expected_wire_producer, require_wire_producer_receipt, sensitivity_shards_digest
 from .pact_campaign_io import Stage2TokenWindows, stage2_split, owns_lookup, route_capture_input_dirs
 from .pact_shard_planner import HostEnvelope, LayerCostProfile, ShardPlan, plan_shards
-from .pact_planning_contracts import NumericClass, expected_numeric_class
+from .pact_planning_contracts import NumericClass, completion_logit_mask, expected_numeric_class, stage1_token_scope
 from .pact_wire_catalog import check_wire_origins, physical_role, physical_wire_copies
 
 
@@ -1363,13 +1363,22 @@ def join_stage1(spec, base, output, *, final_output=None):
     keys = ("plan_inputs", "calibration", "fit_ids", "route_capture", "routing_traces", "fit_trace", "gate_trace",
             "hout_diags", "moe_hessian_eps", "hessian_reference", "input_scales", "source_files", "k_probes",
             "seed_base", "image", "environment")
+    from .pact_campaign_io import read_tensors
+    fit = read_tensors(base, draw_inputs["fit_ids"])
+    seqs, length = fit["input_ids"].shape
+    # A fit file with a completion mask has two B2 scopes. Each is part of the draw: an unmasked draw keeps its digest.
+    masked = "completion_mask" in fit
+    scope = stage1_token_scope(draw_inputs, masked)
+    completion = () if scope == "all" else (int(completion_logit_mask(fit["completion_mask"], (seqs, length)).sum()),)
+    require("token_scope" not in spec or stage1_token_scope(spec, masked) == scope, "join token_scope differs from Stage 1 draw")
     def draw_identity(inputs, receipt):
         wire_scale_policy(plan, inputs)
         require(observed(receipt) == numeric_class, "shards used different Stage 1 numeric_class")
         expected_class = expected_numeric_class(spec, plan, inputs)
         require(expected_class is None or historical or expected_class == numeric_class,
                 "missing or conflicting Stage 1 numeric_class")
-        identity = [pin_identity(inputs.get(k)) for k in keys]
+        require(stage1_token_scope(inputs, masked) == scope, "shards used different Stage 1 token_scope")
+        identity = [pin_identity(inputs.get(k)) for k in keys] + ([[scope, *completion]] if masked else [])
         if numeric_class is not None:
             if "image" in inputs:
                 require(isinstance(inputs["image"], str) and inputs["image"].rpartition("@")[2] == numeric_class.image_digest,
@@ -1383,11 +1392,10 @@ def join_stage1(spec, base, output, *, final_output=None):
     requested = trace_digests(spec)
     require(not requested or binding == requested, "Stage 1 trace pair differs from join spec")
     require(draw_inputs["plan_inputs"]["sha256"] == spec["plan_inputs"]["sha256"], "different Stage 1 plan")
-    from .pact_campaign_io import read_tensors
-    seqs, length = read_tensors(base, draw_inputs["fit_ids"])["input_ids"].shape
     files = read_pin(base, draw_inputs["source_files"])
     weights = next(iter(files.values())) if len(files) == 1 else codec.sha256(files)
-    protocol = (seqs, draw_inputs["k_probes"], draw_inputs["seed_base"], length, "all", "rademacher", 1., ["W", "A", "WA"])
+    protocol = (seqs, draw_inputs["k_probes"], draw_inputs["seed_base"], length, scope, "rademacher", 1., ["W", "A", "WA"],
+                *completion)
     docs, owners = [], {}
     def add_cost(ref, doc):
         require(measurement_protocol(doc) == protocol and doc["weights_sha256"] == weights
@@ -1547,7 +1555,8 @@ def join_stage1(spec, base, output, *, final_output=None):
         sensitivity.append(ref)
     inputs = draw_inputs
     metadata = {k: inputs[k] for k in ("source_files", "hessian_reference", "plan_inputs", "hout_diags") if k in inputs}
-    metadata.update(input_scales=inputs.get("input_scales"), stage1_inputs={k: inputs[k] for k in keys if k in inputs}, **binding)
+    metadata.update(input_scales=inputs.get("input_scales"), stage1_inputs={k: inputs[k] for k in (*keys, "token_scope") if k in inputs},
+                    **binding)
     if numeric_class is not None:
         metadata["numeric_class"] = metadata["stage1_inputs"]["numeric_class"] = numeric_class.to_dict()
     if sparse is not None:

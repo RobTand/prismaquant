@@ -259,6 +259,82 @@ def test_native_stream_matches_full_causal_lm_and_binds_the_receipt(tmp_path, mo
             check(name, index=read_pin(tmp_path / other, teachers[other]["teacher_logits"]))
 
 
+def test_resident_and_streamed_teachers_score_the_same_completion_targets(tmp_path, monkeypatch):
+    """#6450: a completion-masked gate scores the same completion targets in both teacher reference modes. Window 1
+    is prompt only: it counts as a window and has no per-window value."""
+    from math import exp, fsum, isclose
+
+    root = tmp_path
+    source, plan, inputs = _teacher_checkpoint(root, monkeypatch)
+    plan["reference_impl_files"] = {f"reference-{i}.py": write(source, f"reference-{i}.py", str(i).encode())["sha256"]
+                                    for i in range(5)}
+    ids = torch.randint(3, 32, (3, 18), generator=torch.Generator().manual_seed(6450))
+    mask = torch.zeros_like(ids, dtype=torch.bool)
+    mask[0, 9:], mask[2, 1:] = True, True
+    gate = write(root, "ids", save(dict(input_ids=ids, completion_mask=mask)))
+    plan_pin = write(root, "plan", codec.encoded(plan))
+    receipt = receipt_fixture(root)
+    protocol = write(root, "protocol", b"{}")
+    receipt["evidence"].update(protocol=protocol, gate_ids=gate)
+    receipt["scope"].update(profile_sha256=plan_pin["sha256"], protocol_sha256=protocol["sha256"],
+        checkpoint_sha256=codec.sha256(read_pin(root, inputs["source_files"])),
+        runtime_flags={"engine_options": codec.text(dict(dtype="bfloat16"))},
+        operators={"proj": op_row(BF, "proj", ["proj"], [1024])})
+    spec = dict(inputs, gate_ids=gate, kind="teacher", arm="teacher", plan_inputs=plan_pin,
+                scope=write(root, "scope", codec.encoded(receipt["scope"])),
+                receipt=write(root, "receipt", codec.encoded(receipt)))
+    scope = gold.stage4_scope(spec, root)
+    from prismaquant.row_embedding import RowEmbedding
+
+    (root / "resident").mkdir()
+    model, _, _ = probe.native_teacher(plan, spec, root, root / "resident", device="cpu",
+                                       resource_check=probe.campaign_capture_guard("cpu").check)
+    model.config._experts_implementation = "eager"
+    try:
+        with torch.no_grad():
+            full = [model(input_ids=row[None], use_cache=False).logits[0] for row in ids]
+    finally:
+        for module in model.modules():
+            if isinstance(module, RowEmbedding):
+                module.close()
+    logits, seen = iter(full), []
+
+    def forward(*args, **kwargs):
+        last = full[len(seen)][-1].float().log_softmax(-1)
+        seen.append(1)
+        token = int(last.argmax())
+        sample = SimpleNamespace(token_ids=[token], logprobs=[{token: SimpleNamespace(logprob=float(last[token]))}])
+        return [], [SimpleNamespace(outputs=[sample])]
+
+    def call(action, **kwargs):
+        assert kwargs["completion_mask"] == mask[len(seen) - 1].tolist()
+        return [gold.score_window(SimpleNamespace(rank=0, hidden=next(logits), score_logits=lambda x: (x, {})), **kwargs)]
+
+    gold.served_arm(spec, root, root / "resident", plan, {}, {}, _runtime(scope), call, forward, [], None, scope, {},
+                    contract_raw=None)
+    gold.streamed_teacher_arm(dict(spec, teacher_reference_mode=gold.TEACHER_REFERENCE_STREAMED), root,
+                              root / "streamed", device="cpu")
+    a, b = (campaign_json((root / name / "arm.json").read_bytes())["metrics"] for name in ("resident", "streamed"))
+    nll = [[-float(x[t].double().log_softmax(-1)[row[t + 1]]) for t in range(17) if m[t + 1]]
+           for x, row, m in zip(full, ids.tolist(), mask.tolist())]
+    nll = [n for n in nll if n]
+    assert a["eval_window_count"] == b["eval_window_count"] == 3 and a["eval_mask_scope"] == b["eval_mask_scope"] == "completion"
+    assert a["completion_tokens_per_sample"] == b["completion_tokens_per_sample"] == [9, 0, 17]
+    assert a["scored_window_count"] == b["scored_window_count"] == 2 and a["prompt_token_count"] == b["prompt_token_count"] == 51 - 26
+    for metrics in (a, b):
+        assert isclose(metrics["ppl"], exp(fsum(map(fsum, nll)) / 26), rel_tol=1e-12)
+        assert all(isclose(x, fsum(n) / len(n), rel_tol=1e-12) for x, n in zip(metrics["nll_per_sample"], nll, strict=True))
+    assert a["nll_per_sample"] == b["nll_per_sample"] and a["all_token_ppl"] == b["all_token_ppl"]
+    index = read_pin(root / "resident", campaign_json((root / "resident" / "arm.json").read_bytes())["teacher_logits"])
+    assert all(w["shape"] == [17, full[0].shape[-1]] for w in index["windows"])
+    one = mask.clone()
+    one[1:] = False
+    with pytest.raises(ValueError, match="completion targets in two windows"):
+        gold.streamed_teacher_arm(dict(spec, gate_ids=write(root, "one", save(dict(input_ids=ids, completion_mask=one))),
+                                       teacher_reference_mode=gold.TEACHER_REFERENCE_STREAMED),
+                                  root, root / "refused", device="cpu")
+
+
 @pytest.mark.parametrize("case", ["ok", "probe", "short", "digest", "truncated", "extra", "corrupt", "missing"])
 def test_ordered_one_chunk_lookahead_joins_before_close(tmp_path, monkeypatch, case):
     x = torch.randn(36, 37, generator=torch.Generator().manual_seed(6404))

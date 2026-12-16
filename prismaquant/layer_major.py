@@ -230,11 +230,13 @@ def tail_logits(model, ids, hidden):
     return _run(model, ids, lambda i, *args, **kwargs: hidden if i == last else _hidden(args, kwargs)[0]).logits
 
 
-def probe_draws(logits, probes, seed, row, tokens):
-    """Each probe's logit cotangent in closed form, bit for bit the autograd gradient of its Fisher scalar."""
+def probe_draws(logits, probes, seed, row, tokens, *, position_mask=None):
+    """Each probe's logit cotangent in closed form, bit for bit the autograd gradient of its Fisher scalar.
+    ``position_mask`` keeps only its ``True`` logit positions, and ``tokens`` then counts only those."""
     from .kl_fisher import fisher_probe_logit_gradients
     return fisher_probe_logit_gradients(logits, seeds=range(seed, seed + probes), token_scope="all",
-                                        distribution="rademacher", global_row_offset=row, token_count_override=tokens)
+                                        distribution="rademacher", global_row_offset=row, token_count_override=tokens,
+                                        position_mask=position_mask)
 
 
 def call_batch(layer, count, batch):
@@ -462,10 +464,18 @@ class LayerMajor:
     ``install(layer, ahead)`` and ``release(layer)`` bracket the residency of each
     decoder layer; ``ahead`` is the layer the walk installs next, or None.
     Use it as a context manager: its exit joins all plane I/O before the planes close.
+    ``position_mask`` (bool, shaped like ``fit``) keeps only its ``True`` logit positions in the head probes.
     """
 
-    def __init__(self, model, fit, first, probes, seed, place, *, install=None, release=None, batch=1, keep_prelude=False):
+    def __init__(self, model, fit, first, probes, seed, place, *, install=None, release=None, batch=1, keep_prelude=False,
+                 position_mask=None):
+        import torch
+        if position_mask is not None and (position_mask.dtype != torch.bool or position_mask.shape != fit.shape
+                                          or not int(position_mask.sum())):
+            raise ValueError("position_mask must be a bool tensor shaped like the fit ids with a True position")
         self.model, self.fit, self.first, self.probes, self.seed = model, fit, first, probes, seed
+        self.position_mask = position_mask
+        self.tokens = fit.numel() if position_mask is None else int(position_mask.sum())
         self.layers = _layers(model)
         self.count, self.batch = len(self.layers), batch
         self.install, self.release = install or (lambda layer, ahead: None), release or (lambda _: None)
@@ -700,7 +710,10 @@ class LayerMajor:
             if not (len(names) == len(set(names)) and expected <= set(names)):
                 raise ValueError("incomplete or repeated taps")
             # The head draws one logit cotangent at a time, never all probes at once.
-            draws = probe_draws(out, self.probes, self.seed, group.start, self.fit.numel()) if head else None
+            # Only the head's output is logits: a decoder layer can return a bundled state with no device.
+            mask = self.position_mask
+            draws = probe_draws(out, self.probes, self.seed, group.start, self.tokens, position_mask=mask if mask is None
+                                else mask[group.start:group.stop].to(out.device)) if head else None
             outputs = list(dict.fromkeys(o for o, *_ in captured))
             inputs = outputs if h is None else [*outputs, h]
             if diff:

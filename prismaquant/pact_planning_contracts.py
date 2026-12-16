@@ -68,6 +68,30 @@ def expected_numeric_class(*records: _Doc, lane: Literal["capture", "serving"] =
     return next(iter(expected), None)
 
 
+def stage1_token_scope(spec: _Doc, has_completion_mask: bool) -> str:
+    """The B2 token scope of a Stage 1 draw: ``completion`` when its ``fit_ids`` file carries ``completion_mask``,
+    else ``all``. ``spec["token_scope"]`` may name ``all`` to score every target; another request fails closed."""
+    scope = spec.get("token_scope", "completion" if has_completion_mask else "all")
+    if scope not in ("all", "completion") or (scope == "completion" and not has_completion_mask):
+        raise ValueError(f"invalid Stage 1 token_scope {scope!r}")
+    return scope
+
+
+def completion_logit_mask(completion_mask, shape):
+    """The B2 logit positions of a completion-masked fit draw of token ids ``shape``: logit ``t`` of a row predicts
+    token ``t + 1``, so it is priced iff that token is a sampled completion token. A row's last logit predicts none."""
+    import torch
+
+    if (not isinstance(completion_mask, torch.Tensor) or completion_mask.dtype != torch.bool
+            or completion_mask.ndim != 2 or completion_mask.shape != shape):
+        raise ValueError("completion_mask must be a bool tensor shaped like the fit ids")
+    logit_mask = torch.zeros_like(completion_mask)
+    logit_mask[:, :-1] = completion_mask[:, 1:]
+    if not bool(logit_mask.any()):
+        raise ValueError("completion_mask has no completion target")
+    return logit_mask
+
+
 def check_numeric_class_compat(expected: NumericClass, observed: NumericClass) -> None:
     if not isinstance(expected, NumericClass) or not isinstance(observed, NumericClass):
         raise ValueError("expected and observed must both be NumericClass")
