@@ -179,7 +179,7 @@ class CountingProvider:
         return w
 
 
-@pytest.mark.parametrize("m,hard,needs_x", product((2, 8), (False, True), (False, True)))
+@pytest.mark.parametrize("m,hard,needs_x", list(product((2, 8), (False, True), (False, True))))
 def test_streamed_gradients(m, hard, needs_x):
     rng = torch.Generator().manual_seed(42)
     x, weights, bias, dy = [torch.randn(shape, generator=rng, dtype=D)
@@ -190,9 +190,8 @@ def test_streamed_gradients(m, hard, needs_x):
     k, p = idx.item(), probs[0]
     assert k in (0, 2) and p[1] == 0 and not idx.requires_grad
     provider = CountingProvider({"g": weights})
-    bias.requires_grad_()
     x.requires_grad_(needs_x)
-    y = rco.rco_linear(x, p, valid[0], "g", provider, bias=bias, hard=hard, selected_idx=k)
+    y = rco.rco_linear(x, p, valid[0], "g", provider, bias=bias.requires_grad_(), hard=hard, selected_idx=k)
     calls = [("g", j) for j in (0, 2)]
     assert provider.calls == ([("g", k)] if hard else calls)
     assert provider.live == 0
