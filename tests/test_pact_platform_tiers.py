@@ -105,22 +105,25 @@ def test_host_lookup_needs_a_discrete_gpu(monkeypatch):
     from prismaquant.activation_operators import HOST_BF16_FORMAT as HOST
     import tessera.resident_pricing as pricing
 
-    uma = "sm_121 gb10 gfx1151 rdna3.5 strix_halo strix-halo apple-silicon m1 m2 m3 m4 m5 metal mps".split()
+    uma = "sm_121 gb10 gfx1151 rdna3.5 strix_halo strix-halo apple-silicon apple_silicon m1 m2 m3 m4 m5 metal mps".split()
     discrete = "sm_80 sm_86 sm_89 sm_90 sm_100 sm_120 ampere ada hopper gfx1100 gfx1201 gfx942 rdna3 rdna4 cdna3".split()
-    assert [tiers.platform_memory_topology(f" {t.upper()} ") for t in uma + discrete] == [True] * 14 + [False] * 15
+    assert [tiers.platform_memory_topology(f" {t.upper()} ") for t in uma + discrete] == [True] * 15 + [False] * 15
     assert {tiers.platform_memory_topology(t) for t in ("a16", "fp8", "blackwell", None, 7, "x")} == {None}
     assert tiers.format_family(HOST) == BF and tiers.tier_admits_format("blackwell", HOST)
     for target in uma:
         assert tiers.is_unified_memory_platform(target) and "unified memory" in tiers.operator_problem(target, HOST)
-        assert target in ("strix_halo", "strix-halo", "metal", "mps") or not tiers.tier_admits_format(target, HOST)
+        assert target in ("strix_halo", "strix-halo", "apple_silicon", "metal", "mps") or not tiers.tier_admits_format(target, HOST)
     # Tessera C10 attests names outside this table; editions name no memory topology.
     monkeypatch.setattr(pricing, "is_unified_memory_platform", lambda name: name == "apu9", raising=False)
     assert tiers.is_unified_memory_platform("apu9") and not tiers.is_unified_memory_platform("blackwell")
     assert tiers.resolve_unified_memory(({}, {}), "blackwell", None) is None
     assert tiers.resolve_unified_memory(({},), "gb10") is True
     assert tiers.resolve_unified_memory(({"unified_memory": False}, {}), "sm_89", "blackwell") is False
+    assert tiers.resolve_unified_memory(({"platform_tier": "blackwell"}, {"target_platform": "gb10"})) is True
     for docs, target in ((({"unified_memory": False},), "gb10"), (({"unified_memory": True},), "sm_89"),
                          (({"unified_memory": False},), "m4"), (({"unified_memory": True}, {"unified_memory": False}), None),
+                         (({"unified_memory": False, "target_platform": "apple_silicon"},), None),
+                         (({"unified_memory": False}, {"platform": "sm_121"}), None),
                          (({"unified_memory": None},), None), (({"unified_memory": 0},), None)):
         with pytest.raises(ValueError, match="unified_memory"):
             tiers.resolve_unified_memory(docs, target)

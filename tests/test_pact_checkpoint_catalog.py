@@ -318,7 +318,8 @@ def _reports(root, put, plan, topology, source, members, frames, wires, fixed_me
             inputs=shared | allowed, input_directory=str(root), scope_digest=scope_digest, schedule=schedule_ref,
             members=members, quantizable_params=quant_params, fixed_frames=fixed_frames, frames=frames,
             stock=stock_owners, shared_bf16_bytes=4, uniform_endpoints={}, cell_launch_agreement={},
-            decode_once="0", **allowed, **alphabets, **({} if lookup is None or unified is None else {"unified_memory": unified}))))
+            decode_once="0", **allowed, **alphabets, **({} if lookup is None or unified is None else {"unified_memory": unified}),
+            **({"embed_host_bytes_by_rank": lookup["host_resident_bytes_by_rank"]} if "host_resident_bytes_by_rank" in (lookup or {}) else {}))))
         cases = {"full": case}
         if optimum:
             cases = {name: case | {"caps": case["caps"] | caps} for name, caps in OPTIMUM[edition].items()}
@@ -3875,12 +3876,26 @@ def test_embedding_frontier_packages_each_budget_and_authenticates_raw_bytes(tmp
         verify_revision_trees(root, spec=tmp_path / "hf.json")
 
 
-def test_discrete_catalog_packages_a_host_pinned_lookup(tmp_path, monkeypatch):
+def test_discrete_catalog_packages_a_host_pinned_lookup(tmp_path, monkeypatch, capsys):
     """A discrete plan prices the raw lookup in host RAM. Each revision states its placement (Tessera C10)."""
+    import gzip
+    import json
+    from pathlib import Path
+    from prismaquant import pact_campaign_roles as roles
     from prismaquant.activation_operators import HOST_BF16_FORMAT as HOST
+    from prismaquant.pact_checkpoint_files import verify_manifest_formats
 
     owner, host = FIXED.removesuffix(".weight"), 2048 * 256 * 2
     spec = _make_campaign(tmp_path, monkeypatch, embed_format=[BF + "_R1024", BF + "_R1536", "BF16"], unified_memory=False)
+    # Contract v89 shares its digest with C10 but cannot serve a placement: the installed source refuses the package.
+    assert not roles.tessera_supports_embed_placement()
+    with pytest.raises(SystemExit, match="2"):
+        _package(tmp_path, spec, name="v89")
+    assert "cannot serve a host-pinned" in capsys.readouterr().err
+    c10 = json.loads(gzip.decompress((Path(__file__).parent / "fixtures" / "tessera_c10_embed_placement.json.gz")
+                                     .read_bytes()))["files"]
+    sources = [c10[f"src/tessera/{name}"] for name in ("structure.py", "serving_plan.py", "serving/config.py")]
+    monkeypatch.setattr(roles, "_tessera_embed_placement_capable", lambda: roles._parse_embed_placement_sources(*sources))
     _, _, frontier, _ = catalog_frontier(tmp_path, spec["variants"]["blackwell"])
     # The host lookup has 0 CUDA bytes at zero B2; a Tessera lookup survives only on the wire axis.
     assert min(frontier["points"], key=lambda p: (max(p["resident_by_rank"]), p["loss"]))["assignment"][owner] == HOST
@@ -3909,9 +3924,16 @@ def test_discrete_catalog_packages_a_host_pinned_lookup(tmp_path, monkeypatch):
     for target in ("gb10", "sm_121", "m4"):  # every edition's points hold the host lookup
         with pytest.raises(ValueError, match="unified memory"):
             catalog.select(max(map(max, catalog.resident.values())), target)
+    assert info["uma_bytes_with_cpu_offload"] == choice.resident_bytes + info["ple_host_bytes"] + host
+    row, config = recipe["shards"][shard], recipe["config"]
+    for ties in ({}, dict(tie_word_embeddings=True)):  # A host lookup needs an explicitly untied head.
+        text = {k: v for k, v in config["text_config"].items() if k != "tie_word_embeddings"} | ties
+        with pytest.raises(ValueError, match="tie_word_embeddings"):
+            verify_manifest_formats(shard, row, HOST, {}, {k: v for k, v in config.items() if k != "tie_word_embeddings"}
+                                    | dict(text_config=text))
     recipe["shards"][shard]["host_pinned"]["host_resident_bytes_by_rank"] = [host - 2, 2]
     _repin_catalog_recipe(root, recipe)
-    with pytest.raises(ValueError, match="differ"):
+    with pytest.raises(ValueError, match="raw embedding differs"):
         verify_revision_trees(root)
 
 
