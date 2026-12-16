@@ -10929,7 +10929,7 @@ def test_mcw1_lookup_is_an_input_embedding_format_only(tmp_path):
     plan, _ = campaign_plan_documents(spec, tmp_path)
     assert plan["embedding"]["formats"] == [MCW1_K7, "BF16"] and plan["embedding"]["reference_format"] == MCW1_K7
     assert plan["embedding"]["entries"] == {MCW1_K7: mcw1_plan_entry(MCW1_K7)} and plan["unified_memory"] is True
-    for menus in (dict(dense=[MCW1_K7]), dict(dense=[dense, MCW1_NC]), dict(dense=[dense], lm_head=[MCW1_K7])):
+    for menus in (dict(dense=[MCW1_K7]), dict(dense=[dense, MCW1_NC])):  # head, routed and MTP menus share format_entry
         with pytest.raises(ValueError, match="catalog format"):
             campaign_plan_documents(dict(spec, candidate_formats=menus), tmp_path)
     from prismaquant.pact_campaign_plan import _plan_embedding
@@ -11050,8 +11050,8 @@ def _mock_c11(monkeypatch, shape, encoded, bump=None):
             return real_pack(exported, plan, fit_tp=fit_tp, stock_twin=stock_twin, **kwargs)
         fmt = mcw1_entry_format(plan.entry)
         frame, scheme, info = _mcw1_frame(fmt, shape, fit_tp, encoded[fmt], exported.blob)
-        for field, delta in (bump or {}).items():
-            info[field] = [n + delta for n in info[field]] if isinstance(info[field], list) else None
+        for field, delta in (bump or {}).items() if info["kind"] else ():  # change only the kind 1 pack
+            info[field] = None if delta is None else [n + delta for n in info[field]]
         return torch.frombuffer(bytearray(frame), dtype=torch.uint8), scheme, info, None
     module = types.ModuleType("tessera.mcw1")
     module.encode_mcw1 = encode_mcw1

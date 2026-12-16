@@ -452,7 +452,7 @@ def _make_campaign(root, monkeypatch, *, encoded=None, passthrough=False, tied=F
         raw[FIXED] = torch.arange(2048 * 256).reshape(shape).bfloat16()
         plan_extra["embedding"] = emb = _plan_embedding(dict(candidate_formats=dict(embedding=embed_format)), source_config,
                                                         {FIXED: dict(shape=shape, dtype="BF16")}, [], 1)
-        emb_res, = _mcw1_module(embed_format[0], shape, mcw1_carry[embed_format[0]], b"")[2]["resident_bytes_by_rank"] \
+        emb_res, = _mcw1_module(embed_format[0], shape, mcw1_carry[embed_format[0]], b"x")[2]["resident_bytes_by_rank"] \
             if embed_format[0].startswith("TESSERA_MCW1") else emb["resident_bytes_by_rank"][embed_format[0]]
         if unified_memory is not None:
             plan_extra["unified_memory"] = unified_memory

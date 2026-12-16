@@ -43,8 +43,10 @@ def _check_fixed_embedding_floor(plan, emb, priced, floors):
 
     tp = plan["tensor_parallel"]
     world = tp * (plan.get("expert_parallel", 1) if plan.get("stacks") else 1)
-    frame = priced["frames"].get(f"{emb['format']}/{emb['owner']}", {})
-    tp_emb = encoded_rank_bytes(emb, emb["format"], frame.get("carry_blob_bytes_by_rank"))
+    tp_emb = emb["resident_bytes_by_rank"]
+    if is_mcw1_format(emb["format"]):  # the census holds the carries that Stage 1 encoded
+        tp_emb = encoded_rank_bytes(emb, emb["format"], priced["frames"][f"{emb['format']}/{emb['owner']}"].get(
+            "carry_blob_bytes_by_rank"))
     require(isinstance(tp_emb, list) and len(tp_emb) == tp,
             f"Stage 2 fixed floor embedding resident bytes differ from EmbeddingShard {tp_emb}")
     expected_emb = list(world_shards(tp_emb, world))

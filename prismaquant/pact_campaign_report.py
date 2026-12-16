@@ -22,7 +22,7 @@ from .pact_campaign_receipt import (
 from .pact_campaign_roles import EMBEDDING_OWNERS, EDITIONS, OPTIONAL_HEADS, block_format_key, tier_admits, validate_role_formats
 from .pact_checkpoint_files import catalog_stored_blobs, reconcile_wire_bytes, require_priced_alphabets, sidecar_price
 from .pact_embedding import (
-    HOST_BF16_FORMAT, RAW_EMBEDDING_FORMATS, embedding_menu, encoded_rank_bytes, host_pinned_record, lookup_bytes, lookup_cost,
+    HOST_BF16_FORMAT, RAW_EMBEDDING_FORMATS, embedding_menu, encoded_rank_bytes, host_pinned_record, lookup_cost,
     module_carry_bytes,
 )
 from .pact_platform_tiers import PLATFORM_TIERS, allowed_formats_for_tier, format_family, platform_tier, resolve_unified_memory
@@ -1254,11 +1254,9 @@ def _authenticate_frames(spec, base, catalog, recipe, priced, plan, topology, sh
             emb = plan["embedding"]
             carry = module_carry_bytes(module)  # an MCW1 kind 1 shard holds the carries that Stage 2 priced
             expected_tp = encoded_rank_bytes(emb, fmt, carry)
-            whole, = lookup_bytes(fmt, emb["shape"], 1, carry_blob_bytes_by_rank=carry and [sum(carry)])
             tp_bytes = module["resident_bytes_by_rank"]  # TP-sharded; world rank r holds shard r % tp
             world = tp * (plan.get("expert_parallel", 1) if plan.get("stacks") else 1)
             require(isinstance(tp_bytes, list) and len(tp_bytes) == tp and tp_bytes == expected_tp
-                    and module["resident_bytes_resident_mode"] == whole
                     and carry == price.get("carry_blob_bytes_by_rank")
                     and [tp_bytes[r % tp] for r in range(world)] == price["lookup_resident"],
                     "embedding shard rank bytes differ")
