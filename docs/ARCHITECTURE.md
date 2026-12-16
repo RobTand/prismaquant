@@ -27408,9 +27408,10 @@ QAD scores `valid_mask[:, 1:]` and `completion_mask[:, 2:]`, intersected when bo
 `mtp_draft.mtp_draft_hidden` calls the MTP module with three arguments, or with `position_embeddings` and `causal_mask` when its forward takes them.
 Hessian capture uses the same function.
 Without `--teacher-top-k`, the CPU cache holds V float32 logits for all L - 2 draft positions of each row, including masked positions.
-With `--teacher-top-k K`, the body's device computes chunked float64 log-softmax (each chunk no larger than the resident logits),
+With `--teacher-top-k K`, the body's device computes chunked float64 `log1p`-stabilized log-softmax (each chunk no larger than the resident logits),
 sums the omitted tail mass directly via masked `logsumexp` to avoid float32 `1 - sum(p)` cancellation, and stores the lowest-index
 greedy token ID for each position alongside the K tokens and one tail category at the training temperature. K must be below the vocabulary size.
+Top-K KL evaluation (no grad) likewise normalizes draft logits with chunked float64 `log1p`-stabilized log-softmax so `1 + eps` rounding cannot reverse the held-out gate.
 Both modes still materialize the current window's head logits on the active device.
 The profile gives `has_mtp()`, `mtp_source_prefix()` and `build_mtp_module()`. The command refuses a profile without them and a checkpoint without tensors under the prefix.
 On the stock text-only skeleton, `profile.checkpoint_to_live_name(..., multimodal=False)` maps wrapper-prefixed body keys (such as `model.language_model.*`)

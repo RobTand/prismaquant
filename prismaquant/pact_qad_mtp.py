@@ -16,7 +16,8 @@ from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .mtp_draft import mtp_draft_hidden
 from .pact_campaign_io import loader_inventory, read_tensors
 from .pact_checkpoint_files import loader_json
-from .pact_qad import CONFIG, QadConfig, QadResult, QadSample, TopKTail, TrainableFilter, _measure_qad, publish_qad, run_qad
+from .pact_qad import (CONFIG, QadConfig, QadResult, QadSample, TopKTail, TrainableFilter, _measure_qad,
+                       publish_qad, run_qad, stable_log_softmax)
 from .pact_qad_diag_sv import CHECK, load_diag_sv_codec, require
 
 SCHEMA = "prismaquant.pact_qad_mtp.receipt.v1"
@@ -166,7 +167,7 @@ def draft_sample(model, profile, window, config):
         parts = []
         for part in logits.split(width, 1):
             best = part.argmax(-1)
-            log_p = part.to(torch.float64, copy=True).div_(config.temperature).log_softmax(-1)
+            log_p = stable_log_softmax(part.to(torch.float64, copy=True).div_(config.temperature))
             top, idx = log_p.topk(config.teacher_top_k, dim=-1)
             tail = log_p.scatter_(-1, idx, -torch.inf).logsumexp(-1).exp()
             parts.append((top.float(), idx, tail.float(), best))

@@ -627,15 +627,25 @@ def test_topk_tail_no_fp32_cancellation_and_tie_agreement(monkeypatch):
     ref_p = seq[:, 1:].double().log_softmax(-1).exp()
     assert (top.tail_mass > 0).all()
     assert torch.allclose(top.tail_mass.double(), ref_p[..., 1], rtol=1e-6, atol=0)
+    draft_same = torch.tensor([[[0., -18.], [0., -18.]]], dtype=torch.float32)
+    draft_17 = torch.tensor([[[0., -17.], [0., -17.]]], dtype=torch.float32)
     draft_a = torch.tensor([[[0., -16.], [0., -16.]]], dtype=torch.float32)
     draft_b = torch.tensor([[[0., -30.], [0., -30.]]], dtype=torch.float32)
-    kl_a = float(qad.forward_kl_loss(draft_a, top, temperature=1.))
-    kl_b = float(qad.forward_kl_loss(draft_b, top, temperature=1.))
 
-    def ref_kl(d):
-        return float((ref_p * (ref_p.log() - d.double().log_softmax(-1))).sum(-1).mean())
+    def ref_kl(logit_tail):
+        import math
 
-    assert ref_kl(draft_a) < ref_kl(draft_b) and kl_a < kl_b
+        lp0, lp1 = -math.log1p(math.exp(-18.0)), -18.0 - math.log1p(math.exp(-18.0))
+        lq0, lq1 = -math.log1p(math.exp(logit_tail)), logit_tail - math.log1p(math.exp(logit_tail))
+        return math.exp(lp0) * (lp0 - lq0) + math.exp(lp1) * (lp1 - lq1)
+
+    refs = [ref_kl(val) for val in (-18.0, -17.0, -16.0, -30.0)]
+    assert refs[0] == 0.0 < refs[1] < refs[2] < refs[3]
+    for requires_grad in (False, True):
+        got = [float(qad.forward_kl_loss(d.clone().requires_grad_(requires_grad), top, temperature=1.))
+               for d in (draft_same, draft_17, draft_a, draft_b)]
+        assert got[0] < got[1] < got[2] < got[3]
+        assert got == pytest.approx(refs, rel=1e-5, abs=1e-12)
     # Verify draft_agreement tail mass also avoids FP32 1 - sum(p) cancellation.
     tail_heavy = qad.TopKTail(torch.tensor([[[0]]]), torch.tensor([[[-20.]]]), torch.tensor([[1.]]), 1.)
     _, acc_tail = mtpqad.draft_agreement(torch.tensor([[[0., -18.]]]), tail_heavy)

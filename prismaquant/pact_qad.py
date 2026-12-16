@@ -96,6 +96,16 @@ class QadResult:
     diag_sv_skipped_unsupported: int = 0
 
 
+def stable_log_softmax(logits: Tensor, *, dim: int = -1) -> Tensor:
+    """Log-softmax via log1p(sum_{j != argmax} exp(z_j - max)) to avoid 1 + eps cancellation."""
+    if logits.size(dim) == 1:
+        return torch.zeros_like(logits)
+    peak = logits.amax(dim=dim, keepdim=True)
+    shifted = logits - peak
+    rest = shifted.scatter(dim, logits.argmax(dim=dim, keepdim=True), -torch.inf).logsumexp(dim=dim, keepdim=True)
+    return shifted - torch.nn.functional.softplus(rest, threshold=40.0 if logits.dtype == torch.float64 else 20.0)
+
+
 def forward_kl_loss(student_logits: Tensor, teacher: Tensor | TopKTail, *, temperature=1., mask=None):
     """Mean float32 T² KL over valid tokens. Full logits and normalized log probabilities use the same path."""
     require(isfinite(temperature) and temperature > 0, "invalid temperature")
@@ -109,29 +119,50 @@ def forward_kl_loss(student_logits: Tensor, teacher: Tensor | TopKTail, *, tempe
         result = value.to(device)
         return result if mask is None else result[mask]
 
-    log_s = (valid(student_logits).float() / temperature).log_softmax(-1)
+    raw_s = valid(student_logits)
     if isinstance(teacher, TopKTail):
         k = teacher.indices.size(-1)
-        require(teacher.temperature == temperature and 0 < k <= log_s.size(-1)
+        vocab = raw_s.size(-1)
+        require(teacher.temperature == temperature and 0 < k <= vocab
                 and teacher.indices.dtype == torch.long and teacher.indices.shape == teacher.log_probs.shape == (*shape, k)
                 and teacher.tail_mass.shape == shape, "invalid top-k shape, dtype or temperature")
         idx = valid(teacher.indices)
-        ref, tail = valid(teacher.log_probs).float(), valid(teacher.tail_mass).float()
-        require((idx >= 0).all() and (idx < log_s.size(-1)).all() and idx.sort().values.diff().ne(0).all(),
+        ref, tail = valid(teacher.log_probs).double(), valid(teacher.tail_mass).double()
+        require((idx >= 0).all() and (idx < vocab).all() and idx.sort().values.diff().ne(0).all(),
                 "duplicate or invalid top-k index")
         require(torch.isfinite(ref).all() and ((tail >= 0) & (tail <= 1)).all()
                 and torch.allclose(ref.exp().sum(-1) + tail, torch.ones_like(tail), rtol=1e-5),
                 "non-finite or unnormalized top-k teacher")
-        kl = forward_kl_per_token(log_s.gather(-1, idx), ref)
-        if k == log_s.size(-1):
+        if k == vocab:
             require((tail == 0).all(), "nonzero tail with full vocabulary")
+        if not (torch.is_grad_enabled() and raw_s.requires_grad):
+            # Eval/gate path: chunked FP64 log1p normalization avoids 1 + eps cancellation within the logit byte budget.
+            flat_s = raw_s.reshape(-1, vocab)
+            flat_idx, flat_ref, flat_tail = idx.reshape(-1, k), ref.reshape(-1, k), tail.reshape(-1)
+            width = max(1, flat_s.size(0) * flat_s.element_size() // 8)
+            chunks = []
+            for s_part, i_part, r_part, t_part in zip(
+                flat_s.split(width), flat_idx.split(width), flat_ref.split(width), flat_tail.split(width), strict=True
+            ):
+                log_s = stable_log_softmax(s_part.to(torch.float64, copy=True).div_(temperature))
+                part_kl = forward_kl_per_token(log_s.gather(-1, i_part), r_part)
+                if k < vocab:
+                    log_tail = log_s.scatter_(-1, i_part, -torch.inf).logsumexp(-1)
+                    part_kl = part_kl + torch.special.xlogy(t_part, t_part) - t_part * log_tail
+                chunks.append(part_kl)
+            kl = torch.cat(chunks)
         else:
-            log_tail = log_s.scatter(-1, idx, -torch.inf).logsumexp(-1)
-            kl = kl + torch.special.xlogy(tail, tail) - tail * log_tail
+            log_s = stable_log_softmax(raw_s.float() / temperature)
+            kl = forward_kl_per_token(log_s.gather(-1, idx).double(), ref)
+            if k < vocab:
+                log_tail = log_s.scatter(-1, idx, -torch.inf).logsumexp(-1).double()
+                kl = kl + torch.special.xlogy(tail, tail) - tail * log_tail
+        loss = (kl.mean() * temperature**2).float()
     else:
         require(teacher.shape == student_logits.shape, "teacher and student shapes differ")
+        log_s = (raw_s.float() / temperature).log_softmax(-1)
         kl = forward_kl_per_token(log_s, (valid(teacher).float() / temperature).log_softmax(-1))
-    loss = kl.mean() * temperature**2
+        loss = kl.mean() * temperature**2
     require(torch.isfinite(loss), "non-finite KL")
     return loss
 
