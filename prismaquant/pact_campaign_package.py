@@ -24,7 +24,7 @@ from .pact_checkpoint_catalog import (
     CONFIG, HEADS, INDEX, INDEX_SCHEMA, LICENSE_FILE, LOADER_FILES, MANIFEST, REVISION_README, SCHEMA,
     SENSITIVITY, SENSITIVITY_SCHEMA, SERVING,
     SHIPCARD, UPLOAD_PLAN, WEIGHT_CONTENT, WEIGHT_INDEX, apply_peak_memory, default_enforce_eager,
-    engine_options, launch_args, load_memory_receipts, option_args, serving_launch,
+    engine_options, launch_args, load_memory_receipts, merge_engine_options, option_args, serving_launch,
     CheckpointCatalog, available_heads, encode_block_menus, encode_choices, flat_filename, mtp_head_error,
     catalog_tiers, publication_fields, require, required_engine_args, revision_shipcard, verify_revision_trees,
 )
@@ -641,8 +641,9 @@ def package_campaign(spec, base, output, *, shipcard=None):
             and config["architectures"] == plan["architectures"], "export and price population differ from the plan")
     text_args = required_engine_args(config, False)
     common_args = launch_args(spec, config, components["ple"], manifest["pricing_backend"])
-    options = engine_options(plan["engine_options"])
-    serve_env, eager = serving_launch(spec, plan["engine_options"])
+    merged_options = merge_engine_options(plan["engine_options"], spec)
+    options = engine_options(merged_options)
+    serve_env, eager = serving_launch(spec, merged_options)
     assets = {}
     for name, ref in spec["assets"].items():
         require(flat_filename(name) and name not in {*LOADER_FILES, SENSITIVITY, REVISION_README, LICENSE_FILE,

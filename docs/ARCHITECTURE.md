@@ -27203,18 +27203,25 @@ after an interruption. `HubFiles` verifies saved files by SHA-256 before reuse.
 Use `python -m prismaquant.pact_checkpoint_catalog --hub REPO select --card 128 --platform sm_121 --vision`.
 Use the complete `serve_command` on an admitted runtime. It includes the revision, measured engine options,
 and any declared `serving_env` assignments. By default `serve_command` prefixes `TESSERA_SERVE_MODE=resident`
-and passes `--enforce-eager`. When a package spec declares CUDA-graph-safe `serving_env` (such as
+and passes `--enforce-eager`. When a package spec (or the pinned plan's `engine_options`, merged with
+optional non-conflicting package-spec `engine_options`) declares CUDA-graph-safe `serving_env` (such as
 `{"VLLM_USE_BREAKABLE_CUDAGRAPH": "0"}`), `enforce_eager: false`, or `engine_options.compilation_config`
 (without an explicit conflicting `enforce_eager: true`), `package_campaign` persists `serving_env` /
 `enforce_eager` in `manifests/index.json` (verified against `SPEC`) and `serve_command` / revision
 `README.md` emit the safely quoted environment variables and omit `--enforce-eager` (#6464).
-`package_campaign` also accepts optional SHA-256-pinned `memory_receipts` (`{tier_or_main: {path, sha256}}`)
-recording exact integer peak GPU (`peak_gpu_bytes` / `peak_torch_allocated_bytes`), GPU reserved
-(`peak_gpu_reserved_bytes` / `peak_torch_reserved_bytes`), host RAM (`peak_host_bytes` / `peak_ram_bytes`),
-and UMA (`peak_uma_bytes`) byte measurements from passing receipts (e.g. Hero Bench or cold-serve, checked
-against `verdict`, `fallback_dispatches`, `resident_*_bytes`, `vision`, `mtp`, and `enforce_eager`); when
-present, `manifests/index.json` binds the receipt digest and exact values onto the matching tier and its
-`README.md` prints exact bytes and GiB (noting any unmeasured complementary dimension) instead of
+`serve_command` also refuses conflicting `--enforce-eager` / `--no-enforce-eager` / `--compilation-config`
+arguments directly. `package_campaign` accepts optional SHA-256-pinned `memory_receipts`
+(`{tier_or_main: {path, sha256}}`) requiring affirmative pass evidence (`verdict="pass"` or `passed=true`),
+matching `vision`, `mtp`, `enforce_eager`, and at least one exact resident-byte field
+(`resident_model_bytes`, `live_resident_bytes`, or `expected_resident_bytes`), zero `fallback_dispatches`
+and `resident_delta_bytes` when present, and at least one exact integer peak-memory byte field
+(`peak_gpu_bytes` / `peak_torch_allocated_bytes`, `peak_gpu_reserved_bytes` / `peak_torch_reserved_bytes`,
+`peak_host_bytes` / `peak_ram_bytes`, `peak_uma_bytes`, with device/UMA peaks at least the tier's
+`resident_bytes` and reserved at least allocated). `manifests/index.json` retains each receipt's
+`receipt_sha256`, `enforce_eager`, and exact peak byte fields on `memory_receipts` (checked against the
+catalog's `enforce_eager` and tier `resident_bytes` when opening the catalog), `describe(..., tier=...)`
+attaches them only after verifying exact choice and shard identity, and the revision `README.md` prints
+exact bytes and `GiB` (noting any unmeasured complementary dimension) instead of
 `Peak RAM and GPU memory are unmeasured.` (#6464).
 Qwen4 needs `--tokenizer-mode hf`. CUDA catalogs with PLE use `--engram-config '{"disk_offload":true}'`.
 Use the tier record's `native_revision` for a Hugging Face pull with only

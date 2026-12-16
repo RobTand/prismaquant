@@ -3444,7 +3444,7 @@ def test_public_package_requires_a_public_mirror_of_the_priced_image(tmp_path, m
     assert mirror in card and QWEN4_IMAGE not in card and "org/base" in card
 
 
-def test_package_emits_serving_env_and_pinned_memory_receipt(tmp_path, monkeypatch):
+def test_package_emits_serving_env_and_pinned_memory_receipt(tmp_path, monkeypatch, capsys):
     spec = _make_campaign(tmp_path, monkeypatch, pure_text=True)
     # First package cleanly to read the flagship tier's exact resident_bytes.
     base_root = _package(tmp_path, spec, "base")
@@ -3467,7 +3467,7 @@ def test_package_emits_serving_env_and_pinned_memory_receipt(tmp_path, monkeypat
     assert index["serving_env"] == {"VLLM_USE_BREAKABLE_CUDAGRAPH": "0"}
     assert index["enforce_eager"] is False
     assert index["memory_receipts"] == {flagship: dict(
-        receipt_sha256=ref["sha256"], peak_gpu_bytes=resident + (2 << 30),
+        receipt_sha256=ref["sha256"], enforce_eager=False, peak_gpu_bytes=resident + (2 << 30),
         peak_gpu_reserved_bytes=resident + (3 << 30), peak_host_bytes=5 << 30,
     )}
     assert index["tiers"][flagship]["peak_gpu_bytes"] == resident + (2 << 30)
@@ -3494,6 +3494,22 @@ def test_package_emits_serving_env_and_pinned_memory_receipt(tmp_path, monkeypat
     verify_revision_trees(eager_root, spec=tmp_path / "cg_eager.json")
     assert _open(eager_root).index["enforce_eager"] is True
     assert "--enforce-eager" in (eager_root / "main" / REVISION_README).read_text()
+    # Package-spec engine_options.compilation_config disables eager and emits --compilation-config; conflicts/unknowns fail closed.
+    comp_spec = spec | dict(engine_options={"compilation_config": {"mode": "NONE", "cudagraph_mode": "FULL_DECODE_ONLY"}})
+    comp_root = _package(tmp_path, comp_spec, "cg_comp")
+    verify_revision_trees(comp_root, spec=tmp_path / "cg_comp.json")
+    assert _open(comp_root).index["enforce_eager"] is False
+    comp_md = (comp_root / "main" / REVISION_README).read_text()
+    assert "--compilation-config" in comp_md and "--enforce-eager" not in comp_md
+    with pytest.raises(ValueError, match="launch settings differ"):
+        verify_revision_trees(comp_root, spec=tmp_path / "base.json")
+    capsys.readouterr()
+    with pytest.raises(SystemExit, match="2"):
+        _package(tmp_path, spec | dict(engine_options={"unknown_flag": 1}), "bad_opt")
+    assert "unknown spec engine option" in capsys.readouterr().err
+    with pytest.raises(SystemExit, match="2"):
+        _package(tmp_path, spec | dict(engine_options={"compilation_config": {"mode": "NONE"}}, enforce_eager=True), "bad_conflict")
+    assert "conflicts with compilation_config" in capsys.readouterr().err
 
 
 def _reject_hydration(*args):
