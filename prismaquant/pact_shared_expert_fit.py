@@ -9,10 +9,12 @@ delta_weight = Delta_D_row.T and d_new = d_old + delta_weight minimize
 """
 from __future__ import annotations
 
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, replace
 from math import isfinite
 import os
 from pathlib import Path
+from sys import float_info
 from tempfile import NamedTemporaryFile
 
 import torch
@@ -31,7 +33,7 @@ class SharedExpertFitConfig:
 
     def __post_init__(self):
         for key, value in vars(self).items():
-            require(type(value) in (int, float) and isfinite(value) and value >= 0,
+            require(type(value) in (int, float) and 0 <= value <= float_info.max,
                     f"{key} must be finite and nonnegative")
 
 
@@ -172,7 +174,7 @@ class SharedExpertNormalEquations:
         require(all(map(isfinite, (low, high, ridge))), "non-finite Gram spectrum or ridge")
         gram.diagonal().add_(ridge)
         factor, info = torch.linalg.cholesky_ex(gram)
-        if not info.item() and (ridge or low > 0):
+        if info.item() == 0 and (ridge > 0 or (low > 0 and self.token_count >= len(gram))):
             correction = torch.cholesky_solve(self.rhs, factor)
             solver = "cholesky"
         elif not ridge and high == 0:
@@ -234,12 +236,13 @@ def fit_shared_expert(d_old, x=None, residual=None, *, teacher_out=None, student
     return replace(result, d_quant=quant, diagnostics=diagnostics)
 
 
-def _publish_fit(path, write):
+@contextmanager
+def _fit_output(path):
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=path.parent, delete=False) as handle:
         temp = Path(handle.name)
     try:
-        write(temp)
+        yield temp
         os.replace(temp, path)
     finally:
         temp.unlink(missing_ok=True)
@@ -271,14 +274,15 @@ def main(argv=None):
     result = fit_shared_expert(old, equations=read_batch(args.train),
                                eval_equations=read_batch(args.eval) if args.eval else None, config=config)
     weights[args.weight_key] = result.d_new
-    if args.receipt:
-        require(args.receipt.resolve() != args.output.resolve(), "receipt and output paths must differ")
-        receipt = dict(schema=SCHEMA, weight_key=args.weight_key, shape=list(old.shape), dtype=str(old.dtype),
-                       config=asdict(config), diagnostics=result.diagnostics.to_dict())
-        text = json.dumps(receipt, indent=2, sort_keys=True, allow_nan=False)
-    _publish_fit(args.output, lambda path: save_file(weights, path))
-    if args.receipt:
-        _publish_fit(args.receipt, lambda path: path.write_text(text))
+    with (_fit_output(args.receipt) if args.receipt else nullcontext()) as path:
+        if path is not None:
+            require(args.receipt.resolve() != args.output.resolve(), "receipt and output paths must differ")
+            receipt = dict(schema=SCHEMA, weight_key=args.weight_key, shape=list(old.shape), dtype=str(old.dtype),
+                           config=asdict(config), diagnostics=result.diagnostics.to_dict())
+            with path.open("w", encoding="utf-8") as stream:
+                json.dump(receipt, stream, indent=2, sort_keys=True, allow_nan=False)
+        with _fit_output(args.output) as temp:
+            save_file(weights, temp)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ from itertools import chain, groupby
 from math import isfinite, prod
 from os.path import commonprefix
 from pathlib import Path
+from sys import float_info
 import re
 
 from .activation_operators import (
@@ -534,13 +535,18 @@ def wire_scale_policy(plan, *requests):
 RECOMMENDED_LDLQ_SIGMA = {"dense": 0.05, "routed_moe": 1.0}
 
 
+def _finite_wire_number(value):
+    # Check the range before converting a JSON integer that could overflow float().
+    return type(value) in (int, float) and abs(value) <= float_info.max
+
+
 def wire_damping_policy(plan, *requests):
     """Read the per-topology LDLQ sigma from the plan. Requests can echo the planned value. Absent means Tessera's default."""
     def normal(value):
         if value == "role_aware":
             return dict(RECOMMENDED_LDLQ_SIGMA)
         require(isinstance(value, dict) and value and value.keys() <= RECOMMENDED_LDLQ_SIGMA.keys()
-                and all(type(v) in (int, float) and isfinite(v) and v > 0 for v in value.values()),
+                and all(_finite_wire_number(v) and v > 0 for v in value.values()),
                 "ldlq_sigma must be role_aware or a positive sigma per dense and routed_moe")
         return {k: float(v) for k, v in value.items()}
 
@@ -580,7 +586,7 @@ def require_export_damping(plan, manifest, *requests):
             require(key not in aware, f"unexpected export {key}")
             continue
         value = aware.get(key)
-        require(type(value) in (int, float) and isfinite(value) and value > 0 and float(value) == expected,
+        require(_finite_wire_number(value) and value > 0 and float(value) == expected,
                 f"export {key} {value!r} differs from the planned {expected!r}")
 
 
@@ -666,7 +672,7 @@ def wire_window_policy(plan, *requests):
         threshold = options.get("window_source_kurtosis_threshold")
         policy = {} if source == WINDOW_SOURCE_GAUSSIAN else {"window_source": source}
         if threshold is not None:
-            require(source.startswith("auto") and type(threshold) in (int, float) and isfinite(threshold),
+            require(source.startswith("auto") and _finite_wire_number(threshold),
                     "window_source_kurtosis_threshold requires a finite number and an auto window_source")
             if threshold != DEFAULT_WINDOW_SOURCE_KURTOSIS_THRESHOLD:
                 policy["window_source_kurtosis_threshold"] = float(threshold) or 0.0
@@ -703,7 +709,7 @@ def require_window_fields(record, expected, where):
             continue
         value = record.get(key)
         valid = (type(value) is str and value == expected[key] if key == "window_source" else
-                 type(value) in (int, float) and isfinite(value) and float(value) == expected[key])
+                 _finite_wire_number(value) and float(value) == expected[key])
         require(valid, f"{where} {key} differs from the planned {expected[key]!r}")
 
 
