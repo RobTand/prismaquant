@@ -19,6 +19,7 @@ _FORMAT = re.compile(r"(TESSERA_(?:BF16_K1|E4M3_K1|E2M1_K2))_R([1-9][0-9]*)(?:_S
 PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
 MAX_ROUTED_CLASSES = 8
 OPTIONAL_HEADS = ("vision", "mtp")
+WINDOW_POLICY_KEYS = ("window_source", "window_source_kurtosis_threshold")
 QWEN_VL = frozenset(arch for spec in declared_checkpoint_capabilities() if spec.serving.require_mtp_wire_lookup
                     for arch in spec.serving.vision_architectures)
 MTP_COUNTS = ("mtp_num_hidden_layers", "num_mtp_layers", "num_nextn_predict_layers")

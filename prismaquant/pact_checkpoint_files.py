@@ -16,7 +16,7 @@ from .pact_campaign_roles import (
     MCW1_FAMILY, block_format_key, mixed_representative, censused_embedding_owner, censused_head_owner, mcw1_module_format,
     modeled_roles_digest, module_role_formats, role_expert_metadata, is_embedding_weight, optional_component,
     require_distinct_block_owners, routed_rungs, tie_word_embeddings_flags, tessera_supports_embed_placement,
-    tessera_supports_mcw1_embedding, tier_admits, validate_serving_targets,
+    WINDOW_POLICY_KEYS, tessera_supports_mcw1_embedding, tier_admits, validate_serving_targets,
 )
 from .pact_embedding import (
     HOST_BF16_FORMAT, RAW_EMBEDDING_FORMATS, host_pinned_record, lookup_bytes, mcw1_unit_rank_bytes, module_carry_bytes,
@@ -1056,6 +1056,7 @@ def checkpoint_documents(catalog, choice, recipe, config, args, draft_layers, si
         if size := host[row["rank"]]:
             row["host_resident_bytes"] = size
     manifest = {key: evidence[key] for key in ("git", "source", "serving_gate", "requires_lanes")}
+    manifest.update({key: evidence[key] for key in WINDOW_POLICY_KEYS if key in evidence})
     if record:
         manifest["shared_alphabets"] = record
     if pinned:

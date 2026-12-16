@@ -30,6 +30,7 @@ from .tessera_export_surface import tessera_surface
 from .pact_campaign_io import NEW_CAMPAIGN_EXPERTS, TEACHER_REFERENCE_MODES, campaign_experts, campaign_json, placement_feasible, read_pin, require, role_digest, wire_roles, write
 from .pact_campaign_roles import (
     MCW1_FAMILY, MTP_COUNTS, QWEN_VL, censused_embedding_owner, censused_head_owner, format_lane, is_embedding_weight,
+    WINDOW_POLICY_KEYS as WINDOW_POLICY_KEYS,
     mcw1_module_format, module_role_formats, optional_component, require_distinct_block_owners, resolve_platform_tier,
     tessera_supports_embedding_cached_export, tessera_supports_mcw1_embedding, tessera_supports_mtp_export,
     tessera_supports_qwen4_mtp_wires, tie_word_embeddings_flags, tier_admits,
@@ -617,7 +618,6 @@ def require_wire_damping(plan, catalog):
                         f"{unit}: wire ldlq_sigma {sigma!r} differs from the planned {want!r}")
 
 
-WINDOW_POLICY_KEYS = ("window_source", "window_source_kurtosis_threshold")
 WINDOW_SOURCE_GAUSSIAN = "gaussian"
 WINDOW_SOURCE_STUDENT_T5 = "student_t5"
 WINDOW_SOURCE_LAPLACE = "laplace"

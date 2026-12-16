@@ -27435,6 +27435,7 @@ The pinned 1.89 producer refuses unsupported options. The serving pin and gates 
 Each role binds these settings in `identity.recipe` when `body` is `window` and either `plane` is `channel` or `sigma` is non-null.
 Other recipes require Gaussian or an automatic list that includes Gaussian. They omit both fields. Embeddings always use Gaussian.
 Wire joins check the recorded fields. Export and its consumers check the manifest and reject conflicting request values.
+The catalog and each native checkpoint manifest retain the export's nondefault window fields.
 
 The offline command `python -m prismaquant.pact_shared_expert_fit` fits the shared down projection with fixed routes.
 Supply `--weights`, `--weight-key`, `--train`, and `--output`. Use `--eval` and `--receipt` for held-out error measurements.

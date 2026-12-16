@@ -18,7 +18,7 @@ from .pact_campaign_report import (
 )
 from .pact_campaign_roles import (
     block_format_key, mixed_representative, optional_component, qwen4_mtp_shares_vocab, tessera_supports_embed_placement,
-    tessera_supports_mcw1_embedding, validate_serving_targets,
+    WINDOW_POLICY_KEYS, tessera_supports_mcw1_embedding, validate_serving_targets,
 )
 from .pact_checkpoint_catalog import (
     CONFIG, HEADS, INDEX, INDEX_SCHEMA, LICENSE_FILE, LOADER_FILES, MANIFEST, REVISION_README, SCHEMA,
@@ -116,7 +116,6 @@ def _put_shard(root, recipe, name, parts, *, modules=None, groups=None, frozen=N
 
 def _producer_evidence(doc, plan, topology, binding):
     from tessera.resident_pricing import is_rdna_pricing_backend
-    from .pact_campaign_plan import WINDOW_POLICY_KEYS
 
     gate = doc["serving_gate"]
     require(not any(gate[key] for key in ("allow_unserveable", "allow_unrouted", "unserveable_overrides",
