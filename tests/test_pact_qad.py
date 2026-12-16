@@ -295,6 +295,36 @@ def test_subnormal_tail_and_zero_tail():
     torch.testing.assert_close(torch.autograd.grad(loss, student)[0], torch.tensor([[.25, -.125, -.125]]))
     one = replace(teacher, log_probs=torch.zeros(1, 1), tail_mass=torch.zeros(1))
     assert qad.forward_kl_loss(student, one) == 0
+    with pytest.raises(ValueError, match="QAD refused: empty student logits"):
+        qad.forward_kl_loss(torch.empty(0, 2), qad.TopKTail(torch.empty(0, 1, dtype=torch.long),
+                                                            torch.empty(0, 1), torch.empty(0)))
+
+
+@pytest.mark.parametrize("values", [[0., 0.], [1., 1., 1.], [0., -18.], [0., -100.]])
+def test_stable_log_softmax_and_topk_kl_gradients_on_ties(values):
+    z32 = torch.tensor([values], dtype=torch.float32, requires_grad=True)
+    z64 = torch.tensor([values], dtype=torch.float64, requires_grad=True)
+    out32 = qad.stable_log_softmax(z32, dim=-1)
+    out64 = torch.nn.functional.log_softmax(z64, dim=-1)
+    weights = torch.linspace(-0.7, 0.9, len(values), dtype=torch.float64).unsqueeze(0)
+    g32 = torch.autograd.grad((out32 * weights.float()).sum(), z32)[0]
+    g64 = torch.autograd.grad((out64 * weights).sum(), z64)[0]
+    assert torch.isfinite(g32).all()
+    torch.testing.assert_close(g32, g64.float(), rtol=1e-6, atol=1e-6)
+    # Match forward_kl_loss TopKTail gradients, including zero gradient at the exact [0.5, 0.5] minimum on [0, 0].
+    s = torch.tensor([values], dtype=torch.float32, requires_grad=True)
+    p = torch.nn.functional.log_softmax(torch.tensor([values], dtype=torch.float64), dim=-1)
+    top, idx = p.topk(1, dim=-1)
+    tail = p.scatter(-1, idx, -torch.inf).logsumexp(-1).exp()
+    loss = qad.forward_kl_loss(s, qad.TopKTail(idx, top, tail, 1.), temperature=1.)
+    gs = torch.autograd.grad(loss, s)[0]
+    assert torch.isfinite(gs).all()
+    torch.testing.assert_close(gs, torch.zeros_like(gs), rtol=0, atol=1e-7)
+    if values == [0., 0.]:
+        skew = qad.forward_kl_loss(
+            s, qad.TopKTail(torch.tensor([[0]]), torch.tensor([[0.25]], dtype=torch.float64).log(),
+                            torch.tensor([0.75], dtype=torch.float64), 1.), temperature=1.)
+        torch.testing.assert_close(torch.autograd.grad(skew, s)[0], torch.tensor([[0.25, -0.25]]), rtol=0, atol=1e-7)
 
 
 def test_checkpoint_and_accumulation_match_combined_batch():

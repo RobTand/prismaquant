@@ -100,9 +100,10 @@ def stable_log_softmax(logits: Tensor, *, dim: int = -1) -> Tensor:
     """Log-softmax via log1p(sum_{j != argmax} exp(z_j - max)) to avoid 1 + eps cancellation."""
     if logits.size(dim) == 1:
         return torch.zeros_like(logits)
-    peak = logits.amax(dim=dim, keepdim=True)
+    top = logits.argmax(dim=dim, keepdim=True)
+    peak = logits.gather(dim, top)
     shifted = logits - peak
-    rest = shifted.scatter(dim, logits.argmax(dim=dim, keepdim=True), -torch.inf).logsumexp(dim=dim, keepdim=True)
+    rest = shifted.scatter(dim, top, -torch.inf).logsumexp(dim=dim, keepdim=True)
     return shifted - torch.nn.functional.softplus(rest, threshold=40.0 if logits.dtype == torch.float64 else 20.0)
 
 
@@ -120,6 +121,7 @@ def forward_kl_loss(student_logits: Tensor, teacher: Tensor | TopKTail, *, tempe
         return result if mask is None else result[mask]
 
     raw_s = valid(student_logits)
+    require(raw_s.numel() > 0, "empty student logits")
     if isinstance(teacher, TopKTail):
         k = teacher.indices.size(-1)
         vocab = raw_s.size(-1)
