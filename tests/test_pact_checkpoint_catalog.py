@@ -4239,8 +4239,10 @@ def test_mcw1_frame_audit_reads_each_rank_carry_from_the_unit():
             audit(module([16, 8]), pack_fused([("embed_tokens", 96, bytes(bad))]))
 
 
-def _d12_mcw1_wire():
-    """Tessera D12 (RobTand/tessera#3181, merged at de70cf9d617b) as published: the stdlib MCW1 v1.4 container."""
+def _d12_mcw1_wire(monkeypatch):
+    """Tessera D12 (RobTand/tessera#3181, merged at de70cf9d617b) as published: the stdlib MCW1 v1.4 container.
+
+    Its dataclasses read their module while it executes, so the module is in ``sys.modules`` only then."""
     import gzip
     import json
     import types
@@ -4251,7 +4253,9 @@ def _d12_mcw1_wire():
     assert bytes_sha256hex(source.encode()) == doc["sha256"]
     module = types.ModuleType("tessera.mcw1_wire")
     module.__package__ = "tessera"
-    exec(compile(source, "tessera/mcw1_wire.py", "exec"), module.__dict__)
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, module.__name__, module)
+        exec(compile(source, "tessera/mcw1_wire.py", "exec"), module.__dict__)
     return module
 
 
@@ -4270,7 +4274,7 @@ def test_mcw1_units_parse_and_price_as_merged_d12_does(monkeypatch, fmt, shape, 
     from prismaquant.pact_embedding import _mcw1_unit_fallback, lookup_bytes, mcw1_unit_rank_bytes, parse_mcw1_format
     from tests.pact_v2_fixtures import mcw1_unit
 
-    d12, spec, (rows, cols) = _d12_mcw1_wire(), parse_mcw1_format(fmt), shape
+    d12, spec, (rows, cols) = _d12_mcw1_wire(monkeypatch), parse_mcw1_format(fmt), shape
     unit = mcw1_unit(rows, cols, spec.kind, spec.k_hot, spec.k_cold, spec.split_row, carried)
     h = d12.parse_mcw1(unit).header  # D12 accepts each byte of the fixture unit, carry segments included
     assert _mcw1_unit_fallback(unit)[:6] == (h.N, h.D, h.kind, h.k_hot, h.k_cold, h.split_row) == (
