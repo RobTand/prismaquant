@@ -470,3 +470,122 @@ def test_rollback(tmp_path, exported):
         qad.distill_checkpoint(root, tmp_path / "bad", train, held, FIT, model_factory=Student, diag_sv_codec=CODEC)
     assert not (tmp_path / "bad").exists() and not list(tmp_path.glob(".qad-*"))
     assert snapshots == {p.name: p.read_bytes() for p in root.iterdir()}
+
+
+def test_packed_experts_cached_once_per_forward(monkeypatch):
+    from torch.nn.utils import parametrize
+
+    num_experts, inter, hidden = 8, 4, 6
+    seen_ptrs = []
+
+    class Experts(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_up_proj = nn.Parameter(torch.randn(num_experts, 2 * inter, hidden))
+            self.down_proj = nn.Parameter(torch.randn(num_experts, hidden, inter))
+
+        def forward(self, x, *, fail=False):
+            seen_ptrs.clear()
+            out = torch.zeros_like(x)
+            for i in range(num_experts):
+                if fail and i == 3:
+                    raise RuntimeError("boom")
+                gu = self.gate_up_proj[i]
+                dn = self.down_proj[i]
+                seen_ptrs.append((gu.untyped_storage().data_ptr(), dn.untyped_storage().data_ptr()))
+                gate, up = nn.functional.linear(x, gu).chunk(2, dim=-1)
+                out = out + nn.functional.linear(gate * up, dn)
+            return out
+
+    model = nn.Module()
+    model.experts = Experts()
+    base_gu = model.experts.gate_up_proj.detach().clone()
+    base_dn = model.experts.down_proj.detach().clone()
+
+    def mk_slot(expert, attr, selector, rows, offset=0):
+        return diag.DiagSvSlot("experts", 0, f"e{expert}.wire", 0, selector, rows, f"experts.{attr}", rows, offset,
+                               dict(expert=expert, selector=selector, transpose=False), torch.ones(rows, dtype=torch.float16))
+
+    # Mix tuned experts (0, 2, 5, 7) with skipped experts (1, 3, 4, 6) and include 3-D row_offset > 0.
+    slots = [
+        mk_slot(0, "gate_up_proj", "first_half", inter),
+        mk_slot(2, "gate_up_proj", "first_half", 2, offset=0),
+        mk_slot(2, "gate_up_proj", "first_half", 2, offset=2),
+        mk_slot(5, "gate_up_proj", "second_half", inter),
+        mk_slot(7, "down_proj", "whole", hidden),
+    ]
+    controller = diag.DiagSvController(slots)
+    scales = [
+        torch.tensor([1.2, 0.8, 1.5, 0.7]),
+        torch.tensor([1.1, 0.9]),
+        torch.tensor([1.4, 0.6]),
+        torch.tensor([0.5, 1.3, 0.9, 1.6]),
+        torch.tensor([1.2, 0.7, 1.1, 0.8, 1.3, 0.9]),
+    ]
+    with torch.no_grad():
+        for active, vals in zip(controller.active, scales, strict=True):
+            active.copy_(vals)
+
+    calls = {}
+    orig_forward = diag._RowScaleParam.forward
+
+    def counted(self, weight):
+        calls[tuple(weight.shape)] = calls.get(tuple(weight.shape), 0) + 1
+        return orig_forward(self, weight)
+
+    monkeypatch.setattr(diag._RowScaleParam, "forward", counted)
+    x = torch.randn(3, hidden, requires_grad=True)
+    with controller.attached(model):
+        y = model.experts(x)
+        assert calls == {(num_experts, 2 * inter, hidden): 1, (num_experts, hidden, inter): 1}
+        assert len(seen_ptrs) == num_experts and len(set(seen_ptrs)) == 1
+        y.sum().backward()
+        ref_grads = [p.grad.clone() for p in controller.active]
+        assert all(g.abs().sum() > 0 for g in ref_grads)
+
+        # Verify numerical output matches independent row-scaled reference (skipped experts stay unscaled).
+        ref_gu, ref_dn = base_gu.clone(), base_dn.clone()
+        ref_gu[0, :inter] *= scales[0][:, None]
+        ref_gu[2, :2] *= scales[1][:, None]
+        ref_gu[2, 2:inter] *= scales[2][:, None]
+        ref_gu[5, inter:] *= scales[3][:, None]
+        ref_dn[7] *= scales[4][:, None]
+        expected = sum(
+            nn.functional.linear(torch.prod(torch.stack(nn.functional.linear(x.detach(), ref_gu[i]).chunk(2, -1)), 0), ref_dn[i])
+            for i in range(num_experts)
+        )
+        assert torch.allclose(y.detach(), expected, atol=1e-5, rtol=1e-5)
+
+        # Verify cache is cleared between calls and recomputes once under non-reentrant checkpointing.
+        for p in controller.active:
+            p.grad = None
+        calls.clear()
+        y_ckpt = checkpoint(model.experts, x.detach().requires_grad_(True), use_reentrant=False)
+        assert calls == {(num_experts, 2 * inter, hidden): 1, (num_experts, hidden, inter): 1}
+        y_ckpt.sum().backward()
+        assert calls == {(num_experts, 2 * inter, hidden): 2, (num_experts, hidden, inter): 2}
+        assert all(torch.allclose(p.grad, g, atol=1e-5, rtol=1e-5) for p, g in zip(controller.active, ref_grads, strict=True))
+
+        # Verify updated active factors take effect on the next forward call.
+        with torch.no_grad():
+            controller.active[0].mul_(2.0)
+        assert not torch.allclose(model.experts(x.detach()), y.detach())
+
+        # Verify an exception inside forward still exits parametrize.cached() cleanly.
+        with pytest.raises(RuntimeError, match="boom"):
+            model.experts(x.detach(), fail=True)
+        assert parametrize._cache_enabled == 0 and not parametrize._cache
+        calls.clear()
+        model.experts(x.detach())
+        assert calls == {(num_experts, 2 * inter, hidden): 1, (num_experts, hidden, inter): 1}
+
+    assert "forward" not in model.experts.__dict__
+
+    # Verify a pre-existing instance-level forward override is preserved after detach.
+    def custom(inp):
+        return Experts.forward(model.experts, inp)
+
+    model.experts.forward = custom
+    with controller.attached(model):
+        model.experts(x.detach())
+    assert model.experts.__dict__["forward"] is custom

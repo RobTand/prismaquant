@@ -2,6 +2,7 @@
 from collections import defaultdict
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from functools import wraps
 from math import prod
 from pathlib import Path
 
@@ -33,8 +34,8 @@ def _has_channel_release(blob: bytes) -> bool:
     from tessera.planes import PlaneKind
 
     manifest = parse_head(blob).manifest
-    return (manifest.scale_plane.kind is ScalePlaneKind.CHANNEL
-            and manifest.plane(PlaneKind.RELEASE).element_count > 0)
+    plane = manifest.plane(PlaneKind.RELEASE)
+    return manifest.scale_plane.kind is ScalePlaneKind.CHANNEL and plane is not None and plane.element_count > 0
 
 
 def wire_members(root, modules, mapping, *, only=None):
@@ -128,6 +129,24 @@ class _RowScaleParam(nn.Module):
         return weight * scale.view(self.shape).to(weight.dtype)
 
 
+def _cache_module_forward(stack: ExitStack, module: nn.Module) -> None:
+    """Reuse each 3-D parametrized expert tensor across routed accesses in one forward call."""
+    had_own = "forward" in module.__dict__
+    previous = module.__dict__.get("forward")
+    original = module.forward
+
+    @wraps(original)
+    def cached_forward(*args, **kwargs):
+        with parametrize.cached():
+            return original(*args, **kwargs)
+
+    module.forward = cached_forward
+    if had_own:
+        stack.callback(setattr, module, "forward", previous)
+    else:
+        stack.callback(delattr, module, "forward")
+
+
 class DiagSvController:
     """Keep FP32 optimizer state separate from the factors used by autograd."""
     def __init__(self, slots, device="cpu"):
@@ -143,13 +162,19 @@ class DiagSvController:
         for slot, active in zip(self.slots, self.active, strict=True):
             groups[slot.param_key].append((slot, active))
         with ExitStack() as stack:
+            packed = {}
             for key, group in groups.items():
                 name, _, attr = key.rpartition(".")
                 module = model.get_submodule(name)
                 require(not parametrize.is_parametrized(module, attr), f"already parametrized at {key}")
-                transform = _RowScaleParam(getattr(module, attr), group)
+                weight = getattr(module, attr)
+                transform = _RowScaleParam(weight, group)
                 parametrize.register_parametrization(module, attr, transform)
                 stack.callback(parametrize.remove_parametrizations, module, attr, leave_parametrized=False)
+                if weight.ndim == 3:
+                    packed[id(module)] = module
+            for module in packed.values():
+                _cache_module_forward(stack, module)
             yield
 
     @torch.no_grad()
