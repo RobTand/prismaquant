@@ -27392,6 +27392,36 @@ QAD decodes changed frames again to measure KL with the final BF16 weights.
 The receipt binds the loader files and weight content. Publication requires a strict decrease in held-out KL after rounding to checkpoint precision.
 This screen does not measure served KL. The new checkpoint needs independent serving and release checks.
 
+**On-policy MTP distillation (#6463, research only).** Run this step on a materialized Tessera checkpoint that contains its MTP sidecar.
+
+```sh
+python3 -B -m prismaquant.pact_qad_mtp BASE NEW --train FIT --held-out EVAL --steps 100 --teacher-top-k 64
+```
+
+Each split directory has the `write_trace` layout: `manifest.json` pins `ids.safetensors` with `ids_file_sha256`.
+`bind_ids` checks the rows, and each `row_sha256` is the sample ID. The two splits must not share a row.
+The ids file can also hold the boolean `valid_mask` (one fewer column) and `completion_mask` (same shape as `input_ids`).
+There is no external teacher. The frozen quantized body runs once per row on x_0..x_{L-2} without gradients.
+Hooks keep the output of its last decoder layer and the input of `lm_head`. `profile.mtp_body_hidden` selects the MTP input from them.
+Draft step t takes body state t and the embedding of x_{t+1}. Its target is body logit t+1, which predicts x_{t+2}.
+QAD scores `valid_mask[:, 1:]` and `completion_mask[:, 2:]`, intersected when both exist. A row needs L > 2 and one scored position.
+`mtp_draft.mtp_draft_hidden` calls the MTP module with three arguments, or with `position_embeddings` and `causal_mask` when its forward takes them.
+Hessian capture uses the same function.
+Without `--teacher-top-k`, the CPU cache holds V float32 logits for each scored position of each row.
+With `--teacher-top-k K`, the body's device computes the top K tokens in token chunks no larger than the resident logits.
+The cache keeps K tokens and one tail category at the training temperature. K must be below the vocabulary size.
+The profile gives `has_mtp()`, `mtp_source_prefix()` and `build_mtp_module()`. The command refuses a profile without them and a checkpoint without tensors under the prefix.
+The student loader registers the MTP module at its checkpoint prefix before the strict load. Only retained tensors under the prefix can train.
+A `--model-factory` body takes `input_ids=` and `use_cache=` and exposes `lm_head` and a decoder layer list that `layer_streaming._get_layer_list` finds.
+`--tune-diag-sv` adds the DIAG_SV slots of MTP wires only. Body wires keep their bytes, even when they have DIAG_SV.
+`pact_qad.publish_qad` stages, fits, writes, verifies and publishes for both commands.
+With the MTP scope, every tensor outside the prefix must keep its staged SHA-256 digest. The receipt records `body_tensors_identical`.
+The receipt (`prismaquant.pact_qad_mtp.receipt.v1`) records KL, greedy top-1 agreement and expected one-step acceptance sum_v min(p_body, p_draft) for both splits.
+It records them before training and after training, and after the reload of changed wires.
+These metrics use the scored logits of the KL pass, at `metrics_temperature` (the training temperature).
+With a top-k target, the tail category makes acceptance an upper bound: `accept_is_topk_upper_bound` is true.
+Publication requires a strict decrease in held-out draft KL. The catalog has no separate MTP checkpoint directory, so the command reads one combined checkpoint.
+
 Only an admitted proposal or a verified single-format control can win. A digest-pinned historical replay can retain other reference rows for comparison. The selector accepts `auto` or a finite nonnegative tail eta.
 Each priced projection must receive a nonzero cotangent in the fit population. Trial receipts pin the census for their rank and arm. Stage 2 checks token-window disjointness and phase coordinates across arms. The schedule and boundary receipt both price synchronous draws at the slowest rank for each draw. The exporter cuts each parent frame with the Tessera TP slicer. Before starting vLLM, each multi-rank measurement repeats the cut on the mounted checkpoint and verifies the frame size, parent digest, rank digest and ordered role hashes.
 Calibration can supply source token spans in the `source_token_spans` JSON metadata of both pinned ID tensors or in one pinned `source_token_spans` file. The file maps each split to its `ids_sha256` and `rows`. Each row names its `corpus`, `document`, inclusive token `start` and exclusive `end`. Stage 2 rejects fit/gate overlap within a document and incomplete or conflicting coordinates.

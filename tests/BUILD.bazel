@@ -11358,6 +11358,24 @@ pq_py_library(
     ],
 )
 
+pq_py_test(
+    name = "test_pact_qad_mtp",
+    path = "tests/test_pact_qad_mtp.py",
+    library = ":test_pact_qad_mtp_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_student_t_lib",
     srcs = [
@@ -16799,6 +16817,32 @@ pq_py_library(
         ":staged_native_fixtures",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "test_pact_qad_mtp_lib",
+    srcs = [
+        "test_pact_qad_mtp.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/model_profiles/__init__",
+        "//:prismaquant/model_profiles/qwen4_exp",
+        "//:prismaquant/on_policy_verify",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/pact_checkpoint_files",
+        "//:prismaquant/pact_qad",
+        "//:prismaquant/pact_qad_diag_sv",
+        "//:prismaquant/pact_qad_mtp",
+        "//:prismaquant/shipcard",
+        "//:prismaquant/tensor_digests",
+        ":pact_qad_fixtures",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
         "@pq_pip//torch",
     ],
 )
