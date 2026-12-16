@@ -4140,8 +4140,14 @@ def test_mcw1_catalog_packages_encoded_carries_and_v89_refuses(tmp_path, monkeyp
         return validate(scheme, name, **kwargs)
     monkeypatch.setattr(roles, "_tessera_mcw1_embedding_capable", lambda: True)
     monkeypatch.setattr(scheme_module, "validate_tessera_scheme", c11_validate)
-    _, _, frontier, _ = catalog_frontier(tmp_path, spec["variants"]["blackwell"])
+    prices, schedule, frontier, _ = catalog_frontier(tmp_path, spec["variants"]["blackwell"])
     assert {p["assignment"][owner] for p in frontier["points"]} == {k5, k7, "BF16"}
+    # Release sharing prices each MCW1 lookup by its rate, without a Tessera catalog lane.
+    from prismaquant.pact_release_schedule import share_releases
+    policy = dict(budgets=[dict(name=fmt.lower(), resident_bytes=gb_bytes("18") + exact[fmt][0]) for fmt in (k5, k7)])
+    report = share_releases(policy, schedule, _json(tmp_path / "wires.json")["catalog"], plan,
+                            members=prices["members"], frames=prices["frames"])
+    assert [r["formats"][owner] for r in report["independent"]["releases"]] == [k5, k7]
     root = _package(tmp_path, spec)
     verify_revision_trees(root, spec=tmp_path / "hf.json")
     catalog, recipe = _open(root), _json(root / "catalog" / SERVING)

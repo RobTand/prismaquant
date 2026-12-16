@@ -940,6 +940,7 @@ def wire_embedding(spec, base, output, *, device="cuda"):
 
         ``tessera_supports_mcw1_embedding`` checks each name that this seam calls. Stage 0 priced a kind 1 body by
         its rate target; the frame records the encoded carries that each later stage prices to 0 B."""
+        from tessera.cached_unit import encoder_source_sha256
         from tessera.mcw1 import encode_mcw1
         from tessera.tensor_digest import tensor_identity
 
@@ -949,7 +950,8 @@ def wire_embedding(spec, base, output, *, device="cuda"):
         blob = bytes(exported.blob)
         frame, _, info, _ = pack_embedding(exported, embedding, fit_tp=tp, stock_twin=False, shared_tables={})
         record = dict(file=f"embedding-{fmt}.tessera", blob_sha256=bytes_sha256hex(blob), blob_bytes=len(blob),
-                      identity=dict(unit=owner, source=tensor_identity(weight), recipe=mcw1_plan_entry(fmt)),
+                      identity=dict(unit=owner, source=tensor_identity(weight), recipe=mcw1_plan_entry(fmt), calibration=None,
+                                    encoder_source_sha256=encoder_source_sha256()),
                       stored_blob_bytes=info["roles"][0]["blob_bytes"])
         info["roles"][0]["cached_blob_sha256"] = record["blob_sha256"]
         record["frame"] = proof = sidecar_frame_identity(info | dict(source_module=owner),

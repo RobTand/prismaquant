@@ -5,10 +5,16 @@ from .commingling_receipt import expert_role_indices
 from .digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
 from .pact_campaign_plan import sidecar_formats
 from .pact_campaign_roles import block_format_key, format_lane
-from .pact_embedding import RAW_EMBEDDING_FORMATS
+from .pact_embedding import MCW1_FAMILY, RAW_EMBEDDING_FORMATS, is_mcw1_format, parse_mcw1_format
 from .pact_release_master import ReleaseMaster
 from .pact_release_sharing import ReleaseBlock, ReleaseOption
 from .pact_wire_catalog import catalog_roles
+
+
+def _release_rate(fmt):
+    """An MCW1 lookup has no catalog lane: its rate is the kind 1 target, or k/2 label bits per weight."""
+    spec = parse_mcw1_format(fmt)
+    return MCW1_FAMILY, spec.q256 or 128 * max(spec.k_hot, spec.k_cold)
 
 
 def measured_class_count(units, formats):
@@ -73,7 +79,7 @@ def _release_problem(policy, schedule, catalog, plan, *, members, frames):
                 rates = (("TESSERA_BF16_K1", 4096),)
                 roles = [(codec.sha256([frames[f"{label}/{name}"]["source_sha256"], name, label]), row["wire_bytes"])]
             else:
-                rates = tuple((family, q) for family, _, q in map(format_lane, formats))
+                rates = tuple(_release_rate(fmt) if lookup and is_mcw1_format(fmt) else format_lane(fmt)[::2] for fmt in formats)
                 roles = [(r["blob_sha256"], r["blob_bytes"]) for unit, fmt in zip(units, formats)
                          for r in catalog_roles(catalog, fmt, unit)]
             # Equal frames share ordered role content, geometry from the same block, rates and length.

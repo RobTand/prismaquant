@@ -11133,6 +11133,41 @@ def test_mcw1_wire_embedding_binds_encoded_carries_and_v89_refuses(tmp_path, mon
         assert row["identity"]["recipe"] == mcw1_plan_entry(fmt) and row["identity"]["unit"] == EMB
         assert file_sha256hex(directory / row["file"]) == row["blob_sha256"] == row["source_wire_sha256"]
         assert (exact != emb["resident_bytes_by_rank"][fmt]) == (fmt == MCW1_K7)
+    # Stage 1 B2 decodes the wire through Tessera's unit reader (C11 reads the MCW1 container) against the same source.
+    import subprocess
+    import tessera.unit_artifact as unit_artifact
+    from prismaquant.pact_campaign_io import embedding_catalog
+    from prismaquant.pact_campaign_wire import scored_wires
+    wired = dict(spec, embedding_wire=dict(ref, path=str(directory / ref["path"])))
+    assert embedding_catalog(read_pin(tmp_path, spec["plan_inputs"]), wired, tmp_path)[1] == catalog
+    source = load_file(Path(plan["model"]) / "model.safetensors")[key]
+    decoded = []
+    with monkeypatch.context() as patch:
+        patch.setattr(unit_artifact, "read_unit_artifact",
+                      lambda raw, device=None: decoded.append(bytes(raw)) or torch.zeros(*shape, device=device))
+        renders, cells = scored_wires({EMB: source}, [MCW1_K7], directory, catalog, {EMB: key}, {})
+    assert decoded == [(directory / catalog[MCW1_K7][EMB]["file"]).read_bytes()]
+    assert cells[EMB][MCW1_K7] == dict(shape=shape, wire_sha256=catalog[MCW1_K7][EMB]["blob_sha256"])
+    # export-arm stages the encoded MCW1 unit, fits it to the TP ranks and writes the MCW1 plan entry.
+    joined = read_pin(tmp_path, arm["catalog"])
+    joined["catalog"].update(catalog)
+    export = dict(arm, catalog=put("mcw1-joined", joined), embedding_wire=wired["embedding_wire"])
+    exported = []
+
+    def exporter(cmd, **kwargs):
+        exported.append((cmd, json.loads(Path(cmd[cmd.index("--plan-json") + 1]).read_bytes()),
+                         json.loads(Path(cmd[cmd.index("--cached-units") + 1]).read_bytes())))
+        raise RuntimeError("exporter")
+    with monkeypatch.context() as patch:
+        patch.setattr(serving_plan, "validate_serving_plan", c11_validate)
+        patch.setattr(subprocess, "run", exporter)
+        export_plan(export, tmp_path, tmp_path / "c11-arm")
+        with pytest.raises(RuntimeError, match="exporter"):
+            export_arm(export, tmp_path, tmp_path / "c11-arm")
+    (cmd, planned, cached), = exported
+    assert cmd[cmd.index("--fit-tp-size") + 1] == "1" and planned[key] == mcw1_plan_entry(MCW1_K7)
+    unit = cached["units"][EMB]
+    assert unit["identity"]["recipe"] == mcw1_plan_entry(MCW1_K7) and unit["blob_sha256"] == catalog[MCW1_K7][EMB]["blob_sha256"]
     # Stage 2 prices the encoded carries: the census and each lookup option hold them, to 0 B.
     exact = lookup_bytes(MCW1_K7, shape, 1, carry_blob_bytes_by_rank=[24])
     _, receipt, _ = _lookup_receipt(tmp_path, 1, 1, exact, "wired")
