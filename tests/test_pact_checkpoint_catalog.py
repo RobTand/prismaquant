@@ -3882,7 +3882,10 @@ def test_discrete_catalog_packages_a_host_pinned_lookup(tmp_path, monkeypatch):
     owner, host = FIXED.removesuffix(".weight"), 2048 * 256 * 2
     spec = _make_campaign(tmp_path, monkeypatch, embed_format=[BF + "_R1024", BF + "_R1536", "BF16"], unified_memory=False)
     _, _, frontier, _ = catalog_frontier(tmp_path, spec["variants"]["blackwell"])
-    assert {p["assignment"][owner] for p in frontier["points"]} == {HOST}  # 0 CUDA bytes at zero B2
+    # The host lookup has 0 CUDA bytes at zero B2; a Tessera lookup survives only on the wire axis.
+    assert min(frontier["points"], key=lambda p: (max(p["resident_by_rank"]), p["loss"]))["assignment"][owner] == HOST
+    assert all(p["wire_bytes"] > min(q["wire_bytes"] for q in frontier["points"]) for p in frontier["points"]
+               if p["assignment"][owner] == HOST)
     root = _package(tmp_path, spec)
     verify_revision_trees(root, spec=tmp_path / "hf.json")
     catalog, recipe = _open(root), _json(root / "catalog" / SERVING)
