@@ -10,7 +10,7 @@ from tessera.fused_frame import frame_bytes
 from .activation_operators import family_default_scale_group_k, validate_routed_formats
 from .digests import file_sha256hex, is_sha256hex
 from .pact_campaign_io import catalog_roles, require, role_digest
-from .pact_campaign_plan import assignment_tag, embedding_format_entry
+from .pact_campaign_plan import assignment_tag, embedding_format_entry, format_entry
 from .pact_embedding import (
     HOST_BF16_FORMAT, embedding_menu, has_variable_resident_bytes, is_raw_embedding_format, lookup_bytes, lookup_cost,
     lookup_wire_bytes, lookup_world_bytes, lookup_world_host_bytes, rank_bytes, stock_lookup_owners,
