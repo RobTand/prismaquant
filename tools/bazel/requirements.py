@@ -183,6 +183,9 @@ def main(argv=None):
         found = []
         for platform in PLATFORMS:
             found += problems(args.root, platform, (args.root / EXPORT.format(platform)).read_text(), frozen)
+        module = (args.root / 'MODULE.bazel').read_text()
+        if f'"{TESSERA.format(TESSERA_ARCHIVE[0])}"' not in module or f'"{TESSERA_ARCHIVE[1]}"' not in module:
+            found.append('MODULE.bazel @tessera_src needs the TESSERA_ARCHIVE URL and digest')
         if found:
             sys.exit('Bazel requirements drifted:\n' + '\n'.join(found) + f'\nFix: {FIX}')
         return 0

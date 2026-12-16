@@ -111,3 +111,27 @@ crate.from_cargo(
     manifests = ["//:rust/crates/pq-tessera-allocator-rs/Cargo.toml"],
 )
 use_repo(crate, "crates_pact_solve", "crates_alloc_candidates", "crates_catalog", "crates_graph", "crates_io", "crates_joint_quanta", "crates_measured_prices", "crates_rate_surface", "crates_shipcard", "crates_tessera_allocator")
+
+# The pinned Tessera (TESSERA_ARCHIVE in tools/bazel/requirements.py, whose --check compares
+# these lines): its tessera-wire-rs crate is the CPU wire engine tessera.native_wire requires.
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+http_archive(
+    name = "tessera_src",
+    build_file_content = """
+load("@rules_rust//rust:defs.bzl", "rust_shared_library")
+
+rust_shared_library(
+    name = "tessera_wire_rs",
+    srcs = glob(["rust/crates/tessera-wire-rs/src/*.rs"]),
+    crate_root = "rust/crates/tessera-wire-rs/src/lib.rs",
+    edition = "2024",
+    # As the fleet build: one cloud wave ran three PACT targets 7 % to 19 % faster than at opt-level 0.
+    rustc_flags = ["-Copt-level=3"],
+    visibility = ["//visibility:public"],
+    deps = ["@crates_io//:rayon"],
+)
+""",
+    sha256 = "c9d6906ae70f7f5a7ad7f36c3053091f43e378691e08f97dcb823b2ef86679a1",
+    strip_prefix = "tessera-d5fab08085aa2551cfaa8a69d392cc5c262f7fb9",
+    urls = ["https://github.com/RobTand/tessera/archive/d5fab08085aa2551cfaa8a69d392cc5c262f7fb9.tar.gz"],
+)

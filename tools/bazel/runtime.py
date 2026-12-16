@@ -14,6 +14,7 @@ GATE_ENVIRONMENT = {
     'NUMEXPR_NUM_THREADS': '1',
     'TORCHINDUCTOR_COMPILE_THREADS': '1',
     'MAX_JOBS': '1',
+    'RAYON_NUM_THREADS': '1',
     'CUDA_VISIBLE_DEVICES': '',
     'PYTEST_DISABLE_PLUGIN_AUTOLOAD': '1',
     'PRISMAQUANT_DISABLE_RTN_COMPILE': '1',
@@ -55,6 +56,8 @@ def gate_environment(environ, root, scratch):
 
 # //tools/bazel:rust_bins (tools/bazel/rust.bzl): each engine's runfiles path and SHA-256.
 RUST_BINS = '_main/tools/bazel/rust_bins.json'
+# //tools/bazel:tessera_wire_rs_bin: the wire engine of the pinned Tessera, named as Tessera's own Bazel names it.
+TESSERA_WIRE = '_main/tools/bazel/tessera_wire_rs_bin.json'
 
 
 def rust_engines(environ, private):
@@ -79,6 +82,17 @@ def rust_engines(environ, private):
     manifest = private / 'rust_bins_manifest.json'
     manifest.write_text(json.dumps({'schema': rust_env.MANIFEST_SCHEMA, 'arch': built['arch'], 'crates': crates}))
     return rust_env.load_rust_env(manifest)
+
+
+def tessera_wire(environ):
+    """TESSERA_WIRE_RS_BUILT and its SHA-256 for tessera.native_wire, which refuses to run without an engine."""
+    runfiles = environ.get('RUNFILES_DIR') or environ.get('TEST_SRCDIR')
+    if not runfiles or not Path(runfiles, TESSERA_WIRE).is_file():
+        return {}
+    entry = json.loads(Path(runfiles, TESSERA_WIRE).read_text())['crates']['tessera-wire-rs']
+    # An external repository's runfiles path starts with _main/../ in the manifest.
+    return {'TESSERA_WIRE_RS_BUILT': os.path.realpath(os.path.normpath(Path(runfiles, entry['path']))),
+            'TESSERA_WIRE_RS_BUILT_SHA256': entry['sha256']}
 
 
 def short_scratch(private):
@@ -134,6 +148,7 @@ def prepare_remote_test(root):
             link.symlink_to(script.resolve())
     variables = gate_environment(os.environ, root, scratch)
     variables.update(rust_engines(os.environ, Path(os.environ['TEST_TMPDIR']).resolve()))
+    variables.update(tessera_wire(os.environ))
     # Tests run python3, python and those scripts from PATH.
     variables['PATH'] = os.pathsep.join([str(environment / 'bin'), os.environ.get('PATH', '/usr/bin:/bin')])
     return scratch, variables
