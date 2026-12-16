@@ -307,8 +307,8 @@ def canonicalize_format(entry: dict | str | int) -> str:
             # and for legality by ``get_format`` (which parses the rung and
             # refuses an illegal one); this module stays a mapper.
             name = str(entry.get("tessera_format", ""))
-            from .activation_operators import base_rate_format
-            if not _TESSERA_FORMAT_NAME.fullmatch(base_rate_format(name)):
+            from .activation_operators import base_rate_format, is_mcw1_format
+            if not _TESSERA_FORMAT_NAME.fullmatch(base_rate_format(name)) or is_mcw1_format(name):
                 raise ValueError(f"unsupported tessera scheme: {entry!r}")
             if "activation_contract" in entry and not isinstance(entry["activation_contract"], str):
                 raise ValueError(f"invalid activation_contract for {name}")
@@ -376,7 +376,10 @@ def canonicalize_format(entry: dict | str | int) -> str:
     if isinstance(entry, str):
         value = entry.lower()
         base, separator, operator = entry.partition("@")
-        from .activation_operators import base_rate_format
+        from .activation_operators import base_rate_format, is_mcw1_format, parse_mcw1_format
+        if is_mcw1_format(entry.upper()):  # an E8 lookup body: the strict MCW1 grammar, never a scheme
+            parse_mcw1_format(entry.upper())
+            return entry.upper()
         if _TESSERA_FORMAT_NAME.fullmatch(base_rate_format(base.upper())):
             if separator:
                 return canonicalize_format({"data_type": "tessera", "tessera_format": base.upper(),
@@ -433,8 +436,11 @@ EMBEDDING_LOOKUP_OWNERS = ("model.embed_tokens", "model.language_model.embed_tok
 
 
 def require_embedding_owner_for_host_format(name: str, fmt: str) -> str:
-    if fmt == "BF16_HOST" and name not in EMBEDDING_LOOKUP_OWNERS:
-        raise ValueError(f"BF16_HOST is not an input embedding at {name}")
+    """A host lookup and an MCW1 body are input embedding formats only (Tessera WIRE.md D6)."""
+    from .activation_operators import is_mcw1_format
+
+    if (fmt == "BF16_HOST" or is_mcw1_format(fmt)) and name not in EMBEDDING_LOOKUP_OWNERS:
+        raise ValueError(f"{fmt} is not an input embedding at {name}")
     return fmt
 
 

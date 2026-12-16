@@ -26686,6 +26686,38 @@ TP-only producer fit with the EP placement that the export binding authenticates
 `embed-tokens-bf16_host.safetensors` with the source bytes. `describe` reports `embed_host_bytes` and counts it in
 `uma_bytes_with_cpu_offload`.
 
+**E8 row-gather lookup (`TESSERA_MCW1`, PQ #6458, Tessera C11/D12/F6, `WIRE.md` v1.4).** The input embedding can take
+an MCW1 body: FP16 row scales, `4k`-bit E8 labels per 8-weight block and, for `kind` 1, masked carries in 2048-weight
+tiles. The grammar is in `activation_operators` (stdlib only): `TESSERA_MCW1_K<k>_R<q256>` (`kind` 1, target
+`q256 / 256` bits per weight), `TESSERA_MCW1_K<k>_NC` (`kind` 0, no carries) and the two-band forms
+`TESSERA_MCW1_K<k_hot>_<k_cold>_S<split_row>_R<q256>` and `..._NC`, with `1 <= k <= 8`. `parse_mcw1_format` refuses each
+other `TESSERA_MCW1*` name. The `serving_plan.v1` entry is `mcw1_plan_entry(fmt)`: `{"body": "MCW1", "kind", "k"` or
+`"k_hot", "k_cold", "split_row"`, `"target_bpw"` only for `kind` 1, `"tp_axis": "column"}`, with no `grid`, `q256`,
+`passthrough` or `placement`. `pact_campaign_plan.embedding_format_entry` builds it for the lookup only;
+`format_entry` keeps `format_lane`, so a dense, routed, head, fixed or MTP menu refuses MCW1 (D6).
+`tier_admits(..., fixed=False)`, `layer_config` and `select_validated_frontier` refuse MCW1 at each other owner. The
+platform tiers map MCW1 to the BF16 family with `bf16_unquantized`, so each tier admits it. A tied vocabulary refuses
+it at plan time.
+Pricing is `pact_embedding.mcw1_rank_resident_bytes`, which uses `tessera.resident_pricing` when it defines the name.
+Each nonempty vocabulary rank holds `2 * n` scale bytes, one label buffer of `n` rows at `4 * ceil(cols * k / 64)` bytes
+with one 16-byte guard, and for `kind` 1 the tile headers `4 * (n * ceil(cols / 2048) + 1)` and its carry payload with
+one 16-byte guard. An empty rank holds 0 B. Stage 0 prices `kind` 0 exactly and `kind` 1 from its rate target
+(`mcw1_estimated_rank_resident_bytes`). Stage 1 (`wire_embedding`) encodes the body and records
+`carry_blob_bytes_by_rank`, `resident_bytes_by_rank` and `resident_bytes_resident_mode` in the frame, checked to 0 B
+against the formula and against `sum(carry)` at TP 1. Stage 2 (`lookup_prices`), the census of an MCW1 reference,
+packaging, the report, the storage check of Stages 3 and 4 and `PlanView` with a manifest price the encoded carries,
+not the Stage 0 estimate. The priced frames and `sidecar_frame_identity` bind the carries, so a changed carry or rank
+size fails closed. `export-arm` passes `--fit-tp-size` for an MCW1 lookup. The default unified memory menu is
+`DEFAULT_UMA_EMBEDDING_FORMATS` (`TESSERA_MCW1_K5_R768`, `TESSERA_MCW1_K7_R1024`, `BF16`); `candidate_formats.embedding:
+"auto"` selects it, or `BF16` and `BF16_HOST` on a declared discrete GPU. A listed MCW1 format is priced on each
+topology, beside `BF16_HOST` on a discrete GPU.
+Contract v89 cannot encode, export or serve MCW1. `pact_campaign_roles.tessera_supports_mcw1_embedding()` reads the
+installed Tessera source for the names that PrismaQuant calls (`tessera.mcw1.encode_mcw1`,
+`embedding_export.plan_embedding`/`pack_embedding`, `resident_pricing.mcw1_rank_resident_bytes`/`mcw1_estimated_bytes`)
+and for the `MCW1` body in `serving_plan.py`, `embedding_export.py`, `unit_artifact.py` and `serving/embedding.py`.
+`wire-embedding`, `export-arm` and `package` refuse an MCW1 lookup without it. Planning, pricing and `export_plan` work
+on v89; `export_plan` then validates each other entry.
+
 Pass the receipt pin as `measurement.embedding_wire` to reuse the wire in each `export-arm` job.
 The exporter checks the plan, topology, source, plan image, owner, format and wire bytes. Containers mount the receipt directory read-only.
 If the body and MTP use an earlier producer, the embedding can use the current pinned producer.

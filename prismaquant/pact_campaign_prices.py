@@ -17,8 +17,8 @@ from .pact_checkpoint_files import (
 )
 from .pact_v2_block import BlockOption
 from .pact_embedding import (
-    EMBEDDING_OWNERS, HOST_BF16_FORMAT, host_pinned_modules, is_raw_embedding_format, lookup_bytes, rank_bytes,
-    reference_format, world_shards,
+    EMBEDDING_OWNERS, HOST_BF16_FORMAT, encoded_rank_bytes, host_pinned_modules, is_raw_embedding_format, lookup_bytes,
+    module_carry_bytes, reference_format, world_shards,
 )
 from .pact_campaign_plan import (
     assignment_tag, deployed, format_entry, is_output_head, local_geometry,
@@ -503,15 +503,17 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             extra_wire += frame
         if emb:
             fmt = reference_format(emb)
-            expected_ranks = rank_bytes(emb, fmt)
             emb_info = modules.get(emb["owner"])
+            # An MCW1 kind 1 reference holds the carries that its manifest states; Stage 0 only estimated them.
+            carry = module_carry_bytes(emb_info) if emb_info else None
+            expected_ranks = encoded_rank_bytes(emb, fmt, carry)
             require(emb_info.get("format") == fmt if emb_info else is_raw_embedding_format(fmt),
                     f"wrong reference embedding for {arm}")
             require(manifest.get("host_pinned_modules", {}) == (
                     host_pinned_modules(emb["tensor"], emb["shape"], tp) if fmt == HOST_BF16_FORMAT else {}),
                     f"host-pinned embedding differs from plan for {arm}")
             if emb_info:
-                whole, = lookup_bytes(fmt, emb["shape"], 1)
+                whole, = lookup_bytes(fmt, emb["shape"], 1, carry_blob_bytes_by_rank=carry and [sum(carry)])
                 fitted = manifest["totals"].get("per_rank", {}).get("tp_size")
                 require(emb_info.get("resident_bytes_resident_mode") == whole and fitted in (1, tp)
                         and emb_info.get("resident_bytes_by_rank") == (expected_ranks if fitted == tp else [whole]),
@@ -622,8 +624,9 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         name, fmt = emb["owner"], reference_format(emb)
         lookup, slots, options, frames = lookup_prices(emb, receipt, costs, catalog, unified)
         label = f"{fmt}/{name}"
+        reference = world_shards(encoded_rank_bytes(emb, fmt, proofs.get(label, {}).get("carry_blob_bytes_by_rank")), degree)
         if not is_raw_embedding_format(fmt):
-            require(dict(proofs[label], lookup_resident=list(world_shards(rank_bytes(emb, fmt), degree))) == frames[label],
+            require(dict(proofs[label], lookup_resident=list(reference)) == frames[label],
                     "captured embedding differs from Stage 1")
         for endpoint in endpoints.values():
             endpoint["format_by_block"][name] = fmt
@@ -635,7 +638,7 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
                 _catalog_alphabets(alphabets, catalog, directory, key, {name: key.split("/", 1)[0]})
         fixed_owners = [o for o in fixed_owners if o not in slots]
         floor = receipt.resident_bytes_by_rank(phase=phases[0], selected=fixed_owners)
-        require(tuple(a + b for a, b in zip(floor, world_shards(rank_bytes(emb, fmt), len(floor)), strict=True)) == live_fixed,
+        require(tuple(a + b for a, b in zip(floor, reference, strict=True)) == live_fixed,
                 "embedding does not reconcile to the fixed floor")
         priced.schedule.update(embedding=lookup, fixed_resident=floor, fixed_owners=fixed_owners)
         if "host_resident_bytes_by_rank" in lookup:

@@ -261,8 +261,9 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             shared = require_priced_alphabets(priced, modules, manifest, digests=artifact["wire_digests"])
             require({k: artifact[k] for k in ("shared_alphabets", "shared_alphabet_bytes") if k in artifact} == shared,
                     f"{name}: served shared alphabets differ")
-            from .pact_embedding import verify_lookup_storage
-            verify_lookup_storage(plan, measured, census["backings"], priced.get("unified_memory"))
+            from .pact_embedding import module_carry_bytes, verify_lookup_storage
+            verify_lookup_storage(plan, measured, census["backings"], priced.get("unified_memory"),
+                                  carry_blob_bytes_by_rank=module_carry_bytes(modules.get(emb.get("owner"), {})))
             require_sidecar_frames(priced, {m: modules[m] for m in sidecar_formats(plan, modules)}, artifact["wire_digests"])
             dispatched = dispatched_modules(plan, modules)
             labels = dispatch_labels({m: info["format"] for m, info in dispatched.items()}, scope.tensor_parallel)

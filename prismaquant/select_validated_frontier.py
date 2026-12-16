@@ -302,9 +302,8 @@ def _layer_config_from_assignment(assignment: Mapping[str, str], structures: Map
     for name, fmt in sorted(assignment.items()):
         key = str(name)
         value = str(fmt).strip()
-        if value == "BF16_HOST":
-            require_embedding_owner_for_host_format(key, value)
-            out[key] = value
+        if value == "BF16_HOST" or value.startswith("TESSERA_MCW1"):  # lookup formats have no registry scheme
+            out[key] = require_embedding_owner_for_host_format(key, canonicalize_format(value))
             continue
         structure = structures[name] if structures is not None else None
         out[key] = fr.get_format(value, structure=structure).autoround_config()

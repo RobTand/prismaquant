@@ -38,7 +38,7 @@ _UMA = frozenset(("sm_121", "gb10", "gfx1151", "strix_halo", "strix-halo", "appl
 _DISCRETE = frozenset(("sm_80", "sm_86", "sm_89", "sm_90", "sm_100", "sm_120", "ampere", "ada", "hopper",
                        "gfx1100", "gfx1201", "gfx942", "rdna3", "rdna4", "cdna3"))
 _FAMILIES = {alias: family for family, aliases in (
-    (_BF, ("STOCK", "BF16", "PASSTHROUGH", "BF16_HOST")), (_FP8, ("FP8", "FP8_E4M3", "FP8_DYNAMIC")),
+    (_BF, ("STOCK", "BF16", "PASSTHROUGH", "BF16_HOST", "TESSERA_MCW1", "MCW1")), (_FP8, ("FP8", "FP8_E4M3", "FP8_DYNAMIC")),
     (_FP4, ("NVFP4", "FP4", "E2M1")), ("INT8", ("TESSERA_INT8_K1", "W8A8_INT8", "DP4A")),
 ) for alias in (family, *aliases)}
 _SUFFIXES = {_BF: (), _FP8: ("A8_DYN", "T2"), _FP4: ("A4_DYN", "T2")}
@@ -119,8 +119,13 @@ def tier_admits_family(tier: str, family: str) -> bool:
 
 def format_operator(format_name: str) -> tuple[str, str | None]:
     """Keep the activation operator with the weight family, including legacy option names."""
-    from .activation_operators import FAMILY_ACTIVATIONS, candidate_scale_group_k, validate_pact_rate
+    from .activation_operators import (
+        FAMILY_ACTIVATIONS, candidate_scale_group_k, is_mcw1_format, parse_mcw1_format, validate_pact_rate,
+    )
 
+    if is_mcw1_format(format_name):  # A weight-only BF16 lookup body; every tier gathers it (WIRE.md v1.4).
+        parse_mcw1_format(format_name)
+        return _BF, FAMILY_ACTIVATIONS[_BF][0]
     if isinstance(format_name, str):
         if format_name in _FAMILIES or format_name == "stock":
             family = _FAMILIES[format_name.upper()]

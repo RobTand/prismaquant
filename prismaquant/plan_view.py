@@ -12,7 +12,7 @@ import re
 from typing import Any, Literal
 
 from . import pact_campaign_roles as roles
-from .activation_operators import candidate_format, grid_family
+from .activation_operators import candidate_format, grid_family, is_mcw1_format, mcw1_entry_format
 from .contract_checks import Contract
 from .digests import DIRECT_ASCII_STRICT as codec
 from .model_structure_metadata import read_structure_document
@@ -21,7 +21,10 @@ from .pact_planning_contracts import (
     check_numeric_class_compat as check_numeric_class_compat,
 )
 from .pact_campaign_roles import PROJECTIONS, embedding_owner, is_embedding_weight
-from .pact_embedding import HOST_BF16_FORMAT, embed_host_resident_bytes, embedding_menu, is_raw_embedding_format, rank_bytes
+from .pact_embedding import (
+    HOST_BF16_FORMAT, embed_host_resident_bytes, embedding_menu, is_raw_embedding_format, lookup_bytes, module_carry_bytes,
+    rank_bytes,
+)
 
 _check = Contract()
 _Doc = Mapping[str, Any]
@@ -167,6 +170,8 @@ def _manifest_roles(info: _Doc, tensors: dict[str, str], candidates: Sequence[st
 
 
 def _entry_format(entry: _Doc) -> str:
+    if entry.get("body") == "MCW1":
+        return mcw1_entry_format(entry)
     return candidate_format(f"{grid_family(entry['grid'])}_R{entry['q256']}", entry.get("activation_contract"),
                             scale_group_k=entry.get("scale_group_k"))
 
@@ -176,6 +181,23 @@ def _vocabulary_partition(rows: int, tp: int, rank: int) -> tuple[int, int, int]
 
     partition: Callable[[int, int, int], tuple[int, int, int]] = embedding_partition
     return partition(rows, tp, rank)
+
+
+def _mcw1_ranks(embedding: _Doc, fmt: str, info: _Doc | None) -> list[int]:
+    """Stage 0 states closed-form bytes and a kind 1 estimate. An export states the carries of each rank."""
+    shape, planned = embedding["shape"], list(embedding["resident_bytes_by_rank"])
+    if planned != lookup_bytes(fmt, shape, len(planned)):
+        raise ValueError("embedding rank bytes differ from the MCW1 plan pricing")
+    if info is None:
+        return planned
+    carry = module_carry_bytes(info)
+    if carry is None:
+        raise ValueError("an MCW1 kind 1 manifest needs its carry bytes")
+    exact = lookup_bytes(fmt, shape, len(planned), carry_blob_bytes_by_rank=carry)
+    whole, = lookup_bytes(fmt, shape, 1, carry_blob_bytes_by_rank=[sum(carry)])
+    if info.get("resident_bytes_resident_mode") != whole or info.get("resident_bytes_by_rank") not in (exact, [whole]):
+        raise ValueError("embedding manifest differs from its MCW1 carry pricing")
+    return exact
 
 
 def _rank_prices(module: str, prices: Sequence[int] | None, info: _Doc | None,
@@ -319,6 +341,9 @@ def _frames(plan: _Doc, profile: _Doc | None, manifest: _Doc | None, topology: _
             embedding = dict(embedding, format=fmt, entry=embedding["entries"].get(fmt),
                              resident_bytes_by_rank=ranks)
         fixed[owner] = _check.string(embedding["format"], where="embedding format")
+        if is_mcw1_format(fixed[owner]):
+            lookup = manifest["modules"].get(owner) if manifest is not None else None
+            embedding = dict(embedding, resident_bytes_by_rank=_mcw1_ranks(embedding, fixed[owner], lookup))
         if not raw_lookup and _entry_format(embedding["entry"]) != fixed[owner]:
             raise ValueError("embedding format differs from entry")
     if "mtp_plan" in plan:

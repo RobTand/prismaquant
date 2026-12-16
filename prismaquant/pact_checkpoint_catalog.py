@@ -13,7 +13,7 @@ from .pact_campaign_roles import (
     qwen4_mtp_shares_vocab, resolve_platform_tier, tessera_supports_qwen4_mtp_wires, tie_word_embeddings_flags,
     requires_mtp_wire_lookup, tier_admits,
 )
-from .pact_embedding import HOST_BF16_FORMAT, UMA_HOST_REFUSAL, embedding_owners, is_raw_embedding_format
+from .pact_embedding import HOST_BF16_FORMAT, UMA_HOST_REFUSAL, embedding_owners, is_mcw1_format, is_raw_embedding_format
 from .pact_platform_tiers import device_platform, format_operator, is_unified_memory_platform, operator_problem, platform_contract
 
 GB = 10**9
@@ -388,7 +388,8 @@ class CheckpointCatalog:
         representatives = set(role_formats.values())
         self.allowed = {}
         for edition in EDITIONS:
-            admitted = {role for role in representatives if tier_admits(edition, role, fixed=is_raw_embedding_format(role))}
+            admitted = {role for role in representatives
+                        if tier_admits(edition, role, fixed=is_raw_embedding_format(role) or is_mcw1_format(role))}
             self.allowed[edition] = {fmt for fmt, role in role_formats.items() if role in admitted}
         require(self.allowed["blackwell"] == role_formats.keys(), "unknown catalog format")
         self.formats, self.names = formats, names
@@ -473,6 +474,9 @@ class CheckpointCatalog:
                             and names[shard] == f"embed-tokens-{formats[fmt].lower()}.safetensors"
                             and (formats[fmt] == "BF16" or resident == 0),
                             "raw BF16 is only a zero-loss embedding choice")
+                require(not is_mcw1_format(formats[fmt]) or block in EMBEDDING_OWNERS
+                        and names[shard] == f"embed-tokens-{formats[fmt].lower()}.safetensors",
+                        "MCW1 is only an input embedding choice")
                 refs.append(names[shard])
                 previous = fmt
         require(len(refs) == len(self.shards) and set(refs) == self.shards.keys(), "invalid shard ownership")

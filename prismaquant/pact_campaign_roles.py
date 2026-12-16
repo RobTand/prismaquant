@@ -6,8 +6,8 @@ import re
 from types import MappingProxyType
 
 from .activation_operators import (
-    candidate_format, e2m1_multiclass_supported, family_default_scale_group_k,
-    grid_family, resolve_activation_contract, validate_routed_formats,
+    MCW1_FAMILY, Mcw1Spec, candidate_format, e2m1_multiclass_supported, family_default_scale_group_k, format_mcw1_name,
+    grid_family, is_mcw1_format, resolve_activation_contract, validate_routed_formats,
 )
 from .digests import DIRECT_ASCII_STRICT as codec
 from .model_structure_metadata import checkpoint_capabilities, declared_checkpoint_capabilities
@@ -191,6 +191,46 @@ def tessera_supports_embed_placement() -> bool:
 
     Contract v89 shares its digest with C10, so the contract cannot answer: the served source does."""
     return _tessera_embed_placement_capable()
+
+
+#: The C11 producer surface that PrismaQuant calls for an MCW1 lookup: {module: names it must define}.
+MCW1_PRODUCER_SURFACE = {
+    ("mcw1.py",): ("encode_mcw1",),
+    ("embedding_export.py",): ("plan_embedding", "pack_embedding"),
+    ("resident_pricing.py",): ("mcw1_rank_resident_bytes", "mcw1_estimated_bytes"),
+}
+#: Modules that must spell the MCW1 body: the plan validator, the exporter, the unit decoder and the gather.
+MCW1_BODY_SOURCES = (("serving_plan.py",), ("embedding_export.py",), ("unit_artifact.py",), ("serving", "embedding.py"))
+
+
+def _parse_mcw1_sources(sources) -> bool:
+    """Tessera C11: each module of the producer surface defines its names, and each body source spells ``MCW1``."""
+    import ast
+
+    trees = {path: ast.parse(text) for path, text in sources.items()}
+    defined = {path: {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)} for path, tree in trees.items()}
+    spelled = {path for path, tree in trees.items()
+               if any(isinstance(n, ast.Constant) and n.value in ("MCW1", b"MCW1") for n in ast.walk(tree))}
+    return (all(set(names) <= defined.get(path, set()) for path, names in MCW1_PRODUCER_SURFACE.items())
+            and set(MCW1_BODY_SOURCES) <= spelled)
+
+
+@lru_cache(maxsize=1)
+def _tessera_mcw1_embedding_capable() -> bool:
+    """Inspect the installed Tessera source without importing torch, tessera.serving or vllm."""
+    from importlib.resources import files
+
+    root = files("tessera")
+    paths = {path: root.joinpath(*path) for path in (*MCW1_PRODUCER_SURFACE, *MCW1_BODY_SOURCES)}
+    return all(path.is_file() for path in paths.values()) and _parse_mcw1_sources(
+        {key: path.read_text(encoding="utf-8") for key, path in paths.items()})
+
+
+def tessera_supports_mcw1_embedding() -> bool:
+    """True iff the installed Tessera encodes, exports, prices and serves an MCW1 lookup (Tessera C11).
+
+    Contract v89 cannot: planning and pricing still work offline, and each live encode, export and package refuses."""
+    return _tessera_mcw1_embedding_capable()
 
 
 def tie_word_embeddings_flags(config) -> list[bool]:
@@ -478,8 +518,9 @@ def require_distinct_block_owners(owners):
 
 
 def tier_admits(edition, fmt, *, fixed=False):
+    """``fixed`` admits the weight-only lookup formats. A block format must have a Tessera catalog lane (D6)."""
     try:
-        if not fixed or fmt not in ("BF16", "PASSTHROUGH", HOST_BF16_FORMAT):
+        if not fixed or fmt not in ("BF16", "PASSTHROUGH", HOST_BF16_FORMAT) and not is_mcw1_format(fmt):
             format_lane(fmt)
         return tier_admits_format(edition, fmt)
     except (TypeError, ValueError):
@@ -526,13 +567,42 @@ _ROLE_FIELDS = ("tensor", "role", "rows", "cols", "row_offset", "source_rows", "
                 "expert", "group", "source_tensor", "source_slice", "source_layout", "scale_group_k")
 
 
+_MCW1_FIELDS = ("family", "body", "kind", "k_hot", "k_cold", "split_row", "target_bpw")
+
+
 def role_shape(role):
-    return {k: role[k] for k in _ROLE_FIELDS if k in role}
+    """An MCW1 role also binds its body; every other role keeps its earlier digest."""
+    mcw1 = role.get("family") == MCW1_FAMILY or role.get("body") == "MCW1"
+    return {k: role[k] for k in _ROLE_FIELDS + (_MCW1_FIELDS if mcw1 else ()) if k in role}
 
 
 def modeled_roles_digest(roles):
     return codec.sha256([role_shape(r) | {k: r[k] for k in
         ("q256", "cached_blob_sha256", "blob_bytes", "wire", "storage_expert") if k in r} for r in roles])
+
+
+def mcw1_module_format(module):
+    """The canonical MCW1 format of one manifest module: an untied embedding_gather with one role (D6)."""
+    roles = module.get("roles")
+    if not (module.get("structure") == "embedding_gather" and module.get("body") == "MCW1"
+            and isinstance(roles, list) and len(roles) == 1 and roles[0].get("role") == "embed_tokens"):
+        raise ValueError("an MCW1 module is one embed_tokens role of an embedding_gather")
+    role, = roles
+    if {"grid", "q256"} & (module.keys() | role.keys()) or any(
+            role[k] != module[k] for k in _MCW1_FIELDS if k in role and k in module):
+        raise ValueError("an MCW1 module or role names a trellis grid or a different body")
+    field = {k: role.get(k, module.get(k)) for k in ("kind", "k_hot", "k_cold", "split_row", "target_bpw")}
+    rows, cols = role.get("rows"), role.get("cols")
+    if (any(type(field[k]) is not int for k in ("kind", "k_hot", "k_cold", "split_row"))
+            or type(rows) is not int or type(cols) is not int or [rows, cols] != [module.get("rows"), module.get("cols")]
+            or cols <= 0 or cols % 8 or not 0 <= field["split_row"] < rows
+            or (field["k_hot"] == field["k_cold"]) != (field["split_row"] == 0)):
+        raise ValueError("invalid MCW1 module geometry")
+    rate = field["target_bpw"]
+    q256 = round(rate * 256) if field["kind"] == 1 and type(rate) in (int, float) else None
+    if (field["kind"] == 1) != (q256 is not None and q256 > 0 and q256 / 256 == rate) or field["kind"] == 0 and rate is not None:
+        raise ValueError("an MCW1 kind 1 module states one dyadic target_bpw; kind 0 states none")
+    return format_mcw1_name(Mcw1Spec(field["kind"], field["k_hot"], field["k_cold"], field["split_row"], q256))
 
 
 def role_expert_metadata(roles, *, family="TESSERA_E2M1_K2", default_k=None, **kwargs):
@@ -554,6 +624,9 @@ def module_role_formats(module, unit_by_tensor, *, candidates=()):
     from .tessera_formats import TesseraFormatError, validate_scale_group, weight_scale_bytes
 
     family = module["family"]
+    if family == MCW1_FAMILY:
+        fmt = mcw1_module_format(module)
+        return {unit_by_tensor[module["roles"][0]["tensor"]]: fmt}, "bf16_unquantized"
     contract = module_activation_contract(family, module, "catalog frame")
     grid, = ROUTES[family]["grids"]
     weight = grid_family(grid)

@@ -847,7 +847,8 @@ def export_arm(spec, base, output, *, cached_producer=None):
     from .tessera_reuse_authority import AUTHORITY_PATH
     from .pact_campaign_io import require_plan_serving_image, require_spark_host
     from .pact_campaign_plan import embedding_placement, export_ldlq_sigma, output_head_tensor, wire_damping_policy
-    from .pact_campaign_roles import tessera_supports_embed_placement
+    from .pact_campaign_roles import tessera_supports_embed_placement, tessera_supports_mcw1_embedding
+    from .pact_embedding import is_mcw1_format
     from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_pinned_tessera_runtime
 
     device = spec.get("device", "cpu")
@@ -878,6 +879,8 @@ def export_arm(spec, base, output, *, cached_producer=None):
     # Contract v89 shares its digest with Tessera C10 but serves no declared placement.
     require(placement is None or tessera_supports_embed_placement(),
             "the pinned Tessera cannot serve a declared embed_tokens placement (Tessera C10)")
+    require(not is_mcw1_format(fmt) or tessera_supports_mcw1_embedding(),
+            "the pinned Tessera cannot export an MCW1 embed_tokens body (Tessera C11)")
     if emb and "formats" in emb:
         assignment.pop(emb["owner"])
         if not is_raw_embedding_format(fmt):
@@ -956,7 +959,7 @@ def export_arm(spec, base, output, *, cached_producer=None):
             cmd.extend(("--ldlq-sigma", repr(sigma)))
         if head_image:
             cmd.extend(("--partition", "0/1", "--partition-runtime-image", head_image))
-        if head_image or placement:  # Tessera fits host_pinned_modules to these TP ranks.
+        if head_image or placement or is_mcw1_format(fmt):  # Tessera fits the lookup and its carries to these TP ranks.
             cmd.extend(("--fit-tp-size", str(plan["tensor_parallel"])))
         cmd.extend(flags)
         if ref := table["input_scales"]:

@@ -1,6 +1,7 @@
 """Activation operator metadata and pricing keys."""
 from functools import lru_cache
 import re
+from typing import NamedTuple
 
 LUT_SCALE_GROUP_K = (16, 32, 64, 128, 256)
 MX_SCALE_GROUP_KS = (32, 64, 128, 256)
@@ -10,6 +11,78 @@ _SCALE_GROUPS = {"TESSERA_E2M1_K2": LUT_SCALE_GROUP_K, "TESSERA_E4M3_K1": MX_SCA
 # A raw BF16 lookup in pinned host RAM (Tessera C10). Both PACT format leaves import this name from here.
 HOST_BF16_FORMAT = "BF16_HOST"
 RAW_EMBEDDING_FORMATS = ("BF16", HOST_BF16_FORMAT)
+
+# The E8 row-gather body of an input embedding (Tessera WIRE.md v1.4, MCW1). Only a lookup table may use it (D6).
+MCW1_FAMILY = "TESSERA_MCW1"
+MCW1_TILE_WEIGHTS = 2048
+MCW1_BLOCK_WEIGHTS = 8
+MCW1_GUARD_BYTES = 16
+MCW1_K_MAX = 8
+_MCW1 = re.compile(r"TESSERA_MCW1_K([1-9][0-9]*)(?:_([1-9][0-9]*)_S([1-9][0-9]*))?_(?:R([1-9][0-9]*)|NC)")
+
+
+class Mcw1Spec(NamedTuple):
+    """kind 1 masks carries at ``q256 / 256`` target bits per weight. kind 0 has no carries.
+
+    A uniform body has ``k_hot == k_cold`` and ``split_row == 0``. Rows below ``split_row`` use ``k_hot``."""
+    kind: int
+    k_hot: int
+    k_cold: int
+    split_row: int
+    q256: int | None
+
+    @property
+    def target_bpw(self):
+        return None if self.q256 is None else self.q256 / 256
+
+
+def is_mcw1_format(name) -> bool:
+    """True for each name in the MCW1 family. ``parse_mcw1_format`` refuses a malformed one."""
+    return isinstance(name, str) and name.startswith(MCW1_FAMILY)
+
+
+def parse_mcw1_format(name) -> Mcw1Spec:
+    match = _MCW1.fullmatch(name) if isinstance(name, str) else None
+    if match is None:
+        raise ValueError(f"invalid MCW1 format {name!r}")
+    k_hot, k_cold, split, q256 = match.groups()
+    spec = Mcw1Spec(int(q256 is not None), int(k_hot), int(k_cold or k_hot), int(split or 0),
+                    None if q256 is None else int(q256))
+    if not (1 <= spec.k_hot <= MCW1_K_MAX and 1 <= spec.k_cold <= MCW1_K_MAX) or (k_cold and spec.k_hot == spec.k_cold):
+        raise ValueError(f"invalid MCW1 format {name!r}: k is in 1..{MCW1_K_MAX} and two bands differ")
+    return spec
+
+
+def format_mcw1_name(spec: Mcw1Spec) -> str:
+    k = f"K{spec.k_hot}" + (f"_{spec.k_cold}_S{spec.split_row}" if spec.split_row else "")
+    name = f"{MCW1_FAMILY}_{k}_" + ("NC" if spec.kind == 0 else f"R{spec.q256}")
+    if parse_mcw1_format(name) != spec:
+        raise ValueError(f"invalid MCW1 format fields {spec!r}")
+    return name
+
+
+def mcw1_plan_entry(name) -> dict:
+    """The serving_plan.v1 entry: no grid, q256, passthrough or placement."""
+    spec = parse_mcw1_format(name)
+    k = dict(k_hot=spec.k_hot, k_cold=spec.k_cold, split_row=spec.split_row) if spec.split_row else dict(k=spec.k_hot)
+    rate = dict(target_bpw=spec.target_bpw) if spec.kind else {}
+    return dict(body="MCW1", kind=spec.kind, **k, **rate, tp_axis="column")
+
+
+def mcw1_entry_format(entry) -> str:
+    """The MCW1 format of a plan entry that is exactly its ``mcw1_plan_entry``."""
+    rate = entry.get("target_bpw")
+    spec = Mcw1Spec(entry.get("kind"), entry.get("k", entry.get("k_hot")), entry.get("k", entry.get("k_cold")),
+                    entry.get("split_row", 0), round(rate * 256) if type(rate) in (int, float) else None)
+    name = format_mcw1_name(spec)
+    if mcw1_plan_entry(name) != entry:
+        raise ValueError(f"invalid MCW1 plan entry {entry!r}")
+    return name
+
+
+def has_variable_resident_bytes(name) -> bool:
+    """Only the encoder knows the carry bytes of a kind 1 body."""
+    return is_mcw1_format(name) and parse_mcw1_format(name).kind == 1
 
 NVFP4_T2 = "e2m1_group16_ue4m3_dynamic_t2"
 FP8_T2 = "e4m3_per_row_unfloored_t2"
@@ -106,7 +179,8 @@ def family_default_scale_group_k(family, lut_default=16):
 def candidate_scale_group_k(name: str) -> int | None:
     """Read the weight scale group. Activation groups are independent."""
     base = weight_format(name)
-    if "_S" not in base or (not base.startswith(("TESSERA_", "INT8_")) and not re.search(r"_S[0-9]+$", base)):
+    if "_S" not in base or is_mcw1_format(base) or (not base.startswith(("TESSERA_", "INT8_"))
+                                                     and not re.search(r"_S[0-9]+$", base)):
         return None
     match = re.fullmatch(r"(TESSERA_\w+)_R[1-9][0-9]*_S([1-9][0-9]*)", base)
     if not match or int(match[2]) not in _SCALE_GROUPS.get(match[1], ()):

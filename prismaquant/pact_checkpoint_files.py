@@ -13,11 +13,14 @@ from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_range_sha256hex, file_sha256hex, is_sha256hex
 from .model_structure_metadata import checkpoint_capabilities
 from .pact_campaign_roles import (
-    block_format_key, mixed_representative, censused_embedding_owner, censused_head_owner, modeled_roles_digest, module_role_formats, role_expert_metadata,
-    is_embedding_weight, optional_component, require_distinct_block_owners, routed_rungs, tie_word_embeddings_flags,
-    tessera_supports_embed_placement, tier_admits, validate_serving_targets,
+    MCW1_FAMILY, block_format_key, mixed_representative, censused_embedding_owner, censused_head_owner, mcw1_module_format,
+    modeled_roles_digest, module_role_formats, role_expert_metadata, is_embedding_weight, optional_component,
+    require_distinct_block_owners, routed_rungs, tie_word_embeddings_flags, tessera_supports_embed_placement,
+    tessera_supports_mcw1_embedding, tier_admits, validate_serving_targets,
 )
-from .pact_embedding import HOST_BF16_FORMAT, RAW_EMBEDDING_FORMATS, host_pinned_record, world_shards
+from .pact_embedding import (
+    HOST_BF16_FORMAT, RAW_EMBEDDING_FORMATS, host_pinned_record, module_carry_bytes, parse_mcw1_format, world_shards,
+)
 from .pact_wire_catalog import wire_roles
 from .source_read_plan import read_safetensors_header, tensor_span
 
@@ -95,9 +98,16 @@ def role_wire(module, role):
 
 
 def sidecar_frame_identity(module, digests):
-    """Bind a frame that no operator measures: its roles, its container bytes and the digest of each of its wires."""
+    """Bind a frame that no operator measures: its roles, its container bytes and the digest of each of its wires.
+
+    An MCW1 frame also binds the encoded carries of each rank and the resident bytes that they decide."""
+    mcw1 = {}
+    if module.get("family") == MCW1_FAMILY:
+        mcw1 = dict(carry_blob_bytes_by_rank=module_carry_bytes(module), resident_bytes_by_rank=module.get("resident_bytes_by_rank"),
+                    resident_bytes_resident_mode=module.get("resident_bytes_resident_mode"))
     return dict(frame_identity(module, None), container_bytes=module["container_bytes"],
-                wire_digests={key: digests.get(key) for key in sorted({role_wire(module, role) for role in module["roles"]})})
+                wire_digests={key: digests.get(key) for key in sorted({role_wire(module, role) for role in module["roles"]})},
+                **mcw1)
 
 
 def require_sidecar_frames(priced, sidecars, digests):
@@ -305,8 +315,9 @@ def _checked_members(data, module, ordered, tables, error, *, pinned, stored_blo
                 require(role.get("blob_bytes") == size, error)
                 _verify_shared_blob(member.blob, stored_blobs[cached], tables, error)
                 continue
-            blob = hydrate_shared_alphabet(member.blob, tables, window_table_bytes)
-            if direct or blob is not member.blob:
+            mcw1 = module.get("family") == MCW1_FAMILY  # an E8 lookup body has no shared alphabet
+            blob = member.blob if mcw1 else hydrate_shared_alphabet(member.blob, tables, window_table_bytes)
+            if direct or blob is not member.blob or mcw1:
                 require(role.get("blob_bytes") == size, error)
             if not direct:
                 require(bytes_sha256hex(blob) == cached, error)
@@ -403,17 +414,22 @@ def verified_module_tensors(name, module, group, checkpoint, mapped, remainder, 
 
     require(group["format"] == "TESSERA" and group["targets"] == [name], f"invalid config group at {name}")
     scheme = group["scheme"]
-    declared = validate_tessera_scheme(scheme, name, lm_head=head)
-    operator = module_activation_contract(module["family"], module, name)
-    require(declared["family"] == module["family"] and declared["activation_contract"] == operator
-            and declared["structure"] == module.get("structure", "dense"),
-            f"scheme lane or structure differs from manifest at {name}")
+    mcw1 = module.get("family") == MCW1_FAMILY
+    if mcw1:
+        _require_mcw1_scheme(name, module, scheme, head)
+        operator = "bf16_unquantized"
+    else:
+        declared = validate_tessera_scheme(scheme, name, lm_head=head)
+        operator = module_activation_contract(module["family"], module, name)
+        require(declared["family"] == module["family"] and declared["activation_contract"] == operator
+                and declared["structure"] == module.get("structure", "dense"),
+                f"scheme lane or structure differs from manifest at {name}")
     embedding = module.get("structure") == "embedding_gather"
     static = not embedding and requires_input_global_scale(operator)
     routed = module.get("structure") == "routed_moe"
     if routed:
         _verify_expert_rates(name, module, declared)
-    else:
+    elif not mcw1:
         require(codec.encoded(module["q256"]) == codec.encoded(declared["q256"])
                 and declared["role_q256"] == [role["q256"] for role in module["roles"]]
                 and declared["roles"] == [(role["role"], role["rows"]) for role in module["roles"]]
@@ -469,6 +485,20 @@ def verified_module_tensors(name, module, group, checkpoint, mapped, remainder, 
         require(type(declared) in (float, int) and isfinite(stored) and 0 < stored == declared,
                 f"{key} differs from the manifest input_global_scale")
     return parts
+
+
+def _require_mcw1_scheme(name, module, scheme, head):
+    """An MCW1 lookup scheme states the manifest body. Tessera C11 checks its own scheme; contract v89 cannot."""
+    spec = parse_mcw1_format(mcw1_module_format(module))
+    if tessera_supports_mcw1_embedding():
+        from tessera.serving.scheme import validate_tessera_scheme
+        validate_tessera_scheme(scheme, name, lm_head=head)
+    expected = dict(family=MCW1_FAMILY, structure="embedding_gather", body="MCW1", kind=spec.kind, k_hot=spec.k_hot,
+                    k_cold=spec.k_cold, split_row=spec.split_row, rows=module["rows"], columns=module["cols"],
+                    wire_bytes=module["container_bytes"], tp_axis="column")
+    require(not head and module.get("tp_axis") == "column" and not {"grid", "q256"} & scheme.keys()
+            and {k: scheme.get(k) for k in expected} == expected
+            and scheme.get("target_bpw", spec.target_bpw) == spec.target_bpw, f"MCW1 scheme differs from manifest at {name}")
 
 
 def verify_manifest_formats(filename, row, expected, mixed_formats, config):
@@ -944,7 +974,7 @@ def checkpoint_documents(catalog, choice, recipe, config, args, draft_layers, si
                 f"{choice.edition} checkpoint contains an excluded format")
         verify_manifest_formats(shard, row, fmt, catalog.mixed_formats, config)
     method = checkpoint_method(module_activation_contract(g["scheme"]["family"], g["scheme"], name)
-                               for name, g in groups.items())
+                               for name, g in groups.items() if g["scheme"]["family"] != MCW1_FAMILY)  # weight-only
     quant = recipe["quantization"]
     raw = {s: recipe["shards"][s]["tensors"][0].removesuffix(".weight") for s in sorted(selected)
            if catalog.frame_formats.get(s) in RAW_EMBEDDING_FORMATS}

@@ -1,7 +1,8 @@
 """Weight-only PACT lookup geometry. The decoder topology does not own the vocabulary."""
 from .activation_operators import (
-    HOST_BF16_FORMAT, RAW_EMBEDDING_FORMATS, base_rate_format, candidate_activation, candidate_scale_group_k,
-    grid_family, validate_pact_rate,
+    HOST_BF16_FORMAT, MCW1_BLOCK_WEIGHTS, MCW1_FAMILY, MCW1_GUARD_BYTES, MCW1_K_MAX, MCW1_TILE_WEIGHTS,
+    RAW_EMBEDDING_FORMATS, base_rate_format, candidate_activation, candidate_scale_group_k, format_mcw1_name,
+    grid_family, has_variable_resident_bytes, is_mcw1_format, mcw1_plan_entry, parse_mcw1_format, validate_pact_rate,
 )
 from .model_structure_metadata import checkpoint_capabilities, declared_checkpoint_capabilities
 
@@ -11,6 +12,15 @@ EMBEDDING_OWNERS = _STANDARD_OWNERS + tuple(dict.fromkeys(
     if spec.embedding_name and spec.embedding_name not in _STANDARD_OWNERS))
 UMA_HOST_REFUSAL = "BF16_HOST frees 0 B on unified memory, where the GPU and host share one pool"
 UNDECLARED_HOST_REFUSAL = "BF16_HOST needs a declared discrete GPU (unified_memory: false)"
+# The unified memory lookup menu: E8 bodies at 3 and 4 bits per weight beside the raw table (WIRE.md v1.4).
+DEFAULT_UMA_EMBEDDING_FORMATS = ("TESSERA_MCW1_K5_R768", "TESSERA_MCW1_K7_R1024", "BF16")
+
+
+def default_embedding_menu(unified_memory):
+    """Unified memory prices E8 bodies and the raw table. A discrete GPU also frees the lookup to host RAM."""
+    if unified_memory is None:
+        raise ValueError("the default lookup menu needs a declared memory topology")
+    return DEFAULT_UMA_EMBEDDING_FORMATS if unified_memory else ("BF16", HOST_BF16_FORMAT)
 
 
 def embedding_owners(config=None):
@@ -94,10 +104,139 @@ def host_pinned_modules(tensor, shape, tp):
     return {tensor.removesuffix(".weight"): host_pinned_record(tensor, shape, tp)}
 
 
-def lookup_bytes(fmt, shape, degree):
+def _mcw1_k(cols, k):
+    if type(cols) is not int or cols <= 0 or cols % MCW1_BLOCK_WEIGHTS or type(k) is not int or not 1 <= k <= MCW1_K_MAX:
+        raise ValueError(f"MCW1 needs columns in whole {MCW1_BLOCK_WEIGHTS}-weight blocks and k in 1..{MCW1_K_MAX}")
+    return k
+
+
+def mcw1_row_stride_bytes(cols, k):
+    """The u32-aligned label bytes of one row (WIRE.md A6)."""
+    return 4 * ((cols * _mcw1_k(cols, k) + 63) // 64)
+
+
+def mcw1_ntiles(cols):
+    return (cols + MCW1_TILE_WEIGHTS - 1) // MCW1_TILE_WEIGHTS
+
+
+def _mcw1_bands(rows, cols, k, k_hot, k_cold, split_row):
+    if type(rows) is not int or rows <= 0 or type(split_row) is not int:
+        raise ValueError("MCW1 needs positive rows")
+    if k is not None:
+        if k_hot not in (None, k) or k_cold not in (None, k) or split_row:
+            raise ValueError("a uniform MCW1 body names one k")
+        k_hot = k_cold = k
+    if (k_hot == k_cold) != (split_row == 0) or not 0 <= split_row < rows:
+        raise ValueError("a two-band MCW1 body needs two k values and 0 < split_row < rows")
+    return mcw1_row_stride_bytes(cols, k_hot), mcw1_row_stride_bytes(cols, k_cold)
+
+
+def _mcw1_carries(kind, carry, tp_size):
+    if kind == 0:
+        if carry is not None and list(carry) != [0] * tp_size:
+            raise ValueError("a kind 0 MCW1 body has no carry blob")
+        return [0] * tp_size
+    if kind != 1 or carry is None or len(carry) != tp_size or any(
+            type(n) is not int or n < 0 or n % 4 or n >= 1 << 32 for n in carry):
+        raise ValueError("a kind 1 MCW1 body needs one u32-aligned carry payload size for each rank")
+    return list(carry)
+
+
+def mcw1_rank_resident_bytes(rows, cols, tp_size, *, kind, k=None, k_hot=None, k_cold=None, split_row=0,
+                             carry_blob_bytes_by_rank=None):
+    """The resident bytes of each vocabulary rank: FP16 row scales, one guarded label buffer and,
+    for kind 1, the tile headers and the guarded carry payload of the rank's rows."""
+    try:
+        from tessera.resident_pricing import mcw1_rank_resident_bytes as attested
+    except ImportError:
+        from tessera.vocab_geometry import embedding_partition
+    else:
+        return list(attested(rows, cols, tp_size, kind=kind, k=k, k_hot=k_hot, k_cold=k_cold, split_row=split_row,
+                             carry_blob_bytes_by_rank=carry_blob_bytes_by_rank))
+    hot, cold = _mcw1_bands(rows, cols, k, k_hot, k_cold, split_row)
+    if type(tp_size) is not int or tp_size <= 0:
+        raise ValueError("invalid tensor parallel degree")
+    carry = _mcw1_carries(kind, carry_blob_bytes_by_rank, tp_size)
+    out = []
+    for rank in range(tp_size):
+        _, start, stop = embedding_partition(rows, tp_size, rank)
+        n = stop - start
+        if n == 0:
+            if carry[rank]:
+                raise ValueError("an empty vocabulary rank holds no carries")
+            out.append(0)
+            continue
+        n_hot = max(0, min(stop, split_row) - start) if split_row else n
+        labels = n_hot * hot + (n - n_hot) * cold + MCW1_GUARD_BYTES  # one contiguous buffer, one guard
+        tiles = 4 * (n * mcw1_ntiles(cols) + 1) + carry[rank] + MCW1_GUARD_BYTES if kind else 0
+        out.append(2 * n + labels + tiles)
+    return out
+
+
+def _mcw1_fields(spec):
+    return dict(kind=spec.kind, k_hot=spec.k_hot, k_cold=spec.k_cold, split_row=spec.split_row)
+
+
+def mcw1_estimated_bytes(rows, cols, *, kind, k=None, k_hot=None, k_cold=None, split_row=0, target_bpw=None,
+                         carry_frac=0.0, escape_per_row=0.0):
+    """Stage 0 bytes of a whole table. A kind 1 body takes its rate target, or the carries of WIRE.md section 6."""
+    try:
+        from tessera.resident_pricing import mcw1_estimated_bytes as attested
+    except ImportError:
+        pass
+    else:
+        return attested(rows, cols, kind=kind, k=k, k_hot=k_hot, k_cold=k_cold, split_row=split_row,
+                        target_bpw=target_bpw, carry_frac=carry_frac, escape_per_row=escape_per_row)
+    bands = dict(k=k, k_hot=k_hot, k_cold=k_cold, split_row=split_row)
+    if kind == 0:
+        return mcw1_rank_resident_bytes(rows, cols, 1, kind=0, **bands)[0]
+    floor, = mcw1_rank_resident_bytes(rows, cols, 1, kind=1, **bands, carry_blob_bytes_by_rank=[0])
+    if target_bpw is not None:
+        return max(floor, round(rows * cols * target_bpw / 8))
+    blocks = cols // MCW1_BLOCK_WEIGHTS
+    payload = 0
+    for t in range(mcw1_ntiles(cols)):
+        nb = min(blocks - t * (MCW1_TILE_WEIGHTS // MCW1_BLOCK_WEIGHTS), MCW1_TILE_WEIGHTS // MCW1_BLOCK_WEIGHTS)
+        carries = round(carry_frac * nb)
+        escapes = min(carries, round(escape_per_row * nb / blocks))
+        payload += 4 * -(-(4 * -(-nb // 32) + carries + 8 * escapes) // 4) if carries else 0
+    return mcw1_rank_resident_bytes(rows, cols, 1, kind=1, **bands, carry_blob_bytes_by_rank=[rows * payload])[0]
+
+
+def mcw1_estimated_rank_resident_bytes(rows, cols, tp_size, *, kind, k=None, k_hot=None, k_cold=None, split_row=0,
+                                       target_bpw=None, carry_frac=0.0, escape_per_row=0.0):
+    """Stage 0 bytes of each rank. The estimated carry payload follows the rows of each rank in 4-byte words."""
+    from tessera.vocab_geometry import embedding_partition
+
+    bands = dict(k=k, k_hot=k_hot, k_cold=k_cold, split_row=split_row)
+    if kind == 0:
+        return mcw1_rank_resident_bytes(rows, cols, tp_size, kind=0, **bands)
+    floor, = mcw1_rank_resident_bytes(rows, cols, 1, kind=1, **bands, carry_blob_bytes_by_rank=[0])
+    words = -(-max(0, mcw1_estimated_bytes(rows, cols, kind=1, **bands, target_bpw=target_bpw, carry_frac=carry_frac,
+                                           escape_per_row=escape_per_row) - floor) // 4)
+    split = [4 * (words * stop // rows - words * start // rows)
+             for _, start, stop in (embedding_partition(rows, tp_size, r) for r in range(tp_size))]
+    return mcw1_rank_resident_bytes(rows, cols, tp_size, kind=1, **bands, carry_blob_bytes_by_rank=split)
+
+
+def _mcw1_lookup_bytes(fmt, shape, degree, carry):
+    spec = parse_mcw1_format(fmt)
+    rows, cols = shape
+    fields = _mcw1_fields(spec)
+    if spec.kind == 1 and carry is None:
+        return mcw1_estimated_rank_resident_bytes(rows, cols, degree, **fields, target_bpw=spec.target_bpw)
+    return mcw1_rank_resident_bytes(rows, cols, degree, **fields, carry_blob_bytes_by_rank=carry)
+
+
+def lookup_bytes(fmt, shape, degree, *, carry_blob_bytes_by_rank=None):
+    """Exact resident bytes of each TP rank. An MCW1 kind 1 body without its encoded carries is a Stage 0 estimate."""
     from tessera.grammar import require_column_groups
     from tessera.vocab_geometry import embedding_partition
     rows, cols = shape
+    if is_mcw1_format(fmt):
+        return _mcw1_lookup_bytes(fmt, shape, degree, carry_blob_bytes_by_rank)
+    if carry_blob_bytes_by_rank is not None:
+        raise ValueError(f"{fmt} has no carry blob")
     if is_raw_embedding_format(fmt):
         # Stock VocabParallelEmbedding allocates the padded partition, including the last rank.
         # A host-pinned lookup holds its rows in host RAM and no CUDA bytes.
@@ -202,6 +341,9 @@ def stock_lookup_owners(receipt, lookup, config=None):
                     for m in op.modules if m in (runtime, runtime + ".gather"))
     if not owners and lookup["reference_format"] != HOST_BF16_FORMAT or receipt.inventory_basis != "resident_tensors":
         raise ValueError("embedding lookup requires a complete stock census")
+    if has_variable_resident_bytes(lookup["reference_format"]) and lookup.get(
+            "carry_blob_bytes_by_rank", {}).get(lookup["reference_format"]) is None:
+        raise ValueError("an MCW1 reference lookup needs the carry bytes of its encoded wire")
     for row in receipt.resident_inventory:
         keys = {(o.operator, o.module) for o in row.owners}
         if keys.intersection(owners) and not keys.issubset(owners):
@@ -219,11 +361,35 @@ def _lookup_tp(lookup, world):
     return tp
 
 
-def lookup_world_bytes(lookup, fmt, world):
+def lookup_world_bytes(lookup, fmt, world, *, carry_blob_bytes_by_rank=None):
     """The resident bytes of one lookup format at each world rank.
 
-    A priced lookup names ``tensor_parallel`` when an expert parallel world holds more ranks than its TP degree."""
-    return world_shards(lookup_bytes(fmt, lookup["shape"], _lookup_tp(lookup, world)), world)
+    A priced lookup names ``tensor_parallel`` when an expert parallel world holds more ranks than its TP degree,
+    and the encoded carries of each MCW1 kind 1 format in ``carry_blob_bytes_by_rank``."""
+    carry = carry_blob_bytes_by_rank
+    if carry is None and has_variable_resident_bytes(fmt):
+        carry = lookup.get("carry_blob_bytes_by_rank", {}).get(fmt)
+        if carry is None and "blob_bytes" in lookup:
+            raise ValueError(f"priced lookup {fmt} has no encoded carry bytes")
+    return world_shards(lookup_bytes(fmt, lookup["shape"], _lookup_tp(lookup, world), carry_blob_bytes_by_rank=carry), world)
+
+
+def module_carry_bytes(module):
+    """The carry payload bytes of each rank that an MCW1 manifest module states. A kind 0 body has none."""
+    carry, ranks = module.get("carry_blob_bytes_by_rank"), module.get("resident_bytes_by_rank")
+    return [0] * len(ranks) if carry is None and module.get("kind") == 0 and isinstance(ranks, list) else carry
+
+
+def encoded_rank_bytes(emb, fmt, carry_blob_bytes_by_rank=None):
+    """The TP rank bytes that an encoded lookup holds. Stage 0 states them, except the carries of MCW1 kind 1."""
+    planned = rank_bytes(emb, fmt)
+    if not has_variable_resident_bytes(fmt):
+        if carry_blob_bytes_by_rank is not None and list(carry_blob_bytes_by_rank) != [0] * len(planned):
+            raise ValueError(f"{fmt} has no carry blob")
+        return planned
+    if carry_blob_bytes_by_rank is None:
+        raise ValueError(f"{fmt} needs the carry bytes of its encoded wire")
+    return lookup_bytes(fmt, emb["shape"], len(planned), carry_blob_bytes_by_rank=carry_blob_bytes_by_rank)
 
 
 def lookup_world_host_bytes(lookup, fmt, world):
@@ -231,10 +397,11 @@ def lookup_world_host_bytes(lookup, fmt, world):
     return world_shards(lookup_host_bytes(fmt, lookup["shape"], _lookup_tp(lookup, world)), world)
 
 
-def verify_lookup_storage(plan, assignment, backings, unified_memory=None):
+def verify_lookup_storage(plan, assignment, backings, unified_memory=None, *, carry_blob_bytes_by_rank=None):
     """Each backing names its world rank. Each EP group holds one TP-sharded copy of the selected lookup.
 
-    ``unified_memory`` is the deployment topology that Stage 3 priced. A host lookup must own no CUDA backing."""
+    ``unified_memory`` is the deployment topology that Stage 3 priced. A host lookup must own no CUDA backing.
+    A served MCW1 kind 1 lookup holds the carry bytes of its manifest, ``carry_blob_bytes_by_rank``."""
     emb = plan.get("embedding", {})
     if "formats" not in emb:
         return
@@ -250,6 +417,7 @@ def verify_lookup_storage(plan, assignment, backings, unified_memory=None):
             if not all(matches):
                 raise ValueError("shared embedding backing")
             measured[rank] += row["byte_count"]
-    expected = rank_bytes(emb, fmt)
-    if tuple(measured) != world_shards(expected, len(measured)) or expected != lookup_bytes(fmt, emb["shape"], tp):
+    expected = encoded_rank_bytes(emb, fmt, carry_blob_bytes_by_rank)
+    if tuple(measured) != world_shards(expected, len(measured)) or expected != lookup_bytes(
+            fmt, emb["shape"], tp, carry_blob_bytes_by_rank=carry_blob_bytes_by_rank):
         raise ValueError("served embedding resident bytes differ from the selected format")
