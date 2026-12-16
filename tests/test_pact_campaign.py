@@ -8696,7 +8696,7 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
     *measured, pinned = host_schedule["blocks"][-1]
     assert measured == schedule["blocks"][-1] and host_schedule["blocks"][:-1] == schedule["blocks"][:-1]
     assert (pinned["assignment"], pinned["resident_bytes"], pinned["loss"], pinned["wire_bytes"]) == (
-        {EMB: "BF16_HOST"}, [0], 0, 96 * 64 * 2)
+        {EMB: "BF16_HOST"}, [0], "0", 96 * 64 * 2)  # schedules write exact losses as strings
     assert host_prices["unified_memory"] is False and host_prices["embed_host_bytes_by_rank"] == [96 * 64 * 2]
     solved = solve_and_publish_v2(receipt=PinnedFile(stage / "commingling_penalties.json", file_sha256hex(stage / "commingling_penalties.json")),
         expected_scope=campaign_json((stage / "scope.json").read_bytes()),
