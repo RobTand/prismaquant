@@ -9568,6 +9568,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_report",
         ":prismaquant/pact_campaign_select",
         ":prismaquant/pact_campaign_wire",
+        ":prismaquant/pact_rco_runner",
         ":prismaquant/pact_v2_binder",
         ":prismaquant/pact_v2_cli",
         ":prismaquant/shipcard",
@@ -16515,6 +16516,21 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_rco_runner",
+    srcs = [
+        "prismaquant/pact_rco_runner.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+        ":prismaquant/pact_campaign_io",
+        ":prismaquant/pact_rco",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "experiments/joint_projection_reduce_bench",
     srcs = [
         "experiments/joint_projection_reduce_bench.py",
@@ -19168,6 +19184,21 @@ pq_py_library(
     data = [
         "archive/gridbook_lane_2026-09-02/scripts/serve_dsv4_cb_validate.sh",
         "archive/gridbook_lane_2026-09-02/tests/test_dsv4_serve_source_snapshot.py",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/pact_rco",
+    srcs = [
+        "prismaquant/pact_rco.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/allocator_core_rs",
+        ":prismaquant/contract_checks",
+        ":prismaquant/kl_fisher",
+        ":prismaquant/pact_exact_v2",
+        "@pq_pip//torch",
     ],
 )
 

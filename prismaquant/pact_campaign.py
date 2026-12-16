@@ -363,7 +363,7 @@ def main(argv=None):
                                           "capture-mtp-hessians", "placements", "jobs",
                                           "join-stage1", "join-stage2", "stage1", "stage2", "stage4", "plan",
                                           "export-plan", "export-arm", "body-source", "body-view", "arm-view", "price", "report",
-                                          "solve", "join-solve", "select", "replay", "compare-variants", "package"))
+                                          "solve", "rco", "join-solve", "select", "replay", "compare-variants", "package"))
     parser.add_argument("spec", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args(argv)
@@ -425,6 +425,9 @@ def main(argv=None):
                 replay_campaign(spec, base, staged)
             elif args.stage == "solve":
                 solve_campaign(spec, base, staged)
+            elif args.stage == "rco":
+                from .pact_rco_runner import run_rco_campaign
+                run_rco_campaign(spec, base, staged)
             elif args.stage == "join-solve":
                 join_solve(spec, base, staged)
             elif args.stage == "report":

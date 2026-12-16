@@ -11333,3 +11333,19 @@ def test_mcw1_wire_embedding_binds_encoded_carries_and_v89_refuses(tmp_path, mon
             _mock_c11(patch, shape, encoded, bump)
             with pytest.raises(ValueError, match="carry pricing"):
                 wire_embedding(spec, tmp_path, tmp_path / f"bad-{codec.sha256(bump)}")
+
+
+def _rco_forward(spec, base, catalog):
+    return lambda p, indices: p[:, 1].sum()
+
+
+def test_rco_campaign_stage(tmp_path):
+    catalog = write(tmp_path, "catalog.json", codec.encoded(
+        dict(groups=["a"], candidate_formats=["left", "right"], costs=[[1, 3]])))
+    spec = dict(catalog=catalog, target=2, config=dict(steps=1), forward_factory=f"{__name__}:_rco_forward")
+    path = tmp_path / "spec.json"
+    path.write_bytes(codec.encoded(spec))
+    out = tmp_path / "rco"
+    campaign_main(["rco", str(path), str(out)])
+    assert campaign_json((out / "assignment.json").read_bytes()) == {"a": "left"}
+    assert campaign_json((out / "rco_receipt.json").read_bytes())["hard_dp_cost"] == 1

@@ -13487,6 +13487,21 @@ pq_py_test(
 )
 
 pq_py_library(
+    name = "test_pact_rco_lib",
+    srcs = [
+        "test_pact_rco.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/pact_rco",
+        "//:prismaquant/pact_rco_runner",
+        "@pq_pip//pytest",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "test_allocator_sibling_aggregation_lib",
     srcs = [
         "test_allocator_sibling_aggregation.py",
@@ -17611,6 +17626,22 @@ pq_py_library(
         "@pq_pip//pytest",
         "@pq_pip//tessera_quant",
     ],
+)
+
+pq_py_test(
+    name = "test_pact_rco",
+    path = "tests/test_pact_rco.py",
+    library = ":test_pact_rco_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v41/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_library(

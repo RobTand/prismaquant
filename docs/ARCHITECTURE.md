@@ -27325,6 +27325,42 @@ recipes into `config.json`, `model.safetensors.index.json` and
 derive the quantization method and rebuild the module totals.
 Publish the directory after all files pass verification.
 
+**PACT joint-loss search (#6467, research only).** The default campaign still uses additive DP.
+The optional `rco` stage takes a pinned catalog and an optional pinned assignment.
+It minimizes teacher-to-student KL with projected Adam. Each step restores the expected budgets in FP64.
+Only the final discrete assignment must satisfy the hard caps. This stage does not grant promotion or change export gates.
+
+For the one-Spark v89 comparison, run this command inside the allocated Flux job with the reviewed image.
+Supply the trusted job spec and factory in that job's working directory.
+
+```sh
+python3 -B -m prismaquant.pact_campaign rco v89-rco.json v89-rco
+```
+
+Use `python3 -B -m prismaquant.pact_rco_runner v89-rco.json v89-rco` for the standalone stage.
+Set these fields in `v89-rco.json`.
+
+- Set `catalog` and optional `warm_start` to objects with `path` and `sha256`. Paths start at the spec directory.
+  The catalog lists `groups`, shared or per-group `candidate_formats`, `costs[N,K]` or `costs[N,K,M]`, and optional boolean `valid[N,K]`.
+  Use a group-to-format map for the warm start. Use `fixed_groups` to lock names or row indices to those choices.
+- Set `target` to a number or a vector of caps. For the v89 a16 comparison, use the same 18 GB accounting scope.
+  Set `device` to `cuda`. Set `config` from `RCOConfig`. The seed controls the Gumbel draws.
+  The temperature of these draws changes linearly from `tau_start` to `tau_end`.
+- Set `forward_factory` to an importable `package.module:callable`. Only trusted specs may select executable code.
+  The factory receives `(spec, base, catalog)` and returns a function of `(probabilities, selected_indices)`.
+  In soft mode the second argument is `None`. Return a scalar loss or `(student_logits, teacher, mask)` for each window.
+  Use full logits or `RCOTopKTeacher`. For cached log probabilities, call `rco_kl_loss` with `teacher_is_log_probs=True`.
+  The provider must use resident, prefetched inputs and refuse missing data.
+  Each linear operation releases one materialized candidate before it requests the next one.
+
+The allocator DP uses exact common units when they fit. Otherwise it rounds each extra charge up to a bin.
+This can exclude feasible choices. With multiple caps, PACT uses exact integer columns for both prices and scores.
+Both paths check the selected costs against the original caps.
+`assignment.json` maps each group to its format. `rco_receipt.json` records the input pins, configuration, step data and final cost.
+Measure paired completion KL on the same 64 held-out windows for this assignment, v89 a16 at 18 GB and `pilot_assignment.json`.
+Keep the calibration, sequence length, teacher, cache policy and parameter population fixed.
+Record bpp, runtime, the process profile and Netdata power and I/O for each arm. The search receipt supplies no served evidence.
+
 **Post-PTQ distillation (#6354, research only).** Run this separate step on a materialized Tessera checkpoint.
 
 ```sh
