@@ -24,6 +24,7 @@ from prismaquant import pact_qad as qad, pact_qad_diag_sv as diag, shipcard
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
 from prismaquant.pact_checkpoint_files import authenticated_tables, loader_json
 from prismaquant.pact_qad import CONFIG, MANIFEST, WEIGHT_CONTENT, WEIGHT_INDEX
+from tests.pact_v2_fixtures import mcw1_unit
 
 D = 64
 FIT = qad.QadConfig(steps=12, grad_accum_steps=2, learning_rate=.015, diag_sv_lr=.03, tune_diag_sv=True)
@@ -295,11 +296,35 @@ def test_default_and_missing_codec(tmp_path, exported, monkeypatch):
     assert all(torch.equal(data[k], v) for k, v in wires.items())
 
 
+def test_unsupported_only_needs_retained_parameters(tmp_path, exported):
+    source, teacher, wires = exported
+    root, out = tmp_path / "lut", tmp_path / "new"
+    root.mkdir()
+    cfg = loader_json((source / CONFIG).read_bytes())
+    groups = cfg["quantization_config"]["config_groups"]
+    cfg["quantization_config"]["config_groups"] = {"fixed": groups["fixed"]}
+    fixed = loader_json((source / MANIFEST).read_bytes())["modules"]["fixed"]
+    (root / CONFIG).write_bytes(codec.encoded(cfg))
+    (root / MANIFEST).write_bytes(codec.encoded(dict(modules={"fixed": fixed})))
+    state = teacher.state_dict()
+    del state["fixed.weight"]
+    state["norm.weight"] = state["norm.weight"] * 1.125
+    save_file(state | {k: v for k, v in wires.items() if k.startswith("fixed.")}, root / "model.safetensors")
+    paths = _traces(tmp_path, teacher)
+    with pytest.raises(ValueError, match="no trainable"):
+        qad.distill_checkpoint(root, out, *paths, FIT, model_factory=Student, diag_sv_codec=CODEC, parameter_prefixes=("mtp.",))
+    receipt = qad.distill_checkpoint(root, out, *paths, FIT, model_factory=Student, diag_sv_codec=CODEC,
+                                     parameter_prefixes=("norm.",))
+    assert receipt["diag_sv_tuned"] == receipt["diag_sv_changed"] == 0 and receipt["diag_sv_skipped_unsupported"] == 1
+    assert receipt["updated_tensor_digests"].keys() == {"norm.weight"} and not receipt["diag_sv_updated_wire_digests"]
+    assert (out / MANIFEST).read_bytes() == (root / MANIFEST).read_bytes()
+
+
 def test_mixed_wires_skip_before_training(tmp_path, units):
     channel, lut = units
     released = _unit(Plane.CHANNEL, release=1)
     assert parse_unit_metadata(released).n_released == 1
-    blobs = dict(scale=channel, release=released, mx=_unit(Plane.MX), lut=lut, lookup=b"MCW1")
+    blobs = dict(scale=channel, release=released, mx=_unit(Plane.MX), lut=lut, lookup=mcw1_unit(D, D, 0, 3))
     tensors, modules = {}, {}
     for owner, blob in blobs.items():
         rows = 32 if owner == "lut" else D
@@ -323,7 +348,15 @@ def test_mixed_wires_skip_before_training(tmp_path, units):
         return diag.rewrite_diag_sv_wires(tmp_path, doc, mapping, digests, {}, slots, [words], codec_fns=codec_fns)
 
     assert apply(slots[0].old_sv) == ({}, 0, False)
-    words = slots[0].old_sv * .5
+    model = nn.Sequential()
+    model.add_module("scale", nn.Linear(D, D, bias=False))
+    base = read_unit_artifact(channel)
+    model.scale.weight.detach().copy_(base)
+    controller = diag.DiagSvController(slots)
+    sample = qad.QadSample("train", torch.eye(D), .5 * base.T)
+    result = qad.run_qad(model, [sample], [replace(sample, sample_id="held")], FIT, diag_sv_controller=controller)
+    assert result.diag_sv_tuned == result.diag_sv_changed == 1 and torch.equal(model.scale.weight, base)
+    words = controller.new_sv(slots[0])
     with pytest.raises(ValueError, match="vocab_swap"):
         apply(words, doc=dict(manifest, vocab_swap=dict(body_tensors=digests)))
     with pytest.raises(ValueError, match="invalid DIAG_SV rewrite"):
@@ -334,7 +367,12 @@ def test_mixed_wires_skip_before_training(tmp_path, units):
     after = load_file(path)
     assert all(torch.equal(t, after[k]) for k, t in tensors.items() if k not in updates)
     member, = parse_fused(after["scale.wire_bytes"].numpy().tobytes())
-    assert torch.equal(read_unit_artifact(member.blob), .5 * read_unit_artifact(channel))
+    expected = (controller.masters[0].detach() * _read(channel).float()).half()
+    assert torch.equal(_read(member.blob), expected)
+    original_unit = parse_unit_artifact(channel)
+    original_unit.unit.scale_rows.copy_(expected)
+    assert torch.equal(read_unit_artifact(member.blob),
+                       reconstruct_unit(original_unit.unit, original_unit.forests, original_unit.code))
 
 
 @pytest.mark.parametrize("plane", [Plane.LUT, Plane.S6B])

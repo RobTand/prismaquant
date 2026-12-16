@@ -10239,6 +10239,7 @@ pq_py_library(
         "//:prismaquant/pact_qad",
         "//:prismaquant/pact_qad_diag_sv",
         "//:prismaquant/shipcard",
+        ":pact_v2_fixtures",
         "@pq_pip//numpy",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
