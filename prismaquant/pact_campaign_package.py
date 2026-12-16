@@ -23,7 +23,8 @@ from .pact_campaign_roles import (
 from .pact_checkpoint_catalog import (
     CONFIG, HEADS, INDEX, INDEX_SCHEMA, LICENSE_FILE, LOADER_FILES, MANIFEST, REVISION_README, SCHEMA,
     SENSITIVITY, SENSITIVITY_SCHEMA, SERVING,
-    SHIPCARD, UPLOAD_PLAN, WEIGHT_CONTENT, WEIGHT_INDEX, engine_options, launch_args, option_args,
+    SHIPCARD, UPLOAD_PLAN, WEIGHT_CONTENT, WEIGHT_INDEX, apply_peak_memory, default_enforce_eager,
+    engine_options, launch_args, load_memory_receipts, merge_engine_options, option_args, serving_launch,
     CheckpointCatalog, available_heads, encode_block_menus, encode_choices, flat_filename, mtp_head_error,
     catalog_tiers, publication_fields, require, required_engine_args, revision_shipcard, verify_revision_trees,
 )
@@ -640,7 +641,9 @@ def package_campaign(spec, base, output, *, shipcard=None):
             and config["architectures"] == plan["architectures"], "export and price population differ from the plan")
     text_args = required_engine_args(config, False)
     common_args = launch_args(spec, config, components["ple"], manifest["pricing_backend"])
-    options = engine_options(plan["engine_options"])
+    merged_options = merge_engine_options(plan["engine_options"], spec)
+    options = engine_options(merged_options)
+    serve_env, eager = serving_launch(spec, merged_options)
     assets = {}
     for name, ref in spec["assets"].items():
         require(flat_filename(name) and name not in {*LOADER_FILES, SENSITIVITY, REVISION_README, LICENSE_FILE,
@@ -701,6 +704,10 @@ def package_campaign(spec, base, output, *, shipcard=None):
         index.update(**publication, weight_content_schema=shipcard.WEIGHT_CONTENT_MANIFEST_SCHEMA)
     if "flagship_engine_args" in spec:
         index["flagship_engine_args"] = spec["flagship_engine_args"]
+    if serve_env:
+        index["serving_env"] = serve_env
+    if not eager or eager != default_enforce_eager(serve_env, options):
+        index["enforce_eager"] = eager
     catalog = CheckpointCatalog(codec.encoded(index), sensitivity)
     index["tiers"], choices, ladders = catalog_tiers(catalog, spec, release_rows)
     if ladders:
@@ -708,6 +715,10 @@ def package_campaign(spec, base, output, *, shipcard=None):
     if flagship.endswith("-mtp") and (refusal := components["mtp"]["refusal"]):
         raise ValueError(refusal)
     require(flagship in choices, "flagship must name a catalog tier")
+    if receipts := load_memory_receipts(spec, base, choices, flagship=flagship, eager=eager):
+        index["memory_receipts"] = receipts
+        for tier_name, record in receipts.items():
+            apply_peak_memory(index["tiers"][tier_name], record)
     catalog = CheckpointCatalog(codec.encoded(index), sensitivity)
     native = {name: choices[name] for name, tier in index["tiers"].items() if tier["native_revision"]}
     require(flagship in native, "flagship must load with zero engine arguments beyond declared launch options")
