@@ -985,10 +985,11 @@ def test_window_options_reach_all_planes_and_require_producer_support():
     for grid, plane in (("E2M1x2", ScalePlaneKind.LUT), ("BF16", ScalePlaneKind.MX), ("E4M3", ScalePlaneKind.CHANNEL)):
         options = _format_scale_policy(WINDOW, SimpleNamespace(name=grid), SimpleNamespace(scale_plane=plane))
         assert options == WINDOW
-    for fn in (cached_input_identity, export.encode_linears_planes):
-        for key, value in WINDOW.items():
-            with pytest.raises(ValueError, match=key):
-                _require_options(fn, {key: value})
+    for fn in (cached_input_identity, export.encode_linears_planes):  # The pinned producer has D15.
+        _require_options(fn, WINDOW)
+    for key in WINDOW:  # A producer before D15 refuses each option by name.
+        with pytest.raises(ValueError, match=key):
+            _require_options(lambda *, q256: None, {key: WINDOW[key]})
     with pytest.raises(ValueError, match=THRESHOLD):
         _require_options(lambda *, window_source: None, WINDOW)
 

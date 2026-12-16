@@ -578,9 +578,10 @@ def test_wire_policy_requires_both_tessera_interfaces(monkeypatch, key, value):
 
 
 @pytest.mark.parametrize("policy", [dict(scale_grid="po2"), dict(scale_group_k=32)])
-def test_pinned_tessera_batch_wrapper_refuses_unsupported_scale_policy(policy):
-    with pytest.raises(ValueError, match="Tessera does not support .* on .*encode_linears_planes"):
-        wire._encode_chunk([], {}, {}, None, None, **policy)
+def test_pinned_tessera_batch_wrapper_accepts_scale_policy(policy):
+    from tessera import export
+
+    wire._require_options(export.encode_linears_planes, policy)  # An older producer refuses (test above).
 
 
 def _embedding_spec(tmp_path, **settings):
@@ -604,21 +605,26 @@ def _embedding_spec(tmp_path, **settings):
     return spec
 
 
-def test_pinned_tessera_embedding_wrapper_refuses_unsupported_scale_policy(tmp_path):
+def test_embedding_wrapper_refuses_a_scale_policy_the_producer_lacks(tmp_path, monkeypatch):
     """One CPU, 256 MiB. Read a real checkpoint and check Tessera's scalar entry point."""
+    from tessera import export
+
+    def encode_linear(weight, *, grid, q256):  # a producer before D1
+        pytest.fail("unsupported Tessera call")
+    monkeypatch.setattr(export, "encode_linear", encode_linear)
     spec = _embedding_spec(tmp_path, scale_grid="po2")
     with pytest.raises(ValueError, match="Tessera does not support scale_grid on .*encode_linear"):
         wire.wire_embedding(spec, tmp_path, tmp_path / "wire")
     assert not (tmp_path / "wire").exists()
 
 
-def test_pinned_tessera_does_not_accept_d5_options():
+def test_pinned_tessera_accepts_d5_options():
     from tessera import export, linear_encoding, cached_unit, shared_alphabet
 
     assert wire._option_target(export.encode_linears_planes) is linear_encoding.encode_linears_planes
-    assert not wire._accepts_option(export.encode_linears_planes, "column_importance")
-    assert not wire._accepts_option(cached_unit.make_unit_record, "observed_wire")
-    assert not wire._accepts_option(shared_alphabet.strip_shared_alphabet, "observed_wire")
+    assert wire._accepts_option(export.encode_linears_planes, "column_importance")
+    assert wire._accepts_option(cached_unit.make_unit_record, "observed_wire")
+    assert wire._accepts_option(shared_alphabet.strip_shared_alphabet, "observed_wire")
 
 
 @pytest.mark.parametrize("grid_name,fit", [("E2M1x2", True), ("E2M1x2", False), ("E4M3", True)])
@@ -823,7 +829,7 @@ def test_hout_subset_preserves_manifest_and_vector_checks(tmp_path, monkeypatch,
 
     plan, spec, identity, vectors = hout_capture
     with wire._wire_activation(plan, spec, tmp_path, units={"z"}) as source:
-        assert source.hout_diags.keys() == vectors.keys()
+        assert set(source.hout_diags) == {"z"}  # The pinned producer loads only the encoded units.
     selected = {"z": vectors["z"]}
     monkeypatch.setattr(activation_source, "load_hout_diags_subset", lambda *a, **kw: selected, raising=False)
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from fractions import Fraction
-from functools import lru_cache
+from functools import lru_cache, partial
 from itertools import groupby
 from math import fsum, isclose
 
@@ -14,7 +14,7 @@ from .pact_continuous_surface import B2Curve, Choice, WireCatalog, plan_ondemand
 from .pact_frontier_acquisition import propose
 from .pact_release_schedule import measured_class_count, share_releases as share_releases
 from .pact_expert_classes import RoutedStorage, prepare_expert_partition
-from .pact_v2_mixed_domain import _dense_window_bytes, _scheme
+from .pact_v2_mixed_domain import _dense_window_bytes, _scale, _scheme
 
 
 def captured_rates(table, scope, op, platform, image, phase_sizes):
@@ -100,7 +100,11 @@ def _operator_menu(module, op, info, curves, storage, max_classes, resident_anch
                 lo, rem = divmod(q, 256)
                 return lo, lo + bool(rem)
             return None
-        group_menus = [{key:tuple(values) for key, values in groupby(c.rates, key=run_pair)} for c in curves]
+        # Tessera C8 serves one scale plane per dense module, so a cohort never mixes CHANNEL and MX.
+        def cohort(i, q):
+            return run_pair(q), _scale(op.family, op.rung(q, groups[i].get(q))) is None
+        group_menus = [{key: tuple(q for q in c.rates if cohort(i, q) == key) for key in map(partial(cohort, i), c.rates)}
+                       for i, c in enumerate(curves)]
         cohorts = [[menu[key] for menu in group_menus] for key in group_menus[0]
                    if all(key in menu for menu in group_menus)]
         # Keep the discrete Pareto frontier after adding each physical sibling.

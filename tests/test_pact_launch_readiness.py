@@ -440,7 +440,7 @@ def test_frozen_tree_rejects_repinned_card_damage(package, damage):
 
 def test_selector_checks_pin_before_reading_a_catalog(tmp_path, monkeypatch, capsys):
     from prismaquant import pact_checkpoint_catalog as selector
-    from prismaquant.tessera_serving_pin_core import load_tessera_serving_runtime_pin
+    from prismaquant.tessera_serving_pin_core import load_tessera_serving_runtime_pin, tessera_install_command
 
     def missing():
         raise ModuleNotFoundError("tessera")
@@ -450,7 +450,7 @@ def test_selector_checks_pin_before_reading_a_catalog(tmp_path, monkeypatch, cap
         with pytest.raises(SystemExit, match="2"):
             main([str(tmp_path), "select", "--budget", "24", "--edition", "fp8"])
         error = capsys.readouterr().err
-        assert "Traceback" not in error and load_tessera_serving_runtime_pin().commit in error and 'pip install "tessera-quant[serve]==1.89.0"' in error
+        assert "Traceback" not in error and load_tessera_serving_runtime_pin().commit in error and tessera_install_command() in error
 
 
 @pytest.mark.parametrize("mode,cap", [("kv", 17), ("balanced", 19.25), ("max", 21.5)])

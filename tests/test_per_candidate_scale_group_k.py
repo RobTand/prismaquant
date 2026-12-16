@@ -88,7 +88,8 @@ def test_same_rate_experts_have_distinct_scale_profiles(monkeypatch):
                   scale_group_k=k) for e, k in enumerate((256,16)) for p in ("gate", "up", "down")]
     units = {r["tensor"]: r["tensor"][:-7] for r in roles}
     module = dict(family="TESSERA_NVFP4", roles=roles, structure="routed_moe")
-    assert not operators.e2m1_per_class_scale_group_k_supported()
+    assert operators.e2m1_per_class_scale_group_k_supported()
+    monkeypatch.setattr(operators, "e2m1_per_class_scale_group_k_supported", lambda: False)  # a producer before C6
     with pytest.raises(ValueError, match="mixed scale_group_k"):
         module_role_formats(module, units)
     with pytest.raises(ValueError, match="mixed scale_group_k"):

@@ -75,8 +75,12 @@ Do not create a bookkeeping issue just to deliver a slice.
    (Tessera `16ac8ab3fa37`) and `sha256:bb9a79c4709c1d2aed234b486b17175bac662764ac40e210b53794b63532259d`
    (Tessera `980c6d76b353`). These three images carry the same patched file
    (SHA-256 `26bc836a98a0707cbefcebb90c93ef0d6f1ea31a3e1bcc262eeb64fe94fae3d6`).
-   The Qwen4 body and MTP draft now use `192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:008bfe7b637722ea22255f2149c19755faee6a14bac58c1e2f9f9d9c1db8e61e`
-   (Tessera `46de4f36c438`). Its 16 cells cover eager, resident TP1 routes only.
+   Image `192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:008bfe7b637722ea22255f2149c19755faee6a14bac58c1e2f9f9d9c1db8e61e`
+   (Tessera `46de4f36c438`) has 16 cells for eager, resident TP1 routes only.
+   At Tessera `fd7b0af2d198` the Qwen4 body and MTP draft use the v91 staging RC image
+   `192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:593d0337c08e3e02af8967725bef192ce3da29e97a4f62eaddb4ce9625d370bc`
+   (Tessera `83b282dd4abb`; Tessera #3210 calls its vLLM unpatched). Its 8 cells cover eager, resident
+   TP1 BF16 dense and routed and E4M3 dense T1 and T2 only. E2M1 and routed E4M3 have no cell on it.
    Each cell requires its full image reference.
    Admission is pinned to an **exact Tessera commit plus the SHA-256 of the
    `runtime_contract.json` that commit packages** (pin schema

@@ -95,29 +95,12 @@ def tessera_supports_qwen4_mtp_wires() -> bool:
     return _tessera_qwen4_mtp_wires_capable()
 
 
-def _parse_mtp_export_architectures_source(source: str) -> dict[str, str]:
-    import ast
-
-    tree = ast.parse(source)
-    has_selected_mtp = any(isinstance(n, ast.FunctionDef) and n.name == "selected_mtp" for n in tree.body)
-    if not has_selected_mtp:
-        return {}
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "MTP_DRAFT_ARCHITECTURES" for t in node.targets
-        ):
-            value = ast.literal_eval(node.value)
-            return dict(value) if isinstance(value, dict) else {}
-    return {}
-
-
 @lru_cache(maxsize=1)
 def _mtp_export_architectures() -> dict[str, str]:
-    """Inspect Tessera's exporter for selected_mtp + MTP_DRAFT_ARCHITECTURES (#2747 PR 3)."""
-    from importlib.resources import files
+    """The MTP drafts that Tessera's exporter selects (#2747 PR 3), from its stdlib-only checkpoint descriptors (G2)."""
+    from tessera.source_descriptor import MTP_DRAFT_ARCHITECTURES
 
-    path = files("tessera").joinpath("export_serving.py")
-    return _parse_mtp_export_architectures_source(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    return dict(MTP_DRAFT_ARCHITECTURES)
 
 
 def tessera_supports_mtp_export(architectures) -> bool:
@@ -191,7 +174,7 @@ def _tessera_embed_placement_capable() -> bool:
 def tessera_supports_embed_placement() -> bool:
     """True iff the installed Tessera serves a declared embed_tokens placement (Tessera C10).
 
-    Contract v89 shares its digest with C10, so the contract cannot answer: the served source does."""
+    Tessera d5fab080 and fd7b0af2d198 both publish contract v89, so the contract cannot answer: the served source does."""
     return _tessera_embed_placement_capable()
 
 
@@ -241,7 +224,7 @@ def _tessera_mcw1_embedding_capable() -> bool:
 def tessera_supports_mcw1_embedding() -> bool:
     """True iff the installed Tessera encodes, exports, prices and serves an MCW1 lookup (Tessera C11).
 
-    Contract v89 cannot: planning and pricing still work offline, and each live encode, export and package refuses."""
+    Tessera d5fab080 cannot: planning and pricing still work offline, and each live encode, export and package refuses."""
     return _tessera_mcw1_embedding_capable()
 
 

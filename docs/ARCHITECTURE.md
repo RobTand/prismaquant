@@ -2852,9 +2852,9 @@ checkpoint names and provides the GLM leaf mapping. Scoped route receipts replay
 carried launcher declarations through `tessera.image_metadata` with explicit
 receipt inputs. Shape guards, refusal payloads and exact replay equality remain
 active. Package-root resource traversal reads the exact packaged JSON.
-The schema v2 pin for the Tessera 1.89.0 producer and serving runtime is `d5fab08085aa2551cfaa8a69d392cc5c262f7fb9`.
-Contract v89 uses lane schema v12, has 98 cells, and has SHA-256
-`5884ee14d92bb99e795b2795fa428df68aa50be722a9f69efba2c80d727565f7`.
+The schema v2 pin for the Tessera 1.89.0 producer and serving runtime is the v91 staging RC `fd7b0af2d198846d243c71414a763b6dd2ebd17e`.
+No release tag names it, so `version_is_release` is false. Contract v89 uses lane schema v12, has 106 cells, and has SHA-256
+`30ffb63da2cd8daaf5a7c3484c09723061a8ffdea28c8be2d3fbaeb87707acef`.
 E2M1 R896 cells name dense and routed units on IMG-G `f8dbe1a0` at TP1 only, covering R896 on `run_tables: [[7]]` beside `TESSERA_E2M1_K2` `allowable_rungs` `[128, 1024]` (v71).
 PrismaQuant admits dense and routed units within those cells.
 Tessera #1719 removes the routed E2M1 start-state requirement. Whole TP1 units pass the lane predicate.
@@ -2865,7 +2865,8 @@ The E4M3 TP2 receipt covers legacy activation on `sm_121` with graph mode `none`
 An exact-image cell also requires its own image in the receipt. The Qwen4 and gfx1201 FP8 T2 cells admit TP1 only. IMG-G routed R768 uses the v66 class-launch receipt.
 PQ2471 grants narrow to BF16 TP1 and E4M3 TP2. They add no new rung or image.
 Contract v72–v78 also publish `activation_operators` (four `T=1`/`T=2` operators), `supported_quant_methods` (`["tessera", "tessera_activation_v1"]`), `stock_activation_overrides` (SM121 IMG-N `compressed-tensors` NVFP4 T2), `fused_module.fields.activation_contract = "shared"`, `tessera.activation-quantizer.v3` `row_terms_v1` attestations for `sm_121` and bare-metal ROCm `gfx1151`/`gfx1201`, Order 6C routed FP8 `T=2` native extensions (`tessera_regdirect_routed*.so`, `tessera_two_term_fp8_quant*.so`; v76), below-`sm_89` FP16 E4M3 Triton stamps (`native_window_gemm_f16`, `native_window_moe_compact_f16`; v77), and per-`(platform, family)` `arithmetic_identities` plus cell `arithmetic_identity` and `evidence.arithmetic.silicon_receipt` enforcement for non-`sm_121` cells (v78, #1841). Contract v79 adds four RDNA register-direct HIP libraries.
-All 11 published `native_extensions` rows, all three published stock kernel and activation override library matchers (`tessera_mla_prefill_*.so`, `tessera_mhc_fused_*.so`, `tessera_multi_term_nvfp4*.so`), and the v84 `native_libraries` entry (`tessera-wire-rs.so`, matched via `memfd:tessera-wire-rs.so*`) are transcribed into `tessera_serving_runtime_pin.json` and tracked by `tools/serve_fingerprint.py`.
+All 12 published `native_extensions` rows (`tessera_mcw1_gather_*.so` joins at `fd7b0af2d198`), all three published stock kernel and activation override library matchers (`tessera_mla_prefill_*.so`, `tessera_mhc_fused_*.so`, `tessera_multi_term_nvfp4*.so`), and the v84 `native_libraries` entry (`tessera-wire-rs.so`, matched via `memfd:tessera-wire-rs.so*`) are transcribed into `tessera_serving_runtime_pin.json` and tracked by `tools/serve_fingerprint.py`.
+At `fd7b0af2d198` (Tessera #3135) `tessera.native_wire` refuses CPU wire work without its engine, although the library row still says `substituted` / `python_reference`. Bazel builds `tessera-wire-rs` from `TESSERA_ARCHIVE` (`//tools/bazel:tessera_wire_rs_bin`), `tools/bazel/runtime.py` sets `TESSERA_WIRE_RS_BUILT` and its SHA-256 for every test, and the hosted lane builds the same crate.
 Each serve manifest also carries `native_library_status` (#6050): one row per pinned library with its `name`, `filename_glob`, `match`, whether it is `resident`, its `abi_version`, its per-architecture `sha256`, and its `when_unavailable` status and substitute decoder (`substituted` / `python_reference` for `tessera-wire-rs.so`). Like `native_extension_status` it is a projection of `resident_extensions`, excluded from both fingerprints. `fill-control` arm validation and `tools/kl_ab.py` replay a carried block and refuse one that disagrees; a manifest written before #6050 carries none and still validates. When one arm has a pinned library resident and the other does not, `tools/kl_ab.py` names the library and its substitute decoder, as it does for extensions. The pin transcribes the contract's library `abi_version` (3 at v89) and per-architecture `sha256` (`aarch64`, `x86_64`) into each `serving_native_libraries` row. The pin parser, the contract reader and `tools/serve_fingerprint.py` refuse a malformed value, and the pin-against-contract check refuses a difference. These are the values the runtime publishes for the library. They are not a digest of the library that a serve mapped. A carried block must have both values equal to the pin's, with an integer `abi_version`; a block written before the pin kept them has neither and still validates.
 The 18 cells retained from v78 have evidence grade `route_only` and no arithmetic receipt.
 Admission records show each parsed cell grade. The evidence policy stays unchanged.
@@ -26117,7 +26118,9 @@ The shared `fp8` tier accepts only `_S128` and `_S256`. The `a16` tier excludes 
 Each rank row must contain whole groups. The row count can be odd.
 Without a suffix, E4M3 keeps `ScalePlaneKind.CHANNEL`, even when the plan sets an E2M1x2 default.
 Each MX plane replaces the CHANNEL scales of two wire bytes and four resident bytes per row.
-Dense projections choose independently. Each routed FP8 MoE stack uses one plane, CHANNEL or MX.
+At Tessera `fd7b0af2d198` (C8) a dense MX module also drops the CHANNEL route's second four-byte row scale.
+C8 refuses a dense module that mixes CHANNEL and MX roles, so the continuous planner splits each sibling cohort by plane.
+Each routed FP8 MoE stack uses one plane, CHANNEL or MX. Its layouts state the width of their expert class (C7).
 Different stacks can use different planes. Expert classes in an MX stack can use different group sizes with producer support.
 The serving pin and device qualification checks still apply. Planning does not qualify an MX kernel.
 
@@ -26680,9 +26683,9 @@ of a neutral plan. Promotion admits `BF16_HOST` for the input embedding only. Un
 plan, price and schedule bytes.
 The locked contract is as follows. `plan.json` holds `{"passthrough": "BF16", "placement": "host_pinned"}`. A raw
 `BF16` choice holds `"placement": "device"` on a declared discrete GPU or beside an explicit `BF16_HOST`, and otherwise
-holds no entry. Contract v89 shares its digest with C10 but cannot serve a placement. So `export-arm`, `package` and
-the revision documents require `pact_campaign_roles.tessera_supports_embed_placement()`, which reads the installed
-Tessera source. Offline planning, pricing, solving, reporting and `export_plan` work on v89. `export-arm` passes
+holds no entry. Tessera `d5fab080` has contract v89 but cannot serve a placement; the pinned `fd7b0af2d198` has C10. So
+`export-arm`, `package` and the revision documents require `pact_campaign_roles.tessera_supports_embed_placement()`,
+which reads the installed Tessera source. Offline planning, pricing, solving, reporting and `export_plan` work on both. `export-arm` passes
 `--fit-tp-size` for a placed lookup. `config.json` keeps the owner in `quantization_config.ignore` and states
 `embed_placement`. The serving manifest records `host_pinned_modules`, with `host_resident_bytes` and
 `host_resident_bytes_by_rank` for the TP ranks. `totals.passthrough_bytes` counts only GPU-resident bytes.
@@ -26732,14 +26735,14 @@ the manifest module and role state the scale knob. `export-arm` passes
 lexicographical rank-vector order (matching `ReleaseBlock` across TP1 and TP>1). The default unified memory menu is `DEFAULT_UMA_EMBEDDING_FORMATS` (`TESSERA_MCW1_K5_R768`,
 `TESSERA_MCW1_K7_R1024`, `BF16`); `candidate_formats.embedding: "auto"` selects it, or `BF16` and `BF16_HOST` on a
 declared discrete GPU. A listed MCW1 format is priced on each topology, beside `BF16_HOST` on a discrete GPU.
-Contract v89 cannot encode, export or serve MCW1. `pact_campaign_roles.tessera_supports_mcw1_embedding()` reads the
+Tessera `d5fab080` cannot encode, export or serve MCW1; the pinned `fd7b0af2d198` can. `pact_campaign_roles.tessera_supports_mcw1_embedding()` reads the
 installed Tessera source for the names that PrismaQuant calls (`mcw1.encode_mcw1`/`decode_mcw1`,
 `mcw1_wire.parse_mcw1`/`mcw1_slice_resident_bytes`, `mcw1_plan.normalize_mcw1_entry`, `cached_unit.mcw1_input_identity`,
 `embedding_export.plan_embedding`/`pack_embedding`, `resident_pricing.mcw1_rank_resident_bytes`/`mcw1_estimated_bytes`),
 for the `MCW1` body in `mcw1_plan.py`, `embedding_export.py` and `serving/embedding.py`, and for `serving_plan.py`
 invoking `normalize_mcw1_entry`. `wire-embedding`,
-`export-arm` and `package` refuse an MCW1 lookup without it. Planning, pricing and `export_plan` work on v89;
-`export_plan` then validates each other entry.
+`export-arm` and `package` refuse an MCW1 lookup without it. Planning, pricing and `export_plan` work on `d5fab080`,
+where `export_plan` validates each other entry.
 
 Pass the receipt pin as `measurement.embedding_wire` to reuse the wire in each `export-arm` job.
 The exporter checks the plan, topology, source, plan image, owner, format and wire bytes. Containers mount the receipt directory read-only.
@@ -27090,7 +27093,7 @@ keeps the source tensor in its own shard and adds its owner to Tessera's `ignore
 When `plan_inputs` declares a fixed `embedding` (`embedding_format`, gated on
 Tessera `#2755` selective ownership and `#2765` `--cached-units`/`--partition`
 export) or `mtp_plan` (`mtp_formats`, gated on Tessera `#2747` PR 3 exporter
-`selected_mtp`/`MTP_DRAFT_ARCHITECTURES` and `#2756` Qwen4 serving lookup),
+`selected_mtp`/`MTP_DRAFT_ARCHITECTURES`, read from `tessera.source_descriptor` since G2 `#3126`, and `#2756` Qwen4 serving lookup),
 `build_campaign_plan` computes exact closed-form `EmbeddingLayout` resident
 bytes per rank into `embedding.resident_bytes_by_rank` (included in Stage 0
 `fixed_resident` and reconciled to `0 B` against Stage 2 live `stock` backings
@@ -27608,8 +27611,8 @@ operator needs the full logical K, and the default operator of the plain rung,
 `fp8_per_token_dynamic`, scales over the rank-local K. For each body unit the
 plan checks the family world size, the loader axis, the shard geometry and the
 activation K. It checks the qualified cells for a selectable head only. Contract
-v89 has Qwen4 cells for TP1 only: each menu format has a TP1 cell and no TP2
-cell. Thus the config has no `lm_head` menu, the head stays at source precision,
+v89 has Qwen4 cells for TP1 only: each dense menu format has a TP1 cell on `593d0337` and no TP2
+cell, and the routed menu has no cell on that image. Thus the config has no `lm_head` menu, the head stays at source precision,
 and a later stage that requires cells refuses this plan until Tessera publishes
 TP2 cells. The config has no `fixed_resident_by_rank` pin:
 no producer writes the rank-local fixed bytes, and the GB10 phase of #5779 must
@@ -27831,9 +27834,12 @@ Contract v88 retains its 20 cells and v87's 12 cells on `sha256:a9f987fdbd3e4493
 These three images carry the mapper patch approved in Tessera #2425.
 The SHA-256 of `vllm/model_executor/models/qwen3_5.py` is `26bc836a98a0707cbefcebb90c93ef0d6f1ea31a3e1bcc262eeb64fe94fae3d6` on those three images.
 Contract v89 retains those cells and adds 16 Qwen4 cells for `192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:008bfe7b637722ea22255f2149c19755faee6a14bac58c1e2f9f9d9c1db8e61e`.
-The Qwen4 body and MTP draft construction censuses select this image, which contains Tessera 1.89.0 at `46de4f36c438`.
 These cells attest to eager, resident TP1 routes only. They supply no compiled routes or served KL results.
-The image-bound cells cover eager, resident TP1 decode and batch for the plan's BF16, FP8 T2, and E2M1 T2 candidates.
+At `fd7b0af2d198` contract v89 adds 8 cells for `192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:593d0337c08e3e02af8967725bef192ce3da29e97a4f62eaddb4ce9625d370bc` (Tessera `83b282dd4abb`), and the Qwen4 body and MTP draft construction censuses select it.
+They cover eager, resident TP1 BF16 dense (`256..3584`) and routed (`256..2048`) and E4M3 dense T1 and T2 (`256..2048` and `1088`).
+The plan's E2M1 T2 candidates and its routed E4M3 T2 candidate have no cell on this image, so they are serving gaps at this pin.
+Their `008bfe7b` cells stay in the contract, but that image no longer matches the construction census.
+The `008bfe7b` cells cover eager, resident TP1 decode and batch for the plan's BF16, FP8 T2, and E2M1 T2 candidates.
 The dense FP8 T2 menu includes R1024 as the uniform FP8 control and R1088 as a second candidate.
 `join-stage2` assembles their
 rank-local censuses and matched A/A trials into the commingling receipt.
@@ -32907,7 +32913,7 @@ checkpoint is unchanged after collection. The fill and frozen publication
 replay refuse a scoped census with missing or different `checkpoint_identity`
 digests (#5807). The fill reads and hashes the shards through an open checkpoint
 snapshot. It refuses a symlink at the checkpoint root or a weight manifest
-that differs from the shard bytes. At the pinned Tessera commit `d5fab0808`,
+that differs from the shard bytes. At the pinned Tessera commit `fd7b0af2d`,
 `tools/tessera_route_census.py` emits `checkpoint_identity` after the
 checkpoint snapshot check from RobTand/tessera#2440.
 Open the shipcard before the census run so both snapshots include its weight

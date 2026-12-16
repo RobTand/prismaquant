@@ -1882,7 +1882,7 @@ def test_capture_mtp_hessians_collection_wire_mtp_and_export_arm(tmp_path, monke
         raw = bytearray(path.read_bytes())
         raw[torch._C.PyTorchFileReader(str(path)).get_record_offset("data/0") + 8192] ^= 1
         path.write_bytes(raw)
-        with open_hessian_reference(mtp_ref_path) as owner, pytest.raises(stage.GrammarError, match="checksum mismatch"):
+        with open_hessian_reference(mtp_ref_path) as owner, pytest.raises(stage.GrammarError, match="differs from its commitment"):
             owner[key]
 
 
