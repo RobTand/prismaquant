@@ -387,6 +387,18 @@ def test_ten_thousand_groups_spend_the_binned_remainder():
     assert r.unused_budget < .01 * (target - low) and 100 * r.unused_budget < r.dp_unused_budget
 
 
+def test_v89_rungs_leave_less_than_one_upgrade_unused():
+    rng = torch.Generator().manual_seed(89)
+    # The v89 expert rungs differ by a 3-byte header, so the common unit is one byte.
+    costs = torch.randint(10**6, 10**7, (10_000, 1), generator=rng) + torch.tensor([[0, 393_220, 786_443]])
+    scores = torch.randn(costs.shape, generator=rng, dtype=D).sort(1).values
+    target = costs[:, 0].sum().item() + 4_000 * 786_443
+    r = rco.round_assignment_dp_detailed(scores, costs, None, target)
+    total = costs.gather(1, torch.tensor(r.chosen)[:, None]).sum().item()
+    assert r.rounding_mode == "binned_single_dp_greedy_fill" and total == r.cost <= target
+    assert r.unused_budget == target - total < 393_220 < r.dp_unused_budget
+
+
 def test_fixed_groups_see_the_mask_and_skip_candidate_gradients():
     weights = torch.randn((3, 3, 2, 2), generator=torch.Generator().manual_seed(5), dtype=D)
     provider = CountingProvider(dict(zip("abc", weights)))
