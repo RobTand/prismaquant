@@ -3444,6 +3444,58 @@ def test_public_package_requires_a_public_mirror_of_the_priced_image(tmp_path, m
     assert mirror in card and QWEN4_IMAGE not in card and "org/base" in card
 
 
+def test_package_emits_serving_env_and_pinned_memory_receipt(tmp_path, monkeypatch):
+    spec = _make_campaign(tmp_path, monkeypatch, pure_text=True)
+    # First package cleanly to read the flagship tier's exact resident_bytes.
+    base_root = _package(tmp_path, spec, "base")
+    flagship = _open(base_root).index["flagship"]
+    resident = _open(base_root).index["tiers"][flagship]["resident_bytes"]
+    assert "serving_env" not in _open(base_root).index and "enforce_eager" not in _open(base_root).index
+    assert "memory_receipts" not in _open(base_root).index
+    assert "--enforce-eager" in (base_root / "main" / REVISION_README).read_text()
+
+    receipt = dict(
+        verdict="pass", fallback_dispatches=0, vision=False, mtp=False, enforce_eager=False,
+        resident_model_bytes=resident, peak_torch_allocated_bytes=resident + (2 << 30),
+        peak_torch_reserved_bytes=resident + (3 << 30), peak_host_bytes=5 << 30,
+    )
+    ref = write(tmp_path, "hero_bench.json", codec.encoded(receipt))
+    updated = spec | dict(serving_env={"VLLM_USE_BREAKABLE_CUDAGRAPH": "0"}, memory_receipts={"main": ref})
+    root = _package(tmp_path, updated, "cg")
+    verify_revision_trees(root, spec=tmp_path / "cg.json")
+    index = _open(root).index
+    assert index["serving_env"] == {"VLLM_USE_BREAKABLE_CUDAGRAPH": "0"}
+    assert index["enforce_eager"] is False
+    assert index["memory_receipts"] == {flagship: dict(
+        receipt_sha256=ref["sha256"], peak_gpu_bytes=resident + (2 << 30),
+        peak_gpu_reserved_bytes=resident + (3 << 30), peak_host_bytes=5 << 30,
+    )}
+    assert index["tiers"][flagship]["peak_gpu_bytes"] == resident + (2 << 30)
+    assert index["tiers"][flagship]["peak_gpu_reserved_bytes"] == resident + (3 << 30)
+    assert index["tiers"][flagship]["peak_host_bytes"] == 5 << 30
+    assert index["tiers"][flagship]["peak_uma_bytes"] is None
+    card = (root / "main" / REVISION_README).read_text()
+    assert "TESSERA_SERVE_MODE=resident VLLM_USE_BREAKABLE_CUDAGRAPH=0 vllm serve " in card
+    assert "--enforce-eager" not in card
+    assert f"GPU {resident + (2 << 30)} B " in card and f"GPU {resident + (3 << 30)} B " in card
+    assert f"host RAM {5 << 30} B " in card and "unmeasured" not in card
+    # Verifying against the spec without serving_env or memory_receipts fails closed.
+    write(tmp_path, "drop_env.json", codec.encoded(updated | dict(serving_env={}, enforce_eager=False)))
+    with pytest.raises(ValueError, match="launch settings differ"):
+        verify_revision_trees(root, spec=tmp_path / "drop_env.json")
+    write(tmp_path, "drop_mem.json", codec.encoded(spec | dict(serving_env={"VLLM_USE_BREAKABLE_CUDAGRAPH": "0"})))
+    with pytest.raises(ValueError, match="memory receipts differ"):
+        verify_revision_trees(root, spec=tmp_path / "drop_mem.json")
+    # Explicit enforce_eager=True with VLLM_USE_BREAKABLE_CUDAGRAPH=0 round-trips cleanly.
+    eager_ref = write(tmp_path, "hero_eager.json", codec.encoded(receipt | dict(enforce_eager=True)))
+    eager_spec = spec | dict(serving_env={"VLLM_USE_BREAKABLE_CUDAGRAPH": "0"}, enforce_eager=True,
+                             memory_receipts={flagship: eager_ref})
+    eager_root = _package(tmp_path, eager_spec, "cg_eager")
+    verify_revision_trees(eager_root, spec=tmp_path / "cg_eager.json")
+    assert _open(eager_root).index["enforce_eager"] is True
+    assert "--enforce-eager" in (eager_root / "main" / REVISION_README).read_text()
+
+
 def _reject_hydration(*args):
     pytest.fail("a catalog-pinned member was hydrated")
 

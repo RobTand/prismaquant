@@ -34,6 +34,10 @@ MTP_HEAD_ERROR = "The pinned MTP draft loader needs passthrough lm_head.weight o
 HF_ENGINE_ARGS = ("--tokenizer-mode", "hf")
 DISK_ENGINE_ARGS = ("--engram-config", '{"disk_offload":true}')
 TEXT_ENGINE_ARGS = ("--language-model-only",)
+CUDAGRAPH_SAFE_ENV = {"VLLM_USE_BREAKABLE_CUDAGRAPH": "0"}
+_RESERVED_SERVING_ENV = frozenset({"TESSERA_SERVE_MODE"})
+_PEAK_MEMORY_FIELDS = ("peak_gpu_bytes", "peak_gpu_reserved_bytes", "peak_host_bytes", "peak_uma_bytes")
+_PEAK_RECEIPT_KEYS = frozenset((*_PEAK_MEMORY_FIELDS, "receipt_sha256"))
 CHECK = Contract()
 require = CHECK.require
 _FILE_CHARACTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.@+-"
@@ -225,9 +229,11 @@ def launch_args(spec, config, ple, backend):
 
 def engine_options(plan):
     """Keep the measured context, cache and backend options. Head selection owns the other flags."""
-    return {key: plan[key] for key in ("max_model_len", "max_num_seqs", "max_num_batched_tokens",
-                                       "gpu_memory_utilization", "kv_cache_memory_bytes", "moe_backend",
-                                       "load_format", "safetensors_load_strategy") if key in plan}
+    mapping = CHECK.mapping(plan, where="engine_options")
+    return {key: mapping[key] for key in ("max_model_len", "max_num_seqs", "max_num_batched_tokens",
+                                          "gpu_memory_utilization", "kv_cache_memory_bytes", "moe_backend",
+                                          "load_format", "safetensors_load_strategy", "compilation_config")
+            if key in mapping}
 
 
 def option_args(options):
@@ -239,21 +245,212 @@ def option_args(options):
             require(isinstance(value, str) and flat_filename(value), f"invalid {key}")
         elif key == "gpu_memory_utilization":
             require(type(value) in (float, int) and 0 < value <= 1, f"invalid {key}")
+        elif key == "compilation_config":
+            require(isinstance(value, dict) and bool(value), f"invalid {key}")
+            args.extend(("--compilation-config", codec.text(value)))
+            continue
         else:
             CHECK.integer(value, where=key, minimum=1)
         args.extend(("--" + key.replace("_", "-"), str(value)))
     return tuple(args)
 
 
-def serve_command(model, args, revision=None, *, tp_size=1, ep_size=1, **dimensions):
-    from shlex import join
+def _is_env_name(name):
+    return (type(name) is str and bool(name) and name.isascii()
+            and (name[0].isupper() or name[0] == "_")
+            and all(ch.isupper() or ch.isdigit() or ch == "_" for ch in name))
+
+
+def serving_env(env):
+    """Validate and sort environment overrides emitted before ``vllm serve``."""
+    mapping = CHECK.mapping(env, where="serving_env")
+    for key in mapping:
+        require(_is_env_name(key), f"invalid serving_env name {key!r}")
+        require(key not in _RESERVED_SERVING_ENV, f"serving_env cannot override {key}")
+    result = {}
+    for key in sorted(mapping):
+        text = CHECK.string(mapping[key], where=f"serving_env[{key}]")
+        require("\x7f" not in text, f"serving_env[{key}] contains control characters")
+        result[key] = text
+    return result
+
+
+def default_enforce_eager(env, options=None):
+    """Return True unless CUDA-graph-safe env options or ``compilation_config`` opt into graphs."""
+    opts = options or {}
+    return not ("compilation_config" in opts or any(env.get(k) == v for k, v in CUDAGRAPH_SAFE_ENV.items()))
+
+
+def serving_launch(spec, plan_engine_options=None):
+    """Resolve validated ``(serving_env, enforce_eager)`` from spec and plan engine options."""
+    env = serving_env(spec["serving_env"]) if "serving_env" in spec else {}
+    opts = CHECK.mapping(plan_engine_options if plan_engine_options is not None else {}, where="engine_options")
+    plan_eager = opts["enforce_eager"] if "enforce_eager" in opts else None
+    spec_eager = spec["enforce_eager"] if "enforce_eager" in spec else None
+    if "enforce_eager" in opts:
+        require(type(plan_eager) is bool, "engine_options.enforce_eager must be a boolean")
+    if "enforce_eager" in spec:
+        require(type(spec_eager) is bool, "enforce_eager must be a boolean")
+    if plan_eager is not None and spec_eager is not None:
+        require(plan_eager is spec_eager, "enforce_eager differs from engine_options")
+    eager = spec_eager if spec_eager is not None else (
+        plan_eager if plan_eager is not None else default_enforce_eager(env, opts))
+    require(not (eager and "compilation_config" in opts), "enforce_eager=True conflicts with compilation_config")
+    return env, eager
+
+
+def serve_command(model, args, revision=None, *, tp_size=1, ep_size=1, env=None, enforce_eager=True, **dimensions):
+    from shlex import join, quote
     from .pact_checkpoint_files import parallel_rank_count
 
     parallel_rank_count(dict(tp_size=tp_size, ep_size=ep_size, **dimensions))
+    require(type(enforce_eager) is bool, "enforce_eager must be a boolean")
+    extra_env = serving_env(env) if env is not None else {}
+    arg_list = list(args)
+    require(not (enforce_eager and "--no-enforce-eager" in arg_list)
+            and not (not enforce_eager and "--enforce-eager" in arg_list),
+            "serve_command eager flag conflicts with engine args")
+    prefix = ["TESSERA_SERVE_MODE=resident", *(f"{key}={quote(value)}" for key, value in extra_env.items())]
     target = [model] if revision is None else [model, "--revision", revision]
-    return "TESSERA_SERVE_MODE=resident " + join([
+    eager_flag = ["--enforce-eager"] if enforce_eager and "--enforce-eager" not in arg_list else []
+    return " ".join(prefix) + " " + join([
         "vllm", "serve", *target, "--dtype", "bfloat16", "--tensor-parallel-size", str(tp_size),
-        *(["--enable-expert-parallel"] if ep_size > 1 else []), "--enforce-eager", *args])
+        *(["--enable-expert-parallel"] if ep_size > 1 else []), *eager_flag, *arg_list])
+
+
+def _pick_peak_bytes(row, keys, *, where):
+    found = {}
+    for key in keys:
+        if key in row and row[key] is not None:
+            found[key] = CHECK.integer(row[key], where=f"{where}.{key}", minimum=1)
+    values = set(found.values())
+    require(len(values) <= 1, f"{where}: conflicting {', '.join(sorted(found))}")
+    return next(iter(values), None)
+
+
+def _checked_memory_record(raw, *, where):
+    rec = CHECK.mapping(raw, where=where)
+    require(all(type(k) is str for k in rec) and rec.keys() <= _PEAK_RECEIPT_KEYS, f"invalid {where} fields")
+    cleaned = {"receipt_sha256": CHECK.sha256(rec.get("receipt_sha256"), where=f"{where}.receipt_sha256")}
+    for key in _PEAK_MEMORY_FIELDS:
+        if key in rec:
+            cleaned[key] = CHECK.integer(rec[key], where=f"{where}.{key}", minimum=1)
+    require(len(cleaned) > 1, f"{where}: memory receipt has no peak memory measurement")
+    if "peak_gpu_bytes" in cleaned and "peak_gpu_reserved_bytes" in cleaned:
+        require(cleaned["peak_gpu_reserved_bytes"] >= cleaned["peak_gpu_bytes"],
+                f"{where}: peak GPU reserved bytes below allocated bytes")
+    return cleaned
+
+
+def _checked_memory_receipts(raw):
+    mapping = CHECK.mapping(raw, where="memory_receipts")
+    for key in mapping:
+        require(type(key) is str and flat_filename(key), f"invalid memory_receipts tier {key!r}")
+    return {key: _checked_memory_record(mapping[key], where=f"memory_receipts[{key}]") for key in sorted(mapping)}
+
+
+def parse_memory_receipt(raw, choice, *, eager, where, sha256):
+    """Extract exact integer peak memory bytes from a passing serving or benchmark receipt."""
+    row = CHECK.mapping(raw, where=where)
+    if "verdict" in row:
+        require(row["verdict"] == "pass", f"{where}: memory receipt verdict is not pass")
+    if "passed" in row:
+        require(row["passed"] is True, f"{where}: memory receipt did not pass")
+    if "fallback_dispatches" in row:
+        require(CHECK.integer(row["fallback_dispatches"], where=f"{where}.fallback_dispatches", minimum=0) == 0,
+                f"{where}: memory receipt recorded fallback dispatches")
+    if "resident_delta_bytes" in row:
+        require(CHECK.integer(row["resident_delta_bytes"], where=f"{where}.resident_delta_bytes", minimum=0) == 0,
+                f"{where}: memory receipt resident_delta_bytes must be zero")
+    for key in ("resident_model_bytes", "live_resident_bytes", "expected_resident_bytes"):
+        if key in row:
+            require(CHECK.integer(row[key], where=f"{where}.{key}", minimum=0) == choice.resident_bytes,
+                    f"{where}: memory receipt {key} differs from tier resident bytes")
+    for key, expected in (("vision", choice.vision), ("mtp", choice.mtp), ("enforce_eager", eager)):
+        if key in row:
+            require(row[key] is expected, f"{where}: memory receipt {key} differs from tier")
+    record = {"receipt_sha256": CHECK.sha256(sha256, where=f"{where}.sha256")}
+    for field, aliases in (
+        ("peak_gpu_bytes", ("peak_gpu_bytes", "peak_torch_allocated_bytes")),
+        ("peak_gpu_reserved_bytes", ("peak_gpu_reserved_bytes", "peak_torch_reserved_bytes")),
+        ("peak_host_bytes", ("peak_host_bytes", "peak_ram_bytes")),
+        ("peak_uma_bytes", ("peak_uma_bytes",)),
+    ):
+        value = _pick_peak_bytes(row, aliases, where=where)
+        if value is not None:
+            record[field] = value
+    return _checked_memory_record(record, where=where)
+
+
+def load_memory_receipts(spec, base, choices, *, flagship, eager):
+    """Read and validate SHA-256-pinned memory receipts from a package spec."""
+    if "memory_receipts" not in spec:
+        return {}
+    from .pact_campaign_io import read_pin
+
+    mapping = CHECK.mapping(spec["memory_receipts"], where="memory_receipts")
+    for key in mapping:
+        require(type(key) is str and flat_filename(key), f"invalid memory_receipts tier {key!r}")
+    receipts = {}
+    for key in sorted(mapping):
+        ref = CHECK.mapping(mapping[key], where=f"memory_receipts[{key}]")
+        digest = CHECK.sha256(ref.get("sha256"), where=f"memory_receipts[{key}].sha256")
+        tier = flagship if key == "main" else key
+        require(tier not in receipts, f"duplicate memory receipt for tier {tier}")
+        require(tier in choices, f"memory receipt names an unknown catalog tier {key!r}")
+        row = read_pin(base, ref)
+        receipts[tier] = parse_memory_receipt(row, choices[tier], eager=eager, where=f"memory_receipts[{key}]", sha256=digest)
+    return dict(sorted(receipts.items()))
+
+
+def _expected_peak_fields(record):
+    rec = record or {}
+    fields = {key: rec.get(key) for key in ("peak_host_bytes", "peak_gpu_bytes", "peak_uma_bytes")}
+    if "peak_gpu_reserved_bytes" in rec:
+        fields["peak_gpu_reserved_bytes"] = rec["peak_gpu_reserved_bytes"]
+    return fields
+
+
+def apply_peak_memory(target, record):
+    """Copy validated peak memory bytes (or None when unmeasured) onto a tier or describe dict."""
+    target.update(_expected_peak_fields(record))
+    if not record or "peak_gpu_reserved_bytes" not in record:
+        target.pop("peak_gpu_reserved_bytes", None)
+    return target
+
+
+def _format_bytes(size):
+    return f"{size} B ({size / (1 << 30):.3f} GiB)" if size >= 1 << 20 else f"{size} B"
+
+
+def _peak_memory_text(info):
+    gpu = info.get("peak_gpu_bytes")
+    gpu_res = info.get("peak_gpu_reserved_bytes")
+    host = info.get("peak_host_bytes")
+    uma = info.get("peak_uma_bytes")
+    parts = []
+    if gpu is not None and gpu_res is not None:
+        parts.append(f"GPU {_format_bytes(gpu)} allocated")
+        parts.append(f"GPU {_format_bytes(gpu_res)} reserved")
+    elif gpu is not None:
+        parts.append(f"GPU {_format_bytes(gpu)}")
+    elif gpu_res is not None:
+        parts.append(f"GPU reserved {_format_bytes(gpu_res)}")
+    if host is not None:
+        parts.append(f"host RAM {_format_bytes(host)}")
+    if uma is not None:
+        parts.append(f"UMA {_format_bytes(uma)}")
+    if not parts:
+        return None
+    unmeasured = []
+    if uma is None:
+        if host is None:
+            unmeasured.append("host RAM")
+        if gpu is None and gpu_res is None:
+            unmeasured.append("GPU memory")
+    suffix = (f" Peak {' and '.join(unmeasured)} {'is' if len(unmeasured) == 1 else 'are'} unmeasured."
+              if unmeasured else "")
+    return f"Measured peak memory: {'; '.join(parts)}.{suffix}"
 
 
 def _pinned_platform_contract():
@@ -412,6 +609,7 @@ class CheckpointCatalog:
                 and self.common_args in ((), HF_ENGINE_ARGS, DISK_ENGINE_ARGS, HF_ENGINE_ARGS + DISK_ENGINE_ARGS),
                 "invalid catalog engine arguments")
         self.common_args += option_args(self.index.get("engine_options", {}))
+        self.serving_env, self.enforce_eager = serving_launch(self.index, self.index.get("engine_options"))
         require(self.components.keys() == {"base", "ple", *HEADS}, "invalid component roster")
         base_shards = set(self.components["base"]["shards"])
         mtp_shards = set(self.components["mtp"]["shards"])
@@ -508,6 +706,10 @@ class CheckpointCatalog:
                 previous_resident, previous_loss = resident, loss
             require(rows, f"empty {edition} frontier")
             self.resident[edition] = tuple(row[0] for row in rows)
+        self.memory_receipts = (_checked_memory_receipts(self.index["memory_receipts"])
+                                if "memory_receipts" in self.index else {})
+        require(self.memory_receipts.keys() <= self.index["tiers"].keys(),
+                "memory receipt names an unknown catalog tier")
         for name, tier in self.index["tiers"].items():
             require(tier["required_engine_args"] == list(self.engine_args(tier["vision"], tier["mtp"])),
                     f"tier {name} engine arguments differ")
@@ -525,6 +727,14 @@ class CheckpointCatalog:
             require(row >= 0 and point[:2] == [resident, tier["loss_ticks"]]
                     and tier["resident_bytes"] <= tier["budget_bytes"],
                     f"{name} resident bytes differ from its frontier point")
+            expected_peak = _expected_peak_fields(self.memory_receipts.get(name))
+            require(all(type(tier.get(k)) is type(expected_peak[k]) and tier.get(k) == expected_peak[k]
+                        for k in ("peak_host_bytes", "peak_gpu_bytes", "peak_uma_bytes"))
+                    and (("peak_gpu_reserved_bytes" in tier) == ("peak_gpu_reserved_bytes" in expected_peak))
+                    and ("peak_gpu_reserved_bytes" not in expected_peak
+                         or (type(tier["peak_gpu_reserved_bytes"]) is int
+                             and tier["peak_gpu_reserved_bytes"] == expected_peak["peak_gpu_reserved_bytes"])),
+                    f"{name} peak memory differs from its catalog receipt")
 
     def _serving_recipe(self, raw):
         recipe = _checked_json(raw, self.index["serving_sha256"], "serving")
@@ -646,7 +856,7 @@ class CheckpointCatalog:
         from .pact_checkpoint_files import selected_sidecar
         return selected_sidecar(self.table, choice.shards)
 
-    def describe(self, choice, *, card_bytes=None):
+    def describe(self, choice, *, card_bytes=None, tier=None):
         data, record = self.sidecar(choice)
         disk = sum(self.shards[name]["bytes"] for name in choice.shards) + len(data)
         whole = self.table["total_unique_params"]
@@ -660,7 +870,7 @@ class CheckpointCatalog:
             for row in menu if self.formats[row[0]] == fmt)
         operators = {format_operator(self.mixed_formats.get(fmt, fmt))[1] for fmt in choice.formats}
         operators.update(format_operator(self.fixed_formats[s])[1] for s in choice.shards if s in self.fixed_formats)
-        return dict(edition=choice.edition, vision=choice.vision, mtp=choice.mtp, budget_bytes=choice.budget_bytes,
+        info = dict(edition=choice.edition, vision=choice.vision, mtp=choice.mtp, budget_bytes=choice.budget_bytes,
                     activation_operators=sorted(operators), kv_reserve_bytes=choice.kv_reserve_bytes,
                     ple_storage_bytes=sum(self.shards[s]["bytes"] for s in ple["shards"]),
                     ple_host_bytes=host, uma_bytes_with_cpu_offload=choice.resident_bytes + host + lookup,
@@ -675,6 +885,7 @@ class CheckpointCatalog:
                     whole_model_disk_bpp=8 * disk / whole,
                     shards=list(choice.shards), **(dict(shared_alphabet_bytes=len(data)) if record else {}),
                     **(dict(embed_host_bytes=lookup, host_resident_bytes=host + lookup) if lookup else {}))
+        return apply_peak_memory(info, self.memory_receipts.get(tier) if tier is not None else None)
 
     def tier_diff(self, before, after):
         def selected(name):
@@ -766,7 +977,12 @@ class CheckpointCatalog:
                       "Accept the license on the Hub. Run `hf auth login` with read access.\n\n")
         else:
             header = "Local package. Set `repo_id` to `rdtand/<repository>` in the package spec before publication.\n\n"
-        info = self.describe(choice)
+        tier_key = self.index["flagship"] if name == "main" else name
+        tier_row = self.index["tiers"].get(tier_key)
+        matched_tier = (tier_key if tier_row is not None and (
+            tier_row["edition"], tier_row["vision"], tier_row["mtp"], tier_row["resident_bytes"], tier_row["loss_ticks"],
+        ) == (choice.edition, choice.vision, choice.mtp, choice.resident_bytes, choice.loss_ticks) else None)
+        info = self.describe(choice, tier=matched_tier)
         text = (f"{header}# Tessera checkpoint\n\nMade with PrismaQuant by Robert Tand - https://github.com/RobTand/prismaquant\n\n"
                 "Made with Tessera by Robert Tand - https://github.com/RobTand/tessera\n\n"
                 f"The default tier is `{self.index['flagship']}`. Install Tessera in the vLLM environment.\n\n"
@@ -775,7 +991,8 @@ class CheckpointCatalog:
                 "Include `tessera` in any `VLLM_PLUGINS` list. Use the parallel settings in the command.\n\n")
         if repo:
             text += f"Use only this serving image for this checkpoint `{_card_image(self.index)}`.\n\n"
-        text += ("```sh\n" + serve_command(repo or "./main", choice.required_engine_args, name if repo else None, **self.parallelism)
+        text += ("```sh\n" + serve_command(repo or "./main", choice.required_engine_args, name if repo else None,
+                                           env=self.serving_env, enforce_eager=self.enforce_eager, **self.parallelism)
                  + "\n```\n\n"
                  f"GPU weights use {choice.resident_bytes} B. This excludes KV cache and workspace. "
                  f"Activation operators: {', '.join(info['activation_operators'])}.\n\n")
@@ -788,16 +1005,21 @@ class CheckpointCatalog:
             text += (f"The input embedding uses {info['embed_host_bytes']} B of pinned host RAM and no GPU memory. "
                      f"Host RAM for weights is {info['host_resident_bytes']} B with the PLE tables. "
                      "Serve this revision on a discrete GPU only.\n\n")
+        memory_note = _peak_memory_text(info)
         if info["ple_storage_bytes"]:
+            tail = f" {memory_note}" if memory_note else " Peak RAM and GPU memory are unmeasured."
             text += (f"PLE n-gram files use {info['ple_storage_bytes']} B on disk. CPU offload needs "
                      f"{info['ple_host_bytes']} B of host RAM for the source tables. On UMA, this shares GPU memory. "
-                     f"CUDA disk offload uses `{join(DISK_ENGINE_ARGS)}`. Peak RAM and GPU memory are unmeasured.\n\n")
+                     f"CUDA disk offload uses `{join(DISK_ENGINE_ARGS)}`.{tail}\n\n")
+        elif memory_note:
+            text += f"{memory_note}\n\n"
         text += ("Use `native_revision` from `manifests/index.json` for the Hub revision. For a null revision, "
                  "materialize from `catalog` with `--acknowledge-engine-args`. "
                  "Pass the manifest's `required_engine_args` to vLLM.\n")
         if self.text_engine_args:
             text += ("\nText-only launch after materialization to `./checkpoint`\n\n```sh\n"
-                     + serve_command("./checkpoint", self.engine_args(False, False), **self.parallelism) + "\n```\n")
+                     + serve_command("./checkpoint", self.engine_args(False, False),
+                                     env=self.serving_env, enforce_eager=self.enforce_eager, **self.parallelism) + "\n```\n")
         if "mtp" in self.optional_residency:
             text += f"\nFor MTP, also pass `{join(self.mtp_engine_args)}`.\n"
         elif refusal := self.components["mtp"]["refusal"]:
@@ -882,14 +1104,22 @@ def _verify_catalog_revisions(roots, frozen, revisions, spec, reuse, shipcard, s
         priced = read_pin(Path(spec).resolve().parent, source["variants"]["blackwell"]["prices"])
         plan = read_pin(Path(priced["input_directory"]), priced["inputs"]["plan_inputs"])
         publication = publication_fields(source, priced, plan, recipe["config"])
+        expected_options = engine_options(plan["engine_options"])
+        expected_env, expected_eager = serving_launch(source, plan["engine_options"])
         require(all(catalog.index.get(k) == source.get(k) for k in ("flagship", "flagship_engine_args"))
                 and {k: catalog.index[k] for k in ("repo_id", "base_model", "serving_image", "public_serving_image")
                      if k in catalog.index} == publication
-                and catalog.index.get("engine_options", {}) == engine_options(plan["engine_options"])
+                and exact_json_equals(catalog.index.get("engine_options", {}), expected_options)
+                and catalog.serving_env == expected_env and catalog.enforce_eager is expected_eager
                 and catalog.common_args == launch_args(source, recipe["config"], catalog.components["ple"],
                                                        recipe["manifest"]["pricing_backend"]) + option_args(catalog.index.get("engine_options", {})),
                 "catalog launch settings differ from the spec")
-        expected, _, ladders = catalog_tiers(catalog, source, catalog.table.get("release_rows", {}))
+        expected, expected_choices, ladders = catalog_tiers(catalog, source, catalog.table.get("release_rows", {}))
+        expected_receipts = load_memory_receipts(
+            source, Path(spec).resolve().parent, expected_choices,
+            flagship=catalog.index["flagship"], eager=expected_eager)
+        require(exact_json_equals(catalog.memory_receipts, expected_receipts),
+                "catalog memory receipts differ from the spec")
         require(codec.encoded(catalog.index["tiers"]) == codec.encoded(expected)
                 and catalog.index.get("release_ladders", {}).keys() == ladders.keys(), "catalog tiers differ from the spec")
         for name, ref in source.get("shipcards", {}).items():
@@ -1064,7 +1294,7 @@ def catalog_tiers(catalog, spec, releases):
                     name = campaign_label(prefix + label + ("-vl" if vision else "") + ("-mtp" if mtp else ""))
                     require(name not in choices and name not in {"main", "catalog"}, f"tier name collision at {name}")
                     choices[name] = choice
-                    info = catalog.describe(choice, card_bytes=card)
+                    info = catalog.describe(choice, card_bytes=card, tier=name)
                     del info["shards"]
                     del info["resident_params"]
                     info["native_revision"] = catalog.native_revision(name, vision, mtp)
@@ -1194,8 +1424,11 @@ A named shared release can spend its configured B2 allowance to reduce repositor
             if name := catalog.matching_tier(choice, flags.get("release")):
                 revision = catalog.index["tiers"][name]["native_revision"]
                 result.update(tier=name, native_revision=revision)
+                apply_peak_memory(result, catalog.memory_receipts.get(name))
                 if not apple and revision and (repo := catalog.index.get("repo_id")):
-                    result["serve_command"] = serve_command(repo, choice.required_engine_args, revision, **catalog.parallelism)
+                    result["serve_command"] = serve_command(
+                        repo, choice.required_engine_args, revision,
+                        env=catalog.serving_env, enforce_eager=catalog.enforce_eager, **catalog.parallelism)
             if result["ple_host_bytes"] and not apple:
                 result["ple_guidance"] = ("CPU offload uses host RAM. On UMA, CPU and GPU share RAM. "
                                           """CUDA disk offload: --engram-config '{"disk_offload":true}'""")
@@ -1207,7 +1440,9 @@ A named shared release can spend its configured B2 allowance to reduce repositor
                 if not apple:
                     if "serve_command" in result:
                         result["hub_serve_command"] = result["serve_command"]
-                    result["serve_command"] = serve_command(str(dest.resolve()), choice.required_engine_args, **catalog.parallelism)
+                    result["serve_command"] = serve_command(
+                        str(dest.resolve()), choice.required_engine_args,
+                        env=catalog.serving_env, enforce_eager=catalog.enforce_eager, **catalog.parallelism)
             else:
                 files = catalog.selected_files(choice)
                 download, disk = fetch.estimate(files) if hub else (0, sum(r["bytes"] for r in files.values()))

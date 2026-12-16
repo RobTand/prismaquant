@@ -744,6 +744,176 @@ def test_stock_lookup_releases_only_the_declared_private_backing():
         stock_lookup_owners(receipt, lookup)
 
 
+def test_serve_command_and_serving_launch_cuda_graph_controls():
+    from prismaquant.pact_checkpoint_catalog import serve_command, serving_env, serving_launch
+
+    # Default stays eager with TESSERA_SERVE_MODE=resident only.
+    assert serving_launch({}) == ({}, True)
+    assert shlex.split(serve_command("m", [])) == [
+        "TESSERA_SERVE_MODE=resident", "vllm", "serve", "m",
+        "--dtype", "bfloat16", "--tensor-parallel-size", "1", "--enforce-eager",
+    ]
+    # CUDA-graph-safe env drops --enforce-eager and emits sorted quoted env vars after TESSERA_SERVE_MODE.
+    env, eager = serving_launch({"serving_env": {"Z_NOTE": "a b", "VLLM_USE_BREAKABLE_CUDAGRAPH": "0"}})
+    assert env == {"VLLM_USE_BREAKABLE_CUDAGRAPH": "0", "Z_NOTE": "a b"} and eager is False
+    cmd = serve_command("m", ["--moe-backend", "triton"], "main", env=env, enforce_eager=eager)
+    assert cmd.startswith("TESSERA_SERVE_MODE=resident VLLM_USE_BREAKABLE_CUDAGRAPH=0 Z_NOTE='a b' vllm serve ")
+    assert "--enforce-eager" not in shlex.split(cmd)
+    # Explicit enforce_eager=True keeps --enforce-eager even with VLLM_USE_BREAKABLE_CUDAGRAPH=0.
+    assert serving_launch({"serving_env": {"VLLM_USE_BREAKABLE_CUDAGRAPH": "0"}, "enforce_eager": True})[1] is True
+    # Unrelated env var or VLLM_USE_BREAKABLE_CUDAGRAPH=1 does NOT silently disable eager mode.
+    assert serving_launch({"serving_env": {"VLLM_LOGGING_LEVEL": "WARNING"}})[1] is True
+    assert serving_launch({"serving_env": {"VLLM_USE_BREAKABLE_CUDAGRAPH": "1"}})[1] is True
+    # Plan enforce_eager=False or compilation_config opts out of eager; conflicts fail closed.
+    assert serving_launch({}, {"enforce_eager": False}) == ({}, False)
+    assert serving_launch({}, {"compilation_config": {"mode": "NONE", "cudagraph_mode": "FULL_DECODE_ONLY"}}) == ({}, False)
+    assert option_args({"compilation_config": {"mode": "NONE", "cudagraph_mode": "FULL_DECODE_ONLY"}}) == (
+        "--compilation-config", '{"cudagraph_mode":"FULL_DECODE_ONLY","mode":"NONE"}',
+    )
+    with pytest.raises(ValueError, match="differs from engine_options"):
+        serving_launch({"enforce_eager": False}, {"enforce_eager": True})
+    with pytest.raises(ValueError, match="conflicts with compilation_config"):
+        serving_launch({"enforce_eager": True}, {"compilation_config": {"mode": "NONE"}})
+    with pytest.raises(ValueError, match="conflicts with compilation_config"):
+        serving_launch({}, {"enforce_eager": True, "compilation_config": {"mode": "NONE"}})
+    with pytest.raises(ValueError, match="invalid compilation_config"):
+        option_args({"compilation_config": {}})
+    # Invalid env names/values and conflicting CLI eager flags fail closed.
+    for bad_env in (None, "x", {1: "a"}, {"": "1"}, {"lower": "1"}, {"1BAD": "1"}, {"A-B": "1"},
+                    {"TESSERA_SERVE_MODE": "resident"}, {"FOO": ""}, {"FOO": 0}, {"FOO": " 0"},
+                    {"FOO": "a\nb"}, {"FOO": "a\x7fb"}):
+        with pytest.raises(ValueError, match="serving_env"):
+            serving_env(bad_env)
+    with pytest.raises(ValueError, match="serving_env"):
+        serving_launch({"serving_env": None})
+    for bad_eager in (None, 0, 1, "false"):
+        with pytest.raises(ValueError, match="boolean"):
+            serving_launch({"enforce_eager": bad_eager})
+    with pytest.raises(ValueError, match="conflicts with engine args"):
+        serve_command("m", ["--enforce-eager"], enforce_eager=False)
+    with pytest.raises(ValueError, match="conflicts with engine args"):
+        serve_command("m", ["--no-enforce-eager"], enforce_eager=True)
+
+
+def test_memory_receipts_and_readme_rendering(package, tmp_path, capsys):
+    from prismaquant.pact_checkpoint_catalog import apply_peak_memory, load_memory_receipts, parse_memory_receipt
+
+    root = package / "catalog"
+    base_catalog = _open(package)
+    flagship = base_catalog.index["flagship"]
+    vl_choice = base_catalog.select(30 * 10**9, "blackwell", vision=True)
+    text_choice = base_catalog.select(30 * 10**9, "blackwell", vision=False)
+    choices = {flagship: vl_choice, "blackwell-min": text_choice}
+
+    # Unmeasured PLE README keeps the exact existing string.
+    assert "Peak RAM and GPU memory are unmeasured." in base_catalog.revision_metadata("main", vl_choice)["README.md"].decode()
+
+    # Hero Bench shape (allocated + reserved GPU bytes, no host RAM) pinned via "main" -> flagship.
+    hero = dict(
+        schema="prismaquant.qwen4_v89.hero_benchmark.v1", verdict="pass", fallback_dispatches=0,
+        vision=True, mtp=False, enforce_eager=False, resident_model_bytes=vl_choice.resident_bytes,
+        peak_torch_allocated_bytes=26422753280, peak_torch_reserved_bytes=28798091264,
+    )
+    hero_pin = write(tmp_path, "hero.json", codec.encoded(hero))
+    loaded = load_memory_receipts({"memory_receipts": {"main": hero_pin}}, tmp_path, choices, flagship=flagship, eager=False)
+    assert loaded == {flagship: dict(
+        receipt_sha256=hero_pin["sha256"], peak_gpu_bytes=26422753280, peak_gpu_reserved_bytes=28798091264,
+    )}
+    # Attach to catalog index alongside serving_env + enforce_eager=False; non-flagship stays unmeasured.
+    index = json.loads((root / INDEX).read_bytes())
+    index["serving_env"] = {"VLLM_USE_BREAKABLE_CUDAGRAPH": "0"}
+    index["enforce_eager"] = False
+    index["memory_receipts"] = loaded
+    apply_peak_memory(index["tiers"][flagship], loaded[flagship])
+    cat = CheckpointCatalog(codec.encoded(index), (root / SENSITIVITY).read_bytes())
+    main_md = cat.revision_metadata("main", vl_choice)["README.md"].decode()
+    assert "TESSERA_SERVE_MODE=resident VLLM_USE_BREAKABLE_CUDAGRAPH=0 vllm serve " in main_md
+    assert "--enforce-eager" not in main_md
+    assert ("Measured peak memory: GPU 26422753280 B (24.608 GiB) allocated; "
+            "GPU 28798091264 B (26.820 GiB) reserved. Peak host RAM is unmeasured.") in main_md
+    assert "Peak RAM and GPU memory are unmeasured." not in main_md
+    # Non-flagship tier does not inherit flagship's peak memory.
+    text_md = cat.revision_metadata("blackwell-min", text_choice)["README.md"].decode()
+    assert "Peak RAM and GPU memory are unmeasured." in text_md
+    # Mismatched choice (e.g. mtp=True passed with "main") does not inherit non-MTP flagship peak memory.
+    mtp_choice = cat.select(30 * 10**9, "blackwell", mtp=True)
+    assert "Peak RAM and GPU memory are unmeasured." in cat.revision_metadata("main", mtp_choice)["README.md"].decode()
+    # Explicit enforce_eager=True with VLLM_USE_BREAKABLE_CUDAGRAPH=0 round-trips as eager=True.
+    eager_index = dict(index, enforce_eager=True)
+    eager_cat = CheckpointCatalog(codec.encoded(eager_index), (root / SENSITIVITY).read_bytes())
+    assert eager_cat.enforce_eager is True
+    assert "--enforce-eager" in eager_cat.revision_metadata("main", vl_choice)["README.md"].decode()
+
+    # Discrete GPU + host RAM, UMA-only, host-only, and non-PLE README formatting.
+    for extra_fields, expected_text, forbid in (
+        (dict(peak_gpu_bytes=2 << 30, peak_host_bytes=4 << 30),
+         f"Measured peak memory: GPU {2 << 30} B (2.000 GiB); host RAM {4 << 30} B (4.000 GiB).", "unmeasured"),
+        (dict(peak_uma_bytes=3 << 30),
+         f"Measured peak memory: UMA {3 << 30} B (3.000 GiB).", "unmeasured"),
+        (dict(peak_ram_bytes=4 << 30),
+         f"Measured peak memory: host RAM {4 << 30} B (4.000 GiB). Peak GPU memory is unmeasured.", None),
+    ):
+        rec = parse_memory_receipt(extra_fields, vl_choice, eager=False, where="r", sha256="a" * 64)
+        idx = json.loads((root / INDEX).read_bytes())
+        idx["memory_receipts"] = {flagship: rec}
+        apply_peak_memory(idx["tiers"][flagship], rec)
+        c = CheckpointCatalog(codec.encoded(idx), (root / SENSITIVITY).read_bytes())
+        md = c.revision_metadata("main", vl_choice)["README.md"].decode()
+        assert expected_text in md
+        if forbid:
+            assert forbid not in md
+
+    # CLI select populates measured peak_* and CUDA-graph serve_command on the updated package.
+    pkg2 = copytree(package, tmp_path / "pkg2")
+    (pkg2 / "catalog" / INDEX).write_bytes(codec.encoded(index))
+    main([str(pkg2), "select", "--card", "24", "--vision", "--edition", "blackwell"])
+    selected = json.loads(capsys.readouterr().out)
+    assert selected["peak_gpu_bytes"] == 26422753280 and selected["peak_gpu_reserved_bytes"] == 28798091264
+    assert selected["peak_host_bytes"] is None and selected["peak_uma_bytes"] is None
+    assert "VLLM_USE_BREAKABLE_CUDAGRAPH=0" in selected["serve_command"]
+    assert "--enforce-eager" not in selected["serve_command"]
+
+    # Tampered tier peak_gpu_bytes or unknown tier fails closed in CheckpointCatalog.__init__.
+    bad_idx = json.loads(codec.encoded(index))
+    bad_idx["tiers"][flagship]["peak_gpu_bytes"] = 1
+    with pytest.raises(ValueError, match="peak memory differs"):
+        CheckpointCatalog(codec.encoded(bad_idx), (root / SENSITIVITY).read_bytes())
+    unpinned_idx = json.loads((root / INDEX).read_bytes())
+    unpinned_idx["tiers"][flagship]["peak_gpu_bytes"] = 12345
+    with pytest.raises(ValueError, match="peak memory differs"):
+        CheckpointCatalog(codec.encoded(unpinned_idx), (root / SENSITIVITY).read_bytes())
+    unknown_idx = json.loads(codec.encoded(index))
+    unknown_idx["memory_receipts"]["no-such-tier"] = loaded[flagship]
+    with pytest.raises(ValueError, match="unknown catalog tier"):
+        CheckpointCatalog(codec.encoded(unknown_idx), (root / SENSITIVITY).read_bytes())
+
+    # Receipt validation refusals.
+    for bad_row in (
+        dict(hero, verdict="fail"), dict(hero, passed=False), dict(hero, fallback_dispatches=1),
+        dict(hero, resident_delta_bytes=16), dict(hero, resident_delta_bytes=-16),
+        dict(hero, resident_model_bytes=vl_choice.resident_bytes + 1),
+        dict(hero, live_resident_bytes=vl_choice.resident_bytes - 1),
+        dict(hero, vision=False), dict(hero, mtp=True), dict(hero, enforce_eager=True),
+        dict(verdict="pass", fallback_dispatches=0),
+        dict(hero, peak_gpu_bytes=123),
+        dict(hero, peak_torch_reserved_bytes=hero["peak_torch_allocated_bytes"] - 1),
+        dict(peak_host_bytes=10, peak_ram_bytes=20),
+        dict(peak_gpu_bytes=True), dict(peak_gpu_bytes=0),
+    ):
+        with pytest.raises(ValueError):
+            parse_memory_receipt(bad_row, vl_choice, eager=False, where="bad", sha256="a" * 64)
+    with pytest.raises(ValueError, match="duplicate memory receipt"):
+        load_memory_receipts({"memory_receipts": {"main": hero_pin, flagship: hero_pin}},
+                             tmp_path, choices, flagship=flagship, eager=False)
+    with pytest.raises(ValueError, match="unknown catalog tier"):
+        load_memory_receipts({"memory_receipts": {"missing-tier": hero_pin}},
+                             tmp_path, choices, flagship=flagship, eager=False)
+    with pytest.raises(ValueError, match="sha256"):
+        load_memory_receipts({"memory_receipts": {"main": {"path": "hero.json"}}},
+                             tmp_path, choices, flagship=flagship, eager=False)
+
+
+
 def test_profile_loader_and_draft_settings(tmp_path):
     from prismaquant.pact_checkpoint_catalog import MTP_ENGINE_ARGS, mtp_head_error, required_engine_args
     from prismaquant.pact_checkpoint_files import validate_loader_assets
