@@ -4067,10 +4067,11 @@ def test_declared_device_placement_is_gated_preserved_and_materialized(tmp_path,
     sources = [c10[f"src/tessera/{name}"] for name in ("structure.py", "serving_plan.py", "serving/config.py")]
     monkeypatch.setattr(roles, "_tessera_embed_placement_capable", lambda: roles._parse_embed_placement_sources(*sources))
     root = _package(tmp_path, spec, name="c10-device")
-    verify_revision_trees(root, spec=tmp_path / "hf.json")
+    verify_revision_trees(root, spec=tmp_path / "c10-device.json")
     recipe = _json(root / "catalog" / SERVING)
     assert recipe["shards"]["embed-tokens-bf16.safetensors"]["embed_placement"] == "device"
-    quant = _json(root / "main" / CONFIG)["quantization_config"]
+    assert "embed_placement" not in _json(root / "main" / CONFIG)["quantization_config"]
+    quant = _json(root / "blackwell-max-vl" / CONFIG)["quantization_config"]
     assert quant["embed_placement"] == {owner: "device"} and owner in quant["ignore"]
     # Tampering device placement off the recipe fails priced_frames verification.
     del recipe["shards"]["embed-tokens-bf16.safetensors"]["embed_placement"]

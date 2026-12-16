@@ -10595,17 +10595,21 @@ def test_host_reference_lookup_holds_no_cuda_storage():
         lookup_prices(emb, receipt(), costs, {}, None)
 
 
-def test_plan_preserves_target_platform_and_rejects_price_contradiction(tmp_path, embedding_inputs):
+def test_plan_preserves_target_platform_and_rejects_price_contradiction(tmp_path):
     """P1-1 regression: plan_inputs keeps target_platform/platform so a later price spec cannot contradict a UMA plan."""
     from prismaquant.pact_campaign_plan import campaign_plan_documents
     from prismaquant.pact_platform_tiers import resolve_unified_memory
 
-    plan_doc = read_pin(tmp_path, embedding_inputs["plan_inputs"])
-    model = Path(plan_doc["model"])
-    low = BF + "_R1024"
-    base_spec = dict(model=str(model), lane="tessera_vllm", tensor_parallel=1,
-                     candidate_formats=dict(dense=[low], routed_moe=[low], embedding=[low, "BF16", "BF16_HOST"]))
-    legacy_plan, _ = campaign_plan_documents(base_spec | dict(candidate_formats=dict(dense=[low], routed_moe=[low],
+    model = tmp_path / "model"
+    write(model, "config.json", codec.encoded(dict(model_type="qwen3", architectures=["Qwen3ForCausalLM"],
+          num_hidden_layers=1, hidden_size=256, vocab_size=64, tie_word_embeddings=False)))
+    save_file({n: torch.zeros(64, 256, dtype=torch.bfloat16) for n in
+               ("model.layers.0.self_attn.o_proj.weight", "model.embed_tokens.weight", "lm_head.weight")},
+              model / "model.safetensors")
+    dense_fmt, low = "TESSERA_E4M3_K1_R1024", BF + "_R1024"
+    base_spec = dict(model=str(model), lane="tessera", tensor_parallel=1,
+                     candidate_formats=dict(dense=[dense_fmt], embedding=[low, "BF16", "BF16_HOST"]))
+    legacy_plan, _ = campaign_plan_documents(base_spec | dict(candidate_formats=dict(dense=[dense_fmt],
                                                                                      embedding=[low, "BF16"])), tmp_path)
     assert "target_platform" not in legacy_plan and "platform" not in legacy_plan
     for key, uma_target in (("target_platform", "gb10"), ("platform", "m4")):
