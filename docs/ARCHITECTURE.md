@@ -27407,13 +27407,18 @@ Draft step t takes body state t and the embedding of x_{t+1}. Its target is body
 QAD scores `valid_mask[:, 1:]` and `completion_mask[:, 2:]`, intersected when both exist. A row needs L > 2 and one scored position.
 `mtp_draft.mtp_draft_hidden` calls the MTP module with three arguments, or with `position_embeddings` and `causal_mask` when its forward takes them.
 Hessian capture uses the same function.
-Without `--teacher-top-k`, the CPU cache holds V float32 logits for each scored position of each row.
-With `--teacher-top-k K`, the body's device computes the top K tokens in token chunks no larger than the resident logits.
-The cache keeps K tokens and one tail category at the training temperature. K must be below the vocabulary size.
+Without `--teacher-top-k`, the CPU cache holds V float32 logits for all L - 2 draft positions of each row, including masked positions.
+With `--teacher-top-k K`, the body's device computes chunked float64 log-softmax (each chunk no larger than the resident logits),
+sums the omitted tail mass directly via masked `logsumexp` to avoid float32 `1 - sum(p)` cancellation, and stores the lowest-index
+greedy token ID for each position alongside the K tokens and one tail category at the training temperature. K must be below the vocabulary size.
+Both modes still materialize the current window's head logits on the active device.
 The profile gives `has_mtp()`, `mtp_source_prefix()` and `build_mtp_module()`. The command refuses a profile without them and a checkpoint without tensors under the prefix.
+On the stock text-only skeleton, `profile.checkpoint_to_live_name(..., multimodal=False)` maps wrapper-prefixed body keys (such as `model.language_model.*`)
+to live skeleton names and skips non-text sidecars (such as `model.visual.*`), while keeping source keys verbatim for SHA-256 verification and writes.
 The student loader registers the MTP module at its checkpoint prefix before the strict load. Only retained tensors under the prefix can train.
 A `--model-factory` body takes `input_ids=` and `use_cache=` and exposes `lm_head` and a decoder layer list that `layer_streaming._get_layer_list` finds.
 `--tune-diag-sv` adds the DIAG_SV slots of MTP wires only. Body wires keep their bytes, even when they have DIAG_SV.
+Direct `run_mtp_qad` callers passing a `diag_sv_controller` are also refused unless `tune_diag_sv=True` and every slot's owner, wire key and parameter key start with `mtp_source_prefix()`.
 `pact_qad.publish_qad` stages, fits, writes, verifies and publishes for both commands.
 With the MTP scope, every tensor outside the prefix must keep its staged SHA-256 digest. The receipt records `body_tensors_identical`.
 The receipt (`prismaquant.pact_qad_mtp.receipt.v1`) records KL, greedy top-1 agreement and expected one-step acceptance sum_v min(p_body, p_draft) for both splits.

@@ -67,7 +67,7 @@ class MtpWindow:
         for name, width in (("valid_mask", ids.size(1) - 1), ("completion_mask", ids.size(1))):
             mask = getattr(self, name)
             require(mask is None or mask.dtype == torch.bool and mask.shape == (ids.size(0), width), f"invalid {name}")
-        require(self.draft_mask is None or self.draft_mask.any(), "empty MTP token mask")
+        require(self.draft_mask is None or self.draft_mask.any(dim=1).all(), "empty MTP token mask")
 
     @property
     def draft_mask(self):
@@ -159,12 +159,19 @@ def draft_sample(model, profile, window, config):
         target = logits.float().cpu()
     else:
         require(config.teacher_top_k < logits.size(-1), "teacher_top_k must be smaller than the vocabulary")
-        # On the body's device, each float32 chunk takes at most the bytes of the resident logits.
-        width = max(1, logits.size(1) * logits.element_size() // 4)
-        parts = [part.to(torch.float32, copy=True).div_(config.temperature).log_softmax(-1).topk(config.teacher_top_k)
-                 for part in logits.split(width, 1)]
-        top, indices = (torch.cat(column, 1).cpu() for column in zip(*parts))
-        target = TopKTail(indices, top, (1 - top.exp().sum(-1)).clamp_(0, 1), config.temperature)
+        # On the body's device, each float64 chunk takes at most the bytes of the resident logits.
+        # Compute log-softmax in float64 and sum omitted mass directly with masked logsumexp to avoid
+        # FP32 1 - sum(p) tail cancellation, and record the lowest-index greedy token before topk.
+        width = max(1, logits.size(1) * logits.element_size() // 8)
+        parts = []
+        for part in logits.split(width, 1):
+            best = part.argmax(-1)
+            log_p = part.to(torch.float64, copy=True).div_(config.temperature).log_softmax(-1)
+            top, idx = log_p.topk(config.teacher_top_k, dim=-1)
+            tail = log_p.scatter_(-1, idx, -torch.inf).logsumexp(-1).exp()
+            parts.append((top.float(), idx, tail.float(), best))
+        top, indices, tail, greedy = (torch.cat(column, 1).cpu() for column in zip(*parts))
+        target = TopKTail(indices, top, tail, config.temperature, greedy_ids=greedy)
     inputs = DraftInputs(hidden[:, :-1].cpu(), window.input_ids[:, 1:-1].long())
     return QadSample(window.sample_id, inputs, target, window.draft_mask)
 
@@ -177,18 +184,26 @@ def draft_agreement(logits, target, *, temperature=1., mask=None):
         value = value.to(device)
         return value if mask is None else value[mask.to(device)]
 
-    log_draft = (valid(logits).float() / temperature).log_softmax(-1)
+    draft_logits = valid(logits)
+    draft_best = draft_logits.argmax(-1)
+    log_draft = (draft_logits.float() / temperature).log_softmax(-1)
     if isinstance(target, TopKTail):
         indices, log_top = valid(target.indices), valid(target.log_probs).float()
-        best = indices.gather(-1, log_top.argmax(-1, keepdim=True)).squeeze(-1)
+        if target.greedy_ids is not None:
+            best = valid(target.greedy_ids)
+        else:
+            peak = log_top.amax(-1, keepdim=True)
+            best = torch.where(log_top == peak, indices, log_draft.size(-1)).amin(-1)
         log_kept = log_draft.gather(-1, indices)
+        draft_tail = log_draft.scatter_(-1, indices, -torch.inf).logsumexp(-1).exp()
         accept = torch.minimum(log_top, log_kept).exp().sum(-1) + torch.minimum(
-            valid(target.tail_mass).float(), (1 - log_kept.exp().sum(-1)).clamp_min(0))
+            valid(target.tail_mass).float(), draft_tail)
     else:
-        log_target = (valid(target).float() / temperature).log_softmax(-1)
-        best = log_target.argmax(-1)
+        target_logits = valid(target)
+        best = target_logits.argmax(-1)
+        log_target = (target_logits.float() / temperature).log_softmax(-1)
         accept = torch.minimum(log_target, log_draft).exp().sum(-1)
-    return log_draft.argmax(-1) == best, accept
+    return draft_best == best, accept
 
 
 class _Agreement:
@@ -220,6 +235,16 @@ def _require_disjoint(train, held_out):
 
 def _fit_mtp(model, profile, train, held_out, config, **options):
     prefix = mtp_prefix(profile)
+    controller = options.get("diag_sv_controller")
+    if controller is not None and controller.slots:
+        require(config.tune_diag_sv, "diag_sv_controller requires tune_diag_sv=True")
+        for slot in controller.slots:
+            require(
+                slot.owner.startswith(prefix)
+                and slot.wire_key.startswith(prefix)
+                and slot.param_key.startswith(prefix),
+                f"DIAG_SV slot {slot.param_key!r} is outside {prefix}",
+            )
     _require_disjoint(train, held_out)
     draft = MtpDraft(model, prefix)
     splits = [[draft_sample(model, profile, window, config) for window in split] for split in (train, held_out)]
@@ -256,6 +281,11 @@ def read_split(root):
     pin = dict(path="ids.safetensors", sha256=CHECK.sha256(doc.get("ids_file_sha256"), where="ids_file_sha256"))
     ids, valid, completion = map(read_tensors(root, pin).get, ("input_ids", "valid_mask", "completion_mask"))
     require(ids is not None, "ids.safetensors has no input_ids")
+    require(ids.ndim == 2 and ids.size(1) > 2, "MTP windows need [batch, length > 2] integer token IDs")
+    require(valid is None or valid.dtype == torch.bool and valid.shape == (ids.size(0), ids.size(1) - 1),
+            "invalid valid_mask")
+    require(completion is None or completion.dtype == torch.bool and completion.shape == ids.shape,
+            "invalid completion_mask")
     bind_ids(doc, ids, completion_mask=completion)
 
     def rows(mask, i):
@@ -283,9 +313,13 @@ def distill_mtp_checkpoint(checkpoint, output, train, held_out, config=MtpQadCon
         return _fit_mtp(model, profile, train_rows, eval_rows, config, retained=retained,
                         diag_sv_controller=controller, trainable_filter=trainable_filter)
 
+    def map_name(key):
+        return key if key.startswith(prefix) else profile.checkpoint_to_live_name(key, multimodal=False)
+
     return publish_qad(source, output, config, fit, schema=SCHEMA, codec_fns=codec_fns, model_factory=model_factory,
                        device=device, extend=partial(attach_mtp, profile=profile, prefix=prefix), scope=prefix,
-                       mtp_source_prefix=prefix, train_index_sha256=train_sha, eval_index_sha256=eval_sha)
+                       map_name=map_name if model_factory is None else None, mtp_source_prefix=prefix,
+                       train_index_sha256=train_sha, eval_index_sha256=eval_sha)
 
 
 def main(argv=None):

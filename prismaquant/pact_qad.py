@@ -69,6 +69,7 @@ class TopKTail:
     log_probs: Tensor
     tail_mass: Tensor
     temperature: float = 1.
+    greedy_ids: Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -393,12 +394,15 @@ def _wire_parts(root, mapping, config, modules, digests, tables=None):
     return parts
 
 
-def _decode_wires(root, modules, mapping, device, tables, state, slots, *, only=None):
+def _decode_wires(root, modules, mapping, device, tables, state, slots, *, only=None, map_name=None):
     from tessera.unit_artifact import read_unit_artifact
 
     for *_, role, member in wire_members(root, modules, mapping, only=only):
-        key, rows, offset, spec = source_position(role)
-        require(key in slots and key not in mapping, f"invalid wire owner {key}")
+        src_key, rows, offset, spec = source_position(role)
+        key = src_key if map_name is None else map_name(src_key)
+        if key is None:
+            continue
+        require(key in slots and src_key not in mapping, f"invalid wire owner {src_key}")
         if key not in state:
             state[key] = torch.full_like(slots[key], torch.nan, dtype=torch.bfloat16, device=device)
         dest = row_view(state[key], rows, offset, spec)
@@ -408,11 +412,11 @@ def _decode_wires(root, modules, mapping, device, tables, state, slots, *, only=
         else:
             decoded = read_unit_artifact(member.blob, device=device, shared_tables=tables)
         require(decoded.shape == (role["rows"], role["cols"]) and dest.shape == decoded[:rows].shape
-                and (only is not None or dest.isnan().all()), f"invalid or overlapping role {key}")
+                and (only is not None or dest.isnan().all()), f"invalid or overlapping role {src_key}")
         dest.copy_(decoded[:rows])
 
 
-def _student_model(root, config, modules, mapping, wires, factory, device, tables=None, extend=None):
+def _student_model(root, config, modules, mapping, wires, factory, device, tables=None, extend=None, map_name=None):
     """Load the stock skeleton or a caller's matching module, then let extend add modules. Decode frozen roles."""
     from safetensors import safe_open
 
@@ -432,21 +436,29 @@ def _student_model(root, config, modules, mapping, wires, factory, device, table
         with safe_open(root / file, framework="pt") as shard:
             for name in shard.keys():
                 if name not in wires:
-                    state[name] = shard.get_tensor(name).to(device, copy=True)
-    _decode_wires(root, modules, mapping, device, tables, state, model.state_dict())
-    if config.get("tie_word_embeddings") and "lm_head.weight" not in state:
+                    live = name if map_name is None else map_name(name)
+                    if live is None:
+                        continue
+                    require(live not in state, f"duplicate live tensor {live}")
+                    state[live] = shard.get_tensor(name).to(device, copy=True)
+    _decode_wires(root, modules, mapping, device, tables, state, model.state_dict(), map_name=map_name)
+    text_cfg = config.get("text_config")
+    tied = config.get("tie_word_embeddings") or (isinstance(text_cfg, dict) and text_cfg.get("tie_word_embeddings"))
+    if tied and "lm_head.weight" not in state:
         state["lm_head.weight"] = state["model.embed_tokens.weight"]
     model.load_state_dict(state, strict=True, assign=True)
     return model.to(device)
 
 
-def _write_updates(root, model, names, mapping, digests):
+def _write_updates(root, model, names, mapping, digests, live_to_source=None):
     from safetensors.torch import _TYPES
 
     params = dict(model.named_parameters())
+    source_to_live = {} if live_to_source is None else {live_to_source[name]: name for name in names}
+    source_names = names if live_to_source is None else list(source_to_live)
     updated = {}
-    for name, (info, span) in tensor_parts(root, mapping, names, {}).items():
-        data = params[name].detach().cpu().contiguous()
+    for name, (info, span) in tensor_parts(root, mapping, source_names, {}).items():
+        data = params[source_to_live.get(name, name)].detach().cpu().contiguous()
         require(data.dtype == _TYPES[info["dtype"]] and list(data.shape) == info["shape"], f"layout changed for {name}")
         raw = tensor_payload_buffer(data)
         digest = bytes_sha256hex(raw)
@@ -477,10 +489,12 @@ def distill_checkpoint(checkpoint, output, train, held_out, config=QadConfig(), 
 
 
 def publish_qad(checkpoint, output, config, fit, *, schema, codec_fns=None, model_factory=None, device="cpu",
-                extend=None, scope=None, **fields):
+                extend=None, scope=None, map_name=None, **fields):
     """Fit a staged copy. fit(model, retained, controller) returns the result and a function that measures again.
 
     With a scope prefix, only retained tensors and DIAG_SV wires under it may change. Other tensors keep their digests.
+    When map_name is set, it maps checkpoint keys to live skeleton names (or None to skip loading) while preserving
+    source keys for verification and writes.
     """
     source, output = Path(checkpoint).resolve(strict=True), Path(output).absolute()
     require(not output.exists() and not output.resolve().is_relative_to(source), "output must be new and outside the source")
@@ -497,9 +511,19 @@ def publish_qad(checkpoint, output, config, fit, *, schema, codec_fns=None, mode
         slots, skipped = collect_diag_sv_slots(root, tuned, mapping, codec_fns=codec_fns) if codec_fns else ([], 0)
         controller = DiagSvController(slots, device)
         torch.manual_seed(config.seed)
-        model = _student_model(root, cfg, modules, mapping, wires, model_factory, device, tables, extend)
-        result, measure_again = fit(model, mapping.keys() - wires.keys(), controller)
-        updates = _write_updates(root, model, result.trainable_tensor_names, mapping, digests)
+        model = _student_model(root, cfg, modules, mapping, wires, model_factory, device, tables, extend, map_name)
+        live_to_source = None
+        retained = mapping.keys() - wires.keys()
+        if map_name is not None:
+            live_to_source = {}
+            for src_key in retained:
+                live = map_name(src_key)
+                if live is not None:
+                    require(live not in live_to_source, f"duplicate live tensor {live}")
+                    live_to_source[live] = src_key
+            retained = live_to_source.keys()
+        result, measure_again = fit(model, retained, controller)
+        updates = _write_updates(root, model, result.trainable_tensor_names, mapping, digests, live_to_source)
         wire_updates = {}
         if slots:
             wire_updates, changed, dirty = rewrite_diag_sv_wires(
@@ -533,7 +557,7 @@ def publish_qad(checkpoint, output, config, fit, *, schema, codec_fns=None, mode
         if wire_updates:
             # Scaling an already rounded BF16 row can differ from rounding the decoded replacement.
             state = model.state_dict()
-            _decode_wires(root, modules, mapping, device, tables, state, state, only=wire_updates)
+            _decode_wires(root, modules, mapping, device, tables, state, state, only=wire_updates, map_name=map_name)
             after = measure_again()
             require(after["eval_kl_after"] < result.eval_kl_before, "held-out KL did not improve after reload")
             result = replace(result, **after, eval_kl_delta=after["eval_kl_after"] - result.eval_kl_before)
