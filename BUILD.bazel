@@ -17652,6 +17652,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_jobs",
         ":prismaquant/pact_campaign_plan",
+        ":prismaquant/pact_campaign_ranks",
         ":prismaquant/pact_campaign_report",
         ":prismaquant/pact_checkpoint_catalog",
         ":prismaquant/pact_checkpoint_files",
