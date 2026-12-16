@@ -27299,13 +27299,13 @@ An explicit map can name `dense`, `routed_moe` or both, each a positive sigma. A
 The wire producer opens one activation source for each sigma and encodes each module with the sigma of its topology.
 The sigma is part of each wire's input identity. A prior catalog wire is copied only when its sigma is the same.
 Wire jobs echo the planned map. Every join and Stage 1 refuses a request with a different map.
-Stage 1, the wire join and the Stage 1 join also read each calibrated wire's `identity.calibration.settings.ldlq_sigma`. It must equal the planned sigma of the wire's topology, or Tessera's default when the plan names none. This includes prior and replacement wires. Weights-only wires have no sigma.
+Stage 1, the wire join and the Stage 1 join also read each wire's `identity.calibration.settings.ldlq_sigma`. It must equal the planned sigma of the wire's topology, or Tessera's default when the plan names none. This includes prior and replacement wires. On a plan with `ldlq_sigma`, only the plan's embedding owner may omit calibration (weights-only); dense and routed wires must carry calibration.
 A plan without the key keeps its digest and Tessera's default sigma.
 Export-arm passes the plan's one sigma to the exporter as `--ldlq-sigma`. The pinned exporter verifies every cached unit
 with one sigma, so export-arm (and with it Stage 2) refuses a plan whose dense and routed wires use different sigmas.
 Only a topology with wires counts: a plan whose dense weights are all passthrough exports at the routed sigma.
 A supplied Stage 2 or Stage 4 checkpoint and a packaged export must record the plan's one sigma in the manifest's `activation_aware.ldlq_sigma`.
-`"role_aware"` therefore exports only a plan without routed stacks. On a MoE plan it reaches wires and Stage 1 B2 only.
+`"role_aware"` therefore exports only a plan with a single wired topology (dense-only or routed-only). When a plan wires both dense and routed stacks, it reaches wires and Stage 1 B2 only.
 
 Stage 0 accepts `moe_hessian_eps` as a convex blend fraction in [0, 1].
 `"default"`, or `moe_hessian_mode="routing_weighted_gate_up"` without a fraction, selects `DEFAULT_MOE_HESSIAN_EPS` = 0.10 (#6457).

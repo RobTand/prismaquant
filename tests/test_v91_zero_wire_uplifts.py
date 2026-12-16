@@ -456,7 +456,21 @@ def test_wire_damping_reads_each_calibrated_wire_identity(tmp_path):
     check(MOE | dict(ldlq_sigma="role_aware"), 0.05)
     check(MOE, 1.0)
     check(MOE, None)  # a wire that records no sigma used Tessera's default
-    check(MOE | dict(ldlq_sigma={"dense": 0.05}), 1.0, calibrated=False)  # a weights-only wire has no sigma
+    check(MOE, 1.0, calibrated=False)  # legacy unconfigured plans allow weights-only records
+    # Only the verified embedding owner may omit calibration on a configured ldlq_sigma plan.
+    emb_plan = MOE | dict(ldlq_sigma={"dense": 0.05}, embedding=dict(owner="model.embed_tokens"))
+    require_wire_damping(emb_plan, {"f": {
+        "model.layers.0.o_proj": _sigma_role(tmp_path, "emb-d", 0.05),
+        "moe.0.w1": _sigma_role(tmp_path, "emb-e", 1.0),
+        "model.embed_tokens": _sigma_role(tmp_path, "emb-w", 1.0, calibrated=False),
+    }})
+    with pytest.raises(ValueError, match="uncalibrated wire"):
+        check(MOE | dict(ldlq_sigma={"dense": 0.05}), 1.0, calibrated=False)
+    with pytest.raises(ValueError, match="uncalibrated wire"):
+        require_wire_damping(emb_plan, {"f": {
+            "model.layers.0.o_proj": _sigma_role(tmp_path, "uncal-d", 0.05),
+            "moe.0.w1": _sigma_role(tmp_path, "uncal-e", 1.0, calibrated=False),
+        }})
     for plan, dense, expert in ((MOE | dict(ldlq_sigma={"dense": 0.05}), 1.0, 1.0),
                                 (MOE | dict(ldlq_sigma={"dense": 0.05}), None, 1.0),
                                 (MOE | dict(ldlq_sigma="role_aware"), 0.05, 0.05),

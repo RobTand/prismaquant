@@ -577,21 +577,30 @@ def require_export_damping(plan, manifest, *requests):
 
 
 def require_wire_damping(plan, catalog):
-    """Each calibrated wire was encoded at the sigma of its planned topology (Tessera's default when unnamed).
+    """Each wire was encoded at the sigma of its planned topology (Tessera's default when unnamed).
 
-    A weights-only wire (``calibration`` None) has no sigma. A wire that records none used Tessera's default."""
+    On a plan with ``ldlq_sigma``, only the plan's embedding owner may be weights-only (``calibration`` None).
+    A calibrated wire that records no ``ldlq_sigma`` used Tessera's default."""
     from tessera.activation_source import DEFAULT_LDLQ_SIGMA
 
     damping = wire_damping_policy(plan)
     routed = set(plan["expert_units"]).union((plan.get("mtp_plan") or {}).get("expert_units", ())) if damping else set()
+    embedding_owner = (plan.get("embedding") or {}).get("owner")
     for group in catalog.values():
         for unit, record in group.items():
             want = damping.get("routed_moe" if unit in routed else "dense", DEFAULT_LDLQ_SIGMA)
             for role in wire_roles(record):
                 calibration = role.get("identity", {}).get("calibration")
-                if calibration is not None:
-                    sigma = calibration.get("settings", {}).get("ldlq_sigma", DEFAULT_LDLQ_SIGMA)
-                    require(sigma == want, f"{unit}: wire ldlq_sigma {sigma!r} differs from the planned {want!r}")
+                if calibration is None:
+                    require(not damping or (embedding_owner is not None and unit == embedding_owner),
+                            f"{unit}: uncalibrated wire cannot satisfy planned ldlq_sigma {want!r}")
+                    continue
+                require(isinstance(calibration, dict), f"{unit}: malformed wire calibration identity")
+                settings = calibration.get("settings")
+                require(settings is None or isinstance(settings, dict), f"{unit}: malformed wire calibration settings")
+                sigma = (settings or {}).get("ldlq_sigma", DEFAULT_LDLQ_SIGMA)
+                require(type(sigma) in (int, float) and sigma == want,
+                        f"{unit}: wire ldlq_sigma {sigma!r} differs from the planned {want!r}")
 
 
 def build_campaign_plan(spec, base, output):
