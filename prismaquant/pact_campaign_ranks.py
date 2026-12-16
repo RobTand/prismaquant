@@ -45,6 +45,17 @@ def producer_parallelism(plan, frames):
                             rank_frames_sha256=codec.sha256(frames[r])) for r, ids in enumerate(owners)])
 
 
+def producer_fit(fit, plan, binding=None):
+    """Tessera fits the TP ranks only (serving_parts.per_rank_fit_items); an EP world adds the placement
+    that its export binding authenticates. A fit without a binding is returned unchanged."""
+    if fit is None or plan.get("expert_parallel", 1) == 1 or "ep_size" in fit or not binding:
+        return fit
+    bound = binding.get("parallelism")
+    require(bound is not None and fit.get("tp_size") == plan["tensor_parallel"]
+            and bound == producer_parallelism(plan, binding["rank_frames"]), "unauthenticated EP producer fit")
+    return {k: v for k, v in fit.items() if k != "ranks"} | {k: bound[k] for k in ("ep_size", "world_size", "ranks")}
+
+
 def require_expert_ranks(plan, rows):
     """Compare the observed global-to-local maps with every TP copy of the EP partition."""
     tp, ep = plan["tensor_parallel"], plan["expert_parallel"]

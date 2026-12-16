@@ -997,7 +997,7 @@ def export_arm(spec, base, output, *, cached_producer=None):
     rank_frames = []
     if campaign_rank_count(plan, spec) > 1:
         from .pact_campaign_plan import deployed, merged_file_binding
-        modules, _ = deployed(plan, topology, manifest, config=config,
+        modules, _ = deployed(plan, topology, manifest, config=config, unified_memory=unified,
                               files=merged_file_binding(manifest, exported["files"], checkpoint))
         rank_frames = read_rank_frame_receipt(plan, modules, checkpoint, spec)
         require(len(rank_frames) == campaign_rank_count(plan), "incomplete producer rank frames")

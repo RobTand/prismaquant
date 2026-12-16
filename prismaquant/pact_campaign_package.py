@@ -124,14 +124,9 @@ def _producer_evidence(doc, plan, topology, binding):
         require((required is None or isinstance(required, list) and all(isinstance(lane, str) for lane in required))
                 and lanes == list(dict.fromkeys(required or [])) and platform == options.get("target_platform"),
                 "producer lane or platform options differ from manifest")
-    fit = doc["totals"].get("per_rank")
-    if fit is not None and plan.get("expert_parallel", 1) > 1 and "ep_size" not in fit:
-        # Tessera fits the TP ranks only (serving_parts.per_rank_fit_items). The export binding authenticates EP.
-        from .pact_campaign_ranks import producer_parallelism
-        bound = binding.get("parallelism")
-        require(bound is not None and fit.get("tp_size") == plan["tensor_parallel"]
-                and bound == producer_parallelism(plan, binding["rank_frames"]), "unauthenticated EP producer fit")
-        fit = {k: v for k, v in fit.items() if k != "ranks"} | {k: bound[k] for k in ("ep_size", "world_size", "ranks")}
+    from .pact_campaign_ranks import producer_fit
+
+    fit = producer_fit(doc["totals"].get("per_rank"), plan, binding)
     parallel = _catalog_parallelism(plan, topology, fit)
     fitted = fit is not None or parallel != {"tp_size": 1}
     moe = doc["routed_moe"]
@@ -175,7 +170,8 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, pr
         current = read_pin(checkpoint, dict(path=CONFIG, sha256=binding["config_sha256"]))
         quant = current.pop("quantization_config")
         require(codec.encoded(config) == codec.encoded(current), "export changed the source configuration")
-        deployed_modules, served = deployed(plan, topology, doc, config=config, files=binding["files"], require_digests=True)
+        deployed_modules, served = deployed(plan, topology, doc, config=config, files=binding["files"], require_digests=True,
+                                            unified_memory=priced.get("unified_memory"))
         validate_serving_targets(quant, doc["modules"], architectures=config.get("architectures"))
         groups = quant.pop("config_groups")
         quant.pop("quant_method")

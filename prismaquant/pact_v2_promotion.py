@@ -23,8 +23,8 @@ from .layer_config import (
 )
 
 _INPUTS_KEY = "pact_v2_served_validation_inputs"
-# The last name of each pact_embedding.EMBEDDING_OWNERS entry; a test pins them equal.
-_LOOKUP_LEAVES = ("embed_tokens", "embed")
+# pact_embedding.EMBEDDING_OWNERS, restated so promotion keeps its import surface; test_pact_campaign pins them equal.
+_LOOKUP_OWNERS = ("model.embed_tokens", "model.language_model.embed_tokens", "embed")
 _ADMITTED_META_KEYS = frozenset({
     "selection_status", "research_only", "certifies_placement", "certifies_p95", "proposal_provenance",
     SERVED_VALIDATION_KEY, _INPUTS_KEY,
@@ -355,7 +355,7 @@ def _validated_config(proposal: bytes, receipt: PactV2ServedValidation, receipt_
         _check.string(layer, where="assignment layer name")
         # A host lookup is the input embedding only, never a decoder Linear.
         _check.require(canonicalize_format(_check.string(fmt, where=f"format for {layer}")) != "BF16_HOST"
-                       or layer.rpartition(".")[2] in _LOOKUP_LEAVES, f"BF16_HOST is not an input embedding at {layer}")
+                       or layer in _LOOKUP_OWNERS, f"BF16_HOST is not an input embedding at {layer}")
     for field in ("point_id", "assignment_sha256", "scope_digest", "frontier_sha256"):
         if field != "frontier_sha256" or field in stamp:
             _check.require(stamp.get(field) == getattr(receipt, field), f"proposal {field} mismatch")

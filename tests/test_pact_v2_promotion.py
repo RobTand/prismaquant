@@ -753,7 +753,7 @@ def test_host_lookup_is_promoted_and_selected_for_the_input_embedding_only(tmp_p
         "--acknowledge-outstanding-uniform-control", "host-lookup-run"]) == 0
     assert json.loads((tmp_path / "assignment.json").read_bytes())["assignment"] == assignment
     assert promotion.validated_pact_v2_receipt(json.loads((tmp_path / "chosen.json").read_bytes())) is not None
-    decoder = {next(iter(ASSIGNMENT)): HOST_BF16_FORMAT}  # never a decoder Linear
+    decoder = {"model.layers.0.engram.embed": HOST_BF16_FORMAT}  # never a decoder module, even one named embed
     bad = proposal | decoder
     (tmp_path / "bad").mkdir()
     with pytest.raises(ValueError, match="not an input embedding"):

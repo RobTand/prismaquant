@@ -15,7 +15,7 @@ from .pact_campaign_io import (
 )
 from .pact_campaign_mixed import require_producer_catalog, frame_key, modeled_frame, wire_cells
 from .pact_campaign_plan import block_owners, deployed, manifest_format, require_merged_partition, sidecar_formats
-from .pact_campaign_ranks import campaign_rank_count, require_campaign_fit_ranks
+from .pact_campaign_ranks import campaign_rank_count, producer_fit, require_campaign_fit_ranks
 from .pact_campaign_receipt import (
     _matches_prime, _phase_trials, combined_backings, compiled_decode_phase_names, ep_arm_evidence, slowest_rank_trials,
 )
@@ -246,13 +246,16 @@ def _realized_wire_formats(prices, schedule, receipt, plan, receipt_dir):
         for name, ref in manifests.items():
             manifest = read_pin(receipt_dir, {"path": ref.path, "sha256": ref.sha256})
             if "tensor_parallel" in plan and (fit := manifest.get("totals", {}).get("per_rank")) is not None:
-                _catalog_parallelism(plan, topology or {}, fit)
+                bound = receipt.evidence.get("export/" + name.removeprefix("manifest/"))
+                binding = read_pin(receipt_dir, {"path": bound.path, "sha256": bound.sha256}) if bound else None
+                _catalog_parallelism(plan, topology or {}, producer_fit(fit, plan, binding))
             shared = "shared_alphabets" in manifest
             check_alphabets = shared or prices.get("alphabet_refs")
             if not (fixed or degree > 1 or check_alphabets):
                 continue
             require(plan or not check_alphabets, f"{name}: shared alphabets require a pinned plan")
-            mapped = deployed(plan, topology, manifest)[0] if plan and (topology is not None or degree > 1 or check_alphabets) else {}
+            mapped = deployed(plan, topology, manifest, unified_memory=prices.get("unified_memory"))[0] if plan and (
+                topology is not None or degree > 1 or check_alphabets) else {}
             arm = name.removeprefix("manifest/")
             if shared:
                 for rank in range(degree):

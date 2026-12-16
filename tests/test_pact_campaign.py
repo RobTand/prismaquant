@@ -10212,6 +10212,26 @@ def test_dynamic_embedding_menu_and_export(tmp_path, campaign_checkout, embeddin
         verify_lookup_storage(plan, assignment, [backing])
         with pytest.raises(ValueError, match="resident bytes"):
             verify_lookup_storage(plan, assignment, [dict(backing, byte_count=backing["byte_count"] + 1)])
+    # A discrete export spec selects the host lookup. Contract v89 cannot serve it; C10 fits it to the TP ranks.
+    import subprocess
+    from prismaquant import pact_campaign_roles as roles
+    host_arm = base | dict(assignment=put("assignment-host", {"lm_head": low, EMB: "BF16_HOST"}), unified_memory=False)
+    export_plan(host_arm, tmp_path, tmp_path / "arm-host")
+    with pytest.raises(ValueError, match="cannot serve a declared embed_tokens placement"):
+        export_arm(host_arm, tmp_path, tmp_path / "arm-host")
+    calls = []
+
+    def exporter(cmd, **kwargs):
+        calls.append(cmd)
+        raise RuntimeError("exporter")
+    with monkeypatch.context() as patch:
+        patch.setattr(roles, "_tessera_embed_placement_capable", lambda: True)
+        patch.setattr(subprocess, "run", exporter)
+        with pytest.raises(RuntimeError, match="exporter"):
+            export_arm(host_arm, tmp_path, tmp_path / "arm-host")
+    cmd, = calls
+    assert cmd[cmd.index("--fit-tp-size") + 1] == "1" and json.loads(Path(cmd[cmd.index("--plan-json") + 1]).read_bytes())[
+        tensor] == dict(passthrough="BF16", placement="host_pinned")
     blob = directory / catalog[high][EMB]["file"]
     blob.write_bytes(bytes(blob.stat().st_size))
     from prismaquant.io_engine import EntryError
@@ -10254,8 +10274,8 @@ def test_host_pinned_lookup_geometry_plan_export_and_storage(tmp_path, embedding
         assert embed_host_resident_bytes(96, 64, 1) == [7]
     from prismaquant.activation_operators import HOST_BF16_FORMAT as name
     from prismaquant.pact_embedding import EMBEDDING_OWNERS
-    from prismaquant.pact_v2_promotion import _LOOKUP_LEAVES
-    assert name == HOST and {owner.rpartition(".")[2] for owner in EMBEDDING_OWNERS} <= set(_LOOKUP_LEAVES)
+    from prismaquant.pact_v2_promotion import _LOOKUP_OWNERS
+    assert name == HOST and sorted(EMBEDDING_OWNERS) == sorted(_LOOKUP_OWNERS)
     plan = read_pin(tmp_path, embedding_inputs["plan_inputs"])
     config = campaign_json((Path(plan["model"]) / "config.json").read_bytes())
     key, low, discrete = EMB + ".weight", BF + "_R1024", dict(unified_memory=False)
@@ -10545,3 +10565,31 @@ def test_streamed_teacher_starts_no_vllm_engine(tmp_path, monkeypatch, put):
                  dict(kind="teacher", plan_inputs=streamed_plan, teacher_reference_mode=resident)):
         with pytest.raises(ValueError, match="teacher reference mode"):
             measure.measure_arm("stage4", spec, tmp_path, tmp_path)
+
+
+def test_host_reference_lookup_holds_no_cuda_storage():
+    """A Stage 2 census of a host-pinned reference has no CUDA owner for the lookup, and prices 0 B."""
+    from prismaquant.commingling_receipt import ComminglingReceipt
+    from prismaquant.pact_campaign_mixed import lookup_prices
+    from prismaquant.pact_embedding import stock_lookup_owners
+
+    def receipt(*modules):
+        scope = SimpleNamespace(operators={"stock": SimpleNamespace(rank=0, family="stock", modules=["norm", *modules])},
+                                phases=["decode"], tensor_parallel=1, checkpoint_sha256="c" * 64)
+        rows = tuple(SimpleNamespace(rank=0, byte_count=128 * 64 * 2 if m == EMB_RT else 8,
+                                     owners=[SimpleNamespace(operator="stock", module=m)]) for m in ("norm", *modules))
+        return ComminglingReceipt("fixture", scope, 1, {}, (), (), (), (), "resident_tensors", rows)
+    lookup = dict(owner=EMB, runtime_module=EMB_RT, shape=[96, 64], reference_format="BF16_HOST")
+    assert stock_lookup_owners(receipt(), lookup) == []
+    with pytest.raises(ValueError, match="complete stock census"):
+        stock_lookup_owners(receipt(), dict(lookup, reference_format="BF16"))
+    with pytest.raises(ValueError, match="differ from the census"):  # a CUDA copy of a host reference
+        stock_lookup_owners(receipt(EMB_RT), lookup)
+    emb = dict(owner=EMB, runtime_module=EMB_RT, shape=[96, 64], formats=["BF16_HOST"], entries={},
+               reference_format="BF16_HOST", resident_bytes_by_rank={"BF16_HOST": [0]})
+    costs = {EMB: {"BF16_HOST": dict(shape=[96, 64], b2=0, wire_sha256=None)}}
+    priced, owners, (option,), frames = lookup_prices(emb, receipt(), costs, {}, False)
+    assert (owners, option.assignment, list(option.resident_bytes), option.wire_bytes) == ([], {EMB: "BF16_HOST"}, [0], 12288)
+    assert priced["unified_memory"] is False and frames[f"BF16_HOST/{EMB}"]["lookup_host_resident"] == [12288]
+    with pytest.raises(ValueError, match="declared discrete"):
+        lookup_prices(emb, receipt(), costs, {}, None)
